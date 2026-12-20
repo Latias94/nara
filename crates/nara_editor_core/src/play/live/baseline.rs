@@ -116,6 +116,28 @@ impl PlayBaselineSnapshot {
         }
     }
 
+    /// Borrow an authored launch value without cloning the component or indexing the scene again.
+    pub fn field_value(
+        &self,
+        entity: EntityUuid,
+        component: &nara_reflect::ComponentTypeId,
+        path: &nara_reflect::ComponentFieldPath,
+    ) -> Option<&ComponentValue> {
+        let row = self.scene.entities.get(*self.entities.get(&entity)?)?;
+        let record = row.components.get(component)?;
+        if let Ok(value) = record.value()?.get_path(path) {
+            return Some(value);
+        }
+        let schemas = self.schemas.as_ref()?.components();
+        let schema = &schemas[schemas.binary_search_by(|s| s.id().cmp(component)).ok()?];
+        let field = schema.field_at_path(path)?;
+        let tail = path.segments().strip_prefix(field.path().segments())?;
+        field
+            .default_value()?
+            .get_path(&nara_reflect::ComponentFieldPath::new(tail.iter().cloned()))
+            .ok()
+    }
+
     pub fn compared_values(
         &self,
         authoring: &EditorSession,

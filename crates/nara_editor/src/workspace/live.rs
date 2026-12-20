@@ -4,13 +4,97 @@ use super::*;
 use nara_editor_core::{
     editor_ipc::{EDITOR_IPC_DIR_ENV, EditorControlServer, default_host_runtime_dir},
     play::{
-        BatchCapturePolicy, LiveCapabilities, LiveFieldAddress, LiveFieldSample, LiveReply,
-        PendingLiveChange, PlayBaselineSnapshot, PostPlayReview,
+        BatchCaptureError, BatchCapturePolicy, LIVE_SAMPLE_CACHE_CAPACITY,
+        LIVE_SAMPLE_CACHE_MAX_BYTES, LiveCapabilities, LiveFieldAddress, LiveFieldSample,
+        LiveReply, LiveWriteState, PendingLiveChange, PlayBaselineSnapshot, PostPlayReview,
     },
 };
-use nara_reflect::FieldScope;
+use nara_reflect::{ComponentFieldSchema, FieldScope};
+use std::collections::VecDeque;
+
+#[cfg(test)]
+mod tests;
 
 type FieldKey = (EntityUuid, ComponentTypeId, ComponentFieldPath);
+
+// Only transient receipts and values explicitly kept by the user need a cache.
+// Unchanged fields borrow their launch value directly from the snapshot.
+const MAX_FEEDBACK_FIELDS: usize = 512;
+const MAX_FEEDBACK_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct FeedbackCache {
+    entries: VecDeque<FieldFeedback>,
+    bytes: usize,
+}
+
+struct FieldFeedback {
+    key: FieldKey,
+    kept: Option<ComponentValue>,
+    write: Option<LiveWriteState>,
+    bytes: usize,
+}
+
+impl FeedbackCache {
+    fn get(&self, key: &FieldKey) -> Option<&FieldFeedback> {
+        self.entries.iter().rev().find(|entry| entry.key == *key)
+    }
+
+    fn update(
+        &mut self,
+        sample: &LiveFieldSample,
+        write: Option<LiveWriteState>,
+        keep: bool,
+    ) -> bool {
+        let key = field_key(sample);
+        if !keep && self.get(&key).and_then(|entry| entry.write) == write {
+            return false;
+        }
+        let old = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key)
+            .and_then(|i| self.entries.remove(i));
+        if let Some(ref old) = old {
+            self.bytes -= old.bytes;
+        }
+        let (kept, bytes) = if keep {
+            let bytes = sample.estimated_bytes();
+            if bytes > MAX_FEEDBACK_BYTES {
+                return true;
+            }
+            (Some(sample.value.clone()), bytes)
+        } else if let Some(old) = old {
+            (old.kept, old.bytes)
+        } else {
+            // A receipt does not retain the sampled payload.
+            let address = LiveFieldSample {
+                stamp: sample.stamp,
+                field: sample.field.clone(),
+                value: ComponentValue::Null,
+            };
+            (None, address.estimated_bytes())
+        };
+        if (kept.is_none() && write.is_none()) || bytes > MAX_FEEDBACK_BYTES {
+            return true;
+        }
+        while self.entries.len() >= MAX_FEEDBACK_FIELDS || self.bytes + bytes > MAX_FEEDBACK_BYTES {
+            let evicted = self
+                .entries
+                .pop_front()
+                .expect("admitted entry fits an empty cache");
+            self.bytes -= evicted.bytes;
+        }
+        self.bytes += bytes;
+        self.entries.push_back(FieldFeedback {
+            key,
+            kept,
+            write,
+            bytes,
+        });
+        true
+    }
+}
 
 #[derive(Default)]
 pub(super) struct LiveInspector {
@@ -20,8 +104,20 @@ pub(super) struct LiveInspector {
     capabilities: Option<LiveCapabilities>,
     waiting: bool,
     pub(super) sample: Option<jobs::InspectorSample>,
+    feedback: FeedbackCache,
+    delta_bytes: usize,
     next: usize,
     last_error: Option<String>,
+}
+
+impl LiveInspector {
+    fn remember_summary(&mut self, entity: EntityUuid, summary: String) {
+        // field_summary is limited to 120 characters per entity.
+        if self.latest.len() >= LIVE_SAMPLE_CACHE_CAPACITY && !self.latest.contains_key(&entity) {
+            self.latest.pop_first();
+        }
+        self.latest.insert(entity, summary);
+    }
 }
 
 impl Workspace {
@@ -73,6 +169,51 @@ impl Workspace {
             .map(PlayBaselineSnapshot::document_id)
     }
 
+    pub(crate) fn live_field_label(
+        &self,
+        key: &FieldKey,
+        authored: Option<&ComponentValue>,
+    ) -> &'static str {
+        if !self.tracks_runtime_entity(key.0) {
+            return "Authored";
+        }
+        let state = self.live.feedback.get(key);
+        match state.and_then(|field| field.write) {
+            Some(LiveWriteState::Pending) => return "Pending",
+            Some(LiveWriteState::Rejected) => return "Rejected",
+            None => {}
+        }
+        let initial = self.live_baseline_value(key);
+        if let Some(delta) = self.live_deltas.get(key)
+            && authored != Some(&delta.sample.value)
+        {
+            // Receipt polling must not clear a failed local capture. After a document
+            // change recompute the three-way conflict, including Undo and Redo.
+            if let Some(stamp) = delta.keep_conflict
+                && (stamp == self.session().stamp() || authored != initial)
+            {
+                return "Rejected";
+            }
+            return "Live";
+        }
+        if let Some(kept) = state.and_then(|entry| entry.kept.as_ref())
+            && Some(kept) == authored
+        {
+            return "Kept";
+        }
+        if initial.is_some() && initial != authored {
+            return "Modified";
+        }
+        "Authored"
+    }
+
+    pub(crate) fn live_baseline_value(&self, key: &FieldKey) -> Option<&ComponentValue> {
+        self.live
+            .baseline
+            .as_ref()?
+            .field_value(key.0, &key.1, &key.2)
+    }
+
     pub(crate) fn tracks_runtime_entity(&self, entity: EntityUuid) -> bool {
         self.live_document() == Some(self.active_tab().id)
             && self
@@ -88,8 +229,8 @@ impl Workspace {
             for (&entity, summary) in &self.live.latest {
                 rows.insert(entity, (0, summary.as_str()));
             }
-            for delta in self.live_deltas.values() {
-                rows.entry(delta.entity).or_insert((0, "")).0 += 1;
+            for (entity, _, _) in self.live_deltas.keys() {
+                rows.entry(*entity).or_insert((0, "")).0 += 1;
             }
         }
         rows
@@ -148,6 +289,7 @@ impl Workspace {
                 return Ok(false);
             };
             self.live.waiting = false;
+            let writes = sample.writes;
             match sample.reply.map_err(anyhow::Error::msg)? {
                 LiveReply::Capabilities(capabilities) => {
                     self.live_revision = self.live_revision.wrapping_add(1);
@@ -157,7 +299,7 @@ impl Workspace {
                     return Ok(true);
                 }
                 LiveReply::Field(sample) => {
-                    let changed = self.observe_field(sample)?;
+                    let changed = self.observe_field(sample, &writes)?;
                     if changed {
                         self.live_revision = self.live_revision.wrapping_add(1);
                     }
@@ -170,29 +312,72 @@ impl Workspace {
         self.request_field(play)
     }
 
-    fn observe_field(&mut self, sample: LiveFieldSample) -> Result<bool> {
-        let Some(id) = self.live_document() else {
+    fn observe_field(
+        &mut self,
+        sample: LiveFieldSample,
+        writes: &BTreeMap<ComponentFieldPath, LiveWriteState>,
+    ) -> Result<bool> {
+        let Some(baseline) = &self.live.baseline else {
             return Ok(false);
         };
-        let baseline = self.live.baseline.as_ref().expect("bound baseline");
-        let (initial, current) = baseline.compared_values(self.documents.session(id)?, &sample)?;
-        let key = field_key(&sample);
+        let session = self.documents.session(baseline.document_id())?;
+        let (initial, current) = baseline.compared_values(session, &sample)?;
+        let entity = sample.field.target.entity;
         let summary = field_summary(&sample);
-        let refreshed = self.live.latest.get(&key.0) != Some(&summary)
+        let mut changed = self.live.latest.get(&entity) != Some(&summary)
             && self.outliner_lens == OutlinerLensKind::Remote;
-        self.live.latest.insert(key.0, summary);
-        if sample.value == initial || sample.value == current {
-            return Ok(self.live_deltas.remove(&key).is_some() || refreshed);
+        self.live.remember_summary(entity, summary);
+        for (leaf, differs) in project_sample(session, sample, &initial, &current) {
+            changed |=
+                self.live
+                    .feedback
+                    .update(&leaf, writes.get(&leaf.field.path).copied(), false);
+            changed |= self.update_delta(leaf, differs);
         }
-        if self
-            .live_deltas
-            .get(&key)
-            .is_some_and(|delta| delta.live == sample.value)
+        Ok(changed)
+    }
+
+    fn remove_delta(&mut self, key: &FieldKey) -> Option<LiveFieldDelta> {
+        let old = self.live_deltas.remove(key)?;
+        self.live.delta_bytes -= old.bytes;
+        Some(old)
+    }
+
+    fn update_delta(&mut self, sample: LiveFieldSample, differs: bool) -> bool {
+        let key = field_key(&sample);
+        if !differs {
+            return self.remove_delta(&key).is_some();
+        }
+        if let Some(delta) = self.live_deltas.get_mut(&key)
+            && delta.sample.value == sample.value
         {
-            return Ok(refreshed);
+            delta.sample.stamp = sample.stamp;
+            return false;
         }
-        self.live_deltas.insert(key, delta(initial, sample));
-        Ok(true)
+        let bytes = sample.estimated_bytes();
+        let removed = self.remove_delta(&key);
+        if bytes > LIVE_SAMPLE_CACHE_MAX_BYTES {
+            return removed.is_some();
+        }
+        while self.live_deltas.len() >= LIVE_SAMPLE_CACHE_CAPACITY
+            || self.live.delta_bytes + bytes > LIVE_SAMPLE_CACHE_MAX_BYTES
+        {
+            let Some((oldest, _)) = self.live_deltas.iter().min_by_key(|(_, d)| d.sample.stamp)
+            else {
+                break;
+            };
+            self.remove_delta(&oldest.clone());
+        }
+        self.live.delta_bytes += bytes;
+        self.live_deltas.insert(
+            key,
+            LiveFieldDelta {
+                sample,
+                bytes,
+                keep_conflict: removed.and_then(|delta| delta.keep_conflict),
+            },
+        );
+        true
     }
 
     fn request_field(&mut self, play: &std::sync::mpsc::Sender<jobs::PlayRequest>) -> Result<bool> {
@@ -236,12 +421,12 @@ impl Workspace {
                     FieldScope::AllowList(paths) => paths.contains(field.path()),
                 };
                 if allowed {
-                    fields.push((&capability.component, field.path()));
+                    fields.push((&capability.component, field));
                 }
             }
         }
         if !fields.is_empty() {
-            let (component, path) = fields[self.live.next % fields.len()];
+            let (component, field) = fields[self.live.next % fields.len()];
             self.live.next = self.live.next.wrapping_add(1);
             self.live.waiting = play
                 .send(jobs::PlayRequest::Read(
@@ -249,12 +434,25 @@ impl Workspace {
                     LiveFieldAddress {
                         target: provenance.target,
                         component: component.clone(),
-                        path: path.clone(),
+                        path: field.path().clone(),
                     },
+                    leaf_paths(field),
                 ))
                 .is_ok();
         }
         Ok(false)
+    }
+
+    pub(super) fn finish_live(&mut self) {
+        self.live.feedback = FeedbackCache::default();
+        self.live.play = None;
+        self.live.sample = None;
+        self.live.capabilities = None;
+        self.live.waiting = false;
+        self.live_revision = self.live_revision.wrapping_add(1);
+        if self.live_deltas.is_empty() {
+            self.live = LiveInspector::default();
+        }
     }
 
     pub(super) fn review_live(&mut self, review: PostPlayReview) {
@@ -267,28 +465,38 @@ impl Workspace {
             Ok(changes) => {
                 self.live_revision = self.live_revision.wrapping_add(1);
                 self.live_deltas.clear();
+                self.live = LiveInspector::default();
                 for change in changes {
                     match change {
                         PendingLiveChange::Changed {
-                            sample, baseline, ..
+                            sample,
+                            baseline,
+                            authoring,
+                            ..
                         } => {
-                            self.live_deltas
-                                .insert(field_key(&sample), delta(baseline, sample));
+                            let session = self
+                                .documents
+                                .session(review.baseline.document_id())
+                                .expect("reviewed session");
+                            for (leaf, differs) in
+                                project_sample(session, sample, &baseline, &authoring)
+                            {
+                                self.update_delta(leaf, differs);
+                            }
                         }
                         PendingLiveChange::Detached(field) => {
                             self.warn(format!("Detached live field: {field:?}"))
                         }
                     }
                 }
-                self.live.latest.clear();
                 let mut stamps = BTreeMap::new();
                 for delta in self.live_deltas.values() {
+                    let entity = delta.sample.field.target.entity;
                     let stamp = delta.sample.stamp;
-                    if stamps.get(&delta.entity).is_none_or(|old| stamp >= *old) {
-                        stamps.insert(delta.entity, stamp);
+                    if stamps.get(&entity).is_none_or(|old| stamp >= *old) {
+                        stamps.insert(entity, stamp);
                         self.live
-                            .latest
-                            .insert(delta.entity, field_summary(&delta.sample));
+                            .remember_summary(entity, field_summary(&delta.sample));
                     }
                 }
                 self.live.baseline = Some(review.baseline);
@@ -333,7 +541,10 @@ impl Workspace {
             Ok(report) => {
                 self.live_revision = self.live_revision.wrapping_add(1);
                 for key in keys {
-                    self.live_deltas.remove(key);
+                    if let Some(delta) = self.remove_delta(key) {
+                        let receipt = self.live.feedback.get(key).and_then(|entry| entry.write);
+                        self.live.feedback.update(&delta.sample, receipt, true);
+                    }
                 }
                 if self.live_deltas.is_empty() {
                     self.post_play_review_open = false;
@@ -343,6 +554,24 @@ impl Workspace {
                 true
             }
             Err(error) => {
+                if let BatchCaptureError::Conflicts(conflicts) = &error
+                    && let Ok(session) = self.documents.session(baseline.document_id())
+                {
+                    for conflict in conflicts {
+                        let field = &conflict.field;
+                        let key = (
+                            field.target.entity,
+                            field.component.clone(),
+                            field.path.clone(),
+                        );
+                        if let Some(delta) = self.live_deltas.get_mut(&key)
+                            && delta.sample.field == *field
+                        {
+                            delta.keep_conflict = Some(session.stamp());
+                        }
+                    }
+                }
+                self.live_revision = self.live_revision.wrapping_add(1);
                 self.warn(format!("Cannot keep Play changes: {error}"));
                 false
             }
@@ -366,14 +595,61 @@ fn field_key(sample: &LiveFieldSample) -> FieldKey {
     )
 }
 
-fn delta(baseline: ComponentValue, sample: LiveFieldSample) -> LiveFieldDelta {
-    let (entity, component, path) = field_key(&sample);
-    LiveFieldDelta {
-        entity,
-        component,
-        path,
-        baseline,
-        live: sample.value.clone(),
-        sample,
+fn leaf_paths(field: &ComponentFieldSchema) -> Vec<ComponentFieldPath> {
+    crate::inspector::leaves(field.shape())
+        .into_iter()
+        .map(|(member, _)| {
+            ComponentFieldPath::new(
+                field
+                    .path()
+                    .segments()
+                    .iter()
+                    .chain(member.segments())
+                    .cloned(),
+            )
+        })
+        .collect()
+}
+
+/// Reads use the authorized schema root. Both live and post-Play samples are
+/// split at exactly the same record boundaries as editable Inspector rows.
+fn project_sample(
+    session: &EditorSession,
+    sample: LiveFieldSample,
+    initial: &ComponentValue,
+    current: &ComponentValue,
+) -> Vec<(LiveFieldSample, bool)> {
+    let schema = session.registry().schema(&sample.field.component);
+    let paths = schema
+        .and_then(|schema| schema.field_at_path(&sample.field.path))
+        .filter(|field| field.path() == &sample.field.path)
+        .map(leaf_paths)
+        .unwrap_or_default();
+    if paths.is_empty() || (paths.len() == 1 && paths[0] == sample.field.path) {
+        let differs = &sample.value != initial && &sample.value != current;
+        return vec![(sample, differs)];
     }
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let tail = ComponentFieldPath::new(
+                path.segments()
+                    .strip_prefix(sample.field.path.segments())?
+                    .iter()
+                    .cloned(),
+            );
+            let value = sample.value.get_path(&tail).ok()?;
+            let differs =
+                value != initial.get_path(&tail).ok()? && value != current.get_path(&tail).ok()?;
+            let leaf = LiveFieldSample {
+                stamp: sample.stamp,
+                field: LiveFieldAddress {
+                    path,
+                    ..sample.field.clone()
+                },
+                value: value.clone(),
+            };
+            Some((leaf, differs))
+        })
+        .collect()
 }

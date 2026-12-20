@@ -283,6 +283,7 @@ impl EditorApp {
 
     pub(super) fn sync_scene_pane(&mut self, store: &mut DataStore) {
         self.sync_shared_bindings(store);
+        self.sync_readiness(store);
         set_bool(
             store,
             "nara.viewport.brushing",
@@ -485,11 +486,10 @@ impl EditorApp {
         // A background tab might not run before_frame until it becomes visible.
         // Request its wake once, retaining the force flag until it actually syncs.
         let mut siblings = Vec::new();
-        if rendered {
-            siblings.push(STATUS_BAR);
-        }
         if self.panels.drain_wakes(&mut siblings) {
-            return self.all_siblings();
+            siblings.splice(0..0, [SCENE, OVERLAY, HEADER, STATUS_BAR]);
+        } else if rendered {
+            siblings.insert(0, STATUS_BAR);
         }
         for (pane, wake) in [
             (ASSETS, !rendered && self.assets_panel.thumbnails_ready()),
@@ -506,6 +506,10 @@ impl EditorApp {
         siblings
     }
 
+    pub(super) fn sync_context_menu(&self, store: &mut DataStore) {
+        set_bool(store, "nara.hierarchy.context_open", self.context_open);
+    }
+
     pub(super) fn prepare_frame(
         &mut self,
         id: SurfaceId,
@@ -514,6 +518,7 @@ impl EditorApp {
         input: SurfaceFrameInput,
         text: &mut TextLayoutCache,
     ) -> FrameRequests {
+        self.settle_popup_focus();
         let mut siblings = Vec::new();
         let has_drafts = self.draft_count() != 0;
         let mut graph_playing = false;
@@ -543,7 +548,13 @@ impl EditorApp {
                     .cancel_if_resized(&mut ui.tree, self.viewport_node, scale, ws)
                 {
                     self.viewport.sync_workspace(ws);
-                    self.panels.mark_all();
+                    siblings.extend([HEADER, OVERLAY, HIERARCHY, INSPECTOR]);
+                    siblings.extend(
+                        self.panels
+                            .instances()
+                            .filter(|p| p.inspector.is_some())
+                            .map(|p| p.surface),
+                    );
                 }
                 self.viewport.sync_animation(ws, &self.inspector_panel);
                 self.viewport.tick_fly(input.delta_seconds);
@@ -605,7 +616,11 @@ impl EditorApp {
                     let _ = proxy.send_event(HostEvent::Commands(verify_cmds));
                 }
             }
-            siblings = self.scene_siblings(rendered);
+            for pane in self.scene_siblings(rendered) {
+                if !siblings.contains(&pane) {
+                    siblings.push(pane);
+                }
+            }
         } else if id == OVERLAY {
             self.sync_overlay(&mut ui.store);
         } else if matches!(id, HEADER | STATUS_BAR) {
@@ -631,6 +646,7 @@ impl EditorApp {
                 let force = self.panels.take_dirty(id);
                 match id {
                     HIERARCHY => {
+                        self.sync_context_menu(&mut ui.store);
                         if self.preset_mode != Some(self.viewport.mode) {
                             self.preset_mode = Some(self.viewport.mode);
                             set_value(

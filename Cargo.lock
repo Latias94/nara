@@ -94,7 +94,7 @@ dependencies = [
  "futures-lite",
  "futures-util",
  "serde",
- "zbus",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -545,7 +545,7 @@ dependencies = [
  "enumflags2",
  "serde",
  "static_assertions",
- "zbus",
+ "zbus 5.19.0",
  "zbus-lockstep",
  "zbus-lockstep-macros",
  "zbus_names",
@@ -560,7 +560,7 @@ checksum = "2230e48787ed3eb4088996eab66a32ca20c0b67bbd4fd6cdfe79f04f1f04c9fc"
 dependencies = [
  "atspi-common",
  "serde",
- "zbus",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -1496,9 +1496,9 @@ dependencies = [
 
 [[package]]
 name = "dopesheet"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8f7821fd0bbb8d831a9be957326560d46910bc2ffcd9b9f49dbd77d7ceb1e14"
+checksum = "b2de22909692d8bde37d40ab7fbc5cc00c739cb663e35a12dfe56205a8ebd1cf"
 dependencies = [
  "dopesheet-core",
  "libm",
@@ -1506,9 +1506,9 @@ dependencies = [
 
 [[package]]
 name = "dopesheet-core"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5145d58da7d2c2ba02f0cae27cfcb628b883d541b7080a7728279821687beac"
+checksum = "d8cb9a1e5cc3703f63a83f63d48e4fb09306a81033771445a44de75bae71bd79"
 dependencies = [
  "libm",
 ]
@@ -1822,9 +1822,9 @@ dependencies = [
 
 [[package]]
 name = "fonttide"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b45223ae6640ebd66b8591516bb0be252d228b81e195ed86242668126c7826f2"
+checksum = "98c933ee74c8cb392e09d6a9ad9f1583dcba25c8ff5c94000701f9f784da33f5"
 dependencies = [
  "harfrust 0.15.0",
  "libloading 0.9.1",
@@ -1832,7 +1832,6 @@ dependencies = [
  "objc2-core-text",
  "read-fonts 0.46.0",
  "sha2",
- "ttf-parser",
  "unicase",
  "unicode-bidi-mirroring",
  "unicode-general-category",
@@ -1880,7 +1879,7 @@ dependencies = [
 [[package]]
 name = "fret-a11y"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "accesskit",
  "fret-core",
@@ -1890,7 +1889,7 @@ dependencies = [
 [[package]]
 name = "fret-base"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-core",
  "fret-data",
@@ -1905,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "fret-canvas"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-core",
  "fret-render",
@@ -1914,7 +1913,7 @@ dependencies = [
 [[package]]
 name = "fret-compiler"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-loader",
  "fret-syntax",
@@ -1926,7 +1925,7 @@ dependencies = [
 [[package]]
 name = "fret-core"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "bitflags 2.13.2",
  "fret-render",
@@ -1947,7 +1946,7 @@ dependencies = [
 [[package]]
 name = "fret-data"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-compiler",
  "fret-core",
@@ -1967,7 +1966,7 @@ dependencies = [
 [[package]]
 name = "fret-devtools"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-base",
  "fret-canvas",
@@ -1981,7 +1980,7 @@ dependencies = [
 [[package]]
 name = "fret-dockspace"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
@@ -1996,7 +1995,7 @@ dependencies = [
 [[package]]
 name = "fret-driver"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-base",
  "fret-core",
@@ -2013,7 +2012,7 @@ dependencies = [
 [[package]]
 name = "fret-host"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "accesskit",
  "accesskit_xplat",
@@ -2048,22 +2047,22 @@ dependencies = [
  "web-sys",
  "wgpu",
  "windows-registry",
- "winit 0.31.0-beta.4",
+ "winit 0.31.0-beta.5",
  "winsafe",
  "wl-clipboard-rs",
- "x11rb 0.13.2",
- "zbus",
+ "x11rb 0.14.0",
+ "zbus 6.8.0",
 ]
 
 [[package]]
 name = "fret-loader"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 
 [[package]]
 name = "fret-render"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "bytemuck",
  "png",
@@ -2076,12 +2075,12 @@ dependencies = [
 [[package]]
 name = "fret-syntax"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 
 [[package]]
 name = "fret-ui-assets"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-data",
  "fret-syntax",
@@ -2092,7 +2091,7 @@ dependencies = [
 [[package]]
 name = "fret-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -4601,6 +4600,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -4952,6 +4952,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d87d638e33c06f577498cbcc50491496a3ed4246998a7fbba7ccb98b1e7eab22"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
@@ -6130,6 +6131,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "spade"
 version = "2.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6343,9 +6354,9 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
 dependencies = [
  "serde",
  "slotmap",
@@ -6522,7 +6533,14 @@ version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
+ "bytes",
+ "libc",
+ "mio",
  "pin-project-lite",
+ "signal-hook-registry",
+ "socket2",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7258,7 +7276,7 @@ dependencies = [
  "wgpu-types",
  "windows",
  "windows-core",
- "windows-result",
+ "windows-result 0.4.1",
 ]
 
 [[package]]
@@ -7364,8 +7382,8 @@ dependencies = [
  "windows-implement",
  "windows-interface",
  "windows-link 0.2.1",
- "windows-result",
- "windows-strings",
+ "windows-result 0.4.1",
+ "windows-strings 0.5.1",
 ]
 
 [[package]]
@@ -7425,13 +7443,13 @@ dependencies = [
 
 [[package]]
 name = "windows-registry"
-version = "0.6.1"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
+checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
 dependencies = [
- "windows-link 0.2.1",
- "windows-result",
- "windows-strings",
+ "windows-link 0.101.0",
+ "windows-result 0.101.0",
+ "windows-strings 0.101.0",
 ]
 
 [[package]]
@@ -7444,12 +7462,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-result"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
+dependencies = [
+ "windows-link 0.101.0",
+]
+
+[[package]]
 name = "windows-strings"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -7604,9 +7640,9 @@ dependencies = [
 
 [[package]]
 name = "winit"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "453408a9f608e14c92c6c1b5ef0193e1699aee3bfb17b48cc5423c6ec2ae1806"
+checksum = "c4938ff06c0263c48c176c3fae59b423eec860e4b69909748d6edca118208118"
 dependencies = [
  "bitflags 2.13.2",
  "cfg_aliases",
@@ -7631,9 +7667,9 @@ dependencies = [
 
 [[package]]
 name = "winit-android"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d356e863a4adda4a0309e34a0cafbb9dd57be61cca7c7ae3de95a285938959cd"
+checksum = "f92811aba99b276b4ee7a6c72d22f6ee8b5de205eb4b8d2609c54c3b67f5ea24"
 dependencies = [
  "android-activity",
  "bitflags 2.13.2",
@@ -7647,9 +7683,9 @@ dependencies = [
 
 [[package]]
 name = "winit-appkit"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd77d5b64db1abaf4ba11d08c1da69695f9c4fdc3ee19a543479872ef79e05c0"
+checksum = "18e314ba9c98d8cea057d594fc207fe3cfd8690e62a12e47882933b4d6de86ff"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
@@ -7670,9 +7706,9 @@ dependencies = [
 
 [[package]]
 name = "winit-common"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93ef82b1146fc93e6f60755e851152d708ede1f845eb73e8fdefc3192458ccf5"
+checksum = "b41025a5bc0e9ccfbf5914007803522cd5a1d058c64861ef1837d31a406e61ed"
 dependencies = [
  "block2 0.6.2",
  "dpi",
@@ -7689,9 +7725,9 @@ dependencies = [
 
 [[package]]
 name = "winit-core"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74158ad0526ab0f1e850b89f63a4513f4fee9178ef72b408bfb37f30a429d62e"
+checksum = "e7b3c1dacf3fe98d1f23dee37818240febd024fb2b4e1f25317f5319ed9630bd"
 dependencies = [
  "bitflags 2.13.2",
  "cursor-icon",
@@ -7704,9 +7740,9 @@ dependencies = [
 
 [[package]]
 name = "winit-orbital"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "321adbc811d8b15f34f6d6ec49afaff4cbc06c3e807e56de8eda6ec9d3466151"
+checksum = "6379f50261b52ac039577455f9438d1499650af09c9d1f3f8aee51b73a61008a"
 dependencies = [
  "bitflags 2.13.2",
  "dpi",
@@ -7721,9 +7757,9 @@ dependencies = [
 
 [[package]]
 name = "winit-uikit"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed4addb22374bc174e41143c22608ed125590962157bdcb02415377b41ef1b5a"
+checksum = "1554fea33c5d684b4006d2648510e0e28b84fd9ca2bc3f98532d7270f337c88d"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
@@ -7742,9 +7778,9 @@ dependencies = [
 
 [[package]]
 name = "winit-wayland"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8352b11bc0d223a37bbbdb55d2250949917c313f3ee07a34da7d614d74fce69e"
+checksum = "f83fab1cac59c6d77f7bcbe5f5ec97d89f5bd9fcf3ad6fea1a05edc161a9328d"
 dependencies = [
  "bitflags 2.13.2",
  "calloop 0.14.5",
@@ -7770,9 +7806,9 @@ dependencies = [
 
 [[package]]
 name = "winit-web"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c38d83a15b854abe625a3db8144ad9a5094899d9a0bc976b4edc4c233197563"
+checksum = "6e4b899cd77c58dcb7045030b88b37f0c6bbae028f85a535a214b7778249d01f"
 dependencies = [
  "atomic-waker",
  "bitflags 2.13.2",
@@ -7793,9 +7829,9 @@ dependencies = [
 
 [[package]]
 name = "winit-win32"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf3b2326760dad4a8fe721a8c8a40fd4f7efb338ef468f340794ea1efcd5261e"
+checksum = "7c8924ba3b0511fd806238a77b92f01e634f35639f0a60d2077eb3cf588996da"
 dependencies = [
  "bitflags 2.13.2",
  "cursor-icon",
@@ -7812,9 +7848,9 @@ dependencies = [
 
 [[package]]
 name = "winit-x11"
-version = "0.31.0-beta.4"
+version = "0.31.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eee2be0a6dce77b889b6f9040a349e8c2cea6c0c4257f0b61591d7e0d9a6dfaf"
+checksum = "5c013e4f7f2bea71dac0a2267f0540135fd14311dded46c42d72b14a7d784049"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -8028,9 +8064,38 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "winnow",
- "zbus_macros",
+ "zbus_macros 5.19.0",
  "zbus_names",
  "zvariant",
+]
+
+[[package]]
+name = "zbus"
+version = "6.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9aefdaeb64fd23280fd64bb0a13426ee68489806517c05b2702156b0c7199882"
+dependencies = [
+ "async-trait",
+ "bitflags 2.13.2",
+ "endi",
+ "futures-core",
+ "hex",
+ "libc",
+ "ordered-stream",
+ "serde",
+ "serde_repr",
+ "tokio",
+ "tracing",
+ "uds_windows",
+ "uuid",
+ "windows-sys 0.101.0",
+ "winnow",
+ "zbus_macros 6.8.0",
+ "zbus_utils",
+ "zcheapstr",
+ "zocket",
+ "zoter",
+ "zruntime",
 ]
 
 [[package]]
@@ -8073,6 +8138,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zbus_macros"
+version = "6.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dfa059ddc1df07102fa4990cce0fa04b784ed11da0633e4ef77b0fdf088b9e8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "zbus_utils",
+]
+
+[[package]]
 name = "zbus_names"
 version = "4.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8081,6 +8158,19 @@ dependencies = [
  "serde",
  "winnow",
  "zvariant",
+]
+
+[[package]]
+name = "zbus_utils"
+version = "6.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "syn 3.0.10",
+ "winnow",
 ]
 
 [[package]]
@@ -8203,6 +8293,41 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zocket"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1011bb7a399425406a26c6f596feccb54832e0aa26faec7281561a5c514cc1"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zoter"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f443372a23cd604c033c0ada0ac496fab76f72d77bc994ab6a25b71a293bb71b"
+dependencies = [
+ "libc",
+ "tracing",
+ "zocket",
+]
+
+[[package]]
+name = "zruntime"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
+dependencies = [
+ "futures-core",
+ "futures-io",
+ "libc",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zocket",
+]
 
 [[package]]
 name = "zstd"

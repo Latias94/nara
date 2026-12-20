@@ -29,6 +29,7 @@ pub(super) use baseline::{attach_prefab_origins, prefab_origins};
 #[cfg(test)]
 pub(crate) use protocol::PROTOCOL_VERSION;
 use protocol::ReplyKind;
+pub use writes::LiveWriteState;
 pub(super) use writes::PendingWrites;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

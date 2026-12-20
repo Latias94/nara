@@ -3,43 +3,7 @@ component ProfilerCard() {
     studio::StudioScrollArea(w: .fill, h: 1fr, label: "Viewport profiler") {
         fill viewport {
             scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Viewport profiler") {
-                col(w: .fill, pad: 6dp) {
-                    col(skin: DetailCardSkin, pad: 8dp, gap: 6dp) {
-                        row(w: .fill, gap: 12dp, align_y: .center) {
-                            text(profiler_source, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
-                            text(f"Present  {profiler_present}", font_numeric: .tabular, selectable: false)
-                            text(f"{profiler_fps} FPS", color: $Studio.accent.text, font_weight: 600, font_numeric: .tabular, selectable: false)
-                        }
-                        row(w: .fill, gap: 12dp, align_y: .center) {
-                            text("CPU Work", font_weight: 600, selectable: false)
-                            text(f"P50  {profiler_cpu_p50}", font_numeric: .tabular, selectable: false)
-                            text(f"P95  {profiler_cpu_p95}", font_numeric: .tabular, selectable: false)
-                            text(f"P99  {profiler_cpu_p99}", font_numeric: .tabular, selectable: false)
-                            text(profiler_vram_label, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
-                        }
-                        row(key: "profiler-chart", w: .fill, h: 56dp, pad: 4dp, gap: 2dp, radius: 4dp, bg: $Studio.surface.track, a11y_label: "CPU frame times, 16.67 ms budget") {
-                            if len(profiler_bars) == 0 {
-                                text("Waiting for a viewport frame", pad: 8dp, color: $Studio.text.muted, selectable: false)
-                            }
-                            for bar in profiler_bars key bar.id {
-                                col(w: 1fr, h: .fill) {
-                                    frame(w: .fill, h: 1fr)
-                                    frame(w: .fill, h: bar.height_px * 1dp, radius: 1dp,
-                                        bg: bar.over ? $Studio.status.danger : (bar.warning ? $Studio.status.warning : $Studio.accent.primary))
-                                }
-                            }
-                        }
-                        text(profiler_gpu, color: $Studio.text.secondary, selectable: false)
-                        for pass_item in profiler_passes key pass_item.id {
-                            row(w: .fill, gap: 8dp) {
-                                text(pass_item.label, w: 1fr, truncate: true, selectable: false)
-                                text(pass_item.time, font_numeric: .tabular, color: $Studio.accent.text, selectable: false)
-                            }
-                        }
-                        text(profiler_counts_label, w: .fill, truncate: true, color: $Studio.text.secondary,
-                            font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
-                    }
-                }
+                ProfilerMetrics()
             }
         }
     }
@@ -64,7 +28,7 @@ export component ConsolePane() {
                 text("Viewport CPU · 16.67 ms budget", w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
                 button(key: "profiler-pause", skin: TabChipSkin(active: profiler_paused), a11y_label: "Pause or resume sampling") {
                     on click => emit profiler_toggle_pause()
-                    text(profiler_paused ? "Resume" : "Pause", selectable: false)
+                    text(profiler_paused ? "Resume" : "Pause", max_lines: 1, selectable: false)
                 }
                 button(key: "profiler-clear", skin: ActionButtonSkin(), a11y_label: "Clear profiler") {
                     on click => emit profiler_clear()
@@ -74,25 +38,25 @@ export component ConsolePane() {
                 if let count = console_severity_counts.info {
                     button(skin: TabChipSkin(active: console_info), a11y_label: "Filter info") {
                         on click => emit console_toggle("info")
-                        text(f"Info {count.raw}", font_numeric: .tabular, selectable: false)
+                        text(f"Info {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
                     }
                 }
                 if let count = console_severity_counts.warning {
                     button(skin: TabChipSkin(active: console_warning), a11y_label: "Filter warning") {
                         on click => emit console_toggle("warning")
-                        text(f"Warn {count.raw}", font_numeric: .tabular, selectable: false)
+                        text(f"Warn {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
                     }
                 }
                 if let count = console_severity_counts.error {
                     button(skin: TabChipSkin(active: console_error), a11y_label: "Filter error") {
                         on click => emit console_toggle("error")
-                        text(f"Error {count.raw}", font_numeric: .tabular, selectable: false)
+                        text(f"Error {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
                     }
                 }
                 if let count = console_severity_counts.success {
                     button(skin: TabChipSkin(active: console_success), a11y_label: "Filter success") {
                         on click => emit console_toggle("success")
-                        text(f"OK {count.raw}", font_numeric: .tabular, selectable: false)
+                        text(f"OK {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
                     }
                 }
                 text_input(key: "search", skin: SmallInputSkin, placeholder: "Search…", value <=> console_search using .change, a11y_label: "Search console")
@@ -112,24 +76,13 @@ export component ConsolePane() {
             studio::StudioScrollArea(w: .fill, h: 1fr, label: "Console") {
                 fill viewport {
                     scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Console") {
-                        col(w: .fill, gap: 2dp) {
-                            if len(console_rows) == 0 {
-                                text("No messages", pad: 10dp, color: $Studio.text.muted, selectable: false)
-                            }
-                            for entry in console_rows key entry.id {
-                                row(w: .fill, hit: .opaque, a11y_role: .button, a11y_label: entry.message) {
-                                    on click => emit console_select(entry.id)
-                                    when .hover { bg: $Studio.surface.section }
-                                    col(w: .fill, hit: .none) { studio::LogRow(entry: entry, w: .fill) }
-                                }
-                            }
-                        }
+                        ConsoleMessages()
                     }
                 }
             }
             if console_details {
                 col(w: .fill, h: 44%, pad: 6dp, gap: 4dp, bg: #1b212a, border_top_width: 1px, border_top_color: #2a3342) {
-                    row(w: .fill, align_y: .center, gap: 6dp) {
+                    row(w: .fill, align_y: .center, gap: $Density.size.section_spacing) {
                         text(console_index, font_numeric: .tabular, selectable: false)
                         text(console_severity, pad_x: 5dp, radius: 3dp, bg: $Studio.surface.track, color: console_severity == "Error" ? $Studio.status.danger : (console_severity == "Warn" ? $Studio.status.warning : $Studio.accent.text), selectable: false)
                         text(console_source, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: true)
@@ -151,6 +104,61 @@ export component ConsolePane() {
                     }
                 }
             }
+        }
+    }
+}
+
+component ConsoleMessages() {
+    col(w: .fill, h: .fit, gap: 2dp) {
+        if len(console_rows) == 0 {
+            text("No messages", pad: 10dp, color: $Studio.text.muted, selectable: false)
+        }
+        for entry in console_rows key entry.id {
+            row(w: .fill, hit: .opaque, a11y_role: .button, a11y_label: entry.message) {
+                on click => emit console_select(entry.id)
+                when .hover { bg: $Studio.surface.section }
+                col(w: .fill, hit: .none) { studio::LogRow(entry: entry, w: .fill) }
+            }
+        }
+    }
+}
+
+component ProfilerMetrics() {
+    col(w: .fill, h: .fit, pad: 6dp) {
+        col(skin: DetailCardSkin, pad: 8dp, gap: $Density.size.section_spacing) {
+            row(w: .fill, gap: 12dp, align_y: .center) {
+                text(profiler_source, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
+                text(f"Present  {profiler_present}", font_numeric: .tabular, selectable: false)
+                text(f"{profiler_fps} FPS", color: $Studio.accent.text, font_weight: 600, font_numeric: .tabular, selectable: false)
+            }
+            row(w: .fill, gap: 12dp, align_y: .center) {
+                text("CPU Work", font_weight: 600, selectable: false)
+                text(f"P50  {profiler_cpu_p50}", font_numeric: .tabular, selectable: false)
+                text(f"P95  {profiler_cpu_p95}", font_numeric: .tabular, selectable: false)
+                text(f"P99  {profiler_cpu_p99}", font_numeric: .tabular, selectable: false)
+                text(profiler_vram_label, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+            }
+            row(key: "profiler-chart", w: .fill, h: 56dp, pad: 4dp, gap: 2dp, radius: 4dp, bg: $Studio.surface.track, a11y_label: "CPU frame times, 16.67 ms budget") {
+                if len(profiler_bars) == 0 {
+                    text("Waiting for a viewport frame", pad: 8dp, color: $Studio.text.muted, selectable: false)
+                }
+                for bar in profiler_bars key bar.id {
+                    col(w: 1fr, h: .fill) {
+                        frame(w: .fill, h: 1fr)
+                        frame(w: .fill, h: bar.height_px * 1dp, radius: 1dp,
+                            bg: bar.over ? $Studio.status.danger : (bar.warning ? $Studio.status.warning : $Studio.accent.primary))
+                    }
+                }
+            }
+            text(profiler_gpu, color: $Studio.text.secondary, selectable: false)
+            for pass_item in profiler_passes key pass_item.id {
+                row(w: .fill, gap: 8dp) {
+                    text(pass_item.label, w: 1fr, truncate: true, selectable: false)
+                    text(pass_item.time, font_numeric: .tabular, color: $Studio.accent.text, selectable: false)
+                }
+            }
+            text(profiler_counts_label, w: .fill, truncate: true, color: $Studio.text.secondary,
+                font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
         }
     }
 }

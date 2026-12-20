@@ -60,8 +60,10 @@ component AnimationTimeline() {
             for track in anim_tracks key track.id {
                 button(key: "anim-track", w: .fill, skin: TabChipSkin(active: track.selected), a11y_label: track.label) {
                     on click => emit anim_track(track.id)
-                    text(track.label, w: 1fr, truncate: true, selectable: false)
-                    text(track.count, font_numeric: .tabular, selectable: false)
+                    row(w: .fill, align_y: .center, hit: .none) {
+                        text(track.label, w: 1fr, truncate: true, selectable: false)
+                        text(track.count, font_numeric: .tabular, max_lines: 1, selectable: false)
+                    }
                 }
             }
             text("Keyframes", font_weight: 600, color: $Studio.text.secondary, selectable: false)
@@ -69,12 +71,12 @@ component AnimationTimeline() {
                 row(w: .fill, h: 28dp, pad_x: 4dp, gap: 4dp, align_y: .center, bg: $Studio.surface.input, radius: 4dp) {
                     button(key: "anim-seek", skin: ToolSkin(active: k.active), a11y_label: "Seek to key") {
                         on click => emit anim_seek(k.id)
-                        text(k.time, font_numeric: .tabular, selectable: false)
+                        text(k.time, font_numeric: .tabular, max_lines: 1, selectable: false)
                     }
                     text(k.value, w: 1fr, truncate: true, font_numeric: .tabular, selectable: true)
                     button(key: "anim-cycle", disabled: !anim_can_cycle, skin: ToolSkin(), a11y_label: "Cycle key easing") {
                         on click => emit anim_cycle(k.id)
-                        text(k.badge, color: $Studio.accent.text, selectable: false)
+                        text(k.badge, max_lines: 1, selectable: false)
                     }
                     button(key: "anim-remove-key", disabled: len(anim_keys) == 1, skin: ToolSkin(), a11y_label: "Remove key") {
                         on click => emit anim_remove_key(k.id)
@@ -85,7 +87,7 @@ component AnimationTimeline() {
             text("Markers", font_weight: 600, color: $Studio.text.secondary, selectable: false)
             for marker in anim_markers key marker.id {
                 row(w: .fill, h: 26dp, pad_x: 6dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: 4dp) {
-                    text(marker.time, color: $Studio.status.warning, font_numeric: .tabular, selectable: false)
+                    text(marker.time, color: $Studio.status.warning, font_numeric: .tabular, max_lines: 1, selectable: false)
                     text(marker.name, w: 1fr, truncate: true, selectable: true)
                     button(key: "anim-remove-marker", skin: ToolSkin(), a11y_label: "Remove marker") {
                         on click => emit anim_remove_marker(marker.id)

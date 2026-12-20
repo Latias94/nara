@@ -127,7 +127,10 @@ impl Workspace {
         let Some(job) = &self.job else { return false };
         let origin = Rc::clone(&job.origin);
         let (messages, logs) = job.worker.drain();
-        let changed = !messages.is_empty() || !logs.lines.is_empty() || logs.omitted != 0;
+        // Inspector sampling is continuous. Only changed observations should wake panes.
+        let changed = messages.iter().any(|m| !matches!(m, Message::Sample(_)))
+            || !logs.lines.is_empty()
+            || logs.omitted != 0;
         for message in messages {
             self.receive_job_message(message, &origin);
         }
@@ -246,7 +249,9 @@ impl Workspace {
         } else if self.status == JobStatus::Stopping {
             self.info("Stopped the project process");
         }
-        self.live.play = None;
+        if was_play {
+            self.finish_live();
+        }
         self.job = None;
         self.status = if self.deferred_schema.is_some() {
             JobStatus::Schema

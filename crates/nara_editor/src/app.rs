@@ -53,6 +53,7 @@ mod input;
 mod menu;
 mod platform;
 mod proposals;
+mod readiness;
 pub use platform::platform_services;
 #[cfg(test)]
 mod tests;
@@ -104,6 +105,7 @@ pub struct EditorApp {
     gpu_errors: Option<Arc<DeviceErrorState>>,
     workspace: Option<Workspace>,
     viewport: EditorViewport,
+    readiness: Option<readiness::SceneChecks>,
     hierarchy_panel: HierarchyPanel,
     inspector_panel: InspectorPanel,
     assets_panel: AssetsPanel,
@@ -111,6 +113,8 @@ pub struct EditorApp {
     header_mount: MountedBlueprint,
     overlay_mount: MountedBlueprint,
     menu_x: f32,
+    context_open: bool,
+    blurred_pane: Option<SurfaceId>,
     status_mount: MountedBlueprint,
     services: fret_host::services::PlatformServices,
     pending_dialog: Option<files::PendingDialog>,
@@ -194,7 +198,7 @@ impl EditorApp {
             seed_scene_store(&mut store);
             mount_pane_surface(blueprint.clone(), name, store, text)
         };
-        let (mut overlay, overlay_mount) = mount_chrome("OverlayPane")?;
+        let (mut overlay, overlay_mount) = mount_chrome("WorkbenchOverlay")?;
         let (mut header, header_mount) = mount_chrome("EditorHeader")?;
         let (mut status_bar, status_mount) = mount_chrome("EditorStatusBar")?;
 
@@ -282,7 +286,10 @@ impl EditorApp {
             console_panel,
             header_mount,
             overlay_mount,
+            readiness: None,
             menu_x: 0.,
+            context_open: false,
+            blurred_pane: None,
             status_mount,
             services: Default::default(),
             pending_dialog: None,
@@ -420,6 +427,7 @@ impl EditorApp {
         }
     }
 
+    #[cfg(test)]
     fn all_siblings(&self) -> Vec<SurfaceId> {
         [SCENE, OVERLAY, HEADER, STATUS_BAR]
             .into_iter()
@@ -731,6 +739,25 @@ impl HostApp for EditorApp {
         requests
     }
 
+    fn intercept_input(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        event: &InputEvent,
+    ) -> bool {
+        // Intercept before the destination widget can capture the press and
+        // activate on release, even when the destination is another dock pane.
+        if !self.outside_popup(id, ui, event) {
+            return false;
+        }
+        let mut commands = Vec::new();
+        self.dismiss_popups(&mut commands);
+        if let Some(proxy) = &self.proxy {
+            let _ = proxy.send_event(HostEvent::Commands(commands));
+        }
+        true
+    }
+
     fn on_actions(
         &mut self,
         id: SurfaceId,
@@ -938,6 +965,7 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_bool(store, "nara.scene.snap", false);
     set_str(store, "nara.scene.snap_grid_step", "16");
     set_str(store, "nara.scene.snap_angle_deg", "15°");
+    set_value(store, "nara.scene.fixes", list([]));
     set_value(store, "nara.scene.history", list([]));
     set_value(
         store,

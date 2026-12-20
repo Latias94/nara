@@ -305,8 +305,10 @@ impl Snapshot {
             ) => {
                 self.writes.reconcile(*receipt, &mut self.samples);
             }
-            (ReplyKind::Write(key, _), Err(LiveRequestError::Rejected(_)))
-            | (ReplyKind::Lookup(key, _), Ok(LiveReply::OperationStatus(_))) => {
+            (ReplyKind::Write(key, _), Err(LiveRequestError::Rejected(_))) => {
+                self.writes.reject_batch(*key)
+            }
+            (ReplyKind::Lookup(key, _), Ok(LiveReply::OperationStatus(_))) => {
                 self.writes.discard(*key)
             }
             _ => {}

@@ -1,5 +1,6 @@
 use super::*;
 use crate::inspector::{ControlResult, row_binding};
+use crate::panels::PopupPlacement;
 use fret_base::{WriteOutcome, WriteRejection};
 use fret_data::PathId;
 
@@ -28,17 +29,65 @@ fn readback(store: &DataStore, path: PathId, result: &ControlResult, index: usiz
 }
 
 impl EditorApp {
+    // Fret blurs the previous dock surface before focusing the next one. Both
+    // events belong to one native dispatch, so settle unmatched blur at frame start.
+    pub(super) fn settle_popup_focus(&mut self) {
+        if self.blurred_pane.take().is_some() {
+            self.open_menu = None;
+            self.context_open = false;
+        }
+    }
+
+    pub(super) fn dismiss_popups(&mut self, commands: &mut Vec<HostCommand>) {
+        self.blurred_pane = None;
+        if self.open_menu.take().is_some() {
+            commands.extend([HEADER, OVERLAY].map(HostCommand::Redraw));
+        }
+        if std::mem::take(&mut self.context_open) {
+            commands.push(HostCommand::Redraw(HIERARCHY));
+        }
+    }
+
+    // A view command never invalidates document data or restarts thumbnail work.
+    pub(super) fn route_command(&mut self, key: u64, commands: &mut Vec<HostCommand>) -> bool {
+        if !self.execute_command(key, commands) {
+            return false;
+        }
+        match key {
+            CMD_TOGGLE_MODE => commands.extend(
+                [
+                    SCENE, HEADER, OVERLAY, STATUS_BAR, HIERARCHY, INSPECTOR, ASSETS,
+                ]
+                .map(HostCommand::Redraw),
+            ),
+            CMD_GAME_CAMERA | CMD_SHADING_3D => {
+                commands.extend([SCENE, HEADER, OVERLAY, STATUS_BAR].map(HostCommand::Redraw))
+            }
+            CMD_TOGGLE_GRID | CMD_TOGGLE_COLLIDERS | CMD_PROJECTION | CMD_GIZMO_SPACE
+            | CMD_SNAP | CMD_RESET | CMD_FRAME | CMD_VIEW_FRONT | CMD_VIEW_TOP | CMD_VIEW_RIGHT
+            | TOOL_SELECT | TOOL_MOVE | TOOL_ROTATE | TOOL_SCALE | TOOL_BRUSH => {
+                commands.push(HostCommand::Redraw(SCENE))
+            }
+            _ if nara_editor_core::actions::TileBrushAction::from_command(key).is_some() => {
+                commands.push(HostCommand::Redraw(SCENE))
+            }
+            _ => return true,
+        }
+        false
+    }
+
     pub(super) fn align_menu(&mut self, header: &HostedSurface) {
         let Some(id) = self.open_menu else {
             return;
         };
+        let width = header.tree.bounds(header.root).unwrap_or_default().width;
         let mut triggers = Vec::new();
         let mut pending = vec![header.root];
         while let Some(node) = pending.pop() {
             match header.tree.key(node) {
                 Some("history-toggle") if id == HISTORY_MENU => {
                     if let Some(bounds) = header.tree.bounds(node) {
-                        self.menu_x = bounds.x;
+                        self.menu_x = PopupPlacement::HISTORY.place([bounds.x, 0.], [width, 0.])[0];
                     }
                     return;
                 }
@@ -58,7 +107,45 @@ impl EditorApp {
             id.saturating_sub(1)
         };
         if let Some(x) = triggers.get(index as usize) {
-            self.menu_x = *x;
+            self.menu_x = PopupPlacement::MENU.place([*x, 0.], [width, 0.])[0];
+        }
+    }
+
+    pub(super) fn outside_popup(
+        &self,
+        id: SurfaceId,
+        ui: &HostedSurface,
+        event: &InputEvent,
+    ) -> bool {
+        if self.open_menu.is_none() && !self.context_open {
+            return false;
+        }
+        match event {
+            InputEvent::PointerDown { .. } if self.context_open => id != HIERARCHY,
+            InputEvent::PointerDown { button, .. } if id == OVERLAY => {
+                *button != fret_core::PointerButton::Primary
+            }
+            InputEvent::PointerDown { point, .. } if id == HEADER => {
+                // Keep the current menu until the next trigger receives its click.
+                let mut nodes = vec![ui.root];
+                let mut trigger = false;
+                while let Some(node) = nodes.pop() {
+                    if matches!(
+                        ui.tree.key(node),
+                        Some("menu-trigger" | "history-toggle" | "palette-open")
+                    ) && ui.tree.visual_bounds(node).is_some_and(|b| {
+                        (b.x..b.x + b.width).contains(&point[0])
+                            && (b.y..b.y + b.height).contains(&point[1])
+                    }) {
+                        trigger = true;
+                        break;
+                    }
+                    nodes.extend_from_slice(ui.tree.children(node));
+                }
+                !trigger
+            }
+            InputEvent::PointerDown { .. } => true,
+            _ => false,
         }
     }
 
@@ -71,12 +158,64 @@ impl EditorApp {
         clipboard: &mut ClipboardService,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
+        if self.open_menu.is_some() || self.context_open {
+            match event {
+                Some(InputEvent::WindowFocus(false)) => {
+                    self.blurred_pane = Some(id);
+                    if self.context_open {
+                        commands.push(HostCommand::Redraw(HIERARCHY));
+                    } else {
+                        commands.extend([HEADER, OVERLAY].map(HostCommand::Redraw));
+                    }
+                }
+                // Returning to the same pane before the next frame is a native
+                // reactivation. A dock transfer always changes the active pane.
+                Some(InputEvent::WindowFocus(true)) if self.blurred_pane == Some(id) => {
+                    self.dismiss_popups(&mut commands);
+                }
+                // sync_window_input can omit focus gain for an already focused tree.
+                Some(InputEvent::WindowFocus(true) | InputEvent::PointerDown { .. }) => {
+                    self.blurred_pane = None;
+                }
+                _ => {}
+            }
+            let escape = matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape);
+            let outside = event.is_some_and(|event| self.outside_popup(id, ui, event));
+            if escape || outside {
+                self.dismiss_popups(&mut commands);
+                response.consumed = true;
+                // Drop actions from the dismissing press before routing viewport gestures.
+                let _ = ui.take_published_actions();
+                return commands;
+            }
+        }
         let mut mutated = false;
         let mut selection_changed = false;
         if matches!(event, Some(InputEvent::PointerDown { .. }))
             && !matches!(id, HEADER | STATUS_BAR | OVERLAY)
         {
-            self.inspector_panel.timeline_focused = id == ANIMATION;
+            let owner = if self.dispatching_inspector == INSPECTOR {
+                &mut self.inspector_panel
+            } else {
+                // During locked pane dispatch the primary inspector is temporarily parked here.
+                self.panels
+                    .surface_mut(self.dispatching_inspector)
+                    .and_then(|p| p.inspector.as_mut())
+                    .expect("dispatching locked inspector")
+            };
+            let target =
+                |panel: &InspectorPanel| self.workspace.as_ref().map(|ws| panel.undo_target(ws));
+            let before = target(owner);
+            owner.timeline_focused = id == ANIMATION;
+            if before != target(owner) {
+                commands.extend([HEADER, OVERLAY, INSPECTOR].map(HostCommand::Redraw));
+                commands.extend(
+                    self.panels
+                        .instances()
+                        .filter(|p| p.inspector.is_some())
+                        .map(|p| HostCommand::Redraw(p.surface)),
+                );
+            }
         }
 
         if id == ANIMATION
@@ -99,15 +238,6 @@ impl EditorApp {
             response.consumed = true;
         }
 
-        if self.open_menu.is_some()
-            && (matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
-                || (id != HEADER
-                    && id != OVERLAY
-                    && matches!(event, Some(InputEvent::PointerDown { .. }))))
-        {
-            self.open_menu = None;
-            mutated = true;
-        }
         if id == HIERARCHY
             && let Some(InputEvent::PointerDown {
                 point,
@@ -116,12 +246,8 @@ impl EditorApp {
             }) = event
         {
             let bounds = ui.tree.bounds(ui.root).unwrap_or_default();
-            let menu_width = 224.0_f32.min(bounds.width);
-            let menu_height = 240.0_f32.min(bounds.height);
-            let context_x =
-                point[0].clamp(bounds.x, bounds.x + (bounds.width - menu_width).max(0.0));
-            let context_y =
-                point[1].clamp(bounds.y, bounds.y + (bounds.height - menu_height).max(0.0));
+            let [context_x, context_y] =
+                PopupPlacement::CONTEXT.place(*point, [bounds.width, bounds.height]);
             set_value(
                 &mut ui.store,
                 "nara.hierarchy.context_x",
@@ -145,7 +271,7 @@ impl EditorApp {
             && let Some(command) = viewport_shortcut(id, &stroke.key)
             && (command != CMD_SHADING_3D || self.viewport.can_cycle_shading_3d())
         {
-            mutated |= self.execute_command(command, &mut commands);
+            mutated |= self.route_command(command, &mut commands);
             response.consumed = true;
         }
 
@@ -370,8 +496,8 @@ impl EditorApp {
                         }
                         continue;
                     }
-                    if name != "nara.menu.toggle" && self.open_menu.take().is_some() {
-                        mutated = true;
+                    if name != "nara.menu.toggle" && self.open_menu.is_some() {
+                        self.dismiss_popups(&mut commands);
                     }
                     match name.as_str() {
                         "nara.window.minimize" if id == HEADER => {
@@ -395,7 +521,12 @@ impl EditorApp {
                             if id == HEADER {
                                 self.align_menu(ui);
                             }
-                            mutated = true;
+                            commands.extend([HEADER, OVERLAY].map(HostCommand::Redraw));
+                        }
+                        "nara.hierarchy.context" if id == HIERARCHY => {
+                            self.context_open = true;
+                            set_bool(&mut ui.store, "nara.hierarchy.context_open", true);
+                            commands.push(HostCommand::Redraw(HIERARCHY));
                         }
                         "nara.scene.history_jump" => {
                             if let Some(steps) = payload.as_ref().and_then(UiValue::as_i64)
@@ -421,15 +552,15 @@ impl EditorApp {
                         }
                         "nara.scene.cycle_grid" => {
                             self.viewport.cycle_grid_step();
-                            mutated = true;
+                            commands.push(HostCommand::Redraw(SCENE));
                         }
                         "nara.scene.cycle_angle" => {
                             self.viewport.cycle_angle_step();
-                            mutated = true;
+                            commands.push(HostCommand::Redraw(SCENE));
                         }
                         "nara.menu.command" | "nara.toolbar.command" => {
                             if let Some(key) = payload.as_ref().and_then(UiValue::as_u64) {
-                                mutated |= self.execute_command(key, &mut commands);
+                                mutated |= self.route_command(key, &mut commands);
                             }
                         }
                         "nara.palette.open" => {
@@ -448,6 +579,11 @@ impl EditorApp {
                         "nara.palette.submit" => {
                             self.palette_open = false;
                             mutated = true;
+                        }
+                        "nara.scene.fix" if id == SCENE => {
+                            if let Some(key) = payload.as_ref().and_then(UiValue::as_str) {
+                                mutated |= self.apply_scene_fix(key);
+                            }
                         }
                         "nara.play.start" => {
                             mutated |= self.execute_command(CMD_PLAY, &mut commands)
@@ -487,7 +623,9 @@ impl EditorApp {
                                 payload.as_ref().and_then(UiValue::as_str),
                                 &mut self.workspace,
                             ) {
-                                mutated |= self.inspector_panel.keep_live_row(row_id, ws);
+                                let before = ws.live_revision;
+                                self.inspector_panel.keep_live_row(row_id, ws);
+                                mutated |= ws.live_revision != before;
                             }
                         }
                         "nara.live.post_play" => {
@@ -496,7 +634,11 @@ impl EditorApp {
                                 &mut self.workspace,
                             ) {
                                 match choice {
-                                    "keep_all" => mutated |= ws.keep_live_all(),
+                                    "keep_all" => {
+                                        let before = ws.live_revision;
+                                        ws.keep_live_all();
+                                        mutated |= ws.live_revision != before;
+                                    }
                                     "dismiss" => {
                                         ws.dismiss_post_play();
                                         mutated = true;
@@ -658,7 +800,7 @@ impl EditorApp {
                             } else {
                                 CMD_PASTE
                             };
-                            mutated |= self.execute_command(command, &mut commands);
+                            mutated |= self.route_command(command, &mut commands);
                         }
                         "nara.editor.duplicate" => {
                             mutated |= self.execute_command(CMD_DUPLICATE, &mut commands);
@@ -694,8 +836,11 @@ impl EditorApp {
                             }
                         }
                         "nara.inspector.link" => {
-                            if let Some(row) = payload.as_ref().and_then(UiValue::as_str) {
-                                mutated |= self.inspector_panel.toggle_link(row);
+                            if let Some(row) = payload.as_ref().and_then(UiValue::as_str)
+                                && self.inspector_panel.toggle_link(row)
+                            {
+                                self.panels.mark(self.dispatching_inspector);
+                                commands.push(HostCommand::Redraw(self.dispatching_inspector));
                             }
                         }
                         "nara.inspector.locate" | "nara.inspector.clear_reference" => {
@@ -1169,7 +1314,14 @@ impl EditorApp {
                         mutated = true;
                         continue;
                     }
+                    let context_binding = id == HIERARCHY
+                        && ui.store.find_path("nara.hierarchy.context_open") == Some(*path);
                     let value = match mode {
+                        // ContextMenu commits false on pane blur. Acknowledge the
+                        // current value until the pending window blur is settled.
+                        _ if context_binding && self.blurred_pane == Some(id) => {
+                            Some(UiValue::Bool(self.context_open))
+                        }
                         EditMode::Absolute(value) => Some(value.clone()),
                         EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_) => ui
                             .store
@@ -1187,7 +1339,11 @@ impl EditorApp {
                             self.inspector_panel
                                 .edit_draft(&mut ui.store, *path, Some(text));
                         }
-                        if (id == ASSETS && ui.store.find_path("nara.assets.query") == Some(*path))
+                        if context_binding {
+                            self.context_open = value == UiValue::Bool(true);
+                            commands.push(HostCommand::Redraw(HIERARCHY));
+                        } else if (id == ASSETS
+                            && ui.store.find_path("nara.assets.query") == Some(*path))
                             || (id == HIERARCHY
                                 && ui.store.find_path("nara.hierarchy.query") == Some(*path))
                         {
@@ -1225,9 +1381,12 @@ impl EditorApp {
         }
         if mutated {
             self.panels.mark_all();
-            for pane in self.all_siblings() {
-                commands.push(HostCommand::Redraw(pane));
-            }
+            // Drain immediately so the ensuing scene frame does not requeue the same panes.
+            commands.extend(
+                self.scene_siblings(false)
+                    .into_iter()
+                    .map(HostCommand::Redraw),
+            );
         } else if selection_changed {
             // The selection and filter revisions drive the panel fast paths directly.
             // Forcing every pane here would also restart unrelated thumbnail work.

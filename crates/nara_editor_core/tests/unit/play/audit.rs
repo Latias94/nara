@@ -349,7 +349,19 @@ fn reliable_write_receipts_update_only_committed_samples_including_via_lookup() 
             .unwrap();
             play.write_live_reliably(&batch, timeout).unwrap()
         };
+        use crate::play::LiveWriteState;
+        assert_eq!(
+            play.live_write_state(&x.field),
+            Some(LiveWriteState::Pending)
+        );
+        assert_eq!(play.live_write_state(&y.field), None);
         let result = collect_reply(&mut play, ticket).unwrap();
+        assert_eq!(play.live_write_state(&x.field), None);
+        assert_eq!(
+            play.live_write_state(&w.field),
+            (prefix == 1).then_some(LiveWriteState::Rejected)
+        );
+        assert_eq!(play.live_write_state(&z.field), None);
         match result {
             LiveReply::Receipt(receipt)
             | LiveReply::OperationStatus(OperationStatus::Recorded { receipt }) => {

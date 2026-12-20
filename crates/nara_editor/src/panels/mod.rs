@@ -85,8 +85,51 @@ pub fn list(items: impl IntoIterator<Item = UiValue>) -> UiValue {
     UiValue::List(Arc::from_iter(items))
 }
 
+/// Logical extents shared by host placement and the mounted popup panels.
+pub(crate) struct PopupPlacement {
+    width: f32,
+    height: f32,
+}
+
+impl PopupPlacement {
+    pub(crate) const CONTEXT: Self = Self {
+        width: 224.,
+        height: 240.,
+    };
+    pub(crate) const MENU: Self = Self {
+        width: 266.,
+        height: 0.,
+    };
+    pub(crate) const HISTORY: Self = Self {
+        width: 380.,
+        height: 0.,
+    };
+
+    pub(crate) fn place(self, point: [f32; 2], available: [f32; 2]) -> [f32; 2] {
+        [
+            point[0].clamp(0., (available[0] - self.width).max(0.)),
+            point[1].clamp(0., (available[1] - self.height).max(0.)),
+        ]
+    }
+}
+
 /// Seeds shared bindings present across all dockable editor panes.
 pub fn seed_shared(store: &mut DataStore, project_name: &str, project_open: bool, trusted: bool) {
+    for (name, value) in [
+        ("nara.menu.header_height", crate::docking::HEADER_HEIGHT),
+        ("nara.menu.width", PopupPlacement::MENU.width),
+        ("nara.menu.history_width", PopupPlacement::HISTORY.width),
+        (
+            "nara.hierarchy.context_width",
+            PopupPlacement::CONTEXT.width,
+        ),
+        (
+            "nara.hierarchy.context_height",
+            PopupPlacement::CONTEXT.height,
+        ),
+    ] {
+        set_value(store, name, UiValue::F64(value.into()));
+    }
     set_bool(store, "nara.play.active", false);
     set_str(store, "nara.play.status_label", "Idle");
     set_bool(store, "nara.play.can_start", trusted && project_open);

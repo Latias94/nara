@@ -15,6 +15,7 @@ impl EditorApp {
     }
 
     pub(super) fn execute_command(&mut self, cmd_id: u64, commands: &mut Vec<HostCommand>) -> bool {
+        self.dismiss_popups(commands);
         if let Some(brush) = nara_editor_core::actions::TileBrushAction::from_command(cmd_id) {
             return self
                 .workspace
@@ -317,7 +318,9 @@ impl EditorApp {
             }
             Command::KeepLive => {
                 if let Some(ws) = &mut self.workspace {
-                    changed = ws.keep_live_all();
+                    let before = ws.live_revision;
+                    ws.keep_live_all();
+                    changed = ws.live_revision != before;
                 }
             }
             Command::ReviewProposals => changed = self.show_proposal_review(),

@@ -453,7 +453,12 @@ fn open_file_menu(
     width: f32,
 ) -> f32 {
     app.sync_chrome(HEADER, &mut header.store);
-    let input = SurfaceFrameInput::new(header.root, ViewportMetrics::new([width, 36.]), 1., 0.);
+    let input = SurfaceFrameInput::new(
+        header.root,
+        ViewportMetrics::new([width, docking::HEADER_HEIGHT]),
+        1.,
+        0.,
+    );
     header.step_with_app(HEADER, input, text, app).unwrap();
     let trigger = labeled(header, "File");
     let point = center(header, trigger);
@@ -480,7 +485,7 @@ fn file_menu_uses_window_overlay_and_releases_pointer_after_dismiss_or_selection
             let panel = find_key(&ui.overlay, "menu-panel").unwrap();
             let bounds = ui.overlay.tree.visual_bounds(panel).unwrap();
             assert!(
-                (bounds.y - 36.).abs() < 1. && (bounds.x - x).abs() < 1.,
+                (bounds.y - docking::HEADER_HEIGHT).abs() < 1. && (bounds.x - x).abs() < 1.,
                 "{bounds:?} trigger {x}"
             );
             let point = if select {
@@ -707,6 +712,309 @@ fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
             ws.console.entries()
         );
         assert_eq!(ws.documents.undo_status(doc).depth, before_undo.depth + 1);
+    })
+    .unwrap();
+}
+
+#[test]
+fn header_switches_menus_and_consumes_escape_focus_loss_and_viewport_presses() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        open_file_menu(&mut ui.app, &mut ui.header, &mut ui.text, 1440.);
+        let input = SurfaceFrameInput::new(
+            ui.header.root,
+            ViewportMetrics::new([1440., docking::HEADER_HEIGHT]),
+            1.,
+            0.,
+        );
+        for (index, label) in GROUPS.iter().enumerate().skip(1) {
+            ui.app.sync_chrome(HEADER, &mut ui.header.store);
+            ui.header
+                .step_with_app(HEADER, input, &mut ui.text, &mut ui.app)
+                .unwrap();
+            let point = center(&ui.header, labeled(&ui.header, label));
+            for event in [press(point), release(point)] {
+                dispatch_pane(
+                    &mut ui.app,
+                    &mut ui.header,
+                    &mut ui.text,
+                    HEADER,
+                    input,
+                    event,
+                );
+            }
+            assert_eq!(ui.app.open_menu, Some(1 + index as u64), "{label}");
+            ui.frame();
+            let panel = find_key(&ui.overlay, "menu-panel").unwrap();
+            let b = ui.overlay.tree.bounds(panel).unwrap();
+            assert!(b.x >= 0. && b.x + b.width <= 800.1 && b.height > 0.);
+        }
+        assert!(
+            ui.dispatch(InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
+                repeat: false,
+            })
+            .consumed
+        );
+        assert!(ui.app.open_menu.is_none());
+        ui.app.open_menu = Some(HISTORY_MENU);
+        ui.dispatch(InputEvent::WindowFocus(false));
+        ui.frame();
+        assert!(ui.app.open_menu.is_none());
+        ui.app.open_menu = Some(HISTORY_MENU);
+        ui.dispatch(InputEvent::WindowFocus(false));
+        ui.dispatch(InputEvent::WindowFocus(true));
+        assert!(ui.app.open_menu.is_none());
+        let selection = ui.workspace().session().selection().entities().to_vec();
+        let point = center(&ui.scene, ui.app.viewport_node);
+        ui.scene.tree.set_input_modifiers(Modifiers {
+            alt: true,
+            ..Default::default()
+        });
+        let input = ui.frame_input();
+        for context in [false, true] {
+            ui.app.open_menu = (!context).then_some(1);
+            ui.app.context_open = context;
+            let response = dispatch_pane(
+                &mut ui.app,
+                &mut ui.scene,
+                &mut ui.text,
+                SCENE,
+                input,
+                press(point),
+            );
+            assert!(response.consumed);
+            assert!(!ui.app.viewport.dragging());
+            assert!(ui.app.open_menu.is_none() && !ui.app.context_open);
+            assert_eq!(ui.workspace().session().selection().entities(), selection);
+            ui.dispatch(release(point));
+        }
+        ui.app.open_menu = Some(2);
+        ui.command(CMD_RESET);
+        assert!(ui.app.open_menu.is_none());
+    })
+    .unwrap();
+}
+
+#[test]
+fn scene_setup_buttons_create_undoable_entities_and_retire_when_ready() {
+    with_workbench_stack(|| {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("nara.toml"),
+            "[project]\nname = 'Blank'\nversion = '0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(project.path().join("assets")).unwrap();
+        let mut ui = Workbench::new(project.path());
+        ui.command(CMD_TOGGLE_MODE);
+        for count in 1..=3 {
+            ui.click("scene-fix");
+            assert_eq!(
+                ui.workspace().session().preview_scene().entities.len(),
+                count
+            );
+        }
+        assert!(find_key(&ui.scene, "scene-readiness").is_err());
+        assert!(ui.workspace().undo());
+        ui.frame();
+        assert!(find_key(&ui.scene, "scene-fix").is_ok());
+        assert_eq!(ui.workspace().session().preview_scene().entities.len(), 2);
+    })
+    .unwrap();
+}
+
+#[test]
+fn studio_scale_link_scrubs_all_axes_in_one_edit() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        let id = ui.inspect("Maintenance station");
+        let before = ui.document().clone();
+        let toggle = labeled(&ui.inspector, "Link Scale axes");
+        ui.tap_at(center(&ui.inspector, toggle));
+        assert_eq!(ui.document(), &before);
+        ui.scrub(ui.control("nara.Transform3d::scale", "x"), 10., None);
+        let scale = |doc: &nara_scene::authoring::SceneDocument| {
+            doc.entities
+                .iter()
+                .find(|row| row.id == id)
+                .unwrap()
+                .typed::<nara_scene::spatial::Transform3d>()
+                .unwrap()
+                .unwrap()
+                .scale
+        };
+        let ratio = scale(ui.document()) / scale(&before);
+        assert!(
+            ratio.x > 1. && (ratio.max_element() - ratio.min_element()).abs() < 1e-5,
+            "{ratio:?}"
+        );
+        ui.round_trip(&before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn dock_focus_transfer_preserves_the_pressed_menu_until_release() {
+    with_workbench_stack(|| {
+        let (project, _) = fixture();
+        let mut ui = Workbench::new(project.path());
+        open_file_menu(&mut ui.app, &mut ui.header, &mut ui.text, 800.);
+        ui.frame();
+        let point = center(&ui.overlay, labeled(&ui.overlay, "Save Editor Layout"));
+        let header = SurfaceFrameInput::new(
+            ui.header.root,
+            ViewportMetrics::new([800., docking::HEADER_HEIGHT]),
+            1.,
+            0.,
+        );
+        let overlay =
+            SurfaceFrameInput::new(ui.overlay.root, ViewportMetrics::new([800., 600.]), 1., 0.);
+        // Fret change_dock_focus blurs the old surface and syncs the new surface
+        // before routing the native press. The compositor can draw before release.
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.header,
+            &mut ui.text,
+            HEADER,
+            header,
+            InputEvent::WindowFocus(false),
+        );
+        let mut snapshots = 0;
+        for event in [InputEvent::WindowFocus(true), press(point), release(point)] {
+            let released = matches!(event, InputEvent::PointerUp { .. });
+            let (_, commands) = dispatch_with_commands(
+                &mut ui.app,
+                &mut ui.overlay,
+                &mut ui.text,
+                OVERLAY,
+                overlay,
+                event,
+            );
+            snapshots += commands
+                .iter()
+                .filter(|c| matches!(c, HostCommand::SnapshotWorkspace))
+                .count();
+            ui.frame();
+            assert_eq!(snapshots, usize::from(released));
+            assert_eq!(find_key(&ui.overlay, "menu-panel").is_ok(), !released);
+        }
+        click_pane(
+            &mut ui.app,
+            &mut ui.hierarchy,
+            &mut ui.text,
+            HIERARCHY,
+            "entity-row",
+            PointerButton::Secondary,
+        );
+        assert!(ui.app.context_open);
+        let panel = find_key(&ui.hierarchy, "context_panel").unwrap();
+        assert!(ui.hierarchy.tree.layers().contains(panel));
+        let hierarchy = SurfaceFrameInput::new(
+            ui.hierarchy.root,
+            ViewportMetrics::new([376., 868.]),
+            1.,
+            0.,
+        );
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.hierarchy,
+            &mut ui.text,
+            HIERARCHY,
+            hierarchy,
+            InputEvent::WindowFocus(false),
+        );
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay,
+            InputEvent::WindowFocus(true),
+        );
+        ui.frame();
+        ui.hierarchy
+            .step_with_app(HIERARCHY, hierarchy, &mut ui.text, &mut ui.app)
+            .unwrap();
+        assert!(ui.app.context_open);
+        assert!(ui.hierarchy.tree.layers().contains(panel));
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay,
+            InputEvent::WindowFocus(false),
+        );
+        ui.frame();
+        ui.app.sync_context_menu(&mut ui.hierarchy.store);
+        ui.hierarchy
+            .step_with_app(HIERARCHY, hierarchy, &mut ui.text, &mut ui.app)
+            .unwrap();
+        assert!(!ui.app.context_open);
+        assert!(!ui.hierarchy.tree.layers().contains(panel));
+    })
+    .unwrap();
+}
+
+#[test]
+fn locked_scale_link_wakes_only_its_own_inspector() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        ui.inspect("Maintenance station");
+        let (id, mut locked) = ui.locked_inspector();
+        let input = SurfaceFrameInput::new(locked.root, ViewportMetrics::new([440., 960.]), 1., 0.);
+        locked
+            .step_with_app(id, input, &mut ui.text, &mut ui.app)
+            .unwrap();
+        ui.app.panels.take_dirty(id);
+        ui.app.panels.take_dirty(INSPECTOR);
+        let point = center(&locked, labeled(&locked, "Link Scale axes"));
+        let mut wakes = Vec::new();
+        for event in [press(point), release(point)] {
+            let (_, commands) =
+                dispatch_with_commands(&mut ui.app, &mut locked, &mut ui.text, id, input, event);
+            for command in commands {
+                if let HostCommand::Redraw(pane) = command {
+                    wakes.push(pane);
+                }
+            }
+        }
+        assert!(
+            wakes.contains(&id) && !wakes.contains(&INSPECTOR),
+            "{wakes:?}"
+        );
+        assert!(ui.app.panels.take_dirty(id));
+        assert!(!ui.app.panels.take_dirty(INSPECTOR));
+        ui.app
+            .panels
+            .surface_mut(id)
+            .unwrap()
+            .inspector
+            .as_mut()
+            .unwrap()
+            .sync(
+                &mut locked.store,
+                ui.app.workspace.as_ref().unwrap(),
+                false,
+                true,
+            );
+        let linked = |surface: &HostedSurface| {
+            let rows = surface
+                .store
+                .get(surface.store.find_path("nara.inspector.rows").unwrap())
+                .unwrap();
+            rows.as_list()
+                .unwrap()
+                .iter()
+                .filter_map(UiValue::as_object)
+                .any(|row| row["linked"].as_bool() == Some(true))
+        };
+        assert!(linked(&locked));
+        assert!(!linked(&ui.inspector));
     })
     .unwrap();
 }

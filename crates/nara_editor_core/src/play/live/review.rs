@@ -27,6 +27,13 @@ impl DetachedLiveReason {
     }
 }
 
+impl LiveFieldSample {
+    /// Estimated retained bytes, using the same accounting as the Play sample cache.
+    pub fn estimated_bytes(&self) -> usize {
+        sample_bytes(self)
+    }
+}
+
 pub(super) fn sample_bytes(sample: &LiveFieldSample) -> usize {
     let mut total = std::mem::size_of::<LiveFieldSample>()
         .saturating_add(sample.field.component.as_str().len());
@@ -148,7 +155,7 @@ impl LiveSampleCache {
     }
 }
 
-fn fields_intersect(left: &LiveFieldAddress, right: &LiveFieldAddress) -> bool {
+pub(super) fn fields_intersect(left: &LiveFieldAddress, right: &LiveFieldAddress) -> bool {
     left.target == right.target
         && left.component == right.component
         && (left.path.segments().starts_with(right.path.segments())
