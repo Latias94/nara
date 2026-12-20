@@ -178,25 +178,39 @@ pub(super) fn parse_sheet(
             .ok_or(ClipError::InvalidRegion)?;
         let duration = Duration::from_millis(item.duration.into());
         if item.trimmed && (item.source_size.is_none() || item.sprite_source.is_none()) {
-            return Err(Invalid("trimmed frame requires sourceSize and spriteSourceSize"));
+            return Err(Invalid(
+                "trimmed frame requires sourceSize and spriteSourceSize",
+            ));
         }
         let explicit_canvas = item.source_size.is_some() || item.sprite_source.is_some();
         let canvas = item.source_size.unwrap_or(Size { w: r.w, h: r.h });
         dimensions(canvas.w, canvas.h)?;
-        let trim = item.sprite_source.unwrap_or(Bounds { x: 0, y: 0, w: r.w, h: r.h });
-        if trim.w != r.w || trim.h != r.h || trim.w > canvas.w || trim.h > canvas.h
-            || trim.x > canvas.w - trim.w || trim.y > canvas.h - trim.h
+        let trim = item.sprite_source.unwrap_or(Bounds {
+            x: 0,
+            y: 0,
+            w: r.w,
+            h: r.h,
+        });
+        if trim.w != r.w
+            || trim.h != r.h
+            || trim.w > canvas.w
+            || trim.h > canvas.h
+            || trim.x > canvas.w - trim.w
+            || trim.y > canvas.h - trim.h
         {
             return Err(Invalid("invalid Aseprite trim rectangle"));
         }
         let source_size = [canvas.w, canvas.h];
         let sprite_source_offset = [trim.x, trim.y];
-        layouts.push((explicit_canvas, FrameLayout {
-            source_size,
-            sprite_source_offset,
-            trimmed_size: [r.w, r.h],
-            ..Default::default()
-        }));
+        layouts.push((
+            explicit_canvas,
+            FrameLayout {
+                source_size,
+                sprite_source_offset,
+                trimmed_size: [r.w, r.h],
+                ..Default::default()
+            },
+        ));
         timed.push(Frame::new(uv_region, duration)?);
         frames.push(AsepriteFrameInfo {
             name,
@@ -236,16 +250,20 @@ pub(super) fn parse_sheet(
             {
                 return Err(Invalid("slice frame or bounds"));
             }
-            let offset = key.pivot.as_ref().map_or([r.w as f32 * 0.5, r.h as f32 * 0.5], |p| {
-                [p.x as f32, p.y as f32]
-            });
+            let offset = key
+                .pivot
+                .as_ref()
+                .map_or([r.w as f32 * 0.5, r.h as f32 * 0.5], |p| {
+                    [p.x as f32, p.y as f32]
+                });
             let point = [r.x as f32 + offset[0], r.y as f32 + offset[1]];
             for (_, layout) in &mut layouts[range] {
                 if layout.sockets.len() >= 128 {
                     return Err(Invalid("too many sockets in one frame"));
                 }
                 layout.sockets.insert(slice.name.clone(), point);
-                if (slice.name.eq_ignore_ascii_case("pivot") || slice.name.eq_ignore_ascii_case("origin"))
+                if (slice.name.eq_ignore_ascii_case("pivot")
+                    || slice.name.eq_ignore_ascii_case("origin"))
                     && layout.pivot.replace(point).is_some()
                 {
                     return Err(Invalid("multiple canvas pivots"));

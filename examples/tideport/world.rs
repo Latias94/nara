@@ -636,7 +636,11 @@ fn evacuation_station(model: &mut Model, side: f32) {
         for s in 0..3 {
             let h = plat_h * (3 - s) as f32 / 3.0;
             model.block(
-                Vec3::new(base.x + end * (11.35 + s as f32 * 0.55), LAND + h * 0.5, 4.8),
+                Vec3::new(
+                    base.x + end * (11.35 + s as f32 * 0.55),
+                    LAND + h * 0.5,
+                    4.8,
+                ),
                 Vec3::new(0.55, h, 3.6),
                 STEEL * 0.78,
             );

@@ -115,22 +115,30 @@ impl HydratedSprite {
             authored.anchor,
         );
         merge_source_field(
-            sprite.reborrow().map_unchanged(|sprite| &mut sprite.y_sort_anchor),
+            sprite
+                .reborrow()
+                .map_unchanged(|sprite| &mut sprite.y_sort_anchor),
             &mut self.applied.y_sort_anchor,
             authored.y_sort_anchor,
         );
         merge_source_field(
-            sprite.reborrow().map_unchanged(|sprite| &mut sprite.texture_region),
+            sprite
+                .reborrow()
+                .map_unchanged(|sprite| &mut sprite.texture_region),
             &mut self.applied.texture_region,
             authored.texture_region,
         );
         merge_source_field(
-            sprite.reborrow().map_unchanged(|sprite| &mut sprite.sort_key),
+            sprite
+                .reborrow()
+                .map_unchanged(|sprite| &mut sprite.sort_key),
             &mut self.applied.sort_key,
             authored.sort_key,
         );
         merge_source_field(
-            sprite.reborrow().map_unchanged(|sprite| &mut sprite.inherit_sort),
+            sprite
+                .reborrow()
+                .map_unchanged(|sprite| &mut sprite.inherit_sort),
             &mut self.applied.inherit_sort,
             authored.inherit_sort,
         );

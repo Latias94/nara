@@ -1127,15 +1127,19 @@ fn fixed_sprite_rewind_restores_fractional_time_region_and_marker_log() {
 fn variable_trim_keeps_foot_and_mirrors_sockets_during_playback() {
     use nara_render_2d::animation::FrameLayout;
     let frames = [([2, 4], [4, 4]), ([1, 2], [6, 6])]
-        .into_iter().enumerate().map(|(i, (offset, extent))| {
-            Frame::new(region(i), Duration::from_millis(10)).unwrap()
+        .into_iter()
+        .enumerate()
+        .map(|(i, (offset, extent))| {
+            Frame::new(region(i), Duration::from_millis(10))
+                .unwrap()
                 .with_layout(FrameLayout {
                     source_size: [8, 10],
                     sprite_source_offset: offset,
                     trimmed_size: extent,
                     pivot: Some([4.0, 8.0]),
                     sockets: [("手".to_owned(), [5.0, 5.0])].into(),
-                }).unwrap()
+                })
+                .unwrap()
         });
     let clip = Clip::new(PlaybackMode::Loop, frames).unwrap();
     let set = SpriteAnimationSet::new([("奔跑".into(), clip)]).unwrap();
@@ -1144,12 +1148,15 @@ fn variable_trim_keeps_foot_and_mirrors_sockets_during_playback() {
     let mut app = animation_app();
     let world = app.world_mut().unwrap();
     let handle = add_asset(world, SpriteAnimationSet::from_cooked(&bytes).unwrap()).unwrap();
-    let entity = world.spawn((
-        Sprite::from_color(Vec2::new(8.0, 10.0), Color::WHITE),
-        SpriteAnimator::new(handle, "奔跑"),
-    )).id();
+    let entity = world
+        .spawn((
+            Sprite::from_color(Vec2::new(8.0, 10.0), Color::WHITE),
+            SpriteAnimator::new(handle, "奔跑"),
+        ))
+        .id();
     for (millis, side) in [(0, 4.0), (10, 6.0)] {
-        app.update_with_delta(Duration::from_millis(millis)).unwrap();
+        app.update_with_delta(Duration::from_millis(millis))
+            .unwrap();
         let sprite = app.world().get::<Sprite>(entity).unwrap();
         assert_eq!(sprite.visible_size(), Vec2::splat(side));
         assert_eq!(sprite.local_center() - Vec2::Y * side * 0.5, Vec2::ZERO);

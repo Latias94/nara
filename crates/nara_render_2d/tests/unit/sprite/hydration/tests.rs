@@ -222,18 +222,22 @@ fn sprite_image_recovers_from_request_and_decode_failures_after_remounts() {
 fn authored_sprite_layout_reloads_without_mirroring_the_foot_line() {
     use nara_core::Vec2;
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, ImagePlugin, SpriteSourceHydrationPlugin)).unwrap();
+    app.add_plugins((AssetPlugin, ImagePlugin, SpriteSourceHydrationPlugin))
+        .unwrap();
     let entity = app.world_mut().unwrap().spawn(SpriteSource::default()).id();
     for (flip, u) in [(false, 0.0), (true, 0.5)] {
-        app.world_mut().unwrap().entity_mut(entity).insert(SpriteSource {
-            source_rect: Some(Vec4::new(u, 0.25, 0.5, 0.75)),
-            anchor: Some(Vec2::new(0.25, -0.5)),
-            sort_group: Some(9),
-            y_sort_offset: Some(-4.0),
-            flip_x: flip,
-            flip_y: flip,
-            ..Default::default()
-        });
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .insert(SpriteSource {
+                source_rect: Some(Vec4::new(u, 0.25, 0.5, 0.75)),
+                anchor: Some(Vec2::new(0.25, -0.5)),
+                sort_group: Some(9),
+                y_sort_offset: Some(-4.0),
+                flip_x: flip,
+                flip_y: flip,
+                ..Default::default()
+            });
         app.update_with_delta(Duration::ZERO).unwrap();
         let sprite = app.world().get::<Sprite>(entity).unwrap();
         assert_eq!(sprite.anchor.normalized, Vec2::new(0.25, -0.5));

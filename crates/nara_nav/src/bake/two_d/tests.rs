@@ -480,9 +480,13 @@ fn authored_obstacles_bake_scaled_hulls_capsules_and_open_edges() {
     input.add_authored_obstacle(&hull, &pose, 0.0).unwrap();
     assert_eq!(input.holes[0].len(), 3);
     assert!(input.holes[0].contains(&Vec2::new(0.0, 3.0)));
-    input.add_authored_obstacle(&Shape::default(), &pose, 0.0).unwrap();
+    input
+        .add_authored_obstacle(&Shape::default(), &pose, 0.0)
+        .unwrap();
     assert_eq!(input.holes[1].len(), 34);
-    let path = Shape::Polyline { vertices: vec![Vec2::ZERO, Vec2::X, Vec2::ONE] };
+    let path = Shape::Polyline {
+        vertices: vec![Vec2::ZERO, Vec2::X, Vec2::ONE],
+    };
     input.add_authored_obstacle(&path, &pose, 0.1).unwrap();
     assert_eq!(input.holes.len(), 4);
 }

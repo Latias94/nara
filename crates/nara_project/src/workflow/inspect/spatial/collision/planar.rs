@@ -69,7 +69,10 @@ pub(in super::super) fn gather_2d(
             });
             result.generated(scene, diagnostics, row.id, colliders);
         }
-        if !(has::<ColliderGeometrySource>(row) || has::<ColliderSource>(row) || has::<RigidBody2d>(row)) {
+        if !(has::<ColliderGeometrySource>(row)
+            || has::<ColliderSource>(row)
+            || has::<RigidBody2d>(row))
+        {
             continue;
         }
         match typed::<Sensor2d>(row) {

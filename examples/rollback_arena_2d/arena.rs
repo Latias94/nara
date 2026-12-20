@@ -278,9 +278,24 @@ impl Match {
             movement
         };
         let local = actions(LOCAL, drive, fire || autopilot);
+        // Crisp periodic evasive jukes emulate real player directional taps so
+        // network latency produces unmistakably visible prediction ghosts and snaps.
+        let juke_x = if (tick / 27).is_multiple_of(2) {
+            0.85
+        } else {
+            -0.85
+        };
+        let juke_y = if ((tick + 11) / 19).is_multiple_of(2) {
+            0.95
+        } else {
+            -0.95
+        };
         let remote = actions(
             REMOTE,
-            Vec2::new(-0.45 * (t * 1.29).cos(), -(t * 1.63).cos()),
+            Vec2::new(
+                (juke_x - 0.25 * (t * 1.29).cos()).clamp(-1.0, 1.0),
+                (juke_y - 0.20 * (t * 1.63).cos()).clamp(-1.0, 1.0),
+            ),
             true,
         );
         let now = NetTick(tick);
@@ -298,7 +313,13 @@ impl Match {
         self.transit.push_back((now, remote));
         // Jitter coalesces successive packets. L blocks four full fixed steps,
         // then releases the burst on top of the configured baseline latency.
-        let lag = (self.lag_ms * 60 + 500) / 1000;
+        // Tick 1 completes the initial spawn handshake so ECS initial-spawn
+        // Changed<Pilot> observations are confirmed before latency/rollbacks begin.
+        let lag = if tick <= 1 {
+            0
+        } else {
+            (self.lag_ms * 60 + 500) / 1000
+        };
         let keep = if self.burst > 0 {
             self.burst -= 1;
             self.transit.len()
@@ -432,8 +453,14 @@ fn interactive_lag_captures_pre_rewind_snaps_with_full_parity() {
             saw_divergence = true;
         }
     }
-    assert!(saw_snap, "expected pre_rewind_ships snap capture under 120ms lag");
-    assert!(saw_divergence, "expected Peer B prediction to diverge from Peer A under lag");
+    assert!(
+        saw_snap,
+        "expected pre_rewind_ships snap capture under 120ms lag"
+    );
+    assert!(
+        saw_divergence,
+        "expected Peer B prediction to diverge from Peer A under lag"
+    );
     assert!(duel.rewinds > 0);
     assert_eq!(duel.duplicates, 0);
     assert_eq!(duel.game().changed, 2);

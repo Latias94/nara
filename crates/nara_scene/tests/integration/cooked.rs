@@ -806,7 +806,9 @@ fn orientation_planes_and_collider_variants_round_trip_through_ron_and_cook() {
         cells: vec![1, 0, 0, 0, u16::MAX].into(),
     };
     let shape = ColliderGeometrySource {
-        shape: ColliderShapeSource::Polyline { vertices: vec![Vec2::ZERO, Vec2::X, Vec2::ONE] },
+        shape: ColliderShapeSource::Polyline {
+            vertices: vec![Vec2::ZERO, Vec2::X, Vec2::ONE],
+        },
     };
     let mut row = SceneEntity::new(id(21), "Path");
     row.set(&shape).unwrap();
@@ -819,13 +821,21 @@ fn orientation_planes_and_collider_variants_round_trip_through_ron_and_cook() {
     let prepared = scene.prepare(&registry()).unwrap();
     let row = prepared.rows().next().unwrap();
     assert_eq!(row.get::<ColliderGeometrySource>(), Some(&shape));
-    let grid = row.get::<TilemapSource>().unwrap().grid(row.get::<TileOrientations>());
+    let grid = row
+        .get::<TilemapSource>()
+        .unwrap()
+        .grid(row.get::<TileOrientations>());
     assert_eq!(grid.ids()[4], u16::MAX);
     assert_eq!(grid.orientation(4), (true, false, 3));
     plane.set(5, true, false, 0);
     assert!(plane.validate_for(&map).is_err());
-    parsed.entities[0].set(&ColliderGeometrySource {
-        shape: ColliderShapeSource::Segment { a: Vec2::X, b: Vec2::X },
-    }).unwrap();
+    parsed.entities[0]
+        .set(&ColliderGeometrySource {
+            shape: ColliderShapeSource::Segment {
+                a: Vec2::X,
+                b: Vec2::X,
+            },
+        })
+        .unwrap();
     assert!(cook_flattened_scene(&parsed, &catalog()).is_err());
 }

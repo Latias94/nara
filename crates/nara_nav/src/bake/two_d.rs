@@ -69,7 +69,8 @@ impl NavBake2dInput {
         transform: &nara_scene::spatial::Transform2d,
         half_thickness: f32,
     ) -> Result<&mut Self, NavBake2dError> {
-        let (mut vertices, closed) = source.outline(transform.scale)
+        let (mut vertices, closed) = source
+            .outline(transform.scale)
             .map_err(|_| NavBake2dError::InvalidObstacle)?;
         let axis = Vec2::from_angle(transform.rotation);
         for vertex in &mut vertices {

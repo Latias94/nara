@@ -249,14 +249,22 @@ fn train_car(world: &mut World, engine: bool) -> DemoResult<Entity> {
                 Quat::from_rotation_y(side * 0.48) * Quat::from_rotation_z(-0.22),
             );
         }
-        car.block(Vec3::new(4.56, 0.16, 0.0), Vec3::new(0.62, 0.12, 2.40), STEEL * 0.72);
+        car.block(
+            Vec3::new(4.56, 0.16, 0.0),
+            Vec3::new(0.62, 0.12, 2.40),
+            STEEL * 0.72,
+        );
         // Roof diamond pantograph with insulators and carbon collector bow.
         for dx in [-1.95_f32, -0.85] {
             for dz in [-0.65_f32, 0.65] {
                 car.round(Vec3::new(dx, 3.84, dz), Vec3::new(0.16, 0.22, 0.16), CREAM);
             }
         }
-        car.block(Vec3::new(-1.40, 3.96, 0.0), Vec3::new(1.25, 0.09, 1.45), INK);
+        car.block(
+            Vec3::new(-1.40, 3.96, 0.0),
+            Vec3::new(1.25, 0.09, 1.45),
+            INK,
+        );
         for side in [-1.0_f32, 1.0] {
             car.rotated(
                 Vec3::new(-1.82, 4.30, side * 0.55),
@@ -283,11 +291,19 @@ fn train_car(world: &mut World, engine: bool) -> DemoResult<Entity> {
                 Quat::from_rotation_z(0.68),
             );
         }
-        car.block(Vec3::new(-1.40, 5.14, 0.0), Vec3::new(0.24, 0.08, 1.95), AMBER);
+        car.block(
+            Vec3::new(-1.40, 5.14, 0.0),
+            Vec3::new(0.24, 0.08, 1.95),
+            AMBER,
+        );
     } else {
         // Rooftop coach ventilation cowls.
         for x in [-2.3_f32, 0.0, 2.3] {
-            car.block(Vec3::new(x, 3.86, 0.0), Vec3::new(1.15, 0.20, 1.20), STEEL * 0.84);
+            car.block(
+                Vec3::new(x, 3.86, 0.0),
+                Vec3::new(1.15, 0.20, 1.20),
+                STEEL * 0.84,
+            );
         }
     }
     car.spawn(
@@ -510,7 +526,11 @@ pub fn sync(world: &mut World) {
             .zip(handles.gate_beacons.iter())
             .enumerate()
         {
-            let z_sign = if idx.is_multiple_of(2) { -1.0_f32 } else { 1.0_f32 };
+            let z_sign = if idx.is_multiple_of(2) {
+                -1.0_f32
+            } else {
+                1.0_f32
+            };
             if let Some(mut pose) = world.get_mut::<Transform3d>(gate) {
                 pose.rotation = Quat::from_rotation_x(z_sign * gate_open_angle);
             }
@@ -574,7 +594,11 @@ fn resident_pose(resident: &ResidentRecord) -> (Vec3, Quat) {
     let yaw = (-dir.z).atan2(dir.x);
     let moving = resident.route_progress > 0.0 && resident.route_progress < 1.0;
     let phase = resident.route_progress * 180.0 * 4.5 + (resident.id as f32 * 1.37);
-    let bob = if moving { phase.sin().abs() * 0.09 } else { 0.0 };
+    let bob = if moving {
+        phase.sin().abs() * 0.09
+    } else {
+        0.0
+    };
     let foot = Vec3::new(
         resident.position.x,
         resident_ground_y(resident.position.x) + bob,
@@ -599,11 +623,7 @@ pub(crate) fn resident_instance(resident: &ResidentRecord) -> MultiMesh3dInstanc
 pub(crate) fn resident_head_instance(resident: &ResidentRecord) -> MultiMesh3dInstance {
     let (foot, rot) = resident_pose(resident);
     MultiMesh3dInstance {
-        transform: Affine3A::from_scale_rotation_translation(
-            Vec3::ONE,
-            rot,
-            foot + Vec3::Y * 1.27,
-        ),
+        transform: Affine3A::from_scale_rotation_translation(Vec3::ONE, rot, foot + Vec3::Y * 1.27),
         color: if resident.tier == TIER_LIVE {
             Vec4::new(1.0, 0.86, 0.52, 1.0)
         } else {

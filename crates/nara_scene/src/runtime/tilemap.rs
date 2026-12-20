@@ -13,7 +13,9 @@ use nara_ecs::{
     },
     resource_exists,
 };
-use nara_scene_data::components::{SceneAssetLinks, TileOrientations, TilemapSource, TilemapSourceError};
+use nara_scene_data::components::{
+    SceneAssetLinks, TileOrientations, TilemapSource, TilemapSourceError,
+};
 
 use super::{SceneUpdateSet, register_scene_dependency_kinds, register_scene_dependency_validator};
 
@@ -166,12 +168,15 @@ fn resolve(
         let revision = tilesets.slot_revision(handle);
         let orientation_revision = orientations.as_ref().map(|plane| plane.last_changed());
         if validated.is_some_and(|cached| {
-            cached.orientation_revision == orientation_revision && cached.matches(&source, handle, &revision)
+            cached.orientation_revision == orientation_revision
+                && cached.matches(&source, handle, &revision)
         }) {
             continue;
         }
         let valid = validate(&source, tileset).and_then(|()| {
-            orientations.as_deref().map_or(Ok(()), |plane| plane.validate_for(&source))
+            orientations
+                .as_deref()
+                .map_or(Ok(()), |plane| plane.validate_for(&source))
         });
         if let Err(error) = &valid {
             report(&mut commands, entity, error.to_string());

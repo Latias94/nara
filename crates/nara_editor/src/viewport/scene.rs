@@ -811,10 +811,13 @@ impl PreviewScene {
     pub(crate) fn append_colliders(&self, frame: &mut OverlayFrame, stroke: OverlayStroke) {
         let world = self.runtime.world();
         for &entity in self.entities.values() {
-            if let Some(geometry) = world.get::<nara_scene::components::ColliderGeometrySource>(entity) {
+            if let Some(geometry) =
+                world.get::<nara_scene::components::ColliderGeometrySource>(entity)
+            {
                 if let Some(local) = world.get::<Transform2d>(entity)
                     && let Some(affine) = visible_affine(world, entity)
-                    && let Some(angle) = nara_physics::parented_collider_rotation_2d(affine, local.scale)
+                    && let Some(angle) =
+                        nara_physics::parented_collider_rotation_2d(affine, local.scale)
                     && let Ok((mut points, closed)) = geometry.shape.outline(local.scale)
                 {
                     let pose = Affine2::from_angle_translation(angle, affine.translation);
@@ -1300,9 +1303,9 @@ fn sync_tiles(
             continue;
         };
         let coord = TileCoord::new(x, y);
-        let cell = value
-            .checked_sub(1)
-            .map(|tile| TileCell::from_authored(TileIndex::new(u32::from(tile)), grid.orientation(index)));
+        let cell = value.checked_sub(1).map(|tile| {
+            TileCell::from_authored(TileIndex::new(u32::from(tile)), grid.orientation(index))
+        });
         if map.get_cell(coord) != cell.as_ref() {
             if let Some(cell) = cell {
                 map.set_cell(coord, cell);

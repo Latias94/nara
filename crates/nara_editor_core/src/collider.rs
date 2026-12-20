@@ -257,7 +257,9 @@ pub(crate) fn validate(
 ) -> Result<(), ComponentCodecError> {
     match id.as_str() {
         ColliderGeometrySource::COMPONENT_ID => {
-            ColliderGeometrySource::decode_component(value.into())?.shape.validate()?;
+            ColliderGeometrySource::decode_component(value.into())?
+                .shape
+                .validate()?;
         }
         ColliderSource::COMPONENT_ID => {
             let c = ColliderSource::decode_component(value.into())?;

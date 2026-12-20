@@ -13,7 +13,8 @@ use nara_ecs::{
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 use nara_scene::{
-    ResolveTilemapAssets, SCENE_PLUGIN_ID, TilemapAsset, components::{TileOrientations, TilemapSource},
+    ResolveTilemapAssets, SCENE_PLUGIN_ID, TilemapAsset,
+    components::{TileOrientations, TilemapSource},
     install_tilemap_resolution,
 };
 
@@ -330,7 +331,8 @@ fn sync_grid(map: &mut Tilemap, source: &TilemapSource, orientations: Option<&Ti
             if map.terrain_at(coord).is_some() {
                 continue;
             }
-            let cell = TileCell::from_authored(TileIndex::new(u32::from(tile)), grid.orientation(index));
+            let cell =
+                TileCell::from_authored(TileIndex::new(u32::from(tile)), grid.orientation(index));
             if map.get_cell(coord) != Some(&cell) {
                 map.set_cell(coord, cell);
             }

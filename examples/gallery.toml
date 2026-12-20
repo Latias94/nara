@@ -220,7 +220,7 @@ web_export = true
 web_kind = "example"
 web_features = ["desktop-winit", "render-2d", "physics-2d", "net-rollback", "debug-hud", "audio-device"]
 web_group = "examples-2d"
-controls = "WASD Move · Space Fire · J Latency · L Four-tick burst · F3 Debug HUD"
+controls = "WASD Move · Space Fire · J Latency (0/80/120/160ms) · L Lag Spike · G Ghosts · C Auto/WASD · F3 Debug HUD"
 source = "examples/rollback_arena_2d/main.rs"
 
 [[example]]

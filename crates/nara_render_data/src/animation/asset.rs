@@ -93,7 +93,9 @@ impl SpriteAnimationSet {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HEADER_BYTES + clip_bytes)?;
         bytes.extend_from_slice(MAGIC);
-        let has_layouts = self.clips().any(|(_, clip)| clip.frames().iter().any(|f| f.layout().is_some()));
+        let has_layouts = self
+            .clips()
+            .any(|(_, clip)| clip.frames().iter().any(|f| f.layout().is_some()));
         let version = if has_layouts { LAYOUT_VERSION } else { VERSION };
         bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&(self.clips().len() as u16).to_le_bytes());
@@ -180,7 +182,11 @@ impl SpriteAnimationSet {
 }
 
 fn write_layout(bytes: &mut Vec<u8>, layout: &super::FrameLayout) {
-    for pair in [layout.source_size, layout.sprite_source_offset, layout.trimmed_size] {
+    for pair in [
+        layout.source_size,
+        layout.sprite_source_offset,
+        layout.trimmed_size,
+    ] {
         for value in pair {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
@@ -211,13 +217,20 @@ fn read_flag(bytes: &mut &[u8]) -> Result<bool, SpriteAnimationAssetError> {
 
 fn read_layout(bytes: &mut &[u8]) -> Result<super::FrameLayout, SpriteAnimationAssetError> {
     fn pair(bytes: &mut &[u8]) -> Result<[u32; 2], SpriteAnimationAssetError> {
-        Ok([u32::from_le_bytes(read_field(bytes)?), u32::from_le_bytes(read_field(bytes)?)])
+        Ok([
+            u32::from_le_bytes(read_field(bytes)?),
+            u32::from_le_bytes(read_field(bytes)?),
+        ])
     }
     let mut layout = super::FrameLayout {
         source_size: pair(bytes)?,
         sprite_source_offset: pair(bytes)?,
         trimmed_size: pair(bytes)?,
-        pivot: if read_flag(bytes)? { Some(read_vec2(bytes)?.to_array()) } else { None },
+        pivot: if read_flag(bytes)? {
+            Some(read_vec2(bytes)?.to_array())
+        } else {
+            None
+        },
         sockets: Default::default(),
     };
     let [count] = read_field::<1>(bytes)?;
@@ -229,13 +242,21 @@ fn read_layout(bytes: &mut &[u8]) -> Result<super::FrameLayout, SpriteAnimationA
         if !(1..=256).contains(&len) {
             return Err(ClipError::InvalidLayout.into());
         }
-        let (name, rest) = bytes.split_at_checked(len).ok_or(ClipError::InvalidLayout)?;
+        let (name, rest) = bytes
+            .split_at_checked(len)
+            .ok_or(ClipError::InvalidLayout)?;
         let name = std::str::from_utf8(name).map_err(|_| ClipError::InvalidLayout)?;
         *bytes = rest;
-        if layout.sockets.last_key_value().is_some_and(|(old, _)| old.as_str() >= name) {
+        if layout
+            .sockets
+            .last_key_value()
+            .is_some_and(|(old, _)| old.as_str() >= name)
+        {
             return Err(ClipError::InvalidLayout.into());
         }
-        layout.sockets.insert(name.to_owned(), read_vec2(bytes)?.to_array());
+        layout
+            .sockets
+            .insert(name.to_owned(), read_vec2(bytes)?.to_array());
     }
     Ok(layout)
 }

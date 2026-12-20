@@ -79,7 +79,11 @@ pub enum ClipError {
 /// Original top-left, Y-down canvas pixels. Socket positions and pivot are absolute
 /// canvas points, independent of atlas packing. The sprite size spans the full canvas.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "authoring", derive(serde::Serialize, serde::Deserialize), serde(default))]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct FrameLayout {
     pub source_size: [u32; 2],
     pub sprite_source_offset: [u32; 2],
@@ -104,12 +108,19 @@ impl FrameLayout {
     fn validate(&self) -> Result<(), ClipError> {
         let invalid = (0..2).any(|i| {
             let size = self.trimmed_size[i];
-            size == 0 || size > self.source_size[i]
+            size == 0
+                || size > self.source_size[i]
                 || self.sprite_source_offset[i] > self.source_size[i] - size
         });
-        if invalid || self.sockets.len() > 128
+        if invalid
+            || self.sockets.len() > 128
             || self.sockets.keys().any(|s| s.is_empty() || s.len() > 256)
-            || self.pivot.iter().chain(self.sockets.values()).flatten().any(|v| !v.is_finite())
+            || self
+                .pivot
+                .iter()
+                .chain(self.sockets.values())
+                .flatten()
+                .any(|v| !v.is_finite())
         {
             return Err(ClipError::InvalidLayout);
         }

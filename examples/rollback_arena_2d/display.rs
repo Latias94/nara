@@ -129,7 +129,13 @@ impl Canvas {
         self.line(wing_r, nose, 2.4, wire);
         self.line(tail, pt(22., 0.), 1.6, WHITE.with_alpha(0.45));
         if distance_world > 0.32 {
-            self.text(auth.x - 16., auth.y + 54., 1.35, GHOST.with_alpha(0.88), "TRUE");
+            self.text(
+                auth.x - 16.,
+                auth.y + 54.,
+                1.35,
+                GHOST.with_alpha(0.88),
+                "TRUE",
+            );
         }
     }
     fn rewind_snap(&mut self, from: Vec2, to: Vec2, age: f32, rewind_depth: u64) {
@@ -141,18 +147,23 @@ impl Canvas {
         let len = delta.length();
         // Bright amber/gold snap trail from mispredicted position to corrected ship.
         self.line(from, to, 7.2 * fade, GOLD.with_alpha(0.40 * fade));
-        self.line(
-            from,
-            to,
-            2.8 * fade,
-            Color::rgba(1.95, 1.25, 0.38, fade),
-        );
+        self.line(from, to, 2.8 * fade, Color::rgba(1.95, 1.25, 0.38, fade));
         if len > 12. {
             let dir = delta / len;
             let perp = Vec2::new(-dir.y, dir.x);
             let tip = to - dir * 10.;
-            self.line(tip, tip - dir * 10. + perp * 6., 2.6 * fade, GOLD.with_alpha(fade));
-            self.line(tip, tip - dir * 10. - perp * 6., 2.6 * fade, GOLD.with_alpha(fade));
+            self.line(
+                tip,
+                tip - dir * 10. + perp * 6.,
+                2.6 * fade,
+                GOLD.with_alpha(fade),
+            );
+            self.line(
+                tip,
+                tip - dir * 10. - perp * 6.,
+                2.6 * fade,
+                GOLD.with_alpha(fade),
+            );
         }
         // Pulsing target ring & crosshair at the mispredicted spot.
         self.arc(
@@ -165,7 +176,14 @@ impl Canvas {
         );
         for k in 0..6 {
             let start = k as f32 * TAU / 6. + age * 0.08;
-            self.arc(from, 13., start, TAU / 12., 2.2 * fade, GOLD.with_alpha(0.92 * fade));
+            self.arc(
+                from,
+                13.,
+                start,
+                TAU / 12.,
+                2.2 * fade,
+                GOLD.with_alpha(0.92 * fade),
+            );
         }
         self.line(
             from - Vec2::X * 7.,
@@ -487,11 +505,7 @@ impl Canvas {
             -258.,
             1.85,
             DIM,
-            &format!(
-                "CHECKPOINT {}/{}",
-                duel.reference().changed,
-                game.changed
-            ),
+            &format!("CHECKPOINT {}/{}", duel.reference().changed, game.changed),
         );
         self.text(
             188.,

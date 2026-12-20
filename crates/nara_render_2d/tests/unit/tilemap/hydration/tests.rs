@@ -285,17 +285,26 @@ fn orientation_plane_hydrates_all_boundary_cells_and_can_be_removed() {
         layer: 0,
         cells: vec![1; 8].into(),
     };
-    let plane = TileOrientations { words: vec![0x6475, 0x3210].into() };
+    let plane = TileOrientations {
+        words: vec![0x6475, 0x3210].into(),
+    };
     let mut map = Tilemap::new(source.tile_size);
     sync_grid(&mut map, &source, Some(&plane));
     for i in 0..8 {
         let (x, y) = source.cell_coordinates(i).unwrap();
         let cell = map.get_cell(TileCoord::new(x, y)).unwrap();
-        let rotation = if i < 4 { TileRotation::Ccw90 } else { TileRotation::None };
+        let rotation = if i < 4 {
+            TileRotation::Ccw90
+        } else {
+            TileRotation::None
+        };
         assert_eq!(cell.rotation, rotation);
         assert_eq!(cell.flip_x, if i < 4 { i & 2 == 0 } else { i & 1 != 0 });
         assert_eq!(cell.flip_y, if i < 4 { i & 1 != 0 } else { i & 2 != 0 });
     }
     sync_grid(&mut map, &source, None);
-    assert!(map.cells().all(|(_, cell)| !cell.flip_x && !cell.flip_y && cell.rotation == TileRotation::None));
+    assert!(
+        map.cells()
+            .all(|(_, cell)| !cell.flip_x && !cell.flip_y && cell.rotation == TileRotation::None)
+    );
 }

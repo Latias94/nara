@@ -926,7 +926,8 @@ impl MapScene {
         }
         let (grid, orientations) = layer.into_grid(self.id);
         let mut row = SceneEntity::new(self.derive_uuid(base_key)?, name);
-        row.set(&Transform2d::from_translation(offset)).map_err(ImportError::adapter)?;
+        row.set(&Transform2d::from_translation(offset))
+            .map_err(ImportError::adapter)?;
         row.set(&grid).map_err(ImportError::adapter)?;
         if !orientations.words.0.is_empty() {
             row.set(&orientations).map_err(ImportError::adapter)?;

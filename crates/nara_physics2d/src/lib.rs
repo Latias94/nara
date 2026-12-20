@@ -185,9 +185,8 @@ impl Plugin for Physics2dPlugin {
         #[cfg(feature = "scene-runtime")]
         let hydrate_grids = (
             hydrate_grids,
-            tilemap::hydrate_scene_tilemap_colliders.run_if(
-                resource_exists::<nara_asset::Assets<nara_asset::tilemap::TileSetAsset>>,
-            ),
+            tilemap::hydrate_scene_tilemap_colliders
+                .run_if(resource_exists::<nara_asset::Assets<nara_asset::tilemap::TileSetAsset>>),
         )
             .chain();
         app.init_resource::<Physics2dConfig>()?

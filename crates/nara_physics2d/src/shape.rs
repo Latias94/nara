@@ -70,10 +70,17 @@ pub fn resolve_authored_shape(
     transform: &Transform2d,
 ) -> Result<Collider2d, PhysicsError2d> {
     use ColliderShapeSource as Shape;
-    let shape = match source.scaled(transform.scale).map_err(|_| PhysicsError2d::InvalidCollider)? {
+    let shape = match source
+        .scaled(transform.scale)
+        .map_err(|_| PhysicsError2d::InvalidCollider)?
+    {
         Shape::Rect { half_extents } => Collider2d::Box { half_extents },
         Shape::Circle { radius } => Collider2d::circle(radius),
-        Shape::Capsule { half_height, radius, horizontal } => {
+        Shape::Capsule {
+            half_height,
+            radius,
+            horizontal,
+        } => {
             if horizontal {
                 Collider2d::capsule_x(half_height, radius)
             } else {
@@ -220,7 +227,10 @@ type AuthoredShapes<'w, 's> = nara_ecs::Query<
         Option<&'static Collider2d>,
         Option<&'static GeneratedShape>,
     ),
-    nara_ecs::Or<(nara_ecs::With<ColliderGeometrySource>, nara_ecs::With<GeneratedShape>)>,
+    nara_ecs::Or<(
+        nara_ecs::With<ColliderGeometrySource>,
+        nara_ecs::With<GeneratedShape>,
+    )>,
 >;
 
 /// Preserve code-owned colliders and bake visual scale only when geometry is authored.
@@ -234,14 +244,19 @@ pub(crate) fn hydrate_shapes(mut commands: nara_ecs::Commands, shapes: AuthoredS
             continue;
         }
         let Some(source) = source else {
-            commands.entity(entity).try_remove::<(GeneratedShape, Collider2d)>();
+            commands
+                .entity(entity)
+                .try_remove::<(GeneratedShape, Collider2d)>();
             continue;
         };
         if current.is_some() && !source.is_changed() {
             continue;
         }
-        if let Ok(shape) = resolve_authored_shape(&source.shape, &pose.copied().unwrap_or_default()) {
-            commands.entity(entity).try_insert((GeneratedShape(shape.clone()), shape));
+        if let Ok(shape) = resolve_authored_shape(&source.shape, &pose.copied().unwrap_or_default())
+        {
+            commands
+                .entity(entity)
+                .try_insert((GeneratedShape(shape.clone()), shape));
         }
     }
 }

@@ -276,7 +276,9 @@ fn explicit_ldtk_root_preserves_existing_id_and_flipped_cells() {
     assert_eq!(transform.scale.x, 1.0);
     assert_eq!(transform.translation.x, 16.0);
     let row = prepared.rows().next().unwrap();
-    let plane = row.get::<nara_scene::components::TileOrientations>().unwrap();
+    let plane = row
+        .get::<nara_scene::components::TileOrientations>()
+        .unwrap();
     assert_eq!(plane.get(1), (true, false, 0));
 }
 
@@ -1156,8 +1158,14 @@ fn tiled_eight_orientations_share_one_non_square_grid() {
     map["tilesets"][0]["tileheight"] = json!(3);
     map["tilesets"][0]["imageheight"] = json!(3);
     map["layers"][0]["data"] = json!([
-        7, 0x8000_0007u32, 0x4000_0007u32, 0xc000_0007u32,
-        0x2000_0007u32, 0xa000_0007u32, 0x6000_0007u32, 0xe000_0007u32
+        7,
+        0x8000_0007u32,
+        0x4000_0007u32,
+        0xc000_0007u32,
+        0x2000_0007u32,
+        0xa000_0007u32,
+        0x6000_0007u32,
+        0xe000_0007u32
     ]);
     let map = import_tiled_json(&serde_json::to_vec(&map).unwrap()).unwrap();
     let output = lower_tiled_scene(id, &map, &MapImportSemanticConfig::default()).unwrap();
@@ -1172,12 +1180,23 @@ fn tiled_eight_orientations_share_one_non_square_grid() {
     assert_eq!(grid.cells.0, [1; 8]);
     assert_eq!(grid.cell_coordinates(0), Some((0, -2)));
     assert_eq!(grid.cell_coordinates(7), Some((3, -1)));
-    let plane = row.get::<nara_scene::components::TileOrientations>().unwrap();
+    let plane = row
+        .get::<nara_scene::components::TileOrientations>()
+        .unwrap();
     assert_eq!(plane.words.0.len(), 2);
-    assert_eq!((0..8).map(|i| plane.get(i)).collect::<Vec<_>>(), [
-        (true, false, 1), (true, true, 1), (false, false, 1), (false, true, 1),
-        (false, false, 0), (true, false, 0), (false, true, 0), (true, true, 0),
-    ]);
+    assert_eq!(
+        (0..8).map(|i| plane.get(i)).collect::<Vec<_>>(),
+        [
+            (true, false, 1),
+            (true, true, 1),
+            (false, false, 1),
+            (false, true, 1),
+            (false, false, 0),
+            (true, false, 0),
+            (false, true, 0),
+            (true, true, 0),
+        ]
+    );
 }
 
 #[test]
@@ -1210,7 +1229,10 @@ fn aseprite_canvas_sockets_and_unicode_survive_cook_and_reverse_tags() {
     let bytes = pack.read_kind(id, NpakEntryKind::SpriteAnimation).unwrap();
     let set = SpriteAnimationSet::from_cooked(&bytes).unwrap();
     assert_eq!(set.encode_cooked().unwrap(), bytes);
-    assert_eq!(SpriteAnimationSet::from_ron(&set.to_ron().unwrap()).unwrap(), set);
+    assert_eq!(
+        SpriteAnimationSet::from_ron(&set.to_ron().unwrap()).unwrap(),
+        set
+    );
     let frames = set.get("待机").unwrap().frames();
     for (i, frame) in frames.iter().enumerate() {
         assert_eq!(frame, &set.get("攻撃").unwrap().frames()[1 - i]);

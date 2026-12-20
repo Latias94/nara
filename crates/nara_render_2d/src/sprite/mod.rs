@@ -89,10 +89,12 @@ impl Sprite {
         self.texture_region = Self::source_region(source);
     }
 
-    pub(crate) fn source_region(source: &nara_scene::components::SpriteSource) -> Option<TextureRegion> {
-        source.source_rect.map(|r| {
-            TextureRegion::new(Vec2::new(r.x, r.y), Vec2::new(r.z, r.w))
-        })
+    pub(crate) fn source_region(
+        source: &nara_scene::components::SpriteSource,
+    ) -> Option<TextureRegion> {
+        source
+            .source_rect
+            .map(|r| TextureRegion::new(Vec2::new(r.x, r.y), Vec2::new(r.z, r.w)))
     }
 
     /// Finishes the builder with a render-layer component for spawning the entity.
@@ -222,7 +224,13 @@ impl Sprite {
         };
         let [x, y] = layout.sprite_source_offset;
         let center = Vec2::new(x as f32, y as f32) + layout.extent() * 0.5;
-        layout.local_point(center, self.size, self.anchor.normalized, self.flip_x, self.flip_y)
+        layout.local_point(
+            center,
+            self.size,
+            self.anchor.normalized,
+            self.flip_x,
+            self.flip_y,
+        )
     }
 
     #[must_use]
@@ -237,7 +245,13 @@ impl Sprite {
     pub fn socket(&self, name: &str) -> Option<Vec2> {
         let layout = self.frame_layout.as_ref()?;
         let point = Vec2::from_array(*layout.sockets.get(name)?);
-        Some(layout.local_point(point, self.size, self.anchor.normalized, self.flip_x, self.flip_y))
+        Some(layout.local_point(
+            point,
+            self.size,
+            self.anchor.normalized,
+            self.flip_x,
+            self.flip_y,
+        ))
     }
 
     #[cfg(feature = "sprite-render")]

@@ -45,7 +45,10 @@ pub fn selected_tilemap(session: &EditorSession) -> Option<(EntityUuid, TilemapS
     let map = row.typed::<TilemapSource>().ok()??;
     map.validate().ok()?;
     // Paint only IDs. The separate orientation plane survives fills, erases and undo.
-    if let Some(plane) = row.typed::<nara_scene::components::TileOrientations>().ok()? {
+    if let Some(plane) = row
+        .typed::<nara_scene::components::TileOrientations>()
+        .ok()?
+    {
         plane.validate_for(&map).ok()?;
     }
     Some((*entity, map))

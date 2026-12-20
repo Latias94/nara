@@ -884,8 +884,7 @@ fn residents_never_walk_diagonally_across_water_or_bridge_piers() {
         world
             .resource_mut::<TideportSimulation>()
             .bridge
-            .target_closed =
-            (30.0..105.0).contains(&seconds) || (538.0..572.0).contains(&seconds);
+            .target_closed = (30.0..105.0).contains(&seconds) || (538.0..572.0).contains(&seconds);
         simulation::step_gameplay(
             &mut world,
             1.0 / STEPS_PER_SECOND as f32,
