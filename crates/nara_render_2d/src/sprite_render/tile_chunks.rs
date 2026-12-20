@@ -68,7 +68,7 @@ impl TileChunkCache {
             ]
             .map(f32::to_bits),
             textured: material.texture.is_some(),
-            atlas,
+            atlas: atlas.clone(),
         };
         let previous = self.maps.get(&entity);
         let same_geometry = previous.is_some_and(|cached| {
@@ -78,9 +78,14 @@ impl TileChunkCache {
             && same_geometry
             && cached.cell_revision == map.cell_revision()
         {
+            let mut state = map.mutation_log().snapshot();
+            if state.revisions().render_rev != state.revisions().edit_revision {
+                state.commit(crate::tilemap::TilemapConsumer::Render, 0);
+            }
             return Arc::clone(&cached.chunks);
         }
 
+        let mut scanned = 0;
         let entries = map
             .chunk_revisions()
             .map(|change| {
@@ -89,14 +94,18 @@ impl TileChunkCache {
                     Some(prior) if same_geometry && prior.data.change == change => {
                         Arc::clone(&prior.data)
                     }
-                    prior => Arc::new(TileChunkGeometry::build(
-                        change,
-                        map,
-                        affine,
-                        material,
-                        atlas,
-                        prior.map(|entry| &entry.data.geometry),
-                    )),
+                    prior => {
+                        let data = TileChunkGeometry::build(
+                            change,
+                            map,
+                            affine,
+                            material,
+                            atlas.as_ref(),
+                            prior.map(|entry| &entry.data.geometry),
+                        );
+                        scanned += data.cells.len() + data.invalid_tile_regions;
+                        Arc::new(data)
+                    }
                 };
                 (
                     change.coord,
@@ -112,6 +121,7 @@ impl TileChunkCache {
             ..TilemapChunks::default()
         };
         chunks.reindex();
+        map.mutation_log().snapshot().commit(crate::tilemap::TilemapConsumer::Render, scanned);
         let chunks = Arc::new(chunks);
         self.maps.insert(
             entity,
@@ -200,7 +210,7 @@ pub(super) struct TileChunk {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct TilePlayback {
     pub(super) atlas: TileAtlasLayout,
-    pub(super) animations: Arc<BTreeMap<u32, nara_render_data::TileAnimation>>,
+    pub(super) animations: Arc<nara_render_data::TileAnimationTable>,
     pub(super) elapsed_ms: u64,
 }
 
@@ -313,7 +323,7 @@ impl TileChunkGeometry {
         map: &Tilemap,
         affine: Affine2,
         material: &SpriteMaterial,
-        atlas: Option<TileAtlasLayout>,
+        atlas: Option<&TileAtlasLayout>,
         old_geometry: Option<&Arc<[SpriteInstance]>>,
     ) -> Self {
         let [local_x, local_y] = [

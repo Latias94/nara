@@ -14,6 +14,7 @@ const MAGIC: &[u8; 4] = b"NTLS";
 const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 68;
 const TILE_BYTES: usize = 5;
+const ANIMATIONS: u8 = 0x80;
 const SOLID: u8 = 1;
 const ONE_WAY: u8 = 2;
 
@@ -29,7 +30,10 @@ impl TileSetAsset {
     /// and 2 for mirror repeat. Each tile record is a flags byte (bit 0 solid, bit 1 one-way)
     /// followed by its `u32` collision group.
     ///
-    /// Terrain records follow tile records in ID order. Each has a `u16` default tile,
+    /// Bit 7 of the first tile announces an animation section after the tile records.
+    /// A u16 sequence count precedes each base ID and frame count (both u16), then
+    /// each frame's local tile ID (u16) and nonzero duration in milliseconds (u32).
+    /// Terrain records follow this optional section in ID order. Each has a `u16` default tile,
     /// `u8` name length, and UTF-8 name. Rules store terrain ID `u16`, priority `i16`,
     /// eight neighbor records (tag `u8`, terrain ID `u16`, zero for tags 0 through 3),
     /// candidate count `u16`, and pairs of `u16` tile indices and weights. Rules group
@@ -37,7 +41,8 @@ impl TileSetAsset {
     /// declaration order.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, TileSetAssetError> {
         let count = self.tiles.len();
-        validate_layout_and_count(self.layout, count)?;
+        validate_layout_and_count(&self.layout, count)?;
+        super::validate_tile_animations(&self.animations, count)?;
         self.validate_rule_data()?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HEADER_BYTES + count * TILE_BYTES + rules::wire_len(self))?;
@@ -68,6 +73,20 @@ impl TileSetAsset {
         for tile in &self.tiles {
             bytes.push((u8::from(tile.solid) * SOLID) | (u8::from(tile.one_way) * ONE_WAY));
             bytes.extend_from_slice(&tile.collision_group.to_le_bytes());
+        }
+        // Bit 7 on the first record announces a counted extension before terrain data.
+        // Static sets retain byte-for-byte NTLS v1 encoding.
+        if !self.animations.is_empty() {
+            bytes[HEADER_BYTES] |= ANIMATIONS;
+            bytes.extend_from_slice(&(self.animations.len() as u16).to_le_bytes());
+            for clip in &self.animations {
+                bytes.extend_from_slice(&clip.tile_id.to_le_bytes());
+                bytes.extend_from_slice(&(clip.frames.len() as u16).to_le_bytes());
+                for frame in &clip.frames {
+                    bytes.extend_from_slice(&frame.tile_id.to_le_bytes());
+                    bytes.extend_from_slice(&frame.duration_ms.to_le_bytes());
+                }
+            }
         }
         rules::write(self, &mut bytes)?;
         Ok(bytes)
@@ -100,7 +119,8 @@ impl TileSetAsset {
             })?,
         };
         let image = AssetId::try_from_uuid(Uuid::from_bytes(reader.array().map_err(truncated)?))?;
-        let layout = TileAtlasLayout {
+        let mut layout = TileAtlasLayout {
+            animations: Vec::new(),
             columns: reader.u32().map_err(truncated)?,
             rows: reader.u32().map_err(truncated)?,
             tile_size: Vec2::from_array(reader.floats().map_err(truncated)?),
@@ -108,18 +128,44 @@ impl TileSetAsset {
             spacing: Vec2::from_array(reader.floats().map_err(truncated)?),
         };
         let count = reader.u32().map_err(truncated)? as usize;
-        validate_layout_and_count(layout, count)?;
+        validate_layout_and_count(&layout, count)?;
         let terrain_count = usize::from(reader.u16().map_err(truncated)?);
         let rule_count = usize::from(reader.u16().map_err(truncated)?);
         super::rules::validate_rule_counts(terrain_count, rule_count)?;
         let tiles = reader
             .take(count * TILE_BYTES)
             .map_err(|_| TileSetAssetError::InvalidCooked("truncated tile records"))?;
+        if tiles.first().is_some_and(|flags| flags & ANIMATIONS != 0) {
+            let short = |_| TileSetAssetError::InvalidCooked("truncated animation");
+            let clips = usize::from(reader.u16().map_err(short)?);
+            if clips == 0 || clips > count {
+                return Err(TileSetAssetError::InvalidAnimation("invalid sequence count"));
+            }
+            let mut budget = super::MAX_TILESET_TILES;
+            for _ in 0..clips {
+                let tile_id = reader.u16().map_err(short)?;
+                let len = usize::from(reader.u16().map_err(short)?);
+                budget = budget
+                    .checked_sub(len)
+                    .ok_or(TileSetAssetError::InvalidAnimation("too many frames"))?;
+                reader.expect_remaining(len * 6).map_err(short)?;
+                let mut frames = Vec::with_capacity(len);
+                for _ in 0..len {
+                    frames.push(super::TileAnimationFrame {
+                        tile_id: reader.u16().map_err(short)?,
+                        duration_ms: reader.u32().map_err(short)?,
+                    });
+                }
+                layout.animations.push(super::TileAnimationSequence { tile_id, frames });
+            }
+            super::validate_tile_animations(&layout.animations, count)?;
+        }
         let rules = rules::Records::validate(reader.as_slice(), count, terrain_count, rule_count)?;
         let tile_records = tiles.as_chunks::<TILE_BYTES>().0;
         if tile_records
             .iter()
-            .any(|row| row[0] & !(SOLID | ONE_WAY) != 0)
+            .enumerate()
+            .any(|(i, row)| row[0] & !(SOLID | ONE_WAY | if i == 0 { ANIMATIONS } else { 0 }) != 0)
         {
             return Err(TileSetAssetError::InvalidCooked("unknown tile flags"));
         }

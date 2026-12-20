@@ -64,6 +64,12 @@ pub(super) fn queue_sprites(
     mut cameras: SpriteViews,
     extracted: Res<ExtractedSprites>,
 ) {
+    #[cfg(feature = "wgpu")]
+    {
+        queued.canvas_order.enabled = cameras.subtrees
+            .as_ref()
+            .is_some_and(|subtrees| subtrees.has_groups || !subtrees.copies.is_empty());
+    }
     let SpriteViews {
         views,
         layers,
@@ -72,8 +78,7 @@ pub(super) fn queue_sprites(
         scratch_usage,
         parallax,
         placements,
-        #[cfg(feature = "wgpu")]
-        subtrees,
+        ..
     } = &mut cameras;
     visible.clear();
     placements.clear();
@@ -91,12 +96,6 @@ pub(super) fn queue_sprites(
             }),
     );
     let has_parallax = !parallax.is_empty();
-    #[cfg(feature = "wgpu")]
-    {
-        queued.canvas_order.enabled = subtrees
-            .as_ref()
-            .is_some_and(|subtrees| subtrees.has_groups || !subtrees.copies.is_empty());
-    }
     queue_for_views(
         &mut queued,
         &mut stats,
@@ -131,6 +130,7 @@ fn queue_for_views(
     #[cfg(feature = "wgpu")]
     queued.canvas_order.first.clear();
     stats.invalid_texture_regions = 0;
+    stats.tile_animation = Default::default();
     for sprite in extracted.sprites_for_queue(!views.is_empty()) {
         if !sprite.texture_region.is_valid() {
             stats.invalid_texture_regions = stats.invalid_texture_regions.saturating_add(1);
@@ -226,7 +226,9 @@ fn queue_for_views(
                     continue;
                 }
                 for index in chunk.data.drawable_indices() {
-                    if let Some(item) = queue_tile_item(view, map, chunk, index, &material, pose) {
+                    if let Some(item) = queue_tile_item(
+                        view, map, chunk, index, &material, pose, &mut stats.tile_animation,
+                    ) {
                         queued.push(item);
                     }
                 }
@@ -279,8 +281,10 @@ fn queue_tile_item(
     index: usize,
     material: &ResolvedMaterial<'_>,
     placement: Option<ParallaxPlacement>,
+    stats: &mut crate::tilemap::TileAnimationStats,
 ) -> Option<QueuedSpriteItem> {
     let tile = map.tile_view(chunk, index);
+    stats.frame_eval_count += usize::from(tile.animated);
     let mapping = view.mapping;
     let world_center = placement.map_or(tile.instance.center, |pose| {
         pose.presented + tile.center_from_entity
@@ -318,6 +322,12 @@ fn queue_tile_item(
         && (!retain || !clip_quad_may_intersect(&instance, margin))
     {
         return None;
+    }
+    if tile.animated {
+        stats.animated_tiles += 1;
+        stats.dynamic_upload_bytes += crate::tilemap::TileAnimationStats::INSTANCE_BYTES;
+    } else {
+        stats.static_tiles += 1;
     }
     let world_sort_y = match (placement, tile.sort_y_from_entity) {
         (Some(pose), Some(offset)) => pose.presented.y + offset,

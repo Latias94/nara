@@ -757,6 +757,8 @@ impl SpriteBatches {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Resource)]
 pub struct SpriteRenderStats {
+    pub text_layout: super::Text2dLayoutStats,
+    pub tile_animation: crate::tilemap::TileAnimationStats,
     pub extracted_sprites: u32,
     pub extracted_tile_cells: u32,
     pub missing_tilesets: u32,

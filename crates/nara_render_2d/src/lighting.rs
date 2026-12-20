@@ -23,6 +23,9 @@ use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 
 use crate::camera::{CameraLayers2d, parallax};
 
+mod tilemap;
+pub use tilemap::TilemapOccluder2d;
+
 /// Point and spot lights share this budget in each view.
 /// Each 16x16 tile stores 32 mask words (32 MiB at WebGPU Core's 8192²).
 /// Two 16-lane Z groups write disjoint words with no workgroup storage.
@@ -578,6 +581,7 @@ struct LightingExtractor2d {
     points: Option<QueryState<SourceQuery<PointLight2d>>>,
     spots: Option<QueryState<SourceQuery<SpotLight2d>>>,
     blockers: Option<QueryState<SourceQuery<LightOccluder2d>>>,
+    tilemaps: Option<QueryState<SourceQuery<TilemapOccluder2d>>>,
     parallax: Option<QueryState<(), With<ParallaxLayer2d>>>,
 }
 
@@ -610,9 +614,20 @@ impl LightingExtractor2d {
         {
             Vec::new()
         } else {
-            capture_sources(&mut self.blockers, world, |entity, blocker, transform| {
+            let mut blockers = capture_sources(&mut self.blockers, world, |entity, blocker, transform| {
                 capture_occluder(blocker, world.get(entity), transform)
-            })
+            });
+            let groups = capture_sources(&mut self.tilemaps, world, |entity, cache, transform| {
+                Some(cache.capture(world.get::<crate::tilemap::Tilemap>(entity)?, transform))
+            });
+            for group in groups {
+                blockers.extend(group.value.into_iter().map(|value| LightSource {
+                    entity: group.entity,
+                    layers: group.layers,
+                    value,
+                }));
+            }
+            blockers
         };
         LightingSources {
             ambient,

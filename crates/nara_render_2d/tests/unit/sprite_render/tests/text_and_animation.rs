@@ -174,3 +174,74 @@ fn animated_cells_keep_chunk_and_queue_storage_while_uvs_advance() {
     assert_eq!(uvs, [0.25, 0.5, 0.25, 0.5]);
     assert_eq!(allocations, Some(0));
 }
+
+#[test]
+fn animation_upload_budget_tracks_only_dynamic_instances() {
+    for animated in [0, 10, 100] {
+        let mut app = sprite_app();
+        let image = nara_asset::allocate_anonymous_handle().unwrap();
+        insert_loaded_image(&mut app, image);
+        let set = nara_asset::allocate_anonymous_handle().unwrap();
+        let mut sets = Assets::<TileSet>::default();
+        let atlas = TileSet::from_image(image, TileAtlasLayout::grid(Vec2::ONE, 2, 1))
+            .with_tile_animation(0, [TileAnimationFrame { tile_id: 1, duration_ms: 60 }])
+            .unwrap();
+        sets.insert(set, atlas);
+        let world = app.world_mut().unwrap();
+        world.insert_resource(sets);
+        world.spawn(camera());
+        let mut map = Tilemap::new(Vec2::ONE).with_tileset(set);
+        for i in 0..100 {
+            let tile = TileIndex(u32::from(i >= animated));
+            map.set_cell(TileCoord::new(i as i32 % 10, i as i32 / 10), TileCell::new(tile));
+        }
+        world.spawn(map);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let stats = app.world().resource::<SpriteRenderStats>().tile_animation;
+        assert_eq!((stats.static_tiles, stats.animated_tiles), (100 - animated, animated));
+        assert_eq!(stats.frame_eval_count, animated);
+        assert_eq!(stats.dynamic_upload_bytes, 56 * animated);
+    }
+}
+
+#[test]
+fn moving_text_reuses_local_quads_and_invalidates_on_content_and_atlas_changes() {
+    use nara_render_data::FontAtlas2d;
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera());
+    let (mut fallback, image) = FontAtlas2d::bitmap_ascii().unwrap();
+    let fallback_image = fallback.image;
+    let metrics = fallback.glyphs[&'X'];
+    fallback.glyphs.insert('中', metrics);
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    world.resource_mut::<Assets<ImageAsset>>().insert(fallback.image, image);
+    world.resource_mut::<Assets<FontAtlas2d>>().insert(handle, fallback);
+    let entity = world.spawn(Text2d {
+        fallback_fonts: vec![handle],
+        ..Text2d::new("A中")
+    }).id();
+    let step = |app: &mut App| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let stats = app.world().resource::<SpriteRenderStats>().text_layout;
+        (stats.cache_hits, stats.cache_misses)
+    };
+    assert_eq!(step(&mut app), (0, 1));
+    let quads = app.world().resource::<ExtractedSprites>().as_slice();
+    assert_eq!(quads.len(), 2);
+    assert_ne!(quads[0].material.texture, quads[1].material.texture);
+    assert_eq!(quads[1].material.texture, Some(nara_asset::TextureRef::handle(fallback_image)));
+    for i in 1..=10 {
+        app.world_mut().unwrap().get_mut::<Transform2d>(entity).unwrap().translation.x = i as f32;
+        assert_eq!(step(&mut app), (1, 0));
+    }
+    app.world_mut().unwrap().get_mut::<Text2d>(entity).unwrap().text.push('B');
+    assert_eq!(step(&mut app), (0, 1));
+    app.world_mut().unwrap().get_mut::<Text2d>(entity).unwrap().max_width = Some(16.);
+    assert_eq!(step(&mut app), (0, 1));
+    app.world_mut().unwrap().resource_mut::<Assets<FontAtlas2d>>()
+        .get_mut(handle).unwrap().px_size *= 2.;
+    assert_eq!(step(&mut app), (0, 1));
+    app.world_mut().unwrap().get_mut::<Text2d>(entity).unwrap().font = Some(handle);
+    assert_eq!(step(&mut app), (0, 1));
+}

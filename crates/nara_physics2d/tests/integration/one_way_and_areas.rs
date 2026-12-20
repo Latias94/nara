@@ -1903,3 +1903,29 @@ fn externally_discarded_tilemap_colliders_are_reclaimed_before_rebuild() {
         assert!(current.iter().all(|child| committed.contains(child)));
     }
 }
+
+#[cfg(feature = "scene-runtime")]
+#[test]
+fn dynamic_wall_opens_on_fixed_step_and_keeps_the_other_chunk() {
+    use nara_asset::tilemap::{TileDefinition, TileRect, TilemapMutationLog};
+    use nara_physics2d::TilemapColliders2d;
+    let (mut app, map) = tilemap_app();
+    let log = TilemapMutationLog::new(Vec2::ONE);
+    for y in 0..64 {
+        log.record((32, y), TileDefinition { solid: true, ..Default::default() });
+    }
+    app.world_mut().unwrap().entity_mut(map).insert(log.clone());
+    let blocked = |app: &App| app.world().resource::<PhysicsWorld2d>()
+        .cast_ray(Vec2::new(29.5, 32.5), Vec2::X, 6., Default::default()).unwrap().is_some();
+    step(&mut app, 1);
+    assert!(blocked(&app));
+    let first = app.world().get::<TilemapColliders2d>(map).unwrap().entities()[0];
+    log.record((32, 32), TileDefinition::default());
+    step(&mut app, 1);
+    assert!(!blocked(&app));
+    assert_eq!(app.world().get::<TilemapColliders2d>(map).unwrap().entities()[0], first);
+    let r = log.revisions();
+    assert_eq!(r.physics_rev, r.edit_revision);
+    assert_eq!(r.physics.last_dirty_bounds, Some(TileRect::cell(32, 32)));
+    assert_eq!(r.physics.last_scanned_cells, 31);
+}

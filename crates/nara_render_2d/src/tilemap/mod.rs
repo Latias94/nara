@@ -27,10 +27,11 @@ pub use nara_asset::tilemap::{
     MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion,
     TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch, TileRuleCandidate,
     TileRuleNeighbors, TileSetAsset, TileSetAssetError, TileSetLoader, TileSetLoaderError,
-    TileTerrain, TileTerrainId,
+    TileTerrain, TileTerrainId, TileRect, TilemapMutationLog, TilemapDirtyRegion,
+    TilemapSyncRevisions, TilemapConsumer,
 };
 
-pub use nara_render_data::{TileAnimation, TileAnimationError, TileAnimationFrame};
+pub use nara_render_data::{TileAnimation, TileAnimationError, TileAnimationFrame, TileAnimationTable};
 
 /// Shared virtual-time playback for all tilemaps. Sub-millisecond fractions survive pauses.
 #[derive(Debug, Clone, nara_ecs::Resource)]
@@ -63,7 +64,7 @@ impl TileAnimationClock {
 }
 
 pub const DEFAULT_TILE_SIZE: Vec2 = Vec2::new(16.0, 16.0);
-pub const DEFAULT_CHUNK_SIZE: i32 = 32;
+pub const DEFAULT_CHUNK_SIZE: i32 = nara_asset::tilemap::SYNC_CHUNK_SIDE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -249,10 +250,33 @@ pub struct TileSet {
     tile_size: Vec2,
     material: TileSetMaterial,
     atlas: Option<TileAtlasLayout>,
-    pub(crate) animations: Arc<BTreeMap<u32, TileAnimation>>,
+    pub(crate) animations: Arc<TileAnimationTable>,
+}
+
+/// Per-view queue totals. CPU evaluation precedes fine culling. Only submitted
+/// animated quads contribute to the dynamic GPU upload budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TileAnimationStats {
+    pub static_tiles: usize,
+    pub animated_tiles: usize,
+    pub frame_eval_count: usize,
+    pub dynamic_upload_bytes: usize,
+}
+
+impl TileAnimationStats {
+    pub const INSTANCE_BYTES: usize = std::mem::size_of::<[f32; 14]>();
 }
 
 impl TileSet {
+    pub fn from_asset(
+        image: impl Into<nara_asset::TextureRef>,
+        asset: &TileSetAsset,
+    ) -> Result<Self, TileSetAssetError> {
+        let mut set = Self::from_image(image, asset.layout.geometry()).with_sampler(asset.sampler);
+        set.animations = Arc::new(nara_render_data::tile_animation_table(asset)?);
+        Ok(set)
+    }
+
     #[must_use]
     pub fn new(tile_size: Vec2) -> Self {
         Self {
@@ -306,7 +330,7 @@ impl TileSet {
     #[must_use]
     pub fn normalized_region(&self, tile: TileIndex) -> Option<TileAtlasRegion> {
         self.material.texture.as_ref()?;
-        self.atlas?.normalized_region(tile)
+        self.atlas.as_ref()?.normalized_region(tile)
     }
 
     #[must_use]
@@ -333,7 +357,7 @@ impl TileSet {
         frames: impl Into<Vec<TileAnimationFrame>>,
     ) -> Result<Self, TileAnimationError> {
         let clip = TileAnimation::new(frames)?;
-        if let Some(atlas) = self.atlas {
+        if let Some(atlas) = &self.atlas {
             for id in std::iter::once(base_tile_id).chain(clip.frames().iter().map(|f| f.tile_id)) {
                 if atlas.normalized_region(TileIndex(id)).is_none() {
                     return Err(TileAnimationError::OutsideAtlas(id));
@@ -345,8 +369,8 @@ impl TileSet {
     }
 
     #[must_use]
-    pub const fn atlas(&self) -> Option<TileAtlasLayout> {
-        self.atlas
+    pub fn atlas(&self) -> Option<TileAtlasLayout> {
+        self.atlas.clone()
     }
 }
 
@@ -389,6 +413,8 @@ pub struct Tilemap {
     terrain_rules: Option<Arc<TileRuleLookup<'static>>>,
     chunks: BTreeMap<TileChunkCoord, TileChunkState>,
     next_dirty_revision: u64,
+    mutations: TilemapMutationLog,
+    definitions: Arc<[TileDefinition]>,
     #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
     instance: Arc<()>,
 }
@@ -409,6 +435,8 @@ impl Clone for Tilemap {
             terrain_rules: self.terrain_rules.clone(),
             chunks: self.chunks.clone(),
             next_dirty_revision: self.next_dirty_revision,
+            mutations: self.mutations.fork(),
+            definitions: Arc::clone(&self.definitions),
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
             instance: Arc::new(()),
         }
@@ -424,6 +452,7 @@ impl PartialEq for Tilemap {
             && self.sort_key == other.sort_key
             && self.y_sort_anchor == other.y_sort_anchor
             && self.cells == other.cells
+            && self.definitions == other.definitions
             && self.terrains == other.terrains
             && self.terrain_seed == other.terrain_seed
             && self.terrain_rules == other.terrain_rules
@@ -461,6 +490,8 @@ impl Tilemap {
             terrain_rules: None,
             chunks: BTreeMap::new(),
             next_dirty_revision: 1,
+            mutations: TilemapMutationLog::new(tile_size),
+            definitions: Arc::default(),
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
             instance: Arc::new(()),
         }
@@ -558,6 +589,54 @@ impl Tilemap {
         self.tile_size.is_finite() && self.tile_size.cmpgt(Vec2::ZERO).all()
     }
 
+    /// Attach this shared component alongside a code-first map for fixed-step collision.
+    /// Hydrated maps install it automatically. Grid navigation consumes the same handle.
+    pub fn mutation_log(&self) -> &TilemapMutationLog {
+        &self.mutations
+    }
+
+    /// Spawn this bundle for code-first fixed-step collision with scene-runtime enabled.
+    pub fn into_synced_bundle(mut self, definitions: &[TileDefinition]) -> (Self, TilemapMutationLog) {
+        self.set_tile_definitions(definitions);
+        let log = self.mutations.clone();
+        (self, log)
+    }
+
+    pub fn sync_revisions(&self) -> TilemapSyncRevisions {
+        self.mutations.revisions()
+    }
+
+    pub fn edit_revision(&self) -> u64 {
+        self.sync_revisions().edit_revision
+    }
+
+    /// Bind collision metadata for code-first maps, or refresh after a tileset reload.
+    pub fn set_tile_definitions(&mut self, definitions: &[TileDefinition]) {
+        let mut state = self.mutations.snapshot();
+        let resized = state.tile_size() != self.tile_size;
+        if !resized && &*self.definitions == definitions {
+            return;
+        }
+        state.set_tile_size(self.tile_size);
+        for (&coord, cell) in &self.cells {
+            let id = cell.tile.raw() as usize;
+            let next = definitions.get(id).copied().unwrap_or_default();
+            if resized || self.definitions.get(id).copied().unwrap_or_default() != next {
+                state.record((coord.x, coord.y), next);
+            }
+        }
+        self.definitions = definitions.into();
+    }
+
+    pub fn edit_cells(&mut self, edits: impl IntoIterator<Item = (TileCoord, Option<TileCell>)>) {
+        for (coord, cell) in edits {
+            match cell {
+                Some(value) => self.set_cell(coord, value),
+                None => self.remove_cell(coord),
+            };
+        }
+    }
+
     /// Writes a manual tile, replacing terrain ownership and refreshing its neighbors.
     pub fn set_cell(&mut self, coord: TileCoord, cell: TileCell) -> Option<TileCell> {
         let previous = self.set_cell_value(coord, cell);
@@ -567,6 +646,11 @@ impl Tilemap {
 
     fn set_cell_value(&mut self, coord: TileCoord, cell: TileCell) -> Option<TileCell> {
         let previous = self.cells.insert(coord, cell);
+        if previous == Some(cell) {
+            return previous;
+        }
+        let tile = self.definitions.get(cell.tile.raw() as usize).copied().unwrap_or_default();
+        self.mutations.record((coord.x, coord.y), tile);
         let chunk = self.mark_dirty(coord.chunk());
         chunk.cell_count += usize::from(previous.is_none());
         previous
@@ -582,6 +666,7 @@ impl Tilemap {
     fn remove_cell_value(&mut self, coord: TileCoord) -> Option<TileCell> {
         let previous = self.cells.remove(&coord);
         if previous.is_some() {
+            self.mutations.record((coord.x, coord.y), TileDefinition::default());
             self.mark_dirty(coord.chunk()).cell_count -= 1;
         }
         previous

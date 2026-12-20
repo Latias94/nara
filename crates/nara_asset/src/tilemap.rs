@@ -6,7 +6,13 @@ use nara_core::{AssetId, UuidIdError, Vec2};
 
 use crate::image::SamplerDescriptor;
 
+#[cfg(feature = "runtime")]
+mod sync;
+#[cfg(feature = "runtime")]
+pub use sync::*;
+mod animation;
 mod cooked;
+pub use animation::{TileAnimationFrame, TileAnimationSequence, validate_tile_animations};
 mod rules;
 #[cfg(feature = "runtime")]
 mod runtime_loader;
@@ -43,7 +49,7 @@ impl TileIndex {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TileAtlasLayout {
     pub tile_size: Vec2,
@@ -51,6 +57,9 @@ pub struct TileAtlasLayout {
     pub rows: u32,
     pub margin: Vec2,
     pub spacing: Vec2,
+    /// Local atlas IDs. TileSet RON stores sequences at the document root.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub animations: Vec<TileAnimationSequence>,
 }
 
 impl TileAtlasLayout {
@@ -62,8 +71,21 @@ impl TileAtlasLayout {
             rows,
             margin: Vec2::ZERO,
             spacing: Vec2::ZERO,
+            animations: Vec::new(),
         };
         layout.is_valid().then_some(layout)
+    }
+
+    /// Geometry-only copy for static render caches, independent of animation metadata.
+    pub fn geometry(&self) -> Self {
+        Self {
+            tile_size: self.tile_size,
+            columns: self.columns,
+            rows: self.rows,
+            margin: self.margin,
+            spacing: self.spacing,
+            animations: Vec::new(),
+        }
     }
 
     /// Creates a grid with zero margin and spacing.
@@ -83,16 +105,17 @@ impl TileAtlasLayout {
     ///
     /// Panics if the resulting layout is invalid. Use [`Self::try_with_margin`] for fallible input.
     #[must_use]
-    pub fn with_margin(self, margin: Vec2) -> Self {
+    pub fn with_margin(&self, margin: Vec2) -> Self {
         self.try_with_margin(margin)
             .expect("tile atlas margin must be valid")
     }
 
     /// Sets the outer margin if the resulting layout is valid.
     #[must_use]
-    pub fn try_with_margin(mut self, margin: Vec2) -> Option<Self> {
-        self.margin = margin;
-        self.is_valid().then_some(self)
+    pub fn try_with_margin(&self, margin: Vec2) -> Option<Self> {
+        let mut layout = self.clone();
+        layout.margin = margin;
+        layout.is_valid().then_some(layout)
     }
 
     /// Sets the spacing between tiles.
@@ -101,20 +124,21 @@ impl TileAtlasLayout {
     ///
     /// Panics if the resulting layout is invalid. Use [`Self::try_with_spacing`] for fallible input.
     #[must_use]
-    pub fn with_spacing(self, spacing: Vec2) -> Self {
+    pub fn with_spacing(&self, spacing: Vec2) -> Self {
         self.try_with_spacing(spacing)
             .expect("tile atlas spacing must be valid")
     }
 
     /// Sets the spacing between tiles if the resulting layout is valid.
     #[must_use]
-    pub fn try_with_spacing(mut self, spacing: Vec2) -> Option<Self> {
-        self.spacing = spacing;
-        self.is_valid().then_some(self)
+    pub fn try_with_spacing(&self, spacing: Vec2) -> Option<Self> {
+        let mut layout = self.clone();
+        layout.spacing = spacing;
+        layout.is_valid().then_some(layout)
     }
 
     #[must_use]
-    pub fn atlas_size(self) -> Vec2 {
+    pub fn atlas_size(&self) -> Vec2 {
         Vec2::new(
             self.margin
                 .x
@@ -128,7 +152,7 @@ impl TileAtlasLayout {
     }
 
     #[must_use]
-    pub fn normalized_region(self, tile: TileIndex) -> Option<TileAtlasRegion> {
+    pub fn normalized_region(&self, tile: TileIndex) -> Option<TileAtlasRegion> {
         if !self.is_valid() {
             return None;
         }
@@ -152,7 +176,7 @@ impl TileAtlasLayout {
     }
 
     #[must_use]
-    pub fn is_valid(self) -> bool {
+    pub fn is_valid(&self) -> bool {
         let atlas_size = self.atlas_size();
         self.columns > 0
             && self.rows > 0
@@ -212,6 +236,8 @@ pub struct TileSetAsset {
 pub enum TileSetAssetError {
     #[error("tile atlas dimensions, margin, or spacing are invalid")]
     InvalidLayout,
+    #[error("invalid tile animation: {0}")]
+    InvalidAnimation(&'static str),
     #[error("tile set has {count} definitions, exceeding the {MAX_TILESET_TILES}-tile limit")]
     TooManyTiles { count: usize },
     #[error("tile set has {count} definitions for an atlas with {capacity} cells")]
@@ -241,7 +267,7 @@ pub enum TileSetAssetError {
 }
 
 fn validate_layout_and_count(
-    layout: TileAtlasLayout,
+    layout: &TileAtlasLayout,
     count: usize,
 ) -> Result<(), TileSetAssetError> {
     if !layout.is_valid() {

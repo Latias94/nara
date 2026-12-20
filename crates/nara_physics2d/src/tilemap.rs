@@ -4,7 +4,10 @@ use std::{
 };
 
 #[cfg(feature = "scene-runtime")]
-use nara_asset::{AssetSlotRevision, Assets, Handle, tilemap::TileSetAsset};
+use nara_asset::{
+    AssetSlotRevision, Assets, Handle,
+    tilemap::{TilemapConsumer, TilemapMutationLog, TileSetAsset},
+};
 use nara_core::Vec2;
 use nara_ecs::{
     Allow, Commands, Component, Disabled, Entity, EntityRef, Local, Or, Query, QueryState, Res,
@@ -28,6 +31,9 @@ use crate::{
     merge_solid_grid_rects, simulation::warn_rejection,
 };
 
+#[cfg(feature = "scene-runtime")]
+const CHUNK_SIDE: i32 = nara_asset::tilemap::SYNC_CHUNK_SIDE;
+#[cfg(not(feature = "scene-runtime"))]
 const CHUNK_SIDE: i32 = 32;
 
 mod checkpoint;
@@ -109,6 +115,13 @@ enum GridSource {
     Live(TilemapColliderGrid2d),
     #[cfg(feature = "scene-runtime")]
     Cooked(Handle<TileSetAsset>, AssetSlotRevision),
+    #[cfg(feature = "scene-runtime")]
+    Dynamic {
+        log: TilemapMutationLog,
+        revision: u64,
+        tile_size: Vec2,
+        layers: Arc<[TileCollider]>,
+    },
 }
 
 #[derive(Component, Clone, Copy)]
@@ -126,7 +139,7 @@ impl TilemapColliders2d {
             match &self.source {
                 GridSource::Live(grid) => Some(grid),
                 #[cfg(feature = "scene-runtime")]
-                GridSource::Cooked(..) => None,
+                GridSource::Cooked(..) | GridSource::Dynamic { .. } => None,
             },
         )
     }
@@ -257,11 +270,12 @@ type SceneGrids<'w, 's> = Query<
         Option<&'static EntityIdentity>,
         Option<Ref<'static, TilemapSource>>,
         Option<&'static TilemapAsset>,
+        Option<&'static TilemapMutationLog>,
         Option<&'static GlobalTransform2d>,
         Option<&'static mut TilemapColliders2d>,
     ),
     (
-        Or<(With<TilemapSource>, With<TilemapColliders2d>)>,
+        Or<(With<TilemapSource>, With<TilemapColliders2d>, With<TilemapMutationLog>)>,
         Without<TilemapColliderGrid2d>,
         Without<Disabled>,
     ),
@@ -276,7 +290,25 @@ pub(super) fn hydrate_scene_tilemap_colliders(
     colliders: Query<(), With<CompoundCollider2d>>,
 ) {
     let ppm = config.pixels_per_meter();
-    for (entity, identity, source, asset, global, mut built) in &mut maps {
+    for (entity, identity, source, asset, log, global, mut built) in &mut maps {
+        // A fixed tick can see a new source or asset before visual hydration.
+        // In that case keep the authored fixed-step path until the log catches up.
+        if let Some(log) = log.filter(|log| {
+            log.source().is_none_or(|stamp| {
+                source.as_ref().is_some_and(|source| {
+                    source.last_changed() == stamp.0
+                        && asset.and_then(|asset| asset.ready(source, &assets))
+                            == Some((stamp.1, &stamp.2))
+                })
+            })
+        }) {
+            sync_dynamic_colliders(
+                &mut commands, entity, EntityOrderKey::new(entity, identity), log,
+                global.and_then(tile_scale).unwrap_or(Vec2::ZERO), ppm,
+                built.as_deref_mut(), &colliders,
+            );
+            continue;
+        }
         let Some(source) = source else {
             if built.is_some() {
                 commands.entity(entity).try_remove::<TilemapColliders2d>();
@@ -341,6 +373,32 @@ pub(super) fn hydrate_scene_tilemap_colliders(
     }
 }
 
+fn spawn_chunk(
+    commands: &mut Commands,
+    entity: Entity,
+    order: EntityOrderKey,
+    index: usize,
+    built: TileCollider,
+    scale: Vec2,
+    pixels_per_meter: f32,
+) -> Entity {
+    let mut child = commands.spawn((
+        ChildOf(entity),
+        TilemapColliderOrder(order, index),
+        Transform2d::from_translation(built.position),
+        CollisionGroups2d::new(built.memberships, u32::MAX),
+        built.collider,
+    ));
+    if built.one_way {
+        child.insert(OneWayCollider2d {
+            normal: Vec2::Y * scale.y.signum(),
+            surface_tolerance: OneWayCollider2d::default().surface_tolerance
+                * pixels_per_meter,
+        });
+    }
+    child.id()
+}
+
 fn spawn_colliders(
     commands: &mut Commands,
     entity: Entity,
@@ -355,21 +413,7 @@ fn spawn_colliders(
             .into_iter()
             .enumerate()
             .map(|(index, built)| {
-                let mut child = commands.spawn((
-                    ChildOf(entity),
-                    TilemapColliderOrder(order, index),
-                    Transform2d::from_translation(built.position),
-                    CollisionGroups2d::new(built.memberships, u32::MAX),
-                    built.collider,
-                ));
-                if built.one_way {
-                    child.insert(OneWayCollider2d {
-                        normal: Vec2::Y * scale.y.signum(),
-                        surface_tolerance: OneWayCollider2d::default().surface_tolerance
-                            * pixels_per_meter,
-                    });
-                }
-                child.id()
+                spawn_chunk(commands, entity, order, index, built, scale, pixels_per_meter)
             })
             .collect(),
         Err(error) => {
@@ -405,7 +449,10 @@ struct ChunkLayer {
     one_way_row: Option<i32>,
 }
 
+#[derive(Clone, PartialEq)]
 struct TileCollider {
+    #[cfg(feature = "scene-runtime")]
+    layer: ChunkLayer,
     position: Vec2,
     memberships: u32,
     collider: CompoundCollider2d,
@@ -462,6 +509,8 @@ fn build_colliders(
                 return Err(PhysicsError2d::InvalidPose);
             }
             Ok(TileCollider {
+                #[cfg(feature = "scene-runtime")]
+                layer: chunk,
                 position,
                 memberships: chunk.memberships,
                 collider: CompoundCollider2d::new(parts)?,
@@ -469,4 +518,117 @@ fn build_colliders(
             })
         })
         .collect()
+}
+
+/// Preserve untouched children and their native handles. Retained checkpoints own
+/// whole entity arrays, so rebuilding while a checkpoint is live uses fresh IDs.
+#[cfg(feature = "scene-runtime")]
+#[allow(clippy::too_many_arguments)]
+fn sync_dynamic_colliders(
+    commands: &mut Commands,
+    entity: Entity,
+    order: EntityOrderKey,
+    log: &TilemapMutationLog,
+    scale: Vec2,
+    ppm: f32,
+    built: Option<&mut TilemapColliders2d>,
+    colliders: &Query<(), With<CompoundCollider2d>>,
+) {
+    let snapshot = log.snapshot();
+    let revision = snapshot.revisions().edit_revision;
+    let size = snapshot.tile_size();
+    let mut dirty = None;
+    if let Some(cache) = built.as_deref()
+        && let GridSource::Dynamic { log: old, revision: previous, tile_size, .. } = &cache.source
+        && old == log && *tile_size == size && scale == cache.scale && !cache.grid_changed
+        && cache.entities().iter().all(|&child| colliders.contains(child))
+    {
+        if *previous == revision {
+            return;
+        }
+        if *previous == snapshot.revisions().physics_rev {
+            dirty = snapshot.pending(TilemapConsumer::Physics).map(|r| r.chunks());
+        }
+    }
+    let mut scanned = 0;
+    let cells = snapshot.collision_chunks()
+        .filter(|(key, _)| dirty.is_none_or(|bounds| bounds.contains(*key)))
+        .flat_map(|(_, cells)| cells.iter())
+        .map(|(&(x, y), tile)| {
+            scanned += 1;
+            let mut collision = if tile.one_way {
+                TileCollision2d::ONE_WAY
+            } else {
+                TileCollision2d::SOLID
+            };
+            if tile.collision_group != 0 {
+                collision.memberships = tile.collision_group;
+            }
+            (x, y, collision)
+        });
+    let rebuilt = match build_colliders(size, cells, scale) {
+        Ok(chunks) => chunks,
+        Err(error) => {
+            warn_rejection(entity, "dynamic tilemap collider", error);
+            return;
+        }
+    };
+    drop(snapshot);
+    let mut layers = BTreeMap::new();
+    if let (Some(bounds), Some(cache)) = (dirty, built)
+        && let GridSource::Dynamic { layers: old, .. } = &cache.source
+    {
+        // A checkpoint leases all old IDs. In that case leave ownership with the
+        // discard hook, but reuse the untouched native shapes on new children.
+        let transfer = Arc::strong_count(&cache.entities) == 1;
+        for (index, (chunk, &child)) in old.iter().zip(cache.entities.iter()).enumerate() {
+            let key = chunk.layer;
+            if !bounds.contains((key.x, key.y)) {
+                layers.insert(key, (chunk.clone(), transfer.then_some((index, child))));
+            } else if transfer {
+                commands.entity(child).try_despawn();
+            }
+        }
+        if transfer {
+            cache.entities = Arc::default();
+        }
+    }
+    for chunk in rebuilt {
+        layers.insert(chunk.layer, (chunk, None));
+    }
+    let mut entities = Vec::with_capacity(layers.len());
+    let mut shapes = Vec::with_capacity(layers.len());
+    for (index, (chunk, previous)) in layers.into_values().enumerate() {
+        let child = if let Some((old_index, child)) = previous {
+            if index != old_index {
+                commands.entity(child).try_insert(TilemapColliderOrder(order, index));
+            }
+            child
+        } else {
+            spawn_chunk(commands, entity, order, index, chunk.clone(), scale, ppm)
+        };
+        entities.push(child);
+        shapes.push(chunk);
+    }
+    let source = GridSource::Dynamic {
+        log: log.clone(),
+        revision,
+        tile_size: size,
+        layers: shapes.into(),
+    };
+    commands.entity(entity).try_insert(TilemapColliders2d {
+        entities: entities.into(),
+        source,
+        scale,
+        grid_changed: false,
+    });
+    let log = log.clone();
+    commands.queue(move |world: &mut World| {
+        if world.get::<TilemapMutationLog>(entity) == Some(&log) {
+            let mut state = log.snapshot();
+            if state.revisions().edit_revision == revision {
+                state.commit(TilemapConsumer::Physics, scanned);
+            }
+        }
+    });
 }

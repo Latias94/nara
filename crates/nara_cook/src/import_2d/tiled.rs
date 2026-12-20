@@ -1,5 +1,7 @@
 use super::{Import2dError, Invalid, TilesetGrid, cells, dimensions, parse};
-use nara_asset::tilemap::TileSetAsset;
+use nara_asset::tilemap::{
+    TileAnimationFrame, TileAnimationSequence, TileSetAsset, validate_tile_animations,
+};
 use nara_core::AssetId;
 use serde::{Deserialize, de};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,11 +31,14 @@ pub struct TiledTilesetDef {
     pub name: String,
     pub image: Option<String>,
     pub grid: TilesetGrid,
+    pub animations: Vec<TileAnimationSequence>,
 }
 
 impl TiledTilesetDef {
     pub fn to_tileset_asset(&self, image_id: AssetId) -> Result<TileSetAsset, Import2dError> {
-        self.grid.asset(image_id)
+        let mut asset = self.grid.asset(image_id)?;
+        asset.animations.clone_from(&self.animations);
+        Ok(asset)
     }
 }
 
@@ -239,6 +244,20 @@ struct Tileset {
     margin: u32,
     #[serde(default)]
     spacing: u32,
+    #[serde(default)]
+    tiles: Vec<TileMetadata>,
+}
+
+#[derive(Deserialize)]
+struct TileMetadata {
+    id: u16,
+    animation: Option<Vec<TiledFrame>>,
+}
+
+#[derive(Deserialize)]
+struct TiledFrame {
+    tileid: u16,
+    duration: u32,
 }
 
 #[derive(Deserialize)]
@@ -436,7 +455,19 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
         if next_gid > 0x1000_0000 {
             return Err(Invalid("tileset GID range"));
         }
+        let animations: Vec<_> = t.tiles.into_iter().filter_map(|tile| {
+            Some(TileAnimationSequence {
+                tile_id: tile.id,
+                frames: tile.animation?.into_iter().map(|frame| TileAnimationFrame {
+                    tile_id: frame.tileid,
+                    duration_ms: frame.duration,
+                }).collect(),
+            })
+        }).collect();
+        validate_tile_animations(&animations, t.tilecount as usize)
+            .map_err(|_| Invalid("invalid Tiled tile animation"))?;
         tilesets.push(TiledTilesetDef {
+            animations,
             first_gid: t.firstgid,
             name: t.name,
             image: t.image,
