@@ -1,4 +1,5 @@
 //! CPU material snapshots, scalar atlas layout and surface uniform packing.
+use crate::{DetailLayer3d, SurfaceMapping3d};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::RenderImage2d;
 use nara_asset::{
@@ -11,22 +12,27 @@ use nara_asset::{
 };
 use nara_ecs::World;
 pub const MATERIAL_MAPS: usize = 15;
-// Source slot and RGBA channel for each logical range in the scalar atlas.
-pub const SCALAR_MAPS: [(usize, u32); 10] = [
-    (5, 0),
-    (6, 1),
-    (9, 3),
-    (10, 0),
-    (11, 1),
-    (12, 0),
-    (13, 0),
+const IMAGE_SLOTS: usize = MATERIAL_MAPS + 4;
+// Source slot and RGBA channel mask. Contiguous RGB/RG detail channels share one descriptor.
+pub const SCALAR_MAPS: [(usize, u32); 14] = [
+    (5, 1),
+    (6, 2),
+    (9, 8),
+    (10, 1),
+    (11, 0b0010),
+    (12, 1),
     (13, 1),
     (13, 2),
-    (14, 0),
+    (13, 4),
+    (14, 1),
+    (15, 0b111),
+    (16, 0b11),
+    (17, 1),
+    (18, 1),
 ];
 pub const SCALAR_COUNT: usize = SCALAR_MAPS.len();
 fn mip_extent([width, height]: [u32; 2], level: u32) -> [u32; 2] {
-    [(width >> level).max(1), (height >> level).max(1)]
+    [width, height].map(|size| size.checked_shr(level).unwrap_or(0).max(1))
 }
 
 #[repr(C)]
@@ -36,42 +42,38 @@ struct ScalarSource {
     height: u32,
     mip_count: u32,
     first_texel: u32,
-    address_u: u32,
-    address_v: u32,
+    // Filter modes (0..4), page packing (4..12), U/V addressing (12..16), anisotropy (16..21).
     filters: u32,
-    anisotropy: u32,
 }
 
 impl ScalarSource {
-    fn sources(
-        slots: &[SampledSlot; MATERIAL_MAPS],
-        layout: &ScalarLayout,
-    ) -> [Self; SCALAR_COUNT] {
+    fn sources(slots: &[SampledSlot; IMAGE_SLOTS], layout: &ScalarLayout) -> [Self; SCALAR_COUNT] {
         std::array::from_fn(|map| {
-            let (index, channel) = SCALAR_MAPS[map];
+            let (index, channels) = SCALAR_MAPS[map];
             let slot = &slots[index];
             let (width, height, mip_count) = slot.image.as_ref().map_or((1, 1, 0), |image| {
                 let extent = image.extent();
                 (extent.width, extent.height, image.mip_level_count())
             });
             let sampler = slot.sampler;
-            let address = |mode| match mode {
-                AddressMode::ClampToEdge => 0,
-                AddressMode::Repeat => 1,
-                AddressMode::MirrorRepeat => 2,
+            let address = |mode| -> u32 {
+                match mode {
+                    AddressMode::ClampToEdge => 0,
+                    AddressMode::Repeat => 1,
+                    AddressMode::MirrorRepeat => 2,
+                }
             };
             let (first_texel, packing) = layout.groups[map].map_or((0, 0), |group| {
                 let group = &layout.pages[group];
-                let component = (group.channels & ((1 << channel) - 1)).count_ones();
-                (group.first_word as u32, group.packing() | (component << 4))
+                let component =
+                    (group.channels & ((1 << channels.trailing_zeros()) - 1)).count_ones();
+                (group.first_word, group.packing() | (component << 4))
             });
             Self {
                 width,
                 height,
                 mip_count,
                 first_texel,
-                address_u: address(sampler.address_mode_u),
-                address_v: address(sampler.address_mode_v),
                 filters: u32::from(sampler.mag_filter == FilterMode::Linear)
                     | (u32::from(sampler.min_filter == FilterMode::Linear) << 1)
                     | (match sampler.mipmap_filter {
@@ -79,8 +81,10 @@ impl ScalarSource {
                         MipmapFilterMode::Linear => 1,
                         MipmapFilterMode::BaseOnly => 2,
                     } << 2)
-                    | packing,
-                anisotropy: u32::from(sampler.effective_anisotropy_clamp().get()),
+                    | packing
+                    | (address(sampler.address_mode_u) << 12)
+                    | (address(sampler.address_mode_v) << 14)
+                    | (u32::from(sampler.effective_anisotropy_clamp().get()) << 16),
             }
         })
     }
@@ -94,7 +98,7 @@ pub struct ScalarPage {
     mip_count: u32,
     pub channels: u32,
     wide: bool,
-    pub first_word: u64,
+    pub first_word: u32,
 }
 
 impl ScalarPage {
@@ -113,12 +117,36 @@ impl ScalarPage {
         (u32::from(self.wide) << 6) | (self.pixels_per_word() << 7) | (self.words_per_pixel() << 10)
     }
 
-    pub fn mips(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
-        (0..self.mip_count).map(|level| mip_extent(self.extent, level))
-    }
-
-    pub fn row_words(&self, width: u32) -> u32 {
-        width.div_ceil(self.pixels_per_word()) * self.words_per_pixel()
+    /// Visit each mip in shader parameter order, returning the exclusive end word.
+    /// Reject an unaddressable range before publishing an offset or dispatch extent.
+    pub fn visit_mips(&self, mut visit: impl FnMut([u32; 8])) -> Option<u32> {
+        let channels = (0..4)
+            .filter(|&channel| self.channels & (1 << channel) != 0)
+            .enumerate()
+            .map(|(lane, channel)| channel << (2 * lane))
+            .sum::<u32>();
+        let mut offset = self.first_word;
+        for level in 0..self.mip_count {
+            let [width, height] = mip_extent(self.extent, level);
+            let row_words = u64::from(width)
+                .div_ceil(u64::from(self.pixels_per_word()))
+                .checked_mul(u64::from(self.words_per_pixel()))?;
+            let words = row_words.checked_mul(u64::from(height))?;
+            let end = u64::from(offset).checked_add(words)?;
+            let next = u32::try_from(end).ok()?;
+            visit([
+                offset,
+                level,
+                width,
+                height,
+                u32::try_from(row_words).ok()?,
+                channels,
+                self.packing(),
+                0,
+            ]);
+            offset = next;
+        }
+        Some(offset)
     }
 }
 
@@ -129,9 +157,37 @@ pub struct ScalarLayout {
 }
 
 impl ScalarLayout {
-    pub fn new(slots: &[SampledSlot; MATERIAL_MAPS]) -> Self {
+    /// Physical R32 array extent and padded byte count within the device and u32 addressing limits.
+    pub fn atlas_size(&self, max_dimension: u32, max_layers: u32) -> Option<([u32; 3], u64)> {
+        let limit = u64::from(max_dimension);
+        if limit == 0 || self.words > u64::from(u32::MAX) {
+            return None;
+        }
+        // Two layers also keep the resource an array on OpenGL.
+        let layers = self.words.div_ceil(limit * limit).max(2);
+        let page = self.words.div_ceil(layers);
+        let mut width = page.isqrt().max(1);
+        if page.div_ceil(width) > limit {
+            width = limit;
+        }
+        let height = page.div_ceil(width).max(1);
+        let words = width.checked_mul(height)?.checked_mul(layers)?;
+        if words > u64::from(u32::MAX) || layers > u64::from(max_layers) {
+            return None;
+        }
+        Some((
+            [
+                u32::try_from(width).ok()?,
+                u32::try_from(height).ok()?,
+                u32::try_from(layers).ok()?,
+            ],
+            words.checked_mul(4)?,
+        ))
+    }
+
+    pub fn new(slots: &[SampledSlot; IMAGE_SLOTS]) -> Self {
         let mut pages: Vec<ScalarPage> = Vec::new();
-        let groups = SCALAR_MAPS.map(|(slot, channel)| {
+        let groups = SCALAR_MAPS.map(|(slot, channels)| {
             let image = slots[slot].image.as_ref()?;
             let hash = image.content_hash();
             let index = pages
@@ -152,21 +208,27 @@ impl ScalarLayout {
                     });
                     pages.len() - 1
                 });
-            pages[index].channels |= 1 << channel;
+            pages[index].channels |= channels;
             Some(index)
         });
-        let mut words = 0;
-        for page in &mut pages {
-            page.first_word = words;
-            words += page
-                .mips()
-                .map(|[w, h]| u64::from(page.row_words(w)) * u64::from(h))
-                .sum::<u64>();
-        }
-        Self {
-            groups,
-            pages,
-            words,
+        let words = pages.iter_mut().try_fold(0, |offset, page| {
+            page.first_word = offset;
+            page.visit_mips(|_| {})
+        });
+        // Propagate capacity failure to atlas_size before allocation or upload. Descriptors
+        // for an invalid layout must never alias a truncated address.
+        if let Some(words) = words {
+            Self {
+                groups,
+                pages,
+                words: u64::from(words),
+            }
+        } else {
+            Self {
+                groups: [None; SCALAR_COUNT],
+                pages: Vec::new(),
+                words: u64::MAX,
+            }
         }
     }
 }
@@ -174,6 +236,97 @@ const MATERIAL_UNLIT: u32 = 1 << 0;
 const BASE_COLOR_PREMULTIPLIED: u32 = 1 << 1;
 const USE_VERTEX_COLORS: u32 = 1 << 2;
 const STRAIGHT_BLEND_OUTPUT: u32 = 1 << 3;
+
+const PROCEDURAL_DETAIL: u32 = 1 << 4;
+const AUTHORED_DETAIL: u32 = 1 << 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+struct DetailParams {
+    uv_scale: [f32; 2],
+    mapping: u32,
+    sharpness: f32,
+    albedo_strength: f32,
+    normal_strength: f32,
+    roughness_strength: f32,
+    strength: f32,
+    maps: u32,
+    reserved: u32,
+}
+
+/// Resolved at extraction so inactive and missing maps can reuse the plain material slot.
+/// Image content identities also let different authoring references share one atlas.
+pub struct DetailSnapshot {
+    images: [Option<ImageAsset>; 4],
+    params: DetailParams,
+}
+
+impl DetailSnapshot {
+    pub fn capture(world: &World, layer: &DetailLayer3d) -> Option<Self> {
+        let layer = layer.active()?;
+        if layer.render_target_fields().next().is_some() {
+            return None;
+        }
+        let maps = [&layer.albedo, &layer.normal, &layer.roughness, &layer.mask];
+        let images = maps.map(|map| {
+            map.as_ref()
+                .and_then(|texture| texture.resolve(world))
+                .cloned()
+        });
+        if images[..3].iter().all(Option::is_none) || (layer.mask.is_some() && images[3].is_none())
+        {
+            return None;
+        }
+        let (mapping, sharpness) = match layer.mapping {
+            SurfaceMapping3d::Uv0 => (0, 0.0),
+            SurfaceMapping3d::Uv1 => (1, 0.0),
+            SurfaceMapping3d::WorldTriplanar { sharpness } => (2, sharpness),
+        };
+        let mut bits = 0;
+        for (index, image) in images.iter().enumerate() {
+            if image.is_some() {
+                bits |= 1 << index;
+            }
+        }
+        Some(Self {
+            images,
+            params: DetailParams {
+                uv_scale: layer.uv_scale.to_array(),
+                mapping,
+                sharpness,
+                albedo_strength: layer.albedo_strength,
+                normal_strength: layer.normal_strength,
+                roughness_strength: layer.roughness_strength,
+                strength: layer.strength,
+                maps: bits,
+                reserved: 0,
+            },
+        })
+    }
+
+    fn key(&self) -> ([Option<ImageContentHash>; 4], &[u8]) {
+        (
+            self.images
+                .each_ref()
+                .map(|image| image.as_ref().map(ImageAsset::content_hash)),
+            bytemuck::bytes_of(&self.params),
+        )
+    }
+}
+
+impl PartialEq for DetailSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for DetailSnapshot {}
+
+impl std::hash::Hash for DetailSnapshot {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
 
 /// Shared by every draw of the material. Texture slot order matches the WESL bind group.
 #[repr(C)]
@@ -191,11 +344,15 @@ pub struct SurfaceData {
     anisotropy_height: [f32; 4],
     uv_transform: [[[f32; 4]; 2]; MATERIAL_MAPS],
     layer_sources: [ScalarSource; SCALAR_COUNT],
+    detail: DetailParams,
 }
+
+const _: () = assert!(size_of::<SurfaceData>() == 960);
 
 #[derive(Default)]
 pub struct MaterialImages {
-    pub slots: [SampledSlot; MATERIAL_MAPS],
+    pub slots: [SampledSlot; IMAGE_SLOTS],
+    detail: DetailParams,
 }
 
 #[derive(Default)]
@@ -267,9 +424,25 @@ impl MaterialImages {
         changed
     }
 
+    pub fn set_detail(&mut self, snapshot: Option<&DetailSnapshot>) {
+        self.detail = snapshot.map_or(DetailParams::default(), |detail| detail.params);
+        for (index, slot) in self.slots[MATERIAL_MAPS..].iter_mut().enumerate() {
+            slot.image = snapshot.and_then(|detail| detail.images[index].clone());
+            slot.sampler = if slot.image.is_some() && index != 3 {
+                DetailLayer3d::TILE_SAMPLER
+            } else {
+                DetailLayer3d::MASK_SAMPLER
+            };
+        }
+    }
+
+    pub fn has_detail(&self) -> bool {
+        self.detail.maps != 0
+    }
+
     pub fn surface_data(&self, material: &Material3dDescriptor) -> SurfaceData {
         let mut flags = [0; 4];
-        for (index, slot) in self.slots.iter().enumerate() {
+        for (index, slot) in self.slots[..MATERIAL_MAPS].iter().enumerate() {
             let bit = 1 << index;
             if slot.uv1 {
                 flags[0] |= bit;
@@ -290,6 +463,13 @@ impl MaterialImages {
                 {
                     flags[2] |= bit << 16;
                 }
+            }
+        }
+        if self.has_detail() {
+            flags[3] |= AUTHORED_DETAIL;
+            if self.detail.mapping == 1 {
+                // Derive the detail normal tangent frame from UV1.
+                flags[1] |= 1 << 16;
             }
         }
         if material.shading_model == ShadingModel3d::Unlit {
@@ -351,6 +531,7 @@ impl MaterialImages {
                 material.height_scale,
                 material.subsurface_radius,
             ],
+            detail: self.detail,
             layer_sources: ScalarSource::sources(&self.slots, &ScalarLayout::new(&self.slots)),
             uv_transform: std::array::from_fn(|index| {
                 let transform = self.slots[index].transform;
@@ -389,17 +570,224 @@ pub fn uses_stock_transmission(material: &Material3dDescriptor) -> bool {
     material.shading_model == ShadingModel3d::Pbr && material.transmission_factor > 0.0
 }
 
+/// Write the procedural microstructure and base projection controls into unused
+/// affine row W components. Authored detail has its own parameters and flag.
+pub fn pack_surface(mut surface: SurfaceData, fields: [u32; 6]) -> SurfaceData {
+    const BASE_TRIPLANAR: u32 = 1 << 5;
+    if fields[0] != 0 {
+        surface.flags[3] |= PROCEDURAL_DETAIL;
+    }
+    if fields[4] != 0 {
+        surface.flags[3] |= BASE_TRIPLANAR;
+    }
+    for (row, bits) in surface.uv_transform.iter_mut().flatten().zip(fields) {
+        row[3] = f32::from_bits(bits);
+    }
+    surface
+}
+
 impl SurfaceData {
     /// Match fragment.wesl's perceptual roughness floor. The stock metallic-roughness
     /// texture multiplies the authored value by a normalized channel.
     pub fn transmission_lod_fraction(&self) -> f32 {
-        self.surface[1].clamp(0.045, 1.) * ((self.transmission[1] - 1.) * 2.).clamp(0., 1.)
+        // Bound the positive peaks of the band-limited height and masked roughness
+        // before scaling by IOR, in the same order as fragment.wesl and transmit_scene.
+        let mut roughness = self.surface[1].clamp(0.045, 1.0);
+        if self.flags[3] & PROCEDURAL_DETAIL != 0 {
+            roughness += self.uv_transform[1][0][3];
+        }
+        const DETAIL_ROUGHNESS: u32 = 1 << 2;
+        if self.flags[3] & AUTHORED_DETAIL != 0 && self.detail.maps & DETAIL_ROUGHNESS != 0 {
+            roughness += self.detail.strength * self.detail.roughness_strength;
+        }
+        roughness.min(1.0) * ((self.transmission[1] - 1.0) * 2.0).clamp(0.0, 1.0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pixel(rgba: [u8; 4]) -> ImageAsset {
+        ImageAsset::new(
+            nara_asset::image::ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            rgba.to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn thickness_selects_green_alone_and_beside_transmission_red() {
+        let mut images = MaterialImages::default();
+        let shared = pixel([51, 153, 0, 255]);
+        images.slots[10].image = Some(shared.clone());
+        for (thickness, shared_page) in [(pixel([0, 153, 0, 255]), false), (shared, true)] {
+            images.slots[11].image = Some(thickness);
+            let layout = ScalarLayout::new(&images.slots);
+            let sources = ScalarSource::sources(&images.slots, &layout);
+            assert_eq!(layout.pages.len(), if shared_page { 1 } else { 2 });
+            assert_eq!(layout.pages[0].channels, if shared_page { 3 } else { 1 });
+            assert_eq!(
+                layout.pages.last().unwrap().channels,
+                if shared_page { 3 } else { 2 }
+            );
+            for (map, channel) in [(3, 0), (4, 1)] {
+                let source = sources[map];
+                let page = &layout.pages[layout.groups[map].unwrap()];
+                let component = (source.filters >> 4) & 3;
+                page.visit_mips(|params| {
+                    assert_eq!(params[0], source.first_texel);
+                    assert_eq!((params[5] >> (2 * component)) & 3, channel);
+                })
+                .unwrap();
+            }
+            assert_eq!(
+                sources[3].first_texel == sources[4].first_texel,
+                shared_page
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_scalar_mips_reject_row_area_and_cumulative_overflow() {
+        let mut page = ScalarPage {
+            image: pixel([0; 4]).content_hash(),
+            slot: 15,
+            extent: [u32::MAX, 1],
+            mip_count: 1,
+            channels: 7,
+            wide: true,
+            first_word: 0,
+        };
+        assert_eq!(page.visit_mips(|_| panic!("row overflow")), None);
+        page.extent = [u32::MAX; 2];
+        assert_eq!(page.visit_mips(|_| panic!("area overflow")), None);
+        page.extent = [1, 1];
+        page.first_word = u32::MAX - 2;
+        assert_eq!(page.visit_mips(|_| {}), Some(u32::MAX));
+        page.mip_count = 2;
+        assert_eq!(page.visit_mips(|_| {}), None);
+    }
+
+    #[test]
+    fn transmission_mip_bound_includes_only_enabled_resident_roughness() {
+        let mut images = MaterialImages::default();
+        let descriptor = Material3dDescriptor {
+            roughness: 0.0,
+            ior: 1.25,
+            ..Default::default()
+        };
+        let procedural = crate::StandardMaterial3d {
+            detail_uv_scale: 4.0,
+            detail_roughness_strength: 0.25,
+            ..Default::default()
+        };
+        let bound = |images: &MaterialImages| {
+            pack_surface(images.surface_data(&descriptor), procedural.key())
+                .transmission_lod_fraction()
+        };
+        let world = World::new();
+        let mut layer = DetailLayer3d {
+            albedo: Some(TextureRef::inline(pixel([128; 4]))),
+            roughness: Some(TextureRef::product(
+                nara_asset::AssetProductRef::from_bytes([5; 32]).unwrap(),
+            )),
+            strength: 0.5,
+            ..Default::default()
+        };
+        images.set_detail(DetailSnapshot::capture(&world, &layer).as_ref());
+        assert_eq!(bound(&images), (0.045 + 0.25) * 0.5);
+        layer.roughness = Some(TextureRef::inline(pixel([255; 4])));
+        images.set_detail(DetailSnapshot::capture(&world, &layer).as_ref());
+        assert_eq!(bound(&images), (0.045 + 0.25 + 0.25) * 0.5);
+        layer.strength = 1.0;
+        layer.roughness_strength = 1.0;
+        images.set_detail(DetailSnapshot::capture(&world, &layer).as_ref());
+        assert_eq!(bound(&images), 0.5);
+    }
+
+    #[test]
+    fn authored_detail_shares_the_stock_stride_and_packs_only_active_channels() {
+        use nara_asset::image::ImageExtent;
+        let image = |value, color_space| {
+            TextureRef::inline(
+                ImageAsset::with_mips(
+                    ImageExtent::new(4, 4),
+                    ImageFormat::Rgba8,
+                    color_space,
+                    3,
+                    vec![value; 84],
+                )
+                .unwrap(),
+            )
+        };
+        let world = World::new();
+        let mut layer = DetailLayer3d {
+            albedo: Some(image(190, ImageColorSpace::Srgb)),
+            normal: Some(image(128, ImageColorSpace::Linear)),
+            roughness: Some(image(64, ImageColorSpace::Linear)),
+            mask: Some(image(255, ImageColorSpace::Linear)),
+            ..Default::default()
+        };
+        let mut images = MaterialImages::default();
+        let desc = Material3dDescriptor::default();
+        let plain = images.surface_data(&desc);
+        assert_eq!(plain.flags[3] & AUTHORED_DETAIL, 0);
+        assert_eq!(std::mem::offset_of!(SurfaceData, detail), 920);
+        images.set_detail(DetailSnapshot::capture(&world, &layer).as_ref());
+        let layout = ScalarLayout::new(&images.slots);
+        assert_eq!(
+            layout
+                .pages
+                .iter()
+                .map(|p| (p.first_word, p.channels, p.wide))
+                .collect::<Vec<_>>(),
+            [(0, 7, true), (42, 3, false), (53, 1, false), (60, 1, false)]
+        );
+        assert_eq!(layout.words, 67);
+        let surface = images.surface_data(&desc);
+        assert_ne!(surface.flags[3] & AUTHORED_DETAIL, 0);
+        assert_eq!(surface.detail.maps, 15);
+        assert_eq!(surface.layer_sources[10].first_texel, 0);
+        assert_eq!(surface.layer_sources[13].first_texel, 60);
+        layer.mask = layer.albedo.clone();
+        layer.normal_strength = 0.0;
+        images.set_detail(DetailSnapshot::capture(&world, &layer).as_ref());
+        assert_eq!(ScalarLayout::new(&images.slots).pages.len(), 2);
+        assert_eq!(images.surface_data(&desc).detail.maps, 13);
+        let missing =
+            TextureRef::product(nara_asset::AssetProductRef::from_bytes([8; 32]).unwrap());
+        for inactive in [
+            DetailLayer3d {
+                strength: 0.0,
+                ..layer.clone()
+            },
+            DetailLayer3d {
+                albedo_strength: 0.0,
+                roughness_strength: 0.0,
+                ..layer.clone()
+            },
+            DetailLayer3d {
+                mask: Some(missing.clone()),
+                ..layer.clone()
+            },
+            DetailLayer3d {
+                albedo: Some(missing),
+                mask: layer.mask,
+                ..Default::default()
+            },
+            DetailLayer3d::default(),
+        ] {
+            images.set_detail(DetailSnapshot::capture(&world, &inactive).as_ref());
+            assert!(ScalarLayout::new(&images.slots).pages.is_empty());
+            assert_eq!(
+                bytemuck::bytes_of(&plain),
+                bytemuck::bytes_of(&images.surface_data(&desc))
+            );
+        }
+    }
 
     #[test]
     fn tier2_requires_height_or_an_active_pbr_layer() {

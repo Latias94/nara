@@ -29,6 +29,7 @@ fn static_groups_batch_across_gaps_and_other_draws_keep_their_order() {
             mesh,
             host: None,
             surface: None,
+            detail: None,
             material: FrameMaterial::Stock,
             layer: DrawLayer::Opaque,
             double_sided: false,

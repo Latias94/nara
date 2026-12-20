@@ -406,6 +406,15 @@ fn custom_material(
         entries - 1
     )
     .unwrap();
+    if tier == MaterialLayoutTier::FullPbr {
+        // The custom quad is the only surface in this fixture with a coat texture.
+        shader.push_str(
+            "var stock_index = 0u;
+             for (var i = 0u; i < arrayLength(&surfaces); i++) {
+                 if surfaces[i].layer_sources[0].mip_count != 0u { stock_index = i; break; }
+             }",
+        );
+    }
     writeln!(
         shader,
         "    if input.uv0.y < 0.75 {{ let samples = array<f32, {stock_maps}>("
@@ -421,7 +430,7 @@ fn custom_material(
                     .unwrap();
                 writeln!(
                     shader,
-                    "scalar_lod(ScalarSource(1u, 1u, 1u, {layer}u, 0u, 0u, 0u, 1u), input.uv0, 0.0),"
+                    "scalar_lod(surfaces[stock_index].layer_sources[{layer}], input.uv0, 0.0),"
                 )
                 .unwrap();
             }

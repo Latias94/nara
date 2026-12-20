@@ -70,13 +70,45 @@ static MATERIAL_ENTRY_POINTS: LazyLock<Result<EntryPoints, String>> = LazyLock::
 #[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 #[repr(u8)]
 pub enum MaterialLayoutTier {
-    /// Lit, with all ten PBR maps including clearcoat and sheen.
+    /// Lit, with clearcoat, sheen, transmission, parallax and authored detail maps.
     #[default]
     FullPbr = 0,
     /// Lit, with base color, metallic-roughness, normal, occlusion, and emissive maps.
     LeanPbr = 1,
     /// Unlit, with the base color map and stock emissive factor.
     UnlitCustom = 2,
+}
+
+/// Unsupported inputs for the stock authored detail layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DetailLayerIssue {
+    UnsupportedTier(MaterialLayoutTier),
+    ScalarAtlasRenderTarget(&'static str),
+}
+
+impl DetailLayerIssue {
+    pub fn warning(self) -> nara_core::Diagnostic {
+        let (code, message) = match self {
+            Self::UnsupportedTier(tier) => (
+                "render3d.material.detail_requires_full_pbr",
+                format!(
+                    "DetailLayer3d requires FullPbr. Rendering {tier:?} without authored detail maps."
+                ),
+            ),
+            Self::ScalarAtlasRenderTarget(field) => (
+                "render3d.material.detail_render_target",
+                format!(
+                    "DetailLayer3d.{field} requires an image for the scalar atlas. A render target disables this layer."
+                ),
+            ),
+        };
+        nara_core::Diagnostic {
+            severity: nara_core::DiagnosticSeverity::Warning,
+            code: Some(code.into()),
+            message,
+            location: None,
+        }
+    }
 }
 
 impl MaterialLayoutTier {

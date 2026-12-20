@@ -5,8 +5,8 @@ import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SP
     emissive_image, emissive_sampler, metal_rough_image, metal_rough_sampler,
     normal_image, normal_sampler, occlusion_image, occlusion_sampler,
 };
-@if(PBR_FULL) import package::pbr::bindings::ScalarSource;
-@if(PBR_FULL) import package::pbr::layer_scalars::{sample_layer_scalar, parallax_depth};
+@if(PBR_FULL) import package::pbr::bindings::{AUTHORED_DETAIL, ScalarSource};
+@if(PBR_FULL) import package::pbr::layer_scalars::{detail_channel, sample_layer_scalar, parallax_depth};
 import package::pbr::hooks::SurfaceOverrideOutput;
 @if(MATERIAL_HOOKS) import package::pbr::hooks::{SurfaceOverrideInput, surface_override};
 import package::pbr::vertex::{Varyings};
@@ -219,6 +219,101 @@ fn coverage_value(value: f32, fallback: f32) -> f32 {
     return clamp(value, 0.0, 1.0);
 }
 
+@if(PBR_FULL)
+const DETAIL_ALBEDO = 1u;
+@if(PBR_FULL)
+const DETAIL_NORMAL = 2u;
+@if(PBR_FULL)
+const DETAIL_ROUGHNESS = 4u;
+@if(PBR_FULL)
+const DETAIL_MASK = 8u;
+
+@if(PBR_FULL)
+struct DetailedSurface {
+    color: vec3f,
+    normal: vec3f,
+    roughness: f32,
+}
+
+@if(PBR_FULL)
+fn authored_detail(input: Varyings, stock: SurfaceData, g: MaterialGradients, front: bool,
+    facing: vec3f, base: DetailedSurface) -> DetailedSurface {
+    let layer = stock.detail;
+    let second = layer.mapping == 1u;
+    let mesh = TextureCoordinates(select(input.uv.xy, input.uv.zw, second),
+        select(g.uv_dx.xy, g.uv_dx.zw, second), select(g.uv_dy.xy, g.uv_dy.zw, second),
+        g.lod_bias, g.lod_scale);
+    var mask = layer.strength;
+    if (layer.maps & DETAIL_MASK) != 0u {
+        mask *= sample_scalar_map(stock.detail_mask, mesh);
+    }
+    if mask <= 0.0 {
+        return base;
+    }
+
+    let scale = layer.uv_scale;
+    let projected = layer.mapping == 2u;
+    var weights = vec3f(1.0, 0.0, 0.0);
+    if projected {
+        weights = projection_weights(facing, layer.sharpness);
+    }
+    var albedo = vec3f(0.0);
+    var roughness = 0.0;
+    var slopes = vec3f(0.0);
+    var result = base;
+    for (var axis = 0u; axis < select(1u, 3u, projected); axis += 1u) {
+        var coord = TextureCoordinates(mesh.uv * scale, mesh.dx * scale, mesh.dy * scale,
+            g.lod_bias, g.lod_scale);
+        if projected {
+            let rows = UvRows(vec4f(scale.x, 0.0, 0.0, 0.0), vec4f(0.0, scale.y, 0.0, 0.0));
+            coord = projected_coordinates(input, g, rows, axis, 1.0);
+        }
+        let weight = weights[axis];
+        if (layer.maps & DETAIL_ALBEDO) != 0u {
+            albedo += weight * vec3f(sample_scalar_map(stock.detail_albedo, coord),
+                sample_scalar_map(detail_channel(stock.detail_albedo, 1u), coord),
+                sample_scalar_map(detail_channel(stock.detail_albedo, 2u), coord));
+        }
+        if (layer.maps & DETAIL_ROUGHNESS) != 0u {
+            roughness += weight * sample_scalar_map(stock.detail_roughness, coord);
+        }
+        if (layer.maps & DETAIL_NORMAL) != 0u {
+            let xy = 2.0 * vec2f(sample_scalar_map(stock.detail_normal, coord),
+                sample_scalar_map(detail_channel(stock.detail_normal, 1u), coord)) - 1.0;
+            let z = sqrt(max(0.0, 1.0 - dot(xy, xy)));
+            if projected {
+                var slope = vec3f(0.0);
+                slope[(axis + 1u) % 3u] = xy.x;
+                slope[(axis + 2u) % 3u] = xy.y;
+                slopes += slope * (weight / max(z, 0.1));
+            } else {
+                // Whiteout in the detail tangent frame. Slot 16 selects derivative tangents for UV1.
+                let frame = tangent_frame(input, stock, g, front, facing, 16u, coord);
+                // A collapsed derivative frame can have a valid tangent but zero handedness.
+                // Only an orthonormal frame (including mirrored charts) has transpose as inverse.
+                if dot(frame[0], frame[0]) > 0.5 && dot(frame[1], frame[1]) > 0.5
+                    && abs(determinant(frame)) > 0.5 {
+                    let mapped = transpose(frame) * base.normal;
+                    let amount = mask * layer.normal_strength;
+                    let blended = vec3f(mapped.xy + amount * xy, mapped.z * mix(1.0, z, amount));
+                    result.normal = unit(frame * blended, base.normal);
+                }
+            }
+        }
+    }
+    if (layer.maps & DETAIL_ALBEDO) != 0u {
+        result.color = base.color * mix(vec3f(1.0), 2.0 * albedo, mask * layer.albedo_strength);
+    }
+    if (layer.maps & DETAIL_ROUGHNESS) != 0u {
+        result.roughness = clamp(base.roughness + (2.0 * roughness - 1.0) * mask * layer.roughness_strength, 0.045, 1.0);
+    }
+    if projected && (layer.maps & DETAIL_NORMAL) != 0u {
+        let tangent = slopes - base.normal * dot(base.normal, slopes);
+        result.normal = unit(base.normal + tangent * (mask * layer.normal_strength), base.normal);
+    }
+    return result;
+}
+
 fn material_surface(input: Varyings, raw_uv: vec4f, stock: SurfaceData, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
     let geometric = geometric_normal(g);
     let facing = facing_normal(input, front, geometric);
@@ -257,6 +352,12 @@ fn material_surface(input: Varyings, raw_uv: vec4f, stock: SurfaceData, g: Mater
             let slope = gradient - normal * dot(normal, gradient);
             normal = unit(normal - slope * (fade * strengths.v.w / 3.0), normal);
         }
+    }
+    @if(PBR_FULL) if (stock.flags.w & AUTHORED_DETAIL) != 0u {
+        let detailed = authored_detail(input, stock, g, front, facing, DetailedSurface(base.rgb, normal, rough));
+        base = vec4f(detailed.color, base.a);
+        normal = detailed.normal;
+        rough = detailed.roughness;
     }
     @if(PBR_LIT) let occlusion = sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, stock, g, 3u)).r;
     @if(!PBR_LIT) let occlusion = 1.0;

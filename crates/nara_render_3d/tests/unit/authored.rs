@@ -239,6 +239,96 @@ fn settled_shared_and_unique_meshes_visit_only_the_changed_percent() {
 }
 
 #[test]
+fn detail_products_load_replace_and_stop_tracking_on_removal_and_remount() {
+    use crate::{DetailLayer3d, Mesh3d, Render3dPrepStats, TextureRef};
+    use nara_asset::{
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+        set_runtime_asset_source,
+    };
+
+    let products = [1, 2, 3, 4, 5].map(|id| AssetProductRef::from_bytes([id; 32]).unwrap());
+    let source = || {
+        let bytes = ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255; 4],
+        )
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
+        let inputs = products.map(|product| {
+            NpakInput::for_product(product, NpakEntryKind::Image, &bytes, NpakCompression::None)
+        });
+        let archive = NpakArchive::from_bytes(encode_npak(&inputs).unwrap()).unwrap();
+        RuntimeAssetSource::from_npak_archive(Arc::new(archive))
+    };
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        nara_asset::image::ImagePlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        Render3dCorePlugin,
+    ))
+    .unwrap();
+    app.set_asset_source(source()).unwrap();
+    let step = |app: &mut App| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        *app.world().resource::<Render3dPrepStats>()
+    };
+    let wait_for_images = |app: &mut App, layer: &DetailLayer3d| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while layer
+            .textures()
+            .any(|(_, map)| map.resolve(app.world()).is_none())
+        {
+            assert!(Instant::now() < deadline, "detail products did not load");
+            step(app);
+            std::thread::yield_now();
+        }
+    };
+    let [albedo, normal, roughness, mask, replacement] = products.map(TextureRef::product);
+    let mut layer = DetailLayer3d {
+        albedo: Some(albedo),
+        normal: Some(normal),
+        roughness: Some(roughness),
+        mask: Some(mask),
+        ..Default::default()
+    };
+    assert!(
+        layer
+            .textures()
+            .all(|(_, map)| map.resolve(app.world()).is_none())
+    );
+    let mesh = Mesh3d::from_mesh(crate::geometry::quad(nara_core::Vec2::ONE).unwrap());
+    let actor = app.world_mut().unwrap().spawn((mesh, layer.clone())).id();
+    assert_eq!(step(&mut app).authored_unique_products_requested, 4);
+    wait_for_images(&mut app, &layer);
+    assert!(replacement.resolve(app.world()).is_none());
+    layer = DetailLayer3d {
+        normal: Some(replacement),
+        ..Default::default()
+    };
+    app.world_mut()
+        .unwrap()
+        .entity_mut(actor)
+        .insert(layer.clone());
+    step(&mut app);
+    wait_for_images(&mut app, &layer);
+    set_runtime_asset_source(app.world_mut().unwrap(), source()).unwrap();
+    assert_eq!(step(&mut app).authored_unique_products_requested, 1);
+    wait_for_images(&mut app, &layer);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(actor)
+        .remove::<DetailLayer3d>();
+    assert_eq!(step(&mut app).authored_entities_visited, 1);
+    set_runtime_asset_source(app.world_mut().unwrap(), source()).unwrap();
+    assert_eq!(step(&mut app).authored_unique_products_requested, 0);
+}
+
+#[test]
 fn remount_and_hot_reload_refresh_only_live_product_bindings() {
     use crate::{LodGroup3d, LodLevel3d, LodState, Mesh3d, Render3dPrepStats};
     use nara_asset::{

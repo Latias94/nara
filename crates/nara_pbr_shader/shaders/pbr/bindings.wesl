@@ -98,10 +98,20 @@ struct ScalarSource {
     height: u32,
     mip_count: u32,
     first_texel: u32,
-    address_u: u32,
-    address_v: u32,
+    // Filter modes (0..4), page packing (4..12), U/V addressing (12..16), anisotropy (16..21).
     filters: u32,
-    anisotropy: u32,
+}
+
+struct DetailParams {
+    uv_scale: vec2f,
+    mapping: u32, // 0 = UV0, 1 = UV1, 2 = world triplanar
+    sharpness: f32,
+    albedo_strength: f32,
+    normal_strength: f32,
+    roughness_strength: f32,
+    strength: f32,
+    maps: u32, // Resolved albedo, normal, roughness and mask bits, in that order.
+    reserved: u32,
 }
 
 struct SurfaceData {
@@ -120,8 +130,14 @@ struct SurfaceData {
     anisotropy_height: vec4f,
     uv_transform: array<UvRows, 15>,
     layer_sources: array<ScalarSource, 10>,
+    detail_albedo: ScalarSource,
+    detail_normal: ScalarSource,
+    detail_roughness: ScalarSource,
+    detail_mask: ScalarSource,
+    detail: DetailParams,
 };
 
+const AUTHORED_DETAIL: u32 = 64u;
 const MATERIAL_UNLIT: u32 = 1u;
 const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
 const USE_VERTEX_COLORS: u32 = 4u;

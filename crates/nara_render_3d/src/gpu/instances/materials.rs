@@ -1,11 +1,13 @@
-use nara_pbr_shader::PsoAlphaMode;
+use nara_pbr_shader::{DetailLayerIssue, PsoAlphaMode};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
+use crate::DetailLayer3d;
 use nara_asset::{AssetSlotRevision, image::ImageAsset, model::Material3dAsset};
 use nara_ecs::World;
+use nara_render_data::surface_packing::DetailSnapshot;
 
 use crate::{
     Material3d, Material3dOptions, MaterialLayoutTier,
@@ -49,6 +51,7 @@ impl MaterialRoute {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct MaterialKey {
     surface: [u32; 6],
+    pub(super) detail: Option<Arc<DetailSnapshot>>,
     base: Option<usize>,
     shader: Option<ShaderKey>,
 }
@@ -63,6 +66,7 @@ struct ShaderKey {
 
 pub(super) struct MaterialInputs<'a> {
     surface: [u32; 6],
+    detail: Option<Arc<DetailSnapshot>>,
     base: Option<&'a Arc<Material3dAsset>>,
     shader: Option<&'a Material3d>,
 }
@@ -76,12 +80,28 @@ impl<'a> MaterialInputs<'a> {
             base,
             shader,
             surface: [0; 6],
+            detail: None,
         }
     }
 
-    pub(super) fn with_surface(mut self, controls: Option<&crate::StandardMaterial3d>) -> Self {
-        self.surface = controls.copied().unwrap_or_default().key();
-        self
+    pub(super) fn from_entity(
+        world: &World,
+        entity: super::EntityRef<'_>,
+        base: Option<&'a Arc<Material3dAsset>>,
+        shader: Option<&'a Material3d>,
+    ) -> Self {
+        let mut inputs = Self::new(base, shader);
+        inputs.surface = entity
+            .get::<crate::StandardMaterial3d>()
+            .copied()
+            .unwrap_or_default()
+            .key();
+        if shader.is_none_or(|shader| shader.options().tier == MaterialLayoutTier::FullPbr)
+            && let Some(layer) = entity.get::<DetailLayer3d>()
+        {
+            inputs.detail = DetailSnapshot::capture(world, layer).map(Arc::new);
+        }
+        inputs
     }
 
     fn base_key(&self) -> Option<usize> {
@@ -92,6 +112,7 @@ impl<'a> MaterialInputs<'a> {
         MaterialKey {
             base: self.base_key(),
             surface: self.surface,
+            detail: self.detail.clone(),
             shader: self.shader.map(|shader| ShaderKey {
                 generation: shader.material_gen(),
                 digest: shader.digest(),
@@ -122,6 +143,7 @@ pub(in crate::gpu) struct MaterialTable {
     pub(super) free: BTreeSet<usize>,
     default: Material3dAsset,
     images: Option<AssetSlotRevision>,
+    pub(super) reported: HashSet<DetailLayerIssue>,
 }
 
 impl Material {
@@ -154,6 +176,28 @@ impl Material {
 }
 
 impl MaterialTable {
+    pub(super) fn take_history(&mut self) -> Self {
+        Self {
+            reported: std::mem::take(&mut self.reported),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn report_detail(&mut self, layer: &DetailLayer3d, tier: MaterialLayoutTier) {
+        let Some(active) = layer.active() else { return };
+        let mut report = |issue: DetailLayerIssue| {
+            if self.reported.insert(issue) {
+                nara_app::diagnostics::emit_diagnostic_to_tracing(&issue.warning());
+            }
+        };
+        if tier != MaterialLayoutTier::FullPbr {
+            report(DetailLayerIssue::UnsupportedTier(tier));
+        }
+        for field in active.render_target_fields() {
+            report(DetailLayerIssue::ScalarAtlasRenderTarget(field));
+        }
+    }
+
     pub(in crate::gpu) fn get(&self, slot: usize) -> &Material {
         self.entries[slot].as_ref().expect("referenced material")
     }
@@ -174,7 +218,10 @@ impl MaterialTable {
         }
         let source = inputs.base.cloned();
         let descriptor = source.as_deref().unwrap_or(&self.default).descriptor();
-        let images = MaterialImages::capture(world, descriptor, inputs.shader.is_some());
+        let mut images = MaterialImages::capture(world, descriptor, inputs.shader.is_some());
+        if let Some(detail) = &key.detail {
+            images.set_detail(Some(detail));
+        }
         let surface =
             crate::material::surface::pack_surface(images.surface_data(descriptor), key.surface);
         let custom = inputs.shader.cloned().map(|mut material| {
@@ -182,7 +229,8 @@ impl MaterialTable {
             material
         });
         let material = Some(Material {
-            uses_tier2: nara_render_data::surface_packing::uses_tier2_layers(descriptor),
+            uses_tier2: images.has_detail()
+                || nara_render_data::surface_packing::uses_tier2_layers(descriptor),
             alpha: descriptor.alpha_mode.into(),
             double_sided: descriptor.double_sided,
             images,

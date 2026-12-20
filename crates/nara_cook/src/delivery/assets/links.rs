@@ -68,6 +68,7 @@ pub(super) struct ProductLinks {
     pub(super) model_material_overrides:
         BTreeMap<(AssetProductRef, AssetProductRef), AssetProductRef>,
     pub(super) model_colliders: BTreeMap<AssetProductRef, BTreeSet<AssetProductRef>>,
+    detail_uv_sets: Vec<(AssetProductRef, EntityUuid, AssetProductRef, usize)>,
     pub(super) mesh_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
     pub(super) material_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
 }
@@ -78,7 +79,11 @@ impl ProductLinks {
         owner: AssetProductRef,
         mesh: AssetProductRef,
         material: Option<AssetProductRef>,
+        detail_uv: Option<(EntityUuid, usize)>,
     ) {
+        if let Some((entity, set)) = detail_uv {
+            self.detail_uv_sets.push((owner, entity, mesh, set));
+        }
         #[cfg(feature = "3d")]
         self.pso.draws.insert((mesh, material));
         if let Some(material) = material {
@@ -198,6 +203,18 @@ impl ProductLinks {
                 for &(mesh, _) in primitives {
                     self.mesh_materials.entry((mesh, material)).or_insert(owner);
                 }
+            }
+        }
+        for (owner, entity, mesh, set) in self.detail_uv_sets {
+            check_stop(stop)?;
+            let provided = self
+                .mesh_uv_sets
+                .get(&mesh)
+                .ok_or_else(|| cooker.missing_product(mesh, Some(owner)))?;
+            if !provided[set] {
+                return Err(cooker.asset(owner.source_id())?.error(format!(
+                    "product {owner} mesh {mesh} lacks UV set {set} required by DetailLayer3d on {entity}"
+                )));
             }
         }
         for ((mesh, material), owner) in self.mesh_materials {

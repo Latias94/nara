@@ -24,6 +24,7 @@ pub mod cascade_fit;
 pub mod clusters;
 mod components2d;
 mod components3d;
+mod detail_layer;
 mod dirty_revision;
 pub mod geometry;
 mod gi3d;
@@ -94,6 +95,7 @@ pub use canvas_group_2d::{
     BackBufferCopy2d, BackBufferSprite2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
     SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
 };
+pub use detail_layer::{DetailLayer3d, StandardMaterial3d, SurfaceMapping3d};
 pub use dirty_revision::{DirtyRevisionStats, FullFallbackReason};
 pub use gi3d::{AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
 pub use gi3d::{GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d};
@@ -159,7 +161,10 @@ pub use visibility::{
 };
 pub use visibility_scene::{VisibilityScene3d, VisibilityScratch3d, VisibilityView3d};
 pub mod prelude {
-    pub use crate::{InkCreaseSettings3d, MeshBuilder3d, PainterlySettings3d, Pickable3d};
+    pub use crate::{
+        DetailLayer3d, InkCreaseSettings3d, MeshBuilder3d, PainterlySettings3d, Pickable3d,
+        SurfaceMapping3d,
+    };
     pub use nara_asset::AssetSlot;
     pub use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
 }
@@ -232,6 +237,7 @@ macro_rules! render_components {
             LightCookie3d,
             ReflectionCapture3d,
             MaterialInstanceData3d,
+            DetailLayer3d,
             NotShadowCaster,
             NotShadowReceiver,
             Unlit2d,
@@ -402,12 +408,14 @@ pub fn builtin_render_data_schemas()
 pub fn register_render_data_schemas(
     app: &mut nara_app::App,
 ) -> Result<(), Box<nara_scene::SceneError>> {
-    use nara_scene::register_builtin_scene_component;
+    use nara_scene::{components::SceneAssetLinks, register_builtin_scene_component};
 
     macro_rules! register {
         ($($component:ty,)*) => {{ $(register_builtin_scene_component::<$component>(app)?;)* }};
     }
     render_components!(register);
+    nara_scene::register_scene_dependency_kinds(app, DetailLayer3d::visit_asset_links)
+        .map_err(nara_scene::SceneError::from)?;
     nara_scene::register_scene_dependency_kinds(app, |settings: &ColorGradingSettings, visit| {
         for (field, product) in ["lut", "secondary_lut"]
             .into_iter()

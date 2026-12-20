@@ -243,6 +243,7 @@ struct DrawSource<'a> {
 #[derive(PartialEq)]
 struct Host {
     material: materials::MaterialKey,
+    detail_tier: crate::MaterialLayoutTier,
     route: MaterialRoute,
     lightmap: Option<DrawLightmap>,
     unresolved_lightmap: bool,
@@ -401,6 +402,7 @@ impl InstanceTable {
         Self {
             stamp: self.stamp,
             lods: self.lods.take_history(),
+            materials: self.materials.take_history(),
             ..Self::default()
         }
     }
@@ -443,6 +445,7 @@ impl InstanceTable {
                 stamp: Some(stamp),
                 lods,
                 capacity_error: result.err(),
+                materials: self.materials.take_history(),
                 ..Self::default()
             };
         } else {
@@ -585,7 +588,7 @@ impl InstanceTable {
         let shader = self
             .live_materials
             .resolve(world, entity.get::<Material3d>());
-        let material = MaterialInputs::new(base.as_ref(), shader).with_surface(entity.get());
+        let material = MaterialInputs::from_entity(world, entity, base.as_ref(), shader);
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
         let route = MaterialRoute::new(&material, self.last_good.get(&entity.id()).copied());
@@ -600,6 +603,9 @@ impl InstanceTable {
         (
             Host {
                 material: material.key(),
+                detail_tier: shader.map_or(crate::MaterialLayoutTier::FullPbr, |shader| {
+                    shader.options().tier
+                }),
                 route,
                 lightmap,
                 unresolved_lightmap,
@@ -699,6 +705,18 @@ impl InstanceTable {
         if self.live == self.order.len() {
             self.order.try_reserve(1).map_err(|_| CAPACITY)?;
         }
+        let previous_data = slot.map(|slot| self.data[slot]);
+        let data = if transform_changed {
+            DrawData::from_transform(transform, translation_low)
+        } else {
+            previous_data
+        };
+        let Some(mut data) = data else { return Ok(()) };
+        if host.material.detail.is_none()
+            && let Some(layer) = entity.get::<crate::DetailLayer3d>()
+        {
+            self.materials.report_detail(layer, host.detail_tier);
+        }
         let order = self.live;
         if let Some(slot) = slot
             && self.draws[slot].route == route
@@ -730,13 +748,6 @@ impl InstanceTable {
             return Ok(());
         }
 
-        let previous_data = slot.map(|slot| self.data[slot]);
-        let data = if transform_changed {
-            DrawData::from_transform(transform, translation_low)
-        } else {
-            previous_data
-        };
-        let Some(mut data) = data else { return Ok(()) };
         if let Some(previous) = previous_data {
             data.surface_index = previous.surface_index;
             data.lightmap_uv_rect = previous.lightmap_uv_rect;
@@ -864,8 +875,7 @@ impl InstanceTable {
                 let shader = self
                     .live_materials
                     .resolve(world, entity.get::<Material3d>());
-                let inputs =
-                    MaterialInputs::new(material.as_ref(), shader).with_surface(entity.get());
+                let inputs = MaterialInputs::from_entity(world, entity, material.as_ref(), shader);
                 draw.material = self.materials.acquire(world, inputs)?;
                 last_multi = draw.multi.map(|_| (draw.entity, draw.material));
             }

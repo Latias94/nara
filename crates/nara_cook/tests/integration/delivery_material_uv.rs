@@ -98,6 +98,99 @@ fn cook_checks_multimesh_lod_kinds_and_includes_lod_only_products() {
 }
 
 #[test]
+fn detail_image_kinds_and_uv_sets_belong_to_each_draw() {
+    use nara_render_data::{DetailLayer3d, SurfaceMapping3d};
+
+    let project = project();
+    let root = project.path();
+    let mut importers = default_importers().unwrap();
+    let mesh = primary(GEOMETRY);
+    let sibling = named(mesh, "no-uv");
+    let material = named(mesh, "shared");
+    let image = named(mesh, "image");
+    let bytes = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255; 4],
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    add_bundle(
+        root,
+        &mut importers,
+        "detail",
+        "1",
+        ImportedBundle::new(
+            mesh_product(mesh, true),
+            vec![
+                mesh_product(sibling, false),
+                material_product(material, Material3dDescriptor::default()),
+                ImportedProduct::new(image, NpakEntryKind::Image, bytes, vec![]),
+            ],
+        )
+        .unwrap(),
+    );
+    let draw = |id, mesh| {
+        let mut row = SceneEntity::new(entity(id), "Shared material");
+        row.set(&Mesh3d::product(mesh)).unwrap();
+        row.set(&StandardMaterial::product(material)).unwrap();
+        row
+    };
+    let check = |mesh, layer: &DetailLayer3d| {
+        let mut detailed = draw(0, mesh);
+        detailed.set(layer).unwrap();
+        write_rows(root, [detailed, draw(1, sibling)]);
+        cook(root, importers.clone())
+    };
+    let mut layer = DetailLayer3d {
+        albedo: Some(image.into()),
+        mapping: SurfaceMapping3d::Uv1,
+        ..Default::default()
+    };
+    let report = check(mesh, &layer).unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let bytes = archive
+        .read_product_kind(primary(SCENE), NpakEntryKind::Scene)
+        .unwrap();
+    assert!(
+        CookedScene::parse(&bytes)
+            .unwrap()
+            .asset_dependencies()
+            .contains(&image)
+    );
+    let missing = |layer: &DetailLayer3d, set| {
+        let error = check(sibling, layer).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "mesh {sibling} lacks UV set {set} required by DetailLayer3d"
+            )),
+            "{error}"
+        );
+    };
+    missing(&layer, 1);
+    layer.mapping = SurfaceMapping3d::Uv0;
+    missing(&layer, 0);
+    layer.mapping = SurfaceMapping3d::WorldTriplanar { sharpness: 4.0 };
+    check(sibling, &layer).unwrap();
+    layer.mask = Some(image.into());
+    missing(&layer, 0);
+    layer.strength = 0.0;
+    check(sibling, &layer).unwrap();
+    layer.strength = 1.0;
+    layer.mask = None;
+    layer.albedo = Some(mesh.into());
+    let error = check(mesh, &layer).unwrap_err();
+    assert!(
+        matches!(error.root_error(), DeliveryError::WrongProductKind {
+        owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Mesh,
+    } if *owner == primary(SCENE) && *reference == mesh),
+        "{error}"
+    );
+}
+
+#[test]
 fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
     let project = project();
     let root = project.path();
@@ -584,8 +677,12 @@ fn add_bundle(
 }
 
 fn write_scene(root: &Path, row: SceneEntity) {
+    write_rows(root, [row]);
+}
+
+fn write_rows(root: &Path, rows: impl IntoIterator<Item = SceneEntity>) {
     let mut document = SceneDocument::new(SCENE.parse().unwrap());
-    document.entities.push(row);
+    document.entities.extend(rows);
     let text = document
         .to_ron_with(&builtin_subsystem_schemas().unwrap())
         .unwrap();

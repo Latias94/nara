@@ -114,6 +114,8 @@ pub(super) struct StaticMeshes {
     lightmaps: bool,
     material: Column<StandardMaterial>,
     surface: Column<crate::StandardMaterial3d>,
+    detail: Column<crate::DetailLayer3d>,
+    detail_images: Option<AssetSlotRevision>,
     shader: Column<Material3d>,
     instance: Column<MaterialInstanceData3d>,
     layers: Column<RenderLayers>,
@@ -190,6 +192,9 @@ impl StaticMeshes {
         let now = world.read_change_tick();
         let edited = self.meshes.changed::<MeshAsset>(world, inspect)
             | self.materials.changed::<Material3dAsset>(world, inspect);
+        let revision = store_revision::<nara_asset::image::ImageAsset>(world);
+        let refresh_detail = inspect || self.detail_images != revision;
+        self.detail_images = revision;
         let origin = world.get_resource::<WorldOriginOffset3d>().copied();
         let lightmaps = has_lightmaps(world);
         for cached in cache.values_mut() {
@@ -202,6 +207,7 @@ impl StaticMeshes {
                 && self.origin == origin
                 && collect_changes(&mut self.material, world, since, now, cache)
                 && collect_changes(&mut self.surface, world, since, now, cache)
+                && collect_changes(&mut self.detail, world, since, now, cache)
                 && Self::collect_values(&mut self.instance, cache, world, |_, value, order| {
                     value.0.to_array().map(f32::to_bits) != table.appearances[table.order[order]].custom
                 }, since, now)
@@ -236,6 +242,8 @@ impl StaticMeshes {
             // when a removal and an insertion happen to cancel in the row count.
             if let Some(since) = since.filter(|_| {
                 !cached.dynamic
+                    // A newly resolved map can change the surface slot and stock PBR tier.
+                    && !(refresh_detail && first.contains::<crate::DetailLayer3d>())
                     && cached.offsets.first() == Some(&start)
                     && cached.entities == entities
             }) {
