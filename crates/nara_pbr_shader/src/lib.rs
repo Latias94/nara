@@ -2,6 +2,9 @@
 
 //! Stock and material base shaders are lowered and validated at build time.
 
+// The build script consumes the shared WESL root through Cargo links metadata.
+use nara_render_shaders as _;
+
 #[doc(hidden)]
 pub mod builtin {
     include!(concat!(env!("OUT_DIR"), "/builtins.rs"));

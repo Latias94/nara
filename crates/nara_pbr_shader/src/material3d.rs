@@ -16,7 +16,9 @@ use crate::builtin::{
     PBR_MATERIAL_UNLIT_RESERVED_NAMES,
 };
 use crate::builtin::{
-    PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_SCENE, PBR_MATERIAL_LEAN, PBR_MATERIAL_UNLIT,
+    PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_COVERAGE, PBR_MATERIAL_FULL_SCENE,
+    PBR_MATERIAL_FULL_SCENE_COVERAGE, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_COVERAGE,
+    PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_COVERAGE,
 };
 #[cfg(feature = "shader-reflect")]
 use nara_render_frame::shader::wgsl;
@@ -114,6 +116,10 @@ pub(crate) fn material_3d_bases_fingerprint() -> blake3::Hash {
         PBR_MATERIAL_FULL_SCENE(),
         PBR_MATERIAL_LEAN(),
         PBR_MATERIAL_UNLIT(),
+        PBR_MATERIAL_FULL_COVERAGE(),
+        PBR_MATERIAL_FULL_SCENE_COVERAGE(),
+        PBR_MATERIAL_LEAN_COVERAGE(),
+        PBR_MATERIAL_UNLIT_COVERAGE(),
     ] {
         fingerprint.update(blake3::hash(base.as_bytes()).as_bytes());
     }
@@ -141,8 +147,17 @@ impl Material3dOptions {
         self.uses_scene_color && self.tier == MaterialLayoutTier::FullPbr
     }
 
-    fn shader_base(self) -> &'static str {
-        if self.supports_transmission() {
+    fn shader_base(self, hooks: Material3dHooks) -> &'static str {
+        if hooks.shadow_coverage {
+            match self.tier {
+                MaterialLayoutTier::FullPbr if self.uses_scene_color => {
+                    PBR_MATERIAL_FULL_SCENE_COVERAGE()
+                }
+                MaterialLayoutTier::FullPbr => PBR_MATERIAL_FULL_COVERAGE(),
+                MaterialLayoutTier::LeanPbr => PBR_MATERIAL_LEAN_COVERAGE(),
+                MaterialLayoutTier::UnlitCustom => PBR_MATERIAL_UNLIT_COVERAGE(),
+            }
+        } else if self.supports_transmission() {
             PBR_MATERIAL_FULL_SCENE()
         } else {
             self.tier.shader_base()
@@ -155,6 +170,7 @@ impl Material3dOptions {
 pub struct Material3dHooks {
     pub vertex_displace: bool,
     pub surface_override: bool,
+    pub shadow_coverage: bool,
     pub direct_light_custom: bool,
     pub indirect_light_custom: bool,
     pub lighting_custom: bool,
@@ -166,6 +182,7 @@ impl Material3dHooks {
         match name {
             "vertex_displace" => self.vertex_displace = true,
             "surface_override" => self.surface_override = true,
+            "shadow_coverage" => self.shadow_coverage = true,
             "direct_light_custom" => self.direct_light_custom = true,
             "indirect_light_custom" => self.indirect_light_custom = true,
             "lighting_custom" => self.lighting_custom = true,
@@ -177,6 +194,7 @@ impl Material3dHooks {
         match hook {
             Hook::Vertex => self.vertex_displace,
             Hook::Surface => self.surface_override,
+            Hook::ShadowCoverage => self.shadow_coverage,
             Hook::DirectLight => self.direct_light_custom,
             Hook::IndirectLight => self.indirect_light_custom,
             Hook::Lighting => self.lighting_custom,
@@ -240,7 +258,7 @@ impl BuiltinMaterial3d {
     }
 }
 
-type ViewKey = (MaterialLayoutTier, bool, bool, bool, bool, bool);
+type ViewKey = (MaterialLayoutTier, bool, bool, bool, bool, bool, bool);
 include!(concat!(env!("OUT_DIR"), "/view_selector.rs"));
 
 #[test]
@@ -327,8 +345,9 @@ impl CompiledMaterial3d {
             self.options.supports_transmission(),
             self.hooks.direct_light_custom,
             self.hooks.indirect_light_custom,
+            self.hooks.shadow_coverage,
         ));
-        let suffix = &self.source[self.options.shader_base().len()..];
+        let suffix = &self.source[self.options.shader_base(self.hooks).len()..];
         [base, suffix].concat()
     }
 }
@@ -395,6 +414,11 @@ pub enum ShaderCompileError {
 /// and can read shared draw and surface buffers, stock material maps, and custom bindings.
 /// Finite alpha and cutoff values are clamped to `[0, 1]`. Non-finite values use alpha `0`
 /// and cutoff `1` in every pass.
+/// Optional `fn shadow_coverage(input: ShadowCoverageInput) -> f32` returns the final alpha
+/// against the stock cutoff for masked depth and shadow passes. It must reproduce the color
+/// pass cutout. Transmission-capable Full PBR shadows still evaluate the surface for metallic.
+/// UVs are raw mesh coordinates. `base_color_alpha` includes stock mapping, material and
+/// instance tint and enabled vertex colors. Resource access matches `surface_override`.
 /// `direct_light_custom` evaluates each contributing light in the lit tiers. Light kinds 0–3
 /// denote directional, point, spot, and area lights. Radiance includes attenuation and cookies.
 /// Shadow visibility is separate and stock contributions already include it. For an area light,
@@ -481,24 +505,36 @@ fn compile(
         })
     };
     let mut hooks = Material3dHooks::default();
+    for (declaration, name, _) in tokens::declarations(authored) {
+        if declaration == "fn" {
+            hooks.record(name);
+        }
+    }
+    let reserved = if hooks.shadow_coverage {
+        use crate::builtin::*;
+        match options.tier {
+            MaterialLayoutTier::FullPbr if options.uses_scene_color => {
+                PBR_MATERIAL_FULL_SCENE_COVERAGE_RESERVED_NAMES
+            }
+            MaterialLayoutTier::FullPbr => PBR_MATERIAL_FULL_COVERAGE_RESERVED_NAMES,
+            MaterialLayoutTier::LeanPbr => PBR_MATERIAL_LEAN_COVERAGE_RESERVED_NAMES,
+            MaterialLayoutTier::UnlitCustom => PBR_MATERIAL_UNLIT_COVERAGE_RESERVED_NAMES,
+        }
+    } else if options.supports_transmission() {
+        PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES
+    } else {
+        options.tier.reserved_names()
+    };
     for (declaration, name, offset) in tokens::declarations(authored) {
         if declaration == "override" {
             return Err(ShaderCompileError::Interface);
         }
         // Preserve the stock sampling name across the switch to explicit POM gradients.
-        let reserved = if options.supports_transmission() {
-            PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES
-        } else {
-            options.tier.reserved_names()
-        };
         if name == "textureSample" || reserved.binary_search(&name).is_ok() {
             return Err(ShaderCompileError::ReservedName {
                 name: name.to_owned(),
                 location: authored_location(offset),
             });
-        }
-        if declaration == "fn" {
-            hooks.record(name);
         }
     }
     if let Some((name, offset)) = tokens::specialization_identifier(authored) {
@@ -507,7 +543,7 @@ fn compile(
             location: authored_location(offset),
         });
     }
-    let base = options.shader_base();
+    let base = options.shader_base(hooks);
     let mut count =
         SourceByteCount::new(base.len() + authored.len() + MAX_MATERIAL_3D_SOURCE_BYTES);
     write_shader(
@@ -575,7 +611,7 @@ fn compile(
     if hooks == Material3dHooks::default() {
         return Err(ShaderCompileError::Invalid(
             "material must define at least one of vertex_displace, surface_override, \
-             direct_light_custom, indirect_light_custom, or lighting_custom"
+             shadow_coverage, direct_light_custom, indirect_light_custom, or lighting_custom"
                 .to_owned(),
         ));
     }
@@ -678,6 +714,10 @@ fn material_digest(source: &str, options: Material3dOptions, hooks: Material3dHo
         u8::from(hooks.direct_light_custom),
         u8::from(hooks.indirect_light_custom),
     ]);
+    // Keep the PSO identity of existing NM3S materials stable.
+    if hooks.shadow_coverage {
+        hasher.update(b"shadow_coverage");
+    }
     hasher.update(&options.vertex_bounds_padding.to_le_bytes());
     hasher.update(source.as_bytes());
     *hasher.finalize().as_bytes()
@@ -724,6 +764,7 @@ fn write_shader(
 enum Hook {
     Vertex,
     Surface,
+    ShadowCoverage,
     DirectLight,
     IndirectLight,
     Lighting,
@@ -731,9 +772,10 @@ enum Hook {
 
 #[cfg(feature = "shader-reflect")]
 impl Hook {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Vertex,
         Self::Surface,
+        Self::ShadowCoverage,
         Self::DirectLight,
         Self::IndirectLight,
         Self::Lighting,
@@ -743,6 +785,7 @@ impl Hook {
         match self {
             Self::Vertex => "vertex_displace",
             Self::Surface => "surface_override",
+            Self::ShadowCoverage => "shadow_coverage",
             Self::DirectLight => "direct_light_custom",
             Self::IndirectLight => "indirect_light_custom",
             Self::Lighting => "lighting_custom",
@@ -753,6 +796,7 @@ impl Hook {
         let (input_name, output_name) = match self {
             Self::Vertex => ("VertexDisplaceInput", "VertexDisplacement"),
             Self::Surface => ("SurfaceOverrideInput", "SurfaceOverrideOutput"),
+            Self::ShadowCoverage => ("ShadowCoverageInput", "f32"),
             Self::DirectLight => ("DirectLightingInput", "DirectLightingOutput"),
             Self::IndirectLight => ("IndirectLightingInput", "IndirectLightingOutput"),
             Self::Lighting => ("LightingCustomInput", "vec3f"),
@@ -767,6 +811,10 @@ impl Hook {
             && function.result.as_ref().is_some_and(|result| {
                 result.binding.is_none()
                     && match self {
+                        Self::ShadowCoverage => matches!(
+                            module.types[result.ty].inner,
+                            TypeInner::Scalar(Scalar::F32)
+                        ),
                         Self::Lighting => matches!(
                             module.types[result.ty].inner,
                             TypeInner::Vector {
@@ -810,7 +858,7 @@ impl Hook {
     const fn allows_binding(self, group: u32, binding: u32) -> bool {
         match self {
             Self::Vertex => matches!((group, binding), (1, 0 | 1 | 4..=6) | (3, 0 | 1 | 4..)),
-            Self::Surface => matches!(
+            Self::Surface | Self::ShadowCoverage => matches!(
                 (group, binding),
                 (0, 0) | (1, 0 | 3) | (2, _) | (3, 0 | 1 | 4..)
             ),

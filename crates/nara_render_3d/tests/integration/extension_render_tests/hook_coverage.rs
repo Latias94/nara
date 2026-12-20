@@ -12,6 +12,16 @@ use crate::common::capture_pixels;
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
+    check_mask_coverage(MaterialLayoutTier::UnlitCustom);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn shadow_coverage_matches_surface_override_in_lean_pbr() {
+    check_mask_coverage(MaterialLayoutTier::LeanPbr);
+}
+
+fn check_mask_coverage(tier: MaterialLayoutTier) {
     let gpu = request_gpu();
     let image = image_target(128, 128);
     let extent = image.extent();
@@ -63,11 +73,11 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
     let frustum =
         Frustum::from_clip_matrix(view.mapping_3d().unwrap().world_to_clip_matrix()).unwrap();
     assert!(!frustum.intersects_aabb(original_bounds));
-    let [padded, unpadded] = [2.0, 0.0].map(|vertex_bounds_padding| {
+    let material = |source: &str, vertex_bounds_padding| {
         let mut material = Material3d::from_wgsl_with_options(
-            COVERAGE_HOOKS,
+            source,
             Material3dOptions {
-                tier: MaterialLayoutTier::UnlitCustom,
+                tier,
                 vertex_bounds_padding,
                 ..Default::default()
             },
@@ -77,7 +87,10 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
             .set_storage_bytes(bytemuck::cast_slice(&[0.0f32, 0.0, 0.0, 0.5]).to_vec())
             .unwrap();
         material
-    });
+    };
+    let padded = material(COVERAGE_HOOKS, 2.0);
+    let unpadded = material(COVERAGE_HOOKS, 0.0);
+    let fast = material(&format!("{COVERAGE_HOOKS}{SHADOW_COVERAGE}"), 2.0);
     let casters = [(0.0, 0.0), (1.0, -0.125)].map(|(offset, displacement)| {
         world
             .spawn((
@@ -124,6 +137,18 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
         }
         let color = render(&world, &color_packet, "custom-hooks-color");
         let probe = render(&world, &probe_packet, "custom-hooks-depth-outline");
+        for caster in casters {
+            world.entity_mut(caster).insert(fast.clone());
+        }
+        let fast_color = render(&world, &color_packet, "custom-hooks-fast-color");
+        let fast_probe = render(&world, &probe_packet, "custom-hooks-fast-depth-outline");
+        for (i, (expected, actual)) in color.iter().zip(&fast_color).enumerate() {
+            assert_eq!(actual, expected, "{samples:?} lit shadow pixel {i}");
+            assert_eq!(
+                fast_probe[i], probe[i],
+                "{samples:?} depth/outline pixel {i}"
+            );
+        }
         for caster in casters {
             world.entity_mut(caster).insert(NotShadowCaster);
         }
@@ -231,19 +256,31 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
         input.world_normal, input.world_tangent);
 }
 
-fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+fn mask_alpha(uv: vec2f) -> f32 {
     var alpha = 0.25;
-    if input.uv0.x >= 0.625 {
+    if uv.x >= 0.625 {
         alpha = 0.75;
-    } else if input.uv0.x >= 0.375 {
+    } else if uv.x >= 0.375 {
         alpha = 0.5;
     }
+    return alpha;
+}
+
+fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+    let alpha = mask_alpha(input.uv0);
     return SurfaceOverrideOutput(vec4f(input.base_color.rgb, alpha), input.world_normal,
         input.metallic, input.roughness, input.ao, input.emissive, material_storage[0].w);
 }
 
 fn lighting_custom(input: LightingCustomInput) -> vec3f {
     return vec3f(0.0, 0.0, 1.0);
+}
+";
+
+const SHADOW_COVERAGE: &str = r"
+fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
+    // The full hook overrides the cutoff. Encode that same decision against the stock cutoff.
+    return select(0.0, input.alpha_cutoff, mask_alpha(input.uv0) >= material_storage[0].w);
 }
 ";
 

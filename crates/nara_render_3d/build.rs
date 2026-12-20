@@ -11,12 +11,13 @@ use std::fs;
 use wesl::{Feature, Features, pass::condcomp, syntax::TranslationUnit};
 
 #[cfg(feature = "wgpu")]
-const fn motion_features(per_sample: bool) -> [(&'static str, bool); 9] {
+const fn motion_features(per_sample: bool) -> [(&'static str, bool); 10] {
     [
         ("PBR_FULL", true),
         ("PBR_LIT", true),
         ("CUSTOM_MATERIAL", false),
         ("MATERIAL_HOOKS", false),
+        ("CUSTOM_SHADOW_COVERAGE", false),
         ("PBR_TRANSMISSION", false),
         ("VIEW_CLOUD_SHADOW", false),
         ("VIEW_WIND_FIELD", false),

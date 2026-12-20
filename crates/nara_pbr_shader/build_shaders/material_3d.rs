@@ -6,7 +6,10 @@ const HOOK_NAMES: &[&str] = &[
     "direct_light_custom",
     "indirect_light_custom",
     "lighting_custom",
+    "shadow_coverage",
 ];
+// Only coverage variants declare the final hook. Preserve the other Cook bases byte for byte.
+const BASE_HOOKS: &[&str] = HOOK_NAMES.split_at(HOOK_NAMES.len() - 1).0;
 const FULL: [bool; 2] = [true, true];
 const LEAN: [bool; 2] = [false, true];
 const UNLIT: [bool; 2] = [false, false];
@@ -25,7 +28,7 @@ const fn features(
     [custom, hooks]: [bool; 2],
     transmission: bool,
     [cloud, wind, cooked]: [bool; 3],
-) -> [(&'static str, bool); 10] {
+) -> [(&'static str, bool); 11] {
     [
         ("PBR_FULL", full),
         ("PBR_LIT", lit),
@@ -37,7 +40,13 @@ const fn features(
         ("COOK_MATERIAL_ABI", cooked),
         ("DIRECT_LIGHT_HOOK", hooks),
         ("INDIRECT_LIGHT_HOOK", hooks),
+        ("CUSTOM_SHADOW_COVERAGE", false),
     ]
+}
+
+const fn coverage(mut flags: [(&'static str, bool); 11]) -> [(&'static str, bool); 11] {
+    flags[10].1 = true;
+    flags
 }
 
 const fn lit_view(
@@ -46,7 +55,7 @@ const fn lit_view(
     transmission: bool,
     direct: bool,
     indirect: bool,
-) -> [(&'static str, bool); 10] {
+) -> [(&'static str, bool); 11] {
     let mut flags = features(tier, HOOKS, transmission, view);
     flags[8].1 = direct;
     flags[9].1 = indirect;
@@ -61,7 +70,13 @@ const fn mesh(
     BuiltinShader {
         name,
         entry: "pbr::mesh",
-        hooks: if features[3].1 { HOOK_NAMES } else { &[] },
+        hooks: if features[10].1 {
+            HOOK_NAMES
+        } else if features[3].1 {
+            BASE_HOOKS
+        } else {
+            &[]
+        },
         hook_metadata,
         features,
         capabilities: BuiltinCapabilities::Default,
@@ -118,6 +133,26 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
         ReservedNames,
     ),
     mesh(
+        "PBR_MATERIAL_FULL_COVERAGE",
+        &coverage(features(FULL, HOOKS, false, COOKED)),
+        ReservedNames,
+    ),
+    mesh(
+        "PBR_MATERIAL_FULL_SCENE_COVERAGE",
+        &coverage(features(FULL, HOOKS, true, COOKED)),
+        ReservedNames,
+    ),
+    mesh(
+        "PBR_MATERIAL_LEAN_COVERAGE",
+        &coverage(features(LEAN, HOOKS, false, COOKED)),
+        ReservedNames,
+    ),
+    mesh(
+        "PBR_MATERIAL_UNLIT_COVERAGE",
+        &coverage(features(UNLIT, HOOKS, false, COOKED)),
+        ReservedNames,
+    ),
+    mesh(
         "PBR_FALLBACK_FULL",
         &features(FULL, FALLBACK, false, sparse(true, false)),
         None,
@@ -157,6 +192,16 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
         &features(UNLIT, HOOKS, false, sparse(false, true)),
         None,
     ),
+    mesh(
+        "PBR_VIEW_UNLIT_COVERAGE",
+        &coverage(features(UNLIT, HOOKS, false, sparse(false, false))),
+        None,
+    ),
+    mesh(
+        "PBR_VIEW_UNLIT_WIND_COVERAGE",
+        &coverage(features(UNLIT, HOOKS, false, sparse(false, true))),
+        None,
+    ),
 ];
 
 macro_rules! lit_view_variants {
@@ -180,11 +225,31 @@ macro_rules! lit_view_variants {
                 None,
             ),
             mesh($name, &lit_view($tier, VIEW, TRANSMISSION, true, true), None),
+            mesh(
+                concat!($name, "_STOCK_LIGHTING_COVERAGE"),
+                &coverage(lit_view($tier, VIEW, TRANSMISSION, false, false)),
+                None,
+            ),
+            mesh(
+                concat!($name, "_DIRECT_LIGHT_COVERAGE"),
+                &coverage(lit_view($tier, VIEW, TRANSMISSION, true, false)),
+                None,
+            ),
+            mesh(
+                concat!($name, "_INDIRECT_LIGHT_COVERAGE"),
+                &coverage(lit_view($tier, VIEW, TRANSMISSION, false, true)),
+                None,
+            ),
+            mesh(
+                concat!($name, "_COVERAGE"),
+                &coverage(lit_view($tier, VIEW, TRANSMISSION, true, true)),
+                None,
+            ),
         ]
     }};
 }
 
-pub(super) const LIT_VIEW_VARIANTS: &[[BuiltinShader; 4]] = &[
+pub(super) const LIT_VIEW_VARIANTS: &[[BuiltinShader; 8]] = &[
     lit_view_variants!("PBR_VIEW_FULL", FULL, false, false),
     lit_view_variants!("PBR_VIEW_FULL_CLOUD", FULL, true, false),
     lit_view_variants!("PBR_VIEW_FULL_WIND", FULL, false, true),
@@ -233,12 +298,16 @@ pub(super) fn write_view_selector(
         let scene = flag("PBR_TRANSMISSION");
         let direct = flag("DIRECT_LIGHT_HOOK");
         let indirect = flag("INDIRECT_LIGHT_HOOK");
-        let key =
-            format!("MaterialLayoutTier::{tier}, {cloud}, {wind}, {scene}, {direct}, {indirect}");
+        let coverage = flag("CUSTOM_SHADOW_COVERAGE");
+        let key = format!(
+            "MaterialLayoutTier::{tier}, {cloud}, {wind}, {scene}, {direct}, {indirect}, {coverage}"
+        );
         let pattern = if !lit {
-            format!("MaterialLayoutTier::{tier}, _, {wind}, _, _, _")
+            format!("MaterialLayoutTier::{tier}, _, {wind}, _, _, _, {coverage}")
         } else if !full {
-            format!("MaterialLayoutTier::{tier}, {cloud}, {wind}, _, {direct}, {indirect}")
+            format!(
+                "MaterialLayoutTier::{tier}, {cloud}, {wind}, _, {direct}, {indirect}, {coverage}"
+            )
         } else {
             key.clone()
         };

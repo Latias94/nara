@@ -40,12 +40,31 @@ fn blossom_coverage(uv: vec2f, seed: f32) -> f32 {
         * (1.0 - smoothstep(0.72, 0.97, outline));
 }
 
-fn crown(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
-    let tree = input.instance_custom;
+fn crown_weights(tree: vec4f) -> vec4f {
     let shift = tree.y * (1.0 - view.globals.climate_weights.w);
     let phase = fract((view.globals.environment_scalars.x + shift) * 0.25) * 4.0;
     let d = abs(vec4f(phase) - vec4f(0.0, 1.0, 2.0, 3.0));
-    let w = 1.0 - smoothstep(vec4f(0.0), vec4f(1.0), min(d, 4.0 - d));
+    return 1.0 - smoothstep(vec4f(0.0), vec4f(1.0), min(d, 4.0 - d));
+}
+
+fn crown_alpha(uv0: vec2f, uv1: vec2f, tree: vec4f, base_alpha: f32, w: vec4f) -> f32 {
+    let evergreen = tree.z > 1.5;
+    let flower = (u32(uv1.y) & 4u) != 0u;
+    let cluster = floor(uv1.x) / 4096.0;
+    let density = select(1.0 - w.w - select(0.0, w.x * 0.84, tree.z < 0.5), 1.0, evergreen);
+    let coverage = select(density, w.x, flower);
+    let shape_alpha = select(base_alpha, blossom_coverage(uv0, cluster), flower);
+    return select(0.0, shape_alpha, coverage > cluster);
+}
+
+fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
+    if input.instance_custom.w <= 0.0 { return input.base_color_alpha; }
+    return crown_alpha(input.uv0, input.uv1, input.instance_custom, input.base_color_alpha, crown_weights(input.instance_custom));
+}
+
+fn crown(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+    let tree = input.instance_custom;
+    let w = crown_weights(tree);
     let evergreen = tree.z > 1.5;
     let flower = (u32(input.uv1.y) & 4u) != 0u;
     let gold = smoothstep(-0.14, 0.17, tree.y);
@@ -56,10 +75,7 @@ fn crown(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         tint = vec3f(0.35, 0.62, 0.08) * w.x + summer * w.y + maple * w.z;
     }
     let cluster = floor(input.uv1.x) / 4096.0;
-    let density = select(1.0 - w.w - select(0.0, w.x * 0.84, tree.z < 0.5), 1.0, evergreen);
-    let coverage = select(density, w.x, flower);
-    let shape_alpha = select(input.base_color.a, blossom_coverage(input.uv0, cluster), flower);
-    let alpha = select(0.0, shape_alpha, coverage > cluster);
+    let alpha = crown_alpha(input.uv0, input.uv1, tree, input.base_color.a, w);
     let pink = mix(vec3f(1.0, 0.28, 0.41), vec3f(1.0, 0.73, 0.77), cluster);
     let snow = smoothstep(0.16, 0.59, fract(input.uv1.y) * view.globals.surface_targets.x);
     let color = mix(select(input.base_color.rgb * tint, pink, flower), vec3f(0.84, 0.92, 1.0), snow);

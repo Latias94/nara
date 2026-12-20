@@ -30,13 +30,7 @@ const SCENE_COLOR: u8 = 1 << 3;
 const GENERATED_PARAMETERS: u8 = 1 << 4;
 const DIRECT_LIGHT: u8 = 1 << 5;
 const INDIRECT_LIGHT: u8 = 1 << 6;
-const KNOWN_FLAGS: u8 = VERTEX
-    | SURFACE
-    | LIGHTING
-    | SCENE_COLOR
-    | GENERATED_PARAMETERS
-    | DIRECT_LIGHT
-    | INDIRECT_LIGHT;
+const SHADOW_COVERAGE: u8 = 1 << 7;
 
 /// A compiled material shader product for headless Cook and runtime loading.
 #[derive(Clone, Debug)]
@@ -71,6 +65,7 @@ impl Material3dShaderAsset {
         let flags = [
             (shader.hooks.vertex_displace, VERTEX),
             (shader.hooks.surface_override, SURFACE),
+            (shader.hooks.shadow_coverage, SHADOW_COVERAGE),
             (shader.hooks.lighting_custom, LIGHTING),
             (shader.options.uses_scene_color, SCENE_COLOR),
             (shader.generated_parameters, GENERATED_PARAMETERS),
@@ -85,7 +80,7 @@ impl Material3dShaderAsset {
         writer
             .put_f32(shader.options.vertex_bounds_padding)
             .map_err(map_wire_err)?;
-        let base = shader.options.shader_base();
+        let base = shader.options.shader_base(shader.hooks);
         let source = shader
             .source
             .strip_prefix(base)
@@ -158,12 +153,10 @@ impl Material3dShaderAsset {
             _ => return Err(Error::Format),
         };
         let flags = input.byte()?;
-        if flags & !KNOWN_FLAGS != 0 {
-            return Err(Error::Format);
-        }
         let hooks = Material3dHooks {
             vertex_displace: flags & VERTEX != 0,
             surface_override: flags & SURFACE != 0,
+            shadow_coverage: flags & SHADOW_COVERAGE != 0,
             direct_light_custom: flags & DIRECT_LIGHT != 0,
             indirect_light_custom: flags & INDIRECT_LIGHT != 0,
             lighting_custom: flags & LIGHTING != 0,
@@ -190,7 +183,7 @@ impl Material3dShaderAsset {
             bindings.push(read_binding(&mut input)?);
         }
         let view = input.byte()?;
-        let base = options.shader_base();
+        let base = options.shader_base(hooks);
         if view & !(CLOUD | WIND | HISTORY) != 0
             || hooks == Material3dHooks::default()
             || (tier == MaterialLayoutTier::UnlitCustom

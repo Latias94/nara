@@ -371,14 +371,17 @@ impl PassPipeline {
         let hooks = material.hooks();
         matches!(self, Self::Mesh(..) | Self::SurfaceReplay(..))
             || hooks.vertex_displace
-            || hooks.surface_override
-                && match self {
-                    Self::Depth(key, ..) | Self::Motion(key, ..) | Self::Shadow(key) => {
-                        key.alpha == PsoAlphaMode::Mask
-                    }
-                    Self::Outline(key, ..) => key.alpha != PsoAlphaMode::Opaque,
-                    _ => false,
+            || match self {
+                Self::Depth(key, ..) | Self::Shadow(key) => {
+                    key.alpha == PsoAlphaMode::Mask
+                        && (hooks.surface_override || hooks.shadow_coverage)
                 }
+                Self::Motion(key, ..) => hooks.surface_override && key.alpha == PsoAlphaMode::Mask,
+                Self::Outline(key, ..) => {
+                    hooks.surface_override && key.alpha != PsoAlphaMode::Opaque
+                }
+                _ => false,
+            }
     }
 }
 

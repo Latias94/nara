@@ -22,6 +22,43 @@ use nara_pbr_shader::replay;
 
 #[test]
 #[cfg(feature = "shader-reflect")]
+fn shadow_coverage_alone_selects_custom_mask_pipelines() {
+    let coverage = Material3d::from_wgsl(
+        "fn shadow_coverage(input: ShadowCoverageInput) -> f32 { return input.base_color_alpha; }",
+    )
+    .unwrap();
+    let lighting = Material3d::from_wgsl(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
+    )
+    .unwrap();
+    let shader = coverage.shader();
+    let key = MaterialPipelineKey::custom(shader);
+    assert!(key.matches_custom(shader));
+    assert!(!key.matches_custom(lighting.shader()));
+    for alpha in [PsoAlphaMode::Opaque, PsoAlphaMode::Mask] {
+        let mesh = MeshPipeline {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            alpha,
+            dithered: false,
+            double_sided: true,
+            reflected: false,
+            indirect: false,
+            has_aux: false,
+        };
+        for pass in [
+            PassPipeline::Depth(mesh, MsaaSamples::Off, false),
+            PassPipeline::Shadow(mesh),
+        ] {
+            assert_eq!(pass.uses_hooks(shader), alpha == PsoAlphaMode::Mask);
+            assert!(!pass.uses_hooks(lighting.shader()));
+        }
+        assert!(!PassPipeline::Motion(mesh, MsaaSamples::Off, false).uses_hooks(shader));
+        assert!(!PassPipeline::Outline(mesh, MsaaSamples::Off, false).uses_hooks(shader));
+    }
+}
+
+#[test]
+#[cfg(feature = "shader-reflect")]
 fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
     let material = Material3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",

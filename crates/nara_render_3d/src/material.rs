@@ -44,7 +44,7 @@ const PARAMETERS_BINDING: u32 = 0;
 const STORAGE_BINDING: u32 = 1;
 static NEXT_MATERIAL_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// Versioned vertex displacement, surface, and lighting hooks for a `Mesh3d`.
+/// Versioned vertex displacement, surface, coverage, and lighting hooks for a `Mesh3d`.
 /// Attach alongside `StandardMaterial` to supply the stock surface inputs.
 #[derive(Debug, Clone, Component)]
 pub struct Material3d {
@@ -56,8 +56,8 @@ pub struct Material3d {
 }
 
 impl Material3d {
-    /// Compiles WGSL containing a vertex, surface, direct light, indirect light, or final lighting
-    /// hook. The default tier is [`MaterialLayoutTier::FullPbr`].
+    /// Compiles WGSL containing vertex, surface, shadow coverage, or lighting hooks.
+    /// The default tier is [`MaterialLayoutTier::FullPbr`].
     #[cfg(feature = "shader-reflect")]
     pub fn from_wgsl(source: &str) -> Result<Self, ShaderCompileError> {
         Self::from_wgsl_with_options(source, Material3dOptions::default())

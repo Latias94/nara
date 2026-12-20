@@ -54,6 +54,25 @@ struct SurfaceOverrideInput {
     instance_color: vec4f,
 };
 
+@if(CUSTOM_SHADOW_COVERAGE)
+struct ShadowCoverageInput {
+    world_position: vec3f,
+    uv0: vec2f,
+    uv1: vec2f,
+    vertex_color: vec4f,
+    base_color_alpha: f32,
+    alpha_cutoff: f32,
+    front_facing: bool,
+    time_seconds: f32,
+    instance_custom: vec4f,
+    instance_color: vec4f,
+};
+
+@if(CUSTOM_SHADOW_COVERAGE)
+fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
+    return input.base_color_alpha;
+}
+
 struct SurfaceOverrideOutput {
     base_color: vec4f,
     world_normal: vec3f,

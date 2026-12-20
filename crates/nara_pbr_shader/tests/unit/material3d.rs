@@ -39,6 +39,148 @@ fn material(source: &str) -> Result<CompiledMaterial3d, ShaderCompileError> {
     compile_material_3d(source, None, Material3dOptions::default())
 }
 
+const COVERAGE: &str = "
+fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
+    return input.base_color_alpha * input.instance_custom.x * view.globals.climate_weights.x;
+}
+";
+
+fn reachable_functions<'a>(
+    module: &'a Module,
+    entry: &'a naga::EntryPoint,
+) -> std::collections::HashSet<&'a str> {
+    let mut calls = std::collections::HashSet::new();
+    let mut pending = vec![&entry.function];
+    while let Some(caller) = pending.pop() {
+        visit_statements(&caller.body, &mut |statement, _| {
+            if let Statement::Call { function, .. } = statement {
+                let callee = &module.functions[*function];
+                if calls.insert(callee.name.as_deref().unwrap()) {
+                    pending.push(callee);
+                }
+            }
+        });
+    }
+    calls
+}
+
+#[test]
+fn shadow_coverage_round_trips_and_skips_surface_maps_only_in_mask_passes() {
+    use MaterialLayoutTier::*;
+    for tier in [FullPbr, LeanPbr, UnlitCustom] {
+        for uses_scene_color in [false, true] {
+            let options = Material3dOptions {
+                tier,
+                uses_scene_color,
+                ..Default::default()
+            };
+            let baseline = compile_material_3d(SURFACE, None, options).unwrap();
+            let shader =
+                compile_material_3d(&format!("{SURFACE}{COVERAGE}"), None, options).unwrap();
+            assert!(!baseline.hooks().shadow_coverage);
+            assert!(shader.hooks().shadow_coverage);
+            assert_ne!(shader.digest(), baseline.digest());
+            assert_eq!(shader.resource_layout(), baseline.resource_layout());
+            let bytes = Material3dShaderAsset::from_compiled(shader.clone())
+                .encode_cooked()
+                .unwrap();
+            let loaded = Material3dShaderAsset::from_cooked(&bytes).unwrap();
+            assert_eq!(loaded.compiled().hooks(), shader.hooks());
+            assert_eq!(loaded.compiled().digest(), shader.digest());
+            for source in [
+                shader.source().to_owned(),
+                loaded.compiled().gpu_source(false),
+                shader.gpu_source(true),
+            ] {
+                let module = parse_wgsl(&source).unwrap();
+                let info = validate_wgsl(&module, &source).unwrap();
+                for name in [
+                    "fs_shadow_mask",
+                    "fs_depth_mask",
+                    "fs_depth_mask_lod",
+                    "fs_mask",
+                ] {
+                    let (index, entry) = module
+                        .entry_points
+                        .iter()
+                        .enumerate()
+                        .find(|(_, e)| e.name == name)
+                        .unwrap();
+                    let fast = name != "fs_mask"
+                        && !(name == "fs_shadow_mask" && options.supports_transmission());
+                    let calls = reachable_functions(&module, entry);
+                    assert_eq!(calls.contains("shadow_coverage"), fast, "{tier:?} {name}");
+                    assert_eq!(calls.contains("material_surface"), !fast);
+                    assert_eq!(calls.contains("surface_override"), !fast);
+                    if fast {
+                        let mut slots = Vec::new();
+                        for (handle, var) in module.global_variables.iter() {
+                            if let Some(binding) = &var.binding
+                                && binding.group == 2
+                                && !info.get_entry_point(index)[handle].is_empty()
+                            {
+                                slots.push(binding.binding);
+                            }
+                        }
+                        slots.sort_unstable();
+                        // Full PBR also needs its packed height map for parallax.
+                        if tier != FullPbr {
+                            assert_eq!(slots, [0, 1]);
+                        } else {
+                            assert_eq!(slots, [0, 1, 10]);
+                            assert!(calls.contains("parallax_varyings"));
+                            assert!(!calls.contains("mapped_normal"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shadow_coverage_enforces_surface_resources_signature_and_discard_rules() {
+    let shader = material(&format!(
+        "@group(3) @binding(1) var<storage, read> material_storage: array<f32>; {}",
+        COVERAGE.replace("input.instance_custom.x", "material_storage[0]")
+    ))
+    .unwrap();
+    assert!(shader.hooks().shadow_coverage && !shader.hooks().surface_override);
+    assert_eq!(shader.resource_layout().bindings().len(), 1);
+    for bad in [
+        "fn shadow_coverage(input: SurfaceOverrideInput) -> f32 { return input.base_color.a; }",
+        "fn shadow_coverage(input: ShadowCoverageInput) -> vec3f { return input.world_position; }",
+    ] {
+        assert!(
+            matches!(material(bad), Err(ShaderCompileError::Invalid(message)) if message.contains("shadow_coverage"))
+        );
+    }
+    assert!(matches!(
+        material(&COVERAGE.replace("return", "if input.front_facing { discard; } return")),
+        Err(ShaderCompileError::FragmentDiscard { .. })
+    ));
+    let scene = COVERAGE.replace(
+        "input.base_color_alpha",
+        "textureLoad(scene_color_image, vec2i(0), 0).a",
+    );
+    assert!(matches!(
+        compile_material_3d(
+            &scene,
+            None,
+            Material3dOptions {
+                uses_scene_color: true,
+                ..Default::default()
+            }
+        ),
+        Err(ShaderCompileError::HookResource {
+            hook: "shadow_coverage",
+            group: 3,
+            binding: 2,
+            ..
+        })
+    ));
+}
+
 #[test]
 fn naga_rejects_an_invalid_vertex_displacement_return_type() {
     let result = material(

@@ -22,6 +22,10 @@ import package::pbr::fragment::{
 @if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light, toward_light_relative, punctual_light_relative};
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
+@if(CUSTOM_SHADOW_COVERAGE) import package::pbr::hooks::{ShadowCoverageInput, shadow_coverage};
+@if(CUSTOM_SHADOW_COVERAGE) import package::pbr::fragment::{TRIPLANAR, base_color, coverage_value};
+@if(CUSTOM_SHADOW_COVERAGE && !PBR_LIT) import package::pbr::fragment::geometric_normal;
+@if(CUSTOM_SHADOW_COVERAGE && !PBR_FULL) import package::pbr::fragment::facing_normal;
 @if(MATERIAL_HOOKS) import package::pbr::hooks::{LightingCustomInput, clamp_scene_color_uv, lighting_custom};
 @if(MATERIAL_HOOKS) import package::pbr::hooks::{DirectLightingInput, direct_light_custom, IndirectLightingInput, indirect_light_custom};
 @if(PBR_LIT) import package::pbr::gi::{HAS_LIGHTMAP, diffuse_gi, has_spatial_irradiance, mixed_shadow_visibility};
@@ -563,6 +567,31 @@ fn coverage_surface(input: Varyings, front: bool) -> SurfaceOverrideOutput {
     return material_surface(material_varyings(input, stock, g, front), input.uv, stock, g, front);
 }
 
+@if(CUSTOM_SHADOW_COVERAGE)
+fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, stock: SurfaceData, g: MaterialGradients, front: bool) {
+    // Only triplanar base color needs the facing normal. Never sample a normal map here.
+    var facing = vec3f(0.0);
+    if (stock.flags.w & TRIPLANAR) != 0u {
+        facing = facing_normal(mapped, front, geometric_normal(g));
+    }
+    let base_alpha = base_color(mapped, stock, g, facing).a;
+    let cutoff = stock.emissive_cutoff.w;
+    let alpha = shadow_coverage(ShadowCoverageInput(
+        mapped.world, raw_uv.xy, raw_uv.zw, mapped.color, base_alpha, cutoff, front,
+        view.globals.wind_motion.z, mapped.instance_custom, mapped.instance_color,
+    ));
+    if coverage_value(alpha, 0.0) < coverage_value(cutoff, 1.0) {
+        discard;
+    }
+}
+
+@if(CUSTOM_SHADOW_COVERAGE)
+fn clip_depth_coverage(input: Varyings, front: bool) {
+    let stock = surfaces[draws[input.draw_index].surface_index];
+    let g = material_gradients(input);
+    clip_custom_coverage(material_varyings(input, stock, g, front), input.uv, stock, g, front);
+}
+
 @fragment
 fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
     let stock = surfaces[draws[input.draw_index].surface_index];
@@ -570,8 +599,10 @@ fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
     @if(PBR_FULL) let mapped = parallax_varyings(input, stock, g, front,
         shadow_camera.light_source.xyz - input.relative * shadow_camera.light_source.w);
     @if(!PBR_FULL) let mapped = input;
-    let surface = material_surface(mapped, input.uv, stock, g, front);
-    clip_alpha(surface);
+    // Transmissive shadows also need the authored metallic value for attenuation.
+    @if(CUSTOM_SHADOW_COVERAGE && !PBR_TRANSMISSION) clip_custom_coverage(mapped, input.uv, stock, g, front);
+    @if(!CUSTOM_SHADOW_COVERAGE || PBR_TRANSMISSION) let surface = material_surface(mapped, input.uv, stock, g, front);
+    @if(!CUSTOM_SHADOW_COVERAGE || PBR_TRANSMISSION) clip_alpha(surface);
     @if(PBR_TRANSMISSION || (PBR_FULL && !CUSTOM_MATERIAL)) if stock.transmission.x > 0.0 && (stock.flags.w & MATERIAL_UNLIT) == 0u {
         let transmitted = transmission_amount(mapped, stock, g) * (1.0 - surface.metallic);
         if coverage_threshold(input.position.xy) < transmitted {
@@ -582,7 +613,8 @@ fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
 
 @fragment
 fn fs_depth_mask(input: Varyings, @builtin(front_facing) front: bool) {
-    clip_alpha(coverage_surface(input, front));
+    @if(CUSTOM_SHADOW_COVERAGE) clip_depth_coverage(input, front);
+    @if(!CUSTOM_SHADOW_COVERAGE) clip_alpha(coverage_surface(input, front));
 }
 
 @fragment
@@ -620,7 +652,8 @@ fn fs_depth_lod(input: Varyings) {
 
 @fragment
 fn fs_depth_mask_lod(input: Varyings, @builtin(front_facing) front: bool) {
-    clip_alpha(coverage_surface(input, front));
+    @if(CUSTOM_SHADOW_COVERAGE) clip_depth_coverage(input, front);
+    @if(!CUSTOM_SHADOW_COVERAGE) clip_alpha(coverage_surface(input, front));
     clip_lod(input);
 }
 

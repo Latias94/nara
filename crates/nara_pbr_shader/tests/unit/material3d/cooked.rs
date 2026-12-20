@@ -211,8 +211,8 @@ fn replace_authored(shader: &Material3dShaderAsset, authored: &str) -> Vec<u8> {
         bytes.len() - DIGEST_BYTES - (compiled.source().len() - compiled.authored_offset),
     );
     bytes.extend_from_slice(authored.as_bytes());
-    let source_len =
-        (compiled.authored_offset - compiled.options.shader_base().len() + authored.len()) as u32;
+    let source_len = (compiled.authored_offset - compiled.options.shader_base(compiled.hooks).len()
+        + authored.len()) as u32;
     bytes[SOURCE_LENGTH_OFFSET..SOURCE_LENGTH_OFFSET + 4]
         .copy_from_slice(&source_len.to_le_bytes());
     sign(&mut bytes);
