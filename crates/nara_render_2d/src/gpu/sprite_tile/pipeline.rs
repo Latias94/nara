@@ -256,7 +256,7 @@ pub(super) struct Pipelines {
     pub(super) normal_layout: Option<wgpu::BindGroupLayout>,
     pub(super) particle_view_layout: Option<wgpu::BindGroupLayout>,
     particle_draw_layout: Option<wgpu::BindGroupLayout>,
-    skin_layout: Option<wgpu::BindGroupLayout>,
+    skin_layout: [Option<wgpu::BindGroupLayout>; 2],
     tile_vertex: Option<wgpu::ShaderModule>,
     trail_vertex: Option<wgpu::ShaderModule>,
     mesh_vertex: Option<wgpu::ShaderModule>,
@@ -269,6 +269,8 @@ pub(super) struct Pipelines {
     forward_shader: Option<wgpu::ShaderModule>,
     stock: PipelineTable<(PipelineKey, bool), wgpu::RenderPipeline>,
     custom: PipelineTable<CustomPipelineKey, CustomPipelineEntry>,
+    // Keep a small working set above the residency ceiling for this GPU epoch.
+    validated_overflow: FrameCache<CustomPipelineKey, CustomPipelineEntry, 0, 16>,
     // Native reload jobs and browser error scopes must survive a change in
     // submission order. Only pending work lives here, never a validated PSO.
     validating: HashMap<CustomPipelineKey, (ValidationState<CustomPipelines>, u64)>,
@@ -281,6 +283,7 @@ impl Pipelines {
         self.finish_submission();
         self.stock.resident.prune(frame, 3);
         self.custom.resident.prune(frame, 3);
+        self.validated_overflow.prune(frame, 1);
         self.validating
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 1);
     }
@@ -296,7 +299,7 @@ impl Pipelines {
             self.stock.resident.len(),
             self.stock.overflow.len(),
             self.custom.resident.len(),
-            self.custom.overflow.len(),
+            self.custom.overflow.len() + self.validated_overflow.len(),
         ]
     }
 
@@ -310,7 +313,7 @@ impl Pipelines {
         replaces_active: impl FnOnce() -> bool,
     ) {
         let key = CustomPipelineKey::new(draw, material);
-        if self.custom.get_mut(&key, frame).is_some() {
+        if self.custom_entry(&key, frame).is_some() {
             return;
         }
 
@@ -326,29 +329,31 @@ impl Pipelines {
         } else {
             #[cfg(all(test, not(target_family = "wasm")))]
             let test_shader = self.next_custom_shader.take();
+            let mesh_source = match mesh_material_source(draw, material) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.admit(key, ValidationState::Ready(Err(error)), frame);
+                    return;
+                }
+            };
             let normal = self.normal_layout(device, draw.normal_mapped || draw.flat_lit);
             let (view, vertex) = self.stock_inputs(device, draw, true);
             let (view, vertex) = (view.cloned(), vertex.cloned());
             let texture = texture_layout.clone();
             let material = material.clone();
             let create = move |device: &wgpu::Device| {
-                let source = if draw.normal_mapped {
-                    material.shader().normal_shader_source()
-                } else if draw.flat_lit {
-                    material.shader().forward_shader_source()
-                } else {
-                    material.shader().source()
-                };
+                let source = mesh_source.as_deref().unwrap_or_else(|| {
+                    if draw.normal_mapped {
+                        material.shader().normal_shader_source()
+                    } else if draw.flat_lit {
+                        material.shader().forward_shader_source()
+                    } else {
+                        material.shader().source()
+                    }
+                });
                 #[cfg(all(test, not(target_family = "wasm")))]
                 let source = test_shader.unwrap_or(source);
-                let displaced = draw
-                    .mesh_displacement
-                    .then(|| crate::material::MaterialShaderArtifact::mesh_vertex_source(source));
-                let shader = create_shader(
-                    device,
-                    "nara_material_2d",
-                    displaced.as_deref().unwrap_or(source),
-                );
+                let shader = create_shader(device, "nara_material_2d", source);
                 let layout =
                     material_layout(device, material.declaration(), draw.mesh_displacement);
                 let pipeline_layout = create_layout(
@@ -420,14 +425,28 @@ impl Pipelines {
         validation: ValidationState<CustomPipelines>,
         frame: u64,
     ) {
-        self.custom.insert(
-            key,
-            CustomPipelineEntry {
-                validation,
-                reported_epoch: None,
-            },
-            frame,
-        );
+        let entry = CustomPipelineEntry {
+            validation,
+            reported_epoch: None,
+        };
+        if matches!(entry.validation, ValidationState::Ready(Ok(_)))
+            && !self.custom.resident.has_room(frame)
+            && self.validated_overflow.has_room(frame)
+        {
+            self.validated_overflow.insert(key, entry, frame);
+        } else {
+            self.custom.insert(key, entry, frame);
+        }
+    }
+
+    fn custom_entry(
+        &mut self,
+        key: &CustomPipelineKey,
+        frame: u64,
+    ) -> Option<&mut CustomPipelineEntry> {
+        self.custom
+            .get_mut(key, frame)
+            .or_else(|| self.validated_overflow.get_mut(key, frame))
     }
 
     pub(super) fn custom(
@@ -447,7 +466,7 @@ impl Pipelines {
             let (validation, _) = self.validating.remove(&key).unwrap();
             self.admit(key, validation, frame);
         }
-        let Some(entry) = self.custom.get_mut(&key, frame) else {
+        let Some(entry) = self.custom_entry(&key, frame) else {
             // A full compiler queue can be retried on the next frame.
             if let Some(waker) = waker {
                 waker.wake_by_ref();
@@ -554,9 +573,8 @@ impl Pipelines {
         let projection = draw.projection;
         let view_layout = if projection == Projection::SkinnedMesh {
             Some(
-                &*self
-                    .skin_layout
-                    .get_or_insert_with(|| super::skin::layout(device)),
+                &*self.skin_layout[usize::from(custom)]
+                    .get_or_insert_with(|| super::skin::layout(device, custom)),
             )
         } else if projection == Projection::Particles {
             Some(&*self.particle_view_layout.get_or_insert_with(|| {
@@ -634,15 +652,46 @@ impl Pipelines {
         (view_layout, vertex)
     }
 
-    pub(super) fn skin_layout(&mut self, device: &wgpu::Device) -> &wgpu::BindGroupLayout {
-        self.skin_layout
-            .get_or_insert_with(|| super::skin::layout(device))
+    pub(super) fn skin_layout(
+        &mut self,
+        device: &wgpu::Device,
+        custom: bool,
+    ) -> &wgpu::BindGroupLayout {
+        self.skin_layout[usize::from(custom)]
+            .get_or_insert_with(|| super::skin::layout(device, custom))
     }
 
     pub(super) fn particle_draw_layout(&mut self, device: &wgpu::Device) -> &wgpu::BindGroupLayout {
         self.particle_draw_layout
             .get_or_insert_with(|| super::particles::draw_layout(device))
     }
+}
+
+fn mesh_material_source(
+    draw: DrawPipelineKey,
+    material: &Material2dGeneration,
+) -> Result<Option<String>, WgpuRenderError> {
+    use crate::shader::builtin;
+    let skinned = draw.projection == Projection::SkinnedMesh;
+    let base = match (
+        draw.mesh_displacement,
+        skinned,
+        draw.normal_mapped,
+        draw.flat_lit,
+    ) {
+        (false, true, true, _) => builtin::SPRITE_QUAD_SKIN_NORMAL_MATERIAL(),
+        (false, ..) => return Ok(None),
+        (true, true, true, _) => builtin::SKIN_DISPLACED_NORMAL_MATERIAL(),
+        (true, true, _, true) => builtin::SKIN_DISPLACED_FORWARD_MATERIAL(),
+        (true, true, ..) => builtin::SKIN_DISPLACED_MATERIAL(),
+        (true, false, _, true) => builtin::MESH_DISPLACED_FORWARD_MATERIAL(),
+        (true, false, ..) => builtin::MESH_DISPLACED_MATERIAL(),
+    };
+    material
+        .shader()
+        .mesh_source(base, material.declaration())
+        .map(Some)
+        .map_err(|error| WgpuRenderError::Validation(error.to_string()))
 }
 
 fn create_shader(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
@@ -718,11 +767,8 @@ fn create_pipeline(
             vertex: wgpu::VertexState {
                 module: vertex.unwrap_or(shader),
                 entry_point: Some(match key.projection {
-                    Projection::Mesh if vertex.is_none() => "vs_mesh",
-                    Projection::Clip
-                    | Projection::Trail
-                    | Projection::Mesh
-                    | Projection::SkinnedMesh => "vs_main",
+                    Projection::Mesh | Projection::SkinnedMesh => "vs_mesh",
+                    Projection::Clip | Projection::Trail => "vs_main",
                     Projection::TileImmediate | Projection::TileUniform => "vs_tile",
                     Projection::MultiMesh => "vs_multi_mesh",
                     Projection::Particles => "vs_particle",
@@ -807,6 +853,16 @@ fn material_layout(
     declaration: &Material2dDeclaration,
     mesh_displacement: bool,
 ) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("nara_material_2d"),
+        entries: &material_entries(declaration, mesh_displacement),
+    })
+}
+
+fn material_entries(
+    declaration: &Material2dDeclaration,
+    mesh_displacement: bool,
+) -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries = vec![uniform_layout_entry(
         u64::from(declaration.parameters().byte_size()),
         if mesh_displacement {
@@ -816,19 +872,17 @@ fn material_layout(
         },
         false,
     )];
-    entries.extend(
-        declaration
-            .textures()
-            .iter()
-            .map(|texture| texture_layout_entry(texture.binding())),
-    );
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("nara_material_2d"),
-        entries: &entries,
-    })
+    entries.extend(declaration.textures().iter().map(|texture| {
+        let mut entry = texture_layout_entry(texture.binding());
+        if mesh_displacement {
+            entry.visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        }
+        entry
+    }));
+    entries
 }
 
-fn uniform_layout_entry(
+pub(super) fn uniform_layout_entry(
     size: u64,
     visibility: wgpu::ShaderStages,
     has_dynamic_offset: bool,
@@ -949,11 +1003,92 @@ fn webgpu_core_sprite_tile_mesh_skin_back_buffer_and_particle_layouts() {
     check_layout("sprite / tile / back buffer", &[&main, &[], &view, &normal]);
     check_layout(
         "mesh / skin",
-        &[&main, &[], &super::skin::skin_entries(), &normal],
+        &[&main, &[], &super::skin::skin_entries(false), &normal],
     );
     check_layout("multi mesh", &[&main, &[], &multi, &normal]);
     check_layout(
         "particle draw",
         &[&main, &super::particles::draw_entries(), &particles],
     );
+}
+
+#[test]
+fn webgpu_core_mesh_material_alpha_and_device_limits() {
+    use crate::gpu::{binding_budget::check_layout, lighting::normal_entries};
+    use crate::material::{
+        BlendMode, MaterialParameterKind, MaterialParameterLayout, MaterialTextureDeclaration,
+        MaterialUniformField,
+    };
+    let main = super::textures::sprite_entries();
+    let normal = normal_entries();
+    let limits = wgpu::Limits::default();
+    for alpha in [
+        AlphaMode::Opaque,
+        AlphaMode::Mask { cutoff: 0.5 },
+        AlphaMode::Blend(BlendMode::Straight),
+        AlphaMode::Blend(BlendMode::Premultiplied),
+        AlphaMode::Blend(BlendMode::Additive),
+    ] {
+        let field =
+            MaterialUniformField::new("test.color", "color", MaterialParameterKind::Vec4, 0)
+                .unwrap();
+        let declaration = Material2dDeclaration::new(
+            "test.mesh",
+            1,
+            alpha,
+            MaterialParameterLayout::new(vec![field], 16).unwrap(),
+            (1..=8)
+                .map(|slot| {
+                    MaterialTextureDeclaration::new(
+                        format!("map-{slot}"),
+                        format!("map_{slot}"),
+                        slot,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap();
+        for projection in [Projection::Mesh, Projection::SkinnedMesh] {
+            let skinned = projection == Projection::SkinnedMesh;
+            let mut draw = DrawPipelineKey::new(
+                (wgpu::TextureFormat::Rgba8Unorm, true, true),
+                alpha,
+                projection,
+                false,
+            );
+            assert_eq!(draw.alpha, alpha);
+            let mut constrained = limits.clone();
+            constrained.max_storage_buffers_per_shader_stage = 0;
+            assert_eq!(
+                validate_device(&declaration, &constrained, draw).is_err(),
+                skinned
+            );
+            draw.normal_mapped = skinned;
+            draw.flat_lit = !skinned;
+            for displaced in [false, true] {
+                draw.mesh_displacement = displaced;
+                validate_device(&declaration, &limits, draw).unwrap();
+                let material = material_entries(&declaration, displaced);
+                let view = if skinned {
+                    super::skin::skin_entries(true)
+                } else {
+                    vec![uniform_layout_entry(
+                        VIEW_UNIFORM_BYTES,
+                        wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        false,
+                    )]
+                };
+                check_layout("mesh custom", &[&main, &material, &view, &normal]);
+                let mut constrained = limits.clone();
+                constrained.max_bind_groups_plus_vertex_buffers = 5;
+                assert!(matches!(validate_device(&declaration, &constrained, draw),
+                    Err(WgpuRenderError::Validation(message)) if message.contains("max_bind_groups_plus_vertex_buffers")));
+                constrained = limits.clone();
+                constrained.max_sampled_textures_per_shader_stage = 10;
+                assert!(matches!(validate_device(&declaration, &constrained, draw),
+                    Err(WgpuRenderError::Validation(message)) if message.contains("max_sampled_textures_per_shader_stage")));
+            }
+        }
+    }
 }

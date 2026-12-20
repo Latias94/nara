@@ -17,6 +17,22 @@ fn storage_and_uniform_layouts_match_rust_packing() {
                 offset_of!(LightingUniform, ambient),
                 offset_of!(LightingUniform, light_count),
                 offset_of!(LightingUniform, field_extent),
+                offset_of!(LightingUniform, directional_count),
+                offset_of!(LightingUniform, _padding),
+                offset_of!(LightingUniform, directional),
+            ][..],
+        ),
+        (
+            LIGHTING_2D(),
+            "DirectionalLight",
+            size_of::<GpuDirectionalLight>(),
+            &[
+                0,
+                offset_of!(GpuDirectionalLight, distance),
+                offset_of!(GpuDirectionalLight, angular_slope),
+                offset_of!(GpuDirectionalLight, radiance),
+                offset_of!(GpuDirectionalLight, _padding),
+                offset_of!(GpuDirectionalLight, normal_direction),
             ][..],
         ),
         (

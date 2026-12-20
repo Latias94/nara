@@ -1,3 +1,4 @@
+use crate::RenderLayers;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_reflect::{
@@ -179,6 +180,90 @@ impl SpotLight2d {
                 line(origin, origin + offset(inner) * 0.6);
             }
         }
+    }
+}
+
+/// Parallel rays with uniform radiance across the view. Zero intensity disables the light.
+#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[schema(
+    id = "nara.DirectionalLight2d",
+    version = 1,
+    group = "Lighting",
+    default,
+    authoring_initial
+)]
+#[require(Transform2d)]
+pub struct DirectionalLight2d {
+    pub color: Color,
+    pub intensity: f32,
+    /// Local direction of ray travel, transformed like a spotlight's cone axis.
+    pub direction: Vec2,
+    /// Angle of the source above the XY plane in radians, from zero to pi/2.
+    pub elevation: f32,
+    /// Maximum planar shadow ray length in world units within the view's shadow field.
+    pub shadow_distance: f32,
+    /// Emitter half-angle in radians in [0, pi/2). Zero gives hard shadows.
+    pub angular_radius: f32,
+    pub casts_shadows: bool,
+    /// When an entity also has RenderLayers, both masks must admit the layer.
+    pub render_layers: RenderLayers,
+}
+
+impl Default for DirectionalLight2d {
+    fn default() -> Self {
+        Self {
+            color: Color::WHITE,
+            intensity: 1.0,
+            direction: Vec2::NEG_Y,
+            elevation: std::f32::consts::FRAC_PI_4,
+            shadow_distance: 128.0,
+            angular_radius: 0.0,
+            casts_shadows: true,
+            render_layers: RenderLayers::DEFAULT,
+        }
+    }
+}
+
+impl DirectionalLight2d {
+    render_setters!(
+        with_color(color: Color),
+        with_intensity(intensity: f32),
+        with_direction(direction: Vec2),
+        with_elevation(elevation: f32),
+        with_shadow_distance(shadow_distance: f32),
+        with_angular_radius(angular_radius: f32),
+        with_cast_shadows(casts_shadows: bool),
+        with_render_layers(render_layers: RenderLayers),
+    );
+
+    /// Returns the normalized ray direction for a valid, enabled light.
+    #[must_use]
+    pub fn world_direction(self, transform: &GlobalTransform2d) -> Option<Vec2> {
+        use std::f32::consts::FRAC_PI_2;
+        if ![
+            self.color.r,
+            self.color.g,
+            self.color.b,
+            self.color.a,
+            self.intensity,
+            self.shadow_distance,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+            || self.intensity <= 0.0
+            || self.shadow_distance < 0.0
+            || !(0.0..=FRAC_PI_2).contains(&self.elevation)
+            || !(0.0..FRAC_PI_2).contains(&self.angular_radius)
+        {
+            return None;
+        }
+        transform
+            .affine()
+            .transform_vector2(self.direction)
+            .as_dvec2()
+            .try_normalize()
+            .map(|v| v.as_vec2())
     }
 }
 
@@ -387,5 +472,28 @@ nara_reflect::__schema_postcard_methods! {
             let vertices = <Vec<Vec2> as nara_reflect::PostcardField>::read(deserializer, depth, budget)?;
             vertices.try_into().map_err(nara_reflect::__macro_support::postcard_serde::de::Error::custom)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directional_schema_round_trips_layer_mask_and_shadow_settings() {
+        let sun = DirectionalLight2d::default()
+            .with_render_layers(RenderLayers::layer(63))
+            .with_angular_radius(0.1)
+            .with_shadow_distance(12.0);
+        let value = sun.encode_component().unwrap();
+        assert_eq!(
+            DirectionalLight2d::decode_component((&value).into()).unwrap(),
+            sun
+        );
+        #[cfg(feature = "cooked")]
+        assert_eq!(
+            DirectionalLight2d::decode_postcard(&sun.encode_postcard().unwrap()).unwrap(),
+            sun
+        );
     }
 }

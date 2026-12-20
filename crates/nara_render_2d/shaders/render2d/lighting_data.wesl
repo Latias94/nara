@@ -12,6 +12,15 @@ struct LocalLight {
     cone: vec4<f32>,
 };
 
+struct DirectionalLight {
+    to_source: vec2f,
+    distance: f32,
+    angular_slope: f32,
+    radiance: vec3f,
+    _padding: f32,
+    normal_direction: vec4f,
+};
+
 struct Lighting {
     clip_to_world: mat3x3<f32>,
     world_to_clip: mat3x3<f32>,
@@ -20,7 +29,9 @@ struct Lighting {
     ambient: vec3<f32>,
     light_count: u32,
     field_extent: vec2<u32>,
-    _padding: vec2<u32>,
+    directional_count: u32,
+    _padding: u32,
+    directional: array<DirectionalLight, 8>,
 };
 
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(1) var<uniform> lighting: Lighting;

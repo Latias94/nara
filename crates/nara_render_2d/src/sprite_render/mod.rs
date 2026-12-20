@@ -28,7 +28,7 @@ use nara_render_core::runtime_integration::RenderExtractSet;
 use crate::material::register_sprite_material_loader;
 use crate::sprite_render::extract::extract_sprites;
 #[cfg(feature = "wgpu")]
-pub(crate) use crate::sprite_render::extract::retains_tile_geometry;
+pub(crate) use crate::sprite_render::extract::{capture_material, retains_tile_geometry};
 #[cfg(feature = "wgpu")]
 pub(crate) use crate::sprite_render::queue::painter_order;
 #[cfg(test)]

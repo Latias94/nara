@@ -7,7 +7,8 @@ use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp};
 use nara_window::WindowId;
 
 use crate::lighting::{
-    LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_LIGHTS_2D, ViewLightingStats2d,
+    LightingSnapshot2d, MAX_DIRECTIONAL_LIGHTS_2D, MAX_LIGHT_OCCLUDERS, MAX_LIGHTS_2D,
+    ViewLightingStats2d,
 };
 
 use super::{RenderPassContext, RenderTargetView, WgpuRenderError};
@@ -299,14 +300,18 @@ impl LightPass2d {
             let message = format!(
                 "warning[nara.2d.lighting.overflow] 2D lighting budget exceeded for view \
                  {view:?} on {target:?}. Applied {} of {} point lights ({} dropped), {} of {} \
-                 spot lights ({} dropped), and {} of {} occluders ({} dropped). The shared \
-                 light limit is {MAX_LIGHTS_2D} and the occluder limit is {MAX_LIGHT_OCCLUDERS}.",
+                 spot lights ({} dropped), {} of {} directional lights ({} dropped), and {} of {} \
+                 occluders ({} dropped). Limits are {MAX_LIGHTS_2D} local lights, \
+                 {MAX_DIRECTIONAL_LIGHTS_2D} directional lights and {MAX_LIGHT_OCCLUDERS} occluders.",
                 counts.point_lights.applied,
                 counts.point_lights.submitted,
                 counts.point_lights.dropped(),
                 counts.spot_lights.applied,
                 counts.spot_lights.submitted,
                 counts.spot_lights.dropped(),
+                counts.directional_lights.applied,
+                counts.directional_lights.submitted,
+                counts.directional_lights.dropped(),
                 counts.occluders.applied,
                 counts.occluders.submitted,
                 counts.occluders.dropped(),
@@ -333,8 +338,9 @@ impl LightPass2d {
 
     fn should_warn(&mut self, stats: ViewLightingStats2d) -> bool {
         let key = (stats.target, stats.view);
-        let lights =
-            stats.counts.point_lights.dropped() != 0 || stats.counts.spot_lights.dropped() != 0;
+        let lights = stats.counts.directional_lights.dropped() != 0
+            || stats.counts.point_lights.dropped() != 0
+            || stats.counts.spot_lights.dropped() != 0;
         let occluders = stats.counts.occluders.dropped() != 0;
         if !lights && !occluders {
             self.overflowing_views.remove(&key);

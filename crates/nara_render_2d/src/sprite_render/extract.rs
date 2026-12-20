@@ -562,7 +562,7 @@ pub(crate) fn retains_tile_geometry(
     )
 }
 
-fn capture_material(
+pub(crate) fn capture_material(
     binding: Material2dBinding,
     mut capture: impl FnMut(&TextureRef) -> Option<PreparedTexture2d>,
 ) -> Result<Arc<PreparedMaterial2d>, ()> {

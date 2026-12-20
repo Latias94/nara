@@ -524,7 +524,7 @@ fn masked_candidate() -> Arc<PreparedMaterial2d> {
     })
 }
 
-fn scene(harness: &mut NativeSceneTest) -> &mut NativeScene {
+pub(super) fn scene(harness: &mut NativeSceneTest) -> &mut NativeScene {
     harness
         .renderer
         .passes_mut()
@@ -567,9 +567,9 @@ fn custom_pipeline_513_renders_across_views_and_recovers_residency() {
         let (pixels, work) = harness.draw(&frame);
         assert_eq!(pixels, [[GREEN; 4]; 2]);
         let counts = scene(&mut harness).pipelines.counts();
-        assert_eq!(&counts[2..], &[512, 0]);
+        assert_eq!(&counts[2..], &[512, 1]);
         if round > 0 {
-            assert_eq!(work.created_pipeline_calls, 1);
+            assert_eq!(work.created_pipeline_calls, 0);
         }
     }
     // Remove the first key while keeping the last owner in the second view.
@@ -577,9 +577,16 @@ fn custom_pipeline_513_renders_across_views_and_recovers_residency() {
         let frame = harness.input(&views, batches[1..].to_vec());
         let (pixels, work) = harness.draw(&frame);
         assert_eq!(pixels, [[GREEN; 4]; 2]);
-        assert_eq!(&scene(&mut harness).pipelines.counts()[2..], &[512, 0]);
-        assert_eq!(work.created_pipeline_calls, u64::from(round == 0));
+        let counts = scene(&mut harness).pipelines.counts();
+        assert_eq!(&counts[2..], &[512 - round, 1]);
+        assert_eq!(work.created_pipeline_calls, 0);
     }
+    // Once the overflow key is idle for a complete frame it leaves the cache.
+    for _ in 0..2 {
+        let frame = harness.input(&views, batches[1..512].to_vec());
+        harness.draw(&frame);
+    }
+    assert_eq!(&scene(&mut harness).pipelines.counts()[2..], &[511, 0]);
 }
 
 #[test]

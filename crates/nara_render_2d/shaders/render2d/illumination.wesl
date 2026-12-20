@@ -1,5 +1,5 @@
 import package::render2d::lighting_data::{lighting, lights, tile_columns, TILE_WIDTH, WORDS_PER_TILE};
-import package::render2d::soft_shadow::soft_shadow;
+import package::render2d::soft_shadow::{soft_shadow, shadow_ray};
 
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(4) var<storage, read> tile_masks: array<u32>;
 @else @group(0) @binding(4) var<storage, read> tile_masks: array<u32>;
@@ -27,6 +27,21 @@ fn nara_2d_illumination(position: vec2<f32>, @if(NORMAL_LIGHTING) normal: vec3<f
     let tile = vec2<u32>(local) / TILE_WIDTH;
     let first_word = (tile.y * tile_columns() + tile.x) * WORDS_PER_TILE;
     var illumination = lighting.ambient;
+    // Parallel rays bypass the local light bins and use the same world-space normal.
+    for (var i = 0u; i < lighting.directional_count; i += 1u) {
+        let sun = lighting.directional[i];
+        @if(NORMAL_LIGHTING) let lambert = max(dot(normal, sun.normal_direction.xyz), 0.0);
+        @else let lambert = 1.0;
+        if lambert <= 0.0 {
+            continue;
+        }
+        var visibility = 1.0;
+        if sun.distance > 0.0 {
+            visibility = shadow_ray(shadow_field, lighting.field, lighting.field_extent, world,
+                sun.to_source, sun.distance, 0.0, sun.angular_slope);
+        }
+        illumination += sun.radiance * (lambert * visibility);
+    }
     for (var word = 0u; word < (lighting.light_count + 31u) / 32u; word += 1u) {
         var mask = tile_masks[first_word + word];
         while mask != 0u {

@@ -832,3 +832,110 @@ impl Probe {
         (pixels, report.work)
     }
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn directional_normal_basis_and_jfa_distance_penumbra() {
+    use nara_render_2d::DirectionalLight2d;
+    let (mut app, image) = fixture();
+    let world = app.world_mut().unwrap();
+    let sun = DirectionalLight2d::default()
+        .with_direction(Vec2::X)
+        .with_elevation(0.0)
+        .with_shadow_distance(3.0);
+    let light = world.spawn(sun).id();
+    let normal = image_asset(world, 1, 1, [normal_pixel(Vec3::NEG_X)]);
+    let receiver = world
+        .spawn(Sprite::from_color(Vec2::splat(12.0), Color::WHITE).with_normal_map(normal))
+        .id();
+    world.spawn(LightOccluder2d::rect(Vec2::new(0.25, 1.5)));
+    let mut probe = Probe::new(app, image);
+    let hard = probe.frame().0;
+    assert!(red(&hard, -2.0, 0.0) > 220);
+    assert!(red(&hard, 2.0, 0.0) < 80);
+    assert!(red(&hard, 4.0, 0.0) > 220);
+    probe.edit(|world| {
+        world
+            .entity_mut(light)
+            .insert(sun.with_angular_radius(0.35));
+    });
+    let soft = probe.frame().0;
+    let edge = red(&soft, 2.0, 1.0);
+    assert!(
+        edge > red(&soft, 2.0, 0.0) + 15 && edge + 15 < red(&hard, 2.0, 1.0),
+        "edge={edge}"
+    );
+    probe.edit(|world| {
+        world.entity_mut(light).insert(sun.with_cast_shadows(false));
+    });
+    assert!(red(&probe.frame().0, 2.0, 0.0) > 220);
+    probe.edit(|world| world.get_mut::<Sprite>(receiver).unwrap().flip_x = true);
+    assert!(red(&probe.frame().0, -2.0, 0.0) < 80);
+    probe.edit(|world| {
+        world
+            .entity_mut(light)
+            .insert(sun.with_direction(Vec2::NEG_X));
+    });
+    let reversed = probe.frame().0;
+    assert!(red(&reversed, -2.0, 0.0) < 80 && red(&reversed, 2.0, 0.0) > 220);
+    probe.edit(|world| world.get_mut::<Sprite>(receiver).unwrap().normal_map = None);
+    let flat = probe.frame().0;
+    assert!(red(&flat, -2.0, 0.0) < 80 && red(&flat, 2.0, 0.0) > 220);
+    if let Some(dir) = std::env::var_os("NARA_WAVE95C_CAPTURE_DIR") {
+        for (name, pixels) in [("hard", hard), ("soft", soft), ("reversed", reversed)] {
+            write_rgba8_png(
+                std::path::Path::new(&dir).join(format!("{name}.png")),
+                WIDTH,
+                HEIGHT,
+                &pixels,
+            )
+            .unwrap();
+        }
+    }
+    probe.runtime.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn directional_shadow_tail_accumulates_penumbra_along_a_parallel_wall() {
+    use nara_render_2d::DirectionalLight2d;
+    let (mut app, image) = fixture();
+    let world = app.world_mut().unwrap();
+    let ray_y = -0.5 / PIXELS_PER_UNIT;
+    world.spawn(Sprite::from_color(Vec2::splat(12.0), Color::WHITE));
+    world.spawn((
+        LightOccluder2d {
+            half_extents: Vec2::new(4.25, 0.045),
+        },
+        Transform2d::from_xy(0.0, ray_y + 0.10),
+    ));
+    // Adjacent seeds force half-texel steps (0.025 units), so both lengths
+    // reach the DDA tail after 96 steps (2.4 units).
+    let sun = DirectionalLight2d::default()
+        .with_direction(Vec2::X)
+        .with_angular_radius(0.0125);
+    let entity = world.spawn(sun.with_shadow_distance(4.0)).id();
+    let mut probe = Probe::new(app, image);
+    let short = red(&probe.frame().0, 4.0, ray_y);
+    probe.edit(|world| {
+        world
+            .entity_mut(entity)
+            .insert(sun.with_shadow_distance(8.0));
+    });
+    let pixels = probe.frame().0;
+    let long = red(&pixels, 4.0, ray_y);
+    assert!(
+        long > 60 && short.saturating_sub(long) > 15,
+        "short={short}, long={long}"
+    );
+    if let Some(dir) = std::env::var_os("NARA_WAVE95C_CAPTURE_DIR") {
+        write_rgba8_png(
+            std::path::Path::new(&dir).join("shadow-tail.png"),
+            WIDTH,
+            HEIGHT,
+            &pixels,
+        )
+        .unwrap();
+    }
+    probe.runtime.finish().unwrap();
+}

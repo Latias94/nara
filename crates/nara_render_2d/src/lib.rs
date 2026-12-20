@@ -35,12 +35,12 @@ pub use camera::{CAMERA_2D_PLUGIN_ID, Camera2d, Camera2dPlugin};
 pub use gpu::GpuParticlePlayback;
 pub use nara_render_data::{
     Aabb2d, BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d,
-    ClipMask2d, FontAtlas2d, GlyphMetrics2d, GpuParticleEmitter2d, GpuParticleSpawnShape2d,
-    MAX_GPU_PARTICLES_PER_EMITTER_2D, MeshSkin2d, MultiMesh2d, MultiMesh2dInstance,
-    MultiMesh2dInstances, MultiMesh2dInstancesError, Pickable2d, PositionedGlyph2d, RenderLayers,
-    Skeleton2d, SkeletonEntity2d, SkinWeight2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
-    Text2d, Text2dAlign, Text2dAnchor, Text2dDirection, TextLayout2d, Trail2d, layout_text_2d,
-    layout_text_2d_with_fallbacks,
+    ClipMask2d, DirectionalLight2d, FontAtlas2d, GlyphMetrics2d, GpuParticleEmitter2d,
+    GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D, MeshSkin2d, MultiMesh2d,
+    MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError, Pickable2d,
+    PositionedGlyph2d, RenderLayers, Skeleton2d, SkeletonEntity2d, SkinWeight2d, SpriteMask2d,
+    SpriteMaskMode, SpriteMaskReceiver2d, Text2d, Text2dAlign, Text2dAnchor, Text2dDirection,
+    TextLayout2d, Trail2d, layout_text_2d, layout_text_2d_with_fallbacks,
 };
 #[cfg(feature = "sprite-render")]
 pub use trail::{Trail2dRamps, Trail2dState};
@@ -76,7 +76,7 @@ pub mod prelude {
     };
     pub use crate::{
         BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
-        GpuParticleEmitter2d, GpuParticleSpawnShape2d, MeshSkin2d, MultiMesh2d,
+        DirectionalLight2d, GpuParticleEmitter2d, GpuParticleSpawnShape2d, MeshSkin2d, MultiMesh2d,
         MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, RenderLayers, Skeleton2d,
         SkeletonEntity2d, SkinWeight2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
         Trail2d,

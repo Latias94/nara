@@ -613,3 +613,201 @@ fn disabled_shadow_casters_do_not_select_blockers() {
     assert!(!snapshot.point_lights()[0].shadow.casts_shadows);
     assert!(snapshot.occluders().is_empty());
 }
+
+#[test]
+fn directional_filters_invalid_hidden_and_disabled_emitters_before_selection() {
+    let mut world = World::new();
+    let sun = DirectionalLight2d::default();
+    for invalid in [
+        sun.with_direction(Vec2::ZERO),
+        sun.with_direction(Vec2::splat(f32::NAN)),
+        sun.with_color(Color::BLACK),
+        sun.with_color(Color::rgb(0.0, f32::INFINITY, 0.0)),
+        sun.with_intensity(0.0),
+        sun.with_intensity(f32::NAN),
+        sun.with_elevation(f32::INFINITY),
+        sun.with_elevation(-0.1),
+        sun.with_shadow_distance(f32::NAN),
+        sun.with_shadow_distance(-1.0),
+        sun.with_angular_radius(std::f32::consts::FRAC_PI_2),
+        sun.with_angular_radius(f32::NAN),
+        sun.with_render_layers(RenderLayers::NONE),
+    ] {
+        world.spawn(invalid);
+    }
+    world.spawn((sun, Visibility::Hidden));
+    world.spawn((sun, nara_ecs::bevy_ecs::entity_disabling::Disabled));
+    world.spawn((sun, RenderLayers::layer(3)));
+    spatial_schedule(&mut world).run(&mut world);
+    assert!(capture_lighting_2d(&world).is_none());
+}
+
+#[test]
+fn directional_layers_world_axis_and_shadow_selection_are_independent_of_local_bins() {
+    use nara_render_core::{RenderTarget, RenderViewId, ViewportRect};
+    let mut world = World::new();
+    let layers = RenderLayers::layer(3);
+    let camera = world.spawn(layers).id();
+    let viewport = ViewportRect::new(0, 0, 128, 128).unwrap();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        RenderTarget::PrimaryWindow,
+        viewport,
+        ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap(),
+        0,
+        None,
+    );
+    let sun = DirectionalLight2d::default()
+        .with_render_layers(layers)
+        .with_direction(Vec2::X * 2.0)
+        .with_color(Color::rgb(0.25, 0.5, 0.0))
+        .with_intensity(2.0);
+    let entity = world
+        .spawn((sun, Transform2d::from_rotation(std::f32::consts::FRAC_PI_2)))
+        .id();
+    world.spawn((LightOccluder2d::rect(Vec2::ONE), layers));
+    world.spawn(LightOccluder2d::default());
+    let mut schedule = spatial_schedule(&mut world);
+    schedule.run(&mut world);
+    assert!(capture_lighting_2d(&world).is_none());
+    let snapshot = capture_view_lighting_2d(&world, &view).unwrap();
+    assert!(snapshot.point_lights().is_empty());
+    assert_eq!(snapshot.occluders().len(), 1);
+    let [light] = snapshot.directional_lights() else {
+        panic!("expected one sun")
+    };
+    assert!(light.direction.abs_diff_eq(Vec2::Y, 1e-6));
+    assert_eq!(light.radiance, Vec3::new(0.5, 1.0, 0.0));
+    world
+        .entity_mut(entity)
+        .insert(sun.with_cast_shadows(false));
+    assert!(
+        capture_view_lighting_2d(&world, &view)
+            .unwrap()
+            .occluders()
+            .is_empty()
+    );
+    for _ in 0..MAX_LIGHTS_2D {
+        world.spawn((
+            PointLight2d::default(),
+            layers,
+            LightShadow2d::default().with_cast_shadows(false),
+        ));
+    }
+    for _ in 0..MAX_DIRECTIONAL_LIGHTS_2D {
+        world.spawn(sun.with_shadow_distance(0.0));
+    }
+    schedule.run(&mut world);
+    let snapshot = capture_view_lighting_2d(&world, &view).unwrap();
+    assert_eq!(snapshot.point_lights().len(), 1024);
+    assert_eq!(
+        snapshot.directional_lights().len(),
+        MAX_DIRECTIONAL_LIGHTS_2D
+    );
+    assert_eq!(snapshot.stats().directional_lights.dropped(), 1);
+    assert_eq!(snapshot.stats().point_lights.dropped(), 0);
+    assert!(snapshot.stats().has_overflow());
+    assert!(snapshot.occluders().is_empty());
+}
+
+#[test]
+fn directional_budget_keeps_peak_radiance_then_lowest_entity_ids() {
+    let mut world = World::new();
+    let mut entities: Vec<_> = (0..9)
+        .map(|_| world.spawn(DirectionalLight2d::default()).id())
+        .collect();
+    entities.sort_unstable_by_key(|entity| entity.to_bits());
+    for (index, entity) in entities.into_iter().enumerate() {
+        let light = DirectionalLight2d::default()
+            .with_color(Color::rgb(0.0, 1.0, 0.0))
+            .with_intensity(if index == 8 { 2.0 } else { 1.0 })
+            .with_shadow_distance(index as f32);
+        world.entity_mut(entity).insert(light);
+    }
+    spatial_schedule(&mut world).run(&mut world);
+    let snapshot = capture_lighting_2d(&world).unwrap();
+    assert_eq!(snapshot.stats().directional_lights.dropped(), 1);
+    let order: Vec<_> = snapshot
+        .directional_lights()
+        .iter()
+        .map(|light| light.shadow_distance as u32)
+        .collect();
+    assert_eq!(order, [8, 0, 1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn empty_light_layers_skip_occluder_extraction() {
+    let mut world = World::new();
+    world.spawn((
+        DirectionalLight2d::default().with_render_layers(RenderLayers::layer(1)),
+        RenderLayers::layer(2),
+    ));
+    world.spawn((PointLight2d::default(), RenderLayers::NONE));
+    world.spawn((SpotLight2d::default(), RenderLayers::NONE));
+    world.spawn(LightOccluder2d::default());
+    spatial_schedule(&mut world).run(&mut world);
+    let mut extractor = LightingExtractor2d::default();
+    let sources = extractor.capture(&world);
+    assert!(sources.directional.is_empty() && sources.lights.is_empty());
+    assert!(sources.occluders.is_empty());
+    assert!(extractor.blockers.is_none() && extractor.tilemaps.is_none());
+}
+
+#[test]
+fn directional_sweep_excludes_unrelated_overscan_before_local_blocker_budget() {
+    use nara_render_core::ViewportRect;
+    let mut world = World::new();
+    let sun = DirectionalLight2d::default()
+        .with_direction(Vec2::X)
+        .with_shadow_distance(0.5);
+    let emitter = world.spawn(sun).id();
+    world.spawn((
+        PointLight2d {
+            radius: 0.6,
+            ..Default::default()
+        },
+        Transform2d::from_xy(1.9, 0.0),
+    ));
+    let blocker = LightOccluder2d::rect(Vec2::splat(0.04));
+    for _ in 0..MAX_LIGHT_OCCLUDERS {
+        world.spawn((blocker, Transform2d::from_xy(2.6, -1.5)));
+    }
+    // One local-only caster, one upstream, one beyond the ray, one in the soft cone.
+    for (x, y) in [(2.2, 0.0), (-2.4, 0.0), (-2.7, 0.0), (-2.4, 2.08)] {
+        world.spawn((blocker, Transform2d::from_xy(x, y)));
+    }
+    spatial_schedule(&mut world).run(&mut world);
+    let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
+    let mapping = ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap();
+    let capture = |world: &World| {
+        LightingSources::capture(world)
+            .select(
+                Some(mapping),
+                RenderLayers::DEFAULT,
+                Vec3::ONE,
+                |_, position| position,
+            )
+            .unwrap()
+    };
+    let snapshot = capture(&world);
+    assert_eq!(snapshot.stats().occluders.submitted, 2);
+    assert!(
+        snapshot
+            .occluders()
+            .iter()
+            .any(|blocker| blocker.min.x > 2.0)
+    );
+    assert!(
+        snapshot
+            .occluders()
+            .iter()
+            .any(|blocker| blocker.max.x < -2.0)
+    );
+    world
+        .entity_mut(emitter)
+        .insert(sun.with_angular_radius(0.2));
+    let soft = capture(&world);
+    assert_eq!(soft.stats().occluders.submitted, 3);
+    assert!(soft.occluders().iter().any(|blocker| blocker.min.y > 2.0));
+}

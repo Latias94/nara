@@ -3,7 +3,8 @@ use nara_core::Vec2;
 use nara_render_core::{Extent2d, ExtractedView, ViewportRect, gpu::PooledTextureDescriptor};
 
 use crate::lighting::{
-    ExtractedPointLight2d, LightingSnapshot2d, MAX_LIGHTS_2D, SHADOW_OVERSCAN, view_world_bounds,
+    ExtractedPointLight2d, LightingSnapshot2d, MAX_DIRECTIONAL_LIGHTS_2D, MAX_LIGHTS_2D,
+    SHADOW_OVERSCAN, view_world_bounds,
 };
 
 use super::{RenderPassContext, WgpuRenderError};
@@ -101,7 +102,20 @@ struct LightingUniform {
     ambient: [f32; 3],
     light_count: u32,
     field_extent: [u32; 2],
-    _padding: [u32; 2],
+    directional_count: u32,
+    _padding: u32,
+    directional: [GpuDirectionalLight; MAX_DIRECTIONAL_LIGHTS_2D],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
+struct GpuDirectionalLight {
+    to_source: [f32; 2],
+    distance: f32,
+    angular_slope: f32,
+    radiance: [f32; 3],
+    _padding: f32,
+    normal_direction: [f32; 4],
 }
 
 #[repr(C)]
@@ -190,6 +204,24 @@ impl ViewData {
         } else {
             Vec::new()
         };
+        let mut directional = [GpuDirectionalLight::zeroed(); MAX_DIRECTIONAL_LIGHTS_2D];
+        for (gpu, light) in directional.iter_mut().zip(lighting.directional_lights()) {
+            let ray = -light.direction;
+            let (height, horizontal) = light.elevation.sin_cos();
+            let xy = ray * horizontal.max(0.0);
+            *gpu = GpuDirectionalLight {
+                to_source: ray.to_array(),
+                distance: if grid.is_some() && light.casts_shadows {
+                    light.shadow_distance
+                } else {
+                    0.0
+                },
+                angular_slope: light.angular_radius.tan(),
+                radiance: light.radiance.to_array(),
+                _padding: 0.0,
+                normal_direction: [xy.x, xy.y, height, 0.0],
+            };
+        }
         let uniform = LightingUniform {
             clip_to_world: matrix(mapping.clip_to_world_matrix()),
             world_to_clip: matrix(mapping.world_to_clip_matrix()),
@@ -203,7 +235,9 @@ impl ViewData {
             ambient: lighting.ambient().to_array(),
             light_count: lights.len() as u32,
             field_extent: grid.map_or([0; 2], |grid| [grid.extent.width, grid.extent.height]),
-            _padding: [0; 2],
+            directional_count: lighting.directional_lights().len() as u32,
+            _padding: 0,
+            directional,
         };
         let [columns, rows] = tile_grid(rect);
         let tile_bytes = if lights.is_empty() {

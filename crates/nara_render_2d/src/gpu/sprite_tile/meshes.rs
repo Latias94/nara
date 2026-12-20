@@ -102,12 +102,13 @@ impl GeometryQueue {
         frame: &RenderFramePacket,
         sprites: &SpriteBatches,
         canvas: &mut CanvasViews,
+        produced: impl Fn(Handle<RenderImage2d>) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) {
         let (meshes, multi_meshes) = Self::extracted(world);
         if !meshes
             .iter()
-            .filter_map(|mesh| mesh.image.as_ref())
+            .flat_map(ExtractedMesh2d::textures)
             .chain(multi_meshes.iter().filter_map(|mesh| mesh.texture.as_ref()))
             .any(|texture| texture.target().is_some())
         {
@@ -115,17 +116,24 @@ impl GeometryQueue {
         }
         let mut draws = Self::default();
         draws.capture(world, frame, sprites, canvas, &[]);
+        for mesh in &draws.mesh_sources {
+            if let Some(image) = mesh.image.as_ref().and_then(PreparedTexture2d::target) {
+                read(image);
+            }
+            // Missing extras reach mesh_material for per-draw policy and diagnostics.
+            // Every present producer still participates in ordering and cycle detection.
+            if let Some(material) = &mesh.capture {
+                for (_, texture) in &material.textures {
+                    if let Some(image) = texture.target().filter(|image| produced(*image)) {
+                        read(image);
+                    }
+                }
+            }
+        }
         draws
-            .mesh_sources
+            .multi_mesh_sources
             .iter()
-            .filter_map(|mesh| mesh.image.as_ref())
-            .chain(
-                draws
-                    .multi_mesh_sources
-                    .iter()
-                    .filter_map(|mesh| mesh.texture.as_ref()),
-            )
-            .filter_map(PreparedTexture2d::target)
+            .filter_map(|mesh| mesh.texture.as_ref()?.target())
             .for_each(read);
     }
 
@@ -155,7 +163,7 @@ impl GeometryQueue {
                 return None;
             };
             let mesh = &self.mesh_sources[source];
-            (mesh.palette.is_none() && mesh.material.is_some()).then_some(mesh)
+            mesh.material.is_some().then_some(mesh)
         })
     }
 
@@ -419,8 +427,7 @@ impl GeometryQueue {
             let uniform = match &draw.geometry {
                 Geometry::Mesh { source, .. } => {
                     let mesh = &self.mesh_sources[*source];
-                    let Some(material) = mesh.material.as_ref().filter(|_| mesh.palette.is_none())
-                    else {
+                    let Some(material) = mesh.material.as_ref() else {
                         continue;
                     };
                     material.binding().uniform_bytes()
@@ -466,7 +473,11 @@ impl GeometryQueue {
         native: &mut NativeScene,
         ctx: &mut RenderPassContext<'_>,
         (index, draw): (usize, &QueuedGeometry),
-        (transforms, uniforms): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
+        (transforms, uniforms, view_offset): (
+            Option<&wgpu::Buffer>,
+            Option<&wgpu::Buffer>,
+            Option<u64>,
+        ),
         mesh_instance: &mut u32,
         lighting: &ViewLighting,
     ) -> Result<Draw, WgpuRenderError> {
@@ -477,7 +488,7 @@ impl GeometryQueue {
                 let draw = native.prepare_mesh(
                     ctx,
                     &self.mesh_sources[source],
-                    (transforms, uniforms.zip(draw.uniform_offset)),
+                    (transforms, uniforms.zip(draw.uniform_offset), view_offset),
                     *mesh_instance,
                     index,
                     lighting,
@@ -621,20 +632,18 @@ impl MeshInstance {
         }
         let mut min = mesh.geometry.bounds_min().as_dvec2();
         let mut max = mesh.geometry.bounds_max().as_dvec2();
-        if mesh.palette.is_none()
-            && let Some(Mesh2dMaterialExtension::VertexDisplacement { max_offset }) =
-                mesh.material.as_ref().map(|material| material.extension())
-        {
-            min -= max_offset.as_dvec2();
-            max += max_offset.as_dvec2();
-        }
         if let Some(palette) = &mesh.palette {
             let mut deformed_min = Vec2::splat(f32::INFINITY).as_dvec2();
             let mut deformed_max = -deformed_min;
+            let max_abs_pos = min.abs().max(max.abs());
+            let mut magnitude = Vec2::ZERO.as_dvec2();
             for &joint in mesh.geometry.required_joints() {
                 let pose = palette[usize::from(joint)].as_daffine2();
                 let x = pose.matrix2.x_axis;
                 let y = pose.matrix2.y_axis;
+                magnitude = magnitude.max(
+                    x.abs() * max_abs_pos.x + y.abs() * max_abs_pos.y + pose.translation.abs(),
+                );
                 deformed_min = deformed_min.min(
                     (x * min.x).min(x * max.x) + (y * min.y).min(y * max.y) + pose.translation,
                 );
@@ -642,9 +651,17 @@ impl MeshInstance {
                     (x * min.x).max(x * max.x) + (y * min.y).max(y * max.y) + pose.translation,
                 );
             }
-            // A blend with positive, normalized weights stays inside the union's bounds.
-            min = deformed_min;
-            max = deformed_max;
+            // Exact positive blends stay in the union. Bound f32 error before cancellation:
+            // three weight sums, division, four weighted row accumulations and the affine dot.
+            let error = magnitude * (16.0 * f64::from(f32::EPSILON));
+            min = deformed_min - error;
+            max = deformed_max + error;
+        }
+        if let Some(Mesh2dMaterialExtension::VertexDisplacement { max_offset }) =
+            mesh.material.as_ref().map(|material| material.extension())
+        {
+            min -= max_offset.as_dvec2();
+            max += max_offset.as_dvec2();
         }
         let x = x.as_dvec2();
         let y = y.as_dvec2();
@@ -673,4 +690,60 @@ impl MeshInstance {
             normal_encoding: normal_encoding(&mesh.normal),
         })
     }
+}
+
+#[test]
+fn skinned_bounds_include_f32_cancellation_before_projection() {
+    use crate::mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dVertex, SkinWeight2d};
+    use nara_render_core::ViewportRect;
+    let viewport = ViewportRect::new(0, 0, 128, 128).unwrap();
+    let mapping = ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap();
+    let x = 100_000_000.0_f32;
+    let scale = 1.0 + f32::EPSILON;
+    let translation = -(x + 8.0);
+    // Separate f32 multiply/add places the left edge on screen. Exact arithmetic
+    // puts the entire triangle to the right of the viewport.
+    assert_eq!(x * scale + translation, 0.0);
+    assert!(f64::from(x) * f64::from(scale) + f64::from(translation) > 2.0);
+    let vertices = [
+        Vec2::new(x, -1.0),
+        Vec2::new(x + 8.0, 0.0),
+        Vec2::new(x, 1.0),
+    ]
+    .map(|position| Mesh2dVertex {
+        position,
+        uv: Vec2::ZERO,
+        color: [1.0; 4],
+    });
+    let geometry = Mesh2dAsset::new_skinned(
+        vertices.to_vec(),
+        vec![0, 1, 2],
+        vec![SkinWeight2d::rigid(0); 3],
+    )
+    .unwrap();
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    let pose =
+        Affine2::from_scale_angle_translation(Vec2::new(scale, 1.0), 0.0, Vec2::X * translation);
+    let mesh = ExtractedMesh2d {
+        entity: Entity::PLACEHOLDER,
+        instance: Mesh2d::new(handle),
+        material: None,
+        capture: None,
+        geometry,
+        revision: nara_asset::Assets::default().slot_revision(handle),
+        image: None,
+        affine: Affine2::IDENTITY,
+        z: 0.0,
+        layers: RenderLayers::DEFAULT,
+        unlit: true,
+        pickable: false,
+        palette: Some(vec![pose].into()),
+        normal: NormalMapState::Absent,
+        normal_scale: 1.0,
+    };
+    assert!(MeshInstance::project(mapping, mesh.affine, &mesh).is_some());
+    assert!(
+        MeshInstance::project(mapping, Affine2::from_translation(Vec2::X * 1000.0), &mesh)
+            .is_none()
+    );
 }
