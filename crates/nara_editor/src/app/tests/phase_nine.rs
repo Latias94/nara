@@ -16,34 +16,76 @@ fn deck(ui: &Workbench) -> Vec<u16> {
         .0
 }
 
+fn deck_workbench(root: &std::path::Path) -> Workbench {
+    let mut ui = Workbench::new(root);
+    ui.app.prepare_tile_capture("sector-2.scene.ron").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ui.workspace().preview_assets().tilesets.is_empty() {
+        ui.workspace().poll_background(false);
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    ui.app
+        .viewport
+        .sync_workspace(ui.app.workspace.as_ref().unwrap());
+    ui.command(TOOL_BRUSH);
+    assert_eq!(
+        get_bool(&ui.scene.store, "nara.viewport.brushing"),
+        Some(true)
+    );
+    ui
+}
+
+#[test]
+fn auto_toolbar_uses_loaded_diagonal_rules_for_the_preview() {
+    with_workbench_stack(|| {
+        let (root, _ws) = fixture();
+        let path = root.path().join("assets/relay-deck.tileset.ron");
+        let text = fs::read_to_string(&path).unwrap();
+        let rules = r#"
+            terrains: [(name: "Deck", default_tile: (0))],
+            rules: [(terrain: (0), priority: 1, neighbors: (ne: SameTerrain),
+                     candidates: [(tile: (1), weight: 1)])],
+        "#;
+        fs::write(
+            path,
+            format!("{}{rules})", text.trim_end().strip_suffix(')').unwrap()),
+        )
+        .unwrap();
+        let mut ui = deck_workbench(root.path());
+        ui.click("tile-prev");
+        ui.click("tile-auto");
+        let bounds = ui.scene.tree.bounds(ui.app.viewport_node).unwrap();
+        let size = PanelSize::new(bounds.width, bounds.height).unwrap();
+        ui.app.viewport.camera_2d =
+            ViewportCamera2D::new(size, WorldPoint(Vec2::ZERO), 1.).unwrap();
+        let before = deck(&ui);
+        ui.click("viewport");
+        let after = deck(&ui);
+        for i in [93, 94, 95, 114, 115, 116, 135, 136, 137] {
+            assert_eq!(before[i], 1);
+            assert_eq!(after[i], 2);
+        }
+        assert_eq!(after[113], 1);
+        ui.command(CMD_UNDO);
+        assert_eq!(deck(&ui), before);
+    })
+    .unwrap();
+}
+
 #[test]
 fn scene_toolbar_fill_and_auto_commit_one_edit_per_pointer_stroke() {
     with_workbench_stack(|| {
         let (root, _ws) = fixture();
-        let mut ui = Workbench::new(root.path());
-        ui.app.prepare_tile_capture("sector-2.scene.ron").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while ui.workspace().preview_assets().tilesets.is_empty() {
-            ui.workspace().poll_background(false);
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        ui.app
-            .viewport
-            .sync_workspace(ui.app.workspace.as_ref().unwrap());
-        ui.command(TOOL_BRUSH);
-        assert_eq!(
-            get_bool(&ui.scene.store, "nara.viewport.brushing"),
-            Some(true)
-        );
+        let mut ui = deck_workbench(root.path());
         let original = deck(&ui);
         let document = ui.workspace().active_tab().id;
         let depth = ui.workspace().documents.undo_status(document).depth;
         for (button, mode) in [
             ("tile-fill", TileBrushMode::FloodFill),
-            ("tile-auto", TileBrushMode::Autotile4Bit),
+            ("tile-auto", TileBrushMode::Auto),
         ] {
-            if mode == TileBrushMode::Autotile4Bit {
+            if mode == TileBrushMode::Auto {
                 ui.click("tile-prev");
             }
             ui.click(button);

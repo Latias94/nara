@@ -1140,6 +1140,111 @@ fn publishing_a_prefab_never_overwrites_another_identity_at_its_old_path() {
 }
 
 #[test]
+fn prefab_publish_refuses_a_pending_project_transaction() {
+    let directory = project();
+    let path = directory.path().join("assets/piece.prefab.ron");
+    let id = "01951a29-2e18-7000-9000-000000000001".parse().unwrap();
+    let source = document(1);
+    source.write(&path).unwrap();
+    sidecar(&path, id, "nara.prefab");
+    let project = EditorProject::open(directory.path()).unwrap();
+    let journal = directory.path().join(".nara/save-journal");
+    fs::create_dir_all(&journal).unwrap();
+    let manifest = journal.join("pending.ron");
+    fs::write(&manifest, "pending transaction").unwrap();
+    let mut changed = source.clone();
+    changed.entities[0].name = "Changed".into();
+    let error = project
+        .write_prefab(
+            id,
+            &changed,
+            &BTreeMap::from([(id, source.clone())]),
+            &ComponentSchemaCatalog::default(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("Pending save needs recovery"));
+    assert_eq!(SceneDocument::read(path).unwrap(), source);
+    assert_eq!(fs::read_to_string(manifest).unwrap(), "pending transaction");
+}
+
+#[test]
+fn variant_only_mount_loads_base_and_added_child_on_open_and_reload() {
+    use nara_scene::authoring::prefab::PrefabVariant;
+    let directory = project();
+    let assets = directory.path().join("assets");
+    let [base, nested, variant] = [1, 2, 3].map(|i| {
+        format!("01951a29-2e18-7000-9000-{i:012x}")
+            .parse::<AssetId>()
+            .unwrap()
+    });
+    let add_ref = |doc: &mut SceneDocument, name: &str, id| {
+        doc.assets.insert(
+            name.into(),
+            SceneAssetRecord {
+                id,
+                hint: VfsPath::new(format!("{name}.prefab.ron")).unwrap(),
+            },
+        );
+    };
+    let mut parent = document(1);
+    let mut child = document(2);
+    let mut derived = document(3);
+    let mut mount = derived.entities.pop().unwrap();
+    mount.parent = Some(parent.entities[0].id);
+    mount.prefab = Some(PrefabInstance::new(nested));
+    let mut edits = PrefabVariant::new(base);
+    edits.added_children.push(mount);
+    derived.variant = Some(edits);
+    add_ref(&mut derived, "base", base);
+    add_ref(&mut derived, "nested", nested);
+    for (name, id, doc) in [
+        ("base", base, &parent),
+        ("nested", nested, &child),
+        ("variant", variant, &derived),
+    ] {
+        let path = assets.join(format!("{name}.prefab.ron"));
+        doc.write(&path).unwrap();
+        sidecar(&path, id, "nara.prefab");
+    }
+    let mut scene = document(4);
+    add_ref(&mut scene, "variant", variant);
+    scene.entities[0].prefab = Some(PrefabInstance::new(variant));
+    scene.write(assets.join("main.scene.ron")).unwrap();
+    let project = EditorProject::open(directory.path()).unwrap();
+    let doc = project
+        .open_document(&VfsPath::new("main.scene.ron").unwrap())
+        .unwrap();
+    let opened = project.load_prefabs(doc.scene(), &[]).unwrap();
+    assert_eq!(
+        opened,
+        BTreeMap::from([
+            (base, parent.clone()),
+            (nested, child.clone()),
+            (variant, derived.clone())
+        ])
+    );
+    let mut session = EditorSession::new(doc, EditorRegistry::default());
+    session.set_prefabs(opened.clone()).unwrap();
+    assert_eq!(session.preview_scene().entities.len(), 2);
+    let mut changed = parent.clone();
+    changed.entities[0].id = EntityUuid::try_random().unwrap();
+    assert!(matches!(
+        project.write_prefab(base, &changed, &opened, &ComponentSchemaCatalog::default()),
+        Err(ProjectError::PrefabDependent(_))
+    ));
+    parent.entities[0].name = "New base".into();
+    child.entities[0].name = "New child".into();
+    parent.write(assets.join("base.prefab.ron")).unwrap();
+    child.write(assets.join("nested.prefab.ron")).unwrap();
+    assert_eq!(
+        project
+            .reload_prefabs(session.document().scene(), &[])
+            .unwrap(),
+        BTreeMap::from([(base, parent), (nested, child), (variant, derived)])
+    );
+}
+
+#[test]
 fn prefab_publish_checks_overrides_in_the_already_saved_scene() {
     let directory = project();
     let assets = directory.path().join("assets");

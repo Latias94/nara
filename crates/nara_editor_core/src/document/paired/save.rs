@@ -4,7 +4,7 @@ use nara_scene::authoring::prefab::ExpandedScene;
 
 use super::*;
 use crate::document::{
-    disk::{StagedDocument, same_target_path},
+    disk::{DiskReload, StagedDocument, same_target_path},
     journal::{Journal, SaveRecoveryReport},
     prefabs, row_index,
 };
@@ -69,7 +69,7 @@ impl DocumentWorkspace {
         project: &crate::EditorProject,
     ) -> std::io::Result<Vec<DocumentId>> {
         let mut committed = Vec::new();
-        journal.recover(project.asset_directory(), |report| {
+        journal.recover(project.asset_directory(), |report, transaction_id| {
             let paths = match report {
                 SaveRecoveryReport::Clean => return Ok(()),
                 SaveRecoveryReport::Committed(paths) | SaveRecoveryReport::RolledBack(paths) => {
@@ -77,6 +77,8 @@ impl DocumentWorkspace {
                 }
             };
             let mut updates = Vec::new();
+            let mut staged = BTreeMap::new();
+            let mut saved_changes = BTreeSet::new();
             for path in paths {
                 let Some((&id, session)) = self
                     .sessions
@@ -93,8 +95,31 @@ impl DocumentWorkspace {
                 if disk.scene.id != id {
                     return Err(std::io::Error::other(EditorError::ReloadedDocumentId));
                 }
-                updates.push((id, disk));
+                if transaction_id.is_some_and(|tx| self.pending_saves.get(&id) == Some(&tx)) {
+                    updates.push((id, disk));
+                    continue;
+                }
+                // Recovery already holds the document locks. Stage external changes
+                // together, keeping the original baseline on conflicting dirty tabs.
+                let (reload, conflict) = match session.plan_disk_reload(disk, false) {
+                    Ok(reload) => (reload, None),
+                    Err(EditorError::ExternalModification(path)) => {
+                        (DiskReload::Unchanged, Some(path))
+                    }
+                    Err(error) => return Err(std::io::Error::other(error)),
+                };
+                if let Some(next) = session
+                    .stage_reload(reload, conflict)
+                    .map_err(std::io::Error::other)?
+                {
+                    if next.document.saved_scene != session.document.saved_scene {
+                        saved_changes.insert(id);
+                    }
+                    staged.insert(id, next);
+                }
             }
+            self.publish_reloads(staged, &saved_changes)
+                .map_err(std::io::Error::other)?;
             for (id, disk) in updates {
                 let session = self.sessions.get_mut(&id).expect("open document");
                 if matches!(report, SaveRecoveryReport::Committed(_)) {
@@ -103,8 +128,7 @@ impl DocumentWorkspace {
                     session.saved_revision =
                         (session.document.scene == disk.scene).then(|| session.history.revision());
                 }
-                crate::document::disk::DiskReload::Adopt(Box::new(disk))
-                    .publish(&mut session.document);
+                DiskReload::Adopt(Box::new(disk)).publish(&mut session.document);
                 session.document.reload_conflict = None;
                 if !session.is_dirty() && matches!(report, SaveRecoveryReport::Committed(_)) {
                     session.finish_saved_autosave();
@@ -113,6 +137,7 @@ impl DocumentWorkspace {
             self.prune_obligations();
             Ok(())
         })?;
+        self.pending_saves.clear();
         Ok(committed)
     }
 
@@ -199,6 +224,7 @@ impl DocumentWorkspace {
             }
             if transaction.is_some() {
                 journal.finish(count)?;
+                self.pending_saves.clear();
                 for &id in &written {
                     self.session_mut(id)?.finish_saved_autosave();
                 }
@@ -901,18 +927,13 @@ fn substitute(target: &mut Library, source: &Library, asset: AssetId) {
 }
 
 fn dependencies(scene: &SceneDocument, libraries: [&Library; 2]) -> BTreeSet<AssetId> {
-    fn mounts(scene: &SceneDocument) -> impl Iterator<Item = AssetId> + '_ {
-        prefabs::authored_rows(scene)
-            .filter_map(|row| Some(row.prefab.as_ref()?.asset))
-            .chain(scene.variant.iter().map(|v| v.base_prefab))
-    }
     let mut result = BTreeSet::new();
-    let mut pending: Vec<_> = mounts(scene).collect();
+    let mut pending: Vec<_> = prefabs::prefab_references(scene).collect();
     while let Some(asset) = pending.pop() {
         if result.insert(asset) {
             for library in libraries {
                 if let Some(source) = library.get(&asset) {
-                    pending.extend(mounts(source));
+                    pending.extend(prefabs::prefab_references(source));
                 }
             }
         }

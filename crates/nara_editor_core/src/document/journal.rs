@@ -30,6 +30,9 @@ pub enum SaveRecoveryReport {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    // Journals from earlier versions have no provable owner.
+    #[serde(default)]
+    transaction_id: Option<nara_core::EntityUuid>,
     target: String,
     staged_backup: String,
     staging: String,
@@ -115,9 +118,11 @@ impl Journal {
     pub(super) fn prepare(
         &mut self,
         project: &EditorProject,
-        workspace: &DocumentWorkspace,
+        workspace: &mut DocumentWorkspace,
         paths: &[(nara_core::DocumentId, PathBuf)],
     ) -> Result<(), EditorError> {
+        let transaction_id =
+            nara_core::EntityUuid::try_random().map_err(|_| EditorError::EntityIdUnavailable)?;
         let mut entries = Vec::new();
         for (id, path) in paths {
             let mut session = workspace.session(*id)?.snapshot_for_background()?;
@@ -133,6 +138,7 @@ impl Journal {
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
                 .to_owned();
             entries.push(Entry {
+                transaction_id: Some(transaction_id),
                 target: target.as_str().to_owned(),
                 before,
                 after: staged.digest,
@@ -141,6 +147,7 @@ impl Journal {
             });
             self.staged.insert(*id, staged);
         }
+        workspace.pending_saves = paths.iter().map(|(id, _)| (*id, transaction_id)).collect();
         self.stage(project.asset_directory(), entries)?;
         Ok(())
     }
@@ -195,7 +202,7 @@ impl Journal {
     pub(super) fn recover(
         &self,
         assets: &Path,
-        realign: impl FnOnce(&SaveRecoveryReport) -> io::Result<()>,
+        realign: impl FnOnce(&SaveRecoveryReport, Option<nara_core::EntityUuid>) -> io::Result<()>,
     ) -> io::Result<SaveRecoveryReport> {
         self.recover_with_sync(assets, realign, SafeDir::sync_entries)
     }
@@ -203,7 +210,7 @@ impl Journal {
     fn recover_with_sync(
         &self,
         assets: &Path,
-        realign: impl FnOnce(&SaveRecoveryReport) -> io::Result<()>,
+        realign: impl FnOnce(&SaveRecoveryReport, Option<nara_core::EntityUuid>) -> io::Result<()>,
         sync: impl Fn(&SafeDir) -> io::Result<()>,
     ) -> io::Result<SaveRecoveryReport> {
         let manifest = match self.dir.open_file(MANIFEST) {
@@ -276,7 +283,15 @@ impl Journal {
         } else {
             SaveRecoveryReport::RolledBack(targets)
         };
-        realign(&report)?;
+        let transaction_id = entries
+            .first()
+            .and_then(|entry| entry.transaction_id)
+            .filter(|id| {
+                entries
+                    .iter()
+                    .all(|entry| entry.transaction_id == Some(*id))
+            });
+        realign(&report, transaction_id)?;
         self.finish(entries.len())?;
         Ok(report)
     }
@@ -298,13 +313,101 @@ pub fn recover_pending_save_journals(
         }
         result => result?,
     };
-    Journal::lock(dir)?.recover(assets, |_| Ok(()))
+    Journal::lock(dir)?.recover(assets, |_, _| Ok(()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn foreign_commit_reloads_clean_tabs_and_blocks_dirty_overwrite() {
+        use crate::{EditorCommand, EditorRegistry, EditorSession};
+        use nara_scene::authoring::{SceneDocument, SceneEntity};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let assets = root.join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(
+            root.join("nara.toml"),
+            "[project]\nname='Concurrent'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        let entity = nara_core::EntityUuid::try_random().unwrap();
+        let paths = ["dirty.scene.ron", "clean.scene.ron"].map(|name| {
+            let mut scene = SceneDocument::new(
+                nara_core::EntityUuid::try_random()
+                    .unwrap()
+                    .to_string()
+                    .parse()
+                    .unwrap(),
+            );
+            scene.entities.push(SceneEntity::new(entity, "Original"));
+            scene.write(assets.join(name)).unwrap();
+            VfsPath::new(name).unwrap()
+        });
+        let first = EditorProject::open(root).unwrap();
+        let mut second = EditorProject::open(root).unwrap();
+        let mut a = DocumentWorkspace::new();
+        let mut b = DocumentWorkspace::new();
+        let dirty_asset = second.asset_reference(&paths[0]).unwrap().id;
+        let rename = |name: &str| EditorCommand::Rename {
+            entity,
+            name: name.into(),
+        };
+        let targets = paths.map(|path| {
+            let doc = first.open_document(&path).unwrap();
+            let target = doc.path().unwrap().to_owned();
+            let id = a
+                .open_scene(EditorSession::new(doc, EditorRegistry::default()))
+                .unwrap();
+            b.open_scene(EditorSession::new(
+                second.open_document(&path).unwrap(),
+                EditorRegistry::default(),
+            ))
+            .unwrap();
+            a.apply(id, rename("A")).unwrap();
+            (id, target)
+        });
+        let dirty = targets[0].0;
+        b.apply(dirty, rename("B")).unwrap();
+        let mut journal = Journal::for_project(&first).unwrap();
+        journal.prepare(&first, &mut a, &targets).unwrap();
+        for (id, path) in &targets {
+            journal
+                .take_staged(*id)
+                .unwrap()
+                .file
+                .persist(path)
+                .unwrap();
+        }
+        drop(journal); // All renames landed, but the manifest survived.
+        drop(a);
+        let summary = b.save_selected(&mut second, |_| Some(dirty_asset), 0, Some(dirty));
+        assert!(summary.saved_documents.is_empty());
+        assert!(!summary.failures.is_empty());
+        assert!(!root.join(".nara/save-journal/pending.ron").exists());
+        let local = b.session(dirty).unwrap();
+        assert!(local.is_dirty());
+        assert_eq!(local.document().scene().entities[0].name, "B");
+        assert_eq!(
+            local.external_reload_conflict(),
+            Some(targets[0].1.as_path())
+        );
+        let clean = b.session(targets[1].0).unwrap();
+        assert!(!clean.is_dirty());
+        assert_eq!(clean.document().scene().entities[0].name, "A");
+        clean.document().check_baseline().unwrap();
+        assert!(matches!(
+            b.save(dirty),
+            Err(EditorError::ExternalModification(_))
+        ));
+        for (_, path) in targets {
+            assert_eq!(SceneDocument::read(path).unwrap().entities[0].name, "A");
+        }
+    }
 
     #[test]
     fn project_open_recovers_real_staging_and_a_retry_commits_both_documents() {
@@ -352,7 +455,7 @@ mod tests {
         });
         let mut project = project;
         let mut journal = Journal::for_project(&project).unwrap();
-        journal.prepare(&project, &ws, &targets).unwrap();
+        journal.prepare(&project, &mut ws, &targets).unwrap();
         let first = journal.take_staged(targets[0].0).unwrap();
         first.file.persist(&targets[0].1).unwrap();
         drop(journal);
@@ -399,7 +502,7 @@ mod tests {
         // Both renames reached disk but the last directory flush failed. A
         // single-tab retry must settle both baselines before planning new work.
         let mut journal = Journal::for_project(&project).unwrap();
-        journal.prepare(&project, &ws, &targets).unwrap();
+        journal.prepare(&project, &mut ws, &targets).unwrap();
         for (id, path) in &targets {
             journal
                 .take_staged(*id)
@@ -413,7 +516,7 @@ mod tests {
             journal
                 .recover_with_sync(
                     &assets,
-                    |_| panic!("premature commit"),
+                    |_, _| panic!("premature commit"),
                     |dir| {
                         calls.set(calls.get() + 1);
                         if calls.get() == 2 {
@@ -474,6 +577,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, name)| Entry {
+                    transaction_id: None,
                     target: name.to_string(),
                     before: document_digest(b"before"),
                     after: document_digest(b"after"),

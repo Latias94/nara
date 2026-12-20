@@ -81,21 +81,16 @@ impl Transport {
                 .saturating_sub(1)
         }
     }
-    fn step(&self, forward: bool) -> u64 {
+    fn flipbook_step(&self, forward: bool) -> u64 {
         let frame = if forward {
             self.frame() + 1
         } else {
             self.frame().saturating_sub(1)
         };
-        if self.frames.is_empty() {
-            let ms = frame as f64 * 1000. / f64::from(self.grid.fps().unwrap_or(60));
-            (ms.round() as u64).min(self.duration.ceil() as u64)
-        } else {
-            self.frames
-                .get(frame)
-                .copied()
-                .unwrap_or(self.duration as u64)
-        }
+        self.frames
+            .get(frame)
+            .copied()
+            .unwrap_or(self.duration as u64)
     }
     fn publish_clock(&self, store: &mut DataStore) {
         set_bool(store, "nara.timeline.playing", self.playing);
@@ -546,11 +541,6 @@ impl InspectorPanel {
             }
             _ => t.playing = false,
         }
-        let mut seek = match action {
-            "play" => Some(t.cursor.round() as u64),
-            "prev" | "next" => Some(t.step(action == "next")),
-            _ => None,
-        };
         if let Some(editor) = &mut self.animation.editor {
             self.animation.refresh = true;
             if action == "play" {
@@ -633,9 +623,14 @@ impl InspectorPanel {
                 }
                 return Ok(());
             }
-            if let Some(time) = seek {
-                let time = t.grid.snap(std::time::Duration::from_millis(time))?;
+            if matches!(action, "prev" | "next") {
+                let cursor = std::time::Duration::from_secs_f64(t.cursor / 1000.);
+                let time =
+                    t.grid
+                        .adjacent_frame(cursor, editor.clip().duration(), action == "next");
                 editor.apply(Cmd::SetPlayhead(time))?;
+                t.cursor = time.as_secs_f64() * 1000.;
+                t.returning = false;
                 if !t.multi {
                     editor.clear_key_selection();
                 }
@@ -651,6 +646,11 @@ impl InspectorPanel {
             };
             self.edit_animation(command, payload.as_deref(), store, ws);
         } else if let Some(editor) = &mut self.flipbook.editor {
+            let mut seek = match action {
+                "play" => Some(t.cursor.round() as u64),
+                "prev" | "next" => Some(t.flipbook_step(action == "next")),
+                _ => None,
+            };
             if let Some((_, key)) = action.split_once(':')
                 && !key.is_empty()
             {
@@ -780,12 +780,65 @@ fn transport_keeps_fractional_time_and_wraps_at_duration() {
     t.advance(0.25);
     assert_eq!(t.cursor, 250.);
     assert_eq!(t.frame(), 15);
-    assert_eq!(t.step(false), 233);
+    assert_eq!(
+        t.grid
+            .adjacent_frame(
+                std::time::Duration::from_millis(250),
+                std::time::Duration::from_secs(1),
+                false
+            )
+            .as_nanos(),
+        233_333_333
+    );
     t.looping = false;
     t.advance(0.8);
     assert_eq!(t.cursor, 1000.);
     assert!(!t.playing);
 }
+#[test]
+fn property_frame_commands_keep_partial_last_frames_and_short_clips() {
+    use nara_core::vfs::VfsPath;
+    use std::time::Duration;
+
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    for ns in [1_005_000_000, 5_000_005] {
+        let asset = VfsPath::new(format!("step-{ns}.anim.ron")).unwrap();
+        std::fs::write(ws.project.asset_directory().join(asset.as_str()), format!(
+            r#"(duration_ns: {ns}, tracks: [(component: "game.Test", path: "a", keyframes: [(time_ns: 0, value: F32(1.0))])])"#
+        )).unwrap();
+        ws.selected_asset = Some(asset);
+        let mut panel = InspectorPanel::default();
+        let mut store = DataStore::new();
+        InspectorPanel::seed_timeline(&mut store);
+        panel.sync_timeline(&mut store, &ws, 0., true);
+        let end = Duration::from_nanos(ns);
+        let last = Duration::from_secs(ns / 1_000_000_000);
+        for grid in [FrameGrid::Fps24, FrameGrid::Fps30, FrameGrid::Fps60] {
+            panel.transport.grid = grid;
+            panel.transport.cursor = last.as_secs_f64() * 1000.;
+            for (action, expected) in [("next", end), ("next", end), ("prev", last)] {
+                panel
+                    .run_timeline_command(action, &mut store, &mut ws)
+                    .unwrap();
+                assert_eq!(
+                    panel.animation.editor.as_ref().unwrap().playhead(),
+                    expected
+                );
+            }
+            let frame = grid.adjacent_frame(Duration::ZERO, end, true);
+            assert_eq!(grid.adjacent_frame(frame, end, false), Duration::ZERO);
+            if end > Duration::from_secs(1) {
+                let between = frame + Duration::from_millis(1);
+                assert_eq!(grid.adjacent_frame(between, end, false), frame);
+                assert_eq!(
+                    grid.adjacent_frame(between, end, true),
+                    grid.adjacent_frame(frame, end, true)
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn duplicate_uses_the_frame_reached_during_playback() {
     let (_tmp, mut ws) = crate::workspace::fixture();

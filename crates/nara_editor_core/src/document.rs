@@ -71,6 +71,7 @@ pub use prefab_stage::{
 };
 pub use prefabs::PrefabFieldOverride;
 pub(crate) use prefabs::check_editable_field;
+pub(crate) use prefabs::prefab_references;
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -131,6 +132,10 @@ pub enum EditorCommand {
 
 #[derive(Debug, Error)]
 pub enum EditorError {
+    #[error(transparent)]
+    TileRules(#[from] nara_asset::tilemap::TileSetAssetError),
+    #[error("Tile {0} has no terrain. Select a terrain default or rule candidate.")]
+    MissingTileTerrain(u32),
     #[error(transparent)]
     Component(#[from] nara_scene::authoring::SceneComponentError),
     #[error("cannot reparent under {0}: parent world transform is singular")]

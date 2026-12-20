@@ -895,6 +895,24 @@ fn copy_asset_aliases(
     });
 }
 
+/// A missing mount identifies the variant's inheritance edge.
+pub(super) fn prefab_edges(
+    scene: &SceneDocument,
+) -> impl Iterator<Item = (Option<EntityUuid>, AssetId)> + '_ {
+    authored_rows(scene)
+        .filter_map(|row| Some((Some(row.id), row.prefab.as_ref()?.asset)))
+        .chain(
+            scene
+                .variant
+                .iter()
+                .map(|variant| (None, variant.base_prefab)),
+        )
+}
+
+pub(crate) fn prefab_references(scene: &SceneDocument) -> impl Iterator<Item = AssetId> + '_ {
+    prefab_edges(scene).map(|(_, asset)| asset)
+}
+
 pub(super) fn authored_rows(scene: &SceneDocument) -> impl Iterator<Item = &SceneEntity> {
     scene
         .entities
@@ -934,9 +952,7 @@ pub(super) fn collect_authored_assets(
     registry: &EditorRegistry,
     referenced: &mut BTreeSet<AssetId>,
 ) {
-    if let Some(variant) = &scene.variant {
-        referenced.insert(variant.base_prefab);
-    }
+    referenced.extend(prefab_references(scene));
     visit_override_assets(scene, registry, |_, reference| match reference {
         nara_asset::AssetRef::StableId(id) => {
             referenced.insert(id);
@@ -969,9 +985,6 @@ pub(super) fn collect_authored_assets(
                     }
                 }
             }
-        }
-        if let Some(prefab) = &row.prefab {
-            collect(prefab.asset);
         }
     }
 }

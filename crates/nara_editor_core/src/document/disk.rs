@@ -446,8 +446,16 @@ impl EditorSession {
             conflict,
             lock,
         } = self.prepare_disk_source(Some(disk), false)?;
+        Ok((self.stage_reload(reload, conflict)?, lock))
+    }
+
+    pub(super) fn stage_reload(
+        &self,
+        reload: DiskReload,
+        conflict: Option<PathBuf>,
+    ) -> Result<Option<Self>, EditorError> {
         if matches!(reload, DiskReload::Unchanged) && self.document.reload_conflict == conflict {
-            return Ok((None, lock));
+            return Ok(None);
         }
         let mut staged = self.stage_edit();
         if let Some(scene) = reload.scene() {
@@ -463,7 +471,7 @@ impl EditorSession {
             staged.refresh_autosave_path();
         }
         staged.advance_revision();
-        Ok((Some(staged), lock))
+        Ok(Some(staged))
     }
 
     fn prepare_disk_source(

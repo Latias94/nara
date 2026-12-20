@@ -19,7 +19,7 @@ impl TileBrushAction {
             108 => Self::Mode(TileBrushMode::Paint),
             109 => Self::Mode(TileBrushMode::Erase),
             110 => Self::Mode(TileBrushMode::FloodFill),
-            111 => Self::Mode(TileBrushMode::Autotile4Bit),
+            111 => Self::Mode(TileBrushMode::Auto),
             _ => return None,
         })
     }

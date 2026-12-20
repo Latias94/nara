@@ -816,7 +816,7 @@ impl EditorProject {
     ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
         let mut pending = scenes
             .into_iter()
-            .flat_map(prefab_references)
+            .flat_map(crate::document::prefab_references)
             .collect::<Vec<_>>();
         let mut prefabs = BTreeMap::new();
         while let Some(id) = pending.pop() {
@@ -827,7 +827,7 @@ impl EditorProject {
                     let path = self.prefab_path(&self.database, id)?;
                     read(&path).map_err(|error| authored_document_error(&path, error))?
                 };
-                pending.extend(prefab_references(&prefab));
+                pending.extend(crate::document::prefab_references(&prefab));
                 entry.insert(prefab);
             }
         }
@@ -842,6 +842,8 @@ impl EditorProject {
         expected: &BTreeMap<AssetId, SceneDocument>,
         catalog: &ComponentSchemaCatalog,
     ) -> Result<(), ProjectError> {
+        let journal = crate::document::journal::Journal::for_project(self)?;
+        journal.require_clean()?;
         let index = self.scan(AssetScanMode::ReadOnly)?;
         let schemas = catalog.components();
         let path = self.prefab_path(&index, id)?;
@@ -867,7 +869,7 @@ impl EditorProject {
                 read_editor_source(&dependent_path, schemas)
                     .map_err(|error| authored_document_error(&dependent_path, error))?
             };
-            for target in prefab_references(&source) {
+            for target in crate::document::prefab_references(&source) {
                 dependents.entry(target).or_default().push(asset);
             }
             files.insert(asset, (dependent_path, is_prefab, source));
@@ -1088,13 +1090,6 @@ fn document_at(
 fn is_exact_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         && path.canonicalize().is_ok_and(|resolved| resolved == path)
-}
-
-fn prefab_references(document: &SceneDocument) -> impl Iterator<Item = AssetId> + '_ {
-    document
-        .entities
-        .iter()
-        .filter_map(|row| row.prefab.as_ref().map(|prefab| prefab.asset))
 }
 
 fn read_small(path: &Path) -> io::Result<String> {

@@ -4,6 +4,7 @@ use super::WorldPoint;
 use crate::{
     DocumentWorkspace, EditorCommand, EditorError, EditorSession, viewport_common::GizmoLease,
 };
+use nara_asset::tilemap::{TileIndex, TileSetAsset, TileSetAssetError, TileTerrainId};
 use nara_core::{Affine2, DocumentId, EntityUuid, Vec2};
 use nara_reflect::{ComponentTypeId, Schema};
 use nara_scene::{authoring::SceneComponent, components::TilemapSource};
@@ -16,7 +17,7 @@ pub enum TileBrushMode {
     Paint,
     Erase,
     FloodFill,
-    Autotile4Bit,
+    Auto,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -170,6 +171,104 @@ fn apply_autotile_cell(
     changed || original != cells[target]
 }
 
+struct TerrainBrush {
+    tileset: TileSetAsset,
+    owners: Vec<Option<TileTerrainId>>,
+    paint: Option<TileTerrainId>,
+}
+
+impl TerrainBrush {
+    fn new(tileset: TileSetAsset, active: u32, erase: bool) -> Result<Self, EditorError> {
+        // The scene stores only resolved, one-based tile IDs. Prefer explicit
+        // defaults, then the first declared rule for shared candidate tiles.
+        let mut owners = vec![None; tileset.tiles.len() + 1];
+        let mut register = |tile: TileIndex, terrain| -> Result<(), TileSetAssetError> {
+            owners
+                .get_mut(tile.0 as usize + 1)
+                .ok_or(TileSetAssetError::InvalidTerrainTile(tile))?
+                .get_or_insert(terrain);
+            Ok(())
+        };
+        for (index, terrain) in tileset.terrains.iter().enumerate() {
+            register(terrain.default_tile, TileTerrainId(index as u16))?;
+        }
+        for rule in &tileset.rules {
+            for candidate in &rule.candidates {
+                register(candidate.tile, rule.terrain)?;
+            }
+        }
+        let paint = if erase {
+            None
+        } else {
+            Some(
+                owners
+                    .get(active as usize + 1)
+                    .copied()
+                    .flatten()
+                    .ok_or(EditorError::MissingTileTerrain(active))?,
+            )
+        };
+        Ok(Self {
+            tileset,
+            owners,
+            paint,
+        })
+    }
+
+    fn apply(&self, map: &mut TilemapSource, start: Cell, end: Cell) -> Result<bool, EditorError> {
+        // One ring is written. A second ring supplies the outer neighbors
+        // needed to resolve that first ring, including diagonal notches.
+        let x0 = start.0.min(end.0).saturating_sub(2);
+        let y0 = start.1.min(end.1).saturating_sub(2);
+        let width = start.0.max(end.0).saturating_add(3).min(map.width) - x0;
+        let height = start.1.max(end.1).saturating_add(3).min(map.height) - y0;
+        let index = |x: u32, y: u32| y as usize * map.width as usize + x as usize;
+        let local = |x: u32, y: u32| (y - y0) as usize * width as usize + (x - x0) as usize;
+        let mut terrain = Vec::with_capacity(width as usize * height as usize);
+        for y in y0..y0 + height {
+            for x in x0..x0 + width {
+                let tile = map.cells.0[index(x, y)];
+                terrain.push(self.owners.get(usize::from(tile)).copied().flatten());
+            }
+        }
+        let mut affected = vec![false; terrain.len()];
+        line(start, end, |(x, y)| {
+            terrain[local(x, y)] = self.paint;
+            for ny in y.saturating_sub(1)..=y.saturating_add(1).min(map.height - 1) {
+                for nx in x.saturating_sub(1)..=x.saturating_add(1).min(map.width - 1) {
+                    if terrain[local(nx, ny)].is_some() || (nx, ny) == (x, y) {
+                        affected[local(nx, ny)] = true;
+                    }
+                }
+            }
+        });
+        let origin = map
+            .cell_coordinates(index(x0, y0))
+            .ok_or(EditorError::StaleGesture)?;
+        // Match the runtime Tilemap's default layer seed, even for cropped solves.
+        let resolved = self
+            .tileset
+            .resolve_terrain_grid(&terrain, width, height, origin, 0)?;
+        let mut changed = false;
+        for (i, tile) in resolved.into_iter().enumerate() {
+            if !affected[i] {
+                continue;
+            }
+            let x = x0 + (i % width as usize) as u32;
+            let y = y0 + (i / width as usize) as u32;
+            let value = match tile {
+                Some(tile) => u16::try_from(tile.0 + 1)
+                    .map_err(|_| TileSetAssetError::InvalidTerrainTile(tile))?,
+                None => 0,
+            };
+            let cell = &mut map.cells.0[index(x, y)];
+            changed |= *cell != value;
+            *cell = value;
+        }
+        Ok(changed)
+    }
+}
+
 #[must_use = "finish the stroke to commit or cancel the gesture"]
 pub struct TileStroke {
     document: DocumentId,
@@ -180,6 +279,7 @@ pub struct TileStroke {
     limit: u16,
     value: u16,
     last: Option<Cell>,
+    terrain: Option<TerrainBrush>,
 }
 
 impl TileStroke {
@@ -190,6 +290,29 @@ impl TileStroke {
         count: Option<usize>,
     ) -> Result<Option<Self>, EditorError> {
         Self::begin_with_erase(documents, document, brush, count, false)
+    }
+
+    /// Freeze the preview tileset for the entire gesture, including quick erase.
+    pub fn begin_auto(
+        documents: &mut DocumentWorkspace,
+        document: DocumentId,
+        mut brush: TileBrushState,
+        tileset: TileSetAsset,
+        erase: bool,
+    ) -> Result<Option<Self>, EditorError> {
+        brush.mode = TileBrushMode::Auto;
+        let count = Some(tileset.tiles.len());
+        brush.clamp(count);
+        let terrain = if tileset.rules.is_empty() {
+            None
+        } else {
+            Some(TerrainBrush::new(tileset, brush.active_tile, erase)?)
+        };
+        let mut stroke = Self::begin_with_erase(documents, document, brush, count, erase)?;
+        if let Some(stroke) = &mut stroke {
+            stroke.terrain = terrain;
+        }
+        Ok(stroke)
     }
 
     /// Secondary input erases with the current tool, including fill and autotile.
@@ -219,6 +342,7 @@ impl TileStroke {
             limit: count.unwrap_or(usize::MAX).min(u16::MAX as usize) as u16,
             value: if erase { 0 } else { base },
             last: None,
+            terrain: None,
         }))
     }
 
@@ -248,12 +372,14 @@ impl TileStroke {
         let index = |(x, y): Cell| y as usize * width + x as usize;
         let mut edits = Vec::new();
         let mut retiled = false;
-        if self.mode == TileBrushMode::FloodFill {
+        if let Some(terrain) = &self.terrain {
+            retiled = terrain.apply(&mut map, self.last.unwrap_or(end), end)?;
+        } else if self.mode == TileBrushMode::FloodFill {
             edits = flood_fill_tilemap(&mut map, index(end), self.value);
         } else {
             line(self.last.unwrap_or(end), end, |cell| {
                 let i = index(cell);
-                if self.mode == TileBrushMode::Autotile4Bit {
+                if self.mode == TileBrushMode::Auto {
                     retiled |=
                         apply_autotile_cell(&mut map, i, self.base, self.limit, self.erasing());
                 } else if map.cells.0[i] != self.value {
@@ -360,13 +486,19 @@ mod tests {
         }
     }
     fn fixture(tilemap: bool) -> (DocumentWorkspace, DocumentId, tempfile::TempDir) {
+        fixture_with_map(tilemap.then(map))
+    }
+
+    fn fixture_with_map(
+        tilemap: Option<TilemapSource>,
+    ) -> (DocumentWorkspace, DocumentId, tempfile::TempDir) {
         let mut scene = SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea745".parse().unwrap());
         let mut row = SceneEntity::new(
             "fc46193e-2e80-4a44-934a-000000000001".parse().unwrap(),
             "Deck",
         );
-        if tilemap {
-            row.set(&map()).unwrap();
+        if let Some(source) = tilemap {
+            row.set(&source).unwrap();
         }
         let id = row.id;
         scene.entities.push(row);
@@ -425,6 +557,141 @@ mod tests {
         assert_eq!(ws.undo_status(id).depth, 2);
     }
 
+    fn terrain_tileset() -> TileSetAsset {
+        use nara_asset::tilemap::{
+            TileAtlasLayout, TileAutotileRule, TileDefinition, TileNeighborMatch,
+            TileRuleCandidate, TileRuleNeighbors, TileTerrain,
+        };
+        let mut tileset = TileSetAsset {
+            image: map().tileset,
+            layout: TileAtlasLayout::grid(Vec2::splat(8.), 5, 1),
+            sampler: Default::default(),
+            tiles: vec![TileDefinition::default(); 5],
+            terrains: vec![
+                TileTerrain {
+                    name: "Rock".into(),
+                    default_tile: TileIndex(0),
+                },
+                TileTerrain {
+                    name: "Sand".into(),
+                    default_tile: TileIndex(3),
+                },
+            ],
+            rules: Vec::new(),
+        };
+        for diagonal in [1, 3, 5, 7] {
+            let mut mask = [TileNeighborMatch::Any; 8];
+            mask[diagonal] = TileNeighborMatch::DifferentTerrain;
+            tileset.rules.push(TileAutotileRule {
+                terrain: TileTerrainId(0),
+                priority: 1,
+                neighbors: TileRuleNeighbors::new(mask),
+                candidates: vec![
+                    TileRuleCandidate {
+                        tile: TileIndex(1),
+                        weight: 1,
+                    },
+                    TileRuleCandidate {
+                        tile: TileIndex(2),
+                        weight: 2,
+                    },
+                ],
+            });
+        }
+        tileset
+    }
+
+    #[test]
+    fn rule_strokes_match_full_grid_in_preview_history_and_reopened_scene() {
+        let tileset = terrain_tileset();
+        let mut source = map();
+        source.height = 5;
+        let resolve = |cells: &[Option<TileTerrainId>]| {
+            tileset
+                .resolve_terrain_grid(cells, 5, 5, (source.origin_x, source.origin_y), 0)
+                .unwrap()
+                .into_iter()
+                .map(|tile| tile.map_or(0, |id| id.0 as u16 + 1))
+                .collect::<Vec<_>>()
+        };
+        let rock = Some(TileTerrainId(0));
+        let mut terrain = vec![rock; 25];
+        terrain[12] = None;
+        source.cells.0 = resolve(&terrain);
+        let (mut ws, id, _dir) = fixture_with_map(Some(source.clone()));
+        let preview =
+            |ws: &DocumentWorkspace| selected_tilemap(ws.session(id).unwrap()).unwrap().1.cells.0;
+        for (active_tile, erase, points, indices) in [
+            (2, false, vec![(2, 2)], vec![12]),
+            (0, true, vec![(2, 2)], vec![12]),
+            (0, true, vec![(0, 0), (4, 0)], vec![0, 1, 2, 3, 4]),
+            (0, false, vec![(4, 0), (0, 0)], vec![0, 1, 2, 3, 4]),
+            (3, false, vec![(4, 4)], vec![24]),
+            (1, false, vec![(4, 4)], vec![24]),
+        ] {
+            let before = resolve(&terrain);
+            let depth = ws.undo_status(id).depth;
+            let brush = TileBrushState {
+                active_tile,
+                mode: TileBrushMode::Auto,
+            };
+            let mut stroke = TileStroke::begin_auto(&mut ws, id, brush, tileset.clone(), erase)
+                .unwrap()
+                .unwrap();
+            assert!(!stroke.sample(&mut ws, Some((5, 5))).unwrap());
+            for point in points {
+                assert!(stroke.sample(&mut ws, Some(point)).unwrap());
+            }
+            for index in indices {
+                terrain[index] = if erase {
+                    None
+                } else if active_tile == 3 {
+                    Some(TileTerrainId(1))
+                } else {
+                    rock
+                };
+            }
+            let expected = resolve(&terrain);
+            if active_tile == 2 {
+                for index in [6, 8, 16, 18] {
+                    assert_ne!(before[index], expected[index]);
+                }
+            }
+            assert_eq!(preview(&ws), expected);
+            assert!(stroke.finish(&mut ws, true).unwrap());
+            assert_eq!(ws.undo_status(id).depth, depth + 1);
+            assert!(ws.undo(id).unwrap());
+            assert_eq!(preview(&ws), before);
+            assert!(ws.redo(id).unwrap());
+            assert_eq!(preview(&ws), expected);
+            ws.save(id).unwrap();
+            let path = ws.session(id).unwrap().document().path().unwrap();
+            let reopened = EditorDocument::open(path).unwrap();
+            let saved = reopened.scene().entities[0]
+                .typed::<TilemapSource>()
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.cells.0, expected);
+        }
+    }
+
+    #[test]
+    fn rule_brush_preserves_manual_tiles_and_only_writes_the_ring() {
+        let mut source = map();
+        source.height = 5;
+        source.cells.0 = vec![1; 25];
+        source.cells.0[6] = 5;
+        let original = source.clone();
+        let brush = TerrainBrush::new(terrain_tileset(), 0, true).unwrap();
+        assert!(brush.apply(&mut source, (2, 2), (2, 2)).unwrap());
+        assert_eq!(source.cells.0[6], 5);
+        for i in 0..25 {
+            if !(1..=3).contains(&(i % 5)) || !(1..=3).contains(&(i / 5)) {
+                assert_eq!(source.cells.0[i], original.cells.0[i]);
+            }
+        }
+    }
+
     #[test]
     fn cardinal_runs_junctions_and_small_tilesets() {
         let mut grid = map();
@@ -453,7 +720,7 @@ mod tests {
     fn autotile_drag_and_erase_restore_every_neighbor_together() {
         let (mut ws, id, _dir) = fixture(true);
         let brush = TileBrushState {
-            mode: TileBrushMode::Autotile4Bit,
+            mode: TileBrushMode::Auto,
             ..Default::default()
         };
         let cells =

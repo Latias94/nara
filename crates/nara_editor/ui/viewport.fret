@@ -53,7 +53,7 @@ export component ScenePane() {
                         on click => emit editor_toolbar_command(110u64)
                         text("Fill", selectable: false)
                     }
-                    button(key: "tile-auto", skin: TabChipSkin(active: tile_mode == "Auto"), radius: $Studio.radius.pill, a11y_label: "Autotile cardinal neighbors") {
+                    button(key: "tile-auto", skin: TabChipSkin(active: tile_mode == "Auto"), radius: $Studio.radius.pill, a11y_label: "Autotile with terrain rules or cardinal neighbors") {
                         on click => emit editor_toolbar_command(111u64)
                         text("Auto", selectable: false)
                     }
