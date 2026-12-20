@@ -92,6 +92,13 @@ fn hydrate_animators(
                         .is_some_and(|animator| animator.generated_by_source)
                     {
                         entity.remove::<SpriteAnimator>();
+                        let authored = entity
+                            .get::<nara_scene::components::SpriteSource>()
+                            .and_then(crate::sprite::Sprite::source_region);
+                        if let Some(mut sprite) = entity.get_mut::<crate::sprite::Sprite>() {
+                            sprite.frame_layout = None;
+                            sprite.texture_region = authored;
+                        }
                     }
                     entity.remove::<AnimatorRequest>();
                 });

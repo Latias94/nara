@@ -468,3 +468,21 @@ fn rejects_malformed_contours_and_collapsed_clearance() {
         Err(NavBake2dError::Clearance)
     ));
 }
+
+#[test]
+fn authored_obstacles_bake_scaled_hulls_capsules_and_open_edges() {
+    use nara_scene::{components::ColliderShapeSource as Shape, spatial::Transform2d};
+    let mut input = NavBake2dInput::default();
+    let pose = Transform2d::from_xy(2.0, 3.0).with_scale(Vec2::new(-2.0, 1.0));
+    let hull = Shape::ConvexPolygon {
+        vertices: vec![Vec2::X, Vec2::ZERO, Vec2::splat(0.2), Vec2::Y],
+    };
+    input.add_authored_obstacle(&hull, &pose, 0.0).unwrap();
+    assert_eq!(input.holes[0].len(), 3);
+    assert!(input.holes[0].contains(&Vec2::new(0.0, 3.0)));
+    input.add_authored_obstacle(&Shape::default(), &pose, 0.0).unwrap();
+    assert_eq!(input.holes[1].len(), 34);
+    let path = Shape::Polyline { vertices: vec![Vec2::ZERO, Vec2::X, Vec2::ONE] };
+    input.add_authored_obstacle(&path, &pose, 0.1).unwrap();
+    assert_eq!(input.holes.len(), 4);
+}

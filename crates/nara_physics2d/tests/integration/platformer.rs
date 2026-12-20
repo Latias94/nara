@@ -1293,3 +1293,84 @@ fn snap_to_ground_works_when_walking_off_a_flat_floor_with_downward_gravity() {
         "{motion:?}"
     );
 }
+
+#[test]
+fn authored_capsule_climbs_paths_and_convex_ramps_with_matching_inspection_hits() {
+    use nara_physics2d::{
+        resolve_authored_shape,
+        stateless::{StaticCollisionScene, StaticQueryFilter, shape_collider},
+    };
+    use nara_scene::components::{ColliderGeometrySource, ColliderShapeSource as Shape};
+    let capsule = Shape::Capsule { half_height: 0.4, radius: 0.25, horizontal: false };
+    let player = PlatformerCharacter::new(
+        resolve_authored_shape(&capsule, &Transform2d::IDENTITY).unwrap(),
+        PlatformerConfig::default(),
+    ).unwrap();
+    let tangent = Vec2::from_angle(FRAC_PI_6);
+    let normal = Vec2::new(-tangent.y, tangent.x);
+    let a = -5.0 * tangent;
+    let b = 5.0 * tangent;
+    for shape in [
+        Shape::Segment { a, b },
+        Shape::Polyline { vertices: vec![a, b, b + Vec2::X] },
+        Shape::ConvexPolygon { vertices: vec![a, b, Vec2::new(b.x, a.y)] },
+    ] {
+        let mut app = physics_app();
+        let expected = resolve_authored_shape(&shape, &Transform2d::IDENTITY).unwrap();
+        let obstacle = app.world_mut().unwrap().spawn(ColliderGeometrySource { shape }).id();
+        app.step_fixed(STEP).unwrap();
+        assert_eq!(app.world().get::<Collider2d>(obstacle), Some(&expected));
+        let inspected = StaticCollisionScene::new([
+            shape_collider(&expected, PhysicsPose2d::new(Vec2::ZERO, 0.0)).unwrap(),
+        ]).unwrap();
+        let hit = inspected.cast_ray(Vec2::Y * 3.0, Vec2::NEG_Y, 6.0, StaticQueryFilter::default())
+            .unwrap().unwrap();
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        let live = physics.cast_ray(Vec2::Y * 3.0, Vec2::NEG_Y, 6.0, PhysicsQueryFilter2d::default())
+            .unwrap().unwrap();
+        assert!((live.distance - hit.distance).abs() < 1e-5);
+        let start = normal * 0.26 - tangent + Vec2::Y * 0.4;
+        let movement = move_at(&app, &player, start, Vec2::new(1.5, -0.1));
+        assert!(movement.translation.x > 0.9 && movement.translation.y > 0.45, "{movement:?}");
+        assert!(movement.grounded);
+    }
+}
+
+#[test]
+fn malformed_authored_shapes_do_not_reach_rapier() {
+    use nara_scene::components::ColliderShapeSource as Shape;
+    for shape in [
+        Shape::Capsule { half_height: 1.0, radius: f32::NAN, horizontal: true },
+        Shape::Segment { a: Vec2::X, b: Vec2::X },
+        Shape::Polyline { vertices: vec![Vec2::ZERO, Vec2::NAN] },
+        Shape::ConvexPolygon { vertices: vec![Vec2::ZERO, Vec2::X, -Vec2::X] },
+    ] {
+        assert!(shape.validate().is_err());
+    }
+}
+
+#[test]
+fn authored_capsule_passes_through_and_rides_a_one_way_lift() {
+    use nara_scene::components::{ColliderGeometrySource, ColliderShapeSource as Shape};
+    let mut app = physics_app();
+    let lift = app.world_mut().unwrap().spawn((
+        ColliderGeometrySource { shape: Shape::Rect { half_extents: Vec2::new(2.0, 0.125) } },
+        RigidBody2d::KinematicPosition,
+        Transform2d::from_xy(0.0, -0.125),
+        OneWayCollider2d::default(),
+    )).id();
+    let capsule = Shape::Capsule { half_height: 0.4, radius: 0.25, horizontal: false };
+    let player = PlatformerCharacter::new(
+        nara_physics2d::resolve_authored_shape(&capsule, &Transform2d::IDENTITY).unwrap(),
+        PlatformerConfig::default(),
+    ).unwrap();
+    app.step_fixed(STEP).unwrap();
+    let jump = move_at(&app, &player, Vec2::NEG_Y * 2.0, Vec2::Y * 4.0);
+    assert_eq!(jump.translation, Vec2::Y * 4.0);
+    let landing = move_at(&app, &player, Vec2::Y * 2.0, Vec2::NEG_Y * 3.0);
+    assert!(landing.grounded);
+    app.world_mut().unwrap().get_mut::<Transform2d>(lift).unwrap().translation.y += 0.4;
+    app.step_fixed(STEP).unwrap();
+    let ride = move_at(&app, &player, Vec2::Y * 1.06, Vec2::ZERO);
+    assert!(ride.grounded && (ride.translation.y - 0.4).abs() < 0.002, "{ride:?}");
+}

@@ -26,8 +26,8 @@ use crate::{
 /// Hydrates authored sprites in `TaskUpdate`, including in apps without a renderer.
 ///
 /// The plugin seeds missing sprites from `SpriteSource`. Fields it manages follow the source
-/// while their current values match the last applied values. Texture regions, sampling, anchors,
-/// and sort settings belong to the game. Pending or failed asset replacements keep the last
+/// while their current values match the last applied values. Game overrides, including animation regions,
+/// survive subsequent source changes. Pending or failed asset replacements keep the last
 /// resident value. Removing the source detaches its managed assets and any untouched sprite
 /// created by this plugin.
 #[derive(Debug, Default, Clone, Copy)]
@@ -108,6 +108,31 @@ impl HydratedSprite {
             sprite.reborrow().map_unchanged(|sprite| &mut sprite.layer),
             &mut self.applied.layer,
             authored.layer,
+        );
+        merge_source_field(
+            sprite.reborrow().map_unchanged(|sprite| &mut sprite.anchor),
+            &mut self.applied.anchor,
+            authored.anchor,
+        );
+        merge_source_field(
+            sprite.reborrow().map_unchanged(|sprite| &mut sprite.y_sort_anchor),
+            &mut self.applied.y_sort_anchor,
+            authored.y_sort_anchor,
+        );
+        merge_source_field(
+            sprite.reborrow().map_unchanged(|sprite| &mut sprite.texture_region),
+            &mut self.applied.texture_region,
+            authored.texture_region,
+        );
+        merge_source_field(
+            sprite.reborrow().map_unchanged(|sprite| &mut sprite.sort_key),
+            &mut self.applied.sort_key,
+            authored.sort_key,
+        );
+        merge_source_field(
+            sprite.reborrow().map_unchanged(|sprite| &mut sprite.inherit_sort),
+            &mut self.applied.inherit_sort,
+            authored.inherit_sort,
         );
         merge_source_field(
             sprite.reborrow().map_unchanged(|sprite| &mut sprite.flip_x),
@@ -210,12 +235,14 @@ pub(super) fn authored_sprite(source: &SpriteSource) -> Sprite {
     } else {
         AlphaMode::Blend(nara_asset::BlendMode::Straight)
     };
-    Sprite::from_color(source.size, source.tint)
+    let mut sprite = Sprite::from_color(source.size, source.tint)
         .with_layer(source.layer)
         .with_flip(source.flip_x, source.flip_y)
         .with_scale_mode(scale_mode)
         .with_alpha_mode(alpha_mode)
-        .with_normal_scale(source.normal_scale)
+        .with_normal_scale(source.normal_scale);
+    sprite.apply_source_layout(source);
+    sprite
 }
 
 type SourceSprites<'w, 's> = Query<

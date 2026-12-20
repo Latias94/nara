@@ -811,6 +811,26 @@ impl PreviewScene {
     pub(crate) fn append_colliders(&self, frame: &mut OverlayFrame, stroke: OverlayStroke) {
         let world = self.runtime.world();
         for &entity in self.entities.values() {
+            if let Some(geometry) = world.get::<nara_scene::components::ColliderGeometrySource>(entity) {
+                if let Some(local) = world.get::<Transform2d>(entity)
+                    && let Some(affine) = visible_affine(world, entity)
+                    && let Some(angle) = nara_physics::parented_collider_rotation_2d(affine, local.scale)
+                    && let Ok((mut points, closed)) = geometry.shape.outline(local.scale)
+                {
+                    let pose = Affine2::from_angle_translation(angle, affine.translation);
+                    if closed {
+                        points.push(points[0]);
+                    }
+                    for edge in points.windows(2) {
+                        frame.primitives.push(OverlayPrimitive::Line {
+                            from: pose.transform_point2(edge[0]),
+                            to: pose.transform_point2(edge[1]),
+                            stroke,
+                        });
+                    }
+                }
+                continue;
+            }
             if let (Some(collider), Some(local), Some(affine)) = (
                 world.get::<ColliderSource>(entity),
                 world.get::<Transform2d>(entity),
@@ -1052,9 +1072,11 @@ struct SceneRow {
     authored_visibility: Visibility,
     visibility: Visibility,
     map: Option<TilemapSource>,
+    orientations: Option<nara_scene::components::TileOrientations>,
     tileset: Option<Handle<TileSet>>,
     sprite: Option<SpriteSource>,
     collider: Option<ColliderSource>,
+    geometry: Option<nara_scene::components::ColliderGeometrySource>,
     lighting_2d: Lighting2dRow,
 }
 
@@ -1083,9 +1105,11 @@ impl SceneRow {
             authored_visibility: visibility,
             visibility,
             map: typed(entity)?,
+            orientations: typed(entity)?,
             tileset: None,
             sprite: typed::<SpriteSource>(entity)?,
             collider: typed::<ColliderSource>(entity)?,
+            geometry: typed(entity)?,
             lighting_2d: Lighting2dRow::read(entity)?,
         })
     }
@@ -1122,6 +1146,7 @@ impl SceneRow {
             .with_scale_mode(scale_mode)
             .with_alpha_mode(alpha_mode)
             .with_normal_scale(source.normal_scale);
+        sprite.apply_source_layout(source);
         if let Some(normal_map) = normal_map {
             sprite = sprite.with_normal_map(normal_map);
         }
@@ -1225,9 +1250,10 @@ fn apply_rows(
             material.and_then(|id| materials.get(&id)).cloned(),
         );
         set_optional(&mut entity, row.collider);
+        set_optional(&mut entity, row.geometry);
         row.lighting_2d.apply(&mut entity);
         if let (Some(source), Some(handle)) = (&row.map, row.tileset) {
-            sync_tiles(&mut entity, source, handle);
+            sync_tiles(&mut entity, source, row.orientations.as_ref(), handle);
         } else {
             entity.remove::<Tilemap>();
         }
@@ -1240,7 +1266,12 @@ fn apply_rows(
     }
 }
 
-fn sync_tiles(entity: &mut EntityWorldMut<'_>, source: &TilemapSource, handle: Handle<TileSet>) {
+fn sync_tiles(
+    entity: &mut EntityWorldMut<'_>,
+    source: &TilemapSource,
+    orientations: Option<&nara_scene::components::TileOrientations>,
+    handle: Handle<TileSet>,
+) {
     if !entity.contains::<Tilemap>() {
         entity.insert(Tilemap::new(source.tile_size).with_tileset(handle));
     }
@@ -1263,14 +1294,15 @@ fn sync_tiles(entity: &mut EntityWorldMut<'_>, source: &TilemapSource, handle: H
         }
     }
     map.layer = TileLayer::new(source.layer);
-    for (index, &value) in source.cells.0.iter().enumerate() {
+    let grid = source.grid(orientations);
+    for (index, &value) in grid.ids().iter().enumerate() {
         let Some((x, y)) = source.cell_coordinates(index) else {
             continue;
         };
         let coord = TileCoord::new(x, y);
         let cell = value
             .checked_sub(1)
-            .map(|tile| TileCell::new(TileIndex::new(u32::from(tile))));
+            .map(|tile| TileCell::from_authored(TileIndex::new(u32::from(tile)), grid.orientation(index)));
         if map.get_cell(coord) != cell.as_ref() {
             if let Some(cell) = cell {
                 map.set_cell(coord, cell);
@@ -1333,8 +1365,8 @@ fn tile_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
 fn sprite_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
     let id = world.get::<PreviewEntity>(entity)?.id;
     let sprite = world.get::<Sprite>(entity)?;
-    let center = -sprite.anchor.normalized * sprite.size;
-    let half_size = sprite.size.abs() * 0.5;
+    let center = sprite.local_center();
+    let half_size = sprite.visible_size().abs() * 0.5;
     let bounds = LocalBounds2D::new(center - half_size, center + half_size)?;
     PickCandidate2D::new(id, bounds, visible_affine(world, entity)?)
 }

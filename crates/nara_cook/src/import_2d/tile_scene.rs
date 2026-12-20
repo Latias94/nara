@@ -10,7 +10,7 @@ use nara_reflect::ComponentSchemaCatalog;
 use nara_scene::{
     Tags, Visibility,
     authoring::{ColliderSource, SceneDocument, SceneEntity, TilemapSource},
-    components::Transform2d,
+    components::{TileOrientations, Transform2d},
     cook::{CookedSceneOutput, cook_flattened_scene},
 };
 
@@ -823,21 +823,6 @@ struct Flips {
     diagonal: bool,
 }
 
-impl Flips {
-    const fn orient_tag(self) -> Option<&'static str> {
-        match (self.horizontal, self.vertical, self.diagonal) {
-            (false, false, false) => None,
-            (true, false, false) => Some("h"),
-            (false, true, false) => Some("v"),
-            (true, true, false) => Some("hv"),
-            (false, false, true) => Some("d"),
-            (true, false, true) => Some("hd"),
-            (false, true, true) => Some("vd"),
-            (true, true, true) => Some("hvd"),
-        }
-    }
-}
-
 struct Layer {
     width: u32,
     height: u32,
@@ -858,62 +843,34 @@ impl Layer {
         })
     }
 
-    // TilemapSource stores indices only. Group cells with the same orientation
-    // and apply one transform per group, reversing the permutation of positions.
-    fn oriented(&self, id: AssetId, flips: Flips, offset: Vec2) -> (TilemapSource, Transform2d) {
-        let size = self.tile_size * Vec2::new(self.width as f32, self.height as f32);
-        let mut transform = Transform2d::from_translation(offset);
-        if flips.horizontal {
-            transform.scale.x = -1.0;
-            transform.translation.x += size.x;
-        }
-        if flips.vertical {
-            transform.scale.y = -1.0;
-            transform.translation.y -= size.y;
-        }
-        // Tiled swaps screen axes before horizontal and vertical reflections.
-        let (width, height, tile_size) = if flips.diagonal {
-            transform.rotation = std::f32::consts::FRAC_PI_2;
-            transform.scale = Vec2::new(-transform.scale.y, transform.scale.x);
-            (
-                self.height,
-                self.width,
-                Vec2::new(self.tile_size.y, self.tile_size.x),
-            )
-        } else {
-            (self.width, self.height, self.tile_size)
-        };
+    fn into_grid(self, id: AssetId) -> (TilemapSource, TileOrientations) {
         let mut cells = vec![0; self.tiles.len()];
-        for (i, &(tile, orientation)) in self.tiles.iter().enumerate() {
-            if tile == 0 || orientation != flips {
-                continue;
-            }
-            let mut x = i as u32 % self.width;
-            let mut y = i as u32 / self.width;
-            if flips.horizontal {
-                x = self.width - 1 - x;
-            }
-            if flips.vertical {
-                y = self.height - 1 - y;
-            }
+        let mut orientations = TileOrientations::default();
+        let width = self.width as usize;
+        for (i, (tile, flips)) in self.tiles.into_iter().enumerate() {
+            let row = self.height as usize - 1 - i / width;
+            let index = row * width + i % width;
+            cells[index] = tile;
+            // Tiled swaps screen axes before H/V. In Y-up coordinates the swap is
+            // (-y, -x), i.e. mirror X then turn CCW. Move H/V before the turn.
             if flips.diagonal {
-                std::mem::swap(&mut x, &mut y);
+                orientations.set(index, !flips.vertical, flips.horizontal, 1);
+            } else {
+                orientations.set(index, flips.horizontal, flips.vertical, 0);
             }
-            // Exported rows count down from the top left. Scene rows grow in +Y.
-            cells[((height - 1 - y) * width + x) as usize] = tile;
         }
         (
             TilemapSource {
                 tileset: id,
-                tile_size,
-                width,
-                height,
+                tile_size: self.tile_size,
+                width: self.width,
+                height: self.height,
                 origin_x: 0,
-                origin_y: -(height as i32),
+                origin_y: -(self.height as i32),
                 layer: self.index,
                 cells: cells.into(),
             },
-            transform,
+            orientations,
         )
     }
 }
@@ -959,38 +916,25 @@ impl MapScene {
         offset: Vec2,
         visible: bool,
     ) -> Result<(), ImportError> {
-        let mut orientations: BTreeSet<_> = layer
-            .tiles
-            .iter()
-            .filter_map(|&(tile, flips)| (tile != 0).then_some(flips))
-            .collect();
-        if orientations.is_empty() {
-            orientations.insert(Flips::default());
-        }
-        // Bound sparse LDtk layers and transformed grids in aggregate.
         self.remaining = self
             .remaining
-            .checked_sub(layer.tiles.len() * orientations.len())
+            .checked_sub(layer.tiles.len())
             .ok_or_else(|| ImportError::adapter("tilemap exceeds expanded cell budget"))?;
         self.report.visual_layers += 1;
         if !visible {
             self.report.hidden_visual_layers += 1;
         }
-        for flips in orientations {
-            let (grid, transform) = layer.oriented(self.id, flips, offset);
-            let key = match flips.orient_tag() {
-                None => base_key.to_owned(),
-                Some(tag) => format!("{base_key}/orient/{tag}"),
-            };
-            let entity_id = self.derive_uuid(&key)?;
-            let mut row = SceneEntity::new(entity_id, name);
-            row.set(&transform).map_err(ImportError::adapter)?;
-            row.set(&grid).map_err(ImportError::adapter)?;
-            if !visible {
-                row.set(&Visibility::Hidden).map_err(ImportError::adapter)?;
-            }
-            self.document.entities.push(row);
+        let (grid, orientations) = layer.into_grid(self.id);
+        let mut row = SceneEntity::new(self.derive_uuid(base_key)?, name);
+        row.set(&Transform2d::from_translation(offset)).map_err(ImportError::adapter)?;
+        row.set(&grid).map_err(ImportError::adapter)?;
+        if !orientations.words.0.is_empty() {
+            row.set(&orientations).map_err(ImportError::adapter)?;
         }
+        if !visible {
+            row.set(&Visibility::Hidden).map_err(ImportError::adapter)?;
+        }
+        self.document.entities.push(row);
         Ok(())
     }
 

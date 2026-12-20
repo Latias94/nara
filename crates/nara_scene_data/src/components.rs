@@ -63,6 +63,18 @@ pub struct SpriteSource {
     pub flip_x: bool,
     #[schema(alias = "Flip Y")]
     pub flip_y: bool,
+    /// Normalized from the quad center, with positive Y up.
+    #[schema(default, alias = "Anchor")]
+    pub anchor: Option<Vec2>,
+    /// Local foot line in scene units, unaffected by UV mirroring.
+    #[schema(default, alias = "Y Sort Offset")]
+    pub y_sort_offset: Option<f32>,
+    /// Normalized atlas (min U, min V, width, height).
+    #[schema(default, alias = "Source Rect")]
+    pub source_rect: Option<Vec4>,
+    /// Children with the same explicit group and no offset share their parent's foot line.
+    #[schema(default, alias = "Sort Group")]
+    pub sort_group: Option<i32>,
     /// Nine-slice borders in left, right, top, bottom order.
     #[schema(alias = "Slice Borders")]
     pub slice: Option<Vec4>,
@@ -89,6 +101,10 @@ impl Default for SpriteSource {
             normal_scale: 1.0,
             flip_x: false,
             flip_y: false,
+            anchor: None,
+            y_sort_offset: None,
+            source_rect: None,
+            sort_group: None,
             slice: None,
             additive: false,
         }
@@ -125,6 +141,48 @@ pub struct SpriteAnimatorSource {
     pub clip: String,
 }
 
+/// Optional orientation plane on the same entity as a tilemap. Each row-major nibble
+/// stores pre-rotation X/Y flips and two bits of counterclockwise quarter turns.
+/// A missing plane or trailing zero words select identity. Tile IDs remain full width.
+#[derive(Component, Schema, Debug, Clone, Default, PartialEq)]
+#[schema(crate = "nara_reflect", id = "nara.TileOrientations", version = 1)]
+pub struct TileOrientations {
+    #[schema(default)]
+    pub words: PackedU16,
+}
+
+impl TileOrientations {
+    pub fn set(&mut self, index: usize, flip_x: bool, flip_y: bool, turns: u8) {
+        let word = index / 4;
+        let shift = (index % 4) * 4;
+        let bits = u16::from(flip_x) | (u16::from(flip_y) << 1) | (u16::from(turns % 4) << 2);
+        if word >= self.words.0.len() {
+            if bits == 0 {
+                return;
+            }
+            self.words.0.resize(word + 1, 0);
+        }
+        let slot = &mut self.words.0[word];
+        *slot = (*slot & !(15 << shift)) | (bits << shift);
+    }
+
+    #[must_use]
+    pub fn get(&self, index: usize) -> (bool, bool, u8) {
+        let bits = self.words.0.get(index / 4).copied().unwrap_or(0) >> ((index % 4) * 4);
+        (bits & 1 != 0, bits & 2 != 0, ((bits >> 2) & 3) as u8)
+    }
+
+    pub fn validate_for(&self, map: &TilemapSource) -> Result<(), TilemapSourceError> {
+        let count = map.cells.0.len();
+        if self.words.0.len() > count.div_ceil(4)
+            || (count..count.next_multiple_of(4)).any(|i| self.get(i) != (false, false, 0))
+        {
+            return Err(TilemapSourceError::OrientationBounds);
+        }
+        Ok(())
+    }
+}
+
 /// An authored tile grid in row-major order, with rows increasing in local +Y.
 /// Cell zero is empty. A nonzero cell selects tile `cell - 1` from the tileset.
 #[derive(Component, Schema, Debug, Clone, PartialEq)]
@@ -151,7 +209,41 @@ pub struct TilemapSource {
     pub cells: PackedU16,
 }
 
+/// Borrowed view of the compact grid and optional per-cell orientation plane.
+/// Occupancy, terrain edits and solid collision always use the same one-based IDs.
+#[derive(Debug, Clone, Copy)]
+pub enum TileGridData<'a> {
+    PackedU16(&'a [u16]),
+    Oriented { cells: &'a [u16], orientations: &'a TileOrientations },
+}
+
+impl<'a> TileGridData<'a> {
+    #[must_use]
+    pub fn ids(self) -> &'a [u16] {
+        match self {
+            Self::PackedU16(cells) | Self::Oriented { cells, .. } => cells,
+        }
+    }
+
+    #[must_use]
+    pub fn orientation(self, index: usize) -> (bool, bool, u8) {
+        match self {
+            Self::PackedU16(_) => (false, false, 0),
+            Self::Oriented { orientations, .. } => orientations.get(index),
+        }
+    }
+}
+
 impl TilemapSource {
+    #[must_use]
+    pub fn grid<'a>(&'a self, plane: Option<&'a TileOrientations>) -> TileGridData<'a> {
+        let cells = self.cells.0.as_slice();
+        match plane {
+            None => TileGridData::PackedU16(cells),
+            Some(orientations) => TileGridData::Oriented { cells, orientations },
+        }
+    }
+
     pub fn validate(&self) -> Result<(), TilemapSourceError> {
         if !self.tile_size.is_finite() || self.tile_size.min_element() <= 0.0 {
             return Err(TilemapSourceError::TileSize);
@@ -206,6 +298,8 @@ impl TilemapSource {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum TilemapSourceError {
+    #[error("tile orientations extend beyond the grid")]
+    OrientationBounds,
     #[error("tile size must be finite and positive")]
     TileSize,
     #[error("expected {expected} tile cells, found {actual}")]
@@ -247,6 +341,184 @@ impl Default for ColliderSource {
             radius: None,
         }
     }
+}
+
+/// Explicit geometry takes precedence over the compact box/circle on the same entity.
+#[derive(Component, Schema, Debug, Default, Clone, PartialEq)]
+#[require(Transform2d)]
+#[schema(
+    crate = "nara_reflect",
+    id = "nara.ColliderGeometrySource",
+    version = 1,
+    alias = "Collider Geometry 2D",
+    component_capabilities(scene, inspect, edit),
+    field_capabilities(scene, inspect, edit)
+)]
+pub struct ColliderGeometrySource {
+    #[schema(default)]
+    pub shape: ColliderShapeSource,
+}
+
+#[derive(Debug, Clone, PartialEq, nara_reflect::SchemaValue)]
+pub enum ColliderShapeSource {
+    #[schema(discriminant = 0)]
+    Rect {
+        #[schema(default = Vec2::splat(0.5))]
+        half_extents: Vec2,
+    },
+    #[schema(discriminant = 1)]
+    Circle {
+        #[schema(default = 0.5)]
+        radius: f32,
+    },
+    #[schema(discriminant = 2)]
+    Capsule {
+        #[schema(default = 0.5)]
+        half_height: f32,
+        #[schema(default = 0.25)]
+        radius: f32,
+        #[schema(default)]
+        horizontal: bool,
+    },
+    #[schema(discriminant = 3)]
+    Segment {
+        #[schema(default = Vec2::NEG_X)]
+        a: Vec2,
+        #[schema(default = Vec2::X)]
+        b: Vec2,
+    },
+    #[schema(discriminant = 4)]
+    Polyline {
+        #[schema(default = vec![Vec2::NEG_X, Vec2::Y, Vec2::X])]
+        vertices: Vec<Vec2>,
+    },
+    #[schema(discriminant = 5)]
+    ConvexPolygon {
+        #[schema(default = vec![Vec2::ZERO, Vec2::X, Vec2::Y])]
+        vertices: Vec<Vec2>,
+    },
+}
+
+impl Default for ColliderShapeSource {
+    fn default() -> Self {
+        Self::Capsule { half_height: 0.5, radius: 0.25, horizontal: false }
+    }
+}
+
+impl From<ColliderSource> for ColliderShapeSource {
+    fn from(source: ColliderSource) -> Self {
+        match source.radius {
+            Some(radius) => Self::Circle { radius },
+            None => Self::Rect { half_extents: source.half_extents },
+        }
+    }
+}
+
+impl ColliderShapeSource {
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        let positive = |v: f32| v.is_finite() && v > 0.0;
+        let edge = |a: Vec2, b: Vec2| positive((b - a).length_squared());
+        let valid = match self {
+            Self::Rect { half_extents } => half_extents.is_finite() && half_extents.min_element() > 0.0,
+            Self::Circle { radius } => positive(*radius),
+            Self::Capsule { half_height, radius, .. } => positive(*half_height) && positive(*radius),
+            Self::Segment { a, b } => edge(*a, *b),
+            Self::Polyline { vertices } => {
+                vertices.len() >= 2 && vertices.windows(2).all(|pair| edge(pair[0], pair[1]))
+            }
+            Self::ConvexPolygon { vertices } => {
+                vertices.len() >= 3 && vertices.iter().all(|p| p.is_finite()) && {
+                    let origin = vertices[0].as_dvec2();
+                    let offsets = || vertices.iter().map(|p| p.as_dvec2() - origin);
+                    offsets().find(|v| v.length_squared() > 0.0).is_some_and(|axis| {
+                        offsets().any(|v| axis.perp_dot(v).abs() > axis.length() * 1e-9)
+                    })
+                }
+            }
+        };
+        if !valid {
+            return Err(ComponentCodecError::invalid_field(
+                "shape",
+                "positive finite dimensions, distinct edge endpoints or a non-collinear hull",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Scaled outline in local XY. Closed rings omit the repeated end point.
+    pub fn outline(&self, scale: Vec2) -> Result<(Vec<Vec2>, bool), ComponentCodecError> {
+        let ring = match self.scaled(scale)? {
+            Self::Rect { half_extents: h } => vec![-h, Vec2::new(h.x, -h.y), h, Vec2::new(-h.x, h.y)],
+            Self::Segment { a, b } => return Ok((vec![a, b], false)),
+            Self::Polyline { vertices } => return Ok((vertices, false)),
+            Self::ConvexPolygon { vertices } => vertices,
+            Self::Circle { radius } => (0..32).map(|i| {
+                Vec2::from_angle(i as f32 * std::f32::consts::TAU / 32.0) * radius
+            }).collect(),
+            Self::Capsule { half_height, radius, horizontal } => {
+                let axis = if horizontal { Vec2::X } else { Vec2::Y };
+                let mut points = Vec::with_capacity(34);
+                for end in [axis, -axis] {
+                    for i in 0..=16 {
+                        let angle = (i as f32 / 16.0 - 0.5) * std::f32::consts::PI;
+                        points.push(end * half_height + end.rotate(Vec2::from_angle(angle)) * radius);
+                    }
+                }
+                points
+            }
+        };
+        Ok((ring, true))
+    }
+
+    /// Bake local scale once, including reflections of ramps and paths.
+    pub fn scaled(&self, scale: Vec2) -> Result<Self, ComponentCodecError> {
+        self.validate()?;
+        let abs = scale.abs();
+        if !abs.is_finite() || abs.min_element() == 0.0 {
+            return Err(ComponentCodecError::invalid_field("scale", "nonzero finite scale"));
+        }
+        let shape = match self {
+            Self::Rect { half_extents } => Self::Rect { half_extents: *half_extents * abs },
+            Self::Circle { radius } => Self::Circle { radius: radius * abs.max_element() },
+            Self::Capsule { half_height, radius, horizontal } => Self::Capsule {
+                half_height: half_height * if *horizontal { abs.x } else { abs.y },
+                radius: radius * abs.max_element(),
+                horizontal: *horizontal,
+            },
+            Self::Segment { a, b } => Self::Segment { a: *a * scale, b: *b * scale },
+            Self::Polyline { vertices } => Self::Polyline {
+                vertices: vertices.iter().map(|p| *p * scale).collect(),
+            },
+            Self::ConvexPolygon { vertices } => Self::ConvexPolygon {
+                vertices: convex_outline(vertices.iter().map(|p| *p * scale).collect()),
+            },
+        };
+        shape.validate()?;
+        Ok(shape)
+    }
+}
+
+fn convex_outline(mut points: Vec<Vec2>) -> Vec<Vec2> {
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    points.dedup();
+    let mut hull: Vec<Vec2> = Vec::new();
+    for _ in 0..2 {
+        let start = hull.len();
+        for &p in &points {
+            while hull.len() >= start + 2 {
+                let a = hull[hull.len() - 2].as_dvec2();
+                let b = hull[hull.len() - 1].as_dvec2();
+                if (b - a).perp_dot(p.as_dvec2() - a) > 0.0 {
+                    break;
+                }
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+        points.reverse();
+    }
+    hull
 }
 
 impl Schema for Visibility {
@@ -346,7 +618,9 @@ macro_rules! builtin_components {
             Visibility => initial,
             SpriteSource => initial,
             ColliderSource => initial,
+            ColliderGeometrySource => initial,
             TilemapSource => native,
+            TileOrientations => native,
             AnimationSource => native,
             SpriteAnimatorSource => native,
             Camera2dSource => initial,

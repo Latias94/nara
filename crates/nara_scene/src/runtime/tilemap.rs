@@ -13,7 +13,7 @@ use nara_ecs::{
     },
     resource_exists,
 };
-use nara_scene_data::components::{SceneAssetLinks, TilemapSource, TilemapSourceError};
+use nara_scene_data::components::{SceneAssetLinks, TileOrientations, TilemapSource, TilemapSourceError};
 
 use super::{SceneUpdateSet, register_scene_dependency_kinds, register_scene_dependency_validator};
 
@@ -26,6 +26,7 @@ pub struct ResolveTilemapAssets;
 pub struct TilemapAsset {
     id: AssetId,
     source_revision: Tick,
+    orientation_revision: Option<Tick>,
     handle: Handle<TileSetAsset>,
     revision: AssetSlotRevision,
     valid: bool,
@@ -122,6 +123,7 @@ type Sources<'w, 's> = Query<
     (
         Entity,
         Option<Ref<'static, TilemapSource>>,
+        Option<Ref<'static, TileOrientations>>,
         Option<&'static TilemapAsset>,
     ),
     Or<(With<TilemapSource>, With<TilemapAsset>)>,
@@ -134,7 +136,7 @@ fn resolve(
     states: Res<AssetStates>,
     sources: Sources,
 ) {
-    for (entity, source, validated) in &sources {
+    for (entity, source, orientations, validated) in &sources {
         let Some(source) = source else {
             commands.entity(entity).try_remove::<TilemapAsset>();
             continue;
@@ -162,16 +164,22 @@ fn resolve(
             continue;
         };
         let revision = tilesets.slot_revision(handle);
-        if validated.is_some_and(|cached| cached.matches(&source, handle, &revision)) {
+        let orientation_revision = orientations.as_ref().map(|plane| plane.last_changed());
+        if validated.is_some_and(|cached| {
+            cached.orientation_revision == orientation_revision && cached.matches(&source, handle, &revision)
+        }) {
             continue;
         }
-        let valid = validate(&source, tileset);
+        let valid = validate(&source, tileset).and_then(|()| {
+            orientations.as_deref().map_or(Ok(()), |plane| plane.validate_for(&source))
+        });
         if let Err(error) = &valid {
             report(&mut commands, entity, error.to_string());
         }
         commands.entity(entity).try_insert(TilemapAsset {
             id,
             source_revision: source.last_changed(),
+            orientation_revision,
             handle,
             revision,
             valid: valid.is_ok(),

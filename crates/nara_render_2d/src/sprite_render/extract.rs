@@ -338,6 +338,22 @@ pub(crate) fn extract_sprites(
                 style,
                 source_order,
             );
+            // Hierarchy traversal emits the parent first. Share its painter keys so
+            // the weapon cannot cross another actor independently.
+            if sprite.inherit_sort && sprite.y_sort_anchor.is_none()
+                && let Ok((Some(parent), _)) = hierarchy.get(entity)
+                && let Ok(parent) = sources.get(parent.parent())
+                && let (Some(body), Some(pose)) = (parent.sprite, parent.global)
+                && body.sort_key == sprite.sort_key
+            {
+                extracted.layer = body.layer;
+                extracted.world_z = pose.z();
+                extracted.world_sort_y = body.world_sort_y(pose);
+                extracted.tracks_world_sort_y = body.y_sort_anchor.is_some();
+                extracted.sort_y_from_entity = body.y_sort_anchor.map(|_| {
+                    extracted.world_sort_y - global.affine().translation.y
+                });
+            }
             extracted.pickable = pickable;
             extracted.material_extension = if tilemap.is_some() {
                 material.clone()
@@ -361,7 +377,7 @@ pub(crate) fn extract_sprites(
                 extract_slices(
                     &mut scratch.sprites,
                     extracted,
-                    sprite.size,
+                    sprite.visible_size(),
                     extent,
                     borders,
                 );
@@ -580,8 +596,9 @@ fn extract_sprite(
 ) -> ExtractedSprite {
     let affine = global.affine();
     let center_offset = affine.transform_vector2(local_center);
-    let local_x_axis = Vec2::new(sprite.size.x * 0.5, 0.0);
-    let local_y_axis = Vec2::new(0.0, sprite.size.y * 0.5);
+    let size = sprite.visible_size();
+    let local_x_axis = Vec2::new(size.x * 0.5, 0.0);
+    let local_y_axis = Vec2::new(0.0, size.y * 0.5);
     let world_x_axis = affine.transform_vector2(local_x_axis);
     let world_y_axis = affine.transform_vector2(local_y_axis);
     let normal_map = sprite.normal_map.filter(|_| !style.unlit);

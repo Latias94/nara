@@ -37,6 +37,8 @@ struct FrameSource {
     duration_nanos: u64,
     #[serde(default)]
     event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<super::FrameLayout>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +62,8 @@ struct SerializableFrameSource {
     size: [f32; 2],
     duration_nanos: u64,
     event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<super::FrameLayout>,
 }
 
 impl SpriteAnimationSet {
@@ -86,6 +90,7 @@ impl SpriteAnimationSet {
                                 size: [region.size.x, region.size.y],
                                 duration_nanos: frame.duration().as_nanos() as u64,
                                 event: frame.event().map(str::to_owned),
+                                layout: frame.layout().map(|layout| (**layout).clone()),
                             }
                         })
                         .collect(),
@@ -118,6 +123,9 @@ impl SpriteAnimationSet {
                 let mut value = Frame::new(region, Duration::from_nanos(frame.duration_nanos))?;
                 if let Some(event) = frame.event {
                     value = value.with_event(event)?;
+                }
+                if let Some(layout) = frame.layout {
+                    value = value.with_layout(layout)?;
                 }
                 admitted.push(value);
             }

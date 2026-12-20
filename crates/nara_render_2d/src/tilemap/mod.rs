@@ -183,6 +183,17 @@ pub enum TileRotation {
 }
 
 impl TileCell {
+    /// Decode the optional orientation plane without changing the cell footprint.
+    #[must_use]
+    pub fn from_authored(tile: TileIndex, (x, y, turns): (bool, bool, u8)) -> Self {
+        Self::new(tile).with_flip(x, y).with_rotation(match turns {
+            1 => TileRotation::Ccw90,
+            2 => TileRotation::Ccw180,
+            3 => TileRotation::Ccw270,
+            _ => TileRotation::None,
+        })
+    }
+
     #[must_use]
     pub const fn new(tile: TileIndex) -> Self {
         Self {

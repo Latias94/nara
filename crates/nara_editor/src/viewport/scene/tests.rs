@@ -1965,6 +1965,9 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
             cells: PackedU16(vec![1, 2]),
         })
         .unwrap();
+        let mut plane = nara_scene::components::TileOrientations::default();
+        plane.set(1, true, false, 1);
+        row.set(&plane).unwrap();
         row
     };
     let [e_native, e_tiled, e_ldtk] = [351, 352, 353].map(entity_id);
@@ -1989,6 +1992,9 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
             .get::<Tilemap>(scene.entities[&entity_uuid])
             .expect("hydrated preview tilemap");
         assert!(tilemap.tileset.is_some());
+        let last = tilemap.get_cell(TileCoord::new(1, 0)).unwrap();
+        assert!(last.flip_x && !last.flip_y);
+        assert_eq!(last.rotation, nara_render_2d::tilemap::TileRotation::Ccw90);
     }
 
     // Corrupting the Tiled map keeps the last valid cached tileset and surfaces a diagnostic.
@@ -2008,4 +2014,36 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
             .tileset
             .is_some()
     );
+}
+
+#[test]
+fn preview_uses_authored_sprite_layout_and_scaled_open_path() {
+    use nara_scene::components::{ColliderGeometrySource, ColliderShapeSource};
+    let id = entity_id(1);
+    let mut row = sprite_entity(id, 0, None);
+    row.set(&Transform2d::from_xy(4.0, 5.0).with_scale(Vec2::new(2.0, 3.0))).unwrap();
+    row.set(&SpriteSource {
+        anchor: Some(Vec2::new(0.0, -0.5)),
+        y_sort_offset: Some(-2.0),
+        sort_group: Some(4),
+        source_rect: Some(nara_core::Vec4::new(0.25, 0.0, 0.5, 1.0)),
+        flip_x: true,
+        ..Default::default()
+    }).unwrap();
+    row.set(&ColliderGeometrySource {
+        shape: ColliderShapeSource::Polyline { vertices: vec![Vec2::ZERO, Vec2::ONE, Vec2::Y] },
+    }).unwrap();
+    let mut scene = PreviewScene::new().unwrap();
+    scene.set_document(&document(vec![row]), None).unwrap();
+    let sprite = scene.world().get::<Sprite>(scene.entities[&id]).unwrap();
+    assert_eq!(sprite.anchor.normalized, Vec2::new(0.0, -0.5));
+    assert_eq!(sprite.y_sort_anchor, Some(Vec2::new(0.0, -2.0)));
+    assert_eq!(sprite.texture_region.unwrap().size, Vec2::new(0.5, 1.0));
+    assert!(sprite.flip_x);
+    assert_eq!(sprite.sort_key, 4);
+    let mut overlay = OverlayFrame::default();
+    scene.append_colliders(&mut overlay, OverlayStroke::new(Color::WHITE, 1.0));
+    assert_eq!(overlay.primitives.len(), 2);
+    assert!(matches!(&overlay.primitives[0], OverlayPrimitive::Line { from, to, .. }
+        if *from == Vec2::new(4.0, 5.0) && *to == Vec2::new(6.0, 8.0)));
 }

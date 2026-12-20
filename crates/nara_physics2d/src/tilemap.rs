@@ -305,9 +305,10 @@ pub(super) fn hydrate_scene_tilemap_colliders(
         }) {
             continue;
         }
+        // Visual orientation never changes a solid cell's footprint or platform normal.
         let cells = source
-            .cells
-            .0
+            .grid(None)
+            .ids()
             .iter()
             .enumerate()
             .filter_map(|(index, &cell)| {

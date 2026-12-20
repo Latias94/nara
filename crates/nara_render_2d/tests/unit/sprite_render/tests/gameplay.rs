@@ -436,3 +436,35 @@ fn queue_keeps_world_particles_and_both_trail_samples_at_their_parallax_anchors(
     assert!(segment.trail_end.unwrap().center.abs_diff_eq(second, 1e-5));
     runtime.finish().unwrap();
 }
+
+#[test]
+fn authored_group_tracks_the_parent_foot_line_through_flips() {
+    use nara_scene::components::SpriteSource;
+    for (y, flip, actor_first) in [(2.5, false, true), (1.5, true, false)] {
+        let mut app = sprite_app();
+        let world = app.world_mut().unwrap();
+        world.spawn(offscreen_camera());
+        let make = |offset| {
+            let mut sprite = Sprite::default();
+            sprite.apply_source_layout(&SpriteSource {
+                sort_group: Some(7),
+                anchor: Some(Vec2::new(0.0, -0.5)),
+                y_sort_offset: offset,
+                flip_x: flip,
+                flip_y: flip,
+                ..Default::default()
+            });
+            sprite
+        };
+        let tree = world.spawn((make(Some(-3.0)), Transform2d::from_xy(0.0, 4.0))).id();
+        let actor = world.spawn((make(Some(-1.0)), Transform2d::from_xy(0.0, y))).id();
+        let weapon = world.spawn((make(None), Transform2d::from_xy(0.0, 3.0), ChildOf(actor))).id();
+        let mut runtime = start_runtime(app);
+        runtime.drive(Duration::ZERO).unwrap();
+        let queued = runtime.world().resource::<QueuedSpriteItems>();
+        let order: Vec<_> = queued.as_slice().iter().map(|item| item.entity).collect();
+        let expected = if actor_first { [actor, weapon, tree] } else { [tree, actor, weapon] };
+        assert_eq!(order, expected);
+        runtime.finish().unwrap();
+    }
+}

@@ -310,6 +310,22 @@ fn sync_clip_state(animator: &mut Mut<'_, SpriteAnimator>, available: bool) {
 type AnimatedSprites<'w, 's> =
     Query<'w, 's, (Entity, &'static mut SpriteAnimator, &'static mut Sprite)>;
 
+fn apply_frame(mut sprite: Mut<'_, Sprite>, frame: Option<&super::Frame>) {
+    let region = frame.map(super::Frame::region);
+    let layout = frame.and_then(super::Frame::layout);
+    if sprite.texture_region != region {
+        sprite.texture_region = region;
+    }
+    let changed = match (sprite.frame_layout.as_ref(), layout) {
+        (Some(old), Some(next)) => !std::sync::Arc::ptr_eq(old, next),
+        (None, None) => false,
+        _ => true,
+    };
+    if changed {
+        sprite.frame_layout = layout.cloned();
+    }
+}
+
 fn resample_animations(
     assets: Res<Assets<SpriteAnimationSet>>,
     mut animators: Query<(&mut SpriteAnimator, Option<&mut Sprite>)>,
@@ -321,11 +337,9 @@ fn resample_animations(
         };
         let clip = set.get(&animator.clip);
         sync_clip_state(&mut animator, clip.is_some());
-        if let Some(mut sprite) = sprite {
-            let region = clip.map(|clip| clip.sample(animator.elapsed()).region);
-            if sprite.texture_region != region {
-                sprite.texture_region = region;
-            }
+        if let Some(sprite) = sprite {
+            let frame = clip.map(|clip| &clip.frames()[clip.sample(animator.elapsed()).index]);
+            apply_frame(sprite, frame);
         }
     }
 }
@@ -376,7 +390,7 @@ fn advance_animations(
     mut sprites: AnimatedSprites,
     events: &mut impl FnMut(SpriteAnimationEvent),
 ) {
-    for (entity, mut animator, mut sprite) in &mut sprites {
+    for (entity, mut animator, sprite) in &mut sprites {
         if animator.clock != clock {
             continue;
         }
@@ -385,17 +399,15 @@ fn advance_animations(
         };
         let clip = set.get(&animator.clip);
         sync_clip_state(&mut animator, clip.is_some());
-        let region = clip.map(|clip| {
+        let frame = clip.map(|clip| {
             let sample = if animator.is_playing() {
                 animator.advance(clip, entity, delta, events)
             } else {
                 clip.sample(animator.elapsed())
             };
-            sample.region
+            &clip.frames()[sample.index]
         });
-        if sprite.texture_region != region {
-            sprite.texture_region = region;
-        }
+        apply_frame(sprite, frame);
     }
 }
 
@@ -454,14 +466,18 @@ impl nara_app::FixedCheckpoint for SpriteAnimator {
     fn capture_related(w: &nara_ecs::World, owners: &[Entity]) -> nara_app::FixedRestore {
         let regions: Vec<_> = owners
             .iter()
-            .filter_map(|&e| Some((e, w.get::<Sprite>(e)?.texture_region)))
+            .filter_map(|&e| {
+                let sprite = w.get::<Sprite>(e)?;
+                Some((e, sprite.texture_region, sprite.frame_layout.clone()))
+            })
             .collect();
         Box::new(move |w| {
-            for &(e, region) in &regions {
+            for &(e, region, ref layout) in &regions {
                 if let Some(mut sprite) = w.get_mut::<Sprite>(e)
-                    && sprite.texture_region != region
+                    && (sprite.texture_region != region || sprite.frame_layout != *layout)
                 {
                     sprite.texture_region = region;
+                    sprite.frame_layout.clone_from(layout);
                 }
             }
         })

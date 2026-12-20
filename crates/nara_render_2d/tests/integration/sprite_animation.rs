@@ -87,10 +87,10 @@ fn cooked_sprite_animations_are_sorted_and_reject_malformed_records() {
     assert!(SpriteAnimationSet::from_cooked(&trailing).is_err());
 
     let mut unsupported = bytes.clone();
-    unsupported[4] = 2;
+    unsupported[4] = 3;
     assert!(matches!(
         SpriteAnimationSet::from_cooked(&unsupported),
-        Err(SpriteAnimationAssetError::UnsupportedVersion(2))
+        Err(SpriteAnimationAssetError::UnsupportedVersion(3))
     ));
     for (offset, byte) in [
         (6, 255),  // clip count
@@ -1120,5 +1120,46 @@ fn fixed_sprite_rewind_restores_fractional_time_region_and_marker_log() {
                 .len(),
             1
         );
+    }
+}
+
+#[test]
+fn variable_trim_keeps_foot_and_mirrors_sockets_during_playback() {
+    use nara_render_2d::animation::FrameLayout;
+    let frames = [([2, 4], [4, 4]), ([1, 2], [6, 6])]
+        .into_iter().enumerate().map(|(i, (offset, extent))| {
+            Frame::new(region(i), Duration::from_millis(10)).unwrap()
+                .with_layout(FrameLayout {
+                    source_size: [8, 10],
+                    sprite_source_offset: offset,
+                    trimmed_size: extent,
+                    pivot: Some([4.0, 8.0]),
+                    sockets: [("手".to_owned(), [5.0, 5.0])].into(),
+                }).unwrap()
+        });
+    let clip = Clip::new(PlaybackMode::Loop, frames).unwrap();
+    let set = SpriteAnimationSet::new([("奔跑".into(), clip)]).unwrap();
+    let bytes = set.encode_cooked().unwrap();
+    assert!(SpriteAnimationSet::from_cooked(&bytes[..bytes.len() - 1]).is_err());
+    let mut app = animation_app();
+    let world = app.world_mut().unwrap();
+    let handle = add_asset(world, SpriteAnimationSet::from_cooked(&bytes).unwrap()).unwrap();
+    let entity = world.spawn((
+        Sprite::from_color(Vec2::new(8.0, 10.0), Color::WHITE),
+        SpriteAnimator::new(handle, "奔跑"),
+    )).id();
+    for (millis, side) in [(0, 4.0), (10, 6.0)] {
+        app.update_with_delta(Duration::from_millis(millis)).unwrap();
+        let sprite = app.world().get::<Sprite>(entity).unwrap();
+        assert_eq!(sprite.visible_size(), Vec2::splat(side));
+        assert_eq!(sprite.local_center() - Vec2::Y * side * 0.5, Vec2::ZERO);
+        for x in [false, true] {
+            for y in [false, true] {
+                let mirrored = sprite.clone().with_flip(x, y);
+                let expected = Vec2::new(if x { -1.0 } else { 1.0 }, if y { -3.0 } else { 3.0 });
+                assert_eq!(mirrored.socket("手"), Some(expected));
+                assert_eq!(mirrored.socket("missing"), None);
+            }
+        }
     }
 }

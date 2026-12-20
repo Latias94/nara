@@ -13,7 +13,7 @@ use nara_ecs::{
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 use nara_scene::{
-    ResolveTilemapAssets, SCENE_PLUGIN_ID, TilemapAsset, components::TilemapSource,
+    ResolveTilemapAssets, SCENE_PLUGIN_ID, TilemapAsset, components::{TileOrientations, TilemapSource},
     install_tilemap_resolution,
 };
 
@@ -59,6 +59,7 @@ struct HydratedTilemap {
     applied: Option<(Handle<TileSetAsset>, AssetSlotRevision)>,
     rejected: Option<(Handle<TileSetAsset>, AssetSlotRevision)>,
     grid_changed: bool,
+    orientation_revision: Option<Tick>,
     generated: Option<Arc<()>>,
 }
 
@@ -74,6 +75,7 @@ type Tilemaps<'w, 's> = Query<
     (
         Entity,
         Option<Ref<'static, TilemapSource>>,
+        Option<Ref<'static, TileOrientations>>,
         Option<&'static TilemapAsset>,
         Option<&'static Tilemap>,
         Option<&'static mut HydratedTilemap>,
@@ -89,7 +91,7 @@ fn hydrate_tilemaps(
     tilesets: Res<Assets<TileSetAsset>>,
     mut maps: Tilemaps,
 ) {
-    for (entity, source, asset, map, mut tracked) in &mut maps {
+    for (entity, source, orientations, asset, map, mut tracked) in &mut maps {
         let Some(source) = source else {
             commands.entity(entity).queue_silenced(remove_generated_map);
             continue;
@@ -99,7 +101,10 @@ fn hydrate_tilemaps(
         let tracked = tracked
             .as_deref_mut()
             .unwrap_or_else(|| new.insert(HydratedTilemap::default()));
-        tracked.grid_changed |= source.is_changed() || map.is_none();
+        let orientation_revision = orientations.as_ref().map(|plane| plane.last_changed());
+        tracked.grid_changed |= source.is_changed()
+            || map.is_none()
+            || tracked.orientation_revision != orientation_revision;
         if let Some((handle, revision)) = asset.and_then(|asset| asset.ready(&source, &tilesets))
             && let Some(tileset) = tilesets.get(handle)
             && let Some(image) = request_image(
@@ -193,19 +198,22 @@ fn apply_hydration(
             )));
         }
     };
+    let plane = entity.get_ref::<TileOrientations>();
+    let orientation_revision = plane.as_ref().map(|plane| plane.last_changed());
+    let orientations = grid_changed.then(|| plane.as_deref().cloned()).flatten();
     let source = grid_changed.then(|| (*source).clone());
     let generated = if let Some(mut map) = entity.get_mut::<Tilemap>() {
         if let Some(refresh) = refresh {
             map.apply_terrain_refresh(refresh);
         }
         if let Some(source) = &source {
-            sync_grid(&mut map, source);
+            sync_grid(&mut map, source, orientations.as_ref());
         }
         map.set_authored_tileset(visual);
         None
     } else if let Some(source) = &source {
         let mut map = Tilemap::new(source.tile_size);
-        sync_grid(&mut map, source);
+        sync_grid(&mut map, source, orientations.as_ref());
         map.set_authored_tileset(visual);
         let instance = Arc::clone(map.instance());
         entity.insert(map);
@@ -221,6 +229,7 @@ fn apply_hydration(
                 .take()
                 .filter(|old| Arc::ptr_eq(old, &instance))
         });
+        tracked.orientation_revision = orientation_revision;
         tracked.applied = Some((handle, revision));
         tracked.rejected = None;
         tracked.grid_changed = false;
@@ -288,7 +297,7 @@ fn request_image(
     handle.filter(|&handle| images.get(handle).is_some())
 }
 
-fn sync_grid(map: &mut Tilemap, source: &TilemapSource) {
+fn sync_grid(map: &mut Tilemap, source: &TilemapSource, orientations: Option<&TileOrientations>) {
     map.tile_size = source.tile_size;
     map.layer = TileLayer::new(source.layer);
     let obsolete: Vec<_> = map
@@ -312,7 +321,8 @@ fn sync_grid(map: &mut Tilemap, source: &TilemapSource) {
     for coord in obsolete {
         map.remove_cell(coord);
     }
-    for (index, &value) in source.cells.0.iter().enumerate() {
+    let grid = source.grid(orientations);
+    for (index, &value) in grid.ids().iter().enumerate() {
         if let Some(tile) = value.checked_sub(1)
             && let Some((x, y)) = source.cell_coordinates(index)
         {
@@ -320,7 +330,7 @@ fn sync_grid(map: &mut Tilemap, source: &TilemapSource) {
             if map.terrain_at(coord).is_some() {
                 continue;
             }
-            let cell = TileCell::new(TileIndex::new(u32::from(tile)));
+            let cell = TileCell::from_authored(TileIndex::new(u32::from(tile)), grid.orientation(index));
             if map.get_cell(coord) != Some(&cell) {
                 map.set_cell(coord, cell);
             }

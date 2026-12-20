@@ -4,7 +4,7 @@ use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId,
     ComponentValue, Schema, SchemaValue,
 };
-use nara_scene::components::{Collider3dSource, ColliderSource};
+use nara_scene::components::{Collider3dSource, ColliderGeometrySource, ColliderSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColliderProduct {
@@ -63,7 +63,9 @@ fn shape(value: &ComponentValue) -> &str {
 pub(crate) fn is_collider(id: &ComponentTypeId) -> bool {
     matches!(
         id.as_str(),
-        ColliderSource::COMPONENT_ID | Collider3dSource::COMPONENT_ID
+        ColliderSource::COMPONENT_ID
+            | ColliderGeometrySource::COMPONENT_ID
+            | Collider3dSource::COMPONENT_ID
     )
 }
 
@@ -229,6 +231,7 @@ pub(crate) fn discriminator(id: &ComponentTypeId, path: &ComponentFieldPath) -> 
     matches!(
         (id.as_str(), path.top_level_field()),
         (ColliderSource::COMPONENT_ID, Some("radius"))
+            | (ColliderGeometrySource::COMPONENT_ID, Some("shape"))
             | (Collider3dSource::COMPONENT_ID, Some("shape"))
     )
 }
@@ -253,6 +256,9 @@ pub(crate) fn validate(
     value: &ComponentValue,
 ) -> Result<(), ComponentCodecError> {
     match id.as_str() {
+        ColliderGeometrySource::COMPONENT_ID => {
+            ColliderGeometrySource::decode_component(value.into())?.shape.validate()?;
+        }
         ColliderSource::COMPONENT_ID => {
             let c = ColliderSource::decode_component(value.into())?;
             if let Some(r) = c.radius {

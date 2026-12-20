@@ -13,7 +13,7 @@ use nara_physics2d::{
 use nara_reflect::Schema;
 use nara_scene::{
     authoring::SceneEntity,
-    components::{ColliderSource, TilemapSource},
+    components::{ColliderGeometrySource, ColliderShapeSource, ColliderSource, TilemapSource},
     spatial::Transform2d,
 };
 
@@ -38,7 +38,10 @@ pub(in super::super) fn frames_2d(scene: &SpatialScene) -> BTreeMap<EntityUuid, 
 }
 
 pub(in super::super) fn has_2d_geometry(row: &SceneEntity) -> bool {
-    has::<ColliderSource>(row) || has::<RigidBody2d>(row) || has::<TilemapSource>(row)
+    has::<ColliderGeometrySource>(row)
+        || has::<ColliderSource>(row)
+        || has::<RigidBody2d>(row)
+        || has::<TilemapSource>(row)
 }
 
 pub(in super::super) fn gather_2d(
@@ -51,6 +54,7 @@ pub(in super::super) fn gather_2d(
         &[
             Transform2d::COMPONENT_ID,
             ColliderSource::COMPONENT_ID,
+            ColliderGeometrySource::COMPONENT_ID,
             TilemapSource::COMPONENT_ID,
             RigidBody2d::COMPONENT_ID,
             GravityScale2d::COMPONENT_ID,
@@ -65,7 +69,7 @@ pub(in super::super) fn gather_2d(
             });
             result.generated(scene, diagnostics, row.id, colliders);
         }
-        if !(has::<ColliderSource>(row) || has::<RigidBody2d>(row)) {
+        if !(has::<ColliderGeometrySource>(row) || has::<ColliderSource>(row) || has::<RigidBody2d>(row)) {
             continue;
         }
         match typed::<Sensor2d>(row) {
@@ -83,11 +87,21 @@ pub(in super::super) fn gather_2d(
                 continue;
             }
         };
-        match typed::<ColliderSource>(row) {
-            Ok(Some(source)) => {
-                let collider = build_collider(scene, row.id, source, frame);
-                result.record(scene, diagnostics, row.id, motion, collider);
-            }
+        let geometry = if has::<ColliderGeometrySource>(row) {
+            typed::<ColliderGeometrySource>(row).map(|source| {
+                source.map(|geometry| {
+                    build_collider::<ColliderGeometrySource>(scene, row.id, geometry.shape, frame)
+                })
+            })
+        } else {
+            typed::<ColliderSource>(row).map(|source| {
+                source.map(|basic| {
+                    build_collider::<ColliderSource>(scene, row.id, basic.into(), frame)
+                })
+            })
+        };
+        match geometry {
+            Ok(Some(collider)) => result.record(scene, diagnostics, row.id, motion, collider),
             Ok(None) if motion.mode == RigidBodyMode::Static => {}
             Ok(None) => result.problem(
                 scene,
@@ -111,10 +125,10 @@ fn motion(row: &SceneEntity) -> Result<Motion, GeometryProblem> {
     })
 }
 
-fn build_collider(
+fn build_collider<T: Schema>(
     scene: &SpatialScene,
     entity: EntityUuid,
-    source: ColliderSource,
+    source: ColliderShapeSource,
     frame: Option<Affine2>,
 ) -> Result<Collider, GeometryProblem> {
     let invalid_pose =
@@ -127,10 +141,10 @@ fn build_collider(
     } else {
         parented_collider_rotation_2d(frame, local.scale).ok_or_else(invalid_pose)?
     };
-    let shape = nara_physics2d::resolve_authored_collider(&source, &local)
-        .map_err(GeometryProblem::invalid::<ColliderSource>)?;
+    let shape = nara_physics2d::resolve_authored_shape(&source, &local)
+        .map_err(GeometryProblem::invalid::<T>)?;
     shape_collider(&shape, PhysicsPose2d::new(frame.translation, rotation))
-        .map_err(GeometryProblem::invalid::<ColliderSource>)
+        .map_err(GeometryProblem::invalid::<T>)
 }
 
 fn tile_colliders(

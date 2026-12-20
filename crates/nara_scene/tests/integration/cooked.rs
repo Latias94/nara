@@ -789,3 +789,43 @@ fn builtins_decode_tags_and_wire_separates_immediate_and_deferred_assets() {
         Some(&Tags::single("hero").with_tag("playable"))
     );
 }
+
+#[test]
+fn orientation_planes_and_collider_variants_round_trip_through_ron_and_cook() {
+    use nara_scene::components::{ColliderGeometrySource, ColliderShapeSource, TileOrientations};
+    let mut plane = TileOrientations::default();
+    plane.set(4, true, false, 3);
+    let map = TilemapSource {
+        tileset: asset(101),
+        width: 5,
+        height: 1,
+        tile_size: Vec2::new(8.0, 16.0),
+        origin_x: -4,
+        origin_y: -1,
+        layer: -2,
+        cells: vec![1, 0, 0, 0, u16::MAX].into(),
+    };
+    let shape = ColliderGeometrySource {
+        shape: ColliderShapeSource::Polyline { vertices: vec![Vec2::ZERO, Vec2::X, Vec2::ONE] },
+    };
+    let mut row = SceneEntity::new(id(21), "Path");
+    row.set(&shape).unwrap();
+    row.set(&map).unwrap();
+    row.set(&plane).unwrap();
+    let ron = document(31, vec![row]).to_ron().unwrap();
+    let mut parsed = SceneDocument::parse(&ron).unwrap();
+    let bytes = cook_flattened_scene(&parsed, &catalog()).unwrap().bytes;
+    let scene = CookedScene::parse(&bytes).unwrap();
+    let prepared = scene.prepare(&registry()).unwrap();
+    let row = prepared.rows().next().unwrap();
+    assert_eq!(row.get::<ColliderGeometrySource>(), Some(&shape));
+    let grid = row.get::<TilemapSource>().unwrap().grid(row.get::<TileOrientations>());
+    assert_eq!(grid.ids()[4], u16::MAX);
+    assert_eq!(grid.orientation(4), (true, false, 3));
+    plane.set(5, true, false, 0);
+    assert!(plane.validate_for(&map).is_err());
+    parsed.entities[0].set(&ColliderGeometrySource {
+        shape: ColliderShapeSource::Segment { a: Vec2::X, b: Vec2::X },
+    }).unwrap();
+    assert!(cook_flattened_scene(&parsed, &catalog()).is_err());
+}
