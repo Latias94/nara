@@ -86,6 +86,31 @@ pub(crate) fn gameplay_active(active: Option<Res<GameplayActive>>) -> bool {
     active.is_none_or(|active| active.0)
 }
 
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+#[derive(Default)]
+pub(crate) struct FlightClock {
+    suspended_scale: Option<f32>,
+}
+
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+impl FlightClock {
+    pub(crate) fn set_playing(&mut self, world: &mut World, playing: bool) -> SystemResult {
+        world.insert_resource(GameplayActive(playing));
+        let mut time = world.resource_mut::<nara::app::RuntimeTimeSettings>();
+        if playing {
+            if let Some(scale) = self.suspended_scale.take() {
+                time.set_time_scale(scale)?;
+            }
+        } else if self.suspended_scale.is_none() {
+            // Keep the host running so the menu can collect input without fixed ticks.
+            self.suspended_scale = Some(time.time_scale());
+            time.set_time_scale(0.0)?;
+            *world.resource_mut::<PilotInput>() = PilotInput::default();
+        }
+        Ok(())
+    }
+}
+
 fn setup_error(message: impl ToString) -> PluginError {
     PluginError::SetupFailed {
         plugin: PLUGIN,
@@ -100,7 +125,7 @@ pub struct PilotInput {
     pub restart: bool,
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
 impl PilotInput {
     pub(crate) const MOVE: &str = "move";
     pub(crate) const RESTART: &str = "restart";
@@ -111,7 +136,7 @@ impl PilotInput {
     }
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
 pub(crate) fn read_pilot_actions(input: Res<FixedActionState>, mut pilot: ResMut<PilotInput>) {
     pilot.read_actions(&input);
 }

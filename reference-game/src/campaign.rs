@@ -13,7 +13,7 @@ use crate::simulation::{bind_arena, validate_arena};
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
 pub(crate) const ARRIVAL_AUDIO: &str = "0193f100-2222-7000-8000-000000000003";
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
 pub(crate) const PROGRESS_SLOT: &str = "progress";
 #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
 pub(crate) const PROJECT_ID: &str = "93ed26c5-a753-4c36-a39f-a17f33201102";

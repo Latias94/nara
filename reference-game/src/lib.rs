@@ -118,6 +118,17 @@ mod audio;
 mod campaign;
 #[cfg(feature = "desktop")]
 pub mod desktop;
+// Exercise the same settings codec and action map without the window or GPU shell.
+#[cfg(all(
+    test,
+    feature = "simulation",
+    feature = "source",
+    not(feature = "desktop"),
+    not(target_arch = "wasm32")
+))]
+mod desktop {
+    mod settings;
+}
 #[cfg(all(
     feature = "simulation",
     feature = "source",
