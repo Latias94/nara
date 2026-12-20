@@ -2508,7 +2508,10 @@ fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
 
 #[test]
 fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_masks_and_locks() {
-    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+    use nara_asset::{
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+        tilemap::{TileAtlasLayout, TileDefinition, TileSetAsset},
+    };
     use nara_editor_core::viewport::{Pick2dPolicy, PickEntry2D};
     use nara_reflect::PackedU16;
 
@@ -2519,6 +2522,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
     let clipped_id = entity_id(105);
     let locked_id = entity_id(106);
     let donut_image_id = asset_id(104);
+    let tileset_id = asset_id(200);
 
     // 4x4 RGBA8 texture: opaque rim, transparent 2x2 center hole.
     let mut pixels = vec![255u8; 4 * 4 * 4];
@@ -2536,6 +2540,17 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
     .unwrap();
     let mut assets = PreviewAssets::default();
     assets.images.insert(donut_image_id, donut_image);
+    assets.tilesets.insert(
+        tileset_id,
+        TileSetAsset {
+            image: donut_image_id,
+            layout: TileAtlasLayout::new(Vec2::splat(16.0), 1, 1).unwrap(),
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            tiles: vec![TileDefinition::default()],
+            terrains: Vec::new(),
+            rules: Vec::new(),
+        },
+    );
 
     let tilemap_entity = |id: EntityUuid, layer: i32, cells: Vec<u16>| {
         let mut row = SceneEntity::new(id, "Tilemap");
@@ -2681,4 +2696,356 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         camera.pick_with_policy(occupied, &entries, policy),
         Some(lower_map_id)
     );
+}
+
+#[test]
+fn invalid_tilemap_validation_does_not_poison_shared_tileset_or_remain_pickable() {
+    use crate::viewport::assets::encode_test_ktx2;
+    use nara_asset::image::ImageExtent;
+    use nara_editor_core::viewport::{Pick2dPolicy, PickEntry2D};
+    use nara_reflect::PackedU16;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let atlas_id = asset_id(410);
+    let tileset_id = asset_id(411);
+
+    let atlas_rgba = [120u8, 200, 140, 255].repeat(32 * 16);
+    let atlas_ktx2 = encode_test_ktx2(ImageExtent::new(32, 16), 43, &[&atlas_rgba]);
+    write_image(root, "assets/shared-atlas.ktx2", atlas_id, &atlas_ktx2);
+
+    fs::create_dir_all(root.join("assets/sets")).unwrap();
+    fs::write(
+        root.join("assets/sets/shared.tileset.ron"),
+        format!(
+            r#"TileSet(
+    image: "{atlas_id}",
+    layout: (tile_size: (16.0, 16.0), columns: 2, rows: 1),
+    sampler: (min_filter: nearest, mag_filter: nearest, mipmap_filter: nearest, address_mode_u: clamp_to_edge, address_mode_v: clamp_to_edge),
+    tiles: [(), ()],
+)"#
+        ),
+    )
+    .unwrap();
+    write_sidecar(
+        root,
+        "assets/sets/shared.tileset.ron",
+        tileset_id,
+        nara_asset::TILESET_IMPORTER,
+    );
+
+    let map_a_id = entity_id(411);
+    let map_b_id = entity_id(412);
+    let make_map = |id: EntityUuid, name: &str, layer: i32, cells: Vec<u16>| {
+        let mut row = SceneEntity::new(id, name);
+        row.set(&Transform2d::IDENTITY).unwrap();
+        row.set(&TilemapSource {
+            tileset: tileset_id,
+            tile_size: Vec2::splat(16.0),
+            width: 2,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            layer,
+            cells: PackedU16(cells),
+        })
+        .unwrap();
+        row
+    };
+
+    let source = DirAssetSource::new(root).unwrap();
+    let db = scan(root);
+    let camera = ViewportCamera2D::new(
+        PanelSize::new(200.0, 120.0).unwrap(),
+        WorldPoint(Vec2::new(16.0, 8.0)),
+        2.0,
+    )
+    .unwrap();
+    let cursor = camera
+        .world_to_panel(WorldPoint(Vec2::new(8.0, 8.0)))
+        .unwrap();
+    let policy = Pick2dPolicy::default();
+
+    // Test both entity orderings ([Valid, Invalid] and [Invalid, Valid]):
+    // Map B (layer 5, out-of-range tile ID 99) must NEVER evict the shared tileset
+    // or intercept 2D picks above valid Map A (layer 0).
+    for entities in [
+        vec![
+            make_map(map_a_id, "MapA", 0, vec![1, 2]),
+            make_map(map_b_id, "MapB", 5, vec![1, 99]),
+        ],
+        vec![
+            make_map(map_b_id, "MapB", 5, vec![1, 99]),
+            make_map(map_a_id, "MapA", 0, vec![1, 2]),
+        ],
+    ] {
+        let doc = document(entities);
+        let assets = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
+        assert!(assets.errors.is_empty(), "{:?}", assets.errors);
+        assert!(assets.tilesets.contains_key(&tileset_id));
+        assert!(assets.tilemap_errors.contains_key(&map_b_id));
+        assert!(!assets.tilemap_errors.contains_key(&map_a_id));
+        assert!(
+            assets
+                .diagnostics()
+                .any(|err| matches!(err, ViewportError::Tilemap(msg) if msg.contains("MapB")))
+        );
+
+        let mut scene = PreviewScene::new().unwrap();
+        scene.install_document(&doc, Some(&assets)).unwrap();
+        assert!(
+            scene
+                .world()
+                .get::<Tilemap>(scene.entities[&map_a_id])
+                .is_some(),
+            "Map A must stay rendered when Map B fails validation"
+        );
+        assert!(
+            scene
+                .world()
+                .get::<Tilemap>(scene.entities[&map_b_id])
+                .is_none(),
+            "Map B must not install a rendered Tilemap when out-of-range"
+        );
+
+        let mut entries: Vec<PickEntry2D> = Vec::new();
+        scene.collect_pick_entries(|_| false, &mut entries);
+        assert_eq!(
+            entries.iter().map(PickEntry2D::entity).collect::<Vec<_>>(),
+            vec![map_a_id]
+        );
+        assert_eq!(
+            camera.pick_with_policy(cursor, &entries, policy),
+            Some(map_a_id)
+        );
+    }
+
+    // Incremental edit path: starting with both valid, mutating Map B to an out-of-range
+    // cell removes Map B's Tilemap and excludes it from 2D picks without rebuilding Map A.
+    let mut doc = document(vec![
+        make_map(map_a_id, "MapA", 0, vec![1, 2]),
+        make_map(map_b_id, "MapB", 5, vec![1, 2]),
+    ]);
+    let valid_assets = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&valid_assets)).unwrap();
+    let mut entries: Vec<PickEntry2D> = Vec::new();
+    scene.collect_pick_entries(|_| false, &mut entries);
+    assert_eq!(
+        camera.pick_with_policy(cursor, &entries, policy),
+        Some(map_b_id)
+    );
+
+    let rebuilds_before = scene.full_rebuilds;
+    doc.entities[1] = make_map(map_b_id, "MapB", 5, vec![1, 99]);
+    let degraded_assets = PreviewAssets::load(&doc, &source, &db, &valid_assets).unwrap();
+    assert!(degraded_assets.tilesets.contains_key(&tileset_id));
+    scene
+        .install_changes(
+            &doc,
+            &degraded_assets,
+            &SceneChangeSet {
+                updated: vec![map_b_id],
+                ..SceneChangeSet::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.full_rebuilds, rebuilds_before);
+    assert!(
+        scene
+            .world()
+            .get::<Tilemap>(scene.entities[&map_a_id])
+            .is_some()
+    );
+    assert!(
+        scene
+            .world()
+            .get::<Tilemap>(scene.entities[&map_b_id])
+            .is_none()
+    );
+    scene.collect_pick_entries(|_| false, &mut entries);
+    assert_eq!(
+        entries.iter().map(PickEntry2D::entity).collect::<Vec<_>>(),
+        vec![map_a_id]
+    );
+    assert_eq!(
+        camera.pick_with_policy(cursor, &entries, policy),
+        Some(map_a_id)
+    );
+}
+
+#[test]
+fn tilemap_pick_occupancy_reuses_arc_across_camera_redraws_and_updates_on_edit() {
+    use nara_asset::{
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+        tilemap::{TileAtlasLayout, TileDefinition, TileSetAsset},
+    };
+    use nara_reflect::PackedU16;
+
+    let image_id = asset_id(420);
+    let tileset_id = asset_id(421);
+    let map_id = entity_id(421);
+    let sprite_id = entity_id(422);
+
+    let rgba = ImageAsset::new(
+        ImageExtent::new(2, 2),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255u8; 2 * 2 * 4],
+    )
+    .unwrap();
+    let mut assets = PreviewAssets::default();
+    assets.images.insert(image_id, rgba);
+    assets.tilesets.insert(
+        tileset_id,
+        TileSetAsset {
+            image: image_id,
+            layout: TileAtlasLayout::new(Vec2::splat(16.0), 1, 1).unwrap(),
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            tiles: vec![TileDefinition::default()],
+            terrains: Vec::new(),
+            rules: Vec::new(),
+        },
+    );
+
+    let mut map_row = SceneEntity::new(map_id, "LargeMap");
+    map_row.set(&Transform2d::IDENTITY).unwrap();
+    map_row
+        .set(&TilemapSource {
+            tileset: tileset_id,
+            tile_size: Vec2::splat(16.0),
+            width: 16,
+            height: 16,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 0,
+            cells: PackedU16(vec![1; 16 * 16]),
+        })
+        .unwrap();
+    let sprite_row = sprite_entity(sprite_id, 1, Some(image_id));
+
+    let mut doc = document(vec![map_row, sprite_row]);
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    assert!(
+        scene
+            .image_alpha_by_handle
+            .contains_key(&scene.images[&image_id].handle)
+    );
+
+    let extent = Extent2d::new(320, 240).unwrap();
+    let cam_a = ViewportCamera2D::new(
+        PanelSize::new(320.0, 240.0).unwrap(),
+        WorldPoint(Vec2::ZERO),
+        1.0,
+    )
+    .unwrap();
+    let cam_b = ViewportCamera2D::new(
+        PanelSize::new(320.0, 240.0).unwrap(),
+        WorldPoint(Vec2::new(64.0, -32.0)),
+        2.0,
+    )
+    .unwrap();
+
+    scene.render_input(cam_a, extent).unwrap();
+    let rev_a = scene.pick_revision();
+    let mut entries = Vec::new();
+    scene.collect_pick_entries(|_| false, &mut entries);
+    let cells_a = entries
+        .iter()
+        .find(|e| e.entity() == map_id)
+        .unwrap()
+        .tile_grid
+        .as_ref()
+        .unwrap()
+        .cells
+        .clone();
+    let alpha_a = entries
+        .iter()
+        .find(|e| e.entity() == sprite_id)
+        .unwrap()
+        .alpha_mask
+        .as_ref()
+        .unwrap()
+        .rgba8
+        .clone();
+
+    // Camera-only redraw keeps pick_revision unchanged and clones cached Arc handles in O(1).
+    scene.render_input(cam_b, extent).unwrap();
+    assert_eq!(scene.pick_revision(), rev_a);
+    scene.collect_pick_entries(|_| false, &mut entries);
+    let cells_b = entries
+        .iter()
+        .find(|e| e.entity() == map_id)
+        .unwrap()
+        .tile_grid
+        .as_ref()
+        .unwrap()
+        .cells
+        .clone();
+    let alpha_b = entries
+        .iter()
+        .find(|e| e.entity() == sprite_id)
+        .unwrap()
+        .alpha_mask
+        .as_ref()
+        .unwrap()
+        .rgba8
+        .clone();
+    assert!(Arc::ptr_eq(&cells_a, &cells_b));
+    assert!(Arc::ptr_eq(&alpha_a, &alpha_b));
+
+    // Moving the map transform without editing cells still reuses the cached occupancy Arc.
+    doc.entities[0]
+        .set(&Transform2d::from_xy(32.0, 16.0))
+        .unwrap();
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                updated: vec![map_id],
+                ..SceneChangeSet::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(scene.pick_revision(), rev_a);
+    scene.collect_pick_entries(|_| false, &mut entries);
+    let cells_moved = entries
+        .iter()
+        .find(|e| e.entity() == map_id)
+        .unwrap()
+        .tile_grid
+        .as_ref()
+        .unwrap()
+        .cells
+        .clone();
+    assert!(Arc::ptr_eq(&cells_a, &cells_moved));
+
+    // Editing a cell allocates a fresh occupancy Arc reflecting the updated cell.
+    let mut edited = doc.entities[0].typed::<TilemapSource>().unwrap().unwrap();
+    edited.cells.0[0] = 0;
+    doc.entities[0].set(&edited).unwrap();
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                updated: vec![map_id],
+                ..SceneChangeSet::default()
+            },
+        )
+        .unwrap();
+    scene.collect_pick_entries(|_| false, &mut entries);
+    let cells_edited = entries
+        .iter()
+        .find(|e| e.entity() == map_id)
+        .unwrap()
+        .tile_grid
+        .as_ref()
+        .unwrap()
+        .cells
+        .clone();
+    assert!(!Arc::ptr_eq(&cells_a, &cells_edited));
+    assert_eq!(cells_edited[0], 0);
 }

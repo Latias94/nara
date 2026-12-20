@@ -536,3 +536,159 @@ fn compact_hierarchy_fits_child_action_and_power_cell_suffixes() {
     })
     .unwrap();
 }
+
+#[test]
+fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
+    use nara_editor_core::{
+        viewport::Preview3dViewMode,
+        viewport3d::{ViewportCamera3D, ViewportProjection3D},
+    };
+
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut editor = Workbench::new(project.path());
+        assert_eq!(
+            editor.app.viewport.mode,
+            crate::viewport::ViewportMode::ThreeD
+        );
+
+        let drop_on_viewport = |editor: &mut Workbench, path: &str| -> bool {
+            let end = center(&editor.scene, editor.app.viewport_node);
+            let ui = &mut editor.assets;
+            set_str(&mut ui.store, "nara.assets.query", path);
+            editor.app.assets_panel.sync_mode(
+                &mut ui.store,
+                editor.app.workspace.as_ref().unwrap(),
+                true,
+                editor.app.viewport.mode,
+            );
+            let input = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([960., 340.]), 1., 0.);
+            ui.step_with_app(ASSETS, input, &mut editor.text, &mut editor.app)
+                .unwrap();
+            let start = center(ui, labeled(ui, path));
+            let mid = [start[0] + 16., start[1]];
+            for event in [press(start), motion(start, mid)] {
+                dispatch_pane(&mut editor.app, ui, &mut editor.text, ASSETS, input, event);
+            }
+            let key = ui.tree.drag_session().unwrap().pointer_sequence();
+            let (handoff, session) = ui.tree.take_transfer_drag(key).unwrap();
+            let target = &mut editor.scene;
+            target
+                .tree
+                .resume_transfer_drag(target.root, handoff, session, end)
+                .unwrap();
+            let mut saw_preview = false;
+            for phase in [
+                PointerPhase::Move([1., 0.]),
+                PointerPhase::Up(PointerButton::Primary),
+            ] {
+                let mut response = target.tree.dispatch_transfer_drag(
+                    target.root,
+                    key,
+                    phase,
+                    end,
+                    Default::default(),
+                );
+                if matches!(phase, PointerPhase::Move(_)) {
+                    editor
+                        .app
+                        .viewport
+                        .update_drop_preview_for_test(&target.tree, editor.app.viewport_node);
+                    saw_preview = editor.app.viewport.has_drop_preview();
+                }
+                target.settle_input_with_app(
+                    &mut editor.app,
+                    &mut ClipboardService::default(),
+                    (HostWindowId::PRIMARY, SCENE),
+                    None,
+                    &mut response,
+                    &mut editor.text,
+                );
+            }
+            ui.tree.flush_drag_events();
+            saw_preview
+        };
+
+        // Aim the Studio camera squarely at the origin ground plane and present a Studio snapshot.
+        let vp_bounds = editor
+            .scene
+            .tree
+            .bounds(editor.app.viewport_node)
+            .expect("viewport bounds");
+        editor.app.viewport.camera_3d = ViewportCamera3D::new(
+            nara_editor_core::viewport::PanelSize::new(vp_bounds.width, vp_bounds.height).unwrap(),
+            nara_core::Vec3::new(6.0, 5.0, 8.0),
+            nara_core::Vec3::ZERO,
+            ViewportProjection3D::default(),
+        )
+        .unwrap();
+        editor.app.viewport.present_for_test(
+            editor.app.workspace.as_ref().unwrap(),
+            &editor.scene.tree,
+            editor.app.viewport_node,
+        );
+
+        // Toggle into 3D GameCamera mode and present a GameCamera snapshot.
+        editor.click("game-camera-toggle");
+        assert_eq!(
+            editor.app.viewport.view_mode_3d(),
+            Preview3dViewMode::GameCamera
+        );
+        editor.app.viewport.present_for_test(
+            editor.app.workspace.as_ref().unwrap(),
+            &editor.scene.tree,
+            editor.app.viewport_node,
+        );
+
+        let doc = editor.workspace().active_tab().id;
+        let before_scene = editor.workspace().session().document().scene().clone();
+        let before_digest = blake3::hash(before_scene.to_ron().unwrap().as_bytes());
+        let before_count = before_scene.entities.len();
+        let before_undo = editor.workspace().documents.undo_status(doc);
+        let before_redo = editor.workspace().documents.redo_status(doc);
+        let before_selection = editor.workspace().session().selection().entities().to_vec();
+
+        // Real UiAction::DragDrop onto the 3D viewport in GameCamera mode must be a non-mutating no-op.
+        let preview_in_game_cam = drop_on_viewport(&mut editor, "relay-robot.glb");
+        assert!(!preview_in_game_cam);
+        assert!(!editor.app.viewport.has_drop_preview());
+
+        let ws = editor.workspace();
+        let after_scene = ws.session().document().scene();
+        assert_eq!(after_scene, &before_scene);
+        assert_eq!(
+            blake3::hash(after_scene.to_ron().unwrap().as_bytes()),
+            before_digest
+        );
+        assert_eq!(after_scene.entities.len(), before_count);
+        assert_eq!(ws.documents.undo_status(doc), before_undo);
+        assert_eq!(ws.documents.redo_status(doc), before_redo);
+        assert_eq!(ws.session().selection().entities(), before_selection);
+        assert!(
+            ws.console
+                .entries()
+                .iter()
+                .any(|line| line.message.contains("Studio 3D"))
+        );
+
+        // Switching back to Studio and presenting restores DragDrop asset placement.
+        editor.click("game-camera-toggle");
+        assert_eq!(
+            editor.app.viewport.view_mode_3d(),
+            Preview3dViewMode::Studio
+        );
+        editor.app.viewport.present_for_test(
+            editor.app.workspace.as_ref().unwrap(),
+            &editor.scene.tree,
+            editor.app.viewport_node,
+        );
+        let _ = drop_on_viewport(&mut editor, "relay-robot.glb");
+        let ws = editor.workspace();
+        assert_eq!(
+            ws.session().document().scene().entities.len(),
+            before_count + 1
+        );
+        assert_eq!(ws.documents.undo_status(doc).depth, before_undo.depth + 1);
+    })
+    .unwrap();
+}

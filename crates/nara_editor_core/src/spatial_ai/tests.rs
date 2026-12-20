@@ -369,3 +369,156 @@ fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_m
         SpatialQueryResult::Conflict { .. }
     ));
 }
+
+fn cylinder_entity(
+    id: EntityUuid,
+    name: &str,
+    transform: nara_scene::spatial::Transform3d,
+    half_height: f32,
+    radius: f32,
+) -> nara_scene::authoring::SceneEntity {
+    use nara_scene::{authoring::SceneEntity, components::Collider3dSource};
+    let mut entity = SceneEntity::new(id, name);
+    entity.set(&transform).unwrap();
+    entity
+        .set(&Collider3dSource {
+            shape: "cylinder_y".into(),
+            half_height,
+            radius,
+            ..Collider3dSource::default()
+        })
+        .unwrap();
+    entity
+}
+
+#[test]
+fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
+    use nara_reflect::{ComponentSchemaCatalog, Schema as _};
+    use nara_scene::{
+        authoring::SceneDocument, components::Collider3dSource, spatial::Transform3d,
+    };
+
+    use crate::{EditorDocument, EditorRegistry, EditorSession};
+
+    let cyl_a = spatial_entity_id(20);
+    let cyl_b = spatial_entity_id(21);
+    let registry = EditorRegistry::new(
+        [
+            Transform3d::type_schema().unwrap(),
+            Collider3dSource::type_schema().unwrap(),
+        ],
+        ComponentSchemaCatalog::default(),
+    )
+    .unwrap();
+    let query = LocalSceneSpatialQuery::default();
+
+    let eval = |ta: Transform3d, tb: Transform3d| -> SpatialQueryResult {
+        let mut doc = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839004".parse().unwrap());
+        doc.entities = vec![
+            cylinder_entity(cyl_a, "ColumnA", ta, 1.0, 1.0),
+            cylinder_entity(cyl_b, "ColumnB", tb, 1.0, 1.0),
+        ];
+        let session =
+            EditorSession::new(EditorDocument::new(doc.clone()).unwrap(), registry.clone());
+        let snapshot = session.authoring_snapshot();
+        let placement = PlacementQuery {
+            entity: snapshot.entity(cyl_a).unwrap(),
+            before: &snapshot,
+            proposed: &snapshot,
+            before_scene: &doc,
+            proposed_scene: &doc,
+        };
+        query.overlap(placement)
+    };
+
+    // Diagonal offset (1.5, 0.0, 1.5): radial distance sqrt(4.5) ~= 2.1213 > 2.0 (separated!).
+    // Bounding OBB SAT would falsely treat these as overlapping 2x2 squares.
+    assert_eq!(
+        eval(
+            Transform3d::IDENTITY,
+            Transform3d::from_translation(Vec3::new(1.5, 0.0, 1.5)),
+        ),
+        SpatialQueryResult::Clear
+    );
+
+    // Diagonal offset (1.2, 0.0, 1.2): radial distance sqrt(2.88) ~= 1.6971 < 2.0 (overlaps by ~0.303m).
+    match eval(
+        Transform3d::IDENTITY,
+        Transform3d::from_translation(Vec3::new(1.2, 0.0, 1.2)),
+    ) {
+        SpatialQueryResult::Conflict { detail } => {
+            assert!(
+                detail.contains("0.303m"),
+                "expected exact radial penetration ~0.303m, got: {detail}"
+            );
+        }
+        other => panic!("expected cylinder overlap conflict, got {other:?}"),
+    }
+
+    // Antiparallel upright cylinders (B flipped 180 deg around X) obey the same exact narrowphase.
+    let flipped = Quat::from_rotation_x(std::f32::consts::PI);
+    assert_eq!(
+        eval(
+            Transform3d::IDENTITY,
+            Transform3d {
+                translation: Vec3::new(1.5, 0.0, 1.5),
+                rotation: flipped,
+                scale: Vec3::ONE,
+            },
+        ),
+        SpatialQueryResult::Clear
+    );
+    assert!(matches!(
+        eval(
+            Transform3d::IDENTITY,
+            Transform3d {
+                translation: Vec3::new(1.2, 0.0, 1.2),
+                rotation: flipped,
+                scale: Vec3::ONE,
+            },
+        ),
+        SpatialQueryResult::Conflict { .. }
+    ));
+
+    // Vertically separated collinear cylinders remain clear.
+    assert_eq!(
+        eval(
+            Transform3d::IDENTITY,
+            Transform3d::from_translation(Vec3::new(0.0, 2.05, 0.0)),
+        ),
+        SpatialQueryResult::Clear
+    );
+
+    // Jointly tilted parallel cylinders (rotated 45 deg around Z) also resolve exact radial separation.
+    let tilt = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+    assert_eq!(
+        eval(
+            Transform3d {
+                translation: Vec3::ZERO,
+                rotation: tilt,
+                scale: Vec3::ONE,
+            },
+            Transform3d {
+                translation: tilt * Vec3::new(1.5, 0.0, 1.5),
+                rotation: tilt,
+                scale: Vec3::ONE,
+            },
+        ),
+        SpatialQueryResult::Clear
+    );
+    assert!(matches!(
+        eval(
+            Transform3d {
+                translation: Vec3::ZERO,
+                rotation: tilt,
+                scale: Vec3::ONE,
+            },
+            Transform3d {
+                translation: tilt * Vec3::new(1.2, 0.0, 1.2),
+                rotation: tilt,
+                scale: Vec3::ONE,
+            },
+        ),
+        SpatialQueryResult::Conflict { .. }
+    ));
+}

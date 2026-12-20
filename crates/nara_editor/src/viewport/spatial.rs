@@ -4,6 +4,7 @@ use nara_editor_core::spatial_ai::{
     CapsuleClearanceReport3d, CapsuleProbe3d, ClearanceBlockKind, LocalRaycastHit3d,
     LocalSceneSpatialQuery,
 };
+use nara_editor_core::viewport::Preview3dViewMode;
 use nara_editor_core::viewport3d::{
     Gizmo3d, GizmoDrag3d, GizmoGeometry3d, GizmoMode3d, GizmoSpace, PickCandidate3D,
     PlacementPreview3D, PlacementSurface3D, pick_box_3d,
@@ -86,6 +87,7 @@ pub(super) struct Snapshot {
     pub stamp: PreviewStamp,
     pub camera: ViewportCamera3D,
     pub mode: ViewportMode,
+    pub view_mode_3d: Preview3dViewMode,
     pub layout: Layout,
     pub selection: Vec<EntityUuid>,
     pub tool: ToolMode,
@@ -94,7 +96,18 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    fn placement(&self, cursor: PanelPoint, grid: Option<GridSnap>) -> Option<PlacementPreview3D> {
+    pub(super) const fn is_interactive_3d(&self) -> bool {
+        matches!(self.mode, ViewportMode::ThreeD) && !self.view_mode_3d.is_game_camera()
+    }
+
+    pub(super) fn placement(
+        &self,
+        cursor: PanelPoint,
+        grid: Option<GridSnap>,
+    ) -> Option<PlacementPreview3D> {
+        if !self.is_interactive_3d() {
+            return None;
+        }
         let surface = self
             .camera
             .pick(cursor, &self.candidates)
@@ -106,6 +119,9 @@ impl Snapshot {
     }
 
     pub fn select(&self, start: PanelPoint, end: PanelPoint, additive: bool) -> Vec<EntityUuid> {
+        if !self.is_interactive_3d() {
+            return self.selection.clone();
+        }
         let hits = if start.0.distance_squared(end.0) < 9. {
             self.camera
                 .pick(end, &self.candidates)
@@ -131,6 +147,9 @@ impl Snapshot {
 }
 
 pub(super) fn orientation_axis_at(snapshot: &Snapshot, point: [f32; 2]) -> Option<usize> {
+    if !snapshot.is_interactive_3d() {
+        return None;
+    }
     let local = snapshot.layout.local(point).0 * snapshot.layout.scale;
     let layout = orientation_triad_layout(
         snapshot.layout.size.as_vec2() * snapshot.layout.scale,
@@ -144,7 +163,8 @@ pub(super) fn orientation_axis_at(snapshot: &Snapshot, point: [f32; 2]) -> Optio
 impl EditorViewport {
     pub(super) fn snapshot(&self, session: &EditorSession, layout: Layout) -> Option<Snapshot> {
         let spatial = self.mode == ViewportMode::ThreeD;
-        let interactive_spatial = spatial && !self.view_mode_3d().is_game_camera();
+        let view_mode_3d = self.view_mode_3d();
+        let interactive_spatial = spatial && !view_mode_3d.is_game_camera();
         let active = match self.drag.as_ref().map(|d| &d.action) {
             Some(DragAction::Spatial(drag)) => Some(drag.drag.handle()),
             _ => None,
@@ -166,12 +186,36 @@ impl EditorViewport {
             stamp: self.last_revision?,
             camera: self.camera_3d,
             mode: self.mode,
+            view_mode_3d,
             layout,
             selection: session.selection().entities().to_vec(),
             tool: self.tool,
             candidates,
             gizmo,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn present_for_test(&mut self, ws: &Workspace, tree: &UiTree, node: NodeId) {
+        self.sync_workspace(ws);
+        let layout = Layout::read(tree, node, 1.0).expect("viewport bounds");
+        self.pending_frame = false;
+        self.apply_layout(layout);
+        self.pending_snapshot = self.snapshot(ws.session(), layout).map(Rc::new);
+        self.presented();
+        assert!(self.presented_snapshot.is_some(), "presented test snapshot");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_drop_preview_for_test(&mut self, tree: &UiTree, node: NodeId) {
+        if let Some(layout) = Layout::read(tree, node, 1.0) {
+            self.update_drop_preview(tree, node, layout);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_drop_preview(&self) -> bool {
+        self.drop_preview.is_some()
     }
 
     pub fn presented(&mut self) {
@@ -324,11 +368,16 @@ impl EditorViewport {
     }
 
     pub(super) fn spatial_start(&mut self, ws: &mut Workspace, point: PanelPoint) -> Start {
+        if self.view_mode_3d().is_game_camera() {
+            return Start::Rejected;
+        }
         let Some(frame) = self.presented_snapshot.as_ref() else {
             self.request_frames(1);
             return Start::Rejected;
         };
         if frame.mode != self.mode
+            || frame.view_mode_3d != self.view_mode_3d()
+            || !frame.is_interactive_3d()
             || frame.stamp != ws.preview_revision()
             || Some(frame.stamp) != self.last_revision
             || frame.tool != self.tool
@@ -371,27 +420,33 @@ impl EditorViewport {
     }
 
     pub(super) fn update_drop_preview(&mut self, tree: &UiTree, node: NodeId, layout: Layout) {
-        let next = tree.active_transfer_drags().find_map(|drag| {
-            if self.mode != ViewportMode::ThreeD
-                || drag.over?.0 != node
-                || i64::from(drag.session.payload().kind.0)
-                    != crate::panels::assets::ASSET_DRAG_KIND
-            {
-                return None;
-            }
-            let frame = self.presented_snapshot.as_ref().filter(|s| {
-                s.mode == self.mode && s.layout == layout && Some(s.stamp) == self.last_revision
-            })?;
-            let point = tree.pointer_position_in_for_device(
-                drag.surface,
-                drag.key.device,
-                drag.key.pointer,
-            )?;
-            frame.placement(
-                layout.local(point),
-                self.gizmo_snap(tree.input_modifiers().shift).grid,
-            )
-        });
+        let next = if self.mode != ViewportMode::ThreeD || self.view_mode_3d().is_game_camera() {
+            None
+        } else {
+            tree.active_transfer_drags().find_map(|drag| {
+                if drag.over?.0 != node
+                    || i64::from(drag.session.payload().kind.0)
+                        != crate::panels::assets::ASSET_DRAG_KIND
+                {
+                    return None;
+                }
+                let frame = self.presented_snapshot.as_ref().filter(|s| {
+                    s.mode == self.mode
+                        && s.is_interactive_3d()
+                        && s.layout == layout
+                        && Some(s.stamp) == self.last_revision
+                })?;
+                let point = tree.pointer_position_in_for_device(
+                    drag.surface,
+                    drag.key.device,
+                    drag.key.pointer,
+                )?;
+                frame.placement(
+                    layout.local(point),
+                    self.gizmo_snap(tree.input_modifiers().shift).grid,
+                )
+            })
+        };
         if self.drop_preview != next {
             self.drop_preview = next;
             self.dirty = true;
@@ -418,8 +473,15 @@ impl EditorViewport {
                 .unwrap_or(center);
             return ws.create(center.0, Some(path), None).is_some();
         }
+        if self.view_mode_3d().is_game_camera() {
+            ws.warn("Switch to Studio 3D view to place assets in the 3D viewport.");
+            return false;
+        }
         let Some(frame) = self.presented_snapshot.as_ref().filter(|s| {
-            s.stamp == ws.preview_revision() && s.mode == self.mode && Some(s.layout) == self.layout
+            s.stamp == ws.preview_revision()
+                && s.mode == self.mode
+                && s.is_interactive_3d()
+                && Some(s.layout) == self.layout
         }) else {
             self.request_frames(1);
             return false;
@@ -472,10 +534,13 @@ impl EditorViewport {
     }
 
     pub fn pick_3d(&self, point: PanelPoint) -> Option<EntityUuid> {
+        if self.mode != ViewportMode::ThreeD || self.view_mode_3d().is_game_camera() {
+            return None;
+        }
         let frame = self
             .presented_snapshot
             .as_ref()
-            .filter(|s| s.mode == ViewportMode::ThreeD)?;
+            .filter(|s| s.is_interactive_3d())?;
         frame
             .camera
             .pick(point, &frame.candidates)

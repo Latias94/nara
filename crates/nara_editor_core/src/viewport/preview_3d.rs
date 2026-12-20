@@ -4,7 +4,7 @@
 //! and pending/missing asset products explicit so creators can audit what differs
 //! between the static 3D editor viewport and the authored runtime camera view.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
 use nara_asset::AssetProductRef;
 use nara_core::EntityUuid;
@@ -878,28 +878,59 @@ fn has_component(entity: &SceneEntity, id: &str) -> bool {
     entity.components.keys().any(|key| key.as_str() == id)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisibilityMemo {
+    Unvisited,
+    Visiting,
+    Resolved(bool),
+}
+
 fn entity_visible_in_document(
     document: &SceneDocument,
-    by_id: &BTreeMap<EntityUuid, usize>,
-    mut index: usize,
+    by_id: &HashMap<EntityUuid, usize>,
+    memo: &mut [VisibilityMemo],
+    chain: &mut Vec<usize>,
+    start: usize,
 ) -> bool {
-    let mut visited = BTreeSet::new();
-    while visited.insert(index) {
+    if let VisibilityMemo::Resolved(visible) = memo[start] {
+        return visible;
+    }
+    chain.clear();
+    let mut index = start;
+    let resolved = loop {
+        match memo[index] {
+            VisibilityMemo::Resolved(visible) => break visible,
+            VisibilityMemo::Visiting => break true,
+            VisibilityMemo::Unvisited => {
+                memo[index] = VisibilityMemo::Visiting;
+                chain.push(index);
+            }
+        }
         let entity = &document.entities[index];
         match entity.typed::<Visibility>().ok().flatten() {
-            Some(Visibility::Hidden) => return false,
-            Some(Visibility::Visible) => return true,
+            Some(Visibility::Hidden) => break false,
+            Some(Visibility::Visible) => break true,
             Some(Visibility::Inherited) | None => {}
         }
         let Some(parent) = entity.parent.and_then(|id| by_id.get(&id).copied()) else {
-            return true;
+            break true;
         };
         index = parent;
+    };
+    for node in chain.drain(..) {
+        memo[node] = VisibilityMemo::Resolved(resolved);
     }
-    true
+    resolved
 }
 
 impl Preview3dParityReport {
+    /// Classifies play-only, unknown 3D, and custom components in a [`SceneDocument`]
+    /// without recomputing visibility or camera/light parity summaries.
+    #[must_use]
+    pub fn skipped_components_for_document(document: &SceneDocument) -> Vec<Preview3dSkippedEntry> {
+        collect_skipped_components(document)
+    }
+
     /// Inspects a [`SceneDocument`] without a GPU or ECS world, producing a deterministic
     /// baseline 3D parity report.
     #[must_use]
@@ -908,12 +939,14 @@ impl Preview3dParityReport {
         view_mode: Preview3dViewMode,
         quality_tier: RenderQualityTier,
     ) -> Self {
-        let by_id: BTreeMap<EntityUuid, usize> = document
+        let by_id: HashMap<EntityUuid, usize> = document
             .entities
             .iter()
             .enumerate()
             .map(|(index, entity)| (entity.id, index))
             .collect();
+        let mut visibility_memo = vec![VisibilityMemo::Unvisited; document.entities.len()];
+        let mut visibility_chain = Vec::new();
 
         let mut authored_light_count = 0usize;
         let mut authored_camera_count = 0usize;
@@ -923,7 +956,13 @@ impl Preview3dParityReport {
         let mut has_model_with_cameras_disabled = false;
 
         for (index, entity) in document.entities.iter().enumerate() {
-            let visible = entity_visible_in_document(document, &by_id, index);
+            let visible = entity_visible_in_document(
+                document,
+                &by_id,
+                &mut visibility_memo,
+                &mut visibility_chain,
+                index,
+            );
             let has_light = has_component(entity, DirectionalLight::COMPONENT_ID)
                 || has_component(entity, PointLight::COMPONENT_ID)
                 || has_component(entity, SpotLight::COMPONENT_ID);
@@ -1276,5 +1315,75 @@ mod tests {
             ]
         );
         assert!(!skipped_ids.contains(&SpriteSource::COMPONENT_ID));
+    }
+
+    #[test]
+    fn deep_hierarchy_visibility_memoization_preserves_inheritance_overrides_and_cycles() {
+        let mut entities = Vec::with_capacity(2002);
+        for depth in 0u16..2000 {
+            let mut entity = SceneEntity::new(entity_id(depth + 1), format!("Node{depth}"));
+            if depth > 0 {
+                entity.parent = Some(entity_id(depth));
+            }
+            if depth == 0 {
+                entity.set(&Visibility::Hidden).unwrap();
+            } else if depth == 1000 {
+                entity.set(&Visibility::Visible).unwrap();
+            } else if depth % 2 == 1 {
+                entity.set(&Visibility::Inherited).unwrap();
+            }
+            if depth == 999 || depth == 1999 {
+                entity.set(&Transform3d::IDENTITY).unwrap();
+                entity.set(&PointLight::default()).unwrap();
+                entity.set(&Collider3dSource::default()).unwrap();
+                entity
+                    .set(&Camera3dSource {
+                        order: if depth == 999 { 0 } else { 2 },
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            entities.push(entity);
+        }
+
+        let mut cycle_a = SceneEntity::new(entity_id(2001), "CycleA");
+        cycle_a.parent = Some(entity_id(2002));
+        cycle_a.set(&Visibility::Inherited).unwrap();
+        let mut cycle_b = SceneEntity::new(entity_id(2002), "CycleB");
+        cycle_b.parent = Some(entity_id(2001));
+        cycle_b.set(&Transform3d::IDENTITY).unwrap();
+        cycle_b.set(&PointLight::default()).unwrap();
+        entities.push(cycle_a);
+        entities.push(cycle_b);
+
+        let mut forward_doc =
+            SceneDocument::new("4a66a71f-f13a-4d5b-8c0c-b561f783839b".parse().unwrap());
+        forward_doc.entities = entities.clone();
+        let mut reverse_doc = forward_doc.clone();
+        reverse_doc.entities.reverse();
+
+        let forward = Preview3dParityReport::inspect_document(
+            &forward_doc,
+            Preview3dViewMode::GameCamera,
+            RenderQualityTier::High,
+        );
+        let reverse = Preview3dParityReport::inspect_document(
+            &reverse_doc,
+            Preview3dViewMode::GameCamera,
+            RenderQualityTier::High,
+        );
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.authored_camera_count, 2);
+        assert_eq!(forward.authored_light_count, 2);
+        assert_eq!(
+            forward.camera,
+            Preview3dCameraStatus::AuthoredEntity {
+                entity: entity_id(2000),
+                name: "Node1999".to_owned(),
+                order: 2,
+            }
+        );
+        assert_eq!(forward.proxies.len(), 1);
+        assert_eq!(forward.proxies[0].entity, entity_id(2000));
     }
 }

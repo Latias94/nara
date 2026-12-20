@@ -1804,3 +1804,274 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
     let with_debug_3d = viewport.overlay_3d(&snapshot).primitives.len();
     assert!(with_debug_3d > baseline_3d);
 }
+
+#[test]
+fn game_camera_blocks_asset_placement_drop_preview_and_picking() {
+    use nara_core::vfs::VfsPath;
+    use nara_editor_core::{
+        EditorCommand,
+        viewport::Preview3dViewMode,
+        viewport3d::{PlacementPreview3D, PlacementSurface3D},
+    };
+    use nara_scene::{authoring::SceneEntity, components::Camera3dSource, spatial::Transform3d};
+
+    let root = tempfile::tempdir().unwrap();
+    let assets = root.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    std::fs::write(
+        root.path().join("nara.toml"),
+        "[project]\nname = 'GameCamGuard'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(assets.join("Model.glb"), []).unwrap();
+
+    let mut prefab = SceneDocument::new("77777777-7777-4777-8777-777777777778".parse().unwrap());
+    let mut prefab_root = SceneEntity::new(
+        EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap(),
+        "Root",
+    );
+    prefab_root.set(&Transform3d::IDENTITY).unwrap();
+    prefab.entities.push(prefab_root);
+    prefab.write(assets.join("Actor.prefab.ron")).unwrap();
+
+    let mut ws = Workspace::open(
+        root.path(),
+        nara_project::workflow::ProjectTrust::Untrusted,
+        None,
+    )
+    .unwrap();
+    ws.project.rescan_assets().unwrap();
+    let doc = ws.active_tab().id;
+
+    let camera_id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+    let mut camera_row = SceneEntity::new(camera_id, "GameCamera");
+    camera_row
+        .set(&Transform3d::from_translation(Vec3::new(0.0, 2.0, 6.0)))
+        .unwrap();
+    camera_row.set(&Camera3dSource::default()).unwrap();
+    assert!(ws.apply(EditorCommand::Create(camera_row)));
+
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_workspace(&ws);
+    assert_eq!(viewport.mode, ViewportMode::ThreeD);
+    present(&mut viewport, &ws, Vec2::ZERO);
+
+    let cursor = viewport
+        .camera_3d
+        .world_to_panel(Vec3::new(1.0, 0.0, 0.0))
+        .unwrap()
+        .0;
+    assert!(
+        viewport
+            .presented_snapshot
+            .as_ref()
+            .unwrap()
+            .placement(cursor, None)
+            .is_some()
+    );
+    // Seed a Studio drop preview so we prove entering GameCamera clears it immediately.
+    viewport.drop_preview = PlacementPreview3D::project(
+        viewport.camera_3d,
+        cursor,
+        Some(PlacementSurface3D {
+            point: Vec3::ZERO,
+            normal: Vec3::Y,
+        }),
+        None,
+    );
+    assert!(viewport.drop_preview.is_some());
+
+    assert!(viewport.set_3d_view_mode(Preview3dViewMode::GameCamera));
+    assert!(viewport.is_3d_game_camera());
+    assert!(viewport.drop_preview.is_none());
+
+    let before_scene = ws.session().document().scene().clone();
+    let before_digest = blake3::hash(before_scene.to_ron().unwrap().as_bytes());
+    let before_count = before_scene.entities.len();
+    let before_undo = ws.documents.undo_status(doc);
+    let before_redo = ws.documents.redo_status(doc);
+    let before_selection = ws.session().selection().entities().to_vec();
+
+    // 1. Even while presented_snapshot is still the previous Studio snapshot, GameCamera rejects placement and picking.
+    assert!(viewport.pick_3d(cursor).is_none());
+    for name in ["Model.glb", "Actor.prefab.ron"] {
+        assert!(!viewport.place_asset(&mut ws, VfsPath::new(name).unwrap(), Some(cursor), true,));
+    }
+
+    // 2. After presenting a GameCamera snapshot, placement query and asset drops remain blocked.
+    present(&mut viewport, &ws, Vec2::ZERO);
+    let game_snapshot = viewport.presented_snapshot.as_ref().unwrap();
+    assert_eq!(game_snapshot.view_mode_3d, Preview3dViewMode::GameCamera);
+    assert!(game_snapshot.placement(cursor, None).is_none());
+    assert!(viewport.pick_3d(cursor).is_none());
+    for name in ["Model.glb", "Actor.prefab.ron"] {
+        assert!(!viewport.place_asset(&mut ws, VfsPath::new(name).unwrap(), Some(cursor), false,));
+    }
+
+    let after_scene = ws.session().document().scene();
+    assert_eq!(after_scene, &before_scene);
+    assert_eq!(
+        blake3::hash(after_scene.to_ron().unwrap().as_bytes()),
+        before_digest
+    );
+    assert_eq!(after_scene.entities.len(), before_count);
+    assert_eq!(ws.documents.undo_status(doc), before_undo);
+    assert_eq!(ws.documents.redo_status(doc), before_redo);
+    assert_eq!(ws.session().selection().entities(), before_selection);
+    assert!(
+        ws.console
+            .entries()
+            .iter()
+            .any(|line| line.message.contains("Studio 3D"))
+    );
+
+    // 3. Returning to Studio rejects stale GameCamera snapshot until a Studio frame is presented, then succeeds.
+    assert!(viewport.set_3d_view_mode(Preview3dViewMode::Studio));
+    assert!(!viewport.place_asset(
+        &mut ws,
+        VfsPath::new("Model.glb").unwrap(),
+        Some(cursor),
+        false,
+    ));
+    assert_eq!(ws.session().document().scene().entities.len(), before_count);
+    present(&mut viewport, &ws, Vec2::ZERO);
+    assert!(viewport.place_asset(
+        &mut ws,
+        VfsPath::new("Model.glb").unwrap(),
+        Some(cursor),
+        false,
+    ));
+    assert_eq!(
+        ws.session().document().scene().entities.len(),
+        before_count + 1
+    );
+    assert_eq!(ws.documents.undo_status(doc).depth, before_undo.depth + 1);
+}
+
+#[test]
+fn viewport_reuses_cached_2d_pick_entries_and_tile_occupancy_across_camera_redraws() {
+    use std::sync::Arc;
+
+    use nara_asset::{
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+        tilemap::{TileAtlasLayout, TileDefinition, TileSetAsset},
+    };
+    use nara_editor_core::EditorCommand;
+    use nara_reflect::PackedU16;
+    use nara_scene::{authoring::SceneEntity, components::TilemapSource};
+
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    let doc = ws.active_tab().id;
+    let map_id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+    let image_id: AssetId = "0193a200-1111-7000-8000-000000000501".parse().unwrap();
+    let tileset_id: AssetId = "0193a200-1111-7000-8000-000000000502".parse().unwrap();
+
+    let mut assets = PreviewAssets::load(
+        ws.session().preview_scene(),
+        &DirAssetSource::new(ws.project.directory()).unwrap(),
+        ws.project.asset_database(),
+        ws.preview_assets(),
+    )
+    .unwrap();
+    let tile_image = ImageAsset::new(
+        ImageExtent::new(16, 16),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255u8; 16 * 16 * 4],
+    )
+    .unwrap();
+    assets.images.insert(image_id, tile_image);
+    assets.tilesets.insert(
+        tileset_id,
+        TileSetAsset {
+            image: image_id,
+            layout: TileAtlasLayout::new(Vec2::splat(16.0), 1, 1).unwrap(),
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            tiles: vec![TileDefinition::default()],
+            terrains: Vec::new(),
+            rules: Vec::new(),
+        },
+    );
+
+    let mut row = SceneEntity::new(map_id, "CachedMap");
+    row.set(&Transform2d::from_xy(0.0, 0.0)).unwrap();
+    row.set(&TilemapSource {
+        tileset: tileset_id,
+        tile_size: Vec2::splat(16.0),
+        width: 8,
+        height: 8,
+        origin_x: 0,
+        origin_y: 0,
+        layer: 100,
+        cells: PackedU16(vec![1; 64]),
+    })
+    .unwrap();
+    assert!(ws.apply(EditorCommand::Create(row)));
+
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_scene(
+        ws.session().preview_scene(),
+        &assets,
+        ws.preview_revision(),
+        ws.session().selection().entities(),
+    );
+    assert!(viewport.last_error.is_none(), "{:?}", viewport.last_error);
+    viewport.camera_2d = ViewportCamera2D::new(
+        PanelSize::new(400.0, 300.0).unwrap(),
+        WorldPoint(Vec2::new(64.0, 64.0)),
+        1.0,
+    )
+    .unwrap();
+
+    // First 2D redraw populates the pick cache.
+    assert!(viewport.refresh_pick_entries_2d(ws.session()));
+    let first_cells = viewport
+        .pick_entries
+        .iter()
+        .find(|e| e.entity() == map_id)
+        .expect("cached tilemap pick entry")
+        .tile_grid
+        .as_ref()
+        .unwrap()
+        .cells
+        .clone();
+
+    // Pan and zoom the 2D camera: scene revision is unchanged so cached entries are reused in O(1).
+    let _ = viewport.camera_2d.pan(Vec2::new(16.0, -12.0));
+    let _ = viewport
+        .camera_2d
+        .zoom_at(PanelPoint(Vec2::new(200.0, 150.0)), 1.5);
+    assert!(!viewport.refresh_pick_entries_2d(ws.session()));
+    let after_pan_cells = viewport
+        .pick_entries
+        .iter()
+        .find(|e| e.entity() == map_id)
+        .unwrap()
+        .tile_grid
+        .as_ref()
+        .unwrap()
+        .cells
+        .clone();
+    assert!(Arc::ptr_eq(&first_cells, &after_pan_cells));
+    let hit_point = viewport
+        .camera_2d
+        .world_to_panel(WorldPoint(Vec2::new(64.0, 64.0)))
+        .unwrap();
+    assert_eq!(viewport.pick_2d(hit_point), Some(map_id));
+
+    // Toggling lock invalidates the 2D pick cache (filter_revision changed), yet the rebuilt
+    // tilemap pick entry STILL shares the exact same cached Arc<[u16]> without copying cells.
+    ws.documents.selection_mut(doc).unwrap().toggle_lock(map_id);
+    assert!(viewport.refresh_pick_entries_2d(ws.session()));
+    let rebuilt_entry = viewport
+        .pick_entries
+        .iter()
+        .find(|e| e.entity() == map_id)
+        .unwrap();
+    assert!(rebuilt_entry.locked);
+    assert!(Arc::ptr_eq(
+        &first_cells,
+        &rebuilt_entry.tile_grid.as_ref().unwrap().cells
+    ));
+    assert_ne!(viewport.pick_2d(hit_point), Some(map_id));
+}

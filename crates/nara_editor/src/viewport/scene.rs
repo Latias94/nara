@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -75,6 +75,11 @@ struct PreviewEntity {
     authored_visibility: Visibility,
 }
 
+#[derive(Component)]
+struct CachedTileCells(Arc<[u16]>);
+
+type AlphaPixels = (u32, u32, Arc<[u8]>);
+
 pub(crate) struct PreviewScene {
     #[cfg(test)]
     pub(crate) full_rebuilds: u64,
@@ -90,7 +95,7 @@ pub(crate) struct PreviewScene {
         nara_editor_core::animation_timeline::PropertyAnimationClip,
         Duration,
     )>,
-    hidden: std::collections::BTreeSet<EntityUuid>,
+    hidden: BTreeSet<EntityUuid>,
     asset_root: Option<PathBuf>,
     entities: HashMap<EntityUuid, Entity>,
     ambient_2d: BTreeMap<EntityUuid, Lighting2d>,
@@ -99,15 +104,18 @@ pub(crate) struct PreviewScene {
     asset_errors: BTreeMap<AssetProductRef, String>,
     parity_3d: Preview3dParityReport,
     tilesets: HashMap<AssetId, (Handle<TileSet>, TileSet)>,
+    invalid_tilemaps: BTreeSet<EntityUuid>,
     images: HashMap<AssetId, PreviewImage>,
+    image_alpha_by_handle: HashMap<Handle<ImageAsset>, AlphaPixels>,
     materials: HashMap<AssetId, Material2dBinding>,
+    pick_scene_revision: u64,
     #[cfg(test)]
     source_assets: PreviewAssets,
 }
 
 struct PreviewImage {
     handle: Handle<ImageAsset>,
-    alpha_pixels: Option<(u32, u32, Arc<[u8]>)>,
+    alpha_pixels: Option<AlphaPixels>,
 }
 
 impl PreviewScene {
@@ -157,11 +165,18 @@ impl PreviewScene {
             asset_errors: BTreeMap::new(),
             parity_3d: Preview3dParityReport::default(),
             tilesets: HashMap::new(),
+            invalid_tilemaps: BTreeSet::new(),
             images: HashMap::new(),
+            image_alpha_by_handle: HashMap::new(),
             materials: HashMap::new(),
+            pick_scene_revision: 0,
             #[cfg(test)]
             source_assets: PreviewAssets::default(),
         })
+    }
+
+    pub(super) const fn pick_revision(&self) -> u64 {
+        self.pick_scene_revision
     }
 
     #[cfg(test)]
@@ -328,12 +343,22 @@ impl PreviewScene {
                 }
             }
         }
+        let mut invalid_tilemaps = BTreeSet::new();
         if let Some(assets) = assets {
             for row in &mut rows {
                 let Some(map) = &row.map else { continue };
                 let Some(source) = assets.tilesets.get(&map.tileset) else {
                     continue;
                 };
+                if assets.tilemap_errors.contains_key(&row.id)
+                    || map
+                        .validate()
+                        .and_then(|()| map.validate_tile_indices(source.tiles.len()))
+                        .is_err()
+                {
+                    invalid_tilemaps.insert(row.id);
+                    continue;
+                }
                 if let Entry::Vacant(entry) = tilesets.entry(map.tileset) {
                     let Some(atlas_image) = images.get(&source.image) else {
                         continue;
@@ -364,6 +389,7 @@ impl PreviewScene {
             || !pending.is_empty()
             || !retired.is_empty()
             || self.tilesets != tilesets
+            || self.invalid_tilemaps != invalid_tilemaps
             || self.materials != materials
             || self.shaded.models_changed(assets)
         {
@@ -421,6 +447,16 @@ impl PreviewScene {
             self.propagate_scene()?;
         }
         self.tilesets = tilesets;
+        self.invalid_tilemaps = invalid_tilemaps;
+        self.image_alpha_by_handle = images
+            .values()
+            .filter_map(|image| {
+                image
+                    .alpha_pixels
+                    .as_ref()
+                    .map(|alpha| (image.handle, alpha.clone()))
+            })
+            .collect();
         self.images = images;
         self.materials = materials;
         if !same_root {
@@ -437,12 +473,7 @@ impl PreviewScene {
             .unwrap_or_default();
         if !same_document {
             self.support_2d = Preview2dSupportReport::inspect_document(document);
-            self.skipped_3d = Preview3dParityReport::inspect_document(
-                document,
-                self.shaded.view_mode(),
-                self.shaded.quality_tier(),
-            )
-            .skipped_components;
+            self.skipped_3d = Preview3dParityReport::skipped_components_for_document(document);
             self.document = Some(document.clone());
         }
         self.refresh_parity_3d();
@@ -464,6 +495,7 @@ impl PreviewScene {
             return self.install_document(document, Some(assets));
         }
         let mut rows = Vec::with_capacity(changes.added.len() + changes.updated.len());
+        let mut tilemap_validity_updates = Vec::new();
         for id in changes.added.iter().chain(&changes.updated) {
             let Ok(index) = document
                 .entities
@@ -477,7 +509,20 @@ impl PreviewScene {
             }
             if let Some(map) = &row.map {
                 if let Some((handle, _)) = self.tilesets.get(&map.tileset) {
-                    row.tileset = Some(*handle);
+                    let Some(source) = assets.tilesets.get(&map.tileset) else {
+                        return self.install_document(document, Some(assets));
+                    };
+                    if assets.tilemap_errors.contains_key(&row.id)
+                        || map
+                            .validate()
+                            .and_then(|()| map.validate_tile_indices(source.tiles.len()))
+                            .is_err()
+                    {
+                        tilemap_validity_updates.push((row.id, true));
+                    } else {
+                        row.tileset = Some(*handle);
+                        tilemap_validity_updates.push((row.id, false));
+                    }
                 } else if assets.tilesets.contains_key(&map.tileset)
                     || !assets
                         .errors
@@ -485,6 +530,8 @@ impl PreviewScene {
                 {
                     return self.install_document(document, Some(assets));
                 }
+            } else {
+                tilemap_validity_updates.push((row.id, false));
             }
             if let Some(sprite) = &row.sprite {
                 let missing_primary = |id: AssetId| {
@@ -531,13 +578,18 @@ impl PreviewScene {
                     )
                 })
             })?;
+            for id in &changes.removed {
+                self.invalid_tilemaps.remove(id);
+            }
+            for (id, invalid) in tilemap_validity_updates {
+                if invalid {
+                    self.invalid_tilemaps.insert(id);
+                } else {
+                    self.invalid_tilemaps.remove(&id);
+                }
+            }
             self.support_2d = Preview2dSupportReport::inspect_document(document);
-            self.skipped_3d = Preview3dParityReport::inspect_document(
-                document,
-                self.shaded.view_mode(),
-                self.shaded.quality_tier(),
-            )
-            .skipped_components;
+            self.skipped_3d = Preview3dParityReport::skipped_components_for_document(document);
             self.asset_errors = assets
                 .errors
                 .iter()
@@ -660,6 +712,7 @@ impl PreviewScene {
             })
         })?;
         self.refresh_parity_3d();
+        self.pick_scene_revision = self.pick_scene_revision.wrapping_add(1);
         Ok(())
     }
 
@@ -894,8 +947,16 @@ impl PreviewScene {
 
         let world = self.runtime.world();
         let max_depth = self.entities.len();
+        let mut clip_memo = ClipMaskMemo::default();
         let mut staged: Vec<StagedPick2D> = Vec::new();
         for (&id, &entity) in &self.entities {
+            let sprite = world.get::<Sprite>(entity);
+            let tilemap = world
+                .get::<TilemapSource>(entity)
+                .zip(world.get::<Tilemap>(entity));
+            if sprite.is_none() && tilemap.is_none() {
+                continue;
+            }
             let Some(affine) = visible_affine(world, entity) else {
                 continue;
             };
@@ -906,12 +967,12 @@ impl PreviewScene {
                 continue;
             }
             let locked = is_locked(id);
-            let clip_masks = collect_clip_masks(world, entity, max_depth);
+            let mut clip_masks = clip_memo.resolve(world, entity, max_depth);
             let mut path = Vec::new();
             let root = painter_hierarchy_root(world, entity, &mut path);
-            let hierarchy = (root, path);
+            let mut hierarchy = (root, path);
 
-            if let Some(sprite) = world.get::<Sprite>(entity) {
+            if let Some(sprite) = sprite {
                 let center = sprite.local_center();
                 let half_size = sprite.visible_size().abs() * 0.5;
                 if let Some(bounds) = LocalBounds2D::new(center - half_size, center + half_size) {
@@ -919,12 +980,22 @@ impl PreviewScene {
                     if let Some(mut entry) =
                         PickEntry2D::new(id, bounds, affine, PickOrder2D::default())
                     {
-                        entry.alpha_mask = sprite_alpha_mask(world, sprite, &self.images);
-                        entry.clip_masks = clip_masks.clone();
+                        entry.alpha_mask =
+                            sprite_alpha_mask(world, sprite, &self.image_alpha_by_handle);
+                        entry.clip_masks = if tilemap.is_some() {
+                            clip_masks.clone()
+                        } else {
+                            std::mem::take(&mut clip_masks)
+                        };
                         entry.locked = locked;
+                        let entry_hierarchy = if tilemap.is_some() {
+                            hierarchy.clone()
+                        } else {
+                            std::mem::take(&mut hierarchy)
+                        };
                         staged.push(StagedPick2D {
                             painter,
-                            hierarchy: hierarchy.clone(),
+                            hierarchy: entry_hierarchy,
                             entity_index: entity.index_u32(),
                             id,
                             entry,
@@ -933,29 +1004,30 @@ impl PreviewScene {
                 }
             }
 
-            if let Some(map) = world.get::<TilemapSource>(entity) {
+            if let Some((map, tilemap)) = tilemap {
                 let min = Vec2::new(map.origin_x as f32, map.origin_y as f32) * map.tile_size;
                 let max = min + Vec2::new(map.width as f32, map.height as f32) * map.tile_size;
                 if let Some(bounds) = LocalBounds2D::new(min, max) {
-                    let (layer, sort_key) = world
-                        .get::<Tilemap>(entity)
-                        .map_or((map.layer, 0), |tm| (tm.layer.index, tm.sort_key));
                     let painter = PainterOrder {
-                        layer,
+                        layer: tilemap.layer.index,
                         z: global.z(),
-                        sort_key,
+                        sort_key: tilemap.sort_key,
                         sort_y: 0.0,
                     };
                     if let Some(mut entry) =
                         PickEntry2D::new(id, bounds, affine, PickOrder2D::default())
                     {
+                        let cells = world.get::<CachedTileCells>(entity).map_or_else(
+                            || Arc::from(map.cells.0.as_slice()),
+                            |cached| Arc::clone(&cached.0),
+                        );
                         entry.tile_grid = Some(PickTileGrid2D {
                             tile_size: map.tile_size,
                             origin_x: map.origin_x,
                             origin_y: map.origin_y,
                             width: map.width,
                             height: map.height,
-                            cells: Arc::from(map.cells.0.as_slice()),
+                            cells,
                         });
                         entry.clip_masks = clip_masks;
                         entry.locked = locked;
@@ -1496,8 +1568,16 @@ fn apply_rows(
         row.lighting_2d.apply(&mut entity);
         if let (Some(source), Some(handle)) = (&row.map, row.tileset) {
             sync_tiles(&mut entity, source, row.orientations.as_ref(), handle);
+            let reuse_cells = entity.contains::<CachedTileCells>()
+                && entity
+                    .get::<TilemapSource>()
+                    .is_some_and(|prev| prev.cells == source.cells);
+            if !reuse_cells {
+                entity.insert(CachedTileCells(Arc::from(source.cells.0.as_slice())));
+            }
         } else {
             entity.remove::<Tilemap>();
+            entity.remove::<CachedTileCells>();
         }
         set_optional(&mut entity, row.map);
         if entity.get::<ChildOf>().is_none()
@@ -1613,7 +1693,7 @@ fn sprite_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
     PickCandidate2D::new(id, bounds, visible_affine(world, entity)?)
 }
 
-fn rgba8_alpha_pixels(image: &ImageAsset) -> Option<(u32, u32, Arc<[u8]>)> {
+fn rgba8_alpha_pixels(image: &ImageAsset) -> Option<AlphaPixels> {
     if image.format() != ImageFormat::Rgba8 {
         return None;
     }
@@ -1661,28 +1741,30 @@ fn sprite_painter_order(
 fn sprite_alpha_mask(
     world: &World,
     sprite: &Sprite,
-    cached_images: &HashMap<AssetId, PreviewImage>,
+    alpha_by_handle: &HashMap<Handle<ImageAsset>, AlphaPixels>,
 ) -> Option<PickAlphaMask2D> {
     let TextureRef::Image(slot) = sprite.material.texture.as_ref()? else {
         return None;
     };
     let (width, height, rgba8) = match slot {
-        AssetSlot::Handle(handle) => cached_images
-            .values()
-            .find(|image| image.handle == *handle)
-            .and_then(|image| image.alpha_pixels.clone())
-            .or_else(|| {
-                world
-                    .get_resource::<Assets<ImageAsset>>()
-                    .and_then(|assets| assets.get(*handle))
-                    .and_then(rgba8_alpha_pixels)
-            })?,
+        AssetSlot::Handle(handle) => alpha_by_handle.get(handle).cloned().or_else(|| {
+            world
+                .get_resource::<Assets<ImageAsset>>()
+                .and_then(|assets| assets.get(*handle))
+                .and_then(rgba8_alpha_pixels)
+        })?,
         AssetSlot::Inline(image) => rgba8_alpha_pixels(image)?,
         AssetSlot::Product(product) => world
             .get_resource::<AssetServer>()
             .and_then(|server| server.get_product_handle::<ImageAsset>(*product))
-            .and_then(|handle| world.get_resource::<Assets<ImageAsset>>()?.get(handle))
-            .and_then(rgba8_alpha_pixels)?,
+            .and_then(|handle| {
+                alpha_by_handle.get(&handle).cloned().or_else(|| {
+                    world
+                        .get_resource::<Assets<ImageAsset>>()
+                        .and_then(|assets| assets.get(handle))
+                        .and_then(rgba8_alpha_pixels)
+                })
+            })?,
     };
     let region = sprite.texture_region.unwrap_or(TextureRegion::FULL);
     Some(PickAlphaMask2D {
@@ -1697,35 +1779,88 @@ fn sprite_alpha_mask(
     })
 }
 
+fn entity_own_clip_masks(world: &World, entity: Entity, masks: &mut Vec<PickClipMask2D>) {
+    let Some(global) = world.get::<GlobalTransform2d>(entity) else {
+        return;
+    };
+    let affine = global.affine();
+    if !affine.is_finite() {
+        return;
+    }
+    if let Some(&clip) = world.get::<ClipMask2d>(entity) {
+        masks.push(PickClipMask2D {
+            world_from_local: affine,
+            size: clip.size,
+            corner_radius: clip.corner_radius,
+            inverted: clip.inverted,
+        });
+    }
+    if let Some(size) = world
+        .get::<CanvasGroup2d>(entity)
+        .and_then(|group| group.clip_rect)
+    {
+        masks.push(PickClipMask2D {
+            world_from_local: affine,
+            size,
+            corner_radius: 0.0,
+            inverted: false,
+        });
+    }
+}
+
+#[derive(Default)]
+struct ClipMaskMemo {
+    cache: HashMap<Entity, Vec<PickClipMask2D>>,
+    chain: Vec<Entity>,
+    visiting: HashSet<Entity>,
+}
+
+impl ClipMaskMemo {
+    fn resolve(&mut self, world: &World, entity: Entity, max_depth: usize) -> Vec<PickClipMask2D> {
+        if let Some(cached) = self.cache.get(&entity) {
+            return cached.clone();
+        }
+        self.chain.clear();
+        self.visiting.clear();
+        let mut cursor = Some(entity);
+        let mut hit_cycle = false;
+        let mut base = None;
+        while let Some(current) = cursor {
+            if self.cache.contains_key(&current) {
+                base = Some(current);
+                break;
+            }
+            if !self.visiting.insert(current) || self.chain.len() > max_depth {
+                hit_cycle = true;
+                break;
+            }
+            self.chain.push(current);
+            cursor = world.get::<ChildOf>(current).map(ChildOf::parent);
+        }
+        if hit_cycle {
+            return collect_clip_masks(world, entity, max_depth);
+        }
+        let mut parent_masks = base
+            .and_then(|id| self.cache.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        for current in self.chain.drain(..).rev() {
+            let mut masks = Vec::new();
+            entity_own_clip_masks(world, current, &mut masks);
+            masks.extend_from_slice(&parent_masks);
+            self.cache.insert(current, masks.clone());
+            parent_masks = masks;
+        }
+        parent_masks
+    }
+}
+
 fn collect_clip_masks(world: &World, entity: Entity, max_depth: usize) -> Vec<PickClipMask2D> {
     let mut masks = Vec::new();
     let mut cursor = Some(entity);
     let mut depth = 0;
     while let Some(current) = cursor {
-        if let Some(global) = world.get::<GlobalTransform2d>(current) {
-            let affine = global.affine();
-            if affine.is_finite() {
-                if let Some(&clip) = world.get::<ClipMask2d>(current) {
-                    masks.push(PickClipMask2D {
-                        world_from_local: affine,
-                        size: clip.size,
-                        corner_radius: clip.corner_radius,
-                        inverted: clip.inverted,
-                    });
-                }
-                if let Some(size) = world
-                    .get::<CanvasGroup2d>(current)
-                    .and_then(|group| group.clip_rect)
-                {
-                    masks.push(PickClipMask2D {
-                        world_from_local: affine,
-                        size,
-                        corner_radius: 0.0,
-                        inverted: false,
-                    });
-                }
-            }
-        }
+        entity_own_clip_masks(world, current, &mut masks);
         depth += 1;
         if depth > max_depth {
             break;
