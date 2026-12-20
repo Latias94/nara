@@ -31,10 +31,12 @@ struct HudRuntime {
     entity: Entity,
 }
 
-pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
-    let bytes = compile_fretb(include_str!("hud.fret"))?;
-    let document = UiDocument::from_fretb_with_bindings(
-        &bytes,
+// Regenerate with cargo run --locked -p nara_ui --features fret-authoring --example rebuild_fretb -- --write
+const HUD: &[u8] = include_bytes!("hud.fretb");
+
+fn hud_document() -> Result<UiDocument, nara::ui::UiAssetError> {
+    UiDocument::from_fretb_with_bindings(
+        HUD,
         "TideportHud",
         FretHostBindings {
             externs: TideportHud::FIELDS
@@ -55,7 +57,11 @@ pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
             .collect(),
             ..Default::default()
         },
-    )?;
+    )
+}
+
+pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
+    let document = hud_document()?;
     let overlay = UiOverlay::new(document).with_target(target);
     let id = overlay.id();
     let entity = app.world_mut()?.spawn(overlay).id();
@@ -316,6 +322,27 @@ fn save_status(action: &str, result: DemoResult<bool>) -> Option<String> {
         Ok(false) => Some(format!("Tideport {action}: no saved game found")),
         Err(error) => Some(format!("Tideport {action} failed: {error}")),
     }
+}
+
+#[test]
+fn hud_binds_every_field_and_action() -> DemoResult {
+    let bound = hud_document()?.host_contract();
+    let declared = UiDocument::from_fretb(HUD, "TideportHud")?.host_contract();
+    assert_eq!(bound, declared);
+    assert_eq!(bound.paths.len(), TideportHud::FIELDS.len());
+    assert_eq!(bound.actions.len(), 7);
+    Ok(())
+}
+
+#[cfg(feature = "ui-source")]
+#[test]
+fn hud_bundle_matches_its_source() -> DemoResult {
+    let compiled = compile_fretb(include_str!("hud.fret"))?;
+    assert!(
+        compiled == HUD,
+        "hud.fretb is stale. Run the nara_ui rebuild_fretb example with --write."
+    );
+    Ok(())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -157,6 +157,13 @@ required-features = ["required"]
             path.write_bytes(data)
         return bundle, pack
 
+    @staticmethod
+    def project_export_json(bundle):
+        return json.dumps({
+            "build": {"features": []},
+            "web_wasm": {"optimized": False, "bytes": (bundle / "game_bg.wasm").stat().st_size},
+        })
+
     def test_extended_manifest_and_target_validation(self):
         self.repository()
         self.manifest.write_text(MANIFEST + '''controls = "WASD · Move"
@@ -398,11 +405,13 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         project_profile = '[profile.wasm-release]\ninherits = "release"\nopt-level = "s"\n'
         manifest = self.root / "Cargo.toml"
         manifest.write_text(project_profile, encoding="utf-8")
+        bundle, _ = self.web_export()
         key = "CARGO_PROFILE_WASM_RELEASE_OPT_LEVEL"
         for overrides in ({}, {key: "2"}):
             with self.subTest(overrides=overrides), patch.object(os, "environ", overrides.copy()), \
                     patch.object(subprocess, "run") as run:
-                exporter._export_project(Path("nara"), self.root, self.root / "out")
+                run.return_value.stdout = self.project_export_json(bundle)
+                exporter._export_project(Path("nara"), self.root, bundle)
                 self.assertNotIn("env", run.call_args.kwargs)
                 self.assertEqual(dict(os.environ), overrides)
                 self.assertEqual(manifest.read_text(encoding="utf-8"), project_profile)
@@ -515,9 +524,10 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
             if args[0] == str(cli):
                 self.assertEqual(args[1], "export")
                 self.assertEqual(args[3:6], ["--target", "web", "--out"])
-                self.assertEqual(args[-1], "--trusted")
+                self.assertEqual(args[-2:], ["--trusted", "--json"])
                 self.assertIn("Nara First Game", (Path(args[2]) / "nara.toml").read_text(encoding="utf-8"))
                 shutil.copytree(bundle, args[6])
+                return subprocess.CompletedProcess(args, 0, stdout=self.project_export_json(bundle))
 
         with patch.object(subprocess, "run", side_effect=fake_cli) as run:
             export_first_game.export(cli, self.root / "scratch", output)

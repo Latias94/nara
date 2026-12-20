@@ -7,6 +7,8 @@ import re
 import struct
 from urllib.parse import unquote, urlsplit
 
+from tools.gallery.wasm_report import HEADER, parse_sections
+
 
 WEB_FILES = ("index.html", "boot.js", "style.css", "game.js", "game_bg.wasm")
 NMAN_HEADER = struct.Struct("<4sI32xII")
@@ -46,6 +48,7 @@ class _LaunchPage(HTMLParser):
         super().__init__()
         self.root = root
         self.modules = set()
+        self.assets = set()
         self.boot_loaded = False
 
     def handle_starttag(self, tag, attrs):
@@ -54,12 +57,13 @@ class _LaunchPage(HTMLParser):
             raise ValueError("index.html must use bundle-relative URLs")
         if tag == "script" and attributes.get("src"):
             script = _reference(self.root, self.root, attributes["src"])
+            self.assets.add(script)
             if attributes.get("type") == "module":
                 self.modules.add(script)
                 if script == self.root / "boot.js":
                     self.boot_loaded = True
         elif tag == "link" and attributes.get("rel") == "stylesheet" and attributes.get("href"):
-            _reference(self.root, self.root, attributes["href"])
+            self.assets.add(_reference(self.root, self.root, attributes["href"]))
         elif tag == "meta" and attributes.get("name") in {"nara-asset-manifest", "nara-boot-module"}:
             target = _reference(self.root, self.root, attributes.get("content") or "")
             if attributes["name"] == "nara-boot-module":
@@ -68,7 +72,8 @@ class _LaunchPage(HTMLParser):
                 raise ValueError("index.html must use the bundled assets.manifest")
 
 
-def _validate_asset_manifest(root: Path) -> None:
+def _validate_asset_manifest(root: Path) -> Path:
+    """Check all segment descriptors and return the pack loaded at startup."""
     with (root / "assets.manifest").open("rb") as stream:
         data = stream.read(MANIFEST_LIMIT + 1)
     if not NMAN_HEADER.size <= len(data) <= MANIFEST_LIMIT:
@@ -78,7 +83,7 @@ def _validate_asset_manifest(root: Path) -> None:
     offset = NMAN_HEADER.size
     if magic != b"NMAN" or version != 1 or not 0 < packs <= (end - offset) // NMAN_PACK.size:
         raise ValueError("invalid assets.manifest header")
-    for _ in range(packs):
+    for segment in range(packs):
         if offset + NMAN_PACK.size > end:
             raise ValueError("truncated pack descriptor in assets.manifest")
         length, digest, _, dependencies = NMAN_PACK.unpack_from(data, offset)
@@ -86,8 +91,11 @@ def _validate_asset_manifest(root: Path) -> None:
         pack = root / "packs" / f"{digest.hex()}.npak"
         if _nonempty_file(pack) != length:
             raise ValueError(f"pack length does not match assets.manifest: {pack.name}")
+        if segment == 0:  # SegmentId::BOOT
+            boot_pack = pack
     if offset != end:
         raise ValueError("invalid assets.manifest descriptor or index length")
+    return boot_pack
 
 
 def _validate_json_manifest(root: Path) -> set[Path]:
@@ -110,38 +118,10 @@ def _validate_json_manifest(root: Path) -> set[Path]:
     return referenced
 
 
-def _read_u32_leb128(data: bytes, offset: int) -> tuple[int, int]:
-    value = 0
-    shift = 0
-    for _ in range(5):
-        if offset >= len(data):
-            raise ValueError("truncated LEB128 integer in WebAssembly module")
-        byte = data[offset]
-        offset += 1
-        value |= (byte & 0x7F) << shift
-        if not (byte & 0x80):
-            return value, offset
-        shift += 7
-    raise ValueError("overlong LEB128 integer in WebAssembly module")
-
-
 def _validate_wasm(wasm: Path) -> None:
     data = wasm.read_bytes()
-    if len(data) <= 8 or data[:8] != b"\0asm\x01\0\0\0":
-        raise ValueError(f"invalid or empty WebAssembly module: {wasm.name}")
-    offset = 8
-    sections = 0
-    while offset < len(data):
-        section_id = data[offset]
-        offset += 1
-        if section_id > 12:
-            raise ValueError(f"invalid WebAssembly section id {section_id} in {wasm.name}")
-        size, offset = _read_u32_leb128(data, offset)
-        if offset + size > len(data):
-            raise ValueError(f"truncated WebAssembly section in {wasm.name}")
-        offset += size
-        sections += 1
-    if sections == 0:
+    parse_sections(data)
+    if len(data) == len(HEADER):
         raise ValueError(f"empty WebAssembly module: {wasm.name}")
 
 
@@ -158,8 +138,8 @@ def _validate_game_exports(game_js: Path, kind: str) -> None:
         raise ValueError(f"{game_js.name} must export {entrypoint} for {kind} Web delivery")
 
 
-def validate_web_bundle(root: Path, *, kind: str = "project") -> set[Path]:
-    """Validate all local references and return resolved manifest.json asset paths."""
+def validate_web_bundle(root: Path, *, kind: str = "project", bootstrap_files: set[Path] = None) -> set[Path]:
+    """Return manifest.json references and optionally collect the non-Wasm launch files."""
     if kind not in ("project", "example"):
         raise ValueError(f"unknown Web export kind: {kind!r}")
     if root.is_symlink() or root.resolve() != root.parent.resolve() / root.name:
@@ -179,7 +159,11 @@ def validate_web_bundle(root: Path, *, kind: str = "project") -> set[Path]:
         raise ValueError("index.html must load boot.js as a module")
     if kind == "project":
         _nonempty_file(root / "assets.manifest")
-        _validate_asset_manifest(root)
+        page.assets.add(_validate_asset_manifest(root))
+        page.assets.add(root / "assets.manifest")
+        pso_manifest = root / "pso_manifest.npso"
+        if pso_manifest.is_file():
+            page.assets.add(pso_manifest)
     referenced = _validate_json_manifest(root)
     modules = page.modules | {root / "game.js"}
     visited = set()
@@ -192,4 +176,7 @@ def validate_web_bundle(root: Path, *, kind: str = "project") -> set[Path]:
             if not url.startswith(("./", "../")):
                 raise ValueError(f"expected a relative module import, got {url!r}")
             modules.add(_reference(root, module.parent, url))
+    if bootstrap_files is not None:
+        # Only the BOOT segment is fetched before the game starts.
+        bootstrap_files.update({root / "index.html"} | page.assets | visited)
     return referenced

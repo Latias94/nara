@@ -68,7 +68,7 @@ jobs:
           python-version: 3.13.17
       - name: Check the gallery and documented Cargo commands
         run: |
-          python -m unittest tools.gallery.test_gallery tools.ci.test_ci_tools
+          python -m unittest tools.gallery.test_gallery tools.gallery.test_wasm_report tools.ci.test_ci_tools
           python tools/ci/check_doc_commands.py
           python tools/gallery/build_gallery.py --check-only
       - uses: &install-tools taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
