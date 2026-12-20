@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 use wgpu::BufferUsages;
 
@@ -195,13 +196,128 @@ struct Resident {
 
 #[derive(Default)]
 pub struct MeshPool {
+    device_generation: u64,
+    queue: Option<wgpu::Queue>,
+    staging: Arc<AtomicU64>,
+    retiring: Arc<AtomicU64>,
     pages: Vec<Option<Page>>,
     page_limit: Option<usize>,
     meshes: HashMap<MeshKey, Resident>,
     indices: Vec<u32>,
 }
 
+/// Allocated capacity includes the effective bytes. Never add these two figures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshPoolMemorySnapshot {
+    pub allocated_page_bytes: u64,
+    pub effective_used_bytes: u64,
+    /// Pending upload payload, excluding driver alignment overhead.
+    pub staging_bytes: u64,
+    /// Detached pages awaiting queue completion.
+    pub in_flight_retirement_bytes: u64,
+    pub active_allocations: usize,
+    pub page_count: usize,
+    pub device_generation: u64,
+}
+
+impl Allocation {
+    fn bytes(self) -> u64 {
+        u64::from(self.vertex_count) * VERTEX_STRIDE + u64::from(self.index_count) * INDEX_STRIDE
+    }
+}
+
+impl PageBuffers {
+    fn bytes(&self) -> u64 {
+        self.vertices.size() + self.indices.size()
+    }
+}
+
+fn release_page(slot: &mut Option<Page>) -> u64 {
+    slot.take()
+        .and_then(|page| page.buffers)
+        .map_or(0, |buffers| buffers.bytes())
+}
+
+// Dropping an abandoned encoder also drops the callback and releases its charge.
+struct PendingBytes(Arc<AtomicU64>, u64);
+
+impl PendingBytes {
+    fn charge(counter: &Arc<AtomicU64>, bytes: u64) -> Self {
+        counter.fetch_add(bytes, Ordering::Relaxed);
+        Self(Arc::clone(counter), bytes)
+    }
+}
+
+impl Drop for PendingBytes {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
 impl MeshPool {
+    /// Attribute a page once across its uploaded meshes. The lowest live offset takes
+    /// the slack, so summing charges never multiplies capacity by the number of meshes.
+    /// Empty pages during the grace period remain visible in the pool snapshot only.
+    pub fn visit_memory_charges(&self, mut visit: impl FnMut(&MeshKey, u64, u64)) {
+        let mut pages = vec![(0_u64, u32::MAX); self.pages.len()];
+        for mesh in self.meshes.values().filter(|mesh| mesh.uploaded) {
+            let a = mesh.allocation;
+            let (used, first) = &mut pages[a.page_id];
+            *used += a.bytes();
+            *first = (*first).min(a.base_vertex);
+        }
+        for (key, mesh) in &self.meshes {
+            if !mesh.uploaded {
+                continue;
+            }
+            let a = mesh.allocation;
+            let (used, first) = pages[a.page_id];
+            let slack = if a.base_vertex == first {
+                self.pages[a.page_id]
+                    .as_ref()
+                    .and_then(|page| page.buffers.as_ref())
+                    .map_or(0, |buffers| buffers.bytes().saturating_sub(used))
+            } else {
+                0
+            };
+            visit(key, a.bytes(), a.bytes() + slack);
+        }
+    }
+
+    #[must_use]
+    pub fn memory_snapshot(&self) -> MeshPoolMemorySnapshot {
+        self.snapshot(self.stats(), self.meshes.values())
+    }
+
+    fn snapshot<'a>(
+        &self,
+        (page_count, allocated_page_bytes): (usize, u64),
+        residents: impl Iterator<Item = &'a Resident>,
+    ) -> MeshPoolMemorySnapshot {
+        let mut snapshot = MeshPoolMemorySnapshot {
+            page_count,
+            allocated_page_bytes,
+            device_generation: self.device_generation,
+            staging_bytes: self.staging.load(Ordering::Relaxed),
+            in_flight_retirement_bytes: self.retiring.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        for resident in residents.filter(|mesh| mesh.uploaded) {
+            snapshot.active_allocations += 1;
+            snapshot.effective_used_bytes += resident.allocation.bytes();
+        }
+        snapshot
+    }
+
+    fn retire(&self, bytes: u64) {
+        if bytes != 0
+            && let Some(queue) = &self.queue
+        {
+            let pending = PendingBytes::charge(&self.retiring, bytes);
+            queue.on_submitted_work_done(move || drop(pending));
+        }
+    }
+
     /// Shrink between submissions, releasing empty pages first without renumbering survivors.
     pub fn set_budget(&mut self, capacity: PageCapacity, bytes: Option<u64>) {
         let limit = capacity.page_budget(DEFAULT_MAX_PAGES, bytes.unwrap_or(DEFAULT_MAX_BYTES));
@@ -212,16 +328,18 @@ impl MeshPool {
         if excess == 0 {
             return;
         }
+        let mut retired = 0;
         for empty_only in [true, false] {
             for slot in self.pages.iter_mut().rev() {
                 if excess > 0 && slot.as_ref().is_some_and(|p| !empty_only || p.live == 0) {
-                    *slot = None;
+                    retired += release_page(slot);
                     excess -= 1;
                 }
             }
         }
         self.meshes
             .retain(|_, mesh| self.pages[mesh.allocation.page_id].is_some());
+        self.retire(retired);
     }
 
     pub fn stats(&self) -> (usize, u64) {
@@ -229,7 +347,7 @@ impl MeshPool {
         let pages = self.pages.iter().flatten();
         for page in pages.filter_map(|p| p.buffers.as_ref()) {
             stats.0 += 1;
-            stats.1 += page.vertices.size() + page.indices.size();
+            stats.1 += page.bytes();
         }
         stats
     }
@@ -247,14 +365,16 @@ impl MeshPool {
             }
             false
         });
+        let mut retired = 0;
         for slot in &mut self.pages {
             if let Some(page) = slot
                 && page.live == 0
                 && frame.saturating_sub(*page.empty_since.get_or_insert(frame)) >= EMPTY_PAGE_GRACE
             {
-                *slot = None;
+                retired += release_page(slot);
             }
         }
+        self.retire(retired);
         while self.pages.last().is_some_and(Option::is_none) {
             self.pages.pop();
         }
@@ -352,6 +472,10 @@ impl MeshPool {
             let first = u64::from(allocation.first_index) * INDEX_STRIDE;
             context.write_buffer(&buffers.vertices, base, bytemuck::cast_slice(vertices));
             context.write_buffer(&buffers.indices, first, bytemuck::cast_slice(indices));
+            self.device_generation = context.epoch.get();
+            self.queue.get_or_insert_with(|| context.queue.clone());
+            let pending = PendingBytes::charge(&self.staging, allocation.bytes());
+            context.encoder.on_submitted_work_done(move || drop(pending));
             resident.uploaded = true;
         }
         Ok(self.resident(key))
@@ -388,6 +512,32 @@ fn allocate_page(
         .ok_or("3D mesh pool page")?;
     pages[id] = Some(space);
     Ok(Some(allocation))
+}
+
+#[test]
+fn snapshot_separates_capacity_live_spans_and_pending_transfers() {
+    let capacity = PageCapacity {
+        vertices: 16,
+        indices: 24,
+    };
+    let mut page = Page::new(capacity);
+    let pool = MeshPool::default();
+    let residents = [true, false].map(|uploaded| Resident {
+        allocation: page.allocate(0, 4, 6).unwrap(),
+        uploaded,
+        used: 1,
+    });
+    let bytes = 4 * VERTEX_STRIDE + 24;
+    let staging = PendingBytes::charge(&pool.staging, bytes);
+    let retiring = PendingBytes::charge(&pool.retiring, capacity.bytes());
+    let snapshot = pool.snapshot((1, capacity.bytes()), residents.iter());
+    assert_eq!(snapshot.active_allocations, 1);
+    assert_eq!(snapshot.effective_used_bytes, bytes);
+    assert_eq!(snapshot.allocated_page_bytes, 4 * bytes);
+    assert_eq!(snapshot.staging_bytes, bytes);
+    assert_eq!(snapshot.in_flight_retirement_bytes, capacity.bytes());
+    drop((staging, retiring));
+    assert_eq!(pool.memory_snapshot(), MeshPoolMemorySnapshot::default());
 }
 
 #[cfg(test)]

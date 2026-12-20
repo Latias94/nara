@@ -1,6 +1,7 @@
 //! Screen-space contact shadows and camera-centered diffuse probe lighting.
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_ecs::Component;
 use nara_render_3d::{Gpu3dPass, RenderFeature3dAppExt};
 use nara_render_core::ViewPipelineId;
 
@@ -11,13 +12,34 @@ pub use nara_render_data::{
 
 pub mod prelude {
     pub use super::{
-        AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, Gi3dPlugin, GiDirtyRegion3d,
-        GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d, SscsSettings,
-        SsilSettings, install_gi_3d,
+        AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, Gi3dPlugin, GiDebugViewMode,
+        GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d,
+        SscsSettings, SsilSettings, install_gi_3d,
     };
 }
 
 const ID: PluginId = PluginId::new("nara.gi.3d");
+
+/// Optional camera component. Diagnostics replace the screen-indirect RGB contribution
+/// before material shading, preserving the visibility channel.
+#[derive(Clone, Copy, Component, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GiDebugViewMode {
+    #[default]
+    Off = 0,
+    /// Blue environment coverage, green screen hits, red emissive proxies, amber fallback.
+    SourceAttribution = 1,
+    /// Resolved probe irradiance without screen-space composition.
+    ProbeIrradiance = 2,
+    /// Highlight the fraction without a screen hit, proxy or environment probe.
+    FallbackOnly = 3,
+}
+
+impl GiDebugViewMode {
+    fn flag(self) -> f32 {
+        f32::from(self as u8)
+    }
+}
 
 /// Installs the optional 3D global illumination compute features on the stock renderer.
 #[derive(Debug, Default)]

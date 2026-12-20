@@ -158,6 +158,7 @@ fn trace(origin: vec3f, direction: vec3f) -> vec4f {
     let screen = trace_screen(origin, direction);
     var closest = screen.w;
     var radiance = screen.rgb;
+    var proxy_hit = false;
     for (var i = 0u; i < influences.counts.y; i += 1u) {
         let proxy = influences.proxies[i];
         let p = to_unit_shape(proxy, origin - proxy.center_box.xyz);
@@ -172,7 +173,14 @@ fn trace(origin: vec3f, direction: vec3f) -> vec4f {
         if distance > 0.0 && distance <= proxy.parameters.w && distance <= max_distance && (closest < 0.0 || distance < closest) {
             closest = distance;
             radiance = proxy.parameters.rgb;
+            proxy_hit = true;
         }
+    }
+    // In attribution modes the irradiance atlas carries cosine-weighted source
+    // fractions. Preserve real hit distances for the normal visibility tests.
+    if view.ambient.w == 1.0 || view.ambient.w == 3.0 {
+        radiance = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), screen.w >= 0.0);
+        radiance = select(radiance, vec3f(1.0, 0.0, 0.0), proxy_hit);
     }
     return vec4f(radiance, clamp(select(max_distance, closest, closest >= 0.0) / max_distance, 0.001, 1.0));
 }

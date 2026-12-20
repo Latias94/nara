@@ -39,11 +39,13 @@ mod input;
 mod light;
 mod model;
 mod output;
+mod preflight;
 mod texture;
 mod tiles;
 mod trace;
 
 pub use environment::UnbakedEnvironment;
+pub use preflight::{LightmapUvPreflightReport, LightmapUvRebakeReason, preflight_lightmap_uvs};
 pub use nara_cook::baked_scene::BakeLightingMode;
 
 #[derive(Clone, Debug, serde::Deserialize)]

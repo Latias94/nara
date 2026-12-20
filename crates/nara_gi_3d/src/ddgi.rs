@@ -16,11 +16,12 @@ use nara_render_core::{
 use nara_render_data::RenderLayers;
 
 use crate::{
-    DdgiVolume3d, compute_entry, sampled,
+    DdgiVolume3d, GiDebugViewMode, compute_entry, sampled,
     screen::{ScreenCamera, viewport_extent},
     shader, storage, uniform,
 };
 
+mod environment;
 mod influences;
 mod lattice;
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -30,6 +31,7 @@ mod resources;
 #[cfg(test)]
 #[path = "../tests/unit/ddgi_views.rs"]
 mod view_tests;
+use environment::{Coverage, Environment};
 use influences::{ExtractedInfluences, Influences};
 use lattice::{FORMAT, LatticeUniform, Layout, State};
 use resources::{TextureBinding, ViewGpu};
@@ -76,14 +78,38 @@ type ViewKey = (RenderTarget, RenderViewId);
 
 #[derive(Default)]
 pub(super) struct DiffuseProbes {
-    settings: HashMap<RenderViewId, (DdgiVolume3d, RenderLayers)>,
+    settings: HashMap<RenderViewId, ViewSettings>,
     influences: ExtractedInfluences,
     committed: ViewResourceMap<ViewKey, Committed>,
     gpu: Option<Pipelines>,
     gpu_views: ViewResourceMap<ViewKey, ViewGpu>,
 }
 
+struct ViewSettings {
+    volume: DdgiVolume3d,
+    layers: RenderLayers,
+    mode: GiDebugViewMode,
+    environment: Environment,
+}
+
+impl ViewSettings {
+    fn probes_active(&self) -> bool {
+        self.volume.enabled && self.volume.intensity > 0.0
+    }
+
+    fn resolve_settings(&self, active: bool) -> [f32; 4] {
+        let volume = self.volume;
+        [
+            volume.normal_bias,
+            volume.view_bias,
+            if active { volume.intensity } else { 0.0 },
+            self.mode.flag(),
+        ]
+    }
+}
+
 struct Committed {
+    mode: GiDebugViewMode,
     camera: Entity,
     stamp: RenderPresentationStamp,
     states: [State; 2],
@@ -116,6 +142,7 @@ struct Resolve {
     near: LatticeUniform,
     far: LatticeUniform,
     settings: [f32; 4],
+    environment: Coverage,
 }
 
 impl RenderFeature3d for DiffuseProbes {
@@ -146,16 +173,35 @@ impl RenderFeature3d for DiffuseProbes {
                     {
                         return None;
                     }
-                    let settings = world.get::<DdgiVolume3d>(view.camera_entity)?.sanitized();
+                    let mode = world
+                        .get::<GiDebugViewMode>(view.camera_entity)
+                        .copied()
+                        .unwrap_or_default();
+                    let volume = match world.get::<DdgiVolume3d>(view.camera_entity) {
+                        Some(volume) => volume.sanitized(),
+                        None if mode == GiDebugViewMode::Off => return None,
+                        None => DdgiVolume3d {
+                            enabled: false,
+                            ..Default::default()
+                        },
+                    };
                     let layers = world
                         .get::<RenderLayers>(view.camera_entity)
                         .copied()
                         .unwrap_or_default();
-                    (settings.enabled && settings.intensity > 0.0)
-                        .then_some((view.id, (settings, layers)))
+                    Some((
+                        view.id,
+                        ViewSettings {
+                            volume,
+                            layers,
+                            mode,
+                            environment: Environment::capture(world, view.camera_entity, layers),
+                        },
+                    ))
                 }),
         );
-        self.influences.capture(world, !self.settings.is_empty());
+        self.influences
+            .capture(world, self.settings.values().any(ViewSettings::probes_active));
     }
 
     fn begin_frame_extraction(
@@ -191,7 +237,10 @@ impl RenderFeature3d for DiffuseProbes {
     }
 
     fn declare_history(&self, view: &ExtractedView, graph: &mut ViewGraph<'_>) {
-        graph.history_textures(textures(self.settings[&view.id].0), true);
+        let settings = &self.settings[&view.id];
+        if settings.probes_active() {
+            graph.history_textures(textures(settings.volume), true);
+        }
     }
 
     fn compute(
@@ -202,7 +251,13 @@ impl RenderFeature3d for DiffuseProbes {
         let view = board.attachments().clone();
         let (output, output_id) = board.write(Render3dShared::SCREEN_INDIRECT)?;
         let output = (output, Some(output_id));
-        let (volume, layers) = self.settings[&view.view.id];
+        let settings = &self.settings[&view.view.id];
+        let (volume, layers, mode) = (settings.volume, settings.layers, settings.mode);
+        let coverage = settings.environment.pack(
+            view.raster_origin(),
+            view.temporal.world_origin_offset,
+            view.lighting.ambient_color.to_vec3(),
+        );
         let key = (view.temporal.target, view.view.id);
         let pipelines = self.gpu.get_or_insert_with(|| Pipelines {
             update: super::compute_pipeline(
@@ -236,6 +291,14 @@ impl RenderFeature3d for DiffuseProbes {
         let requests = textures(volume)
             .map(|(slot, descriptor)| (slot, descriptor, view.temporal.reset_lighting));
         let neutral = (&pipelines.neutral.indirect, None);
+        let fallback = (
+            [LatticeUniform::zeroed(); 2],
+            settings.resolve_settings(false),
+            coverage,
+        );
+        if !settings.probes_active() {
+            return resolve(gpu, pipelines, resources, &view, output, &[neutral; 4], fallback);
+        }
         let (previous, current) = match gpu.prepare_history_group(view.view.id, requests) {
             Ok(history) => (
                 history
@@ -252,13 +315,20 @@ impl RenderFeature3d for DiffuseProbes {
                     &view,
                     output,
                     &[neutral; 4],
-                    ([LatticeUniform::zeroed(); 2], [0.0; 4]),
+                    fallback,
                 );
             }
             Err(error) => return Err(error),
         };
         let current = current.each_ref().map(|(view, id)| (view, *id));
-        let scene_history = match scene_history(gpu, &view) {
+        // Diagnostic colors must never enter the next lit frame's radiance history.
+        let previous_mode = self.committed.get(&key).map(|sample| sample.mode);
+        let history = if mode != GiDebugViewMode::Off || previous_mode != Some(mode) {
+            Ok(None)
+        } else {
+            scene_history(gpu, &view)
+        };
+        let scene_history = match history {
             Ok(history) => history,
             Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => {
                 board.report_ddgi_history_budget(true);
@@ -274,12 +344,11 @@ impl RenderFeature3d for DiffuseProbes {
             view.eye.truncate()
         };
         resources.write_influences(gpu, self.influences.pack(volume, layers, origin, eye));
-        // Debug frames leave both probe and radiance slots unwritten. The core history
-        // pool requires consecutive writes, so returning to Lit starts fresh.
+        // Each diagnostic representation starts with freshly seeded toroidal slots.
         let committed = self
             .committed
             .get(&key)
-            .filter(|sample| sample.camera == view.view.camera_entity)
+            .filter(|sample| sample.camera == view.view.camera_entity && sample.mode == mode)
             .map(|sample| &sample.states);
         let pairs = std::array::from_fn::<_, 2, _>(|index| {
             let valid = previous[index * 2..index * 2 + 2]
@@ -314,6 +383,7 @@ impl RenderFeature3d for DiffuseProbes {
                 &view,
                 UpdateDispatch {
                     cascade: index,
+                    mode,
                     lattice,
                     maps: input,
                     scene: scene_history
@@ -334,7 +404,8 @@ impl RenderFeature3d for DiffuseProbes {
             &current,
             (
                 pairs.map(|(_, uniform)| uniform),
-                [volume.normal_bias, volume.view_bias, volume.intensity, 0.0],
+                settings.resolve_settings(true),
+                coverage,
             ),
         )?;
         self.committed.prepare(
@@ -342,6 +413,7 @@ impl RenderFeature3d for DiffuseProbes {
             stamp,
             |_| false,
             || Committed {
+                mode,
                 camera,
                 stamp,
                 states: pairs.map(|(state, _)| state),
@@ -466,6 +538,7 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
             frame.presentation_stamp(),
             |_| false,
             || Committed {
+                mode: GiDebugViewMode::Off,
                 camera,
                 stamp: frame.presentation_stamp(),
                 states,
@@ -481,6 +554,7 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
             frame.presentation_stamp(),
             |_| false,
             || Committed {
+                mode: GiDebugViewMode::Off,
                 camera,
                 stamp: frame.presentation_stamp(),
                 states,
@@ -496,6 +570,7 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
 
 struct UpdateDispatch<'a> {
     cascade: usize,
+    mode: GiDebugViewMode,
     lattice: LatticeUniform,
     maps: [TextureBinding<'a>; 4],
     scene: Option<[TextureBinding<'a>; 2]>,
@@ -509,6 +584,7 @@ fn update(
     view: &RenderFeature3dView<'_>,
     UpdateDispatch {
         cascade,
+        mode,
         lattice,
         maps,
         scene,
@@ -537,7 +613,7 @@ fn update(
             .to_array(),
         sky_horizon: lighting.sky_horizon.to_vec3().extend(0.0).to_array(),
         sky_zenith: lighting.sky_zenith.to_vec3().extend(0.0).to_array(),
-        ambient: lighting.ambient_color.to_vec3().extend(0.0).to_array(),
+        ambient: lighting.ambient_color.to_vec3().extend(mode.flag()).to_array(),
     };
     let [radiance, previous_depth] = scene.unwrap_or([(&pipelines.neutral.indirect, None); 2]);
     resources.update(
@@ -566,13 +642,14 @@ fn resolve(
     view: &RenderFeature3dView<'_>,
     output: TextureBinding<'_>,
     maps: &[TextureBinding<'_>; 4],
-    ([near, far], settings): ([LatticeUniform; 2], [f32; 4]),
+    ([near, far], settings, environment): ([LatticeUniform; 2], [f32; 4], Coverage),
 ) -> Result<(), WgpuRenderError> {
     let uniform = Resolve {
         camera: ScreenCamera::new(view),
         near,
         far,
         settings,
+        environment,
     };
     let depth = view.opaque_depth.ok_or(WgpuRenderError::InvalidTarget(
         "DDGI requires resolved depth",

@@ -1,5 +1,50 @@
 use std::{io, path::Path};
 
+use super::WgpuRenderError;
+
+/// Successful creations and reuses. Driver-internal shader compilation is opaque.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineCacheStats {
+    pub creations: u64,
+    pub hits: u64,
+}
+
+impl PipelineCacheStats {
+    fn record(&mut self, created: bool) {
+        let counter = if created {
+            &mut self.creations
+        } else {
+            &mut self.hits
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, T: Clone> super::RenderPipelineCache<K, T> {
+    /// Start a caller-owned measurement interval for this cache.
+    #[must_use]
+    pub fn new_stats(&self) -> PipelineCacheStats {
+        PipelineCacheStats::default()
+    }
+
+    /// Count successful lookups without a second probe or a change to LRU order.
+    pub fn get_or_try_create_tracked(
+        &mut self,
+        key: K,
+        frame: u64,
+        stats: &mut PipelineCacheStats,
+        create: impl FnOnce(&wgpu::Device) -> Result<(wgpu::RenderPipeline, T), WgpuRenderError>,
+    ) -> Result<(wgpu::RenderPipeline, T), WgpuRenderError> {
+        let mut created = false;
+        let pipeline = self.get_or_try_create(key, frame, |device| {
+            created = true;
+            create(device)
+        })?;
+        stats.record(created);
+        Ok(pipeline)
+    }
+}
+
 // These are the targets with Vulkan in the workspace's wgpu features.
 #[cfg(any(
     windows,
@@ -15,6 +60,7 @@ mod file;
 /// driver data and should only be loaded from a path previously written by this type.
 #[derive(Clone, Debug)]
 pub struct PersistentPipelineCache {
+    stats: PipelineCacheStats,
     #[cfg(any(
         windows,
         target_os = "android",
@@ -38,6 +84,13 @@ struct VulkanCache {
 }
 
 impl PersistentPipelineCache {
+    /// One cache object creation and a hit if a validated disk payload seeded it.
+    /// Disabled backends report zero for both counters.
+    #[must_use]
+    pub fn stats(&self) -> PipelineCacheStats {
+        self.stats
+    }
+
     /// Loads a cache for the supplied shader fingerprint, or starts with an empty cache on a miss.
     /// A cache miss includes an unreadable, oversized, invalid, or incompatible file.
     /// Devices without Vulkan pipeline caching and Wasm builds return a disabled cache.
@@ -66,7 +119,10 @@ impl PersistentPipelineCache {
             if info.backend != wgpu::Backend::Vulkan
                 || !device.features().contains(wgpu::Features::PIPELINE_CACHE)
             {
-                return Self { vulkan: None };
+                return Self {
+                    stats: PipelineCacheStats::default(),
+                    vulkan: None,
+                };
             }
 
             let identity = file::identity(&info, shader_fingerprint);
@@ -81,6 +137,10 @@ impl PersistentPipelineCache {
                 })
             };
             Self {
+                stats: PipelineCacheStats {
+                    creations: 1,
+                    hits: u64::from(data.is_some()),
+                },
                 vulkan: Some(VulkanCache {
                     pipeline,
                     device: device.clone(),
@@ -96,7 +156,9 @@ impl PersistentPipelineCache {
         )))]
         {
             let _ = (device, adapter, path, shader_fingerprint);
-            Self {}
+            Self {
+                stats: PipelineCacheStats::default(),
+            }
         }
     }
 
@@ -183,4 +245,13 @@ impl PersistentPipelineCache {
         let _ = path;
         Ok(())
     }
+}
+
+#[test]
+fn creates_and_hits_are_independent() {
+    let mut stats = PipelineCacheStats::default();
+    for created in [true, false, false] {
+        stats.record(created);
+    }
+    assert_eq!((stats.creations, stats.hits), (1, 2));
 }

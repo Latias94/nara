@@ -131,45 +131,16 @@ fn rasterize(
         if stop() {
             return Err(BakeError::Interrupted);
         }
-        let [a, b, c] = triangle.uv.map(|uv| uv * size as f32);
-        let area = (b - a).perp_dot(c - a);
-        if area == 0.0 {
-            continue;
-        }
-        let min = (a.min(b).min(c) - Vec2::splat(0.5)).ceil().max(Vec2::ZERO);
-        let max = (a.max(b).max(c) - Vec2::splat(0.5))
-            .floor()
-            .min(Vec2::splat((size - 1) as f32));
-        let mut covered = false;
-        for y in min.y as usize..=max.y as usize {
-            for x in min.x as usize..=max.x as usize {
-                let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                let w = [
-                    (c - b).perp_dot(p - b),
-                    (a - c).perp_dot(p - c),
-                    (b - a).perp_dot(p - a),
-                ];
-                let edges = [c - b, a - c, b - a];
-                // The half-open edge rule assigns a shared center to exactly one triangle.
-                if w.into_iter().zip(edges).all(|(w, edge)| {
-                    let w = w * area.signum();
-                    let edge = edge * area.signum();
-                    w > 0.0 || w == 0.0 && (edge.y > 0.0 || edge.y == 0.0 && edge.x < 0.0)
-                }) {
-                    let texel = &mut texels[y * size + x];
-                    if texel.is_some() {
-                        return Err(invalid(format!(
-                            "overlapping lightmap UVs at texel ({x}, {y})"
-                        )));
-                    }
-                    *texel = Some(Texel {
-                        face,
-                        bary: Vec2::new(w[1], w[2]) / area,
-                    });
-                    covered = true;
-                }
+        let covered = visit_texels(triangle, size, |x, y, bary| {
+            let texel = &mut texels[y * size + x];
+            if texel.is_some() {
+                return Err(invalid(format!(
+                    "overlapping lightmap UVs at texel ({x}, {y})"
+                )));
             }
-        }
+            *texel = Some(Texel { face, bary });
+            Ok(())
+        })?;
         if covered {
             uncovered.remove(&triangle.chart);
         }
@@ -180,6 +151,44 @@ fn rasterize(
         )));
     }
     Ok(texels)
+}
+
+pub(super) fn visit_texels(
+    triangle: &UvTriangle,
+    size: usize,
+    mut visit: impl FnMut(usize, usize, Vec2) -> Result<(), BakeError>,
+) -> Result<bool, BakeError> {
+    let [a, b, c] = triangle.uv.map(|uv| uv * size as f32);
+    let area = (b - a).perp_dot(c - a);
+    if area == 0.0 {
+        return Ok(false);
+    }
+    let min = (a.min(b).min(c) - Vec2::splat(0.5)).ceil().max(Vec2::ZERO);
+    let max = (a.max(b).max(c) - Vec2::splat(0.5))
+        .floor()
+        .min(Vec2::splat((size - 1) as f32));
+    let mut covered = false;
+    for y in min.y as usize..=max.y as usize {
+        for x in min.x as usize..=max.x as usize {
+            let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+            let w = [
+                (c - b).perp_dot(p - b),
+                (a - c).perp_dot(p - c),
+                (b - a).perp_dot(p - a),
+            ];
+            let edges = [c - b, a - c, b - a];
+            // The half-open edge rule assigns a shared center to exactly one triangle.
+            if w.into_iter().zip(edges).all(|(w, edge)| {
+                let w = w * area.signum();
+                let edge = edge * area.signum();
+                w > 0.0 || w == 0.0 && (edge.y > 0.0 || edge.y == 0.0 && edge.x < 0.0)
+            }) {
+                visit(x, y, Vec2::new(w[1], w[2]) / area)?;
+                covered = true;
+            }
+        }
+    }
+    Ok(covered)
 }
 
 fn denoise(
@@ -277,7 +286,7 @@ fn dilate(
     Ok(pixels)
 }
 
-fn neighbors(index: usize, size: usize) -> impl Iterator<Item = usize> {
+pub(super) fn neighbors(index: usize, size: usize) -> impl Iterator<Item = usize> {
     let x = index % size;
     let y = index / size;
     (y.saturating_sub(1)..=(y + 1).min(size - 1))

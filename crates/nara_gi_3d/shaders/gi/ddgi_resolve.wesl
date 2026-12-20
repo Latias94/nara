@@ -1,11 +1,17 @@
 import package::gi::lattice::{Lattice, oct_uv, tile_origin, wrap_index};
 import package::gi::screen::{ScreenCamera, depth_at, facing_normal, on_screen, unproject};
 
+struct Coverage {
+    info: vec4f,
+    volumes: array<mat4x4f, 16>,
+}
+
 struct Resolve {
     camera: ScreenCamera,
     near: Lattice,
     far: Lattice,
     settings: vec4f,
+    environment: Coverage,
 }
 
 @group(0) @binding(0) var<uniform> view: Resolve;
@@ -60,6 +66,20 @@ fn cascade(lattice: Lattice, irradiance: texture_2d<f32>, distances: texture_2d<
     return vec4f(sum / max(total, 1e-5), coverage);
 }
 
+fn environment_at(point: vec3f) -> bool {
+    if view.environment.info.y > 0.0 {
+        return true;
+    }
+    for (var i = 0u; i < u32(view.environment.info.x); i += 1u) {
+        let volume = view.environment.volumes[i];
+        let inverse_axes = mat3x3f(volume[0].xyz, volume[1].xyz, volume[2].xyz);
+        if all(abs(inverse_axes * (point - volume[3].xyz)) < vec3f(1.0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if any(id.xy >= textureDimensions(indirect)) {
@@ -72,24 +92,39 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let screen = textureLoad(screen_indirect, min(pixel, vec2i(textureDimensions(screen_indirect)) - 1), 0);
-    var result = screen;
+    let point = unproject(view.camera, pixel, z);
+    var probes = vec3f(0.0);
     if view.settings.z > 0.0 {
-        let point = unproject(view.camera, pixel, z);
         let normal = facing_normal(view.camera, resolved_depth, pixel, z, point);
         if any(normal != vec3f(0.0)) {
             let toward_eye = select(-view.camera.forward.xyz, normalize(view.camera.eye.xyz - point), view.camera.eye.w != 0.0);
             let biased = point + normal * view.settings.x + toward_eye * view.settings.y;
             let fine = cascade(view.near, near_irradiance, near_distance, biased, normal);
-            var probes: vec3f;
             if fine.a >= 0.9999 {
-                probes = fine.rgb * view.settings.z;
+                probes = fine.rgb;
             } else {
                 let coarse = cascade(view.far, far_irradiance, far_distance, biased, normal);
-                probes = mix(coarse.rgb * coarse.a, fine.rgb, fine.a) * view.settings.z;
+                probes = mix(coarse.rgb * coarse.a, fine.rgb, fine.a);
             }
-            // Screen bounce has first claim on overlapping radiance.
-            result = vec4f(max(screen.rgb, probes), screen.a);
         }
+    }
+    // Keep one diffuse bounce where screen and probe estimates overlap.
+    var result = vec4f(max(screen.rgb, probes * view.settings.z), screen.a);
+    let mode = view.settings.w;
+    if mode == 1.0 || mode == 3.0 {
+        let screen_hit = any(screen.rgb > vec3f(0.0));
+        let weights = select(probes.rg, vec2f(0.0, 1.0), screen_hit);
+        let remaining = clamp(1.0 - weights.x - weights.y, 0.0, 1.0);
+        let environment = environment_at(point);
+        let fallback = vec3f(1.0, 0.45, 0.0);
+        let static_color = select(fallback, vec3f(0.0, 0.2, 1.0), environment);
+        let sources = vec3f(weights, 0.0) + static_color * remaining;
+        let missing = select(fallback * remaining, vec3f(0.0), environment);
+        result = vec4f(select(sources, missing, mode == 3.0), screen.a);
+    } else if mode == 2.0 {
+        result = vec4f(probes, screen.a);
+    } else if view.settings.z == 0.0 && !environment_at(point) {
+        result = vec4f(max(screen.rgb, vec3f(view.environment.info.z)), screen.a);
     }
     let rgb = clamp(select(vec3f(0.0), result.rgb, result.rgb == result.rgb), vec3f(0.0), vec3f(65504.0));
     textureStore(indirect, pixel, vec4f(rgb, result.a));
