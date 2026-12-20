@@ -61,6 +61,38 @@ impl Default for NavBake2dInput {
 }
 
 impl NavBake2dInput {
+    /// Append an authored shape at its world pose. Open paths use conservative
+    /// per-edge boxes expanded by the requested world-space half thickness.
+    pub fn add_authored_obstacle(
+        &mut self,
+        source: &nara_scene::components::ColliderShapeSource,
+        transform: &nara_scene::spatial::Transform2d,
+        half_thickness: f32,
+    ) -> Result<&mut Self, NavBake2dError> {
+        let (mut vertices, closed) = source.outline(transform.scale)
+            .map_err(|_| NavBake2dError::InvalidObstacle)?;
+        let axis = Vec2::from_angle(transform.rotation);
+        for vertex in &mut vertices {
+            *vertex = transform.translation + axis.rotate(*vertex);
+        }
+        if closed {
+            return self.add_obstacle(vertices);
+        }
+        if !half_thickness.is_finite() || half_thickness <= 0.0 {
+            return Err(NavBake2dError::InvalidObstacle);
+        }
+        let before = self.holes.len();
+        for pair in vertices.windows(2) {
+            let center = (pair[0] + pair[1]) * 0.5;
+            let half = (pair[0] - pair[1]).abs() * 0.5 + Vec2::splat(half_thickness);
+            if let Err(error) = self.add_rect_obstacle(center, half, 0.0) {
+                self.holes.truncate(before);
+                return Err(error);
+            }
+        }
+        Ok(self)
+    }
+
     /// Appends a rectangular obstacle rotated counterclockwise in radians about its center.
     pub fn add_rect_obstacle(
         &mut self,
@@ -156,6 +188,8 @@ impl NavBake2dInput {
     ) -> Result<Self, NavBake2dError> {
         tilemap.validate()?;
         tilemap.validate_tile_indices(tileset.tiles.len())?;
+        // The orientation plane affects UVs only. Navigation uses full-width tile IDs.
+        let ids = tilemap.grid(None).ids();
         let width = tilemap.width as usize;
         let tile_origin = DVec2::new(f64::from(tilemap.origin_x), f64::from(tilemap.origin_y));
         Self::from_grid(
@@ -164,7 +198,7 @@ impl NavBake2dInput {
             tilemap.tile_size,
             tile_origin * tilemap.tile_size.as_dvec2(),
             |column, row| {
-                tilemap.cells.0[row * width + column]
+                ids[row * width + column]
                     .checked_sub(1)
                     .is_some_and(|index| {
                         let tile = tileset.tiles[usize::from(index)];

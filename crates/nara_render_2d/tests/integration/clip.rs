@@ -330,17 +330,19 @@ fn clips_reject_empty_input_and_stop_at_the_frame_limit() {
 }
 
 #[test]
-fn names_accept_exact_ascii_bounds_and_reject_duplicate_or_invalid_input() {
+fn names_accept_exact_utf8_bounds_and_reject_duplicate_or_invalid_input() {
     let clip = repeated_clip(1);
     let max_name = "x".repeat(MAX_CLIP_NAME_BYTES);
     let set = SpriteAnimationSet::new([
         ("walk_2.left-fast".to_owned(), clip.clone()),
+        ("café".to_owned(), clip.clone()),
         ("Idle".to_owned(), clip.clone()),
         ("idle".to_owned(), clip.clone()),
         (max_name.clone(), clip.clone()),
     ])
     .unwrap();
     assert!(set.get(&max_name).is_some());
+    assert!(set.get("café").is_some());
     assert!(set.get("Idle").is_some());
     assert!(set.get("idle").is_some());
 
@@ -353,7 +355,6 @@ fn names_accept_exact_ascii_bounds_and_reject_duplicate_or_invalid_input() {
         "walk:left".to_owned(),
         "walk\n".to_owned(),
         "walk\0".to_owned(),
-        "caf\u{e9}".to_owned(),
     ] {
         assert_eq!(
             SpriteAnimationSet::new([(invalid.clone(), clip.clone())]),

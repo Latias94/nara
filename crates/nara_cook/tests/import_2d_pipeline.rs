@@ -259,7 +259,7 @@ fn explicit_ldtk_root_preserves_existing_id_and_flipped_cells() {
     let id = id.parse().unwrap();
     let pack = NpakArchive::open(report.archive).unwrap();
     let image = meta(root, "world.png", IMAGE_IMPORTER);
-    check_map(&pack, id, image, &[2, 0]);
+    check_map(&pack, id, image, &[0, 2]);
     let bytes = pack
         .read_product(AssetProductRef::named(id, "tilemap").unwrap())
         .unwrap();
@@ -273,8 +273,11 @@ fn explicit_ldtk_root_preserves_existing_id_and_flipped_cells() {
         .unwrap()
         .get::<Transform2d>()
         .unwrap();
-    assert_eq!(transform.scale.x, -1.0);
-    assert_eq!(transform.translation.x, 20.0);
+    assert_eq!(transform.scale.x, 1.0);
+    assert_eq!(transform.translation.x, 16.0);
+    let row = prepared.rows().next().unwrap();
+    let plane = row.get::<nara_scene::components::TileOrientations>().unwrap();
+    assert_eq!(plane.get(1), (true, false, 0));
 }
 
 #[test]
@@ -1142,4 +1145,106 @@ fn ldtk_px_offset_intgrid_solid_cells_and_entity_semantics() {
     assert!(prepared_cooked.row(spawn.id()).is_some());
     assert!(prepared_cooked.row(portal.id()).is_some());
     assert!(prepared_cooked.row(merged_wall.id()).is_some());
+}
+
+#[test]
+fn tiled_eight_orientations_share_one_non_square_grid() {
+    let id: AssetId = "0193a100-1111-7000-8000-000000000081".parse().unwrap();
+    let mut map = tiled("ground.png");
+    map["width"] = json!(4);
+    map["tileheight"] = json!(3);
+    map["tilesets"][0]["tileheight"] = json!(3);
+    map["tilesets"][0]["imageheight"] = json!(3);
+    map["layers"][0]["data"] = json!([
+        7, 0x8000_0007u32, 0x4000_0007u32, 0xc000_0007u32,
+        0x2000_0007u32, 0xa000_0007u32, 0x6000_0007u32, 0xe000_0007u32
+    ]);
+    let map = import_tiled_json(&serde_json::to_vec(&map).unwrap()).unwrap();
+    let output = lower_tiled_scene(id, &map, &MapImportSemanticConfig::default()).unwrap();
+    let scene = CookedScene::parse(&output.scene.bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let prepared = scene.prepare(&registry).unwrap();
+    assert_eq!(prepared.rows().count(), 1);
+    let row = prepared.rows().next().unwrap();
+    let grid = row.get::<TilemapSource>().unwrap();
+    assert_eq!(grid.tile_size, Vec2::new(2.0, 3.0));
+    assert_eq!(grid.cells.0, [1; 8]);
+    assert_eq!(grid.cell_coordinates(0), Some((0, -2)));
+    assert_eq!(grid.cell_coordinates(7), Some((3, -1)));
+    let plane = row.get::<nara_scene::components::TileOrientations>().unwrap();
+    assert_eq!(plane.words.0.len(), 2);
+    assert_eq!((0..8).map(|i| plane.get(i)).collect::<Vec<_>>(), [
+        (true, false, 1), (true, true, 1), (false, false, 1), (false, true, 1),
+        (false, false, 0), (true, false, 0), (false, true, 0), (true, true, 0),
+    ]);
+}
+
+#[test]
+fn aseprite_canvas_sockets_and_unicode_survive_cook_and_reverse_tags() {
+    let dir = project();
+    let root = dir.path();
+    png(root, "hero.png", 240);
+    let mut doc = sheet(40);
+    doc["frames"][0]["frame"]["w"] = json!(1);
+    for i in 0..2usize {
+        let frame = &mut doc["frames"][i];
+        frame["trimmed"] = json!(true);
+        frame["sourceSize"] = json!({"w":8,"h":10});
+        frame["spriteSourceSize"] = json!({"x":3-i,"y":6+i,"w":1+i,"h":2});
+    }
+    doc["meta"]["frameTags"] = json!([
+        {"name":"待机","from":0,"to":1},
+        {"name":"攻撃","from":0,"to":1,"direction":"reverse"}
+    ]);
+    doc["meta"]["slices"] = json!([
+        {"name":"pivot","keys":[{"frame":0,"bounds":{"x":2,"y":6,"w":4,"h":3},"pivot":{"x":2,"y":2}}]},
+        {"name":"手","keys":[
+            {"frame":0,"bounds":{"x":4,"y":3,"w":2,"h":2}},
+            {"frame":1,"bounds":{"x":5,"y":4,"w":2,"h":2}}
+        ]}
+    ]);
+    write_json(root, "hero.aseprite.json", &doc);
+    let pack = NpakArchive::open(cook(root).archive).unwrap();
+    let id = meta(root, "hero.aseprite.json", ASEPRITE_IMPORTER);
+    let bytes = pack.read_kind(id, NpakEntryKind::SpriteAnimation).unwrap();
+    let set = SpriteAnimationSet::from_cooked(&bytes).unwrap();
+    assert_eq!(set.encode_cooked().unwrap(), bytes);
+    assert_eq!(SpriteAnimationSet::from_ron(&set.to_ron().unwrap()).unwrap(), set);
+    let frames = set.get("待机").unwrap().frames();
+    for (i, frame) in frames.iter().enumerate() {
+        assert_eq!(frame, &set.get("攻撃").unwrap().frames()[1 - i]);
+        let layout = frame.layout().unwrap();
+        assert_eq!(layout.source_size, [8, 10]);
+        assert_eq!(layout.sprite_source_offset, [3 - i as u32, 6 + i as u32]);
+        assert_eq!(layout.pivot, Some([4.0, 8.0]));
+        assert_eq!(layout.sockets["手"], [5.0 + i as f32, 4.0 + i as f32]);
+    }
+}
+
+#[test]
+fn mixed_ldtk_flips_keep_the_plain_layer_identity_and_cell_ids() {
+    let id: AssetId = "0193a100-1111-7000-8000-000000000082".parse().unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let mut original = None;
+    for flag in 0..=3 {
+        let mut doc = ldtk();
+        doc["levels"][0]["layerInstances"][0]["gridTiles"] = json!([
+            {"px":[0,0],"t":0,"f":0}, {"px":[2,0],"t":1,"f":flag}
+        ]);
+        let project = import_ldtk_json(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let lowered = lower_ldtk_scene(id, &project, &MapImportSemanticConfig::default()).unwrap();
+        let scene = CookedScene::parse(&lowered.scene.bytes).unwrap();
+        let prepared = scene.prepare(&registry).unwrap();
+        assert_eq!(prepared.rows().count(), 1);
+        let row = prepared.rows().next().unwrap();
+        assert_eq!(*original.get_or_insert(row.id()), row.id());
+        let plane = row.get::<nara_scene::components::TileOrientations>();
+        assert_eq!(plane.is_none(), flag == 0);
+        let grid = row.get::<TilemapSource>().unwrap().grid(plane);
+        assert_eq!(grid.ids(), &[1, 2]);
+        assert_eq!(grid.orientation(0), (false, false, 0));
+        assert_eq!(grid.orientation(1), (flag & 1 != 0, flag & 2 != 0, 0));
+    }
 }

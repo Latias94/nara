@@ -28,7 +28,7 @@ const FORMATS: [Format; 3] = [
     Format {
         id: ASEPRITE_IMPORTER,
         extensions: ASEPRITE_EXTENSIONS,
-        version: "nara.aseprite.nsan-nuia.v1",
+        version: "nara.aseprite.nsan-nuia.v2",
         parse: |bytes| {
             let (sheet, image) = parse_sheet(bytes)?;
             Ok(Source::Aseprite(
@@ -40,13 +40,13 @@ const FORMATS: [Format; 3] = [
     Format {
         id: TILED_IMPORTER,
         extensions: TILED_EXTENSIONS,
-        version: "nara.tiled.ntls-nscn.v2",
+        version: "nara.tiled.ntls-nscn.v3",
         parse: |bytes| import_tiled_json(bytes).map(Source::Tiled),
     },
     Format {
         id: LDTK_IMPORTER,
         extensions: LDTK_EXTENSIONS,
-        version: "nara.ldtk.ntls-nscn.v2",
+        version: "nara.ldtk.ntls-nscn.v3",
         parse: |bytes| import_ldtk_json(bytes).map(Source::Ldtk),
     },
 ];

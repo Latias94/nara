@@ -109,7 +109,7 @@ pub use query::{
     PhysicsQueryFilter2d, PointProjection2d, PreparedShape2d, RayHit2d, ShapeHit2d,
     TopDownCharacter,
 };
-pub use shape::{Collider2d, resolve_authored_collider};
+pub use shape::{Collider2d, resolve_authored_collider, resolve_authored_shape};
 pub use simulation::{
     ColliderGeometry2d, ColliderSpec as CommittedCollider2d, CompoundColliderGeometry2d,
     Physics2dConfig, PhysicsCheckpoint2d, PhysicsWorld2d,
@@ -181,6 +181,15 @@ impl Plugin for Physics2dPlugin {
         nara_physics::install_physics_schedule(app)?;
         #[cfg(feature = "scene-runtime")]
         nara_scene::install_tilemap_resolution(app)?;
+        let hydrate_grids = tilemap::hydrate_live_tilemap_colliders;
+        #[cfg(feature = "scene-runtime")]
+        let hydrate_grids = (
+            hydrate_grids,
+            tilemap::hydrate_scene_tilemap_colliders.run_if(
+                resource_exists::<nara_asset::Assets<nara_asset::tilemap::TileSetAsset>>,
+            ),
+        )
+            .chain();
         app.init_resource::<Physics2dConfig>()?
             .init_resource::<PhysicsWorld2d>()?
             .init_resource::<simulation::Membership>()?
@@ -200,6 +209,7 @@ impl Plugin for Physics2dPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
+                    shape::hydrate_shapes,
                     simulation::configure_world,
                     simulation::restore_physics_transforms,
                 )
@@ -220,11 +230,7 @@ impl Plugin for Physics2dPlugin {
                     propagate_physics_spatial,
                     tilemap::reclaim_retired_tilemap_colliders,
                     tilemap::retire_disabled_tilemap_colliders,
-                    tilemap::hydrate_live_tilemap_colliders,
-                    #[cfg(feature = "scene-runtime")]
-                    tilemap::hydrate_scene_tilemap_colliders.run_if(
-                        resource_exists::<nara_asset::Assets<nara_asset::tilemap::TileSetAsset>>,
-                    ),
+                    hydrate_grids,
                     propagate_physics_spatial,
                     simulation::step_physics,
                     simulation::write_back_dynamic_state,

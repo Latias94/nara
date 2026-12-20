@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use nara_core::Vec2;
 
 use crate::sprite::TextureRegion;
 use nara_reflect::SchemaValue;
@@ -10,7 +12,7 @@ pub const MAX_CLIPS: usize = 32;
 pub const MAX_FRAMES_PER_CLIP: usize = 256;
 /// Maximum aggregate number of frames in one animation set.
 pub const MAX_TOTAL_FRAMES: usize = 4096;
-/// Maximum byte length of an ASCII clip name.
+/// Maximum byte length of a UTF-8 clip name.
 pub const MAX_CLIP_NAME_BYTES: usize = 64;
 /// Maximum UTF-8 byte length of an optional frame marker.
 pub const MAX_FRAME_MARKER_BYTES: usize = 64;
@@ -43,6 +45,8 @@ pub enum ClipError {
     /// A region is non-finite, empty, or outside the normalized image bounds.
     #[error("frame region must be finite, have positive size, and remain within [0, 1]")]
     InvalidRegion,
+    #[error("invalid canvas, trim rectangle, pivot or sockets")]
+    InvalidLayout,
     /// A frame has no duration.
     #[error("frame duration must be greater than zero")]
     ZeroFrameDuration,
@@ -65,11 +69,74 @@ pub enum ClipError {
     #[error("an animation set may contain at most {MAX_TOTAL_FRAMES} total frames")]
     TooManyTotalFrames,
     /// A name is empty, too long, or contains unsupported characters.
-    #[error("clip names must contain 1 to {MAX_CLIP_NAME_BYTES} ASCII letters, digits, _, ., or -")]
+    #[error("invalid clip name or length outside 1..={MAX_CLIP_NAME_BYTES} UTF-8 bytes")]
     InvalidClipName,
     /// A set contains the same name more than once.
     #[error("duplicate clip name: {0}")]
     DuplicateClipName(String),
+}
+
+/// Original top-left, Y-down canvas pixels. Socket positions and pivot are absolute
+/// canvas points, independent of atlas packing. The sprite size spans the full canvas.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "authoring", derive(serde::Serialize, serde::Deserialize), serde(default))]
+pub struct FrameLayout {
+    pub source_size: [u32; 2],
+    pub sprite_source_offset: [u32; 2],
+    pub trimmed_size: [u32; 2],
+    pub pivot: Option<[f32; 2]>,
+    pub sockets: BTreeMap<String, [f32; 2]>,
+}
+
+impl Default for FrameLayout {
+    fn default() -> Self {
+        Self {
+            source_size: [1, 1],
+            sprite_source_offset: [0, 0],
+            trimmed_size: [1, 1],
+            pivot: None,
+            sockets: BTreeMap::new(),
+        }
+    }
+}
+
+impl FrameLayout {
+    fn validate(&self) -> Result<(), ClipError> {
+        let invalid = (0..2).any(|i| {
+            let size = self.trimmed_size[i];
+            size == 0 || size > self.source_size[i]
+                || self.sprite_source_offset[i] > self.source_size[i] - size
+        });
+        if invalid || self.sockets.len() > 128
+            || self.sockets.keys().any(|s| s.is_empty() || s.len() > 256)
+            || self.pivot.iter().chain(self.sockets.values()).flatten().any(|v| !v.is_finite())
+        {
+            return Err(ClipError::InvalidLayout);
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn canvas(&self) -> Vec2 {
+        Vec2::new(self.source_size[0] as f32, self.source_size[1] as f32)
+    }
+
+    #[must_use]
+    pub fn extent(&self) -> Vec2 {
+        Vec2::new(self.trimmed_size[0] as f32, self.trimmed_size[1] as f32)
+    }
+
+    /// Convert an exported point to local coordinates relative to the sprite origin.
+    #[must_use]
+    pub fn local_point(&self, point: Vec2, size: Vec2, anchor: Vec2, x: bool, y: bool) -> Vec2 {
+        let canvas = self.canvas();
+        let mirror = Vec2::new(if x { -1.0 } else { 1.0 }, if y { 1.0 } else { -1.0 });
+        let scale = size / canvas;
+        match self.pivot {
+            Some(pivot) => (point - Vec2::from_array(pivot)) * mirror * scale,
+            None => (point - canvas * 0.5) * mirror * scale - anchor * size,
+        }
+    }
 }
 
 /// One normalized texture region with a strictly positive duration and an optional marker.
@@ -78,6 +145,7 @@ pub struct Frame {
     region: TextureRegion,
     duration_ns: u64,
     event: Option<String>,
+    layout: Option<Arc<FrameLayout>>,
 }
 
 impl Frame {
@@ -95,7 +163,19 @@ impl Frame {
             region,
             duration_ns,
             event: None,
+            layout: None,
         })
+    }
+
+    pub fn with_layout(mut self, layout: FrameLayout) -> Result<Self, ClipError> {
+        layout.validate()?;
+        self.layout = Some(Arc::new(layout));
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn layout(&self) -> Option<&Arc<FrameLayout>> {
+        self.layout.as_ref()
     }
 
     /// Attaches a marker sent each time an animator enters this frame.
@@ -287,8 +367,9 @@ pub struct FrameSample {
 
 /// Named sprite clips for a game animation.
 ///
-/// Names are case-sensitive, contain 1 to [`MAX_CLIP_NAME_BYTES`] ASCII letters, digits,
-/// underscores, periods, or hyphens, and are unique within the set. An empty set is allowed.
+/// Names are case-sensitive UTF-8 keys bounded by MAX_CLIP_NAME_BYTES. ASCII keys
+/// allow letters, digits, underscores, periods and hyphens. Non-ASCII characters
+/// retain their original spelling, excluding controls and whitespace.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpriteAnimationSet {
     clips: Box<[(Box<str>, Clip)]>,
@@ -307,9 +388,13 @@ impl SpriteAnimationSet {
             }
             if name.is_empty()
                 || name.len() > MAX_CLIP_NAME_BYTES
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+                || !name.chars().all(|ch| {
+                    if ch.is_ascii() {
+                        ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-')
+                    } else {
+                        !ch.is_control() && !ch.is_whitespace()
+                    }
+                })
             {
                 return Err(ClipError::InvalidClipName);
             }

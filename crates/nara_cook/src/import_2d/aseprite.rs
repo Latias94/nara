@@ -2,7 +2,9 @@ use super::{Import2dError, Invalid, dimensions, parse};
 use nara_core::Vec2;
 use nara_render_data::{
     TextureRegion,
-    animation::{Clip, ClipError, Frame, MAX_FRAMES_PER_CLIP, PlaybackMode, SpriteAnimationSet},
+    animation::{
+        Clip, ClipError, Frame, FrameLayout, MAX_FRAMES_PER_CLIP, PlaybackMode, SpriteAnimationSet,
+    },
 };
 use serde::{
     Deserialize,
@@ -22,6 +24,8 @@ pub struct ImportedAsepriteSheet {
 pub struct AsepriteFrameInfo {
     pub name: String,
     pub pixel_rect: [u32; 4],
+    pub source_size: [u32; 2],
+    pub sprite_source_offset: [u32; 2],
     pub uv_region: TextureRegion,
     pub duration: Duration,
 }
@@ -74,6 +78,12 @@ struct RawFrame {
     duration: u32,
     #[serde(default)]
     rotated: bool,
+    #[serde(default)]
+    trimmed: bool,
+    #[serde(default, rename = "sourceSize")]
+    source_size: Option<Size>,
+    #[serde(default, rename = "spriteSourceSize")]
+    sprite_source: Option<Bounds>,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +158,7 @@ pub(super) fn parse_sheet(
     let mut names = BTreeSet::new();
     let mut frames = Vec::new();
     let mut timed = Vec::new();
+    let mut layouts = Vec::new();
     for (i, item) in raw.into_iter().enumerate() {
         let name = if item.filename.is_empty() {
             i.to_string()
@@ -166,13 +177,95 @@ pub(super) fn parse_sheet(
         let uv_region = TextureRegion::from_pixels(vec(r.x, r.y), vec(r.w, r.h), vec(w, h))
             .ok_or(ClipError::InvalidRegion)?;
         let duration = Duration::from_millis(item.duration.into());
+        if item.trimmed && (item.source_size.is_none() || item.sprite_source.is_none()) {
+            return Err(Invalid("trimmed frame requires sourceSize and spriteSourceSize"));
+        }
+        let explicit_canvas = item.source_size.is_some() || item.sprite_source.is_some();
+        let canvas = item.source_size.unwrap_or(Size { w: r.w, h: r.h });
+        dimensions(canvas.w, canvas.h)?;
+        let trim = item.sprite_source.unwrap_or(Bounds { x: 0, y: 0, w: r.w, h: r.h });
+        if trim.w != r.w || trim.h != r.h || trim.w > canvas.w || trim.h > canvas.h
+            || trim.x > canvas.w - trim.w || trim.y > canvas.h - trim.h
+        {
+            return Err(Invalid("invalid Aseprite trim rectangle"));
+        }
+        let source_size = [canvas.w, canvas.h];
+        let sprite_source_offset = [trim.x, trim.y];
+        layouts.push((explicit_canvas, FrameLayout {
+            source_size,
+            sprite_source_offset,
+            trimmed_size: [r.w, r.h],
+            ..Default::default()
+        }));
         timed.push(Frame::new(uv_region, duration)?);
         frames.push(AsepriteFrameInfo {
             name,
             pixel_rect: [r.x, r.y, r.w, r.h],
+            source_size,
+            sprite_source_offset,
             uv_region,
             duration,
         });
+    }
+    let mut slices = Vec::new();
+    let mut slice_names = BTreeSet::new();
+    for mut slice in meta.slices {
+        if slice.name.is_empty() || slice.name.len() > 256 || slice.keys.is_empty() {
+            return Err(Invalid("slice name or keys"));
+        }
+        if !slice_names.insert(slice.name.clone()) {
+            return Err(Invalid("duplicate slice name"));
+        }
+        slice.keys.sort_by_key(|key| key.frame);
+        let mut end = frames.len();
+        let mut ranges = Vec::with_capacity(slice.keys.len());
+        for key in slice.keys.iter().rev() {
+            if key.frame >= end {
+                return Err(Invalid("duplicate or out-of-range slice frame"));
+            }
+            ranges.push(key.frame..end);
+            end = key.frame;
+        }
+        for (key, range) in slice.keys.into_iter().zip(ranges.into_iter().rev()) {
+            let r = key.bounds;
+            dimensions(r.w, r.h)?;
+            // Slice bounds are in source sprite space, not packed sheet coordinates.
+            if key.frame >= frames.len()
+                || r.x > super::MAX_SIDE - r.w
+                || r.y > super::MAX_SIDE - r.h
+            {
+                return Err(Invalid("slice frame or bounds"));
+            }
+            let offset = key.pivot.as_ref().map_or([r.w as f32 * 0.5, r.h as f32 * 0.5], |p| {
+                [p.x as f32, p.y as f32]
+            });
+            let point = [r.x as f32 + offset[0], r.y as f32 + offset[1]];
+            for (_, layout) in &mut layouts[range] {
+                if layout.sockets.len() >= 128 {
+                    return Err(Invalid("too many sockets in one frame"));
+                }
+                layout.sockets.insert(slice.name.clone(), point);
+                if (slice.name.eq_ignore_ascii_case("pivot") || slice.name.eq_ignore_ascii_case("origin"))
+                    && layout.pivot.replace(point).is_some()
+                {
+                    return Err(Invalid("multiple canvas pivots"));
+                }
+            }
+            slices.push(AsepriteSliceInfo {
+                name: slice.name.clone(),
+                frame: key.frame,
+                bounds: [r.x, r.y, r.w, r.h],
+                pivot: key.pivot.map(|p| [p.x, p.y]),
+            });
+        }
+    }
+    // Keys hold until the next key for that slice. Resolve them in export order
+    // before tags reorder, omit or repeat frames. A named pivot/origin slice
+    // anchors the canvas. Other slices are sockets at their own pivot or center.
+    for (frame, (explicit_canvas, layout)) in timed.iter_mut().zip(layouts) {
+        if explicit_canvas || !layout.sockets.is_empty() {
+            *frame = frame.clone().with_layout(layout)?;
+        }
     }
     let mut clips = Vec::new();
     if meta.tags.is_empty() {
@@ -196,29 +289,6 @@ pub(super) fn parse_sheet(
                 _ => return Err(Invalid("unsupported frame tag direction")),
             };
             clips.push((tag.name, Clip::new(mode, sequence)?));
-        }
-    }
-    let mut slices = Vec::new();
-    for slice in meta.slices {
-        if slice.name.is_empty() || slice.name.len() > 256 || slice.keys.is_empty() {
-            return Err(Invalid("slice name or keys"));
-        }
-        for key in slice.keys {
-            let r = key.bounds;
-            dimensions(r.w, r.h)?;
-            // Slice bounds are in source sprite space, not packed sheet coordinates.
-            if key.frame >= frames.len()
-                || r.x > super::MAX_SIDE - r.w
-                || r.y > super::MAX_SIDE - r.h
-            {
-                return Err(Invalid("slice frame or bounds"));
-            }
-            slices.push(AsepriteSliceInfo {
-                name: slice.name.clone(),
-                frame: key.frame,
-                bounds: [r.x, r.y, r.w, r.h],
-                pivot: key.pivot.map(|p| [p.x, p.y]),
-            });
         }
     }
     Ok((

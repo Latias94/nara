@@ -39,6 +39,8 @@ pub struct Sprite {
     /// Strength of tangent-space X and Y relief. Defaults to 1.0.
     pub normal_scale: f32,
     pub texture_region: Option<TextureRegion>,
+    /// Active animation frame. The authored size always refers to the untrimmed canvas.
+    pub frame_layout: Option<std::sync::Arc<nara_render_data::animation::FrameLayout>>,
     pub size: Vec2,
     pub anchor: SpriteAnchor,
     /// Mirrors the texture from left to right.
@@ -49,6 +51,8 @@ pub struct Sprite {
     pub layer: i32,
     /// Explicit sort group within a layer. Y sorting never crosses this key.
     pub sort_key: i32,
+    /// Share a same-group parent's foot line when this sprite has no offset.
+    pub inherit_sort: bool,
     /// Local point used for descending world-Y order within the sort group.
     /// `None` participates at world Y = 0 and keeps authored order with equal anchors.
     pub y_sort_anchor: Option<Vec2>,
@@ -61,6 +65,7 @@ impl Default for Sprite {
             normal_map: None,
             normal_scale: 1.0,
             texture_region: None,
+            frame_layout: None,
             size: Vec2::ONE,
             anchor: SpriteAnchor::CENTER,
             flip_x: false,
@@ -68,12 +73,28 @@ impl Default for Sprite {
             scale_mode: SpriteScaleMode::Stretch,
             layer: 0,
             sort_key: 0,
+            inherit_sort: false,
             y_sort_anchor: None,
         }
     }
 }
 
 impl Sprite {
+    /// Shared layout conversion for the editor preview and scene hydration.
+    pub fn apply_source_layout(&mut self, source: &nara_scene::components::SpriteSource) {
+        self.anchor.normalized = source.anchor.unwrap_or_default();
+        self.sort_key = source.sort_group.unwrap_or_default();
+        self.inherit_sort = source.sort_group.is_some() && source.y_sort_offset.is_none();
+        self.y_sort_anchor = source.y_sort_offset.map(|y| Vec2::new(0.0, y));
+        self.texture_region = Self::source_region(source);
+    }
+
+    pub(crate) fn source_region(source: &nara_scene::components::SpriteSource) -> Option<TextureRegion> {
+        source.source_rect.map(|r| {
+            TextureRegion::new(Vec2::new(r.x, r.y), Vec2::new(r.z, r.w))
+        })
+    }
+
     /// Finishes the builder with a render-layer component for spawning the entity.
     #[must_use]
     pub fn into_layered_bundle(self, layers: crate::RenderLayers) -> (Self, crate::RenderLayers) {
@@ -196,7 +217,27 @@ impl Sprite {
     }
 
     pub fn local_center(&self) -> Vec2 {
-        -self.anchor.normalized * self.size
+        let Some(layout) = &self.frame_layout else {
+            return -self.anchor.normalized * self.size;
+        };
+        let [x, y] = layout.sprite_source_offset;
+        let center = Vec2::new(x as f32, y as f32) + layout.extent() * 0.5;
+        layout.local_point(center, self.size, self.anchor.normalized, self.flip_x, self.flip_y)
+    }
+
+    #[must_use]
+    pub fn visible_size(&self) -> Vec2 {
+        self.frame_layout.as_ref().map_or(self.size, |layout| {
+            layout.extent() * (self.size / layout.canvas())
+        })
+    }
+
+    /// Local socket position after trim compensation and texture mirroring.
+    #[must_use]
+    pub fn socket(&self, name: &str) -> Option<Vec2> {
+        let layout = self.frame_layout.as_ref()?;
+        let point = Vec2::from_array(*layout.sockets.get(name)?);
+        Some(layout.local_point(point, self.size, self.anchor.normalized, self.flip_x, self.flip_y))
     }
 
     #[cfg(feature = "sprite-render")]

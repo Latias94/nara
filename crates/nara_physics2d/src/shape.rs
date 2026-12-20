@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use nara_core::Vec2;
 use nara_ecs::Component;
-use nara_scene::{components::ColliderSource, spatial::Transform2d};
+use nara_scene::{
+    components::{ColliderGeometrySource, ColliderShapeSource, ColliderSource},
+    spatial::Transform2d,
+};
 use rapier2d::prelude::SharedShape;
 
 use crate::{PhysicsError2d, native_vector, positive_finite, validate_local_shape};
@@ -58,15 +61,28 @@ pub fn resolve_authored_collider(
     source: &ColliderSource,
     transform: &Transform2d,
 ) -> Result<Collider2d, PhysicsError2d> {
-    let scale = transform.scale.abs();
-    if !scale.is_finite() || scale.min_element() == 0.0 {
-        return Err(PhysicsError2d::InvalidCollider);
-    }
-    let shape = match source.radius {
-        Some(radius) => Collider2d::circle(radius * scale.max_element()),
-        None => Collider2d::Box {
-            half_extents: source.half_extents * scale,
-        },
+    resolve_authored_shape(&(*source).into(), transform)
+}
+
+/// Resolve the same scaled geometry for simulation and stateless inspection.
+pub fn resolve_authored_shape(
+    source: &ColliderShapeSource,
+    transform: &Transform2d,
+) -> Result<Collider2d, PhysicsError2d> {
+    use ColliderShapeSource as Shape;
+    let shape = match source.scaled(transform.scale).map_err(|_| PhysicsError2d::InvalidCollider)? {
+        Shape::Rect { half_extents } => Collider2d::Box { half_extents },
+        Shape::Circle { radius } => Collider2d::circle(radius),
+        Shape::Capsule { half_height, radius, horizontal } => {
+            if horizontal {
+                Collider2d::capsule_x(half_height, radius)
+            } else {
+                Collider2d::capsule_y(half_height, radius)
+            }
+        }
+        Shape::Segment { a, b } => Collider2d::segment(a, b),
+        Shape::Polyline { vertices } => Collider2d::polyline(vertices),
+        Shape::ConvexPolygon { vertices } => Collider2d::convex_polygon(vertices),
     };
     shape.native_shape()?;
     Ok(shape)
@@ -189,4 +205,43 @@ fn has_nondegenerate_triangle(points: &[Vec2]) -> bool {
         let area2 = second.perp_dot(delta).abs();
         area2.is_finite() && area2 > scale * 1e-9
     })
+}
+
+#[derive(Component)]
+pub(crate) struct GeneratedShape(Collider2d);
+
+type AuthoredShapes<'w, 's> = nara_ecs::Query<
+    'w,
+    's,
+    (
+        nara_ecs::Entity,
+        Option<nara_ecs::Ref<'static, ColliderGeometrySource>>,
+        Option<&'static Transform2d>,
+        Option<&'static Collider2d>,
+        Option<&'static GeneratedShape>,
+    ),
+    nara_ecs::Or<(nara_ecs::With<ColliderGeometrySource>, nara_ecs::With<GeneratedShape>)>,
+>;
+
+/// Preserve code-owned colliders and bake visual scale only when geometry is authored.
+pub(crate) fn hydrate_shapes(mut commands: nara_ecs::Commands, shapes: AuthoredShapes) {
+    use nara_ecs::DetectChanges;
+    for (entity, source, pose, current, generated) in &shapes {
+        if current.is_some() && current != generated.map(|g| &g.0) {
+            if generated.is_some() {
+                commands.entity(entity).try_remove::<GeneratedShape>();
+            }
+            continue;
+        }
+        let Some(source) = source else {
+            commands.entity(entity).try_remove::<(GeneratedShape, Collider2d)>();
+            continue;
+        };
+        if current.is_some() && !source.is_changed() {
+            continue;
+        }
+        if let Ok(shape) = resolve_authored_shape(&source.shape, &pose.copied().unwrap_or_default()) {
+            commands.entity(entity).try_insert((GeneratedShape(shape.clone()), shape));
+        }
+    }
 }

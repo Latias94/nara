@@ -61,12 +61,15 @@ pub enum SpriteAnimationReferenceError {
 
 const MAGIC: &[u8; 4] = b"NSAN";
 const VERSION: u16 = 1;
+const LAYOUT_VERSION: u16 = 2;
 const HEADER_BYTES: usize = 8;
 const CLIP_HEADER_BYTES: usize = 4;
 const FRAME_BYTES: usize = 25;
 
 impl SpriteAnimationSet {
-    /// Encodes deterministic NSAN v1 bytes with clips in ascending name order.
+    /// Emits v1 unchanged for ordinary clips. NSAN v2 adds a layout flag to every
+    /// frame, followed when present by canvas, trim, pivot and sorted sockets.
+    /// Encodes deterministic NSAN bytes with clips in ascending name order.
     ///
     /// The header is `NSAN`, version `u16`, and clip count `u16`. Each clip contains a
     /// length-prefixed name, a mode byte (0 loop, 1 once, 2 ping-pong), and a `u16` frame
@@ -90,7 +93,9 @@ impl SpriteAnimationSet {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HEADER_BYTES + clip_bytes)?;
         bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        let has_layouts = self.clips().any(|(_, clip)| clip.frames().iter().any(|f| f.layout().is_some()));
+        let version = if has_layouts { LAYOUT_VERSION } else { VERSION };
+        bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&(self.clips().len() as u16).to_le_bytes());
         for (name, clip) in self.clips() {
             write_text(&mut bytes, name);
@@ -107,18 +112,24 @@ impl SpriteAnimationSet {
                 }
                 bytes.extend_from_slice(&(frame.duration().as_nanos() as u64).to_le_bytes());
                 write_text(&mut bytes, frame.event().unwrap_or_default());
+                if has_layouts {
+                    bytes.push(u8::from(frame.layout().is_some()));
+                    if let Some(layout) = frame.layout() {
+                        write_layout(&mut bytes, layout);
+                    }
+                }
             }
         }
         Ok(bytes)
     }
 
-    /// Decodes NSAN v1 with bounded record counts and validates the complete payload.
+    /// Decodes NSAN v1 and v2 with bounded record counts and validates the complete payload.
     pub fn from_cooked(mut bytes: &[u8]) -> Result<Self, SpriteAnimationAssetError> {
         if read_field::<4>(&mut bytes)? != *MAGIC {
             return Err(SpriteAnimationAssetError::InvalidCooked("incorrect magic"));
         }
         let version = u16::from_le_bytes(read_field(&mut bytes)?);
-        if version != VERSION {
+        if !matches!(version, VERSION | LAYOUT_VERSION) {
             return Err(SpriteAnimationAssetError::UnsupportedVersion(version));
         }
         let count = usize::from(u16::from_le_bytes(read_field(&mut bytes)?));
@@ -153,7 +164,11 @@ impl SpriteAnimationSet {
             }
             let mut frames = Vec::with_capacity(frame_count);
             for _ in 0..frame_count {
-                frames.push(read_frame(&mut bytes)?);
+                let mut frame = read_frame(&mut bytes)?;
+                if version == LAYOUT_VERSION && read_flag(&mut bytes)? {
+                    frame = frame.with_layout(read_layout(&mut bytes)?)?;
+                }
+                frames.push(frame);
             }
             clips.push((name.to_owned(), Clip::new(mode, frames)?));
         }
@@ -162,6 +177,67 @@ impl SpriteAnimationSet {
         }
         Ok(Self::new(clips)?)
     }
+}
+
+fn write_layout(bytes: &mut Vec<u8>, layout: &super::FrameLayout) {
+    for pair in [layout.source_size, layout.sprite_source_offset, layout.trimmed_size] {
+        for value in pair {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes.push(u8::from(layout.pivot.is_some()));
+    if let Some(point) = layout.pivot {
+        for v in point {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    bytes.push(layout.sockets.len() as u8);
+    for (name, point) in &layout.sockets {
+        bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        for v in point {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn read_flag(bytes: &mut &[u8]) -> Result<bool, SpriteAnimationAssetError> {
+    match read_field::<1>(bytes)? {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => Err(ClipError::InvalidLayout.into()),
+    }
+}
+
+fn read_layout(bytes: &mut &[u8]) -> Result<super::FrameLayout, SpriteAnimationAssetError> {
+    fn pair(bytes: &mut &[u8]) -> Result<[u32; 2], SpriteAnimationAssetError> {
+        Ok([u32::from_le_bytes(read_field(bytes)?), u32::from_le_bytes(read_field(bytes)?)])
+    }
+    let mut layout = super::FrameLayout {
+        source_size: pair(bytes)?,
+        sprite_source_offset: pair(bytes)?,
+        trimmed_size: pair(bytes)?,
+        pivot: if read_flag(bytes)? { Some(read_vec2(bytes)?.to_array()) } else { None },
+        sockets: Default::default(),
+    };
+    let [count] = read_field::<1>(bytes)?;
+    if count > 128 {
+        return Err(ClipError::InvalidLayout.into());
+    }
+    for _ in 0..count {
+        let len = usize::from(u16::from_le_bytes(read_field(bytes)?));
+        if !(1..=256).contains(&len) {
+            return Err(ClipError::InvalidLayout.into());
+        }
+        let (name, rest) = bytes.split_at_checked(len).ok_or(ClipError::InvalidLayout)?;
+        let name = std::str::from_utf8(name).map_err(|_| ClipError::InvalidLayout)?;
+        *bytes = rest;
+        if layout.sockets.last_key_value().is_some_and(|(old, _)| old.as_str() >= name) {
+            return Err(ClipError::InvalidLayout.into());
+        }
+        layout.sockets.insert(name.to_owned(), read_vec2(bytes)?.to_array());
+    }
+    Ok(layout)
 }
 
 fn read_frame(bytes: &mut &[u8]) -> Result<Frame, SpriteAnimationAssetError> {
