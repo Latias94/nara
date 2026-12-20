@@ -957,7 +957,10 @@ fn extract_planar_reflections(world: &mut World) {
     }
 
     enum ExtractedRigOutcome {
-        Refreshed(PlanarReflectionView3d, Option<ReflectionCadenceSnapshot>),
+        Refreshed(
+            Box<PlanarReflectionView3d>,
+            Option<ReflectionCadenceSnapshot>,
+        ),
         Reused(PlanarReflection),
     }
 
@@ -1018,7 +1021,7 @@ fn extract_planar_reflections(world: &mut World) {
                 &mut managed.bindings_query,
                 interval > 1,
             ) {
-                outcome = Some(ExtractedRigOutcome::Refreshed(plan, snapshot));
+                outcome = Some(ExtractedRigOutcome::Refreshed(Box::new(plan), snapshot));
                 break;
             }
         }
@@ -1036,6 +1039,7 @@ fn extract_planar_reflections(world: &mut World) {
                     });
                 }
                 targets.insert(plan.target);
+                targets.release_retained_target(image);
                 targets.add_dependency(plan.dependency);
                 managed
                     .active_consumers
@@ -1059,13 +1063,16 @@ fn extract_planar_reflections(world: &mut World) {
                 if let Some(state) = managed.cadence.get_mut(&image) {
                     state.skipped_frames = state.skipped_frames.saturating_add(1);
                 }
-                if let Some(prev_consumer) = managed.active_consumers.remove(&image)
-                    && let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>()
-                {
-                    targets.remove_dependency(RenderTargetDependency {
-                        producer: image,
-                        consumer: prev_consumer,
-                    });
+                if let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>() {
+                    if let Some(prev_consumer) = managed.active_consumers.remove(&image) {
+                        targets.remove_dependency(RenderTargetDependency {
+                            producer: image,
+                            consumer: prev_consumer,
+                        });
+                    }
+                    targets.retain_target(image);
+                } else {
+                    managed.active_consumers.remove(&image);
                 }
                 world
                     .get_resource_or_init::<WaterPlanarReflections>()
@@ -1093,18 +1100,19 @@ fn retire_managed_reflection(
     permanent: bool,
 ) {
     managed.cadence.remove(&image);
-    if let Some(prev_consumer) = managed.active_consumers.remove(&image)
-        && let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>()
-    {
-        targets.remove_dependency(RenderTargetDependency {
-            producer: image,
-            consumer: prev_consumer,
-        });
+    if let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>() {
+        targets.release_retained_target(image);
+        if let Some(prev_consumer) = managed.active_consumers.remove(&image) {
+            targets.remove_dependency(RenderTargetDependency {
+                producer: image,
+                consumer: prev_consumer,
+            });
+        }
         if permanent {
             targets.remove(image);
         }
-    } else if permanent && let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>() {
-        targets.remove(image);
+    } else {
+        managed.active_consumers.remove(&image);
     }
     if let Some(mut reflections) = world.get_resource_mut::<WaterPlanarReflections>() {
         reflections.remove(image);

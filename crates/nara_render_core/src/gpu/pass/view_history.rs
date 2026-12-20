@@ -123,11 +123,22 @@ impl<T> ViewHistory<T> {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
+        self.stage_retirements_retaining(camera_exists, frames, complete, |_| false);
+    }
+
+    pub fn stage_retirements_retaining(
+        &mut self,
+        camera_exists: impl Fn(Entity) -> bool,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+        mut retained_target: impl FnMut(RenderTarget) -> bool,
+    ) {
         self.retired.clear();
         self.retired
             .extend(self.submitted.iter().filter_map(|(&id, sample)| {
                 let missing = !camera_exists(sample.camera)
                     || (complete
+                        && !retained_target(sample.target)
                         && !frames.iter().any(|frame| {
                             frame.temporal_target() == sample.target
                                 && frame.views().iter().any(|view| view.id == id)

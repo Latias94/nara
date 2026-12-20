@@ -103,6 +103,7 @@ impl Eq for RegisteredImage {}
 pub struct RenderImageTargets {
     images: Vec<RegisteredImage>,
     dependencies: Vec<RenderTargetDependency>,
+    retained: Vec<Handle<RenderImage2d>>,
 }
 
 impl RenderImageTargets {
@@ -116,6 +117,7 @@ impl RenderImageTargets {
             if previous.packet != image || !previous.registration.is_live() {
                 previous.retire();
                 *previous = RegisteredImage::new(image);
+                self.retained.retain(|existing| *existing != image.image());
             }
         } else {
             self.images.push(RegisteredImage::new(image));
@@ -137,6 +139,37 @@ impl RenderImageTargets {
             .map(|entry| entry.registration.clone())
     }
 
+    /// Marks a registered image target as temporarily retained across skipped frames
+    /// (for example cadence-throttled planar reflections) so per-target GPU caches stay warm.
+    pub fn retain_target(&mut self, image: Handle<RenderImage2d>) {
+        if self
+            .images
+            .iter()
+            .any(|entry| entry.packet.image() == image && entry.registration.is_live())
+            && !self.retained.contains(&image)
+        {
+            self.retained.push(image);
+        }
+    }
+
+    /// Clears a temporary cross-frame retention mark so normal retirement applies.
+    pub fn release_retained_target(&mut self, image: Handle<RenderImage2d>) {
+        self.retained.retain(|existing| *existing != image);
+    }
+
+    /// Returns whether `target` is a live registered image currently retained across a skipped frame.
+    #[must_use]
+    pub fn is_retained_target(&self, target: RenderTarget) -> bool {
+        let RenderTarget::Image(image) = target else {
+            return false;
+        };
+        self.retained.contains(&image)
+            && self
+                .images
+                .iter()
+                .any(|entry| entry.packet.image() == image && entry.registration.is_live())
+    }
+
     /// Removes an image and its incoming and outgoing dependencies.
     pub fn remove(&mut self, image: Handle<RenderImage2d>) {
         if let Some(index) = self
@@ -146,6 +179,7 @@ impl RenderImageTargets {
         {
             self.images.remove(index).retire();
         }
+        self.retained.retain(|existing| *existing != image);
         self.dependencies.retain(|dependency| {
             dependency.producer != image && dependency.consumer != RenderTarget::Image(image)
         });
@@ -220,19 +254,24 @@ impl<'a> RenderFrameBuilder<'a> {
     }
 
     pub fn add_image(&mut self, image: RenderImagePacket) {
-        self.add_image_with_registration(image, self.views.image_targets().registration(image));
+        self.add_image_with_registration(
+            image,
+            self.views.image_targets().registration(image),
+            true,
+        );
     }
 
     fn add_image_with_registration(
         &mut self,
         image: RenderImagePacket,
         image_registration: Option<RenderImageRegistration>,
+        draw_without_views: bool,
     ) {
         self.targets.push(Destination {
             target: RenderFrameTarget::Image(image),
             image_registration,
             world_canvas: None,
-            draw_without_views: true,
+            draw_without_views,
         });
     }
 
@@ -243,7 +282,12 @@ impl<'a> RenderFrameBuilder<'a> {
     /// Adds the game's registered image targets and sampling dependencies.
     pub fn add_image_targets(&mut self, targets: &RenderImageTargets) {
         for entry in &targets.images {
-            self.add_image_with_registration(entry.packet, Some(entry.registration.clone()));
+            let draw_without_views = !targets.retained.contains(&entry.packet.image());
+            self.add_image_with_registration(
+                entry.packet,
+                Some(entry.registration.clone()),
+                draw_without_views,
+            );
         }
         self.dependencies.extend_from_slice(&targets.dependencies);
     }

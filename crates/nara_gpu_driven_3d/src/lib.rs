@@ -292,8 +292,22 @@ impl GpuDriven {
     }
 
     pub fn stage_retirements(&mut self, frames: &[&RenderFramePacket], complete: bool) {
-        self.views
-            .begin(ViewTarget::Output, frames, complete, |_| true);
+        self.stage_retirements_retaining(frames, complete, |_| false);
+    }
+
+    pub fn stage_retirements_retaining(
+        &mut self,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+        retained_target: impl FnMut(RenderTarget) -> bool,
+    ) {
+        self.views.begin_retaining(
+            ViewTarget::Output,
+            frames,
+            complete,
+            |_| true,
+            retained_target,
+        );
     }
 
     pub fn finish_retirements(&mut self, submitted: bool) {

@@ -841,7 +841,9 @@ impl RenderFeature3d for WaterFeature3d {
                 ],
                 reflection: [
                     finite(water.ssr_strength, Water3d::default().ssr_strength).clamp(0.0, 1.0),
-                    reflection.map_or(1.0, |(_, exposure, _)| exposure),
+                    reflection
+                        .as_ref()
+                        .map_or(1.0, |(_, exposure, _)| *exposure),
                     hydrology_height,
                     0.0,
                 ],

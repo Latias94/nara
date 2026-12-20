@@ -2654,14 +2654,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_editor_core"
+name = "nara_editor_animation"
 version = "0.1.0"
 dependencies = [
  "dopesheet",
  "nara_animation",
  "nara_asset",
  "nara_core",
+ "nara_render_data",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_editor_core"
+version = "0.1.0"
+dependencies = [
+ "nara_animation",
+ "nara_asset",
+ "nara_core",
  "nara_dev_protocol",
+ "nara_editor_animation",
  "nara_manifest",
  "nara_project",
  "nara_reflect",

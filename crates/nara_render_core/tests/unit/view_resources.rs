@@ -109,3 +109,54 @@ fn residency_checks_exact_ranges_variants_tokens_and_submission_age() {
     groups.get(key, &[GpuAllocationId::UNTRACKED], || 0);
     assert!(groups.is_empty());
 }
+
+#[test]
+fn begin_retaining_preserves_skipped_target_until_retention_ends() {
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let id = RenderViewId::try_acquire().unwrap();
+    let extent = Extent2d::new(4, 4).unwrap();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id,
+        camera_entity: nara_ecs::Entity::PLACEHOLDER,
+        target: RenderTarget::Image(image),
+        order: 0,
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        mapping: ViewMapping3d::new(nara_core::Mat4::IDENTITY)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(nara_core::Color::BLACK),
+    });
+    let packet = build_image_render_frame_packet(
+        source,
+        0,
+        &views,
+        RenderImagePacket::new(image, extent).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut map = ViewResourceMap::default();
+    let target = ViewTarget::Output.of(&packet);
+    let key = (target, id);
+    map.prepare(key, packet.presentation_stamp(), |_| false, || 77);
+    map.finish_target(ViewTarget::Output, &packet, true);
+    assert_eq!(map[&key], 77);
+
+    // Complete extraction omitting the target preserves its cached entry while retained.
+    map.begin_retaining(
+        ViewTarget::Output,
+        &[],
+        true,
+        |_| true,
+        |candidate| candidate == target,
+    );
+    map.finish_retirements(true);
+    assert_eq!(map[&key], 77);
+
+    // Once retention is released, the next complete extraction retires the entry cleanly.
+    map.begin_retaining(ViewTarget::Output, &[], true, |_| true, |_| false);
+    map.finish_retirements(true);
+    assert!(map.is_empty());
+}

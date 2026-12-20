@@ -70,13 +70,23 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         complete: bool,
     ) {
         if let Some(gpu) = &mut self.gpu {
-            gpu.views
-                .begin(ViewTarget::Temporal, frames, complete, |v| {
+            let retained = |target| {
+                world
+                    .get_resource::<nara_render_core::RenderImageTargets>()
+                    .is_some_and(|targets| targets.is_retained_target(target))
+            };
+            gpu.views.begin_retaining(
+                ViewTarget::Temporal,
+                frames,
+                complete,
+                |v| {
                     v.light.begin_frame();
                     v.integrate.begin_frame();
                     v.apply.begin_frame();
                     v.world == world.id() && world.get_entity(v.camera).is_ok()
-                });
+                },
+                retained,
+            );
         }
     }
     fn finish_frame_extraction(&mut self, submitted: bool) {

@@ -631,8 +631,17 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         if self.world.replace(world.id()) != Some(world.id()) {
             self.history = ViewHistory::default();
         }
-        self.history
-            .stage_retirements(|camera| world.get_entity(camera).is_ok(), frames, complete);
+        let retained = |target| {
+            world
+                .get_resource::<nara_render_core::RenderImageTargets>()
+                .is_some_and(|targets| targets.is_retained_target(target))
+        };
+        self.history.stage_retirements_retaining(
+            |camera| world.get_entity(camera).is_ok(),
+            frames,
+            complete,
+            retained,
+        );
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {

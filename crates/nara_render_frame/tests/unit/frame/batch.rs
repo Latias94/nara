@@ -182,3 +182,42 @@ fn rejects_cycles_and_undeclared_image_dependencies() {
         })
     );
 }
+
+#[test]
+fn retained_image_targets_skip_empty_packets_until_released() {
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let extent = Extent2d::new(16, 16).unwrap();
+    let primary = RenderImage2d::allocate_handle().unwrap();
+    let reflection = RenderImage2d::allocate_handle().unwrap();
+    let primary_packet = RenderImagePacket::new(primary, extent).unwrap();
+    let reflection_packet = RenderImagePacket::new(reflection, extent).unwrap();
+
+    let mut targets = RenderImageTargets::default();
+    targets.insert(primary_packet);
+    targets.insert(reflection_packet);
+    targets.retain_target(reflection);
+    assert!(targets.is_retained_target(RenderTarget::Image(reflection)));
+    assert!(!targets.is_retained_target(RenderTarget::Image(primary)));
+
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(source, 1, &views);
+    builder.add_image_targets(&targets);
+    let frame = builder.build().unwrap();
+    assert_eq!(frame.packets().len(), 1);
+    assert_eq!(
+        frame.packets()[0].target(),
+        RenderFrameTarget::Image(primary_packet)
+    );
+
+    targets.release_retained_target(reflection);
+    assert!(!targets.is_retained_target(RenderTarget::Image(reflection)));
+    let mut builder = RenderFrameBuilder::new(source, 2, &views);
+    builder.add_image_targets(&targets);
+    let frame = builder.build().unwrap();
+    assert_eq!(frame.packets().len(), 2);
+
+    targets.retain_target(reflection);
+    assert!(targets.is_retained_target(RenderTarget::Image(reflection)));
+    targets.remove(reflection);
+    assert!(!targets.is_retained_target(RenderTarget::Image(reflection)));
+}

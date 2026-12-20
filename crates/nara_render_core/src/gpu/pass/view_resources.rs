@@ -119,13 +119,28 @@ impl<T> ViewResourceMap<(RenderTarget, RenderViewId), T> {
         scope: ViewTarget,
         frames: &[&RenderFramePacket],
         complete: bool,
+        alive: impl FnMut(&mut T) -> bool,
+    ) {
+        self.begin_retaining(scope, frames, complete, alive, |_| false);
+    }
+
+    /// Like [`Self::begin`], while preserving cached resources for cadence-retained destinations.
+    pub fn begin_retaining(
+        &mut self,
+        scope: ViewTarget,
+        frames: &[&RenderFramePacket],
+        complete: bool,
         mut alive: impl FnMut(&mut T) -> bool,
+        mut retained_target: impl FnMut(RenderTarget) -> bool,
     ) {
         self.abort();
         self.retired
             .extend(self.live.iter_mut().filter_map(|(&key, value)| {
-                (!alive(value) || complete && !frames.iter().any(|f| scope.of(f) == key.0))
-                    .then_some(key)
+                (!alive(value)
+                    || (complete
+                        && !retained_target(key.0)
+                        && !frames.iter().any(|f| scope.of(f) == key.0)))
+                .then_some(key)
             }));
     }
     /// Settles this recording and returns whether it can publish view resources.

@@ -354,24 +354,30 @@ impl RenderViewPass for Gpu3dPass {
             feature.inspect_demand(world, frames);
         }
         self.mesh_presentation.set_enabled(world);
+        let retained = |target| {
+            world
+                .get_resource::<nara_render_core::RenderImageTargets>()
+                .is_some_and(|targets| targets.is_retained_target(target))
+        };
         let alive = |camera| world.get::<crate::Camera3d>(camera).is_some();
         self.view_jitters
             .lock()
-            .stage_retirements(alive, frames, complete);
+            .stage_retirements_retaining(alive, frames, complete, retained);
         self.motion
             .history
-            .stage_retirements(alive, frames, complete);
+            .stage_retirements_retaining(alive, frames, complete, retained);
         // Manual views have no camera identity. ECS identities survive camera removal.
         use nara_render_core::view::CameraViewIdentity;
         type Identity = CameraViewIdentity<crate::Camera3d>;
         let manual = |e| world.entities().contains(e) && world.get::<Identity>(e).is_none();
         self.csm
-            .stage_retirements(|e| alive(e) || manual(e), frames, complete);
+            .stage_retirements_retaining(|e| alive(e) || manual(e), frames, complete, retained);
         self.driven.config = world
             .get_resource::<GpuDrivenConfig>()
             .copied()
             .unwrap_or_default();
-        self.driven.stage_retirements(frames, complete);
+        self.driven
+            .stage_retirements_retaining(frames, complete, retained);
         self.lod_views.capture(world, frames, complete);
         self.lightmap_views.get_mut().clear();
         let has_views = !self.lod_views.is_empty();
