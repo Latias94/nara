@@ -246,15 +246,23 @@ fn external_levels_replay_the_same_fixed_inputs_across_both_sectors() -> GameRes
     for (key, expected) in [
         (
             "clear_ms",
-            recorded.each_ref().map(|c| c.elapsed.as_millis().to_string()),
+            recorded
+                .each_ref()
+                .map(|c| c.elapsed.as_millis().to_string()),
         ),
         (
             "fixed_ticks",
             [first.len().to_string(), second.len().to_string()],
         ),
         ("cells", [CELL_COUNT.to_string(), CELL_COUNT.to_string()]),
-        ("shields", recorded.each_ref().map(|c| c.shields.to_string())),
-        ("trajectory", recorded.each_ref().map(|c| c.trajectory.clone())),
+        (
+            "shields",
+            recorded.each_ref().map(|c| c.shields.to_string()),
+        ),
+        (
+            "trajectory",
+            recorded.each_ref().map(|c| c.trajectory.clone()),
+        ),
     ] {
         let field = fields.next().ok_or("missing proof field")?;
         assert_eq!(field, format!("{key}={}", expected.join(",")));

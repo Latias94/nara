@@ -77,6 +77,8 @@ impl Gi3dViewStatus {
 
 pub(crate) struct DdgiHistoryBudget(pub(crate) bool);
 
+pub(crate) struct DdgiProbeState(pub(crate) bool);
+
 #[derive(Default)]
 pub(super) struct GiDiagnostics {
     pub(super) pending: HashMap<RenderViewId, Gi3dViewStatus>,

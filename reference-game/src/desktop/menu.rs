@@ -510,7 +510,9 @@ fn play_menu_sound(world: &mut World, confirm: bool) {
 mod tests {
     use std::time::Duration;
 
-    use nara::app::{FrameIntent, FrameIntentSet, RuntimeInstance, RuntimeState, RuntimeTimeSettings};
+    use nara::app::{
+        FrameIntent, FrameIntentSet, RuntimeInstance, RuntimeState, RuntimeTimeSettings,
+    };
     use nara::asset::AssetPlugin;
     use nara::audio::{AudioBusMeter, AudioPlugin, PlaybackState};
     use nara::ecs::schedule::IntoScheduleConfigs;

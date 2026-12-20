@@ -382,6 +382,10 @@ fn sync_courier_and_occupancy(
     }
 }
 
+#[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
+type OffMeshCrossingRestore =
+    Arc<dyn Fn(&mut NavAgent3d, &NavMesh3dQuery) -> Result<Vec3, NavQueryError> + Send + Sync>;
+
 /// Type-erased wrapper preserving the exact `OffMeshLinkSnapshot<Vec3, DVec3>` returned by
 /// `NavAgent3d::off_mesh_link_snapshot()` without requiring a direct `glam` dependency.
 #[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
@@ -391,9 +395,7 @@ struct CapturedCrossing {
     position_xyz: [f64; 3],
     velocity: Vec3,
     after_exit: f64,
-    restore: Arc<
-        dyn Fn(&mut NavAgent3d, &NavMesh3dQuery) -> Result<Vec3, NavQueryError> + Send + Sync,
-    >,
+    restore: OffMeshCrossingRestore,
 }
 
 #[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
@@ -420,7 +422,11 @@ impl CapturedCrossing {
         })
     }
 
-    fn resume_on(&self, agent: &mut NavAgent3d, nav: &NavMesh3dQuery) -> Result<Vec3, NavQueryError> {
+    fn resume_on(
+        &self,
+        agent: &mut NavAgent3d,
+        nav: &NavMesh3dQuery,
+    ) -> Result<Vec3, NavQueryError> {
         (self.restore)(agent, nav)
     }
 }
@@ -502,7 +508,10 @@ pub(crate) fn capture_snapshot(world: &World) -> GameResult<SecurityDoorSnapshot
 /// Restores a previously captured [`SecurityDoorSnapshot`] into a fresh world, rebinding the
 /// doorway off-mesh link and any committed mid-crossing traversal to the new query's link IDs.
 #[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
-pub(crate) fn restore_snapshot(world: &mut World, snapshot: &SecurityDoorSnapshot) -> GameResult<()> {
+pub(crate) fn restore_snapshot(
+    world: &mut World,
+    snapshot: &SecurityDoorSnapshot,
+) -> GameResult<()> {
     let (link_id, gate_entity, courier_entity) = {
         let interlock = world
             .get_resource::<SecurityDoorInterlock>()
@@ -716,9 +725,7 @@ mod tests {
             step(app, 1)?;
             let world = app.world();
             let interlock = world.resource::<SecurityDoorInterlock>();
-            let agent = world
-                .get::<NavAgent3d>(interlock.courier_entity())
-                .unwrap();
+            let agent = world.get::<NavAgent3d>(interlock.courier_entity()).unwrap();
             if let Some(active) = agent.active_off_mesh_link()
                 && active.progress >= 0.25
                 && active.progress <= 0.70
@@ -785,12 +792,15 @@ mod tests {
     }
 
     #[test]
-    fn closed_door_blocks_route_and_raycast_then_opening_replans_to_far_objective()
-    -> GameResult<()> {
+    fn closed_door_blocks_route_and_raycast_then_opening_replans_to_far_objective() -> GameResult<()>
+    {
         let mut app = doorway_app()?;
         step(&mut app, 10)?;
 
-        let gate = app.world().resource::<SecurityDoorInterlock>().gate_entity();
+        let gate = app
+            .world()
+            .resource::<SecurityDoorInterlock>()
+            .gate_entity();
         {
             let world = app.world();
             let interlock = world.resource::<SecurityDoorInterlock>();
@@ -831,8 +841,15 @@ mod tests {
                 break;
             }
         }
-        assert!(delivered, "courier did not cross open door to far objective");
-        assert!(!app.world().resource::<SecurityDoorInterlock>().target_closed());
+        assert!(
+            delivered,
+            "courier did not cross open door to far objective"
+        );
+        assert!(
+            !app.world()
+                .resource::<SecurityDoorInterlock>()
+                .target_closed()
+        );
         assert_eq!(
             app.world().resource::<SecurityDoorInterlock>().policy(),
             OffMeshLinkPolicy::Open
@@ -862,7 +879,10 @@ mod tests {
         let mut app = doorway_app()?;
         advance_until_mid_crossing(&mut app)?;
 
-        let gate = app.world().resource::<SecurityDoorInterlock>().gate_entity();
+        let gate = app
+            .world()
+            .resource::<SecurityDoorInterlock>()
+            .gate_entity();
         app.world_mut()?
             .resource_mut::<SecurityDoorInterlock>()
             .request_close();
@@ -902,8 +922,14 @@ mod tests {
                 break;
             }
         }
-        assert!(observed_drain_hold, "never observed DrainOnly hold while occupied");
-        assert!(observed_closed, "door never closed after occupancy reached zero");
+        assert!(
+            observed_drain_hold,
+            "never observed DrainOnly hold while occupied"
+        );
+        assert!(
+            observed_closed,
+            "door never closed after occupancy reached zero"
+        );
         assert_eq!(cast_doorway_centerline_ray(&app)?, Some(gate));
 
         // Finish walking to the far objective even after the door sealed behind the courier.
@@ -912,9 +938,7 @@ mod tests {
             let world = app.world();
             let courier = world
                 .get::<VaultCourierDrone>(
-                    world
-                        .resource::<SecurityDoorInterlock>()
-                        .courier_entity(),
+                    world.resource::<SecurityDoorInterlock>().courier_entity(),
                 )
                 .unwrap();
             if courier.mission == CourierMission::Delivered {

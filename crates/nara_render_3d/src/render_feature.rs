@@ -447,6 +447,12 @@ impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
         self.insert(crate::gpu::gi_status::DdgiHistoryBudget(probes_available));
     }
 
+    /// Reports whether diffuse GI probes are actively updating/resolving for this view
+    /// (distinct from debug/low-tier indoor fallback fills writing `SCREEN_INDIRECT`).
+    pub fn report_ddgi_active(&mut self, probes_active: bool) {
+        self.insert(crate::gpu::gi_status::DdgiProbeState(probes_active));
+    }
+
     /// Pick the narrowest matching camera layer set deterministically for shared simulation.
     pub fn simulation_field<T: Copy + 'static>(
         &self,

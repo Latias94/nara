@@ -460,7 +460,13 @@ impl Gpu3dPass {
             }
             if let Some(status) = self.gi.pending.get_mut(&view.id) {
                 status.contact_shadows_active = pass.has_write(Render3dShared::CONTACT_SHADOWS);
-                status.diffuse_probes_active = pass.has_write(Render3dShared::SCREEN_INDIRECT);
+                status.diffuse_probes_active = shared_plan
+                    .metadata
+                    .get::<super::gi_status::DdgiProbeState>()
+                    .map_or_else(
+                        || pass.has_write(Render3dShared::SCREEN_INDIRECT),
+                        |state| state.0,
+                    );
                 if let Some(budget) = shared_plan
                     .metadata
                     .get::<super::gi_status::DdgiHistoryBudget>()

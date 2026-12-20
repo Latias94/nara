@@ -745,7 +745,10 @@ fn cooked_vault_navmesh_severs_closed_doorway_and_interlocks_courier_crossing() 
     let project = copy_project()?;
     let source = cook_archive(project.path())?;
     let mut live = room_app(&source)?;
-    let gate = live.world().resource::<SecurityDoorInterlock>().gate_entity();
+    let gate = live
+        .world()
+        .resource::<SecurityDoorInterlock>()
+        .gate_entity();
 
     let cast_doorway = |app: &App| -> GameResult<Option<Entity>> {
         let world = app.world();
@@ -911,7 +914,10 @@ fn cooked_vault_navmesh_severs_closed_doorway_and_interlocks_courier_crossing() 
         }
     }
 
-    assert!(landed_tick.is_some(), "courier never landed on the far chamber");
+    assert!(
+        landed_tick.is_some(),
+        "courier never landed on the far chamber"
+    );
     for app in [&live, &restored] {
         let world = app.world();
         let door = world.resource::<SecurityDoorInterlock>();
@@ -971,12 +977,19 @@ fn single_source_wall_drag_and_undo_keeps_raycast_nav_bake_and_reopen_in_sync() 
 
     let moved_geometry = VAULT_GEOMETRY.with_moved_wall(
         4,
-        Vec3::new(-1.80, VAULT_GEOMETRY.walls[4].center.y, VAULT_GEOMETRY.walls[4].center.z),
+        Vec3::new(
+            -1.80,
+            VAULT_GEOMETRY.walls[4].center.y,
+            VAULT_GEOMETRY.walls[4].center.z,
+        ),
     );
     fs::write(&recipe_path, moved_geometry.to_nav_recipe_ron(&[ROOM]))?;
     let moved_recipe_source = editor_play::mount_snapshot(root, &scene_path, None)?;
-    let moved_recipe_nav =
-        product(&moved_recipe_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
+    let moved_recipe_nav = product(
+        &moved_recipe_source,
+        drone::VAULT_NAV,
+        NpakEntryKind::NavMesh3d,
+    )?;
     assert_ne!(
         moved_recipe_nav, baseline_nav,
         "moving a static vault wall in VaultLevelGeometry must invalidate the baked navmesh"

@@ -326,7 +326,8 @@ const fn cuboid(half_extents: Vec3) -> Collider3d {
 }
 
 fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: Entity) -> Actors {
-    let _ = crate::level_geometry::VaultLevelGeometry::canonical().spawn_physics(world, SOLID_GROUPS);
+    let _ =
+        crate::level_geometry::VaultLevelGeometry::canonical().spawn_physics(world, SOLID_GROUPS);
 
     let player = world
         .spawn((

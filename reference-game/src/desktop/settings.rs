@@ -1,12 +1,5 @@
 use std::sync::Arc;
 
-#[cfg(feature = "desktop")]
-use nara::{
-    camera_rig::{CameraShake2d, CameraShake2dState},
-    ecs::bevy_ecs::query::With,
-    prelude::{Entity, RealTime},
-    render_wgpu::BloomSettings,
-};
 use nara::{
     audio::AudioBusId,
     ecs::bevy_ecs::{error::Result as SystemResult, message::Messages},
@@ -14,6 +7,13 @@ use nara::{
     prelude::{ActionMaps, AudioMixer, GamepadRumble, Resource, World},
     save::prelude::*,
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
+};
+#[cfg(feature = "desktop")]
+use nara::{
+    camera_rig::{CameraShake2d, CameraShake2dState},
+    ecs::bevy_ecs::query::With,
+    prelude::{Entity, RealTime},
+    render_wgpu::BloomSettings,
 };
 
 use crate::{audio::ARRIVAL_BUS, campaign::PROJECT_ID};

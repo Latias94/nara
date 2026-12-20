@@ -299,6 +299,7 @@ impl RenderFeature3d for DiffuseProbes {
             coverage,
         );
         if !settings.probes_active() {
+            board.report_ddgi_active(false);
             return resolve(
                 gpu,
                 pipelines,

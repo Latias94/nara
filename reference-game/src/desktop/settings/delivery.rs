@@ -120,7 +120,9 @@ fn old_slots_resume_in_the_renamed_sector() -> Result<(), Box<dyn Error>> {
         .resource_mut::<Campaign>()
         .flush_save_blocking();
     assert_eq!(open()?.progress, completed);
-    resumed.finish().map_err(|_| "could not retire resumed app")?;
+    resumed
+        .finish()
+        .map_err(|_| "could not retire resumed app")?;
     Ok(())
 }
 
