@@ -23,6 +23,7 @@ impl TiledNavMesh3d {
             source_to_local: self.source_to_local,
             tiles: self.tiles.clone(),
             links: self.links.clone(),
+            motions: self.motions.clone(),
             slots: self.slots.clone(),
             coverage: self.coverage.clone(),
             dirty: self.dirty.clone(),
@@ -65,7 +66,9 @@ impl TiledNavMesh3d {
         self.filter.write_digest(digest)?;
         // Process-local IDs sort in registration order but never enter the digest.
         digest.push_u64(self.links.entries.len() as u64);
-        for link in self.links.entries.values() {
+        for (id, link) in &self.links.entries {
+            crate::rollback::write_motion(digest, self.motions.get(id), ordinal, dvec3)?;
+            digest.push_f32(link.snap)?;
             digest.push_u8(link.policy as u8);
             digest.push_bool(link.spec.bidirectional);
             digest.push_u32(link.spec.tag);

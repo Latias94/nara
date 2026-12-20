@@ -14,6 +14,7 @@ use super::{
 #[derive(Debug, Default)]
 #[cfg_attr(feature = "rollback", derive(Clone))]
 pub(super) struct OffMeshLinks {
+    pub(super) unavailable: std::collections::HashSet<OffMeshLinkId>,
     pub(super) policies: HashMap<OffMeshLinkId, crate::OffMeshLinkPolicy>,
     // Count endpoints by connected component, including closed links. A zero
     // count proves no added shortcut can be reached from that component.
@@ -54,6 +55,15 @@ impl OffMeshLinks {
         asset: &NavMesh3dAsset,
     ) -> Result<OffMeshLinkId, NavQueryError> {
         let id = OffMeshLinkId::allocate()?;
+        self.insert(id, link, asset)?;
+        Ok(id)
+    }
+    pub(super) fn insert(
+        &mut self,
+        id: OffMeshLinkId,
+        link: ResolvedLink,
+        asset: &NavMesh3dAsset,
+    ) -> Result<(), NavQueryError> {
         self.budget.insert(link.key(), link.incident_faces())?;
         let key = declaration_key(link.local_declaration(asset.source_to_local()));
         *self.presented_keys.entry(key).or_default() += 1;
@@ -61,24 +71,31 @@ impl OffMeshLinks {
             *self.endpoints.entry(asset.component(face)).or_default() += 1;
         }
         self.entries.insert(id, link);
-        self.outgoing
-            .entry(link.start.triangle)
-            .or_default()
-            .push(DirectedLink { id, reverse: false });
+        let mut add = |face, reverse| {
+            let keys = self.outgoing.entry(face).or_default();
+            let key = DirectedLink { id, reverse };
+            keys.insert(keys.partition_point(|k| *k < key), key);
+        };
+        add(link.start.triangle, false);
         if link.declaration.link.bidirectional {
-            self.outgoing
-                .entry(link.end.triangle)
-                .or_default()
-                .push(DirectedLink { id, reverse: true });
+            add(link.end.triangle, true);
         }
-        Ok(id)
+        Ok(())
     }
 
     pub(super) fn remove_link(&mut self, id: OffMeshLinkId, asset: &NavMesh3dAsset) -> bool {
-        let Some(link) = self.entries.remove(&id) else {
-            return false;
-        };
         self.policies.remove(&id);
+        self.unavailable.remove(&id);
+        self.unindex(id, asset).is_some()
+    }
+
+    // Moving a link only replaces spatial indices. Admission state belongs to the handle.
+    pub(super) fn unindex(
+        &mut self,
+        id: OffMeshLinkId,
+        asset: &NavMesh3dAsset,
+    ) -> Option<ResolvedLink> {
+        let link = self.entries.remove(&id)?;
         self.budget.remove(link.key(), link.incident_faces());
         let key = declaration_key(link.local_declaration(asset.source_to_local()));
         if let std::collections::hash_map::Entry::Occupied(mut count) =
@@ -106,7 +123,7 @@ impl OffMeshLinks {
                 }
             }
         }
-        true
+        Some(link)
     }
 
     pub(super) fn link(&self, id: OffMeshLinkId) -> Option<OffMeshLink3d> {
@@ -134,7 +151,9 @@ impl OffMeshLinks {
             .into_iter()
             .flatten()
             .copied()
-            .filter(|key| !self.policies.contains_key(&key.id))
+            .filter(|key| {
+                !self.policies.contains_key(&key.id) && !self.unavailable.contains(&key.id)
+            })
     }
 }
 

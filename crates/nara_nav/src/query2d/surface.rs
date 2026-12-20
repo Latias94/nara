@@ -128,8 +128,7 @@ impl Triangle {
     pub(super) fn new(asset: &NavMesh2dAsset, id: u32) -> Self {
         Self {
             id,
-            points: asset.triangles()[id as usize]
-                .map(|index| asset.vertices()[index as usize].as_dvec2()),
+            points: asset.triangles()[id as usize].map(|index| asset.vertex(index)),
         }
     }
 
@@ -244,8 +243,8 @@ impl PointDistance for Triangle {
 }
 
 // A waypoint published as Vec2 can round just outside its incident triangle.
-fn publish_tolerance(point: Vec2) -> f32 {
-    point.abs().max_element().max(f32::MIN_POSITIVE) * f32::EPSILON
+fn publish_tolerance(point: DVec2) -> DVec2 {
+    point.abs().max(DVec2::splat(f64::from(f32::MIN_POSITIVE))) * f64::from(f32::EPSILON)
 }
 
 impl NavMesh2dQuery {
@@ -316,14 +315,21 @@ pub(super) fn published_projection(
     point: DVec2,
     filter: &NavQueryFilter,
 ) -> Option<Projection> {
-    let tolerance = publish_tolerance(point.as_vec2());
-    let triangle = mesh.surface_index().nearest(point, tolerance, |id| {
-        walkable(mesh, id, filter).then_some(true)
-    })?;
-    Some(Projection {
-        position: triangle.closest(point),
-        triangle: triangle.id,
-    })
+    let tolerance = publish_tolerance(point);
+    let triangle = mesh
+        .surface_index()
+        .nearest(point, tolerance.length() as f32, |id| {
+            walkable(mesh, id, filter).then_some(true)
+        })?;
+    let position = triangle.closest(point);
+    (position - point)
+        .abs()
+        .cmple(tolerance)
+        .all()
+        .then_some(Projection {
+            position,
+            triangle: triangle.id,
+        })
 }
 
 pub(super) fn segment_is_open(
@@ -339,7 +345,13 @@ pub(super) fn segment_is_open(
         // At grazing angles the ray can exit far from an endpoint that only rounded
         // one ULP outside the last reachable triangle. Measure against the face.
         let closest = Triangle::new(mesh, hit.triangle).closest(end);
-        closest.distance(end) <= f64::from(publish_tolerance(end.as_vec2()))
+        let Some(projected) = published_projection(mesh, end, filter) else {
+            return false;
+        };
+        projected.position != end
+            && mesh.component_id(projected.triangle) == mesh.component_id(hit.triangle)
+            && (closest - end).abs().cmple(publish_tolerance(end)).all()
+            && trace(mesh, start, projected.position, filter).is_none()
     })
 }
 

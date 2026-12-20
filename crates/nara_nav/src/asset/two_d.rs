@@ -39,7 +39,7 @@ pub(crate) struct ResolvedLink2d {
 }
 
 impl ResolvedLink2d {
-    fn key(&self) -> LinkKey<2> {
+    pub(crate) fn key(&self) -> LinkKey<2> {
         LinkKey::new(
             [&self.start, &self.end].map(|anchor| (anchor.faces[0], anchor.position.to_array())),
             self.declaration.bidirectional,
@@ -49,7 +49,7 @@ impl ResolvedLink2d {
         )
     }
 
-    fn incident_faces(&self) -> impl Iterator<Item = u32> + Clone {
+    pub(crate) fn incident_faces(&self) -> impl Iterator<Item = u32> + Clone {
         self.start.faces.iter().copied().chain(
             self.end
                 .faces
@@ -64,17 +64,21 @@ impl ResolvedLink2d {
 #[derive(Clone, Debug)]
 pub struct NavMesh2dAsset {
     pub(super) vertices: Arc<[Vec2]>,
+    // Runtime cuts may share a rounded Vec2 while defining distinct portals.
+    precise: Option<Arc<[DVec2]>>,
     pub(super) triangles: Arc<[[u32; 3]]>,
     pub(super) triangle_areas: Arc<[NavAreaId]>,
     pub(super) area_costs: [f32; AREA_COUNT],
     pub(super) links: Arc<[ResolvedLink2d]>,
     topology: Arc<Topology>,
     surfaces: Arc<OnceLock<SurfaceIndex>>,
+    faces: Arc<OnceLock<Vec<Arc<[u32]>>>>,
 }
 
 impl PartialEq for NavMesh2dAsset {
     fn eq(&self, other: &Self) -> bool {
         self.vertices == other.vertices
+            && self.precise == other.precise
             && self.triangles == other.triangles
             && self.triangle_areas == other.triangle_areas
             && self.area_costs == other.area_costs
@@ -110,13 +114,51 @@ impl NavMesh2dAsset {
         let topology = Arc::new(Topology::new(&triangles)?);
         Ok(Self {
             vertices: vertices.into(),
+            precise: None,
             triangle_areas: vec![NavAreaId::default(); triangles.len()].into(),
             triangles: triangles.into(),
             area_costs: DEFAULT_AREA_COSTS,
             links: Arc::default(),
             topology,
             surfaces: Arc::default(),
+            faces: Arc::default(),
         })
+    }
+
+    pub(crate) fn carved(
+        &self,
+        points: Vec<DVec2>,
+        triangles: Vec<[u32; 3]>,
+        areas: Vec<NavAreaId>,
+    ) -> Option<Self> {
+        validate_counts(points.len(), triangles.len()).ok()?;
+        // Never normalize an inverted child independently of its neighbors.
+        for face in &triangles {
+            let [a, b, c] = face.map(|i| points[i as usize]);
+            if !a.is_finite() || !b.is_finite() || !c.is_finite() || orient(a, b, c) <= 0. {
+                return None;
+            }
+        }
+        // Topology checks directed edge incidence and pairs opposite half-edges.
+        let topology = Arc::new(Topology::new(&triangles).ok()?);
+        Some(Self {
+            vertices: points.iter().map(|p| p.as_vec2()).collect(),
+            precise: Some(points.into()),
+            triangles: triangles.into(),
+            triangle_areas: areas.into(),
+            area_costs: self.area_costs,
+            links: Arc::default(),
+            topology,
+            surfaces: Arc::default(),
+            faces: Arc::default(),
+        })
+    }
+
+    pub(crate) fn vertex(&self, index: u32) -> DVec2 {
+        let i = index as usize;
+        self.precise
+            .as_ref()
+            .map_or_else(|| self.vertices[i].as_dvec2(), |points| points[i])
     }
 
     /// Validates area labels, traversal costs, and off-mesh anchors against the surface.
@@ -132,18 +174,14 @@ impl NavMesh2dAsset {
             &area_costs,
             links.len(),
         )?;
-        let vertex_faces = if links.is_empty() {
-            Vec::new()
-        } else {
-            self.vertex_faces()
-        };
+
         let mut budget = LinkBudget::default();
         self.links = links
             .into_iter()
             .enumerate()
             .map(|(index, link)| {
                 let link = self
-                    .resolve_link(link, &vertex_faces)
+                    .resolve_link(link)
                     .map_err(|err| link_error(index, err))?;
                 budget
                     .insert(link.key(), link.incident_faces())
@@ -156,20 +194,21 @@ impl NavMesh2dAsset {
         Ok(self)
     }
 
-    fn vertex_faces(&self) -> Vec<Arc<[u32]>> {
-        let mut faces = vec![Vec::new(); self.vertices.len()];
-        for (id, triangle) in self.triangles.iter().enumerate() {
-            for &vertex in triangle {
-                faces[vertex as usize].push(id as u32);
+    fn vertex_faces(&self) -> &[Arc<[u32]>] {
+        self.faces.get_or_init(|| {
+            let mut faces = vec![Vec::new(); self.vertices.len()];
+            for (id, triangle) in self.triangles.iter().enumerate() {
+                for &vertex in triangle {
+                    faces[vertex as usize].push(id as u32);
+                }
             }
-        }
-        faces.into_iter().map(Arc::from).collect()
+            faces.into_iter().map(Arc::from).collect()
+        })
     }
 
-    fn resolve_link(
+    pub(crate) fn resolve_link(
         &self,
         link: OffMeshLink2d,
-        vertex_faces: &[Arc<[u32]>],
     ) -> Result<ResolvedLink2d, NavQueryError> {
         if !NavAreaMask::ALL.contains(link.area) {
             return Err(NavQueryError::InvalidArea(link.area));
@@ -189,7 +228,7 @@ impl NavMesh2dAsset {
             let faces: Arc<[u32]> = match feature {
                 AnchorFeature::Face => Arc::from([face]),
                 AnchorFeature::Vertex(vertex) => {
-                    Arc::clone(&vertex_faces[self.triangles[face as usize][vertex] as usize])
+                    Arc::clone(&self.vertex_faces()[self.triangles[face as usize][vertex] as usize])
                 }
                 AnchorFeature::Edge(side) => self.portals(face)[side].map_or_else(
                     || Arc::from([face]),
@@ -265,7 +304,7 @@ impl NavMesh2dAsset {
         &self.topology.opposite[triangle as usize]
     }
 
-    pub(crate) fn edge(&self, id: usize) -> [Vec2; 2] {
-        directed_edge(self.triangles[id / 3], id % 3).map(|index| self.vertices[index as usize])
+    pub(crate) fn edge(&self, id: usize) -> [DVec2; 2] {
+        directed_edge(self.triangles[id / 3], id % 3).map(|index| self.vertex(index))
     }
 }

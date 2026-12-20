@@ -135,7 +135,7 @@ pub(crate) struct Scratch {
 
 pub(crate) fn update(
     (time, (repath, mut latch)): (Res<FixedTime>, crate::repath::RepathInputs<'_>),
-    nav: Res<NavMesh2dQuery>,
+    mut nav: ResMut<NavMesh2dQuery>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent2d), With<Transform2d>>,
     obstacles: Query<(Entity, &NavObstacle2d), With<Transform2d>>,
@@ -188,12 +188,15 @@ pub(crate) fn update(
     };
     {
         let poses = transforms.p0();
-        for (entity, obstacle) in &obstacles {
-            let radius = nonnegative(obstacle.radius);
-            if !obstacle.enabled || radius == 0.0 {
-                continue;
-            }
-            if let Some(pose) = cache.resolve(entity, &poses) {
+        let mut rings = Vec::new();
+        let mut ordered_obstacles: Vec<_> = obstacles.iter().collect();
+        ordered_obstacles.sort_unstable_by_key(|(entity, _)| order(*entity));
+        for (entity, obstacle) in ordered_obstacles {
+            if let Some(pose) = cache.resolve(entity, &poses)
+                && let Some(radius) = obstacle.world_shape(pose.affine, &mut rings)
+                && obstacle.avoid
+            {
+                let radius = f64::from(radius);
                 let position = pose.affine.translation;
                 current.insert(entity, position);
                 if !active {
@@ -209,6 +212,21 @@ pub(crate) fn update(
                     intent: None,
                 });
             }
+        }
+        let carved = nav.bypass_change_detection().set_carves(rings);
+        let moved = nav
+            .bypass_change_detection()
+            .update_link_anchors(|entity, offset| {
+                poses.get(entity).ok()?.0?;
+                Some(
+                    cache
+                        .resolve(entity, &poses)?
+                        .affine
+                        .transform_point2(offset),
+                )
+            });
+        if carved || moved {
+            nav.set_changed();
         }
         budget.history.retain(|&entity, _| {
             agents

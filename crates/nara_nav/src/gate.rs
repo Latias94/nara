@@ -1,4 +1,6 @@
-use crate::{NavMesh3dQuery, OffMeshLinkId, OffMeshLinkPolicy};
+#[cfg(feature = "3d")]
+use crate::NavMesh3dQuery;
+use crate::{OffMeshLinkId, OffMeshLinkPolicy};
 
 /// Policy change on the controller, independent of whether a query is attached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +110,7 @@ impl OffMeshLinkController3d {
     }
 
     /// Returns true only when an existing link changed policy.
+    #[cfg(feature = "3d")]
     pub fn sync_query(&self, query: &mut NavMesh3dQuery) -> bool {
         query
             .off_mesh_link_policy(self.link)
@@ -115,13 +118,23 @@ impl OffMeshLinkController3d {
             && query.set_off_mesh_link_policy(self.link, self.policy)
     }
 
+    #[cfg(feature = "2d")]
+    pub fn sync_query_2d(&self, query: &mut crate::NavMesh2dQuery) -> bool {
+        query
+            .off_mesh_link_policy(self.link)
+            .is_some_and(|old| old != self.policy)
+            && query.set_off_mesh_link_policy(self.link, self.policy)
+    }
+
     /// Apply this gate to the matching tiled handle, reporting actual transitions.
+    #[cfg(feature = "3d")]
     pub fn sync_tiled(&self, grid: &mut crate::TiledNavMesh3d) -> bool {
         grid.off_mesh_link_policy(self.link)
             .is_some_and(|current| current != self.policy)
             && grid.set_off_mesh_link_policy(self.link, self.policy)
     }
 
+    #[cfg(feature = "3d")]
     pub fn step_and_sync(
         &mut self,
         query: &mut NavMesh3dQuery,
@@ -169,6 +182,37 @@ mod tests {
         gate.set_progress(0.0);
         gate.hold_while_draining = false;
         assert_eq!(gate.step(1.0, 1).current, Closed);
+        #[cfg(feature = "3d")]
         assert!(!gate.sync_query(&mut NavMesh3dQuery::default()));
+    }
+
+    #[cfg(feature = "2d")]
+    #[test]
+    fn gate_syncs_xy_without_a_3d_backend() {
+        use crate::prelude::*;
+        use nara_core::Vec2;
+        let mesh =
+            NavMesh2dAsset::new(vec![Vec2::ZERO, Vec2::X, Vec2::Y], vec![[0, 1, 2]]).unwrap();
+        let mut nav = NavMesh2dQuery::new(std::sync::Arc::new(mesh)).unwrap();
+        let id = nav
+            .add_off_mesh_link(OffMeshLink2d {
+                start: Vec2::X,
+                end: Vec2::Y,
+                area: NavAreaId(0),
+                bidirectional: false,
+                cost_multiplier: 1.,
+                max_snap_distance: 0.,
+                tag: 42,
+            })
+            .unwrap();
+        let mut gate = OffMeshLinkController3d::new(id);
+        gate.target_closed = true;
+        gate.step(1., 1);
+        assert!(gate.sync_query_2d(&mut nav));
+        assert_eq!(nav.off_mesh_link_policy(id), Some(DrainOnly));
+        assert!(!gate.sync_query_2d(&mut nav));
+        gate.step(1., 0);
+        assert!(gate.sync_query_2d(&mut nav));
+        assert_eq!(nav.off_mesh_link_policy(id), Some(Closed));
     }
 }

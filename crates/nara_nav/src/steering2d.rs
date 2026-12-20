@@ -21,36 +21,8 @@ pub(crate) use simulation::update;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub struct Nav2dUpdateSet;
 
-/// An avoidance disc centered on the entity's world-space XY position.
-#[derive(Clone, Copy, Debug, PartialEq, Component)]
-#[require(Transform2d)]
-pub struct NavObstacle2d {
-    pub radius: f32,
-    pub enabled: bool,
-}
-
-impl Default for NavObstacle2d {
-    fn default() -> Self {
-        Self {
-            radius: 12.0,
-            enabled: true,
-        }
-    }
-}
-
-impl NavObstacle2d {
-    #[must_use]
-    pub const fn with_radius(mut self, radius: f32) -> Self {
-        self.radius = radius;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-}
+mod obstacle;
+pub use obstacle::{NavObstacle2d, NavObstacleShape2d, NavPolygon2d};
 
 /// A manual waypoint cursor or an autonomous world-space XY agent.
 /// Length defaults are sized for games using one scene unit per pixel.
@@ -93,10 +65,13 @@ pub struct NavAgent2d {
 #[cfg_attr(feature = "rollback", derive(PartialEq))]
 struct Plan {
     generation: Arc<()>,
+    publication: Arc<()>,
+    carve_revision: Arc<()>,
     filter_revision: Arc<()>,
     effective_mask: NavAreaMask,
     policy: RepathPolicy,
     waiting_for_surface: bool,
+    blocked_direct: Option<Vec2>,
 }
 
 #[derive(Clone, Copy)]
@@ -308,13 +283,31 @@ impl NavAgent2d {
         }
         let mut position = self.precise_position(position);
         let mut budget = f64::from(distance);
-        while let Some(&waypoint) = self.remaining().first() {
+        let mut check_ground = true;
+        loop {
+            if check_ground
+                && let (Some(nav), Some(path)) = (query, &self.path)
+                && self.resumed.is_none()
+                && self.committed_progress.is_none()
+                && path.carve_changed(nav)
+            {
+                self.invalidated = !nav.remaining_is_open(path, self.next, position, nav.filter());
+                if self.invalidated {
+                    break;
+                }
+            }
+            if self.controller_owns_pose() && query.is_none() {
+                break;
+            }
             if let Some(query) = query
-                && !self.permits_link_step(query)
+                && (!self.permits_link_step(query) || self.begin_traversal(query))
             {
                 break;
             }
-            let offset = waypoint.as_dvec2() - position;
+            let Some(waypoint) = self.next_waypoint() else {
+                break;
+            };
+            let offset = waypoint - position;
             let distance = offset.length();
             if distance > budget {
                 if budget > 0. {
@@ -327,9 +320,11 @@ impl NavAgent2d {
             if self.next == 0 {
                 self.retreat = None;
             }
-            position = waypoint.as_dvec2();
-            if self.resumed.is_some() {
-                self.reset_route();
+            check_ground = self.link_entry().is_some();
+            position = waypoint;
+            if let Some(span) = &self.resumed
+                && !self.finish_crossing(span.end)
+            {
                 break;
             }
             self.committed_progress = None;
@@ -393,10 +388,21 @@ impl NavAgent2d {
         self.invalidated = false;
     }
 
+    fn next_waypoint(&self) -> Option<DVec2> {
+        if let Some(span) = &self.resumed {
+            return Some(span.end);
+        }
+        self.path.as_ref()?.waypoint(self.next)
+    }
+
     fn link_segment(&self) -> Option<(DVec2, DVec2)> {
+        if let Some(span) = &self.resumed {
+            return Some((span.start, span.end));
+        }
+        let path = self.path.as_ref()?;
         Some((
-            self.link_entry()?.as_dvec2(),
-            self.remaining().first()?.as_dvec2(),
+            path.waypoint(path.active_link(self.next)?.start_index)?,
+            path.waypoint(self.next)?,
         ))
     }
 
@@ -421,8 +427,7 @@ impl NavAgent2d {
         if self.retreat.is_some_and(|r| r.anchor == position.as_vec2()) {
             self.retreat = None;
         }
-        while let Some(&target) = self.remaining().first() {
-            let target = target.as_dvec2();
+        while let Some(target) = self.next_waypoint() {
             let reached =
                 if self.remaining().len() == 1 && self.next != 0 && self.link_entry().is_none() {
                     target.distance(position) <= nonnegative(self.arrival_distance)
@@ -435,8 +440,9 @@ impl NavAgent2d {
             if self.next == 0 {
                 self.retreat = None;
             }
-            if self.resumed.is_some() {
-                self.reset_route();
+            if let Some(span) = &self.resumed
+                && !self.finish_crossing(span.end)
+            {
                 break;
             }
             self.committed_progress = None;
@@ -466,9 +472,27 @@ impl NavAgent2d {
         let filter_changed =
             plan.is_some_and(|p| !Arc::ptr_eq(&p.filter_revision, nav.filter_revision()));
         let revised = surface_changed || filter_changed;
+        let edited = plan.is_some_and(|p| !Arc::ptr_eq(&p.publication, nav.publication()));
+        let carved = plan.is_some_and(|p| !Arc::ptr_eq(&p.carve_revision, nav.carve_revision()));
         let policy = self.policy();
         let check_snap = policy.requires_snap_check(plan.map(|p| p.policy));
         let crossing = self.committed_progress.and_then(|_| self.link_entry());
+        if crossing.is_some()
+            && edited
+            && !revised
+            && !check_snap
+            && plan.is_some_and(|p| p.effective_mask == filter.area_mask)
+            && let Some(active) = self.active_off_mesh_link()
+            && nav
+                .resolve_crossing(&active, true, filter)
+                .is_some_and(|binding| binding.allowed)
+            && nav
+                .off_mesh_link_policy(active.id)
+                .is_some_and(|policy| policy.permits(true))
+        {
+            // Recheck the remainder after landing, even if a later bridge disappeared.
+            return;
+        }
         let invalid = self.path.as_ref().is_some_and(|path| {
             surface_changed
                 || !nav.remaining_links_open(path, self.next, self.committed_progress.is_some())
@@ -481,7 +505,7 @@ impl NavAgent2d {
                         || (self.next == 0
                             && self.retreat.is_none()
                             && path.points()[0].distance(position) > snap)))
-                || (plan.is_none_or(|p| p.effective_mask.0 & !filter.area_mask.0 != 0)
+                || ((carved || plan.is_none_or(|p| p.effective_mask.0 & !filter.area_mask.0 != 0))
                     && !nav.remaining_is_open(
                         path,
                         self.next,
@@ -494,13 +518,22 @@ impl NavAgent2d {
                 policy,
                 Invalidation {
                     previous: plan.map(|p| p.policy),
-                    surface_changed: revised,
+                    surface_changed: revised
+                        || (edited && (self.partial || self.path.is_none()))
+                        || (carved
+                            && self.remaining().len() > 1
+                            && plan.and_then(|p| p.blocked_direct).is_some_and(|start| {
+                                nav.raycast_outcome(start, target, filter)
+                                    == crate::NavRaycastOutcome2d::Clear
+                            })
+                            && nav.raycast_outcome(position, target, filter)
+                                == crate::NavRaycastOutcome2d::Clear),
                     invalid,
                     waiting: plan.is_some_and(|p| p.waiting_for_surface),
                 },
             )
             .is_some();
-        if replan || revised || invalid {
+        if replan || revised || edited || invalid {
             if invalid {
                 if let Some(anchor) = crossing {
                     self.retreat = Some(Retreat {
@@ -542,10 +575,19 @@ impl NavAgent2d {
             }
             self.plan = Some(Plan {
                 generation: Arc::clone(nav.generation()),
+                publication: nav.publication().clone(),
+                carve_revision: nav.carve_revision().clone(),
                 filter_revision: Arc::clone(nav.filter_revision()),
                 effective_mask: filter.area_mask,
                 policy,
                 waiting_for_surface,
+                // Compare the same direct segment on the next carve publication.
+                blocked_direct: (self.remaining().len() > 1
+                    && matches!(
+                        nav.raycast_outcome(position, target, filter),
+                        crate::NavRaycastOutcome2d::Hit(_)
+                    ))
+                .then_some(position),
             });
         } else if let Some(plan) = self.plan.as_mut() {
             plan.policy = policy;
@@ -560,15 +602,37 @@ impl NavAgent2d {
         dt: f64,
         budget: &mut RepathRequest<'_>,
     ) -> Option<Travel> {
-        if self.motion_mode == MotionMode::Velocity
+        if !self.controller_owns_pose()
+            && self.motion_mode == MotionMode::Velocity
             && (self.link_entry().is_some() || self.retreat.is_some())
         {
             self.commit_link_motion(position.as_dvec2(), true);
             self.consume_waypoints(position.as_dvec2());
         }
+        if self.committed_progress.is_some()
+            && self.path.as_ref().is_some_and(|path| !path.belongs_to(nav))
+            && let Some(target) = self.target
+            && let Some(active) = self.active_off_mesh_link()
+            && nav.off_mesh_link_policy(active.id).is_some()
+        {
+            self.retarget_route(target.as_dvec2());
+        }
         if let Some(active) = &mut self.resumed {
             let allowed = Self::bind_crossing(active, nav, filter) == Ok(true);
+            if allowed && active.kind != crate::NavTraversalKind::Linear {
+                self.invalidated = false;
+                return None;
+            }
             if !allowed {
+                if active.bound
+                    && self.target.is_none()
+                    && self.committed_progress.is_some()
+                    && active.kind != crate::NavTraversalKind::Linear
+                {
+                    // Keep the validated launch for cancellation after closure or despawn.
+                    self.invalidated = true;
+                    return None;
+                }
                 if !active.bound || self.target.is_none() {
                     self.stop();
                     self.invalidated = true;
@@ -576,7 +640,7 @@ impl NavAgent2d {
                 }
                 if self.committed_progress.is_some() {
                     self.retreat = Some(Retreat {
-                        anchor: active.link.start,
+                        anchor: active.launch.as_vec2(),
                         last_position: position,
                     });
                 }
@@ -596,7 +660,7 @@ impl NavAgent2d {
         let position = self.precise_position(position);
         if self.target.is_none() && self.resumed.is_none() {
             let path = self.path.as_ref()?;
-            if !nav.is_path_current(path)
+            if !path.belongs_to(nav)
                 || !nav.remaining_links_open(path, self.next, self.committed_progress.is_some())
                 || self.next == 0
                     && path.points()[0].as_dvec2().distance(position)
@@ -609,16 +673,20 @@ impl NavAgent2d {
             // An explicit path has no search to refresh its filter stamp. Validate the
             // remaining segments once per filter, including the first use of the path.
             if self.plan.as_ref().is_none_or(|plan| {
-                plan.effective_mask != filter.area_mask
+                !Arc::ptr_eq(&plan.publication, nav.publication())
+                    || plan.effective_mask != filter.area_mask
                     || !Arc::ptr_eq(&plan.filter_revision, nav.filter_revision())
             }) {
                 self.invalidated = !nav.remaining_is_open(path, self.next, position, filter);
                 self.plan = Some(Plan {
                     generation: Arc::clone(nav.generation()),
+                    publication: nav.publication().clone(),
+                    carve_revision: nav.carve_revision().clone(),
                     filter_revision: Arc::clone(nav.filter_revision()),
                     effective_mask: filter.area_mask,
                     policy: self.policy(),
                     waiting_for_surface: false,
+                    blocked_direct: None,
                 });
             }
             if self.invalidated {
@@ -630,7 +698,10 @@ impl NavAgent2d {
             self.invalidated = true;
             return None;
         }
-        let waypoint = self.remaining().first()?.as_dvec2();
+        if self.begin_traversal(nav) {
+            return None;
+        }
+        let waypoint = self.next_waypoint()?;
         let offset = waypoint - position;
         let distance = offset.length();
         let direction = offset / distance;

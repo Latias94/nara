@@ -18,6 +18,7 @@ use crate::{
 mod binding;
 mod corridor;
 pub(crate) mod funnel;
+mod motion;
 #[cfg(feature = "rollback")]
 mod rollback;
 mod surface;
@@ -130,6 +131,8 @@ pub struct NavPathLink3d {
     pub area: crate::NavAreaId,
     /// Index of the entry waypoint in [`NavPath3d::points`]. The exit is the next waypoint.
     pub start_index: usize,
+    pub reverse: bool,
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -147,6 +150,7 @@ pub struct NavPath3dResult {
 #[component(on_insert = crate::origin::sync_inserted_query)]
 pub struct NavMesh3dQuery {
     surface: Option<SurfaceQuery>,
+    motions: crate::traversal::Motions<DVec3>,
     binding: Option<NavBinding<NavMesh3dAsset>>,
     source_to_local: DVec3,
     filter: NavQueryFilter,
@@ -168,6 +172,7 @@ pub(crate) struct RemovalRevision {
 struct SurfaceQuery {
     asset: Arc<NavMesh3dAsset>,
     links: OffMeshLinks,
+    authored: std::collections::BTreeMap<OffMeshLinkId, LinkDeclaration>,
     generation: Arc<()>,
     areas: Vec<NavAreaId>,
     carved: Vec<bool>,
@@ -211,9 +216,13 @@ impl NavMesh3dQuery {
             entry(id).is_some_and(|link| {
                 let declaration = link.declaration.link;
                 let point = |p: DVec3| (p + self.source_to_local).as_vec3();
+                let [start, end] = self
+                    .in_transit(*id)
+                    .map(|points| points.map(DVec3::as_vec3))
+                    .unwrap_or_else(|| [point(link.start.position), point(link.end.position)]);
                 saved.matches(
-                    point(link.start.position),
-                    point(link.end.position),
+                    start,
+                    end,
                     declaration.bidirectional,
                     declaration.tag,
                     declaration.area,
@@ -228,8 +237,11 @@ impl NavMesh3dQuery {
             return None;
         }
         let point = |p: DVec3| p + self.source_to_local;
-        let mut anchors = [point(link.start.position), point(link.end.position)];
-        if anchors[0].as_vec3() != saved.start {
+        let mut anchors = self
+            .in_transit(id)
+            .unwrap_or_else(|| [point(link.start.position), point(link.end.position)]);
+        let reverse = anchors[0].as_vec3() != saved.start;
+        if reverse {
             anchors.reverse();
         }
         let allowed = filter.area_mask.contains(saved.area)
@@ -238,6 +250,7 @@ impl NavMesh3dQuery {
                 .all(|anchor| surface.walkable(anchor.triangle, filter));
         Some(crate::traversal::Binding {
             id,
+            reverse,
             anchors,
             allowed,
         })
@@ -369,11 +382,12 @@ impl NavMesh3dQuery {
 
     /// Removes both directions of a registered link and reports whether it existed.
     pub fn remove_off_mesh_link(&mut self, id: OffMeshLinkId) -> bool {
-        let removed = self
-            .surface
-            .as_mut()
-            .is_some_and(|surface| surface.links.remove_link(id, &surface.asset));
+        let removed = self.surface.as_mut().is_some_and(|surface| {
+            surface.authored.remove(&id);
+            surface.links.remove_link(id, &surface.asset)
+        });
         if removed {
+            self.motions.remove(&id);
             // Deleting an edge cannot improve another route. Check only remaining handles.
             self.removal_ancestors
                 .push(std::mem::take(&mut self.removal_revision.token));
@@ -501,7 +515,7 @@ impl NavMesh3dQuery {
             .project(goal, max_snap_distance, preference)
             .filter(|goal| surface.walkable(goal.triangle, filter));
         let corridor = surface.corridor(start, snapped_goal, goal, filter, allow_partial)?;
-        Some(surface.make_path(start, corridor))
+        Some(surface.make_path(start, corridor, &self.motions))
     }
 
     pub(crate) fn revision(&self) -> &Arc<()> {
@@ -554,7 +568,7 @@ impl NavMesh3dQuery {
                 && path
                     .links
                     .iter()
-                    .all(|link| surface.links.link(link.id).is_some())
+                    .all(|link| self.off_mesh_link_revision(link.id) == Some(link.revision))
         })
     }
 
@@ -575,19 +589,21 @@ impl NavMesh3dQuery {
             .iter()
             .filter(|link| link.start_index + 1 >= next)
             .all(|marker| {
-                self.surface
-                    .as_ref()
-                    .filter(|surface| {
-                        // Defer restrictions on later spans until the current landing.
-                        (active && marker.start_index + 1 > next)
-                            || surface
-                                .links
-                                .policies
-                                .get(&marker.id)
-                                .is_none_or(|policy| policy.permits(active))
-                    })
-                    .and_then(|surface| surface.links.link(marker.id))
-                    .is_some_and(|link| filter.area_mask.contains(link.area))
+                self.off_mesh_link_revision(marker.id) == Some(marker.revision)
+                    && self
+                        .surface
+                        .as_ref()
+                        .filter(|surface| {
+                            // Defer restrictions on later spans until the current landing.
+                            (active && marker.start_index + 1 > next)
+                                || surface
+                                    .links
+                                    .policies
+                                    .get(&marker.id)
+                                    .is_none_or(|policy| policy.permits(active))
+                        })
+                        .and_then(|surface| surface.links.link(marker.id))
+                        .is_some_and(|link| filter.area_mask.contains(link.area))
             })
     }
 
@@ -652,8 +668,10 @@ impl SurfaceQuery {
 
     fn new(asset: Arc<NavMesh3dAsset>) -> Result<Self, NavQueryError> {
         let mut links = OffMeshLinks::default();
+        let mut authored = std::collections::BTreeMap::new();
         for &link in asset.resolved_links() {
-            links.add_link(link, &asset)?;
+            let id = links.add_link(link, &asset)?;
+            authored.insert(id, link.declaration);
         }
         Ok(Self {
             areas: asset.triangle_areas().to_vec(),
@@ -661,6 +679,7 @@ impl SurfaceQuery {
             carves: Vec::new(),
             generation: Arc::new(()),
             asset,
+            authored,
             links,
         })
     }
@@ -677,7 +696,12 @@ impl SurfaceQuery {
         SurfaceTriangle::new(&self.asset, index)
     }
 
-    fn make_path(&self, start: Projection, corridor: Corridor) -> NavPath3dResult {
+    fn make_path(
+        &self,
+        start: Projection,
+        corridor: Corridor,
+        motions: &crate::traversal::Motions<DVec3>,
+    ) -> NavPath3dResult {
         let mut points = vec![start.position];
         let mut triangles = vec![start.triangle];
         let mut links = Vec::new();
@@ -702,6 +726,8 @@ impl SurfaceQuery {
                     );
                     links.push(NavPathLink3d {
                         id: key.id,
+                        reverse: key.reverse,
+                        revision: motions.get(&key.id).map_or(0, |m| m.revision),
                         tag: link.tag,
                         area: link.area,
                         start_index: points.len() - 1,
@@ -763,13 +789,22 @@ impl LinkDeclaration {
         index: &SurfaceIndex,
         source_to_local: DVec3,
     ) -> Result<ResolvedLink, NavQueryError> {
+        let endpoints =
+            [self.link.start, self.link.end].map(|point| point.as_dvec3() - source_to_local);
+        self.resolve_endpoints(index, endpoints)
+    }
+
+    fn resolve_endpoints(
+        self,
+        index: &SurfaceIndex,
+        endpoints: [DVec3; 2],
+    ) -> Result<ResolvedLink, NavQueryError> {
         let snap = |point| {
             index
                 .project(point, self.max_snap_distance, |_| Some(true))
                 .ok_or(NavQueryError::InvalidLinkEndpoints)
         };
-        let endpoints =
-            [self.link.start, self.link.end].map(|point| point.as_dvec3() - source_to_local);
+
         Ok(ResolvedLink {
             declaration: self,
             endpoints,

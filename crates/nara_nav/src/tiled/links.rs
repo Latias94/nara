@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::DVec3;
 
@@ -14,6 +14,8 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Link {
     pub(super) spec: OffMeshLink3d,
+    pub(super) snap: f32,
+    pub(super) ready: bool,
     pub(super) anchors: [Projection; 2],
     pub(super) policy: OffMeshLinkPolicy,
 }
@@ -79,7 +81,8 @@ impl Links {
             .flat_map(move |&id| {
                 let link = self.entries[&id];
                 [false, true].into_iter().filter_map(move |reverse| {
-                    (link.policy == OffMeshLinkPolicy::Open
+                    (link.ready
+                        && link.policy == OffMeshLinkPolicy::Open
                         && (!reverse || link.spec.bidirectional)
                         && link.anchors[usize::from(reverse)].face == face)
                         .then_some(DirectedLink { id, reverse })
@@ -98,7 +101,67 @@ impl Links {
     }
 }
 
+crate::traversal::motion_api!(
+    TiledNavMesh3d,
+    nara_core::Vec3,
+    DVec3,
+    as_dvec3,
+    as_vec3,
+    |q: &TiledNavMesh3d| q.source_to_local
+);
+
 impl TiledNavMesh3d {
+    fn move_links(
+        &mut self,
+        changes: &crate::traversal::MotionChanges<DVec3>,
+    ) -> BTreeSet<OffMeshLinkId> {
+        let mut batch = Vec::new();
+        for &(id, points) in changes {
+            let Some(points) = points else { continue };
+            let old = self.links.entries[&id];
+            let [Some(a), Some(b)] =
+                points.map(|p| self.project(p, old.snap, &NavQueryFilter::default(), false))
+            else {
+                continue;
+            };
+            if a.position != b.position {
+                self.links.remove(id);
+                batch.push((
+                    id,
+                    old,
+                    Link {
+                        anchors: [a, b],
+                        ..old
+                    },
+                ));
+            }
+        }
+        let mut moved = BTreeSet::new();
+        for &(id, _, next) in &batch {
+            if self.links.insert(id, next).is_err() {
+                for &key in &moved {
+                    self.links.remove(key);
+                }
+                for (key, old, _) in batch {
+                    self.links.insert(key, old).expect("original indices");
+                }
+                return BTreeSet::new();
+            }
+            moved.insert(id);
+        }
+        for (_, old, _) in batch {
+            self.link_changed(old.anchors);
+        }
+        moved
+    }
+
+    fn motion_changed(&mut self, id: OffMeshLinkId) {
+        let link = self.links.entries.get_mut(&id).unwrap();
+        link.ready = self.motions[&id].ready;
+        let anchors = link.anchors;
+        self.link_changed(anchors);
+    }
+
     /// Endpoints use the current local basis. Unloading either endpoint retires the handle.
     pub fn add_off_mesh_link(
         &mut self,
@@ -130,6 +193,8 @@ impl TiledNavMesh3d {
             id,
             Link {
                 spec,
+                snap: max_snap_distance,
+                ready: true,
                 anchors,
                 policy: OffMeshLinkPolicy::Open,
             },
@@ -169,6 +234,7 @@ impl TiledNavMesh3d {
         let Some(link) = self.links.remove(id) else {
             return false;
         };
+        self.motions.remove(&id);
         self.link_changed(link.anchors);
         true
     }
@@ -214,6 +280,7 @@ impl TiledNavMesh3d {
                     true
                 });
             if !valid || self.links.insert(id, link).is_err() {
+                self.motions.remove(&id);
                 self.link_changed(link.anchors);
             }
         }
@@ -226,14 +293,17 @@ impl TiledNavMesh3d {
         filter: &NavQueryFilter,
     ) -> Option<Binding<DVec3>> {
         let entries = &self.links.entries;
-        let points = |link: &Link| link.anchors.map(|a| a.position + self.source_to_local);
+        let points = |id, link: &Link| {
+            self.in_transit(id)
+                .unwrap_or_else(|| link.anchors.map(|a| a.position + self.source_to_local))
+        };
         let id = saved.resolve_id(
             bound,
             entries.contains_key(&saved.id),
             entries.keys().copied(),
             |id| {
                 let link = &entries[id];
-                let [a, b] = points(link);
+                let [a, b] = points(*id, link);
                 saved.matches(
                     a.as_vec3(),
                     b.as_vec3(),
@@ -247,14 +317,16 @@ impl TiledNavMesh3d {
         if !bound && saved.start == saved.end && link.spec.bidirectional {
             return None;
         }
-        let mut anchors = points(link);
-        if anchors[0].as_vec3() != saved.start {
+        let mut anchors = points(id, link);
+        let reverse = anchors[0].as_vec3() != saved.start;
+        if reverse {
             anchors.reverse();
         }
         let allowed = filter.area_mask.contains(link.spec.area)
             && link.anchors.iter().all(|a| self.walkable(a.face, filter));
         Some(Binding {
             id,
+            reverse,
             anchors,
             allowed,
         })

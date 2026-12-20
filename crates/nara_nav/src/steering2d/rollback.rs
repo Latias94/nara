@@ -14,7 +14,8 @@ impl NavAgent2d {
                 .as_ref()
                 .zip(other.plan.as_ref())
                 .is_none_or(|(a, b)| {
-                    Arc::ptr_eq(&a.generation, &b.generation)
+                    Arc::ptr_eq(&a.publication, &b.publication)
+                        && Arc::ptr_eq(&a.generation, &b.generation)
                         && Arc::ptr_eq(&a.filter_revision, &b.filter_revision)
                 })
             && self
@@ -56,8 +57,13 @@ impl NavAgent2d {
         optional(digest, self.committed_progress, CanonicalDigest::push_f32)?;
         optional(digest, self.resumed.as_deref(), |digest, resume| {
             let link = resume.link;
+            digest.push_bool(resume.reverse);
+            digest.push_bool(resume.ready);
+            digest.push_u8(resume.kind as u8);
+            optional(digest, resume.external_pose, dvec2)?;
             digest.push_bool(resume.bound);
             digest.push_bool(resume.pending_pose);
+            dvec2(digest, resume.launch)?;
             dvec2(digest, resume.start)?;
             dvec2(digest, resume.end)?;
             digest.push_f64(resume.after_exit)?;
@@ -100,9 +106,15 @@ impl NavAgent2d {
                     Arc::ptr_eq(&plan.filter_revision, query.filter_revision())
                 }),
             );
+            digest
+                .push_bool(query.is_some_and(|q| Arc::ptr_eq(q.publication(), &plan.publication)));
+            digest.push_bool(
+                query.is_some_and(|q| Arc::ptr_eq(q.carve_revision(), &plan.carve_revision)),
+            );
             digest.push_u64(plan.effective_mask.0);
             plan.policy.write_digest(digest)?;
             digest.push_bool(plan.waiting_for_surface);
+            optional(digest, plan.blocked_direct, CanonicalDigest::push_vec2)?;
             Ok(())
         })
     }

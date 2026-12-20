@@ -72,8 +72,13 @@ impl NavAgent3d {
         optional(digest, self.committed_progress, CanonicalDigest::push_f32)?;
         optional(digest, self.resumed.as_deref(), |digest, resume| {
             let link = resume.link;
+            digest.push_bool(resume.reverse);
+            digest.push_bool(resume.ready);
+            digest.push_u8(resume.kind as u8);
+            optional(digest, resume.external_pose, dvec3)?;
             digest.push_bool(resume.bound);
             digest.push_bool(resume.pending_pose);
+            dvec3(digest, resume.launch)?;
             dvec3(digest, resume.start)?;
             dvec3(digest, resume.end)?;
             digest.push_f64(resume.after_exit)?;

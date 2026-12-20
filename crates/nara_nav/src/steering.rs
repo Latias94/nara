@@ -167,6 +167,7 @@ crate::traversal::traversal!(
 // Keep concrete public query parameters for ECS resource type inference.
 trait CrossingSurface {
     fn filter(&self) -> &crate::NavQueryFilter;
+    fn link_motion(&self, id: crate::OffMeshLinkId) -> Option<crate::traversal::LinkMotion<DVec3>>;
     fn off_mesh_link_policy(&self, id: crate::OffMeshLinkId) -> Option<crate::OffMeshLinkPolicy>;
     fn resolve_crossing(
         &self,
@@ -179,6 +180,12 @@ trait CrossingSurface {
 macro_rules! crossing_surface {
     ($query:ty) => {
         impl CrossingSurface for $query {
+            fn link_motion(
+                &self,
+                id: crate::OffMeshLinkId,
+            ) -> Option<crate::traversal::LinkMotion<DVec3>> {
+                self.link_motion(id)
+            }
             fn filter(&self) -> &crate::NavQueryFilter {
                 self.filter()
             }
@@ -213,6 +220,16 @@ fn crossing_surface<'a>(
 }
 
 impl NavAgent3d {
+    /// Submit the controller's pose against the live tiled graph.
+    pub fn submit_traversal_progress_on_tiled(
+        &mut self,
+        grid: &crate::TiledNavMesh3d,
+        id: crate::OffMeshLinkId,
+        progress: f32,
+        position: Vec3,
+    ) -> Result<Vec3, crate::NavQueryError> {
+        self.submit_progress(grid, id, progress, position)
+    }
     /// Bind a compact crossing to this grid before changing the agent's pose.
     pub fn resume_off_mesh_link_on_tiled(
         &mut self,
@@ -309,6 +326,10 @@ impl NavAgent3d {
             *remainder = precise - applied.as_dvec3();
         }
         if let Some(active) = &mut self.resumed {
+            if let Some(pose) = &mut active.external_pose {
+                *pose += delta.as_dvec3();
+            }
+            active.launch += delta.as_dvec3();
             active.start += delta.as_dvec3();
             active.end += delta.as_dvec3();
             active.link.start = active.start.as_vec3();
@@ -584,12 +605,18 @@ impl NavAgent3d {
         let mut distance = f64::from(distance);
         let resumed = self.resumed.is_some();
         let mut position = self.precise_position(position);
-        while let Some(target) = self.next_waypoint() {
+        loop {
+            if self.controller_owns_pose() && query.is_none() {
+                break;
+            }
             if let Some(query) = query
-                && !self.permits_link_step(query)
+                && (!self.permits_link_step(query) || self.begin_traversal(query))
             {
                 break;
             }
+            let Some(target) = self.next_waypoint() else {
+                break;
+            };
             let waypoint = if vertical_tolerance.is_some() {
                 target.with_y(position.y)
             } else {
@@ -613,8 +640,9 @@ impl NavAgent3d {
             if self.next == 0 {
                 self.retreat = None;
             }
-            if self.resumed.is_some() {
-                self.reset_route();
+            if let Some(span) = &self.resumed
+                && !self.finish_crossing(span.end)
+            {
                 break;
             }
             if let Some(cursor) = self.landing_cursor() {

@@ -1,5 +1,200 @@
 use crate::{NavAreaId, NavQueryError, OffMeshLinkId};
 
+/// World positions use the current local world basis. Local offsets follow the full hierarchy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NavLinkAnchor<V> {
+    World(V),
+    EntityLocal { entity: nara_ecs::Entity, offset: V },
+}
+
+impl<V: Copy> NavLinkAnchor<V> {
+    pub fn resolve(self, mut transform: impl FnMut(nara_ecs::Entity, V) -> Option<V>) -> Option<V> {
+        match self {
+            Self::World(p) => Some(p),
+            Self::EntityLocal { entity, offset } => transform(entity, offset),
+        }
+    }
+}
+
+/// Linear spans use navigation steering. Other kinds are owned by a gameplay controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavTraversalKind {
+    #[default]
+    Linear,
+    Jump,
+    Ladder,
+    MovingPlatform,
+    External,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavTraversalRequest<V> {
+    pub link: OffMeshLinkId,
+    pub start: V,
+    pub end: V,
+    pub kind: NavTraversalKind,
+    pub progress: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LinkMotion<V> {
+    pub anchors: Option<[NavLinkAnchor<V>; 2]>,
+    pub last: Option<[V; 2]>,
+    pub kind: NavTraversalKind,
+    pub revision: u64,
+    pub ready: bool,
+}
+
+impl<V> Default for LinkMotion<V> {
+    fn default() -> Self {
+        Self {
+            anchors: None,
+            last: None,
+            kind: NavTraversalKind::Linear,
+            revision: 0,
+            ready: true,
+        }
+    }
+}
+
+pub(crate) type Motions<V> = std::collections::BTreeMap<OffMeshLinkId, LinkMotion<V>>;
+
+pub(crate) type MotionChanges<V> = [(OffMeshLinkId, Option<[V; 2]>)];
+
+macro_rules! motion_api {
+    ($query:ty,$vec:ty,$source:ty,$precise:ident,$publish:ident,$basis:expr) => {
+        impl $query {
+            pub(crate) fn link_motion(
+                &self,
+                id: $crate::OffMeshLinkId,
+            ) -> Option<$crate::traversal::LinkMotion<$source>> {
+                self.motions.get(&id).copied()
+            }
+            // While a platform is between docks its live endpoints have no projection.
+            pub(super) fn in_transit(&self, id: $crate::OffMeshLinkId) -> Option<[$source; 2]> {
+                let motion = self.motions.get(&id)?;
+                if motion.ready || motion.kind != $crate::NavTraversalKind::MovingPlatform {
+                    return None;
+                }
+                Some(motion.last?.map(|p| p + ($basis)(self)))
+            }
+
+            /// Bind both endpoints. Entity poses are sampled before each fixed navigation step.
+            /// Until the first successful sample the link cannot admit new agents.
+            pub fn set_off_mesh_link_anchors(
+                &mut self,
+                id: $crate::OffMeshLinkId,
+                start: $crate::NavLinkAnchor<$vec>,
+                end: $crate::NavLinkAnchor<$vec>,
+            ) -> bool {
+                if self.off_mesh_link_policy(id).is_none() {
+                    return false;
+                }
+                if [start, end].iter().any(|anchor| match anchor {
+                    $crate::NavLinkAnchor::World(p) => !p.is_finite(),
+                    $crate::NavLinkAnchor::EntityLocal { offset, .. } => !offset.is_finite(),
+                }) {
+                    return false;
+                }
+                // Keep world anchors in source space across changes of presentation basis.
+                use $crate::NavLinkAnchor::{EntityLocal, World};
+                let anchors = [start, end].map(|anchor| match anchor {
+                    World(p) => World(p.$precise() - ($basis)(self)),
+                    EntityLocal { entity, offset } => EntityLocal {
+                        entity,
+                        offset: offset.$precise(),
+                    },
+                });
+                let motion = self.motions.entry(id).or_default();
+                if motion.anchors != Some(anchors) {
+                    motion.anchors = Some(anchors);
+                    motion.ready = false;
+                    motion.last = None;
+                    motion.revision += 1;
+                    self.motion_changed(id);
+                }
+                true
+            }
+            pub fn set_off_mesh_link_kind(
+                &mut self,
+                id: $crate::OffMeshLinkId,
+                kind: $crate::NavTraversalKind,
+            ) -> bool {
+                if self.off_mesh_link_policy(id).is_none() {
+                    return false;
+                }
+                let motion = self.motions.entry(id).or_default();
+                if motion.kind != kind {
+                    motion.kind = kind;
+                    motion.revision += 1;
+                    self.motion_changed(id);
+                }
+                true
+            }
+            #[must_use]
+            pub fn off_mesh_link_revision(&self, id: $crate::OffMeshLinkId) -> Option<u64> {
+                self.off_mesh_link_policy(id)?;
+                Some(self.motions.get(&id).map_or(0, |m| m.revision))
+            }
+            #[must_use]
+            pub fn off_mesh_link_kind(
+                &self,
+                id: $crate::OffMeshLinkId,
+            ) -> Option<$crate::NavTraversalKind> {
+                self.off_mesh_link_policy(id)?;
+                Some(self.motions.get(&id).map_or(Default::default(), |m| m.kind))
+            }
+            /// Update the routing graph from world-space poses. Returns whether any binding changed.
+            pub fn update_link_anchors(
+                &mut self,
+                mut transform: impl FnMut(nara_ecs::Entity, $vec) -> Option<$vec>,
+            ) -> bool {
+                let mut changes = Vec::new();
+                for (&id, motion) in &self.motions {
+                    let Some(anchors) = motion.anchors else {
+                        continue;
+                    };
+                    let [a, b] = anchors.map(|anchor| {
+                        anchor.resolve(|entity, offset| {
+                            let point = transform(entity, offset.$publish())?;
+                            point.is_finite().then(|| point.$precise() - ($basis)(self))
+                        })
+                    });
+                    let points = a.zip(b).map(|(a, b)| [a, b]);
+                    if let (Some(previous), Some(current)) = (motion.last, points)
+                        && motion.ready
+                        && previous
+                            .into_iter()
+                            .zip(current)
+                            .all(|(p, q)| p.distance(q) <= $crate::traversal::WAYPOINT_TOLERANCE)
+                    {
+                        continue;
+                    }
+                    changes.push((id, points));
+                }
+                if changes.is_empty() {
+                    return false;
+                }
+                let moved = self.move_links(&changes);
+                let mut changed = false;
+                for (id, points) in changes {
+                    let ready = moved.contains(&id);
+                    let motion = self.motions.get_mut(&id).unwrap();
+                    if motion.ready != ready || motion.last != points {
+                        motion.last = points;
+                        motion.ready = ready;
+                        motion.revision += 1;
+                        self.motion_changed(id);
+                        changed = true;
+                    }
+                }
+                changed
+            }
+        }
+    };
+}
+pub(crate) use motion_api;
+
 /// Distance within which steering consumes a waypoint, including a link entry anchor.
 pub(crate) const WAYPOINT_TOLERANCE: f64 = 0.0001;
 
@@ -56,14 +251,20 @@ impl<V: PartialEq> ActiveOffMeshLink<V> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Resumed<V, P> {
     pub link: ActiveOffMeshLink<V>,
+    pub reverse: bool,
+    pub kind: NavTraversalKind,
+    pub ready: bool,
+    pub external_pose: Option<P>,
     pub bound: bool,
     pub pending_pose: bool,
+    pub launch: P,
     pub start: P,
     pub end: P,
     pub after_exit: f64,
 }
 
 pub(crate) struct Binding<P> {
+    pub reverse: bool,
     pub id: OffMeshLinkId,
     pub anchors: [P; 2],
     pub allowed: bool,
@@ -73,6 +274,177 @@ macro_rules! traversal {
     ($agent:ident,$vec:ident,$precise:ident,$as_double:ident,$as_float:ident,$active:ident,$query:ident,$backend:ty) => {
         pub type $active = $crate::ActiveOffMeshLink<$vec>;
         impl $agent {
+            /// Active request, including an uncommitted boarding opportunity at zero progress.
+            #[must_use]
+            pub fn traversal_request(&self) -> Option<$crate::NavTraversalRequest<$vec>> {
+                if self.invalidated {
+                    return None;
+                }
+                let (link, kind) = if let Some(span) = &self.resumed {
+                    (span.link, span.kind)
+                } else {
+                    (
+                        self.active_off_mesh_link()?,
+                        $crate::NavTraversalKind::Linear,
+                    )
+                };
+                Some($crate::NavTraversalRequest {
+                    link: link.id,
+                    start: link.start,
+                    end: link.end,
+                    kind,
+                    progress: link.progress,
+                })
+            }
+
+            /// Submit the controller's actual pose and normalized progress. Apply the returned
+            /// world pose to the transform. At 1 the pose is the current landing anchor.
+            pub fn submit_traversal_progress(
+                &mut self,
+                query: &$crate::$query,
+                id: $crate::OffMeshLinkId,
+                progress: f32,
+                position: $vec,
+            ) -> Result<$vec, $crate::NavQueryError> {
+                self.submit_progress(query, id, progress, position)
+            }
+
+            fn submit_progress(
+                &mut self,
+                query: &$backend,
+                id: $crate::OffMeshLinkId,
+                progress: f32,
+                position: $vec,
+            ) -> Result<$vec, $crate::NavQueryError> {
+                use $crate::NavQueryError;
+                let mut span = self
+                    .resumed
+                    .as_deref()
+                    .filter(|s| s.link.id == id && s.kind != $crate::NavTraversalKind::Linear)
+                    .ok_or(NavQueryError::UnmatchedLink)?
+                    .clone();
+                $crate::traversal::validate(progress, span.link.area)?;
+                if progress < span.link.progress {
+                    return Err(NavQueryError::InvalidLinkProgress);
+                }
+                if !position.is_finite() {
+                    return Err(NavQueryError::InvalidLinkPosition);
+                }
+                let mut filter = query.filter().clone();
+                filter.area_mask.0 &= self.area_mask.0;
+                if !Self::bind_crossing(&mut span, query, &filter)?
+                    || (progress == 1. && !span.ready)
+                {
+                    return Err(NavQueryError::LinkUnavailable);
+                }
+                self.velocity = $vec::ZERO;
+                self.desired_velocity = $vec::ZERO;
+                self.motion_remainder = None;
+                if progress == 1. {
+                    if self.finish_crossing(span.end) {
+                        self.consume_waypoints(span.end);
+                    }
+                    return Ok(span.link.end);
+                }
+                span.pending_pose = false;
+                span.external_pose = Some(position.$as_double());
+                span.link.progress = progress;
+                self.committed_progress = (progress > 0.).then_some(progress);
+                **self.resumed.as_mut().unwrap() = span;
+                Ok(position)
+            }
+
+            // Keep an explicit corridor only when the live exit is its exact next point.
+            // The caller consumes that point and advances the tiled landing cursor.
+            fn finish_crossing(&mut self, end: $precise) -> bool {
+                self.plan = None;
+                self.resumed = None;
+                if self.target.is_none()
+                    && self.path.as_ref().and_then(|path| path.waypoint(self.next)) == Some(end)
+                {
+                    return true;
+                }
+                let shifted = self.target.is_none() && self.path.is_some();
+                self.reset_route();
+                self.invalidated = shifted;
+                false
+            }
+
+            /// Cancel and return the takeoff pose to restore. A destination requests a fresh route.
+            pub fn cancel_traversal(&mut self) -> Option<$vec> {
+                let start = match &self.resumed {
+                    Some(span) if span.bound => span.launch.$as_float(),
+                    _ => self.traversal_request()?.start,
+                };
+                self.reset_route();
+                self.plan = None;
+                self.motion_remainder = None;
+                self.velocity = $vec::ZERO;
+                self.desired_velocity = $vec::ZERO;
+                Some(start)
+            }
+
+            fn controller_owns_pose(&self) -> bool {
+                self.resumed
+                    .as_ref()
+                    .is_some_and(|s| s.kind != $crate::NavTraversalKind::Linear)
+            }
+
+            // Detach a moving crossing from its surface corridor. Its old landing and
+            // all remaining waypoints may become stale while the controller owns the pose.
+            fn begin_traversal(&mut self, query: &$backend) -> bool {
+                if self.resumed.is_some() {
+                    return self.controller_owns_pose();
+                }
+                let Some(marker) = self
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.active_link(self.next))
+                    .copied()
+                else {
+                    return false;
+                };
+                let Some(motion) = query.link_motion(marker.id) else {
+                    return false;
+                };
+                if motion.kind == $crate::NavTraversalKind::Linear && motion.anchors.is_none() {
+                    return false;
+                }
+                if !motion.ready || marker.revision != motion.revision {
+                    return true;
+                }
+                let Some((start, end)) = self.link_segment() else {
+                    return false;
+                };
+                let link = $active {
+                    id: marker.id,
+                    start: start.$as_float(),
+                    end: end.$as_float(),
+                    progress: self.committed_progress.unwrap_or(0.),
+                    tag: marker.tag,
+                    area: marker.area,
+                };
+                let after_exit = self.distance_after_exit(link.end);
+                if self.target.is_some() {
+                    self.path = None;
+                    self.plan = None;
+                }
+                self.resumed = Some(Box::new($crate::traversal::Resumed {
+                    link,
+                    launch: start,
+                    start,
+                    end,
+                    bound: true,
+                    pending_pose: false,
+                    after_exit,
+                    reverse: marker.reverse,
+                    kind: motion.kind,
+                    external_pose: None,
+                    ready: true,
+                }));
+                self.controller_owns_pose()
+            }
+
             // A new destination supersedes the route after landing, not an already
             // committed crossing. `after_exit` uses a straight-line distance estimate
             // until the agent reaches the exit and replans on walkable ground.
@@ -85,6 +457,11 @@ macro_rules! traversal {
                     active.after_exit = target.distance(active.end);
                     return;
                 }
+                let reverse = self
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.active_link(self.next))
+                    .is_some_and(|m| m.reverse);
                 let crossing = self.active_off_mesh_link().zip(self.link_segment());
                 self.reset_route();
                 if let Some((link, (start, end))) = crossing {
@@ -92,9 +469,14 @@ macro_rules! traversal {
                     self.next = 1;
                     self.resumed = Some(Box::new($crate::traversal::Resumed {
                         link,
+                        launch: start,
                         start,
                         end,
                         bound: true,
+                        reverse,
+                        kind: Default::default(),
+                        ready: true,
+                        external_pose: None,
                         pending_pose: false,
                         after_exit: target.distance(end),
                     }));
@@ -154,12 +536,20 @@ macro_rules! traversal {
             ) -> Option<$crate::OffMeshLinkSnapshot<$vec, $precise>> {
                 let link = self.active_off_mesh_link()?;
                 let (start, end) = self.link_segment()?;
-                let position = self.motion_remainder.map_or_else(
-                    || start.lerp(end, f64::from(link.progress)),
-                    |(p, r)| p.$as_double() + r,
-                );
+                let position = self
+                    .resumed
+                    .as_ref()
+                    .and_then(|s| s.external_pose)
+                    .unwrap_or_else(|| {
+                        self.motion_remainder.map_or_else(
+                            || start.lerp(end, f64::from(link.progress)),
+                            |(p, r)| p.$as_double() + r,
+                        )
+                    });
                 Some($crate::OffMeshLinkSnapshot {
                     link,
+                    traversal_kind: self.resumed.as_ref().map_or(Default::default(), |s| s.kind),
+                    launch: self.resumed.as_ref().map_or(start, |s| s.launch),
                     position,
                     velocity: self.velocity,
                     after_exit: self.distance_after_exit(link.end),
@@ -199,6 +589,11 @@ macro_rules! traversal {
                 let mut span = $crate::traversal::Resumed {
                     link,
                     bound: false,
+                    reverse: false,
+                    launch: snapshot.map_or(link.start.$as_double(), |s| s.launch),
+                    kind: snapshot.map_or(Default::default(), |s| s.traversal_kind),
+                    ready: true,
+                    external_pose: None,
                     pending_pose: true,
                     after_exit: 0.,
                     start: link.start.$as_double(),
@@ -212,7 +607,7 @@ macro_rules! traversal {
                         return Err($crate::NavQueryError::LinkUnavailable);
                     }
                 }
-                if span.start == span.end {
+                if span.start == span.end || !span.launch.$as_float().is_finite() {
                     return Err($crate::NavQueryError::InvalidLinkEndpoints);
                 }
                 // Reconstruct compact records only after binding. Public f32 anchors
@@ -260,7 +655,9 @@ macro_rules! traversal {
                     0.
                 };
                 let tolerance = rounding + $precise::splat(entry_slack);
-                if (position - expected).abs().cmpgt(tolerance).any() {
+                if span.kind != $crate::NavTraversalKind::Linear && link.progress < 1. {
+                    span.external_pose = Some(position);
+                } else if (position - expected).abs().cmpgt(tolerance).any() {
                     return Err($crate::NavQueryError::InvalidLinkPosition);
                 }
                 self.reset_route();
@@ -285,14 +682,38 @@ macro_rules! traversal {
                 query: &$backend,
                 filter: &$crate::NavQueryFilter,
             ) -> Result<bool, $crate::NavQueryError> {
-                let binding = query
+                let mut binding = query
                     .resolve_crossing(&span.link, span.bound, filter)
                     .ok_or($crate::NavQueryError::UnmatchedLink)?;
+                let motion = query.link_motion(binding.id).unwrap_or_default();
                 if !span.bound {
+                    if span.external_pose.is_some() && span.kind != motion.kind {
+                        return Err($crate::NavQueryError::UnmatchedLink);
+                    }
+                    span.reverse = binding.reverse;
                     span.link.id = binding.id;
-                    [span.start, span.end] = binding.anchors;
+                    span.kind = motion.kind;
                     span.bound = true;
                 }
+                if binding.reverse != span.reverse {
+                    binding.anchors.reverse();
+                }
+                if span.link.progress == 0.
+                    && span.start.$as_float() != binding.anchors[0].$as_float()
+                {
+                    return Ok(false);
+                }
+                span.ready = motion.ready;
+                if !motion.ready
+                    && (span.kind != $crate::NavTraversalKind::MovingPlatform
+                        || motion.last.is_none()
+                        || span.link.progress == 0.)
+                {
+                    return Ok(false);
+                }
+                [span.start, span.end] = binding.anchors;
+                span.link.start = span.start.$as_float();
+                span.link.end = span.end.$as_float();
                 Ok(binding.allowed
                     && query
                         .off_mesh_link_policy(binding.id)
@@ -315,9 +736,10 @@ macro_rules! traversal {
                     .as_ref()
                     .and_then(|path| path.active_link(self.next))
                     .is_none_or(|marker| {
-                        query
-                            .off_mesh_link_policy(marker.id)
-                            .is_some_and(|policy| policy.permits(self.committed_progress.is_some()))
+                        query.link_motion(marker.id).unwrap_or_default().revision == marker.revision
+                            && query.off_mesh_link_policy(marker.id).is_some_and(|policy| {
+                                policy.permits(self.committed_progress.is_some())
+                            })
                     })
             }
 
@@ -383,6 +805,9 @@ pub(crate) use traversal;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OffMeshLinkSnapshot<V, P> {
     pub link: ActiveOffMeshLink<V>,
+    pub traversal_kind: NavTraversalKind,
+    /// Grounded launch position, independent of later platform motion.
+    pub launch: P,
     pub position: P,
     pub velocity: V,
     /// Length after landing used by the braking and arrival speed limits.

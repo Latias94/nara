@@ -47,16 +47,42 @@ impl NavAgent3d {
             self.corridor = cursor;
         }
         // Confirm external landings before checking whether the crossed edge still exists.
-        if self.motion_mode == MotionMode::Velocity
+        if !self.controller_owns_pose()
+            && self.motion_mode == MotionMode::Velocity
             && (self.link_entry().is_some() || self.retreat.is_some())
         {
             self.commit_link_motion(position.as_dvec3(), true);
             self.consume_waypoints(position.as_dvec3());
         }
+        if tiled.is_none()
+            && self.committed_progress.is_some()
+            && self
+                .path
+                .as_ref()
+                .is_some_and(|path| !nav.is_path_current(path))
+            && let Some(target) = self.target
+            && let Some(active) = self.active_off_mesh_link()
+            && nav.off_mesh_link_policy(active.id).is_some()
+        {
+            self.retarget_route(target);
+        }
         if let Some(active) = &mut self.resumed {
             let allowed = Self::bind_crossing(active, super::crossing_surface(nav, tiled), filter)
                 == Ok(true);
+            if allowed && active.kind != crate::NavTraversalKind::Linear {
+                self.invalidated = false;
+                return None;
+            }
             if !allowed {
+                if active.bound
+                    && self.target.is_none()
+                    && self.committed_progress.is_some()
+                    && active.kind != crate::NavTraversalKind::Linear
+                {
+                    // Keep the validated launch for cancellation after closure or despawn.
+                    self.invalidated = true;
+                    return None;
+                }
                 if !active.bound || self.target.is_none() {
                     self.stop();
                     self.invalidated = true;
@@ -64,7 +90,7 @@ impl NavAgent3d {
                 }
                 if self.committed_progress.is_some() {
                     self.retreat = Some(Retreat {
-                        anchor: active.start,
+                        anchor: active.launch,
                         last_position: position.as_dvec3(),
                     });
                 }
@@ -116,6 +142,9 @@ impl NavAgent3d {
             && !self.permits_link_step(super::crossing_surface(nav, tiled))
         {
             self.invalidated = true;
+            return None;
+        }
+        if self.begin_traversal(super::crossing_surface(nav, tiled)) {
             return None;
         }
         let target = self.next_waypoint()?;
@@ -211,7 +240,7 @@ impl NavAgent3d {
         self.consume_waypoints(to);
     }
 
-    fn consume_waypoints(&mut self, position: DVec3) {
+    pub(super) fn consume_waypoints(&mut self, position: DVec3) {
         if self
             .retreat
             .is_some_and(|r| waypoint_reached(r.anchor, position))
@@ -220,7 +249,8 @@ impl NavAgent3d {
         }
         while self.next_waypoint().is_some_and(|point| {
             waypoint_reached(point, position)
-                && (self.remaining().len() > 1
+                && (self.resumed.is_some()
+                    || self.remaining().len() > 1
                     || self
                         .path
                         .as_ref()
@@ -232,8 +262,9 @@ impl NavAgent3d {
             if self.next == 0 {
                 self.retreat = None;
             }
-            if self.resumed.is_some() {
-                self.reset_route();
+            if let Some(span) = &self.resumed
+                && !self.finish_crossing(span.end)
+            {
                 break;
             }
             if let Some(cursor) = self.landing_cursor() {
@@ -1071,6 +1102,71 @@ mod tests {
         assert!(pose(&app).translation.x > jump.end.x);
     }
 
+    #[cfg(feature = "rollback")]
+    #[test]
+    fn tiled_external_reverse_crossing_replays_the_same_landing() {
+        use crate::{
+            NavLinkAnchor, NavTraversalKind, OffMeshLinkPolicy, rollback::NavCheckpoint3d,
+        };
+        use nara_ecs::World;
+        let mut world = World::new();
+        let mut grid = islands();
+        let spec = crate::OffMeshLink3d {
+            bidirectional: true,
+            ..bridge(4.)
+        };
+        let id = grid.add_off_mesh_link(spec, 0.).unwrap();
+        grid.set_off_mesh_link_kind(id, NavTraversalKind::External);
+        grid.set_off_mesh_link_anchors(
+            id,
+            NavLinkAnchor::EntityLocal {
+                entity: Entity::PLACEHOLDER,
+                offset: Vec3::ZERO,
+            },
+            NavLinkAnchor::World(spec.end),
+        );
+        grid.update_link_anchors(|_, _| Some(spec.start));
+        let route = grid.find_path(spec.end, spec.start, 0.).unwrap();
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(route.clone());
+        assert_eq!(agent.advance_with_tiled(&grid, spec.end, 100.), spec.end);
+        let mid = spec.start.lerp(spec.end, 0.5) + Vec3::Y * 3.;
+        assert_eq!(
+            agent.submit_traversal_progress_on_tiled(&grid, id, 0.3, mid),
+            Ok(mid)
+        );
+        grid.set_off_mesh_link_policy(id, OffMeshLinkPolicy::DrainOnly);
+        world.insert_resource(grid);
+        let saved = NavCheckpoint3d::capture(&world, |_| true);
+        let run = |world: &mut World| {
+            let mut grid = world.resource_mut::<TiledNavMesh3d>();
+            let mut rider = agent.clone();
+            let exit = spec.start + Vec3::Z;
+            assert!(grid.update_link_anchors(|_, _| Some(exit)));
+            assert!(!grid.is_path_current(&route));
+            assert_eq!(rider.advance_with_tiled(&grid, mid, 5.), mid);
+            let request = rider.traversal_request().unwrap();
+            assert_eq!(
+                (request.start, request.end, request.progress),
+                (spec.end, exit, 0.3)
+            );
+            assert_eq!(
+                rider.submit_traversal_progress_on_tiled(&grid, id, 1., mid),
+                Ok(exit)
+            );
+            assert!(rider.is_finished());
+            (request, grid.off_mesh_link_revision(id))
+        };
+        let expected = run(&mut world);
+        assert!(
+            world
+                .resource_mut::<TiledNavMesh3d>()
+                .remove_off_mesh_link(id)
+        );
+        saved.restore(&mut world);
+        assert_eq!(run(&mut world), expected);
+    }
+
     #[test]
     fn equal_cost_bidirectional_links_use_registration_order_and_gate_policy() {
         use crate::{NavQueryError, OffMeshLink3d, OffMeshLinkController3d, OffMeshLinkPolicy};
@@ -1110,5 +1206,89 @@ mod tests {
         gate.set_progress(0.);
         assert!(gate.sync_tiled(&mut grid));
         assert_eq!(agent.advance_with_tiled(&grid, mid, 20.), jump.start);
+    }
+
+    #[test]
+    fn tiled_link_swaps_are_atomic_and_source_anchors_survive_rebase() {
+        use crate::NavLinkAnchor::World;
+        let mut grid = islands();
+        let first = bridge(4.002);
+        let second = bridge(10.002);
+        let a = grid.add_off_mesh_link(first, 0.).unwrap();
+        let b = grid.add_off_mesh_link(second, 0.).unwrap();
+        for (id, spec) in [(a, second), (b, first)] {
+            grid.set_off_mesh_link_anchors(id, World(spec.start), World(spec.end));
+        }
+        assert!(grid.update_link_anchors(|_, _| None));
+        for delta in [DVec3::Z * 16_777_216., DVec3::ZERO] {
+            grid.set_source_to_local(delta);
+            assert!(!grid.update_link_anchors(|_, _| None));
+        }
+        for (id, spec) in [(a, second), (b, first)] {
+            assert_eq!(
+                grid.find_path(spec.start, spec.end, 0.).unwrap().links()[0].id,
+                id
+            );
+        }
+    }
+
+    #[test]
+    fn tiled_linear_uses_live_landing_and_preserves_explicit_corridor() {
+        use crate::NavLinkAnchor::World;
+        let mut grid = islands();
+        let jump = bridge(4.);
+        let id = grid.add_off_mesh_link(jump, 0.).unwrap();
+        grid.set_off_mesh_link_anchors(id, World(jump.start), World(jump.end));
+        grid.update_link_anchors(|_, _| None);
+        let goal = jump.end + Vec3::X * 5.;
+        let path = grid.find_path(jump.start, goal, 0.).unwrap();
+        let mut manual = NavAgent3d::default();
+        manual.follow_path(path.clone());
+        let mid = manual.advance_with_tiled(&grid, jump.start, 10.);
+        let mut fixed = manual.clone();
+        let cursor = fixed.landing_cursor().unwrap();
+        fixed.commit_travel(jump.end.as_dvec3(), None);
+        assert_eq!(fixed.corridor, cursor);
+        assert_eq!(fixed.remaining(), [goal]);
+        assert_eq!(manual.advance_with_tiled(&grid, mid, 30.), goal);
+        assert_eq!(manual.corridor, cursor);
+        let mut shifted = NavAgent3d::default();
+        shifted.follow_path(path);
+        assert_eq!(shifted.advance_with_tiled(&grid, jump.start, 10.), mid);
+        let live = jump.end + Vec3::Z;
+        grid.set_off_mesh_link_anchors(id, World(jump.start), World(live));
+        grid.update_link_anchors(|_, _| None);
+        assert_eq!(shifted.advance_with_tiled(&grid, mid, 30.), live);
+        assert_eq!(shifted.path_status(), crate::NavPathStatus::Invalidated);
+    }
+
+    #[test]
+    fn closed_external_tiled_crossing_can_cancel_at_grounded_launch() {
+        let mut grid = islands();
+        let jump = bridge(4.);
+        let id = grid.add_off_mesh_link(jump, 0.).unwrap();
+        grid.set_off_mesh_link_kind(id, crate::NavTraversalKind::Jump);
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(grid.find_path(jump.start, jump.end, 0.).unwrap());
+        assert_eq!(agent.advance_with_tiled(&grid, jump.start, 1.), jump.start);
+        let apex = jump.start.midpoint(jump.end) + Vec3::Y * 5.;
+        agent
+            .submit_traversal_progress_on_tiled(&grid, id, 0.5, apex)
+            .unwrap();
+        grid.set_off_mesh_link_policy(id, crate::OffMeshLinkPolicy::Closed);
+        let mut budget = RepathBudget::default();
+        assert!(
+            agent
+                .prepare(
+                    &NavMesh3dQuery::default(),
+                    Some(&grid),
+                    grid.filter(),
+                    apex,
+                    0.05,
+                    &mut budget.request(Entity::PLACEHOLDER)
+                )
+                .is_none()
+        );
+        assert_eq!(agent.cancel_traversal(), Some(jump.start));
     }
 }
