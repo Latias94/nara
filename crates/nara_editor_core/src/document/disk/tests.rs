@@ -113,8 +113,8 @@ fn publication_rechecks_both_target_identity_and_digest_after_staging() {
         let baseline = fs::read(&path).unwrap();
         let digest = document_digest(&baseline);
         let lock = DocumentLock::acquire(&path).unwrap();
-        let (original, identity) = verify_version(&path, &lock.target, digest, None).unwrap();
-        let staging = stage_new_file(&lock.target, b"editor bytes").unwrap();
+        let (original, identity) = verify_version(&path, lock.target(), digest, None).unwrap();
+        let staging = stage_new_file(lock.target(), b"editor bytes").unwrap();
         let mut external = baseline;
         thread::scope(|scope| {
             scope
@@ -172,8 +172,8 @@ fn final_symlink_is_rejected_on_save_and_reload_even_when_retargeted_after_stagi
 
     let digest = document_digest(&fs::read(&path).unwrap());
     let lock = DocumentLock::acquire(&path).unwrap();
-    let (original, identity) = verify_version(&path, &lock.target, digest, None).unwrap();
-    let staging = stage_new_file(&lock.target, b"editor bytes").unwrap();
+    let (original, identity) = verify_version(&path, lock.target(), digest, None).unwrap();
+    let staging = stage_new_file(lock.target(), b"editor bytes").unwrap();
     let second_referent = dir.path().join("second.scene.ron");
     fs::copy(&referent, &second_referent).unwrap();
     fs::rename(&path, path.with_extension("old")).unwrap();

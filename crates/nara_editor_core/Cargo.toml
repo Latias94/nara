@@ -7,11 +7,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
-dopesheet.workspace = true
 nara_animation = { workspace = true, features = ["authoring"] }
 nara_asset.workspace = true
 nara_core = { workspace = true, features = ["serde"] }
 nara_dev_protocol = { workspace = true, features = ["editor-ipc-transport"] }
+nara_editor_animation.workspace = true
 nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_reflect.workspace = true
 nara_render_data = { workspace = true, features = ["authoring"] }

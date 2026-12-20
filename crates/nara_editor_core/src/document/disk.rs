@@ -8,7 +8,10 @@ use std::{
 use nara_scene::authoring::document_digest;
 
 pub(super) use nara_core::fs::FileIdentity;
-use nara_core::fs::{is_link, open_nofollow_options as open_options};
+use nara_core::fs::open_nofollow_options as open_options;
+use nara_editor_animation::document_lock::{
+    self, DocumentLockError, document_name, document_parent,
+};
 
 pub(super) const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -66,7 +69,7 @@ impl EditorDocument {
     pub(super) fn check_baseline(&self) -> Result<(), EditorError> {
         if let (Some(path), Some(expected)) = (self.path(), self.baseline_hash) {
             let lock = DocumentLock::acquire(path)?;
-            verify_version(path, &lock.target, expected, None).map_err(|error| {
+            verify_version(path, lock.target(), expected, None).map_err(|error| {
                 if missing_file(&error) {
                     conflict(path)
                 } else {
@@ -90,91 +93,89 @@ fn disk_io(path: &Path, source: io::Error) -> EditorError {
     .into()
 }
 
-/// The canonical destination and its stable advisory lock. The lock file stays in place so all
-/// cooperating editor processes serialize saves and reload publication across atomic replacement.
-/// An external writer can still change the destination between final validation and rename.
-pub(crate) struct DocumentLock {
-    target: PathBuf,
-    _lock: File,
+fn lock_error(path: &Path, error: DocumentLockError) -> EditorError {
+    match error {
+        DocumentLockError::Link => conflict(path),
+        DocumentLockError::Io(source) => disk_io(path, source),
+    }
 }
 
-impl DocumentLock {
-    pub(crate) fn acquire(path: &Path) -> Result<Self, EditorError> {
-        let name = document_name(path).map_err(|error| disk_io(path, error))?;
-        let parent = document_parent(path)
-            .canonicalize()
-            .map_err(|error| disk_io(path, error))?;
-        let target = parent.join(name);
-        #[cfg(windows)]
-        let key = {
-            // Normalize existing 8.3 spellings for the lock key. Keep I/O on the original
-            // final component under the pinned parent, where the link policy is enforced.
-            let canonical;
-            let name = match regular_metadata(path, &target) {
-                Ok(_) => {
-                    canonical = target
-                        .canonicalize()
-                        .map_err(|error| disk_io(path, error))?;
-                    document_name(&canonical).map_err(|error| disk_io(path, error))?
-                }
-                Err(error) if missing_file(&error) => name,
-                Err(error) => return Err(error),
-            };
-            name.to_string_lossy().to_uppercase()
-        };
-        #[cfg(windows)]
-        let hash = document_digest(key.as_bytes());
-        #[cfg(not(windows))]
-        let hash = document_digest(name.as_encoded_bytes());
-        let key = u128::from_le_bytes(*hash.first_chunk().expect("document digest is 32 bytes"));
-        let lock_path = parent.join(format!(".nara-save-{key:032x}.lock"));
-        match regular_metadata(path, &lock_path) {
-            Ok(_) => {}
-            Err(error) if missing_file(&error) => {}
-            Err(error) => return Err(error),
-        }
-        let lock = open_options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|error| disk_io(path, error))?;
-        check_regular(
-            path,
-            &lock.metadata().map_err(|error| disk_io(path, error))?,
-        )?;
-        nara_core::vfs::lock_file_exclusive_with_timeout(
-            &lock,
-            std::time::Duration::from_secs(10),
-            || false,
-        )
-        .map_err(|error| disk_io(path, error))?;
-        Ok(Self {
-            target,
-            _lock: lock,
-        })
-    }
-
-    pub(super) fn read(
+/// Scene operations on the same guard used by animation asset writers.
+pub(crate) trait SceneDocumentLock: Sized {
+    fn acquire(path: &Path) -> Result<Self, EditorError>;
+    fn read_scene(
         &self,
         path: &Path,
         schemas: &[ComponentSchema],
-    ) -> Result<EditorDocument, EditorError> {
-        read_document(path, &self.target, schemas)
+    ) -> Result<SceneDocument, EditorError>;
+    fn replace_document(
+        &self,
+        path: &Path,
+        baseline: &EditorDocument,
+        scene: &SceneDocument,
+        schemas: &[ComponentSchema],
+    ) -> Result<(), EditorError>;
+}
+
+impl SceneDocumentLock for DocumentLock {
+    fn acquire(path: &Path) -> Result<Self, EditorError> {
+        Self::lock_exclusive(path).map_err(|error| lock_error(path, error))
     }
 
-    pub(crate) fn read_scene(
+    fn read_scene(
         &self,
         path: &Path,
         schemas: &[ComponentSchema],
     ) -> Result<SceneDocument, EditorError> {
-        read_scene(path, &self.target, schemas).map(|(scene, _, _)| scene)
+        read_scene(path, self.target(), schemas).map(|(scene, _, _)| scene)
     }
 
+    fn replace_document(
+        &self,
+        path: &Path,
+        baseline: &EditorDocument,
+        scene: &SceneDocument,
+        schemas: &[ComponentSchema],
+    ) -> Result<(), EditorError> {
+        let digest = baseline.baseline_hash.ok_or(EditorError::NoPath)?;
+        let (original, identity) =
+            verify_version(path, self.target(), digest, baseline.disk_identity)?;
+        let staging = stage_document(scene, self.target(), schemas)?;
+        self.publish_existing(path, staging.file, original, identity, digest)
+    }
+}
+
+pub(super) trait ReadLockedDocument {
+    fn read(&self, path: &Path, schemas: &[ComponentSchema])
+    -> Result<EditorDocument, EditorError>;
+}
+
+impl ReadLockedDocument for DocumentLock {
+    fn read(
+        &self,
+        path: &Path,
+        schemas: &[ComponentSchema],
+    ) -> Result<EditorDocument, EditorError> {
+        read_document(path, self.target(), schemas)
+    }
+}
+
+trait PublishLockedDocument {
+    fn check_prepared(&self, disk: &EditorDocument, path: &Path) -> Result<(), EditorError>;
+    fn publish_existing(
+        &self,
+        path: &Path,
+        staging: tempfile::NamedTempFile,
+        original: File,
+        identity: FileIdentity,
+        digest: [u8; 32],
+    ) -> Result<(), EditorError>;
+}
+
+impl PublishLockedDocument for DocumentLock {
     fn check_prepared(&self, disk: &EditorDocument, path: &Path) -> Result<(), EditorError> {
         if let Some(digest) = disk.baseline_hash {
-            verify_version(path, &self.target, digest, disk.disk_identity).map_err(|error| {
+            verify_version(path, self.target(), digest, disk.disk_identity).map_err(|error| {
                 if missing_file(&error) {
                     conflict(path)
                 } else {
@@ -182,6 +183,32 @@ impl DocumentLock {
                 }
             })?;
         }
+        Ok(())
+    }
+
+    fn publish_existing(
+        &self,
+        path: &Path,
+        staging: tempfile::NamedTempFile,
+        original: File,
+        identity: FileIdentity,
+        digest: [u8; 32],
+    ) -> Result<(), EditorError> {
+        let verified =
+            verify_version(path, self.target(), digest, Some(identity)).map_err(|error| {
+                if missing_file(&error) {
+                    conflict(path)
+                } else {
+                    error
+                }
+            })?;
+        drop(verified);
+        drop(original);
+        staging
+            .persist(self.target())
+            .map_err(|error| disk_io(path, error.error))?;
+        nara_core::vfs::sync_parent_directory(self.target())
+            .map_err(|error| disk_io(path, error))?;
         Ok(())
     }
 }
@@ -292,18 +319,8 @@ pub(in crate::document) fn regular_metadata(
     Ok(metadata)
 }
 
-// A final-component symlink or Windows reparse point is never a document I/O destination.
 fn check_regular(path: &Path, metadata: &fs::Metadata) -> Result<(), EditorError> {
-    if is_link(metadata) {
-        return Err(conflict(path));
-    }
-    if !metadata.is_file() {
-        return Err(disk_io(
-            path,
-            io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"),
-        ));
-    }
-    Ok(())
+    document_lock::check_regular(metadata).map_err(|error| lock_error(path, error))
 }
 
 fn missing_file(error: &EditorError) -> bool {
@@ -533,7 +550,7 @@ impl EditorSession {
         self.require_idle_for_edit()?;
         let lock = DocumentLock::acquire(path)?;
         let existing = match self.document.baseline_hash {
-            Some(digest) => match verify_version(path, &lock.target, digest, None) {
+            Some(digest) => match verify_version(path, lock.target(), digest, None) {
                 Ok((file, identity)) => Some((file, identity, digest)),
                 Err(error)
                     if missing_file(&error)
@@ -549,7 +566,7 @@ impl EditorSession {
             None => None,
         };
         if existing.is_none() {
-            match lock.target.symlink_metadata() {
+            match lock.target().symlink_metadata() {
                 Ok(_) => return Err(conflict(path)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(disk_io(path, error)),
@@ -558,13 +575,13 @@ impl EditorSession {
         let journaled = staged.is_some();
         let staging = match staged {
             Some(staging) => staging,
-            None => self.stage_new_admitted(&lock.target)?,
+            None => self.stage_new_admitted(lock.target())?,
         };
         if let Some((file, identity, digest)) = existing {
             // Keep the original file alive during staging so its identity cannot be recycled.
             lock.publish_existing(path, staging.file, file, identity, digest)?;
         } else {
-            persist_new(path, &lock.target, staging.file).map_err(|error| match error {
+            persist_new(path, lock.target(), staging.file).map_err(|error| match error {
                 EditorError::Scene(SceneDocumentError::Io { source, .. })
                     if source.kind() == io::ErrorKind::AlreadyExists =>
                 {
@@ -618,7 +635,7 @@ impl EditorSession {
         staging: StagedDocument,
     ) -> Result<(), EditorError> {
         let lock = DocumentLock::acquire(path)?;
-        persist_new(path, &lock.target, staging.file)?;
+        persist_new(path, lock.target(), staging.file)?;
         self.record_save(path, staging.digest, staging.identity);
         self.finish_saved_autosave();
         Ok(())
@@ -635,48 +652,6 @@ impl EditorSession {
             eprintln!("Could not remove saved scene recovery: {error}");
         }
         self.refresh_autosave_path();
-    }
-}
-
-impl DocumentLock {
-    pub(crate) fn replace_document(
-        &self,
-        path: &Path,
-        baseline: &EditorDocument,
-        scene: &SceneDocument,
-        schemas: &[ComponentSchema],
-    ) -> Result<(), EditorError> {
-        let digest = baseline.baseline_hash.ok_or(EditorError::NoPath)?;
-        let (original, identity) =
-            verify_version(path, &self.target, digest, baseline.disk_identity)?;
-        let staging = stage_document(scene, &self.target, schemas)?;
-        self.publish_existing(path, staging.file, original, identity, digest)
-    }
-
-    fn publish_existing(
-        &self,
-        path: &Path,
-        staging: tempfile::NamedTempFile,
-        original: File,
-        identity: FileIdentity,
-        digest: [u8; 32],
-    ) -> Result<(), EditorError> {
-        let verified =
-            verify_version(path, &self.target, digest, Some(identity)).map_err(|error| {
-                if missing_file(&error) {
-                    conflict(path)
-                } else {
-                    error
-                }
-            })?;
-        drop(verified);
-        drop(original);
-        staging
-            .persist(&self.target)
-            .map_err(|error| disk_io(path, error.error))?;
-        nara_core::vfs::sync_parent_directory(&self.target)
-            .map_err(|error| disk_io(path, error))?;
-        Ok(())
     }
 }
 
@@ -716,12 +691,6 @@ fn validate_reload_history(
         validate(&future).map_err(history_error)?;
     }
     Ok(())
-}
-
-fn document_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }
 
 pub(super) fn same_target_path(current: &Path, candidate: &Path) -> bool {
@@ -769,22 +738,6 @@ fn stage_document(
         digest: document_digest(source.as_bytes()),
         identity,
     })
-}
-
-fn document_name(path: &Path) -> io::Result<&std::ffi::OsStr> {
-    let spelling = path.as_os_str().as_encoded_bytes();
-    let name = path
-        .file_name()
-        .filter(|name| !spelling.contains(&0) && spelling.ends_with(name.as_encoded_bytes()))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file path"))?;
-    #[cfg(windows)]
-    if !name.to_str().is_some_and(|name| VfsPath::new(name).is_ok()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a portable filename",
-        ));
-    }
-    Ok(name)
 }
 
 pub(crate) fn stage_new_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {

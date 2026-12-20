@@ -33,6 +33,7 @@ members = [
     "crates/nara_ecs",
     "crates/nara_ecs_derive",
     "crates/nara_editor",
+    "crates/nara_editor_animation",
     "crates/nara_editor_core",
     "crates/nara_editor_gizmo",
     "crates/nara_import_baozi",
@@ -93,6 +94,7 @@ nara_core = { version = "0.1.0", path = "crates/nara_core" }
 nara_dev_protocol = { version = "0.1.0", path = "crates/nara_dev_protocol" }
 nara_ecs = { version = "0.1.0", path = "crates/nara_ecs" }
 nara_ecs_derive = { version = "0.1.0", path = "crates/nara_ecs_derive" }
+nara_editor_animation = { version = "0.1.0", path = "crates/nara_editor_animation" }
 nara_editor_core = { version = "0.1.0", path = "crates/nara_editor_core" }
 nara_editor_gizmo = { version = "0.1.0", path = "crates/nara_editor_gizmo" }
 nara_import_baozi = { version = "0.1.0", path = "crates/nara_import_baozi" }

@@ -1663,6 +1663,7 @@ mod tests {
         assert_eq!(editor.to_clip().unwrap(), reopened.to_clip().unwrap());
     }
 
+    #[cfg(any(unix, windows))]
     #[test]
     fn relay_curve_insertion_is_one_undo_and_round_trips_with_disk_guard() {
         use nara_core::Vec2;

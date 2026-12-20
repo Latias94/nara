@@ -39,12 +39,17 @@ preserves earlier results.
 | 3D world and effects | `nara_world_3d` simulates and renders terrain, foliage, water, and atmosphere. `nara_gi_3d` owns diffuse lighting probes and screen-space contact shadows. `nara_vfx_3d` owns particles, billboards, ribbons, and projected decals. |
 | Game facade | Root `nara` exposes `DefaultPlugins` and `prelude`. The boundary check measures `src/` against a 1,500-line target. |
 | Workflow and verification | `nara_manifest` owns `nara.toml`, project paths, and bitmask labels. `nara_cook` owns Schema discovery, source preview, Cook, and Export. `nara_bake_lighting` owns CPU lightmap and irradiance probe baking. `nara_project` coordinates project creation, inspection, supervised Play, MCP, capture, and replay. `nara_cli` builds the `nara` binary. `nara_shot` builds the `nara-shot` GPU helper from `tools/nara_shot`. `nara_dev_protocol` owns the supervised development channel, Editor Control IPC transport, and verification DTOs. `nara_import_baozi` adapts Baozi. |
-| Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. `nara_editor` hosts the `fret-host` + `dockspace` workbench and zero-copy shared-GPU viewport directly inside the main workspace. |
+| Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. It re-exports the headless authoring modules from `nara_editor_animation`. `nara_editor_gizmo` draws world-space overlays. `nara_editor` hosts the `fret-host` + `dockspace` workbench and zero-copy shared-GPU viewport directly inside the main workspace. |
 
 Dependencies point inward toward the headless core. `nara_render_data` sits above `nara_scene` and
 stays excluded from `headless`. `nara_scene_data` owns the shared prefab target bindings.
 `nara_camera_rig` reads timeline cuts from `nara_animation`. Cook can use Spade to bake animation
 blend spaces, and `nara_animation/runtime` loads them without Spade or RON.
+
+`nara_editor_animation` edits property timelines with Dopesheet and previews animation graphs
+through `nara_animation`. Its default `flipbook` feature adds sprite clip editing through
+`nara_render_data`. On Unix and Windows, scene and animation saves share its advisory
+`DocumentLock` across atomic file replacement. Scene validation stays in `nara_editor_core`.
 See the [integration notes](baozi-and-fret-integration.md) for Baozi and Fret.
 
 `headless,physics-2d` and `headless,physics-3d` run fixed-step Rapier without input, windows, or

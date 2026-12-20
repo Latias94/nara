@@ -15,7 +15,9 @@ use nara_core::{
 use nara_scene::authoring::document_digest;
 use serde::{Deserialize, Serialize};
 
-use super::{DocumentLock, DocumentWorkspace, EditorError, disk::DOCUMENT_BYTE_LIMIT};
+use super::{
+    DocumentLock, DocumentWorkspace, EditorError, SceneDocumentLock, disk::DOCUMENT_BYTE_LIMIT,
+};
 use crate::{AssetKind, EditorProject};
 
 const MANIFEST: &str = "pending.ron";
