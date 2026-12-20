@@ -13,7 +13,7 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageContentHash, MAX_PNG_BYTES, decode_png_source},
 };
 use nara_core::{
-    AssetId,
+    AssetId, EntityUuid,
     vfs::{DirAssetSource, VfsPath},
 };
 use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
@@ -94,6 +94,7 @@ pub struct PreviewAssets {
     pub(super) surfaces: Surfaces,
     pub(super) models: HashMap<AssetProductRef, Arc<PreparedModel>>,
     pub(super) errors: std::collections::BTreeMap<AssetProductRef, Arc<ViewportError>>,
+    pub(super) tilemap_errors: std::collections::BTreeMap<EntityUuid, Arc<ViewportError>>,
     pub(crate) root: Option<PathBuf>,
     pub(crate) tilesets: HashMap<AssetId, TileSetAsset>,
     pub(crate) images: HashMap<AssetId, ImageAsset>,
@@ -274,11 +275,13 @@ impl PreviewAssets {
                         .validate()
                         .and_then(|()| map.validate_tile_indices(set.tiles.len()))
                 {
-                    assets
-                        .errors
-                        .entry(tileset_key)
-                        .or_insert_with(|| Arc::new(ViewportError::Tilemap(error.to_string())));
-                    assets.tilesets.remove(&map.tileset);
+                    assets.tilemap_errors.insert(
+                        row.id,
+                        Arc::new(ViewportError::Tilemap(format!(
+                            "entity '{}' ({}): {error}",
+                            row.name, row.id
+                        ))),
+                    );
                 }
             }
             let Some(sprite) = typed::<SpriteSource>(row)? else {
@@ -355,7 +358,10 @@ impl PreviewAssets {
     }
 
     pub fn diagnostics(&self) -> impl Iterator<Item = &ViewportError> {
-        self.errors.values().map(Arc::as_ref)
+        self.errors
+            .values()
+            .chain(self.tilemap_errors.values())
+            .map(Arc::as_ref)
     }
 
     pub(crate) fn needs_retry(&self) -> bool {
@@ -407,6 +413,14 @@ impl PreviewAssets {
                 .map(|(key, error)| (key, error.to_string()))
                 .eq(other
                     .errors
+                    .iter()
+                    .map(|(key, error)| (key, error.to_string())))
+            && self
+                .tilemap_errors
+                .iter()
+                .map(|(key, error)| (key, error.to_string()))
+                .eq(other
+                    .tilemap_errors
                     .iter()
                     .map(|(key, error)| (key, error.to_string())))
             && self.tilesets == other.tilesets

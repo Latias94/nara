@@ -1113,7 +1113,8 @@ fn shapes_overlap_depth(a: &LocalColliderShape3d, b: &LocalColliderShape3d) -> f
                 radius,
             },
         ) => {
-            // Exact bounding OBB SAT fallback for cylinder-OBB / cylinder-cylinder pairs.
+            // Exact bounding OBB SAT fallback for cylinder-OBB pairs and conservative broadphase
+            // for cylinder-cylinder pairs (with exact narrowphase for parallel-axis cylinders).
             let cyl_extents = Vec3::new(radius, half_height, radius);
             match other {
                 LocalColliderShape3d::Obb {
@@ -1126,18 +1127,66 @@ fn shapes_overlap_depth(a: &LocalColliderShape3d, b: &LocalColliderShape3d) -> f
                     axes: axes_b,
                     half_height: h2,
                     radius: r2,
-                } => obb_obb_overlap_depth(
-                    center,
-                    axes,
-                    cyl_extents,
-                    cb,
-                    axes_b,
-                    Vec3::new(r2, h2, r2),
+                } => cylinder_cylinder_overlap_depth(
+                    LocalCylinder3d {
+                        center,
+                        axes,
+                        half_height,
+                        radius,
+                    },
+                    LocalCylinder3d {
+                        center: cb,
+                        axes: axes_b,
+                        half_height: h2,
+                        radius: r2,
+                    },
                 ),
                 _ => 0.0,
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct LocalCylinder3d {
+    center: Vec3,
+    axes: [Vec3; 3],
+    half_height: f32,
+    radius: f32,
+}
+
+fn cylinder_cylinder_overlap_depth(a: LocalCylinder3d, b: LocalCylinder3d) -> f32 {
+    let obb_depth = obb_obb_overlap_depth(
+        a.center,
+        a.axes,
+        Vec3::new(a.radius, a.half_height, a.radius),
+        b.center,
+        b.axes,
+        Vec3::new(b.radius, b.half_height, b.radius),
+    );
+    if obb_depth <= 0.0 {
+        return obb_depth;
+    }
+
+    let axis_a = a.axes[1];
+    let axis_b = b.axes[1];
+    let dot = axis_a.dot(axis_b);
+    if dot.abs() >= 0.9999 {
+        let aligned_b = if dot >= 0.0 { axis_b } else { -axis_b };
+        let axis = (axis_a + aligned_b).try_normalize().unwrap_or(axis_a);
+        let delta = b.center - a.center;
+        let axial_offset = delta.dot(axis);
+        let axial_overlap = (a.half_height + b.half_height) - axial_offset.abs();
+        let radial_dist = (delta - axis * axial_offset).length();
+        let radial_overlap = (a.radius + b.radius) - radial_dist;
+        return if axial_overlap <= 0.0 && radial_overlap <= 0.0 {
+            -(-axial_overlap).hypot(-radial_overlap)
+        } else {
+            axial_overlap.min(radial_overlap)
+        };
+    }
+
+    obb_depth
 }
 
 fn obb_obb_overlap_depth(

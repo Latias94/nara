@@ -293,6 +293,13 @@ struct ActiveDrag {
     action: DragAction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PickCache2dKey {
+    preview_revision: Option<PreviewStamp>,
+    scene_revision: u64,
+    filter_revision: u64,
+}
+
 /// Manages the Nara preview scene, 2D/3D editor cameras, picking, gizmo drags,
 /// zero-copy `ExternalTextureDesc::with_owner` publication, and Device-Loss recovery.
 pub struct EditorViewport {
@@ -333,6 +340,7 @@ pub struct EditorViewport {
     filter_revision: u64,
     pub pick_policy_2d: Pick2dPolicy,
     pick_entries: Vec<PickEntry2D>,
+    pick_entries_key: Option<PickCache2dKey>,
     drag: Option<ActiveDrag>,
     stats: ViewportStats,
     pub last_error: Option<String>,
@@ -388,6 +396,7 @@ impl EditorViewport {
             filter_revision: 0,
             pick_policy_2d: Pick2dPolicy::default(),
             pick_entries: Vec::new(),
+            pick_entries_key: None,
             drag: None,
             stats: ViewportStats::default(),
             last_error: None,
@@ -421,6 +430,10 @@ impl EditorViewport {
         self.scene.view_mode_3d()
     }
 
+    pub const fn is_3d_game_camera(&self) -> bool {
+        matches!(self.mode, ViewportMode::ThreeD) && self.view_mode_3d().is_game_camera()
+    }
+
     pub fn set_3d_view_mode(
         &mut self,
         mode: nara_editor_core::viewport::Preview3dViewMode,
@@ -430,6 +443,9 @@ impl EditorViewport {
         }
         match self.scene.set_view_mode_3d(mode) {
             Ok(()) => {
+                if mode.is_game_camera() {
+                    self.drop_preview = None;
+                }
                 self.dirty = true;
                 true
             }
@@ -491,6 +507,25 @@ impl EditorViewport {
     ) -> Option<EntityUuid> {
         self.camera_2d
             .pick_with_policy(point, &self.pick_entries, policy)
+    }
+
+    pub(crate) fn refresh_pick_entries_2d(&mut self, session: &EditorSession) -> bool {
+        let key = PickCache2dKey {
+            preview_revision: self.last_revision,
+            scene_revision: self.scene.pick_revision(),
+            filter_revision: session.selection().filter_revision(),
+        };
+        if self.pick_entries_key == Some(key) {
+            return false;
+        }
+        self.scene.collect_pick_entries(
+            |id| session.selection().is_locked(id),
+            &mut self.pick_entries,
+        );
+        self.pick_entries
+            .retain(|entry| !session.selection().hidden().contains(&entry.entity()));
+        self.pick_entries_key = Some(key);
+        true
     }
 
     pub fn residency_snapshot(&self) -> Option<nara_render_core::gpu::GpuResidencySnapshot> {
@@ -876,12 +911,7 @@ impl EditorViewport {
         let overlay = if spatial {
             OverlayFrame::default()
         } else {
-            self.scene.collect_pick_entries(
-                |id| session.selection().is_locked(id),
-                &mut self.pick_entries,
-            );
-            self.pick_entries
-                .retain(|entry| !session.selection().hidden().contains(&entry.entity()));
+            self.refresh_pick_entries_2d(session);
             self.build_overlay(session)
         };
         let extraction = self.scene.extraction();
@@ -1230,7 +1260,7 @@ impl EditorViewport {
             }
         }
 
-        if self.mode == ViewportMode::ThreeD && self.view_mode_3d().is_game_camera() {
+        if self.is_3d_game_camera() {
             return (false, None);
         }
 

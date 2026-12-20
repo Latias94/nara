@@ -302,12 +302,19 @@ impl EditorApp {
                                 point[1] - b.y,
                             ))
                         });
-                        mutated |= self.viewport.place_asset(
+                        let console = ws.console.revision();
+                        if self.viewport.place_asset(
                             ws,
                             path,
                             point,
                             ui.tree.input_modifiers().shift,
-                        );
+                        ) {
+                            mutated = true;
+                        } else if console != ws.console.revision() {
+                            self.panels.mark(CONSOLE);
+                            commands.push(HostCommand::Redraw(CONSOLE));
+                            commands.push(HostCommand::Redraw(STATUS_BAR));
+                        }
                     }
                 }
                 UiAction::ExternalFileDrop { paths, .. } if id == ASSETS => {
@@ -951,12 +958,19 @@ impl EditorApp {
                                 &mut self.workspace,
                             ) && let Some(path) = self.assets_panel.path_for_key(key).cloned()
                             {
-                                mutated |= self.viewport.place_asset(
+                                let console = ws.console.revision();
+                                if self.viewport.place_asset(
                                     ws,
                                     path,
                                     None,
                                     ui.tree.input_modifiers().shift,
-                                );
+                                ) {
+                                    mutated = true;
+                                } else if console != ws.console.revision() {
+                                    self.panels.mark(CONSOLE);
+                                    commands.push(HostCommand::Redraw(CONSOLE));
+                                    commands.push(HostCommand::Redraw(STATUS_BAR));
+                                }
                             }
                         }
                         "nara.assets.refresh" => {
