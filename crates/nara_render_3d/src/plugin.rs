@@ -90,7 +90,8 @@ impl Plugin for Render3dCorePlugin {
         }))?;
         app.add_systems(
             CoreStage::TaskUpdate,
-            authored::hydrate
+            (authored::hydrate, authored::request_mesh_products)
+                .chain()
                 .after(AssetLoadSet::Publish)
                 .after(SceneUpdateSet)
                 .before(model_scene::ModelSceneUpdateSet),

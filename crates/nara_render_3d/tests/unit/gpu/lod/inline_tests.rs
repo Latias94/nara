@@ -357,3 +357,220 @@ fn hysteresis_follows_the_resident_level_during_an_unready_transition() {
         lods.finish_target(packet.target().logical_id(), true);
     }
 }
+
+#[test]
+fn automatic_bands_select_resident_products_for_independent_views_and_shadows() {
+    use crate::{Render3dCorePlugin, Render3dPrepStats};
+    use nara_app::App;
+    use nara_asset::{
+        AssetPlugin, AssetProductRef, AssetServer,
+        model::{ModelAsset, ModelNode, ModelPrimitive, ModelPrimitiveLod},
+    };
+    use nara_scene::{
+        components::ModelScene3dSource,
+        spatial::{Spatial3dPlugin, SpatialPlugin},
+    };
+    use std::time::Duration;
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        Render3dCorePlugin,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let source = "0193f601-2100-7000-8000-000000000017".parse().unwrap();
+    let reference = AssetProductRef::primary(source);
+    let [base, far] = ["base", "far"].map(|s| AssetProductRef::named(source, s).unwrap());
+    let model = ModelAsset::new(vec![ModelNode {
+        id: "0193f601-2100-7000-8000-000000000018".parse().unwrap(),
+        name: "quad".into(),
+        parent: None,
+        local_transform: nara_core::Affine3A::IDENTITY,
+        primitives: vec![ModelPrimitive {
+            mesh: base,
+            material: None,
+        }],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    }])
+    .unwrap()
+    .with_primitive_lods(vec![vec![
+        ModelPrimitiveLod {
+            mesh: base,
+            triangle_count: 2,
+            max_distance: Some(5.),
+            bounds: None,
+            geometric_error: 0.,
+        },
+        ModelPrimitiveLod {
+            mesh: far,
+            triangle_count: 1,
+            max_distance: None,
+            bounds: None,
+            geometric_error: 0.01,
+        },
+    ]])
+    .unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ModelAsset>(reference)
+        .unwrap();
+    world
+        .resource_mut::<Assets<ModelAsset>>()
+        .insert(handle, model);
+    let [high, low] = [base, far].map(|product| {
+        world
+            .resource_mut::<AssetServer>()
+            .reserve_product::<MeshAsset>(product)
+            .unwrap()
+    });
+    let quad = crate::geometry::quad(nara_core::Vec2::ONE).unwrap();
+    world
+        .resource_mut::<Assets<MeshAsset>>()
+        .insert(high, (*quad).clone());
+    let roots: Vec<_> = (0..1000)
+        .map(|_| {
+            world
+                .spawn((
+                    ModelScene3dSource {
+                        model: reference,
+                        material: None,
+                        animation_root: None,
+                        enable_cameras: false,
+                        enable_shadows: false,
+                        collider: "none".into(),
+                    },
+                    LodSettings3d {
+                        shadow_lod: ShadowLodPolicy::Coarsest,
+                        ..Default::default()
+                    },
+                ))
+                .id()
+        })
+        .collect();
+    let cameras = [world.spawn_empty().id(), world.spawn_empty().id()];
+    let [a, b] = std::array::from_fn(|_| RenderViewId::try_acquire().unwrap());
+    let mut primary = window(WindowId::PRIMARY);
+    let mut views = LodViews::default();
+    let mut lods = LodFrame::default();
+    let step = |app: &mut App| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        *app.world().resource::<Render3dPrepStats>()
+    };
+    let initial = step(&mut app);
+    assert_eq!(initial.model_sources_rebuilt, 1000);
+    assert_eq!(initial.lod_levels_requested, 2);
+    let entity = app
+        .world()
+        .get::<nara_animation::ModelInstance3d>(roots[0])
+        .unwrap()
+        .skin_entities()
+        .last()
+        .unwrap();
+    for (width, height, projection, expected) in [
+        (1920, 1080, PROJECTION, 0),
+        (1920, 1080, PROJECTION, 1),
+        (
+            1920,
+            1080,
+            Projection3d::Perspective {
+                fov_y: 0.6,
+                near: 0.1,
+                far: None,
+            },
+            1,
+        ),
+        (
+            3840,
+            2160,
+            Projection3d::Perspective {
+                fov_y: 1.4,
+                near: 0.1,
+                far: None,
+            },
+            1,
+        ),
+    ] {
+        let viewport = ViewportRect::new(0, 0, width, height).unwrap();
+        primary.resolution = WindowResolution::new(width, height);
+        let make = |id, camera, distance| {
+            ExtractedView::from_camera(
+                id,
+                camera,
+                RenderTarget::Window(primary.id),
+                viewport,
+                projection
+                    .view_mapping(Mat4::from_translation(Vec3::Z * distance), viewport)
+                    .unwrap(),
+                i32::from(id == b),
+                Some(Color::BLACK),
+            )
+        };
+        let frame = packet(
+            &primary,
+            [make(a, cameras[0], 3.), make(b, cameras[1], 30.)],
+        );
+        views.capture(app.world(), &[&frame], true);
+        prepare(&mut lods, app.world(), entity, &views);
+        let group = app.world().get::<LodGroup3d>(entity).unwrap();
+        for (id, index) in [(a, 0), (b, expected)] {
+            let variant = Variant::Level(index);
+            assert!(lods.shows(frame.target().logical_id(), id, entity, variant));
+            assert_eq!(
+                group.levels[index].mesh.product_ref(),
+                Some([base, far][index])
+            );
+            assert_eq!(
+                lods.draw(variant).unwrap().mesh.draw_triangles().count(),
+                [2, 1][index]
+            );
+        }
+        assert!(
+            lods.requests()
+                .iter()
+                .any(|r| r.shadow && r.variant == Variant::Level(expected))
+        );
+        lods.finish_prepare();
+        lods.finish_target(frame.target().logical_id(), true);
+        if expected == 0 {
+            install_mesh(app.world_mut().unwrap(), low);
+        }
+        step(&mut app);
+    }
+    assert_eq!(step(&mut app), Render3dPrepStats::default());
+    let last = app
+        .world()
+        .get::<nara_animation::ModelInstance3d>(roots[999])
+        .unwrap()
+        .skin_entities()
+        .last()
+        .unwrap();
+    for index in 0..2 {
+        let resident = |e| {
+            app.world()
+                .get::<LodState>(e)
+                .unwrap()
+                .resident_mesh(index)
+                .unwrap()
+        };
+        assert!(std::ptr::eq(resident(entity), resident(last)));
+    }
+    for root in &roots[..10] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<ModelScene3dSource>(*root)
+            .unwrap()
+            .enable_shadows = true;
+    }
+    let edited = step(&mut app);
+    assert_eq!(
+        (edited.model_sources_visited, edited.model_sources_rebuilt),
+        (10, 10)
+    );
+    step(&mut app);
+    assert_eq!(step(&mut app), Render3dPrepStats::default());
+}

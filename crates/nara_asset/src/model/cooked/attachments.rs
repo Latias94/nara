@@ -147,7 +147,7 @@ fn read_axes(reader: &mut Reader<'_>) -> Result<ModelLocalAxes, CookedModelAsset
     })
 }
 
-fn write_float(bytes: &mut Vec<u8>, value: f32) -> Result<(), CookedModelAssetError> {
+pub(super) fn write_float(bytes: &mut Vec<u8>, value: f32) -> Result<(), CookedModelAssetError> {
     reserve(bytes, size_of::<f32>())?;
     write_floats(bytes, [value]);
     Ok(())

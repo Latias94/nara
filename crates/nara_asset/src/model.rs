@@ -1,6 +1,6 @@
 //! Format-independent CPU data for 3D geometry, rigs, materials, and model hierarchies.
 
-use std::collections::{HashMap, HashSet, TryReserveError};
+use std::collections::{BTreeMap, HashMap, HashSet, TryReserveError};
 
 use nara_core::{Affine3A, EntityUuid, try_decompose_affine_trs};
 use uuid::Uuid;
@@ -13,6 +13,10 @@ mod cooked;
 pub mod glb_export;
 mod material;
 mod mesh;
+#[cfg(feature = "serde")]
+mod primitive_serde;
+#[cfg(feature = "serde")]
+pub use primitive_serde::ModelPrimitiveManifest;
 #[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 mod runtime_loader;
 mod skeleton;
@@ -138,6 +142,28 @@ pub struct ModelPrimitive {
     pub material: Option<AssetProductRef>,
 }
 
+/// A rigid mesh band including the base mesh at index zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ModelPrimitiveLod {
+    pub mesh: AssetProductRef,
+    pub triangle_count: u32,
+    /// Square root of the maximum accepted collapse quadric cost in local mesh units.
+    pub geometric_error: f32,
+    pub max_distance: Option<f32>,
+    /// Conservative local bounds including the base geometry.
+    #[cfg_attr(feature = "serde", serde(default, with = "primitive_serde"))]
+    pub bounds: Option<nara_core::Aabb3d>,
+}
+
+impl ModelPrimitive {
+    /// Instances of a mesh share a manifest. Older models have no bands.
+    #[must_use]
+    pub fn lods(self, model: &ModelAsset) -> &[ModelPrimitiveLod] {
+        model.lods.get(&self.mesh).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Binds a skeleton's palette slots to nodes of this model in palette order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSkin {
@@ -179,6 +205,7 @@ impl ModelNode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelAsset {
     nodes: Vec<ModelNode>,
+    lods: BTreeMap<AssetProductRef, Vec<ModelPrimitiveLod>>,
     animation_clips: Vec<AssetProductRef>,
 }
 
@@ -253,6 +280,7 @@ impl ModelAsset {
         validate_hierarchy(&nodes, |node| node.parent)?;
 
         let asset = Self {
+            lods: BTreeMap::new(),
             nodes,
             animation_clips,
         };
@@ -277,6 +305,57 @@ impl ModelAsset {
             }
         }
         Ok(asset)
+    }
+
+    /// Adds optional meshes without making them blocking scene dependencies.
+    pub fn with_primitive_lods(
+        mut self,
+        manifests: Vec<Vec<ModelPrimitiveLod>>,
+    ) -> Result<Self, ModelAssetError> {
+        if manifests.is_empty() {
+            return Ok(self);
+        }
+        let meshes: HashSet<_> = self
+            .nodes
+            .iter()
+            .filter(|n| n.skin.is_none() && n.morph_weights.is_none())
+            .flat_map(|node| node.primitives.iter().map(|p| p.mesh))
+            .collect();
+        for levels in manifests {
+            let Some(first) = levels.first() else {
+                return Err(ModelAssetError::InvalidLods);
+            };
+            let mut distance = 0.0;
+            let mut previous = None;
+            let mut seen = HashSet::new();
+            if levels.len() < 2 || !meshes.contains(&first.mesh) || first.geometric_error != 0.0 {
+                return Err(ModelAssetError::InvalidLods);
+            }
+            for (index, level) in levels.iter().enumerate() {
+                if !seen.insert(level.mesh)
+                    || level.triangle_count == 0
+                    || previous.is_some_and(|count| count <= level.triangle_count)
+                    || !level.geometric_error.is_finite()
+                    || level.geometric_error < 0.0
+                {
+                    return Err(ModelAssetError::InvalidLods);
+                }
+                match level.max_distance {
+                    Some(limit)
+                        if index + 1 < levels.len() && limit.is_finite() && limit > distance =>
+                    {
+                        distance = limit
+                    }
+                    None if index + 1 == levels.len() => (),
+                    _ => return Err(ModelAssetError::InvalidLods),
+                }
+                previous = Some(level.triangle_count);
+            }
+            if self.lods.insert(first.mesh, levels).is_some() {
+                return Err(ModelAssetError::InvalidLods);
+            }
+        }
+        Ok(self)
     }
 
     #[must_use]
@@ -317,6 +396,8 @@ impl ModelAsset {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ModelAssetError {
+    #[error("invalid model primitive LOD manifest")]
+    InvalidLods,
     #[error("too many model nodes to index: {0}")]
     TooManyNodes(usize),
     #[error("too many model animation clips to index: {0}")]

@@ -120,3 +120,207 @@ fn projection_only_changes_invalidate_the_camera_snapshot() {
     super::hydrate(&mut world);
     assert!(world.get::<Camera3d>(entity).is_some());
 }
+
+#[test]
+fn settled_shared_and_unique_meshes_visit_only_the_changed_percent() {
+    use crate::{LodGroup3d, LodLevel3d, LodState, Mesh3d, Render3dPrepStats, StandardMaterial};
+    use nara_asset::{allocate_anonymous_handle, model::Material3dAsset};
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        Render3dCorePlugin,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let quad = crate::geometry::quad(nara_core::Vec2::ONE).unwrap();
+    let shared = Arc::new(Material3dAsset::default());
+    let mesh = allocate_anonymous_handle().unwrap();
+    world
+        .resource_mut::<Assets<MeshAsset>>()
+        .insert(mesh, (*quad).clone());
+    let mut actors = Vec::new();
+    let mut unique = Vec::new();
+    for index in 0..1000 {
+        let material = if index % 2 == 0 {
+            StandardMaterial::from_asset(shared.clone())
+        } else {
+            let slot = allocate_anonymous_handle().unwrap();
+            world
+                .resource_mut::<Assets<Material3dAsset>>()
+                .insert(slot, Material3dAsset::default());
+            unique.push(slot);
+            StandardMaterial(slot.into())
+        };
+        let mut entity = world.spawn((
+            Mesh3d::from_mesh(quad.clone()),
+            material,
+            LodGroup3d {
+                levels: vec![LodLevel3d {
+                    mesh: mesh.into(),
+                    max_distance: None,
+                    material: None,
+                }],
+                ..Default::default()
+            },
+        ));
+        if index % 4 == 0 {
+            entity.insert(MultiMesh3d::from_mesh(quad.clone(), Default::default()));
+        }
+        actors.push(entity.id());
+    }
+    let step = |app: &mut App| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        *app.world().resource::<Render3dPrepStats>()
+    };
+    let warm = step(&mut app);
+    assert_eq!(
+        (warm.authored_entities_visited, warm.lod_groups_rebuilt),
+        (1000, 1000)
+    );
+    assert_eq!(step(&mut app), Render3dPrepStats::default());
+    // Direct slot replacement has no component change tick or asset publication event.
+    for &slot in &unique[..10] {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<Material3dAsset>>()
+            .insert(slot, Material3dAsset::default());
+    }
+    let edited = step(&mut app);
+    assert_eq!(
+        (edited.authored_entities_visited, edited.lod_groups_rebuilt),
+        (10, 0)
+    );
+    assert_eq!(step(&mut app), Render3dPrepStats::default());
+    for &actor in &actors[..10] {
+        let world = app.world_mut().unwrap();
+        world
+            .entity_mut(actor)
+            .insert(StandardMaterial::from_color(nara_core::Color::BLACK));
+        world.get_mut::<LodGroup3d>(actor).unwrap().levels[0].max_distance = Some(10.);
+    }
+    let dirty = step(&mut app);
+    assert_eq!(
+        (
+            dirty.authored_entities_visited,
+            dirty.lod_groups_visited,
+            dirty.lod_groups_rebuilt
+        ),
+        (10, 10, 10)
+    );
+    assert_eq!(step(&mut app), Render3dPrepStats::default());
+    let world = app.world_mut().unwrap();
+    for &actor in &actors[..10] {
+        world.despawn(actor);
+    }
+    world.resource_mut::<Assets<MeshAsset>>().remove(mesh);
+    assert_eq!(step(&mut app).lod_groups_rebuilt, 990);
+    assert!(
+        app.world()
+            .get::<LodState>(actors[10])
+            .unwrap()
+            .resident_mesh(0)
+            .is_none()
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<MeshAsset>>()
+        .insert(mesh, (*quad).clone());
+    assert_eq!(step(&mut app).lod_groups_rebuilt, 990);
+    assert!(
+        app.world()
+            .get::<LodState>(actors[10])
+            .unwrap()
+            .resident_mesh(0)
+            .is_some()
+    );
+    assert_eq!(step(&mut app), Render3dPrepStats::default());
+}
+
+#[test]
+fn remount_and_hot_reload_refresh_only_live_product_bindings() {
+    use crate::{LodGroup3d, LodLevel3d, LodState, Mesh3d, Render3dPrepStats};
+    use nara_asset::{
+        load_asset_product_sync, reload_asset_product_sync, set_runtime_asset_source,
+    };
+    let product = AssetProductRef::primary("0193f601-2100-7000-8000-000000000015".parse().unwrap());
+    let source = |size| {
+        let bytes = crate::geometry::quad(nara_core::Vec2::splat(size))
+            .unwrap()
+            .encode_cooked()
+            .unwrap();
+        let archive = NpakArchive::from_bytes(
+            encode_npak(&[NpakInput::for_product(
+                product,
+                NpakEntryKind::Mesh,
+                &bytes,
+                NpakCompression::None,
+            )])
+            .unwrap(),
+        )
+        .unwrap();
+        RuntimeAssetSource::from_npak_archive(Arc::new(archive))
+    };
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        Render3dCorePlugin,
+    ))
+    .unwrap();
+    app.set_asset_source(source(1.)).unwrap();
+    let world = app.world_mut().unwrap();
+    load_asset_product_sync::<MeshAsset>(world, product).unwrap();
+    let group = LodGroup3d {
+        levels: vec![LodLevel3d {
+            mesh: product.into(),
+            material: None,
+            max_distance: None,
+        }],
+        ..Default::default()
+    };
+    let actors = [(); 2].map(|_| world.spawn((Mesh3d(product.into()), group.clone())).id());
+    let step = |app: &mut App| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        *app.world().resource::<Render3dPrepStats>()
+    };
+    let initial = step(&mut app);
+    assert_eq!(
+        (
+            initial.authored_unique_products_requested,
+            initial.lod_levels_requested
+        ),
+        (1, 1)
+    );
+    assert_eq!(step(&mut app), Render3dPrepStats::default());
+    let bounds = |app: &App| {
+        app.world()
+            .get::<LodState>(actors[0])
+            .unwrap()
+            .resident_mesh(0)
+            .unwrap()
+            .bounds()
+    };
+    let before = bounds(&app);
+    let world = app.world_mut().unwrap();
+    world.despawn(actors[1]);
+    set_runtime_asset_source(world, source(2.)).unwrap();
+    assert_eq!(step(&mut app).lod_groups_rebuilt, 1);
+    reload_asset_product_sync::<MeshAsset>(app.world_mut().unwrap(), product).unwrap();
+    let changed = step(&mut app);
+    assert_eq!(
+        (
+            changed.authored_entities_visited,
+            changed.lod_groups_rebuilt
+        ),
+        (1, 1)
+    );
+    assert_ne!(bounds(&app), before);
+    assert_eq!(step(&mut app), Render3dPrepStats::default());
+    app.world_mut().unwrap().despawn(actors[0]);
+    step(&mut app);
+    set_runtime_asset_source(app.world_mut().unwrap(), source(3.)).unwrap();
+    assert_eq!(step(&mut app), Render3dPrepStats::default());
+}

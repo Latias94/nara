@@ -12,7 +12,7 @@ use nara_asset::{
     },
 };
 use nara_core::{Color, EntityUuid};
-use nara_ecs::{Entity, World};
+use nara_ecs::{DetectChanges, Entity, World};
 use nara_scene::{
     Name,
     components::{DirectionalLight, MeshCollider3d, MeshColliderMode, PointLight, SpotLight},
@@ -22,7 +22,8 @@ use nara_scene::{
 use nara_animation::{MeshSkin3d, ModelInstance3d};
 
 use crate::{
-    Mesh3d, NotShadowCaster, NotShadowReceiver, Projection3d, RenderLayers, StandardMaterial,
+    LodGroup3d, LodLevel3d, Mesh3d, NotShadowCaster, NotShadowReceiver, Projection3d, RenderLayers,
+    StandardMaterial,
 };
 
 use super::{
@@ -31,12 +32,18 @@ use super::{
     assets::{linked_handle, share, value},
 };
 
+struct Primitive {
+    mesh: Arc<MeshAsset>,
+    material: Arc<Material3dAsset>,
+    lod: Option<LodGroup3d>,
+}
+
 struct Node {
     id: EntityUuid,
     name: String,
     parent: Option<usize>,
     pose: Transform3d,
-    primitives: Vec<(Arc<MeshAsset>, Arc<Material3dAsset>)>,
+    primitives: Vec<Primitive>,
     skin: Option<(Arc<SkeletonAsset>, Vec<u32>)>,
     weights: Option<MorphWeights3d>,
     attachments: Vec<LocalAttachment>,
@@ -131,7 +138,24 @@ impl PreparedModel {
                             }
                         },
                     };
-                primitives.push((mesh, material));
+                let bands = primitive.lods(&source);
+                let lod = (skin.is_none() && mesh.morph_targets().is_empty() && !bands.is_empty())
+                    .then(|| LodGroup3d {
+                        levels: bands
+                            .iter()
+                            .map(|level| LodLevel3d {
+                                mesh: level.mesh.into(),
+                                max_distance: level.max_distance,
+                                material: None,
+                            })
+                            .collect(),
+                        hysteresis: bands[0].max_distance.unwrap_or_default() * 0.05,
+                    });
+                primitives.push(Primitive {
+                    mesh,
+                    material,
+                    lod,
+                });
             }
             let mut attachments = Vec::new();
             if let Some(camera) = &row.camera {
@@ -215,7 +239,12 @@ impl PreparedModel {
                     .collect();
                 MeshSkin3d::new(skeleton, joints).expect("prepared skin matches the skeleton")
             });
-            for (mesh, material) in node.primitives {
+            for Primitive {
+                mesh,
+                material,
+                lod,
+            } in node.primitives
+            {
                 let has_morphs = !mesh.morph_targets().is_empty();
                 let collider = self.collider.map(|mode| MeshCollider3d {
                     mode,
@@ -227,6 +256,18 @@ impl PreparedModel {
                     Transform3d::IDENTITY,
                     ChildOf(entity),
                 ));
+                let saved_lod = if let Some(manual) = &root_properties.lod {
+                    primitive.insert(manual.clone());
+                    lod
+                } else {
+                    if let Some(group) = lod {
+                        primitive.insert(group);
+                    }
+                    None
+                };
+                if let Some(settings) = root_properties.settings {
+                    primitive.insert(settings);
+                }
                 if let Some(layers) = propagated_layers {
                     primitive.insert(layers);
                 }
@@ -252,6 +293,10 @@ impl PreparedModel {
                     propagated_layers,
                     root_properties.not_shadow_caster,
                     root_properties.not_shadow_receiver,
+                    primitive
+                        .get_ref::<LodGroup3d>()
+                        .map(|group| group.last_changed()),
+                    saved_lod,
                 ));
             }
             for attachment in node.attachments {

@@ -39,7 +39,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v1+baozi-0.2.2"
+        "nara.baozi.v2+baozi-0.2.2"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -94,6 +94,7 @@ pub fn import_with_report(
         texture_slots,
     } = appearance::encode(&scene, format, ctx, &settings, &mut products, &mut warnings)?;
     let geometry::EncodedGeometry {
+        lods,
         nodes,
         instance_nodes,
     } = geometry::encode(
@@ -107,7 +108,9 @@ pub fn import_with_report(
     )?;
     let animations = animation::encode(&scene, ctx, &nodes, &instance_nodes, &mut products)?;
     let clips = animations.iter().map(|animation| animation.clip).collect();
-    let model = ModelAsset::with_animations(nodes, clips).map_err(ImportError::adapter)?;
+    let model = ModelAsset::with_animations(nodes, clips)
+        .and_then(|model| model.with_primitive_lods(lods))
+        .map_err(ImportError::adapter)?;
     let primary = ImportedProduct::new(
         AssetProductRef::primary(ctx.source_id()),
         NpakEntryKind::Model,

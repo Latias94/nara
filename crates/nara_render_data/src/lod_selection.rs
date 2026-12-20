@@ -96,3 +96,49 @@ pub fn transition(
         })
     })
 }
+
+/// Falls back by distance-band order. Ties retain the previous draw, then prefer detail.
+pub fn nearest_resident(
+    bands: &[Band],
+    desired: usize,
+    previous: Option<usize>,
+    resident: impl Fn(usize) -> bool,
+) -> Selection {
+    let Some(pos) = bands.iter().position(|b| b.index == desired) else {
+        return Selection::Authored;
+    };
+    bands
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| resident(b.index))
+        .min_by_key(|(i, b)| (i.abs_diff(pos), Some(b.index) != previous))
+        .map_or(Selection::Authored, |(_, b)| Selection::Level(b.index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Selection::Level;
+    #[test]
+    fn unbounded_bands_hold_across_jitter_and_missing_products() {
+        let bands = [0, 1, 2].map(|index| Band {
+            index,
+            limit: [10., 20., f32::INFINITY][index],
+        });
+        assert_eq!(
+            [0., 15., f32::MAX].map(|distance| select(&bands, distance, None, 1.)),
+            [Level(0), Level(1), Level(2)]
+        );
+        assert_eq!(nearest_resident(&bands, 2, None, |i| i < 2), Level(1));
+        assert_eq!(nearest_resident(&bands, 2, None, |i| i == 0), Level(0));
+        assert_eq!(nearest_resident(&bands, 1, Some(2), |i| i != 1), Level(2));
+        let mut last = Level(0);
+        let mut switches = 0;
+        for distance in [9.8, 10.4, 9.9, 11.2, 10.2, 9.6, 8.8] {
+            let next = select(&bands, distance, Some(last), 1.);
+            switches += usize::from(next != last);
+            last = next;
+        }
+        assert_eq!(switches, 2);
+    }
+}

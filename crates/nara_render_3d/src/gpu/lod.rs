@@ -144,6 +144,7 @@ pub(super) struct LodFrame {
     snapshots: LodSnapshots,
     bands: Vec<Band>,
     assets: Vec<Option<LodDraw>>,
+    resident: Option<std::sync::Arc<[Option<LodDraw>]>>,
     requests: Vec<DrawRequest>,
 }
 
@@ -210,6 +211,7 @@ impl LodFrame {
 
     pub(super) fn finish_prepare(&mut self) {
         self.snapshots.prune();
+        self.resident = None;
         self.assets.clear();
         self.requests.clear();
     }
@@ -236,7 +238,11 @@ impl LodFrame {
             Variant::Authored => return None,
             Variant::Level(index) | Variant::Dithered(_, index) => index,
         };
-        self.assets.get(index)?.as_ref()
+        self.resident
+            .as_deref()
+            .unwrap_or(&self.assets)
+            .get(index)?
+            .as_ref()
     }
 
     pub(super) fn prepare_group(
@@ -248,20 +254,25 @@ impl LodFrame {
         transform: &GlobalTransform3d,
         layers: RenderLayers,
     ) {
-        capture_bands(&mut self.bands, &group);
         self.assets.clear();
         self.requests.clear();
-        let state = entity.get::<LodState>();
-        self.assets
-            .extend(group.levels.iter().enumerate().map(|(index, level)| {
-                state
-                    .and_then(|state| state.draw(index, level).cloned())
-                    .or_else(|| {
-                        self.snapshots
-                            .resolve(world, &level.mesh, level.material.as_ref())
-                    })
+        let state = entity
+            .get::<LodState>()
+            .filter(|state| state.group_tick == Some(group.last_changed()));
+        self.resident = state.map(|state| state.levels.clone());
+        let bands = if let Some(state) = state {
+            &state.bands
+        } else {
+            // Standalone extraction can run without the hydration schedule.
+            capture_bands(&mut self.bands, &group);
+            self.assets.extend(group.levels.iter().map(|level| {
+                self.snapshots
+                    .resolve(world, &level.mesh, level.material.as_ref())
             }));
-
+            &self.bands
+        };
+        let assets = self.resident.as_deref().unwrap_or(&self.assets);
+        let resident = |index| assets.get(index).is_some_and(Option::is_some);
         let settings = entity.get::<LodSettings3d>().copied().unwrap_or_default();
         let transition_width = if settings.transition_width.is_finite() {
             settings.transition_width.max(0.0)
@@ -297,22 +308,22 @@ impl LodFrame {
                     })
             });
             let desired = if let Some(distance) = filtered_distance {
-                select(&self.bands, distance, None, 0.0)
+                select(bands, distance, None, 0.0)
             } else {
-                select(
-                    &self.bands,
-                    distance,
-                    previous.map(|state| state.applied),
-                    margin,
-                )
+                select(bands, distance, previous.map(|state| state.applied), margin)
             };
-            let resident = |index| self.assets.get(index).is_some_and(Option::is_some);
+
             let previous_resident = previous
                 .and_then(|state| state.last_resident)
                 .filter(|&index| resident(index));
             let selected = match desired {
                 Selection::Level(index) if !resident(index) => {
-                    previous_resident.map_or(Selection::Authored, Selection::Level)
+                    nara_render_data::lod_selection::nearest_resident(
+                        bands,
+                        index,
+                        previous_resident,
+                        resident,
+                    )
                 }
                 selected => selected,
             };
@@ -322,7 +333,7 @@ impl LodFrame {
             let mut drawn = [None; 2];
             if visible {
                 if let Some((outgoing, incoming, fraction)) = filtered_distance
-                    .and_then(|distance| transition(&self.bands, distance, transition_width))
+                    .and_then(|distance| transition(bands, distance, transition_width))
                     .filter(|(outgoing, incoming, _)| {
                         resident(*outgoing) && incoming.is_none_or(resident)
                     })
@@ -361,9 +372,9 @@ impl LodFrame {
                 continue;
             }
             let distance = origin.distance(transform.translation());
-            let selected = match select(&self.bands, distance, None, 0.0) {
-                Selection::Level(index) if self.assets.get(index).is_none_or(Option::is_none) => {
-                    Selection::Authored
+            let selected = match select(bands, distance, None, 0.0) {
+                Selection::Level(index) if !resident(index) => {
+                    nara_render_data::lod_selection::nearest_resident(bands, index, None, resident)
                 }
                 selected => selected,
             };
@@ -375,16 +386,22 @@ impl LodFrame {
         }
         if !layers.is_empty() && !entity.contains::<NotShadowCaster>() {
             let policy = match settings.shadow_lod {
-                ShadowLodPolicy::HighestDetail => self.bands.first().map(|band| band.index),
-                ShadowLodPolicy::Coarsest => self.bands.last().map(|band| band.index),
+                ShadowLodPolicy::HighestDetail => bands.first().map(|band| band.index),
+                ShadowLodPolicy::Coarsest => bands.last().map(|band| band.index),
                 ShadowLodPolicy::FixedLevel { index } => Some(usize::from(index)),
                 ShadowLodPolicy::PrimaryView => None,
             };
             let shadow = if settings.shadow_lod == ShadowLodPolicy::PrimaryView {
                 primary_selection
+            } else if matches!(
+                settings.shadow_lod,
+                ShadowLodPolicy::HighestDetail | ShadowLodPolicy::Coarsest
+            ) && let Some(index) = policy
+            {
+                nara_render_data::lod_selection::nearest_resident(bands, index, None, resident)
             } else {
                 policy
-                    .filter(|&index| self.assets.get(index).is_some_and(Option::is_some))
+                    .filter(|&index| resident(index))
                     .map_or(Selection::Authored, Selection::Level)
             };
             if let Some(variant) = variant(shadow) {

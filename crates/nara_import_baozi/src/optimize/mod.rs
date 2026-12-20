@@ -1,5 +1,5 @@
 mod convex;
-mod qem;
+pub(crate) mod qem;
 mod vertex_cache;
 mod vhacd;
 

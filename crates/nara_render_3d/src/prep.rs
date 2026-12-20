@@ -1,0 +1,245 @@
+//! Reverse product index shared by authored requests and LOD hydration.
+use nara_asset::{
+    Asset, AssetEvents, AssetHandleId, AssetProductRef, AssetResolver, AssetServer, AssetSlot,
+    AssetSlotRevision, Assets,
+    image::ImageAsset,
+    model::{Material3dAsset, MeshAsset},
+};
+use nara_ecs::{Entity, World};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+enum Key {
+    Product(AssetProductRef),
+    Handle(AssetHandleId),
+    Inline(usize),
+}
+
+fn key<T: Asset>(slot: &AssetSlot<T>) -> Key {
+    match slot {
+        AssetSlot::Product(id) => Key::Product(*id),
+        AssetSlot::Handle(h) => Key::Handle(h.id()),
+        AssetSlot::Inline(arc) => Key::Inline(std::sync::Arc::as_ptr(arc) as usize),
+    }
+}
+
+#[derive(PartialEq)]
+struct Revision(Option<AssetHandleId>, Option<AssetSlotRevision>);
+
+fn revision<T: Asset>(world: &World, slot: &AssetSlot<T>) -> Revision {
+    let resolved = AssetResolver::resolve(world, Some(slot));
+    let value = resolved.handle.and_then(|h| {
+        resolved.value?;
+        Some(world.get_resource::<Assets<T>>()?.slot_revision(h))
+    });
+    Revision(resolved.handle.map(|h| h.id()), value)
+}
+
+struct Binding<T: Asset> {
+    slot: AssetSlot<T>,
+    revision: Revision,
+    users: HashSet<Entity>,
+}
+
+struct Links<T: Asset> {
+    slots: HashMap<Key, Binding<T>>,
+    owners: HashMap<Entity, Vec<Key>>,
+    pending: HashSet<Key>,
+    store: Option<AssetSlotRevision>,
+}
+
+impl<T: Asset> Default for Links<T> {
+    fn default() -> Self {
+        Self {
+            slots: Default::default(),
+            owners: Default::default(),
+            pending: Default::default(),
+            store: None,
+        }
+    }
+}
+
+impl<T: Asset> Links<T> {
+    fn remove(&mut self, entity: Entity) {
+        if let Some(keys) = self.owners.remove(&entity) {
+            for key in keys {
+                let binding = self.slots.get_mut(&key).expect("indexed binding");
+                binding.users.remove(&entity);
+                if binding.users.is_empty() {
+                    self.slots.remove(&key);
+                    self.pending.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn changed(
+        &mut self,
+        world: &mut World,
+        remount: bool,
+        published: bool,
+        dirty: &mut HashSet<Entity>,
+        requests: &mut HashSet<AssetProductRef>,
+    ) {
+        let store = world
+            .get_resource::<Assets<T>>()
+            .map(Assets::store_revision);
+        if remount || published || store != self.store {
+            self.store = store;
+            for binding in self.slots.values() {
+                if remount || binding.revision != revision(world, &binding.slot) {
+                    dirty.extend(&binding.users);
+                }
+            }
+        }
+        for key in &self.pending {
+            // A cold shared tier may wake without a mount or publication event. Retry once
+            // per product, without cloning any user's group until residency actually changes.
+            let binding = &self.slots[key];
+            if let Some(product) = world
+                .get_resource::<AssetServer>()
+                .and_then(|s| AssetResolver::product_reference(&binding.slot, s))
+                && requests.insert(product)
+            {
+                let _ = AssetResolver::request(world, &binding.slot);
+            }
+            if binding.revision != revision(world, &binding.slot) {
+                dirty.extend(&binding.users);
+            }
+        }
+    }
+
+    fn bind(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+        slot: &AssetSlot<T>,
+        requests: &mut HashSet<AssetProductRef>,
+    ) {
+        if slot.is_inline() {
+            return;
+        }
+        let k = key(slot);
+        if let Some(product) = world
+            .get_resource::<AssetServer>()
+            .and_then(|s| AssetResolver::product_reference(slot, s))
+            && requests.insert(product)
+        {
+            let _ = AssetResolver::request(world, slot);
+        }
+        let current = revision(world, slot);
+        if current.1.is_none() {
+            self.pending.insert(k);
+        } else {
+            self.pending.remove(&k);
+        }
+        let entry = self.slots.entry(k).or_insert_with(|| Binding {
+            slot: slot.clone(),
+            revision: Revision(None, None),
+            users: HashSet::new(),
+        });
+        entry.revision = current;
+        if entry.users.insert(entity) {
+            self.owners.entry(entity).or_default().push(k);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Prep {
+    mount: Option<u64>,
+    events: Option<u64>,
+    meshes: Links<MeshAsset>,
+    materials: Links<Material3dAsset>,
+    images: Links<ImageAsset>,
+    pub dirty: HashSet<Entity>,
+    mesh_requests: HashSet<AssetProductRef>,
+    requests: HashSet<AssetProductRef>,
+    textures: HashMap<Key, Vec<AssetSlot<ImageAsset>>>,
+}
+
+impl Prep {
+    pub fn begin(&mut self, world: &mut World) {
+        let mount = world
+            .get_resource::<AssetServer>()
+            .map(AssetServer::runtime_source_generation);
+        let events = world
+            .get_resource::<AssetEvents>()
+            .map(AssetEvents::sequence);
+        let remount = mount != self.mount;
+        let published = events != self.events;
+        self.mount = mount;
+        self.events = events;
+        self.meshes.changed(
+            world,
+            remount,
+            published,
+            &mut self.dirty,
+            &mut self.mesh_requests,
+        );
+        self.materials.changed(
+            world,
+            remount,
+            published,
+            &mut self.dirty,
+            &mut self.requests,
+        );
+        self.images.changed(
+            world,
+            remount,
+            published,
+            &mut self.dirty,
+            &mut self.requests,
+        );
+    }
+
+    pub fn remove(&mut self, entity: Entity) {
+        self.meshes.remove(entity);
+        self.materials.remove(entity);
+        self.images.remove(entity);
+    }
+
+    pub fn mesh(&mut self, world: &mut World, entity: Entity, slot: &AssetSlot<MeshAsset>) {
+        self.meshes
+            .bind(world, entity, slot, &mut self.mesh_requests);
+    }
+
+    pub fn image(&mut self, world: &mut World, entity: Entity, slot: &AssetSlot<ImageAsset>) {
+        self.images.bind(world, entity, slot, &mut self.requests);
+    }
+
+    pub fn material(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+        slot: &AssetSlot<Material3dAsset>,
+    ) {
+        self.materials.bind(world, entity, slot, &mut self.requests);
+        let images = self.textures.entry(key(slot)).or_insert_with(|| {
+            let Some(asset) = AssetResolver::resolve(world, Some(slot)).value else {
+                return Vec::new();
+            };
+            asset
+                .descriptor()
+                .texture_slots()
+                .into_iter()
+                .filter_map(|(_, binding)| crate::authored::image_slot(&binding?.texture))
+                .collect()
+        });
+        for image in images {
+            self.images.bind(world, entity, image, &mut self.requests);
+        }
+    }
+
+    pub fn mesh_requests(&self) -> usize {
+        self.mesh_requests.len()
+    }
+
+    pub fn finish(&mut self) -> usize {
+        let count = self.requests.len() + self.mesh_requests.len();
+        self.mesh_requests.clear();
+        self.requests.clear();
+        self.textures.clear();
+        count
+    }
+}

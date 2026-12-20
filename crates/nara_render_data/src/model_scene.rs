@@ -18,7 +18,7 @@ use nara_ecs::{
 };
 use nara_scene::{SceneUpdateSet, components::MeshColliderMode, spatial::Transform3d};
 
-use crate::{NotShadowCaster, NotShadowReceiver, RenderLayers};
+use crate::{LodGroup3d, LodSettings3d, NotShadowCaster, NotShadowReceiver, RenderLayers};
 
 mod assets;
 mod prepare;
@@ -27,9 +27,21 @@ mod source;
 #[path = "../tests/unit/model_scene/tests.rs"]
 mod tests;
 
-use assets::{AssetSnapshot, LoadMode};
+use assets::{AssetSnapshot, LoadMode, ModelRevisions};
 use prepare::PreparedModel;
 use source::RejectedModelSource;
+
+/// Work performed in the latest TaskUpdate and Extract preparation stages.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Render3dPrepStats {
+    pub authored_entities_visited: usize,
+    pub authored_unique_products_requested: usize,
+    pub lod_groups_visited: usize,
+    pub lod_groups_rebuilt: usize,
+    pub lod_levels_requested: usize,
+    pub model_sources_visited: usize,
+    pub model_sources_rebuilt: usize,
+}
 
 /// Instantiates the cooked model hierarchy under the entity carrying this component.
 /// The renderer plugin requests the linked products through the asset server and waits for their
@@ -210,8 +222,10 @@ struct Attempt {
     failed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct RootRenderProperties {
+    lod: Option<LodGroup3d>,
+    settings: Option<LodSettings3d>,
     pub(super) layers: RenderLayers,
     pub(super) not_shadow_caster: bool,
     pub(super) not_shadow_receiver: bool,
@@ -221,12 +235,16 @@ impl RootRenderProperties {
     pub(super) fn from_world(world: &World, root: Entity) -> Self {
         let Ok(entity) = world.get_entity(root) else {
             return Self {
+                lod: None,
+                settings: None,
                 layers: RenderLayers::DEFAULT,
                 not_shadow_caster: false,
                 not_shadow_receiver: false,
             };
         };
         Self {
+            lod: entity.get::<LodGroup3d>().cloned(),
+            settings: entity.get::<LodSettings3d>().copied(),
             layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
             not_shadow_caster: entity.contains::<NotShadowCaster>(),
             not_shadow_receiver: entity.contains::<NotShadowReceiver>(),
@@ -234,8 +252,12 @@ impl RootRenderProperties {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+type Tick = nara_ecs::bevy_ecs::change_detection::Tick;
+
+#[derive(Debug)]
 pub(super) struct PropagatedEntity {
+    applied_lod: Option<Tick>,
+    saved_lod: Option<LodGroup3d>,
     entity: Entity,
     is_primitive: bool,
     applied_layers: Option<RenderLayers>,
@@ -252,8 +274,12 @@ impl PropagatedEntity {
         applied_layers: Option<RenderLayers>,
         applied_not_shadow_caster: bool,
         applied_not_shadow_receiver: bool,
+        applied_lod: Option<Tick>,
+        saved_lod: Option<LodGroup3d>,
     ) -> Self {
         Self {
+            applied_lod,
+            saved_lod,
             entity,
             is_primitive: true,
             applied_layers,
@@ -268,6 +294,8 @@ impl PropagatedEntity {
     pub(super) const fn attachment(entity: Entity, applied_layers: Option<RenderLayers>) -> Self {
         Self {
             entity,
+            applied_lod: None,
+            saved_lod: None,
             is_primitive: false,
             applied_layers,
             layers_overridden: false,
@@ -326,6 +354,7 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
         return Ok(());
     }
     app.insert_resource(ModelScene3dInstalled)?;
+    app.init_resource::<Render3dPrepStats>()?;
     register_model_asset_loaders(app)?;
     PropertyAnimationLoader::register(app)?;
     app.add_systems(
@@ -339,6 +368,9 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(CoreStage::PostUpdate, sync_render_properties)?;
     Ok(())
 }
+
+#[derive(Component)]
+struct WaitingForProducts;
 
 fn refresh(world: &mut World) {
     let detached: Vec<_> = world
@@ -360,18 +392,30 @@ fn refresh(world: &mut World) {
         retire(world, entity);
         world
             .entity_mut(entity)
-            .remove::<(Attempt, ModelSceneFailure)>();
+            .remove::<(Attempt, ModelSceneFailure, WaitingForProducts)>();
     }
-    let candidates: Vec<_> = world
-        .query_filtered::<(Entity, &ModelScene3d, Option<&Attempt>), Without<RejectedModelSource>>()
-        .iter(world)
-        .filter(|(_, request, attempt)| {
-            attempt.is_none_or(|attempt| {
+    let revisions = ModelRevisions::capture(world);
+    let reconcile = world.get_resource::<ModelRevisions>() != Some(&revisions);
+    fn collect<F: nara_ecs::bevy_ecs::query::QueryFilter>(
+        world: &mut World,
+    ) -> Vec<(Entity, ModelScene3d)> {
+        world.query_filtered::<(Entity, &ModelScene3d, Option<&Attempt>), (Without<RejectedModelSource>, F)>()
+            .iter(world).filter(|(_, request, attempt)| attempt.is_none_or(|attempt| {
                 attempt.request != **request || !attempt.assets.is_current(world)
-            })
-        })
-        .map(|(entity, request, _)| (entity, request.clone()))
-        .collect();
+            })).map(|(entity, request, _)| (entity, request.clone())).collect()
+    }
+    let candidates = if reconcile {
+        world.insert_resource(revisions);
+        collect::<()>(world)
+    } else {
+        collect::<
+            Or<(
+                nara_ecs::Changed<ModelScene3d>,
+                Without<Attempt>,
+                With<WaitingForProducts>,
+            )>,
+        >(world)
+    };
     for (entity, request) in candidates {
         if world.get_entity(entity).is_err() {
             continue;
@@ -394,13 +438,14 @@ fn refresh(world: &mut World) {
             Ok(None) => {
                 world
                     .entity_mut(entity)
-                    .insert(attempt)
+                    .insert((attempt, WaitingForProducts))
                     .remove::<ModelSceneFailure>();
             }
             Err(error) => {
                 world
                     .entity_mut(entity)
-                    .insert((attempt, ModelSceneFailure(error)));
+                    .insert((attempt, ModelSceneFailure(error)))
+                    .remove::<WaitingForProducts>();
             }
         }
     }
@@ -421,35 +466,93 @@ fn publish(world: &mut World, root: Entity, model: PreparedModel, attempt: Attem
     world
         .entity_mut(root)
         .insert((instance, animations, ownership, attempt))
-        .remove::<ModelSceneFailure>();
+        .remove::<(ModelSceneFailure, WaitingForProducts)>();
 }
 
-fn sync_render_properties(world: &mut World) {
-    let mut query = world.query::<(Entity, &OwnedModelHierarchy)>();
-    let changed: Vec<_> = query
-        .iter(world)
-        .filter_map(|(root, ownership)| {
-            let current = RootRenderProperties::from_world(world, root);
-            (current != ownership.root_properties).then_some((root, current))
-        })
+type Removed<T> = nara_ecs::RemovedComponents<'static, 'static, T>;
+type PropertyChanges = nara_ecs::bevy_ecs::system::SystemState<(
+    nara_ecs::Query<
+        'static,
+        'static,
+        Entity,
+        (
+            With<OwnedModelHierarchy>,
+            Or<(
+                nara_ecs::Changed<RenderLayers>,
+                nara_ecs::Changed<NotShadowCaster>,
+                nara_ecs::Changed<NotShadowReceiver>,
+                nara_ecs::Changed<LodGroup3d>,
+                nara_ecs::Changed<LodSettings3d>,
+            )>,
+        ),
+    >,
+    Removed<RenderLayers>,
+    Removed<NotShadowCaster>,
+    Removed<NotShadowReceiver>,
+    Removed<LodGroup3d>,
+    Removed<LodSettings3d>,
+)>;
+
+fn sync_render_properties(world: &mut World, changes: &mut PropertyChanges) {
+    use nara_ecs::DetectChanges;
+    let (changed, mut layers, mut caster, mut receiver, mut lod, mut settings) =
+        changes.get(world).expect("model property readers");
+    let roots: Vec<_> = changed
+        .iter()
+        .chain(layers.read())
+        .chain(caster.read())
+        .chain(receiver.read())
+        .chain(lod.read())
+        .chain(settings.read())
         .collect();
-
-    for (root, next) in changed {
-        let mut propagated = {
-            let Ok(mut entity) = world.get_entity_mut(root) else {
-                continue;
-            };
-            let Some(mut ownership) = entity.get_mut::<OwnedModelHierarchy>() else {
-                continue;
-            };
-            std::mem::take(&mut ownership.propagated)
+    for root in roots {
+        let Some(ownership) = world.get::<OwnedModelHierarchy>(root) else {
+            continue;
         };
-
+        let next = RootRenderProperties::from_world(world, root);
+        if ownership.root_properties == next {
+            continue;
+        }
+        let mut ownership = world
+            .get_mut::<OwnedModelHierarchy>(root)
+            .expect("live model root");
+        let mut propagated = std::mem::take(&mut ownership.propagated);
+        let previous = std::mem::replace(&mut ownership.root_properties, next.clone());
         let desired_layers = (next.layers != RenderLayers::DEFAULT).then_some(next.layers);
         for entry in &mut propagated {
             let Ok(mut child) = world.get_entity_mut(entry.entity) else {
                 continue;
             };
+            if entry.is_primitive
+                && previous.lod != next.lod
+                && child
+                    .get_ref::<LodGroup3d>()
+                    .map(|group| group.last_changed())
+                    == entry.applied_lod
+            {
+                // Keep the automatic bands only while a root override masks them.
+                if previous.lod.is_none() {
+                    entry.saved_lod = child.get::<LodGroup3d>().cloned();
+                }
+                if let Some(group) = next.lod.clone().or_else(|| entry.saved_lod.take()) {
+                    child.insert(group);
+                } else {
+                    child.remove::<LodGroup3d>();
+                }
+                entry.applied_lod = child
+                    .get_ref::<LodGroup3d>()
+                    .map(|group| group.last_changed());
+            }
+            if entry.is_primitive
+                && previous.settings != next.settings
+                && child.get::<LodSettings3d>().copied() == previous.settings
+            {
+                if let Some(settings) = next.settings {
+                    child.insert(settings);
+                } else {
+                    child.remove::<LodSettings3d>();
+                }
+            }
             if !entry.layers_overridden {
                 let current_layers = child.get::<RenderLayers>().copied();
                 if current_layers != entry.applied_layers {
@@ -497,7 +600,6 @@ fn sync_render_properties(world: &mut World) {
         if let Ok(mut entity) = world.get_entity_mut(root)
             && let Some(mut ownership) = entity.get_mut::<OwnedModelHierarchy>()
         {
-            ownership.root_properties = next;
             ownership.propagated = propagated;
         }
     }

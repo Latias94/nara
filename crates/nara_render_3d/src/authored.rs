@@ -1,13 +1,11 @@
 use std::collections::BTreeSet;
 
 use nara_app::{App, PluginError};
-use nara_asset::{
-    Asset, AssetResolver, AssetServer, AssetSlot, TextureRef, image::ImageAsset,
-    model::Material3dAsset,
-};
+use nara_asset::{Asset, AssetResolver, AssetServer, AssetSlot, TextureRef, image::ImageAsset};
 use nara_ecs::{
-    Component, Entity, World,
+    Changed, Component, Entity, Local, Query, RemovedComponents, World,
     bevy_ecs::query::{Or, With},
+    bevy_ecs::system::SystemState,
 };
 use nara_scene::{
     components::{
@@ -91,62 +89,89 @@ pub(crate) fn hydrate(world: &mut World) {
             .iter(world)
             .filter_map(|sky| image_slot(sky.image.as_ref()?)),
     );
-    environments.extend(
-        world
-            .query::<&crate::Material3d>()
-            .iter(world)
-            .flat_map(crate::Material3d::textures)
-            .filter_map(image_slot),
-    );
     request_slots(world, environments);
-    request_mesh_products(world);
 }
 
-fn request_mesh_products(world: &mut World) {
-    let mut meshes = Vec::new();
-    let mut materials = Vec::new();
-    {
-        let mut query = world.query::<&Mesh3d>();
-        for mesh in query.iter(world) {
-            meshes.push(mesh.0.clone());
-        }
-    }
-    let mut query = world.query::<&StandardMaterial>();
-    for material in query.iter(world) {
-        materials.push(material.0.clone());
-    }
-    let mut query = world.query::<&MultiMesh3d>();
-    for batch in query.iter(world) {
-        meshes.push(batch.mesh.clone());
-        meshes.extend(batch.lods.iter().map(|lod| lod.mesh.clone()));
-        meshes.extend(batch.shadow_proxy.clone());
-        materials.extend(batch.material.clone());
-    }
-    request_slots(world, meshes);
-    request_material_products(world, materials);
-}
+type Dirty = Or<(
+    Changed<Mesh3d>,
+    Changed<StandardMaterial>,
+    Changed<MultiMesh3d>,
+    Changed<crate::Material3d>,
+)>;
+type Removed<T> = RemovedComponents<'static, 'static, T>;
+type AuthoredChanges = SystemState<(
+    Query<'static, 'static, Entity, Dirty>,
+    Removed<Mesh3d>,
+    Removed<StandardMaterial>,
+    Removed<MultiMesh3d>,
+    Removed<crate::Material3d>,
+)>;
 
-pub(crate) fn request_material_products(
+pub(super) fn request_mesh_products(
     world: &mut World,
-    materials: impl IntoIterator<Item = AssetSlot<Material3dAsset>>,
+    changes: &mut AuthoredChanges,
+    mut prep: Local<crate::prep::Prep>,
 ) {
-    let mut images = Vec::new();
-    for material in materials {
-        let _ = AssetResolver::request(world, &material);
-        if let Some(material) = AssetResolver::resolve(world, Some(&material)).value {
-            images.extend(
-                material
-                    .descriptor()
-                    .texture_slots()
-                    .into_iter()
-                    .filter_map(|(_, binding)| image_slot(&binding?.texture)),
-            );
+    prep.begin(world);
+    let (changed, mut meshes, mut materials, mut batches, mut shaders) =
+        changes.get(world).expect("component change readers");
+    prep.dirty.extend(changed.iter());
+    prep.dirty.extend(meshes.read());
+    prep.dirty.extend(materials.read());
+    prep.dirty.extend(batches.read());
+    prep.dirty.extend(shaders.read());
+    let mut dirty = std::mem::take(&mut prep.dirty);
+    let mut visited = 0;
+    for entity in dirty.drain() {
+        prep.remove(entity);
+        let Ok(row) = world.get_entity(entity) else {
+            continue;
+        };
+        visited += 1;
+        let mesh = row.get::<Mesh3d>().map(|mesh| mesh.0.clone());
+        let material = row
+            .get::<StandardMaterial>()
+            .map(|material| material.0.clone());
+        let batch = row.get::<MultiMesh3d>().map(|batch| {
+            (
+                std::iter::once(batch.mesh.clone())
+                    .chain(batch.lods.iter().map(|lod| lod.mesh.clone()))
+                    .chain(batch.shadow_proxy.clone())
+                    .collect::<Vec<_>>(),
+                batch.material.clone(),
+            )
+        });
+        let images = row
+            .get::<crate::Material3d>()
+            .into_iter()
+            .flat_map(crate::Material3d::textures)
+            .filter_map(image_slot)
+            .collect::<Vec<_>>();
+        if let Some(slot) = mesh {
+            prep.mesh(world, entity, &slot);
+        }
+        if let Some(slot) = material {
+            prep.material(world, entity, &slot);
+        }
+        if let Some((slots, material)) = batch {
+            for slot in slots {
+                prep.mesh(world, entity, &slot);
+            }
+            if let Some(slot) = material {
+                prep.material(world, entity, &slot);
+            }
+        }
+        for slot in images {
+            prep.image(world, entity, &slot);
         }
     }
-    request_slots(world, images);
+    prep.dirty = dirty;
+    let mut stats = world.get_resource_or_init::<crate::Render3dPrepStats>();
+    stats.authored_entities_visited = visited;
+    stats.authored_unique_products_requested = prep.finish();
 }
 
-fn image_slot(texture: &TextureRef) -> Option<AssetSlot<ImageAsset>> {
+pub(crate) fn image_slot(texture: &TextureRef) -> Option<AssetSlot<ImageAsset>> {
     match texture {
         TextureRef::Image(slot) => Some(slot.clone()),
         TextureRef::RenderTarget(_) => None,

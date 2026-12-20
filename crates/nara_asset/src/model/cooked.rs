@@ -16,6 +16,9 @@ mod mesh;
 
 const SKELETON_VERSION: u16 = 1;
 const MODEL_VERSION: u16 = 1;
+// Node counts are bounded to 2^20. The high bit announces a required table after the
+// clips so truncating an extended asset can never yield a valid plain model.
+const HAS_LODS: u32 = 1 << 31;
 const SKELETON_MAGIC: &[u8; 4] = b"NSKL";
 const MODEL_MAGIC: &[u8; 4] = b"NMDL";
 const AFFINE_BYTES: usize = 12 * size_of::<f32>();
@@ -112,7 +115,8 @@ impl ModelAsset {
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
         check_expanded_rows(self.nodes().len())?;
         let mut bytes = header(MODEL_MAGIC, MODEL_VERSION);
-        bytes.extend_from_slice(&(self.nodes().len() as u32).to_le_bytes());
+        let flags = if self.lods.is_empty() { 0 } else { HAS_LODS };
+        bytes.extend_from_slice(&(flags | self.nodes().len() as u32).to_le_bytes());
         for node in self.nodes() {
             reserve(&mut bytes, 16)?;
             bytes.extend_from_slice(node.id.as_uuid().as_bytes());
@@ -157,13 +161,37 @@ impl ModelAsset {
         for clip in clips {
             bytes.extend_from_slice(&clip.to_bytes());
         }
+        if !self.lods.is_empty() {
+            check_expanded_rows(self.lods.len())?;
+            reserve(&mut bytes, 4)?;
+            bytes.extend_from_slice(&(self.lods.len() as u32).to_le_bytes());
+            for levels in self.lods.values() {
+                check_expanded_rows(levels.len())?;
+                reserve(&mut bytes, 4)?;
+                bytes.extend_from_slice(&(levels.len() as u32).to_le_bytes());
+                for level in levels {
+                    reserve(&mut bytes, PRODUCT_BYTES + 8)?;
+                    bytes.extend_from_slice(&level.mesh.to_bytes());
+                    bytes.extend_from_slice(&level.triangle_count.to_le_bytes());
+                    bytes.extend_from_slice(&level.geometric_error.to_le_bytes());
+                    write_optional(&mut bytes, level.max_distance, attachments::write_float)?;
+                    write_optional(&mut bytes, level.bounds, |bytes, bounds| {
+                        reserve(bytes, 24)?;
+                        write_floats(bytes, bounds.min().to_array());
+                        write_floats(bytes, bounds.max().to_array());
+                        Ok(())
+                    })?;
+                }
+            }
+        }
         Ok(bytes)
     }
 
     /// Decodes exactly one NMDL v1 payload and validates the hierarchy and product links.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
         let mut reader = Reader::open_version(bytes, MODEL_MAGIC, MODEL_VERSION)?;
-        let count = reader.count()?;
+        let tagged = u32::from_le_bytes(reader.array()?);
+        let count = (tagged & !HAS_LODS) as usize;
         check_expanded_rows(count)?;
         let nodes = reader.variable_rows(
             count,
@@ -207,8 +235,36 @@ impl ModelAsset {
         )?;
         let count = reader.count()?;
         let clips = reader.rows(count, PRODUCT_BYTES, Reader::product)?;
+        let mut model = Self::with_animations(nodes, clips)?;
+        if tagged & HAS_LODS != 0 {
+            let count = reader.count()?;
+            check_expanded_rows(count)?;
+            if count == 0 {
+                return Err(InvalidCooked("empty LOD table"));
+            }
+            let manifests = reader.variable_rows(count, 4, |reader| {
+                let count = reader.count()?;
+                check_expanded_rows(count)?;
+                reader.rows(count, PRODUCT_BYTES + 10, |reader| {
+                    Ok(super::ModelPrimitiveLod {
+                        mesh: reader.product()?,
+                        triangle_count: u32::from_le_bytes(reader.array()?),
+                        geometric_error: reader.float()?,
+                        max_distance: reader.optional(Reader::float)?,
+                        bounds: reader.optional(|reader| {
+                            nara_core::Aabb3d::new(
+                                reader.floats::<3>()?.into(),
+                                reader.floats::<3>()?.into(),
+                            )
+                            .ok_or(InvalidCooked("invalid LOD bounds"))
+                        })?,
+                    })
+                })
+            })?;
+            model = model.with_primitive_lods(manifests)?;
+        }
         reader.finish()?;
-        Ok(Self::with_animations(nodes, clips)?)
+        Ok(model)
     }
 }
 

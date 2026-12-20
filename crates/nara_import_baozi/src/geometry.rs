@@ -12,8 +12,9 @@ use baozi::{
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     model::{
-        MeshAsset, MeshTopology, ModelNode, ModelPrimitive, ModelSkin, named_mesh_product,
-        named_node_child_id, named_node_id, named_skeleton_product, named_skinned_mesh_product,
+        MeshAsset, MeshTopology, ModelNode, ModelPrimitive, ModelPrimitiveLod, ModelSkin,
+        named_mesh_product, named_node_child_id, named_node_id, named_skeleton_product,
+        named_skinned_mesh_product,
     },
 };
 use nara_core::{Affine3A, AssetId, EntityUuid, Mat4};
@@ -24,8 +25,8 @@ use super::{
 };
 use crate::optimize::{
     ConvexHullSetAsset, GeometryOptimizationError, convex_collision_kind, convex_collision_product,
-    lod_mesh_product, mesh_triangles, optimize_mesh_vertex_cache_with_reorder, simplify_mesh_qem,
-    vhacd_decompose_triangles,
+    lod_mesh_product, mesh_triangles, optimize_mesh_vertex_cache_with_reorder,
+    qem::simplify_with_error, vhacd_decompose_triangles,
 };
 
 mod attachment;
@@ -117,6 +118,7 @@ pub(super) fn prepare(
 
 #[derive(Debug)]
 pub(super) struct EncodedGeometry {
+    pub(super) lods: Vec<Vec<ModelPrimitiveLod>>,
     pub(super) nodes: Vec<ModelNode>,
     pub(super) instance_nodes: Vec<usize>,
 }
@@ -189,6 +191,7 @@ pub(super) fn encode(
     }
 
     let mut staged = Vec::new();
+    let mut lods = Vec::new();
     let mut skins = HashMap::new();
     let mut shortest_palettes = HashMap::new();
     for instance in &scene.mesh_instances {
@@ -307,13 +310,16 @@ pub(super) fn encode(
                                 AlphaMode::Opaque | AlphaMode::Mask { .. }
                             )
                         });
-                    mesh_products(
+                    let bands = mesh_products(
                         reference,
                         asset,
                         &settings.geometry,
                         allow_triangle_reorder,
                         &mut staged,
                     )?;
+                    if skeleton.is_none() && bands.len() > 1 {
+                        lods.push(bands);
+                    }
                     primitives.push(ModelPrimitive {
                         mesh: reference,
                         material,
@@ -392,6 +398,7 @@ pub(super) fn encode(
     }
     products.extend(staged);
     Ok(EncodedGeometry {
+        lods,
         nodes,
         instance_nodes,
     })
@@ -403,8 +410,20 @@ fn mesh_products(
     settings: &GeometryOptimizationSettings,
     allow_triangle_reorder: bool,
     products: &mut Vec<ImportedProduct>,
-) -> Result<(), ImportError> {
+) -> Result<Vec<ModelPrimitiveLod>, ImportError> {
     let triangles = mesh.topology() == MeshTopology::TriangleList;
+    let mut bands = Vec::new();
+    let rigid = mesh.attributes().skin.is_none() && mesh.morph_targets().is_empty();
+    let band = |product, asset: &MeshAsset, geometric_error| ModelPrimitiveLod {
+        mesh: product,
+        triangle_count: asset
+            .draw_index_ranges()
+            .map(|r| r.len() / 3)
+            .sum::<usize>() as u32,
+        geometric_error,
+        bounds: Some(mesh.bounds().union(asset.bounds())),
+        max_distance: None,
+    };
     let encode_mesh = |mesh: MeshAsset| {
         let mesh = if settings.vertex_cache && triangles {
             optimize_mesh_vertex_cache_with_reorder(&mesh, allow_triangle_reorder)
@@ -415,6 +434,9 @@ fn mesh_products(
         mesh.encode_cooked().map_err(ImportError::adapter)
     };
     if triangles {
+        if rigid && !settings.auto_lod.is_empty() {
+            bands.push(band(reference, &mesh, 0.0));
+        }
         let mut lods = HashMap::<_, usize>::new();
         for (level, &spec) in settings.auto_lod.iter().enumerate() {
             // Reuse the simplification and encoding for equal specifications, while retaining
@@ -430,8 +452,11 @@ fn mesh_products(
             let bytes = match lods.entry(key) {
                 Entry::Occupied(entry) => products[*entry.get()].bytes.clone(),
                 Entry::Vacant(entry) => {
-                    let simplified =
-                        simplify_mesh_qem(&mesh, spec).map_err(ImportError::adapter)?;
+                    let (simplified, error) =
+                        simplify_with_error(&mesh, spec).map_err(ImportError::adapter)?;
+                    if rigid && error.is_finite() {
+                        bands.push(band(lod_mesh_product(reference, level), &simplified, error));
+                    }
                     entry.insert(products.len());
                     encode_mesh(simplified)?
                 }
@@ -444,13 +469,32 @@ fn mesh_products(
             ));
         }
     }
+    // Preserve ordinal product keys even for duplicate or constrained simplifications.
+    bands.sort_by_key(|band| std::cmp::Reverse(band.triangle_count));
+    bands.dedup_by_key(|band| band.triangle_count);
+    // Space switches by four mesh diagonals. Defer large-error levels until the
+    // estimated local error is at most one percent of the view distance.
+    let stride = (mesh.bounds().max() - mesh.bounds().min())
+        .length()
+        .max(0.001)
+        * 4.0;
+    let mut previous = 0.0_f32;
+    for i in 1..bands.len() {
+        let cutoff = (previous + stride).max(100.0 * bands[i].geometric_error);
+        if !cutoff.is_finite() || cutoff <= previous {
+            bands.truncate(i);
+            break;
+        }
+        bands[i - 1].max_distance = Some(cutoff);
+        previous = cutoff;
+    }
     products.push(ImportedProduct::new(
         reference,
         NpakEntryKind::Mesh,
         encode_mesh(mesh)?,
         Vec::new(),
     ));
-    Ok(())
+    Ok(bands)
 }
 
 fn source_key(kind: &str, format: &str, source: Option<u32>, row: usize) -> String {

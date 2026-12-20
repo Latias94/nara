@@ -132,6 +132,13 @@ pub fn simplify_mesh_qem(
     mesh: &MeshAsset,
     spec: AutoLodSpec,
 ) -> Result<MeshAsset, GeometryOptimizationError> {
+    simplify_with_error(mesh, spec).map(|(mesh, _)| mesh)
+}
+
+pub(crate) fn simplify_with_error(
+    mesh: &MeshAsset,
+    spec: AutoLodSpec,
+) -> Result<(MeshAsset, f32), GeometryOptimizationError> {
     let spec = spec.validate()?;
     if mesh.topology() != MeshTopology::TriangleList {
         return Err(GeometryOptimizationError::UnsupportedTopology);
@@ -168,8 +175,10 @@ pub fn simplify_mesh_qem(
             mesh.topology(),
             submeshes,
             indices,
-        );
+        )
+        .map(|mesh| (mesh, 0.0));
     }
+    let mut max_cost = 0.0_f64;
     let mut positions = mesh.positions().to_vec();
     let mut attrs = mesh.attributes().clone();
     let mut morphs = OwnedMorphs::from_targets(mesh.morph_targets());
@@ -272,6 +281,7 @@ pub fn simplify_mesh_qem(
             rejected.insert((a, b), candidate);
             continue;
         }
+        max_cost = max_cost.max(candidate.error);
         positions[a] = candidate.position;
         vertices[a].quadric = vertices[a].quadric.combined(vertices[b].quadric);
         interpolate_attributes(&mut attrs, a, b, t, skin.flatten());
@@ -326,6 +336,7 @@ pub fn simplify_mesh_qem(
         submeshes,
         indices,
     )
+    .map(|mesh| (mesh, max_cost.sqrt() as f32))
 }
 
 #[derive(Default)]

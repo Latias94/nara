@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
-    AssetResolver, AssetSlot, AssetSnapshots,
+    AssetSlot, AssetSnapshots,
     model::{Material3dAsset, MeshAsset},
 };
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, Local, Or, QueryState, With, World};
+use nara_ecs::{
+    Changed, Component, DetectChanges, Entity, IntoScheduleConfigs, Local, Or, Query,
+    RemovedComponents, With, Without, World, bevy_ecs::system::SystemState,
+};
 use nara_render_core::runtime_integration::RenderExtractSet;
-
-use crate::authored::request_material_products;
 
 pub use nara_render_data::{LodGroup3d, LodLevel3d, LodSettings3d, ShadowLodPolicy};
 
@@ -16,7 +17,9 @@ pub use nara_render_data::{LodGroup3d, LodLevel3d, LodSettings3d, ShadowLodPolic
 #[derive(Clone, Default, Component)]
 #[component(clone_behavior = Ignore)]
 pub struct LodState {
-    levels: Vec<Option<(LodLevel3d, LodDraw)>>,
+    pub(crate) levels: Arc<[Option<LodDraw>]>,
+    pub(crate) bands: Vec<Band>,
+    pub(crate) group_tick: Option<nara_ecs::bevy_ecs::change_detection::Tick>,
 }
 
 #[derive(Clone)]
@@ -29,13 +32,8 @@ impl LodState {
     /// Returns the resident mesh captured for an authored band once its draw products are ready.
     #[must_use]
     pub fn resident_mesh(&self, index: usize) -> Option<&MeshAsset> {
-        let (_, draw) = self.levels.get(index)?.as_ref()?;
+        let draw = self.levels.get(index)?.as_ref()?;
         Some(&draw.mesh)
-    }
-
-    pub(crate) fn draw(&self, index: usize, level: &LodLevel3d) -> Option<&LodDraw> {
-        let (source, draw) = self.levels.get(index)?.as_ref()?;
-        (source == level).then_some(draw)
     }
 }
 
@@ -63,57 +61,77 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-type LodEntities = QueryState<Entity, Or<(With<LodGroup3d>, With<LodState>)>>;
+type LodChanges = SystemState<(
+    Query<
+        'static,
+        'static,
+        Entity,
+        (
+            With<LodGroup3d>,
+            Or<(Changed<LodGroup3d>, Without<LodState>)>,
+        ),
+    >,
+    RemovedComponents<'static, 'static, LodGroup3d>,
+)>;
 
 fn hydrate_lod_products(
     world: &mut World,
-    groups: &mut LodEntities,
-    mut entities: Local<Vec<Entity>>,
+    changes: &mut LodChanges,
+    mut prep: Local<crate::prep::Prep>,
     mut snapshots: Local<LodSnapshots>,
 ) {
-    entities.extend(groups.iter(world));
-    for entity in entities.drain(..) {
+    prep.begin(world);
+    let (changed, mut removed) = changes.get(world).expect("LOD change readers");
+    prep.dirty.extend(changed.iter());
+    prep.dirty.extend(removed.read());
+    let mut dirty = std::mem::take(&mut prep.dirty);
+    let prune = !dirty.is_empty();
+    let mut visited = 0;
+    let mut rebuilt = 0;
+
+    for entity in dirty.drain() {
+        prep.remove(entity);
         let Some(group) = world.get::<LodGroup3d>(entity) else {
-            world.entity_mut(entity).remove::<LodState>();
             continue;
         };
+        visited += 1;
+        let group_tick = world
+            .entity(entity)
+            .get_ref::<LodGroup3d>()
+            .map(|g| g.last_changed());
         let levels = group.levels.clone();
         for level in &levels {
-            let _ = AssetResolver::request(world, &level.mesh);
+            prep.mesh(world, entity, &level.mesh);
+            if let Some(slot) = &level.material {
+                prep.material(world, entity, slot);
+            }
         }
-        request_material_products(
-            world,
-            levels.iter().filter_map(|level| level.material.clone()),
-        );
         let levels = levels
-            .into_iter()
-            .map(|level| {
-                snapshots
-                    .resolve(world, &level.mesh, level.material.as_ref())
-                    .map(|draw| (level, draw))
-            })
-            .collect::<Vec<_>>();
-        if world.get::<LodState>(entity).is_some_and(|state| {
-            state.levels.len() == levels.len()
-                && state.levels.iter().zip(&levels).all(|(a, b)| match (a, b) {
-                    (Some((a_ref, a)), Some((b_ref, b))) => {
-                        a_ref == b_ref
-                            && Arc::ptr_eq(&a.mesh, &b.mesh)
-                            && match (&a.material, &b.material) {
-                                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                                (None, None) => true,
-                                _ => false,
-                            }
-                    }
-                    (None, None) => true,
-                    _ => false,
-                })
-        }) {
-            continue;
-        }
-        world.entity_mut(entity).insert(LodState { levels });
+            .iter()
+            .map(|level| snapshots.resolve(world, &level.mesh, level.material.as_ref()))
+            .collect();
+        rebuilt += 1;
+        let mut bands = Vec::new();
+        capture_bands(
+            &mut bands,
+            world.get::<LodGroup3d>(entity).expect("current group"),
+        );
+        world.entity_mut(entity).insert(LodState {
+            levels,
+            bands,
+            group_tick,
+        });
     }
-    snapshots.prune();
+    if prune {
+        snapshots.prune();
+    }
+    prep.dirty = dirty;
+    let requested = prep.mesh_requests();
+    prep.finish();
+    let mut stats = world.get_resource_or_init::<crate::Render3dPrepStats>();
+    stats.lod_groups_visited = visited;
+    stats.lod_groups_rebuilt = rebuilt;
+    stats.lod_levels_requested = requested;
 }
 
 #[derive(Default)]

@@ -38,6 +38,8 @@ mod motion;
 #[cfg(feature = "wgpu")]
 mod plugin;
 #[cfg(feature = "wgpu")]
+mod prep;
+#[cfg(feature = "wgpu")]
 mod presented_meshes;
 #[cfg(feature = "wgpu")]
 mod reflection_probe;
@@ -130,7 +132,7 @@ pub use material::{
 #[cfg(feature = "wgpu")]
 pub use model_scene::{
     ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneError, ModelSceneFailure,
-    ModelSceneOverrides,
+    ModelSceneOverrides, Render3dPrepStats,
 };
 #[cfg(feature = "wgpu")]
 pub use motion::{ViewJitter3d, ViewJitters3d, halton_2_3};

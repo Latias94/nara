@@ -66,19 +66,20 @@ fn cook_publishes_configured_lods_and_convex_collision_and_rekeys_the_cache() {
                 .unwrap(),
         )
         .unwrap();
-        model
+        let primitive = model
             .nodes()
             .iter()
             .flat_map(|node| &node.primitives)
             .next()
-            .unwrap()
-            .mesh
+            .unwrap();
+        (primitive.mesh, primitive.lods(&model).to_vec())
     };
     configure("()");
     let standard = cook();
     assert_eq!(standard.cache_misses, 1);
     let plain = NpakArchive::open(standard.archive).unwrap();
-    let mesh = inspect(&plain);
+    let (mesh, bands) = inspect(&plain);
+    assert!(bands.is_empty());
     let lod = lod_mesh_product(mesh, 0);
     let collision = convex_collision_product(mesh);
     assert!(plain.read_product_kind(lod, NpakEntryKind::Mesh).is_err());
@@ -105,8 +106,25 @@ fn cook_publishes_configured_lods_and_convex_collision_and_rekeys_the_cache() {
         assert_eq!((cold.cache_hits, cold.cache_misses), (0, 1));
         let bytes = fs::read(&cold.archive).unwrap();
         let archive = NpakArchive::open(&cold.archive).unwrap();
-        assert_eq!(inspect(&archive), mesh);
+        let (base, bands) = inspect(&archive);
+        assert_eq!(base, mesh);
+        assert_eq!(bands.len(), 3);
+        assert_eq!((bands[0].mesh, bands[0].triangle_count), (mesh, 288));
+        assert!(
+            bands
+                .windows(2)
+                .all(|w| w[0].triangle_count > w[1].triangle_count)
+        );
+        assert!(bands[0].max_distance.unwrap() < bands[1].max_distance.unwrap());
+        assert_eq!(bands[2].max_distance, None);
+        assert!(
+            bands
+                .iter()
+                .all(|b| b.bounds.is_some() && b.geometric_error.is_finite())
+        );
         for (level, triangles) in level_counts.into_iter().enumerate() {
+            assert_eq!(bands[level + 1].mesh, lod_mesh_product(mesh, level));
+            assert_eq!(bands[level + 1].triangle_count as usize, triangles);
             let bytes = archive
                 .read_product_kind(lod_mesh_product(mesh, level), NpakEntryKind::Mesh)
                 .unwrap();

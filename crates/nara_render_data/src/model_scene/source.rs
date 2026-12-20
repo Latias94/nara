@@ -3,7 +3,7 @@ use nara_asset::{
     load_asset_product_sync,
 };
 use nara_ecs::{
-    Component, Entity, EntityWorldMut, World,
+    Changed, Component, Entity, EntityWorldMut, Resource, Without, World,
     bevy_ecs::query::{Or, With},
 };
 use nara_scene::components::ModelScene3dSource;
@@ -29,32 +29,74 @@ pub(super) struct RejectedModelSource {
     mount: Option<u64>,
 }
 
+#[derive(Resource)]
+struct SourceMount(Option<u64>);
+
 pub(super) fn hydrate(world: &mut World) {
     let mount = mount_generation(world);
-    let mut query = world.query_filtered::<(
-        Entity,
-        Option<&ModelScene3dSource>,
-        Option<&RejectedModelSource>,
-        Option<&ModelSceneFailure>,
-    ), Or<(
-        With<ModelScene3dSource>,
-        With<AppliedModelSource>,
-        With<HydratedModel>,
-        With<RejectedModelSource>,
-    )>>();
-    let sources: Vec<_> = query
-        .iter(world)
-        .filter_map(|(entity, source, rejected, failure)| {
-            if let (Some(source), Some(rejected), Some(_)) = (source, rejected, failure)
-                && rejected.source == *source
-                && rejected.mount == mount
+    let remounted = world
+        .get_resource::<SourceMount>()
+        .is_none_or(|last| last.0 != mount);
+    if remounted {
+        world.insert_resource(SourceMount(mount));
+    }
+    // Missing counterparts also cover removals outside the schedule, including explicit retries.
+    let mut sources = Vec::new();
+    if remounted {
+        sources.extend(
+            world
+                .query_filtered::<Entity, With<ModelScene3dSource>>()
+                .iter(world),
+        );
+    } else {
+        sources.extend(
+            world
+                .query_filtered::<Entity, (
+                    With<ModelScene3dSource>,
+                    Or<(
+                        Changed<ModelScene3dSource>,
+                        (Without<ModelScene3d>, Without<RejectedModelSource>),
+                        (With<RejectedModelSource>, Without<ModelSceneFailure>),
+                        (Without<AppliedModelSource>, Without<RejectedModelSource>),
+                    )>,
+                )>()
+                .iter(world),
+        );
+    }
+    sources.extend(
+        world
+            .query_filtered::<Entity, (
+                Without<ModelScene3dSource>,
+                Or<(
+                    With<AppliedModelSource>,
+                    With<HydratedModel>,
+                    With<RejectedModelSource>,
+                )>,
+            )>()
+            .iter(world),
+    );
+    let visited = sources.len();
+    let mut rebuilt = 0;
+    for entity in sources {
+        let source = world.get::<ModelScene3dSource>(entity);
+        if let Some(source) = source {
+            if world
+                .get::<RejectedModelSource>(entity)
+                .is_some_and(|r| r.source == *source && r.mount == mount)
+                && world.get::<ModelSceneFailure>(entity).is_some()
             {
-                return None;
+                continue;
             }
-            Some((entity, source.cloned()))
-        })
-        .collect();
-    for (entity, source) in sources {
+            if world.get::<RejectedModelSource>(entity).is_none()
+                && world.get::<ModelScene3d>(entity).is_some()
+                && world
+                    .get::<AppliedModelSource>(entity)
+                    .is_some_and(|a| a.source == *source && a.mount == mount)
+            {
+                continue;
+            }
+        }
+        let source = source.cloned();
         let Some(source) = source else {
             if let Ok(mut entity) = world.get_entity_mut(entity) {
                 clear_rejection(&mut entity);
@@ -65,6 +107,7 @@ pub(super) fn hydrate(world: &mut World) {
             }
             continue;
         };
+        rebuilt += 1;
         let resolved = resolve(world, &source, LoadMode::Deferred);
         let Ok(mut entity) = world.get_entity_mut(entity) else {
             continue;
@@ -98,6 +141,9 @@ pub(super) fn hydrate(world: &mut World) {
             }
         }
     }
+    let mut stats = world.get_resource_or_init::<super::Render3dPrepStats>();
+    stats.model_sources_visited = visited;
+    stats.model_sources_rebuilt = rebuilt;
 }
 
 pub(super) fn instantiate(world: &mut World, root: Entity) -> Result<(), ModelSceneError> {

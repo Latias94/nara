@@ -23,6 +23,38 @@ pub(super) enum LoadMode {
     Immediate,
 }
 
+/// Events include failed loads. Store revisions also cover direct edits and eviction.
+#[derive(Resource, PartialEq)]
+pub(super) struct ModelRevisions {
+    mount: Option<u64>,
+    events: Option<u64>,
+    stores: [Option<AssetSlotRevision>; 6],
+}
+
+impl ModelRevisions {
+    pub(super) fn capture(world: &World) -> Self {
+        fn revision<T: Asset>(world: &World) -> Option<AssetSlotRevision> {
+            world
+                .get_resource::<Assets<T>>()
+                .map(Assets::store_revision)
+        }
+        Self {
+            mount: mount_generation(world),
+            events: world
+                .get_resource::<nara_asset::AssetEvents>()
+                .map(nara_asset::AssetEvents::sequence),
+            stores: [
+                revision::<ModelAsset>(world),
+                revision::<MeshAsset>(world),
+                revision::<Material3dAsset>(world),
+                revision::<ImageAsset>(world),
+                revision::<PropertyAnimationClip>(world),
+                revision::<SkeletonAsset>(world),
+            ],
+        }
+    }
+}
+
 pub(super) struct AssetSnapshot {
     mount: Option<u64>,
     assets: HashMap<ModelAssetHandle, AssetAvailability>,

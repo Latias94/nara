@@ -1219,3 +1219,137 @@ fn root_render_layers_and_shadow_flags_propagate_with_explicit_override_preceden
     assert!(!overridden_ref.contains::<NotShadowCaster>());
     assert!(!overridden_ref.contains::<NotShadowReceiver>());
 }
+
+#[test]
+fn rigid_manifest_is_optional_and_manual_groups_win() {
+    use crate::{LodGroup3d, LodLevel3d};
+    use nara_asset::model::ModelPrimitiveLod;
+    let id: AssetId = SOURCE.parse().unwrap();
+    let reference = AssetProductRef::primary(id);
+    let [base, far] = ["base", "far"].map(|name| AssetProductRef::named(id, name).unwrap());
+    let primitive = ModelPrimitive {
+        mesh: base,
+        material: None,
+    };
+    let plain = ModelAsset::new(vec![ModelNode {
+        id: DRAW.parse().unwrap(),
+        name: "Rigid".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![primitive],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    }])
+    .unwrap();
+    let old = plain.encode_cooked().unwrap();
+    assert!(
+        primitive
+            .lods(&ModelAsset::from_cooked(&old).unwrap())
+            .is_empty()
+    );
+    let levels = vec![
+        ModelPrimitiveLod {
+            mesh: base,
+            triangle_count: 2,
+            geometric_error: 0.,
+            max_distance: Some(5.),
+            bounds: None,
+        },
+        ModelPrimitiveLod {
+            mesh: far,
+            triangle_count: 1,
+            geometric_error: 0.1,
+            max_distance: None,
+            bounds: None,
+        },
+    ];
+    let mut invalid = levels.clone();
+    invalid[1].max_distance = Some(8.);
+    assert!(plain.clone().with_primitive_lods(vec![invalid]).is_err());
+    let model = plain.with_primitive_lods(vec![levels]).unwrap();
+    let bytes = model.encode_cooked().unwrap();
+    assert_eq!(ModelAsset::from_cooked(&bytes).unwrap(), model);
+    for end in old.len()..bytes.len() {
+        assert!(ModelAsset::from_cooked(&bytes[..end]).is_err());
+    }
+    let quad = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::X + Vec3::Y],
+        vec![0, 1, 2, 1, 3, 2],
+        MeshAttributes::default(),
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    // The optional far product is deliberately absent from the archive.
+    let archive = NpakArchive::from_bytes(
+        encode_npak(&[
+            NpakInput::for_product(
+                reference,
+                NpakEntryKind::Model,
+                &bytes,
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(base, NpakEntryKind::Mesh, &quad, NpakCompression::None),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let mut app = model_app(RuntimeAssetSource::from_npak_archive(Arc::new(archive)));
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(authored_model(reference, None)).id();
+    let manual = LodGroup3d {
+        levels: vec![LodLevel3d {
+            mesh: base.into(),
+            material: None,
+            max_distance: None,
+        }],
+        hysteresis: 1.,
+    };
+    let custom = world
+        .spawn((authored_model(reference, None), manual.clone()))
+        .id();
+    for root in [root, custom] {
+        ModelScene3d::instantiate_authored(world, root).unwrap();
+    }
+    let draw = |root| {
+        world
+            .get::<ModelInstance3d>(root)
+            .unwrap()
+            .skin_entities()
+            .last()
+            .unwrap()
+    };
+    let group = world.get::<LodGroup3d>(draw(root)).unwrap();
+    assert_eq!(group.levels.len(), 2);
+    assert_eq!(group.levels[0].mesh.product_ref(), Some(base));
+    assert_eq!(group.levels[1].mesh.product_ref(), Some(far));
+    assert_eq!(group.levels[1].max_distance, None);
+    assert_eq!(world.get::<LodGroup3d>(draw(custom)), Some(&manual));
+    let child = draw(root);
+    world.entity_mut(root).insert(manual.clone());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().get::<LodGroup3d>(child), Some(&manual));
+    app.world_mut()
+        .unwrap()
+        .entity_mut(root)
+        .remove::<LodGroup3d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<LodGroup3d>(child).unwrap().levels.len(),
+        2
+    );
+    let world = app.world_mut().unwrap();
+    world.entity_mut(child).insert(manual.clone());
+    world.entity_mut(root).insert(LodGroup3d::default());
+    for _ in 0..3 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    assert_eq!(app.world().get::<LodGroup3d>(child), Some(&manual));
+    let stats = app.world().resource::<Render3dPrepStats>();
+    assert_eq!(
+        (stats.model_sources_visited, stats.model_sources_rebuilt),
+        (0, 0)
+    );
+}
