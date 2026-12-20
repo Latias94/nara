@@ -38,7 +38,70 @@ pub(crate) struct ExtractedSpriteScratch {
     branches: EntityHashSet,
     pending: Vec<Entity>,
     tile_chunks: TileChunkCache,
+    layouts: Text2dLayoutCache,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Text2dLayoutStats {
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct Text2dLayoutCache {
+    entries: bevy_ecs::entity::EntityHashMap<CachedText>,
+}
+
+#[derive(Debug)]
+struct CachedText {
+    key: u64,
+    revisions: Vec<Option<nara_asset::AssetSlotRevision>>,
     layout: TextLayout2d,
+}
+
+impl Text2dLayoutCache {
+    fn resolve(
+        &mut self,
+        entity: Entity,
+        text: &Text2d,
+        font: &FontAtlas2d,
+        assets: Option<&Assets<FontAtlas2d>>,
+        stats: &mut Text2dLayoutStats,
+    ) -> &TextLayout2d {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (
+            &text.text,
+            text.font,
+            font.image,
+            &text.fallback_fonts,
+            text.font_size.to_bits(),
+            text.align,
+            text.anchor,
+            text.line_spacing.to_bits(),
+            text.max_width.map(f32::to_bits),
+            text.direction,
+        ).hash(&mut hash);
+        let key = hash.finish();
+        let revisions = text.font.into_iter().chain(text.fallback_fonts.iter().copied())
+            .map(|h| assets.map(|a| a.slot_revision(h)));
+        let cached = self.entries.entry(entity).or_insert_with(|| CachedText {
+            key: !key,
+            revisions: Vec::new(),
+            layout: TextLayout2d::default(),
+        });
+        if cached.key == key && cached.revisions.iter().copied().eq(revisions.clone()) {
+            stats.cache_hits += 1;
+        } else {
+            stats.cache_misses += 1;
+            let fallbacks: Vec<_> = text.fallback_fonts.iter().filter_map(|&h| assets?.get(h)).collect();
+            cached.layout.layout_with_fallbacks(text, font, &fallbacks);
+            cached.key = key;
+            cached.revisions.clear();
+            cached.revisions.extend(revisions);
+        }
+        &cached.layout
+    }
 }
 
 #[derive(QueryData)]
@@ -185,6 +248,7 @@ pub(crate) fn extract_sprites(
         extracted.publish(&mut scratch.sprites);
         *stats = SpriteRenderStats::default();
         scratch.tile_chunks = TileChunkCache::default();
+        scratch.layouts.entries.clear();
         return Ok(());
     }
     // With only roots, entity index alone defines extraction order. Avoid building
@@ -286,19 +350,24 @@ pub(crate) fn extract_sprites(
         }
         if let Some(text) = text {
             let font = match text.font {
-                Some(handle) => assets.fonts.as_ref().and_then(|fonts| fonts.get(handle)),
+                Some(handle) => assets.fonts.as_ref().and_then(|fonts| {
+                    fonts.get(handle).or_else(|| {
+                        text.fallback_fonts.iter().find_map(|&h| fonts.get(h))
+                    })
+                }),
                 None => assets.bitmap.as_ref().map(|f| &f.0),
             };
             if let Some(font) = font {
-                scratch.layout.layout(text, font);
-                scratch.sprites.pin_image(font.image, capture_image);
-                let mut sprite = Sprite::from_image(font.image, Vec2::ONE);
-                sprite.material.tint = text.color;
-                sprite.material.sampler = font.sampler;
-                sprite.layer = text.layer;
-                sprite.sort_key = text.sort_key;
-                for glyph in &scratch.layout.glyphs {
-                    sprite.size = glyph.size;
+                let layout = scratch.layouts.resolve(
+                    entity, text, font, assets.fonts.as_deref(), &mut scratch.stats.text_layout,
+                );
+                for glyph in &layout.glyphs {
+                    scratch.sprites.pin_image(glyph.image, capture_image);
+                    let mut sprite = Sprite::from_image(glyph.image, glyph.size);
+                    sprite.material.tint = text.color;
+                    sprite.material.sampler = glyph.sampler;
+                    sprite.layer = text.layer;
+                    sprite.sort_key = text.sort_key;
                     sprite.texture_region = Some(glyph.region);
                     let mut quad = extract_sprite(
                         entity,
@@ -447,6 +516,9 @@ pub(crate) fn extract_sprites(
         });
     }
 
+    scratch.layouts.entries.retain(|&entity, _| {
+        sources.get(entity).is_ok_and(|source| source.text.is_some())
+    });
     scratch.tile_chunks.retain(|entity, instance, revision| {
         sources.get(entity).is_ok_and(|source| {
             source.tilemap.is_some_and(|map| {

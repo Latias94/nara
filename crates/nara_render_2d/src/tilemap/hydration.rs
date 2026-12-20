@@ -123,8 +123,7 @@ fn hydrate_tilemaps(
                 .as_ref()
                 .is_some_and(|(id, old)| *id == handle && old == revision);
             if !unchanged || tracked.grid_changed || map.is_none() {
-                let visual =
-                    TileSet::from_image(image, tileset.layout).with_sampler(tileset.sampler);
+                let visual = TileSet::from_asset(image, tileset);
                 let new = new.take();
                 let revision = *revision;
                 let source_revision = source.last_changed();
@@ -133,6 +132,7 @@ fn hydrate_tilemaps(
                         if let Some(new) = new {
                             entity.insert_if_new(new);
                         }
+                        let visual = visual.map_err(BevyError::error)?;
                         apply_hydration(entity, visual, handle, revision, source_revision)
                     },
                     warn,
@@ -199,6 +199,8 @@ fn apply_hydration(
             )));
         }
     };
+    let definitions = (tileset_changed || map.is_none_or(|map| map.tile_size != source.tile_size))
+        .then(|| tileset.tiles.clone());
     let plane = entity.get_ref::<TileOrientations>();
     let orientation_revision = plane.as_ref().map(|plane| plane.last_changed());
     let orientations = grid_changed.then(|| plane.as_deref().cloned()).flatten();
@@ -210,10 +212,16 @@ fn apply_hydration(
         if let Some(source) = &source {
             sync_grid(&mut map, source, orientations.as_ref());
         }
+        if let Some(definitions) = &definitions {
+            map.set_tile_definitions(definitions);
+        }
         map.set_authored_tileset(visual);
         None
     } else if let Some(source) = &source {
         let mut map = Tilemap::new(source.tile_size);
+        if let Some(definitions) = &definitions {
+            map.set_tile_definitions(definitions);
+        }
         sync_grid(&mut map, source, orientations.as_ref());
         map.set_authored_tileset(visual);
         let instance = Arc::clone(map.instance());
@@ -222,7 +230,12 @@ fn apply_hydration(
     } else {
         return Ok(());
     };
-    let instance = Arc::clone(entity.get::<Tilemap>().expect("hydrated map").instance());
+    let map = entity.get::<Tilemap>().expect("hydrated map");
+    let instance = Arc::clone(map.instance());
+    let mutations = map.mutation_log().clone().with_source(
+        nara_asset::tilemap::HydratedSource(source_revision, handle, revision),
+    );
+    entity.insert(mutations);
     if let Some(mut tracked) = entity.get_mut::<HydratedTilemap>() {
         tracked.generated = generated.or_else(|| {
             tracked
@@ -250,6 +263,9 @@ fn remove_generated_map(mut entity: EntityWorldMut<'_>) {
             .is_some_and(|map| Arc::ptr_eq(map.instance(), generated))
     {
         entity.remove::<Tilemap>();
+    }
+    if entity.get::<super::TilemapMutationLog>().is_some_and(|log| log.source().is_some()) {
+        entity.remove::<super::TilemapMutationLog>();
     }
     entity.remove::<HydratedTilemap>();
 }

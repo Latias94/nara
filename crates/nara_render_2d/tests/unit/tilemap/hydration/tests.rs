@@ -22,7 +22,7 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     let tileset_id = "0193f100-2222-7000-8000-000000000032".parse().unwrap();
     let image_id = "0193f100-2222-7000-8000-000000000033".parse().unwrap();
     let terrain = TileTerrainId(0);
-    let tileset = TileSetAsset {
+    let mut tileset = TileSetAsset {
         image: image_id,
         layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
@@ -41,6 +41,14 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
             }],
         }],
     };
+    use nara_asset::tilemap::{TileAnimationFrame, TileAnimationSequence};
+    tileset.animations.push(TileAnimationSequence {
+        tile_id: 0,
+        frames: vec![
+            TileAnimationFrame { tile_id: 0, duration_ms: 60 },
+            TileAnimationFrame { tile_id: 1, duration_ms: 120 },
+        ],
+    });
     let image = ImageAsset::new(
         ImageExtent::new(2, 1),
         ImageFormat::Rgba8,
@@ -90,6 +98,8 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     let authored = TileCoord::new(0, 0);
     let manual = TileCoord::new(2, 0);
     let mut map = app.world_mut().unwrap().get_mut::<Tilemap>(entity).unwrap();
+    let set = map.authored_tileset().unwrap();
+    assert_eq!([0, 59, 60, 179, 180].map(|ms| set.resolve_animated_tile(0, ms)), [0, 0, 1, 1, 0]);
     assert!(map.get_cell(painted).is_none());
     assert!(map.set_terrain(painted, Some(terrain), &tileset).unwrap());
     assert_eq!(map.get_cell(painted).unwrap().tile, TileIndex(0));

@@ -54,6 +54,32 @@ impl TileAnimation {
     }
 }
 
+/// Immutable per-atlas loops. The CPU resolves a frame for each visible animated
+/// instance. Static geometry and the atlas image survive frame changes.
+pub type TileAnimationTable = std::collections::BTreeMap<u32, TileAnimation>;
+
+pub fn tile_animation_table(
+    set: &nara_asset::tilemap::TileSetAsset,
+) -> Result<TileAnimationTable, nara_asset::tilemap::TileSetAssetError> {
+    use nara_asset::tilemap::{TileSetAssetError, validate_tile_animations};
+    validate_tile_animations(&set.animations, set.tiles.len())?;
+    let mut table = TileAnimationTable::new();
+    for sequence in &set.animations {
+        let frames = sequence
+            .frames
+            .iter()
+            .map(|frame| TileAnimationFrame {
+                tile_id: u32::from(frame.tile_id),
+                duration_ms: frame.duration_ms,
+            })
+            .collect::<Vec<_>>();
+        let clip = TileAnimation::new(frames)
+            .map_err(|_| TileSetAssetError::InvalidAnimation("invalid playback sequence"))?;
+        table.insert(u32::from(sequence.tile_id), clip);
+    }
+    Ok(table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

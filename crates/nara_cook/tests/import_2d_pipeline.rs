@@ -121,6 +121,37 @@ fn check_map(pack: &NpakArchive, id: AssetId, image: AssetId, cells: &[u16]) {
 }
 
 #[test]
+fn water_animation_uses_local_ids_and_survives_cook() {
+    let dir = project();
+    let root = dir.path();
+    png(root, "water.png", 100);
+    let mut map = tiled("../water.png");
+    map["tilesets"][0]["tiles"] = json!([{"id":0,"animation":[
+        {"tileid":0,"duration":60},{"tileid":1,"duration":120}
+    ]}]);
+    write_json(root, "maps/water.tmj", &map);
+    let pack = NpakArchive::from_bytes(fs::read(cook(root).archive).unwrap()).unwrap();
+    let id = meta(root, "maps/water.tmj", TILED_IMPORTER);
+    let bytes = pack.read_kind(id, NpakEntryKind::TileSet).unwrap();
+    let set = TileSetAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(set.animations.len(), 1);
+    let playback = nara_render_data::tile_animation_table(&set).unwrap();
+    assert_eq!(
+        [0, 59, 60, 179, 180].map(|ms| playback[&0].resolve_tile_id(ms)),
+        [0, 0, 1, 1, 0]
+    );
+    let water = &set.animations[0];
+    assert_eq!(water.tile_id, 0);
+    assert_eq!(water.frames.iter().map(|f| (f.tile_id, f.duration_ms)).collect::<Vec<_>>(),
+        [(0, 60), (1, 120)]);
+    assert_eq!(set.encode_cooked().unwrap(), bytes);
+    for bad in [json!([]), json!([{"tileid":2,"duration":5}]), json!([{"tileid":1,"duration":0}])] {
+        map["tilesets"][0]["tiles"][0]["animation"] = bad;
+        assert!(import_tiled_json(&serde_json::to_vec(&map).unwrap()).is_err());
+    }
+}
+
+#[test]
 fn drop_exports_cook_and_reuse_only_unchanged_bundles() {
     let dir = project();
     let root = dir.path();
@@ -1269,4 +1300,31 @@ fn mixed_ldtk_flips_keep_the_plain_layer_identity_and_cell_ids() {
         assert_eq!(grid.orientation(0), (false, false, 0));
         assert_eq!(grid.orientation(1), (flag & 1 != 0, flag & 2 != 0, 0));
     }
+}
+
+#[test]
+fn tileset_ron_animation_is_optional_and_ntls_checks_every_frame() {
+    let source = r#"TileSet(
+        image: "0193a100-1111-7000-8000-000000000001",
+        layout: (tile_size: (1.0, 1.0), columns: 2, rows: 1),
+        tiles: [(), ()],
+    )"#;
+    let static_set = TileSetAsset::from_ron(source).unwrap();
+    let legacy = static_set.encode_cooked().unwrap();
+    assert_eq!(legacy.len(), 78);
+    assert!(TileSetAsset::from_cooked(&legacy).unwrap().animations.is_empty());
+    let animated = source.replace(
+        "tiles:",
+        "animations: [(tile_id: 0, frames: [(tile_id: 1, duration_ms: 90)])], tiles:",
+    );
+    let set = TileSetAsset::from_ron(&animated).unwrap();
+    let bytes = set.encode_cooked().unwrap();
+    assert_eq!(TileSetAsset::from_cooked(&bytes).unwrap(), set);
+    for end in 0..bytes.len() {
+        assert!(TileSetAsset::from_cooked(&bytes[..end]).is_err());
+    }
+    let mut zero = bytes.clone();
+    zero[bytes.len() - 4..].fill(0);
+    assert!(TileSetAsset::from_cooked(&zero).is_err());
+    assert!(TileSetAsset::from_ron(&animated.replace("duration_ms: 90", "duration_ms: 0")).is_err());
 }

@@ -31,6 +31,8 @@ struct TileSetSource {
     terrains: Vec<TileTerrain>,
     #[serde(default, deserialize_with = "bounded_list::<_, _, MAX_TILESET_RULES>")]
     rules: Vec<TileAutotileRule>,
+    #[serde(default, deserialize_with = "bounded_list::<_, _, MAX_TILESET_TILES>")]
+    animations: Vec<super::TileAnimationSequence>,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +49,8 @@ struct TileAtlasSource {
     margin: Vec2,
     #[serde(default)]
     spacing: Vec2,
+    #[serde(skip)]
+    animations: Vec<super::TileAnimationSequence>,
 }
 
 impl TileSetAsset {
@@ -55,7 +59,7 @@ impl TileSetAsset {
     pub fn from_ron(source: &str) -> Result<Self, TileSetAssetError> {
         validate_source_len(source.len())?;
         let source: TileSetSource = ron::from_str(source)?;
-        validate_layout_and_count(source.layout, source.tiles.len())?;
+        validate_layout_and_count(&source.layout, source.tiles.len())?;
         let mut asset = Self {
             image: source.image.parse()?,
             layout: source.layout,
@@ -64,6 +68,8 @@ impl TileSetAsset {
             terrains: source.terrains,
             rules: source.rules,
         };
+        super::validate_tile_animations(&source.animations, asset.tiles.len())?;
+        asset.animations = source.animations;
         asset.validate_rule_data()?;
         asset.rules.sort_by_key(TileAutotileRule::order);
         Ok(asset)
@@ -114,7 +120,7 @@ pub(super) fn read_candidates<'de, D: Deserializer<'de>>(
     bounded_list::<_, _, MAX_TILE_RULE_CANDIDATES>(deserializer)
 }
 
-fn bounded_list<'de, D: Deserializer<'de>, T: Deserialize<'de>, const LIMIT: usize>(
+pub(super) fn bounded_list<'de, D: Deserializer<'de>, T: Deserialize<'de>, const LIMIT: usize>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
     struct List<T, const LIMIT: usize>(PhantomData<T>);

@@ -39,7 +39,8 @@ pub use nara_render_data::{
     MAX_GPU_PARTICLES_PER_EMITTER_2D, MeshSkin2d, MultiMesh2d, MultiMesh2dInstance,
     MultiMesh2dInstances, MultiMesh2dInstancesError, Pickable2d, PositionedGlyph2d, RenderLayers,
     Skeleton2d, SkeletonEntity2d, SkinWeight2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
-    Text2d, Text2dAlign, Text2dAnchor, TextLayout2d, Trail2d, layout_text_2d,
+    Text2d, Text2dAlign, Text2dAnchor, Text2dDirection, TextLayout2d, Trail2d, layout_text_2d,
+    layout_text_2d_with_fallbacks,
 };
 #[cfg(feature = "sprite-render")]
 pub use trail::{Trail2dRamps, Trail2dState};
@@ -67,10 +68,12 @@ pub mod prelude {
     pub use crate::tilemap::TilemapSourceHydrationPlugin;
     #[cfg(feature = "tiles")]
     pub use crate::tilemap::{
-        TileAnimation, TileAnimationClock, TileAnimationError, TileAnimationFrame, TileAtlasLayout,
+        TileAnimation, TileAnimationClock, TileAnimationError, TileAnimationFrame,
+        TileAnimationStats, TileAnimationTable, TileAtlasLayout,
         TileAutotileRule, TileCell, TileCoord, TileDefinition, TileIndex, TileLayer,
         TileNeighborMatch, TileRotation, TileRuleCandidate, TileRuleNeighbors, TileSet,
-        TileSetAsset, TileTerrain, TileTerrainId, Tilemap,
+        TileSetAsset, TileTerrain, TileTerrainId, Tilemap, TileRect, TilemapMutationLog,
+        TilemapSyncRevisions, TilemapDirtyRegion,
     };
     pub use crate::{
         BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
@@ -84,7 +87,7 @@ pub mod prelude {
         Trail2dRamps, Trail2dState,
         lighting::{
             LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, LightingDefaults2d,
-            PointLight2d, SpotLight2d, Unlit2d,
+            PointLight2d, SpotLight2d, TilemapOccluder2d, Unlit2d,
         },
         sprite_render::{ExtractSpritesWithoutViews, SpriteRenderPlugin, SpriteRenderStats},
     };
@@ -102,7 +105,7 @@ pub mod prelude {
     pub use nara_render_core::image::ImageAsset;
     pub use nara_render_data::{
         AlphaMode, FontAtlas2d, GlyphMetrics2d, SpriteAnchor, Text2d, Text2dAlign, Text2dAnchor,
-        TextureRegion, layout_text_2d,
+        Text2dDirection, TextureRegion, layout_text_2d, layout_text_2d_with_fallbacks,
     };
 }
 

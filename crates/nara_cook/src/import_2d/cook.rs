@@ -40,7 +40,7 @@ const FORMATS: [Format; 3] = [
     Format {
         id: TILED_IMPORTER,
         extensions: TILED_EXTENSIONS,
-        version: "nara.tiled.ntls-nscn.v3",
+        version: "nara.tiled.ntls-nscn.v4",
         parse: |bytes| import_tiled_json(bytes).map(Source::Tiled),
     },
     Format {
