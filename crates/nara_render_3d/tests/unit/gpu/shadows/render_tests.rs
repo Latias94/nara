@@ -105,6 +105,7 @@ fn fit_scene(scene: &mut Scene, world: &World, packet: &RenderFramePacket) -> Ca
     Cascades::new(
         scene,
         camera,
+        &super::CascadeProjection::new(camera, scene.shadow_config).unwrap(),
         &ViewVisibility::default(),
         CASCADE_RESOLUTION,
         &[],
@@ -259,6 +260,7 @@ fn cascade_texel_phase_survives_an_oblique_non_texel_rebase() {
         Cascades::new(
             &scene,
             camera,
+            &super::CascadeProjection::new(camera, scene.shadow_config).unwrap(),
             &ViewVisibility::default(),
             CASCADE_RESOLUTION,
             &[],

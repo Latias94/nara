@@ -93,6 +93,31 @@ pub(super) fn cull_main(
     )
 }
 
+pub(super) fn append_bounds(
+    bounds: &mut Vec<InstanceBounds>,
+    scene: &Scene,
+    instances: &[u32],
+    lod_group_plus_one: u32,
+) -> Result<(), WgpuRenderError> {
+    let mut remaining = instances;
+    while let Some((&slot, tail)) = remaining.split_first() {
+        if let Some(run) = scene.instances.dense_run(slot, remaining) {
+            if lod_group_plus_one == 0 {
+                bounds.extend_from_slice(run);
+            } else {
+                bounds.extend(run.iter().map(|row| row.with_lod_group(lod_group_plus_one)));
+            }
+            remaining = &remaining[run.len()..];
+        } else {
+            let draw = &scene.instances.draws[slot as usize];
+            bounds
+                .push(instance_bounds(draw, slot, lod_group_plus_one).ok_or(missing_cull_data())?);
+            remaining = tail;
+        }
+    }
+    Ok(())
+}
+
 fn fill_views(
     scratch: &mut CullScratch,
     context: &mut RenderPassContext<'_>,
@@ -146,21 +171,7 @@ fn fill_views(
         let bounds_base = id.instance_base;
         let lod_group_plus_one = if lod_count > 1 { id.argument + 1 } else { 0 };
         debug_assert_eq!(scratch.bounds.len(), bounds_base as usize);
-        let mut remaining = instances;
-        while let Some((&slot, tail)) = remaining.split_first() {
-            if lod_count == 1
-                && let Some(run) = scene.instances.dense_run(slot, remaining)
-            {
-                scratch.bounds.extend_from_slice(run);
-                remaining = &remaining[run.len()..];
-            } else {
-                let draw = &scene.instances.draws[slot as usize];
-                scratch.bounds.push(
-                    instance_bounds(draw, slot, lod_group_plus_one).ok_or(missing_cull_data())?,
-                );
-                remaining = tail;
-            }
-        }
+        append_bounds(&mut scratch.bounds, scene, instances, lod_group_plus_one)?;
         let lod_iter = std::iter::once((0u32, &draw.mesh)).chain(
             lod_meshes
                 .into_iter()

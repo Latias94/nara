@@ -11,16 +11,18 @@ use nara_render_core::{
     RenderViewId, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
     gpu::{
         GpuContext, RenderInput, RenderPassContext, RenderViewPass, Renderer, ViewGraph,
-        WgpuImageOutput, WgpuRenderError, post_process::HdrSettings,
+        WgpuRenderError, post_process::HdrSettings,
     },
 };
 use nara_scene::spatial::{
-    GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial_3d, register_spatial_3d,
+    GlobalTransform3d, Transform3d, propagate_spatial_3d, register_spatial_3d,
 };
 
+#[cfg(feature = "shader-reflect")]
+use crate::Material3d;
 use crate::{
-    Camera3d, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d, FogMode3d, Gpu3dPass,
-    Material3d, Mesh3d, PointLight, Projection3d, StandardMaterial, geometry,
+    Camera3d, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Gpu3dPass, Mesh3d,
+    PointLight, Projection3d, StandardMaterial, geometry,
     gpu::{
         readback::{read_image, wait_for_submission},
         schedule::{ATLAS, IBL_BAKE, OPAQUE, TRANSPARENT},
@@ -344,7 +346,7 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
         )
         .unwrap(),
         GlobalTransform3d::IDENTITY,
-        InheritedVisibility::VISIBLE,
+        nara_scene::spatial::InheritedVisibility::VISIBLE,
     ));
     let viewport = ViewportRect::from_extent(target).unwrap();
     let mut views = ExtractedViews::default();
@@ -619,6 +621,8 @@ fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
 #[ignore = "requires a native WGPU adapter"]
 #[cfg(feature = "shader-reflect")]
 fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations() {
+    use crate::{Fog3d, FogMode3d};
+    use nara_render_core::gpu::WgpuImageOutput;
     use nara_scene::components::Fog3dSource;
 
     let mut world = World::new();

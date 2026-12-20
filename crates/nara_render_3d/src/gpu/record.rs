@@ -180,9 +180,10 @@ impl Gpu3dPass {
             self.prewarm_startup(context.gpu_context())?;
             self.device_data(context.gpu_context());
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            let requests = std::mem::take(self.material_requests.get_mut());
+            let mut requests = self.target_captures.requests().borrow_mut();
+            requests.finish(&self.scene);
             gpu.pipelines
-                .select_groups(requests, context, &mut gpu.images, self.frame);
+                .select_groups(&requests, context, &mut gpu.images, self.frame);
             self.draws
                 .select_materials(&self.scene, |entity, material| {
                     gpu.pipelines.frame_material(entity, material)

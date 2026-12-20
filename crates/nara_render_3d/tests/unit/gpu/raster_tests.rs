@@ -1,26 +1,34 @@
-use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
+use std::sync::Arc;
+#[cfg(feature = "shader-reflect")]
+use std::{f32::consts::FRAC_PI_2, time::Duration};
 
+#[cfg(feature = "shader-reflect")]
 use nara_asset::model::{
     AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, VertexSkin,
 };
-use nara_core::{Color, Mat4, Vec3, Vec4};
+#[cfg(feature = "shader-reflect")]
+use nara_core::Vec4;
+use nara_core::{Color, Mat4, Vec3};
 use nara_ecs::World;
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
-    build_image_render_frame_packet,
-    gpu::{
-        GpuContext, RenderInput, RenderPass, RenderPassContext, Renderer, WgpuRenderError,
-        post_process::HdrSettings,
-    },
+    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, build_image_render_frame_packet,
+    gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, post_process::HdrSettings},
+};
+#[cfg(feature = "shader-reflect")]
+use nara_render_core::{
+    ViewDimension, ViewportRect,
+    gpu::{RenderPass, RenderPassContext},
     graph::PassId,
 };
+#[cfg(feature = "shader-reflect")]
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
+use crate::{Camera3d, Gpu3dPass, MsaaSamples, Projection3d};
+#[cfg(feature = "shader-reflect")]
 use crate::{
-    Camera3d, DirectionalLight, Gpu3dPass, Material3d, Material3dOptions, MaterialLayoutTier,
-    Mesh3d, MsaaSamples, PointLight, Projection3d, SkinnedMesh, SpotLight, StandardMaterial,
-    gpu::pipeline::DEPTH_FORMAT,
+    DirectionalLight, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d, PointLight,
+    SkinnedMesh, SpotLight, StandardMaterial, gpu::pipeline::DEPTH_FORMAT,
 };
 
 #[test]
@@ -230,11 +238,13 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
     renderer.check_errors().unwrap();
 }
 
+#[cfg(feature = "shader-reflect")]
 struct DepthOverlay {
     view: RenderViewId,
     pipeline: Option<wgpu::RenderPipeline>,
 }
 
+#[cfg(feature = "shader-reflect")]
 impl RenderPass for DepthOverlay {
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         let view = *context

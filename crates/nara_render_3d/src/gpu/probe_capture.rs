@@ -126,7 +126,7 @@ impl Gpu3dPass {
         if environments.bake_view != Some(view) {
             return Ok(());
         }
-        let mut materials = self.material_requests.borrow_mut();
+        let mut materials = self.target_captures.requests().borrow_mut();
         let mut lightmaps = self.lightmap_views.borrow_mut();
         let mut scheduled = false;
         for request in environments.captures(&self.scene) {

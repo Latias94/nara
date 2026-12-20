@@ -24,7 +24,7 @@ use super::{
     local_shadows::LocalShadows,
     pipeline::{FrameMaterial, MeshPipeline},
     scene::{Camera, Scene, ViewVisibility},
-    shadows::Cascades,
+    shadows::{CascadeProjection, Cascades},
 };
 
 mod scratch;
@@ -92,6 +92,7 @@ struct ViewInput<'a, 'pool> {
     visibility: &'a ViewVisibility,
     culling: Option<&'a mut CullAdmission<'pool>>,
     samples: &'a mut Vec<MaterialSample>,
+    sample_shadows: bool,
     shadow_samples: &'a mut Vec<usize>,
 }
 
@@ -203,6 +204,7 @@ impl ViewDraws {
                     has_unlit: false,
                     shadows: Default::default(),
                     shadow_casters: false,
+                    projection: None,
                     has_decal_exclusions: false,
                 });
             }
@@ -216,7 +218,13 @@ impl ViewDraws {
                 .map(|view| view.visibility.clone())
                 .unwrap_or_default();
             batches.shadows = ShadowPlan::default();
+            let lighting = scene.lighting(batches.visibility.layers);
+            batches.projection = lighting
+                .sun_shadow()
+                .and_then(|_| CascadeProjection::new(camera, scene.shadow_config));
             let inputs = ViewInput {
+                sample_shadows: batches.projection.is_some()
+                    || !lighting.local_shadow_candidates().is_empty(),
                 target: frame.target().logical_id(),
                 view,
                 camera,
@@ -339,7 +347,13 @@ impl ViewDraws {
                 continue;
             };
             let b = &mut self.batches[slot];
+            let resolution = scene.shadow_config.cascade_resolution.min(limit);
+            let projection = b
+                .projection
+                .as_ref()
+                .filter(|_| resolution >= crate::ShadowConfig3d::MIN_CASCADE_RESOLUTION);
             let mut demand = ShadowDemand {
+                resolution,
                 publish: publish(view),
                 ..Default::default()
             };
@@ -348,7 +362,7 @@ impl ViewDraws {
                 if !f.affects_shadow_plan() || !feature.is_active_for_view(view) {
                     continue;
                 }
-                if f.contains(F::CAST_SHADOWS) {
+                if projection.is_some() && f.contains(F::CAST_SHADOWS) {
                     feature.shadow_caster_bounds(view, &mut |a| demand.bounds.push(a));
                 }
                 if f.contains(F::REQUIRE_SHADOW_CASCADES) {
@@ -372,17 +386,18 @@ impl ViewDraws {
                 || requested.intersects(
                     F::SCENE_LIGHTING | F::SHADOW_CASCADES | F::REQUIRE_SHADOW_CASCADES,
                 );
-            let cascades = if want && (casts || b.shadow_casters) {
-                Cascades::new(
-                    scene,
-                    b.camera,
-                    &b.visibility,
-                    scene.shadow_config.cascade_resolution.min(limit),
-                    &demand.bounds,
-                )
-            } else {
-                None
-            };
+            let cascades = projection
+                .filter(|_| want && (casts || b.shadow_casters))
+                .and_then(|projection| {
+                    Cascades::new(
+                        scene,
+                        b.camera,
+                        projection,
+                        &b.visibility,
+                        resolution,
+                        &demand.bounds,
+                    )
+                });
             if cascades.is_some() {
                 flags |= demand.conditional;
             }
@@ -594,9 +609,11 @@ pub(super) struct ViewBatches {
     pub(super) indirect_arguments: u32,
     pub(super) shadows: ShadowPlan,
     shadow_casters: bool,
+    projection: Option<CascadeProjection>,
 }
 #[derive(Default, PartialEq)]
 struct ShadowDemand {
+    resolution: u32,
     publish: bool,
     flags: FeatureFlags,
     conditional: FeatureFlags,

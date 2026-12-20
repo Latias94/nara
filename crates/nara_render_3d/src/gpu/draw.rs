@@ -116,7 +116,7 @@ impl DeviceData {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum DrawPass {
     Scene(wgpu::TextureFormat, MsaaSamples, super::pipeline::OpaqueMrt),
     Oit,
@@ -257,7 +257,7 @@ impl DrawCommand {
         &'a self,
         scene: &'a Scene,
         level: usize,
-    ) -> (&'a nara_asset::model::MeshAsset, u32, i32) {
+    ) -> (&'a std::sync::Arc<nara_asset::model::MeshAsset>, u32, i32) {
         if level == 0 {
             let offsets = match &self.mesh {
                 CommandMesh::Pooled(mesh) => (mesh.first_index(), mesh.base_vertex()),

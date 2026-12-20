@@ -7,12 +7,10 @@ use nara_asset::{
 };
 use nara_ecs::Schedule;
 use nara_ecs::bevy_ecs::change_detection::{DetectChangesMut, MAX_CHANGE_AGE};
-use nara_pbr_shader::PsoAlphaMode;
-use nara_render_core::RenderImage2d;
 use nara_render_data::{MultiMesh3d, MultiMesh3dInstances};
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
-use crate::{StandardMaterial, material::MaterialParameters};
+use crate::StandardMaterial;
 
 use super::*;
 
@@ -208,7 +206,8 @@ fn mesh_and_transform_edits_survive_the_change_detection_age_limit() {
     assert!(refresh(&mut table, &world).is_empty());
 }
 
-#[derive(MaterialParameters)]
+#[cfg(feature = "shader-reflect")]
+#[derive(crate::material::MaterialParameters)]
 struct Tint {
     #[material(id = "surface.tint")]
     value: f32,
@@ -217,6 +216,8 @@ struct Tint {
 #[test]
 #[cfg(feature = "shader-reflect")]
 fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
+    use nara_pbr_shader::PsoAlphaMode;
+    use nara_render_core::RenderImage2d;
     let mut world = World::new();
     let material = allocate_anonymous_handle().unwrap();
     world.init_resource::<Assets<Material3dAsset>>();

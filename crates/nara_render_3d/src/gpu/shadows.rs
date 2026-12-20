@@ -39,68 +39,17 @@ pub(super) struct Cascades {
     overlap: f32,
 }
 
-impl Cascades {
-    pub(super) fn new(
-        scene: &Scene,
-        camera: Camera,
-        visibility: &ViewVisibility,
-        resolution: u32,
-        feature_bounds: &[Aabb3d],
-    ) -> Option<Self> {
-        let lighting = scene.lighting(visibility.layers);
-        let light = lighting.sun_shadow()?;
-        let config = scene.shadow_config;
-        let [x, y, z, _] = lighting.data()[light].direction_outer;
-        let [depth_bias, normal_bias, softness, _] = lighting.data()[light].shadow_filter;
-        let pcss = scene.shadow_filter.parameters();
-        // Match the maximum PCSS footprint in view_lighting.wesl.
-        let radius = if pcss[0] > 0.0 { 12.0 } else { softness };
-        let margin = projection_margin(NORMAL_OFFSET_TEXELS * normal_bias, radius, resolution);
-        let light_direction = Vec3::new(x, y, z);
-        let up = if light_direction.y.abs() < 0.95 {
-            Vec3::Y
-        } else {
-            Vec3::Z
-        };
-        let light_from_world = look_to_mat4(Vec3::ZERO, light_direction, up);
-        let light_transform = Affine3A::from_mat4(light_from_world);
+pub(super) struct CascadeProjection {
+    rays: [nara_core::Ray3d; 4],
+    near_center_relative: Vec3,
+    splits: [f32; CASCADE_COUNT],
+}
+
+impl CascadeProjection {
+    pub(super) fn new(camera: Camera, config: ShadowConfig3d) -> Option<Self> {
         let origin = camera.relative_origin(None);
-        let absolute_origin = scene.world_origin.local_to_world_f64(origin);
         let mapping = ViewMapping3d::new(camera.relative_clip(origin))?;
         let near_center_relative = mapping.ray(Vec2::ZERO)?.origin();
-        let relative_to_light = |bounds: Aabb3d| {
-            bounds
-                .transformed(Affine3A::from_translation(-origin))?
-                .transformed(light_transform)
-        };
-        let mut caster_bounds = Vec::new();
-        let mut proxy_bounds = Vec::new();
-        for (draw, slots) in scene.instances.host_spans() {
-            if !visibility.includes(draw) || !casts_shadow(scene, draw) {
-                continue;
-            }
-            if draw.multi.is_some()
-                && let Some(buckets) = scene.instances.multi_caster_buckets(draw.entity)
-            {
-                let instances = || {
-                    slots
-                        .iter()
-                        .filter_map(|&slot| scene.instances.draws[slot].bounds)
-                };
-                append_caster_bounds(&mut caster_bounds, buckets, instances(), relative_to_light);
-                if let Some(proxy) = scene.instances.shadow_proxy(draw.entity)
-                    && proxy.padding > 0.0
-                {
-                    append_caster_bounds(&mut proxy_bounds, buckets, instances(), |b| {
-                        relative_to_light(pad_vertex_bounds(b, proxy.padding)?)
-                    });
-                }
-            } else if let Some(bounds) = draw.bounds.and_then(relative_to_light) {
-                caster_bounds.push(bounds);
-            }
-        }
-        caster_bounds.extend(feature_bounds.iter().copied().filter_map(relative_to_light));
-
         let distance = |point: Vec3| (point - near_center_relative).dot(camera.depth_axis);
         let far_center_clip = mapping.clip_to_world_matrix().w_axis;
         let far_center = far_center_clip.truncate() / far_center_clip.w;
@@ -143,6 +92,89 @@ impl Cascades {
             return None;
         };
         let rays = [a, b, c, d];
+        // Oblique near planes can put a corner behind the eye. Test the same
+        // unprojected rays used for fitting before collecting any caster geometry.
+        if rays
+            .iter()
+            .any(|ray| ray.direction().dot(camera.depth_axis) <= 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            rays,
+            near_center_relative,
+            splits,
+        })
+    }
+}
+
+impl Cascades {
+    pub(super) fn new(
+        scene: &Scene,
+        camera: Camera,
+        projection: &CascadeProjection,
+        visibility: &ViewVisibility,
+        resolution: u32,
+        feature_bounds: &[Aabb3d],
+    ) -> Option<Self> {
+        let lighting = scene.lighting(visibility.layers);
+        let light = lighting.sun_shadow()?;
+        let config = scene.shadow_config;
+        let [x, y, z, _] = lighting.data()[light].direction_outer;
+        let [depth_bias, normal_bias, softness, _] = lighting.data()[light].shadow_filter;
+        let pcss = scene.shadow_filter.parameters();
+        // Match the maximum PCSS footprint in view_lighting.wesl.
+        let radius = if pcss[0] > 0.0 { 12.0 } else { softness };
+        let margin = projection_margin(NORMAL_OFFSET_TEXELS * normal_bias, radius, resolution);
+        let light_direction = Vec3::new(x, y, z);
+        let up = if light_direction.y.abs() < 0.95 {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        };
+        let light_from_world = look_to_mat4(Vec3::ZERO, light_direction, up);
+        let light_transform = Affine3A::from_mat4(light_from_world);
+        let origin = camera.relative_origin(None);
+        let absolute_origin = scene.world_origin.local_to_world_f64(origin);
+        let CascadeProjection {
+            rays,
+            near_center_relative,
+            splits,
+        } = *projection;
+        let distance = |point: Vec3| (point - near_center_relative).dot(camera.depth_axis);
+        let relative_to_light = |bounds: Aabb3d| {
+            bounds
+                .transformed(Affine3A::from_translation(-origin))?
+                .transformed(light_transform)
+        };
+        let mut caster_bounds = Vec::new();
+        let mut proxy_bounds = Vec::new();
+        for (draw, slots) in scene.instances.host_spans() {
+            if !visibility.includes(draw) || !casts_shadow(scene, draw) {
+                continue;
+            }
+            if draw.multi.is_some()
+                && let Some(buckets) = scene.instances.multi_caster_buckets(draw.entity)
+            {
+                let instances = || {
+                    slots
+                        .iter()
+                        .filter_map(|&slot| scene.instances.draws[slot].bounds)
+                };
+                append_caster_bounds(&mut caster_bounds, buckets, instances(), relative_to_light);
+                if let Some(proxy) = scene.instances.shadow_proxy(draw.entity)
+                    && proxy.padding > 0.0
+                {
+                    append_caster_bounds(&mut proxy_bounds, buckets, instances(), |b| {
+                        relative_to_light(pad_vertex_bounds(b, proxy.padding)?)
+                    });
+                }
+            } else if let Some(bounds) = draw.bounds.and_then(relative_to_light) {
+                caster_bounds.push(bounds);
+            }
+        }
+        caster_bounds.extend(feature_bounds.iter().copied().filter_map(relative_to_light));
+
         let mut matrices = [ShadowProjection {
             origin,
             relative: Mat4::IDENTITY,
@@ -160,9 +192,6 @@ impl Cascades {
             let mut corners = [Vec3::ZERO; 8];
             for (corner, ray) in rays.into_iter().enumerate() {
                 let rate = ray.direction().dot(camera.depth_axis);
-                if rate <= 0.0 {
-                    return None;
-                }
                 let distance = distance(ray.origin());
                 corners[corner] = ray.point_at((start - distance) / rate);
                 corners[corner + 4] = ray.point_at((end - distance) / rate);

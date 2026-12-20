@@ -82,6 +82,7 @@ impl BatchScratch {
             visibility,
             culling,
             samples,
+            sample_shadows,
             shadow_samples,
         }: ViewInput<'_, '_>,
         shading: CameraShading3d,
@@ -116,7 +117,7 @@ impl BatchScratch {
             viewport.physical_height as f32,
         ];
         for (draw, slots) in scene.instances.host_spans() {
-            let mut shadow_sampled = 0u8;
+            let mut shadow_sampled = if sample_shadows { 0u8 } else { u8::MAX };
             let mut admitted = 0u8;
             let mut rejected = 0u8;
             let mut sampled = 0u8;

@@ -1,5 +1,7 @@
 use super::*;
-use crate::{Material3d, MotionVectors3d, MultiMesh3dUpdateMetrics};
+#[cfg(feature = "shader-reflect")]
+use crate::Material3d;
+use crate::{MotionVectors3d, MultiMesh3dUpdateMetrics};
 
 fn pass(probe: &mut Probe) -> &mut Gpu3dPass {
     probe

@@ -123,7 +123,6 @@ pub struct Gpu3dPass {
     gpu: Option<DeviceData>,
     driven: GpuDriven,
     pipeline_cache: Option<PersistentPipelineCache>,
-    material_requests: RefCell<MaterialRequests>,
     shared_plans: RefCell<HashMap<RenderViewId, schedule::SharedPlan>>,
     selected_for_target: bool,
 
@@ -348,7 +347,8 @@ impl Gpu3dPass {
             .as_ref()
             .is_some_and(|gpu| gpu.epoch != context.epoch())
         {
-            // Keep the current graph's requests. They describe CPU data for the new device.
+            // Keep graph inputs, but rebuild material groups for the new device.
+            self.target_captures.invalidate_materials(|_| true);
             self.gpu = None;
             self.motion = motion::MotionFrame::default();
             self.csm = Default::default();

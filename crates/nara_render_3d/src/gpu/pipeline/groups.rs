@@ -240,13 +240,13 @@ impl Pipelines {
 
     pub(in crate::gpu) fn select_groups(
         &mut self,
-        requests: MaterialRequests,
+        requests: &MaterialRequests,
         context: &mut RenderPassContext<'_>,
         images: &mut ImageBindings,
         frame: u64,
     ) {
         let mut resources = ResourceResults::new();
-        for (entity, request) in requests.by_entity {
+        for (&entity, request) in &requests.by_entity {
             self.material_selection.remove(&entity);
             let mut state = self.promotions.remove(&entity).unwrap_or_default();
             state.uses_tier2 = request.uses_tier2;
@@ -260,7 +260,7 @@ impl Pipelines {
                     })
                     .clone()
             };
-            let candidate = self.candidate(&request, &mut state, &mut prepared, frame);
+            let candidate = self.candidate(request, &mut state, &mut prepared, frame);
             let mut previous_route = None;
             if let Poll::Ready(Ok(next)) = &candidate
                 && let Some(active) = &state.promotion.active

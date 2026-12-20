@@ -1,3 +1,5 @@
+#![cfg(feature = "shader-reflect")]
+
 use nara_core::{Color, Quat, Vec2, Vec3, camera::rh::view::look_to_mat4};
 use nara_ecs::{Schedule, World};
 use nara_render_core::{
@@ -15,7 +17,6 @@ use crate::{
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-#[cfg(feature = "shader-reflect")]
 fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
     let mut world = World::new();
     let ground = world

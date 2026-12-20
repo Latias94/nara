@@ -1,5 +1,6 @@
 use nara_render_core::gpu::ViewStepId;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     mem::swap,
     sync::Arc,
@@ -46,19 +47,33 @@ struct CapturedTarget {
     outlines: bool,
     scene: CapturedScene,
     draws: ViewDraws,
-    material_requests: MaterialRequests,
+    material_requests: RefCell<MaterialRequests>,
     shared_plans: HashMap<RenderViewId, schedule::SharedPlan>,
     normal_views: Vec<RenderViewId>,
 }
 
 impl TargetCaptures {
+    pub(super) fn requests(&self) -> &RefCell<MaterialRequests> {
+        &self.targets[self.active.expect("active 3D target")].material_requests
+    }
+
+    pub(super) fn invalidate_materials(&mut self, retired: impl Fn(RenderTarget) -> bool) {
+        for capture in &mut self.targets {
+            if capture
+                .target
+                .is_some_and(|target| retired(target.logical_id()))
+            {
+                capture.material_requests.get_mut().invalidate();
+            }
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.targets.truncate(self.used);
         for target in &mut self.targets {
             target.views = None;
             target.scene.clear();
             target.shared_plans.clear();
-            target.material_requests = MaterialRequests::default();
         }
         if self.targets.is_empty() {
             self.targets.shrink_to_fit();
@@ -86,6 +101,14 @@ impl TargetCaptures {
             self.used += 1;
             if index == self.targets.len() {
                 self.targets.push(CapturedTarget::default());
+            } else if let Some(offset) = self.targets[index..].iter().position(|capture| {
+                capture
+                    .target
+                    .is_some_and(|target| target.logical_id() == frame.target().logical_id())
+            }) {
+                self.targets.swap(index, index + offset);
+            } else {
+                self.targets[index].material_requests.get_mut().invalidate();
             }
             self.targets[index].target = Some(frame.target());
             self.targets[index].views = Some(frame.shared_views());
@@ -113,6 +136,7 @@ impl Gpu3dPass {
         let same = |candidate| candidate == target;
         let matches =
             |candidate, submitted| same(candidate) && stamp.is_none_or(|stamp| stamp == submitted);
+        self.target_captures.invalidate_materials(same);
         self.gi.retire(matches);
         self.view_jitters.lock().retire_target(target, stamp);
         self.motion.history.retire_target(target, stamp);
@@ -168,10 +192,6 @@ impl Gpu3dPass {
                 let capture = &mut self.target_captures.targets[index];
                 swap(&mut capture.scene, &mut self.scene.target);
                 swap(&mut capture.draws, &mut self.draws);
-                swap(
-                    &mut capture.material_requests,
-                    self.material_requests.get_mut(),
-                );
                 swap(&mut capture.shared_plans, self.shared_plans.get_mut());
                 swap(&mut capture.normal_views, &mut self.normal_views);
             }
@@ -189,10 +209,12 @@ impl Gpu3dPass {
             .iter()
             .any(|v| has_consumer(v.id, crate::Outline3d::MASK_LABEL));
         let stamp = (world.id(), world.read_change_tick());
-        if self.target_captures.stamp != Some(stamp) {
+        // begin_frame_extraction already retired the preceding frame. Clearing
+        // twice would truncate the retained target slots before their first use.
+        if self.target_captures.stamp.is_some_and(|old| old != stamp) {
             self.target_captures.clear();
-            self.target_captures.stamp = Some(stamp);
         }
+        self.target_captures.stamp = Some(stamp);
         let (index, reused) = self.target_captures.capture_index(frame, outlines);
         self.select_capture(index);
         if !reused {
@@ -241,7 +263,7 @@ impl Gpu3dPass {
             });
             self.draws.shadow_image_reads_changed = result.is_ok() && reads != *inspected;
         }
-        *self.material_requests.get_mut() = MaterialRequests::default();
+        self.target_captures.requests().borrow_mut().begin();
         self.shared_plans.get_mut().clear();
         self.wind = crate::wind::ExtractedWind3d::capture(world);
         self.normal_views.clear();
@@ -350,7 +372,6 @@ impl RenderViewPass for Gpu3dPass {
             .copied()
             .unwrap_or_default();
         self.driven.stage_retirements(frames, complete);
-        *self.material_requests.get_mut() = MaterialRequests::default();
         self.lod_views.capture(world, frames, complete);
         self.lightmap_views.get_mut().clear();
         let has_views = !self.lod_views.is_empty();
@@ -508,7 +529,6 @@ impl RenderViewPass for Gpu3dPass {
         self.scene.instances.lods.finish_extraction(false);
         self.mesh_presentation.abort_recording();
         self.target_captures.clear();
-        *self.material_requests.get_mut() = MaterialRequests::default();
         self.uploaded = None;
         if let Some(effects) = &mut self.effects {
             effects.abort_frame();
@@ -649,8 +669,7 @@ impl RenderViewPass for Gpu3dPass {
         self.csm = Default::default();
         self.wind_noise = None;
         self.mesh_presentation = presentation::MeshPresentation::default();
-        self.target_captures.clear();
-        *self.material_requests.get_mut() = MaterialRequests::default();
+        self.target_captures = TargetCaptures::default();
         self.scene.instances.last_good.clear();
         self.gpu = None;
         self.pipeline_cache = None;
@@ -714,6 +733,7 @@ impl RenderPresentationHook for Gpu3dPass {
 
     fn on_surface_detached(&mut self, _world: &mut World) {
         let window_target = |target: RenderTarget| target.window_id(None).is_some();
+        self.target_captures.invalidate_materials(window_target);
         self.gi.retire(|target, _| window_target(target));
         self.view_jitters.lock().retire_windows();
         self.motion.history.retire_windows();

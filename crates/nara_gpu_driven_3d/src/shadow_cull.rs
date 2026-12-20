@@ -208,6 +208,51 @@ pub(super) struct ShadowCullBuffers {
     bind_group: Option<wgpu::BindGroup>,
 }
 
+impl UploadCache {
+    // Each mirror belongs to a single allocation. Growth and device changes
+    // recreate all mirrors alongside the buffers.
+    fn write_rows<T: Pod>(&mut self, rows: &[T], mut write: impl FnMut(u64, &[u8])) {
+        let bytes: &[u8] = bytemuck::cast_slice(rows);
+        if self.bytes == bytes {
+            return;
+        }
+        if self.bytes.len() != bytes.len() {
+            if !bytes.is_empty() {
+                write(0, bytes);
+            }
+            self.bytes.clear();
+            self.bytes.extend_from_slice(bytes);
+            return;
+        }
+        // Skip clean blocks in bulk. Within dirty blocks compare aligned words
+        // bytewise, preserving signed zeros and NaN payloads across record boundaries.
+        const WORD: usize = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+        const BLOCK: usize = 64 * WORD;
+        debug_assert!(size_of::<T>().is_multiple_of(WORD));
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let end = (offset + BLOCK).min(bytes.len());
+            if self.bytes[offset..end] == bytes[offset..end] {
+                offset = end;
+                continue;
+            }
+            while offset < end {
+                let first = offset;
+                while offset < bytes.len()
+                    && self.bytes[offset..offset + WORD] != bytes[offset..offset + WORD]
+                {
+                    offset += WORD;
+                }
+                if offset > first {
+                    write(first as u64, &bytes[first..offset]);
+                    self.bytes[first..offset].copy_from_slice(&bytes[first..offset]);
+                }
+                offset += WORD;
+            }
+        }
+    }
+}
+
 impl ShadowCullBuffers {
     pub(super) fn fit<'a>(
         slot: &'a mut Option<Self>,
@@ -376,16 +421,21 @@ impl ShadowCullBuffers {
         self.params_upload
             .write(context, &self.params, bytemuck::bytes_of(&params));
         self.layers_upload
-            .write(context, &self.layers, bytemuck::cast_slice(&scratch.layers));
+            .write_rows(&scratch.layers, |offset, bytes| {
+                context.write_buffer(&self.layers, offset, bytes);
+            });
         self.bounds_upload
-            .write(context, &self.bounds, bytemuck::cast_slice(&scratch.bounds));
+            .write_rows(&scratch.bounds, |offset, bytes| {
+                context.write_buffer(&self.bounds, offset, bytes);
+            });
         self.groups_upload
-            .write(context, &self.groups, bytemuck::cast_slice(&scratch.groups));
-        self.templates_upload.write(
-            context,
-            &self.templates,
-            bytemuck::cast_slice(&scratch.templates),
-        );
+            .write_rows(&scratch.groups, |offset, bytes| {
+                context.write_buffer(&self.groups, offset, bytes);
+            });
+        self.templates_upload
+            .write_rows(&scratch.templates, |offset, bytes| {
+                context.write_buffer(&self.templates, offset, bytes);
+            });
     }
 
     pub(super) fn bind(&mut self, device: &wgpu::Device, pipeline: &ShadowCullPipeline) {

@@ -72,6 +72,23 @@ pub struct InstanceBounds {
 }
 
 impl InstanceBounds {
+    /// Stamp the view-local argument index without modifying the shared host rows.
+    pub fn with_lod_group(self, lod_group_plus_one: u32) -> Self {
+        Self {
+            lod_group_plus_one,
+            ..self
+        }
+    }
+
+    pub fn shadow(self, group_index: u32) -> super::ShadowInstanceBounds {
+        super::ShadowInstanceBounds {
+            minimum: self.minimum,
+            maximum: self.maximum,
+            draw_slot: self.draw_slot,
+            group_index,
+        }
+    }
+
     /// Packs an axis-aligned bounding box with its draw slot and LOD group index.
     pub fn from_aabb(bounds: Aabb3d, draw_slot: u32, lod_group_plus_one: u32) -> Self {
         Self {

@@ -1,3 +1,4 @@
+#[cfg(feature = "shader-reflect")]
 use std::{
     cell::RefCell,
     future::poll_fn,
@@ -9,25 +10,30 @@ use std::{
     task::{Wake, Waker},
 };
 
+#[cfg(feature = "shader-reflect")]
 use crate::material::{Material3d, MaterialParameters};
 
 use super::*;
 
+#[cfg(feature = "shader-reflect")]
 #[derive(Clone, Debug, PartialEq, MaterialParameters)]
 struct Parameters {
     #[material(id = "surface.tint")]
     tint: f32,
 }
 
+#[cfg(feature = "shader-reflect")]
 #[derive(Default)]
 struct Signal {
     ready: bool,
     waker: Option<Waker>,
 }
 
+#[cfg(feature = "shader-reflect")]
 #[derive(Default)]
 struct Redraws(AtomicUsize);
 
+#[cfg(feature = "shader-reflect")]
 impl Wake for Redraws {
     fn wake(self: Arc<Self>) {
         self.0.fetch_add(1, Ordering::Relaxed);

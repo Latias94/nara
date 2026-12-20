@@ -635,7 +635,7 @@ pub(super) fn plan(
     if !transmission_depth {
         outlines(graph, raster_depth)?;
     }
-    let mut materials = renderer.material_requests.borrow_mut();
+    let mut materials = renderer.target_captures.requests().borrow_mut();
     let cloud = shared_plan
         .metadata
         .get::<crate::ProjectedLightMask>()

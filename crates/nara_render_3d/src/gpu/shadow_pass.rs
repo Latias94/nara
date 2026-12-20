@@ -42,12 +42,20 @@ pub(super) struct PendingIndirectGroup {
 }
 
 pub(super) struct IndirectShadowGroup {
+    meshes: [Option<std::sync::Weak<nara_asset::model::MeshAsset>>; 4],
+    offsets: (u32, i32),
     command: u32,
     lod_count: usize,
     lod_commands: [u32; 4],
     lod_submeshes: [u32; 4],
     lod_slot_bases: [u32; 4],
     instance_count: u32,
+}
+
+impl IndirectShadowGroup {
+    fn template_end(&self) -> usize {
+        (self.lod_commands[0] + self.lod_submeshes.iter().sum::<u32>()) as usize
+    }
 }
 
 fn shadow_features<'a>(
@@ -306,7 +314,6 @@ impl DeviceData {
         context.record_draw_calls(draws);
         self.commands.clear();
         self.shadow_commands.clear();
-        self.indirect_shadow_groups.clear();
         Ok(())
     }
 
@@ -321,10 +328,12 @@ impl DeviceData {
     ) -> Result<(), WgpuRenderError> {
         self.commands.clear();
         self.shadow_commands.clear();
-        self.indirect_shadow_groups.clear();
         self.indirect_shadow_map.clear();
         self.pending_shadow_groups.clear();
-        driven.shadow_scratch.clear();
+        // Keep the previous layout until admission supplies the new group sequence.
+        driven.shadow_scratch.layers.clear();
+        driven.shadow_scratch.bounds.clear();
+        driven.shadow_scratch.slots_per_layer = 0;
 
         let min_texels = driven.config.resolved_shadow_min_texels();
         let limits = driven.shadow_limits().filter(|_| !cameras.is_empty());
@@ -378,6 +387,37 @@ impl DeviceData {
                 .and_then(|_| record.scene.instances.shadow_proxy(draw.entity));
             let lod_count = 1 + draw.multi.map_or(0, |m| m.lod_count) + u32::from(proxy.is_some());
             let padding = proxy.filter(|_| far).map_or(0.0, |proxy| proxy.padding);
+            let template_cost = || {
+                index_ranges(mesh).count() as u32
+                    + draw.multi.map_or(0, |m| m.lod_arguments as u32)
+                    + proxy.map_or(0, |p| p.arguments)
+            };
+            // A dense host has a unique entity, one winding variant and complete bounds.
+            // Keep scalar admission for any host that might split at a capacity limit.
+            if eligible_indirect
+                && slots.len() <= remaining_bounds as usize
+                && slots.len() <= (remaining_slots / lod_count) as usize
+                && remaining_groups > 0
+                && let Some(rows) = record.scene.instances.dense_bounds(draw)
+                && rows.len() == slots.len()
+                && template_cost() <= remaining_templates
+            {
+                let group = self.pending_shadow_groups.len() as u32;
+                let count = rows.len() as u32;
+                self.pending_shadow_groups.push(PendingIndirectGroup {
+                    sample_draw: slots[0],
+                    instance_count: count,
+                });
+                driven
+                    .shadow_scratch
+                    .bounds
+                    .extend(rows.iter().map(|row| row.shadow(group)));
+                remaining_groups -= 1;
+                remaining_templates -= template_cost();
+                remaining_bounds -= count;
+                remaining_slots -= count * lod_count;
+                continue;
+            }
             for &index in slots {
                 let draw = &record.scene.instances.draws[index];
                 if eligible_indirect && let Some(bounds) = draw.bounds {
@@ -401,9 +441,7 @@ impl DeviceData {
                         None => self.indirect_shadow_map.get(&key).copied(),
                     };
                     let template_cost = if existing.is_none() {
-                        index_ranges(mesh).count() as u32
-                            + draw.multi.map_or(0, |m| m.lod_arguments as u32)
-                            + proxy.map_or(0, |proxy| proxy.arguments)
+                        template_cost()
                     } else {
                         0
                     };
@@ -504,16 +542,25 @@ impl DeviceData {
             }
         }
 
-        if !self.pending_shadow_groups.is_empty() {
+        let scratch = &mut driven.shadow_scratch;
+        let group_count = self.pending_shadow_groups.len();
+        self.indirect_shadow_groups
+            .truncate(group_count.min(scratch.groups.len()));
+        scratch.groups.truncate(self.indirect_shadow_groups.len());
+        let previous_templates = self
+            .indirect_shadow_groups
+            .last()
+            .map_or(0, IndirectShadowGroup::template_end);
+        scratch.templates.truncate(previous_templates);
+        if group_count > 0 {
             let mut slot_cursor = 0u32;
-            let group_count = self.pending_shadow_groups.len();
+            let additional = group_count - self.indirect_shadow_groups.len();
             self.indirect_shadow_groups
-                .try_reserve(group_count)
+                .try_reserve(additional)
                 .map_err(|_| SHADOW_CAPACITY)?;
-            driven
-                .shadow_scratch
+            scratch
                 .groups
-                .try_reserve(group_count)
+                .try_reserve(additional)
                 .map_err(|_| SHADOW_CAPACITY)?;
             for pending_index in 0..group_count {
                 let sample_draw = self.pending_shadow_groups[pending_index].sample_draw;
@@ -535,26 +582,6 @@ impl DeviceData {
                     0.0
                 };
                 let lod_count = prepared.lod_count();
-                let mut lod_commands = [0u32; 4];
-                let mut lod_submeshes = [0u32; 4];
-                let mut lod_slot_bases = [0u32; 4];
-                for level in (0..lod_count).chain(prepared.has_proxy().then_some(3)) {
-                    let (mesh, first_index_base, base_vertex) =
-                        prepared.lod_mesh_offsets(record.scene, level);
-                    let submeshes = index_ranges(mesh).count() as u32;
-                    lod_commands[level] = driven.shadow_scratch.templates.len() as u32;
-                    lod_submeshes[level] = submeshes;
-                    lod_slot_bases[level] = slot_cursor;
-                    slot_cursor += instance_count;
-                    for (submesh_idx, range) in index_ranges(mesh).enumerate() {
-                        driven.shadow_scratch.templates.push(ShadowDrawTemplate {
-                            index_count: range.end - range.start,
-                            first_index: first_index_base + range.start,
-                            base_vertex,
-                            submesh_count: if submesh_idx == 0 { submeshes } else { 0 },
-                        });
-                    }
-                }
                 let draw = &record.scene.instances.draws[sample_draw];
                 let mut thresholds = [f32::INFINITY; 2];
                 if draw.multi.is_some() {
@@ -565,7 +592,57 @@ impl DeviceData {
                         *slot = level.transition[0];
                     }
                 }
-                driven.shadow_scratch.groups.push(ShadowHostGroup {
+                let levels = (0..lod_count).chain(prepared.has_proxy().then_some(3));
+                let (_, first, base) = prepared.lod_mesh_offsets(record.scene, 0);
+                // Admission already accounts for masks, limits and material changes.
+                // Reuse only the identical prefix: all slot and argument bases depend on it.
+                if let Some(old) = self.indirect_shadow_groups.get_mut(pending_index) {
+                    if old.instance_count == instance_count
+                        && old.lod_count == lod_count
+                        && old.meshes[3].is_some() == prepared.has_proxy()
+                        && old.offsets == (first, base)
+                        && levels.clone().all(|level| {
+                            let (mesh, _, _) = prepared.lod_mesh_offsets(record.scene, level);
+                            old.meshes[level]
+                                .as_ref()
+                                .is_some_and(|cached| cached.as_ptr() == Arc::as_ptr(mesh))
+                        })
+                    {
+                        old.command = command_index;
+                        let group = &mut scratch.groups[pending_index];
+                        group.lod_thresholds = thresholds;
+                        group.proxy_padding = proxy_padding;
+                        slot_cursor += instance_count * levels.count() as u32;
+                        self.commands.push(prepared);
+                        continue;
+                    }
+                    scratch.templates.truncate(old.lod_commands[0] as usize);
+                    scratch.groups.truncate(pending_index);
+                    self.indirect_shadow_groups.truncate(pending_index);
+                }
+                let mut meshes = [const { None }; 4];
+                let mut lod_commands = [0u32; 4];
+                let mut lod_submeshes = [0u32; 4];
+                let mut lod_slot_bases = [0u32; 4];
+                for level in levels {
+                    let (mesh, first_index_base, base_vertex) =
+                        prepared.lod_mesh_offsets(record.scene, level);
+                    meshes[level] = Some(Arc::downgrade(mesh));
+                    let submeshes = index_ranges(mesh).count() as u32;
+                    lod_commands[level] = scratch.templates.len() as u32;
+                    lod_submeshes[level] = submeshes;
+                    lod_slot_bases[level] = slot_cursor;
+                    slot_cursor += instance_count;
+                    for (submesh_idx, range) in index_ranges(mesh).enumerate() {
+                        scratch.templates.push(ShadowDrawTemplate {
+                            index_count: range.end - range.start,
+                            first_index: first_index_base + range.start,
+                            base_vertex,
+                            submesh_count: if submesh_idx == 0 { submeshes } else { 0 },
+                        });
+                    }
+                }
+                scratch.groups.push(ShadowHostGroup {
                     lod_commands: [
                         lod_commands[0],
                         lod_commands[1],
@@ -579,6 +656,8 @@ impl DeviceData {
                 });
                 self.commands.push(prepared);
                 self.indirect_shadow_groups.push(IndirectShadowGroup {
+                    meshes,
+                    offsets: (first, base),
                     command: command_index,
                     lod_count,
                     lod_commands,
@@ -587,12 +666,12 @@ impl DeviceData {
                     instance_count,
                 });
             }
-            driven.shadow_scratch.slots_per_layer = slot_cursor;
+            scratch.slots_per_layer = slot_cursor;
             for (index, camera) in cameras.iter().enumerate() {
                 if dirty & (1 << index) == 0 {
                     continue;
                 }
-                driven.shadow_scratch.layers.push(ShadowLayerCamera::new(
+                scratch.layers.push(ShadowLayerCamera::new(
                     index as u32,
                     camera.relative_clip,
                     camera.origin,

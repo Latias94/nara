@@ -1,4 +1,6 @@
-use std::{cell::Cell, sync::Arc};
+#[cfg(feature = "shader-reflect")]
+use std::cell::Cell;
+use std::sync::Arc;
 
 use nara_core::{Color, Mat4, Vec2, Vec3};
 use nara_ecs::World;
@@ -957,4 +959,283 @@ fn multi_mesh_dense_bounds_track_sparse_edits_and_swap_removal() {
     assert_eq!(capture(&world), (vec![1, 2, 3, 4], true));
     world.despawn(prefix);
     assert_eq!(capture(&world), (vec![1, 2, 3, 0], false));
+}
+
+#[test]
+fn dense_multi_lod_bounds_are_view_local_after_sparse_transform_updates() {
+    use crate::gpu::gpu_driven::{ShadowInstanceBounds, append_bounds, instance_bounds};
+    use nara_core::Affine3A;
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let mut multi = multi_quads(&[Affine3A::IDENTITY; 64]);
+    for distance in [8., 16.] {
+        multi.lods.push(crate::MultiMeshLod3d {
+            mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::splat(distance)).unwrap()),
+            min_distance: distance,
+            max_screen_fraction: None,
+        });
+    }
+    let owner = world
+        .spawn((multi, crate::StandardMaterial::default()))
+        .id();
+    let mut scene = Scene::default();
+    let mut packed = Vec::new();
+    for offset in [0., 3., -2.] {
+        world
+            .get_mut::<crate::MultiMesh3d>(owner)
+            .unwrap()
+            .instances
+            .set_range(
+                17,
+                &[crate::MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::X * offset),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        scene.instances.begin_extraction();
+        scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+        let (draw, slots) = scene.instances.host_spans().next().unwrap();
+        assert_eq!(draw.multi.unwrap().lod_count, 2);
+        assert_eq!(
+            scene.instances.draws[slots[17]].transform.translation.x,
+            offset
+        );
+        let indices: Vec<_> = slots.iter().map(|&slot| slot as u32).collect();
+        let cached = scene.instances.dense_run(indices[0], &indices).unwrap();
+        // Primary, reflection and a repeat of the primary with different argument bases.
+        for group in [1, 37, 1, 0] {
+            packed.clear();
+            append_bounds(&mut packed, &scene, &indices, group).unwrap();
+            assert_eq!(packed.len(), indices.len());
+            for ((row, source), &slot) in packed.iter().zip(cached).zip(&indices) {
+                let draw = &scene.instances.draws[slot as usize];
+                let expected = instance_bounds(draw, slot, group).unwrap();
+                assert_eq!(bytemuck::bytes_of(row), bytemuck::bytes_of(&expected));
+                let shadow = ShadowInstanceBounds::new(draw.bounds.unwrap(), slot, group);
+                assert_eq!(
+                    bytemuck::bytes_of(&source.shadow(group)),
+                    bytemuck::bytes_of(&shadow)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "shader-reflect")]
+fn oblique_view_rejects_cascades_before_caster_collection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Caster(Arc<AtomicUsize>);
+    impl RenderFeature3d for Caster {
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor {
+                flags: FeatureFlags::CAST_SHADOWS,
+                ..crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterOpaque)
+            }
+        }
+        fn shadow_caster_bounds(&self, _: &ExtractedView, _: &mut dyn FnMut(Aabb3d)) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let features: Vec<Box<dyn RenderFeature3d>> = vec![Box::new(Caster(calls.clone()))];
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let view = frame.views()[0];
+    world.spawn(crate::DirectionalLight {
+        shadows_enabled: true,
+        ..Default::default()
+    });
+    world.spawn((
+        multi_quads(&[nara_core::Affine3A::IDENTITY; 2]),
+        Material3d::from_wgsl(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f {return vec3f(1.0);}",
+        )
+        .unwrap(),
+    ));
+    let perspective = Projection3d::default()
+        .view_mapping(Mat4::IDENTITY, view.viewport)
+        .unwrap()
+        .world_to_clip_matrix();
+    let mut oblique = perspective;
+    oblique.x_axis.z = 2.0;
+    for (clip, valid) in [
+        (oblique, false),
+        (perspective, true),
+        (view.mapping_3d().unwrap().world_to_clip_matrix(), true),
+    ] {
+        calls.store(0, Ordering::Relaxed);
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            mapping: nara_core::ViewMapping3d::new(clip).unwrap().into(),
+            ..view
+        });
+        let RenderTarget::Image(handle) = view.target else {
+            unreachable!()
+        };
+        let image = RenderImagePacket::new(handle, Extent2d::new(16, 16).unwrap()).unwrap();
+        let frame = build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+            image,
+        )
+        .unwrap()
+        .unwrap();
+        let mut scene = Scene::default();
+        scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+        let mut draws = ViewDraws::default();
+        draws.prepare(&scene, &frame, None, 0.);
+        draws.plan_shadows(
+            &scene,
+            frame.views(),
+            [&features, &[], &[], &[]],
+            128,
+            |_| true,
+        );
+        let batches = draws.view(view.id).unwrap();
+        assert_eq!(batches.shadows.cascades.is_some(), valid);
+        assert_eq!(batches.shadow_materials.len(), usize::from(valid));
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(valid));
+    }
+}
+
+#[test]
+#[cfg(feature = "shader-reflect")]
+fn material_requests_reuse_sets_until_view_or_live_material_changes() {
+    use crate::{
+        Material3dShaderAsset, MsaaSamples,
+        gpu::{MaterialRequests, pipeline::OpaqueMrt},
+    };
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let camera = frame.views()[0].camera_entity;
+    let handle = allocate_anonymous_handle().unwrap();
+    let shader = |value| {
+        let source = format!(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return vec3f({value}); }}"
+        );
+        let compiled =
+            nara_pbr_shader::compile_material_3d(&source, None, Default::default()).unwrap();
+        Material3dShaderAsset::from_compiled(compiled)
+    };
+    let mut assets = Assets::default();
+    let mut states = nara_asset::AssetStates::default();
+    let mut events = nara_asset::AssetEvents::default();
+    assets
+        .commit_loaded(handle, shader("1.0"), &mut states, &mut events)
+        .unwrap();
+    let live = Material3d::from_live_asset(handle, &assets).unwrap();
+    world.insert_resource(assets);
+    let entity = world
+        .spawn((
+            multi_quads(&[nara_core::Affine3A::IDENTITY; 2]),
+            live,
+            crate::Outline3d::VISIBLE,
+        ))
+        .id();
+    let mut scene = Scene::default();
+    let mut draws = ViewDraws::default();
+    let mut requests = MaterialRequests::default();
+    let mut update = |world: &World, outlines, cloud| {
+        scene.instances.begin_extraction();
+        scene.capture(world, &frame, outlines, &crate::gpu::LodViews::default());
+        draws.prepare(&scene, &frame, None, 0.);
+        let view = draws.view(frame.views()[0].id).unwrap();
+        requests.begin();
+        requests.capture(
+            &scene,
+            view,
+            (
+                wgpu::TextureFormat::Rgba16Float,
+                MsaaSamples::Off,
+                OpaqueMrt::COLOR,
+            ),
+            (outlines, cloud),
+        );
+        (requests.finish(&scene), requests.capacities(entity))
+    };
+    let (changed, capacity) = update(&world, false, false);
+    assert!(changed && capacity.1.is_some());
+    assert_eq!(update(&world, false, false), (false, capacity));
+    assert!(update(&world, true, false).0);
+    assert!(!update(&world, true, false).0);
+    assert!(update(&world, true, true).0);
+    world.get_mut::<Camera3d>(camera).unwrap().shading = CameraShading3d::Wireframe;
+    assert!(update(&world, true, true).0);
+    assert!(!update(&world, true, true).0);
+    world
+        .resource_mut::<Assets<Material3dShaderAsset>>()
+        .record_reload_failure(handle, &mut states, &mut events, "rejected shader")
+        .unwrap();
+    world.insert_resource(states);
+    assert!(update(&world, true, true).0);
+    assert!(!update(&world, true, true).0);
+    let mut states = world.remove_resource::<nara_asset::AssetStates>().unwrap();
+    world
+        .resource_mut::<Assets<Material3dShaderAsset>>()
+        .commit_loaded(handle, shader("0.5"), &mut states, &mut events)
+        .unwrap();
+    world.insert_resource(states);
+    assert!(update(&world, true, true).0);
+    assert!(!update(&world, true, true).0);
+    world.despawn(entity);
+    assert_eq!(update(&world, true, true), (true, (capacity.0, None)));
+    assert!(!update(&world, true, true).0);
+}
+
+#[test]
+#[cfg(feature = "shader-reflect")]
+fn material_request_cache_survives_frame_extraction_and_target_reordering() {
+    use crate::{Gpu3dPass, MsaaSamples, gpu::pipeline::OpaqueMrt};
+    use nara_render_core::gpu::RenderViewPass;
+    let mut world = World::new();
+    let primary = batch_frame(&mut world);
+    let reflection = batch_frame(&mut world);
+    let shader = Material3d::from_wgsl(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f {return vec3f(1.0);}",
+    )
+    .unwrap();
+    let host = world
+        .spawn((multi_quads(&[nara_core::Affine3A::IDENTITY; 2]), shader))
+        .id();
+    let mut pass = Gpu3dPass::default();
+    for (frame, packets) in [
+        [&primary, &reflection],
+        [&reflection, &primary],
+        [&primary, &reflection],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if frame == 2 {
+            pass.target_captures
+                .invalidate_materials(|target| target == primary.target().logical_id());
+        }
+        pass.begin_frame_extraction(&world, &packets, true);
+        for packet in packets {
+            pass.extract(&world, packet, &|_, _| false);
+            let view = pass.draws.view(packet.views()[0].id).unwrap();
+            let mut cache = pass.target_captures.requests().borrow_mut();
+            let main = packet.target() == primary.target();
+            cache.capture(
+                &pass.scene,
+                view,
+                (
+                    wgpu::TextureFormat::Rgba16Float,
+                    MsaaSamples::Off,
+                    OpaqueMrt::COLOR,
+                ),
+                (false, main),
+            );
+            assert_eq!(
+                cache.finish(&pass.scene),
+                frame == 0 || (frame == 2 && main)
+            );
+            assert!(cache.capacities(host).1.is_some());
+        }
+        pass.finish_frame_extraction(true);
+    }
 }
