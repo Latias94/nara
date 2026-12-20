@@ -1,7 +1,8 @@
-//! A shared prediction arena with independent lockstep and rollback peers.
+//! Compare a fully informed duel with a local rollback simulation of the same inputs.
 mod arena;
 mod display;
 use arena::Match;
+use display::HudAction;
 use nara::prelude::*;
 type DemoResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const EXTENT: Extent2d = Extent2d {
@@ -22,7 +23,7 @@ mod showcase_verify;
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> DemoResult {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    const HELP: &str = "Usage: rollback_arena_2d [--verify [--output-dir] DIR]";
+    const HELP: &str = "Usage: rollback_arena_2d [--verify [--out | --output-dir] DIR]";
     match args.as_slice() {
         [] => interactive(),
         [s] if s == "--help" || s == "-h" => {
@@ -34,7 +35,11 @@ fn main() -> DemoResult {
         {
             verify(dir.as_ref())
         }
-        [s, flag, dir] if s == "--verify" && flag == "--output-dir" && !dir.is_empty() => {
+        [s, flag, dir]
+            if s == "--verify"
+                && (flag == "--output-dir" || flag == "--out")
+                && !dir.is_empty() =>
+        {
             verify(dir.as_ref())
         }
         _ => Err(HELP.into()),
@@ -47,9 +52,7 @@ fn interactive() -> DemoResult {
         DefaultPlugins::new("Nara | Rollback Arena 2D")
             .with_window_size(EXTENT.width, EXTENT.height),
     )?;
-    // Launch interactive & Web Gallery sessions with 120 ms simulated lag so
-    // authoritative ghosts, golden rewind arcs, and snap vectors are visible immediately.
-    configure(&mut app, RenderTarget::PrimaryWindow, 120)?;
+    configure(&mut app, RenderTarget::PrimaryWindow)?;
     app.run()?;
     Ok(())
 }
@@ -59,14 +62,15 @@ pub(crate) struct Controls {
     drive: Vec2,
     fire: bool,
     cursor_logical: Option<Vec2>,
-    pub(crate) hovered: Option<display::HudAction>,
+    hovered: Option<HudAction>,
+    diagnostics: bool,
+    slow: bool,
+    phase: u8,
 }
 
-fn configure(app: &mut App, target: RenderTarget, initial_lag_ms: u64) -> DemoResult {
+fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
     let world = app.world_mut()?;
-    let mut duel = Match::new()?;
-    duel.lag_ms = initial_lag_ms;
-    world.insert_non_send(duel);
+    world.insert_non_send(Match::new()?);
     world.spawn((
         Camera2d {
             target,
@@ -112,12 +116,50 @@ fn install_systems(app: &mut App, _target: RenderTarget) -> DemoResult {
     Ok(())
 }
 
-fn apply_hud_action(duel: &mut Match, action: display::HudAction) {
-    match action {
-        display::HudAction::CycleLag => duel.cycle_lag(),
-        display::HudAction::LagSpike => duel.burst = 4,
-        display::HudAction::ToggleGhosts => duel.show_ghosts = !duel.show_ghosts,
-        display::HudAction::ToggleControl => duel.toggle_control_mode(),
+impl Controls {
+    fn apply(&mut self, duel: &mut Match, action: HudAction) -> SystemResult {
+        use HudAction::*;
+        match action {
+            NoLag => {
+                duel.lag_ms = 0;
+                duel.burst = 0;
+                duel.forced_turn = None;
+            }
+            AddLag => duel.lag_ms = 160,
+            Turn => duel.force_turn(),
+            Slow => {
+                self.slow = !self.slow;
+                self.phase = 0;
+            }
+            Reset => {
+                *duel = Match::new().map_err(|error| error.to_string())?;
+                *self = Self::default();
+            }
+            Diagnostics => self.diagnostics = !self.diagnostics,
+            CycleLag => duel.cycle_lag(),
+            LagSpike => duel.burst = 4,
+            ToggleGhosts => duel.show_ghosts = !duel.show_ghosts,
+            ToggleControl => duel.toggle_control_mode(),
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, duel: &mut Match) -> SystemResult {
+        // Throttle the host clock. Each peer still receives the same fixed dt.
+        if self.slow {
+            self.phase = (self.phase + 1) % 4;
+            if self.phase != 0 {
+                return Ok(());
+            }
+        }
+        if !duel.desynced() {
+            match duel.advance(self.drive, std::mem::take(&mut self.fire)) {
+                // Freeze the failed frame for inspection until reset. Verification checks parity.
+                Err(nara_net::NetError::DesyncDetected(_)) => (),
+                result => result?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -128,19 +170,27 @@ fn controls(
     cameras: Query<Entity, With<Camera2d>>,
     mut duel: NonSendMut<Match>,
     mut controls: ResMut<Controls>,
-) {
+) -> SystemResult {
+    use HudAction::*;
     use KeyCode::*;
-    if keys.just_pressed(KeyJ) {
-        duel.cycle_lag();
+    let shift = keys.pressed(ShiftLeft) || keys.pressed(ShiftRight);
+    for (key, action) in [
+        (Digit1, NoLag),
+        (Digit2, AddLag),
+        (Digit3, Turn),
+        (Digit4, Slow),
+        (KeyR, Reset),
+        (KeyC, ToggleControl),
+        (KeyJ, CycleLag),
+        (KeyL, LagSpike),
+        (KeyG, ToggleGhosts),
+    ] {
+        if keys.just_pressed(key) {
+            controls.apply(&mut duel, action)?;
+        }
     }
-    if keys.just_pressed(KeyL) {
-        duel.burst = 4;
-    }
-    if keys.just_pressed(KeyG) {
-        duel.show_ghosts = !duel.show_ghosts;
-    }
-    if keys.just_pressed(KeyC) {
-        duel.toggle_control_mode();
+    if keys.just_pressed(KeyD) && (!duel.is_manual() || shift) {
+        controls.apply(&mut duel, Diagnostics)?;
     }
     if let Some(frame) = input_frame.as_deref() {
         let camera = cameras.iter().next();
@@ -180,22 +230,26 @@ fn controls(
         controls.hovered = camera
             .zip(controls.cursor_logical)
             .and_then(|(cam, pos)| pointer.window_to_world(cam, pos))
-            .and_then(display::hit_test_button);
+            .and_then(|pos| display::hit_test_button(pos, controls.diagnostics));
         if let Some(action) = camera
             .zip(clicked_pos)
             .and_then(|(cam, pos)| pointer.window_to_world(cam, pos))
-            .and_then(display::hit_test_button)
+            .and_then(|pos| display::hit_test_button(pos, controls.diagnostics))
         {
-            apply_hud_action(&mut duel, action);
+            controls.apply(&mut duel, action)?;
         }
     }
-    let axis = |a, b| f32::from(keys.pressed(a)) - f32::from(keys.pressed(b));
-    controls.drive = Vec2::new(axis(KeyD, KeyA), axis(KeyW, KeyS)).normalize_or_zero();
+    let right = keys.pressed(KeyD) && duel.is_manual() && !shift;
+    controls.drive = Vec2::new(
+        f32::from(right) - f32::from(keys.pressed(KeyA)),
+        f32::from(keys.pressed(KeyW)) - f32::from(keys.pressed(KeyS)),
+    )
+    .normalize_or_zero();
     controls.fire |= keys.just_pressed(Space) || keys.pressed(Space);
+    Ok(())
 }
 fn simulate(mut duel: NonSendMut<Match>, mut controls: ResMut<Controls>) -> SystemResult {
-    duel.advance(controls.drive, std::mem::take(&mut controls.fire))?;
-    Ok(())
+    controls.step(&mut duel)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -208,41 +262,64 @@ fn verify(dir: &std::path::Path) -> DemoResult {
     app.add_plugins(DefaultPlugins::offscreen())?;
     let mut builder = OffscreenRunner::builder(gpu, app, EXTENT, config)?;
     let target = RenderTarget::Image(builder.primary_image().image());
-    configure(builder.app_mut(), target, 0)?;
+    configure(builder.app_mut(), target)?;
     let mut runner = builder.start()?;
     let step = FixedTime::DEFAULT_TIMESTEP;
-    for (name, lag, ticks) in [("sync", 0, 112), ("jitter", 160, 147)] {
-        runner
-            .runtime_mut()
-            .apply_command(move |world: &mut World| {
-                world.non_send_mut::<Match>().lag_ms = lag;
+    for (name, ticks, gallery) in [
+        ("baseline_0ms", 103, Some("sync")),
+        ("lag_prediction", 10, None),
+        ("lag_prediction_correction", 2, Some("jitter")),
+        ("diagnostics_view", 3, None),
+    ] {
+        if name == "lag_prediction" {
+            runner.runtime_mut().apply_command(|world: &mut World| {
+                world.non_send_mut::<Match>().force_turn();
             })?;
-        for _ in 0..ticks - 4 {
+        } else if name == "diagnostics_view" {
+            runner.runtime_mut().apply_command(|world: &mut World| {
+                world.resource_mut::<Controls>().diagnostics = true;
+            })?;
+        }
+        for _ in 1..ticks {
             runner.runtime_mut().drive(step)?;
         }
-        if lag > 0 {
-            runner.runtime_mut().apply_command(|world: &mut World| {
-                world.non_send_mut::<Match>().burst = 4;
-            })?;
-        }
-        let frame = runner.step_frames(4, step)?;
+        let frame = runner.step_frames(1, step)?;
         let duel = runner.runtime().world().non_send::<Match>();
         let game = duel.game();
         assert_eq!(game.changed, duel.reference().changed);
         assert_eq!(game.changed, 2);
         assert!(duel.delivered.iter().sum::<u64>() > 0);
         assert_eq!(duel.duplicates, 0);
-        if lag > 0 {
-            assert!(duel.rewinds > 0 && duel.confirmed < game.tick);
-        } else {
-            assert_eq!(duel.confirmed, game.tick);
-            assert_eq!(duel.rewinds, 0);
+        assert!(duel.confirmed > 0);
+        assert_eq!(duel.matching(), duel.confirmed);
+        assert_eq!(duel.digests[0], duel.digests[1]);
+        assert_eq!(game.tick - duel.confirmed, duel.in_flight());
+        match name {
+            "baseline_0ms" => {
+                assert_eq!(duel.confirmed, game.tick);
+                assert_eq!(duel.rewinds, 0);
+                assert!(game == duel.reference());
+            }
+            "lag_prediction" => {
+                assert!(game.ships[1].distance(duel.reference().ships[1]) > 1.);
+                assert_eq!(game.ships[0], duel.reference().ships[0]);
+                assert_eq!(duel.rewinds, 0);
+            }
+            _ => {
+                assert!(duel.rewinds > 0 && duel.confirmed < game.tick);
+                assert!(
+                    duel.correction
+                        .is_some_and(|c| c.before.distance(c.after) > 1.)
+                );
+                assert!(game == duel.reference());
+            }
         }
         println!(
-            "{name} tick={} confirmed={} match=100% digest={:02x?} rollback_count={} changed={}/{} effects={:?} duplicate_confirmed_effects={} incompatible=0",
+            "{name} tick={} confirmed={} matching={} in_flight={} rollback_count={} changed={}/{} effects={:?} duplicate_confirmed_effects={}",
             game.tick,
             duel.confirmed,
-            duel.digests[0],
+            duel.matching(),
+            duel.in_flight(),
             duel.rewinds,
             game.changed,
             duel.reference().changed,
@@ -250,20 +327,21 @@ fn verify(dir: &std::path::Path) -> DemoResult {
             duel.duplicates
         );
         let rgba = runner.readback_primary(&frame)?;
-        write_rgba8_png(
-            dir.join(format!("rollback_arena_{name}.png")),
-            EXTENT.width,
-            EXTENT.height,
-            &rgba,
-        )?;
+        let path = dir.join(format!("{name}.png"));
+        write_rgba8_png(&path, EXTENT.width, EXTENT.height, &rgba)?;
+        if let Some(alias) = gallery {
+            std::fs::copy(path, dir.join(format!("rollback_arena_{alias}.png")))?;
+        }
     }
-    // Confirm the last burst too, including every speculative hit in the capture.
+    // Drain the delayed inputs, including every speculative hit in the capture.
     runner.runtime_mut().apply_command(|world: &mut World| {
         world.non_send_mut::<Match>().lag_ms = 0;
     })?;
     runner.runtime_mut().drive(step)?;
     let duel = runner.runtime().world().non_send::<Match>();
     assert_eq!(duel.confirmed, duel.game().tick);
+    assert_eq!(duel.matching(), duel.confirmed);
+    assert!(duel.game() == duel.reference());
     assert_eq!(duel.delivered, duel.reference().score);
     assert_eq!(duel.duplicates, 0);
     println!(
@@ -293,34 +371,49 @@ fn rollback_arena_2d_schedules_have_no_ambiguities() {
 
 #[cfg(test)]
 #[test]
-fn hud_buttons_hit_test_and_apply_actions_cleanly() {
+fn guided_turn_replays_the_same_tick_and_drains_confirmed_effects() {
+    use HudAction::*;
     let mut duel = Match::new().unwrap();
-    assert_eq!(
-        display::hit_test_button(Vec2::new(-478., -341.)),
-        Some(display::HudAction::CycleLag)
-    );
-    assert_eq!(
-        display::hit_test_button(Vec2::new(-246., -341.)),
-        Some(display::HudAction::LagSpike)
-    );
-    assert_eq!(
-        display::hit_test_button(Vec2::new(-22., -341.)),
-        Some(display::HudAction::ToggleGhosts)
-    );
-    assert_eq!(
-        display::hit_test_button(Vec2::new(206., -341.)),
-        Some(display::HudAction::ToggleControl)
-    );
-    assert_eq!(display::hit_test_button(Vec2::ZERO), None);
-
-    apply_hud_action(&mut duel, display::HudAction::CycleLag);
-    assert_eq!(duel.lag_ms, 80);
-    apply_hud_action(&mut duel, display::HudAction::LagSpike);
-    assert_eq!(duel.burst, 4);
-    apply_hud_action(&mut duel, display::HudAction::ToggleGhosts);
-    assert!(!duel.show_ghosts);
-    apply_hud_action(&mut duel, display::HudAction::ToggleControl);
-    assert!(duel.is_manual());
-    apply_hud_action(&mut duel, display::HudAction::ToggleControl);
+    let mut controls = Controls::default();
+    for _ in 0..103 {
+        controls.step(&mut duel).unwrap();
+        assert!(duel.game() == duel.reference());
+        assert_eq!(duel.matching(), duel.game().tick);
+    }
+    controls.apply(&mut duel, AddLag).unwrap();
+    controls.apply(&mut duel, Turn).unwrap();
+    controls.apply(&mut duel, Slow).unwrap();
+    controls.drive = Vec2::Y;
+    controls.fire = true;
+    for _ in 0..40 {
+        controls.step(&mut duel).unwrap();
+    }
+    assert_eq!(duel.game().tick, 113);
+    assert_eq!(duel.game().ships[0], duel.reference().ships[0]);
+    let before = duel.game().ships[1];
+    let after = duel.reference().ships[1];
+    assert!(before.distance(after) > 1.);
+    assert_eq!(duel.in_flight(), 10);
+    assert_eq!(duel.rewinds, 0);
+    controls.apply(&mut duel, Slow).unwrap();
+    controls.step(&mut duel).unwrap();
+    let correction = duel.correction.unwrap();
+    assert_eq!((correction.before, correction.after), (before, after));
+    assert_eq!(duel.last_replay, Some((104, 113)));
+    assert!(duel.game() == duel.reference());
+    controls.apply(&mut duel, NoLag).unwrap();
+    controls.step(&mut duel).unwrap();
+    assert_eq!(duel.matching(), duel.game().tick);
+    assert_eq!(duel.delivered, duel.reference().score);
+    assert_ne!(duel.delivered, [0, 0]);
+    assert_eq!(duel.duplicates, 0);
+    controls.apply(&mut duel, Diagnostics).unwrap();
+    assert!(controls.diagnostics);
+    controls.apply(&mut duel, ToggleControl).unwrap();
     assert!(!duel.is_manual());
+    controls.apply(&mut duel, ToggleControl).unwrap();
+    assert!(duel.is_manual());
+    controls.apply(&mut duel, Reset).unwrap();
+    assert!(!controls.diagnostics && !duel.is_manual());
+    assert_eq!((duel.matching(), duel.confirmed, duel.rewinds), (0, 0, 0));
 }

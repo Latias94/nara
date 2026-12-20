@@ -51,7 +51,12 @@ type Effects = ConfirmedEffectQueue<usize, ShotId>;
 fn steer(input: Res<FixedActionState>, mut pilots: Query<(&Pilot, &mut Velocity2d)>) {
     for (pilot, mut velocity) in &mut pilots {
         let drive = input.for_seat(pilot.0).axis_2d("drive");
-        velocity.linear = velocity.linear.lerp(drive * 6., 0.14);
+        let (speed, response) = if pilot.0 == REMOTE {
+            (9., 0.32)
+        } else {
+            (6., 0.14)
+        };
+        velocity.linear = velocity.linear.lerp(drive * speed, response);
     }
 }
 
@@ -199,6 +204,14 @@ fn actions(seat: InputSeatId, drive: Vec2, fire: bool) -> RecordedActions {
     .expect("finite arena controls")
 }
 
+/// Positions at the same tick immediately before and after replay.
+#[derive(Clone, Copy)]
+pub struct Correction {
+    pub before: Vec2,
+    pub after: Vec2,
+    pub received: u64,
+}
+
 pub struct Match {
     a: RollbackSession,
     b: RollbackSession,
@@ -208,7 +221,11 @@ pub struct Match {
     pub burst: u64,
     pub rewinds: u64,
     pub arcs: VecDeque<(u64, u64)>,
-    pub pre_rewind_ships: Option<([Vec2; 2], u64, u64)>,
+    pub correction: Option<Correction>,
+    pub last_replay: Option<(u64, u64)>,
+    remote_drive: Vec2,
+    next_turn: u64,
+    pub forced_turn: Option<u64>,
     pub show_ghosts: bool,
     pub force_manual: bool,
     pub confirmed: u64,
@@ -229,7 +246,11 @@ impl Match {
             burst: 0,
             rewinds: 0,
             arcs: VecDeque::new(),
-            pre_rewind_ships: None,
+            correction: None,
+            last_replay: None,
+            remote_drive: Vec2::new(-0.8, -0.6),
+            next_turn: 41,
+            forced_turn: None,
             show_ghosts: true,
             force_manual: false,
             confirmed: 0,
@@ -244,6 +265,39 @@ impl Match {
     }
     pub fn reference(&self) -> &Combat {
         self.a.app().world().resource()
+    }
+    pub fn matching(&self) -> u64 {
+        self.b.verified_through().0
+    }
+    pub fn desynced(&self) -> bool {
+        self.b.desync().is_some()
+    }
+    pub fn in_flight(&self) -> u64 {
+        self.transit.len() as u64
+    }
+    pub fn force_turn(&mut self) {
+        self.lag_ms = 160;
+        // The first tick confirms the spawn handshake before any delayed inputs.
+        self.forced_turn = Some((self.game().tick + 1).max(2));
+    }
+    fn opponent(&mut self, tick: u64) -> RecordedActions {
+        // Hold each course long enough for last-input prediction to converge after a turn.
+        let pos = self.reference().ships[1];
+        if self.forced_turn == Some(tick) {
+            let reverse = -self.remote_drive;
+            let near_wall = (pos + reverse * 2.).abs().cmpgt(LIMIT - Vec2::splat(0.8));
+            self.remote_drive = if near_wall.any() {
+                let side = reverse.perp();
+                if pos.dot(side) > 0. { -side } else { side }
+            } else {
+                reverse
+            };
+            self.next_turn = tick + 40;
+        } else if tick == self.next_turn {
+            self.remote_drive = Vec2::new(0.8 * (6. - pos.x).signum(), -0.6 * pos.y.signum());
+            self.next_turn += 40;
+        }
+        actions(REMOTE, self.remote_drive, true)
     }
     pub fn cycle_lag(&mut self) {
         self.lag_ms = match self.lag_ms {
@@ -278,26 +332,7 @@ impl Match {
             movement
         };
         let local = actions(LOCAL, drive, fire || autopilot);
-        // Crisp periodic evasive jukes emulate real player directional taps so
-        // network latency produces unmistakably visible prediction ghosts and snaps.
-        let juke_x = if (tick / 27).is_multiple_of(2) {
-            0.85
-        } else {
-            -0.85
-        };
-        let juke_y = if ((tick + 11) / 19).is_multiple_of(2) {
-            0.95
-        } else {
-            -0.95
-        };
-        let remote = actions(
-            REMOTE,
-            Vec2::new(
-                (juke_x - 0.25 * (t * 1.29).cos()).clamp(-1.0, 1.0),
-                (juke_y - 0.20 * (t * 1.63).cos()).clamp(-1.0, 1.0),
-            ),
-            true,
-        );
+        let remote = self.opponent(tick);
         let now = NetTick(tick);
         self.a
             .submit_inputs([(LOCAL, now, local.clone()), (REMOTE, now, remote.clone())])?;
@@ -320,11 +355,9 @@ impl Match {
         } else {
             (self.lag_ms * 60 + 500) / 1000
         };
-        let keep = if self.burst > 0 {
+        let keep = if tick > 1 && self.burst > 0 {
             self.burst -= 1;
             self.transit.len()
-        } else if lag > 0 && tick % 4 == 1 {
-            lag as usize + 1
         } else {
             lag as usize
         };
@@ -332,8 +365,7 @@ impl Match {
             .transit
             .len()
             .saturating_sub(keep.min(WINDOW as usize - 1));
-        let pre_ships = self.game().ships;
-        let mut rewound_from = None;
+        let before = self.game().ships[1];
         if count > 0
             && let Some(from) = self.b.submit_inputs(
                 self.transit
@@ -342,26 +374,17 @@ impl Match {
             )?
         {
             self.rewinds += 1;
-            self.arcs.push_back((from.0, tick - 1));
-            rewound_from = Some(from.0);
+            let replay = (from.0, tick - 1);
+            self.arcs.push_back(replay);
+            self.last_replay = Some(replay);
+            self.correction = Some(Correction {
+                before,
+                after: self.game().ships[1],
+                received: tick,
+            });
         }
         self.arcs.retain(|(_, end)| end + 80 >= tick);
         self.b.advance()?;
-        if let Some(from) = rewound_from {
-            let rewind_depth = tick.saturating_sub(from);
-            let post_ships = self.game().ships;
-            let moved = pre_ships[0]
-                .distance(post_ships[0])
-                .max(pre_ships[1].distance(post_ships[1]));
-            if moved > 0.05 || self.pre_rewind_ships.is_none() {
-                self.pre_rewind_ships = Some((pre_ships, tick, rewind_depth));
-            }
-        }
-        if let Some((_, at, _)) = self.pre_rewind_ships
-            && tick.saturating_sub(at) > 36
-        {
-            self.pre_rewind_ships = None;
-        }
         let through = self.b.confirmed_through().0;
         for i in self.confirmed + 1..=through {
             let at = NetTick(i);
@@ -369,13 +392,11 @@ impl Match {
                 |session: &RollbackSession| session.digest_record(at).unwrap().confirmed.unwrap();
             let peer_a_confirmed_digest = confirmed(&self.a);
             let peer_b_confirmed_digest = confirmed(&self.b);
-            assert_eq!(
-                peer_a_confirmed_digest, peer_b_confirmed_digest,
-                "desync at tick {i}"
-            );
+            self.digests = [peer_a_confirmed_digest, peer_b_confirmed_digest];
+            self.confirmed = i;
+            // The session checks the full digest and latches the first desync report.
             self.b
                 .receive_authoritative_digest(at, peer_a_confirmed_digest)?;
-            self.digests = [peer_a_confirmed_digest, peer_b_confirmed_digest];
             let mut effects = self.b.app_mut().world_mut()?.resource_mut::<Effects>();
             for event in effects.confirm_through(i) {
                 if self.expected_hits.pop_front() != Some((event.tick, event.key)) {
@@ -393,7 +414,6 @@ impl Match {
             );
             assert_eq!(self.duplicates, 0, "unexpected confirmed hit at {i}");
         }
-        self.confirmed = through;
         Ok(())
     }
 }
@@ -446,7 +466,7 @@ fn interactive_lag_captures_pre_rewind_snaps_with_full_parity() {
             duel.burst = 4;
         }
         duel.advance(Vec2::ZERO, false).unwrap();
-        if duel.pre_rewind_ships.is_some_and(|(_, _, depth)| depth > 0) {
+        if duel.correction.is_some_and(|c| c.before != c.after) {
             saw_snap = true;
         }
         if duel.game().ships[1].distance(duel.reference().ships[1]) > 0.08 {
@@ -455,7 +475,7 @@ fn interactive_lag_captures_pre_rewind_snaps_with_full_parity() {
     }
     assert!(
         saw_snap,
-        "expected pre_rewind_ships snap capture under 120ms lag"
+        "expected corrected opponent position under 120ms lag"
     );
     assert!(
         saw_divergence,
@@ -471,4 +491,29 @@ fn interactive_lag_captures_pre_rewind_snaps_with_full_parity() {
     assert_eq!(duel.confirmed, duel.game().tick);
     assert_eq!(duel.delivered, duel.reference().score);
     assert_eq!(duel.duplicates, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn first_digest_mismatch_freezes_the_failed_sample_until_reset() {
+    let mut duel = Match::new().unwrap();
+    let mut controls = Controls::default();
+    controls.step(&mut duel).unwrap();
+    // Perturb one registered resource. The next real session digest must catch it.
+    duel.b
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Combat>()
+        .score[0] += 1;
+    controls.step(&mut duel).unwrap();
+    assert!(duel.desynced());
+    assert_ne!(duel.digests[0], duel.digests[1]);
+    assert_eq!((duel.matching(), duel.confirmed), (1, 2));
+    controls.step(&mut duel).unwrap();
+    assert_eq!(duel.game().tick, 2);
+    controls.apply(&mut duel, HudAction::Reset).unwrap();
+    controls.step(&mut duel).unwrap();
+    assert!(!duel.desynced());
+    assert_eq!((duel.matching(), duel.confirmed), (1, 1));
 }
