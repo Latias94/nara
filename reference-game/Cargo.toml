@@ -57,6 +57,9 @@ nara_scene = { path = "../crates/nara_scene", optional = true }
 nara = { path = "..", default-features = false, features = ["scene-cook"] }
 tempfile = "3.27"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_cook = { path = "../crates/nara_cook", default-features = false, features = ["delivery"] }
+
 [[bin]]
 name = "game"
 path = "src/bin/game.rs"

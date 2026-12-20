@@ -24,7 +24,7 @@ use nara::{
         Velocity3d,
     },
     scene::{
-        SceneManager,
+        RegisterSceneComponent, SceneManager,
         components::Collider3dSource,
         spatial::{ChildOf, Transform3d, Visibility},
         switch_scene_sync,
@@ -204,6 +204,7 @@ struct CellRestState {
 }
 
 pub(crate) fn install(app: &mut App) -> GameResult<()> {
+    app.register_scene_component::<crate::VaultTriggerZone>()?;
     let mut bindings = Vec::new();
     for (action, keys) in [
         (FORWARD, &[KeyCode::KeyW, KeyCode::ArrowUp][..]),
@@ -240,6 +241,10 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     let actors = spawn_level(world, capsule, station, cell);
     world.insert_resource(Run::new(actors));
     world.insert_resource(PlayerController(controller));
+    install_systems(app)
+}
+
+pub(crate) fn install_systems(app: &mut App) -> GameResult<()> {
     app.add_message::<PulseFired>()?
         .add_message::<RunRestarted>()?
         .configure_sets(
@@ -397,6 +402,11 @@ fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: En
         .spawn((
             Transform3d::from_translation(EXIT_CENTER),
             cuboid(EXIT_HALF),
+            crate::VaultTriggerZone {
+                center: EXIT_CENTER,
+                half_extents: EXIT_HALF,
+                action: "escape".into(),
+            },
             Sensor3d,
             groups(TRIGGER, PLAYER),
         ))

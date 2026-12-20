@@ -5,6 +5,29 @@ use nara::prelude::{Component, Schema};
 pub const TITLE: &str = "Night Relay";
 pub const WINDOW_SIZE: (u32, u32) = (1152, 768);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Component, Schema)]
+#[schema(id = "night-relay.LootDropEntry", version = 1, alias = "Supply Drop")]
+pub struct LootDropEntry {
+    pub item_id: u32,
+    pub weight: u32,
+}
+
+/// Select a supply by replayable ticket in table order. A zero weight disables a row.
+pub fn sample_drop(entries: &[LootDropEntry], ticket: u64) -> Option<&LootDropEntry> {
+    let total = entries.iter().try_fold(0_u64, |total, entry| {
+        total.checked_add(u64::from(entry.weight))
+    })?;
+    let mut offset = ticket.checked_rem(total)?;
+    for entry in entries {
+        let weight = u64::from(entry.weight);
+        if offset < weight {
+            return Some(entry);
+        }
+        offset -= weight;
+    }
+    None
+}
+
 #[cfg(all(
     feature = "simulation",
     feature = "source",

@@ -113,6 +113,7 @@ actions! {
     CMD_DOCK_ALL: DockAll = 20, "View", "Dock All Panes", "", [], "";
     CMD_TRUST: Trust = 10, "Project", "Trust Project", "", [], "";
     CMD_REFRESH_SCHEMA: RefreshSchema = 11, "Project", "Refresh Schema", "", [], "";
+    CMD_INSPECT_TOOLS: InspectTools = 64, "Project", "Tools: Inspect Cached Descriptors", "", [], "";
     CMD_REFRESH_ASSETS: RefreshAssets = 12, "Project", "Refresh Assets", "", [], "";
     CMD_PLAY: Play = 13, "Project", "Play Scene", "", [], "";
     CMD_PAUSE: Pause = 14, "Project", "Pause / Resume", "", [], "";

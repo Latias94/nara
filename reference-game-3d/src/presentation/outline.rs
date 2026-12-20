@@ -48,6 +48,10 @@ pub(super) fn install(app: &mut App, camera: Entity, target: RenderTarget) -> Ga
         PostProcessStage::AfterToneMapping,
         SelectionOutline::from_frame_image(Color::rgb(0.10, 0.90, 0.85), image),
     )?;
+    install_systems(app)
+}
+
+pub(super) fn install_systems(app: &mut App) -> GameResult<()> {
     app.add_systems(
         RenderExtract,
         resize_mask.before(RenderExtractSet::AdditionalViews),

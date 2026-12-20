@@ -7,6 +7,31 @@ use nara_editor_core::play::{
 use nara_editor_core::viewport::{Gizmo2D, GizmoDelta2D, GizmoSelection2D, WorldPoint};
 
 #[test]
+fn bad_tool_caches_warn_without_preventing_project_open() {
+    let project = copy_vault_project();
+    let root = project.path();
+    fs::create_dir(root.join(".nara")).unwrap();
+    let wrong_identity = r#"{"protocol_major":1,"project_identity":"Other",
+        "manifest":{"target":"desktop","purpose":"runtime","host":"desktop",
+        "source":"game","schema_providers":[],"products":[],"tools":[]}}"#;
+    for (text, expected) in [
+        ("{", "tool_describe.json"),
+        (wrong_identity, "identity mismatch"),
+    ] {
+        fs::write(root.join(".nara/tool_describe.json"), text).unwrap();
+        let ws = Workspace::open(root, ProjectTrust::Untrusted, None).unwrap();
+        assert_eq!(
+            ws.tool_status.active_health,
+            Some(nara_editor_core::ToolHealth::Degraded)
+        );
+        assert!(ws.console.entries().iter().any(|line| {
+            line.severity == DiagnosticSeverity::Warning && line.message.contains(expected)
+        }));
+        assert!(!root.join(".nara/tools.lock").exists());
+    }
+}
+
+#[test]
 fn hierarchy_authoring_commands_are_single_step_undoable() {
     let (_copy, mut ws) = fixture();
     let parent = ws.create(Vec2::ZERO, None, None).unwrap();

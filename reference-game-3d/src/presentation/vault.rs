@@ -73,6 +73,10 @@ pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
     spawn_exit(world, exit, &parts);
     spawn_effects(world);
     world.insert_resource(parts.signals);
+    install_systems(app)
+}
+
+pub(super) fn install_systems(app: &mut App) -> Result<(), Box<dyn Error>> {
     app.add_systems(Update, (update_signals, draw_pulses))?;
     Ok(())
 }

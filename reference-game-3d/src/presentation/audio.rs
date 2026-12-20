@@ -74,6 +74,10 @@ pub(super) fn install(app: &mut App, camera: Entity) -> GameResult<()> {
         charged,
         playing_charged,
     });
+    install_systems(app)
+}
+
+pub(super) fn install_systems(app: &mut App) -> GameResult<()> {
     app.add_systems(Update, update)?;
     Ok(())
 }

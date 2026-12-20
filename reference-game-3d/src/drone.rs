@@ -78,6 +78,10 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     ));
     world.insert_resource(navigation);
     world.insert_resource(routes);
+    install_patrol(app)
+}
+
+pub(crate) fn install_patrol(app: &mut App) -> GameResult<()> {
     app.add_systems(
         FixedUpdate,
         patrol.in_set(FixedUpdateSet::Prepare).after(AdvanceRun),

@@ -271,6 +271,12 @@ impl EditorApp {
                     changed = true;
                 }
             }
+            Command::InspectTools => {
+                if let Some(ws) = &self.workspace {
+                    ws.inspect_cached_tools();
+                    changed = true;
+                }
+            }
             Command::RefreshAssets => {
                 if let Some(ws) = &mut self.workspace {
                     ws.refresh_assets();

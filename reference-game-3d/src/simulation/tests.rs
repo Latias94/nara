@@ -17,6 +17,16 @@ use crate::{
 use super::*;
 
 #[test]
+fn cooked_room_exit_has_the_escape_trigger() -> GameResult<()> {
+    let game = headless_app(&crate::test_support::cooked_room()?)?;
+    let world = game.world();
+    let exit = world.resource::<Run>().actors.exit;
+    let zone = world.get::<crate::VaultTriggerZone>(exit).unwrap();
+    assert_eq!(zone.action_at(EXIT_CENTER), Some("escape"));
+    Ok(())
+}
+
+#[test]
 fn scripted_escape_records_and_replays() -> GameResult<()> {
     let (source, metadata) = cooked_replay_room()?;
     replay::verify(&source, &metadata)

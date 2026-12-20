@@ -22,7 +22,7 @@ use nara_editor_core::{
     AssetBrowserModel, AssetKind, CloseRequirements, ConsoleModel, DocumentStamp,
     DocumentWorkspace, EditorCommand, EditorJobScheduler, EditorProject, EditorRegistry,
     EditorSession, HierarchyModel, JobLane, PrefabFieldOverride, PrefabStageBreadcrumb,
-    PrefabStageStack, PrefabVariantSummary,
+    PrefabStageStack, PrefabVariantSummary, ProjectToolStatusSnapshot,
     outliner::{OutlinerLens, OutlinerSnapshot},
     play::{PlayControl, PlayState},
 };
@@ -136,6 +136,7 @@ pub struct DocumentTab {
 
 enum Background {
     Process,
+    ToolCache(ProjectToolStatusSnapshot),
     Autosave(Result<bool, String>),
     Import(Box<assets::ImportResult>),
 }
@@ -149,6 +150,7 @@ pub struct Workspace {
     pub active_tab: usize,
     pub documents: DocumentWorkspace,
     pub extensions: nara_editor_core::ExtensionHost,
+    pub tool_status: ProjectToolStatusSnapshot,
     pub hierarchy: HierarchyModel,
     pub assets: AssetBrowserModel,
     pub console: ConsoleModel,
@@ -248,6 +250,11 @@ impl Workspace {
         );
 
         let mut documents = DocumentWorkspace::new();
+        let tool_status = ProjectToolStatusSnapshot::read_cache(
+            project.directory(),
+            &project.manifest().project.name,
+            trust,
+        );
         let id = documents.open_scene(session)?;
         let scheduler = Scheduler::new()?;
         scheduler.set_wake(wake.clone());
@@ -256,6 +263,7 @@ impl Workspace {
             project,
             documents,
             extensions: Default::default(),
+            tool_status,
             tabs: vec![DocumentTab {
                 id,
                 title,
@@ -294,6 +302,11 @@ impl Workspace {
             retry_reload_after: None,
             autosave_at: None,
         };
+        if workspace.tool_status.cached_tools.total > 0
+            || workspace.tool_status.diagnostic.is_some()
+        {
+            workspace.report_tool_cache();
+        }
         if opened_asset.is_some() {
             workspace.bind_autosave(id);
         }
@@ -414,6 +427,37 @@ impl Workspace {
     pub fn trust_project(&mut self) {
         self.trust = ProjectTrust::Trusted;
         self.info("Rust builds and Play enabled for this session");
+        self.inspect_cached_tools();
+    }
+
+    pub fn inspect_cached_tools(&self) {
+        let root = self.project.directory().to_owned();
+        let name = self.project.manifest().project.name.clone();
+        let trust = self.trust;
+        self.scheduler.submit_coalesced(
+            JobLane::IoBounded,
+            "tool-cache",
+            "Inspect cached descriptors",
+            move |_| {
+                Background::ToolCache(ProjectToolStatusSnapshot::read_cache(&root, &name, trust))
+            },
+        );
+    }
+
+    fn report_tool_cache(&mut self) {
+        let summary = &self.tool_status.cached_tools;
+        if let Some(reason) = &self.tool_status.diagnostic {
+            self.warn(format!("Skipped .nara/tool_describe.json: {reason}"));
+        } else if summary.total == 0 {
+            self.info("No cached project tools");
+        } else {
+            let mode = if summary.untrusted_cache {
+                "untrusted, cache only"
+            } else {
+                "cache only"
+            };
+            self.info(format!("Cached project tools: {} ({mode})", summary.total));
+        }
     }
 
     pub fn job_progress(&self) -> nara_editor_core::JobProgressSnapshot {

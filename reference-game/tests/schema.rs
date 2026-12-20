@@ -56,6 +56,7 @@ fn schema_binary_exports_the_round_rules_and_roles() -> Result<(), Box<dyn Error
         .map(|component| component.id().as_str())
         .collect();
     for role in [
+        "night-relay.LootDropEntry",
         "night-relay.Pilot",
         "night-relay.PowerCell",
         "night-relay.PatrolDrone",

@@ -68,6 +68,10 @@ pub(super) fn install(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn
         .transpose()?;
     let terminal = mount_ui_asset(world, reference, "GateTerminal", terminal_surface())?;
     world.insert_resource(VaultUi { hud, terminal });
+    install_systems(app)
+}
+
+pub(super) fn install_systems(app: &mut App) -> Result<(), Box<dyn Error>> {
     app.add_systems(Update, (update_status, route_menu_actions))?;
     Ok(())
 }

@@ -51,6 +51,7 @@ pub(crate) struct ExtractionGate;
 #[cfg(any(feature = "desktop", feature = "schema", not(target_arch = "wasm32")))]
 pub(crate) fn register_scene_roles(app: &mut App) -> Result<(), Box<SceneError>> {
     app.register_scene_component::<RunRules>()?
+        .register_scene_component::<crate::LootDropEntry>()?
         .register_scene_component::<Pilot>()?
         .register_scene_component::<PowerCell>()?
         .register_scene_component::<PatrolDrone>()?

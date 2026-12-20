@@ -113,6 +113,11 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
             environment,
         ))
         .id();
+    install_camera_reset(app, camera)?;
+    Ok(camera)
+}
+
+fn install_camera_reset(app: &mut App, camera: Entity) -> GameResult<()> {
     app.add_systems(
         FixedUpdate,
         (move |mut arms: Query<&mut SpringArmState3d>| {
@@ -124,7 +129,34 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
         .after(AdvanceRun)
         .run_if(on_message::<RunRestarted>),
     )?;
-    Ok(camera)
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn relay_vault_schedules_are_unambiguous() -> GameResult<()> {
+    // Install the same gameplay and presentation systems as the windowed game.
+    let mut app = App::new();
+    crate::simulation::install_systems(&mut app)?;
+    crate::drone::install_patrol(&mut app)?;
+    crate::pilot::install_animation_tick(&mut app)?;
+    let camera = app.world_mut()?.spawn_empty().id();
+    install_camera_reset(&mut app, camera)?;
+    vault::install_systems(&mut app)?;
+    hud::install_systems(&mut app)?;
+    outline::install_systems(&mut app)?;
+    audio::install_systems(&mut app)?;
+    crate::pilot::install_footstep_system(&mut app)?;
+    for stage in [FixedUpdate, Update, RenderExtract] {
+        let report = app.inspect_schedule(stage)?;
+        assert!(!report.systems.is_empty());
+        assert_eq!(
+            report.health,
+            nara::app::ScheduleHealth::Clean,
+            "{report:#?}"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn look_rotation(direction: Vec3) -> Quat {
