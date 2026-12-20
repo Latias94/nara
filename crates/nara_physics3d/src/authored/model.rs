@@ -52,6 +52,7 @@ struct OwnedHeadlessModelColliders {
 struct HeadlessModelColliderStamp {
     model_ref: AssetProductRef,
     mode: MeshColliderMode,
+    handle: nara_asset::Handle<ModelAsset>,
     model: AssetSlotRevision,
     meshes: Vec<(AssetProductRef, AssetSlotRevision)>,
     mount: u64,
@@ -72,14 +73,13 @@ struct PreparedCollisionModel {
 }
 
 enum PrepareOutcome {
-    Current,
     Pending,
     Ready(PreparedCollisionModel),
     Failed(String),
 }
 
 type HydrateCandidateQuery = QueryState<
-    (Entity, Option<&'static ModelScene3dSource>),
+    Entity,
     Or<(
         With<ModelScene3dSource>,
         With<OwnedHeadlessModelColliders>,
@@ -98,6 +98,7 @@ type RetireOwnedQuery = QueryState<
 #[derive(Default)]
 pub(crate) struct HydrateModelQueryCache {
     candidates: Option<HydrateCandidateQuery>,
+    pending: Vec<Entity>,
     retire: Option<RetireOwnedQuery>,
 }
 
@@ -109,7 +110,9 @@ pub(crate) fn hydrate_model_mesh_colliders(
         .get_resource::<ModelColliderProvider>()
         .copied()
         .unwrap_or_default();
-    if provider == ModelColliderProvider::External {
+    if provider == ModelColliderProvider::External
+        || world.contains_resource::<nara_scene::ModelSceneColliderAuthority>()
+    {
         retire_all(world, &mut cache.retire);
         return;
     }
@@ -123,22 +126,18 @@ pub(crate) fn hydrate_model_mesh_colliders(
         return;
     }
 
-    let query = cache
-        .candidates
-        .get_or_insert_with(|| world.query_filtered());
-    if query.iter(world).next().is_none() {
-        return;
-    }
-    let candidates: Vec<_> = query
-        .iter(world)
-        .map(|(entity, source)| (entity, source.cloned()))
-        .collect();
-
-    for (root, source) in candidates {
+    let HydrateModelQueryCache {
+        candidates,
+        pending,
+        ..
+    } = &mut *cache;
+    let query = candidates.get_or_insert_with(|| world.query_filtered());
+    pending.extend(query.iter(world).filter(|&root| !is_current(world, root)));
+    for root in pending.drain(..) {
         if world.get_entity(root).is_err() {
             continue;
         }
-        let Some(source) = source else {
+        let Some(source) = world.get::<ModelScene3dSource>(root) else {
             retire(world, root);
             world.entity_mut(root).remove::<ModelColliderFailure3d>();
             continue;
@@ -158,15 +157,7 @@ pub(crate) fn hydrate_model_mesh_colliders(
             }
         };
 
-        let existing = world
-            .get::<OwnedHeadlessModelColliders>(root)
-            .map(|owned| owned.stamp.clone());
-        match prepare_model(world, source.model, mode, existing.as_ref()) {
-            PrepareOutcome::Current => {
-                if world.get::<ModelColliderFailure3d>(root).is_some() {
-                    world.entity_mut(root).remove::<ModelColliderFailure3d>();
-                }
-            }
+        match prepare_model(world, source.model, mode) {
             PrepareOutcome::Pending => {}
             PrepareOutcome::Ready(prepared) => publish(world, root, prepared),
             PrepareOutcome::Failed(message) => {
@@ -178,11 +169,43 @@ pub(crate) fn hydrate_model_mesh_colliders(
     }
 }
 
+fn is_current(world: &World, root: Entity) -> bool {
+    let owned = world.get::<OwnedHeadlessModelColliders>(root);
+    let failed = world.get::<ModelColliderFailure3d>(root).is_some();
+    let Some(source) = world.get::<ModelScene3dSource>(root) else {
+        return false;
+    };
+    let mode = match source.collider_mode() {
+        Ok(Some(mode)) => mode,
+        Ok(None) => return owned.is_none() && !failed,
+        Err(_) => return false,
+    };
+    let (Some(owned), Some(server), Some(models)) = (
+        owned,
+        world.get_resource::<AssetServer>(),
+        world.get_resource::<Assets<ModelAsset>>(),
+    ) else {
+        return false;
+    };
+    let stamp = &owned.stamp;
+    !failed
+        && stamp.model_ref == source.model
+        && stamp.mode == mode
+        && stamp.mount == server.runtime_source_generation()
+        && server.get_product_handle::<ModelAsset>(source.model) == Some(stamp.handle)
+        && models.contains_id(stamp.handle.id())
+        && models.slot_revision(stamp.handle) == stamp.model
+        && !world
+            .get_resource::<AssetStates>()
+            .and_then(|states| states.state(stamp.handle.id()))
+            .is_some_and(|state| matches!(state.load_state(), LoadState::Failed { .. }))
+        && meshes_match_stamp(world, &stamp.meshes)
+}
+
 fn prepare_model(
     world: &mut World,
     model_ref: AssetProductRef,
     mode: MeshColliderMode,
-    existing: Option<&HeadlessModelColliderStamp>,
 ) -> PrepareOutcome {
     let Some(mount) = world
         .get_resource::<AssetServer>()
@@ -243,17 +266,6 @@ fn prepare_model(
         .iter()
         .flat_map(|node| node.primitives.iter().map(|primitive| primitive.mesh))
         .collect();
-
-    if let Some(previous) = existing
-        && previous.model_ref == model_ref
-        && previous.mode == mode
-        && previous.model == model_revision
-        && previous.mount == mount
-        && previous.meshes.len() == unique_meshes.len()
-        && meshes_match_stamp(world, &previous.meshes)
-    {
-        return PrepareOutcome::Current;
-    }
 
     let mut mesh_handles = Vec::with_capacity(unique_meshes.len());
     let request_result = world.resource_scope(|world, mut server: nara_ecs::Mut<AssetServer>| {
@@ -328,6 +340,7 @@ fn prepare_model(
         stamp: HeadlessModelColliderStamp {
             model_ref,
             mode,
+            handle: model_handle,
             model: model_revision,
             meshes: mesh_stamps,
             mount,

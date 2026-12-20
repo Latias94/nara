@@ -448,6 +448,38 @@ fn headless_model_scene_colliders_work_without_render_3d_and_survive_reload_cycl
                 assert!(hit.point.abs_diff_eq(Vec3::new(-0.4, 0.9, 0.0), 1e-4));
                 assert!(hit.normal.abs_diff_eq(Vec3::NEG_X, 1e-4));
             }
+            if matches!(collider_kind, "bounds" | "trimesh") {
+                let hierarchy = |app: &mut App| {
+                    let world = app.world_mut().unwrap();
+                    world
+                        .query::<(nara_ecs::Entity, &nara_scene::components::MeshCollider3d)>()
+                        .iter(world)
+                        .map(|(e, c)| (e, Arc::clone(&c.mesh)))
+                        .collect::<Vec<_>>()
+                };
+                let before = hierarchy(&mut app);
+                assert_eq!(before.len(), 1);
+                for _ in 0..4 {
+                    app.step_fixed(STEP).unwrap();
+                }
+                let after = hierarchy(&mut app);
+                assert_eq!(after.len(), 1);
+                assert_eq!(before[0].0, after[0].0);
+                assert!(Arc::ptr_eq(&before[0].1, &after[0].1));
+                app.world_mut()
+                    .unwrap()
+                    .insert_resource(nara_scene::ModelSceneColliderAuthority);
+                settle_until(&mut app, &|app| {
+                    total_colliders(app.world().resource::<PhysicsWorld3d>()) == 0
+                });
+                assert!(hierarchy(&mut app).is_empty());
+                app.world_mut()
+                    .unwrap()
+                    .remove_resource::<nara_scene::ModelSceneColliderAuthority>();
+                settle_until(&mut app, &|app| {
+                    total_colliders(app.world().resource::<PhysicsWorld3d>()) == 1
+                });
+            }
             app.world_mut().unwrap().despawn(root);
             settle_until(&mut app, &|app| {
                 total_colliders(app.world().resource::<PhysicsWorld3d>()) == 0

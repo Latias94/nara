@@ -154,6 +154,7 @@ impl Accounting {
         &self,
         ordered: &mut [(PartitionId, Demand)],
         chunks: &BTreeMap<PartitionId, Chunk>,
+        can_retry: impl Fn(&Chunk) -> bool,
     ) -> Option<BTreeSet<PartitionId>> {
         if self.limits == [None; 3] {
             if self.dirty {
@@ -199,7 +200,7 @@ impl Accounting {
         });
         let mut admitted = BTreeSet::new();
         for &(scene, demand) in ordered.iter() {
-            if active(&scene) {
+            if chunks.get(&scene).is_some_and(|chunk| !can_retry(chunk)) {
                 continue;
             }
             let keys = self.by_owner.get(&scene);

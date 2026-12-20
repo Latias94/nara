@@ -121,12 +121,24 @@ fn failed(e: impl std::fmt::Display) -> Error {
     Error::FailedGraph(e.to_string())
 }
 impl AnimationGraphPreviewSession {
-    pub fn new(graph: &EditableAnimationGraph, mut rig: PreviewRig) -> Result<Self, Error> {
+    pub fn new(graph: &EditableAnimationGraph, rig: PreviewRig) -> Result<Self, Error> {
+        Self::with_inputs(graph, rig, &Inputs::new())
+    }
+
+    fn with_inputs(
+        graph: &EditableAnimationGraph,
+        mut rig: PreviewRig,
+        inputs: &Inputs,
+    ) -> Result<Self, Error> {
         if rig.step.is_zero() {
             return Err(InvalidGraph("zero preview step"));
         }
         let mut ids = BTreeMap::new();
         let source = AnimationGraphSource::compile(graph.document(&mut ids)?)?;
+        // Rewinding preserves future keys, even those the initial replay won't visit.
+        for (name, &value) in inputs.values().flatten() {
+            source.data.parameter(name, value)?;
+        }
         let mut app = App::new();
         app.add_plugins((AssetPlugin, AnimationPlugin))
             .map_err(failed)?;
@@ -203,7 +215,7 @@ impl AnimationGraphPreviewSession {
             scratch: Box::default(),
             initial,
             partial: None,
-            inputs: Inputs::new(),
+            inputs: inputs.clone(),
             out,
         };
         session.tick(Duration::ZERO)?;
@@ -385,11 +397,7 @@ impl LiveGraphPreview for AnimationGraphPreviewSession {
         Ok(())
     }
     fn replace_graph(&mut self, graph: &EditableAnimationGraph) -> Result<(), Error> {
-        let mut next = Self::new(graph, self.rig.clone())?;
-        next.inputs.clone_from(&self.inputs);
-        next.initial
-            .restore(&mut next.app, next.owner, &mut next.out)?;
-        next.tick(Duration::ZERO)?;
+        let mut next = Self::with_inputs(graph, self.rig.clone(), &self.inputs)?;
         next.scrub(self.out.playhead)?;
         next.select_bone(self.out.selected_bone)?;
         next.out.playing = self.out.playing;

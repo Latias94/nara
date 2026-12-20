@@ -260,3 +260,29 @@ fn animation_graph_preview_replace_replays_inputs_and_preserves_nested_names() {
     assert_ne!(inner.initial, other.initial);
     assert_ne!(inner.initial, m.initial);
 }
+
+#[test]
+fn replacement_rejects_incompatible_future_keys_without_changing_the_session() {
+    let (graph, rig, _) = pilot();
+    let mut session = AnimationGraphPreviewSession::new(&graph, rig).unwrap();
+    session.scrub(ms(80)).unwrap();
+    session
+        .set_parameter("moving", AnimParam::Bool(true))
+        .unwrap();
+    session.scrub(ms(20)).unwrap();
+    let before = session.snapshot().clone();
+    for name in ["other", "moving"] {
+        let replacement = EditableAnimationGraph::from_ron(&format!(
+            r#"(parameters:[(name:"{name}",default:Int(0))],root:Clip((clip:Asset("919617ea-c89c-4f83-9cce-b084de435a83"))))"#
+        )).unwrap();
+        assert!(
+            matches!(session.replace_graph(&replacement), Err(AnimationGraphError::Parameter(key)) if key == "moving")
+        );
+        assert_eq!(session.snapshot(), &before);
+    }
+    session.scrub(ms(100)).unwrap();
+    assert_eq!(
+        session.snapshot().parameters["moving"],
+        Some(AnimParam::Bool(true))
+    );
+}

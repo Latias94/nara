@@ -1076,3 +1076,168 @@ fn failed_chunk_requeues_on_remount_before_its_backoff_expires() {
     );
     until(&mut app, |app| chunk_instance(app, missing));
 }
+
+#[test]
+fn overlapping_partition_scenes_keep_separate_live_and_saved_entities() {
+    use nara_scene::{
+        ChunkCoord2d, ChunkEntityPersistedState, PartitionChunkLedger, PartitionLedgerSnapshot,
+    };
+    let scenes = [1, 2, 3].map(|n| id(n).parse().unwrap());
+    let [ground, upper, additive] = scenes;
+    let coord = ChunkCoord2d::new(0, 0);
+    let child = id(21).parse().unwrap();
+    let mut app = partition_app(scenes);
+    let world = app.world_mut().unwrap();
+    world.init_resource::<PartitionChunkLedger>();
+    world.insert_resource(WorldPartitionGrid {
+        cell_size: 10.,
+        load_radius: 15.,
+        unload_radius: 20.,
+        cells: scenes
+            .map(|scene| WorldPartitionCell {
+                scene,
+                coord: [0, 0, i32::from(scene == upper)],
+                bounds: None,
+                priority: 0,
+            })
+            .to_vec(),
+        ..Default::default()
+    });
+    let source = world
+        .spawn((StreamingSource3d::default(), Transform3d::IDENTITY))
+        .id();
+    let ready = |app: &App| {
+        scenes
+            .iter()
+            .all(|&s| chunk_instance(app, s).is_some())
+            .then_some(())
+    };
+    until(&mut app, ready);
+    let world = app.world_mut().unwrap();
+    assert!(PartitionChunkLedger::reconcile_world(world).is_empty());
+    world.resource_scope(|world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
+        assert_eq!(ledger.active_instance(coord), None);
+        for scene in scenes {
+            assert_eq!(ledger.live_entity_count((coord, scene)), 2);
+            assert_eq!(ledger.chunk_visit_count((coord, scene)), 1);
+        }
+        assert!(ledger.despawn_and_record(world, coord, ground, child));
+        for (scene, value) in [(upper, "upper"), (additive, "additive")] {
+            assert_eq!(
+                ledger.record_mutated_in_world(world, coord, scene, child, "level", value),
+                1
+            );
+            let live = ledger.live_entity((coord, scene), child).unwrap();
+            assert_eq!(
+                world.get::<ChunkEntityPersistedState>(live).unwrap().state["level"],
+                value
+            );
+        }
+        assert_eq!(ledger.duplicate_spawns_prevented(), 0);
+    });
+    world.entity_mut(source).remove::<StreamingSource3d>();
+    until(&mut app, |app| {
+        scenes
+            .iter()
+            .all(|&s| {
+                app.world()
+                    .resource::<PartitionChunkLedger>()
+                    .active_instance((coord, s))
+                    .is_none()
+            })
+            .then_some(())
+    });
+    let world = app.world_mut().unwrap();
+    let saved = world.resource::<PartitionChunkLedger>().snapshot();
+    let restored = PartitionChunkLedger::from_snapshot(
+        PartitionLedgerSnapshot::decode_bytes(&saved.encode_bytes()).unwrap(),
+    );
+    assert_eq!(restored.snapshot(), saved);
+    world.insert_resource(restored);
+    world
+        .entity_mut(source)
+        .insert(StreamingSource3d::default());
+    until(&mut app, ready);
+    for _ in 0..4 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    let world = app.world();
+    let ledger = world.resource::<PartitionChunkLedger>();
+    for scene in scenes {
+        assert_eq!(ledger.chunk_visit_count((coord, scene)), 2);
+        assert_eq!(
+            ledger.active_instance((coord, scene)),
+            chunk_instance(&app, scene)
+        );
+    }
+    assert!(ledger.is_despawned((coord, ground), child));
+    assert_eq!(ledger.live_entity_count((coord, ground)), 1);
+    for (scene, value) in [(upper, "upper"), (additive, "additive")] {
+        let live = ledger.live_entity((coord, scene), child).unwrap();
+        assert_eq!(
+            world.get::<ChunkEntityPersistedState>(live).unwrap().state["level"],
+            value
+        );
+    }
+    assert_eq!(ledger.duplicate_spawns_prevented(), 0);
+    assert_eq!(ledger.despawned_entities_suppressed(), 1);
+    assert_eq!(ledger.mutated_entities_restored(), 2);
+}
+
+#[test]
+fn backoff_releases_budget_for_the_next_eligible_scene() {
+    let [missing, available] = [1, 2].map(|n| id(n).parse().unwrap());
+    let mut app = partition_app([available]);
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        StreamingSource3d::default(),
+        Transform3d::from_xyz(9., 1., 1.),
+    ));
+    world.insert_resource(WorldPartitionGrid {
+        cell_size: 10.,
+        load_radius: 2.,
+        unload_radius: 3.,
+        cells: [missing, available]
+            .map(|scene| WorldPartitionCell {
+                scene,
+                coord: [1, 0, 0],
+                bounds: None,
+                priority: i32::from(scene == missing),
+            })
+            .to_vec(),
+        ..Default::default()
+    });
+    let mut state = world.resource_mut::<WorldPartitionState>();
+    state.set_streaming_limits(Some(4), None, None);
+    state.set_streaming_resources(
+        1,
+        [missing, available].map(|scene| {
+            let mut row = WorldPartitionState::resource_account(
+                AssetProductRef::primary(scene),
+                nara_asset::AssetVersion::ZERO,
+            );
+            row.disk_payload_bytes = 4;
+            row.owner_partitions = vec![scene];
+            row
+        }),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<WorldPartitionState>()
+            .streaming_budget_report()
+            .entries[0]
+            .owner_partitions,
+        [missing]
+    );
+    until(&mut app, |app| {
+        let state = app.world().resource::<WorldPartitionState>();
+        let rows = &state.streaming_budget_report().entries;
+        assert!(
+            !rows.is_empty(),
+            "the failed request must hand off its reservation immediately"
+        );
+        (rows[0].owner_partitions == [available]).then_some(())
+    });
+    until(&mut app, |app| chunk_instance(app, available));
+}

@@ -1570,6 +1570,20 @@ fn structural_refresh_remaps_external_children_and_refuses_a_missing_socket() {
         matches!(world.get::<ModelSceneFailure>(root),Some(ModelSceneFailure(ModelSceneError::ReimportConflict(ReimportConflict::MissingSocket(id)))) if *id==hand_id)
     );
     assert_eq!(world.get::<ChildOf>(prop).unwrap().parent(), next);
+    refresh(world);
+    assert!(world.get::<ModelSceneFailure>(root).is_some());
+    world.entity_mut(prop).remove::<ChildOf>();
+    refresh(world);
+    assert!(world.get::<ModelSceneFailure>(root).is_none());
+    assert!(
+        world
+            .get::<ModelInstance3d>(root)
+            .unwrap()
+            .node(hand_id)
+            .is_none()
+    );
+    assert!(world.get_entity(next).is_err());
+    assert!(world.get_entity(prop).is_ok());
 }
 
 #[test]
@@ -1617,4 +1631,129 @@ fn preexisting_duplicate_primitives_do_not_block_unrelated_node_transform_reimpo
         .node(hand_id)
         .unwrap();
     assert_ne!(old_hand, new_hand);
+}
+
+#[test]
+fn custom_installer_claims_colliders_and_publishes_one_per_primitive() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    assert!(
+        app.world()
+            .contains_resource::<nara_scene::ModelSceneColliderAuthority>()
+    );
+    let mut request = authored_model(reference, None);
+    request.collider = "bounds".into();
+    let root = app.world_mut().unwrap().spawn(request).id();
+    update_until(&mut app, |world| {
+        ModelSceneReadiness::get(world, root).physics_ready
+    });
+    let world = app.world_mut().unwrap();
+    assert_eq!(world.query::<&MeshCollider3d>().iter(world).count(), 2);
+}
+
+#[test]
+fn resident_mesh_swap_with_an_unrelated_transform_edit_preserves_override() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    let world = app.world_mut().unwrap();
+    let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let mut rows = world
+        .resource::<Assets<ModelAsset>>()
+        .get(model)
+        .unwrap()
+        .nodes()
+        .to_vec();
+    rows[1].skin = None;
+    rows[1].morph_weights = None;
+    let meshes = [1., 2.].map(|size| {
+        MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X * size, Vec3::Y],
+            vec![0, 1, 2],
+            MeshAttributes::default(),
+        )
+        .unwrap()
+    });
+    let handles = [0, 1].map(|slot| {
+        let product =
+            AssetProductRef::named(reference.source_id(), &format!("mesh/{slot}")).unwrap();
+        rows[1].primitives[slot].mesh = product;
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_product::<MeshAsset>(product)
+            .unwrap();
+        world
+            .resource_mut::<Assets<MeshAsset>>()
+            .insert(handle, meshes[slot].clone());
+        handle
+    });
+    let panel = nara_asset::load_asset_product_sync::<Material3dAsset>(
+        world,
+        rows[1].primitives[1].material.unwrap(),
+    )
+    .unwrap();
+    world
+        .resource_mut::<Assets<ModelAsset>>()
+        .insert(model, ModelAsset::new(rows.clone()).unwrap());
+    let mut request = ModelScene3d::new(model);
+    let key = ModelPrimitiveKey {
+        node: rows[1].id,
+        slot: 0,
+    };
+    request.overrides.primitive_materials.insert(key, panel);
+    let root = world.spawn_empty().id();
+    request.instantiate(world, root).unwrap();
+    let draw = world
+        .query::<(Entity, &ModelPrimitiveKey)>()
+        .iter(world)
+        .find(|(_, k)| **k == key)
+        .unwrap()
+        .0;
+    let old_node = world
+        .get::<ModelInstance3d>(root)
+        .unwrap()
+        .node(key.node)
+        .unwrap();
+    let material = world
+        .get::<StandardMaterial>(draw)
+        .unwrap()
+        .0
+        .inline_asset()
+        .unwrap()
+        .clone();
+    for slot in [0, 1] {
+        world
+            .resource_mut::<Assets<MeshAsset>>()
+            .insert(handles[slot], meshes[1 - slot].clone());
+    }
+    rows[0].local_transform = Affine3A::from_translation(Vec3::Y);
+    world
+        .resource_mut::<Assets<ModelAsset>>()
+        .insert(model, ModelAsset::new(rows).unwrap());
+    refresh(world);
+    assert!(
+        matches!(world.get::<ModelSceneFailure>(root),Some(ModelSceneFailure(ModelSceneError::ReimportConflict(ReimportConflict::PrimitiveOrder{node,from:1,to:0}))) if *node==key.node)
+    );
+    assert_eq!(
+        world.get::<ModelInstance3d>(root).unwrap().node(key.node),
+        Some(old_node)
+    );
+    assert!(Arc::ptr_eq(
+        &material,
+        world
+            .get::<StandardMaterial>(draw)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap()
+    ));
+    assert_eq!(
+        world
+            .get::<Mesh3d>(draw)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap()
+            .as_ref(),
+        &meshes[0]
+    );
 }

@@ -32,8 +32,8 @@ mod ledger;
 use index::PartitionIndex;
 pub use ledger::{
     ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState, ChunkEntityStateSnapshot,
-    ChunkStateSnapshot, PartitionChunkLedger, PartitionLedgerError, PartitionLedgerSnapshot,
-    ReconcileChunkReport,
+    ChunkLookup, ChunkStateSnapshot, PartitionChunkLedger, PartitionLedgerError,
+    PartitionLedgerSnapshot, ReconcileChunkReport,
 };
 
 /// Streams additive scenes using the scene manager and absolute 3D world distances.
@@ -500,7 +500,16 @@ fn stream_chunks(
         true
     });
     demand.residency_changed = chunks.len() != previous_chunks;
-    let admitted = accounting.plan(&mut demand.ordered, chunks);
+    let retry = |chunk: &Chunk| {
+        let ChunkPhase::Backoff { retry_at, inputs } = &chunk.phase else {
+            return None;
+        };
+        let changed = inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.changed(&server, &asset_states));
+        (changed || frame >= *retry_at).then_some(changed)
+    };
+    let admitted = accounting.plan(&mut demand.ordered, chunks, |chunk| retry(chunk).is_some());
 
     let budget = budget.as_deref().copied().unwrap_or_default();
     let mut activation_budget = budget
@@ -545,19 +554,14 @@ fn stream_chunks(
                 });
             }
             Entry::Occupied(mut entry) => {
-                if let ChunkPhase::Backoff { retry_at, inputs } = &entry.get().phase {
-                    let changed = inputs
-                        .as_ref()
-                        .is_some_and(|inputs| inputs.changed(&server, &asset_states));
-                    if changed || frame >= *retry_at {
-                        accounting.dirty = true;
-                        preload_budget -= 1;
-                        let chunk = entry.get_mut();
-                        if changed {
-                            chunk.failures = 0;
-                        }
-                        chunk.phase = ChunkPhase::Preloading(manager.preload_scene(scene));
+                if let Some(changed) = retry(entry.get()) {
+                    accounting.dirty = true;
+                    preload_budget -= 1;
+                    let chunk = entry.get_mut();
+                    if changed {
+                        chunk.failures = 0;
                     }
+                    chunk.phase = ChunkPhase::Preloading(manager.preload_scene(scene));
                 }
             }
         }

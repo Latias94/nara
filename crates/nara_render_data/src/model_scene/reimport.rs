@@ -204,6 +204,32 @@ impl ModelReimportDiff {
     }
 }
 
+/// Missing sockets depend on the live hierarchy, which can change independently of assets.
+pub(super) fn socket_released(world: &World, root: Entity) -> bool {
+    let Some(ModelSceneFailure(ModelSceneError::ReimportConflict(
+        ReimportConflict::MissingSocket(id),
+    ))) = world.get::<ModelSceneFailure>(root)
+    else {
+        return false;
+    };
+    let Some(live) = world.get::<OwnedModelHierarchy>(root) else {
+        return true;
+    };
+    let Some((&node, _)) = live
+        .nodes
+        .iter()
+        .zip(live.source.nodes())
+        .find(|(_, source)| source.id == *id)
+    else {
+        return true;
+    };
+    world.get::<Children>(node).is_none_or(|children| {
+        children.iter().all(|child| {
+            live.nodes.contains(child) || live.propagated.iter().any(|owned| owned.entity == *child)
+        })
+    })
+}
+
 impl OwnedModelHierarchy {
     pub(super) fn diff(
         &self,

@@ -372,6 +372,7 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
         return Ok(());
     }
     app.insert_resource(ModelScene3dInstalled)?;
+    app.insert_resource(nara_scene::ModelSceneColliderAuthority)?;
     app.init_resource::<Render3dPrepStats>()?;
     register_model_asset_loaders(app)?;
     PropertyAnimationLoader::register(app)?;
@@ -418,8 +419,9 @@ fn refresh(world: &mut World) {
         world: &mut World,
     ) -> Vec<(Entity, ModelScene3d)> {
         world.query_filtered::<(Entity, &ModelScene3d, Option<&Attempt>), (Without<RejectedModelSource>, F)>()
-            .iter(world).filter(|(_, request, attempt)| attempt.is_none_or(|attempt| {
-                attempt.request != **request || !attempt.assets.is_current(world)
+            .iter(world).filter(|&(entity, request, attempt)| attempt.is_none_or(|attempt| {
+                attempt.request != *request || !attempt.assets.is_current(world)
+                    || (attempt.failed && reimport::socket_released(world, entity))
             })).map(|(entity, request, _)| (entity, request.clone())).collect()
     }
     let candidates = if reconcile {
@@ -431,6 +433,7 @@ fn refresh(world: &mut World) {
                 nara_ecs::Changed<ModelScene3d>,
                 Without<Attempt>,
                 With<WaitingForProducts>,
+                With<ModelSceneFailure>,
             )>,
         >(world)
     };

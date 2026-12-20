@@ -260,14 +260,55 @@ pub(super) struct FoamFrame {
 struct WaterPipelineKey {
     target: PipelineKey,
     river: bool,
-    hook: Option<[u8; 32]>,
 }
+
+const CUSTOM_PIPELINE_LIMIT: usize = 16;
+
+// Stock variants live for the device lifetime. Only custom hooks participate in LRU
+// eviction. Submitted draws hold their own cloned pipeline handles.
+struct WaterPipelines<K, V> {
+    stock: HashMap<K, V>,
+    custom: VecDeque<(K, [u8; 32], V)>,
+}
+
+impl<K: Eq + std::hash::Hash, V> WaterPipelines<K, V> {
+    fn new() -> Self {
+        Self {
+            stock: HashMap::new(),
+            custom: VecDeque::new(),
+        }
+    }
+
+    fn get_or_create(&mut self, key: K, hook: Option<[u8; 32]>, create: impl FnOnce() -> V) -> &V {
+        let Some(digest) = hook else {
+            return self.stock.entry(key).or_insert_with(create);
+        };
+        let pipeline = if let Some(index) = self
+            .custom
+            .iter()
+            .position(|(k, d, _)| *k == key && *d == digest)
+        {
+            self.custom.remove(index).unwrap().2
+        } else {
+            if self.custom.len() == CUSTOM_PIPELINE_LIMIT {
+                self.custom.pop_front();
+            }
+            create()
+        };
+        self.custom.push_back((key, digest, pipeline));
+        &self.custom.back().unwrap().2
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/water_pipelines.rs"]
+mod water_pipelines;
 
 pub(super) struct WaterGpu {
     surface_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
-    pipelines: HashMap<WaterPipelineKey, wgpu::RenderPipeline>,
+    pipelines: WaterPipelines<WaterPipelineKey, wgpu::RenderPipeline>,
     pub(super) lighting: WorldLighting,
     parameters: Option<wgpu::Buffer>,
     pub(super) bindings: VecDeque<WaterBindings>,
@@ -382,7 +423,7 @@ impl WaterGpu {
             surface_layout,
             pipeline_layout,
             shader: shader_module(device, WATER_LABEL, WATER_3D()),
-            pipelines: HashMap::new(),
+            pipelines: WaterPipelines::new(),
             lighting,
             parameters: None,
             bindings: VecDeque::new(),
@@ -416,11 +457,9 @@ impl WaterGpu {
         let key = WaterPipelineKey {
             target: view.into(),
             river,
-            hook: hook.map(|shader| shader.digest),
         };
         self.pipelines
-            .entry(key)
-            .or_insert_with(|| {
+            .get_or_create(key, hook.map(|shader| shader.digest), || {
                 let custom = hook.map(|hook| shader_module(device, WATER_LABEL, hook.source()));
                 let shader = custom.as_ref().unwrap_or(&self.shader);
                 nara_render_core::gpu::GpuContext::create_render_pipeline(

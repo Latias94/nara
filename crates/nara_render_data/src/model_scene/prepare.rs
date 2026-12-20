@@ -204,15 +204,24 @@ impl PreparedModel {
         diff: &mut super::ModelReimportDiff,
     ) {
         use super::{ModelPrimitiveKey, ReimportConflict, TopologyChange};
-        if !diff.topology_changes.is_empty() {
-            return;
-        }
-        let mut draws = live.propagated.iter().filter(|e| e.is_primitive);
-        for (node, &entity) in self.nodes.iter().zip(&live.nodes) {
-            if world.get::<ModelNode3d>(entity) != Some(&ModelNode3d(node.id)) {
+        // A structural edit can shift both node and draw indices. Match the published
+        // primitives by their stable source identity even when rebuilding the hierarchy.
+        let draws: HashMap<_, _> = live
+            .propagated
+            .iter()
+            .filter(|e| e.is_primitive)
+            .filter_map(|draw| Some((*world.get::<ModelPrimitiveKey>(draw.entity)?, draw.entity)))
+            .collect();
+        for (index, node) in self.nodes.iter().enumerate() {
+            if diff.topology_changes.is_empty()
+                && live
+                    .nodes
+                    .get(index)
+                    .and_then(|&entity| world.get::<ModelNode3d>(entity))
+                    != Some(&ModelNode3d(node.id))
+            {
                 diff.topology_changes
                     .push(TopologyChange::NodeProperties(node.id));
-                return;
             }
             let mut changed = Vec::new();
             for (slot, p) in node.primitives.iter().enumerate() {
@@ -220,13 +229,15 @@ impl PreparedModel {
                     node: node.id,
                     slot,
                 };
-                let Some(draw) = draws.next() else {
-                    diff.topology_changes
-                        .push(TopologyChange::PrimitiveAdded(key));
-                    return;
+                let Some(&entity) = draws.get(&key) else {
+                    if diff.topology_changes.is_empty() {
+                        diff.topology_changes
+                            .push(TopologyChange::PrimitiveAdded(key));
+                    }
+                    continue;
                 };
                 if slot == 0 {
-                    let same_skin = match (&node.skin, world.get::<MeshSkin3d>(draw.entity)) {
+                    let same_skin = match (&node.skin, world.get::<MeshSkin3d>(entity)) {
                         (None, None) => true,
                         (Some((skeleton, _)), Some(skin)) => skeleton.as_ref() == skin.skeleton(),
                         _ => false,
@@ -235,9 +246,7 @@ impl PreparedModel {
                         diff.topology_changes.push(TopologyChange::Skin(node.id));
                     }
                 }
-                let Some(mesh) = world
-                    .get::<Mesh3d>(draw.entity)
-                    .and_then(|m| m.0.inline_asset())
+                let Some(mesh) = world.get::<Mesh3d>(entity).and_then(|m| m.0.inline_asset())
                 else {
                     diff.topology_changes.push(TopologyChange::Mesh(key));
                     continue;

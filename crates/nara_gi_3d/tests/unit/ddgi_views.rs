@@ -120,3 +120,28 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
     );
     assert!(settle(&packet(5, None), false, true).is_empty());
 }
+
+#[test]
+fn low_tier_fill_respects_visible_authored_lightmap_bindings() {
+    use nara_render_data::{Lightmap3dSource, RenderLayers};
+    let mut world = nara_ecs::World::new();
+    let camera = world.spawn_empty().id();
+    let receiver = world.spawn(Lightmap3dSource::default()).id();
+    let fill = |world: &nara_ecs::World| {
+        super::Environment::capture(world, camera, RenderLayers::DEFAULT)
+            .pack(nara_core::Vec3::ZERO, [0.; 3], nara_core::Vec3::ZERO)
+            .info[2]
+    };
+    assert!(fill(&world) > 0.);
+    world.get_mut::<Lightmap3dSource>(receiver).unwrap().atlas =
+        Some("0193f601-2100-7000-8000-000000000002".parse().unwrap());
+    assert_eq!(fill(&world), 0.);
+    world.entity_mut(receiver).insert(RenderLayers::NONE);
+    assert!(fill(&world) > 0.);
+    world.entity_mut(receiver).remove::<RenderLayers>();
+    world
+        .get_mut::<Lightmap3dSource>(receiver)
+        .unwrap()
+        .intensity = 0.;
+    assert!(fill(&world) > 0.);
+}

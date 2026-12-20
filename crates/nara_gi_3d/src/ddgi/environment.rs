@@ -2,7 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat3, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    EnvironmentMap, EnvironmentSettings3d, IrradianceProbe3d, Lightmap3d, ProceduralSky, Skybox,
+    EnvironmentMap, EnvironmentSettings3d, IrradianceProbe3d, Lightmap3d, Lightmap3dSource,
+    ProceduralSky, Skybox,
     prelude::{GlobalTransform3d, InheritedVisibility},
 };
 use nara_render_data::RenderLayers;
@@ -70,6 +71,17 @@ impl Environment {
             result.baked = query
                 .iter(world)
                 .any(|(entity, map)| visible(entity) && map.intensity > 0.0);
+        }
+        if !result.baked
+            && let Some(mut query) = world.try_query::<(Entity, &Lightmap3dSource)>()
+        {
+            result.baked = query.iter(world).any(|(entity, map)| {
+                map.atlas.is_some()
+                    && map.intensity.is_finite()
+                    && map.intensity > 0.0
+                    && visible(entity)
+                    && world.get::<Lightmap3d>(entity).is_none()
+            });
         }
         if let Some(mut query) =
             world.try_query::<(Entity, &GlobalTransform3d, &IrradianceProbe3d)>()

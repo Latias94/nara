@@ -235,13 +235,7 @@ impl Plugin for Physics3dPlugin {
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         authored::register_asset_loaders(app)?;
-        register_schemas(app)?;
-        if app.has_plugin(PluginId::new("nara.render.3d.core"))
-            || app.has_plugin(PluginId::new("nara.model_scene_3d"))
-        {
-            app.insert_resource(ModelColliderProvider::External)?;
-        }
-        Ok(())
+        register_schemas(app)
     }
 }
 

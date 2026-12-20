@@ -7,6 +7,11 @@ extern crate self as nara_scene;
 pub mod cook;
 #[cfg(feature = "cooked")]
 pub mod cooked;
+/// The host instantiates model hierarchies and their primitive colliders.
+/// Headless physics must yield ownership while this resource is present.
+#[derive(nara_ecs::Resource)]
+pub struct ModelSceneColliderAuthority;
+
 mod pool;
 mod reparent;
 #[cfg(feature = "cooked")]
@@ -63,9 +68,9 @@ mod partition;
 #[cfg(feature = "runtime")]
 pub use partition::{
     ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState, ChunkEntityStateSnapshot,
-    ChunkStateSnapshot, PartitionChunkLedger, PartitionLedgerError, PartitionLedgerSnapshot,
-    PartitionResidencyBudget, PartitionResidencyStats, ReconcileChunkReport, WorldPartitionBudget,
-    WorldPartitionPlugin, WorldPartitionState,
+    ChunkLookup, ChunkStateSnapshot, PartitionChunkLedger, PartitionLedgerError,
+    PartitionLedgerSnapshot, PartitionResidencyBudget, PartitionResidencyStats,
+    ReconcileChunkReport, WorldPartitionBudget, WorldPartitionPlugin, WorldPartitionState,
 };
 pub use spatial::{
     StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldPartitionBounds3d,

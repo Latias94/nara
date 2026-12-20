@@ -420,12 +420,28 @@ pub struct ReconcileChunkReport {
     pub duplicates_prevented: usize,
 }
 
+#[derive(Default)]
 struct ChunkLedgerRecord {
-    scene: AssetId,
     visit_count: u64,
     active_instance: Option<SceneInstanceId>,
     live_entities: BTreeMap<EntityUuid, Entity>,
     persisted_entities: BTreeMap<EntityUuid, ChunkEntityState>,
+}
+
+/// Look up a partition by (coordinate, scene). A coordinate alone matches only
+/// when exactly one scene has been tracked there, including saved records.
+pub struct ChunkLookup(ChunkCoord2d, Option<AssetId>);
+
+impl From<ChunkCoord2d> for ChunkLookup {
+    fn from(chunk: ChunkCoord2d) -> Self {
+        Self(chunk, None)
+    }
+}
+
+impl From<(ChunkCoord2d, AssetId)> for ChunkLookup {
+    fn from((chunk, scene): (ChunkCoord2d, AssetId)) -> Self {
+        Self(chunk, Some(scene))
+    }
 }
 
 /// Opt-in per-chunk entity identity tracker and cross-chunk state ledger.
@@ -435,7 +451,7 @@ struct ChunkLedgerRecord {
 /// and guard against duplicate live spawns during boundary crossings and backtracking.
 #[derive(Default, Resource)]
 pub struct PartitionChunkLedger {
-    chunks: BTreeMap<ChunkCoord2d, ChunkLedgerRecord>,
+    chunks: BTreeMap<ChunkCoord2d, BTreeMap<AssetId, ChunkLedgerRecord>>,
     duplicate_spawns_prevented: u64,
     despawned_entities_suppressed: u64,
     mutated_entities_restored: u64,
@@ -456,10 +472,9 @@ impl PartitionChunkLedger {
             for entry in chunk.entities {
                 persisted_entities.insert(entry.entity, entry.state);
             }
-            ledger.chunks.insert(
-                chunk.chunk,
+            ledger.chunks.entry(chunk.chunk).or_default().insert(
+                chunk.scene,
                 ChunkLedgerRecord {
-                    scene: chunk.scene,
                     visit_count: chunk.visit_count,
                     active_instance: None,
                     live_entities: BTreeMap::new(),
@@ -476,18 +491,22 @@ impl PartitionChunkLedger {
         let chunks = self
             .chunks
             .iter()
-            .map(|(&chunk, record)| ChunkStateSnapshot {
-                chunk,
-                scene: record.scene,
-                visit_count: record.visit_count,
-                entities: record
-                    .persisted_entities
+            .flat_map(|(&chunk, scenes)| {
+                scenes
                     .iter()
-                    .map(|(&entity, state)| ChunkEntityStateSnapshot {
-                        entity,
-                        state: state.clone(),
+                    .map(move |(&scene, record)| ChunkStateSnapshot {
+                        chunk,
+                        scene,
+                        visit_count: record.visit_count,
+                        entities: record
+                            .persisted_entities
+                            .iter()
+                            .map(|(&entity, state)| ChunkEntityStateSnapshot {
+                                entity,
+                                state: state.clone(),
+                            })
+                            .collect(),
                     })
-                    .collect(),
             })
             .collect();
         PartitionLedgerSnapshot {
@@ -496,41 +515,58 @@ impl PartitionChunkLedger {
         }
     }
 
-    #[must_use]
-    pub fn chunk_visit_count(&self, chunk: ChunkCoord2d) -> u64 {
-        self.chunks
-            .get(&chunk)
-            .map_or(0, |record| record.visit_count)
+    fn key(&self, lookup: ChunkLookup) -> Option<(ChunkCoord2d, AssetId)> {
+        let ChunkLookup(chunk, scene) = lookup;
+        let scene = match scene {
+            Some(scene) => scene,
+            None => {
+                let records = self.chunks.get(&chunk)?;
+                if records.len() != 1 {
+                    return None;
+                }
+                *records.first_key_value()?.0
+            }
+        };
+        Some((chunk, scene))
+    }
+
+    fn record(&self, lookup: impl Into<ChunkLookup>) -> Option<&ChunkLedgerRecord> {
+        let (chunk, scene) = self.key(lookup.into())?;
+        self.chunks.get(&chunk)?.get(&scene)
     }
 
     #[must_use]
-    pub fn active_instance(&self, chunk: ChunkCoord2d) -> Option<SceneInstanceId> {
-        self.chunks.get(&chunk)?.active_instance
+    pub fn chunk_visit_count(&self, chunk: impl Into<ChunkLookup>) -> u64 {
+        self.record(chunk).map_or(0, |record| record.visit_count)
     }
 
     #[must_use]
-    pub fn live_entity(&self, chunk: ChunkCoord2d, entity: EntityUuid) -> Option<Entity> {
-        self.chunks.get(&chunk)?.live_entities.get(&entity).copied()
+    pub fn active_instance(&self, chunk: impl Into<ChunkLookup>) -> Option<SceneInstanceId> {
+        self.record(chunk)?.active_instance
     }
 
     #[must_use]
-    pub fn live_entity_count(&self, chunk: ChunkCoord2d) -> usize {
-        self.chunks
-            .get(&chunk)
+    pub fn live_entity(&self, chunk: impl Into<ChunkLookup>, entity: EntityUuid) -> Option<Entity> {
+        self.record(chunk)?.live_entities.get(&entity).copied()
+    }
+
+    #[must_use]
+    pub fn live_entity_count(&self, chunk: impl Into<ChunkLookup>) -> usize {
+        self.record(chunk)
             .map_or(0, |record| record.live_entities.len())
     }
 
     #[must_use]
     pub fn entity_state(
         &self,
-        chunk: ChunkCoord2d,
+        chunk: impl Into<ChunkLookup>,
         entity: EntityUuid,
     ) -> Option<&ChunkEntityState> {
-        self.chunks.get(&chunk)?.persisted_entities.get(&entity)
+        self.record(chunk)?.persisted_entities.get(&entity)
     }
 
     #[must_use]
-    pub fn is_despawned(&self, chunk: ChunkCoord2d, entity: EntityUuid) -> bool {
+    pub fn is_despawned(&self, chunk: impl Into<ChunkLookup>, entity: EntityUuid) -> bool {
         matches!(
             self.entity_state(chunk, entity),
             Some(ChunkEntityState::Despawned)
@@ -572,6 +608,7 @@ impl PartitionChunkLedger {
         let live = self
             .chunks
             .get_mut(&chunk)
+            .and_then(|scenes| scenes.get_mut(&scene))
             .and_then(|record| record.live_entities.remove(&entity));
         self.record_despawned(chunk, scene, entity);
         live.is_some_and(|live_entity| world.despawn(live_entity))
@@ -621,8 +658,9 @@ impl PartitionChunkLedger {
         value: impl Into<String>,
     ) -> u64 {
         let revision = self.record_mutated(chunk, scene, entity, key, value);
-        if let Some(live) = self.live_entity(chunk, entity)
-            && let Some(ChunkEntityState::Mutated { state, .. }) = self.entity_state(chunk, entity)
+        if let Some(live) = self.live_entity((chunk, scene), entity)
+            && let Some(ChunkEntityState::Mutated { state, .. }) =
+                self.entity_state((chunk, scene), entity)
         {
             let component = ChunkEntityPersistedState {
                 chunk,
@@ -638,8 +676,10 @@ impl PartitionChunkLedger {
     }
 
     /// Clears live handles on chunk unload while retaining persisted entity states and visit count.
-    pub fn on_chunk_unloaded(&mut self, chunk: ChunkCoord2d) {
-        if let Some(record) = self.chunks.get_mut(&chunk) {
+    pub fn on_chunk_unloaded(&mut self, chunk: impl Into<ChunkLookup>) {
+        if let Some((coord, scene)) = self.key(chunk.into())
+            && let Some(record) = self.chunks.get_mut(&coord).and_then(|r| r.get_mut(&scene))
+        {
             record.active_instance = None;
             record.live_entities.clear();
         }
@@ -654,11 +694,7 @@ impl PartitionChunkLedger {
         instance: SceneInstanceId,
         spawned: &[(EntityUuid, Entity)],
     ) -> ReconcileChunkReport {
-        if self
-            .chunks
-            .get(&chunk)
-            .is_some_and(|record| record.active_instance == Some(instance))
-        {
+        if self.active_instance((chunk, scene)) == Some(instance) {
             return ReconcileChunkReport {
                 chunk,
                 already_reconciled: true,
@@ -676,6 +712,7 @@ impl PartitionChunkLedger {
         let stale_entities: Vec<Entity> = self
             .chunks
             .get_mut(&chunk)
+            .and_then(|scenes| scenes.get_mut(&scene))
             .map(|record| {
                 if let Some(old_instance) = record.active_instance.take()
                     && old_instance != instance
@@ -699,7 +736,6 @@ impl PartitionChunkLedger {
         let mut seen_in_batch = BTreeSet::new();
         {
             let record = self.entry_mut(chunk, scene);
-            record.scene = scene;
             record.active_instance = Some(instance);
             record.visit_count = record.visit_count.saturating_add(1);
             for &(entity_uuid, entity) in spawned {
@@ -767,13 +803,9 @@ impl PartitionChunkLedger {
     fn entry_mut(&mut self, chunk: ChunkCoord2d, scene: AssetId) -> &mut ChunkLedgerRecord {
         self.chunks
             .entry(chunk)
-            .or_insert_with(|| ChunkLedgerRecord {
-                scene,
-                visit_count: 0,
-                active_instance: None,
-                live_entities: BTreeMap::new(),
-                persisted_entities: BTreeMap::new(),
-            })
+            .or_default()
+            .entry(scene)
+            .or_default()
     }
 }
 
@@ -791,63 +823,37 @@ pub(super) fn reconcile_world_partition_ledger(world: &mut World) -> Vec<Reconci
         return Vec::new();
     }
 
-    type ReadyChunk = (
-        ChunkCoord2d,
-        AssetId,
-        SceneInstanceId,
-        Vec<(EntityUuid, Entity)>,
-    );
-
-    let ready_chunks: Vec<ReadyChunk> = {
+    let mut reports = Vec::new();
+    world.resource_scope(|world, mut ledger: Mut<PartitionChunkLedger>| {
         let state = world.resource::<WorldPartitionState>();
         let manager = world.resource::<SceneManager>();
-        state
+        let ready: BTreeMap<_, _> = state
             .resident_scenes()
             .filter_map(|(scene, instance)| {
-                if manager.state(instance) != Some(&SceneLoadState::Ready) {
-                    return None;
-                }
-                let coord = state.chunk_coord(scene)?;
-                let entities = manager
-                    .entities(instance)
-                    .map(|map| map.iter().map(|(&uuid, &entity)| (uuid, entity)).collect())
-                    .unwrap_or_default();
-                Some((
-                    ChunkCoord2d::from_grid_coord(coord),
-                    scene,
-                    instance,
-                    entities,
-                ))
-            })
-            .collect()
-    };
-
-    let ready_coords: BTreeSet<ChunkCoord2d> =
-        ready_chunks.iter().map(|&(coord, _, _, _)| coord).collect();
-    let mut reports = Vec::new();
-
-    world.resource_scope(|world, mut ledger: Mut<PartitionChunkLedger>| {
-        let unloaded: Vec<ChunkCoord2d> = ledger
-            .chunks
-            .iter()
-            .filter_map(|(&coord, record)| {
-                record
-                    .active_instance
-                    .is_some()
-                    .then_some(coord)
-                    .filter(|coord| !ready_coords.contains(coord))
+                let coord = ChunkCoord2d::from_grid_coord(state.chunk_coord(scene)?);
+                (manager.state(instance) == Some(&SceneLoadState::Ready))
+                    .then_some(((coord, scene), instance))
             })
             .collect();
-        for coord in unloaded {
-            ledger.on_chunk_unloaded(coord);
-        }
-        for (coord, scene, instance, entities) in ready_chunks {
-            let report = ledger.reconcile_chunk(world, coord, scene, instance, &entities);
-            if !report.already_reconciled {
-                reports.push(report);
+        for (&coord, scenes) in &mut ledger.chunks {
+            for (&scene, record) in scenes {
+                if record.active_instance.is_some() && !ready.contains_key(&(coord, scene)) {
+                    record.active_instance = None;
+                    record.live_entities.clear();
+                }
             }
         }
+        for ((coord, scene), instance) in ready {
+            if ledger.active_instance((coord, scene)) == Some(instance) {
+                continue;
+            }
+            let entities: Vec<_> = world
+                .resource::<SceneManager>()
+                .entities(instance)
+                .map(|map| map.iter().map(|(&uuid, &entity)| (uuid, entity)).collect())
+                .unwrap_or_default();
+            reports.push(ledger.reconcile_chunk(world, coord, scene, instance, &entities));
+        }
     });
-
     reports
 }
