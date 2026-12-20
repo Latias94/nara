@@ -269,23 +269,21 @@ pub(super) fn record_component_links(
                     ))
                 })?;
             }
-            let largest_terrain = if let Some(intent) = row.get::<TilemapTerrainIntent>() {
+            let intent = row.get::<TilemapTerrainIntent>();
+            if let Some(intent) = intent {
                 intent.validate_for(map).map_err(|error| {
                     asset.error(format!(
                         "invalid tilemap terrain intent on {} in product {owner}: {error}",
                         row.id()
                     ))
                 })?;
-                intent.cells.0.iter().copied().max().unwrap_or(0)
-            } else {
-                0
-            };
+            }
             links.tilemaps.push(TilemapReference {
                 owner,
                 entity: row.id(),
                 tileset: map.tileset,
                 largest_cell: map.cells.0.iter().copied().max().unwrap_or(0),
-                largest_terrain,
+                terrain: intent.map(|intent| (map.clone(), intent.clone())),
             });
         }
         if let Some(animation) = row.get::<SpriteAnimatorSource>() {

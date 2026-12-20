@@ -8,10 +8,12 @@ use nara_asset::{
     fret::FretAtlasPage,
     image::ImageExtent,
     model::{MeshAsset, MeshTopology, ModelAsset, SkeletonAsset},
+    tilemap::TileSetAsset,
 };
 use nara_audio::AudioCodec;
 use nara_core::{AssetId, EntityUuid};
 use nara_render_data::animation::{SpriteAnimationSet, validate_sprite_animation_clip};
+use nara_scene::components::{TilemapSource, TilemapTerrainIntent};
 
 #[cfg(feature = "3d")]
 use super::pso;
@@ -26,7 +28,7 @@ pub(super) struct TilemapReference {
     pub(super) entity: EntityUuid,
     pub(super) tileset: AssetId,
     pub(super) largest_cell: u16,
-    pub(super) largest_terrain: u16,
+    pub(super) terrain: Option<(TilemapSource, TilemapTerrainIntent)>,
 }
 
 pub(super) struct SpriteAnimationReference {
@@ -50,8 +52,7 @@ pub(super) struct ProductLinks {
     pub(super) models:
         BTreeMap<AssetProductRef, BTreeSet<(AssetProductRef, Option<AssetProductRef>)>>,
     pub(super) tilemaps: Vec<TilemapReference>,
-    pub(super) tile_counts: BTreeMap<AssetProductRef, usize>,
-    pub(super) terrain_counts: BTreeMap<AssetProductRef, usize>,
+    pub(super) tilesets: BTreeMap<AssetProductRef, TileSetAsset>,
     pub(super) sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
     pub(super) audio_streams: Vec<AudioStreamReference>,
     pub(super) audio_products: BTreeMap<AssetProductRef, (AudioCodec, bool)>,
@@ -290,25 +291,35 @@ impl ProductLinks {
         for map in self.tilemaps {
             check_stop(stop)?;
             let tileset = AssetProductRef::primary(map.tileset);
-            let tiles = *self
-                .tile_counts
+            let asset = self
+                .tilesets
                 .get(&tileset)
                 .ok_or_else(|| cooker.missing_product(tileset, Some(map.owner)))?;
+            let tiles = asset.tiles.len();
             if usize::from(map.largest_cell) > tiles {
                 return Err(cooker.asset(map.owner.source_id())?.error(format!(
                     "tilemap on {} in product {} selects tile {} from tileset '{}' with {tiles} tiles",
                     map.entity, map.owner, map.largest_cell, map.tileset
                 )));
             }
-            if map.largest_terrain > 0 {
-                let terrains = *self
-                    .terrain_counts
-                    .get(&tileset)
-                    .ok_or_else(|| cooker.missing_product(tileset, Some(map.owner)))?;
-                if usize::from(map.largest_terrain) > terrains {
-                    return Err(cooker.asset(map.owner.source_id())?.error(format!(
-                        "tilemap terrain intent on {} in product {} selects terrain {} from tileset '{}' with {terrains} terrains",
-                        map.entity, map.owner, map.largest_terrain, map.tileset
+            if let Some((source, intent)) = map.terrain {
+                let scene = cooker.asset(map.owner.source_id())?;
+                let expected = intent.resolve_tilemap(&source, asset).map_err(|error| {
+                    scene.error(format!(
+                        "invalid tilemap terrain intent on {} in product {} for tileset '{}': {error}",
+                        map.entity, map.owner, map.tileset
+                    ))
+                })?;
+                if let Some(index) = source
+                    .cells
+                    .0
+                    .iter()
+                    .zip(&expected)
+                    .position(|(a, b)| a != b)
+                {
+                    return Err(scene.error(format!(
+                        "stale TilemapSource.cells[{index}] on {} in product {}: found {}, expected {} from TilemapTerrainIntent and tileset '{}' (seed {})",
+                        map.entity, map.owner, source.cells.0[index], expected[index], map.tileset, intent.seed
                     )));
                 }
             }

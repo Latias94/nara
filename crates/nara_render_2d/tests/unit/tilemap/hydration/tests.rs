@@ -17,6 +17,129 @@ use crate::tilemap::{
     TileTerrain, TileTerrainId,
 };
 
+fn two_tile_app(tileset_id: AssetId, tileset: &TileSetAsset) -> (App, Handle<TileSetAsset>) {
+    let image_id = tileset.image;
+    let image = ImageAsset::new(
+        ImageExtent::new(2, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255; 8],
+    )
+    .unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(&asset_id_path(tileset_id), tileset.encode_cooked().unwrap())
+        .unwrap();
+    files
+        .insert(&asset_id_path(image_id), image.encode_cooked().unwrap())
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ImagePlugin,
+        ScenePlugin,
+        TilemapSourceHydrationPlugin,
+    ))
+    .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Cooked,
+        files,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<TileSetAsset>(world, tileset_id).unwrap();
+    load_asset_sync::<ImageAsset>(world, image_id).unwrap();
+    (app, handle)
+}
+
+#[test]
+fn hydrated_terrain_resolves_runtime_neighbors_with_the_persisted_seed() {
+    let terrain = TileTerrainId(0);
+    let tileset = TileSetAsset {
+        image: "0193f100-2222-7000-8000-000000000033".parse().unwrap(),
+        layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
+        sampler: SamplerDescriptor::NEAREST_CLAMP,
+        tiles: vec![TileDefinition::default(); 2],
+        terrains: vec![TileTerrain {
+            name: "land".into(),
+            default_tile: TileIndex(0),
+        }],
+        rules: vec![TileAutotileRule {
+            terrain,
+            priority: 0,
+            neighbors: TileRuleNeighbors {
+                e: crate::tilemap::TileNeighborMatch::SameTerrain,
+                ..Default::default()
+            },
+            candidates: vec![
+                TileRuleCandidate {
+                    tile: TileIndex(0),
+                    weight: 1,
+                },
+                TileRuleCandidate {
+                    tile: TileIndex(1),
+                    weight: 1,
+                },
+            ],
+        }],
+    };
+    let source = TilemapSource {
+        tileset: "0193f100-2222-7000-8000-000000000032".parse().unwrap(),
+        tile_size: Vec2::ONE,
+        width: 2,
+        height: 1,
+        origin_x: -2,
+        origin_y: 3,
+        layer: 0,
+        cells: vec![1, 0].into(),
+    };
+    let connected = |seed| {
+        TilemapTerrainIntent::from_terrains(seed, &[Some(terrain); 2])
+            .resolve_tilemap(&source, &tileset)
+            .unwrap()[0]
+    };
+    let zero = connected(0);
+    let seed = (1..1024).find(|&seed| connected(seed) != zero).unwrap();
+    let seeded = connected(seed);
+    let (mut app, _) = two_tile_app(source.tileset, &tileset);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            source,
+            TilemapTerrainIntent::from_terrains(seed, &[Some(terrain), None]),
+        ))
+        .id();
+    let first = TileCoord::new(-2, 3);
+    let second = TileCoord::new(-1, 3);
+    for (layer_seed, expected) in [(seed, seeded), (0, zero)] {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world_mut().unwrap();
+        {
+            let mut map = world.get_mut::<Tilemap>(entity).unwrap();
+            assert_eq!(map.terrain_at(first), Some(terrain));
+            assert_eq!(map.terrain_seed, layer_seed);
+            assert!(map.set_terrain(second, Some(terrain), &tileset).unwrap());
+            assert_eq!(
+                map.get_cell(first).unwrap().tile,
+                TileIndex(u32::from(expected - 1))
+            );
+        }
+        if layer_seed != 0 {
+            world.get_mut::<TilemapTerrainIntent>(entity).unwrap().seed = 0;
+        }
+    }
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<TilemapTerrainIntent>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let restored = app.world().get::<Tilemap>(entity).unwrap();
+    assert_eq!(restored.terrain_at(first), None);
+    assert!(restored.get_cell(second).is_none());
+}
+
 #[test]
 fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     let tileset_id = "0193f100-2222-7000-8000-000000000032".parse().unwrap();
@@ -55,37 +178,8 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
             },
         ],
     });
-    let image = ImageAsset::new(
-        ImageExtent::new(2, 1),
-        ImageFormat::Rgba8,
-        ImageColorSpace::Srgb,
-        vec![255; 8],
-    )
-    .unwrap();
-    let mut files = MemoryAssetSource::new();
-    files
-        .insert(&asset_id_path(tileset_id), tileset.encode_cooked().unwrap())
-        .unwrap();
-    files
-        .insert(&asset_id_path(image_id), image.encode_cooked().unwrap())
-        .unwrap();
-    let mut app = App::new();
-    app.add_plugins((
-        ComponentRegistryPlugin,
-        AssetPlugin,
-        ImagePlugin,
-        ScenePlugin,
-        TilemapSourceHydrationPlugin,
-    ))
-    .unwrap();
-    app.set_asset_source(RuntimeAssetSource::from_memory(
-        RuntimeAssetMode::Cooked,
-        files,
-    ))
-    .unwrap();
+    let (mut app, handle) = two_tile_app(tileset_id, &tileset);
     let world = app.world_mut().unwrap();
-    let handle = load_asset_sync::<TileSetAsset>(world, tileset_id).unwrap();
-    load_asset_sync::<ImageAsset>(world, image_id).unwrap();
     let entity = world
         .spawn(TilemapSource {
             tileset: tileset_id,

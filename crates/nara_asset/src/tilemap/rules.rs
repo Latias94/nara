@@ -3,6 +3,7 @@ use std::{borrow::Cow, cmp::Reverse};
 use nara_core::DeterministicRng;
 
 use super::{TileIndex, TileSetAsset, TileSetAssetError};
+use TileSetAssetError::InvalidTerrainRules;
 
 pub const MAX_TILESET_TERRAINS: usize = 4096;
 pub const MAX_TILE_TERRAIN_NAME_BYTES: usize = 128;
@@ -287,15 +288,11 @@ impl TileSetAsset {
         seed: u64,
     ) -> Option<TileIndex> {
         let default = self.terrains.get(usize::from(terrain.0))?.default_tile;
-        let mut best: Option<&TileAutotileRule> = None;
-        for rule in &self.rules {
-            if rule.terrain == terrain
-                && best.is_none_or(|best| rule.priority > best.priority)
-                && rule.neighbors.matches(terrain, neighbors)
-            {
-                best = Some(rule);
-            }
-        }
+        let best = self
+            .rules
+            .iter()
+            .filter(|rule| rule.terrain == terrain && rule.neighbors.matches(terrain, neighbors))
+            .min_by_key(|rule| Reverse(rule.priority));
         Some(best.and_then(|rule| rule.choose(seed)).unwrap_or(default))
     }
 
@@ -405,18 +402,14 @@ impl TileSetAsset {
 
 pub(super) fn validate_rule_counts(terrains: usize, rules: usize) -> Result<(), TileSetAssetError> {
     if terrains > MAX_TILESET_TERRAINS || rules > MAX_TILESET_RULES {
-        return Err(TileSetAssetError::InvalidTerrainRules(
-            "too many terrains or rules",
-        ));
+        return Err(InvalidTerrainRules("too many terrains or rules"));
     }
     Ok(())
 }
 
 pub(super) fn validate_name(bytes: usize) -> Result<(), TileSetAssetError> {
     if !(1..=MAX_TILE_TERRAIN_NAME_BYTES).contains(&bytes) {
-        return Err(TileSetAssetError::InvalidTerrainRules(
-            "terrain name length is out of range",
-        ));
+        return Err(InvalidTerrainRules("terrain name length is out of range"));
     }
     Ok(())
 }
@@ -451,9 +444,7 @@ pub(super) fn validate_rule_header(
         }
     }
     if !(1..=MAX_TILE_RULE_CANDIDATES).contains(&count) {
-        return Err(TileSetAssetError::InvalidTerrainRules(
-            "candidate count is out of range",
-        ));
+        return Err(InvalidTerrainRules("candidate count is out of range"));
     }
     Ok(())
 }
@@ -464,9 +455,7 @@ pub(super) fn validate_candidate(
 ) -> Result<(), TileSetAssetError> {
     validate_tile(candidate.tile, count)?;
     if candidate.weight == 0 {
-        return Err(TileSetAssetError::InvalidTerrainRules(
-            "candidate weight must be positive",
-        ));
+        return Err(InvalidTerrainRules("candidate weight must be positive"));
     }
     Ok(())
 }
@@ -503,23 +492,35 @@ pub fn resolve_cardinal_block_cell(
     limit: u16,
     erase: bool,
 ) -> bool {
+    cardinal_block_edits(cells, width, target, base, limit, erase) != [None; 5]
+}
+
+/// Applies a cardinal edit and reports only changed indices in target, N, E, S, W order.
+pub fn cardinal_block_edits(
+    cells: &mut [u16],
+    width: usize,
+    target: usize,
+    base: u16,
+    limit: u16,
+    erase: bool,
+) -> [Option<usize>; 5] {
     if width == 0 || target >= cells.len() || (!erase && (base == 0 || base > limit)) {
-        return false;
+        return [None; 5];
     }
     let last = base.saturating_add(15).min(limit);
-    let original = cells[target];
-    cells[target] = if erase { 0 } else { base };
-    let mut changed = false;
-    let adjacent = cardinal_neighbors(target, width, cells.len());
-    for i in std::iter::once(target).chain(adjacent.into_iter().flatten()) {
-        if base == 0 || !(base..=last).contains(&cells[i]) {
-            continue;
+    let [n, e, s, w] = cardinal_neighbors(target, width, cells.len());
+    [Some(target), n, e, s, w].map(|index| {
+        let i = index?;
+        if i != target && (base == 0 || !(base..=last).contains(&cells[i])) {
+            return None;
         }
-        let tile = cardinal_block_tile(cells, width, i, base, last);
-        changed |= i != target && cells[i] != tile;
-        cells[i] = tile;
-    }
-    changed || original != cells[target]
+        let tile = if i == target && erase {
+            0
+        } else {
+            cardinal_block_tile(cells, width, i, base, last)
+        };
+        (std::mem::replace(&mut cells[i], tile) != tile).then_some(i)
+    })
 }
 
 /// Re-resolves every cell in `base..=base + 15` (clamped to `limit`) in a one-based grid.
@@ -532,8 +533,7 @@ pub fn resolve_cardinal_block_grid(cells: &mut [u16], width: usize, base: u16, l
     for i in 0..cells.len() {
         if (base..=last).contains(&cells[i]) {
             let tile = cardinal_block_tile(cells, width, i, base, last);
-            changed |= cells[i] != tile;
-            cells[i] = tile;
+            changed |= std::mem::replace(&mut cells[i], tile) != tile;
         }
     }
     changed

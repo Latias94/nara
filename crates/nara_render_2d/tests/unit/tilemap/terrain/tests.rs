@@ -125,3 +125,24 @@ fn manual_cell_edits_clear_terrain_and_refresh_across_chunk_borders() {
     assert!(map.set_terrain(cell, Some(LAND), &tileset).unwrap());
     assert_eq!(map.get_cell(cell).unwrap().tile, TileIndex(1));
 }
+
+#[test]
+fn synced_bundle_publishes_existing_solids_and_later_edits() {
+    let mut map = Tilemap::new(Vec2::ONE);
+    let coord = TileCoord::new(32, 32);
+    map.set_cell(coord, TileCell::new(TileIndex(0)));
+    let mut world = nara_ecs::World::new();
+    let mut entity = world.spawn(map.into_synced_bundle(&[TileDefinition {
+        solid: true,
+        ..Default::default()
+    }]));
+    let log = entity
+        .get::<crate::tilemap::TilemapMutationLog>()
+        .unwrap()
+        .clone();
+    assert!(entity.contains::<nara_scene::spatial::Transform2d>());
+    assert!(log.source().is_none());
+    assert!(log.snapshot().solid((32, 32)));
+    entity.get_mut::<Tilemap>().unwrap().remove_cell(coord);
+    assert!(!log.snapshot().solid((32, 32)));
+}

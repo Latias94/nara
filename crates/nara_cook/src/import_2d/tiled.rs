@@ -28,6 +28,8 @@ pub struct ImportedTiledMap {
 #[derive(Debug)]
 pub struct TiledTilesetDef {
     pub first_gid: u32,
+    /// Anchor in normalized Tiled coordinates (top left is zero).
+    pub object_alignment: [f32; 2],
     pub name: String,
     pub image: Option<String>,
     pub grid: TilesetGrid,
@@ -232,6 +234,7 @@ struct Map {
 #[derive(Deserialize)]
 struct Tileset {
     firstgid: u32,
+    objectalignment: Option<String>,
     name: String,
     image: Option<String>,
     tilewidth: u32,
@@ -477,6 +480,18 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
         tilesets.push(TiledTilesetDef {
             animations,
             first_gid: t.firstgid,
+            object_alignment: match t.objectalignment.as_deref().unwrap_or("unspecified") {
+                "topleft" => [0.0, 0.0],
+                "top" => [0.5, 0.0],
+                "topright" => [1.0, 0.0],
+                "left" => [0.0, 0.5],
+                "center" => [0.5, 0.5],
+                "right" => [1.0, 0.5],
+                "bottomleft" | "unspecified" => [0.0, 1.0],
+                "bottom" => [0.5, 1.0],
+                "bottomright" => [1.0, 1.0],
+                _ => return Err(Invalid("invalid Tiled tileset objectalignment")),
+            },
             name: t.name,
             image: t.image,
             grid,

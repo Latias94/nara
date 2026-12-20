@@ -1345,3 +1345,39 @@ fn tileset_ron_animation_is_optional_and_ntls_checks_every_frame() {
         TileSetAsset::from_ron(&animated.replace("duration_ms: 90", "duration_ms: 0")).is_err()
     );
 }
+
+#[test]
+fn tiled_tile_object_alignment_precedes_rotation_and_layer_translation() {
+    let id = "0193a100-1111-7000-8000-000000000082".parse().unwrap();
+    let config = MapImportSemanticConfig::permissive()
+        .with_rule(MapSemanticRule::new("spawn", SemanticRole::Spawn));
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    for (alignment, rotation, expected) in [
+        ("center", 0, Vec2::new(12., -24.)),
+        ("center", 90, Vec2::new(12., -24.)),
+        ("topleft", 90, Vec2::new(9., -28.)),
+        ("bottom", 90, Vec2::new(15., -24.)),
+        ("unspecified", 0, Vec2::new(16., -21.)),
+    ] {
+        let doc = json!({
+            "orientation":"orthogonal", "width":1, "height":1, "tilewidth":8, "tileheight":6,
+            "tilesets":[{"firstgid":1, "name":"tiles", "tilewidth":8, "tileheight":6,
+                "columns":1, "tilecount":1, "objectalignment":alignment}],
+            "layers":[{"id":1, "type":"objectgroup", "name":"objects", "offsetx":2, "offsety":4,
+                "objects":[{"id":1, "gid":1, "class":"spawn", "name":"hero", "x":10, "y":20,
+                    "width":8, "height":6, "rotation":rotation}]}]
+        });
+        let map = import_tiled_json(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let lowered = lower_tiled_scene(id, &map, &config).unwrap();
+        let scene = CookedScene::parse(&lowered.scene.bytes).unwrap();
+        let prepared = scene.prepare(&registry).unwrap();
+        let row = prepared.rows().next().unwrap();
+        let transform = row.get::<Transform2d>().unwrap();
+        assert!(
+            transform.translation.distance(expected) < 1e-5,
+            "{alignment}"
+        );
+        assert!((transform.rotation + (rotation as f32).to_radians()).abs() < 1e-5);
+    }
+}

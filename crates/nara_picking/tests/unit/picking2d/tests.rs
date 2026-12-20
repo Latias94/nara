@@ -773,3 +773,182 @@ fn unified_2d_picking_respects_alpha_holes_clip_masks_locks_and_camera_zoom() {
         }
     }
 }
+
+#[test]
+fn submitted_pointer_click_skips_locked_foreground_in_painter_order() {
+    use nara_render_frame::{
+        PresentedSpriteGeometry2d, SpritePickPosition2d, frame::PresentationEpoch,
+    };
+    use std::{
+        num::NonZeroU64,
+        sync::{Arc, atomic::AtomicBool},
+    };
+
+    struct Overlap {
+        camera: Entity,
+        candidates: [Entity; 2],
+    }
+    impl PresentedSpriteGeometry2d for Overlap {
+        fn is_live(&self) -> bool {
+            true
+        }
+        fn pick_filtered(
+            &self,
+            view: RenderViewId,
+            position: SpritePickPosition2d,
+            eligible: &dyn Fn(Entity) -> bool,
+        ) -> Option<RayPickHit2d> {
+            let screen_position = match position {
+                SpritePickPosition2d::Raster(p) | SpritePickPosition2d::Target(p) => p,
+            };
+            let entity = self
+                .candidates
+                .into_iter()
+                .find(|&entity| eligible(entity))?;
+            Some(RayPickHit2d {
+                entity,
+                camera: self.camera,
+                view,
+                screen_position,
+                world_position: Vec2::ZERO,
+            })
+        }
+    }
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    let generation = runtime.generation();
+    runtime.finish().unwrap();
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, InputPlugin, RayPick2dPlugin))
+        .unwrap();
+    let window = Window {
+        resolution: WindowResolution::new(100, 100),
+        focused: true,
+        ..Default::default()
+    };
+    let world = app.world_mut().unwrap();
+    world.spawn(window.clone());
+    let camera = world.spawn_empty().id();
+    let front = world
+        .spawn((Sprite::default(), Pickable2d, PickLocked2d))
+        .id();
+    let back = world.spawn((Sprite::default(), Pickable2d)).id();
+    let view = RenderViewId::try_acquire().unwrap();
+    let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: view,
+        camera_entity: camera,
+        target: RenderTarget::PrimaryWindow,
+        viewport,
+        mapping: mapping_2d(Vec2::ZERO, viewport).into(),
+        order: 0,
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let mut packet = build_render_frame_packet_with_world_canvas(
+        generation,
+        1,
+        Some(window.id),
+        [&window],
+        &views,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let unavailable = Arc::new(AtomicBool::new(false));
+    packet.set_submission(
+        NonZeroU64::MIN,
+        PresentationEpoch::new(Arc::downgrade(&unavailable)),
+    );
+    publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
+    world.resource::<PresentedSpritePicks2d>().publish(
+        &packet,
+        Some(Box::new(Overlap {
+            camera,
+            candidates: [front, back],
+        })),
+    );
+    let center = Vec2::splat(50.);
+    for (skip, expected) in [(true, back), (false, front)] {
+        app.world_mut()
+            .unwrap()
+            .insert_resource(Pick2dPolicy::default().with_skip_locked(skip));
+        let events = send(&mut app, false, [press(center), release(center)]);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, PointerPickEvent2d::Click { .. })
+                    && event.pick().hit.entity == expected)
+        );
+        assert_eq!(
+            RayPickQuery2d::pick_presented_pointer(
+                app.world(),
+                packet.target().logical_id(),
+                packet.presentation_stamp(),
+                view,
+                center
+            )
+            .unwrap()
+            .entity,
+            expected
+        );
+    }
+}
+
+#[test]
+fn nine_slice_alpha_picks_keep_two_pixel_borders_on_a_stretched_quad() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent};
+    use nara_render_2d::sprite::{NineSlice, SpriteScaleMode, TextureRegion};
+    let mut pixels = vec![255; 10 * 10 * 4];
+    for y in 2..8 {
+        for x in 2..8 {
+            pixels[(y * 10 + x) * 4 + 3] = 0;
+        }
+    }
+    let image = ImageAsset::new(
+        ImageExtent::new(10, 10),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        pixels,
+    )
+    .unwrap();
+    let mut sprite = Sprite::from_image(
+        TextureRef::inline(std::sync::Arc::new(image)),
+        Vec2::splat(100.),
+    )
+    .with_layer(1);
+    sprite.scale_mode = SpriteScaleMode::Sliced(NineSlice::new(2., 2., 2., 2.));
+    let mut app = App::new();
+    app.add_plugins(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let origin = Transform2d::from_xy(50., 0.);
+    let back = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(100.), Color::WHITE),
+            origin,
+            Pickable2d,
+        ))
+        .id();
+    let front = world.spawn((sprite, origin, Pickable2d)).id();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let pick = |x| {
+        pick_2d_with_policy(
+            app.world(),
+            Vec2::new(x, 0.),
+            RenderLayers::DEFAULT,
+            Pick2dPolicy::strict(),
+        )
+    };
+    assert_eq!(pick(1.), Some(front));
+    assert_eq!(pick(10.), Some(back));
+    assert_eq!(pick(90.), Some(back));
+    assert_eq!(pick(99.), Some(front));
+
+    // A flipped atlas subregion mirrors both the asymmetric borders and the UV span.
+    let mut atlas = Sprite::from_color(Vec2::splat(100.), Color::WHITE)
+        .with_texture_region(TextureRegion::new(Vec2::splat(0.25), Vec2::splat(0.5)));
+    atlas.flip_x = true;
+    atlas.flip_y = true;
+    atlas.scale_mode = SpriteScaleMode::Sliced(NineSlice::new(1., 3., 1., 3.));
+    let uv = atlas.texture_uv_at(Vec2::splat(-0.96), ImageExtent::new(20, 20));
+    assert!(uv.distance(Vec2::splat(0.65)) < 1e-5);
+}

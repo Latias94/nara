@@ -14,7 +14,7 @@ use nara_ecs::{
 };
 use nara_scene::{
     ResolveTilemapAssets, SCENE_PLUGIN_ID, TilemapAsset,
-    components::{TileOrientations, TilemapSource},
+    components::{TileOrientations, TilemapSource, TilemapTerrainIntent},
     install_tilemap_resolution,
 };
 
@@ -61,6 +61,8 @@ struct HydratedTilemap {
     rejected: Option<(Handle<TileSetAsset>, AssetSlotRevision)>,
     grid_changed: bool,
     orientation_revision: Option<Tick>,
+    intent_revision: Option<Tick>,
+    source_revision: Option<Tick>,
     generated: Option<Arc<()>>,
 }
 
@@ -77,6 +79,7 @@ type Tilemaps<'w, 's> = Query<
         Entity,
         Option<Ref<'static, TilemapSource>>,
         Option<Ref<'static, TileOrientations>>,
+        Option<Ref<'static, TilemapTerrainIntent>>,
         Option<&'static TilemapAsset>,
         Option<&'static Tilemap>,
         Option<&'static mut HydratedTilemap>,
@@ -92,7 +95,7 @@ fn hydrate_tilemaps(
     tilesets: Res<Assets<TileSetAsset>>,
     mut maps: Tilemaps,
 ) {
-    for (entity, source, orientations, asset, map, mut tracked) in &mut maps {
+    for (entity, source, orientations, intent, asset, map, mut tracked) in &mut maps {
         let Some(source) = source else {
             commands.entity(entity).queue_silenced(remove_generated_map);
             continue;
@@ -105,7 +108,8 @@ fn hydrate_tilemaps(
         let orientation_revision = orientations.as_ref().map(|plane| plane.last_changed());
         tracked.grid_changed |= source.is_changed()
             || map.is_none()
-            || tracked.orientation_revision != orientation_revision;
+            || tracked.orientation_revision != orientation_revision
+            || tracked.intent_revision != intent.as_ref().map(|plane| plane.last_changed());
         if let Some((handle, revision)) = asset.and_then(|asset| asset.ready(&source, &tilesets))
             && let Some(tileset) = tilesets.get(handle)
             && let Some(image) = request_image(
@@ -175,9 +179,16 @@ fn apply_hydration(
     let Some(tileset) = tilesets.get(handle) else {
         return Ok(());
     };
+    let intent = entity.get_ref::<TilemapTerrainIntent>();
+    let intent_revision = intent.as_ref().map(|plane| plane.last_changed());
+    let restore = tracked.and_then(|state| state.intent_revision) != intent_revision
+        || (intent.is_some()
+            && (map.is_none()
+                || tracked.and_then(|state| state.source_revision) != Some(source_revision)));
+    let grid_changed = grid_changed || restore;
     // Validate and solve painted cells before changing the grid or its visual tileset.
     let refresh = map
-        .filter(|map| tileset_changed && !map.terrains.is_empty())
+        .filter(|map| !restore && tileset_changed && !map.terrains.is_empty())
         .map(|map| map.prepare_terrain_refresh(tileset, map.terrain_seed))
         .transpose();
     let refresh = match refresh {
@@ -204,13 +215,53 @@ fn apply_hydration(
     let plane = entity.get_ref::<TileOrientations>();
     let orientation_revision = plane.as_ref().map(|plane| plane.last_changed());
     let orientations = grid_changed.then(|| plane.as_deref().cloned()).flatten();
-    let source = grid_changed.then(|| (*source).clone());
+    let mut source = grid_changed.then(|| (*source).clone());
+    let restored = if restore
+        && let Some(intent) = intent.as_deref()
+        && let Some(source) = &mut source
+    {
+        intent.validate_for(source).map_err(BevyError::error)?;
+        source.cells.0 = intent
+            .resolve_tilemap(source, tileset)
+            .map_err(BevyError::error)?;
+        let owners = (0..source.cells.0.len())
+            .filter_map(|index| {
+                let terrain = intent.terrain_at(index)?;
+                let (x, y) = source.cell_coordinates(index)?;
+                Some((TileCoord::new(x, y), terrain))
+            })
+            .collect();
+        let rules = Arc::new(
+            tileset
+                .rule_lookup()
+                .map_err(BevyError::error)?
+                .into_owned(),
+        );
+        Some((owners, intent.seed, rules))
+    } else {
+        None
+    };
+    let sync = |map: &mut Tilemap, source: &TilemapSource| {
+        // Release old ownership before writing authored IDs and orientations. A tileset-only
+        // reload instead refreshes the current runtime owners, including gameplay edits.
+        if restore {
+            map.terrains.clear();
+            map.terrain_seed = 0;
+            map.terrain_rules = None;
+        }
+        sync_grid(map, source, orientations.as_ref());
+        if let Some((owners, seed, rules)) = restored {
+            map.terrains = owners;
+            map.terrain_seed = seed;
+            map.terrain_rules = Some(rules);
+        }
+    };
     let generated = if let Some(mut map) = entity.get_mut::<Tilemap>() {
         if let Some(refresh) = refresh {
             map.apply_terrain_refresh(refresh);
         }
         if let Some(source) = &source {
-            sync_grid(&mut map, source, orientations.as_ref());
+            sync(&mut map, source);
         }
         if let Some(definitions) = &definitions {
             map.set_tile_definitions(definitions);
@@ -222,7 +273,7 @@ fn apply_hydration(
         if let Some(definitions) = &definitions {
             map.set_tile_definitions(definitions);
         }
-        sync_grid(&mut map, source, orientations.as_ref());
+        sync(&mut map, source);
         map.set_authored_tileset(visual);
         let instance = Arc::clone(map.instance());
         entity.insert(map);
@@ -249,6 +300,8 @@ fn apply_hydration(
                 .filter(|old| Arc::ptr_eq(old, &instance))
         });
         tracked.orientation_revision = orientation_revision;
+        tracked.intent_revision = intent_revision;
+        tracked.source_revision = Some(source_revision);
         tracked.applied = Some((handle, revision));
         tracked.rejected = None;
         tracked.grid_changed = false;

@@ -26,6 +26,8 @@ mod property_animation;
 #[cfg(feature = "sprite-source-hydration")]
 pub use property_animation::SpritePropertyAnimationPlugin;
 mod visual;
+#[cfg(feature = "sprite-render")]
+pub(crate) use visual::SliceAxis;
 pub use visual::{NineSlice, SpriteScaleMode};
 
 pub use nara_render_data::{SpriteAnchor, TextureRegion};

@@ -82,30 +82,30 @@ impl DisplayMapping2d {
         {
             return None;
         }
-        let available = [
-            (panel.max[0] - panel.min[0]) * pixels_per_point,
-            (panel.max[1] - panel.min[1]) * pixels_per_point,
-        ];
-        let fit = (available[0] / target.width as f32).min(available[1] / target.height as f32);
-        let fit = if scale == DisplayScale::IntegerFit && fit >= 1.0 {
-            fit.floor()
-        } else {
-            fit
+        // Match the rounded physical window used by pixel-art camera layouts.
+        let dpi = f64::from(pixels_per_point);
+        let available =
+            [0, 1].map(|i| ((f64::from(panel.max[i]) - f64::from(panel.min[i])) * dpi).round());
+        let [w, h] = [target.width, target.height].map(f64::from);
+        let fit = (available[0] / w).min(available[1] / h);
+        let integer = scale == DisplayScale::IntegerFit && fit >= 1.0;
+        let fit = if integer { fit.floor() } else { fit };
+        let size = [w * fit, h * fit];
+        let min = [0, 1].map(|i| {
+            let p = f64::from(panel.min[i]) * dpi + (available[i] - size[i]) * 0.5;
+            if integer { p.round() } else { p }
+        });
+        let logical = |p: f64| {
+            let value = (p / dpi) as f32;
+            if f64::from(value) * dpi < p {
+                value.next_up()
+            } else {
+                value
+            }
         };
-        let physical_size = [target.width as f32 * fit, target.height as f32 * fit];
-        let mut physical_min = [
-            panel.min[0] * pixels_per_point + (available[0] - physical_size[0]) * 0.5,
-            panel.min[1] * pixels_per_point + (available[1] - physical_size[1]) * 0.5,
-        ];
-        if scale == DisplayScale::IntegerFit && fit >= 1.0 {
-            physical_min = physical_min.map(f32::round);
-        }
         let content = DisplayRect {
-            min: physical_min.map(|point| point / pixels_per_point),
-            max: [
-                (physical_min[0] + physical_size[0]) / pixels_per_point,
-                (physical_min[1] + physical_size[1]) / pixels_per_point,
-            ],
+            min: min.map(logical),
+            max: [0, 1].map(|i| logical(min[i] + size[i])),
         };
         content.is_valid().then_some(Self {
             target,

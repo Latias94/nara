@@ -104,7 +104,12 @@ impl PixelArtViewport2d {
         let dpi = f64::from(self.dpi_scale);
         let px = self.physical_min_f64[0] + f64::from(virtual_pixel.x) * self.scale_f64;
         let py = self.physical_min_f64[1] + f64::from(virtual_pixel.y) * self.scale_f64;
-        Some(Vec2::new((px / dpi) as f32, (py / dpi) as f32))
+        // Rounding to f32 can cross either edge at fractional DPI.
+        let max = self.logical_rect.max;
+        Some(Vec2::new((px / dpi) as f32, (py / dpi) as f32).clamp(
+            self.logical_rect.min,
+            Vec2::new(max.x.next_down(), max.y.next_down()),
+        ))
     }
 }
 

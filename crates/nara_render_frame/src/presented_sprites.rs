@@ -33,6 +33,16 @@ pub trait PresentedSpriteGeometry2d: Send + Sync + 'static {
         view: RenderViewId,
         position: SpritePickPosition2d,
         entities: &Entities,
+    ) -> Option<PresentedSpriteHit2d> {
+        self.pick_filtered(view, position, &|entity| entities.contains_spawned(entity))
+    }
+
+    /// Traverse front to back, continuing past candidates rejected by the caller.
+    fn pick_filtered(
+        &self,
+        view: RenderViewId,
+        position: SpritePickPosition2d,
+        eligible: &dyn Fn(Entity) -> bool,
     ) -> Option<PresentedSpriteHit2d>;
 }
 
@@ -97,12 +107,13 @@ impl PresentedSpritePicks2d {
         position: Vec2,
         entities: &Entities,
     ) -> Option<PresentedSpriteHit2d> {
-        self.pick(
+        self.pick_filtered(
             target,
             stamp,
             view,
             SpritePickPosition2d::Target(position),
             entities,
+            |_| true,
         )
     }
 
@@ -115,31 +126,36 @@ impl PresentedSpritePicks2d {
         position: Vec2,
         entities: &Entities,
     ) -> Option<PresentedSpriteHit2d> {
-        self.pick(
+        self.pick_filtered(
             target,
             stamp,
             view,
             SpritePickPosition2d::Raster(position),
             entities,
+            |_| true,
         )
     }
 
-    fn pick(
+    /// Applies live policy during traversal of the matching submission.
+    #[must_use]
+    pub fn pick_filtered(
         &self,
         target: RenderTarget,
         stamp: RenderPresentationStamp,
         view: RenderViewId,
         position: SpritePickPosition2d,
         entities: &Entities,
+        eligible: impl Fn(Entity) -> bool,
     ) -> Option<PresentedSpriteHit2d> {
         let snapshots = self.0.read().ok()?;
         let snapshot = snapshots.get(&target)?;
         if snapshot.stamp != stamp || !snapshot.geometry.is_live() {
             return None;
         }
+        let accept = |entity| entities.contains_spawned(entity) && eligible(entity);
         snapshot
             .geometry
-            .pick(view, position, entities)
-            .filter(|hit| entities.contains_spawned(hit.entity))
+            .pick_filtered(view, position, &accept)
+            .filter(|hit| accept(hit.entity))
     }
 }

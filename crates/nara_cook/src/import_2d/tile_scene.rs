@@ -44,6 +44,7 @@ pub fn lower_tiled_scene(
         scene: MapScene::new(id)?,
         config,
         first_gid: tileset.first_gid,
+        object_alignment: tileset.object_alignment,
         tile_count: tileset.grid.tile_count,
         tile_size: Vec2::new(map.tile_width as f32, map.tile_height as f32),
         next_tile_layer: 0,
@@ -84,6 +85,7 @@ struct TiledLowerer<'a> {
     scene: MapScene,
     config: &'a MapImportSemanticConfig,
     first_gid: u32,
+    object_alignment: [f32; 2],
     tile_count: u32,
     tile_size: Vec2,
     next_tile_layer: usize,
@@ -243,7 +245,7 @@ impl TiledLowerer<'_> {
             }
             SemanticRole::Ignore => unreachable!("handled above"),
         };
-        let transform = tiled_object_transform(obj, layer_offset);
+        let transform = tiled_object_transform(obj, layer_offset, self.object_alignment);
         let tags = build_semantic_tags(rule.role, &rule.tags, &[]);
         let key = format!("tilemap/tiled/object/{}", obj.id);
         self.scene.push_semantic_entity(
@@ -747,7 +749,11 @@ fn tiled_object_collider(obj: &TiledObject) -> Option<ColliderSource> {
     })
 }
 
-fn tiled_object_transform(obj: &TiledObject, layer_offset: [f64; 2]) -> Transform2d {
+fn tiled_object_transform(
+    obj: &TiledObject,
+    layer_offset: [f64; 2],
+    alignment: [f32; 2],
+) -> Transform2d {
     let origin = y_up_offset(layer_offset[0] + obj.x, layer_offset[1] + obj.y);
     let rotation = if obj.rotation == 0.0 {
         0.0
@@ -758,7 +764,8 @@ fn tiled_object_transform(obj: &TiledObject, layer_offset: [f64; 2]) -> Transfor
         let half_w = (obj.width * 0.5) as f32;
         let half_h = (obj.height * 0.5) as f32;
         let local_center = if obj.tile.is_some() {
-            Vec2::new(half_w, half_h)
+            let [x, y] = alignment;
+            Vec2::new((1.0 - 2.0 * x) * half_w, (2.0 * y - 1.0) * half_h)
         } else {
             Vec2::new(half_w, -half_h)
         };

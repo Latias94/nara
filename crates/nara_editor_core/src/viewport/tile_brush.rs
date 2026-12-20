@@ -5,8 +5,8 @@ use crate::{
     DocumentWorkspace, EditorCommand, EditorError, EditorSession, viewport_common::GizmoLease,
 };
 use nara_asset::tilemap::{
-    TileIndex, TileSetAsset, TileSetAssetError, TileTerrainId, cardinal_autotile_mask,
-    resolve_cardinal_block_cell,
+    TILE_NEIGHBOR_OFFSETS, TileIndex, TileSetAsset, TileSetAssetError, TileTerrainId,
+    cardinal_autotile_mask, cardinal_block_edits,
 };
 use nara_core::{Affine2, DocumentId, EntityUuid, Vec2};
 use nara_reflect::{ComponentTypeId, Schema};
@@ -161,24 +161,6 @@ pub const fn autotile_mask(north: bool, east: bool, south: bool, west: bool) -> 
     cardinal_autotile_mask(north, east, south, west)
 }
 
-// Stored tile IDs are one-based. Only tiles in the selected block connect.
-fn apply_autotile_cell(
-    map: &mut TilemapSource,
-    target: usize,
-    base: u16,
-    limit: u16,
-    erase: bool,
-) -> bool {
-    resolve_cardinal_block_cell(
-        &mut map.cells.0,
-        map.width as usize,
-        target,
-        base,
-        limit,
-        erase,
-    )
-}
-
 struct TerrainBrush {
     tileset: TileSetAsset,
     owners: Vec<Option<TileTerrainId>>,
@@ -262,82 +244,63 @@ impl TerrainBrush {
         start: Cell,
         end: Cell,
     ) -> Result<bool, EditorError> {
-        // Resolve the 1-ring around the stroke while querying the outer border halo directly
-        // from persisted terrain intent so diagonal notches and seeded candidates match full
-        // monolithic solves bit-for-bit.
-        let x0 = start.0.min(end.0).saturating_sub(1);
-        let y0 = start.1.min(end.1).saturating_sub(1);
-        let width = start.0.max(end.0).saturating_add(2).min(map.width) - x0;
-        let height = start.1.max(end.1).saturating_add(2).min(map.height) - y0;
-        let index = |x: u32, y: u32| y as usize * map.width as usize + x as usize;
-        let local = |x: u32, y: u32| (y - y0) as usize * width as usize + (x - x0) as usize;
-        let mut intent_changed = false;
-        let mut affected = vec![false; width as usize * height as usize];
+        let mut changed = false;
+        let mut edits = Vec::new();
         line(start, end, |(x, y)| {
-            let idx = index(x, y);
-            if intent.terrain_at(idx) != self.paint {
-                intent.set_terrain(idx, self.paint);
-                intent_changed = true;
+            let i = y as usize * map.width as usize + x as usize;
+            changed |= intent.terrain_at(i) != self.paint;
+            intent.set_terrain(i, self.paint);
+            if self.paint.is_none() {
+                changed |= map.cells.0[i] != 0;
+                map.cells.0[i] = 0;
             }
-            affected[local(x, y)] = true;
+            edits.push(i);
         });
-        line(start, end, |(x, y)| {
-            for ny in y.saturating_sub(1)..=y.saturating_add(1).min(map.height - 1) {
-                for nx in x.saturating_sub(1)..=x.saturating_add(1).min(map.width - 1) {
-                    if intent.terrain_at(index(nx, ny)).is_some() {
-                        affected[local(nx, ny)] = true;
-                    }
-                }
-            }
-        });
-        let mut region = Vec::with_capacity(width as usize * height as usize);
-        for y in y0..y0 + height {
-            for x in x0..x0 + width {
-                region.push(intent.terrain_at(index(x, y)));
-            }
-        }
-        let origin = map
-            .cell_coordinates(index(x0, y0))
-            .ok_or(EditorError::StaleGesture)?;
-        let resolved = self.tileset.resolve_terrain_grid_with_halo(
-            &region,
-            width,
-            height,
-            origin,
-            intent.seed,
-            |wx, wy| {
-                let lx = i64::from(wx) - i64::from(map.origin_x);
-                let ly = i64::from(wy) - i64::from(map.origin_y);
-                if (0..i64::from(map.width)).contains(&lx)
-                    && (0..i64::from(map.height)).contains(&ly)
-                {
-                    intent.terrain_at(ly as usize * map.width as usize + lx as usize)
-                } else {
-                    None
-                }
-            },
-        )?;
-        let mut tiles_changed = false;
-        for (i, tile) in resolved.into_iter().enumerate() {
-            if !affected[i] {
-                continue;
-            }
-            let x = x0 + (i % width as usize) as u32;
-            let y = y0 + (i / width as usize) as u32;
-            let value = match tile {
-                Some(tile) => tile
-                    .raw()
-                    .checked_add(1)
-                    .and_then(|v| u16::try_from(v).ok())
-                    .ok_or(TileSetAssetError::InvalidTerrainTile(tile))?,
-                None => 0,
-            };
-            let cell = &mut map.cells.0[index(x, y)];
-            tiles_changed |= *cell != value;
-            *cell = value;
-        }
-        Ok(intent_changed || tiles_changed)
+        Ok(resolve_owned_neighbors(map, intent, &self.tileset, &edits)? || changed)
     }
+}
+
+// Resolve from the final intent plane, including diagonal neighbors across the stroke boundary.
+fn resolve_owned_neighbors(
+    map: &mut TilemapSource,
+    intent: &TilemapTerrainIntent,
+    tileset: &TileSetAsset,
+    edits: &[usize],
+) -> Result<bool, EditorError> {
+    let width = map.width as usize;
+    let height = map.height as usize;
+    let adjacent = |i: usize| {
+        TILE_NEIGHBOR_OFFSETS.map(|(dx, dy)| {
+            let x = (i % width).checked_add_signed(dx as isize)?;
+            let y = (i / width).checked_add_signed(dy as isize)?;
+            (x < width && y < height).then(|| y * width + x)
+        })
+    };
+    let mut affected = std::collections::BTreeSet::new();
+    for &i in edits {
+        for j in std::iter::once(i).chain(adjacent(i).into_iter().flatten()) {
+            if let Some(terrain) = intent.terrain_at(j) {
+                affected.insert((j, terrain));
+            }
+        }
+    }
+    let rules = tileset.rule_lookup()?;
+    let mut changed = false;
+    for (i, terrain) in affected {
+        let neighbors = adjacent(i).map(|j| j.and_then(|j| intent.terrain_at(j)));
+        let coord = map.cell_coordinates(i).ok_or(EditorError::StaleGesture)?;
+        let tile = rules
+            .resolve_rule_tile_at(terrain, neighbors, coord, intent.seed)
+            .ok_or(TileSetAssetError::UnknownTerrain(terrain))?;
+        let value = tile
+            .raw()
+            .checked_add(1)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or(TileSetAssetError::InvalidTerrainTile(tile))?;
+        changed |= map.cells.0[i] != value;
+        map.cells.0[i] = value;
+    }
+    Ok(changed)
 }
 
 #[must_use = "finish the stroke to commit or cancel the gesture"]
@@ -351,6 +314,7 @@ pub struct TileStroke {
     value: u16,
     last: Option<Cell>,
     terrain: Option<TerrainBrush>,
+    manual_tileset: Option<TileSetAsset>,
 }
 
 impl TileStroke {
@@ -361,6 +325,27 @@ impl TileStroke {
         count: Option<usize>,
     ) -> Result<Option<Self>, EditorError> {
         Self::begin_with_erase(documents, document, brush, count, false)
+    }
+
+    /// Freeze terrain rules for manual edits so removing ownership also repairs connectors.
+    pub fn begin_with_tileset(
+        documents: &mut DocumentWorkspace,
+        document: DocumentId,
+        brush: TileBrushState,
+        tileset: TileSetAsset,
+        erase: bool,
+    ) -> Result<Option<Self>, EditorError> {
+        if brush.mode == TileBrushMode::Auto {
+            return Self::begin_auto(documents, document, brush, tileset, erase);
+        }
+        let mut stroke =
+            Self::begin_with_erase(documents, document, brush, Some(tileset.tiles.len()), erase)?;
+        if let Some(stroke) = &mut stroke
+            && !tileset.terrains.is_empty()
+        {
+            stroke.manual_tileset = Some(tileset);
+        }
+        Ok(stroke)
     }
 
     /// Freeze the preview tileset for the entire gesture, including quick erase.
@@ -447,6 +432,7 @@ impl TileStroke {
             value: if erase { 0 } else { base },
             last: None,
             terrain: None,
+            manual_tileset: None,
         }))
     }
 
@@ -485,51 +471,46 @@ impl TileStroke {
             if retiled {
                 updated_intent = Some(next_intent);
             }
-        } else if self.mode == TileBrushMode::FloodFill {
-            edits = flood_fill_tilemap(&mut map, index(end), self.value);
-            if !edits.is_empty()
-                && let Some(mut next_intent) = intent
-            {
-                let mut cleared = false;
-                for &i in &edits {
-                    if next_intent.terrain_at(i).is_some() {
-                        next_intent.set_terrain(i, None);
-                        cleared = true;
-                    }
-                }
-                if cleared {
-                    updated_intent = Some(next_intent);
-                }
-            }
         } else {
-            let mut next_intent = intent;
-            let mut intent_cleared = false;
-            line(self.last.unwrap_or(end), end, |cell| {
-                let i = index(cell);
-                if self.mode == TileBrushMode::Auto {
-                    let changed =
-                        apply_autotile_cell(&mut map, i, self.base, self.limit, self.erasing());
-                    retiled |= changed;
-                    if changed
-                        && let Some(intent) = &mut next_intent
-                        && intent.terrain_at(i).is_some()
-                    {
-                        intent.set_terrain(i, None);
-                        intent_cleared = true;
+            if self.mode == TileBrushMode::FloodFill {
+                edits = flood_fill_tilemap(&mut map, index(end), self.value);
+            } else {
+                line(self.last.unwrap_or(end), end, |cell| {
+                    let i = index(cell);
+                    if self.mode == TileBrushMode::Auto {
+                        edits.extend(
+                            cardinal_block_edits(
+                                &mut map.cells.0,
+                                width,
+                                i,
+                                self.base,
+                                self.limit,
+                                self.erasing(),
+                            )
+                            .into_iter()
+                            .flatten(),
+                        );
+                    } else if map.cells.0[i] != self.value {
+                        edits.push(i);
+                        map.cells.0[i] = self.value;
                     }
-                } else if map.cells.0[i] != self.value {
-                    edits.push(i);
-                    map.cells.0[i] = self.value;
-                    if let Some(intent) = &mut next_intent
-                        && intent.terrain_at(i).is_some()
-                    {
-                        intent.set_terrain(i, None);
-                        intent_cleared = true;
+                });
+                retiled = self.mode == TileBrushMode::Auto && !edits.is_empty();
+            }
+            if let Some(mut next) = intent {
+                let mut cleared = Vec::new();
+                for &i in &edits {
+                    if next.terrain_at(i).is_some() {
+                        next.set_terrain(i, None);
+                        cleared.push(i);
                     }
                 }
-            });
-            if intent_cleared {
-                updated_intent = next_intent;
+                if !cleared.is_empty() {
+                    if let Some(tileset) = &self.manual_tileset {
+                        resolve_owned_neighbors(&mut map, &next, tileset, &cleared)?;
+                    }
+                    updated_intent = Some(next);
+                }
             }
         }
         if edits.is_empty() && !retiled && updated_intent.is_none() {
@@ -633,6 +614,23 @@ mod tests {
     use super::*;
     use crate::{EditorDocument, EditorRegistry};
     use nara_scene::authoring::{SceneDocument, SceneEntity, builtin_component_schemas};
+    fn apply_autotile_cell(
+        map: &mut TilemapSource,
+        target: usize,
+        base: u16,
+        limit: u16,
+        erase: bool,
+    ) -> bool {
+        nara_asset::tilemap::resolve_cardinal_block_cell(
+            &mut map.cells.0,
+            map.width as usize,
+            target,
+            base,
+            limit,
+            erase,
+        )
+    }
+
     fn map() -> TilemapSource {
         TilemapSource {
             tileset: "ac46193e-2e80-4a44-934a-000000000011".parse().unwrap(),
