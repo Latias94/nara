@@ -358,8 +358,14 @@ impl TileSetAsset {
                 resolved.push(None);
                 continue;
             };
-            let (x, y) = ((index % width as usize) as i64, (index / width as usize) as i64);
-            let (wx, wy) = ((i64::from(origin.0) + x) as i32, (i64::from(origin.1) + y) as i32);
+            let (x, y) = (
+                (index % width as usize) as i64,
+                (index / width as usize) as i64,
+            );
+            let (wx, wy) = (
+                (i64::from(origin.0) + x) as i32,
+                (i64::from(origin.1) + y) as i32,
+            );
             let mut neighbors = [None; 8];
             for (slot, (dx, dy)) in neighbors.iter_mut().zip(TILE_NEIGHBOR_OFFSETS) {
                 let (nx, ny) = (x + i64::from(dx), y + i64::from(dy));

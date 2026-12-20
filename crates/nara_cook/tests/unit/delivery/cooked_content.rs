@@ -614,7 +614,9 @@ fn tilemap_terrain_intent_cooks_validates_and_matches_editor_preview_bit_for_bit
 
     let grass = Some(TileTerrainId(0));
     let moss = Some(TileTerrainId(1));
-    let terrains = [grass, grass, moss, moss, grass, grass, moss, None, grass, None, moss, moss];
+    let terrains = [
+        grass, grass, moss, moss, grass, grass, moss, None, grass, None, moss, moss,
+    ];
     let intent = TilemapTerrainIntent::from_terrains(42_019, &terrains);
     let mut map = TilemapSource {
         tileset: TILESET_ID.parse().unwrap(),

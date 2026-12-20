@@ -693,7 +693,9 @@ fn cardinal_block_solvers_handle_masks_runs_clamping_and_bounds() {
     let mut cells = vec![0u16; 15];
     cells[14] = 99;
     for (target, expected_center) in [(7, 17), (6, 25), (8, 27), (12, 28), (2, 32)] {
-        assert!(resolve_cardinal_block_cell(&mut cells, 5, target, 17, 32, false));
+        assert!(resolve_cardinal_block_cell(
+            &mut cells, 5, target, 17, 32, false
+        ));
         assert_eq!(cells[7], expected_center);
     }
     assert_eq!([cells[2], cells[12], cells[14]], [18, 21, 99]);
@@ -708,7 +710,10 @@ fn cardinal_block_solvers_handle_masks_runs_clamping_and_bounds() {
     assert!(!resolve_cardinal_block_grid(&mut batch, 5, 17, 32));
 
     assert!(resolve_cardinal_block_cell(&mut cells, 5, 7, 17, 32, true));
-    assert_eq!([cells[2], cells[6], cells[7], cells[8], cells[12]], [17, 17, 0, 17, 17]);
+    assert_eq!(
+        [cells[2], cells[6], cells[7], cells[8], cells[12]],
+        [17, 17, 0, 17, 17]
+    );
 
     let mut small = vec![1u16; 3];
     assert!(resolve_cardinal_block_grid(&mut small, 3, 1, 2));
@@ -716,9 +721,30 @@ fn cardinal_block_solvers_handle_masks_runs_clamping_and_bounds() {
 
     let mut ragged = vec![1u16; 5];
     assert!(resolve_cardinal_block_cell(&mut ragged, 3, 4, 1, 16, false));
-    assert!(!resolve_cardinal_block_cell(&mut ragged, 0, 0, 1, 16, false));
-    assert!(!resolve_cardinal_block_cell(&mut ragged, 3, 5, 1, 16, false));
-    assert!(!resolve_cardinal_block_cell(&mut ragged, 3, 0, 0, 16, false));
+    assert!(!resolve_cardinal_block_cell(
+        &mut ragged,
+        0,
+        0,
+        1,
+        16,
+        false
+    ));
+    assert!(!resolve_cardinal_block_cell(
+        &mut ragged,
+        3,
+        5,
+        1,
+        16,
+        false
+    ));
+    assert!(!resolve_cardinal_block_cell(
+        &mut ragged,
+        3,
+        0,
+        0,
+        16,
+        false
+    ));
     assert!(!resolve_cardinal_block_cell(&mut ragged, 3, 0, 5, 4, false));
     assert!(!resolve_cardinal_block_grid(&mut ragged, 0, 1, 16));
     assert!(!resolve_cardinal_block_grid(&mut ragged, 3, 0, 16));
@@ -827,7 +853,10 @@ fn halo_terrain_solve_matches_monolithic_grid_across_chunk_seams() {
                     world_lookup,
                 )
                 .unwrap();
-            assert_eq!(with_halo, expected, "chunk ({cx}, {cy}) must match monolithic");
+            assert_eq!(
+                with_halo, expected,
+                "chunk ({cx}, {cy}) must match monolithic"
+            );
 
             let without_halo = asset
                 .resolve_terrain_grid(&chunk_cells, chunk_w, chunk_h, chunk_origin, seed)
@@ -840,14 +869,9 @@ fn halo_terrain_solve_matches_monolithic_grid_across_chunk_seams() {
     assert!(seam_needed_halo);
 
     assert!(matches!(
-        asset.resolve_terrain_grid_with_halo(
-            &[Some(FIELD)],
-            1,
-            1,
-            (0, 0),
-            seed,
-            |_, _| Some(TileTerrainId(9)),
-        ),
+        asset.resolve_terrain_grid_with_halo(&[Some(FIELD)], 1, 1, (0, 0), seed, |_, _| Some(
+            TileTerrainId(9)
+        ),),
         Err(TileSetAssetError::UnknownTerrain(TileTerrainId(9)))
     ));
 }

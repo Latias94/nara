@@ -169,7 +169,14 @@ fn apply_autotile_cell(
     limit: u16,
     erase: bool,
 ) -> bool {
-    resolve_cardinal_block_cell(&mut map.cells.0, map.width as usize, target, base, limit, erase)
+    resolve_cardinal_block_cell(
+        &mut map.cells.0,
+        map.width as usize,
+        target,
+        base,
+        limit,
+        erase,
+    )
 }
 
 struct TerrainBrush {
@@ -390,12 +397,14 @@ impl TileStroke {
         let count = Some(tileset.tiles.len());
         let erase = terrain.is_none();
         let active_tile = match terrain {
-            Some(id) => tileset
-                .terrains
-                .get(usize::from(id.0))
-                .ok_or(TileSetAssetError::UnknownTerrain(id))?
-                .default_tile
-                .0,
+            Some(id) => {
+                tileset
+                    .terrains
+                    .get(usize::from(id.0))
+                    .ok_or(TileSetAssetError::UnknownTerrain(id))?
+                    .default_tile
+                    .0
+            }
             None => 0,
         };
         let brush = TileBrushState {
@@ -827,7 +836,10 @@ mod tests {
                 .typed::<TilemapTerrainIntent>()
                 .unwrap()
                 .unwrap();
-            assert_eq!(saved_intent, TilemapTerrainIntent::from_terrains(0, &terrain));
+            assert_eq!(
+                saved_intent,
+                TilemapTerrainIntent::from_terrains(0, &terrain)
+            );
         }
     }
 
@@ -840,7 +852,11 @@ mod tests {
         let original = source.clone();
         let brush = TerrainBrush::new(terrain_tileset(), 0, true).unwrap();
         let mut intent = brush.bootstrap_intent(&source);
-        assert!(brush.apply(&mut source, &mut intent, (2, 2), (2, 2)).unwrap());
+        assert!(
+            brush
+                .apply(&mut source, &mut intent, (2, 2), (2, 2))
+                .unwrap()
+        );
         assert_eq!(source.cells.0[6], 5);
         assert_eq!(intent.terrain_at(6), None);
         assert_eq!(intent.terrain_at(12), None);

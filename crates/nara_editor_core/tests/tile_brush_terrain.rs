@@ -73,7 +73,11 @@ fn current_intent(ws: &DocumentWorkspace, doc: DocumentId) -> Option<TilemapTerr
 }
 
 fn current_cells(ws: &DocumentWorkspace, doc: DocumentId) -> Vec<u16> {
-    selected_tilemap(ws.session(doc).unwrap()).unwrap().1.cells.0
+    selected_tilemap(ws.session(doc).unwrap())
+        .unwrap()
+        .1
+        .cells
+        .0
 }
 
 fn candidate(tile: u32, weight: u16) -> TileRuleCandidate {
@@ -169,7 +173,13 @@ fn persisted_terrain_intent_survives_shared_candidate_tiles_and_scene_reopen() {
 
     // Save and reopen the scene from disk, then paint Grass at (1, 1) and Moss at (3, 1).
     ws.save(doc).unwrap();
-    let path = ws.session(doc).unwrap().document().path().unwrap().to_path_buf();
+    let path = ws
+        .session(doc)
+        .unwrap()
+        .document()
+        .path()
+        .unwrap()
+        .to_path_buf();
     let registry =
         EditorRegistry::new(builtin_component_schemas().unwrap(), Default::default()).unwrap();
     let mut reopened_ws = DocumentWorkspace::new();
@@ -202,19 +212,25 @@ fn persisted_terrain_intent_survives_shared_candidate_tiles_and_scene_reopen() {
     assert!(stroke.sample(&mut reopened_ws, Some((1, 1))).unwrap());
     assert!(stroke.finish(&mut reopened_ws, true).unwrap());
     assert_eq!(current_cells(&reopened_ws, reopened_doc)[6], 4);
-    assert_eq!(current_intent(&reopened_ws, reopened_doc).unwrap().terrain_at(6), Some(GRASS));
-    assert_eq!(current_intent(&reopened_ws, reopened_doc).unwrap().terrain_at(7), Some(MOSS));
+    assert_eq!(
+        current_intent(&reopened_ws, reopened_doc)
+            .unwrap()
+            .terrain_at(6),
+        Some(GRASS)
+    );
+    assert_eq!(
+        current_intent(&reopened_ws, reopened_doc)
+            .unwrap()
+            .terrain_at(7),
+        Some(MOSS)
+    );
 
     // Paint Moss at (3, 1) (index 8) using begin_terrain. Cell (2, 1) now has SameTerrain (MOSS)
     // to the east, so (2, 1) MUST transition from shared tile 2 (packed 3) to tile 4 (packed 5)!
-    let mut stroke = TileStroke::begin_terrain(
-        &mut reopened_ws,
-        reopened_doc,
-        tileset.clone(),
-        Some(MOSS),
-    )
-    .unwrap()
-    .unwrap();
+    let mut stroke =
+        TileStroke::begin_terrain(&mut reopened_ws, reopened_doc, tileset.clone(), Some(MOSS))
+            .unwrap()
+            .unwrap();
     assert!(stroke.sample(&mut reopened_ws, Some((3, 1))).unwrap());
     assert!(stroke.finish(&mut reopened_ws, true).unwrap());
     assert_eq!(current_cells(&reopened_ws, reopened_doc)[7], 5);
@@ -235,10 +251,8 @@ fn persisted_terrain_intent_survives_shared_candidate_tiles_and_scene_reopen() {
     .unwrap();
     let mut cooked_registry = CookedRegistry::new();
     cooked_registry.register_builtins().unwrap();
-    let prepared = CookedScene::parse(&cooked.bytes)
-        .unwrap()
-        .prepare(&cooked_registry)
-        .unwrap();
+    let parsed = CookedScene::parse(&cooked.bytes).unwrap();
+    let prepared = parsed.prepare(&cooked_registry).unwrap();
     let row = prepared.rows().next().unwrap();
     let cooked_map = row.get::<TilemapSource>().unwrap();
     let cooked_intent = row.get::<TilemapTerrainIntent>().unwrap();
@@ -384,7 +398,10 @@ fn undo_on_first_terrain_stroke_removes_newly_created_terrain_intent_atomically(
 fn cardinal_fallback_delegates_to_shared_nara_asset_solver() {
     for mask in 0u8..16 {
         let (n, e, s, w) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
-        assert_eq!(autotile_mask(n, e, s, w), cardinal_autotile_mask(n, e, s, w));
+        assert_eq!(
+            autotile_mask(n, e, s, w),
+            cardinal_autotile_mask(n, e, s, w)
+        );
     }
 
     let map = base_map(5, 3, (0, 0));

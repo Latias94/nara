@@ -67,9 +67,15 @@ fn multimesh_2d() {
             assert_eq!(visible.len(), COUNT);
             black_box(visible.as_slice());
         };
-        frames(bench, "multimesh_2d", (0, 0), &[("instances", COUNT)], || {
-            extract(&mesh);
-        });
+        frames(
+            bench,
+            "multimesh_2d",
+            (0, 0),
+            &[("instances", COUNT)],
+            || {
+                extract(&mesh);
+            },
+        );
 
         let mut first = 0;
         let mut edit = || {
