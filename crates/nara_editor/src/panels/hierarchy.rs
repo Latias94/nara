@@ -76,6 +76,7 @@ impl HierarchyPanel {
     pub fn seed(store: &mut DataStore) {
         super::set_i64(store, "nara.hierarchy.drag_kind", HIERARCHY_DRAG_KIND);
         set_value(store, "nara.hierarchy.presets", list([]));
+        set_bool(store, "nara.hierarchy.context_open", false);
         set_value(store, "nara.hierarchy.context_x", UiValue::F64(0.));
         set_value(store, "nara.hierarchy.context_y", UiValue::F64(0.));
         set_bool(store, "nara.hierarchy.more", false);
@@ -476,10 +477,6 @@ impl HierarchyPanel {
                             ("badge", badge.into()),
                             ("indent_px", UiValue::F64(item.depth.min(8) as f64 * 14.0)),
                             (
-                                "guides",
-                                list((0..item.depth.min(8)).map(|i| UiValue::U64(i as u64 + 1))),
-                            ),
-                            (
                                 "hidden",
                                 UiValue::Bool(state.hidden().contains(&item.entity)),
                             ),
@@ -505,7 +502,6 @@ impl HierarchyPanel {
                             ("label", item.name.as_str().into()),
                             ("badge", badge.into()),
                             ("icon", "prefab".into()),
-                            ("guides", list([])),
                             (
                                 "hidden",
                                 UiValue::Bool(state.hidden().contains(&item.instance)),
@@ -524,7 +520,6 @@ impl HierarchyPanel {
                             ("label", item.name.as_str().into()),
                             ("badge", "Live".into()),
                             ("icon", "entity".into()),
-                            ("guides", list([])),
                             ("hidden", UiValue::Bool(false)),
                             ("locked", UiValue::Bool(false)),
                             ("indent_px", UiValue::F64(0.0)),

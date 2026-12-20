@@ -28,6 +28,7 @@ use nara_project::{
         refresh_schema_interruptible,
     },
 };
+use nara_reflect::ComponentFieldPath;
 use nara_reflect::ComponentSchemaCatalog;
 use nara_scene::authoring::{SceneDocument, builtin_component_schemas};
 
@@ -54,16 +55,18 @@ pub enum Message {
 pub enum PlayRequest {
     Ipc(EditorPlayRequest),
     Describe,
-    Read(u64, LiveFieldAddress),
+    Read(u64, LiveFieldAddress, Vec<ComponentFieldPath>),
 }
 pub struct InspectorSample {
     pub reply: Result<LiveReply, String>,
     pub baseline: Option<PlayBaselineSnapshot>,
+    pub writes: BTreeMap<ComponentFieldPath, nara_editor_core::play::LiveWriteState>,
 }
 #[derive(Default)]
 struct Requests {
     ipc: EditorPlayService,
     inspector: Option<LiveRequestTicket>,
+    inspector_paths: Vec<ComponentFieldPath>,
 }
 impl Requests {
     fn poll(&mut self, play: &mut PlayModeSession, rx: &Receiver<PlayRequest>, sink: &MessageSink) {
@@ -79,6 +82,21 @@ impl Requests {
                 None
             };
             sink.send(Message::Sample(Box::new(InspectorSample {
+                writes: match &reply {
+                    Ok(LiveReply::Field(sample)) => self
+                        .inspector_paths
+                        .drain(..)
+                        .filter_map(|path| {
+                            let address = LiveFieldAddress {
+                                path,
+                                ..sample.field.clone()
+                            };
+                            play.live_write_state(&address)
+                                .map(|state| (address.path, state))
+                        })
+                        .collect(),
+                    _ => BTreeMap::new(),
+                },
                 reply: reply.map_err(|error| error.to_string()),
                 baseline,
             })));
@@ -90,13 +108,17 @@ impl Requests {
                     continue;
                 }
                 PlayRequest::Describe => play.describe_live_capabilities(TIMEOUT),
-                PlayRequest::Read(epoch, field) => play.read_live_field(epoch, field, TIMEOUT),
+                PlayRequest::Read(epoch, field, paths) => {
+                    self.inspector_paths = paths;
+                    play.read_live_field(epoch, field, TIMEOUT)
+                }
             };
             match result {
                 Ok(ticket) => self.inspector = Some(ticket),
                 Err(error) => sink.send(Message::Sample(Box::new(InspectorSample {
                     reply: Err(error.to_string()),
                     baseline: None,
+                    writes: BTreeMap::new(),
                 }))),
             }
         }

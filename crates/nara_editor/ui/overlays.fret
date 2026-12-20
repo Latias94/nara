@@ -1,5 +1,5 @@
 
-export component OverlayPane() {
+export component WorkbenchOverlay() {
     stack(w: 100vw, h: 100vh, hit: active_menu != null || palette_open || !project_open || proposal_open || file_dialog_open || close_modal_open || prefab_modal_open || post_play_open ? .passthrough : .none)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         studio::CommandPalette(open: palette_open, query <=> palette_query, commands: palette_rows) {
@@ -11,50 +11,23 @@ export component OverlayPane() {
                 row(w: 0dp, h: 0dp, hit: .none, a11y_label: "Command Palette") as part trigger {}
             }
         }
-        for menu in editor_menus key menu.id {
-            if active_menu == menu.id {
-                stack(w: .fill, h: .fill, hit: .passthrough) {
-                    button(anchor: .top_start, offset_y: 36dp, w: .fill, h: max(0dp, 100vh - 36dp), bg: #0000, a11y_label: "Dismiss menu") {
-                        on click => emit editor_menu_toggle(0u64)
-                    }
-                    scroll_view(key: "menu-panel", anchor: .top_start, offset_x: clamp(0dp, menu_x * 1dp, max(0dp, 100vw - 266dp)), offset_y: 36dp, w: min(266dp, 100vw), h: clamp(0dp, .fit, max(0dp, 100vh - 36dp)), axis: .y, bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
-                        col(w: .fill, pad: 4dp) {
-                            for entry in menu.items key entry.id {
-                                button(key: "menu-item", skin: ToolSkin(), w: .fill, h: 25dp, disabled: entry.disabled, a11y_label: entry.label) {
-                                    on click => emit editor_menu_command(entry.id)
-                                    row(w: .fill, align_y: .center, hit: .none) {
-                                        text(entry.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
-                                        if let hint = entry.shortcut {
-                                            text(hint, color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        if active_menu != null {
+            button(key: "dismiss-menu", anchor: .top_start, offset_y: header_height * 1dp,
+                w: .fill, h: max(0dp, 100vh - header_height * 1dp), bg: #0000, a11y_label: "Dismiss menu") {
+                on click => emit editor_menu_toggle(0u64)
             }
         }
-
+        MenuOverlay()
         if active_menu == 100u64 {
             stack(w: .fill, h: .fill, hit: .passthrough) {
-                button(anchor: .top_start, offset_y: 36dp, w: .fill, h: max(0dp, 100vh - 36dp), bg: #0000, a11y_label: "Dismiss history") {
-                    on click => emit editor_menu_toggle(0u64)
-                }
-                col(key: "history-panel", anchor: .top_start, offset_x: clamp(0dp, menu_x * 1dp, max(0dp, 100vw - 380dp)), offset_y: 36dp, w: min(380dp, 100vw), h: clamp(0dp, .fit, max(0dp, 100vh - 36dp)), bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
+                col(key: "history-panel", anchor: .top_start,
+                    offset_x: popup_offset(menu_x * 1dp, history_width * 1dp, 100vw),
+                    offset_y: header_height * 1dp, w: min(history_width * 1dp, 100vw),
+                    h: min(max(0dp, 100vh - header_height * 1dp), $Density.size.toolbar_height + min(340dp, len(history_rows) * $Density.size.row_height + 2 * $Density.size.popup_padding)),
+                    bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
                     text("Undo history", pad: 8dp, font_weight: 600, color: $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
-                    scroll_view(w: .fill, h: clamp(0dp, .fit, min(340dp, 100vh - 36dp)), axis: .y, overscroll: .contain) {
-                        col(w: .fill, pad: 4dp) {
-                            for entry in history_rows key entry.id {
-                                button(key: "history-entry", skin: ToolSkin(active: entry.steps == 0), w: .fill, h: 25dp, disabled: !entry.enabled, a11y_label: entry.label) {
-                                    on click => emit history_jump(entry.steps)
-                                    row(w: .fill, align_y: .center, hit: .none) {
-                                        text(entry.label, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, color: entry.steps == 0 ? $Studio.accent.text : $Studio.text.primary, selectable: false)
-                                        text(entry.steps == 0 ? "Current" : (entry.steps > 0 ? f"Redo +{entry.steps}" : f"Undo {entry.steps}"), font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
-                                    }
-                                }
-                            }
-                        }
+                    scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
+                        HistoryEntries()
                     }
                 }
             }
@@ -62,7 +35,7 @@ export component OverlayPane() {
 
         // Project Manager overlay when no project is open
         if !project_open {
-            stack(key: "project-manager", anchor: .top_start, offset_y: 36dp, w: .fill, h: max(0dp, 100vh - 36dp), bg: $Studio.scrim.modal, hit: .opaque) {
+            stack(key: "project-manager", anchor: .top_start, offset_y: header_height * 1dp, w: .fill, h: max(0dp, 100vh - header_height * 1dp), bg: $Studio.scrim.modal, hit: .opaque) {
                 col(anchor: .center, skin: ModalCardSkin) {
                     text("Nara Editor — Project Manager", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
                     text(
@@ -155,7 +128,7 @@ export component OverlayPane() {
                         }
                         button(key: "file-confirm", skin: ActionButtonSkin(accent: file_dialog_has_path, danger: !file_dialog_has_path), a11y_label: file_dialog_confirm) {
                             on click => emit editor_file_action("confirm")
-                            text(file_dialog_confirm, selectable: false)
+                            text(file_dialog_confirm, max_lines: 1, selectable: false)
                         }
                     }
                 }
@@ -193,7 +166,7 @@ export component OverlayPane() {
                             if close_modal_has_dirty && !close_modal_has_drafts && !close_modal_has_untitled {
                                 button(key: "save-close", skin: ActionButtonSkin(accent: true), a11y_label: close_save_label) {
                                     on click => emit editor_close_action("save")
-                                    text(close_save_label, selectable: false)
+                                    text(close_save_label, max_lines: 1, selectable: false)
                                 }
                             }
                             button(key: "close-discard", skin: ActionButtonSkin(danger: true), a11y_label: "Discard All Changes") {
@@ -248,6 +221,62 @@ export component OverlayPane() {
                         button(skin: ActionButtonSkin(accent: true), a11y_label: "Keep All Live Changes") {
                             on click => emit editor_post_play_action("keep_all")
                             text("Keep All Live", selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component HistoryEntries() {
+    col(w: .fill, h: .fit, pad: $Density.size.popup_padding) {
+        for entry in history_rows key entry.id {
+            if entry.steps == 0 {
+                row(key: "history-entry", w: .fill, h: $Density.size.row_height, align_y: .center,
+                    pad_x: 5dp, gap: $Density.size.section_spacing, radius: $Studio.radius.sm,
+                    font_size: $Studio.font.size_sm, bg: $Studio.accent.subtle,
+                    border: { width: 1px, color: $Studio.accent.primary },
+                    a11y_label: f"Current state · {entry.label}") {
+                    text(entry.label, w: 1fr, max_lines: 1, truncate: true, color: $Studio.text.primary, selectable: false)
+                    text("Current", color: $Studio.accent.text, selectable: false)
+                }
+            } else {
+                button(key: "history-entry", skin: ToolSkin(), w: .fill, h: $Density.size.row_height,
+                    disabled: !entry.enabled, a11y_label: entry.label) {
+                    on click => emit history_jump(entry.steps)
+                    row(w: .fill, align_y: .center, hit: .none) {
+                        text(entry.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
+                        text(entry.steps > 0 ? f"Redo +{entry.steps}" : f"Undo {entry.steps}", selectable: false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+component MenuOverlay() {
+    stack(w: .fill, h: .fill, hit: .passthrough) {
+        for menu in editor_menus key menu.id {
+            if active_menu == menu.id {
+                stack(w: .fill, h: .fill, hit: .passthrough) {
+                    scroll_view(key: "menu-panel", anchor: .top_start,
+                        offset_x: popup_offset(menu_x * 1dp, menu_width * 1dp, 100vw),
+                        offset_y: header_height * 1dp, w: min(menu_width * 1dp, 100vw),
+                        h: min(len(menu.items) * $Density.size.row_height + 2 * $Density.size.popup_padding + 2px, max(0dp, 100vh - header_height * 1dp)), axis: .y,
+                        bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
+                        col(w: .fill, h: .fit, pad: $Density.size.popup_padding) {
+                            for entry in menu.items key entry.id {
+                                button(key: "menu-item", skin: ToolSkin(), w: .fill, h: $Density.size.row_height, disabled: entry.disabled, a11y_label: entry.label) {
+                                    on click => emit editor_menu_command(entry.id)
+                                    row(w: .fill, align_y: .center, hit: .none) {
+                                        text(entry.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
+                                        if let hint = entry.shortcut {
+                                            text(hint, font_size: $Studio.font.size_sm, selectable: false)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

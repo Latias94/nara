@@ -91,7 +91,6 @@ action hierarchy_lock(RowKey) = "nara.hierarchy.lock"
 struct HierarchyRowItem {
     hidden: Bool
     locked: Bool
-    guides: List<RowKey>
     id: RowKey
     label: String
     icon: String
@@ -139,6 +138,7 @@ struct InspectorRowItem {
     expanded: Bool
     can_remove: Bool
     can_apply_prefab: Bool
+    field_state: String
     has_live_diff: Bool
     live_diff_text: String
     swatch_color: Color
@@ -215,6 +215,11 @@ extern readonly history_rows: List<HistoryItem> = "nara.scene.history"
 extern readonly snap_grid_step: String = "nara.scene.snap_grid_step"
 extern readonly snap_angle_deg: String = "nara.scene.snap_angle_deg"
 extern readonly scene_snap: Bool = "nara.scene.snap"
+extern readonly menu_width: Number = "nara.menu.width"
+extern readonly history_width: Number = "nara.menu.history_width"
+extern readonly context_width: Number = "nara.hierarchy.context_width"
+extern readonly context_height: Number = "nara.hierarchy.context_height"
+extern readonly header_height: Number = "nara.menu.header_height"
 extern readonly menu_x: Number = "nara.menu.x"
 extern readonly panel_title: String = "nara.panel.title"
 extern readonly panel_commands: List<studio::MenuItem> = "nara.panel.commands"
@@ -230,6 +235,12 @@ extern readonly editor_tabs: List<DocumentTabItem> = "nara.scene.tabs"
 extern readonly prefab_stage_active: Bool = "nara.stage.active"
 extern readonly prefab_stage_label: String = "nara.stage.label"
 extern readonly prefab_stage_has_base: Bool = "nara.stage.has_base"
+struct SceneFix {
+    key_name: String
+    label: String
+    reason: String
+}
+extern readonly scene_fixes: List<SceneFix> = "nara.scene.fixes"
 extern readonly scene_mode: String = "nara.scene.mode"
 extern readonly scene_view_mode: String = "nara.scene.view_mode"
 extern readonly scene_game_camera: Bool = "nara.scene.game_camera"
@@ -270,6 +281,7 @@ extern readonly prefab_modal_blocked: Bool = "nara.prefab.blocked"
 // ---- Hierarchy Bindings ----
 extern readonly hierarchy_drag_kind: Int = "nara.hierarchy.drag_kind"
 extern readonly hierarchy_presets: List<studio::MenuItem> = "nara.hierarchy.presets"
+extern context_open: Bool = "nara.hierarchy.context_open"
 extern readonly context_x: Number = "nara.hierarchy.context_x"
 extern readonly context_y: Number = "nara.hierarchy.context_y"
 extern readonly hierarchy_more: Bool = "nara.hierarchy.more"

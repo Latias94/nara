@@ -1,4 +1,9 @@
 
+// Clamp each popup axis to the available logical surface, including narrow dock panes.
+fn popup_offset(origin: Length, extent: Length, available: Length) -> Length {
+    clamp(0dp, origin, max(0dp, available - extent))
+}
+
 // ---- Reusable Studio Skins ----
 skin PaneRootSkin {
     w: 100vw
@@ -10,9 +15,9 @@ skin PaneRootSkin {
 
 skin BarSkin {
     w: .fill
-    h: 32dp
+    h: $Density.size.toolbar_height
     align_y: .center
-    gap: 6dp
+    gap: $Density.size.section_spacing
     pad_x: 10dp
     bg: $Studio.surface.frame
     border_bottom_width: 1px
@@ -23,7 +28,7 @@ skin SubBarSkin {
     w: .fill
     h: 30dp
     align_y: .center
-    gap: 6dp
+    gap: $Density.size.section_spacing
     pad_x: 10dp
     bg: $Studio.surface.panel
     border_bottom_width: 1px
@@ -32,7 +37,7 @@ skin SubBarSkin {
 
 skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
     w: .fit
-    h: clamp(24dp, .fit, 32dp)
+    h: clamp($Density.size.row_height, .fit, $Density.size.toolbar_height)
     align_x: .center
     align_y: .center
     pad_x: 10dp
@@ -68,7 +73,7 @@ skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
 
 skin SmallInputSkin {
     w: 1fr
-    h: clamp(22dp, .fit, 32dp)
+    h: clamp($Density.size.field_height, .fit, $Density.size.toolbar_height)
     pad_x: 8dp
     bg: $Studio.surface.input
     color: $Studio.text.primary
@@ -81,7 +86,7 @@ skin SmallInputSkin {
 }
 
 skin TabChipSkin(active: Bool = false) {
-    h: 24dp
+    h: $Density.size.row_height
     pad_x: 8dp
     gap: 4dp
     align_y: .center
@@ -149,7 +154,7 @@ skin CheckSkin(checked: Bool) {
 
 skin ListRowSkin(selected: Bool = false) {
     w: .fill
-    h: clamp(24dp, .fit, 32dp)
+    h: clamp($Density.size.row_height, .fit, $Density.size.toolbar_height)
     align_y: .center
     gap: $Studio.space.xs
     pad_x: $Studio.space.sm

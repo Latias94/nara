@@ -556,6 +556,57 @@ mod review {
     }
 
     #[test]
+    fn timeline_to_viewport_press_refreshes_undo_and_save_consumers_once() {
+        use crate::inspector::UndoTarget;
+        with_workbench_stack(|| {
+            let (tmp, _) = fixture();
+            let mut ui = Workbench::new(tmp.path());
+            let entity = setup_edits(&mut ui);
+            ui.workspace().select([entity]);
+            let (locked, _) = ui.locked_inspector();
+            ui.app.inspector_panel.timeline_focused = true;
+            let target = |ui: &Workbench| {
+                ui.app
+                    .inspector_panel
+                    .undo_target(ui.app.workspace.as_ref().unwrap())
+            };
+            assert_eq!(target(&ui), UndoTarget::Flipbook);
+            let input = ui.frame_input();
+            for first in [true, false] {
+                let event = InputEvent::PointerDown {
+                    id: PointerId::Mouse,
+                    point: [2., 2.],
+                    button: PointerButton::Primary,
+                };
+                let (_, commands) = dispatch_with_commands(
+                    &mut ui.app,
+                    &mut ui.scene,
+                    &mut ui.text,
+                    SCENE,
+                    input,
+                    event,
+                );
+                assert_eq!(target(&ui), UndoTarget::Scene);
+                for pane in [HEADER, OVERLAY, INSPECTOR, locked] {
+                    assert_eq!(
+                        commands
+                            .iter()
+                            .any(|c| matches!(c, HostCommand::Redraw(id) if *id == pane)),
+                        first,
+                        "{pane:?}"
+                    );
+                }
+                ui.dispatch(InputEvent::PointerUp {
+                    id: PointerId::Mouse,
+                    point: [2., 2.],
+                    button: PointerButton::Primary,
+                });
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn review_gate_inspector_primary_z() {
         with_workbench_stack(|| {
             let (tmp, initial) = fixture();
@@ -793,4 +844,67 @@ mod review {
         let visible = tree.visible_order().contains(&entity);
         assert!(visible);
     }
+}
+
+#[test]
+fn viewport_commands_leave_no_queued_pane_wakes() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        ui.app
+            .assets_panel
+            .flush_thumbnails(&mut ui.assets.store, ui.app.workspace.as_ref().unwrap())
+            .unwrap();
+        ui.app.scene_siblings(false);
+        for key in [CMD_TOGGLE_GRID, TOOL_ROTATE, CMD_RESET, CMD_SNAP] {
+            let mut commands = Vec::new();
+            assert!(!ui.app.route_command(key, &mut commands));
+            assert!(matches!(&commands[..], [HostCommand::Redraw(SCENE)]));
+            assert!(ui.app.scene_siblings(false).is_empty());
+            assert_eq!(ui.app.scene_siblings(true), [STATUS_BAR]);
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn inspector_distinguishes_live_capture_from_authored_and_undo() {
+    with_workbench_stack(|| {
+        let (project, _) = fixture();
+        let mut ui = Workbench::new(project.path());
+        let entity = ui.workspace().create(Vec2::ZERO, None, None).unwrap();
+        ui.workspace().select([entity]);
+        let state = |ui: &mut Workbench| {
+            ui.inspector_frame();
+            let field = rows(&ui.inspector.store, "nara.inspector.rows")
+                .iter()
+                .filter_map(UiValue::as_object)
+                .find(|row| row["id"].as_str() == Some("nara.Transform2d::rotation"))
+                .unwrap();
+            field["field_state"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(state(&mut ui), "Authored");
+        stage_post_play_review(ui.workspace(), entity);
+        assert_eq!(state(&mut ui), "Live");
+        assert!(find_key(&ui.inspector, "field-state").is_ok());
+        assert!(ui.workspace().keep_live_all());
+        assert_eq!(state(&mut ui), "Kept");
+        assert!(ui.workspace().undo());
+        assert_eq!(state(&mut ui), "Authored");
+        ui.scrub(
+            ui.control("nara.Transform2d::rotation", "number"),
+            20.,
+            None,
+        );
+        assert_eq!(state(&mut ui), "Modified");
+        stage_post_play_review(ui.workspace(), entity);
+        ui.scrub(
+            ui.control("nara.Transform2d::rotation", "number"),
+            10.,
+            None,
+        );
+        assert!(!ui.workspace().keep_live_all());
+        assert_eq!(state(&mut ui), "Rejected");
+    })
+    .unwrap();
 }

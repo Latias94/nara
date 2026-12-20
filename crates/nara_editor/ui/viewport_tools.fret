@@ -20,7 +20,7 @@ component ViewportTool(item: studio::ToolItem, active: Bool, ...root: Props<Layo
         NamedIcon(name: item.id == 101u64 ? "nara.select" : (item.id == 102u64 ? "nara.move" :
             (item.id == 103u64 ? "nara.rotate" : (item.id == 104u64 ? "nara.scale" :
             (item.id == 105u64 ? "nara.brush" : "nara.frame")))),
-            size: 16dp, color: null, hit: .none, a11y: .decorative)
+            size: $Density.size.icon_size, color: null, hit: .none, a11y: .decorative)
     }
 }
 
@@ -38,22 +38,22 @@ component ViewportToolbar() wraps headless::Toolbar {
             if item.id == 28u64 {
                 button(skin: ToolSkin(active: true), disabled: item.disabled, a11y_label: "Toggle 2D / 3D") {
                     on click => emit editor_toolbar_command(item.id)
-                    text(scene_mode, font_weight: 600, selectable: false)
+                    text(scene_mode, font_weight: 600, max_lines: 1, selectable: false)
                 }
             }
         }
         if scene_mode == "3D" {
             button(key: "game-camera-toggle", skin: ToolSkin(active: scene_game_camera), a11y_label: "Toggle 3D Game Camera Preview") {
                 on click => emit editor_toolbar_command(65u64)
-                text(scene_view_mode, selectable: false)
+                text(scene_view_mode, max_lines: 1, selectable: false)
             }
             button(key: "projection-toggle", skin: ToolSkin(), disabled: scene_game_camera, a11y_label: "Perspective / Orthographic") {
                 on click => emit editor_toolbar_command(29u64)
-                text(scene_projection, selectable: false)
+                text(scene_projection, max_lines: 1, selectable: false)
             }
             button(key: "space-toggle", skin: ToolSkin(), disabled: scene_game_camera, a11y_label: "World / Local") {
                 on click => emit editor_toolbar_command(30u64)
-                text(scene_space, selectable: false)
+                text(scene_space, max_lines: 1, selectable: false)
             }
             button(skin: ToolSkin(), disabled: !scene_can_shade, a11y_label: "Cycle shading mode") {
                 on click => emit editor_toolbar_command(31u64)
@@ -77,11 +77,11 @@ component ViewportToolbar() wraps headless::Toolbar {
         }
         button(key: "snap-grid", skin: ToolSkin(), a11y_label: "Cycle grid step") {
             on click => emit cycle_grid()
-            text(scene_mode == "3D" ? f"{snap_grid_step}m" : f"{snap_grid_step}px", selectable: false)
+            text(scene_mode == "3D" ? f"{snap_grid_step}m" : f"{snap_grid_step}px", max_lines: 1, selectable: false)
         }
         button(key: "snap-angle", skin: ToolSkin(), a11y_label: "Cycle rotation step") {
             on click => emit cycle_angle()
-            text(snap_angle_deg, selectable: false)
+            text(snap_angle_deg, max_lines: 1, selectable: false)
         }
         Divider()
         for item in editor_tools key item.id {
@@ -89,7 +89,7 @@ component ViewportToolbar() wraps headless::Toolbar {
                 ToolHint(item: item) {
                     button(skin: ToolSkin(active: item.checked == true), w: 26dp, disabled: item.disabled, a11y_label: item.label) {
                         on click => emit editor_toolbar_command(item.id)
-                        NamedIcon(name: item.id == 7u64 ? "nara.grid" : "nara.colliders", size: 15dp, color: null, a11y: .decorative)
+                        NamedIcon(name: item.id == 7u64 ? "nara.grid" : "nara.colliders", size: $Density.size.icon_size, color: null, a11y: .decorative)
                     }
                 }
             }

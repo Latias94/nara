@@ -43,7 +43,7 @@ pub(super) fn vector_size(shape: &ComponentValueShape) -> Option<usize> {
 
 /// Split ordinary records into independently editable leaves. Keep vectors and
 /// colors intact so their override and live-value actions address the whole field.
-pub(super) fn leaves(
+pub(crate) fn leaves(
     shape: &ComponentValueShape,
 ) -> Vec<(ComponentFieldPath, &ComponentValueShape)> {
     fn visit<'a>(

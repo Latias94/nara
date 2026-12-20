@@ -22,6 +22,8 @@ use fret_host::{
 
 pub const DOCK_SURFACE: DockSurfaceId = DockSurfaceId::const_new::<1>();
 
+pub(crate) const HEADER_HEIGHT: f32 = 36.;
+
 pub const SCENE: SurfaceId = SurfaceId::ROOT;
 pub const HIERARCHY: SurfaceId = SurfaceId(2);
 pub const INSPECTOR: SurfaceId = SurfaceId(3);
@@ -35,7 +37,7 @@ pub const STATUS_BAR: SurfaceId = SurfaceId(7);
 
 pub(crate) fn chrome_slots() -> WindowChromeSlots {
     WindowChromeSlots::default()
-        .with_top(HEADER, 36.)
+        .with_top(HEADER, HEADER_HEIGHT)
         .with_bottom(STATUS_BAR, 24.)
         .with_overlay(OVERLAY)
         .with_client_titlebar(ClientTitlebarConfig::default())

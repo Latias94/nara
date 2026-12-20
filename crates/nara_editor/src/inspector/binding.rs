@@ -238,6 +238,7 @@ impl InspectorPanel {
                                 .is_some_and(|e| session.can_apply_to_prefab(e)),
                     ),
                 ),
+                ("field_state", "".into()),
                 ("has_live_diff", UiValue::Bool(false)),
                 ("live_diff_text", "".into()),
                 ("swatch_color", UiValue::Color(Color::TRANSPARENT)),
@@ -389,18 +390,24 @@ impl InspectorPanel {
                     }
                     let read_only = read_only || presentation.kind == Some("display");
 
-                    // Check for live Play diff on single-selected entity
+                    let field_state = if let [single] = rows_ref.as_slice() {
+                        workspace.live_field_label(&key.live_key(single.id), shared)
+                    } else {
+                        "Authored"
+                    };
                     let (has_live_diff, live_diff_text) = if let [single] = rows_ref.as_slice() {
                         let key = key.live_key(single.id);
                         if workspace.live_document() == Some(revision.id)
                             && let Some(delta) = workspace.live_deltas.get(&key)
+                            && Some(&delta.sample.value) != shared
+                            && let Some(initial) = workspace.live_baseline_value(&key)
                         {
                             (
                                 true,
                                 format!(
                                     "Baseline {} -> Live {}",
-                                    format_compact(&delta.baseline),
-                                    format_compact(&delta.live)
+                                    format_compact(initial),
+                                    format_compact(&delta.sample.value)
                                 ),
                             )
                         } else {
@@ -511,6 +518,15 @@ impl InspectorPanel {
                         ("expanded", UiValue::Bool(true)),
                         ("can_remove", UiValue::Bool(false)),
                         ("can_apply_prefab", UiValue::Bool(can_apply_prefab)),
+                        (
+                            "field_state",
+                            match draft {
+                                Some(draft) if draft.rejected => "Rejected",
+                                Some(_) => "Pending",
+                                None => field_state,
+                            }
+                            .into(),
+                        ),
                         ("has_live_diff", UiValue::Bool(has_live_diff)),
                         ("live_diff_text", live_diff_text.into()),
                         (

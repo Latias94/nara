@@ -418,12 +418,12 @@ fn close_choices_and_page_controls_fit_their_panes() {
                 set_str(&mut store, "nara.close.detail", "Review unsaved changes.");
                 if case == "live" {
                     (
-                        "OverlayPane",
+                        "WorkbenchOverlay",
                         ["close-cancel", "close-discard-live", "close-keep-live"],
                     )
                 } else {
                     (
-                        "OverlayPane",
+                        "WorkbenchOverlay",
                         [
                             "close-cancel",
                             if case == "drafts" {

@@ -68,14 +68,14 @@ actions! {
     CMD_DISCARD_RECOVERY: DiscardRecovery = 54, "File", "Discard Autosave", "", [], "";
     CMD_CREATE_ENTITY: CreateEntity = 4, "Edit", "Empty Entity", "", [], "";
     CMD_RESET: ResetCamera = 42, "View", "Reset Camera", "", ["Home"], "";
-    CMD_SPRITE: Sprite = 43, "Edit", "Sprite", "", [], "";
-    CMD_POINTLIGHT2D: PointLight2d = 44, "Edit", "Point Light 2D", "", [], "";
-    CMD_CAMERA2D: Camera2d = 45, "Edit", "Camera 2D", "", [], "";
-    CMD_CUBE: Cube = 46, "Edit", "Cube Mesh", "", [], "";
-    CMD_SPHERE: Sphere = 47, "Edit", "Sphere Mesh", "", [], "";
-    CMD_DIRECTIONALLIGHT: DirectionalLight = 48, "Edit", "Directional Light", "", [], "";
-    CMD_POINTLIGHT: PointLight = 49, "Edit", "Point Light", "", [], "";
-    CMD_CAMERA3D: Camera3d = 50, "Edit", "Camera 3D", "", [], "";
+    CMD_SPRITE: Sprite = 43, "Scene", "Sprite", "", [], "";
+    CMD_POINTLIGHT2D: PointLight2d = 44, "Scene", "Point Light 2D", "", [], "";
+    CMD_CAMERA2D: Camera2d = 45, "Scene", "Camera 2D", "", [], "";
+    CMD_CUBE: Cube = 46, "Scene", "Cube Mesh", "", [], "";
+    CMD_SPHERE: Sphere = 47, "Scene", "Sphere Mesh", "", [], "";
+    CMD_DIRECTIONALLIGHT: DirectionalLight = 48, "Scene", "Directional Light", "", [], "";
+    CMD_POINTLIGHT: PointLight = 49, "Scene", "Point Light", "", [], "";
+    CMD_CAMERA3D: Camera3d = 50, "Scene", "Camera 3D", "", [], "";
     CMD_CREATE_CHILD: CreateChild = 33, "Edit", "Create Child Entity", "", [], "hierarchy_create_child";
     CMD_DUPLICATE: Duplicate = 34, "Edit", "Duplicate", "", ["Primary+D"], "editor_duplicate";
     CMD_RENAME: Rename = 35, "Edit", "Rename", "", ["F2"], "editor_rename";
@@ -100,18 +100,18 @@ actions! {
     CMD_SNAP: ToggleSnap = 32, "View", "Toggle Snap", "", [], "";
     CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "";
     CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "";
-    CMD_LOCK_INSPECTOR: LockInspector = 91, "View", "Open Locked Inspector", "", [], "";
+    CMD_LOCK_INSPECTOR: LockInspector = 91, "Window", "Open Locked Inspector", "", [], "";
     CMD_ASSET_REFS: AssetRefs = 92, "Project", "Who uses this asset?", "", [], "";
     CMD_RESTORE_TRASH: RestoreTrash = 93, "Project", "Restore Last Trashed Asset", "", [], "";
-    CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";
-    CMD_FLOAT_CONSOLE: FloatConsole = 19, "View", "Float / Dock Console", "", [], "";
+    CMD_FLOAT_INSPECTOR: FloatInspector = 18, "Window", "Float / Dock Inspector", "", [], "";
+    CMD_FLOAT_CONSOLE: FloatConsole = 19, "Window", "Float / Dock Console", "", [], "";
     CMD_TAB_REMOTE: TabRemote = 62, "View", "Remote Scene Tree", "", [], "";
-    CMD_TAB_ANIMATION: TabAnimation = 90, "View", "Animation", "", [], "";
-    CMD_TAB_CONSOLE: TabConsole = 58, "View", "Show Console", "", [], "";
-    CMD_TAB_PROFILER: TabProfiler = 59, "View", "Show Profiler", "", [], "";
+    CMD_TAB_ANIMATION: TabAnimation = 90, "Window", "Animation", "", [], "";
+    CMD_TAB_CONSOLE: TabConsole = 58, "Window", "Show Console", "", [], "";
+    CMD_TAB_PROFILER: TabProfiler = 59, "Window", "Show Profiler", "", [], "";
     CMD_PROFILER_PAUSE: ProfilerPause = 60, "View", "Pause / Resume Profiler", "", [], "";
     CMD_PROFILER_CLEAR: ProfilerClear = 61, "View", "Clear Profiler", "", [], "";
-    CMD_DOCK_ALL: DockAll = 20, "View", "Dock All Panes", "", [], "";
+    CMD_DOCK_ALL: DockAll = 20, "Window", "Dock All Panes", "", [], "";
     CMD_TRUST: Trust = 10, "Project", "Trust Project", "", [], "";
     CMD_REFRESH_SCHEMA: RefreshSchema = 11, "Project", "Refresh Schema", "", [], "";
     CMD_INSPECT_TOOLS: InspectTools = 64, "Project", "Tools: Inspect Cached Descriptors", "", [], "";
@@ -261,7 +261,7 @@ impl ActionDescriptor {
             CMD_ASSET_REFS => ws.selected_asset.is_some(),
             CMD_SAVE => idle && inspector.active_dirty(ws),
             CMD_SAVE_ALL => idle && (has_drafts || ws.has_dirty_documents()),
-            CMD_SAVE_AS => idle && !has_drafts && !ws.active_tab().title.ends_with(".prefab.ron"),
+            CMD_SAVE_AS => idle && !has_drafts && !ws.active_tab().is_prefab(),
             CMD_DISCARD_UNTITLED => idle && !has_drafts && ws.untitled_tab().is_some(),
             CMD_UNDO => idle && inspector.can_step(ws, false),
             CMD_REDO => idle && inspector.can_step(ws, true),
@@ -403,7 +403,7 @@ pub(super) fn preset_items(spatial: bool) -> UiValue {
     )
 }
 
-pub(super) const GROUPS: [&str; 4] = ["File", "Edit", "View", "Project"];
+pub(super) const GROUPS: [&str; 6] = ["File", "Edit", "View", "Scene", "Window", "Project"];
 
 pub(super) fn extensions(ws: Option<&Workspace>) -> Vec<EditorMenuExtension> {
     let Some(ws) = ws else { return Vec::new() };
@@ -571,7 +571,7 @@ pub(super) fn menu_bar_items(
                 unavailable(ws, item),
             ));
         }
-        // Extended groups use the in-shell menu, outside the native four-group index.
+        // Extended groups use the in-shell menu, outside the native group index.
         let first = if entries.len() == builtins { 1 } else { 1_000 };
         menu_item(first + index as u64, group, entries)
     }))

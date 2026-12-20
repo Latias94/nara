@@ -62,10 +62,7 @@ impl EditorApp {
         );
         // The provider can deliver activations even when nothing needs reprojecting.
         let activations = bridge.poll_activations();
-        if activations.is_empty()
-            && self.open_menu.is_none()
-            && self.native_menu.state.as_ref() == Some(&state)
-        {
+        if activations.is_empty() && self.native_menu.state.as_ref() == Some(&state) {
             return changed;
         }
         self.native_menu.state = Some(state);
@@ -128,7 +125,7 @@ impl EditorApp {
                 .iter()
                 .find(|(action, _)| *action == activation)
             {
-                changed |= self.execute_command(key, &mut host_commands);
+                changed |= self.route_command(key, &mut host_commands);
             }
         }
         if !host_commands.is_empty()
@@ -148,21 +145,7 @@ impl EditorApp {
         };
         let bridge = self.services.menu();
         bridge.sync_menu_bar(&project(&registry, root));
-        // The header owns the four triggers. Ask the platform to present the
-        // corresponding submenu, retaining the Fret overlay on unsupported hosts.
-        if let Some(group) = self
-            .open_menu
-            .and_then(|key| GROUPS.get(key.checked_sub(1)? as usize))
-        {
-            registry.register_surface(*group, MenuSurfaceKind::ContextMenu);
-            if bridge
-                .show_context_menu([0., 0.], &project(&registry, group))
-                .is_some()
-            {
-                self.open_menu = None;
-                changed = true;
-            }
-        }
+        // Header clicks use the same anchored overlay on every platform.
         changed
     }
 }

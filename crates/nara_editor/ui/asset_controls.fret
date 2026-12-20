@@ -19,28 +19,28 @@ component ImportSettings() {
                 text("Filter", w: 1fr, selectable: false)
                 button(key: "import-filter", skin: ActionButtonSkin(), a11y_label: "Filter") {
                     on click => emit import_edit("filter")
-                    text(import_filter, selectable: false)
+                    text(import_filter, max_lines: 1, selectable: false)
                 }
             }
             row(w: .fill, align_y: .center) {
                 text("Color space", w: 1fr, selectable: false)
                 button(key: "import-color", skin: ActionButtonSkin(), a11y_label: "Color space") {
                     on click => emit import_edit("color")
-                    text(import_color, selectable: false)
+                    text(import_color, max_lines: 1, selectable: false)
                 }
             }
             row(w: .fill, align_y: .center) {
                 text("Mipmaps", w: 1fr, selectable: false)
                 button(key: "import-mips", skin: ActionButtonSkin(), a11y_label: "Mipmaps") {
                     on click => emit import_edit("mips")
-                    text(import_mips, selectable: false)
+                    text(import_mips, max_lines: 1, selectable: false)
                 }
             }
             row(w: .fill, align_y: .center) {
                 text("Compression", w: 1fr, selectable: false)
                 button(key: "import-format", skin: ActionButtonSkin(), a11y_label: "Compression") {
                     on click => emit import_edit("format")
-                    text(import_format, selectable: false)
+                    text(import_format, max_lines: 1, selectable: false)
                 }
             }
         } else {
@@ -76,13 +76,13 @@ component FlipbookDopeSheet() {
         row(w: .fill, gap: 8dp, align_y: .center) {
             button(key: "flipbook-mode", skin: ActionButtonSkin(), a11y_label: "Playback mode") {
                 on click => emit flipbook_edit("mode")
-                text(flipbook_mode, selectable: false)
+                text(flipbook_mode, max_lines: 1, selectable: false)
             }
             text(flipbook_duration, w: 1fr, color: $Studio.text.secondary, selectable: false)
         }
         for row_item in flipbook_rows key row_item.id {
             row(key: "flipbook-frame", w: .fill, h: 26dp, pad_x: 8dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: 4dp) {
-                text(row_item.time, w: 72dp, color: $Studio.accent.text, font_family: $Studio.font.mono, font_numeric: .tabular, selectable: false)
+                text(row_item.time, w: 72dp, color: $Studio.accent.text, font_family: $Studio.font.mono, font_numeric: .tabular, max_lines: 1, selectable: false)
                 text(row_item.event == "" ? "—" : row_item.event, w: 1fr, truncate: true, selectable: false)
             }
         }
@@ -128,7 +128,7 @@ component AssetActions() {
                 for entry in asset_commands key entry.id {
                     button(skin: ActionButtonSkin(), disabled: entry.disabled, a11y_label: entry.label) {
                         on click => emit editor_menu_command(entry.id)
-                        text(entry.label, selectable: false)
+                        text(entry.label, max_lines: 1, selectable: false)
                     }
                 }
                 button(key: "asset-rename", skin: ActionButtonSkin(), a11y_label: "Rename asset") {
@@ -150,7 +150,7 @@ component AssetActions() {
                 }
                 button(key: "asset-confirm", skin: ActionButtonSkin(), a11y_label: "Confirm") {
                     on click => emit assets_manage("confirm")
-                    text(asset_operation == "rename" ? "Rename" : "Trash", selectable: false)
+                    text(asset_operation == "rename" ? "Rename" : "Trash", max_lines: 1, selectable: false)
                 }
                 button(key: "asset-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel") {
                     on click => emit assets_manage("cancel")
@@ -168,7 +168,7 @@ component AssetCard(asset: AssetTileItem) {
         pad: 4dp, gap: 3dp, overflow: .clip, bg: $Studio.surface.section,
         border: { width: 1px, color: $Studio.border.subtle }) {
         on click => emit assets_select(asset.id)
-        when .hover { border_color: $Studio.border.strong }
+        when .hover && !.selected { border_color: $Studio.border.strong }
         when .selected {
             border_width: 2px
             border_color: $Studio.accent.primary

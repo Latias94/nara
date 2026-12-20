@@ -111,12 +111,9 @@ struct DeferredSchema {
 /// Live-observed runtime field override captured during Play for `Baseline -> Live` UI diffing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveFieldDelta {
-    pub entity: EntityUuid,
-    pub component: ComponentTypeId,
-    pub path: ComponentFieldPath,
-    pub baseline: ComponentValue,
-    pub live: ComponentValue,
-    sample: nara_editor_core::play::LiveFieldSample,
+    pub(crate) sample: nara_editor_core::play::LiveFieldSample,
+    bytes: usize,
+    keep_conflict: Option<DocumentStamp>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +129,18 @@ pub struct DocumentTab {
     pub id: DocumentId,
     pub title: String,
     pub opened_asset: Option<AssetId>,
+}
+
+impl DocumentTab {
+    pub(crate) fn is_prefab(&self) -> bool {
+        matches!(
+            nara_asset::classify_authoring_filename(&self.title),
+            Some(nara_asset::SuffixClassification::Importer {
+                importer: nara_asset::PREFAB_IMPORTER,
+                ..
+            })
+        )
+    }
 }
 
 enum Background {

@@ -15,7 +15,7 @@ mod target;
 #[cfg(test)]
 mod tests;
 mod timeline;
-pub(crate) use controls::{ControlResult, row_binding};
+pub(crate) use controls::{ControlResult, leaves, row_binding};
 pub(crate) use format::format_compact;
 #[cfg(test)]
 use format::format_field_text;
@@ -80,6 +80,7 @@ struct Draft {
     // A draft remains bound even when its section has no mounted controls.
     binding: Option<(FieldTarget, Option<ColorSeed>)>,
     original_name: Option<String>,
+    rejected: bool,
     stamp: DocumentStamp,
     expected: Vec<Option<ComponentValue>>,
     text: String,

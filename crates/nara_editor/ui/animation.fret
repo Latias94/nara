@@ -2,7 +2,7 @@
 component TransportButton(command: String, caption: String, label: String, active: Bool = false, enabled: Bool = true) {
     button(skin: ToolSkin(active: active), h: 23dp, pad_x: 6dp, disabled: !enabled, a11y_label: label) {
         on click => emit timeline_command(command)
-        text(caption, font_size: $Studio.font.size_sm, selectable: false)
+        text(caption, font_size: $Studio.font.size_sm, max_lines: 1, selectable: false)
     }
 }
 
@@ -21,7 +21,7 @@ export component AnimationPane() {
                 TransportButton(command: "play", caption: timeline_playing ? "Pause" : "Play", label: "Play or pause", active: timeline_playing)
                 TransportButton(command: "next", caption: "›", label: "Step forward")
                 TransportButton(command: "loop", caption: "Loop", label: "Loop preview", active: timeline_loop)
-                text(timeline_clock, font_numeric: .tabular, font_size: $Studio.font.size_sm, selectable: false)
+                text(timeline_clock, font_numeric: .tabular, font_size: $Studio.font.size_sm, max_lines: 1, selectable: false)
                 text(timeline_clip, w: 1fr, truncate: true, font_weight: 600, color: $Studio.accent.text, selectable: false)
                 TransportButton(command: "out", caption: "−", label: "Zoom out")
                 TransportButton(command: "in", caption: "+", label: "Zoom in")
@@ -53,46 +53,7 @@ export component AnimationPane() {
             studio::StudioScrollArea(w: .fill, h: 1fr, orientation: .Both, label: "Animation tracks") {
                 fill viewport {
                     scroll_view(w: 100%, h: 100%, axis: .both, overscroll: .contain, a11y_label: "Animation tracks") {
-                        col(w: .fit, h: .fit, a11y_label: "Dopesheet") {
-                            col(key: "timeline-content", w: timeline_width * 1dp + 238dp, gap: 1dp) {
-                                row(w: .fill, h: 24dp, bg: $Studio.surface.track, align_y: .center) {
-                                    text("Tracks", w: 172dp, pad_x: 8dp, color: $Studio.text.secondary, selectable: false)
-                                    stack(w: 1fr, h: .fill) {
-                                        for mark in timeline_ticks key mark.id {
-                                            frame(w: 1px, h: 8dp, anchor: .bottom_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.strong)
-                                            text(mark.label, anchor: .top_start, offset_x: mark.x * 1dp + 10dp, font_numeric: .tabular,
-                                                font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
-                                        }
-                                        if timeline_head_visible {
-                                            frame(w: 7dp, h: 10dp, anchor: .bottom_start, offset_x: timeline_head * 1dp + 5dp, radius: 2dp, bg: $Studio.accent.primary)
-                                        }
-                                    }
-                                }
-                                for lane in timeline_lanes key lane.id {
-                                    row(w: .fill, h: 28dp, bg: lane.active ? $Studio.accent.subtle : $Studio.surface.section) {
-                                        button(w: 172dp, h: .fill, pad_x: 8dp, align_x: .start, a11y_label: lane.label) {
-                                            on click => emit timeline_command(lane.id)
-                                            text(lane.label, w: 1fr, truncate: true, selectable: false)
-                                        }
-                                        stack(w: 1fr, h: .fill, hit: .opaque, drop_kinds: lane.active && anim_editable ? timeline_drag_kind : null) {
-                                            for mark in timeline_ticks key mark.id {
-                                                frame(w: 1px, h: .fill, anchor: .top_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.subtle, hit: .none)
-                                            }
-                                            if timeline_head_visible {
-                                                frame(w: 1px, h: .fill, anchor: .top_start, offset_x: timeline_head * 1dp + 8dp, bg: $Studio.accent.primary, hit: .none)
-                                            }
-                                            for diamond in lane.diamonds key diamond.id {
-                                                button(key: "timeline-key", draggable: lane.active && anim_editable, drag_kind: timeline_drag_kind, drag_handle: diamond.handle, drag_preview: "self", anchor: .top_start, offset_x: diamond.x * 1dp, w: 16dp, h: 28dp, pad: 0dp,
-                                                    align_x: .center, align_y: .center, a11y_label: diamond.label) {
-                                                    on click => emit timeline_command(diamond.id)
-                                                    text("◆", color: diamond.active ? $Studio.accent.primary : $Studio.text.secondary, selectable: false)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        TimelineCanvas()
                     }
                 }
             }
@@ -112,6 +73,49 @@ export component AnimationPane() {
                 TransportButton(command: "cycle", caption: "Easing", label: "Cycle interpolation", enabled: timeline_cycle)
                 TransportButton(command: "add", caption: "+ Key", label: "Add keyframe", enabled: timeline_add)
                 TransportButton(command: "remove", caption: "Delete", label: "Delete keyframe", enabled: timeline_remove)
+            }
+        }
+    }
+}
+
+component TimelineCanvas() {
+    col(w: .fit, h: .fit, a11y_label: "Dopesheet") {
+        col(key: "timeline-content", w: timeline_width * 1dp + 238dp, gap: 1dp) {
+            row(w: .fill, h: 24dp, bg: $Studio.surface.track, align_y: .center) {
+                text("Tracks", w: 172dp, pad_x: 8dp, color: $Studio.text.secondary, selectable: false)
+                stack(w: 1fr, h: .fill) {
+                    for mark in timeline_ticks key mark.id {
+                        frame(w: 1px, h: 8dp, anchor: .bottom_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.strong)
+                        text(mark.label, anchor: .top_start, offset_x: mark.x * 1dp + 10dp, font_numeric: .tabular,
+                            font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                    }
+                    if timeline_head_visible {
+                        frame(w: 7dp, h: 10dp, anchor: .bottom_start, offset_x: timeline_head * 1dp + 5dp, radius: 2dp, bg: $Studio.accent.primary)
+                    }
+                }
+            }
+            for lane in timeline_lanes key lane.id {
+                row(w: .fill, h: 28dp, bg: lane.active ? $Studio.accent.subtle : $Studio.surface.section) {
+                    button(w: 172dp, h: .fill, pad_x: 8dp, align_x: .start, a11y_label: lane.label) {
+                        on click => emit timeline_command(lane.id)
+                        text(lane.label, w: 1fr, truncate: true, selectable: false)
+                    }
+                    stack(w: 1fr, h: .fill, hit: .opaque, drop_kinds: lane.active && anim_editable ? timeline_drag_kind : null) {
+                        for mark in timeline_ticks key mark.id {
+                            frame(w: 1px, h: .fill, anchor: .top_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.subtle, hit: .none)
+                        }
+                        if timeline_head_visible {
+                            frame(w: 1px, h: .fill, anchor: .top_start, offset_x: timeline_head * 1dp + 8dp, bg: $Studio.accent.primary, hit: .none)
+                        }
+                        for diamond in lane.diamonds key diamond.id {
+                            button(key: "timeline-key", draggable: lane.active && anim_editable, drag_kind: timeline_drag_kind, drag_handle: diamond.handle, drag_preview: "self", anchor: .top_start, offset_x: diamond.x * 1dp, w: 16dp, h: 28dp, pad: 0dp,
+                                align_x: .center, align_y: .center, a11y_label: diamond.label) {
+                                on click => emit timeline_command(diamond.id)
+                                text("◆", color: diamond.active ? $Studio.accent.primary : $Studio.text.secondary, selectable: false)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

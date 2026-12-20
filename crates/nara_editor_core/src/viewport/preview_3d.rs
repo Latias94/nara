@@ -465,6 +465,34 @@ fn entity_visible_in_document(
     resolved
 }
 
+pub(super) fn entities_with_visibility(
+    document: &SceneDocument,
+) -> impl Iterator<Item = (&SceneEntity, bool)> {
+    let by_id: HashMap<EntityUuid, usize> = document
+        .entities
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| (entity.id, index))
+        .collect();
+    let mut visibility_memo = vec![VisibilityMemo::Unvisited; document.entities.len()];
+    let mut visibility_chain = Vec::new();
+
+    document
+        .entities
+        .iter()
+        .enumerate()
+        .map(move |(index, entity)| {
+            let visible = entity_visible_in_document(
+                document,
+                &by_id,
+                &mut visibility_memo,
+                &mut visibility_chain,
+                index,
+            );
+            (entity, visible)
+        })
+}
+
 impl Preview3dParityReport {
     /// Classifies play-only, unknown 3D, and custom components in a [`SceneDocument`]
     /// without recomputing visibility or camera/light parity summaries.
@@ -481,15 +509,6 @@ impl Preview3dParityReport {
         view_mode: Preview3dViewMode,
         quality_tier: RenderQualityTier,
     ) -> Self {
-        let by_id: HashMap<EntityUuid, usize> = document
-            .entities
-            .iter()
-            .enumerate()
-            .map(|(index, entity)| (entity.id, index))
-            .collect();
-        let mut visibility_memo = vec![VisibilityMemo::Unvisited; document.entities.len()];
-        let mut visibility_chain = Vec::new();
-
         let mut authored_light_count = 0usize;
         let mut authored_camera_count = 0usize;
         let mut disabled_or_hidden_cameras = 0usize;
@@ -497,14 +516,7 @@ impl Preview3dParityReport {
         let mut proxies = Vec::new();
         let mut has_model_with_cameras_disabled = false;
 
-        for (index, entity) in document.entities.iter().enumerate() {
-            let visible = entity_visible_in_document(
-                document,
-                &by_id,
-                &mut visibility_memo,
-                &mut visibility_chain,
-                index,
-            );
+        for (entity, visible) in entities_with_visibility(document) {
             let has = |id| has_component(entity, id);
             if visible
                 && [

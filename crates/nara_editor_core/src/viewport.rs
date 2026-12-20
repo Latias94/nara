@@ -8,6 +8,8 @@ mod gizmo;
 mod picking;
 mod preview_3d;
 mod preview_support;
+mod readiness;
+pub use readiness::{SceneIssue, SceneReadinessReport};
 #[cfg(test)]
 mod tests;
 mod tile_brush;

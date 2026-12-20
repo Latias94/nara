@@ -68,6 +68,7 @@ impl InspectorPanel {
             let draft = self.pending_drafts.entry(key).or_insert_with(|| Draft {
                 stamp,
                 binding: bound.map(|field| (field.target.clone(), field.color_seed)),
+                rejected: false,
                 original_name: bound.is_none().then(|| original.clone()),
                 expected: bound.map_or_else(Vec::new, |field| field.expected.clone()),
                 text: String::new(),
@@ -84,7 +85,10 @@ impl InspectorPanel {
             {
                 draft.stamp = stamp;
             }
-            text.clone_into(&mut draft.text);
+            if draft.text != text {
+                draft.rejected = false;
+                text.clone_into(&mut draft.text);
+            }
         } else {
             self.pending_drafts.remove(&key);
         }
@@ -132,6 +136,10 @@ impl InspectorPanel {
                 Ok(Some(command)) => commands.push(command),
                 Ok(None) => {}
                 Err(error) => {
+                    if let Some(draft) = self.pending_drafts.get_mut(key) {
+                        draft.rejected = true;
+                    }
+                    self.sync(store, ws, self.last_floating, true);
                     set_str(store, "nara.inspector.notice", error);
                     return false;
                 }
@@ -185,6 +193,41 @@ impl InspectorPanel {
 mod tests {
     use super::*;
     use nara_core::Vec2;
+
+    #[test]
+    fn field_feedback_tracks_invalid_drafts_and_corrections() {
+        let (_project, mut ws) = crate::workspace::fixture();
+        let mut panel = InspectorPanel::default();
+        let mut store = DataStore::new();
+        InspectorPanel::seed(&mut store);
+        ws.create(Vec2::ONE, None, None).unwrap();
+        panel.sync(&mut store, &ws, false, true);
+        let row = "nara.Transform2d::rotation";
+        let field = panel.fields[row].clone();
+        let state = |store: &DataStore| {
+            let rows = store
+                .get(store.find_path("nara.inspector.rows").unwrap())
+                .unwrap();
+            rows.as_list()
+                .unwrap()
+                .iter()
+                .filter_map(UiValue::as_object)
+                .find(|item| item["id"].as_str() == Some(row))
+                .unwrap()["field_state"]
+                .clone()
+        };
+        panel.record_text(&mut store, Some(&field), Some("invalid"));
+        panel.sync(&mut store, &ws, false, true);
+        assert_eq!(state(&store).as_str(), Some("Pending"));
+        assert!(!panel.submit_field(&mut store, &mut ws, row));
+        assert_eq!(state(&store).as_str(), Some("Rejected"));
+        panel.record_text(&mut store, Some(&field), Some("1.5"));
+        panel.sync(&mut store, &ws, false, true);
+        assert_eq!(state(&store).as_str(), Some("Pending"));
+        assert!(panel.submit_field(&mut store, &mut ws, row));
+        panel.sync(&mut store, &ws, false, true);
+        assert_eq!(state(&store).as_str(), Some("Authored"));
+    }
 
     #[test]
     fn only_fresh_input_resumes_an_unchanged_name() {

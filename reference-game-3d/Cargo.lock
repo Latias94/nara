@@ -994,9 +994,9 @@ dependencies = [
 
 [[package]]
 name = "dopesheet"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8f7821fd0bbb8d831a9be957326560d46910bc2ffcd9b9f49dbd77d7ceb1e14"
+checksum = "b2de22909692d8bde37d40ab7fbc5cc00c739cb663e35a12dfe56205a8ebd1cf"
 dependencies = [
  "dopesheet-core",
  "libm",
@@ -1004,9 +1004,9 @@ dependencies = [
 
 [[package]]
 name = "dopesheet-core"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5145d58da7d2c2ba02f0cae27cfcb628b883d541b7080a7728279821687beac"
+checksum = "d8cb9a1e5cc3703f63a83f63d48e4fb09306a81033771445a44de75bae71bd79"
 dependencies = [
  "libm",
 ]
@@ -1295,7 +1295,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "fret-base"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-core",
  "fret-data",
@@ -1310,7 +1310,7 @@ dependencies = [
 [[package]]
 name = "fret-canvas"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-core",
  "fret-render",
@@ -1319,7 +1319,7 @@ dependencies = [
 [[package]]
 name = "fret-compiler"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-loader",
  "fret-syntax",
@@ -1331,7 +1331,7 @@ dependencies = [
 [[package]]
 name = "fret-core"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "bitflags 2.13.2",
  "fret-render",
@@ -1352,7 +1352,7 @@ dependencies = [
 [[package]]
 name = "fret-data"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-compiler",
  "fret-core",
@@ -1372,7 +1372,7 @@ dependencies = [
 [[package]]
 name = "fret-devtools"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "fret-base",
  "fret-canvas",
@@ -1386,12 +1386,12 @@ dependencies = [
 [[package]]
 name = "fret-loader"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 
 [[package]]
 name = "fret-render"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "bytemuck",
  "serde",
@@ -1403,12 +1403,12 @@ dependencies = [
 [[package]]
 name = "fret-syntax"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 
 [[package]]
 name = "fret-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=7dce43bf6f4e189e4e68f3863ffb33e81c7bd204#7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -4931,9 +4931,9 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
 dependencies = [
  "serde",
  "slotmap",

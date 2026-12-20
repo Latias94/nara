@@ -6,14 +6,7 @@ export component ScenePane() {
             if len(editor_tabs) > 1 || prefab_stage_active {
                 row(skin: SubBarSkin) {
                     scroll_view(w: 1fr, h: 26dp, axis: .x, overscroll: .contain, focusable: false) {
-                        row(w: .fit, align_y: .center, gap: 4dp, h: .fill) {
-                            for tab in editor_tabs key tab.id {
-                                button(skin: TabChipSkin(active: tab.active), a11y_label: tab.title) {
-                                    on click => emit editor_switch_tab(tab.id)
-                                    text(tab.dirty ? f"{tab.title} •" : tab.title, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
-                                }
-                            }
-                        }
+                        DocumentTabs()
                     }
                 }
             }
@@ -34,6 +27,14 @@ export component ScenePane() {
                 }
             }
             ViewportToolbar()
+            if len(scene_fixes) > 0 {
+                row(key: "scene-readiness", skin: SubBarSkin, a11y_label: "Scene setup before Play") {
+                    text("Before Play", font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                    scroll_view(w: 1fr, h: .fill, axis: .x, overscroll: .contain, a11y_label: "Suggested scene edits") {
+                        SceneFixActions()
+                    }
+                }
+            }
             if scene_mode == "3D" && scene_game_camera {
                 row(key: "game-camera-parity-strip", skin: SubBarSkin, gap: 6dp, align_y: .center) {
                     text("Game Camera", font_weight: 600, font_size: $Studio.font.size_sm, color: $Studio.accent.text, selectable: false)
@@ -46,7 +47,7 @@ export component ScenePane() {
                         on click => emit editor_toolbar_command(106u64)
                         text("−", selectable: false)
                     }
-                    text(f"Tile {tile_index}", font_numeric: .tabular, font_size: $Studio.font.size_sm, selectable: false)
+                    text(f"Tile {tile_index}", font_numeric: .tabular, font_size: $Studio.font.size_sm, max_lines: 1, selectable: false)
                     button(key: "tile-next", skin: TabChipSkin(), a11y_label: "Next tile") {
                         on click => emit editor_toolbar_command(107u64)
                         text("+", selectable: false)
@@ -85,5 +86,27 @@ export component ScenePane() {
             }
         }
 
+    }
+}
+
+component DocumentTabs() {
+    row(w: .fit, align_y: .center, gap: 4dp, h: .fill) {
+        for tab in editor_tabs key tab.id {
+            button(skin: TabChipSkin(active: tab.active), a11y_label: tab.title) {
+                on click => emit editor_switch_tab(tab.id)
+                text(tab.dirty ? f"{tab.title} •" : tab.title, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
+            }
+        }
+    }
+}
+
+component SceneFixActions() {
+    row(w: .fit, h: .fill, align_y: .center, gap: $Studio.space.sm) {
+        for fix in scene_fixes key fix.key_name {
+            button(key: "scene-fix", skin: ActionButtonSkin(), a11y_label: fix.reason) {
+                on click => emit scene_fix(fix.key_name)
+                text(fix.label, max_lines: 1, selectable: false)
+            }
+        }
     }
 }

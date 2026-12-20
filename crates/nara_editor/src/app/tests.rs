@@ -83,6 +83,7 @@ struct Workbench {
     overlay: HostedSurface,
     status: HostedSurface,
     inspector: HostedSurface,
+    inspector_width: f32,
     hierarchy: HostedSurface,
     text: TextLayoutCache,
 }
@@ -115,6 +116,7 @@ impl Workbench {
             overlay: surfaces.overlay,
             status: surfaces.status_bar,
             inspector: surfaces.inspector,
+            inspector_width: 440.,
             hierarchy: surfaces.hierarchy,
             text,
         };
@@ -127,6 +129,7 @@ impl Workbench {
     }
 
     fn frame(&mut self) {
+        self.app.settle_popup_focus();
         self.app.sync_chrome(STATUS_BAR, &mut self.status.store);
         self.app.sync_scene_pane(&mut self.scene.store);
         self.app.sync_overlay(&mut self.overlay.store);
@@ -263,9 +266,25 @@ fn dispatch_pane(
     input: SurfaceFrameInput,
     event: InputEvent,
 ) -> InputResponse {
+    dispatch_with_commands(app, surface, text, id, input, event).0
+}
+
+fn dispatch_with_commands(
+    app: &mut EditorApp,
+    surface: &mut HostedSurface,
+    text: &mut TextLayoutCache,
+    id: SurfaceId,
+    input: SurfaceFrameInput,
+    event: InputEvent,
+) -> (InputResponse, Vec<HostCommand>) {
     surface
         .prepare_input_layout(id, &event, input, text, app)
         .unwrap();
+    if app.intercept_input(id, surface, &event) {
+        let mut response = InputResponse::default();
+        response.consumed = true;
+        return (response, Vec::new());
+    }
     let mut response = surface.controls.dispatch_for_pointer(
         &mut surface.tree,
         &mut surface.store,
@@ -274,7 +293,7 @@ fn dispatch_pane(
         Default::default(),
         (None, None),
     );
-    surface.settle_input_with_app(
+    let commands = surface.settle_input_with_app(
         app,
         &mut ClipboardService::default(),
         (HostWindowId::PRIMARY, id),
@@ -282,7 +301,7 @@ fn dispatch_pane(
         &mut response,
         text,
     );
-    response
+    (response, commands)
 }
 
 fn click_pane(
@@ -462,6 +481,16 @@ fn mounted_outliner_and_inspector_route_pointer_actions() {
         app.inspector_panel
             .sync(&mut panes.inspector.store, ws, false, true);
         let before = ws.session().stamp();
+        click_pane(
+            &mut app,
+            &mut panes.inspector,
+            &mut text,
+            INSPECTOR,
+            "inspector-check",
+            PointerButton::Primary,
+        );
+        assert!(!app.context_open);
+        assert_eq!(app.workspace.as_ref().unwrap().session().stamp(), before);
         click_pane(
             &mut app,
             &mut panes.inspector,
@@ -1241,7 +1270,7 @@ impl Workbench {
     fn inspector_input(&self) -> SurfaceFrameInput {
         SurfaceFrameInput::new(
             self.inspector.root,
-            ViewportMetrics::new([440., 960.]),
+            ViewportMetrics::new([self.inspector_width, 960.]),
             1.,
             0.,
         )
@@ -1379,6 +1408,8 @@ impl Workbench {
         let key = state(&self.inspector, node).expect("scrub started");
         if let Some(other) = sibling {
             let mut next = self.point(other);
+            // Maintain a horizontal delta while sweeping vertically across stacked axes.
+            next[0] += dx;
             next[1] += 2.;
             self.send(InputEvent::PointerMove {
                 id,
@@ -1482,8 +1513,11 @@ fn mounted_vec3_cross_axis_scrub_is_one_transaction() {
     with_workbench_stack(|| {
         let project = copy_vault_project();
         let mut ui = Workbench::new(project.path());
+        // Studio stacks axes on narrow inspectors. A vertical sweep joins the second axis.
+        ui.inspector_width = 216.;
         let id = ui.inspect("Maintenance station");
         let field = "nara.Transform3d::translation";
+        assert!(ui.point(ui.control(field, "x"))[1] < ui.point(ui.control(field, "y"))[1]);
         let before = ui.document().clone();
         ui.scrub(ui.control(field, "x"), 10., Some(ui.control(field, "y")));
         let translation = |doc: &nara_scene::authoring::SceneDocument| {
@@ -1498,6 +1532,19 @@ fn mounted_vec3_cross_axis_scrub_is_one_transaction() {
         };
         let delta = translation(ui.document()) - translation(&before);
         assert!(delta.x > 0. && delta.y > 0. && delta.z == 0., "{delta:?}");
+        ui.round_trip(&before);
+
+        // Crossing a horizontal neighbor must not start another edit.
+        ui.inspector_width = 440.;
+        ui.inspector_frame();
+        let before = ui.document().clone();
+        let x = ui.control(field, "x");
+        let y = ui.control(field, "y");
+        let dx = ui.point(y)[0] - ui.point(x)[0];
+        assert!(dx > 0.);
+        ui.scrub(x, dx, None);
+        let delta = translation(ui.document()) - translation(&before);
+        assert!(delta.x > 0. && delta.y == 0. && delta.z == 0., "{delta:?}");
         ui.round_trip(&before);
     })
     .unwrap();

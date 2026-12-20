@@ -241,6 +241,9 @@ impl EditorApp {
                 self.services.cancel_pending();
                 self.services.menu().retire_surfaces();
                 self.native_menu = Default::default();
+                self.readiness = None;
+                self.context_open = false;
+                self.blurred_pane = None;
                 self.pending_dialog = None;
                 drop(self.workspace.take());
                 ws.bind_control();

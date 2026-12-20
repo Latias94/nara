@@ -194,3 +194,21 @@ pub fn find_key(surface: &HostedSurface, key: &str) -> anyhow::Result<fret_core:
     }
     anyhow::bail!("Editor blueprint is missing node key '{key}'")
 }
+
+#[test]
+fn editor_package_has_no_static_diagnostics() {
+    with_workbench_stack(|| {
+        let module = compile_editor_blueprint()
+            .unwrap()
+            .compile(CONTROL_TAGS)
+            .unwrap();
+        let report = module.analyze();
+        assert!(report.analysis_available);
+        assert!(report.errors.is_empty(), "{:#?}", report.errors);
+        for warning in &report.warnings {
+            eprintln!("{warning}");
+        }
+        assert!(report.warnings.is_empty());
+    })
+    .unwrap();
+}

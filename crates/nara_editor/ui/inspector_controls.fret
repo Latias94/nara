@@ -17,7 +17,7 @@ component FieldDecoration(detail: InspectorDecoration) {
             }
         }
         if detail.kind == "badge" {
-            text(detail.text, pad_x: 5dp, radius: 4dp, bg: $Studio.surface.track, color: $Studio.accent.text, font_size: $Studio.font.size_sm, selectable: false)
+            text(detail.text, pad_x: 5dp, radius: 4dp, bg: $Studio.surface.track, color: $Studio.accent.text, font_size: $Studio.font.size_sm, max_lines: 1, selectable: false)
         } else {
             text(detail.text, font_size: $Studio.font.size_sm, font_numeric: .tabular, truncate: true, selectable: false)
         }
@@ -28,11 +28,11 @@ component EnumSelect(label: String, options: List<String>, inout choice: String?
     col(w: 1fr, value <=>? choice, disabled: locked, a11y_label: label, close_on_select: true) {
         row(key: "inspector-enum", skin: SmallInputSkin, align_y: .center, placeholder: "Mixed", disabled: locked, a11y_label: label) as part trigger {
             text("Mixed", w: 1fr, truncate: true, selectable: false) as part value_label
-            Icon(glyph: $Icons.chevron_down, size: 12dp, color: $Studio.text.secondary, a11y: .decorative)
+            Icon(glyph: $Icons.chevron_down, size: 12dp, color: null, a11y: .decorative)
         }
         col(w: min(220dp, 100vw), skin: ModalCardSkin, pad: 4dp, gap: 0dp) as part content {
             scroll_view(w: .fill, h: clamp(0dp, .fit, 240dp), axis: .y, overscroll: .contain) {
-                col(w: .fill) {
+                col(w: .fill, h: .fit) {
                     for option in options key option {
                         row(key: "enum-option", skin: ListRowSkin(selected: is_provided(choice) && choice == option), item_key: option, a11y_label: option, hit: .opaque) as part option {
                             text(option, w: 1fr, truncate: true, selectable: false) as part option_label
@@ -83,7 +83,7 @@ component ColorEditor(
         row(key: "inspector-swatch", w: 1fr, skin: TabChipSkin(), gap: 6dp, disabled: locked, a11y_label: label) as part trigger {
             frame(w: 24dp, h: 14dp, radius: 2dp, bg: view.linear ?? #0000, border: { width: 1px, color: $Studio.border.strong })
             text(mixed ? "Mixed" : view.hex, w: 1fr, font_family: $Studio.font.mono, font_numeric: .tabular, truncate: true, selectable: false)
-            Icon(glyph: $Icons.chevron_down, size: 12dp, color: $Studio.text.secondary, a11y: .decorative)
+            Icon(glyph: $Icons.chevron_down, size: 12dp, color: null, a11y: .decorative)
         }
         col(skin: ModalCardSkin, w: min(360dp, 100vw), radius: 6dp, pad: 12dp, gap: 8dp) as part content {
             text(label, font_weight: 600, selectable: false)
@@ -130,15 +130,19 @@ component AddComponentPopover() wraps headless::Popover {
         col(w: min(320dp, 100vw), skin: ModalCardSkin, pad: 6dp, gap: 4dp) as part content {
             text_input(key: "component-search", skin: SmallInputSkin, w: .fill, value <=> inspector_search using .change, placeholder: "Find a component…", a11y_label: "Search components")
             scroll_view(w: .fill, h: clamp(0dp, .fit, 240dp), axis: .y, overscroll: .contain) {
-                col(w: .fill) {
-                    if len(inspector_add_options) == 0 { text("No matching components", color: $Studio.text.muted, selectable: false) }
-                    for option in inspector_add_options key option.id {
-                        row(key: "component-option", skin: ListRowSkin(), a11y_label: f"Add {option.label}") {
-                            on click => emit inspector_add_component(option.id)
-                            text(option.label, truncate: true, selectable: false)
-                        }
-                    }
-                }
+                ComponentOptions()
+            }
+        }
+    }
+}
+
+component ComponentOptions() {
+    col(w: .fill, h: .fit) {
+        if len(inspector_add_options) == 0 { text("No matching components", color: $Studio.text.muted, selectable: false) }
+        for option in inspector_add_options key option.id {
+            row(key: "component-option", skin: ListRowSkin(), a11y_label: f"Add {option.label}") {
+                on click => emit inspector_add_component(option.id)
+                text(option.label, truncate: true, selectable: false)
             }
         }
     }
