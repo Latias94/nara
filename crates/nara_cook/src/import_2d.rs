@@ -5,8 +5,11 @@
 //! delivery roots. Aseprite publishes a sprite animation and a named `atlas`
 //! product (NUIA). A map publishes its tileset and a named `tilemap` scene (NSCN).
 //! Use `AssetProductRef::named` with the source UUID to select either auxiliary product.
-//! The scene contains tile layers from one embedded atlas. Object groups, entities
-//! and nonvisual IntGrid data remain available from the standalone parsers.
+//! Map scenes derive entity identities from stable Tiled layer/object IDs and LDtk
+//! layer/entity `iid`s, apply Y-up layer offsets and visibility policies, and optionally
+//! lower configured spawns, triggers, blockers, and LDtk IntGrid collision spans via
+//! [`MapImportSemanticConfig`]. Default `.meta` `settings: ()` keeps visual-only output
+//! while reporting unmapped gameplay items.
 //!
 //! Inputs are limited to 8 MiB and 524,288 JSON values. Each grid admits at most
 //! 262,144 cells and dimensions up to 16,384. No allocation is sized from declared
@@ -28,11 +31,15 @@ mod aseprite;
 #[cfg(feature = "2d")]
 pub(crate) mod cook;
 mod ldtk;
+mod semantic;
 #[cfg(feature = "2d")]
 mod tile_scene;
 mod tiled;
 pub use aseprite::*;
 pub use ldtk::*;
+pub use semantic::*;
+#[cfg(feature = "2d")]
+pub use tile_scene::{LoweredMapScene, lower_ldtk_scene, lower_tiled_scene};
 pub use tiled::*;
 
 pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
@@ -48,6 +55,48 @@ pub enum Import2dError {
     Json(#[from] serde_json::Error),
     #[error("invalid 2D data: {0}")]
     Invalid(&'static str),
+    #[error("invalid {format} layer id on '{layer}': {reason}")]
+    InvalidLayerId {
+        format: &'static str,
+        layer: String,
+        reason: &'static str,
+    },
+    #[error("missing stable {format} layer id on '{layer}'")]
+    MissingLayerId {
+        format: &'static str,
+        layer: String,
+    },
+    #[error("duplicate {format} layer id '{id}' on '{layer}'")]
+    DuplicateLayerId {
+        format: &'static str,
+        id: String,
+        layer: String,
+    },
+    #[error("invalid {format} object id in layer '{layer}': {reason}")]
+    InvalidObjectId {
+        format: &'static str,
+        layer: String,
+        reason: &'static str,
+    },
+    #[error("missing stable {format} object id for '{item}' in layer '{layer}'")]
+    MissingObjectId {
+        format: &'static str,
+        layer: String,
+        item: String,
+    },
+    #[error("duplicate {format} object id '{id}' in layer '{layer}'")]
+    DuplicateObjectId {
+        format: &'static str,
+        id: String,
+        layer: String,
+    },
+    #[error(
+        "strict map import rejected {} unmapped semantic item(s): {report}",
+        report.unmapped.len()
+    )]
+    UnmappedSemantics {
+        report: Box<MapImportSemanticReport>,
+    },
     #[error(transparent)]
     Animation(#[from] ClipError),
 }
