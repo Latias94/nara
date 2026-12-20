@@ -1,9 +1,10 @@
 use nara_ecs::{DetectChanges, bevy_ecs::change_detection::Tick};
-use std::sync::Arc;
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU64,
     ops::Range,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use crate::shader::builtin::TERRAIN_3D;
@@ -13,11 +14,11 @@ use nara_core::{Aabb3d, Diagnostic, DiagnosticSeverity, Mat3, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{
     FeatureHook, FeatureTextureRead, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dView, ViewBlackboard,
+    RenderFeature3dShadowCasterView, RenderFeature3dView, ShadowStability, ViewBlackboard,
     WorldAccumulationFieldMetadata, WorldFieldShared,
 };
 use nara_render_core::{
-    ExtractedView, RenderFramePacket,
+    ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
     gpu::{GpuAllocationId, SubmissionFieldTexture, WgpuRenderError, bind_group},
 };
 use nara_render_data::{RenderLayers, TerrainMaterialSet3d, TerrainMaterialSplat3d};
@@ -25,11 +26,12 @@ use nara_render_data::{RenderLayers, TerrainMaterialSet3d, TerrainMaterialSplat3
 use crate::{
     clipmap::{MAX_RINGS, RingIndices, effective_ring_count, ring_resolution, ring_transforms},
     gpu::{
-        ComponentQuery, PipelineKey, SurfaceExtraction, SurfaceFrustum, SurfacePipeline,
-        ViewUniform, WorldLighting, buffer_layout, finite, immutable_buffer, padded_mat3, rgb,
-        sampler_entry, shadow_view, texture_entry, texture_layout, uniform_entry,
+        PipelineKey, SurfaceExtraction, SurfaceFrustum, SurfacePipeline, ViewUniform,
+        WorldLighting, buffer_layout, finite, immutable_buffer, padded_mat3, rgb, sampler_entry,
+        shadow_view, texture_entry, texture_layout, uniform_entry,
     },
     heightfield::SharedHeightfieldBuffers,
+    surface_accumulation::SnowRevision,
 };
 
 use super::{
@@ -43,7 +45,7 @@ mod prepare;
 mod resources;
 mod uniforms;
 
-use clipmap::{terrain_bounds, visible_tiles};
+use clipmap::{TileCache, terrain_bounds, visible_tiles};
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod gpu_tests;
@@ -139,13 +141,27 @@ struct PendingDraw {
     textures: [wgpu::TextureView; 3],
 }
 
+struct TerrainSnapshot {
+    tick: Option<Tick>,
+    terrain: Arc<Terrain3d>,
+    snow_material: OnceLock<Option<u64>>,
+}
+
+#[derive(Default)]
+struct TerrainView {
+    world_origin: [f64; 3],
+    snow: Option<SnowRevision>,
+    untracked_snow: bool,
+    tiles: TileCache,
+}
+
 /// Draws terrain into the opaque color and reverse-Z depth before translucency.
 #[derive(Default)]
 pub struct TerrainFeature3d {
     extraction: SurfaceExtraction<Terrain3d, Arc<Terrain3d>>,
-    accumulation_query: ComponentQuery<SurfaceAccumulation3d>,
-    accumulation_active: bool,
-    snapshots: HashMap<Entity, (Option<Tick>, Arc<Terrain3d>)>,
+    // Metadata publication and cascade planning both take &self.
+    views: Mutex<HashMap<RenderViewId, TerrainView>>,
+    snapshots: HashMap<Entity, TerrainSnapshot>,
     snapshot_world: Option<WorldId>,
     warned_splats: HashSet<Entity>,
     textures: Vec<TerrainTextures>,
@@ -201,18 +217,20 @@ impl TerrainFeature3d {
     }
 
     fn capture_terrain(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.clear_views();
         self.retain_snapshots(world);
         self.extraction.capture_with(world, frames, |entity, source| {
             // Direct World edits can share an open tick. Only compare settings while
             // sealing that snapshot. Scheduled frames reuse it by revision alone.
             let changed = source.last_changed();
             let revision = (changed != world.read_change_tick()).then_some(changed);
-            if let Some((tick, terrain)) = self.snapshots.get_mut(&entity)
-                && Arc::ptr_eq(&terrain.heightfield, &source.heightfield)
-                && (*tick == Some(changed) || (tick.is_none() && terrain.settings == source.settings))
+            if let Some(snapshot) = self.snapshots.get_mut(&entity)
+                && Arc::ptr_eq(&snapshot.terrain.heightfield, &source.heightfield)
+                && (snapshot.tick == Some(changed)
+                    || (snapshot.tick.is_none() && snapshot.terrain.settings == source.settings))
             {
-                *tick = revision;
-                return Arc::clone(terrain);
+                snapshot.tick = revision;
+                return Arc::clone(&snapshot.terrain);
             }
             let mut terrain = (*source).clone();
             let layer_count = terrain.material_layers().len();
@@ -241,14 +259,41 @@ impl TerrainFeature3d {
                 }
             }
             let terrain = Arc::new(terrain);
-            self.snapshots.insert(entity, (revision, Arc::clone(&terrain)));
+            self.snapshots.insert(entity, TerrainSnapshot {
+                tick: revision,
+                terrain: Arc::clone(&terrain),
+                snow_material: OnceLock::new(),
+            });
             terrain
         });
+    }
+
+    fn clear_views(&mut self) {
+        self.views
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 }
 
 impl RenderFeature3d for TerrainFeature3d {
+    fn begin_frame_extraction(&mut self, _: &World, _: &[&RenderFramePacket], _: bool) {
+        self.clear_views();
+    }
+
+    fn finish_target(&mut self, frame: &RenderFramePacket, _: bool) {
+        let views = self.views.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for view in frame.views() {
+            views.remove(&view.id);
+        }
+    }
+
+    fn retire_targets(&mut self, _: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
+        self.clear_views();
+    }
+
     fn finish_frame_extraction(&mut self, _submitted: bool) {
+        self.clear_views();
         self.lighting = None;
         if let Some(gpu) = &mut self.gpu {
             gpu.lighting.finish_frame();
@@ -306,12 +351,20 @@ impl RenderFeature3d for TerrainFeature3d {
     fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.clear_draws();
         self.clear_local_shadows();
-        self.accumulation_active = self
-            .accumulation_query
-            .first_enabled(world, |settings| {
-                settings.enabled && settings.cascade_extents_m[0] > 0.0
-            })
-            .is_some();
+        let views = self.views.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for frame in frames {
+            for view in frame.views() {
+                if self.extraction.view_layers.contains_key(&view.id) {
+                    views.insert(
+                        view.id,
+                        TerrainView {
+                            world_origin: frame.world_origin_offset(),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
         self.submission = frames
             .first()
             .and_then(|frame| frame.presentation_stamp().submission_id);
@@ -344,6 +397,20 @@ impl RenderFeature3d for TerrainFeature3d {
             });
         }
         self.heightfield_buffers.prune();
+    }
+
+    fn publish_view_metadata(
+        &self,
+        view: &ExtractedView,
+        metadata: &mut nara_render_3d::ViewMetadata,
+    ) {
+        let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = views.get_mut(&view.id) {
+            state.snow = metadata.get::<SnowRevision>().cloned();
+            // A custom field producer may supply coverage without a revision.
+            state.untracked_snow =
+                state.snow.is_none() && metadata.get::<WorldAccumulationFieldMetadata>().is_some();
+        }
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -391,94 +458,13 @@ impl RenderFeature3d for TerrainFeature3d {
         self.draw_surface(pass)
     }
 
-    fn shadow_stability(
-        &self,
-        cascade: &RenderFeature3dShadowCasterView<'_>,
-    ) -> nara_render_3d::ShadowStability {
-        let Some(mask) = self.extraction.view_layers.get(&cascade.camera.view.id) else {
-            return nara_render_3d::ShadowStability::Inactive;
-        };
+    fn shadow_stability(&self, cascade: &RenderFeature3dShadowCasterView<'_>) -> ShadowStability {
         let view = shadow_view(cascade);
-        let frustum =
-            SurfaceFrustum::relative(view.raster_relative_world_to_clip, view.raster_origin());
-        let mut union: Option<Aabb3d> = None;
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let mix = |hash: &mut u64, bytes: &[u8]| {
-            for &byte in bytes {
-                *hash ^= u64::from(byte);
-                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        let mut any = false;
-        for surface in &self.extraction.surfaces {
-            if !mask.sees(surface.entity, surface.component.settings.render_layers) {
-                continue;
-            }
-            let local_eye = surface.local_eye(view.raster_origin());
-            if !local_eye.into_iter().all(f64::is_finite) {
-                continue;
-            }
-            let Some(tiles) = visible_tiles(surface, local_eye, frustum.as_ref()) else {
-                continue;
-            };
-            any = true;
-            if self.accumulation_active {
-                return nara_render_3d::ShadowStability::Dynamic;
-            }
-            let Some(bounds) = terrain_bounds(surface)
-                .and_then(|bounds| bounds.transformed(surface.world_from_local))
-            else {
-                return nara_render_3d::ShadowStability::Dynamic;
-            };
-            union = Some(match union {
-                Some(current) => Aabb3d::new(
-                    current.min().min(bounds.min()),
-                    current.max().max(bounds.max()),
-                )
-                .unwrap_or(current),
-                None => bounds,
-            });
-            let terrain = &surface.component;
-            let field = &terrain.heightfield;
-            mix(&mut hash, &surface.entity.to_bits().to_le_bytes());
-            for value in Mat4::from(surface.world_from_local).to_cols_array() {
-                mix(&mut hash, &value.to_bits().to_le_bytes());
-            }
-            mix(&mut hash, &(Arc::as_ptr(field) as usize).to_le_bytes());
-            mix(&mut hash, &(field.columns() as u64).to_le_bytes());
-            mix(&mut hash, &(field.rows() as u64).to_le_bytes());
-            mix(&mut hash, &field.size().x.to_bits().to_le_bytes());
-            mix(&mut hash, &field.size().y.to_bits().to_le_bytes());
-            mix(&mut hash, &field.height_scale().to_bits().to_le_bytes());
-            mix(
-                &mut hash,
-                &ring_resolution(terrain.settings.ring_grid_resolution).to_le_bytes(),
-            );
-            mix(
-                &mut hash,
-                &finite(terrain.settings.skirt_depth, 1.0)
-                    .max(0.0)
-                    .to_bits()
-                    .to_le_bytes(),
-            );
-            mix(&mut hash, &(tiles.count as u64).to_le_bytes());
-            for ring in &tiles.transforms[..tiles.count] {
-                for value in ring {
-                    mix(&mut hash, &value.to_bits().to_le_bytes());
-                }
-            }
-            mix(&mut hash, &tiles.quadrants[..tiles.count]);
-        }
-        if !any {
-            return nara_render_3d::ShadowStability::Inactive;
-        }
-        match union {
-            Some(bounds) => nara_render_3d::ShadowStability::Stable {
-                revision: hash,
-                bounds,
-            },
-            None => nara_render_3d::ShadowStability::Dynamic,
-        }
+        self.cascade_stability(
+            view.view.id,
+            view.raster_origin(),
+            view.raster_relative_world_to_clip,
+        )
     }
 
     fn prepare_shadow_cascade(
@@ -560,6 +546,117 @@ impl RenderFeature3d for TerrainFeature3d {
     }
 }
 
+impl TerrainSnapshot {
+    // terrain.wesl::displaced_height uses palette weights but no color textures.
+    // Hash the packed splat at most once per immutable snapshot, only under snow.
+    fn snow_material(&self) -> Option<u64> {
+        *self.snow_material.get_or_init(|| {
+            let terrain = &self.terrain;
+            let settings = &terrain.settings;
+            let mut hash = DefaultHasher::new();
+            let layers = terrain.material_layers();
+            // An empty palette uses the default layer, which receives snow.
+            if !layers.is_empty()
+                && layers
+                    .iter()
+                    .all(|layer| finite(layer.snow_receptivity, 1.0) <= 0.0)
+            {
+                return None;
+            }
+            layers.len().hash(&mut hash);
+            for layer in layers {
+                layer.snow_receptivity.to_bits().hash(&mut hash);
+                if settings.height_blend_sharpness > 0.0 {
+                    layer.height_blend_bias.to_bits().hash(&mut hash);
+                }
+            }
+            settings.height_blend_sharpness.to_bits().hash(&mut hash);
+            settings.slope_layer.hash(&mut hash);
+            if settings.slope_layer.is_some() {
+                settings.slope_start.to_bits().hash(&mut hash);
+                settings.slope_end.to_bits().hash(&mut hash);
+            }
+            if let Some(splat) = &settings.material_splat {
+                splat.columns.hash(&mut hash);
+                splat.rows.hash(&mut hash);
+                splat.texels.0.hash(&mut hash);
+            } else {
+                terrain.heightfield.generation().hash(&mut hash);
+            }
+            Some(hash.finish())
+        })
+    }
+}
+
+impl TerrainFeature3d {
+    fn cascade_stability(&self, id: RenderViewId, origin: Vec3, clip: Mat4) -> ShadowStability {
+        let Some(mask) = self.extraction.view_layers.get(&id) else {
+            return ShadowStability::Inactive;
+        };
+        let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        let view = views.entry(id).or_default();
+        let visible = view
+            .tiles
+            .get(&self.extraction.surfaces, mask, origin, clip);
+        let snow = view.snow.as_ref().map_or(0, SnowRevision::get);
+        let mut union: Option<Aabb3d> = None;
+        let mut hash = DefaultHasher::new();
+        for (index, tiles) in visible {
+            let surface = &self.extraction.surfaces[*index];
+            let Some(bounds) = terrain_bounds(surface)
+                .and_then(|bounds| bounds.transformed(surface.world_from_local))
+            else {
+                return ShadowStability::Dynamic;
+            };
+            union = Some(match union {
+                Some(current) => Aabb3d::new(
+                    current.min().min(bounds.min()),
+                    current.max().max(bounds.max()),
+                )
+                .unwrap_or(current),
+                None => bounds,
+            });
+            let terrain = &surface.component;
+            surface.entity.hash(&mut hash);
+            surface
+                .world_from_local
+                .to_cols_array()
+                .map(f32::to_bits)
+                .hash(&mut hash);
+            terrain.heightfield.id().hash(&mut hash);
+            ring_resolution(terrain.settings.ring_grid_resolution).hash(&mut hash);
+            finite(terrain.settings.skirt_depth, 1.0)
+                .max(0.0)
+                .to_bits()
+                .hash(&mut hash);
+            tiles.quadrants[..tiles.count].hash(&mut hash);
+            for ring in &tiles.transforms[..tiles.count] {
+                ring.map(f32::to_bits).hash(&mut hash);
+            }
+            let scale = finite(self.overrides[*index].snow_scale, 1.0).clamp(0.0, 16.0);
+            if (snow != 0 || view.untracked_snow)
+                && scale > 0.0
+                && let Some(material) = self.snapshots[&surface.entity].snow_material()
+            {
+                if view.untracked_snow {
+                    return ShadowStability::Dynamic;
+                }
+                snow.hash(&mut hash);
+                scale.to_bits().hash(&mut hash);
+                view.world_origin.map(f64::to_bits).hash(&mut hash);
+                material.hash(&mut hash);
+            }
+        }
+        match union {
+            Some(bounds) => ShadowStability::Stable {
+                revision: hash.finish(),
+                bounds,
+            },
+            None => ShadowStability::Inactive,
+        }
+    }
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/surface_terrain_seam.rs"]
 mod surface_terrain_seam;
@@ -568,4 +665,70 @@ struct VisibleTiles {
     count: usize,
     transforms: [[f32; 4]; MAX_RINGS],
     quadrants: [u8; MAX_RINGS],
+}
+
+#[test]
+fn cascade_revision_tracks_snow_displacement_and_terrain_geometry() {
+    use nara_core::ViewMapping3d;
+    use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+
+    let mut world = World::new();
+    let entity = world
+        .spawn((
+            Terrain3d::new(crate::Heightfield3dAsset::flat(5, 5, Vec2::splat(4.0), 0.0).unwrap()),
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let frame = crate::gpu::test_frame([(
+        world.spawn_empty().id(),
+        ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+    )]);
+    let view = &frame.views()[0];
+    let mut feature = TerrainFeature3d::default();
+    let mut metadata = nara_render_3d::ViewMetadata::default();
+    let revision = |feature: &TerrainFeature3d| {
+        let ShadowStability::Stable { revision, .. } =
+            feature.cascade_stability(view.id, Vec3::ZERO, Mat4::IDENTITY)
+        else {
+            panic!("expected stable terrain");
+        };
+        revision
+    };
+    feature.extract(&world, &[&frame]);
+    let bare = revision(&feature);
+    let snow = SnowRevision::default();
+    metadata.insert(snow.clone());
+    feature.publish_view_metadata(view, &mut metadata);
+    assert_eq!(bare, revision(&feature));
+    snow.set(1);
+    let covered = revision(&feature);
+    assert_ne!(bare, covered);
+    feature.extract(&world, &[&frame]);
+    feature.publish_view_metadata(view, &mut metadata);
+    assert_eq!(covered, revision(&feature));
+    snow.set(2);
+    assert_ne!(covered, revision(&feature));
+    snow.set(1);
+    world.get_mut::<Terrain3d>(entity).unwrap().settings.layers[0].snow_receptivity = 0.5;
+    feature.extract(&world, &[&frame]);
+    feature.publish_view_metadata(view, &mut metadata);
+    assert_ne!(covered, revision(&feature));
+    world
+        .entity_mut(entity)
+        .insert(SurfaceAccumulationOverrides3d {
+            snow_scale: 0.0,
+            ..Default::default()
+        });
+    feature.extract(&world, &[&frame]);
+    feature.publish_view_metadata(view, &mut metadata);
+    assert_eq!(bare, revision(&feature));
+    world
+        .get_mut::<Terrain3d>(entity)
+        .unwrap()
+        .settings
+        .skirt_depth += 0.5;
+    feature.extract(&world, &[&frame]);
+    feature.publish_view_metadata(view, &mut metadata);
+    assert_ne!(bare, revision(&feature));
 }

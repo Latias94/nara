@@ -10,7 +10,9 @@ ghibli_seasons --bench --resolution 1920x1080 --quality high --season spring --t
 ghibli_seasons --bench --resolution 1920x1080 --quality high --season spring --time noon --shot panorama --frames 300 --ab-disable water --json-report water-off.json
 ```
 
-Repeat with `clouds`, `shadows` and `post` individually. Use repeated or comma-separated
+Repeat with `clouds`, `reflection`, `shadows`, `tree-shadows` and `post` individually. The
+`reflection` switch keeps the pond and river surfaces. The `tree-shadows` switch keeps
+the trees visible and leaves other shadow casters enabled. Use repeated or comma-separated
 `--ab-disable` values to study interactions. Water excludes the pond, river surfaces and planar
 reflection while retaining the hydrology field. Post removes TAA and jitter, bloom, depth of
 field, color grading, painterly and ink. HDR output mapping and lighting remain active.
@@ -26,6 +28,10 @@ counts. P95 and P99 use nearest rank. Counts above 16.7 and 33.3 ms are strictly
 those thresholds. CPU work ends at submission. GPU time comes from timestamp queries and is
 null when unavailable. CPU and GPU medians can overlap. Present is null without a swapchain.
 Creation totals count calls tracked by Nara on measured frames, excluding driver internals.
+
+Set `NARA_RENDER_STATS=1` with `--bench` to print available GPU pass durations and shadow
+cascade statistics for the last measured frame. These per-target diagnostics are separate
+from the run-wide JSON medians. Submission-wide passes have no target.
 
 For visual verification, use `ghibli_seasons --verify --output-dir shots --json-report verify.json`.
 The verification workload includes accumulation, settling and seasonal scrubs. Compare it only

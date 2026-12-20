@@ -864,7 +864,7 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
     scene.render(8).unwrap();
     assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);
 
-    // Active GPU snow accumulation conservatively forces Dynamic terrain shadows until disabled.
+    // A snow-free field does not change shadow depth, even as its allocations alternate.
     let accumulation = scene
         .world
         .spawn((
@@ -873,17 +873,50 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
         ))
         .id();
     scene.render(9).unwrap();
-    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);
     scene.render(10).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);
+
+    scene
+        .world
+        .insert_resource(EnvironmentHistory3d::new(EnvironmentFrame3d {
+            temperature_c: -9.0,
+            surface_targets: SurfaceAccumulationTargets3d {
+                snow: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+    scene.render(11).unwrap();
     assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
+    // Advancing snow invalidates again. Holding virtual time copies the last field.
+    scene.render(12).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
+    scene.render(12).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);
+
+    // Saturated instant snow remains stable with an advancing clock, too.
+    {
+        let mut settings = scene
+            .world
+            .get_mut::<SurfaceAccumulation3d>(accumulation)
+            .unwrap();
+        settings.accumulation_seconds.x = 0.0;
+        settings.slope_falloff = 0.0;
+        settings.altitude_snowline_m = -80.0;
+    }
+    scene.render(13).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
+    scene.render(14).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);
 
     scene
         .world
         .get_mut::<SurfaceAccumulation3d>(accumulation)
         .unwrap()
         .enabled = false;
-    scene.render(11).unwrap();
+    scene.render(15).unwrap();
     assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
-    scene.render(12).unwrap();
+    scene.render(16).unwrap();
     assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);
 }

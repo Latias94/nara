@@ -8,6 +8,34 @@ use nara_render_core::{
 use super::*;
 
 #[test]
+fn resolve_preserves_proxy_and_fallback_under_faint_screen_bounce() {
+    let entries =
+        nara_pbr_shader::binding_budget::assert_webgpu_core(RESOLVE, shader::DDGI_RESOLVE(), false);
+    assert_eq!(entries[0].1, [6, 1, 0, 1, 1]);
+
+    // Reference fractions for the two attribution modes, before environment masking.
+    let weights = |proxy: f32, screen: f32, rgb: Vec3| {
+        let peak = rgb.max_element().max(0.0);
+        let x = proxy.clamp(0.0, 1.0);
+        let y = screen.clamp(0.0, 1.0).max(peak / (peak + 0.05));
+        let total = (x + y).max(1.0);
+        [
+            x / total,
+            y / total,
+            (1.0 - x / total - y / total).clamp(0.0, 1.0),
+        ]
+    };
+    assert_eq!(weights(0.0, 0.0, Vec3::ZERO), [0.0, 0.0, 1.0]);
+    let [proxy, screen, fallback] = weights(0.8, 0.0, Vec3::X * 0.001);
+    assert_eq!(proxy, 0.8);
+    assert!((0.019..0.020).contains(&screen));
+    assert!((0.18..0.181).contains(&fallback));
+    assert_eq!(weights(0.5, 0.25, Vec3::Y * 0.001), [0.5, 0.25, 0.25]);
+    let [proxy, screen, fallback] = weights(1.0, 0.0, Vec3::Z * 50.0);
+    assert!(proxy >= 0.5 && screen > 0.499 && fallback < 1e-6);
+}
+
+#[test]
 fn camera_debug_flags_use_aligned_existing_uniform_lanes() {
     assert_eq!(GiDebugViewMode::default(), GiDebugViewMode::Off);
     assert_eq!(size_of::<Update>(), 416);
