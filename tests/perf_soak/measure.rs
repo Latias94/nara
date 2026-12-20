@@ -5,7 +5,8 @@ use nara_reflect::runtime_wire::{decode_json, encode_json};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    env, fs, io,
+    env, fs,
+    io::{self, Write},
     path::Path,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
@@ -28,12 +29,24 @@ pub(super) fn benchmark(workload: fn(&mut Bench)) {
     bench.timing = true;
     workload(&mut bench);
     assert!(bench.allocations.is_empty(), "missing timing pass");
+    if let Some(path) = env::var_os("NARA_PERF_SOAK_JSON") {
+        append_lines(Path::new(&path), &bench.results).expect("append perf_soak JSON lines");
+    }
     if let Some(path) = env::var_os("NARA_PERF_SOAK_REPORT") {
         publish(Path::new(&path), bench.results).expect("write perf_soak report");
     }
 }
 
 impl Bench {
+    pub(super) fn counters(&mut self, counters: &[(&str, usize)]) {
+        if self.timing {
+            let result = self.results.last_mut().expect("measured scenario");
+            for &(key, value) in counters {
+                result.counters.insert(key.to_owned(), value);
+            }
+        }
+    }
+
     #[track_caller]
     pub(super) fn steady(
         &mut self,
@@ -75,6 +88,7 @@ impl Bench {
             let m = measure_allocs(&mut cycle);
             total.alloc_count += m.alloc_count;
             total.realloc_count += m.realloc_count;
+            total.alloc_bytes += m.alloc_bytes;
             total.live_bytes_delta += m.live_bytes_delta;
             peak = peak.max(total.live_bytes_delta);
         }
@@ -112,6 +126,10 @@ struct Scenario {
     alloc_count: usize,
     realloc_count: usize,
     net_retained_bytes: i64,
+    #[serde(skip)]
+    alloc_bytes: usize,
+    #[serde(skip)]
+    counters: BTreeMap<String, usize>,
 }
 
 impl Scenario {
@@ -133,8 +151,56 @@ impl Scenario {
             alloc_count: m.alloc_count,
             realloc_count: m.realloc_count,
             net_retained_bytes: m.live_bytes_delta,
+            alloc_bytes: m.alloc_bytes,
+            counters: BTreeMap::new(),
         }
     }
+}
+
+// Totals over the allocation pass, including successful reallocations and their new layouts.
+#[derive(Serialize)]
+#[serde(crate = "serde")]
+struct Baseline<'a> {
+    scenario: &'a str,
+    samples: usize,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    steady_allocs: usize,
+    steady_bytes: usize,
+    counters: &'a BTreeMap<String, usize>,
+}
+
+fn write_lines(mut out: impl Write, scenarios: &[Scenario]) -> io::Result<()> {
+    for s in scenarios {
+        let line = Baseline {
+            scenario: &s.name,
+            samples: s.sample_count,
+            p50_us: s.p50_ms * 1000.0,
+            p95_us: s.p95_ms * 1000.0,
+            p99_us: s.p99_ms * 1000.0,
+            steady_allocs: s.alloc_count + s.realloc_count,
+            steady_bytes: s.alloc_bytes,
+            counters: &s.counters,
+        };
+        out.write_all(&encode_json(&line).map_err(io::Error::other)?)?;
+        out.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+fn append_lines(path: &Path, scenarios: &[Scenario]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // An append-only handle cannot be locked on Windows. Serialize nextest writers too.
+    let file = fs::File::options()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    file.lock()?;
+    write_lines(file, scenarios)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -231,4 +297,50 @@ fn nearest_rank_keeps_exact_and_fractional_ranks() {
         (stats.p50_ms, stats.p95_ms, stats.p99_ms),
         (10.0, 19.0, 20.0)
     );
+}
+
+#[test]
+fn json_lines_preserve_units_totals_and_escaped_names() {
+    #[derive(Deserialize)]
+    #[serde(crate = "serde")]
+    struct Row {
+        scenario: String,
+        samples: usize,
+        p50_us: f64,
+        p95_us: f64,
+        p99_us: f64,
+        steady_allocs: usize,
+        steady_bytes: usize,
+        counters: BTreeMap<String, usize>,
+    }
+
+    let mut out = Vec::new();
+    for phase in ["steady", "soak"] {
+        let mut row = Scenario::summarize(
+            format!("two\nviews {phase}"),
+            (1..=100).map(Duration::from_millis).collect(),
+            AllocSnapshot {
+                alloc_count: 2,
+                realloc_count: 1,
+                alloc_bytes: 144,
+                ..Default::default()
+            },
+        );
+        row.counters.insert("views".into(), 2);
+        write_lines(&mut out, &[row]).unwrap();
+    }
+    let lines = std::str::from_utf8(&out).unwrap();
+    assert!(lines.ends_with('\n'));
+    assert_eq!(lines.lines().count(), 2);
+    for (line, phase) in lines.lines().zip(["steady", "soak"]) {
+        let row: Row = decode_json(line.as_bytes()).unwrap();
+        assert_eq!(row.scenario, format!("two\nviews {phase}"));
+        assert_eq!(row.samples, 100);
+        assert_eq!(
+            (row.p50_us, row.p95_us, row.p99_us),
+            (50_000.0, 95_000.0, 99_000.0)
+        );
+        assert_eq!((row.steady_allocs, row.steady_bytes), (3, 144));
+        assert_eq!(row.counters["views"], 2);
+    }
 }

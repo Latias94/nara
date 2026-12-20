@@ -20,6 +20,9 @@ use crate::{
 };
 
 type GameResult<T> = Result<T, Box<dyn Error>>;
+#[cfg(test)]
+pub(crate) mod delivery;
+
 pub const MAX_ROUNDS: u32 = 200;
 #[cfg(test)]
 const START: Vec2 = at(2, 2);

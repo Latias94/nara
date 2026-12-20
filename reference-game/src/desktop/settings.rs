@@ -1,24 +1,28 @@
 use std::sync::Arc;
 
+#[cfg(feature = "desktop")]
+use nara::{
+    camera_rig::{CameraShake2d, CameraShake2dState},
+    ecs::bevy_ecs::query::With,
+    prelude::{Entity, RealTime},
+    render_wgpu::BloomSettings,
+};
 use nara::{
     audio::AudioBusId,
-    camera_rig::{CameraShake2d, CameraShake2dState},
-    ecs::bevy_ecs::{error::Result as SystemResult, message::Messages, query::With},
+    ecs::bevy_ecs::{error::Result as SystemResult, message::Messages},
     input::InputSeatId,
-    prelude::{ActionMaps, AudioMixer, Entity, GamepadRumble, RealTime, Resource, World},
-    render_wgpu::BloomSettings,
+    prelude::{ActionMaps, AudioMixer, GamepadRumble, Resource, World},
     save::prelude::*,
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
 };
 
-use crate::{
-    audio::{ARRIVAL_BUS, MENU_BUS},
-    campaign::PROJECT_ID,
-};
+use crate::{audio::ARRIVAL_BUS, campaign::PROJECT_ID};
 
 mod controls;
+#[cfg(all(test, feature = "source", not(target_arch = "wasm32")))]
+mod delivery;
 mod snapshot;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "desktop", not(target_arch = "wasm32")))]
 mod tests;
 
 use controls::Bindings;
@@ -185,7 +189,8 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
             (AudioBusId::MASTER, settings.master),
             (AudioBusId::SFX, settings.sfx),
             (AudioBusId::new(ARRIVAL_BUS), settings.sfx),
-            (AudioBusId::new(MENU_BUS), settings.sfx),
+            #[cfg(feature = "desktop")]
+            (AudioBusId::new(crate::audio::MENU_BUS), settings.sfx),
         ] {
             if mixer
                 .bus_settings(&bus)
@@ -216,6 +221,21 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
         }
     }
 
+    #[cfg(feature = "desktop")]
+    apply_camera_settings(world, &settings);
+    if stop_rumble && let Some(mut messages) = world.get_resource_mut::<Messages<GamepadRumble>>() {
+        messages.write(GamepadRumble::Stop { gamepad: None });
+    }
+
+    if world.resource::<Settings>() != &settings {
+        world.insert_resource(settings.clone());
+    }
+    world.resource_mut::<SettingsStorage>().applied = Some(settings);
+    Ok(())
+}
+
+#[cfg(feature = "desktop")]
+fn apply_camera_settings(world: &mut World, settings: &Settings) {
     let cameras = world
         .query_filtered::<(Entity, Option<&BloomSettings>), With<super::world::ArenaCamera>>()
         .iter(world)
@@ -238,15 +258,6 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
             state.clear(settings);
         }
     }
-    if stop_rumble && let Some(mut messages) = world.get_resource_mut::<Messages<GamepadRumble>>() {
-        messages.write(GamepadRumble::Stop { gamepad: None });
-    }
-
-    if world.resource::<Settings>() != &settings {
-        world.insert_resource(settings.clone());
-    }
-    world.resource_mut::<SettingsStorage>().applied = Some(settings);
-    Ok(())
 }
 
 pub(super) fn save(world: &mut World) -> SystemResult {
@@ -281,6 +292,7 @@ pub(super) fn save(world: &mut World) -> SystemResult {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 pub(super) fn poll_save(world: &mut World) -> SystemResult {
     let delta = world.resource::<RealTime>().delta;
     if let Some(mut slot) = world.get_resource_mut::<ManagedSaveSlot<SettingsSnapshot>>() {

@@ -1,7 +1,6 @@
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use nara::ui::UiId;
 use nara::{
-    app::RuntimeTimeSettings,
     audio::{AudioBusId, reconcile_audio_voices},
     ecs::{
         Local, Mut,
@@ -20,10 +19,10 @@ use nara::{
 };
 
 use crate::{
-    Failure, PilotInput, Round, RoundStatus,
+    Failure, Round, RoundStatus,
     audio::{ARRIVAL_BUS, MENU_BUS, MenuSounds},
     campaign::{Campaign, PendingSector, Sector},
-    simulation::{ArenaInstance, GameplayActive},
+    simulation::{ArenaInstance, FlightClock},
 };
 
 use super::settings::{self, BindingSlot, Settings};
@@ -470,29 +469,6 @@ pub(super) fn save_on_exit(world: &mut World) -> SystemResult {
     Ok(())
 }
 
-#[derive(Default)]
-struct FlightClock {
-    suspended_scale: Option<f32>,
-}
-
-impl FlightClock {
-    fn set_playing(&mut self, world: &mut World, playing: bool) -> SystemResult {
-        world.insert_resource(GameplayActive(playing));
-        let mut time = world.resource_mut::<RuntimeTimeSettings>();
-        if playing {
-            if let Some(scale) = self.suspended_scale.take() {
-                time.set_time_scale(scale)?;
-            }
-        } else if self.suspended_scale.is_none() {
-            // Keep the desktop host running so its menu can collect input without fixed ticks.
-            self.suspended_scale = Some(time.time_scale());
-            time.set_time_scale(0.0)?;
-            *world.resource_mut::<PilotInput>() = PilotInput::default();
-        }
-        Ok(())
-    }
-}
-
 fn set_mixer_gain(world: &mut World, volume: VolumeSetting, gain: f32) -> SystemResult {
     let Some(mut mixer) = world.get_resource_mut::<AudioMixer>() else {
         return Ok(());
@@ -534,13 +510,14 @@ fn play_menu_sound(world: &mut World, confirm: bool) {
 mod tests {
     use std::time::Duration;
 
-    use nara::app::{FrameIntent, FrameIntentSet, RuntimeInstance, RuntimeState};
+    use nara::app::{FrameIntent, FrameIntentSet, RuntimeInstance, RuntimeState, RuntimeTimeSettings};
     use nara::asset::AssetPlugin;
     use nara::audio::{AudioBusMeter, AudioPlugin, PlaybackState};
     use nara::ecs::schedule::IntoScheduleConfigs;
     use nara::render_wgpu::ScreenFadeSettings;
 
     use super::*;
+    use crate::{PilotInput, simulation::GameplayActive};
 
     #[test]
     fn returning_to_title_stops_flight_audio_while_menu_audio_plays() {
