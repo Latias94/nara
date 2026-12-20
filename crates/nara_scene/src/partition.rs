@@ -27,8 +27,14 @@ use crate::{
 
 mod accounting;
 mod index;
+mod ledger;
 
 use index::PartitionIndex;
+pub use ledger::{
+    ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState, ChunkEntityStateSnapshot,
+    ChunkStateSnapshot, PartitionChunkLedger, PartitionLedgerError, PartitionLedgerSnapshot,
+    ReconcileChunkReport,
+};
 
 /// Streams additive scenes using the scene manager and absolute 3D world distances.
 #[derive(Default)]
@@ -194,6 +200,22 @@ impl WorldPartitionState {
             .values()
             .filter(|chunk| matches!(chunk.phase, ChunkPhase::Preloading(_)))
             .count()
+    }
+
+    /// Iterates active/activating `(scene, instance)` pairs currently tracked by the partition.
+    pub fn resident_scenes(&self) -> impl Iterator<Item = (AssetId, SceneInstanceId)> + '_ {
+        self.chunks.iter().filter_map(|(&scene, chunk)| {
+            let ChunkPhase::Activating(instance) = chunk.phase else {
+                return None;
+            };
+            Some((scene, instance))
+        })
+    }
+
+    /// Returns the grid coordinate indexed for `scene`, if present in the active partition index.
+    #[must_use]
+    pub fn chunk_coord(&self, scene: AssetId) -> Option<[i32; 3]> {
+        self.index.coord_of(scene)
     }
 }
 
@@ -546,7 +568,7 @@ fn stream_chunks(
 fn maintain_residency(
     world: &mut nara_ecs::World,
 ) -> Result<(), nara_ecs::bevy_ecs::error::BevyError> {
-    world.resource_scope(|world, mut state: nara_ecs::Mut<WorldPartitionState>| {
+    let result = world.resource_scope(|world, mut state: nara_ecs::Mut<WorldPartitionState>| {
         let WorldPartitionState {
             accounting,
             cache,
@@ -598,7 +620,11 @@ fn maintain_residency(
             .tracker
             .evict_assets::<SceneAsset>(world, frame, policy)
             .map_err(nara_ecs::bevy_ecs::error::BevyError::error)
-    })
+    });
+    if result.is_ok() && world.contains_resource::<PartitionChunkLedger>() {
+        ledger::reconcile_world_partition_ledger(world);
+    }
+    result
 }
 
 fn overlaps_volume(

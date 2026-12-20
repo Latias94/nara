@@ -62,8 +62,10 @@ pub use spatial::{
 mod partition;
 #[cfg(feature = "runtime")]
 pub use partition::{
-    PartitionResidencyBudget, PartitionResidencyStats, WorldPartitionBudget, WorldPartitionPlugin,
-    WorldPartitionState,
+    ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState, ChunkEntityStateSnapshot,
+    ChunkStateSnapshot, PartitionChunkLedger, PartitionLedgerError, PartitionLedgerSnapshot,
+    PartitionResidencyBudget, PartitionResidencyStats, ReconcileChunkReport, WorldPartitionBudget,
+    WorldPartitionPlugin, WorldPartitionState,
 };
 pub use spatial::{
     StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldPartitionBounds3d,

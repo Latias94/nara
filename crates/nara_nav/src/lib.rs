@@ -62,7 +62,10 @@ pub use filter::{
 #[cfg(feature = "3d")]
 pub use gate::{OffMeshLinkController3d, OffMeshLinkGateTransition};
 #[cfg(feature = "2d")]
-pub use grid2d::{FlowField2d, GridCell, GridNav2d, GridNavError, GridPath2d, GridPathOptions};
+pub use grid2d::{
+    FlowField2d, GlobalGridCell, GridCell, GridNav2d, GridNavError, GridPath2d, GridPathOptions,
+    NavChunkCoord2d, PartitionedGridNav2d, PartitionedGridNavError, PartitionedGridPath2d,
+};
 #[cfg(feature = "3d")]
 pub use query::{
     NavMesh3dQuery, NavPath3d, NavPath3dResult, NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
@@ -96,7 +99,9 @@ pub mod prelude {
     };
     #[cfg(feature = "2d")]
     pub use crate::grid2d::{
-        FlowField2d, GridCell, GridNav2d, GridNavError, GridPath2d, GridPathOptions,
+        FlowField2d, GlobalGridCell, GridCell, GridNav2d, GridNavError, GridPath2d,
+        GridPathOptions, NavChunkCoord2d, PartitionedGridNav2d, PartitionedGridNavError,
+        PartitionedGridPath2d,
     };
     #[cfg(feature = "2d")]
     pub use crate::{
