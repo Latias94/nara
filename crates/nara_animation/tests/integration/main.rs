@@ -24,6 +24,8 @@ mod retarget;
 mod runtime_prefab;
 #[cfg(feature = "skeletal-3d")]
 mod skin3d;
+#[cfg(feature = "runtime")]
+mod soak;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 mod timeline;
 #[cfg(feature = "runtime")]

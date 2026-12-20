@@ -9,4 +9,5 @@ mod mock_audio;
 #[cfg(not(target_family = "wasm"))]
 mod mock_stream;
 mod reverb_zones_doppler;
+mod soak;
 mod virtualization;

@@ -11,6 +11,7 @@ mod queries;
 mod ragdoll;
 #[cfg(feature = "ragdoll")]
 mod retarget;
+mod soak;
 mod stateless_scene;
 mod vehicle;
 mod world_origin;
