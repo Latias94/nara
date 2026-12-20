@@ -211,12 +211,22 @@ jobs:
           pattern: gallery-web-demos-*
           merge-multiple: true
           path: ${{ runner.temp }}/web-demos
+      - name: Merge Wasm size reports
+        run: >-
+          python tools/gallery/wasm_report.py --merge "$RUNNER_TEMP/web-demos"
+          --out "$RUNNER_TEMP/web-demos/wasm-size-report.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gallery-wasm-size-report
+          path: ${{ runner.temp }}/web-demos/wasm-size-report.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Compare the assembled captures with the baseline
         run: >-
           python tools/gallery/check_screenshots.py --check-captures examples/gallery.toml
           "$RUNNER_TEMP/gallery-captures" --baseline tools/gallery/baseline.json
       - name: Run gallery unit tests
-        run: python -m unittest tools/gallery/test_gallery.py
+        run: python -m unittest tools.gallery.test_gallery tools.gallery.test_wasm_report
       - name: Check if GitHub Pages uses Actions
         id: pages
         if: github.ref == 'refs/heads/main'

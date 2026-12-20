@@ -256,10 +256,11 @@ fn adaptive_bench(
             .gpu_timings_for_submission(output.report.ticket.ticket())
             .map(|(timing, _)| timing.duration)
             .filter(|duration| !duration.is_zero());
-        #[cfg(not(feature = "gpu-timestamps"))]
-        let gpu = None;
         drop(output);
+        #[cfg(feature = "gpu-timestamps")]
         let elapsed = gpu.unwrap_or_else(|| start.elapsed());
+        #[cfg(not(feature = "gpu-timestamps"))]
+        let elapsed = start.elapsed();
         controller.record_gpu_frame_ms(&resolution, elapsed.as_secs_f32() * 1000.0);
         let (width, height) = controller.scaled_extent(extent.width, extent.height);
         let next = Extent2d { width, height };

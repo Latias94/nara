@@ -428,7 +428,7 @@ required-features = ["desktop-winit", "world-3d", "gi-3d", "camera-rig-3d", "deb
 [[example]]
 name = "tideport"
 path = "examples/tideport/main.rs"
-required-features = ["desktop-winit", "world-3d", "nav-3d", "camera-rig-3d", "presentation-ui", "ui-source", "save"]
+required-features = ["desktop-winit", "world-3d", "nav-3d", "camera-rig-3d", "presentation-ui", "save"]
 
 [[example]]
 name = "character_physics_showcase"
