@@ -20,9 +20,11 @@ mod gpu;
 mod heightfield;
 mod hydrology;
 pub mod interactors;
+pub mod modular_kit;
 #[cfg(feature = "render")]
 mod surface_accumulation;
 mod terrain;
+pub mod terrain_brush;
 mod trees;
 #[cfg(feature = "render")]
 mod water;

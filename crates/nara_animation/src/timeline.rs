@@ -3,8 +3,10 @@
 mod asset;
 #[cfg(feature = "cooked")]
 mod cooked;
+pub mod preview;
 #[cfg(feature = "runtime")]
 mod runtime;
+mod sampling;
 #[cfg(feature = "authoring")]
 mod source;
 
@@ -14,6 +16,7 @@ pub use asset::{
     TimelineAsset, TimelineError, TimelineInterpolation, TimelineKeyframe, TimelineTarget,
     TimelineTrack,
 };
+pub use preview::*;
 #[cfg(feature = "runtime")]
 pub use runtime::{
     TIMELINE_PLUGIN_ID, TimelineActivationEvent, TimelineAudioCueEvent, TimelineBindings,

@@ -33,6 +33,7 @@ pub mod flipbook;
 mod inspector;
 mod inspector_extensions;
 pub use inspector_extensions::*;
+pub mod level_tools;
 mod models;
 pub mod outliner;
 pub mod profiler;
