@@ -26,7 +26,7 @@ use nara_scene::spatial::{MorphWeights3d, Transform2d, Transform3d};
 
 mod blend_spaces;
 #[path = "../support/animation_graph.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 mod layers;
 mod markers;
 mod reload;

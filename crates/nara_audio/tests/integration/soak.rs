@@ -71,6 +71,10 @@ fn virtual_loops_resume_in_priority_order_and_release_every_slot() {
             assert!(app.world_mut().unwrap().despawn(id));
         }
         tick(&mut app, &[], 0, 5);
-        assert!(emitters.iter().all(|&id| app.world().get_entity(id).is_err()));
+        assert!(
+            emitters
+                .iter()
+                .all(|&id| app.world().get_entity(id).is_err())
+        );
     }
 }

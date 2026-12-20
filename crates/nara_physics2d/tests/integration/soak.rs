@@ -61,7 +61,10 @@ fn run() -> Vec<[[u32; 3]; 3]> {
         let entities = [ball, mover, sensor];
         let initial = advance(&mut app, entities, 6);
         let timeline = app.capture_fixed_timeline().unwrap();
-        let checkpoint = app.world().resource::<PhysicsWorld2d>().capture_checkpoint();
+        let checkpoint = app
+            .world()
+            .resource::<PhysicsWorld2d>()
+            .capture_checkpoint();
         let inputs = [ball, mover].map(|entity| {
             let world = app.world();
             (
@@ -97,7 +100,9 @@ fn run() -> Vec<[[u32; 3]; 3]> {
             include_sensors: true,
             ..Default::default()
         };
-        let hits = physics.overlap_circle(Vec2::new(x, 1.0), 2.0, filter).unwrap();
+        let hits = physics
+            .overlap_circle(Vec2::new(x, 1.0), 2.0, filter)
+            .unwrap();
         assert!(hits.is_empty());
     }
     poses

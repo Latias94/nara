@@ -1,7 +1,4 @@
-#[path = "../support/animation_graph.rs"]
-mod fixtures;
-
-use fixtures::{app, graph, ms, once, player, pose, translation};
+use super::animation_graph::fixtures::{app, graph, ms, once, player, pose, translation};
 use nara_animation::{
     AnimationTargetEntities, PropertyAnimationError,
     graph::{AnimationGraphError, AnimationGraphPlayer, AnimationState, StateMachineBuilder},
