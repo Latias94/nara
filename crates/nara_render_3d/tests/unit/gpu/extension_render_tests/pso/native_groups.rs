@@ -123,12 +123,12 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
     };
     let prewarm = |pipelines: &mut Pipelines, frame| {
         let mut plan = crate::gpu::pipeline::WarmPlan::default();
-        plan.collect(manifest.entries(), &target, |_| Some(&shader), false, None);
+        plan.collect(manifest.entries(), &target, |_, _| Ok(&shader), false, None);
         pipelines.submit_prewarm(plan, frame, &mut Default::default())
     };
     let report = prewarm(&mut pipelines, 0);
     assert_eq!(
-        (report.compiled, report.skipped, report.failed),
+        (report.compiled, report.pending, report.failed),
         (32, 32, 0)
     );
 
@@ -160,11 +160,12 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
             assert!(saw_draw_unpinned);
             assert!(pipelines.groups.keys().all(|key| *key == draw_key));
             let report = prewarm(&mut pipelines, frame);
+            assert_eq!(report.resident, report.planned, "{report:?}");
             assert_eq!(
                 (
                     report.compiled,
                     report.cache_hits,
-                    report.skipped,
+                    report.pending,
                     report.failed
                 ),
                 (0, 64, 0, 0)
@@ -363,4 +364,26 @@ fn live_mrt_keeps_last_good_while_both_validations_are_pending() {
         };
         assert!(Arc::ptr_eq(&active, &selected));
     }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn incremental_stock_prewarm_populates_the_same_frame_draw_cache() {
+    assert!(GroupShader::IncrementalStock.synchronous_web_stock(true));
+    assert!(!GroupShader::Stock.synchronous_web_stock(true));
+    assert!(GroupShader::Stock.synchronous_web_stock(false));
+    let gpu = request_gpu();
+    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let pass = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
+    let key = MaterialPipelineKey::stock(MaterialLayoutTier::LeanPbr, false, false);
+    assert_eq!(
+        pipelines.prewarm_one(key.clone(), None, pass, 1, false),
+        nara_render_core::gpu::PsoPrewarmOutcome::Resident { cache_hit: false }
+    );
+    assert_eq!(pipelines.creations.get(), 1);
+    pipelines
+        .stock_pipeline(pass, key.tier, key.fallback, key.transmission, 1)
+        .unwrap();
+    assert_eq!(pipelines.creations.get(), 1);
+    assert_eq!(pipelines.stock_draw_misses, 0);
 }

@@ -646,11 +646,15 @@ impl RenderViewPass for Gpu3dPass {
         Ok(())
     }
 
+    fn has_startup_prewarm(&self) -> bool {
+        self.startup_prewarm.is_some()
+    }
+
     fn step_startup_prewarm(
         &mut self,
         gpu: &GpuContext,
         budget: Option<usize>,
-    ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
+    ) -> Result<Option<nara_render_core::gpu::PsoPrewarmReport>, WgpuRenderError> {
         self.step_startup_prewarm(gpu, budget)
     }
 

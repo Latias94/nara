@@ -761,11 +761,11 @@ impl ViewBatches {
     pub(super) fn mesh_slots<'a>(
         &'a self,
         instances: &'a [u32],
-    ) -> impl Iterator<Item = usize> + 'a {
+    ) -> impl Iterator<Item = (usize, bool)> + 'a {
         self.batches.iter().flat_map(|batch| {
             instances[batch.instances.start as usize..batch.instances.end as usize]
                 .iter()
-                .map(|&index| index as usize)
+                .map(move |&index| (index as usize, batch.indirect.is_some()))
         })
     }
 

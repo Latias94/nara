@@ -399,7 +399,7 @@ use compiler::ReplayShaders;
 pub(super) use groups::{DrawPipeline, FrameMaterial};
 use groups::{GroupKey, MaterialState, TrackedGroup, ValidatedMaterial};
 pub(super) use prewarm::{OutlineDemand, ShadowDemand, WarmCapacity, WarmPlan};
-pub use prewarm::{PsoPrewarmDemand, PsoPrewarmReport, PsoPrewarmTarget};
+pub use prewarm::{PsoPrewarmDemand, PsoPrewarmTarget};
 pub(super) use requests::MaterialRequests;
 pub use view::scene_lighting_layout_entries;
 pub(super) use view::{PbrViewLayoutKey, PbrViewPass};

@@ -36,8 +36,9 @@ use nara_render_core::{
     RenderFramePacketError, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
     WorldInputMapping2d,
     gpu::{
-        DeviceLifecycle, DeviceLifecycleState, GpuContext, GpuDeviceRequirements, GpuTelemetry,
-        RenderPassRegistry, RenderShaderErrors, Renderer, WgpuNativeWorkStats, WgpuRenderError,
+        DeviceLifecycle, DeviceLifecycleState, GpuContext, GpuDeviceRequirements, GpuSubmission,
+        GpuTelemetry, GpuWorkStatus, RenderPassRegistry, RenderShaderErrors, Renderer,
+        WgpuNativeWorkStats, WgpuRenderError,
     },
     runtime_integration::{clear_presented_window_frame, clear_presented_world_frame},
     world_pointer::publish_managed_world_frame,
@@ -46,6 +47,7 @@ use nara_render_core::{
 use nara_render_settings::OffscreenDurationSummary;
 
 use crate::surface::{DesktopSurface, SurfaceAcquisition, SurfaceError};
+use crate::{StartupPhase, StartupProgress};
 
 #[cfg(not(target_arch = "wasm32"))]
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -53,6 +55,54 @@ const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 
 #[cfg(target_arch = "wasm32")]
 mod web;
+
+/// Shared with the asynchronous device request so the adapter and device stages use one clock.
+#[derive(Resource, Clone)]
+pub struct StartupTimeline {
+    start: Instant,
+    latest: Arc<std::sync::Mutex<Option<StartupProgress>>>,
+}
+
+impl Default for StartupTimeline {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            latest: Default::default(),
+        }
+    }
+}
+
+impl StartupTimeline {
+    pub fn latest(&self) -> Option<StartupProgress> {
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn enter(&self, phase: StartupPhase) {
+        self.publish(phase, 0, None);
+    }
+
+    fn publish(&self, phase: StartupPhase, completed: u64, total: Option<u64>) {
+        let progress = StartupProgress {
+            phase,
+            completed,
+            total,
+            elapsed_ms: self.start.elapsed().as_millis() as u64,
+        };
+        let mut latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if progress.follows(*latest) {
+            *latest = Some(progress);
+            drop(latest);
+            #[cfg(target_arch = "wasm32")]
+            web::emit_progress(progress);
+        }
+    }
+}
 
 /// Facts published after the rendered surface texture is handed to WGPU for presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +164,10 @@ impl Plugin for DesktopPresentationPlugin {
         }
         app.insert_resource(WindowPresentationRequirement::new("wgpu"))?;
         app.init_resource::<DesktopPresentation>()?;
+        app.init_resource::<StartupTimeline>()?;
+        app.world()
+            .resource::<StartupTimeline>()
+            .enter(StartupPhase::AppSetup);
         app.set_runner(run);
         Ok(())
     }
@@ -121,6 +175,9 @@ impl Plugin for DesktopPresentationPlugin {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run(app: App) -> Result<AppExit, AppRunError> {
+    app.world()
+        .resource::<StartupTimeline>()
+        .enter(StartupPhase::SceneBuild);
     let runtime = RuntimeInstance::start(app)?;
     let mut session = WinitRunner::default().start_with_presentation_on(
         runtime,
@@ -137,6 +194,9 @@ fn run(app: App) -> Result<AppExit, AppRunError> {
 
 #[cfg(target_arch = "wasm32")]
 fn run(app: App) -> Result<AppExit, AppRunError> {
+    app.world()
+        .resource::<StartupTimeline>()
+        .enter(StartupPhase::SceneBuild);
     let runtime = RuntimeInstance::start(app).inspect_err(|error| {
         nara_window::report_web_error(&error.to_string());
     })?;
@@ -145,9 +205,62 @@ fn run(app: App) -> Result<AppExit, AppRunError> {
     Ok(AppExit::Success)
 }
 
+#[derive(Default)]
+enum FirstFrame<T> {
+    #[default]
+    Awaiting,
+    Pending(Vec<T>),
+    Interactive,
+}
+
+impl<T: Clone> FirstFrame<T> {
+    fn starting(&self) -> bool {
+        !matches!(self, Self::Interactive)
+    }
+
+    // Poll after collecting GPU callbacks and immediately after presentation. A rejected
+    // submission must trigger a new draw even if the application has stopped updating.
+    fn observe(
+        &mut self,
+        submitted: Option<&T>,
+        status: impl Fn(&T) -> GpuWorkStatus,
+        timeline: &StartupTimeline,
+    ) -> bool {
+        if matches!(self, Self::Awaiting) && submitted.is_some() {
+            *self = Self::Pending(Vec::new());
+        }
+        let Self::Pending(pending) = self else {
+            return false;
+        };
+        // Several presented submissions may be in flight before the first callback.
+        pending.extend(submitted.cloned());
+        let mut completed = false;
+        pending.retain(|ticket| match status(ticket) {
+            GpuWorkStatus::Pending => true,
+            GpuWorkStatus::Complete => {
+                completed = true;
+                false
+            }
+            GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => false,
+        });
+        if completed {
+            *self = Self::Interactive;
+            timeline.enter(StartupPhase::Interactive);
+            #[cfg(target_arch = "wasm32")]
+            web::notify_ready();
+        } else if pending.is_empty() {
+            *self = Self::Awaiting;
+            return true;
+        }
+        false
+    }
+}
+
 /// Owns the GPU epoch and per-window surface leases for a Winit session.
 #[derive(Default)]
 pub struct DesktopPresentationDriver {
+    startup: StartupTimeline,
+    first_frame: FirstFrame<GpuSubmission>,
     surfaces: BTreeMap<WindowId, SurfaceSlot>,
     image_retries: HashMap<Handle<RenderImage2d>, ImageRetry>,
     renderer: Option<Renderer>,
@@ -280,8 +393,10 @@ impl DesktopPresentationDriver {
             let callbacks = renderer.context().callbacks();
             gpu_freed =
                 callbacks.completed_serial() != before_serial || !callbacks.has_pending_work();
-            #[cfg(target_arch = "wasm32")]
-            if self.web.poll_ready() {
+            if self
+                .first_frame
+                .observe(None, GpuSubmission::status, &self.startup)
+            {
                 self.last_frame = None;
             }
             #[cfg(feature = "render-diagnostics")]
@@ -361,7 +476,6 @@ impl DesktopPresentationDriver {
             .min()
     }
 
-    #[cfg(target_arch = "wasm32")]
     fn defer_frame(
         &mut self,
         eligible: &BTreeMap<WindowId, WindowSurfaceStamp>,
@@ -545,26 +659,24 @@ impl DesktopPresentationDriver {
             return Ok(false);
         }
         #[cfg(target_arch = "wasm32")]
-        if !had_renderer && !self.web.is_ready() {
-            self.web
-                .report_progress("shaders", "Preparing shaders…", 0, 0);
+        if !had_renderer && self.first_frame.starting() {
             self.defer_frame(&eligible, &images, &image_packets, Instant::now());
             return Ok(false);
         }
         self.image_retries.retain(|id, _| !images.contains(id));
-        #[cfg(target_arch = "wasm32")]
-        let mut prewarm_expired = {
-            let start = Instant::now();
-            move || start.elapsed() >= Duration::from_millis(40)
-        };
-        #[cfg(target_arch = "wasm32")]
-        let prewarm_budget =
-            (!self.web.is_ready()).then_some(nara_render_core::gpu::PrewarmBudget {
-                max_steps: 16,
-                expired: &mut prewarm_expired,
-            });
-        #[cfg(not(target_arch = "wasm32"))]
-        let prewarm_budget = None;
+        let starting = self.first_frame.starting();
+        let warming = starting
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.passes().has_startup_prewarm());
+        let slice_start = warming.then(Instant::now);
+        let mut expired =
+            || slice_start.is_some_and(|start| start.elapsed() >= Duration::from_millis(40));
+        let prewarm_budget = warming.then_some(nara_render_core::gpu::PrewarmBudget {
+            max_steps: 16,
+            expired: &mut expired,
+        });
         let renderer = self
             .renderer
             .as_mut()
@@ -623,6 +735,9 @@ impl DesktopPresentationDriver {
                 &images,
                 prewarm_budget,
                 |owner, needed| {
+                    if starting {
+                        self.startup.enter(StartupPhase::FirstFrame);
+                    }
                     acquire_called = true;
                     let mut acquired = Vec::with_capacity(needed.len());
                     for (&id, slot) in surfaces {
@@ -677,22 +792,18 @@ impl DesktopPresentationDriver {
             Some(submission) => (submission.output, submission.acquired, submission.prewarm),
             None => (None, Vec::new(), None),
         };
-        #[cfg(target_arch = "wasm32")]
-        if let Some((done, total)) = prewarm {
+        if let Some(report) = prewarm {
             debug_assert!(acquired.is_empty());
             drop((rendered, acquired));
-            if done >= total {
-                self.web
-                    .report_progress("frame", "Rendering first frame…", 0, 0);
-            } else {
-                let text = format!("Compiling shaders… {done} / {total}");
-                self.web.report_progress("shaders", &text, done, total);
-            }
+            self.startup.publish(
+                StartupPhase::PipelinePrewarm,
+                report.resident as u64,
+                Some(report.planned as u64),
+            );
             self.defer_frame(&eligible, &images, &image_packets, Instant::now());
             return Ok(false);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = prewarm;
+        let mut retry_first_frame = false;
         let mut presented = Vec::new();
         match (rendered, acquired) {
             (Some(Ok(output)), acquired) => {
@@ -746,6 +857,7 @@ impl DesktopPresentationDriver {
                 if let Some(stats) = &mut self.stats {
                     stats.record(renderer, presented.len());
                 }
+                let mut published = false;
                 for (id, extent, present_mode, stamp) in presented {
                     let (_, input) = packets[&id];
                     let Some(packet) = output.report.presented_packet(input.target()) else {
@@ -786,8 +898,14 @@ impl DesktopPresentationDriver {
                     observation.last_error = self.pending_registration_error.take();
                     observation.latest = Some(frame);
                     observation.windows.insert(id, frame);
-                    #[cfg(target_arch = "wasm32")]
-                    self.web.track_presented_submission(&output.report.ticket);
+                    published = true;
+                }
+                if published {
+                    retry_first_frame = self.first_frame.observe(
+                        Some(&output.report.ticket),
+                        GpuSubmission::status,
+                        &self.startup,
+                    );
                 }
             }
             (
@@ -837,6 +955,9 @@ impl DesktopPresentationDriver {
                 );
             }
         }
+        if retry_first_frame {
+            busy.extend(eligible.keys().copied());
+        }
         for id in busy {
             if let Some(slot) = self.surfaces.get_mut(&id) {
                 slot.retry = SurfaceRetry::after_gpu_busy(eligible[&id], now);
@@ -873,7 +994,7 @@ impl DesktopPresentationDriver {
                 }
             }
         }
-        Ok(true)
+        Ok(!retry_first_frame)
     }
 
     fn ensure_renderer(
@@ -893,6 +1014,10 @@ impl DesktopPresentationDriver {
             .get_resource::<GpuDeviceRequirements>()
             .cloned()
             .unwrap_or_default();
+        if let Some(startup) = world.get_resource::<StartupTimeline>() {
+            self.startup = startup.clone();
+        }
+        self.startup.enter(StartupPhase::AdapterRequest);
         let epoch = self.device.begin_request().map_err(desktop_error)?;
         let wake = self
             .wake
@@ -913,8 +1038,14 @@ impl DesktopPresentationDriver {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = compatible_window;
-            self.web
-                .request_device(epoch, instance, requirements, wake, self.wake.clone());
+            self.web.request_device(
+                epoch,
+                instance,
+                requirements,
+                wake,
+                self.wake.clone(),
+                self.startup.clone(),
+            );
             Ok(false)
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -928,7 +1059,7 @@ impl DesktopPresentationDriver {
                 surface,
                 requirements,
                 wake,
-                None,
+                Some(&|| self.startup.enter(StartupPhase::DeviceRequest)),
             ))
             .map_err(desktop_error)?;
             self.install_renderer(world, context)
@@ -958,6 +1089,7 @@ impl DesktopPresentationDriver {
                 pacing: PresentPacing::default(),
             });
         }
+        self.startup.enter(StartupPhase::ResourceUpload);
         let mut renderer = Renderer::new(context);
         if let Some(passes) = self.recovery_passes.take() {
             *renderer.passes_mut() = passes;
@@ -1113,6 +1245,9 @@ impl DesktopPresentationDriver {
             return Ok(());
         };
         let epoch = context.epoch();
+        if self.first_frame.starting() {
+            self.first_frame = FirstFrame::Awaiting;
+        }
         self.device.lose(epoch);
         context.retire().map_err(desktop_error)?;
         self.device.retire(epoch);

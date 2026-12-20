@@ -287,7 +287,7 @@ pub(super) fn visit(
                     transform: host.transform * record.transform,
                     ..host
                 },
-                Some(chunk_index * CHUNK + offset),
+                Some((chunk_index * CHUNK + offset, multi.instances.revision())),
             );
         }
     }

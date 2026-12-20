@@ -159,13 +159,13 @@ impl MaterialPipelineKey {
         }
     }
 
-    pub(in crate::gpu) fn is_custom(&self) -> bool {
-        self.custom.is_some()
+    pub(in crate::gpu) fn digest(&self) -> Option<[u8; 32]> {
+        self.custom.as_ref().map(|key| key.digest)
     }
 
     pub(in crate::gpu) fn matches_custom(&self, shader: &CompiledMaterial3d) -> bool {
-        self.custom.as_ref().is_some_and(|custom| {
-            custom.digest == shader.digest() && custom.layout == *shader.resource_layout()
+        self.custom.as_ref().is_some_and(|key| {
+            key.digest == shader.digest() && key.layout == *shader.resource_layout()
         })
     }
 }
@@ -184,6 +184,7 @@ type ResourceResults =
 #[derive(Clone, Copy)]
 pub(super) enum GroupShader<'a> {
     Stock,
+    IncrementalStock,
     Custom(&'a CompiledMaterial3d),
     Live(&'a CompiledMaterial3d),
     #[cfg(not(target_family = "wasm"))]
@@ -199,9 +200,14 @@ impl<'a> GroupShader<'a> {
         }
     }
 
+    // Incremental warmup runs during recording. Its stock key must be drawable immediately.
+    fn synchronous_web_stock(self, prewarm: bool) -> bool {
+        matches!(self, Self::IncrementalStock) || (!prewarm && matches!(self, Self::Stock))
+    }
+
     fn compiled(self) -> Option<&'a CompiledMaterial3d> {
         match self {
-            Self::Stock => None,
+            Self::Stock | Self::IncrementalStock => None,
             Self::Custom(shader) | Self::Live(shader) => Some(shader),
             #[cfg(not(target_family = "wasm"))]
             Self::NativeReplacement(shader) => Some(shader),
@@ -683,18 +689,14 @@ impl Pipelines {
             );
             return Poll::Pending;
         }
+        let synchronous = cfg!(target_family = "wasm") && shader.synchronous_web_stock(prewarm);
         let shader = shader.compiled();
         let device = self.device.clone();
         let create = || {
             self.compile_group(&mut group, shader, missing, frame)?;
             Ok(Arc::new(group))
         };
-        // On WebGPU (wasm), built-in stock pipelines are engine-authored and do not need
-        // async error-scope validation; publishing immediately prevents frame-1 draws from
-        // missing the cache and compiling the same stock PSOs a second time. On native,
-        // `ValidationState::start` is synchronous and still catches invalid prewarm targets.
-        let bypass_async_scope = cfg!(target_family = "wasm") && shader.is_none();
-        let state = if bypass_async_scope {
+        let state = if synchronous {
             ValidationState::Ready(create())
         } else {
             ValidationState::start(&device, create)

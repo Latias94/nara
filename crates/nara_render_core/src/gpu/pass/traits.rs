@@ -149,12 +149,17 @@ pub trait RenderViewPass: Any {
     /// Declares a view from the current destination snapshot before GPU recording.
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError>;
 
+    /// Whether the host should allocate a cooperative startup budget for this pass.
+    fn has_startup_prewarm(&self) -> bool {
+        false
+    }
+
     /// Advances startup pipeline prewarming by up to `budget` compilations before surface acquire.
     fn step_startup_prewarm(
         &mut self,
         _gpu: &GpuContext,
         _budget: Option<usize>,
-    ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
+    ) -> Result<Option<crate::gpu::PsoPrewarmReport>, WgpuRenderError> {
         Ok(None)
     }
 

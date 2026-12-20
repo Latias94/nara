@@ -99,7 +99,7 @@ impl Gpu3dPass {
         if !lit {
             return;
         }
-        for index in batches.mesh_slots(&self.draws.instances) {
+        for (index, _) in batches.mesh_slots(&self.draws.instances) {
             let draw = &self.scene.instances.draws[index];
             if draw.has_lightmap_request()
                 && draw

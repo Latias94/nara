@@ -177,7 +177,7 @@ impl Gpu3dPass {
             return Ok(());
         }
         if !self.selected_for_target {
-            self.prewarm_startup(context.gpu_context())?;
+            self.prewarm_incremental(context.gpu_context())?;
             self.device_data(context.gpu_context());
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let mut requests = self.target_captures.requests().borrow_mut();

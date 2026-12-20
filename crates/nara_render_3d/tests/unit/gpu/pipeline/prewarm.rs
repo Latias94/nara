@@ -188,7 +188,13 @@ fn warm_capacity_and_enqueue_deduplicate_and_keep_material_groups_contiguous() {
         },
     ];
     let mut plan = WarmPlan::default();
-    plan.collect(&entries, &target, |_| None, false, demand);
+    plan.collect(
+        &entries,
+        &target,
+        |_, _| Err(Outcome::Unsupported),
+        false,
+        demand,
+    );
     let mut capacity = WarmCapacity::default();
     let mut queue = VecDeque::new();
     let added = plan.enqueue_into(&mut capacity, &mut queue);
@@ -216,7 +222,13 @@ fn warm_capacity_and_enqueue_deduplicate_and_keep_material_groups_contiguous() {
     }
     // Re-enqueuing the same entries with the same WarmCapacity adds nothing.
     let mut repeat = WarmPlan::default();
-    repeat.collect(&entries, &target, |_| None, false, demand);
+    repeat.collect(
+        &entries,
+        &target,
+        |_, _| Err(Outcome::Unsupported),
+        false,
+        demand,
+    );
     let before_depth = capacity.depth;
     assert_eq!(repeat.enqueue_into(&mut capacity, &mut queue), 0);
     assert_eq!(queue.len(), added);
@@ -267,5 +279,112 @@ fn outline_demand_filters_occlusion_variants() {
             })),
             expected
         );
+    }
+}
+
+#[test]
+fn invalid_and_unavailable_variants_are_deduplicated_across_views() {
+    let entry = PsoManifestEntry {
+        tier: MaterialLayoutTier::LeanPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: Some([7; 32]),
+        passes: PsoPassMask::MESH,
+    };
+    let custom = PsoManifestEntry {
+        custom_shader: AssetProductRef::named(
+            "ca6d2c60-9337-4da3-9fec-e65bb7c43824".parse().unwrap(),
+            "missing",
+        ),
+        shader_digest: Some([9; 32]),
+        ..entry
+    };
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let mut capacity = WarmCapacity::default();
+    let mut queue = VecDeque::new();
+    for _ in 0..2 {
+        let mut plan = WarmPlan::default();
+        for _ in 0..2 {
+            plan.collect(
+                &[entry, custom],
+                &target,
+                |_, _| Err(Outcome::Unsupported),
+                false,
+                Some(target.view()),
+            );
+        }
+        plan.enqueue_into(&mut capacity, &mut queue);
+    }
+    assert_eq!(queue.len(), 1); // Shared stock fallback.
+    let mut report = PsoPrewarmReport::default();
+    capacity.add_unavailable(&mut report);
+    assert_eq!(
+        (
+            report.planned,
+            report.failed,
+            report.unsupported,
+            report.resident
+        ),
+        (2, 1, 1, 0)
+    );
+    assert_eq!(capacity.unavailable.len(), 2);
+}
+
+#[test]
+fn delayed_shared_digest_only_resolves_the_requested_concrete_pass() {
+    let shader =
+        Material3dShaderAsset::from_cooked(include_bytes!("../../../fixtures/tint.nm3s")).unwrap();
+    let entry = PsoManifestEntry {
+        tier: shader.compiled().options().tier,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: AssetProductRef::named(
+            "77777777-0000-4000-a000-000000000001".parse().unwrap(),
+            "shader",
+        ),
+        shader_digest: Some(shader.compiled().digest()),
+        passes: PsoPassMask::MESH,
+    };
+    let mut target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off, MsaaSamples::X4],
+    };
+    let mut capacity = WarmCapacity::default();
+    let mut queue = VecDeque::new();
+    let mut plan = WarmPlan::default();
+    plan.collect(
+        &[entry],
+        &target,
+        |_, _| Err(Outcome::Pending),
+        false,
+        Some(target.view()),
+    );
+    plan.enqueue_into(&mut capacity, &mut queue);
+    assert_eq!(capacity.unavailable.len(), 2);
+    for (samples, remaining) in [
+        (MsaaSamples::Off, 1),
+        (MsaaSamples::Off, 1),
+        (MsaaSamples::X4, 0),
+    ] {
+        target.sample_counts = vec![samples];
+        let mut plan = WarmPlan::default();
+        plan.collect(
+            &[entry],
+            &target,
+            |_, _| Ok(&shader),
+            false,
+            Some(target.view()),
+        );
+        plan.enqueue_into(&mut capacity, &mut queue);
+        assert_eq!(capacity.unavailable.len(), remaining);
+        assert_eq!(queue.len(), 4 - remaining);
     }
 }

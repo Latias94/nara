@@ -998,7 +998,7 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
     struct StubPrewarmPass {
         steps: Rc<Cell<usize>>,
         aborts: Rc<Cell<usize>>,
-        reply: Option<(usize, usize)>,
+        reply: Option<nara_render_core::gpu::PsoPrewarmReport>,
     }
 
     impl RenderViewPass for StubPrewarmPass {
@@ -1014,11 +1014,15 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
             Ok(())
         }
 
+        fn has_startup_prewarm(&self) -> bool {
+            true
+        }
+
         fn step_startup_prewarm(
             &mut self,
             _gpu: &GpuContext,
             _budget: Option<usize>,
-        ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
+        ) -> Result<Option<nara_render_core::gpu::PsoPrewarmReport>, WgpuRenderError> {
             self.steps.set(self.steps.get() + 1);
             Ok(self.reply)
         }
@@ -1051,7 +1055,13 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
             StubPrewarmPass {
                 steps: Rc::clone(&steps),
                 aborts: Rc::clone(&aborts),
-                reply: Some((1, 3)),
+                reply: Some(nara_render_core::gpu::PsoPrewarmReport {
+                    planned: 3,
+                    resident: 1,
+                    compiled: 1,
+                    pending: 2,
+                    ..Default::default()
+                }),
             },
         )
         .unwrap();
@@ -1089,7 +1099,16 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
                         },
                     )
                     .unwrap();
-                assert_eq!(submission.prewarm, Some((1, 3)));
+                assert_eq!(
+                    submission.prewarm,
+                    Some(nara_render_core::gpu::PsoPrewarmReport {
+                        planned: 3,
+                        resident: 1,
+                        compiled: 1,
+                        pending: 2,
+                        ..Default::default()
+                    })
+                );
                 assert!(submission.output.is_none());
                 assert!(submission.acquired.is_empty());
             });
@@ -1098,4 +1117,35 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
     assert!(!acquire_called, "prewarm slice must not acquire a surface");
     assert_eq!(steps.get(), 1);
     assert_eq!(aborts.get(), 1);
+}
+
+#[test]
+fn first_frame_requires_a_completed_presentation_and_retries_rejections() {
+    use GpuWorkStatus::*;
+    use std::{cell::Cell, rc::Rc};
+    let timeline = StartupTimeline::default();
+    timeline.enter(StartupPhase::FirstFrame);
+    let mut first = FirstFrame::default();
+    let status = |ticket: &Rc<Cell<GpuWorkStatus>>| ticket.get();
+    for rejection in [Failed, Cancelled] {
+        let ticket = Rc::new(Cell::new(Pending));
+        assert!(!first.observe(Some(&ticket), status, &timeline));
+        assert!(!first.observe(None, status, &timeline));
+        ticket.set(rejection);
+        assert!(first.observe(None, status, &timeline));
+        assert!(first.starting());
+        assert_eq!(timeline.latest().unwrap().phase, StartupPhase::FirstFrame);
+    }
+    let earlier = Rc::new(Cell::new(Pending));
+    let next = Rc::new(Cell::new(Pending));
+    assert!(!first.observe(Some(&earlier), status, &timeline));
+    assert!(!first.observe(Some(&next), status, &timeline));
+    earlier.set(Cancelled);
+    assert!(!first.observe(None, status, &timeline));
+    assert!(first.starting());
+    next.set(Complete);
+    assert!(!first.observe(None, status, &timeline));
+    assert_eq!(timeline.latest().unwrap().phase, StartupPhase::Interactive);
+    assert!(!first.starting());
+    assert!(!first.observe(Some(&Rc::new(Cell::new(Failed))), status, &timeline));
 }

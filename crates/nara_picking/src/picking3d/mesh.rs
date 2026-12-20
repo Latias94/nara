@@ -66,6 +66,11 @@ struct Candidate<'a> {
 }
 
 impl MeshPicker<'_, '_> {
+    pub(super) fn instance_revision(&self, entity: Entity, index: usize) -> Option<u64> {
+        let (_, multi, ..) = self.multi_meshes.get(entity).ok()?;
+        (index < multi.visible_instances().len()).then(|| multi.instances.revision())
+    }
+
     /// Reads the geometry and basis of a matching submitted view under a single lock.
     pub(super) fn with_presented_draws<R>(
         &self,
@@ -126,23 +131,35 @@ impl MeshPicker<'_, '_> {
                 {
                     return None;
                 }
-                Some(Candidate {
-                    entity: draw.entity(),
-                    mesh: draw.mesh(),
-                    transform: draw.transform(),
-                    surface: Self::surface(
-                        draw.pickable().map(|mode| match mode {
-                            PresentedMeshPick3d::Bounds => Pickable3d::Bounds,
-                            PresentedMeshPick3d::Triangles => Pickable3d::Triangles,
-                        }),
-                        depth,
-                        draw.alpha(),
-                        draw.double_sided(),
-                    )?,
-                })
+                // Depth still describes the displayed frame. Only selectable identities need to
+                // resolve against the current instance buffer.
+                let index = draw.instance_index().map(|index| index as usize);
+                if !depth
+                    && let Some(index) = index
+                    && self.instance_revision(draw.entity(), index) != draw.instance_revision()
+                {
+                    return None;
+                }
+                Some((
+                    Candidate {
+                        entity: draw.entity(),
+                        mesh: draw.mesh(),
+                        transform: draw.transform(),
+                        surface: Self::surface(
+                            draw.pickable().map(|mode| match mode {
+                                PresentedMeshPick3d::Bounds => Pickable3d::Bounds,
+                                PresentedMeshPick3d::Triangles => Pickable3d::Triangles,
+                            }),
+                            depth,
+                            draw.alpha(),
+                            draw.double_sided(),
+                        )?,
+                    },
+                    index.zip(draw.instance_revision()),
+                ))
             });
-            for candidate in candidates {
-                closest.test(candidate, None);
+            for (candidate, index) in candidates {
+                closest.test(candidate, index);
             }
         } else {
             for candidate in self.authored(layers, depth, presented.is_some()) {
@@ -302,7 +319,7 @@ impl Closest {
         })
     }
 
-    fn test(&mut self, candidate: Candidate<'_>, instance_index: Option<usize>) {
+    fn test(&mut self, candidate: Candidate<'_>, instance: Option<(usize, u64)>) {
         if matches!(candidate.surface, Surface::Triangles { .. })
             && candidate.mesh.topology() != MeshTopology::TriangleList
         {
@@ -320,7 +337,10 @@ impl Closest {
         ) else {
             return;
         };
-        hit.instance_index = instance_index;
+        if let Some((index, revision)) = instance {
+            hit.instance_index = Some(index);
+            hit.instance_revision = Some(revision);
+        }
         if self.hit.is_none_or(|best| {
             hit.distance
                 .total_cmp(&best.distance)
@@ -456,6 +476,7 @@ fn cast_mesh(
     (distance <= max_distance && point.is_finite()).then_some(RayPickHit3d {
         entity,
         instance_index: None,
+        instance_revision: None,
         point,
         normal,
         distance,

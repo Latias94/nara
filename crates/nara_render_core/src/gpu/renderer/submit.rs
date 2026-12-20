@@ -279,8 +279,12 @@ impl Renderer {
                 match self.passes.step_startup_prewarm(context, Some(1)) {
                     Ok(None) => break,
                     Ok(Some(state)) => {
+                        let unchanged =
+                            progress.is_some_and(|last: crate::gpu::PsoPrewarmReport| {
+                                last.pending == state.pending && last.planned == state.planned
+                            });
                         progress = Some(state);
-                        if state.0 >= state.1 || (budget.expired)() {
+                        if unchanged || state.pending == 0 || (budget.expired)() {
                             break;
                         }
                     }

@@ -126,14 +126,17 @@ pub struct PrewarmBudget<'a> {
     pub expired: &'a mut dyn FnMut() -> bool,
 }
 
-type PrewarmSlice<'a, 'b> = (Option<PrewarmBudget<'a>>, &'b mut Option<(usize, usize)>);
+type PrewarmSlice<'a, 'b> = (
+    Option<PrewarmBudget<'a>>,
+    &'b mut Option<crate::gpu::PsoPrewarmReport>,
+);
 type SelectedImages<'a> = Option<&'a HashSet<Handle<RenderImage2d>>>;
 
 /// Result of a deferred-acquire frame submission driven by a presentation host.
 pub struct DesktopSubmission<F> {
     pub output: Option<Result<RenderFrameOutput, WgpuRenderError>>,
     pub acquired: Vec<(WindowId, Extent2d, F)>,
-    pub prewarm: Option<(usize, usize)>,
+    pub prewarm: Option<crate::gpu::PsoPrewarmReport>,
 }
 
 /// Immutable view packet and captured stock camera settings for one destination.

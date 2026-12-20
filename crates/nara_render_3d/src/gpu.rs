@@ -84,8 +84,9 @@ pub use material::ScalarAtlasStats;
 use nara_render_core::gpu::MsaaPipelines;
 use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex};
 pub use nara_render_core::gpu::{GpuDrivenMode, GpuDrivenStats};
+pub use nara_render_core::gpu::{PsoPrewarmOutcome, PsoPrewarmReport};
 use pipeline::{DEPTH_FORMAT, MaterialRequests, Pipelines};
-pub use pipeline::{PsoPrewarmDemand, PsoPrewarmReport, PsoPrewarmTarget};
+pub use pipeline::{PsoPrewarmDemand, PsoPrewarmTarget};
 use pso_delivery::StartupPrewarm;
 pub use pso_delivery::configure_pso_prewarm;
 #[cfg(any(unix, windows))]
@@ -201,14 +202,40 @@ impl Gpu3dPass {
         demand: Option<PsoPrewarmDemand>,
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
     ) -> Result<PsoPrewarmReport, WgpuRenderError> {
-        let indirect = self.prepare_prewarm(context, manifest.entries(), target, demand)?;
+        self.prewarm_pso_views(
+            context,
+            [(manifest, target.clone(), demand)],
+            resolve_shader,
+        )
+    }
+
+    /// Expand all requested views into one inventory so shared variants count only once.
+    pub fn prewarm_pso_views<'a, 'm>(
+        &mut self,
+        context: &GpuContext,
+        views: impl IntoIterator<Item = (&'m PsoManifest, PsoPrewarmTarget, Option<PsoPrewarmDemand>)>,
+        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
+    ) -> Result<PsoPrewarmReport, WgpuRenderError> {
+        let start = nara_app::profiling::TraceInstant::now();
         let mut plan = pipeline::WarmPlan::default();
-        plan.collect(manifest.entries(), target, resolve_shader, indirect, demand);
+        for (manifest, target, demand) in views {
+            let indirect = self.prepare_prewarm(context, manifest.entries(), &target, demand)?;
+            plan.collect(
+                manifest.entries(),
+                &target,
+                |reference, _| resolve_shader(reference).ok_or(PsoPrewarmOutcome::Unsupported),
+                indirect,
+                demand,
+            );
+        }
         let frame = self.frame;
-        Ok(self
-            .device_data(context)
-            .pipelines
-            .submit_prewarm(plan, frame, &mut Default::default()))
+        let mut report = self.device_data(context).pipelines.submit_prewarm(
+            plan,
+            frame,
+            &mut Default::default(),
+        );
+        report.elapsed_ms = start.elapsed().as_millis() as u64;
+        Ok(report)
     }
 
     fn prepare_prewarm(

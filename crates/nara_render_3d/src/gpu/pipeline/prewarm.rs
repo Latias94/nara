@@ -8,6 +8,8 @@ use nara_pbr_shader::{
     CompiledMaterial3d, Material3dShaderAsset, PsoManifestEntry, PsoPassMask, stock_shader_digest,
 };
 
+use nara_render_core::gpu::{PsoPrewarmOutcome as Outcome, PsoPrewarmReport};
+
 use super::{
     DrawLayer, DrawPass, MaterialPipelineKey, MeshPipeline, MsaaSamples, PassPipeline, PipelineKey,
     Pipelines, groups::GroupShader,
@@ -85,15 +87,10 @@ impl PsoPrewarmTarget {
     }
 }
 
-/// Counts distinct pipeline variants in the expanded manifest.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PsoPrewarmReport {
-    pub compiled: usize,
-    pub cache_hits: usize,
-    /// Variants with an unavailable shader or validation still in flight.
-    pub skipped: usize,
-    pub failed: usize,
-}
+// A missing or invalid shader has no runtime layout yet. Deduplicate by cooked identity and
+// specialized pass until the shader can be resolved to concrete pipeline keys.
+type ShaderId = (Option<[u8; 32]>, super::MaterialLayoutTier, bool, bool);
+type Variant = (ShaderId, PassPipeline);
 
 #[derive(Default)]
 struct WarmGroup<'a> {
@@ -104,17 +101,25 @@ struct WarmGroup<'a> {
 #[derive(Default)]
 pub(in crate::gpu) struct WarmPlan<'a> {
     groups: HashMap<MaterialPipelineKey, WarmGroup<'a>>,
-    report: PsoPrewarmReport,
+    shaders: HashMap<ShaderId, Result<&'a CompiledMaterial3d, Outcome>>,
+    requested: HashSet<Variant>,
 }
 
 /// Keys accumulated across incremental startup submissions in this GPU epoch.
 #[derive(Default)]
 pub(in crate::gpu) struct WarmCapacity {
     keys: HashSet<PipelineKey>,
+    unavailable: HashMap<Variant, Outcome>,
     depth: usize,
 }
 
 impl WarmCapacity {
+    pub(in crate::gpu) fn add_unavailable(&self, report: &mut PsoPrewarmReport) {
+        for &outcome in self.unavailable.values() {
+            report.record(outcome, 1);
+        }
+    }
+
     pub(super) fn insert(&mut self, key: PipelineKey) -> bool {
         let is_depth = matches!(key.0, PassPipeline::Depth(..) | PassPipeline::Motion(..));
         if self.keys.insert(key) {
@@ -131,7 +136,7 @@ impl<'a> WarmPlan<'a> {
         &mut self,
         entries: &[PsoManifestEntry],
         target: &PsoPrewarmTarget,
-        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
+        resolve_shader: impl Fn(AssetProductRef, [u8; 32]) -> Result<&'a Material3dShaderAsset, Outcome>,
         indirect: bool,
         demand: Option<PsoPrewarmDemand>,
     ) {
@@ -141,6 +146,12 @@ impl<'a> WarmPlan<'a> {
         for entry in entries {
             let full = entry.tier == super::MaterialLayoutTier::FullPbr;
             let custom = entry.custom_shader.is_some();
+            let id = (
+                entry.shader_digest,
+                entry.tier,
+                entry.uses_scene_color,
+                custom,
+            );
             let transmission = entry.uses_scene_color && (!custom || full);
             let passes = expand(entry, target, indirect, transmission, demand);
             // Cook records the authored tier. Only a concrete view identifies the base layers.
@@ -161,10 +172,35 @@ impl<'a> WarmPlan<'a> {
                         .shader_digest
                         .is_some_and(|digest| digest != stock_shader_digest(entry.tier)))
             {
-                self.report.failed += passes.len();
+                self.shaders.insert(id, Err(Outcome::Failed));
+                self.requested
+                    .extend(passes.into_iter().map(|pass| (id, pass)));
                 continue;
             }
-            let resolved = entry.custom_shader.map(&resolve_shader);
+            if let Some(reference) = entry.custom_shader {
+                let resolved = entry
+                    .shader_digest
+                    .ok_or(Outcome::Failed)
+                    .and_then(|digest| resolve_shader(reference, digest))
+                    .and_then(|asset| {
+                        let shader = asset.compiled();
+                        let options = shader.options();
+                        (entry.shader_digest == Some(shader.digest())
+                            && entry.tier == options.tier
+                            && entry.uses_scene_color == options.uses_scene_color)
+                            .then_some(shader)
+                            .ok_or(Outcome::Failed)
+                    });
+                // A verified alias wins, then a retryable source, then a permanent failure.
+                let best = self.shaders.entry(id).or_insert(resolved);
+                if best.is_err()
+                    && (resolved.is_ok()
+                        || matches!(resolved, Err(Outcome::Pending))
+                        || matches!(best, Err(Outcome::Unsupported)))
+                {
+                    *best = resolved;
+                }
+            }
             for &tier2 in tiers {
                 let stock = MaterialPipelineKey::stock(entry.tier, custom, tier2);
                 let specialized = passes.iter().map(|&pass| {
@@ -173,7 +209,10 @@ impl<'a> WarmPlan<'a> {
                             .with(super::PbrSpecialization::TIER2, tier2),
                     )
                 });
-                for pass in specialized.clone() {
+                for pass in specialized {
+                    if custom {
+                        self.requested.insert((id, pass));
+                    }
                     let key = MaterialPipelineKey {
                         transmission: !custom
                             && transmission
@@ -186,40 +225,44 @@ impl<'a> WarmPlan<'a> {
                         .passes
                         .insert(pass.for_tier(stock.tier));
                 }
-                let Some(asset) = resolved else {
-                    continue;
-                };
-                let Some(asset) = asset else {
-                    self.report.skipped += passes.len();
-                    continue;
-                };
-                let shader = asset.compiled();
-                let options = shader.options();
-                if entry.shader_digest != Some(shader.digest())
-                    || options.tier != entry.tier
-                    || options.uses_scene_color != entry.uses_scene_color
-                {
-                    self.report.failed += passes.len();
-                    continue;
-                }
-                let group = self
-                    .groups
-                    .entry(MaterialPipelineKey::custom(shader))
-                    .or_default();
-                group.shader = Some(shader);
-                group
-                    .passes
-                    .extend(specialized.filter(|pass| pass.uses_hooks(shader)));
             }
         }
     }
+
+    // Resolve after all views have supplied their aliases. Only replace exact requested
+    // variants, leaving other layouts and passes in the epoch inventory untouched.
+    fn finish(
+        mut self,
+        capacity: &mut WarmCapacity,
+    ) -> HashMap<MaterialPipelineKey, WarmGroup<'a>> {
+        for (id, pass) in self.requested {
+            match self.shaders[&id] {
+                Ok(shader) => {
+                    capacity.unavailable.remove(&(id, pass));
+                    if pass.uses_hooks(shader) {
+                        let group = self
+                            .groups
+                            .entry(MaterialPipelineKey::custom(shader))
+                            .or_default();
+                        group.shader = Some(shader);
+                        group.passes.insert(pass);
+                    }
+                }
+                Err(reason) => {
+                    capacity.unavailable.insert((id, pass), reason);
+                }
+            }
+        }
+        self.groups
+    }
+
     pub(super) fn enqueue_into(
         self,
         capacity: &mut WarmCapacity,
         queue: &mut VecDeque<(MaterialPipelineKey, PassPipeline)>,
     ) -> usize {
         let mut added = 0;
-        for (key, group) in self.groups {
+        for (key, group) in self.finish(capacity) {
             for pass in group.passes {
                 if capacity.insert(PipelineKey(pass, key.clone())) {
                     queue.push_back((key.clone(), pass));
@@ -244,7 +287,9 @@ impl Pipelines {
         frame: u64,
         capacity: &mut WarmCapacity,
     ) -> PsoPrewarmReport {
-        let WarmPlan { groups, mut report } = plan;
+        let groups = plan.finish(capacity);
+        let mut report = PsoPrewarmReport::default();
+        capacity.add_unavailable(&mut report);
         for (key, group) in &groups {
             for &pass in &group.passes {
                 capacity.insert(PipelineKey(pass, key.clone()));
@@ -274,23 +319,33 @@ impl Pipelines {
         shader: Option<&CompiledMaterial3d>,
         pass: PassPipeline,
         frame: u64,
-    ) -> bool {
-        if (key.is_custom() && shader.is_none())
-            || self
-                .cache(pass)
-                .resident(&PipelineKey(pass, key.clone()), frame)
-                .is_some()
+        startup: bool,
+    ) -> Outcome {
+        if self
+            .cache(pass)
+            .resident(&PipelineKey(pass, key.clone()), frame)
+            .is_some()
         {
-            return false;
+            return Outcome::Resident { cache_hit: true };
+        }
+        if key.digest().is_some() && shader.is_none() {
+            return Outcome::Unsupported;
         }
         let mut passes = HashSet::from([pass]);
         let (failed, pending) = self.tracked_prewarm_passes(&key, &mut passes, frame);
-        if failed > 0 || pending > 0 || passes.is_empty() {
-            return false;
+        if failed > 0 {
+            return Outcome::Failed;
         }
-        let shader = shader.map_or(GroupShader::Stock, GroupShader::Custom);
-        let _ = self.ensure_group(key, shader, passes, None, (frame, true));
-        true
+        if pending > 0 {
+            return Outcome::Pending;
+        }
+        let stock = if startup {
+            GroupShader::Stock
+        } else {
+            GroupShader::IncrementalStock
+        };
+        let shader = shader.map_or(stock, GroupShader::Custom);
+        validation_outcome(self.ensure_group(key, shader, passes, None, (frame, true)))
     }
 
     fn prewarm_group(
@@ -306,20 +361,29 @@ impl Pipelines {
                 .resident(&PipelineKey(pass, key.clone()), frame)
                 .is_none()
         });
-        report.cache_hits += count - group.passes.len();
+        report.record(
+            Outcome::Resident { cache_hit: true },
+            count - group.passes.len(),
+        );
         let (failed, pending) = self.tracked_prewarm_passes(&key, &mut group.passes, frame);
-        report.failed += failed;
-        report.skipped += pending;
+        report.record(Outcome::Failed, failed);
+        report.record(Outcome::Pending, pending);
         let remaining = group.passes.len();
         if remaining == 0 {
             return;
         }
         let shader = group.shader.map_or(GroupShader::Stock, GroupShader::Custom);
-        match self.ensure_group(key, shader, group.passes, None, (frame, true)) {
-            Poll::Ready(Ok(_)) => report.compiled += remaining,
-            Poll::Ready(Err(_)) => report.failed += remaining,
-            Poll::Pending => report.skipped += remaining,
-        }
+        let outcome =
+            validation_outcome(self.ensure_group(key, shader, group.passes, None, (frame, true)));
+        report.record(outcome, remaining);
+    }
+}
+
+fn validation_outcome<T, E>(result: Poll<Result<T, E>>) -> Outcome {
+    match result {
+        Poll::Ready(Ok(_)) => Outcome::Resident { cache_hit: false },
+        Poll::Ready(Err(_)) => Outcome::Failed,
+        Poll::Pending => Outcome::Pending,
     }
 }
 
