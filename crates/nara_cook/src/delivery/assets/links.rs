@@ -26,6 +26,7 @@ pub(super) struct TilemapReference {
     pub(super) entity: EntityUuid,
     pub(super) tileset: AssetId,
     pub(super) largest_cell: u16,
+    pub(super) largest_terrain: u16,
 }
 
 pub(super) struct SpriteAnimationReference {
@@ -50,6 +51,7 @@ pub(super) struct ProductLinks {
         BTreeMap<AssetProductRef, BTreeSet<(AssetProductRef, Option<AssetProductRef>)>>,
     pub(super) tilemaps: Vec<TilemapReference>,
     pub(super) tile_counts: BTreeMap<AssetProductRef, usize>,
+    pub(super) terrain_counts: BTreeMap<AssetProductRef, usize>,
     pub(super) sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
     pub(super) audio_streams: Vec<AudioStreamReference>,
     pub(super) audio_products: BTreeMap<AssetProductRef, (AudioCodec, bool)>,
@@ -297,6 +299,18 @@ impl ProductLinks {
                     "tilemap on {} in product {} selects tile {} from tileset '{}' with {tiles} tiles",
                     map.entity, map.owner, map.largest_cell, map.tileset
                 )));
+            }
+            if map.largest_terrain > 0 {
+                let terrains = *self
+                    .terrain_counts
+                    .get(&tileset)
+                    .ok_or_else(|| cooker.missing_product(tileset, Some(map.owner)))?;
+                if usize::from(map.largest_terrain) > terrains {
+                    return Err(cooker.asset(map.owner.source_id())?.error(format!(
+                        "tilemap terrain intent on {} in product {} selects terrain {} from tileset '{}' with {terrains} terrains",
+                        map.entity, map.owner, map.largest_terrain, map.tileset
+                    )));
+                }
             }
         }
         for (id, references) in self.sprite_animations {

@@ -22,7 +22,8 @@ mod source;
 pub use rules::{
     MAX_TILE_RULE_CANDIDATES, MAX_TILE_TERRAIN_NAME_BYTES, MAX_TILESET_RULES, MAX_TILESET_TERRAINS,
     TILE_NEIGHBOR_OFFSETS, TileAutotileRule, TileNeighborMatch, TileRuleCandidate, TileRuleLookup,
-    TileRuleNeighbors, TileTerrain, TileTerrainId,
+    TileRuleNeighbors, TileTerrain, TileTerrainId, cardinal_autotile_mask,
+    resolve_cardinal_block_cell, resolve_cardinal_block_grid,
 };
 #[cfg(feature = "runtime")]
 pub use runtime_loader::{TileSetLoader, TileSetLoaderError};

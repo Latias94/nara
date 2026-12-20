@@ -13,7 +13,10 @@ use nara_scene::{
         SceneDocument, TilemapSource,
         prefab::{expand_prefabs, expand_prefabs_for_editor},
     },
-    components::{Mesh3d, ModelScene3dSource, SpriteAnimatorSource, StandardMaterial},
+    components::{
+        Mesh3d, ModelScene3dSource, SpriteAnimatorSource, StandardMaterial, TileOrientations,
+        TilemapTerrainIntent,
+    },
     cook::{PrefabCook, cook_flattened_scene},
     cooked::{CookedRegistry, PreparedScene},
 };
@@ -258,11 +261,31 @@ pub(super) fn record_component_links(
                     row.id()
                 ))
             })?;
+            if let Some(orientations) = row.get::<TileOrientations>() {
+                orientations.validate_for(map).map_err(|error| {
+                    asset.error(format!(
+                        "invalid tile orientations on {} in product {owner}: {error}",
+                        row.id()
+                    ))
+                })?;
+            }
+            let largest_terrain = if let Some(intent) = row.get::<TilemapTerrainIntent>() {
+                intent.validate_for(map).map_err(|error| {
+                    asset.error(format!(
+                        "invalid tilemap terrain intent on {} in product {owner}: {error}",
+                        row.id()
+                    ))
+                })?;
+                intent.cells.0.iter().copied().max().unwrap_or(0)
+            } else {
+                0
+            };
             links.tilemaps.push(TilemapReference {
                 owner,
                 entity: row.id(),
                 tileset: map.tileset,
                 largest_cell: map.cells.0.iter().copied().max().unwrap_or(0),
+                largest_terrain,
             });
         }
         if let Some(animation) = row.get::<SpriteAnimatorSource>() {

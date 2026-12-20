@@ -1,6 +1,9 @@
 //! Authored scene components with typed runtime codecs.
 
-use nara_asset::AssetProductRef;
+use nara_asset::{
+    AssetProductRef,
+    tilemap::{TileIndex, TileSetAsset, TileSetAssetError, TileTerrainId},
+};
 use nara_core::{AssetId, Color, Vec2, Vec4};
 use nara_ecs::Component;
 use nara_reflect::{
@@ -183,6 +186,165 @@ impl TileOrientations {
     }
 }
 
+/// Optional persisted autotile terrain intent on the same entity as a tilemap.
+/// Cell zero means no terrain intent (empty or manually placed non-terrain tile);
+/// a nonzero cell stores `TileTerrainId(cell - 1)` in the same row-major layout as
+/// [`TilemapSource::cells`].
+#[derive(Component, Schema, Debug, Clone, Default, PartialEq)]
+#[schema(crate = "nara_reflect", id = "nara.TilemapTerrainIntent", version = 1)]
+pub struct TilemapTerrainIntent {
+    /// Deterministic seed forwarded to [`TileSetAsset::resolve_terrain_grid`].
+    #[schema(default)]
+    pub seed: u64,
+    /// Packed row-major one-based terrain IDs (`0 = None`, `id + 1 = Some(TileTerrainId(id))`).
+    #[schema(default)]
+    pub cells: PackedU16,
+}
+
+impl Eq for TilemapTerrainIntent {}
+
+impl TilemapTerrainIntent {
+    /// Allocates an empty terrain intent plane matching `map`'s cell count with `seed`.
+    #[must_use]
+    pub fn for_map(map: &TilemapSource, seed: u64) -> Self {
+        Self {
+            seed,
+            cells: PackedU16(vec![0; map.cells.0.len()]),
+        }
+    }
+
+    /// Packs row-major optional terrain IDs into a persistent intent plane.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any terrain ID equals `u16::MAX` (cannot be represented as one-based `u16`).
+    #[must_use]
+    pub fn from_terrains(seed: u64, terrains: &[Option<TileTerrainId>]) -> Self {
+        let cells = terrains.iter().copied().map(Self::encode_terrain).collect();
+        Self {
+            seed,
+            cells: PackedU16(cells),
+        }
+    }
+
+    /// Returns the authored terrain ID at row-major `index`, or `None` if empty or out of bounds.
+    #[must_use]
+    pub fn terrain_at(&self, index: usize) -> Option<TileTerrainId> {
+        self.cells
+            .0
+            .get(index)
+            .copied()
+            .and_then(|raw| raw.checked_sub(1))
+            .map(TileTerrainId)
+    }
+
+    /// Updates the authored terrain ID at row-major `index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `terrain` has raw ID `u16::MAX` (cannot be represented as one-based `u16`).
+    pub fn set_terrain(&mut self, index: usize, terrain: Option<TileTerrainId>) {
+        let encoded = Self::encode_terrain(terrain);
+        if index >= self.cells.0.len() {
+            if encoded == 0 {
+                return;
+            }
+            self.cells.0.resize(index + 1, 0);
+        }
+        self.cells.0[index] = encoded;
+    }
+
+    fn encode_terrain(terrain: Option<TileTerrainId>) -> u16 {
+        terrain.map_or(0, |TileTerrainId(id)| {
+            id.checked_add(1)
+                .expect("tile terrain ID must be less than u16::MAX")
+        })
+    }
+
+    /// Unpacks all cells into row-major optional terrain IDs for rule solving.
+    #[must_use]
+    pub fn to_terrain_vec(&self) -> Vec<Option<TileTerrainId>> {
+        self.cells
+            .0
+            .iter()
+            .map(|&raw| raw.checked_sub(1).map(TileTerrainId))
+            .collect()
+    }
+
+    /// Validates that the intent grid length matches `map`'s cell grid.
+    pub fn validate_for(&self, map: &TilemapSource) -> Result<(), TilemapSourceError> {
+        let expected = map.cells.0.len();
+        if self.cells.0.len() != expected {
+            return Err(TilemapSourceError::TerrainIntentCellCount {
+                expected,
+                actual: self.cells.0.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates that every nonzero terrain cell references a terrain defined by the tileset.
+    pub fn validate_terrain_indices(&self, terrains: usize) -> Result<(), TilemapSourceError> {
+        if let Some((cell, &value)) = self
+            .cells
+            .0
+            .iter()
+            .enumerate()
+            .find(|(_, value)| usize::from(**value) > terrains)
+        {
+            return Err(TilemapSourceError::TerrainIndex {
+                cell,
+                value,
+                terrains,
+            });
+        }
+        Ok(())
+    }
+
+    /// Resolves all terrain cells against `tileset` using `map`'s dimensions, origin, and
+    /// `self.seed`.
+    pub fn resolve_grid(
+        &self,
+        map: &TilemapSource,
+        tileset: &TileSetAsset,
+    ) -> Result<Vec<Option<TileIndex>>, TileSetAssetError> {
+        let terrain = self.to_terrain_vec();
+        tileset.resolve_terrain_grid(
+            &terrain,
+            map.width,
+            map.height,
+            (map.origin_x, map.origin_y),
+            self.seed,
+        )
+    }
+
+    /// Re-resolves packed one-based tile IDs for `map` from this persisted terrain intent,
+    /// preserving manual non-terrain tiles where `terrain_at(i)` is `None`.
+    pub fn resolve_tilemap(
+        &self,
+        map: &TilemapSource,
+        tileset: &TileSetAsset,
+    ) -> Result<Vec<u16>, TileSetAssetError> {
+        let resolved = self.resolve_grid(map, tileset)?;
+        if resolved.len() != map.cells.0.len() {
+            return Err(TileSetAssetError::InvalidTerrainGrid);
+        }
+        let mut cells = Vec::with_capacity(resolved.len());
+        for (tile, &existing) in resolved.into_iter().zip(&map.cells.0) {
+            let value = match tile {
+                Some(tile) => tile
+                    .raw()
+                    .checked_add(1)
+                    .and_then(|v| u16::try_from(v).ok())
+                    .ok_or(TileSetAssetError::InvalidTerrainTile(tile))?,
+                None => existing,
+            };
+            cells.push(value);
+        }
+        Ok(cells)
+    }
+}
+
 /// An authored tile grid in row-major order, with rows increasing in local +Y.
 /// Cell zero is empty. A nonzero cell selects tile `cell - 1` from the tileset.
 #[derive(Component, Schema, Debug, Clone, PartialEq)]
@@ -306,6 +468,14 @@ impl TilemapSource {
 pub enum TilemapSourceError {
     #[error("tile orientations extend beyond the grid")]
     OrientationBounds,
+    #[error("expected {expected} terrain intent cells, found {actual}")]
+    TerrainIntentCellCount { expected: usize, actual: usize },
+    #[error("cell {cell} selects terrain {value} from a tileset with {terrains} terrains")]
+    TerrainIndex {
+        cell: usize,
+        value: u16,
+        terrains: usize,
+    },
     #[error("tile size must be finite and positive")]
     TileSize,
     #[error("expected {expected} tile cells, found {actual}")]
@@ -662,6 +832,7 @@ macro_rules! builtin_components {
             ColliderGeometrySource => initial,
             TilemapSource => native,
             TileOrientations => native,
+            TilemapTerrainIntent => native,
             AnimationSource => native,
             SpriteAnimatorSource => native,
             Camera2dSource => initial,

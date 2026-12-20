@@ -321,6 +321,20 @@ impl TileSetAsset {
         origin: (i32, i32),
         layer_seed: u64,
     ) -> Result<Vec<Option<TileIndex>>, TileSetAssetError> {
+        self.resolve_terrain_grid_with_halo(cells, width, height, origin, layer_seed, |_, _| None)
+    }
+
+    /// Resolves a row-major grid from `origin`, querying `outer_neighbor` at signed world
+    /// coordinates `(x, y)` for the 1-cell border halo. Unknown terrains error; empty cells stay empty.
+    pub fn resolve_terrain_grid_with_halo(
+        &self,
+        cells: &[Option<TileTerrainId>],
+        width: u32,
+        height: u32,
+        origin: (i32, i32),
+        layer_seed: u64,
+        mut outer_neighbor: impl FnMut(i32, i32) -> Option<TileTerrainId>,
+    ) -> Result<Vec<Option<TileIndex>>, TileSetAssetError> {
         if usize::try_from(u64::from(width) * u64::from(height)).ok() != Some(cells.len()) {
             return Err(TileSetAssetError::InvalidTerrainGrid);
         }
@@ -338,29 +352,26 @@ impl TileSetAsset {
         let rules = self.rule_lookup()?;
         let mut resolved = Vec::new();
         resolved.try_reserve_exact(cells.len())?;
+        let (w, h) = (i64::from(width), i64::from(height));
         for (index, &terrain) in cells.iter().enumerate() {
-            resolved.push(terrain.and_then(|terrain| {
-                let x = (index % width as usize) as i64;
-                let y = (index / width as usize) as i64;
-                let neighbors = TILE_NEIGHBOR_OFFSETS.map(|(dx, dy)| {
-                    let nx = x + i64::from(dx);
-                    let ny = y + i64::from(dy);
-                    if (0..i64::from(width)).contains(&nx) && (0..i64::from(height)).contains(&ny) {
-                        cells[ny as usize * width as usize + nx as usize]
-                    } else {
-                        None
-                    }
-                });
-                rules.resolve_rule_tile_at(
-                    terrain,
-                    neighbors,
-                    (
-                        (i64::from(origin.0) + x) as i32,
-                        (i64::from(origin.1) + y) as i32,
-                    ),
-                    layer_seed,
-                )
-            }));
+            let Some(terrain) = terrain else {
+                resolved.push(None);
+                continue;
+            };
+            let (x, y) = ((index % width as usize) as i64, (index / width as usize) as i64);
+            let (wx, wy) = ((i64::from(origin.0) + x) as i32, (i64::from(origin.1) + y) as i32);
+            let mut neighbors = [None; 8];
+            for (slot, (dx, dy)) in neighbors.iter_mut().zip(TILE_NEIGHBOR_OFFSETS) {
+                let (nx, ny) = (x + i64::from(dx), y + i64::from(dy));
+                if (0..w).contains(&nx) && (0..h).contains(&ny) {
+                    *slot = cells[ny as usize * width as usize + nx as usize];
+                } else if let Some((ox, oy)) = wx.checked_add(dx).zip(wy.checked_add(dy)) {
+                    let outer = outer_neighbor(ox, oy);
+                    outer.map_or(Ok(()), |id| validate_terrain_id(id, self.terrains.len()))?;
+                    *slot = outer;
+                }
+            }
+            resolved.push(rules.resolve_rule_tile_at(terrain, neighbors, (wx, wy), layer_seed));
         }
         Ok(resolved)
     }
@@ -452,4 +463,72 @@ pub(super) fn validate_candidate(
         ));
     }
     Ok(())
+}
+
+/// Builds a 4-way cardinal bitmask in N (1), E (2), S (4), W (8) bit order.
+#[must_use]
+pub const fn cardinal_autotile_mask(north: bool, east: bool, south: bool, west: bool) -> u8 {
+    north as u8 | ((east as u8) << 1) | ((south as u8) << 2) | ((west as u8) << 3)
+}
+
+// Rows grow along local +Y (north). Never wrap east/west across row boundaries.
+fn cardinal_neighbors(index: usize, width: usize, len: usize) -> [Option<usize>; 4] {
+    [
+        index.checked_add(width).filter(|&n| n < len),
+        (!(index + 1).is_multiple_of(width) && index + 1 < len).then_some(index + 1),
+        index.checked_sub(width),
+        (!index.is_multiple_of(width)).then(|| index - 1),
+    ]
+}
+
+fn cardinal_block_tile(cells: &[u16], width: usize, index: usize, base: u16, last: u16) -> u16 {
+    let [n, e, s, w] = cardinal_neighbors(index, width, cells.len())
+        .map(|neighbor| neighbor.is_some_and(|j| (base..=last).contains(&cells[j])));
+    base.saturating_add(u16::from(cardinal_autotile_mask(n, e, s, w)))
+        .min(last)
+}
+
+/// Applies one 4-way cardinal block paint/erase to a one-based grid and updates its 4 neighbors.
+pub fn resolve_cardinal_block_cell(
+    cells: &mut [u16],
+    width: usize,
+    target: usize,
+    base: u16,
+    limit: u16,
+    erase: bool,
+) -> bool {
+    if width == 0 || target >= cells.len() || (!erase && (base == 0 || base > limit)) {
+        return false;
+    }
+    let last = base.saturating_add(15).min(limit);
+    let original = cells[target];
+    cells[target] = if erase { 0 } else { base };
+    let mut changed = false;
+    let adjacent = cardinal_neighbors(target, width, cells.len());
+    for i in std::iter::once(target).chain(adjacent.into_iter().flatten()) {
+        if base == 0 || !(base..=last).contains(&cells[i]) {
+            continue;
+        }
+        let tile = cardinal_block_tile(cells, width, i, base, last);
+        changed |= i != target && cells[i] != tile;
+        cells[i] = tile;
+    }
+    changed || original != cells[target]
+}
+
+/// Re-resolves every cell in `base..=base + 15` (clamped to `limit`) in a one-based grid.
+pub fn resolve_cardinal_block_grid(cells: &mut [u16], width: usize, base: u16, limit: u16) -> bool {
+    if width == 0 || base == 0 || base > limit {
+        return false;
+    }
+    let last = base.saturating_add(15).min(limit);
+    let mut changed = false;
+    for i in 0..cells.len() {
+        if (base..=last).contains(&cells[i]) {
+            let tile = cardinal_block_tile(cells, width, i, base, last);
+            changed |= cells[i] != tile;
+            cells[i] = tile;
+        }
+    }
+    changed
 }

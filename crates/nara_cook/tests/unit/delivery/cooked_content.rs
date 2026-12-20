@@ -539,3 +539,165 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
         &[AssetProductRef::primary(SFX_ID.parse().unwrap())]
     );
 }
+
+#[test]
+fn tilemap_terrain_intent_cooks_validates_and_matches_editor_preview_bit_for_bit() {
+    use nara_asset::tilemap::{TileSetAsset, TileTerrainId};
+    use nara_core::Vec2;
+    use nara_reflect::PackedU16;
+    use nara_scene::{
+        authoring::SceneEntity,
+        components::{TilemapSource, TilemapTerrainIntent},
+        cooked::CookedRegistry,
+        spatial::Transform2d,
+    };
+
+    const SCENE_ID: &str = "0193a100-7778-7000-8000-000000000001";
+    const ATLAS_ID: &str = "0193a100-7778-7000-8000-000000000002";
+    const TILESET_ID: &str = "0193a100-7778-7000-8000-000000000003";
+    const ENTITY_ID: &str = "0193a100-7778-7000-8000-000000000011";
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let assets = project.join("assets");
+    fs::create_dir_all(&assets).unwrap();
+
+    fs::write(
+        assets.join("atlas.png"),
+        include_bytes!("../../fixtures/power-cell.png"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("atlas.png.meta"),
+        format!(r#"AssetMeta(id: "{ATLAS_ID}", importer: "nara.image", settings: ())"#),
+    )
+    .unwrap();
+
+    let tileset_ron = format!(
+        r#"TileSet(
+    image: "{ATLAS_ID}",
+    layout: TileAtlasLayout(tile_size: (16.0, 16.0), columns: 6, rows: 1),
+    tiles: [(), (), (), (), (), ()],
+    terrains: [
+        (name: "grass", default_tile: (0)),
+        (name: "moss", default_tile: (1)),
+    ],
+    rules: [
+        (
+            terrain: (0),
+            priority: 10,
+            neighbors: (e: DifferentTerrain),
+            candidates: [(tile: (2), weight: 1)],
+        ),
+        (
+            terrain: (1),
+            priority: 10,
+            neighbors: (w: DifferentTerrain),
+            candidates: [(tile: (2), weight: 1)],
+        ),
+        (
+            terrain: (0),
+            priority: 5,
+            neighbors: (ne: DifferentTerrain),
+            candidates: [(tile: (3), weight: 1), (tile: (4), weight: 3)],
+        ),
+    ],
+)"#
+    );
+    let tileset = TileSetAsset::from_ron(&tileset_ron).unwrap();
+    fs::write(assets.join("terrain.tileset.ron"), &tileset_ron).unwrap();
+    fs::write(
+        assets.join("terrain.tileset.ron.meta"),
+        format!(r#"AssetMeta(id: "{TILESET_ID}", importer: "nara.tileset", settings: ())"#),
+    )
+    .unwrap();
+
+    let grass = Some(TileTerrainId(0));
+    let moss = Some(TileTerrainId(1));
+    let terrains = [grass, grass, moss, moss, grass, grass, moss, None, grass, None, moss, moss];
+    let intent = TilemapTerrainIntent::from_terrains(42_019, &terrains);
+    let mut map = TilemapSource {
+        tileset: TILESET_ID.parse().unwrap(),
+        tile_size: Vec2::splat(16.0),
+        width: 4,
+        height: 3,
+        origin_x: -2,
+        origin_y: 5,
+        layer: 0,
+        cells: PackedU16(vec![0; 12]),
+    };
+    // Place a manual non-terrain tile at index 7 (where terrain intent is None).
+    map.cells.0[7] = 6;
+    map.cells.0 = intent.resolve_tilemap(&map, &tileset).unwrap();
+    assert_eq!(map.cells.0[7], 6);
+
+    let schemas = crate::schema::scene_schemas(&ComponentSchemaCatalog::default()).unwrap();
+    let write_scene = |map: &TilemapSource, intent: &TilemapTerrainIntent| {
+        let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
+        let mut entity = SceneEntity::new(ENTITY_ID.parse().unwrap(), "Ground");
+        entity.set(&Transform2d::default()).unwrap();
+        entity.set(map).unwrap();
+        entity.set(intent).unwrap();
+        scene.entities.push(entity);
+        fs::write(
+            assets.join("terrain.scene.ron"),
+            scene.to_ron_with(&schemas).unwrap(),
+        )
+        .unwrap();
+    };
+    write_scene(&map, &intent);
+    fs::write(
+        assets.join("terrain.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{SCENE_ID}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = \"TerrainIntentCook\"\nversion = \"0.1.0\"\n[delivery]\nscenes = [\"{SCENE_ID}\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let scene_bytes = archive
+        .read_kind(SCENE_ID.parse().unwrap(), NpakEntryKind::Scene)
+        .unwrap();
+    let cooked_tileset = TileSetAsset::from_cooked(
+        &archive
+            .read_kind(TILESET_ID.parse().unwrap(), NpakEntryKind::TileSet)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let cooked_scene = CookedScene::parse(&scene_bytes).unwrap();
+    let prepared = cooked_scene.prepare(&registry).unwrap();
+    let row = prepared.rows().next().unwrap();
+    let cooked_map = row.get::<TilemapSource>().unwrap();
+    let cooked_intent = row.get::<TilemapTerrainIntent>().unwrap();
+
+    assert_eq!(cooked_intent, &intent);
+    assert_eq!(cooked_intent.seed, 42_019);
+    let reresolved = cooked_intent
+        .resolve_tilemap(cooked_map, &cooked_tileset)
+        .unwrap();
+    assert_eq!(reresolved, cooked_map.cells.0);
+    assert_eq!(reresolved, map.cells.0);
+    assert_eq!(reresolved[7], 6);
+
+    // Mismatched terrain intent grid size must be rejected during Cook.
+    let short_intent = TilemapTerrainIntent {
+        seed: 42_019,
+        cells: PackedU16(vec![0; 11]),
+    };
+    write_scene(&map, &short_intent);
+    assert!(cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).is_err());
+
+    // Out-of-range terrain ID must be rejected against the cooked tileset's terrain count.
+    let mut bad_terrain_intent = intent;
+    bad_terrain_intent.set_terrain(0, Some(TileTerrainId(2)));
+    write_scene(&map, &bad_terrain_intent);
+    assert!(cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).is_err());
+}
