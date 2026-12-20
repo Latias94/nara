@@ -352,9 +352,19 @@ pub fn preview_3d_capability(component_id: &str) -> Option<Preview3dCapability> 
 }
 
 const NEUTRAL_OR_2D_BUILTINS: &[&str] = &[
-    "SpriteSource", "SpriteAnimatorSource", "TilemapSource", "TileOrientations", "ColliderSource",
-    "ColliderGeometrySource", "AnimationSource", "Tags", "PrefabOrigin", "PrefabMember",
-    "PrefabRootBindings", "DespawnAfter", "SpatialDiscontinuity",
+    "SpriteSource",
+    "SpriteAnimatorSource",
+    "TilemapSource",
+    "TileOrientations",
+    "ColliderSource",
+    "ColliderGeometrySource",
+    "AnimationSource",
+    "Tags",
+    "PrefabOrigin",
+    "PrefabMember",
+    "PrefabRootBindings",
+    "DespawnAfter",
+    "SpatialDiscontinuity",
 ];
 
 fn is_unknown_3d_builtin(component_id: &str) -> bool {
@@ -395,12 +405,14 @@ fn collect_skipped_components(document: &SceneDocument) -> Vec<Preview3dSkippedE
     }
     skipped
         .into_iter()
-        .map(|(component_id, (support, reason, entity_ids))| Preview3dSkippedEntry {
-            component_id,
-            entity_ids,
-            support,
-            reason,
-        })
+        .map(
+            |(component_id, (support, reason, entity_ids))| Preview3dSkippedEntry {
+                component_id,
+                entity_ids,
+                support,
+                reason,
+            },
+        )
         .collect()
 }
 

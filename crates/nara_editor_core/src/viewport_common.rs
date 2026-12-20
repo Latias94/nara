@@ -274,8 +274,12 @@ macro_rules! impl_gizmo_selection {
                 parent_world: impl Fn(nara_core::EntityUuid) -> Option<$affine>,
             ) -> Result<Option<Self>, crate::viewport_common::GizmoTransformError> {
                 Ok(crate::viewport_common::GizmoSession::begin(
-                    session, parent_world, $finite, $invertible,
-                )?.map(|gesture| Self { gizmo, gesture }))
+                    session,
+                    parent_world,
+                    $finite,
+                    $invertible,
+                )?
+                .map(|gesture| Self { gizmo, gesture }))
             }
             pub fn begin_in_workspace(
                 documents: &mut crate::DocumentWorkspace,
@@ -284,8 +288,12 @@ macro_rules! impl_gizmo_selection {
                 parent_world: impl Fn(nara_core::EntityUuid) -> Option<$affine>,
             ) -> Result<Option<Self>, crate::viewport_common::GizmoTransformError> {
                 Ok(crate::viewport_common::GizmoSession::begin(
-                    &mut (documents, id), parent_world, $finite, $invertible,
-                )?.map(|gesture| Self { gizmo, gesture }))
+                    &mut (documents, id),
+                    parent_world,
+                    $finite,
+                    $invertible,
+                )?
+                .map(|gesture| Self { gizmo, gesture }))
             }
             pub fn apply_in_workspace(
                 &mut self,
@@ -304,7 +312,9 @@ macro_rules! impl_gizmo_selection {
                 Ok(self.gesture.finish_in_workspace(documents, id, commit)?)
             }
             #[must_use]
-            pub const fn gizmo(&self) -> $gizmo { self.gizmo }
+            pub const fn gizmo(&self) -> $gizmo {
+                self.gizmo
+            }
             pub fn apply(
                 &mut self,
                 session: &mut crate::EditorSession,
