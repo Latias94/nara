@@ -14,7 +14,7 @@ use nara_render_core::{
     gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
 };
 use nara_render_host::write_rgba8_png;
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WorldWind3d};
 use nara_world_3d::{VolumetricClouds3d, VolumetricGodrays3d, install_world_3d_features};
 
@@ -34,7 +34,7 @@ struct Offscreen {
 }
 
 impl Offscreen {
-    fn new(cameras: [Entity; 2], poses: [Transform3d; 2]) -> Self {
+    fn new(cameras: [Entity; 2], poses: [Transform; 2]) -> Self {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
@@ -93,7 +93,7 @@ impl Offscreen {
         }
     }
 
-    fn set_poses(&mut self, poses: [Transform3d; 2]) {
+    fn set_poses(&mut self, poses: [Transform; 2]) {
         let mut views = ExtractedViews::default();
         for (&view, pose) in self.views.as_slice().iter().zip(poses) {
             views.push(ExtractedView {
@@ -160,7 +160,7 @@ impl Frame {
 }
 
 fn sun(world: &mut World, toward_light: Vec3) -> Entity {
-    let pose = Transform3d::from_translation(toward_light)
+    let pose = Transform::from_translation(toward_light)
         .try_looking_at(Vec3::ZERO, Vec3::Z)
         .unwrap();
     let light = world
@@ -171,7 +171,7 @@ fn sun(world: &mut World, toward_light: Vec3) -> Entity {
                 shadows_enabled: true,
             },
             pose,
-            GlobalTransform3d::from_transform(pose),
+            GlobalTransform::from_transform(pose),
         ))
         .id();
     world.insert_resource(ShadowConfig3d {
@@ -183,12 +183,12 @@ fn sun(world: &mut World, toward_light: Vec3) -> Entity {
 }
 
 fn cuboid(world: &mut World, center: Vec3, size: Vec3) {
-    let pose = Transform3d::from_translation(center);
+    let pose = Transform::from_translation(center);
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
         StandardMaterial::default(),
         pose,
-        GlobalTransform3d::from_transform(pose),
+        GlobalTransform::from_transform(pose),
     ));
 }
 
@@ -236,7 +236,7 @@ fn clouds_and_godrays_follow_each_views_atmosphere() {
     );
     let cameras = [noon, night].map(|sky| world.spawn((Camera3d::default(), sky)).id());
     let pose =
-        Transform3d::from_looking_to(Vec3::Y * 2.0, Vec3::new(0.0, 0.5, -1.0), Vec3::Y).unwrap();
+        Transform::from_looking_to(Vec3::Y * 2.0, Vec3::new(0.0, 0.5, -1.0), Vec3::Y).unwrap();
     let mut render = Offscreen::new(cameras, [pose; 2]);
 
     let clear = render.draw(&world);
@@ -297,7 +297,7 @@ fn integrated_environment_keeps_cloud_phase_across_rate_changes_in_two_views() {
     let sky = AtmosphericSky3d::noon();
     let cameras = [(); 2].map(|_| world.spawn((Camera3d::default(), sky)).id());
     let poses = [0.0, 25.0].map(|x| {
-        Transform3d::from_looking_to(Vec3::new(x, 2.0, 0.0), Vec3::new(0.0, 0.5, -1.0), Vec3::Y)
+        Transform::from_looking_to(Vec3::new(x, 2.0, 0.0), Vec3::new(0.0, 0.5, -1.0), Vec3::Y)
             .unwrap()
     });
     world.spawn(VolumetricClouds3d {
@@ -372,7 +372,7 @@ fn spatial_wind_warps_clouds_cloud_shadows_and_dust_at_fixed_mean_flow() {
     let cameras = [(); 2].map(|_| world.spawn(Camera3d::default()).id());
     // A 256 m shift repeats both density fields but puts each view in a different wind tile phase.
     let poses = [0.0, 256.0].map(|x| {
-        Transform3d::from_looking_to(Vec3::new(x, 5.0, 10.0), Vec3::new(0.0, 0.11, -1.0), Vec3::Y)
+        Transform::from_looking_to(Vec3::new(x, 5.0, 10.0), Vec3::new(0.0, 0.11, -1.0), Vec3::Y)
             .unwrap()
     });
     let mut render = Offscreen::new(cameras, poses);
@@ -477,7 +477,7 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
 
     use nara_app::App;
     use nara_scene::{
-        FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, spatial::Spatial3dPlugin,
+        FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, spatial::SpatialPlugin,
     };
     use nara_world_3d::{
         FogGridDimensions, FoliageField3d, Heightfield3dAsset, OceanSpectrumConfig, Terrain3d,
@@ -487,10 +487,10 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     let base = Vec3::new(48_000.0, 14_000.0, 0.0);
     assert_eq!(base.length(), 50_000.0);
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
-    world.spawn((FloatingOrigin3d, Transform3d::from_translation(base)));
+    world.spawn((FloatingOrigin3d, Transform::from_translation(base)));
     world.spawn(WorldWind3d {
         direction: Vec2::new(0.6, 0.8),
         speed: 9.0,
@@ -504,13 +504,13 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     };
     let light = sun(world, toward_sun);
     let poses = [
-        Transform3d::from_looking_to(
+        Transform::from_looking_to(
             base + Vec3::new(0.0, 4.0, 16.0),
             Vec3::new(0.0, 0.45, -1.0),
             Vec3::Y,
         )
         .unwrap(),
-        Transform3d::from_looking_to(
+        Transform::from_looking_to(
             base + Vec3::new(0.0, 9.0, 16.0),
             Vec3::new(0.0, -0.42, -1.0),
             Vec3::Y,
@@ -540,7 +540,7 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     world.spawn((
         terrain,
         grass,
-        Transform3d::from_translation(base + Vec3::new(-12.0, 1.0, -10.0)),
+        Transform::from_translation(base + Vec3::new(-12.0, 1.0, -10.0)),
     ));
     world.spawn((
         Water3d {
@@ -551,7 +551,7 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
             }),
             ..Default::default()
         },
-        Transform3d::from_translation(base),
+        Transform::from_translation(base),
     ));
     let clouds = world
         .spawn(VolumetricClouds3d {
@@ -575,7 +575,7 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     app.update_with_delta(Duration::ZERO).unwrap();
     let verify_sun = |world: &World| {
         let direction = world
-            .get::<GlobalTransform3d>(light)
+            .get::<GlobalTransform>(light)
             .unwrap()
             .affine()
             .transform_vector3(Vec3::NEG_Z)
@@ -604,7 +604,7 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     assert_eq!(offset.last_delta, base);
     assert_eq!(offset.generation, 1);
     verify_sun(world);
-    render.set_poses(cameras.map(|camera| *world.get::<Transform3d>(camera).unwrap()));
+    render.set_poses(cameras.map(|camera| *world.get::<Transform>(camera).unwrap()));
     let (after, work) = render.draw_at(world, generation, 5);
     let deltas = [0, 1].map(|view| mean_rgb_delta(&control, view, &after, view, 0..HEIGHT));
     eprintln!(

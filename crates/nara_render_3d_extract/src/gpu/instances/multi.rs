@@ -5,7 +5,7 @@ use nara_gpu_driven_3d::InstanceBounds;
 use nara_render_data::{MultiMesh3d, MultiMeshLod3d};
 
 use super::{
-    CachedQuery, Deformation, DrawRequest, DrawSource, Entity, EntityRef, GlobalTransform3d,
+    CachedQuery, Deformation, DrawRequest, DrawSource, Entity, EntityRef, GlobalTransform,
     InheritedVisibility, InstanceTable, MeshKey, MultiMesh3dInstance, RenderLayers, World,
     caster_geometry as is_caster_geometry, coverage_alpha, has_deformation, instance_bounds,
 };
@@ -31,7 +31,7 @@ pub(super) struct MultiSource<'a> {
 type Query = (
     EntityRef<'static>,
     &'static MultiMesh3d,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
 );
 

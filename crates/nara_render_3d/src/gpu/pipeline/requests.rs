@@ -79,7 +79,7 @@ impl MaterialRequests {
                     scene,
                     sample.index,
                     pass,
-                    (wireframe, cloud),
+                    (wireframe, cloud, view.view_reflected),
                     sample.mesh.indirect,
                 );
             }
@@ -100,7 +100,7 @@ impl MaterialRequests {
                     scene,
                     batch.draw,
                     DrawPass::Depth(samples, false),
-                    (false, false),
+                    (false, false, view.view_reflected),
                     false,
                 );
             }
@@ -127,7 +127,7 @@ impl MaterialRequests {
                 scene,
                 index,
                 DrawPass::Depth(samples, wireframe),
-                (wireframe, false),
+                (wireframe, false, view.view_reflected),
                 sample.mesh.indirect,
             );
             self.add(
@@ -140,7 +140,7 @@ impl MaterialRequests {
                 } else {
                     DrawPass::Scene(format, samples, mrt)
                 },
-                (wireframe, cloud),
+                (wireframe, cloud, view.view_reflected),
                 sample.mesh.indirect,
             );
         }
@@ -150,14 +150,20 @@ impl MaterialRequests {
                     scene,
                     index,
                     DrawPass::Outline(samples),
-                    (wireframe, false),
+                    (wireframe, false, view.view_reflected),
                     false,
                 );
             }
         }
         if view.shadows.cascades.is_some() || view.shadows.local.is_some() {
             for &index in &view.shadow_materials {
-                self.add(scene, index, DrawPass::Shadow, (wireframe, false), true);
+                self.add(
+                    scene,
+                    index,
+                    DrawPass::Shadow,
+                    (wireframe, false, false),
+                    true,
+                );
             }
         }
     }
@@ -167,7 +173,7 @@ impl MaterialRequests {
         scene: &Scene,
         index: usize,
         pass: DrawPass,
-        (wireframe, cloud): (bool, bool),
+        (wireframe, cloud, view_reflected): (bool, bool, bool),
         indirect: bool,
     ) {
         let draw = &scene.instances.draws[index];
@@ -188,7 +194,7 @@ impl MaterialRequests {
                 scene_color: draw.route.scene_color,
                 uses_tier2: material.uses_tier2,
                 transmission: draw.route.stock_transmission,
-                mesh: MeshPipeline::for_draw(draw, material.alpha),
+                mesh: MeshPipeline::for_draw(draw, material.alpha).for_view(view_reflected),
                 pass,
                 wireframe,
                 cloud,

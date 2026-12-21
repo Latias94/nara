@@ -406,22 +406,6 @@ impl RenderViewPass for Gpu3dPass {
         self.scene.instances.lods.prune(world, &self.lod_views);
         self.scene.instances.last_good.clear();
         if let Some(gpu) = &mut self.gpu {
-            gpu.ibl.prune_captures(
-                |&(owner, entity)| owner == world.id() && world.get_entity(entity).is_ok(),
-                |(owner, entity)| {
-                    owner == world.id()
-                        && (world.get::<crate::ReflectionProbe3d>(entity).is_some()
-                            || world
-                                .get::<nara_scene::components::ReflectionProbe3dSource>(entity)
-                                .is_some())
-                        && world
-                            .get::<nara_render_data::ReflectionCapture3d>(entity)
-                            .is_some_and(|capture| {
-                                capture.mode != nara_render_data::ReflectionCaptureMode::Static
-                                    && capture.validate().is_ok()
-                            })
-                },
-            );
             gpu.pipelines
                 .capture_last_good(world, &mut self.scene.instances.last_good);
         }

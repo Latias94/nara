@@ -7,7 +7,7 @@ use nara_scene::spatial::{ChildOf, WorldOriginOffset3d};
 type MeshQuery = (
     Entity,
     Ref<'static, Mesh3d>,
-    Ref<'static, GlobalTransform3d>,
+    Ref<'static, GlobalTransform>,
     Ref<'static, InheritedVisibility>,
 );
 type Column<T> = Option<QueryState<(Entity, Ref<'static, T>), With<Mesh3d>>>;
@@ -230,7 +230,7 @@ impl StaticMeshes {
         self.origin = origin;
         self.lightmaps = lightmaps;
         let global = world
-            .component_id::<GlobalTransform3d>()
+            .component_id::<GlobalTransform>()
             .expect("registered mesh query");
         for (entities, meshes, transforms, visibility) in tables {
             let first = world.entity(entities[0]);
@@ -321,7 +321,7 @@ impl InstanceTable {
         world: &World,
         id: Entity,
         mesh: &Mesh3d,
-        transform: &GlobalTransform3d,
+        transform: &GlobalTransform,
     ) -> Result<bool, &'static str> {
         #[cfg(any(test, feature = "test-support"))]
         {

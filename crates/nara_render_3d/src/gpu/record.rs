@@ -334,6 +334,7 @@ impl Gpu3dPass {
         }
         let feature_base = FeatureViewBase {
             view,
+            camera_origin_exempt: settings.is_some_and(|settings| settings.camera_origin_exempt),
             frame_context: &metadata,
             raster_relative_world_to_clip: jitter
                 .raster_clip(batches.camera.relative_clip(metadata.camera_position)),

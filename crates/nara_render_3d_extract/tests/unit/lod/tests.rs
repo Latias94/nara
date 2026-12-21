@@ -5,11 +5,8 @@ use super::*;
 #[test]
 fn removing_a_group_retires_its_resident_state() {
     let mut app = App::new();
-    app.add_plugins((
-        nara_asset::AssetPlugin,
-        nara_scene::spatial::Spatial3dPlugin,
-    ))
-    .unwrap();
+    app.add_plugins((nara_asset::AssetPlugin, nara_scene::spatial::SpatialPlugin))
+        .unwrap();
     install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
     let entity = world

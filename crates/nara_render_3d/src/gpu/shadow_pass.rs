@@ -350,12 +350,10 @@ impl DeviceData {
         let mut host = HostCommands::default();
         let far = csm && dirty & 4 != 0;
         let mut indirect_host = HostCommands::default();
-        let mesh_ctx = (
+        let mesh_ctx = super::draw::MeshDrawContext::new(
             record.scene,
             driven.cull_limits().map(|_| &driven.pool),
             record.frame,
-            false,
-            false,
         );
 
         for (draw, slots) in record.scene.instances.host_spans() {

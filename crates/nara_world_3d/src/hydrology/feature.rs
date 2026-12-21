@@ -25,7 +25,7 @@ use nara_render_data::{HydrologyWaterBody3d, RenderLayers};
 use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
 use nara_scene::{
     EnvironmentFrame3d, WorldOriginOffset3d,
-    spatial::{GlobalTransform3d, InheritedVisibility},
+    spatial::{GlobalTransform, InheritedVisibility},
 };
 
 use crate::{HydrologyField3d, River3d, Water3d, gpu::camera_position};
@@ -37,7 +37,7 @@ const KEY: nara_render_core::gpu::GraphResourceKey = WorldFieldShared::HYDROLOGY
 type Bodies = (
     Entity,
     &'static Water3d,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
 );
 
@@ -255,7 +255,7 @@ impl HydrologyScope {
     fn rebuild(
         &mut self,
         rivers: Vec<(Entity, &River3d)>,
-        waters: Vec<(Entity, &Water3d, &GlobalTransform3d)>,
+        waters: Vec<(Entity, &Water3d, &GlobalTransform)>,
         environment: EnvironmentFrame3d,
         origin: WorldOriginOffset3d,
     ) {

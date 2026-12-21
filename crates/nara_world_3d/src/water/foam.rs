@@ -3,7 +3,10 @@ use nara_core::{Affine3A, Mat3, Vec2, Vec3};
 use nara_ecs::{ChildOf, World, bevy_ecs::entity::EntityHashSet};
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_data::world3d::horizontal;
-use nara_scene::{WorldOriginOffset3d, spatial::Transform3d};
+use nara_scene::{
+    WorldOriginOffset3d,
+    spatial::{is_origin_exempt, local_affine},
+};
 
 use crate::{
     gpu::{Surface, compute_pipeline, sampler_layout, shader_module, texture_layout},
@@ -124,28 +127,31 @@ pub(super) struct FoamPose {
     axes: Mat3,
     root: Vec3,
     from_root: [f64; 3],
-    origin: WorldOriginOffset3d,
+    origin: Option<WorldOriginOffset3d>,
 }
 
 impl FoamPose {
     pub(super) fn matches(self, next: Self) -> bool {
-        if self.axes != next.axes {
+        if self.axes != next.axes || self.origin.is_some() != next.origin.is_some() {
             return false;
         }
+        let origins = self.origin.zip(next.origin);
         let same_center = (0..3).all(|axis| {
             let root_motion = f64::from(next.root[axis]) - f64::from(self.root[axis]);
-            let origin_motion =
-                next.origin.accumulated_offset[axis] - self.origin.accumulated_offset[axis];
+            let origin_motion = origins.map_or(0.0, |(previous, current)| {
+                current.accumulated_offset[axis] - previous.accumulated_offset[axis]
+            });
             root_motion + origin_motion == self.from_root[axis] - next.from_root[axis]
         });
         // For a single observed rebase, also recognize the exact f32 subtraction used by
         // the barrier. A distant root can round even before its descendants are propagated.
         same_center
-            || (next.origin.generation == self.origin.generation.wrapping_add(1)
-                && next.origin.accumulated_offset
-                    == self.origin.local_to_world_f64(next.origin.last_delta)
-                && next.root == self.root - next.origin.last_delta
-                && next.from_root == self.from_root)
+            || origins.is_some_and(|(previous, current)| {
+                current.generation == previous.generation.wrapping_add(1)
+                    && current.accumulated_offset == previous.local_to_world_f64(current.last_delta)
+                    && next.root == self.root - current.last_delta
+                    && next.from_root == self.from_root
+            })
     }
 }
 
@@ -166,7 +172,7 @@ impl FoamPosePath {
             axes: Mat3::from(surface.world_from_local.matrix3),
             root: surface.world_from_local.translation.into(),
             from_root: [0.0; 3],
-            origin,
+            origin: (!is_origin_exempt(world, surface.entity)).then_some(origin),
         };
         self.locals.clear();
         self.visited.clear();
@@ -175,8 +181,8 @@ impl FoamPosePath {
             if !self.visited.insert(entity) {
                 return pose;
             }
-            if let Some(local) = world.get::<Transform3d>(entity) {
-                self.locals.push(local.affine());
+            if let Some(local) = local_affine(world, entity) {
+                self.locals.push(local);
             }
             cursor = world.get::<ChildOf>(entity).map(ChildOf::parent);
         }

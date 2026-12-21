@@ -36,7 +36,7 @@ use nara_render_data::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
 #[cfg(feature = "render")]
 use nara_render_data::{MultiMesh3d, MultiMesh3dInstances, MultiMeshLod3d};
 #[cfg(feature = "render")]
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 #[cfg(feature = "render")]
 use phenology::{TreePhenologyParameters, WIND_BOUNDS_PADDING};
 
@@ -614,7 +614,7 @@ pub enum TreeSpawnError {
 pub fn spawn_procedural_tree(
     world: &mut World,
     params: &TreeParams,
-    transform: Transform3d,
+    transform: Transform,
 ) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
     ProceduralTree3d::new(params)?.spawn(world, transform)
 }
@@ -635,7 +635,7 @@ impl ProceduralTree3d {
     pub fn spawn(
         &self,
         world: &mut World,
-        transform: Transform3d,
+        transform: Transform,
     ) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
         self.spawn_with_options(world, transform, TreeSpawnOptions::default())
     }
@@ -645,7 +645,7 @@ impl ProceduralTree3d {
     pub fn spawn_with_options(
         &self,
         world: &mut World,
-        transform: Transform3d,
+        transform: Transform,
         options: TreeSpawnOptions,
     ) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
         self.prepare(world)?.spawn(world, transform, options)
@@ -808,7 +808,7 @@ impl PreparedTreeAssets<'_> {
     pub fn spawn(
         &self,
         world: &mut World,
-        transform: Transform3d,
+        transform: Transform,
         options: TreeSpawnOptions,
     ) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
         if world.id() != self.world {
@@ -894,7 +894,7 @@ impl PreparedTreeAssets<'_> {
             batch.displacement_margin = WIND_BOUNDS_PADDING;
             batch
         };
-        let root = world.spawn(Transform3d::IDENTITY).id();
+        let root = world.spawn(Transform::IDENTITY).id();
         let bark = world
             .spawn((
                 ChildOf(root),
@@ -925,7 +925,7 @@ impl PreparedTreeAssets<'_> {
     #[cfg(feature = "physics")]
     fn trunk_collider(
         &self,
-        transform: Transform3d,
+        transform: Transform,
     ) -> Result<(nara_physics3d::Collider3d, nara_physics3d::ColliderOffset3d), TreeSpawnError>
     {
         use nara_core::{Quat, Vec3};
@@ -1040,7 +1040,7 @@ mod wind_render_tests {
     };
     use nara_render_host::write_rgba8_png;
     use nara_scene::WorldWind3d;
-    use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+    use nara_scene::spatial::{GlobalTransform, Transform};
     use std::time::Duration;
 
     #[test]
@@ -1110,12 +1110,12 @@ mod wind_render_tests {
                     shadows_enabled: true,
                     ..Default::default()
                 },
-                GlobalTransform3d::from_transform(
-                    Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.25, -1.0, 0.5), Vec3::Y)
+                GlobalTransform::from_transform(
+                    Transform::from_looking_to(Vec3::ZERO, Vec3::new(0.25, -1.0, 0.5), Vec3::Y)
                         .unwrap(),
                 ),
             ));
-            let pose = GlobalTransform3d::from_transform(Transform3d::from_translation(origin));
+            let pose = GlobalTransform::from_transform(Transform::from_translation(origin));
             let sway = tree.wind_sway_instance(0.0, 1.45, 0.0);
             let canopy_material = Material3dAsset::new(Material3dDescriptor {
                 shading_model: ShadingModel3d::Unlit,
@@ -1169,7 +1169,7 @@ mod wind_render_tests {
                     ..Default::default()
                 })
                 .id();
-            let camera_pose = Transform3d::from_translation(origin + Vec3::new(0.0, 8.0, 16.0))
+            let camera_pose = Transform::from_translation(origin + Vec3::new(0.0, 8.0, 16.0))
                 .try_looking_at(origin + Vec3::new(0.0, 2.8, 0.0), Vec3::Y)
                 .unwrap();
             let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)

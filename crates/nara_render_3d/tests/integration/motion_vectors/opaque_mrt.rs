@@ -7,7 +7,7 @@ use nara_render_3d::{GtaoSettings, SsilSettings, TaaSettings};
 fn opaque_mrt_preserves_mesh_and_late_layer_pixels_with_temporal_lighting() {
     let mut fixture = Fixture::new();
     fixture.observations.borrow_mut().capture_normals = true;
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
     let world = fixture.world();
     world.entity_mut(camera).insert((
         TaaSettings::default(),
@@ -78,7 +78,7 @@ fn opaque_mrt_preserves_mesh_and_late_layer_pixels_with_temporal_lighting() {
             coverage: nara_vfx_3d::DecalCoverage3d::Box { feather: 0.0 },
             order: 0,
         },
-        Transform3d::from_translation(Vec3::new(-2.0, 0.0, -4.0)),
+        Transform::from_translation(Vec3::new(-2.0, 0.0, -4.0)),
     ));
     let mut harness = fixture.start();
     harness.frame();
@@ -90,7 +90,7 @@ fn opaque_mrt_preserves_mesh_and_late_layer_pixels_with_temporal_lighting() {
     harness.change(|world| {
         for i in [1, 3, 4] {
             world
-                .get_mut::<Transform3d>(objects[i])
+                .get_mut::<Transform>(objects[i])
                 .unwrap()
                 .translation
                 .x += shifts[i];
@@ -153,7 +153,7 @@ fn opaque_mrt_preserves_mesh_and_late_layer_pixels_with_temporal_lighting() {
 fn check_late_detail(stage: PostProcessStage) {
     let mut fixture = Fixture::with_probe(OffscreenRunnerConfig::default(), stage);
     fixture.observations.borrow_mut().capture_normals = true;
-    let camera = fixture.camera(MsaaSamples::Off, PERSPECTIVE, Transform3d::IDENTITY);
+    let camera = fixture.camera(MsaaSamples::Off, PERSPECTIVE, Transform::IDENTITY);
     let world = fixture.world();
     if stage == PostProcessStage::BeforeTransparent {
         world
@@ -183,7 +183,7 @@ fn check_late_detail(stage: PostProcessStage) {
         });
     let mut harness = fixture.start();
     harness.frame();
-    harness.change(|world| world.get_mut::<Transform3d>(entity).unwrap().translation.x += 0.25);
+    harness.change(|world| world.get_mut::<Transform>(entity).unwrap().translation.x += 0.25);
     let frame = harness.frame();
     let passes = frame.report.pass_ids(harness.target());
     let at = |name| {
@@ -262,7 +262,7 @@ fn mrt_motion_hook_observes_absent_optional_input() {
         }
     }
     let mut fixture = Fixture::new();
-    fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
     spawn_mesh(
         fixture.world(),
         geometry::quad(Vec2::ONE).unwrap(),

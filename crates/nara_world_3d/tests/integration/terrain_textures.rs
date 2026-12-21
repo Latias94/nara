@@ -18,7 +18,7 @@ use nara_render_core::{
     gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
 };
 use nara_render_host::write_rgba8_png;
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 use nara_world_3d::{Heightfield3dAsset, Terrain3d, TerrainLayer3d, install_world_3d_features};
 
 const SIZE: usize = 96;
@@ -41,7 +41,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn new(camera: Entity, pose: Transform3d) -> Self {
+    fn new(camera: Entity, pose: Transform) -> Self {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
@@ -196,9 +196,9 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_ao_roughness_height_arrays() {
     terrain.settings.layers[3].normal_texture = Some(normal.into());
     terrain.settings.layers[3].ao_roughness_height_texture = Some(ao_roughness_height.into());
     let terrain = world
-        .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
+        .spawn((terrain, Transform::IDENTITY, GlobalTransform::IDENTITY))
         .id();
-    let pose = Transform3d::from_translation(Vec3::NEG_X * 16.0)
+    let pose = Transform::from_translation(Vec3::NEG_X * 16.0)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     let mut probe = Probe::new(camera, pose);
@@ -297,7 +297,7 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_ao_roughness_height_arrays() {
     set_texel(&mut world, ao_roughness_height_handle, [255; 4]);
     world.get_mut::<AmbientLight>(ambient).unwrap().intensity = 0.0;
 
-    let light_pose = Transform3d::from_translation(Vec3::Y)
+    let light_pose = Transform::from_translation(Vec3::Y)
         .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
         .unwrap();
     let light = world
@@ -307,7 +307,7 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_ao_roughness_height_arrays() {
                 intensity: 1.7,
                 shadows_enabled: false,
             },
-            GlobalTransform3d::from_transform(light_pose),
+            GlobalTransform::from_transform(light_pose),
         ))
         .id();
     let (flat_normal, _) = probe.render(&world);
@@ -329,11 +329,11 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_ao_roughness_height_arrays() {
     world.get_mut::<Terrain3d>(terrain).unwrap().settings.layers[3].metallic = 1.0;
     let n = Vec3::new(-6.0, 1.0, 0.0).normalize();
     let light_position = 2.0 * n.dot(Vec3::NEG_X) * n - Vec3::NEG_X;
-    let specular_pose = Transform3d::from_translation(light_position)
+    let specular_pose = Transform::from_translation(light_position)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
-    *world.get_mut::<GlobalTransform3d>(light).unwrap() =
-        GlobalTransform3d::from_transform(specular_pose);
+    *world.get_mut::<GlobalTransform>(light).unwrap() =
+        GlobalTransform::from_transform(specular_pose);
     world.get_mut::<DirectionalLight>(light).unwrap().intensity = 0.75;
     let (rough, _) = probe.render(&world);
     let rough = probe.pixel(&rough, 1.0, 1.0);
@@ -407,8 +407,8 @@ fn terrain_array_retries_under_the_segmented_staging_budget() {
     let (albedo, handle) = install_image(&mut world, 4);
     let mut terrain = cliff();
     terrain.settings.layers[3].albedo_texture = Some(albedo.into());
-    world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
-    let pose = Transform3d::from_translation(Vec3::NEG_X * 16.0)
+    world.spawn((terrain, Transform::IDENTITY, GlobalTransform::IDENTITY));
+    let pose = Transform::from_translation(Vec3::NEG_X * 16.0)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     let mut probe = Probe::new(camera, pose);
@@ -473,7 +473,7 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
     });
     let sun_pose = |sign| {
         let toward_sun = Vec3::new(0.9 * sign, 0.25, -0.45);
-        Transform3d::from_translation(toward_sun)
+        Transform::from_translation(toward_sun)
             .try_looking_at(Vec3::ZERO, Vec3::Y)
             .unwrap()
     };
@@ -484,7 +484,7 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
                 intensity: 1.7,
                 shadows_enabled: false,
             },
-            GlobalTransform3d::from_transform(sun_pose(1.0)),
+            GlobalTransform::from_transform(sun_pose(1.0)),
         ))
         .id();
     let (normal, handle) = install_image(&mut world, 5);
@@ -497,9 +497,9 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
         ..Default::default()
     };
     let entity = world
-        .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
+        .spawn((terrain, Transform::IDENTITY, GlobalTransform::IDENTITY))
         .id();
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 8.0, 12.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 8.0, 12.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     let mut probe = Probe::new(camera, pose);
@@ -517,11 +517,10 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
     );
 
     for scale in [4.0_f32, -4.0] {
-        let pose = Transform3d::from_scale(Vec3::new(scale, 1.0, 1.0));
-        *world.get_mut::<GlobalTransform3d>(entity).unwrap() =
-            GlobalTransform3d::from_transform(pose);
-        *world.get_mut::<GlobalTransform3d>(light).unwrap() =
-            GlobalTransform3d::from_transform(sun_pose(scale.signum()));
+        let pose = Transform::from_scale(Vec3::new(scale, 1.0, 1.0));
+        *world.get_mut::<GlobalTransform>(entity).unwrap() = GlobalTransform::from_transform(pose);
+        *world.get_mut::<GlobalTransform>(light).unwrap() =
+            GlobalTransform::from_transform(sun_pose(scale.signum()));
         let (scaled, _) = probe.render(&world);
         probe.capture(&format!("terrain-normal-scale-{scale}"), &scaled);
         let pixel = probe.pixel(&scaled, 0.0, 0.0);

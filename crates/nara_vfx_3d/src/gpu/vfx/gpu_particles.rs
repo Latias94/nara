@@ -23,14 +23,15 @@ use nara_render_data::{
     GlobalShaderParams, GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode,
     RenderLayers, gpu_particles3d::GpuParticleSpawnClock,
 };
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{
     GpuParticleAtlas3d, GpuParticleMesh3d, GpuParticleRenderer3d,
     authored::particle_slot,
     shader::builtin::GPU_PARTICLES,
     vfx::{
-        GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode, nonnegative, visible_color,
+        GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode, gpu_origin::ParticleOrigin,
+        nonnegative, visible_color,
     },
 };
 use nara_render_3d::{
@@ -56,7 +57,7 @@ type EmitterQuery = (
     &'static GpuParticleEmitter3d,
     &'static GpuParticleSpawnClock,
     &'static GpuParticlePlayback,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
 );
 
 #[derive(Default)]
@@ -77,7 +78,8 @@ pub(crate) struct GpuParticles {
 struct Emitter {
     entity: Entity,
     settings: GpuParticleEmitter3d,
-    transform: GlobalTransform3d,
+    transform: GlobalTransform,
+    origin: ParticleOrigin,
     clock: GpuParticleSpawnClock,
     identity: Arc<()>,
     playing: bool,
@@ -216,6 +218,7 @@ impl RenderFeature3d for GpuParticles {
                     entity: entity.id(),
                     settings: *settings,
                     transform: *transform,
+                    origin: ParticleOrigin::capture(world, entity.id()),
                     clock: clock.clone(),
                     identity: Arc::clone(playback.generation(GpuParticleDimension::ThreeD)),
                     playing: playback.is_playing(),
@@ -279,6 +282,7 @@ impl RenderFeature3d for GpuParticles {
             .get::<nara_render_3d::AtmosphereLut>()
             .map_or([0.0; 4], |lut| lut.range);
         let camera = ParticleCamera::new(view);
+        let global_origin = view.temporal.world_origin_offset;
         self.collision
             .capture(&mut gpu.collision, context, view, depth, camera);
         let mut draws = 0;
@@ -341,7 +345,10 @@ impl RenderFeature3d for GpuParticles {
             );
             let simulate = sim_dt > 0.0;
             let collision = simulate
-                .then(|| self.collision.previous(&gpu.collision, emitter))
+                .then(|| {
+                    self.collision
+                        .previous(&gpu.collision, emitter, global_origin)
+                })
                 .flatten();
             let image = match &emitter.geometry {
                 ParticleGeometry::Atlas(Some(image)) => Some(context.sampled_image(image)?),
@@ -376,7 +383,7 @@ impl RenderFeature3d for GpuParticles {
                 inputs[2].map_or(&gpu.empty_accumulation, |(texture, _)| texture),
                 wind_texture.map_or(&gpu.empty_field, |wind| &wind.noise),
                 image.as_ref().unwrap_or(&gpu.empty_field),
-                collision.map_or(depth, |sample| &sample.texture.view),
+                collision.map_or(depth, |(sample, _)| &sample.texture.view),
             ];
             let residency = [
                 view.opaque_depth_residency,
@@ -386,7 +393,7 @@ impl RenderFeature3d for GpuParticles {
                 inputs[2].map(|(_, id)| id),
                 wind_texture.map(|wind| wind.noise_residency),
                 None,
-                collision.map(|sample| sample.texture.allocation.id()),
+                collision.map(|(sample, _)| sample.texture.allocation.id()),
             ];
             let view_state = state
                 .views
@@ -429,8 +436,20 @@ impl RenderFeature3d for GpuParticles {
                     )
                 },
             );
+            let field_origin = view
+                .temporal
+                .world_position_f64(emitter.transform.translation())
+                .to_array();
             let params = |camera: ParticleCamera, collide: bool| {
-                let mut params = Params::new(view, emitter, self.time, sim_dt, range, camera);
+                let mut params = Params::new(
+                    view,
+                    emitter,
+                    self.time,
+                    sim_dt,
+                    range,
+                    camera,
+                    field_origin,
+                );
                 if let Some(image) = &image {
                     params.atlas[0] = params.atlas[0].min(image.texture().width());
                     params.atlas[1] = params.atlas[1].min(image.texture().height());
@@ -439,10 +458,10 @@ impl RenderFeature3d for GpuParticles {
                     terrain.map(|(_, field)| field.bounds),
                     water.map(|(_, field)| field.bounds),
                     accum.map(|(_, metadata)| metadata),
-                    camera.origin,
+                    field_origin,
                 );
                 if let Some(wind) = wind {
-                    params.globals = wind.globals(camera.origin);
+                    params.globals = wind.globals(field_origin);
                 }
                 params.world_control[3] = u32::from(wind_texture.is_some());
                 params.collision[0] = f32::from(collide);
@@ -454,14 +473,10 @@ impl RenderFeature3d for GpuParticles {
                 bytemuck::bytes_of(&params(camera, false)),
             );
             if simulate {
-                if let Some((sample, uniform)) =
+                if let Some(((_, pose), uniform)) =
                     collision.zip(view_state.collision_uniform.as_ref())
                 {
-                    context.write_buffer(
-                        uniform,
-                        0,
-                        bytemuck::bytes_of(&params(sample.pose, true)),
-                    );
+                    context.write_buffer(uniform, 0, bytemuck::bytes_of(&params(pose, true)));
                 }
                 if let Some(previous) = &state.previous_indirect
                     && state.pending_reset.is_none()
@@ -1116,6 +1131,7 @@ impl Params {
             viewport: vp,
             origin,
         }: ParticleCamera,
+        field_origin: [f64; 3],
     ) -> Self {
         let settings = emitter.settings;
         let inverse = clip.inverse();
@@ -1144,12 +1160,12 @@ impl Params {
                 )
             }
         };
-        let emitter_position = view
-            .temporal
-            .world_position_f64(emitter.transform.translation())
-            .to_array();
+        let basis = emitter.origin.basis(view.temporal.world_origin_offset);
+        let local = emitter.transform.translation().as_dvec3().to_array();
+        let emitter_position = std::array::from_fn(|axis| local[axis] + basis[axis]);
         let [emitter_high, emitter_low] = split_position(emitter_position);
-        let [camera_high, camera_low] = split_position(origin);
+        let [camera_high, camera_low] =
+            split_position(std::array::from_fn(|axis| origin[axis] + basis[axis]));
         let mut emitter_matrix = Mat4::from(emitter.transform.affine()).to_cols_array_2d();
         emitter_matrix[3] = emitter_high;
         let curl_scale = nonnegative(settings.curl_turbulence_scale).min(1.0e4);
@@ -1235,8 +1251,8 @@ impl Params {
             camera_high,
             camera_low,
             emitter_low,
-            gust_origin: phase(0.61, [origin[2], origin[0], origin[1]]),
-            curl_origin: phase(curl_scale, origin),
+            gust_origin: phase(0.61, [field_origin[2], field_origin[0], field_origin[1]]),
+            curl_origin: phase(curl_scale, field_origin),
             angular_min: angular_min.min(angular_max).extend(0.0).to_array(),
             angular_max: angular_min.max(angular_max).extend(0.0).to_array(),
             aerodynamics: [

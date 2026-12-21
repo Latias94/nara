@@ -22,7 +22,7 @@ use nara_render_core::{
 use nara_render_host::write_rgba8_png;
 use nara_scene::{
     WorldOriginOffset3d,
-    spatial::{GlobalTransform3d, Transform3d},
+    spatial::{GlobalTransform, Transform},
 };
 
 pub(super) fn vulkan() -> GpuContext {
@@ -176,12 +176,10 @@ impl RenderTest {
     }
 
     pub(super) fn translate(&mut self, shift: Vec3) {
-        let mut transforms = self
-            .world
-            .query::<(&mut Transform3d, &mut GlobalTransform3d)>();
+        let mut transforms = self.world.query::<(&mut Transform, &mut GlobalTransform)>();
         for (mut transform, mut global) in transforms.iter_mut(&mut self.world) {
             transform.translation += shift;
-            *global = GlobalTransform3d::from_transform(*transform);
+            *global = GlobalTransform::from_transform(*transform);
         }
         self.pose.w_axis += shift.extend(0.0);
     }
@@ -255,13 +253,13 @@ pub(super) fn cuboid(
     size: Vec3,
     surface: StandardMaterial,
 ) -> Entity {
-    let transform = Transform3d::from_translation(position);
+    let transform = Transform::from_translation(position);
     world
         .spawn((
             Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
             surface,
             transform,
-            GlobalTransform3d::from_transform(transform),
+            GlobalTransform::from_transform(transform),
         ))
         .id()
 }

@@ -1,7 +1,7 @@
 use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec3};
 use nara_ecs::Component;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 /// The shape and edge softness of a decal on its local XY plane.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,12 +26,12 @@ impl Default for DecalCoverage3d {
 
 /// Projects a tint onto opaque and alpha-masked geometry inside a world-space box.
 /// Add [`DecalMaterial3d`] to tint a texture projected onto the same geometry.
-/// The entity's [`Transform3d`] orients and scales the box. Local XY defines the footprint,
+/// The entity's [`Transform`] orients and scales the box. Local XY defines the footprint,
 /// and local Z defines the projection depth. Coverage fades near the ends of the projection
 /// depth and on surfaces perpendicular to the footprint. Rotate the local XY plane to align it
 /// with the receiver, and use a shallow Z extent to limit projection onto nearby geometry.
 #[derive(Clone, Copy, Debug, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct Decal3d {
     /// Positive half extents of the projector in local units before applying the transform.
     pub half_extents: Vec3,

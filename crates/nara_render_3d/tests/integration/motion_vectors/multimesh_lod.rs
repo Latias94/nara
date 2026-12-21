@@ -7,7 +7,7 @@ use super::*;
 fn multimesh_lod_motion_vectors_and_shading_normals_match_depth() {
     let mut fixture = Fixture::new();
     fixture.observations.borrow_mut().capture_normals = true;
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
     let world = fixture.world();
     world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
     world.entity_mut(camera).insert(SsrSettings::default());

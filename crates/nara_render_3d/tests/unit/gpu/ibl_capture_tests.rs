@@ -8,7 +8,7 @@ use nara_render_core::{
     graph::PassId,
 };
 use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use crate::{
     EnvironmentMap, Gpu3dPass, Mesh3d, Projection3d, ReflectionProbe3d, StandardMaterial, geometry,
@@ -25,7 +25,7 @@ fn probe() -> ReflectionProbe3d {
 #[ignore = "requires a native WGPU adapter"]
 fn completed_capture_releases_faces_and_offscreen_lru_captures_again() {
     let mut world = World::new();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let world_id = world.id();
     let mut capture = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
     capture.resolution = 16;
@@ -37,22 +37,18 @@ fn completed_capture_releases_faces_and_offscreen_lru_captures_again() {
         world.spawn((
             Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.5)).unwrap()),
             StandardMaterial::metal(Color::WHITE, 0.1),
-            Transform3d::from_translation(Vec3::X * x),
+            Transform::from_translation(Vec3::X * x),
         ));
         (
             world_id,
             world
-                .spawn((
-                    probe(),
-                    settings,
-                    Transform3d::from_translation(Vec3::X * x),
-                ))
+                .spawn((probe(), settings, Transform::from_translation(Vec3::X * x)))
                 .id(),
         )
     });
     let camera = world.spawn_empty().id();
     let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(&mut world);
 
     let gpu = GpuContext::request(

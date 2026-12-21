@@ -37,7 +37,7 @@ fn custom_vertex_displacement_samples_periodic_world_wind() {
     for x in [-1.0, 0.0, 1.0] {
         world.spawn((
             quad(Vec2::splat(0.12)),
-            Transform3d::from_translation(Vec3::new(x, 0.0, -3.25)),
+            Transform::from_translation(Vec3::new(x, 0.0, -3.25)),
             unlit(Color::WHITE, AlphaMode::Opaque),
             shader.clone(),
         ));
@@ -250,7 +250,7 @@ fn custom_material_reads_environment_history_and_continuous_wind_uv() {
     .unwrap();
     world.spawn((
         quad(Vec2::splat(0.15)),
-        Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+        Transform::from_translation(Vec3::NEG_Z * 3.0),
         unlit(Color::WHITE, AlphaMode::Opaque),
         hook,
     ));

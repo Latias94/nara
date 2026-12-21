@@ -26,8 +26,7 @@ use nara_render_core::{
     graph::PassId,
 };
 use nara_scene::spatial::{
-    ChildOf, MorphWeights3d, Spatial3dPlugin, Transform3d, propagate_spatial_3d,
-    register_spatial_3d,
+    ChildOf, MorphWeights3d, SpatialPlugin, Transform, propagate_spatial, register_spatial,
 };
 use nara_window::{Window, WindowResolution};
 
@@ -216,7 +215,7 @@ fn occluded_outlines_bypass_depth_without_changing_visible_only_instances() {
         world.spawn((
             mesh.clone(),
             material.clone(),
-            Transform3d::from_translation(Vec3::X * x),
+            Transform::from_translation(Vec3::X * x),
             marker,
         ));
     }
@@ -571,7 +570,7 @@ fn stock_and_direct_renderers_default_to_agx_only_on_3d_targets() {
 
 fn stock_app() -> App {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dCorePlugin))
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
         .unwrap();
     app
 }
@@ -826,7 +825,7 @@ fn populate_scene(world: &mut World) -> (Entity, Entity, MeshSkin3d) {
         Color::rgb(0.0, 1.0, 0.0),
     );
     world.spawn((rigid.clone(), green.clone(), ChildOf(model)));
-    world.spawn((rigid, green, Transform3d::from_translation(-1.7 * Vec3::Y)));
+    world.spawn((rigid, green, Transform::from_translation(-1.7 * Vec3::Y)));
     world.spawn(solid_quad(
         Vec3::new(-1.75, -0.3, 0.4),
         Vec3::new(-1.12, 0.3, 0.4),
@@ -871,7 +870,7 @@ fn populate_scene(world: &mut World) -> (Entity, Entity, MeshSkin3d) {
         ))
         .id();
     let joint = world
-        .spawn(Transform3d::from_translation(joint_position))
+        .spawn(Transform::from_translation(joint_position))
         .id();
     let skeleton = SkeletonAsset::new(vec![SkeletonJoint {
         name: "joint".into(),
@@ -889,9 +888,9 @@ fn populate_scene(world: &mut World) -> (Entity, Entity, MeshSkin3d) {
 }
 
 fn propagate_scene(world: &mut World) {
-    register_spatial_3d(world);
+    register_spatial(world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(world);
 }
 
@@ -975,7 +974,7 @@ fn selection_mask_3d_pass_tracks_skin_and_charges_native_work() {
                 },
                 ..Default::default()
             },
-            Transform3d::from_xyz(0.0, 0.0, 3.0),
+            Transform::from_xyz(0.0, 0.0, 3.0),
         ))
         .id();
     propagate_scene(&mut world);
@@ -1030,7 +1029,7 @@ fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
                     near: 0.1,
                     far: 20.0,
                 }),
-            Transform3d::from_xyz(0.0, 0.0, 3.0),
+            Transform::from_xyz(0.0, 0.0, 3.0),
             HdrSettings::linear(),
         ))
         .id();
@@ -1063,7 +1062,7 @@ fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
         .spawn((
             mesh,
             masked(Color::WHITE),
-            Transform3d::default().with_scale(Vec3::new(2.0, 1.0, 1.0)),
+            Transform::default().with_scale(Vec3::new(2.0, 1.0, 1.0)),
             nara_render_3d::StandardMaterial3d {
                 triplanar_scale: 0.25,
                 triplanar_sharpness: 2.0,
@@ -1127,7 +1126,7 @@ fn selection_cutouts_discard_both_occluder_depth_and_selected_coverage() {
                 near: 0.1,
                 far: 10.0,
             }),
-            Transform3d::from_xyz(0.0, 0.0, 3.0),
+            Transform::from_xyz(0.0, 0.0, 3.0),
         ))
         .id();
     let rear = world

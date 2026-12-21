@@ -8,7 +8,7 @@ use nara_asset::{
 use nara_ecs::Schedule;
 use nara_ecs::bevy_ecs::change_detection::{DetectChangesMut, MAX_CHANGE_AGE};
 use nara_render_data::{Lightmap3d, LightmapAtlas3d, MultiMesh3d, MultiMesh3dInstances};
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use super::*;
 
@@ -37,9 +37,9 @@ fn triangle(attributes: MeshAttributes) -> MeshAsset {
 }
 
 fn propagate(world: &mut World) {
-    register_spatial_3d(world);
+    register_spatial(world);
     let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(world);
 }
 
@@ -77,7 +77,7 @@ fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
         world
             .spawn((
                 mesh.clone(),
-                Transform3d::from_translation(Vec3::X * index as f32),
+                Transform::from_translation(Vec3::X * index as f32),
             ))
             .id()
     });
@@ -107,7 +107,7 @@ fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
     assert_eq!(table.authored_slot(middle).unwrap(), 0);
     world.entity_mut(last).insert(InheritedVisibility::VISIBLE);
     refresh(&mut table, &world).assert_slots(&[1], &[1]);
-    world.get_mut::<Transform3d>(last).unwrap().scale = Vec3::ZERO;
+    world.get_mut::<Transform>(last).unwrap().scale = Vec3::ZERO;
     propagate(&mut world);
     assert!(refresh(&mut table, &world).is_empty());
     assert!(table.authored_slot(last).is_none());
@@ -186,7 +186,7 @@ fn mesh_and_transform_edits_survive_the_change_detection_age_limit() {
     let mut table = InstanceTable::default();
     refresh(&mut table, &world);
 
-    world.get_mut::<Transform3d>(entity).unwrap().translation = Vec3::X;
+    world.get_mut::<Transform>(entity).unwrap().translation = Vec3::X;
     propagate(&mut world);
     let now = world.read_change_tick();
     let edit_tick = Tick::new(now.get().wrapping_sub(MAX_CHANGE_AGE));
@@ -198,7 +198,7 @@ fn mesh_and_transform_edits_survive_the_change_detection_age_limit() {
     mesh.0 = replacement.clone().into();
     mesh.set_last_changed(edit_tick);
     world
-        .get_mut::<GlobalTransform3d>(entity)
+        .get_mut::<GlobalTransform>(entity)
         .unwrap()
         .set_last_changed(edit_tick);
 
@@ -312,7 +312,7 @@ fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
     world.spawn(Mesh3d::from_mesh(Arc::new(triangle(
         MeshAttributes::default(),
     ))));
-    let joint = world.spawn(Transform3d::default()).id();
+    let joint = world.spawn(Transform::default()).id();
     let source = world
         .spawn(MorphWeights3d {
             weights: vec![0.25],
@@ -358,7 +358,7 @@ fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
     let initial_bounds = table.draws[slot].bounds.unwrap();
     assert!(refresh(&mut table, &world).is_empty());
 
-    world.get_mut::<Transform3d>(joint).unwrap().translation.x = 2.0;
+    world.get_mut::<Transform>(joint).unwrap().translation.x = 2.0;
     propagate(&mut world);
     assert!(refresh(&mut table, &world).is_empty());
     assert_eq!(
@@ -410,7 +410,7 @@ fn multi_mesh_shares_deformation_and_encloses_authored_and_deformed_bounds() {
     world
         .get_resource_or_init::<Assets<MeshAsset>>()
         .insert(handle, mesh);
-    let host = Transform3d::from_xyz(10.0, -2.0, -4.0);
+    let host = Transform::from_xyz(10.0, -2.0, -4.0);
     let joint_offset = 2.0 * Vec3::Y;
     let joint = world
         .spawn(host.with_translation(host.translation + joint_offset))
@@ -531,7 +531,7 @@ fn multi_mesh_uploads_changes_to_the_sub_ulp_translation() {
     };
     let base = Vec3::X * 67_108_864.0;
     let local = Vec3::new(0.25, 0.0, -4.0);
-    let host = Transform3d {
+    let host = Transform {
         translation: base,
         scale: Vec3::new(2.0, 1.0, 1.0),
         ..Default::default()
@@ -582,7 +582,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let entity = world
         .spawn((
             Mesh3d::from_mesh(Arc::new(triangle(MeshAttributes::default()))),
-            Transform3d::from_translation(translation),
+            Transform::from_translation(translation),
         ))
         .id();
     propagate(&mut world);
@@ -687,7 +687,7 @@ fn grove_host_changes_and_dense_slot_swaps_invalidate_cached_ranges() {
     world.entity_mut(first).insert(InheritedVisibility::VISIBLE);
     refresh(&mut table, &world);
     assert_eq!(table.draws.len(), 12);
-    world.get_mut::<Transform3d>(owner).unwrap().translation = Vec3::Y;
+    world.get_mut::<Transform>(owner).unwrap().translation = Vec3::Y;
     propagate(&mut world);
     refresh(&mut table, &world);
     assert_eq!(table.extracted, 8);
@@ -770,7 +770,7 @@ fn static_mesh_tables_check_membership_ticks_origin_and_asset_replacement() {
     world.increment_change_tick();
     assert!(refresh(&mut table, &world).is_empty());
     assert_eq!(table.extracted, 0);
-    world.get_mut::<Transform3d>(entity).unwrap().translation = Vec3::Z;
+    world.get_mut::<Transform>(entity).unwrap().translation = Vec3::Z;
     propagate(&mut world);
     refresh(&mut table, &world).assert_slots(&[42], &[]);
     world.entity_mut(entity).insert(InheritedVisibility::HIDDEN);
@@ -865,7 +865,7 @@ fn static_mesh_same_table_sparse_rows_and_swap_removal() {
     refresh(&mut table, &world);
     assert_eq!(table.mesh_calls, ids.len());
     for row in [0, 25_000, 49_999] {
-        world.get_mut::<Transform3d>(ids[row]).unwrap().translation = Vec3::Y;
+        world.get_mut::<Transform>(ids[row]).unwrap().translation = Vec3::Y;
         propagate(&mut world);
         refresh(&mut table, &world).assert_slots(&[row], &[]);
         assert_eq!(table.mesh_calls, 1);
@@ -899,7 +899,7 @@ fn static_mesh_parent_propagation_and_custom_material_fallback() {
     use nara_scene::spatial::ChildOf;
     let mut world = World::new();
     let mesh = Mesh3d::from_mesh(triangle(MeshAttributes::default()));
-    let parents: Vec<_> = world.spawn_batch([Transform3d::default(); 2]).collect();
+    let parents: Vec<_> = world.spawn_batch([Transform::default(); 2]).collect();
     let ids = parents
         .iter()
         .map(|&parent| world.spawn((mesh.clone(), ChildOf(parent))).id())
@@ -907,10 +907,7 @@ fn static_mesh_parent_propagation_and_custom_material_fallback() {
     let mut table = InstanceTable::default();
     propagate(&mut world);
     refresh(&mut table, &world);
-    world
-        .get_mut::<Transform3d>(parents[1])
-        .unwrap()
-        .translation = Vec3::X;
+    world.get_mut::<Transform>(parents[1]).unwrap().translation = Vec3::X;
     propagate(&mut world);
     refresh(&mut table, &world).assert_slots(&[1], &[]);
     assert_eq!(table.mesh_calls, 1);
@@ -1053,7 +1050,7 @@ fn detail_tier_warnings_survive_empty_sync_and_skip_singular_draws() {
         let actor = world
             .spawn((
                 Mesh3d::from_mesh(triangle(MeshAttributes::default())),
-                Transform3d {
+                Transform {
                     scale: Vec3::ZERO,
                     ..Default::default()
                 },
@@ -1072,14 +1069,14 @@ fn detail_tier_warnings_survive_empty_sync_and_skip_singular_draws() {
         assert!(table.draws.is_empty());
         assert!(!table.materials.reported.contains(&issue));
         for _ in 0..2 {
-            world.entity_mut(actor).insert(Transform3d::default());
+            world.entity_mut(actor).insert(Transform::default());
             propagate(&mut world);
             refresh(&mut table, &world);
             let material = table.materials.get(table.draws[0].material);
             assert_eq!(material.tier(), tier);
             assert!(!material.images.has_detail());
             assert!(table.materials.reported.contains(&issue));
-            world.get_mut::<Transform3d>(actor).unwrap().scale = Vec3::ZERO;
+            world.get_mut::<Transform>(actor).unwrap().scale = Vec3::ZERO;
             propagate(&mut world);
             refresh(&mut table, &world);
             assert!(table.draws.is_empty());
@@ -1323,7 +1320,7 @@ fn multi_mesh_3d_sparse_and_consecutive_edits_extract_only_dirty_slots() {
     let entity = world
         .spawn((
             MultiMesh3d::new(mesh, MultiMesh3dInstances::new(records).unwrap()),
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
         ))
         .id();
     propagate(&mut world);
@@ -1661,10 +1658,7 @@ fn model_scene_and_baked_draws_share_mask4_visibility_and_shadow_flag_semantics(
         NotShadowCaster, NotShadowReceiver, RenderLayers,
         model_scene::{ModelScene3d, ModelScene3dPlugin},
     };
-    use nara_scene::{
-        components::ModelScene3dSource,
-        spatial::{Spatial3dPlugin, SpatialPlugin},
-    };
+    use nara_scene::{components::ModelScene3dSource, spatial::SpatialPlugin};
 
     use crate::visibility::ViewVisibility;
 
@@ -1712,21 +1706,16 @@ fn model_scene_and_baked_draws_share_mask4_visibility_and_shadow_flag_semantics(
 
     // 1. Live runtime world modeled on wall-probe/assets/layers.scene.ron.
     let mut app = App::new();
-    app.add_plugins((
-        AssetPlugin,
-        SpatialPlugin,
-        Spatial3dPlugin,
-        ModelScene3dPlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin, ModelScene3dPlugin))
+        .unwrap();
     app.set_asset_source(RuntimeAssetSource::from_npak_archive(Arc::new(archive)))
         .unwrap();
     let world = app.world_mut().unwrap();
-    let cam_mask1 = world.spawn((Transform3d::IDENTITY, mask1)).id();
-    let cam_mask4 = world.spawn((Transform3d::IDENTITY, mask4)).id();
+    let cam_mask1 = world.spawn((Transform::IDENTITY, mask1)).id();
+    let cam_mask4 = world.spawn((Transform::IDENTITY, mask4)).id();
     let barrier = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             ModelScene3dSource {
                 model: model_ref,
                 material: None,
@@ -1765,11 +1754,11 @@ fn model_scene_and_baked_draws_share_mask4_visibility_and_shadow_flag_semantics(
 
     // 2. Lighting-baked expanded draw entity world (matches nara_bake_lighting/src/model.rs).
     let mut baked_world = World::new();
-    let baked_cam1 = baked_world.spawn((Transform3d::IDENTITY, mask1)).id();
-    let baked_cam4 = baked_world.spawn((Transform3d::IDENTITY, mask4)).id();
+    let baked_cam1 = baked_world.spawn((Transform::IDENTITY, mask1)).id();
+    let baked_cam4 = baked_world.spawn((Transform::IDENTITY, mask4)).id();
     baked_world.spawn((
         Mesh3d::from_mesh(Arc::new(mesh)),
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
         mask4,
         NotShadowCaster,
         NotShadowReceiver,

@@ -1286,7 +1286,7 @@ mod culling_tests {
         let entity = world
             .spawn((
                 Water3d::default(),
-                nara_scene::spatial::GlobalTransform3d::IDENTITY,
+                nara_scene::spatial::GlobalTransform::IDENTITY,
                 nara_scene::spatial::InheritedVisibility::VISIBLE,
             ))
             .id();

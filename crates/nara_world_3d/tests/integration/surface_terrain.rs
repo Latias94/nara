@@ -32,8 +32,8 @@ use nara_render_core::{
 };
 use nara_render_host::{SteadyStateBudget, write_rgba8_png};
 use nara_scene::{
-    EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d,
-    spatial::{GlobalTransform3d, Transform3d},
+    EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d, WorldOriginOffset3d,
+    spatial::{GlobalTransform, OriginExempt, Transform},
 };
 use nara_world_3d::{
     Heightfield3dAsset, SurfaceAccumulation3d, SurfaceAccumulationShelter3d,
@@ -105,13 +105,15 @@ impl RenderFeature3d for FieldProbe {
         assert_eq!(height.dirty_tiles, &[0]);
         // Static terrain initializes both slots once. Snow keeps advancing independently.
         assert_eq!(height.generation, coverage.generation.min(2));
+        let offset = gpu.frame_packet().world_origin_offset();
+        let offset = Vec2::new(offset[0] as f32, offset[2] as f32);
         for (i, point) in COVERAGE_POINTS.into_iter().enumerate() {
             copy_texel(
                 gpu,
                 &self.0.staging,
                 coverage.texture.texture.unwrap(),
                 cascades.cascades[0],
-                point,
+                point + offset,
                 i,
             );
         }
@@ -121,7 +123,7 @@ impl RenderFeature3d for FieldProbe {
                 &self.0.staging,
                 height.texture.texture.unwrap(),
                 bounds,
-                point,
+                point + offset,
                 i + COVERAGE_POINTS.len(),
             );
         }
@@ -256,7 +258,7 @@ fn vulkan() -> GpuContext {
 impl Scene {
     fn new(gpu: GpuContext, capture: Option<Arc<Capture>>) -> Self {
         let mut world = World::new();
-        let pose = Transform3d::from_translation(Vec3::new(0.0, 23.0, 15.0))
+        let pose = Transform::from_translation(Vec3::new(0.0, 23.0, 15.0))
             .with_looking_to(Vec3::new(0.0, -23.0, -15.0), Vec3::Y);
         let projection = Projection3d::Orthographic {
             viewport_height: 24.0,
@@ -269,7 +271,7 @@ impl Scene {
                     projection,
                     ..Default::default()
                 },
-                GlobalTransform3d::from_transform(pose),
+                GlobalTransform::from_transform(pose),
             ))
             .id();
         world.spawn(AmbientLight {
@@ -281,8 +283,8 @@ impl Scene {
                 intensity: 1.7,
                 ..Default::default()
             },
-            GlobalTransform3d::from_transform(
-                Transform3d::default().with_looking_to(Vec3::new(0.45, -1.0, -0.65), Vec3::Y),
+            GlobalTransform::from_transform(
+                Transform::default().with_looking_to(Vec3::new(0.45, -1.0, -0.65), Vec3::Y),
             ),
         ));
         let mut renderer = Renderer::new(gpu.clone());
@@ -338,7 +340,15 @@ impl Scene {
             build_image_render_frame_packet(self.generation, self.frame, &views, self.image)
                 .unwrap()
                 .unwrap();
-        let input = RenderInput::capture(&self.world, packet);
+        let origin = self
+            .world
+            .get_resource::<WorldOriginOffset3d>()
+            .copied()
+            .unwrap_or_default();
+        let input = RenderInput::capture(
+            &self.world,
+            packet.with_world_origin_offset(origin.accumulated_offset),
+        );
         let (output, report) = self.renderer.render_to_image(&self.world, &input)?;
         let pixels = readback_rgba8(&self.gpu, output.native_texture().unwrap()).unwrap();
         self.renderer.check_errors()?;
@@ -388,7 +398,7 @@ fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
     terrain.settings.layers[0].base_color = Color::rgb(0.115, 0.071, 0.033);
     scene
         .world
-        .spawn((terrain.clone(), GlobalTransform3d::default()));
+        .spawn((terrain.clone(), GlobalTransform::default()));
     let config = scene
         .world
         .spawn((
@@ -399,10 +409,10 @@ fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
                 altitude_snowline_m: -80.0,
                 ..Default::default()
             },
-            GlobalTransform3d::default(),
+            GlobalTransform::default(),
         ))
         .id();
-    let shelter_pose = Transform3d {
+    let shelter_pose = Transform {
         translation: Vec3::new(SHELTERED.x, 2.3, SHELTERED.y),
         rotation: Quat::from_rotation_y(0.28),
         ..Default::default()
@@ -413,7 +423,7 @@ fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
             feather: 0.45,
             ..Default::default()
         },
-        GlobalTransform3d::from_transform(shelter_pose),
+        GlobalTransform::from_transform(shelter_pose),
     ));
     let climate = EnvironmentFrame3d {
         temperature_c: -9.0,
@@ -442,7 +452,7 @@ fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
             dry_rate: 22.0,
             ..Default::default()
         },
-        GlobalTransform3d::from_transform(Transform3d::from_translation(
+        GlobalTransform::from_transform(Transform::from_translation(
             terrain_height(&terrain, HEARTH) + Vec3::Y * 0.2,
         )),
     ));
@@ -495,8 +505,8 @@ fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
         scene
             .world
             .entity_mut(config)
-            .insert(GlobalTransform3d::from_transform(
-                Transform3d::from_translation(Vec3::new(x, 0.0, 0.0)),
+            .insert(GlobalTransform::from_transform(
+                Transform::from_translation(Vec3::new(x, 0.0, 0.0)),
             ));
     };
     shift_anchor(&mut scene, 2.27);
@@ -522,7 +532,7 @@ fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
     scene.render(8).unwrap();
     assert_eq!(after, capture.read(&scene.gpu));
 
-    let camera = scene.world.get::<GlobalTransform3d>(scene.camera).unwrap();
+    let camera = scene.world.get::<GlobalTransform>(scene.camera).unwrap();
     scene.mapping = Projection3d::Orthographic {
         viewport_height: 10.0,
         near: 0.1,
@@ -547,7 +557,7 @@ fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
             velocity_override: Some(Vec3::X * 6.0),
             ..Default::default()
         },
-        GlobalTransform3d::from_transform(Transform3d::from_translation(
+        GlobalTransform::from_transform(Transform::from_translation(
             terrain_height(&terrain, OPEN) + Vec3::X * 1.2,
         )),
     ));
@@ -561,6 +571,95 @@ fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
         tracked[COVERAGE_POINTS.len()..],
         after[COVERAGE_POINTS.len()..]
     );
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn exempt_accumulation_keeps_paused_texels_and_committed_basis_across_rebases_and_retry() {
+    let gpu = vulkan();
+    let capture = Arc::new(Capture::new(&gpu));
+    let mut scene = Scene::new(gpu, Some(capture.clone()));
+    scene.world.entity_mut(scene.camera).insert(OriginExempt);
+    scene
+        .world
+        .spawn((terrain(), GlobalTransform::IDENTITY, OriginExempt));
+    let anchor = scene
+        .world
+        .spawn((
+            SurfaceAccumulation3d {
+                cascade_extents_m: [28.0, 56.0, 0.0],
+                accumulation_seconds: Vec4::splat(1.5),
+                altitude_snowline_m: -80.0,
+                ..Default::default()
+            },
+            GlobalTransform::IDENTITY,
+            OriginExempt,
+        ))
+        .id();
+    scene.world.spawn((
+        SurfaceAccumulationShelter3d {
+            half_extents: Vec3::new(2.5, 0.18, 2.8),
+            feather: 0.45,
+            ..Default::default()
+        },
+        GlobalTransform::from_transform(Transform::from_xyz(SHELTERED.x, 2.3, SHELTERED.y)),
+        OriginExempt,
+    ));
+    scene
+        .world
+        .insert_resource(EnvironmentHistory3d::new(EnvironmentFrame3d {
+            temperature_c: -9.0,
+            surface_targets: SurfaceAccumulationTargets3d {
+                snow: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+    for seconds in 1..=4 {
+        scene.render(seconds).unwrap();
+    }
+    let (pixels, _) = scene.render(4).unwrap();
+    save("exempt-accumulation-before.png", &pixels);
+    let before = capture.read(&scene.gpu);
+    assert!(before[0][0] > 0.8 && before[1][0] < 0.015, "{before:?}");
+    for (generation, offset) in [(1, [16.125, 0.0, -0.375]), (2, [21.5, 0.0, 2.125])] {
+        scene.world.insert_resource(WorldOriginOffset3d {
+            generation,
+            accumulated_offset: offset,
+            ..Default::default()
+        });
+        scene.render(4).unwrap();
+        assert_eq!(before, capture.read(&scene.gpu));
+    }
+    capture.reject.store(true, Ordering::Relaxed);
+    scene
+        .world
+        .entity_mut(anchor)
+        .insert(GlobalTransform::from_transform(Transform::from_xyz(
+            6.125, 0.0, 0.0,
+        )));
+    assert!(
+        scene
+            .render(900)
+            .unwrap_err()
+            .to_string()
+            .contains("reject staged test fields")
+    );
+    capture.reject.store(false, Ordering::Relaxed);
+    scene
+        .world
+        .entity_mut(anchor)
+        .insert(GlobalTransform::IDENTITY);
+    scene.world.insert_resource(WorldOriginOffset3d {
+        generation: 3,
+        accumulated_offset: [64.375, 0.0, -7.5],
+        ..Default::default()
+    });
+    scene.render(4).unwrap();
+    assert_eq!(before, capture.read(&scene.gpu));
+    let (pixels, _) = scene.render(4).unwrap();
+    save("exempt-accumulation-after.png", &pixels);
+    assert_eq!(before, capture.read(&scene.gpu));
 }
 
 fn image(world: &mut World, id: u128, space: ImageColorSpace, rgba: [u8; 4]) -> AssetProductRef {
@@ -644,13 +743,12 @@ fn terrain_multilayer_height_blend_and_eight_allocation_free_frames() {
     let terrain = terrain().with_material_set(set);
     let entity = scene
         .world
-        .spawn((terrain.clone(), GlobalTransform3d::default()))
+        .spawn((terrain.clone(), GlobalTransform::default()))
         .id();
     // Enable clean accumulation as well, so the terrain draw alternates its field binding.
-    scene.world.spawn((
-        SurfaceAccumulation3d::default(),
-        GlobalTransform3d::default(),
-    ));
+    scene
+        .world
+        .spawn((SurfaceAccumulation3d::default(), GlobalTransform::default()));
     for seconds in 1..=6 {
         scene.render(seconds).unwrap();
     }
@@ -726,7 +824,7 @@ fn terrain_settings_reuse_the_gpu_splat_until_texels_change() {
     );
     let entity = scene
         .world
-        .spawn((surface, GlobalTransform3d::default()))
+        .spawn((surface, GlobalTransform::default()))
         .id();
     for frame in 1..=6 {
         scene.render(frame).unwrap();
@@ -770,7 +868,7 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
     {
         light.shadows_enabled = true;
     }
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 23.0, 26.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 23.0, 26.0))
         .with_looking_to(Vec3::new(0.0, -23.0, -26.0), Vec3::Y);
     let projection = Projection3d::Perspective {
         fov_y: 0.9,
@@ -784,8 +882,8 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
         .projection = projection;
     *scene
         .world
-        .get_mut::<GlobalTransform3d>(scene.camera)
-        .unwrap() = GlobalTransform3d::from_transform(pose);
+        .get_mut::<GlobalTransform>(scene.camera)
+        .unwrap() = GlobalTransform::from_transform(pose);
     scene.mapping = projection
         .view_mapping(
             pose.affine().into(),
@@ -796,7 +894,7 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
     let field = surface.heightfield.clone();
     let terrain_entity = scene
         .world
-        .spawn((surface, GlobalTransform3d::default()))
+        .spawn((surface, GlobalTransform::default()))
         .id();
     let mut grass = FoliageField3d::new(field).with_terrain(terrain_entity);
     grass.settings = FoliageSettings3d {
@@ -805,7 +903,7 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
         cast_shadows: true,
         ..Default::default()
     };
-    scene.world.spawn((grass, GlobalTransform3d::default()));
+    scene.world.spawn((grass, GlobalTransform::default()));
 
     let tree =
         ProceduralTree3d::generate(&TreeParams::from_species(TreeSpecies3d::Sugi, 8959)).unwrap();
@@ -814,7 +912,7 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
         .with_shadow_proxy(Arc::clone(tree.bark_shadow_proxy()));
     scene
         .world
-        .spawn((multi, tree.bark_material(), GlobalTransform3d::default()));
+        .spawn((multi, tree.bark_material(), GlobalTransform::default()));
 
     let stats = |scene: &mut Scene| {
         scene
@@ -867,10 +965,7 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
     // A snow-free field does not change shadow depth, even as its allocations alternate.
     let accumulation = scene
         .world
-        .spawn((
-            SurfaceAccumulation3d::default(),
-            GlobalTransform3d::default(),
-        ))
+        .spawn((SurfaceAccumulation3d::default(), GlobalTransform::default()))
         .id();
     scene.render(9).unwrap();
     assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);

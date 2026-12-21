@@ -18,7 +18,7 @@ use nara_render_core::{
 };
 use nara_scene::{
     WorldOriginOffset3d,
-    spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d},
+    spatial::{Transform, propagate_spatial, register_spatial},
 };
 use wgpu::util::DrawIndexedIndirectArgs;
 
@@ -161,7 +161,7 @@ fn gpu_driven_opaque_and_masked_match_cpu_direct_at_1x_and_4x() {
     spawn_quad(&mut world, Vec2::new(5.4, 3.6), Vec3::NEG_Z * 5.0, GREEN);
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::new(1.8, 1.7, 0.5)).unwrap()),
-        Transform3d::from_translation(front),
+        Transform::from_translation(front),
         unlit(RED),
     ));
     let mask = unlit(BLUE)
@@ -171,7 +171,7 @@ fn gpu_driven_opaque_and_masked_match_cpu_direct_at_1x_and_4x() {
         .unwrap();
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::new(2.1, 2.0)).unwrap()),
-        Transform3d::from_translation(Vec3::new(1.05, 0.0, -2.0)),
+        Transform::from_translation(Vec3::new(1.05, 0.0, -2.0)),
         mask,
     ));
     let view = spawn_view(&mut world, image);
@@ -323,7 +323,7 @@ fn gpu_driven_hiz_preserves_first_pass_occlusion_across_origin_rebase() {
         ..view
     };
     let translate = |world: &mut World, delta: Vec3| {
-        for mut pose in world.query::<&mut Transform3d>().iter_mut(world) {
+        for mut pose in world.query::<&mut Transform>().iter_mut(world) {
             pose.translation += delta;
         }
         propagate_scene(world);
@@ -490,7 +490,7 @@ fn gpu_driven_dynamic_lighting_updates_shadow_plan_and_image_order_in_both_direc
     views.push(spawn_view(&mut world, image));
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
-        Transform3d::from_translation(Vec3::new(5., 0., -4.)),
+        Transform::from_translation(Vec3::new(5., 0., -4.)),
         unlit([255; 3])
             .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
             .unwrap()
@@ -502,7 +502,7 @@ fn gpu_driven_dynamic_lighting_updates_shadow_plan_and_image_order_in_both_direc
             range: 12.,
             ..Default::default()
         },
-        Transform3d::from_translation(Vec3::X * 5.),
+        Transform::from_translation(Vec3::X * 5.),
     ));
     propagate_scene(&mut world);
     let target = RenderFrameTarget::Image(image);
@@ -557,7 +557,7 @@ fn gpu_driven_off_frustum_pbr_does_not_create_rtt_shadow_feedback() {
             let offscreen = Vec3::new(x, 0., -3.);
             world.spawn((
                 Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
-                Transform3d::from_translation(if visible { Vec3::NEG_Z * 3. } else { offscreen }),
+                Transform::from_translation(if visible { Vec3::NEG_Z * 3. } else { offscreen }),
                 StandardMaterial::default(),
             ));
             let caster = if transmission {
@@ -569,7 +569,7 @@ fn gpu_driven_off_frustum_pbr_does_not_create_rtt_shadow_feedback() {
             };
             world.spawn((
                 Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
-                Transform3d::from_translation(offscreen - Vec3::Z),
+                Transform::from_translation(offscreen - Vec3::Z),
                 caster.base_color_texture(nara_asset::TextureRef::render_target(image.image())),
             ));
             world.spawn((
@@ -578,7 +578,7 @@ fn gpu_driven_off_frustum_pbr_does_not_create_rtt_shadow_feedback() {
                     range: 12.,
                     ..Default::default()
                 },
-                Transform3d::from_translation(Vec3::X * x),
+                Transform::from_translation(Vec3::X * x),
             ));
             propagate_scene(&mut world);
             if cycle {
@@ -645,18 +645,18 @@ fn gpu_driven_compacts_shared_instances_and_preserves_coplanar_batch_order() {
     let red = unlit(RED);
     world.spawn((
         mesh.clone(),
-        Transform3d::from_translation(Vec3::new(0.6, 0.0, -8.0)),
+        Transform::from_translation(Vec3::new(0.6, 0.0, -8.0)),
         red.clone(),
     ));
     world.spawn((
         mesh.clone(),
-        Transform3d::from_translation(Vec3::new(4.0, 0.0, -1.0)),
+        Transform::from_translation(Vec3::new(4.0, 0.0, -1.0)),
         red.clone(),
     ));
     for _ in 0..69 {
         world.spawn((
             mesh.clone(),
-            Transform3d::from_translation(Vec3::new(1.6, 0.0, -8.0)),
+            Transform::from_translation(Vec3::new(1.6, 0.0, -8.0)),
             red.clone(),
         ));
     }
@@ -725,7 +725,7 @@ fn gpu_driven_zero_count_multi_submesh_does_not_suppress_subsequent_indirect_dra
     // Off-frustum 2-submesh batch spawns before the visible quad and compacts to 0 instances.
     world.spawn((
         multi_submesh,
-        Transform3d::from_translation(Vec3::new(5.0, 0.0, -3.0)),
+        Transform::from_translation(Vec3::new(5.0, 0.0, -3.0)),
         unlit(RED),
     ));
     spawn_quad(&mut world, Vec2::splat(2.0), Vec3::NEG_Z * 5.0, GREEN);
@@ -806,13 +806,13 @@ fn indirect_shadow_culling_matches_direct_for_csm_atlas_and_multimesh_lods() {
     // Receiver wall lit by both directional CSM and spotlight local atlas.
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::splat(9.0)).unwrap()),
-        Transform3d::from_translation(Vec3::new(0.0, 0.0, -10.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.0, -10.0)),
         matte.clone(),
     ));
     // Single opaque caster.
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.7)).unwrap()),
-        Transform3d::from_translation(Vec3::new(-1.6, 0.1, -6.5)),
+        Transform::from_translation(Vec3::new(-1.6, 0.1, -6.5)),
         matte.clone(),
     ));
     // 3-LOD MultiMesh3d with near (LOD 0) and far (LOD 1) instances casting shadows.
@@ -849,7 +849,7 @@ fn indirect_shadow_culling_matches_direct_for_csm_atlas_and_multimesh_lods() {
             intensity: 3.0,
             shadows_enabled: true,
         },
-        Transform3d {
+        Transform {
             rotation: Quat::from_rotation_x(-0.18) * Quat::from_rotation_y(0.14),
             ..Default::default()
         },
@@ -863,7 +863,7 @@ fn indirect_shadow_culling_matches_direct_for_csm_atlas_and_multimesh_lods() {
             outer_angle: 0.7,
             shadows_enabled: true,
         },
-        Transform3d::from_translation(Vec3::new(1.4, 0.6, -2.5)),
+        Transform::from_translation(Vec3::new(1.4, 0.6, -2.5)),
     ));
     let view = spawn_view(&mut world, image);
     propagate_scene(&mut world);
@@ -923,13 +923,13 @@ fn small_feature_and_shadow_texel_culling_match_between_cpu_direct_and_indirect(
     // Receiver plane on the left half; dark background on the right where tiny green quad sits.
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::new(3.6, 5.0)).unwrap()),
-        Transform3d::from_translation(Vec3::new(-1.1, 0.0, -10.0)),
+        Transform::from_translation(Vec3::new(-1.1, 0.0, -10.0)),
         matte.clone(),
     ));
     // Large caster (~1.0 world => >20px screen & >16 shadow texels): must survive culling.
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.9)).unwrap()),
-        Transform3d::from_translation(Vec3::new(-1.2, 0.0, -5.0)),
+        Transform::from_translation(Vec3::new(-1.2, 0.0, -5.0)),
         matte,
     ));
     // Tiny green unlit quad (0.12 world => ~3.6px projected diameter on 128px / 6.0 ortho):
@@ -942,7 +942,7 @@ fn small_feature_and_shadow_texel_culling_match_between_cpu_direct_and_indirect(
             intensity: 3.0,
             shadows_enabled: true,
         },
-        Transform3d {
+        Transform {
             rotation: Quat::from_rotation_x(-0.15) * Quat::from_rotation_y(0.12),
             ..Default::default()
         },
@@ -1012,9 +1012,9 @@ fn spawn_view(world: &mut World, image: RenderImagePacket) -> ExtractedView {
 }
 
 fn propagate_scene(world: &mut World) {
-    register_spatial_3d(world);
+    register_spatial(world);
     let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(world);
 }
 
@@ -1029,7 +1029,7 @@ fn spawn_quad(world: &mut World, size: Vec2, position: Vec3, color: [u8; 3]) -> 
     world
         .spawn((
             Mesh3d::from_mesh(geometry::quad(size).unwrap()),
-            Transform3d::from_translation(position),
+            Transform::from_translation(position),
             unlit(color),
         ))
         .id()

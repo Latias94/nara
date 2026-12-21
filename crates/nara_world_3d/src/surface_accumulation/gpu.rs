@@ -456,7 +456,7 @@ impl AccumulationGpu {
             .and_then(|id| snapshots.get(&id))
             .copied()
             .filter(|snapshot| {
-                snapshot.entity == frame.entity
+                snapshot.scope == frame.scope
                     && snapshot.metadata.render_layers == frame.metadata.render_layers
             });
         let height_frame = height.as_ref().map(|(frame, _)| *frame);
@@ -680,7 +680,6 @@ fn webgpu_core_surface_accumulation_layout() {
 #[test]
 fn zero_rise_and_absolute_fallback_height_are_encoded_in_shader_parameters() {
     use nara_core::Vec4;
-    use nara_ecs::Entity;
     use nara_render_data::{RenderLayers, SurfaceAccumulation3d};
 
     let settings = SurfaceAccumulation3d {
@@ -701,7 +700,7 @@ fn zero_rise_and_absolute_fallback_height_are_encoded_in_shader_parameters() {
 
     let basis = [0.0, 80.0, 0.0];
     let frame = AccumulationFrame {
-        entity: Entity::PLACEHOLDER,
+        scope: Default::default(),
         settings,
         metadata: super::cascade_bounds(settings, basis, RenderLayers::DEFAULT),
         basis,
@@ -721,10 +720,116 @@ mod scope_tests {
     use super::*;
 
     #[test]
+    fn paused_exempt_coverage_reprojects_from_its_committed_basis_after_rebases() {
+        use std::time::Duration;
+
+        use nara_app::App;
+        use nara_core::{Mat4, Vec2, Vec3, Vec4, ViewMapping3d};
+        use nara_ecs::{ChildOf, Disabled};
+        use nara_render_3d::{RenderFeature3d, ViewMetadata, WorldAccumulationFieldMetadata};
+        use nara_render_core::gpu::GpuAllocation;
+        use nara_scene::{
+            FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
+            spatial::{OriginExempt, SpatialPlugin, Transform},
+        };
+
+        let mut app = App::new();
+        app.add_plugin(SpatialPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<FloatingOriginSettings3d>()
+            .rebase_threshold = 1.0;
+        let mover = world.spawn(FloatingOrigin3d).id();
+        let relay = world.spawn((Disabled, OriginExempt)).id();
+        let camera = world.spawn(ChildOf(relay)).id();
+        world.spawn((
+            crate::Terrain3d::new(
+                crate::Heightfield3dAsset::flat(4, 4, Vec2::splat(8.0), 0.25).unwrap(),
+            ),
+            Transform::IDENTITY,
+            ChildOf(relay),
+        ));
+        let settings = crate::SurfaceAccumulation3d {
+            cascade_extents_m: [8.0, 16.0, 0.0],
+            accumulation_seconds: Vec4::splat(2.0),
+            ..Default::default()
+        };
+        let anchor_pose = Transform::from_xyz(0.125, 0.0, -1.0);
+        let anchor = world.spawn((settings, anchor_pose, ChildOf(relay))).id();
+        let mut producer = super::super::SurfaceAccumulationFeature3d::default();
+        let mut extract = |app: &App| {
+            let world = app.world();
+            let offset = world.resource::<WorldOriginOffset3d>().accumulated_offset;
+            let packet =
+                crate::gpu::test_frame([(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())])
+                    .with_world_origin_offset(offset);
+            producer.extract(world, &[&packet]);
+            let field = producer.scopes.values().next().unwrap();
+            let frame = field.accumulation.unwrap();
+            let mut metadata = ViewMetadata::default();
+            producer.publish_view_metadata(&packet.views()[0], &mut metadata);
+            (
+                frame,
+                *metadata.get::<WorldAccumulationFieldMetadata>().unwrap(),
+            )
+        };
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let (before, published_before) = extract(&app);
+        assert_eq!(before.basis, [0.125, 0.25, -1.0]);
+        let mut snapshots = HashMap::new();
+        let committed = GpuAllocation::default();
+        let aborted = GpuAllocation::default();
+        record_snapshot(&mut snapshots, committed.id(), before);
+
+        let first_shift = Vec3::new(16.125, 2.0, 5.5);
+        let second_shift = Vec3::new(-51.5, -4.25, 7.125);
+        for (delta, pose) in [
+            (first_shift, anchor_pose.with_translation(Vec3::X * 3.125)),
+            (second_shift, anchor_pose),
+        ] {
+            let world = app.world_mut().unwrap();
+            world
+                .entity_mut(mover)
+                .insert(Transform::from_translation(delta));
+            world.entity_mut(anchor).insert(pose);
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let (current, _) = extract(&app);
+            assert_eq!(current.scope, before.scope);
+            if delta == first_shift {
+                assert_ne!(current.basis, before.basis);
+                record_snapshot(&mut snapshots, aborted.id(), current);
+            }
+        }
+
+        let (after, published_after) = extract(&app);
+        let origin = app.world().resource::<WorldOriginOffset3d>();
+        assert_eq!(origin.generation, 2);
+        assert_eq!(
+            origin.accumulated_offset,
+            (first_shift + second_shift).as_dvec3().to_array()
+        );
+        assert_eq!(after.basis, before.basis);
+        assert_eq!(after.metadata, before.metadata);
+        assert_eq!(
+            published_after.cascades[0],
+            super::super::translate_bounds(published_before.cascades[0], origin.accumulated_offset)
+        );
+        let committed_snapshot = snapshots[&committed.id()];
+        let history = AccumulationParams::new(after, Some(committed_snapshot), None, 0, 2);
+        assert_eq!(history.climate[3], 0.0);
+        assert_eq!(history.counts[0], 2);
+        for layer in 0..2 {
+            assert_eq!(&history.previous[layer][..2], &history.cascades[layer][..2]);
+        }
+        let rejected = AccumulationParams::new(after, Some(snapshots[&aborted.id()]), None, 0, 2);
+        assert_ne!(history.previous, rejected.previous);
+    }
+
+    #[test]
     fn snow_revision_distinguishes_clear_frozen_and_melting_history() {
         let settings = crate::SurfaceAccumulation3d::default();
         let mut frame = AccumulationFrame {
-            entity: nara_ecs::Entity::PLACEHOLDER,
+            scope: Default::default(),
             settings,
             metadata: super::super::cascade_bounds(
                 settings,

@@ -26,7 +26,7 @@ fn ochre_workshop() -> (OffscreenRunner, RenderImagePacket, nara_ecs::Entity) {
                     },
                 )
             },
-            Transform3d::from_translation(Vec3::new(5.0, 3.5, 7.5))
+            Transform::from_translation(Vec3::new(5.0, 3.5, 7.5))
                 .try_looking_at(Vec3::new(0.0, 1.15, 0.0), Vec3::Y)
                 .unwrap(),
             HdrSettings::default(),
@@ -58,7 +58,7 @@ fn ochre_workshop() -> (OffscreenRunner, RenderImagePacket, nara_ecs::Entity) {
             intensity: 2.2,
             shadows_enabled: true,
         },
-        Transform3d::from_translation(Vec3::new(-3.8, 7.0, 3.0))
+        Transform::from_translation(Vec3::new(-3.8, 7.0, 3.0))
             .try_looking_at(Vec3::ZERO, Vec3::Y)
             .unwrap(),
     ));
@@ -110,7 +110,7 @@ fn ochre_workshop() -> (OffscreenRunner, RenderImagePacket, nara_ecs::Entity) {
     for (x, z, radius) in [(1.86, 0.46, 0.37), (1.70, -0.47, 0.54), (2.18, -0.34, 0.24)] {
         world.spawn((
             Mesh3d::from_mesh(geometry::sphere(radius, 48, 24).unwrap()),
-            Transform3d::from_translation(Vec3::new(x, radius, z)),
+            Transform::from_translation(Vec3::new(x, radius, z)),
             StandardMaterial::matte(teal, 0.34).metallic(0.35),
         ));
     }
@@ -725,7 +725,7 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
                     },
                 )
             },
-            Transform3d::from_translation(Vec3::new(0.0, 0.0, 6.0))
+            Transform::from_translation(Vec3::new(0.0, 0.0, 6.0))
                 .try_looking_at(Vec3::ZERO, Vec3::Y)
                 .unwrap(),
             HdrSettings::linear(),

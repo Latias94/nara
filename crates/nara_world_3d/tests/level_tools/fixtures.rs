@@ -1,7 +1,7 @@
 use super::{modular_kit::*, terrain_brush::*};
 use nara_asset::AssetProductRef;
 use nara_core::{EntityUuid, Quat, Vec3};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 pub fn stroke(kind: TerrainBrushKind) -> TerrainBrushStroke {
     TerrainBrushStroke {
@@ -20,7 +20,7 @@ pub fn instance(id: u8) -> PlacedKitInstance {
     PlacedKitInstance {
         id,
         piece_id: "hall".into(),
-        transform: Transform3d::from_xyz(4.0, 0.0, -2.0).with_rotation(Quat::from_rotation_y(0.7)),
+        transform: Transform::from_xyz(4.0, 0.0, -2.0).with_rotation(Quat::from_rotation_y(0.7)),
         attachment: None,
         overrides: [("nara.PointLight.intensity".into(), "8".into())].into(),
     }

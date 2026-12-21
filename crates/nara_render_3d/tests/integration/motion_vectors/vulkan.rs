@@ -34,7 +34,7 @@ use nara_render_host::{
     OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig, OffscreenRunnerError,
     render_offscreen_frame, write_rgba8_png,
 };
-use nara_scene::spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
+use nara_scene::spatial::{MorphWeights3d, SpatialPlugin, Transform};
 
 #[cfg(feature = "shader-reflect")]
 #[path = "material_parameters.rs"]
@@ -259,7 +259,6 @@ impl Fixture {
         app.add_plugins((
             AssetPlugin,
             SpatialPlugin,
-            Spatial3dPlugin,
             RenderPlugin::default(),
             Render3dCorePlugin,
             nara_vfx_3d::Vfx3dSimulationPlugin,
@@ -312,7 +311,7 @@ impl Fixture {
         &mut self,
         samples: MsaaSamples,
         projection: Projection3d,
-        pose: Transform3d,
+        pose: Transform,
     ) -> Entity {
         let camera = Camera3d {
             msaa: samples,
@@ -520,7 +519,7 @@ fn spawn_mesh(world: &mut World, mesh: Arc<MeshAsset>, position: Vec3) -> Entity
     world
         .spawn((
             Mesh3d::from_mesh(mesh),
-            Transform3d::from_translation(position),
+            Transform::from_translation(position),
             StandardMaterial::default(),
         ))
         .id()
@@ -538,7 +537,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
     let render = |rebase: bool| {
         let mut fixture = Fixture::new();
         fixture.observations.borrow_mut().capture_color = true;
-        let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::from_translation(base));
+        let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::from_translation(base));
         let world = fixture.world();
         world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
         world
@@ -553,7 +552,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
                 intensity: 2.0,
                 ..Default::default()
             },
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
         ));
         let cube = geometry::cuboid(Vec3::ONE).unwrap();
         let wall = spawn_mesh(world, Arc::clone(&cube), base + Vec3::NEG_Z * 4.0);
@@ -573,7 +572,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
                 }])
                 .unwrap(),
             ),
-            Transform3d::from_translation(base),
+            Transform::from_translation(base),
         ));
         let red = Color::rgb(1.0, 0.03, 0.01);
         world.spawn((
@@ -591,7 +590,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
                 end_color: red,
                 ..Default::default()
             },
-            Transform3d::from_translation(base + Vec3::new(1.5, 0.0, -3.0)),
+            Transform::from_translation(base + Vec3::new(1.5, 0.0, -3.0)),
         ));
         let mut harness = fixture.start();
         for _ in 0..10 {
@@ -707,7 +706,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
 #[cfg(feature = "shader-reflect")]
 fn multi_mesh_replays_submitted_tint_and_custom_without_pose_uploads() {
     let mut fixture = Fixture::new();
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
     let shader = Material3d::from_wgsl(
         r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
@@ -779,7 +778,7 @@ fn multi_mesh_replays_submitted_tint_and_custom_without_pose_uploads() {
 #[ignore = "requires native Vulkan"]
 fn multi_mesh_tracks_separate_poses_and_resets_on_count_change_or_teleport() {
     let mut fixture = Fixture::new();
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
     let world = fixture.world();
     world.insert_resource(nara_render_3d::GpuDrivenConfig::new(
         nara_render_3d::GpuDrivenMode::Indirect,
@@ -973,7 +972,7 @@ impl RenderFeature3d for DepthSurface {
 fn camera_translation_reprojects_depth_written_by_a_render_feature() {
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut fixture = Fixture::new();
-        let camera = fixture.camera(samples, PERSPECTIVE, Transform3d::default());
+        let camera = fixture.camera(samples, PERSPECTIVE, Transform::default());
         // A moving mesh behind the depth-only patch must not leak its MRT velocity.
         let mesh = spawn_mesh(
             fixture.world(),
@@ -990,8 +989,8 @@ fn camera_translation_reprojects_depth_written_by_a_render_feature() {
         harness.frame();
         let previous = harness.observe(camera).view.mapping_3d().unwrap();
         harness.change(|world| {
-            world.get_mut::<Transform3d>(camera).unwrap().translation.x = 0.25;
-            world.get_mut::<Transform3d>(mesh).unwrap().translation.x = -0.5;
+            world.get_mut::<Transform>(camera).unwrap().translation.x = 0.25;
+            world.get_mut::<Transform>(mesh).unwrap().translation.x = -0.5;
         });
         harness.frame();
         let current = harness.observe(camera).view;
@@ -1016,7 +1015,7 @@ fn camera_translation_reprojects_depth_written_by_a_render_feature() {
 fn camera_translation_rotation_and_sky_match_unjittered_reprojection() {
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut fixture = Fixture::new();
-        let camera = fixture.camera(samples, PERSPECTIVE, Transform3d::default());
+        let camera = fixture.camera(samples, PERSPECTIVE, Transform::default());
         fixture
             .world()
             .entity_mut(camera)
@@ -1028,7 +1027,7 @@ fn camera_translation_rotation_and_sky_match_unjittered_reprojection() {
         let previous = harness.observe(camera).view.mapping_3d().unwrap();
         harness.readback().assert_all_zero();
         harness.change(|world| {
-            let mut pose = world.get_mut::<Transform3d>(camera).unwrap();
+            let mut pose = world.get_mut::<Transform>(camera).unwrap();
             pose.translation = Vec3::new(0.28, -0.12, 0.16);
             pose.rotation = Quat::from_rotation_y(0.14) * Quat::from_rotation_x(0.05);
         });
@@ -1079,13 +1078,13 @@ fn empty_view_sky_ignores_camera_translation_and_tracks_rotation() {
     let camera = fixture.camera(
         MsaaSamples::X4,
         Projection3d::default(),
-        Transform3d::default(),
+        Transform::default(),
     );
     let mut harness = fixture.start();
     harness.frame();
     harness.readback().assert_all_zero();
     harness.change(|world| {
-        world.get_mut::<Transform3d>(camera).unwrap().translation = Vec3::new(0.5, -0.4, 1.0);
+        world.get_mut::<Transform>(camera).unwrap().translation = Vec3::new(0.5, -0.4, 1.0);
     });
     let translated = harness.frame();
     assert!(
@@ -1103,7 +1102,7 @@ fn empty_view_sky_ignores_camera_translation_and_tracks_rotation() {
     harness.readback().assert_all_zero();
     let previous = harness.observe(camera).view.mapping_3d().unwrap();
     harness.change(|world| {
-        world.get_mut::<Transform3d>(camera).unwrap().rotation = Quat::from_rotation_y(-0.25);
+        world.get_mut::<Transform>(camera).unwrap().rotation = Quat::from_rotation_y(-0.25);
     });
     harness.frame();
     let current = harness.observe(camera).view;
@@ -1129,7 +1128,7 @@ fn moving_cube_leaves_static_floor_stationary_including_msaa_edges() {
         let camera = fixture.camera(
             samples,
             ORTHO,
-            Transform3d {
+            Transform {
                 translation: Vec3::Y * 1.1,
                 rotation: Quat::from_rotation_x(-0.2),
                 ..Default::default()
@@ -1149,7 +1148,7 @@ fn moving_cube_leaves_static_floor_stationary_including_msaa_edges() {
         let mut harness = fixture.start();
         harness.frame();
         let end = start + Vec3::new(0.57, 0.09, 0.0);
-        harness.change(|world| world.get_mut::<Transform3d>(cube).unwrap().translation = end);
+        harness.change(|world| world.get_mut::<Transform>(cube).unwrap().translation = end);
         harness.frame();
         let readback = harness.readback();
         let current = harness.observe(camera).view;
@@ -1181,7 +1180,7 @@ fn moving_cube_leaves_static_floor_stationary_including_msaa_edges() {
 fn rotating_bones_use_the_previous_palette_for_both_skin_components() {
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut fixture = Fixture::new();
-        let camera = fixture.camera(samples, ORTHO, Transform3d::default());
+        let camera = fixture.camera(samples, ORTHO, Transform::default());
         let mesh = Arc::new(
             MeshAsset::new(
                 vec![
@@ -1213,7 +1212,7 @@ fn rotating_bones_use_the_previous_palette_for_both_skin_components() {
         let bound = spawn_mesh(fixture.world(), mesh, pivots[1]);
         let joint = fixture
             .world()
-            .spawn(Transform3d::from_translation(pivots[1]))
+            .spawn(Transform::from_translation(pivots[1]))
             .id();
         let skeleton = Arc::new(
             SkeletonAsset::new(vec![SkeletonJoint {
@@ -1237,7 +1236,7 @@ fn rotating_bones_use_the_previous_palette_for_both_skin_components() {
                 .unwrap()
                 .set_joint_matrices(vec![Mat4::from_quat(rotations[0])])
                 .unwrap();
-            world.get_mut::<Transform3d>(joint).unwrap().rotation = rotations[1];
+            world.get_mut::<Transform>(joint).unwrap().rotation = rotations[1];
         });
         harness.frame();
         let readback = harness.readback();
@@ -1310,7 +1309,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
         MaterialLayoutTier::UnlitCustom,
     ] {
         let mut fixture = Fixture::new();
-        let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform3d::default());
+        let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform::default());
         let wall = spawn_mesh(
             fixture.world(),
             geometry::quad(Vec2::splat(1.6)).unwrap(),
@@ -1354,7 +1353,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 }
 ";
     let mut fixture = Fixture::new();
-    let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform3d::default());
+    let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform::default());
     let mut material = Material3d::from_wgsl_with_options(
         SHADER,
         Material3dOptions {
@@ -1391,7 +1390,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 
     for change in ["storage", "unchanged", "uniform"] {
         harness.change(|world| {
-            world.get_mut::<Transform3d>(camera).unwrap().translation.x += 0.25;
+            world.get_mut::<Transform>(camera).unwrap().translation.x += 0.25;
             let mut material = world.get_mut::<Material3d>(wall).unwrap();
             match change {
                 "storage" => material.set_storage_bytes(storage_bytes(0.25)).unwrap(),
@@ -1420,7 +1419,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 #[ignore = "requires native Vulkan"]
 fn geometry_cuts_zero_velocity_but_lighting_cuts_preserve_it() {
     let mut fixture = Fixture::new();
-    let camera = fixture.camera(MsaaSamples::X4, PERSPECTIVE, Transform3d::default());
+    let camera = fixture.camera(MsaaSamples::X4, PERSPECTIVE, Transform::default());
     fixture
         .world()
         .entity_mut(camera)
@@ -1434,8 +1433,8 @@ fn geometry_cuts_zero_velocity_but_lighting_cuts_preserve_it() {
     harness.frame();
     harness.readback().assert_all_zero();
     harness.change(|world| {
-        world.get_mut::<Transform3d>(camera).unwrap().translation.x = 64.0;
-        world.get_mut::<Transform3d>(wall).unwrap().translation.x = 64.0;
+        world.get_mut::<Transform>(camera).unwrap().translation.x = 64.0;
+        world.get_mut::<Transform>(wall).unwrap().translation.x = 64.0;
     });
     harness.frame();
     let cut = harness.observe(camera);
@@ -1449,7 +1448,7 @@ fn geometry_cuts_zero_velocity_but_lighting_cuts_preserve_it() {
     assert!(pixels.at(63, 47).1 > 0.0);
     pixels.assert_all_zero();
     harness.change(|world| {
-        world.get_mut::<Transform3d>(camera).unwrap().translation.x += 0.24;
+        world.get_mut::<Transform>(camera).unwrap().translation.x += 0.24;
         world
             .entity_mut(camera)
             .insert(CameraLightingCut3d::default());
@@ -1493,7 +1492,7 @@ fn geometry_cuts_zero_velocity_but_lighting_cuts_preserve_it() {
 fn jitter_changes_raster_projection_without_resetting_history_or_allocating() {
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut fixture = Fixture::new();
-        let camera = fixture.camera(samples, PERSPECTIVE, Transform3d::default());
+        let camera = fixture.camera(samples, PERSPECTIVE, Transform::default());
         fixture.world().entity_mut(camera).insert(TemporalJitter3d {
             sample_count: 3,
             ..Default::default()
@@ -1567,8 +1566,8 @@ fn jitter_changes_raster_projection_without_resetting_history_or_allocating() {
 #[ignore = "requires native Vulkan"]
 fn split_screen_only_writes_velocity_for_enabled_views() {
     let mut fixture = Fixture::new();
-    let a = fixture.camera(MsaaSamples::X4, ORTHO, Transform3d::default());
-    let b = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::default());
+    let a = fixture.camera(MsaaSamples::X4, ORTHO, Transform::default());
+    let b = fixture.camera(MsaaSamples::Off, ORTHO, Transform::default());
     let width = EXTENT.width / 2;
     let [left, right] = [0, width].map(|x| ViewportRect::new(x, 0, width, EXTENT.height).unwrap());
     let world = fixture.world();
@@ -1588,7 +1587,7 @@ fn split_screen_only_writes_velocity_for_enabled_views() {
     let previous_a = harness.observe(a);
     let previous_b = harness.observe(b);
     assert!(previous_b.jitter.is_none());
-    harness.change(|world| world.get_mut::<Transform3d>(cube).unwrap().translation.x = 0.25);
+    harness.change(|world| world.get_mut::<Transform>(cube).unwrap().translation.x = 0.25);
     let frame = harness.frame();
     assert_eq!(
         frame
@@ -1652,8 +1651,8 @@ fn split_screen_only_writes_velocity_for_enabled_views() {
 #[ignore = "requires native Vulkan"]
 fn empty_load_overlay_preserves_underlying_velocity() {
     let mut fixture = Fixture::new();
-    let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform3d::default());
-    let overlay = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::default());
+    let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform::default());
+    let overlay = fixture.camera(MsaaSamples::Off, ORTHO, Transform::default());
     let world = fixture.world();
     world.get_mut::<Camera3d>(overlay).unwrap().order = 1;
     world.entity_mut(overlay).insert(RenderLayers::layer(1));
@@ -1664,7 +1663,7 @@ fn empty_load_overlay_preserves_underlying_velocity() {
     );
     let mut harness = fixture.start();
     harness.frame();
-    harness.change(|world| world.get_mut::<Transform3d>(wall).unwrap().translation.x = 0.25);
+    harness.change(|world| world.get_mut::<Transform>(wall).unwrap().translation.x = 0.25);
     let frame = harness.frame();
     let packet = frame.report.presented_packet(harness.target()).unwrap();
     assert!(
@@ -1687,7 +1686,7 @@ fn temporal_slot_gaps_preserve_motion_and_jitter_continuity() {
     let primary = RenderTarget::Image(fixture.image.image());
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap();
     let secondary = RenderTarget::Image(image.image());
-    let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform3d::default());
+    let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform::default());
     let world = fixture.world();
     world.resource_mut::<RenderImageTargets>().insert(image);
     world.entity_mut(camera).insert(TemporalJitter3d::default());
@@ -1717,7 +1716,7 @@ fn temporal_slot_gaps_preserve_motion_and_jitter_continuity() {
             let mut camera = world.get_mut::<Camera3d>(camera).unwrap();
             camera.target = target;
             camera.enabled = enabled;
-            world.get_mut::<Transform3d>(wall).unwrap().translation.x = x;
+            world.get_mut::<Transform>(wall).unwrap().translation.x = x;
         });
         harness.frame();
         if enabled {
@@ -1751,7 +1750,7 @@ fn temporal_slot_gaps_preserve_motion_and_jitter_continuity() {
 #[ignore = "requires native Vulkan"]
 fn rejected_frame_preserves_last_submission_and_new_entities_use_camera_only_motion() {
     let mut fixture = Fixture::new();
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::default());
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::default());
     fixture
         .world()
         .entity_mut(camera)
@@ -1764,7 +1763,7 @@ fn rejected_frame_preserves_last_submission_and_new_entities_use_camera_only_mot
     let mut harness = fixture.start();
     harness.frame();
     let baseline = harness.observe(camera);
-    harness.change(|world| world.get_mut::<Transform3d>(cube).unwrap().translation.x = 1.0);
+    harness.change(|world| world.get_mut::<Transform>(cube).unwrap().translation.x = 1.0);
     harness.observations.borrow_mut().reject_frame = true;
     assert!(matches!(
         harness.runner.step(STEP),
@@ -1774,8 +1773,8 @@ fn rejected_frame_preserves_last_submission_and_new_entities_use_camera_only_mot
     ));
     assert_eq!(harness.jitter(baseline.view.id), baseline.jitter);
     harness.change(|world| {
-        world.get_mut::<Transform3d>(cube).unwrap().translation.x = 0.42;
-        world.get_mut::<Transform3d>(camera).unwrap().translation.x = 0.13;
+        world.get_mut::<Transform>(cube).unwrap().translation.x = 0.42;
+        world.get_mut::<Transform>(camera).unwrap().translation.x = 0.13;
         spawn_mesh(
             world,
             geometry::cuboid(Vec3::splat(0.65)).unwrap(),
@@ -1813,7 +1812,7 @@ fn rejected_frame_preserves_last_submission_and_new_entities_use_camera_only_mot
 #[ignore = "requires native Vulkan"]
 fn consecutive_submissions_use_the_immediately_previous_morph_pose() {
     let mut fixture = Fixture::new();
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::default());
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::default());
     fixture
         .world()
         .entity_mut(camera)

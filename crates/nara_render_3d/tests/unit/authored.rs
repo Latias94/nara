@@ -11,7 +11,7 @@ use nara_asset::{
     model::MeshAsset,
 };
 use nara_core::AssetId;
-use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin};
+use nara_scene::spatial::SpatialPlugin;
 
 use crate::{MultiMesh3d, MultiMeshLod3d, Render3dCorePlugin};
 
@@ -26,13 +26,8 @@ fn multimesh_requests_products_used_only_by_its_lods() {
     });
     let archive = NpakArchive::from_bytes(encode_npak(&inputs).unwrap()).unwrap();
     let mut app = App::new();
-    app.add_plugins((
-        AssetPlugin,
-        SpatialPlugin,
-        Spatial3dPlugin,
-        Render3dCorePlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
     app.set_asset_source(RuntimeAssetSource::from_npak_archive(Arc::new(archive)))
         .unwrap();
     let mut multi = MultiMesh3d::from_mesh(quad, Default::default());
@@ -126,13 +121,8 @@ fn settled_shared_and_unique_meshes_visit_only_the_changed_percent() {
     use crate::{LodGroup3d, LodLevel3d, LodState, Mesh3d, Render3dPrepStats, StandardMaterial};
     use nara_asset::{allocate_anonymous_handle, model::Material3dAsset};
     let mut app = App::new();
-    app.add_plugins((
-        AssetPlugin,
-        SpatialPlugin,
-        Spatial3dPlugin,
-        Render3dCorePlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
     let world = app.world_mut().unwrap();
     let quad = crate::geometry::quad(nara_core::Vec2::ONE).unwrap();
     let shared = Arc::new(Material3dAsset::default());
@@ -268,7 +258,6 @@ fn detail_products_load_replace_and_stop_tracking_on_removal_and_remount() {
         AssetPlugin,
         nara_asset::image::ImagePlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         Render3dCorePlugin,
     ))
     .unwrap();
@@ -353,13 +342,8 @@ fn remount_and_hot_reload_refresh_only_live_product_bindings() {
         RuntimeAssetSource::from_npak_archive(Arc::new(archive))
     };
     let mut app = App::new();
-    app.add_plugins((
-        AssetPlugin,
-        SpatialPlugin,
-        Spatial3dPlugin,
-        Render3dCorePlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
     app.set_asset_source(source(1.)).unwrap();
     let world = app.world_mut().unwrap();
     load_asset_product_sync::<MeshAsset>(world, product).unwrap();

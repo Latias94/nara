@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
-use nara_app::{App, CoreStage, FixedUpdateSet, PluginError};
+use nara_app::{App, CoreStage, PluginError};
 use nara_core::Vec3;
 use nara_ecs::{
     Component,
     prelude::{Commands, Entity, Has, IntoScheduleConfigs, Or, Query, With},
     resource_exists,
 };
-use nara_physics3d::{Collider3d, Physics3dSet, PhysicsWorld3d, RigidBody3d};
+use nara_physics3d::{Collider3d, PhysicsWorld3d, RigidBody3d};
+use nara_scene::spatial::SpatialFixedSet;
 
 use crate::{Heightfield3dAsset, Terrain3d};
 
@@ -38,8 +39,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(
         CoreStage::FixedUpdate,
         sync_terrain_colliders
-            .in_set(FixedUpdateSet::Simulate)
-            .before(Physics3dSet::Step)
+            .in_set(SpatialFixedSet::SyncTerrainColliders)
             .run_if(resource_exists::<PhysicsWorld3d>),
     )?;
     Ok(())

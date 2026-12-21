@@ -4,7 +4,7 @@ use nara_animation::MeshSkin3d;
 use nara_core::{Color, Ray3d, Vec3};
 use nara_ecs::{World, bevy_ecs::entity::EntityHashSet};
 use nara_render_core::DebugDraw3d;
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{DirectionalLight, PointLight, SpotLight};
 
@@ -15,11 +15,9 @@ use crate::{DirectionalLight, PointLight, SpotLight};
 /// of intensity. A positive, finite `directional_length` draws rays for directional lights.
 /// Ambient lighting has no world-space geometry.
 pub fn lights_3d(draw: &mut DebugDraw3d, world: &World, directional_length: f32, color: Color) {
-    if let Some(mut lights) = world.try_query::<(
-        &PointLight,
-        &GlobalTransform3d,
-        Option<&InheritedVisibility>,
-    )>() {
+    if let Some(mut lights) =
+        world.try_query::<(&PointLight, &GlobalTransform, Option<&InheritedVisibility>)>()
+    {
         for (light, transform, visibility) in lights.iter(world) {
             if visibility.is_none_or(|visibility| visibility.get())
                 && light.range.is_finite()
@@ -31,7 +29,7 @@ pub fn lights_3d(draw: &mut DebugDraw3d, world: &World, directional_length: f32,
         }
     }
     if let Some(mut lights) =
-        world.try_query::<(&SpotLight, &GlobalTransform3d, Option<&InheritedVisibility>)>()
+        world.try_query::<(&SpotLight, &GlobalTransform, Option<&InheritedVisibility>)>()
     {
         for (light, transform, visibility) in lights.iter(world) {
             if visibility.is_none_or(|visibility| visibility.get())
@@ -46,7 +44,7 @@ pub fn lights_3d(draw: &mut DebugDraw3d, world: &World, directional_length: f32,
     }
     if let Some(mut lights) = world.try_query::<(
         &DirectionalLight,
-        &GlobalTransform3d,
+        &GlobalTransform,
         Option<&InheritedVisibility>,
     )>() {
         for (_, transform, visibility) in lights.iter(world) {
@@ -59,7 +57,7 @@ pub fn lights_3d(draw: &mut DebugDraw3d, world: &World, directional_length: f32,
     }
 }
 
-fn light_ray(transform: &GlobalTransform3d) -> Option<Ray3d> {
+fn light_ray(transform: &GlobalTransform) -> Option<Ray3d> {
     Ray3d::new(
         transform.translation(),
         transform.affine().transform_vector3(Vec3::NEG_Z),
@@ -101,8 +99,8 @@ pub fn skeletons(draw: &mut DebugDraw3d, world: &World) {
                 continue;
             };
             if let (Some(start), Some(end)) = (
-                world.get::<GlobalTransform3d>(*parent),
-                world.get::<GlobalTransform3d>(joint),
+                world.get::<GlobalTransform>(*parent),
+                world.get::<GlobalTransform>(joint),
             ) && drawn.insert(joint)
             {
                 draw.line(start.translation(), end.translation(), color);

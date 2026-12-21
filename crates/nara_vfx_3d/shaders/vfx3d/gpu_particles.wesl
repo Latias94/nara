@@ -195,9 +195,13 @@ fn spawn(index: u32) -> Particle {
     return particle;
 }
 
-fn relative_center(particle: Particle) -> vec3f {
-    let birth = (particle.birth_high.xyz - p.camera_high.xyz) + (particle.birth_low.xyz - p.camera_low.xyz);
+fn center_relative_to(particle: Particle, high: vec3f, low: vec3f) -> vec3f {
+    let birth = (particle.birth_high.xyz - high) + (particle.birth_low.xyz - low);
     return birth + particle.offset_age.xyz;
+}
+
+fn relative_center(particle: Particle) -> vec3f {
+    return center_relative_to(particle, p.camera_high.xyz, p.camera_low.xyz);
 }
 
 fn project(relative: vec3f) -> vec4f { return p.view_proj * vec4f(relative, 1.0); }
@@ -394,7 +398,7 @@ fn advance_particle(particle: ptr<function, Particle>, dt: f32) {
     let world_fields = p.terrain_uv.z > 0.0 || p.hydrology_uv.z > 0.0;
     var old = vec3f(0.0);
     if world_fields || p.time_wind.z > 0.0 || p.aerodynamics.z > 0.0 {
-        old = relative_center(*particle);
+        old = center_relative_to(*particle, p.emitter[3].xyz, p.emitter_low.xyz);
     }
     let previous = (*particle).state_flags;
     var velocity = vec3f(0.0);

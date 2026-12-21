@@ -77,7 +77,7 @@ fn selection_outline_requires_an_explicit_mask_dependency_per_target() {
         let screen = world
             .spawn((
                 quad(Vec2::new(width as f32 / 32.0, 1.0)),
-                Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+                Transform::from_translation(Vec3::NEG_Z * 3.0),
                 unlit(Color::WHITE, AlphaMode::Opaque)
                     .base_color_texture(nara_asset::TextureRef::render_target(mask.image())),
             ))
@@ -211,7 +211,7 @@ fn decals_project_on_after_opaque_receivers_without_stock_meshes() {
             coverage: DecalCoverage3d::Box { feather: 0.0 },
             order: 0,
         },
-        Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+        Transform::from_translation(Vec3::NEG_Z * 3.0),
     ));
     let camera = world
         .spawn((Camera3d::default(), HdrSettings::linear()))
@@ -338,7 +338,7 @@ fn view_normals_use_inverse_transpose_for_a_scaled_camera() {
     world.spawn((
         quad(Vec2::splat(1.5)),
         unlit(Color::WHITE, AlphaMode::Opaque),
-        Transform3d {
+        Transform {
             rotation: Quat::from_rotation_y(FRAC_PI_4),
             translation: plane_center,
             ..Default::default()
@@ -455,7 +455,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
 }",
                 )
                 .unwrap(),
-                Transform3d::from_translation(position + Vec3::NEG_Z * 3.0),
+                Transform::from_translation(position + Vec3::NEG_Z * 3.0),
             ));
             propagate_scene(&mut world);
         }
@@ -582,14 +582,14 @@ fn decal_exclusions_skip_indirect_displaced_multimesh_depth() {
         ),
         material.clone(),
         unlit(Color::WHITE, AlphaMode::Opaque),
-        Transform3d::from_translation(Vec3::new(-0.5, 0.0, -3.0)),
+        Transform::from_translation(Vec3::new(-0.5, 0.0, -3.0)),
     ));
     world.spawn((
         mesh,
         material,
         NotDecalReceiver,
         unlit(Color::WHITE, AlphaMode::Opaque),
-        Transform3d::from_translation(Vec3::new(0.5, 0.0, -3.0)),
+        Transform::from_translation(Vec3::new(0.5, 0.0, -3.0)),
     ));
     world.spawn((
         Decal3d {
@@ -598,7 +598,7 @@ fn decal_exclusions_skip_indirect_displaced_multimesh_depth() {
             coverage: DecalCoverage3d::Box { feather: 0.0 },
             order: 0,
         },
-        Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+        Transform::from_translation(Vec3::NEG_Z * 3.0),
     ));
     propagate_scene(&mut world);
     let input = RenderInput::capture(&world, single_target(image, [view]));

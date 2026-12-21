@@ -2,21 +2,17 @@
 
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_asset::{AssetSlot, image::ImageAsset};
-use nara_core::{Color, Vec2};
-use nara_ecs::{
-    Component, IntoScheduleConfigs, Query, Res, World,
-    bevy_ecs::{
-        entity_disabling::DefaultQueryFilters,
-        query::{AnyOf, FilteredAccess, QueryBuilder},
-    },
-};
+use nara_core::{Color, Vec2, Vec3};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res, bevy_ecs::query::AnyOf};
 use nara_scene::{
-    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
-    spatial::{GlobalTransform3d, SpatialSet, Transform3d},
+    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+    spatial::{GlobalTransform, OriginRebaseHandlerSet, SpatialConsumerSet, Transform},
 };
 
 mod curve;
 mod decal;
+#[cfg(feature = "wgpu")]
+pub(crate) mod gpu_origin;
 mod particle;
 #[cfg(any(feature = "wgpu", test))]
 mod scene;
@@ -65,7 +61,7 @@ pub enum BillboardAlignment3d {
 
 /// A textured world-space quad centered at the entity's world position.
 #[derive(Clone, Debug, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct Billboard3d {
     pub alignment: BillboardAlignment3d,
     /// Full width and height in world units at unit transform scale.
@@ -102,46 +98,49 @@ impl Default for Billboard3d {
 pub use nara_render_data::VfxSimulationSet;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.add_systems(WorldOriginRebase, rebase_vfx.in_set(WorldOriginRebaseSet))?
-        .add_systems(
-            CoreStage::PostUpdate,
-            (
-                advance_particles,
-                record_trails,
-                nara_render_data::gpu_particles3d::advance,
-            )
-                .after(SpatialSet::PostUpdate)
-                .after(WorldOriginRebaseSet)
-                .in_set(VfxSimulationSet)
-                .after(nara_animation::PosePostProcessSet::SyncSockets),
-        )?;
+    #[cfg(feature = "wgpu")]
+    gpu_origin::install(app)?;
+    app.add_systems(
+        WorldOriginRebase,
+        rebase_vfx.in_set(OriginRebaseHandlerSet::Vfx3d),
+    )?
+    .add_systems(
+        CoreStage::PostUpdate,
+        (
+            advance_particles,
+            record_trails,
+            nara_render_data::gpu_particles3d::advance,
+        )
+            .in_set(VfxSimulationSet)
+            .in_set(SpatialConsumerSet::Vfx),
+    )?;
     Ok(())
 }
 
-fn rebase_vfx(world: &mut World) {
-    let delta = -world.resource::<WorldOriginRebaseEvent>().delta;
-    // Sleeping effects still need to cross the origin barrier with the rest of the world.
-    let mut access = FilteredAccess::default();
-    if let Some(filters) = world.get_resource::<DefaultQueryFilters>() {
-        for component in filters.disabling_ids() {
-            access.access_mut().add_archetypal(component);
+fn rebase_vfx(
+    event: Res<WorldOriginRebaseEvent>,
+    poses: Res<WorldOriginRebasePoses3d>,
+    mut effects: Query<(Entity, AnyOf<(&mut ParticleEmitter3d, &mut Trail3d)>)>,
+) {
+    let fallback = -event.delta;
+    for (entity, (emitter, trail)) in &mut effects {
+        let displacement = poses.translate_position(entity, Vec3::ZERO, fallback);
+        let residual = poses.translate_position(entity, -displacement, fallback);
+        if displacement == Vec3::ZERO && residual == Vec3::ZERO {
+            continue;
         }
-    }
-    let mut query = QueryBuilder::<AnyOf<(&mut ParticleEmitter3d, &mut Trail3d)>>::new(world);
-    query.extend_access(access);
-    for (emitter, trail) in query.build().iter_mut(world) {
         if let Some(mut emitter) = emitter {
-            emitter.translate_origin(delta);
+            emitter.translate_origin((displacement.as_dvec3() + residual.as_dvec3()).to_array());
         }
         if let Some(mut trail) = trail {
-            trail.translate_origin(delta);
+            trail.rebase_positions(|position| poses.translate_position(entity, position, fallback));
         }
     }
 }
 
 fn advance_particles(
     time: Res<VirtualTime>,
-    mut emitters: Query<(&GlobalTransform3d, &mut ParticleEmitter3d)>,
+    mut emitters: Query<(&GlobalTransform, &mut ParticleEmitter3d)>,
 ) {
     let delta = time.delta.as_secs_f64();
     for (transform, mut emitter) in &mut emitters {
@@ -149,7 +148,7 @@ fn advance_particles(
     }
 }
 
-fn record_trails(time: Res<VirtualTime>, mut trails: Query<(&GlobalTransform3d, &mut Trail3d)>) {
+fn record_trails(time: Res<VirtualTime>, mut trails: Query<(&GlobalTransform, &mut Trail3d)>) {
     let delta = time.delta_seconds();
     for (transform, mut trail) in &mut trails {
         trail.advance(transform.translation(), delta);

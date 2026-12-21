@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use nara_asset::model::{
-    Material3dAsset, Material3dDescriptor, AlphaMode, MeshAsset, MeshAttributes,
-    ShadingModel3d,
+    AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ShadingModel3d,
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, Schedule, World};
@@ -10,19 +9,18 @@ use nara_post_process::{SelectionOutline, register_stock_post_process};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
     RenderFramePacket, RenderFramePacketError, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewportRect,
-    build_image_render_frame_packet,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewportRect, build_image_render_frame_packet,
     gpu::{
         GpuContext, GraphPass, PostProcessPass, PostProcessStage, RenderInput, RenderPassContext,
         RenderReport, Renderer, WgpuRenderError, begin_color_pass, post_process::HdrSettings,
     },
     graph::PassId,
 };
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::{
-    Camera3d, CameraShading3d, Gpu3dPass, Mesh3d, MsaaSamples, Outline3d,
-    Projection3d, Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
+    Camera3d, CameraShading3d, Gpu3dPass, Mesh3d, MsaaSamples, Outline3d, Projection3d,
+    Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
     StandardMaterial,
 };
 
@@ -132,9 +130,9 @@ fn quad(half: Vec2) -> Mesh3d {
 }
 
 fn propagate_scene(world: &mut World) {
-    register_spatial_3d(world);
+    register_spatial(world);
     let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(world);
 }
 
@@ -147,7 +145,7 @@ fn spawn_quad(
     world
         .spawn((
             quad(half),
-            Transform3d::from_translation(translation),
+            Transform::from_translation(translation),
             material,
         ))
         .id()
@@ -300,7 +298,12 @@ struct FeatureQuad {
 }
 
 impl FeatureQuad {
-    fn new(stage: RenderFeature3dStage, [left, bottom, right, top]: [f32; 4], depth: f32, color: Vec3) -> Self {
+    fn new(
+        stage: RenderFeature3dStage,
+        [left, bottom, right, top]: [f32; 4],
+        depth: f32,
+        color: Vec3,
+    ) -> Self {
         let vertices = [
             (left, bottom),
             (right, bottom),

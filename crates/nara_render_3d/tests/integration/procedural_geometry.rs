@@ -716,13 +716,13 @@ fn vulkan_renders_all_procedural_meshes() {
         gpu::{post_process::HdrSettings, wgpu},
     };
     use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
-    use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+    use nara_scene::spatial::{SpatialPlugin, Transform};
 
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         RenderPlugin::default(),
         Render3dCorePlugin,
     ))
@@ -747,7 +747,7 @@ fn vulkan_renders_all_procedural_meshes() {
             },
             ..Default::default()
         },
-        Transform3d::from_translation(4.0 * Vec3::Z),
+        Transform::from_translation(4.0 * Vec3::Z),
     ));
     let spline = Spline3d::try_catmull_rom(
         [
@@ -793,7 +793,7 @@ fn vulkan_renders_all_procedural_meshes() {
         world.spawn((
             Mesh3d::from_mesh(mesh),
             StandardMaterial::unlit(color),
-            Transform3d::from_translation(Vec3::X * x),
+            Transform::from_translation(Vec3::X * x),
         ));
     }
 

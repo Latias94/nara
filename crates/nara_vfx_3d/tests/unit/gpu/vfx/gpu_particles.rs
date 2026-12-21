@@ -5,6 +5,7 @@ use nara_asset::model::{
     Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ShadingModel3d,
 };
 use nara_core::{Color, Vec2};
+use nara_ecs::ChildOf;
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderFrame, RenderFrameBuilder, RenderFrameSourceGeneration,
     RenderImage2d, RenderImagePacket, RenderTarget, ViewLoadOp, ViewportRect,
@@ -17,7 +18,7 @@ use nara_render_core::{
 };
 use nara_scene::{
     FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
-    spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d},
+    spatial::{OriginExempt, SpatialPlugin, Transform},
 };
 
 use super::*;
@@ -198,7 +199,7 @@ struct BounceScene {
 impl BounceScene {
     fn new(samples: MsaaSamples, base: Vec3) -> Self {
         let mut app = App::new();
-        app.add_plugins((SpatialPlugin, Spatial3dPlugin)).unwrap();
+        app.add_plugin(SpatialPlugin).unwrap();
         vfx::install(&mut app).unwrap();
         let world = app.world_mut().unwrap();
         let camera = world
@@ -208,7 +209,7 @@ impl BounceScene {
                     msaa: samples,
                     ..Default::default()
                 },
-                Transform3d::from_translation(base),
+                Transform::from_translation(base),
                 RenderLayers::DEFAULT.with(1),
             ))
             .id();
@@ -216,7 +217,7 @@ impl BounceScene {
             .spawn((
                 HdrSettings::linear(),
                 Camera3d::default(),
-                Transform3d::from_translation(base),
+                Transform::from_translation(base),
             ))
             .id();
         let wall = Arc::new(
@@ -244,7 +245,7 @@ impl BounceScene {
             .spawn((
                 Mesh3d::from_mesh(wall),
                 StandardMaterial::from_asset(wall_material),
-                Transform3d::from_translation(base),
+                Transform::from_translation(base),
                 RenderLayers::layer(1),
             ))
             .id();
@@ -269,7 +270,7 @@ impl BounceScene {
         let bounce = world
             .spawn((
                 settings,
-                Transform3d::from_translation(base + Vec3::new(-0.5, 0.0, -1.0)),
+                Transform::from_translation(base + Vec3::new(-0.5, 0.0, -1.0)),
             ))
             .id();
         let through = world
@@ -280,7 +281,7 @@ impl BounceScene {
                     end_color: Color::rgb(0.0, 1.0, 0.0),
                     ..settings
                 },
-                Transform3d::from_translation(base + Vec3::new(0.5, 0.0, -1.0)),
+                Transform::from_translation(base + Vec3::new(0.5, 0.0, -1.0)),
             ))
             .id();
         let extent = Extent2d::new(64, 64).unwrap();
@@ -330,12 +331,47 @@ impl BounceScene {
         self.app
             .update_with_delta(Duration::from_millis(80))
             .unwrap();
+        let world = self.app.world();
+        let mut views = ExtractedViews::default();
+        for view in self.views.as_slice() {
+            let camera = world.get::<GlobalTransform>(view.camera_entity).unwrap();
+            views.push(ExtractedView {
+                mapping: Projection3d::Orthographic {
+                    viewport_height: 2.0,
+                    near: 0.1,
+                    far: 10.0,
+                }
+                .view_mapping(Mat4::from(camera.affine()), view.viewport)
+                .unwrap()
+                .into(),
+                ..*view
+            });
+        }
+        views.set_world_origin_offset(world.resource::<WorldOriginOffset3d>().accumulated_offset);
+        self.views = views;
         let mut builder = RenderFrameBuilder::new(self.generation, index, &self.views);
         let order = if observer_first { [1, 0] } else { [0, 1] };
         for slot in order {
             builder.add_image(self.images[slot]);
         }
         builder.build().unwrap()
+    }
+
+    fn rebase_anchor(&mut self) -> Entity {
+        let world = self.app.world_mut().unwrap();
+        world
+            .resource_mut::<FloatingOriginSettings3d>()
+            .rebase_threshold = 0.0625;
+        world.spawn(FloatingOrigin3d).id()
+    }
+
+    fn shift_origin(&mut self, anchor: Entity, shift: f32) {
+        self.app
+            .world_mut()
+            .unwrap()
+            .get_mut::<Transform>(anchor)
+            .unwrap()
+            .translation = Vec3::X * shift;
     }
 }
 
@@ -493,6 +529,243 @@ fn red_particle_at(
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn exempt_gpu_births_survive_paused_rebases_and_aborted_multiview_submission() {
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let anchor = scene.rebase_anchor();
+    let [primary, observer] = scene.images;
+    let camera = scene.views.as_slice()[0].camera_entity;
+    let observer_camera = scene.views.as_slice()[1].camera_entity;
+    let world = scene.app.world_mut().unwrap();
+    let relay = world.spawn(OriginExempt).id();
+    world.entity_mut(camera).insert(ChildOf(relay));
+    world.entity_mut(scene.bounce).insert(ChildOf(relay));
+    world.despawn(scene.wall);
+    world.despawn(scene.through);
+    let mut settings = world.get_mut::<GpuParticleEmitter3d>(scene.bounce).unwrap();
+    settings.initial_velocity = Vec3::ZERO;
+    settings.collision_camera = None;
+    settings.start_size = 0.125;
+    settings.end_size = 0.125;
+
+    let mut renderer = particle_renderer(&gpu);
+    let initial = scene.frame(0, false);
+    let output = renderer
+        .render_frame(scene.app.world(), &initial, &[])
+        .unwrap();
+    for image in scene.images {
+        assert!(red_particle_at(&gpu, &output, image, 16));
+    }
+
+    scene
+        .app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GpuParticlePlayback>(scene.bounce)
+        .unwrap()
+        .pause();
+    scene.shift_origin(anchor, 0.25);
+    let retry = scene.frame(1, false);
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::ThreeD,
+            REJECT_PARTICLES,
+            RejectCamera {
+                camera: observer_camera,
+                busy: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        renderer.render_frame(scene.app.world(), &retry, &[]),
+        Err(WgpuRenderError::InvalidTarget(
+            "test rejected particle submission"
+        ))
+    ));
+    renderer
+        .passes_mut()
+        .remove_view_overlay(REJECT_PARTICLES)
+        .unwrap();
+    let output = renderer
+        .render_frame(scene.app.world(), &retry, &[])
+        .unwrap();
+    assert!(red_particle_at(&gpu, &output, primary, 16));
+    assert!(red_particle_at(&gpu, &output, observer, 24));
+
+    scene.shift_origin(anchor, 0.375);
+    scene.frame(2, false);
+    scene.shift_origin(anchor, 0.125);
+    let paused = scene.frame(3, true);
+    let output = renderer
+        .render_frame(scene.app.world(), &paused, &[])
+        .unwrap();
+    assert!(red_particle_at(&gpu, &output, primary, 16));
+    assert!(red_particle_at(&gpu, &output, observer, 40));
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<WorldOriginOffset3d>()
+            .generation,
+        3
+    );
+
+    scene
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(scene.bounce)
+        .remove::<ChildOf>();
+    scene.shift_origin(anchor, 0.25);
+    let changed = scene.frame(4, false);
+    let output = renderer
+        .render_frame(scene.app.world(), &changed, &[])
+        .unwrap();
+    assert!(red_particle_at(&gpu, &output, primary, 8));
+    assert!(red_particle_at(&gpu, &output, observer, 40));
+
+    let world = scene.app.world_mut().unwrap();
+    world
+        .get_mut::<Transform>(scene.bounce)
+        .unwrap()
+        .translation
+        .x = -0.125;
+    let mut playback = world.get_mut::<GpuParticlePlayback>(scene.bounce).unwrap();
+    playback.play();
+    playback.burst(1);
+    let resumed = scene.frame(5, true);
+    let output = renderer
+        .render_frame(scene.app.world(), &resumed, &[])
+        .unwrap();
+    for (image, old, newborn) in [(primary, 8, 28), (observer, 40, 60)] {
+        let (_, output) = output
+            .images
+            .iter()
+            .find(|(packet, _)| *packet == image)
+            .unwrap();
+        let pixels = read_image(&gpu, output);
+        assert!(pixels[32 * 64 + old][0] > 200, "old birth missing at {old}");
+        assert!(
+            pixels[32 * 64 + newborn][0] > 200,
+            "new birth missing at {newborn}"
+        );
+        assert_eq!(pixels[32 * 64 + (old + newborn) / 2][0], 0);
+        capture_pixels(
+            &format!("gpu-particle-origin-pool-{old}"),
+            MsaaSamples::Off,
+            image.extent(),
+            &pixels,
+        );
+    }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn gpu_particles_use_the_submitted_depth_camera_domain_across_rebase() {
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    for exempt_emitter in [false, true] {
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        let anchor = scene.rebase_anchor();
+        let camera = scene.views.as_slice()[0].camera_entity;
+        let observer_camera = scene.views.as_slice()[1].camera_entity;
+        let world = scene.app.world_mut().unwrap();
+        let relay = world.spawn((OriginExempt, nara_ecs::Disabled)).id();
+        world.entity_mut(observer_camera).insert(ChildOf(relay));
+        for entity in [camera, scene.wall] {
+            if exempt_emitter {
+                world.get_mut::<Transform>(entity).unwrap().translation.x = 1.5;
+            } else {
+                world.entity_mut(entity).insert(ChildOf(relay));
+            }
+        }
+        for entity in [scene.bounce, scene.through] {
+            if exempt_emitter {
+                world.entity_mut(entity).insert(ChildOf(relay));
+            } else {
+                world.get_mut::<Transform>(entity).unwrap().translation.x += 1.5;
+            }
+            world
+                .get_mut::<GpuParticleEmitter3d>(entity)
+                .unwrap()
+                .initial_velocity = -Vec3::Z * 15.0;
+        }
+
+        let mut renderer = particle_renderer(&gpu);
+        let initial = scene.frame(0, false);
+        renderer
+            .render_frame(scene.app.world(), &initial, &[])
+            .unwrap();
+        scene.shift_origin(anchor, 1.5);
+        let crossed = scene.frame(1, true);
+        if !exempt_emitter {
+            renderer
+                .passes_mut()
+                .register_view_overlay(
+                    ViewDimension::ThreeD,
+                    REJECT_PARTICLES,
+                    RejectCamera {
+                        camera,
+                        busy: false,
+                    },
+                )
+                .unwrap();
+            assert!(matches!(
+                renderer.render_frame(scene.app.world(), &crossed, &[]),
+                Err(WgpuRenderError::InvalidTarget(
+                    "test rejected particle submission"
+                ))
+            ));
+            renderer
+                .passes_mut()
+                .remove_view_overlay(REJECT_PARTICLES)
+                .unwrap();
+        }
+        let output = renderer
+            .render_frame(scene.app.world(), &crossed, &[])
+            .unwrap();
+        for (image, expect_through) in [(scene.images[0], false), (scene.images[1], true)] {
+            let (_, image_output) = output
+                .images
+                .iter()
+                .find(|(packet, _)| *packet == image)
+                .unwrap();
+            let pixels = read_image(&gpu, image_output);
+            assert!(
+                pixels[32 * 64 + 16][0] > 200,
+                "missing bounce, exempt emitter={exempt_emitter}"
+            );
+            assert_eq!(
+                pixels[32 * 64 + 48][1] > 200,
+                expect_through,
+                "depth control, exempt emitter={exempt_emitter}"
+            );
+        }
+        assert_eq!(
+            scene
+                .app
+                .world()
+                .resource::<WorldOriginOffset3d>()
+                .generation,
+            1
+        );
+        renderer.check_errors().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn paused_restart_retries_after_a_sibling_target_rejects_the_submission() {
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
@@ -638,7 +911,7 @@ fn gpu_particles_use_committed_collision_depth_while_the_producer_is_busy() {
         .app
         .world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(scene.wall)
+        .get_mut::<Transform>(scene.wall)
         .unwrap()
         .translation
         .x = 10.0;
@@ -661,7 +934,7 @@ fn gpu_particles_use_committed_collision_depth_while_the_producer_is_busy() {
         .app
         .world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(scene.wall)
+        .get_mut::<Transform>(scene.wall)
         .unwrap()
         .translation
         .x = 0.0;
@@ -684,7 +957,7 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
     .unwrap();
     assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
     let mut app = App::new();
-    app.add_plugins((SpatialPlugin, Spatial3dPlugin)).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     vfx::install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
@@ -697,11 +970,11 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
                 msaa: samples,
                 ..Default::default()
             },
-            Transform3d::from_translation(base),
+            Transform::from_translation(base),
         ))
         .id();
     let anchor = world
-        .spawn((FloatingOrigin3d, Transform3d::from_translation(base * 2.0)))
+        .spawn((FloatingOrigin3d, Transform::from_translation(base * 2.0)))
         .id();
     let wall = MeshAsset::new(
         vec![
@@ -723,7 +996,7 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
     world.spawn((
         Mesh3d::from_mesh(Arc::new(wall)),
         StandardMaterial::from_asset(Arc::new(wall_material)),
-        Transform3d::from_translation(base),
+        Transform::from_translation(base),
     ));
     let red = Color::rgb(1.0, 0.0, 0.0);
     let green = Color::rgb(0.0, 1.0, 0.0);
@@ -741,7 +1014,7 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
     cpu.burst(1);
     world.spawn((
         cpu,
-        Transform3d::from_translation(base + Vec3::new(0.0, 0.25, -1.0)),
+        Transform::from_translation(base + Vec3::new(0.0, 0.25, -1.0)),
     ));
     world.spawn((
         GpuParticleEmitter3d {
@@ -760,7 +1033,7 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
             soft_depth: 0.25,
             ..Default::default()
         },
-        Transform3d::from_translation(base + Vec3::new(0.0, -0.25, -1.0)),
+        Transform::from_translation(base + Vec3::new(0.0, -0.25, -1.0)),
     ));
 
     let mut renderer = Renderer::new(gpu.clone());
@@ -788,17 +1061,14 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
         if frame == 16 {
             app.world_mut()
                 .unwrap()
-                .get_mut::<Transform3d>(anchor)
+                .get_mut::<Transform>(anchor)
                 .unwrap()
                 .translation = -base;
         }
         app.update_with_delta(Duration::from_micros(15_625))
             .unwrap();
         let world = app.world();
-        let position = world
-            .get::<GlobalTransform3d>(camera)
-            .unwrap()
-            .translation();
+        let position = world.get::<GlobalTransform>(camera).unwrap().translation();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
             id: view_id,

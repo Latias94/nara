@@ -15,7 +15,7 @@ use nara_render_core::{
 use nara_render_data::{GlobalShaderParams, RenderLayers};
 use nara_scene::{
     components::EnvironmentMapSource,
-    spatial::{Children, GlobalTransform3d, WorldOriginOffset3d},
+    spatial::{Children, GlobalTransform, WorldOriginOffset3d, is_origin_exempt},
 };
 
 use crate::{
@@ -170,6 +170,7 @@ pub(super) struct ViewSettings {
     pub(super) shading: CameraShading3d,
     pub(super) background: Option<Background>,
     pub(super) camera_position: Option<Vec3>,
+    pub(super) camera_origin_exempt: bool,
     pub(super) gtao: Option<GtaoSettings>,
     pub(super) ssil: Option<nara_render_data::SsilSettings>,
     pub(super) visibility: ViewVisibility,
@@ -264,8 +265,10 @@ impl Background {
 
 impl Scene {
     pub(super) fn reset(&mut self, instances: InstanceTable) {
+        let reflection_extractor = std::mem::take(&mut self.reflection_extractor);
         *self = Self::default();
         self.instances = instances;
+        self.reflection_extractor = reflection_extractor;
     }
 
     pub(super) fn capture(
@@ -301,8 +304,9 @@ impl Scene {
                     shading,
                     background,
                     camera_position: world
-                        .get::<GlobalTransform3d>(view.camera_entity)
-                        .map(GlobalTransform3d::translation),
+                        .get::<GlobalTransform>(view.camera_entity)
+                        .map(GlobalTransform::translation),
+                    camera_origin_exempt: is_origin_exempt(world, view.camera_entity),
                     gtao: world
                         .get::<GtaoSettings>(view.camera_entity)
                         .copied()

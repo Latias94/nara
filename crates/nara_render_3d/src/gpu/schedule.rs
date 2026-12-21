@@ -1020,6 +1020,7 @@ pub(super) fn plan(
                 super::PsoPrewarmDemand {
                     mrt,
                     reflected: draw.reflected,
+                    view_reflected: batches.view_reflected,
                     dithered: draw.dithered,
                     has_aux: draw.mesh.0.aux().is_some(),
                     indirect: batch.indirect.is_some(),

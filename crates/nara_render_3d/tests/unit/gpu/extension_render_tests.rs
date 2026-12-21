@@ -112,7 +112,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
                 msaa: MsaaSamples::Off,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(0.0, 0.0, 2.0)),
+            Transform::from_translation(Vec3::new(0.0, 0.0, 2.0)),
             HdrSettings::linear(),
         ))
         .id();
@@ -122,7 +122,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
                 msaa: MsaaSamples::X4,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(0.0, 0.0, 12.0)),
+            Transform::from_translation(Vec3::new(0.0, 0.0, 12.0)),
             HdrSettings::linear(),
         ))
         .id();
@@ -170,7 +170,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
         },
         unlit(Color::WHITE, AlphaMode::Opaque),
         green_hook,
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
     ));
     propagate_scene(&mut world);
 
@@ -246,15 +246,10 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
 fn lod_readback_survives_device_replacement_and_missing_tiers() {
     use crate::{LodGroup3d, LodLevel3d, Render3dCorePlugin, Render3dPrepStats};
     use nara_asset::{AssetPlugin, Assets, allocate_anonymous_handle};
-    use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin};
+    use nara_scene::spatial::SpatialPlugin;
     let mut app = nara_app::App::new();
-    app.add_plugins((
-        AssetPlugin,
-        SpatialPlugin,
-        Spatial3dPlugin,
-        Render3dCorePlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
     let world = app.world_mut().unwrap();
     let camera = world.spawn(Camera3d::default()).id();
     let base = quad(Vec2::splat(0.75));

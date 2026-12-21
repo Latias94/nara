@@ -1,7 +1,7 @@
 //! Modular rooms use named sockets so replacement is independent of socket order.
 use nara_asset::AssetProductRef;
 use nara_core::{EntityUuid, Quat, Vec3};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,7 +38,7 @@ pub struct KitAttachment {
 pub struct PlacedKitInstance {
     pub id: EntityUuid,
     pub piece_id: String,
-    pub transform: Transform3d,
+    pub transform: Transform,
     pub attachment: Option<KitAttachment>,
     /// Opaque authored values keyed by prefab/component field path.
     pub overrides: BTreeMap<String, String>,
@@ -68,7 +68,7 @@ pub enum KitError {
     Clearance { id: EntityUuid, socket: String },
 }
 
-fn validate_transform(t: Transform3d) -> Result<(), KitError> {
+fn validate_transform(t: Transform) -> Result<(), KitError> {
     if !t.translation.is_finite()
         || !t.rotation.is_normalized()
         || !t.scale.is_finite()
@@ -82,10 +82,10 @@ fn validate_transform(t: Transform3d) -> Result<(), KitError> {
 
 /// Flip around the socket up axis to retain roll. Inherit the parent's uniform scale.
 pub fn snap_transform_for_sockets(
-    parent: Transform3d,
+    parent: Transform,
     fixed: &SnapSocket3d,
     moving: &SnapSocket3d,
-) -> Result<Transform3d, KitError> {
+) -> Result<Transform, KitError> {
     validate_transform(parent)?;
     for socket in [fixed, moving] {
         if socket.kind.is_empty()
@@ -104,7 +104,7 @@ pub fn snap_transform_for_sockets(
     let flip = Quat::from_xyzw(0.0, 1.0, 0.0, 0.0);
     let rotation =
         (parent.rotation * fixed.orientation * flip * moving.orientation.conjugate()).normalize();
-    let transform = Transform3d {
+    let transform = Transform {
         translation: parent.translation + parent.rotation * (fixed.position * parent.scale)
             - rotation * (moving.position * parent.scale),
         rotation,
@@ -150,7 +150,7 @@ impl ModularKitLayout {
         &self,
         piece: &str,
         link: &KitAttachment,
-    ) -> Result<Transform3d, KitError> {
+    ) -> Result<Transform, KitError> {
         let parent = self.parent_of(link)?;
         snap_transform_for_sockets(
             parent.transform,
@@ -169,7 +169,7 @@ impl ModularKitLayout {
         })
     }
 
-    fn check_alignment(actual: Transform3d, expected: Transform3d) -> Result<(), KitError> {
+    fn check_alignment(actual: Transform, expected: Transform) -> Result<(), KitError> {
         if actual.scale != expected.scale
             || !actual.translation.abs_diff_eq(expected.translation, 1e-4)
             || actual.rotation.dot(expected.rotation).abs() < 1.0 - 1e-6

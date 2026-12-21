@@ -2,8 +2,8 @@ use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_ecs::{Entity, IntoScheduleConfigs, IntoSystem, Query, Res, ResMut, SystemSet};
 use nara_render_data::RenderLayers;
 use nara_scene::{
-    WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
-    spatial::{GlobalTransform3d, SpatialSet},
+    WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+    spatial::{GlobalTransform, OriginRebaseHandlerSet, SpatialConsumerSet},
 };
 
 pub use nara_render_data::world3d::{
@@ -54,7 +54,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<WorldInteractorState3d>()?
         .add_systems(
             WorldOriginRebase,
-            rebase_interactors.in_set(WorldOriginRebaseSet),
+            rebase_interactors.in_set(OriginRebaseHandlerSet::World),
         )?
         .add_systems(
             CoreStage::PostUpdate,
@@ -62,8 +62,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             extract_world_interactors
                 .pipe(clear_velocity_resets)
                 .in_set(WorldInteractorExtractSet)
-                .after(SpatialSet::PostUpdate)
-                .after(WorldOriginRebaseSet),
+                .in_set(SpatialConsumerSet::UpdateInteractors),
         )?;
     Ok(())
 }
@@ -76,7 +75,7 @@ pub fn extract_world_interactors(
     interactors: Query<(
         Entity,
         &WorldInteractor3d,
-        &GlobalTransform3d,
+        &GlobalTransform,
         Option<&RenderLayers>,
     )>,
     mut state: ResMut<WorldInteractorState3d>,
@@ -88,14 +87,15 @@ pub fn extract_world_interactors(
     );
 }
 
-fn rebase_interactors(
+pub(crate) fn rebase_interactors(
     event: Res<WorldOriginRebaseEvent>,
+    poses: Res<WorldOriginRebasePoses3d>,
     mut state: ResMut<WorldInteractorState3d>,
 ) {
-    state.rebase(event.accumulated_offset);
+    state.rebase(&event, &poses);
 }
 
-fn clear_velocity_resets(mut interactors: Query<(&mut WorldInteractor3d, &GlobalTransform3d)>) {
+fn clear_velocity_resets(mut interactors: Query<(&mut WorldInteractor3d, &GlobalTransform)>) {
     // Clear every sampled candidate, including those culled from the GPU rows.
     for (mut interactor, transform) in &mut interactors {
         if interactor.reset_velocity && interactor.enabled && transform.affine().is_finite() {
@@ -119,7 +119,7 @@ mod tests {
         let entity = world
             .spawn((
                 WorldInteractor3d::default(),
-                GlobalTransform3d::default(),
+                GlobalTransform::default(),
                 original_layers,
             ))
             .id();
@@ -135,7 +135,7 @@ mod tests {
         let new_layers = RenderLayers::layer(3);
         world.entity_mut(entity).insert(new_layers);
         world.resource_scope(|world, mut state: Mut<WorldInteractorState3d>| {
-            let mut query = world.query::<(Entity, &WorldInteractor3d, &GlobalTransform3d)>();
+            let mut query = world.query::<(Entity, &WorldInteractor3d, &GlobalTransform)>();
             state.extract(0.0, WorldOriginOffset3d::default(), query.iter(world));
         });
         let manual = world_interactor_samples(&world).next().unwrap();

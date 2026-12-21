@@ -549,7 +549,7 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
             shadows_enabled: true,
             ..Default::default()
         },
-        Transform3d::default(),
+        Transform::default(),
     ));
     let unlit_options = Material3dOptions {
         tier: MaterialLayoutTier::UnlitCustom,
@@ -574,7 +574,7 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
             .spawn((
                 mesh.clone(),
                 material,
-                Transform3d::from_translation(position),
+                Transform::from_translation(position),
             ))
             .id()
     });
@@ -745,7 +745,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         .insert(handle, mesh);
     world.entity_mut(foreground).insert((
         Material3d::from_cooked(&shader),
-        Transform3d {
+        Transform {
             translation: Vec3::NEG_Z * 3.0,
             scale: Vec3::new(-1.0, 1.0, 1.0),
             ..Default::default()
@@ -1015,7 +1015,7 @@ fn pso_shares_one_validation_and_custom_bind_group_for_instanced_materials() {
         world.spawn((
             mesh.clone(),
             material.clone(),
-            Transform3d::from_translation(Vec3::new(x, 0.0, -3.0)),
+            Transform::from_translation(Vec3::new(x, 0.0, -3.0)),
         ));
     }
     propagate_scene(&mut world);
@@ -1096,7 +1096,7 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
             .spawn((
                 mesh.clone(),
                 last_good.clone(),
-                Transform3d::from_translation(Vec3::new(position, 0.0, -3.0)),
+                Transform::from_translation(Vec3::new(position, 0.0, -3.0)),
             ))
             .id()
     });
@@ -1210,7 +1210,7 @@ fn new_live_material_entities_wait_for_reloaded_pass_variants() {
             unlit(Color::WHITE, AlphaMode::Opaque),
         );
         world.entity_mut(entity).insert(after.clone());
-        world.get_mut::<Transform3d>(entity).unwrap().scale.x = scale;
+        world.get_mut::<Transform>(entity).unwrap().scale.x = scale;
     }
     propagate_scene(&mut world);
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
@@ -1402,7 +1402,7 @@ fn pso_candidate_waits_for_bc_array_upload_and_keeps_last_good_on_resource_rejec
         .spawn((
             quad(Vec2::splat(0.75)),
             good.clone(),
-            Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+            Transform::from_translation(Vec3::NEG_Z * 3.0),
         ))
         .id();
     propagate_scene(&mut world);

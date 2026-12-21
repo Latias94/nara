@@ -391,7 +391,7 @@ fn mirrored_bounds_margin_and_low_translation_are_spatial_inputs() {
     let owner = world
         .spawn((
             forest(4096).with_displacement_margin(0.25),
-            Transform3d::from_translation(Vec3::X * 67_108_864.0),
+            Transform::from_translation(Vec3::X * 67_108_864.0),
         ))
         .id();
     propagate(&mut world);
@@ -557,7 +557,7 @@ fn rejected_composed_transform_compacts_the_suffix_and_requires_recovery() {
     let owner = world
         .spawn((
             forest(600),
-            Transform3d {
+            Transform {
                 scale: Vec3::splat(2.0),
                 ..Default::default()
             },

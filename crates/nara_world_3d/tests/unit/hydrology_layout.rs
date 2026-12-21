@@ -21,12 +21,12 @@ fn ocean_field_covers_matrix_only_cameras_independently_of_view_order() {
             render_layers: layers,
             ..Default::default()
         },
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
     let views = [0.0, 300.0].map(|x| {
         (
-            world.spawn((layers, GlobalTransform3d::IDENTITY)).id(),
+            world.spawn((layers, GlobalTransform::IDENTITY)).id(),
             ViewMapping3d::new(Mat4::from_translation(-Vec3::X * x)).unwrap(),
         )
     });
@@ -76,7 +76,7 @@ fn world_field_scope_preserves_disjoint_and_excluded_hydrology_in_either_order()
                 render_layers: water_layers,
                 ..Default::default()
             },
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ))
         .id();
@@ -153,7 +153,7 @@ fn hydrology_fingerprint_tracks_effective_freeze_only() {
     let mut rebuild = |frame| {
         scope.rebuild(
             vec![],
-            vec![(Entity::PLACEHOLDER, &water, &GlobalTransform3d::IDENTITY)],
+            vec![(Entity::PLACEHOLDER, &water, &GlobalTransform::IDENTITY)],
             frame,
             WorldOriginOffset3d::default(),
         );
@@ -181,17 +181,17 @@ fn hydrology_fingerprint_tracks_effective_freeze_only() {
 
 #[test]
 fn ocean_tide_changes_metadata_but_not_relative_texels() {
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::Transform;
     let ocean = Water3d {
         infinite_ocean: true,
         ..Default::default()
     };
     let mut scope = HydrologyScope::default();
-    let mut rebuild = |water: &Water3d, pose: Transform3d, second: bool| {
-        let transform = GlobalTransform3d::from_transform(pose);
+    let mut rebuild = |water: &Water3d, pose: Transform, second: bool| {
+        let transform = GlobalTransform::from_transform(pose);
         let mut bodies = vec![(Entity::PLACEHOLDER, water, &transform)];
         if second {
-            bodies.push((Entity::PLACEHOLDER, &ocean, &GlobalTransform3d::IDENTITY));
+            bodies.push((Entity::PLACEHOLDER, &ocean, &GlobalTransform::IDENTITY));
         }
         scope.rebuild(
             vec![],
@@ -210,13 +210,13 @@ fn ocean_tide_changes_metadata_but_not_relative_texels() {
         }
         content
     };
-    let pose = Transform3d::from_translation(Vec3::Y * 4.0);
-    let low = rebuild(&ocean, Transform3d::default(), false);
+    let pose = Transform::from_translation(Vec3::Y * 4.0);
+    let low = rebuild(&ocean, Transform::default(), false);
     let high = rebuild(&ocean, pose, false);
     assert!(matches!(low.fingerprint, TextureContent::Uniform(_)));
     assert_eq!(low.fingerprint, high.fingerprint);
     assert_eq!(high.metadata.bounds.height_origin_y, 4.0);
-    let tilted = Transform3d {
+    let tilted = Transform {
         rotation: nara_core::Quat::from_rotation_x(0.2),
         ..pose
     };

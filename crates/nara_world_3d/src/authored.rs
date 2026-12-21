@@ -3,7 +3,7 @@ use crate::{
     FoliageField3d, FoliageField3dSource, Heightfield3dAsset, Terrain3d, Terrain3dSource,
     terrain::layer_texture_refs,
 };
-use nara_app::{App, CoreStage, FixedUpdateSet, PluginError};
+use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
     Asset, AssetLoadSet, AssetProductRef, AssetResolver, AssetServer, AssetStates, AssetVersion,
     Assets, LoadState, NpakEntryKind, RuntimeAssetSource, image::ImageAsset,
@@ -15,6 +15,7 @@ use nara_ecs::{
 };
 use nara_scene::{
     SceneUpdateSet, register_optional_scene_dependencies, register_scene_dependency_validator,
+    spatial::SpatialFixedSet,
 };
 use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 
@@ -93,7 +94,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         )?
         .add_systems(
             CoreStage::FixedUpdate,
-            hydrate_resident_terrains.in_set(FixedUpdateSet::Prepare),
+            hydrate_resident_terrains.in_set(SpatialFixedSet::HydrateResidentTerrains),
         )?;
     Ok(())
 }

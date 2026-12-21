@@ -47,6 +47,7 @@ pub enum OutlineDemand {
 pub struct PsoPrewarmDemand {
     pub mrt: super::OpaqueMrt,
     pub reflected: bool,
+    pub view_reflected: bool,
     pub dithered: bool,
     pub has_aux: bool,
     pub indirect: bool,
@@ -420,6 +421,10 @@ fn expand(
             let layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
             let mut add = |pass, key: MeshPipeline, occluded| {
                 for &has_aux in choices(demand.map(|d| d.has_aux)) {
+                    let key = key.for_view(
+                        demand.is_some_and(|view| view.view_reflected)
+                            && !matches!(pass, DrawPass::Shadow),
+                    );
                     let pipeline =
                         PassPipeline::new(pass, MeshPipeline { has_aux, ..key }, occluded, layer)
                             .specialized(spec)

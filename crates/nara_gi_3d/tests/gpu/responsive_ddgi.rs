@@ -6,7 +6,7 @@ use nara_render_3d::{
     AmbientLight, FeatureDescriptor, FeatureFlags, Gpu3dPass, RenderFeature3d, RenderFeature3dStage,
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
 
 use super::support::{Frame, RenderTest, cuboid, looking_at, material};
 
@@ -67,7 +67,7 @@ fn alcove_with_feature(extra: impl FnOnce(&mut Gpu3dPass)) -> (RenderTest, Entit
     ] {
         cuboid(&mut scene.world, center, size, timber.clone());
     }
-    let pose = Transform3d::from_translation(PROXY);
+    let pose = Transform::from_translation(PROXY);
     let proxy = scene
         .world
         .spawn((
@@ -80,7 +80,7 @@ fn alcove_with_feature(extra: impl FnOnce(&mut Gpu3dPass)) -> (RenderTest, Entit
                 ..Default::default()
             },
             pose,
-            GlobalTransform3d::from_transform(pose),
+            GlobalTransform::from_transform(pose),
         ))
         .id();
     (scene, proxy, settings)
@@ -190,15 +190,15 @@ fn ddgi_adapts_to_a_chroma_shift_from_a_rotated_proxy_box() {
         let (mut scene, proxy, mut settings) = alcove();
         settings.adaptive_hysteresis_strength = 0.0;
         scene.world.entity_mut(scene.camera).insert(settings);
-        let pose = Transform3d {
+        let pose = Transform {
             translation: PROXY,
             rotation: Quat::from_rotation_y(0.65),
-            ..Transform3d::IDENTITY
+            ..Transform::IDENTITY
         };
         scene
             .world
             .entity_mut(proxy)
-            .insert((pose, GlobalTransform3d::from_transform(pose)));
+            .insert((pose, GlobalTransform::from_transform(pose)));
         let tint = Color::rgb(2.6, 0.62, 0.06);
         {
             let mut light = scene.world.get_mut::<GiEmissiveProxy3d>(proxy).unwrap();
@@ -257,10 +257,10 @@ fn ddgi_dirty_region_halves_convergence_time_without_steady_allocations() {
         } else {
             Vec3::X * 100.0
         };
-        let transform = Transform3d {
+        let transform = Transform {
             translation: position,
             rotation: Quat::from_rotation_y(0.22),
-            ..Transform3d::IDENTITY
+            ..Transform::IDENTITY
         };
         let region = scene
             .world
@@ -275,7 +275,7 @@ fn ddgi_dirty_region_halves_convergence_time_without_steady_allocations() {
                     ..Default::default()
                 },
                 transform,
-                GlobalTransform3d::from_transform(transform),
+                GlobalTransform::from_transform(transform),
             ))
             .id();
         let before = warm(&mut scene, 24);

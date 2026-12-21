@@ -17,7 +17,7 @@ use nara_render_core::{
 use nara_render_data::RenderLayers;
 use nara_scene::{
     WorldOriginOffset3d,
-    spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d},
+    spatial::{Transform, propagate_spatial, register_spatial},
 };
 
 use crate::{
@@ -53,7 +53,7 @@ fn oblique_cascade_scene() -> (World, RenderImagePacket, ExtractedView) {
             shadows_enabled: true,
             ..Default::default()
         },
-        Transform3d {
+        Transform {
             rotation: Quat::from_rotation_y(0.51) * Quat::from_rotation_x(-0.63),
             ..Default::default()
         },
@@ -72,9 +72,9 @@ fn oblique_cascade_scene() -> (World, RenderImagePacket, ExtractedView) {
         0,
         Some(Color::BLACK),
     );
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
     (world, image, view)
 }
@@ -437,9 +437,9 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
         .into(),
         load: ViewLoadOp::Clear(Color::BLACK),
     });
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
         None,
@@ -456,7 +456,7 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let mut frame = 0;
     let mut render = |world: &mut World, kind, shadows_enabled| {
-        let light_pose = Transform3d::from_translation(Vec3::Z * 6.0);
+        let light_pose = Transform::from_translation(Vec3::Z * 6.0);
         let light = match kind {
             LightKind::Directional => world.spawn(DirectionalLight {
                 intensity: 1.2,
@@ -518,7 +518,7 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
             .spawn((
                 blocker_mesh.clone(),
                 blocker_material.clone(),
-                Transform3d::from_translation(Vec3::Z * 1.75),
+                Transform::from_translation(Vec3::Z * 1.75),
             ))
             .id();
         let lit = render(&mut world, kind, false);
@@ -695,7 +695,7 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
         let receiver = world
             .spawn((
                 Mesh3d::from_mesh(Arc::clone(&mesh)),
-                Transform3d::from_translation(Vec3::X * x),
+                Transform::from_translation(Vec3::X * x),
             ))
             .id();
         let sun = world
@@ -718,7 +718,7 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
                     shadows_enabled: true,
                     ..Default::default()
                 },
-                Transform3d::from_translation(Vec3::new(x, 0.0, 1.0)),
+                Transform::from_translation(Vec3::new(x, 0.0, 1.0)),
                 layers,
             ));
         }
@@ -744,9 +744,9 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
             },
         });
     }
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
@@ -831,15 +831,15 @@ fn persistent_csm_reuses_far_depth_and_invalidates_on_cuts_sun_and_casters() {
         .single(&world)
         .unwrap();
     let angle = |r| Quat::from_rotation_y(r) * Quat::from_rotation_x(-0.35);
-    world.get_mut::<Transform3d>(sun).unwrap().rotation = angle(0.51);
+    world.get_mut::<Transform>(sun).unwrap().rotation = angle(0.51);
     // Both the receiver and the floating blocker are beyond the second split.
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::new(4., 4., 0.1)).unwrap()),
-        Transform3d::from_translation(Vec3::NEG_Z * 14.),
+        Transform::from_translation(Vec3::NEG_Z * 14.),
     ));
     let mesh = Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.65, 0.65, 0.35)).unwrap());
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
         None,
@@ -880,7 +880,7 @@ fn persistent_csm_reuses_far_depth_and_invalidates_on_cuts_sun_and_casters() {
         }
         pixels
     };
-    let blocker_pose = Transform3d::from_translation(Vec3::new(0.3, 0.2, -12.7));
+    let blocker_pose = Transform::from_translation(Vec3::new(0.3, 0.2, -12.7));
     let blue = StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             base_color: Color::rgb(0.05, 0.35, 0.9),
@@ -915,14 +915,14 @@ fn persistent_csm_reuses_far_depth_and_invalidates_on_cuts_sun_and_casters() {
     );
     world.entity_mut(blocker).remove::<NotShadowCaster>();
     assert!(first == render(&mut world, Some(Casters)));
-    world.get_mut::<Transform3d>(blocker).unwrap().translation.x -= 0.5;
+    world.get_mut::<Transform>(blocker).unwrap().translation.x -= 0.5;
     let moved = render(&mut world, Some(Casters));
     assert!(first != moved && moved == render(&mut world, None));
     world.despawn(blocker);
     assert!(moved != render(&mut world, Some(Casters)));
     let blocker = world.spawn((mesh.clone(), blocker_pose, blue)).id();
     assert!(first == render(&mut world, Some(Casters)));
-    world.get_mut::<Transform3d>(sun).unwrap().rotation = angle(-0.4);
+    world.get_mut::<Transform>(sun).unwrap().rotation = angle(-0.4);
     let rotated = render(&mut world, Some(Light));
     assert!(rotated != first && rotated == render(&mut world, None));
     world.resource_mut::<ShadowConfig3d>().cascade_resolution = 256;
@@ -967,10 +967,9 @@ fn csm_idle_asset_plugin_preserves_textured_rows_and_retires_removed_camera() {
         model::AlphaMode,
     };
     use nara_render_core::{ViewPipelineId, gpu::RenderViewPass};
-    use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin};
+    use nara_scene::spatial::SpatialPlugin;
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, SpatialPlugin, Spatial3dPlugin))
-        .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin)).unwrap();
     let archive = NpakArchive::from_bytes(encode_npak(&[]).unwrap()).unwrap();
     app.set_asset_source(RuntimeAssetSource::from_npak_archive(Arc::new(archive)))
         .unwrap();
@@ -1001,7 +1000,7 @@ fn csm_idle_asset_plugin_preserves_textured_rows_and_retires_removed_camera() {
             shadows_enabled: true,
             ..Default::default()
         },
-        Transform3d::default(),
+        Transform::default(),
     ));
     let (_, image, mut view) = oblique_cascade_scene();
     view.camera_entity = world
@@ -1009,7 +1008,7 @@ fn csm_idle_asset_plugin_preserves_textured_rows_and_retires_removed_camera() {
         .id();
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
-        Transform3d::from_translation(Vec3::NEG_Z * 13.),
+        Transform::from_translation(Vec3::NEG_Z * 13.),
         StandardMaterial::default()
             .alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
             .base_color_texture(TextureRef::handle(handle)),
@@ -1101,10 +1100,10 @@ fn csm_pending_write_blocks_reuse_and_abort_releases_staged_depth() {
     let (mut world, image, view) = oblique_cascade_scene();
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
-        Transform3d::from_translation(Vec3::NEG_Z * 13.),
+        Transform::from_translation(Vec3::NEG_Z * 13.),
     ));
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
@@ -1226,7 +1225,7 @@ fn csm_feature_stability_compacts_dirty_layers_and_renders_far_shadow_proxy() {
     world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::new(4., 4., 0.1)).unwrap()),
-        Transform3d::from_translation(Vec3::NEG_Z * 14.),
+        Transform::from_translation(Vec3::NEG_Z * 14.),
     ));
     let pose = |x| MultiMesh3dInstance {
         transform: Affine3A::from_translation(Vec3::new(x, 0.65, -12.8)),
@@ -1245,7 +1244,7 @@ fn csm_feature_stability_compacts_dirty_layers_and_renders_far_shadow_proxy() {
         )
         .id();
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
         None,

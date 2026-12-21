@@ -4,8 +4,8 @@ use nara_asset::model::SkeletonJoint;
 use nara_core::Mat4;
 use nara_core::{Affine3A, Vec3};
 use nara_ecs::World;
-use nara_scene::spatial::GlobalTransform3d;
-use nara_scene::spatial::{ChildOf, Spatial3dPlugin, SpatialPlugin, Transform3d};
+use nara_scene::spatial::GlobalTransform;
+use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform};
 use std::sync::Arc;
 
 use nara_animation::MeshSkin3d;
@@ -13,14 +13,14 @@ use nara_animation::MeshSkin3d;
 #[test]
 fn skin_palettes_use_completed_mesh_space_and_withdraw_when_a_joint_despawns() {
     let mut app = App::new();
-    app.add_plugins((SpatialPlugin, Spatial3dPlugin)).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
     let mesh = world
-        .spawn(Transform3d::from_translation(Vec3::new(42.0, 0.0, 0.0)))
+        .spawn(Transform::from_translation(Vec3::new(42.0, 0.0, 0.0)))
         .id();
-    let root = world.spawn((Transform3d::default(), ChildOf(mesh))).id();
+    let root = world.spawn((Transform::default(), ChildOf(mesh))).id();
     let child = world
-        .spawn((Transform3d::from_translation(3.0 * Vec3::Y), ChildOf(root)))
+        .spawn((Transform::from_translation(3.0 * Vec3::Y), ChildOf(root)))
         .id();
     let skeleton = SkeletonAsset::new(vec![
         SkeletonJoint {
@@ -42,7 +42,7 @@ fn skin_palettes_use_completed_mesh_space_and_withdraw_when_a_joint_despawns() {
     let mut palette = Vec::new();
     let mesh_from_world = app
         .world()
-        .get::<GlobalTransform3d>(mesh)
+        .get::<GlobalTransform>(mesh)
         .unwrap()
         .matrix()
         .inverse();
@@ -63,16 +63,16 @@ fn extraction_palette_and_socket_share_the_completed_ik_pose() {
     use nara_app::CoreStage;
 
     let mut app = App::new();
-    app.add_plugins((SpatialPlugin, Spatial3dPlugin, PosePostProcessPlugin))
+    app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
-    let mesh = world.spawn(Transform3d::from_xyz(10.0, 1.0, -2.0)).id();
-    let root = world.spawn((Transform3d::IDENTITY, ChildOf(mesh))).id();
+    let mesh = world.spawn(Transform::from_xyz(10.0, 1.0, -2.0)).id();
+    let root = world.spawn((Transform::IDENTITY, ChildOf(mesh))).id();
     let mid = world
-        .spawn((Transform3d::from_translation(Vec3::X), ChildOf(root)))
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(root)))
         .id();
     let tip = world
-        .spawn((Transform3d::from_translation(Vec3::X), ChildOf(mid)))
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(mid)))
         .id();
     let target = Vec3::new(10.8, 2.0, -1.7);
     world.spawn(TwoBoneIk3d::new(root, mid, tip, target));
@@ -105,7 +105,7 @@ fn extraction_palette_and_socket_share_the_completed_ik_pose() {
         .insert(MeshSkin3d::new(Arc::new(skeleton), vec![root, mid, tip]).unwrap());
     app.add_systems(CoreStage::Extract, move |world: &mut World| {
         let mesh_from_world = world
-            .get::<GlobalTransform3d>(mesh)
+            .get::<GlobalTransform>(mesh)
             .unwrap()
             .matrix()
             .inverse();
@@ -114,10 +114,7 @@ fn extraction_palette_and_socket_share_the_completed_ik_pose() {
         binding.write_palette(world, mesh_from_world, &mut palette);
         assert_eq!(palette.len(), 3);
         let skinned_tip = palette[2].transform_point3(2.0 * Vec3::X);
-        let socket = world
-            .get::<GlobalTransform3d>(socket)
-            .unwrap()
-            .translation();
+        let socket = world.get::<GlobalTransform>(socket).unwrap().translation();
         assert!(skinned_tip.distance(mesh_from_world.transform_point3(socket)) < 1e-4);
         assert!(socket.distance(target) < 1e-4);
     })

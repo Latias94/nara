@@ -115,6 +115,19 @@ impl WorldFieldScope {
         layers.bits().hash(&mut hash);
         Self(hash.finish())
     }
+
+    /// Distinguishes the anchor and field origin domains for a shared field's history.
+    #[must_use]
+    pub fn with_origin_domains(self, anchor_exempt: bool, field_exempt: bool) -> Self {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+        Self(BuildHasherDefault::<DefaultHasher>::new().hash_one((
+            self,
+            anchor_exempt,
+            field_exempt,
+        )))
+    }
+
     pub fn key(self, field: GraphResourceKey) -> GraphResourceKey {
         field.scoped(std::num::NonZeroU64::new(self.0).unwrap_or(std::num::NonZeroU64::MIN))
     }

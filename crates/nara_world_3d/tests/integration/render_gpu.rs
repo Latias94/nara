@@ -14,7 +14,7 @@ use nara_render_core::{
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 use nara_world_3d::{
     Heightfield3dAsset, Terrain3d, TerrainLayer3d, Water3d, WaterPlanarReflections,
     install_world_3d_features,
@@ -183,7 +183,7 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
     terrain.settings.ring_grid_resolution = 16;
 
     let terrain_entity = world
-        .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
+        .spawn((terrain, Transform::IDENTITY, GlobalTransform::IDENTITY))
         .id();
     world.spawn((
         DirectionalLight {
@@ -191,8 +191,8 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
             intensity: 2.0,
             shadows_enabled: false,
         },
-        GlobalTransform3d::from_transform(
-            Transform3d::from_translation(Vec3::new(0.0, 10.0, 0.0))
+        GlobalTransform::from_transform(
+            Transform::from_translation(Vec3::new(0.0, 10.0, 0.0))
                 .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
                 .unwrap(),
         ),
@@ -206,7 +206,7 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     // Altitude 28 with 45 deg FOV gives half-width ~11.6 units, crossing the inner ring boundary
     // (radius 8 around the snapped anchor) in every direction; slight XZ offset exercises misaligned rings.
-    let pose = Transform3d::from_translation(Vec3::new(1.3, 28.0, 1.7))
+    let pose = Transform::from_translation(Vec3::new(1.3, 28.0, 1.7))
         .try_looking_at(Vec3::new(1.3, 0.0, 1.7), Vec3::NEG_Z)
         .unwrap()
         .affine()
@@ -322,15 +322,15 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
         uv_scale: 0.0,
         ..Default::default()
     };
-    world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
+    world.spawn((terrain, Transform::IDENTITY, GlobalTransform::IDENTITY));
     world.spawn((
         DirectionalLight {
             color: Color::WHITE,
             intensity: 2.0,
             shadows_enabled: false,
         },
-        GlobalTransform3d::from_transform(
-            Transform3d::from_translation(Vec3::new(4.0, 12.0, -4.0))
+        GlobalTransform::from_transform(
+            Transform::from_translation(Vec3::new(4.0, 12.0, -4.0))
                 .try_looking_at(Vec3::ZERO, Vec3::Y)
                 .unwrap(),
         ),
@@ -354,8 +354,8 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
                 roughness: 0.12,
                 ..Default::default()
             },
-            Transform3d::IDENTITY,
-            GlobalTransform3d::IDENTITY,
+            Transform::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
 
@@ -366,7 +366,7 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     // Look across the shoreline from dry side toward deep water at a grazing angle.
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 5.0, -9.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 5.0, -9.0))
         .try_looking_at(Vec3::new(0.0, 0.0, 2.0), Vec3::Y)
         .unwrap()
         .affine()
@@ -441,7 +441,7 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
             generation,
             frame_index: 1,
             camera_entity: refl_camera,
-            camera_pose: Transform3d::from_translation(Vec3::new(0.0, 40.0, 0.0))
+            camera_pose: Transform::from_translation(Vec3::new(0.0, 40.0, 0.0))
                 .try_looking_at(Vec3::new(0.0, 50.0, 1.0), Vec3::Y)
                 .unwrap()
                 .affine()
@@ -523,8 +523,8 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
         Heightfield3dAsset::from_fn(17, 17, Vec2::new(24.0, 24.0), 1.0, |_x, _z| -4.0).unwrap();
     world.spawn((
         Terrain3d::new(Arc::new(field)),
-        Transform3d::IDENTITY,
-        GlobalTransform3d::IDENTITY,
+        Transform::IDENTITY,
+        GlobalTransform::IDENTITY,
     ));
     world.spawn((
         Water3d {
@@ -535,8 +535,8 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
             wave_amplitude: 0.0,
             ..Default::default()
         },
-        Transform3d::IDENTITY,
-        GlobalTransform3d::IDENTITY,
+        Transform::IDENTITY,
+        GlobalTransform::IDENTITY,
     ));
 
     // Left foreground transparent quad sits above water (y = +2.0) and must blend visibly over water.
@@ -551,14 +551,14 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
         })
         .unwrap(),
     ));
-    let fg_tf = Transform3d::from_translation(Vec3::new(-2.2, 2.0, 0.0)).with_rotation(
+    let fg_tf = Transform::from_translation(Vec3::new(-2.2, 2.0, 0.0)).with_rotation(
         nara_core::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
     );
     world.spawn((
         fg_mesh,
         fg_material,
         fg_tf,
-        GlobalTransform3d::from_transform(fg_tf),
+        GlobalTransform::from_transform(fg_tf),
     ));
 
     // Right underwater transparent quad sits below water (y = -2.0) and must be occluded by water's depth write.
@@ -573,14 +573,14 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
         })
         .unwrap(),
     ));
-    let bg_tf = Transform3d::from_translation(Vec3::new(2.2, -2.0, 0.0)).with_rotation(
+    let bg_tf = Transform::from_translation(Vec3::new(2.2, -2.0, 0.0)).with_rotation(
         nara_core::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
     );
     world.spawn((
         bg_mesh,
         bg_material,
         bg_tf,
-        GlobalTransform3d::from_transform(bg_tf),
+        GlobalTransform::from_transform(bg_tf),
     ));
 
     let camera = world
@@ -589,7 +589,7 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 10.0, 0.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 10.0, 0.0))
         .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
         .unwrap()
         .affine()
@@ -647,7 +647,7 @@ fn terrain_casts_directional_shadow_onto_a_stock_receiver() {
         shadow_distance: 40.0,
         ..Default::default()
     });
-    let sun_pose = Transform3d::from_translation(Vec3::new(-8.0, 8.0, 0.0))
+    let sun_pose = Transform::from_translation(Vec3::new(-8.0, 8.0, 0.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     let light = world
@@ -657,7 +657,7 @@ fn terrain_casts_directional_shadow_onto_a_stock_receiver() {
                 intensity: 4.0,
                 shadows_enabled: true,
             },
-            GlobalTransform3d::from_transform(sun_pose),
+            GlobalTransform::from_transform(sun_pose),
         ))
         .id();
     let material = Material3dAsset::new(Material3dDescriptor {
@@ -669,8 +669,8 @@ fn terrain_casts_directional_shadow_onto_a_stock_receiver() {
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::splat(15.0)).unwrap()),
         StandardMaterial::from_asset(Arc::new(material)),
-        Transform3d::IDENTITY,
-        GlobalTransform3d::IDENTITY,
+        Transform::IDENTITY,
+        GlobalTransform::IDENTITY,
         NotShadowCaster,
     ));
     let mut terrain = Terrain3d::new(Arc::new(
@@ -678,14 +678,14 @@ fn terrain_casts_directional_shadow_onto_a_stock_receiver() {
     ));
     terrain.settings.ring_grid_resolution = 16;
     terrain.settings.skirt_depth = 0.0;
-    world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
+    world.spawn((terrain, Transform::IDENTITY, GlobalTransform::IDENTITY));
     let camera = world
         .spawn((Camera3d::default(), GtaoSettings::default()))
         .id();
     let extent = Extent2d::new(96, 96).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let pose = Transform3d::from_translation(Vec3::Y * 10.0)
+    let pose = Transform::from_translation(Vec3::Y * 10.0)
         .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
         .unwrap()
         .affine()
@@ -746,13 +746,13 @@ fn underwater_refraction_applies_camera_exposure_once() {
         ..Default::default()
     })
     .unwrap();
-    let above = Transform3d {
+    let above = Transform {
         rotation: nara_core::Quat::from_rotation_x(std::f32::consts::PI),
-        ..Transform3d::from_translation(Vec3::Y * 2.0)
+        ..Transform::from_translation(Vec3::Y * 2.0)
     };
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::splat(12.0)).unwrap()),
-        GlobalTransform3d::from_transform(above),
+        GlobalTransform::from_transform(above),
         StandardMaterial::from_asset(Arc::new(receiver)),
     ));
     let water = Water3d {
@@ -774,7 +774,7 @@ fn underwater_refraction_applies_camera_exposure_once() {
     .unwrap()
     .with_post_process_mode(nara_render_core::PostProcessMode::Disabled);
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let pose = Transform3d::from_translation(-Vec3::Y * 3.0)
+    let pose = Transform::from_translation(-Vec3::Y * 3.0)
         .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
         .unwrap()
         .affine()
@@ -793,7 +793,7 @@ fn underwater_refraction_applies_camera_exposure_once() {
         clear: Color::BLACK,
     };
     let (dry, _) = render_readback(&gpu, &mut renderer, &world, frame(0));
-    world.spawn((water, GlobalTransform3d::IDENTITY));
+    world.spawn((water, GlobalTransform::IDENTITY));
     let center = 32 * 64 + 32;
     let refracted = [0.0, 1.0].map(|ev| {
         world.get_mut::<Camera3d>(camera).unwrap().exposure = ev;

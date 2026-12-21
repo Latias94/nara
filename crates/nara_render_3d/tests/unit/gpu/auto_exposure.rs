@@ -24,7 +24,7 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
     };
     use nara_core::Vec3;
     use nara_ecs::Schedule;
-    use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+    use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
     use std::sync::Arc;
 
     let gpu = GpuContext::request(
@@ -73,13 +73,13 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
     let camera = Camera3d::default();
     let mut render = |origin: Vec3, lateral: f32| {
         let mut world = World::new();
-        register_spatial_3d(&mut world);
+        register_spatial(&mut world);
         let camera_position = origin + Vec3::X * lateral;
         let camera_entity = world
             .spawn((
                 nara_render_core::gpu::post_process::HdrSettings::linear(),
                 camera,
-                Transform3d::from_translation(camera_position),
+                Transform::from_translation(camera_position),
             ))
             .id();
         for (depth, color) in [
@@ -89,7 +89,7 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
             world.spawn((
                 Mesh3d::from_mesh(Arc::clone(&mesh)),
                 material(color),
-                Transform3d::from_translation(origin - Vec3::Z * depth),
+                Transform::from_translation(origin - Vec3::Z * depth),
             ));
         }
         world.spawn((
@@ -98,10 +98,10 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
                 range: 1.0,
                 ..Default::default()
             },
-            Transform3d::from_translation(origin + Vec3::new(0.03125, 0.0625, -0.125)),
+            Transform::from_translation(origin + Vec3::new(0.03125, 0.0625, -0.125)),
         ));
         let mut schedule = Schedule::default();
-        schedule.add_systems(propagate_spatial_3d);
+        schedule.add_systems(propagate_spatial);
         schedule.run(&mut world);
         let mut views = ExtractedViews::default();
         views.push(nara_render_core::ExtractedView {

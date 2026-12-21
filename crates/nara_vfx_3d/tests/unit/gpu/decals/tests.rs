@@ -7,7 +7,7 @@ use nara_asset::{
 use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::Schedule;
 use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::Projection3d;
 
@@ -63,14 +63,14 @@ fn capture_requires_layers_and_frustum_of_the_same_view() {
         .spawn((
             Decal3d::default(),
             layer,
-            Transform3d::from_translation(Vec3::X * 4.0),
+            Transform::from_translation(Vec3::X * 4.0),
         ))
         .id();
     world.spawn((Decal3d::default(), layer));
     world.spawn((Decal3d::default(), RenderLayers::NONE));
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
 
     let mut scene = DecalScene::default();
@@ -102,14 +102,14 @@ fn capture_requires_layers_and_frustum_of_the_same_view() {
 #[test]
 fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
     let mut world = World::new();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     for _ in 0..Decal3d::MAX_PER_FRAME {
         world.spawn((
             Decal3d {
                 order: -2,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::X * 4.0),
+            Transform::from_translation(Vec3::X * 4.0),
         ));
     }
     let mut expected: Vec<_> = (0..=Decal3d::MAX_PER_FRAME)
@@ -134,7 +134,7 @@ fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
     expected.truncate(Decal3d::MAX_PER_FRAME);
 
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
     let mut scene = DecalScene::default();
     let view = orthographic_view_at(0.0);

@@ -108,7 +108,7 @@ fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
         RenderTarget, ViewPipelineId, ViewportRect, build_image_render_frame_packet,
         gpu::{GpuContext, RenderInput, Renderer},
     };
-    use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+    use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
         None,
@@ -147,26 +147,19 @@ fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
     // Keep every slot in the motion set, with equal depth and a single opaque batch.
     world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
     let mesh = Mesh3d::from_mesh(geometry::quad(nara_core::Vec2::splat(0.03)).unwrap());
-    world.spawn_batch((0..50_000).map(|_| {
-        (
-            mesh.clone(),
-            Transform3d::from_translation(Vec3::NEG_Z * 3.),
-        )
-    }));
+    world.spawn_batch(
+        (0..50_000).map(|_| (mesh.clone(), Transform::from_translation(Vec3::NEG_Z * 3.))),
+    );
     let mut slots = Vec::new();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     let mut expected = HashMap::new();
     for frame in 1..=9 {
         match frame {
             3 | 4 => {
                 for i in [0, if frame == 3 { 49_999 } else { 1 }] {
-                    world
-                        .get_mut::<Transform3d>(slots[i])
-                        .unwrap()
-                        .translation
-                        .y += 0.5;
+                    world.get_mut::<Transform>(slots[i]).unwrap().translation.y += 0.5;
                 }
             }
             6 => {

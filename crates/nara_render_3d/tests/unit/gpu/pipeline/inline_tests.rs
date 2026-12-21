@@ -17,6 +17,62 @@ use crate::gpu::{
 use nara_pbr_shader::replay;
 
 #[test]
+fn mesh_passes_combine_model_and_camera_winding() {
+    use nara_core::{Mat4, Vec3, ViewMapping3d};
+    use wgpu::{Face, FrontFace, PrimitiveTopology, TextureFormat};
+
+    let passes = [
+        DrawPass::Scene(
+            TextureFormat::Rgba16Float,
+            MsaaSamples::Off,
+            OpaqueMrt::COLOR,
+        ),
+        DrawPass::Depth(MsaaSamples::X4, false),
+        DrawPass::Motion(MsaaSamples::X4, false),
+        DrawPass::Outline(MsaaSamples::X4),
+    ];
+    for mirror_camera in [false, true] {
+        let scale_x = if mirror_camera { -1.0 } else { 1.0 };
+        let affine = Mat4::from_scale(Vec3::new(scale_x, 1.0, 1.0));
+        let mapping = ViewMapping3d::from_camera(affine, Mat4::IDENTITY).unwrap();
+        assert_eq!(view_reflected(mapping), mirror_camera);
+        assert_eq!(
+            view_reflected(ViewMapping3d::new(mapping.world_to_clip_matrix()).unwrap()),
+            mirror_camera
+        );
+        for reflected in [false, true] {
+            let mesh = MeshPipeline {
+                topology: PrimitiveTopology::TriangleList,
+                alpha: PsoAlphaMode::Opaque,
+                dithered: false,
+                double_sided: false,
+                reflected,
+                indirect: false,
+                has_aux: false,
+            }
+            .for_view(view_reflected(mapping));
+            let expected = if reflected ^ mirror_camera {
+                FrontFace::Cw
+            } else {
+                FrontFace::Ccw
+            };
+            for pass in passes {
+                let mesh = match PassPipeline::new(pass, mesh, false, DrawLayer::Opaque) {
+                    PassPipeline::Mesh(mesh, ..)
+                    | PassPipeline::Depth(mesh, ..)
+                    | PassPipeline::Motion(mesh, ..)
+                    | PassPipeline::Outline(mesh, ..) => mesh,
+                    _ => unreachable!(),
+                };
+                let primitive = mesh.primitive();
+                assert_eq!(primitive.cull_mode, Some(Face::Back));
+                assert_eq!(primitive.front_face, expected);
+            }
+        }
+    }
+}
+
+#[test]
 #[cfg(feature = "shader-reflect")]
 fn shadow_coverage_alone_selects_custom_mask_pipelines() {
     let coverage = Material3d::from_wgsl(

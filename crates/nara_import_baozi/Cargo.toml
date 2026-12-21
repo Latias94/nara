@@ -17,3 +17,6 @@ nara_animation = { workspace = true, features = ["cooked"] }
 nara_scene = { workspace = true, features = ["cooked"] }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v5"] }
+
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+nara_asset = { workspace = true, features = ["cook"] }

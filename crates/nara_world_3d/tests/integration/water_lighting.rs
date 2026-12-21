@@ -27,7 +27,7 @@ use nara_render_core::{
     },
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialPlugin, Transform};
 use nara_world_3d::{
     FogGridDimensions, FoliageField3d, Heightfield3dAsset, InteractorShape3d, Terrain3d,
     TerrainLayer3d, VolumetricFog3d, Water3d, WaterPlanarReflection, WaterPlanarReflections,
@@ -91,7 +91,7 @@ impl Offscreen {
         &mut self,
         world: &World,
         camera: Entity,
-        pose: Transform3d,
+        pose: Transform,
         projection: Projection3d,
     ) -> (Vec<[u8; 4]>, WgpuNativeWorkStats) {
         self.render_views(world, [(camera, pose)], projection)
@@ -100,7 +100,7 @@ impl Offscreen {
     fn render_views<const N: usize>(
         &mut self,
         world: &World,
-        cameras: [(Entity, Transform3d); N],
+        cameras: [(Entity, Transform); N],
         projection: Projection3d,
     ) -> (Vec<[u8; 4]>, WgpuNativeWorkStats) {
         let (output, work) = self.submit_views(world, self.image, cameras, projection);
@@ -113,7 +113,7 @@ impl Offscreen {
         &mut self,
         world: &World,
         image: RenderImagePacket,
-        cameras: [(Entity, Transform3d); N],
+        cameras: [(Entity, Transform); N],
         projection: Projection3d,
     ) -> (WgpuImageOutput, WgpuNativeWorkStats) {
         let extent = image.extent();
@@ -194,7 +194,7 @@ fn infinite_ocean_exclusion_and_custom_surface_reuse_pipelines() {
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::splat(20.0)).unwrap()),
         StandardMaterial::unlit(Color::rgb(0.82, 0.37, 0.12)),
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -3.0, 0.0)),
+        GlobalTransform::from_transform(Transform::from_xyz(0.0, -3.0, 0.0)),
     ));
     let (floor, _) = render.render(&world, camera, pose, projection);
     let ocean = world
@@ -207,7 +207,7 @@ fn infinite_ocean_exclusion_and_custom_surface_reuse_pipelines() {
                 ssr_strength: 0.0,
                 ..Default::default()
             },
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
     let dock = world
@@ -218,7 +218,7 @@ fn infinite_ocean_exclusion_and_custom_surface_reuse_pipelines() {
                 },
                 ..Default::default()
             },
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
     let (cutout, _) = render.render(&world, camera, pose, projection);
@@ -303,14 +303,14 @@ fn infinite_ocean_exclusion_and_custom_surface_reuse_pipelines() {
         radius: 1.0,
         half_height: 2.0,
     };
-    let transform = Transform3d {
+    let transform = Transform {
         translation: Vec3::X * 0.5,
         rotation: nara_core::Quat::from_rotation_y(FRAC_PI_4),
         scale: Vec3::new(2.0, 1.0, 0.5),
     };
     world
         .entity_mut(dock)
-        .insert(GlobalTransform3d::from_transform(transform));
+        .insert(GlobalTransform::from_transform(transform));
     let (ellipse, _) = render.render(&world, camera, pose, projection);
     for (x, y, dry) in [
         (180, 160, true),
@@ -330,7 +330,7 @@ fn world_app() -> App {
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         RenderPlugin::default(),
         Render3dCorePlugin,
         World3dPlugin,
@@ -347,7 +347,7 @@ fn water_body_reflectance_follows_day_night_cycle() {
     world.spawn((DayNightSunLight, DirectionalLight::default()));
     world.spawn((DayNightMoonLight, DirectionalLight::default()));
     world.spawn(AmbientLight::default());
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 6.0, 8.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 6.0, 8.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     let camera = world
@@ -389,12 +389,12 @@ fn water_body_reflectance_follows_day_night_cycle() {
 }
 
 fn unlit_box(world: &mut World, center: Vec3, size: Vec3, color: Color) -> Entity {
-    let pose = Transform3d::from_translation(center);
+    let pose = Transform::from_translation(center);
     world
         .spawn((
             Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
             pose,
-            GlobalTransform3d::from_transform(pose),
+            GlobalTransform::from_transform(pose),
             StandardMaterial::from_asset(std::sync::Arc::new(
                 Material3dAsset::new(Material3dDescriptor {
                     shading_model: ShadingModel3d::Unlit,
@@ -429,8 +429,8 @@ fn flat_water() -> Water3d {
     }
 }
 
-fn overhead_camera() -> Transform3d {
-    Transform3d::from_translation(Vec3::Y * 8.0)
+fn overhead_camera() -> Transform {
+    Transform::from_translation(Vec3::Y * 8.0)
         .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
         .unwrap()
 }
@@ -467,7 +467,7 @@ fn water_refraction_preserves_the_fogged_background_at_unit_transmittance() {
     for z in -3..=3 {
         world.spawn((
             Mesh3d::from_mesh(geometry::plane(Vec2::new(10.0, 1.0)).unwrap()),
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -3.0, z as f32)),
+            GlobalTransform::from_transform(Transform::from_xyz(0.0, -3.0, z as f32)),
             StandardMaterial::unlit(if z % 2 == 0 {
                 Color::rgb(0.85, 0.19, 0.11)
             } else {
@@ -490,7 +490,7 @@ fn water_refraction_preserves_the_fogged_background_at_unit_transmittance() {
             refraction_strength: 0.0,
             ..flat_water()
         },
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, 0.0)),
+        GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.0, 0.0)),
     ));
     let (through_water, work) = render.render(&world, camera, pose, projection);
     assert!(
@@ -522,7 +522,7 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
     const SIDE: u32 = 96;
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
-    let projector = Transform3d::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
+    let projector = Transform::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
     let texture = ImageAsset::new(
         ImageExtent::new(2, 1),
         ImageFormat::Rgba8,
@@ -537,7 +537,7 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
                 intensity: 3.0,
                 shadows_enabled: false,
             },
-            GlobalTransform3d::from_transform(projector),
+            GlobalTransform::from_transform(projector),
             LightCookie3d {
                 directional_tile_size: Vec2::splat(8.0),
                 ..LightCookie3d::from_image(texture)
@@ -546,7 +546,7 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
         .id();
     let field =
         std::sync::Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(10.0), 0.0).unwrap());
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 6.0, 5.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 6.0, 5.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     let projection = Projection3d::Orthographic {
@@ -560,15 +560,15 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
         let receiver = match surface {
             "mesh" => world.spawn((
                 Mesh3d::from_mesh(geometry::cuboid(Vec3::new(10.0, 0.1, 10.0)).unwrap()),
-                GlobalTransform3d::IDENTITY,
+                GlobalTransform::IDENTITY,
                 StandardMaterial::default(),
             )),
-            "water" => world.spawn((flat_water(), GlobalTransform3d::IDENTITY)),
+            "water" => world.spawn((flat_water(), GlobalTransform::IDENTITY)),
             "froxel" => world.spawn(homogeneous_fog()),
             "terrain" => {
                 let mut terrain = Terrain3d::new(field.clone());
                 terrain.settings.layers[0].base_color = Color::WHITE;
-                world.spawn((terrain, GlobalTransform3d::IDENTITY))
+                world.spawn((terrain, GlobalTransform::IDENTITY))
             }
             "grass" => {
                 let mut grass = FoliageField3d::new(field.clone());
@@ -580,7 +580,7 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
                 grass.settings.subsurface_color = Color::WHITE;
                 world.spawn((
                     grass,
-                    GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::Y * 0.8)),
+                    GlobalTransform::from_transform(Transform::from_translation(Vec3::Y * 0.8)),
                 ))
             }
             _ => unreachable!(),
@@ -616,7 +616,7 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
 fn black_spot_cookie_blocks_light_on_mesh_water_and_froxel() {
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
-    let projector = Transform3d::from_looking_to(Vec3::Y * 4.0, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
+    let projector = Transform::from_looking_to(Vec3::Y * 4.0, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
     let light = world
         .spawn((
             SpotLight {
@@ -627,7 +627,7 @@ fn black_spot_cookie_blocks_light_on_mesh_water_and_froxel() {
                 outer_angle: 0.55,
                 shadows_enabled: false,
             },
-            GlobalTransform3d::from_transform(projector),
+            GlobalTransform::from_transform(projector),
         ))
         .id();
     let black = LightCookie3d::from_image(
@@ -644,10 +644,10 @@ fn black_spot_cookie_blocks_light_on_mesh_water_and_froxel() {
         let receiver = match surface {
             "mesh" => world.spawn((
                 Mesh3d::from_mesh(geometry::cuboid(Vec3::new(10.0, 0.1, 10.0)).unwrap()),
-                GlobalTransform3d::IDENTITY,
+                GlobalTransform::IDENTITY,
                 StandardMaterial::default(),
             )),
-            "water" => world.spawn((flat_water(), GlobalTransform3d::IDENTITY)),
+            "water" => world.spawn((flat_water(), GlobalTransform::IDENTITY)),
             "froxel" => world.spawn(homogeneous_fog()),
             _ => unreachable!(),
         }
@@ -674,12 +674,12 @@ fn distant_water_keeps_its_cluster_light_after_64_nearby_lights() {
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
     let target = Vec3::new(0.0, 0.0, -45.0);
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 20.0, 30.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 20.0, 30.0))
         .try_looking_at(target, Vec3::Y)
         .unwrap();
     world.spawn((
         flat_water(),
-        GlobalTransform3d::from_transform(Transform3d::from_translation(target)),
+        GlobalTransform::from_transform(Transform::from_translation(target)),
     ));
     for slot in 0..64 {
         world.spawn((
@@ -688,7 +688,7 @@ fn distant_water_keeps_its_cluster_light_after_64_nearby_lights() {
                 range: 3.0,
                 ..Default::default()
             },
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(
+            GlobalTransform::from_transform(Transform::from_xyz(
                 (slot % 8) as f32 * 0.2 - 0.7,
                 18.0,
                 23.0 + (slot / 8) as f32 * 0.1,
@@ -709,7 +709,7 @@ fn distant_water_keeps_its_cluster_light_after_64_nearby_lights() {
             range: 18.0,
             ..Default::default()
         },
-        GlobalTransform3d::from_transform(Transform3d::from_translation(target + Vec3::Y * 7.0)),
+        GlobalTransform::from_transform(Transform::from_translation(target + Vec3::Y * 7.0)),
     ));
     let (lit, _) = render.render(&world, camera, pose, projection);
     let [dark, lit] = [&dark, &lit].map(|pixels| render.center_pixel(pixels));
@@ -729,10 +729,10 @@ fn a_wall_shadows_the_water_specular_highlight_of_a_spotlight() {
         ..Default::default()
     });
     let camera = world.spawn(Camera3d::default()).id();
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 4.0, 7.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 4.0, 7.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
-    let spotlight = Transform3d::from_translation(Vec3::new(0.0, 4.0, -7.0))
+    let spotlight = Transform::from_translation(Vec3::new(0.0, 4.0, -7.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     world.spawn((
@@ -743,7 +743,7 @@ fn a_wall_shadows_the_water_specular_highlight_of_a_spotlight() {
             roughness: 0.28,
             ..flat_water()
         },
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
     ));
     let wall = unlit_box(
         &mut world,
@@ -763,7 +763,7 @@ fn a_wall_shadows_the_water_specular_highlight_of_a_spotlight() {
             outer_angle: 0.50,
             shadows_enabled: true,
         },
-        GlobalTransform3d::from_transform(spotlight),
+        GlobalTransform::from_transform(spotlight),
     ));
     let (occluded, _) = render.render(&world, camera, pose, projection);
     world.entity_mut(wall).insert(NotShadowCaster);
@@ -788,9 +788,7 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
             },
         ))
         .id();
-    let water = world
-        .spawn((flat_water(), GlobalTransform3d::IDENTITY))
-        .id();
+    let water = world.spawn((flat_water(), GlobalTransform::IDENTITY)).id();
     let pose = overhead_camera();
     let projection = Projection3d::default();
     let mut render = Offscreen::new(80, 80).without_post_processing();
@@ -822,7 +820,7 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
     let (fallback, _) = render.render(&world, camera, pose, projection);
     world.spawn((
         ReflectionProbe3d::new(maps[1].clone(), Vec3::splat(4.0)),
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
     ));
     let (probe, _) = render.render(&world, camera, pose, projection);
     let [fallback, probe] = [&fallback, &probe].map(|pixels| render.center_pixel(pixels));
@@ -837,14 +835,14 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
 fn two_unshadowed_directional_lights_both_illuminate_water() {
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
-    world.spawn((flat_water(), GlobalTransform3d::IDENTITY));
+    world.spawn((flat_water(), GlobalTransform::IDENTITY));
     let [red, blue] = [
         (-0.6, Color::rgb(1.0, 0.0, 0.0)),
         (0.6, Color::rgb(0.0, 0.0, 1.0)),
     ]
     .map(|(x, color)| {
         let pose =
-            Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(x, -1.0, 0.0), Vec3::Y).unwrap();
+            Transform::from_looking_to(Vec3::ZERO, Vec3::new(x, -1.0, 0.0), Vec3::Y).unwrap();
         world
             .spawn((
                 DirectionalLight {
@@ -852,7 +850,7 @@ fn two_unshadowed_directional_lights_both_illuminate_water() {
                     intensity: 1.4,
                     shadows_enabled: false,
                 },
-                GlobalTransform3d::from_transform(pose),
+                GlobalTransform::from_transform(pose),
             ))
             .id()
     });
@@ -898,7 +896,7 @@ fn nine_water_views_pack_two_surfaces_without_steady_gpu_buffer_allocations() {
                 deep_color: tint,
                 ..flat_water()
             },
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(x, 0.0, 0.0)),
+            GlobalTransform::from_transform(Transform::from_xyz(x, 0.0, 0.0)),
         ));
     }
     let cameras: [_; VIEW_COUNT] =
@@ -936,7 +934,7 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
         intensity: 0.10,
     });
     let camera = world.spawn(Camera3d::default()).id();
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 4.0, 8.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 4.0, 8.0))
         .try_looking_at(Vec3::new(0.0, 0.5, -2.0), Vec3::Y)
         .unwrap();
     let projection = Projection3d::Perspective {
@@ -955,7 +953,7 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
                 ssr_strength: 0.0,
                 ..Default::default()
             },
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
 
@@ -969,7 +967,7 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
                         range: 7.0,
                         ..Default::default()
                     },
-                    GlobalTransform3d::from_transform(Transform3d::from_xyz(
+                    GlobalTransform::from_transform(Transform::from_xyz(
                         x as f32 * 0.2 - 8.0,
                         2.0,
                         -3.0,
@@ -986,7 +984,7 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
         range: 14.0,
         ..Default::default()
     };
-    let point_pose = GlobalTransform3d::from_transform(Transform3d::from_xyz(-3.5, 3.0, -3.5));
+    let point_pose = GlobalTransform::from_transform(Transform::from_xyz(-3.5, 3.0, -3.5));
     let point = world
         .spawn((
             point,
@@ -1016,7 +1014,7 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
     }
     let (baseline, _) = render.render(&world, camera, pose, projection);
 
-    let spot_pose = Transform3d::from_translation(Vec3::new(3.5, 3.0, -3.5))
+    let spot_pose = Transform::from_translation(Vec3::new(3.5, 3.0, -3.5))
         .try_looking_at(Vec3::new(2.0, 0.0, 1.4), Vec3::Y)
         .unwrap();
     let spot = world
@@ -1029,7 +1027,7 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
                 outer_angle: 0.42,
                 ..Default::default()
             },
-            GlobalTransform3d::from_transform(spot_pose),
+            GlobalTransform::from_transform(spot_pose),
         ))
         .id();
     let (spot_pixels, _) = render.render(&world, camera, pose, projection);
@@ -1037,8 +1035,8 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
     assert!(spot_delta > 40, "spot reflection blue delta {spot_delta}");
     world
         .entity_mut(spot)
-        .insert(GlobalTransform3d::from_transform(
-            Transform3d::from_looking_to(spot_pose.translation, Vec3::Y, Vec3::Z).unwrap(),
+        .insert(GlobalTransform::from_transform(
+            Transform::from_looking_to(spot_pose.translation, Vec3::Y, Vec3::Z).unwrap(),
         ));
     let (away, _) = render.render(&world, camera, pose, projection);
     assert!(
@@ -1099,8 +1097,8 @@ fn wake_water(render_layers: RenderLayers) -> Water3d {
     }
 }
 
-fn wake_camera(rotation: Quat) -> Transform3d {
-    Transform3d::from_translation(rotation * Vec3::new(0.0, 8.0, 15.0))
+fn wake_camera(rotation: Quat) -> Transform {
+    Transform::from_translation(rotation * Vec3::new(0.0, 8.0, 15.0))
         .try_looking_at(rotation * Vec3::new(0.0, 0.0, -3.0), rotation * Vec3::Y)
         .unwrap()
 }
@@ -1132,12 +1130,12 @@ fn water_optics_and_wakes_preserve_detail_at_large_coordinates() {
         let mut world = World::new();
         wake_lighting(&mut world);
         let camera = world.spawn(Camera3d::default()).id();
-        let mut pose = Transform3d::from_translation(Vec3::new(0.0, 4.0, 8.0))
+        let mut pose = Transform::from_translation(Vec3::new(0.0, 4.0, 8.0))
             .try_looking_at(Vec3::new(0.0, 0.5, -2.0), Vec3::Y)
             .unwrap();
         pose.translation += offset;
         let at = |translation| {
-            GlobalTransform3d::from_transform(Transform3d::from_translation(offset + translation))
+            GlobalTransform::from_transform(Transform::from_translation(offset + translation))
         };
         world.spawn((
             Water3d {
@@ -1230,7 +1228,7 @@ fn overlapping_split_screen_wakes_keep_their_layer_budget() {
     let (still, _) = render.render_views(app.world(), cameras, WAKE_PROJECTION);
     app.world_mut()
         .unwrap()
-        .spawn((boat, Transform3d::from_xyz(0.0, 0.1, -6.0), layers[1]));
+        .spawn((boat, Transform::from_xyz(0.0, 0.1, -6.0), layers[1]));
     app.update_with_delta(Duration::ZERO).unwrap();
     let (one_boat, _) = render.render_views(app.world(), cameras, WAKE_PROJECTION);
 
@@ -1242,7 +1240,7 @@ fn overlapping_split_screen_wakes_keep_their_layer_budget() {
                 wake_strength: 0.15,
                 ..boat
             },
-            Transform3d::from_xyz(
+            Transform::from_xyz(
                 (i % 12) as f32 * 0.55 - 3.0,
                 0.1,
                 2.5 + (i / 12) as f32 * 0.7,
@@ -1296,7 +1294,7 @@ fn tilted_water_reserves_the_wake_budget_for_moving_contacts() {
     let rotation = Quat::from_rotation_z(FRAC_PI_4);
     world.spawn((
         wake_water(RenderLayers::DEFAULT),
-        Transform3d::from_rotation(rotation),
+        Transform::from_rotation(rotation),
     ));
     let pose = wake_camera(rotation);
     let camera = world.spawn((Camera3d::default(), pose)).id();
@@ -1306,7 +1304,7 @@ fn tilted_water_reserves_the_wake_budget_for_moving_contacts() {
     let (still, _) = render.render(app.world(), camera, pose, WAKE_PROJECTION);
     app.world_mut().unwrap().spawn((
         boat,
-        Transform3d::from_translation(rotation * Vec3::new(0.0, 0.1, -6.0)),
+        Transform::from_translation(rotation * Vec3::new(0.0, 0.1, -6.0)),
     ));
     app.update_with_delta(Duration::ZERO).unwrap();
     let (sailing, _) = render.render(app.world(), camera, pose, WAKE_PROJECTION);
@@ -1331,7 +1329,7 @@ fn tilted_water_reserves_the_wake_budget_for_moving_contacts() {
                     velocity_override: Some(velocity),
                     ..boat
                 },
-                Transform3d::from_translation(rotation * center),
+                Transform::from_translation(rotation * center),
             ));
         }
         app.update_with_delta(Duration::ZERO).unwrap();
@@ -1371,7 +1369,7 @@ fn planar_reflection_removes_the_producer_exposure_before_blending() {
             fresnel_f0: 1.0,
             ..flat_water()
         },
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         WaterPlanarReflection(reflection.image()),
     ));
     let pose = overhead_camera();
@@ -1478,8 +1476,8 @@ fn textured_cliff_reflects_in_physically_lit_water() {
             intensity: 2.2,
             shadows_enabled: false,
         },
-        GlobalTransform3d::from_transform(
-            Transform3d::from_looking_to(Vec3::ZERO, -sun, Vec3::Y).unwrap(),
+        GlobalTransform::from_transform(
+            Transform::from_looking_to(Vec3::ZERO, -sun, Vec3::Y).unwrap(),
         ),
     ));
     world.spawn(AmbientLight {
@@ -1512,7 +1510,7 @@ fn textured_cliff_reflects_in_physically_lit_water() {
     terrain.settings.slope_start = 0.12;
     terrain.settings.slope_end = 0.36;
     terrain.settings.ring_grid_resolution = 128;
-    world.spawn((terrain, GlobalTransform3d::IDENTITY));
+    world.spawn((terrain, GlobalTransform::IDENTITY));
     let water = world
         .spawn((
             Water3d {
@@ -1525,10 +1523,10 @@ fn textured_cliff_reflects_in_physically_lit_water() {
                 ssr_strength: 0.0,
                 ..Default::default()
             },
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
-    let pose = Transform3d::from_translation(Vec3::new(4.0, 4.8, 14.0))
+    let pose = Transform::from_translation(Vec3::new(4.0, 4.8, 14.0))
         .try_looking_at(Vec3::new(0.0, 1.7, -9.0), Vec3::Y)
         .unwrap();
     let projection = Projection3d::Perspective {
@@ -1547,7 +1545,7 @@ fn textured_cliff_reflects_in_physically_lit_water() {
             range: 10.0,
             ..Default::default()
         },
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(-4.3, 2.3, -3.5)),
+        GlobalTransform::from_transform(Transform::from_xyz(-4.3, 2.3, -3.5)),
     ));
     let (lit, _) = render.render(&world, camera, pose, projection);
     let bottom = (WIDTH * HEIGHT / 2) as usize;

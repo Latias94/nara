@@ -31,7 +31,7 @@ fn motion_metrics_accumulate_views_and_reset_before_target_validation() {
                     geometry::quad(Vec2::ONE).unwrap(),
                     MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
                 ),
-                Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+                Transform::from_translation(Vec3::NEG_Z * 3.0),
                 unlit([255; 3]),
             ))
             .id();
@@ -324,7 +324,7 @@ fn multi_mesh_motion_replays_interior_edits_across_layered_targets() {
                     geometry::quad(Vec2::splat(0.1)).unwrap(),
                     MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 32]).unwrap(),
                 ),
-                Transform3d::from_translation(Vec3::NEG_Z * 3.),
+                Transform::from_translation(Vec3::NEG_Z * 3.),
                 unlit([255; 3]),
                 layers,
             ))

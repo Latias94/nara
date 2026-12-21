@@ -6,7 +6,7 @@ use nara_ecs::{Entity, QueryState, World, bevy_ecs::world::WorldId};
 use nara_render_3d::TemporalJitter3d;
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 
 use super::{FogVolume3d, FogVolumeBlend3d, MAX_FOG_VOLUMES, VolumetricFog3d};
 use crate::gpu::{Surface, SurfaceExtraction};
@@ -163,8 +163,8 @@ impl ViewBounds {
                 Some(eye.truncate() / eye.w)
             } else {
                 world
-                    .get::<GlobalTransform3d>(view.camera_entity)
-                    .map(GlobalTransform3d::translation)
+                    .get::<GlobalTransform>(view.camera_entity)
+                    .map(GlobalTransform::translation)
                     .or_else(|| mapping.ray(Vec2::ZERO).map(|ray| ray.origin()))
             }
         })?;

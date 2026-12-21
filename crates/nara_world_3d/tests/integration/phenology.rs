@@ -194,7 +194,7 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
     use nara_render_host::write_rgba8_png;
     use nara_scene::{
         EnvironmentHistory3d,
-        spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d},
+        spatial::{Transform, propagate_spatial, register_spatial},
     };
 
     let gpu = GpuContext::request(
@@ -236,7 +236,7 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
             ..TreeParams::from_species(species, seed)
         })
         .unwrap();
-        tree.spawn(&mut world, Transform3d::from_translation(Vec3::X * x))
+        tree.spawn(&mut world, Transform::from_translation(Vec3::X * x))
             .unwrap()
     });
     let meshes = instances.map(|tree| {
@@ -264,12 +264,12 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
             intensity: 3.2,
             shadows_enabled: true,
         },
-        Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.43, -0.81, -0.31), Vec3::Y).unwrap(),
+        Transform::from_looking_to(Vec3::ZERO, Vec3::new(0.43, -0.81, -0.31), Vec3::Y).unwrap(),
     ));
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::splat(160.0)).unwrap()),
         StandardMaterial::from_color(Color::rgb(0.25, 0.25, 0.25)),
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
         NotShadowCaster,
     ));
     let camera = world
@@ -278,11 +278,11 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
             ..Default::default()
         })
         .id();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(&mut world);
-    let pose = Transform3d::from_translation(Vec3::new(1.5, 6.5, 18.0))
+    let pose = Transform::from_translation(Vec3::new(1.5, 6.5, 18.0))
         .try_looking_at(Vec3::new(0.0, 3.35, 0.0), Vec3::Y)
         .unwrap();
     let view = ExtractedView::from_camera(

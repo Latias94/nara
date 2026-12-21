@@ -670,13 +670,13 @@ struct VisibleTiles {
 #[test]
 fn cascade_revision_tracks_snow_displacement_and_terrain_geometry() {
     use nara_core::ViewMapping3d;
-    use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
     let mut world = World::new();
     let entity = world
         .spawn((
             Terrain3d::new(crate::Heightfield3dAsset::flat(5, 5, Vec2::splat(4.0), 0.0).unwrap()),
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ))
         .id();

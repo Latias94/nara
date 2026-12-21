@@ -73,7 +73,7 @@ mod view_pass;
 use batch::{ViewBatches, ViewDraws};
 use clusters::ClusterLists;
 use custom_bindings::CustomBindings;
-use draw::{DrawCommand, DrawPass};
+use draw::{DrawCommand, DrawPass, MeshDrawContext};
 use frame::{FrameData, GeometryBindings, InstanceBuffer};
 pub use gpu_driven::GpuDrivenConfig;
 use gpu_driven::{GpuDriven, IndirectView};
@@ -565,6 +565,7 @@ impl DeviceData {
 #[derive(Clone, Copy)]
 pub(super) struct FeatureViewBase<'a> {
     view: &'a ExtractedView,
+    camera_origin_exempt: bool,
     frame_context: &'a nara_render_core::gpu::ViewFrameContext3d,
     camera: scene::Camera,
     raster_relative_world_to_clip: nara_core::Mat4,
@@ -588,6 +589,7 @@ impl<'a> FeatureViewBase<'a> {
     {
         RenderFeature3dView {
             view: self.view,
+            camera_origin_exempt: self.camera_origin_exempt,
             viewport: self.view.viewport,
             raster_relative_world_to_clip: self.raster_relative_world_to_clip,
             prev_raster_relative_world_to_clip: self.prev_raster_relative_world_to_clip,
@@ -646,14 +648,15 @@ struct ViewRecord<'a> {
 }
 
 impl<'a> ViewRecord<'a> {
-    fn mesh_draw_context(self) -> (&'a Scene, Option<&'a MeshPool>, u64, bool, bool) {
-        (
-            self.scene,
-            self.pool,
-            self.frame,
-            self.batches.shading == crate::CameraShading3d::Wireframe,
-            self.cloud_shadow,
-        )
+    fn mesh_draw_context(self) -> MeshDrawContext<'a> {
+        MeshDrawContext {
+            scene: self.scene,
+            pool: self.pool,
+            frame: self.frame,
+            wireframe: self.batches.shading == crate::CameraShading3d::Wireframe,
+            cloud: self.cloud_shadow,
+            view_reflected: self.batches.view_reflected,
+        }
     }
 }
 

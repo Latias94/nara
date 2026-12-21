@@ -49,7 +49,7 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
     });
     fixture.observations.borrow_mut().capture_color = true;
     fixture.observations.borrow_mut().capture_normals = true;
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
     fixture
         .world()
         .entity_mut(camera)

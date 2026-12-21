@@ -78,7 +78,7 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
         gpu::{RenderInput, RenderTargetView, Renderer},
     };
     use nara_render_host::OffscreenRunner;
-    use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
     use nara_window::{Window, WindowResolution};
 
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
@@ -126,7 +126,7 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
                     layers,
                     Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
                     InheritedVisibility::VISIBLE,
-                    GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, -3.0)),
+                    GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.0, -3.0)),
                 ))
                 .id(),
         );

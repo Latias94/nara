@@ -17,7 +17,7 @@ use nara_render_core::{
     },
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 
 use crate::vfx::{Decal3d, DecalCoverage3d, DecalMaterial3d};
 
@@ -33,7 +33,7 @@ const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D decal upload");
 type DecalQuery = (
     Entity,
     &'static Decal3d,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
 );
 

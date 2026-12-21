@@ -4,7 +4,7 @@ use nara_ecs::{Entity, World};
 use nara_render_3d::{
     EnvironmentMap, EnvironmentSettings3d, IrradianceProbe3d, Lightmap3d, Lightmap3dSource,
     ProceduralSky, Skybox,
-    prelude::{GlobalTransform3d, InheritedVisibility},
+    prelude::{GlobalTransform, InheritedVisibility},
 };
 use nara_render_data::RenderLayers;
 
@@ -83,8 +83,7 @@ impl Environment {
                     && world.get::<Lightmap3d>(entity).is_none()
             });
         }
-        if let Some(mut query) =
-            world.try_query::<(Entity, &GlobalTransform3d, &IrradianceProbe3d)>()
+        if let Some(mut query) = world.try_query::<(Entity, &GlobalTransform, &IrradianceProbe3d)>()
         {
             for (entity, pose, probe) in query.iter(world) {
                 if !probe.enabled

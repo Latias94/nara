@@ -158,7 +158,7 @@ impl TerrainDraw {
 #[test]
 fn tile_cache_reuses_exact_passes_and_retires_with_target() {
     use nara_core::ViewMapping3d;
-    use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
     let mut world = World::new();
     let frame = crate::gpu::test_frame([(
@@ -171,7 +171,7 @@ fn tile_cache_reuses_exact_passes_and_retires_with_target() {
             Terrain3d::new(
                 crate::Heightfield3dAsset::flat(5, 5, Vec2::splat(4.0), height).unwrap(),
             ),
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ));
     }

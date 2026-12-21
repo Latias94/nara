@@ -687,6 +687,8 @@ pub(crate) use nara_render_data::local_shadows::ShadowProjection;
 #[derive(Clone, Debug)]
 pub struct RenderFeature3dView<'a> {
     pub view: &'a ExtractedView,
+    /// The captured camera belongs to an origin-exempt spatial domain.
+    pub camera_origin_exempt: bool,
     pub viewport: nara_render_core::ViewportRect,
     /// Current jittered projection from the current camera-relative origin.
     pub raster_relative_world_to_clip: Mat4,

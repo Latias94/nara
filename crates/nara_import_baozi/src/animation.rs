@@ -17,7 +17,7 @@ use nara_asset::{
 };
 use nara_core::{EntityUuid, Quat, Vec3, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
-use nara_scene::spatial::{MorphWeights3d, Transform3d};
+use nara_scene::spatial::{MorphWeights3d, Transform};
 
 use crate::ModelImportAnimation;
 
@@ -327,7 +327,7 @@ impl ChannelTiming {
     ) -> Result<PropertyTrack, ImportError> {
         let (component, field, path) = match field {
             TrackField::Transform(field) => (
-                Transform3d::COMPONENT_ID,
+                Transform::COMPONENT_ID,
                 field,
                 ComponentFieldPath::from_fields([field]),
             ),
@@ -402,4 +402,47 @@ fn animation_rotation_normalization_handles_extreme_finite_magnitudes() {
             Quat::from_xyzw(0.5, 0.5, 0.5, 0.5),
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cubic_rotation_targets_unified_transform_and_keeps_raw_derivatives() {
+    let id = "10000000-0000-0000-0000-000000000001".parse().unwrap();
+    let node = ModelNode {
+        id,
+        name: String::new(),
+        parent: None,
+        local_transform: nara_core::Affine3A::IDENTITY,
+        primitives: Vec::new(),
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    };
+    let incoming = [-2.0, 4.0, 0.0, 1.0];
+    let outgoing = [3.0, 0.0, -5.0, 2.0];
+    let channel = AnimationChannel::new(
+        AnimationTarget::NodeRotation(NodeId::new(0)),
+        AnimationInterpolation::CubicSpline,
+        vec![0.0],
+        AnimationValues::Quat(vec![incoming, [0.0, 0.0, 0.0, -1.0], outgoing]),
+    );
+    let clip = encode_clip(&AnimationClip::new(1.0, vec![channel]), &[node], &[]).unwrap();
+    let [track] = clip.tracks() else {
+        panic!("expected one rotation track")
+    };
+    assert_eq!(track.target_child, Some(id));
+    assert_eq!(track.component.as_str(), "nara.Transform");
+    assert_eq!(track.path, ComponentFieldPath::from_fields(["rotation"]));
+    let key = &track.keyframes()[0];
+    assert_eq!(key.value, KeyframeValue::Quat(-Quat::IDENTITY));
+    let tangents = key.tangents.as_ref().unwrap();
+    assert_eq!(
+        tangents.incoming,
+        KeyframeValue::Vec4(Vec4::from_array(incoming))
+    );
+    assert_eq!(
+        tangents.outgoing,
+        KeyframeValue::Vec4(Vec4::from_array(outgoing))
+    );
 }

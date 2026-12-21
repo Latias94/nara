@@ -22,7 +22,7 @@ use nara_render_core::{
     graph::PassId,
 };
 #[cfg(feature = "shader-reflect")]
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{Camera3d, Gpu3dPass, MsaaSamples, Projection3d};
 #[cfg(feature = "shader-reflect")]
@@ -146,14 +146,14 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
                     shadows_enabled: true,
                     ..Default::default()
                 },
-                GlobalTransform3d::IDENTITY,
+                GlobalTransform::IDENTITY,
             ));
             world.spawn((
                 PointLight {
                     shadows_enabled: true,
                     ..Default::default()
                 },
-                GlobalTransform3d::IDENTITY,
+                GlobalTransform::IDENTITY,
             ));
             world.spawn((
                 PointLight {
@@ -161,7 +161,7 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
                     shadows_enabled: true,
                     ..Default::default()
                 },
-                GlobalTransform3d::IDENTITY,
+                GlobalTransform::IDENTITY,
             ));
             for outer_angle in [0.0, FRAC_PI_2] {
                 world.spawn((
@@ -171,7 +171,7 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
                         shadows_enabled: true,
                         ..Default::default()
                     },
-                    GlobalTransform3d::IDENTITY,
+                    GlobalTransform::IDENTITY,
                 ));
             }
         }
@@ -394,7 +394,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         Mesh3d::from_mesh(Arc::new(mesh)),
         StandardMaterial::from_asset(Arc::new(material)),
         shader,
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
     if masked {

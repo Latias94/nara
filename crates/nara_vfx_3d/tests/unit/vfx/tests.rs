@@ -4,7 +4,7 @@ use nara_asset::model::{MeshAsset, MeshAttributes};
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::World;
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{Spatial3dPlugin, Visibility};
+use nara_scene::spatial::{SpatialPlugin, Visibility};
 
 use super::*;
 use crate::vfx::scene::VfxGeometry;
@@ -86,7 +86,7 @@ fn deferred_texture_recovers_for_live_particles_and_trails_without_resetting_the
     app.add_plugins((
         AssetPlugin,
         nara_asset::image::ImagePlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         crate::Vfx3dSimulationPlugin,
     ))
     .unwrap();
@@ -144,7 +144,7 @@ fn deferred_texture_recovers_for_live_particles_and_trails_without_resetting_the
     trail.advance(Vec3::ZERO, 0.0);
     trail.advance(Vec3::X, 0.0);
     assert_eq!(trail.point_count(), 2);
-    *world.get_mut::<Transform3d>(effect).unwrap() = Transform3d::from_translation(Vec3::X);
+    *world.get_mut::<Transform>(effect).unwrap() = Transform::from_translation(Vec3::X);
     let mut scene = VfxScene::default();
     scene.capture(world, RenderLayers::DEFAULT);
     assert!(scene.styles.len() >= 3 && scene.styles.iter().all(|style| style.image.is_none()));
@@ -314,7 +314,7 @@ fn world_particles_keep_small_birth_offsets_and_motion_after_a_far_rebase() {
         for _ in 0..8 {
             emitter.advance(moved, 0.125);
         }
-        emitter.translate_origin(-base);
+        emitter.translate_origin((-base).as_dvec3().to_array());
         emitter
     };
 
@@ -329,20 +329,31 @@ fn world_particles_keep_small_birth_offsets_and_motion_after_a_far_rebase() {
 }
 
 #[test]
-fn origin_barrier_shifts_world_particles_and_trails_under_custom_disablers() {
-    use nara_ecs::bevy_ecs::entity_disabling::Disabled;
+fn origin_barrier_moves_disabled_world_effects_by_their_published_displacement() {
+    use nara_app::FixedTime;
+    use nara_ecs::{ChildOf, Disabled};
+    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d, spatial::OriginExempt};
 
     #[derive(Component)]
     struct CustomDisabled;
 
     let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
     install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
     world.register_disabling_component::<CustomDisabled>();
-    let delta = Vec3::X * 16_384.0;
-    let start = delta + Vec3::X * 3.0;
+    let delta = Vec3::X * 16_777_216.0;
+    let start = delta + Vec3::X * 4.0;
+    let root = world
+        .spawn((FloatingOrigin3d, Transform::from_translation(delta)))
+        .id();
+    let exempt_root = world.spawn(OriginExempt).id();
     let mut effects = Vec::new();
-    for with_builtin_disabler in [false, true] {
+    for (parent, local, expected, with_builtin_disabler) in [
+        (root, Vec3::X * 3.0, Vec3::X * 3.0, false),
+        (root, Vec3::X * 3.0, Vec3::X * 3.0, true),
+        (exempt_root, start, start, true),
+    ] {
         let mut emitter = emitter();
         emitter.burst(1);
         emitter.advance(Affine3A::from_translation(start), 0.0);
@@ -351,35 +362,42 @@ fn origin_barrier_shifts_world_particles_and_trails_under_custom_disablers() {
         emitter.advance(Affine3A::from_translation(start), 0.0);
         let mut trail = Trail3d::default();
         trail.advance(start, 0.0);
-        trail.advance(start + Vec3::X, 0.0);
-        let mut effect = world.spawn((emitter, trail, CustomDisabled));
+        trail.advance(start + Vec3::X * 2.0, 0.0);
+        let mut effect = world.spawn((
+            emitter,
+            trail,
+            Transform::from_translation(local),
+            GlobalTransform::from_transform(Transform::from_translation(start)),
+            ChildOf(parent),
+            CustomDisabled,
+        ));
         if with_builtin_disabler {
             effect.insert(Disabled);
         }
-        effects.push(effect.id());
+        effects.push((effect.id(), expected));
     }
-    world.insert_resource(WorldOriginRebaseEvent {
-        delta,
-        accumulated_offset: [16_384.0, 0.0, 0.0],
-        generation: 1,
-    });
-    world.run_schedule(WorldOriginRebase);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let world = app.world_mut().unwrap();
+    assert_eq!(world.resource::<WorldOriginOffset3d>().last_delta, delta);
 
-    for entity in effects {
+    for (entity, expected) in effects {
         let mut emitter = world.get_mut::<ParticleEmitter3d>(entity).unwrap();
         let [world_particle, local_particle] = emitter.particles() else {
             panic!("expected one particle in each simulation space");
         };
-        assert_eq!(world_particle.position[0], 3.0);
+        assert_eq!(world_particle.position[0], f64::from(expected.x));
         assert_eq!(local_particle.position[0], 0.0);
         emitter.local_space = false;
         emitter.settings.rate = 4.0;
-        emitter.advance(Affine3A::from_translation(Vec3::X * 3.0), 0.375);
-        assert_eq!(emitter.particles()[2].position[0], 3.125);
+        emitter.advance(Affine3A::from_translation(expected), 0.375);
+        assert_eq!(
+            emitter.particles()[2].position[0],
+            f64::from(expected.x) + 0.125
+        );
 
         let trail = world.get::<Trail3d>(entity).unwrap();
-        assert_eq!(trail.points()[0].position.x, 3.0);
-        assert_eq!(trail.points()[1].position.x, 4.0);
+        assert_eq!(trail.points()[0].position, expected);
+        assert_eq!(trail.points()[1].position, expected + Vec3::X * 2.0);
     }
 }
 
@@ -475,14 +493,14 @@ fn trails_filter_near_samples_and_split_disconnected_strips() {
 #[test]
 fn app_updates_matching_transforms_once_and_capture_preserves_visibility() {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     install(&mut app).unwrap();
     let start = Vec3::new(2.0, 1.0, -3.0);
     let mut emitter = emitter();
     emitter.burst(1);
     let world = app.world_mut().unwrap();
     let entity = world
-        .spawn((emitter, Transform3d::from_translation(start)))
+        .spawn((emitter, Transform::from_translation(start)))
         .id();
     world.spawn((Billboard3d::default(), Visibility::Hidden));
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -513,7 +531,7 @@ fn app_updates_matching_transforms_once_and_capture_preserves_visibility() {
 #[test]
 fn local_particles_follow_the_emitter_and_world_particles_keep_their_birth_pose() {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     install(&mut app).unwrap();
     let mut emitter = emitter();
     emitter.settings.shape = ParticleShape3d::Mesh(Arc::new(
@@ -532,7 +550,7 @@ fn local_particles_follow_the_emitter_and_world_particles_keep_their_birth_pose(
         .unwrap()
         .spawn((
             emitter,
-            Transform3d::from_translation(base + initial)
+            Transform::from_translation(base + initial)
                 .with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
         ))
         .id();
@@ -547,8 +565,8 @@ fn local_particles_follow_the_emitter_and_world_particles_keep_their_birth_pose(
     let moved = Vec3::new(-1.0, 2.0, -4.0);
     *app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(entity)
-        .unwrap() = Transform3d::from_translation(base + moved)
+        .get_mut::<Transform>(entity)
+        .unwrap() = Transform::from_translation(base + moved)
         .with_rotation(Quat::from_rotation_y(FRAC_PI_2))
         .with_scale(Vec3::splat(2.0));
     app.update_with_delta(Duration::from_millis(100)).unwrap();
@@ -644,7 +662,6 @@ fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
     app.add_plugins((
         nara_asset::AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         crate::Vfx3dSimulationPlugin,
         PosePostProcessPlugin,
     ))
@@ -653,7 +670,7 @@ fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
     let bone = world.spawn(LookAtIk3d::new(Vec3::X)).id();
     let socket = world
         .spawn(BoneSocket {
-            local_offset: Transform3d::from_translation(Vec3::NEG_Z),
+            local_offset: Transform::from_translation(Vec3::NEG_Z),
             ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
         })
         .id();
@@ -662,7 +679,7 @@ fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
     let effect = world
         .spawn((
             ChildOf(socket),
-            Transform3d::from_translation(Vec3::NEG_Z),
+            Transform::from_translation(Vec3::NEG_Z),
             particles,
             Trail3d::default(),
         ))
@@ -700,7 +717,7 @@ fn authored_decal_hydrates_projector_and_updates_coverage() {
     let mut app = App::new();
     app.add_plugins((
         nara_asset::AssetPlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         crate::Vfx3dSimulationPlugin,
     ))
     .unwrap();
@@ -745,7 +762,7 @@ fn authored_effect_edits_keep_live_particles_and_points_and_reload_the_mesh() {
     use nara_scene::components::{ParticleEmitter3dSource, Trail3dSource};
 
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, crate::Vfx3dSimulationPlugin))
+    app.add_plugins((AssetPlugin, SpatialPlugin, crate::Vfx3dSimulationPlugin))
         .unwrap();
     let mesh = AssetProductRef::primary("0193f601-2100-7000-8000-000000000001".parse().unwrap());
     let world = app.world_mut().unwrap();

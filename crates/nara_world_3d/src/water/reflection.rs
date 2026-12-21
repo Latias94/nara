@@ -23,8 +23,9 @@ use nara_render_core::{
 };
 use nara_render_data::{RenderLayers, TemporalJitter3d};
 use nara_scene::{
-    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
-    components::EnvironmentMapSource, spatial::InheritedVisibility,
+    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+    components::EnvironmentMapSource,
+    spatial::{GlobalTransform, InheritedVisibility, OriginRebaseHandlerSet, SpatialSet},
 };
 use thiserror::Error;
 
@@ -650,7 +651,7 @@ type ReflectionReceiverQuery = (
     Entity,
     &'static Water3d,
     &'static WaterPlanarReflection,
-    &'static nara_scene::spatial::GlobalTransform3d,
+    &'static GlobalTransform,
     Option<&'static InheritedVisibility>,
 );
 
@@ -816,24 +817,30 @@ pub(crate) fn install_planar_reflection_extraction(app: &mut App) -> Result<(), 
         .init_resource::<RenderImageTargets>()?
         .add_systems(
             WorldOriginRebase,
-            rebase_planar_reflection_rigs.in_set(WorldOriginRebaseSet),
+            rebase_planar_reflection_rigs
+                .in_set(OriginRebaseHandlerSet::World)
+                .after(crate::interactors::rebase_interactors),
         )?
         .add_systems(
             CoreStage::Extract,
             extract_planar_reflections
                 .in_set(RenderExtractSet::AdditionalViews)
-                .after(RenderExtractSet::Camera3d),
+                .in_set(SpatialSet::PlanarReflectionViews),
         )?;
     Ok(())
 }
 
 fn rebase_planar_reflection_rigs(
     event: Res<WorldOriginRebaseEvent>,
-    mut rigs: Query<&mut WaterPlanarReflectionRig3d, nara_ecs::Allow<nara_ecs::Disabled>>,
+    poses: Res<WorldOriginRebasePoses3d>,
+    mut rigs: Query<(Entity, &mut WaterPlanarReflectionRig3d)>,
     mut managed: Option<ResMut<ManagedPlanarReflections>>,
 ) {
-    for mut rig in &mut rigs {
-        rig.plane_origin -= event.delta;
+    for (entity, mut rig) in &mut rigs {
+        let plane_origin = poses.translate_position(entity, rig.plane_origin, -event.delta);
+        if plane_origin != rig.plane_origin {
+            rig.plane_origin = plane_origin;
+        }
     }
     if let Some(managed) = managed.as_deref_mut() {
         managed.cadence.clear();

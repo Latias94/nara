@@ -5,7 +5,7 @@ use nara_asset::{
 };
 use nara_core::{Vec2, vfs::MemoryAssetSource};
 use nara_ecs::DetectChanges;
-use nara_scene::spatial::Spatial3dPlugin;
+use nara_scene::spatial::SpatialPlugin;
 use nara_world_3d::{
     FoliageField3d, FoliageField3dSource, Heightfield3dAsset, Terrain3d, Terrain3dSource,
     World3dSimulationPlugin,
@@ -14,7 +14,7 @@ use std::{sync::Arc, time::Duration};
 
 fn app() -> App {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, World3dSimulationPlugin))
+    app.add_plugins((AssetPlugin, SpatialPlugin, World3dSimulationPlugin))
         .unwrap();
     app
 }
@@ -87,7 +87,7 @@ fn world_plugins_can_share_simulation_and_render_setup() {
 
     for combined_first in [false, true] {
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dCorePlugin))
+        app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
             .unwrap();
         if combined_first {
             app.add_plugins(World3dPlugin).unwrap();

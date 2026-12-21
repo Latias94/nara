@@ -40,7 +40,7 @@ fn custom_material_displaces_aux_vertices_and_keeps_plain_meshes_unchanged() {
     let entity = world
         .spawn((
             Mesh3d::from_mesh(Arc::new(mesh)),
-            Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+            Transform::from_translation(Vec3::NEG_Z * 3.0),
             unlit(Color::WHITE, AlphaMode::Opaque),
         ))
         .id();

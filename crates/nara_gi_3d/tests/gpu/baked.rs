@@ -16,7 +16,7 @@ use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     cook::cook_flattened_scene,
     cooked::{CookedRegistry, CookedScene},
-    spatial::{GlobalTransform3d, Transform3d},
+    spatial::{GlobalTransform, Transform},
 };
 
 use super::{
@@ -171,11 +171,11 @@ fn mixed_shadowmask_affects_only_the_mapped_light_on_baked_receivers() {
     binding.uv_set = LightmapUvSet::Uv0;
     scene.world.entity_mut(left).insert(binding);
     // Keep the right receiver unbaked and update its transform through the ordinary mesh path.
-    let transform = Transform3d::from_translation(Vec3::new(1.05, 0.65, 0.05));
+    let transform = Transform::from_translation(Vec3::new(1.05, 0.65, 0.05));
     scene
         .world
         .entity_mut(right)
-        .insert((transform, GlobalTransform3d::from_transform(transform)));
+        .insert((transform, GlobalTransform::from_transform(transform)));
     let mask = scene.draw();
     let baked_center = Vec3::new(-1.05, 0.65, 0.071);
     let dynamic_center = Vec3::new(1.05, 0.65, 0.122);
@@ -255,10 +255,10 @@ fn mixed_shadowmask_does_not_shadow_another_instance_of_the_same_scene() {
                 scene.world.entity_mut(entity).insert(member);
             }
             let receiver = entities[&receiver_id];
-            let transform = Transform3d::from_translation(point - Vec3::Z * 0.1);
+            let transform = Transform::from_translation(point - Vec3::Z * 0.1);
             scene.world.entity_mut(receiver).insert((
                 transform,
-                GlobalTransform3d::from_transform(transform),
+                GlobalTransform::from_transform(transform),
                 Mesh3d::from_mesh(geometry::cuboid(Vec3::new(1.6, 1.7, 0.2)).unwrap()),
                 neutral(),
             ));
@@ -271,7 +271,7 @@ fn mixed_shadowmask_does_not_shadow_another_instance_of_the_same_scene() {
             scene
                 .world
                 .entity_mut(light)
-                .insert(GlobalTransform3d::IDENTITY);
+                .insert(GlobalTransform::IDENTITY);
             receiver
         })
         .collect::<Vec<_>>();
@@ -313,12 +313,10 @@ fn ninth_irradiance_probe_lights_a_point_outside_the_first_eight_boxes() {
     );
     let dark = scene.draw().at(point);
     let spawn = |scene: &mut RenderTest, probe, position| {
-        let transform = Transform3d::from_translation(position);
-        scene.world.spawn((
-            probe,
-            transform,
-            GlobalTransform3d::from_transform(transform),
-        ));
+        let transform = Transform::from_translation(position);
+        scene
+            .world
+            .spawn((probe, transform, GlobalTransform::from_transform(transform)));
     };
     let mut covering = IrradianceProbe3d::new(
         Vec3::splat(0.45),
@@ -399,12 +397,12 @@ fn ambient_cube_interpolates_and_cluster_candidates_match_disjoint_probes() {
         neutral(),
     );
     let sphere = geometry::icosphere(0.66, 3).unwrap();
-    let transform = Transform3d::from_translation(Vec3::new(0.0, 0.68, 0.65));
+    let transform = Transform::from_translation(Vec3::new(0.0, 0.68, 0.65));
     scene.world.spawn((
         Mesh3d::from_mesh(sphere),
         neutral(),
         transform,
-        GlobalTransform3d::from_transform(transform),
+        GlobalTransform::from_transform(transform),
     ));
     let cube = scene.draw();
     let [left, mid, right] = [-1.8, 0.0, 1.8].map(|x| cube.at(Vec3::new(x, -0.27, -0.119)));
@@ -420,7 +418,7 @@ fn ambient_cube_interpolates_and_cluster_candidates_match_disjoint_probes() {
     for row in 0..2 {
         for x in 0..6 {
             let center = Vec3::new(-1.87 + 0.74 * x as f32, -0.22 + row as f32 * 1.42, -0.05);
-            let transform = Transform3d::from_translation(center);
+            let transform = Transform::from_translation(center);
             let mut probe = IrradianceProbe3d::new(
                 Vec3::new(0.21, 0.17, 0.18),
                 IrradianceSh3d::from_constant(Color::rgb(0.13, 0.8, 0.2 + x as f32 * 0.08)),
@@ -430,11 +428,7 @@ fn ambient_cube_interpolates_and_cluster_candidates_match_disjoint_probes() {
                 center.with_z(-0.119),
                 scene
                     .world
-                    .spawn((
-                        probe,
-                        transform,
-                        GlobalTransform3d::from_transform(transform),
-                    ))
+                    .spawn((probe, transform, GlobalTransform::from_transform(transform)))
                     .id(),
             ));
         }

@@ -13,19 +13,19 @@ use nara_render_core::{
     graph::PassId,
 };
 use nara_render_data::RenderLayers;
-use nara_scene::{WorldOriginOffset3d, spatial::Frustum};
+use nara_scene::spatial::Frustum;
 
 use crate::{Projection3d, WindField3d, wind::WindNoise};
 
 use super::super::{
-    DeviceData, DrawPass, Gpu3dPass, MeshPool, Scene, ShadowFallback,
+    DeviceData, DrawPass, Gpu3dPass, MeshDrawContext, MeshPool, Scene, ShadowFallback,
     batch::{BatchScratch, ViewBatches},
     clusters::{ClusterGrid, ClusterLists},
     ibl::{self, CaptureWork, IblCache},
     lighting::{LightData, ViewLights},
     local_shadows::TileData,
     material::SurfaceData,
-    reflections::CaptureRequest,
+    reflections::{CaptureRequest, Probe},
     scene::{Camera, ViewData},
 };
 use super::{
@@ -49,6 +49,9 @@ impl Gpu3dPass {
         world: &World,
         frames: &[&RenderFramePacket],
     ) {
+        self.scene
+            .reflection_extractor
+            .sync_capture_domains(world, self.gpu.as_mut().map(|gpu| &mut gpu.ibl));
         if world.component_id::<crate::ReflectionCapture3d>().is_none() {
             return;
         }
@@ -69,16 +72,17 @@ impl Gpu3dPass {
             .reflection_extractor
             .capture(world, views, &mut probes);
         let ibl = self.gpu.as_ref().map(|gpu| &gpu.ibl);
-        let basis = world
-            .get_resource::<WorldOriginOffset3d>()
-            .copied()
-            .unwrap_or_default();
         self.lod_views
             .probes
-            .extend(probes.iter().filter_map(|probe| {
-                let (request, _) = IblCache::plan_capture(ibl, probe.capture_request()?)?;
-                Some((request, basis.world_f64_to_local(request.absolute_origin())))
-            }));
+            .extend(
+                probes
+                    .iter()
+                    .filter_map(Probe::dynamic_capture)
+                    .filter_map(|capture| {
+                        let (request, _) = IblCache::plan_capture(ibl, capture.request())?;
+                        Some((request, capture.local_origin(request.absolute_origin())))
+                    }),
+            );
     }
 
     pub(in crate::gpu) fn plan_lightmaps(&self, batches: &ViewBatches, directional_cookies: bool) {
@@ -129,15 +133,12 @@ impl Gpu3dPass {
         let mut materials = self.target_captures.requests().borrow_mut();
         let mut lightmaps = self.lightmap_views.borrow_mut();
         let mut scheduled = false;
-        for request in environments.captures() {
-            let Some((request, faces)) = IblCache::plan_capture(ibl, request) else {
+        for capture in environments.probes().filter_map(Probe::dynamic_capture) {
+            let Some((request, faces)) = IblCache::plan_capture(ibl, capture.request()) else {
                 continue;
             };
             scheduled = true;
-            let origin = self
-                .scene
-                .world_origin
-                .world_f64_to_local(request.absolute_origin());
+            let origin = capture.local_origin(request.absolute_origin());
             let faces = faces
                 .map(|index| face_camera(request, origin, index))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -173,7 +174,13 @@ impl Gpu3dPass {
                     }
                 });
             for index in self.scene.instances.host_variants(visible) {
-                materials.add(&self.scene, index, DrawPass::Probe, (false, false), false);
+                materials.add(
+                    &self.scene,
+                    index,
+                    DrawPass::Probe,
+                    (false, false, false),
+                    false,
+                );
             }
         }
         if scheduled {
@@ -198,9 +205,10 @@ impl Gpu3dPass {
             return Ok(());
         };
         let mut captures = Vec::new();
-        for request in environments.captures() {
-            if let Some(work) = gpu.ibl.prepare_capture(context, request) {
-                captures.push(work);
+        for capture in environments.probes().filter_map(Probe::dynamic_capture) {
+            if let Some(work) = gpu.ibl.prepare_capture(context, capture.request()) {
+                let origin = capture.local_origin(work.request.absolute_origin());
+                captures.push((work, origin));
             }
         }
         if captures.is_empty() {
@@ -231,7 +239,7 @@ impl Gpu3dPass {
             .instances
             .upload(context, &mut self.scene.instances)?
             .clone();
-        for work in captures {
+        for (work, origin) in captures {
             gpu.capture_probe(
                 context,
                 (&self.scene, &self.driven.pool, self.frame, view),
@@ -242,6 +250,7 @@ impl Gpu3dPass {
                     &mut self.upload_bytes,
                 ),
                 &work,
+                origin,
             )?;
             gpu.ibl.finish_capture(context, &work, radiance)?;
         }
@@ -288,11 +297,9 @@ impl DeviceData {
             &mut Vec<u8>,
         ),
         work: &CaptureWork,
+        origin: Vec3,
     ) -> Result<(), WgpuRenderError> {
         let request = work.request;
-        let origin = scene
-            .world_origin
-            .world_f64_to_local(request.absolute_origin());
         let limits = context.device.limits();
         let lights = scene.capture_lighting(request.settings().capture_layers);
         bytes.clear();
@@ -412,7 +419,7 @@ impl DeviceData {
             for batch in &face.batches {
                 let command = self.command(
                     context,
-                    (scene, Some(pool), frame, false, false),
+                    MeshDrawContext::new(scene, Some(pool), frame),
                     batch.draw,
                     DrawPass::Probe,
                     (None, None),

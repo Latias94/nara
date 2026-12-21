@@ -17,7 +17,7 @@ use nara_render_core::{
     gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 
 use crate::vfx::{
     self, Billboard3d, BillboardAlignment3d, LifetimeCurve, ParticleEmitter3d, ParticleSettings3d,
@@ -31,7 +31,7 @@ use crate::gpu::readback::{capture_pixels, pass_with_vfx, read_image};
 #[ignore = "requires a native WGPU adapter"]
 fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     vfx::install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
     let camera = world
@@ -43,7 +43,7 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
     app.update_with_delta(Duration::ZERO).unwrap();
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(trail)
+        .get_mut::<Transform>(trail)
         .unwrap()
         .translation
         .x = 1.55;
@@ -157,7 +157,7 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
                 color: Color::rgb(1.0, 0.0, 0.0),
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(x, 0.0, z)),
+            Transform::from_translation(Vec3::new(x, 0.0, z)),
         ));
     }
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -183,7 +183,7 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
 #[ignore = "requires a native WGPU adapter"]
 fn layered_vfx_composites_additive_batches_and_renders_rotated_meshes_and_flipbook_frames() {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     vfx::install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
     let layer = RenderLayers::layer(3);
@@ -305,7 +305,7 @@ fn add_layered_effects(world: &mut World, layer: RenderLayers) -> [Entity; 2] {
                     color,
                     ..Default::default()
                 },
-                Transform3d::from_xyz(-1.25, 0.0, z),
+                Transform::from_xyz(-1.25, 0.0, z),
             ))
             .id()
     };
@@ -335,7 +335,7 @@ fn add_layered_effects(world: &mut World, layer: RenderLayers) -> [Entity; 2] {
     mesh_particle.burst(1);
     world.spawn((
         mesh_particle,
-        Transform3d::from_xyz(0.0, 0.0, -2.0).with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
+        Transform::from_xyz(0.0, 0.0, -2.0).with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
     ));
 
     let atlas = AssetProductRef::from_bytes([3; 32]).unwrap();
@@ -366,7 +366,7 @@ fn add_layered_effects(world: &mut World, layer: RenderLayers) -> [Entity; 2] {
     });
     flipbook.flipbook = Some((2, 1));
     flipbook.burst(1);
-    world.spawn((flipbook, Transform3d::from_xyz(1.25, 0.0, -2.0), layer));
+    world.spawn((flipbook, Transform::from_xyz(1.25, 0.0, -2.0), layer));
     additive
 }
 
@@ -379,7 +379,7 @@ fn add_effects(world: &mut World) -> [Entity; 7] {
         });
         emitter.burst(1);
         world
-            .spawn((emitter, Transform3d::from_translation(position)))
+            .spawn((emitter, Transform::from_translation(position)))
             .id()
     };
     let quad = |world: &mut World, x, z| {
@@ -428,7 +428,7 @@ fn add_effects(world: &mut World) -> [Entity; 7] {
                 color: Color::rgb(0.0, 0.0, 1.0),
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(0.0, 0.0, -1.5)),
+            Transform::from_translation(Vec3::new(0.0, 0.0, -1.5)),
         ))
         .id();
     let trail = world
@@ -438,7 +438,7 @@ fn add_effects(world: &mut World) -> [Entity; 7] {
                 color: LifetimeCurve::constant(Color::rgb(0.0, 1.0, 1.0)),
                 ..Default::default()
             }),
-            Transform3d::from_translation(Vec3::new(0.45, -0.55, -1.75)),
+            Transform::from_translation(Vec3::new(0.45, -0.55, -1.75)),
         ))
         .id();
     [

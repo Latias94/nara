@@ -10,7 +10,7 @@ use nara_ecs::{Entity, EntityRef, QueryState, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{ProjectedLightMask, RenderFeature3dView};
 use nara_render_core::{RenderFramePacket, RenderViewId};
 use nara_render_data::{CloudWeatherMap3d, HeroCloudVolume3d, RenderLayers};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, WorldOriginOffset3d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, WorldOriginOffset3d};
 
 use crate::gpu::{SurfaceFrustum, VolumeView, camera_position, finite};
 
@@ -20,7 +20,7 @@ type WeatherQuery = (EntityRef<'static>, &'static CloudWeatherMap3d);
 type HeroQuery = (
     EntityRef<'static>,
     &'static HeroCloudVolume3d,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
 );
 
 /// Both the density and projected shadow passes use the same fallback and binding order.
@@ -417,7 +417,7 @@ mod tests {
     use super::*;
     use nara_render_3d::Projection3d;
     use nara_render_core::ViewportRect;
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::Transform;
 
     #[test]
     fn view_and_shadow_contributions_choose_hero_slots_before_entity_tiebreaks() {
@@ -432,7 +432,7 @@ mod tests {
                         render_layers,
                         ..Default::default()
                     },
-                    GlobalTransform3d::from_transform(Transform3d::from_translation(center)),
+                    GlobalTransform::from_transform(Transform::from_translation(center)),
                 ))
                 .id()
         };

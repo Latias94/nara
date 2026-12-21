@@ -99,7 +99,7 @@ fn rejected_cloud_identity_retries_and_each_target_commits_its_own_history() {
     }
     let new_weather = cloud.authored.identity(a.views()[0].id, cloud.origin);
 
-    world.spawn((HeroCloudVolume3d::default(), GlobalTransform3d::IDENTITY));
+    world.spawn((HeroCloudVolume3d::default(), GlobalTransform::IDENTITY));
     cloud.begin_frame_extraction(&world, &views, true);
     cloud.extract(&world, &views);
     let new = cloud.authored.identity(a.views()[0].id, cloud.origin);

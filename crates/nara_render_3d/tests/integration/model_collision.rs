@@ -14,7 +14,7 @@ use nara_core::{Affine3A, AssetId, Color, Vec3};
 use nara_render_3d::{Camera3d, MeshColliderMode, ModelScene3d, Render3dCorePlugin};
 use nara_scene::{
     components::MeshCollider3d,
-    spatial::{ChildOf, Spatial3dPlugin, SpatialPlugin, Transform3d},
+    spatial::{ChildOf, SpatialPlugin, Transform},
 };
 use std::{sync::Arc, time::Duration};
 const SOURCE: &str = "0193f601-2100-7000-8000-000000000001";
@@ -176,13 +176,8 @@ fn test_model() -> (AssetProductRef, RuntimeAssetSource) {
 
 fn model_app(source: RuntimeAssetSource) -> App {
     let mut app = App::new();
-    app.add_plugins((
-        AssetPlugin,
-        SpatialPlugin,
-        Spatial3dPlugin,
-        Render3dCorePlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
     app.set_asset_source(source).unwrap();
     app
 }
@@ -201,7 +196,7 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
     app.add_plugins((InputPlugin, Physics3dPlugin, CameraRig3dPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
-    let level = world.spawn(Transform3d::IDENTITY).id();
+    let level = world.spawn(Transform::IDENTITY).id();
     let player = world
         .spawn((
             ChildOf(level),
@@ -219,7 +214,7 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
 
     world.spawn((
         ChildOf(level),
-        Transform3d::from_translation(Vec3::Z * 3.0),
+        Transform::from_translation(Vec3::Z * 3.0),
         Collider3d::Cuboid {
             half_extents: Vec3::new(1.0, 1.0, 0.25),
         },
@@ -254,7 +249,7 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
             .iter()
             .any(|&entity| world.get::<MeshCollider3d>(entity).is_some())
     );
-    let pose = world.get::<Transform3d>(camera).unwrap();
+    let pose = world.get::<Transform>(camera).unwrap();
     assert!(pose.translation.abs_diff_eq(pivot + Vec3::Z * 2.45, 1e-4));
 
     // Explicitly excluding only the capsule allows the model primitive to block the arm.
@@ -266,7 +261,7 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
         .exclude = Some(player);
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     assert_eq!(
-        app.world().get::<Transform3d>(camera).unwrap().translation,
+        app.world().get::<Transform>(camera).unwrap().translation,
         pivot
     );
 }
@@ -353,14 +348,13 @@ fn headless_physics_and_render_3d_produce_identical_model_colliders_without_dupl
         let mut app = App::new();
         match kind {
             HostKind::HeadlessPhysicsOnly => {
-                app.add_plugins((AssetPlugin, SpatialPlugin, Spatial3dPlugin, Physics3dPlugin))
+                app.add_plugins((AssetPlugin, SpatialPlugin, Physics3dPlugin))
                     .unwrap();
             }
             HostKind::RenderBeforePhysics => {
                 app.add_plugins((
                     AssetPlugin,
                     SpatialPlugin,
-                    Spatial3dPlugin,
                     Render3dCorePlugin,
                     Physics3dPlugin,
                 ))
@@ -370,7 +364,6 @@ fn headless_physics_and_render_3d_produce_identical_model_colliders_without_dupl
                 app.add_plugins((
                     AssetPlugin,
                     SpatialPlugin,
-                    Spatial3dPlugin,
                     Physics3dPlugin,
                     Render3dCorePlugin,
                 ))
@@ -399,7 +392,7 @@ fn headless_physics_and_render_3d_produce_identical_model_colliders_without_dupl
                 app.world_mut()
                     .unwrap()
                     .spawn((
-                        Transform3d::from_xyz(0.25, 0.0, 0.0),
+                        Transform::from_xyz(0.25, 0.0, 0.0),
                         Collider3dSource {
                             shape: "mesh_trimesh".into(),
                             mesh: Some(mesh_ref),
@@ -411,7 +404,7 @@ fn headless_physics_and_render_3d_produce_identical_model_colliders_without_dupl
                 app.world_mut()
                     .unwrap()
                     .spawn((
-                        Transform3d::IDENTITY,
+                        Transform::IDENTITY,
                         ModelScene3dSource {
                             model: model_ref,
                             material: None,
@@ -481,7 +474,7 @@ fn headless_physics_and_render_3d_produce_identical_model_colliders_without_dupl
                 .spawn((
                     RigidBody3d::Dynamic,
                     Collider3d::Sphere { radius: 0.25 },
-                    Transform3d::from_xyz(-0.35, 0.9, 0.0),
+                    Transform::from_xyz(-0.35, 0.9, 0.0),
                 ))
                 .id();
             app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();

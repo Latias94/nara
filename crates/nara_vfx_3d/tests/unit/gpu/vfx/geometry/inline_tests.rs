@@ -111,13 +111,12 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
 #[test]
 fn offscreen_billboards_do_not_consume_the_visible_trail_budget() {
     use crate::{Billboard3d, Trail3d, Vfx3dSimulationPlugin, vfx::VfxQueries};
-    use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
+    use nara_scene::spatial::{GlobalTransform, SpatialPlugin, Transform};
 
     let mut app = nara_app::App::new();
     app.add_plugins((
         nara_asset::AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         Vfx3dSimulationPlugin,
     ))
     .unwrap();
@@ -126,11 +125,11 @@ fn offscreen_billboards_do_not_consume_the_visible_trail_budget() {
         app.world_mut()
             .unwrap()
             .entity_mut(trail)
-            .insert(Transform3d::from_xyz(x, 0.0, -3.0));
+            .insert(Transform::from_xyz(x, 0.0, -3.0));
         app.update_with_delta(std::time::Duration::from_millis(16))
             .unwrap();
     }
-    let behind = GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, 3.0));
+    let behind = GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.0, 3.0));
     let world = app.world_mut().unwrap();
     world.spawn_batch((0..=MAX_VFX_INSTANCES_PER_FRAME).map(|_| (Billboard3d::default(), behind)));
     let mut scene = VfxScene::default();

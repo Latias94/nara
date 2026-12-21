@@ -18,7 +18,7 @@ use nara_render_core::{
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, readback_rgba8},
 };
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 use crate::Heightfield3dAsset;
 
@@ -319,7 +319,7 @@ fn terrain_lighting_releases_bind_groups_when_the_cookie_atlas_is_replaced() {
     let mut world = World::new();
     world.spawn((
         Terrain3d::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(8.0), 0.0).unwrap()),
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
     ));
     let camera = world.spawn(Camera3d::default()).id();
     let light = world
@@ -329,15 +329,15 @@ fn terrain_lighting_releases_bind_groups_when_the_cookie_atlas_is_replaced() {
                 shadows_enabled: false,
                 ..Default::default()
             },
-            GlobalTransform3d::from_transform(
-                Transform3d::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap(),
+            GlobalTransform::from_transform(
+                Transform::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap(),
             ),
         ))
         .id();
     let extent = Extent2d::new(32, 32).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let eye = Transform3d::from_xyz(0.0, 9.0, 8.0)
+    let eye = Transform::from_xyz(0.0, 9.0, 8.0)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     let mut views = ExtractedViews::default();
@@ -402,7 +402,7 @@ fn distant_terrain_uploads_the_native_camera_relative_cascade_projection() {
         shadow_distance: 40.0,
         ..Default::default()
     });
-    let sun = Transform3d::from_translation(Vec3::new(-8.0, 11.0, 3.0))
+    let sun = Transform::from_translation(Vec3::new(-8.0, 11.0, 3.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     world.spawn((
@@ -412,17 +412,17 @@ fn distant_terrain_uploads_the_native_camera_relative_cascade_projection() {
             shadows_enabled: true,
         },
         sun,
-        GlobalTransform3d::from_transform(sun),
+        GlobalTransform::from_transform(sun),
     ));
     let base = Vec3::new(8_388_608.0, 0.0, 4_194_304.0);
-    let terrain = Transform3d::from_translation(base);
+    let terrain = Transform::from_translation(base);
     let field = Heightfield3dAsset::flat(17, 17, Vec2::splat(8.0), 1.0).unwrap();
     world.spawn((
         Terrain3d::new(field),
         terrain,
-        GlobalTransform3d::from_transform(terrain),
+        GlobalTransform::from_transform(terrain),
     ));
-    let eye = Transform3d::from_translation(base + Vec3::new(0.0, 10.0, 9.0))
+    let eye = Transform::from_translation(base + Vec3::new(0.0, 10.0, 9.0))
         .try_looking_at(base, Vec3::Y)
         .unwrap();
     let camera = world.spawn(Camera3d::default()).id();
@@ -513,7 +513,7 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
         near: 0.1,
         far: 20.0,
     };
-    let pose = Transform3d::from_translation(Vec3::Y * 10.0)
+    let pose = Transform::from_translation(Vec3::Y * 10.0)
         .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
         .unwrap();
     let camera_entity = world
@@ -527,8 +527,8 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
     let entity = world
         .spawn((
             Terrain3d::new(field),
-            Transform3d::IDENTITY,
-            GlobalTransform3d::IDENTITY,
+            Transform::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
     let extent = Extent2d::new(32, 32).unwrap();

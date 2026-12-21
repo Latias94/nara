@@ -8,8 +8,7 @@ use nara_render_core::{
     ExtractedView, NormalizedViewport, RenderImageTargets, RenderTarget, ViewDimension,
     ViewportRect, WorldCanvas, view::AdditionalViews,
 };
-use nara_scene::spatial::Transform3d;
-use nara_scene::spatial::{ChildOf, Spatial3dPlugin, SpatialSet, Visibility};
+use nara_scene::spatial::{ChildOf, SpatialPlugin, SpatialSet, Transform, Visibility};
 use nara_window::{PrimaryWindowId, Window};
 use nara_window::{WindowId, WindowResolution};
 use std::f32::consts::PI;
@@ -166,7 +165,7 @@ fn window_camera_uses_completed_visibility_and_keeps_its_id_across_changes() {
     app.insert_resource(PrimaryWindowId(window_id)).unwrap();
     let world = app.world_mut().unwrap();
     world.spawn(Window::new("Fixture", WindowResolution::new(100, 80)).with_id(window_id));
-    let parent = world.spawn(Transform3d::default()).id();
+    let parent = world.spawn(Transform::default()).id();
     let camera = Camera3d {
         viewport: ViewportRect::new(80, 68, 40, 40),
         ..Default::default()
@@ -174,10 +173,10 @@ fn window_camera_uses_completed_visibility_and_keeps_its_id_across_changes() {
     let entity = world.spawn((camera, ChildOf(parent))).id();
     app.add_systems(
         CoreStage::PostUpdate,
-        (move |mut transforms: Query<&mut Transform3d>| {
+        (move |mut transforms: Query<&mut Transform>| {
             transforms.get_mut(parent).unwrap().translation = Vec3::X * 3.0;
         })
-        .after(SpatialSet::PostUpdate),
+        .after(SpatialSet::PostRebaseRefresh),
     )
     .unwrap();
 
@@ -267,7 +266,7 @@ fn offscreen_camera_uses_registered_extent_and_accepts_manual_viewport_fallback(
 
 fn fixture() -> App {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     app.set_schedule_build_settings(
         CoreStage::Extract,
         ScheduleBuildSettings {
@@ -278,6 +277,42 @@ fn fixture() -> App {
     .unwrap();
     install_camera3d_extraction(&mut app).unwrap();
     app
+}
+
+#[test]
+fn publish_views_reads_the_current_merged_camera() {
+    use nara_render_core::{ExtractedViews, RenderPlugin};
+
+    let mut app = fixture();
+    app.add_plugin(RenderPlugin::default()).unwrap();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let mut targets = RenderImageTargets::default();
+    targets.insert(RenderImagePacket::new(image, Extent2d::new(64, 48).unwrap()).unwrap());
+    app.insert_resource(targets).unwrap();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d::default().with_target(RenderTarget::Image(image)),
+            Transform::from_xyz(3.0, 0.0, 0.0),
+        ))
+        .id();
+    app.add_systems(
+        CoreStage::Extract,
+        (move |views: Res<ExtractedViews>| {
+            let [view] = views.as_slice() else {
+                panic!("expected the current merged view");
+            };
+            assert_eq!(view.camera_entity, camera);
+            assert_eq!(
+                view.mapping_3d().unwrap().camera_world_position(),
+                Some(Vec3::X * 3.0)
+            );
+        })
+        .in_set(SpatialExtractSet::PublishViews),
+    )
+    .unwrap();
+    app.update().unwrap();
 }
 
 fn views(app: &App) -> &[ExtractedView] {
@@ -434,9 +469,7 @@ fn shot_overrides_clear_before_prepare_even_when_extract_views_was_skipped() {
     .unwrap();
     let world = app.world_mut().unwrap();
     world.spawn(Window::new("Gate", WindowResolution::new(100, 100)).with_id(window_id));
-    let camera = world
-        .spawn((Camera3d::default(), Transform3d::IDENTITY))
-        .id();
+    let camera = world.spawn((Camera3d::default(), Transform::IDENTITY)).id();
 
     app.configure_sets(
         CoreStage::Extract,

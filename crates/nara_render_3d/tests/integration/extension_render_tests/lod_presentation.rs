@@ -127,7 +127,7 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
     let ordinary = world
         .spawn((
             quad(Vec2::splat(0.4)),
-            Transform3d::from_translation(Vec3::NEG_X),
+            Transform::from_translation(Vec3::NEG_X),
             unlit(NEAR_COLOR, AlphaMode::Opaque),
             Pickable3d::Triangles,
         ))
@@ -139,7 +139,7 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
                 levels: vec![level],
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::X),
+            Transform::from_translation(Vec3::X),
             layers,
             Pickable3d::Triangles,
         ))
@@ -167,16 +167,12 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
 
     propagate_scene(&mut world);
     let first = submit_window(&mut renderer, &world, 1);
-    world
-        .get_mut::<Transform3d>(ordinary)
-        .unwrap()
-        .translation
-        .z = -1.0;
+    world.get_mut::<Transform>(ordinary).unwrap().translation.z = -1.0;
     world.entity_mut(ordinary).insert(unlit(
         NEAR_COLOR,
         AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
     ));
-    world.get_mut::<Transform3d>(lod).unwrap().translation.z = -2.0;
+    world.get_mut::<Transform>(lod).unwrap().translation.z = -2.0;
     propagate_scene(&mut world);
     let second = submit_window(&mut renderer, &world, 2);
     // Both submissions must retain their own eligibility until presentation.

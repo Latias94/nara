@@ -8,7 +8,7 @@ use nara_ecs::{
 };
 use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension};
 
-use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 
 pub(crate) struct Surface<T> {
     pub(crate) entity: Entity,
@@ -42,7 +42,7 @@ impl<T> Surface<T> {
 type SurfaceQuery<T> = (
     Entity,
     nara_ecs::Ref<'static, T>,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
 );
 
@@ -166,8 +166,8 @@ pub(crate) fn camera_position(world: &World, view: &ExtractedView) -> Option<Vec
         // For an affine mapping, the camera's depth along the center ray is ambiguous.
         // Prefer its ECS pose when it agrees with the captured center ray.
         if let Some(eye) = world
-            .get::<GlobalTransform3d>(view.camera_entity)
-            .map(GlobalTransform3d::translation)
+            .get::<GlobalTransform>(view.camera_entity)
+            .map(GlobalTransform::translation)
             && mapping
                 .project(eye)
                 .is_some_and(|clip| clip.truncate().abs().max_element() <= 1.0e-4)

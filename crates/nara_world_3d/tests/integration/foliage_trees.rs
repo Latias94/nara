@@ -14,7 +14,7 @@ fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
     use nara_core::Vec3;
     use nara_ecs::World;
     use nara_render_3d::{LodGroup3d, MaterialInstanceData3d, Mesh3d};
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::Transform;
     use nara_world_3d::{TreeSpawnError, TreeSpawnOptions};
 
     let params = TreeParams::from_species(TreeSpecies3d::Aspen, 13);
@@ -31,7 +31,7 @@ fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
     let first = assets
         .spawn(
             &mut world,
-            Transform3d::default(),
+            Transform::default(),
             TreeSpawnOptions::default(),
         )
         .unwrap();
@@ -39,7 +39,7 @@ fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
     let second = assets
         .spawn(
             &mut world,
-            Transform3d::from_translation(Vec3::X * 5.0),
+            Transform::from_translation(Vec3::X * 5.0),
             TreeSpawnOptions {
                 wind_phase: Some(2.0),
                 wind_amplitude: Some(0.4),
@@ -93,7 +93,7 @@ fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
     assert!(matches!(
         assets.spawn(
             &mut World::new(),
-            Transform3d::default(),
+            Transform::default(),
             TreeSpawnOptions::default()
         ),
         Err(TreeSpawnError::WrongWorld)
@@ -735,7 +735,7 @@ mod gpu {
     use nara_render_data::{MaterialInstanceData3d, RenderLayers};
     use nara_render_host::write_rgba8_png;
     use nara_scene::WorldWind3d;
-    use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d};
+    use nara_scene::spatial::{GlobalTransform, SpatialPlugin, Transform};
     use nara_world_3d::{
         FoliageField3d, FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset,
         InteractorShape3d, ProceduralTree3d, Terrain3d, Terrain3dSource, TreeParams, TreeSpecies3d,
@@ -913,8 +913,8 @@ mod gpu {
                 intensity: 2.0,
                 shadows_enabled: false,
             },
-            GlobalTransform3d::from_transform(
-                Transform3d::from_translation(SUN_POSITION)
+            GlobalTransform::from_transform(
+                Transform::from_translation(SUN_POSITION)
                     .try_looking_at(Vec3::ZERO, Vec3::Y)
                     .unwrap(),
             ),
@@ -930,7 +930,7 @@ mod gpu {
         focus: Vec3,
         projection: Projection3d,
     ) -> ExtractedView {
-        let pose = Transform3d::from_translation(eye)
+        let pose = Transform::from_translation(eye)
             .try_looking_at(focus, Vec3::Y)
             .unwrap();
         ExtractedView {
@@ -1020,8 +1020,8 @@ mod gpu {
         // Keep the meadow's blades visible after resolving this wide, low-resolution view.
         grass.settings.spacing = 0.21;
         grass.settings.blade_width = 0.11;
-        let transform = Transform3d::from_translation(Vec3::new(0.4, 0.2, 0.0));
-        let world_from_local = GlobalTransform3d::from_transform(transform);
+        let transform = Transform::from_translation(Vec3::new(0.4, 0.2, 0.0));
+        let world_from_local = GlobalTransform::from_transform(transform);
         let landscape = world
             .spawn((terrain, grass, transform, world_from_local))
             .id();
@@ -1272,7 +1272,7 @@ mod gpu {
             .spawn((
                 HdrSettings::linear(),
                 Camera3d::default(),
-                GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::new(
+                GlobalTransform::from_transform(Transform::from_translation(Vec3::new(
                     1.25, 24.0, 5.25,
                 ))),
             ))
@@ -1408,13 +1408,13 @@ mod gpu {
             let eye = translation + Vec3::new(0.0, 1.9, 1.4);
             world
                 .entity_mut(field)
-                .insert(GlobalTransform3d::from_transform(
-                    Transform3d::from_translation(translation),
+                .insert(GlobalTransform::from_transform(
+                    Transform::from_translation(translation),
                 ));
             world
                 .entity_mut(camera)
-                .insert(GlobalTransform3d::from_transform(
-                    Transform3d::from_translation(eye),
+                .insert(GlobalTransform::from_transform(
+                    Transform::from_translation(eye),
                 ));
             let view = view(
                 image,
@@ -1696,7 +1696,7 @@ mod gpu {
         grass.settings.dry_tip_color = green_color;
         let patches = [-1.35, 0.0, 1.35];
         let fields = patches.map(|x| {
-            let pose = GlobalTransform3d::from_transform(Transform3d::from_xyz(x, 0.0, 0.0));
+            let pose = GlobalTransform::from_transform(Transform::from_xyz(x, 0.0, 0.0));
             world.spawn((grass.clone(), pose)).id()
         });
         let camera = world
@@ -1821,7 +1821,7 @@ mod gpu {
         let mut app = App::new();
         app.add_plugins((
             AssetPlugin,
-            Spatial3dPlugin,
+            SpatialPlugin,
             Render3dCorePlugin,
             World3dPlugin,
         ))
@@ -1934,7 +1934,7 @@ mod gpu {
 
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(terrain)
+            .get_mut::<Transform>(terrain)
             .unwrap()
             .scale
             .x = 0.0;
@@ -1952,7 +1952,7 @@ mod gpu {
     #[ignore = "requires a native WGPU adapter"]
     fn sphere_and_capsule_trample_grass_and_leave_recovering_footprints() {
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dCorePlugin))
+        app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
             .unwrap();
         #[cfg(feature = "physics")]
         app.add_plugins(nara_physics3d::Physics3dPlugin).unwrap();
@@ -1968,7 +1968,7 @@ mod gpu {
         grass.settings.blade_height_min = 0.95;
         grass.settings.blade_height_max = 1.10;
         for x in [-1.6, 1.6] {
-            world.spawn((grass.clone(), Transform3d::from_xyz(x, 0.0, 0.0)));
+            world.spawn((grass.clone(), Transform::from_xyz(x, 0.0, 0.0)));
         }
         let eye = Vec3::new(0.0, 2.7, 7.0);
         let focus = Vec3::new(0.0, 1.45, 0.0);
@@ -1976,7 +1976,7 @@ mod gpu {
             .spawn((
                 HdrSettings::linear(),
                 Camera3d::default(),
-                Transform3d::from_translation(eye)
+                Transform::from_translation(eye)
                     .try_looking_at(focus, Vec3::Y)
                     .unwrap(),
             ))
@@ -1997,7 +1997,7 @@ mod gpu {
                         radius_falloff: 0.52,
                         ..Default::default()
                     },
-                    Transform3d::from_xyz(8.0, 1.35, 0.0),
+                    Transform::from_xyz(8.0, 1.35, 0.0),
                 ))
                 .id()
         });
@@ -2036,7 +2036,7 @@ mod gpu {
             for (entity, x) in interactors.into_iter().zip([-1.6, 1.6]) {
                 app.world_mut()
                     .unwrap()
-                    .get_mut::<Transform3d>(entity)
+                    .get_mut::<Transform>(entity)
                     .unwrap()
                     .translation = Vec3::new(x + offset, 1.38, z);
             }
@@ -2237,8 +2237,8 @@ mod gpu {
                 intensity: 2.5,
                 shadows_enabled: true,
             },
-            GlobalTransform3d::from_transform(
-                Transform3d::from_translation(Vec3::new(-2.1, 9.0, -8.0))
+            GlobalTransform::from_transform(
+                Transform::from_translation(Vec3::new(-2.1, 9.0, -8.0))
                     .try_looking_at(Vec3::ZERO, Vec3::Y)
                     .unwrap(),
             ),
@@ -2271,7 +2271,7 @@ mod gpu {
             [0.0, std::f32::consts::PI].map(|phase| tree.wind_sway_instance(phase, 1.4, 0.20));
         let trees = std::array::from_fn::<_, 2, _>(|i| {
             let x = [-4.2, 4.2][i];
-            let pose = GlobalTransform3d::from_transform(Transform3d::from_xyz(x, 0.0, -2.0));
+            let pose = GlobalTransform::from_transform(Transform::from_xyz(x, 0.0, -2.0));
             [
                 world
                     .spawn((

@@ -3,16 +3,15 @@ use std::{collections::HashSet, mem::size_of};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::ImageAsset;
 use nara_core::{BoundingSphere, Mat3, Mat4, Vec3};
-use nara_ecs::{Entity, EntityRef, World};
+use nara_ecs::{EntityRef, World};
 use nara_render_core::{
     MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
 };
-use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode, RenderLayers};
+use nara_render_data::{ReflectionCapture3d, RenderLayers};
 use nara_scene::{
-    WorldOriginOffset3d,
     components::ReflectionProbe3dSource,
-    spatial::{Frustum, GlobalTransform3d},
+    spatial::{Frustum, GlobalTransform},
 };
 
 use nara_ecs::CachedQuery;
@@ -26,10 +25,13 @@ use nara_render_data::{
 use crate::ReflectionProbe3d;
 
 mod ambient;
+mod capture;
 mod irradiance;
 
 use ambient::CUBES_PER_VIEW;
 pub use ambient::{AmbientCube, AmbientExtractor, AmbientGridIssues};
+use capture::CaptureDomains;
+pub use capture::ProbeCapture;
 pub use irradiance::{IrradianceExtractor, IrradianceProbe};
 
 const DIFFUSE_CANDIDATES: usize = 8;
@@ -316,19 +318,13 @@ impl ProbeBuffer {
             .map_err(|_| WgpuRenderError::Capacity(LABEL))?;
         self.bytes.extend_from_slice(bytemuck::bytes_of(&header));
         for probe in environments.probes() {
-            let data = match probe.capture_request() {
+            let data = match probe.dynamic_capture() {
                 Some(capture) => {
-                    let Some((slot, captured_origin)) = cache.capture_slot(capture.key()) else {
+                    let Some((slot, captured_origin)) = cache.capture_slot(capture.request().key())
+                    else {
                         continue;
                     };
-                    let mut data = probe.data(slot);
-                    let offset: [f32; 3] = std::array::from_fn(|axis| {
-                        (captured_origin[axis] - capture.absolute_origin()[axis]) as f32
-                    });
-                    for (column, delta) in data.world_to_box.iter_mut().zip(offset) {
-                        column[3] = delta;
-                    }
-                    data
+                    probe.captured_data(slot, capture, captured_origin)
                 }
                 None => probe.data(baked_slot(
                     cache,
@@ -484,41 +480,26 @@ pub struct Probe {
 #[path = "../tests/unit/reflections.rs"]
 mod tests;
 
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use tests::capture_cache_restarts_both_modes_on_a_domain_change_and_retries;
+
 #[derive(Clone)]
 enum ProbeImage {
     Hdr(RadianceMap),
     Ldr(ImageAsset),
-    Capture(CaptureRequest),
+    Capture(ProbeCapture),
 }
 
 pub use nara_ibl_3d::CaptureRequest;
 
-fn capture_request(
-    world: &World,
-    entity: Entity,
-    origin: Vec3,
-    settings: Option<&ReflectionCapture3d>,
-) -> Option<CaptureRequest> {
-    let settings = *settings?;
-    if settings.mode == ReflectionCaptureMode::Static {
-        return None;
-    }
-    let absolute_origin = world
-        .get_resource::<WorldOriginOffset3d>()
-        .copied()
-        .unwrap_or_default()
-        .local_to_world_f64(origin);
-    CaptureRequest::try_new((world.id(), entity), absolute_origin, settings).ok()
-}
-
 type RuntimeProbeQuery = (
     EntityRef<'static>,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static ReflectionProbe3d,
 );
 type CookedProbeQuery = (
     EntityRef<'static>,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static ReflectionProbe3dSource,
 );
 
@@ -526,9 +507,17 @@ type CookedProbeQuery = (
 pub struct ReflectionExtractor {
     runtime: CachedQuery<RuntimeProbeQuery>,
     cooked: CachedQuery<CookedProbeQuery>,
+    capture_domains: CaptureDomains,
 }
 
 impl ReflectionExtractor {
+    /// Synchronizes capture domains before planning any targets for a submission.
+    /// Changes discard both pending and completed cubes, including on-demand captures. Keep this
+    /// extractor alive while retaining its IBL cache and call this even when no probe is visible.
+    pub fn sync_capture_domains(&mut self, world: &World, cache: Option<&mut IblCache>) {
+        self.capture_domains.sync(world, cache);
+    }
+
     pub fn capture(
         &mut self,
         world: &World,
@@ -583,7 +572,7 @@ impl ReflectionExtractor {
 impl Probe {
     fn new(
         world: &World,
-        (entity, transform): (EntityRef<'_>, &GlobalTransform3d),
+        (entity, transform): (EntityRef<'_>, &GlobalTransform),
         (extents, blend): (Vec3, f32),
         views: impl Iterator<Item = (u32, RenderLayers, Frustum)>,
         static_image: impl FnOnce() -> Option<ProbeImage>,
@@ -606,7 +595,7 @@ impl Probe {
         if view_mask == 0 {
             return None;
         }
-        let image = capture_request(
+        let image = ProbeCapture::new(
             world,
             entity.id(),
             transform.translation(),
@@ -631,7 +620,7 @@ impl Probe {
         match &self.image {
             ProbeImage::Hdr(map) => IblSource::Hdr(map).key(),
             ProbeImage::Ldr(image) => IblSource::Ldr(image).key(),
-            ProbeImage::Capture(capture) => CacheKey::Capture(capture.key()),
+            ProbeImage::Capture(capture) => CacheKey::Capture(capture.request().key()),
         }
     }
 
@@ -644,6 +633,10 @@ impl Probe {
     }
 
     pub fn capture_request(&self) -> Option<CaptureRequest> {
+        self.dynamic_capture().map(ProbeCapture::request)
+    }
+
+    pub fn dynamic_capture(&self) -> Option<ProbeCapture> {
         match self.image {
             ProbeImage::Capture(capture) => Some(capture),
             _ => None,
@@ -661,6 +654,25 @@ impl Probe {
     fn data(&self, array_layer: u32) -> ReflectionProbeData {
         let mut data = self.data;
         data.array_layer[0] = array_layer;
+        data
+    }
+
+    fn captured_data(
+        &self,
+        array_layer: u32,
+        capture: ProbeCapture,
+        captured_origin: [f64; 3],
+    ) -> ReflectionProbeData {
+        let mut data = self.data(array_layer);
+        let current_origin = capture.request().absolute_origin();
+        for ((column, captured), current) in data
+            .world_to_box
+            .iter_mut()
+            .zip(captured_origin)
+            .zip(current_origin)
+        {
+            column[3] = (captured - current) as f32;
+        }
         data
     }
 }

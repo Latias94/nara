@@ -77,7 +77,7 @@ fn webgpu_default_limits_fullest_binding_combinations() {
     let surface = world
         .spawn((
             quad(Vec2::new(1.5, 0.75)),
-            Transform3d::from_translation(Vec3::new(-0.5, 0.0, -4.0)),
+            Transform::from_translation(Vec3::new(-0.5, 0.0, -4.0)),
             NotShadowCaster,
         ))
         .id();
@@ -89,7 +89,7 @@ fn webgpu_default_limits_fullest_binding_combinations() {
                 intensity: 2.0,
                 shadows_enabled: true,
             },
-            Transform3d {
+            Transform {
                 rotation,
                 ..Default::default()
             },
@@ -105,9 +105,9 @@ fn webgpu_default_limits_fullest_binding_combinations() {
                 outer_angle: 50_f32.to_radians(),
                 shadows_enabled: true,
             },
-            Transform3d {
+            Transform {
                 rotation,
-                ..Transform3d::from_translation(Vec3::new(0.0, -3.1, 0.0))
+                ..Transform::from_translation(Vec3::new(0.0, -3.1, 0.0))
             },
         ))
         .id();

@@ -2,12 +2,12 @@ use nara_app::App;
 use nara_asset::AssetPlugin;
 use nara_render_3d::Render3dCorePlugin;
 use nara_scene::WorldWind3d;
-use nara_scene::spatial::Spatial3dPlugin;
+use nara_scene::spatial::SpatialPlugin;
 
 #[test]
 fn active_wind_follows_scene_entity_order_and_live_edits() {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dCorePlugin))
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
         .unwrap();
     let baseline = WorldWind3d {
         speed: 2.0,

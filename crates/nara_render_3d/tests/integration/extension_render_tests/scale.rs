@@ -78,7 +78,7 @@ fn retained_draws_render_and_update_at_sixty_thousand_instances() {
                 .spawn((
                     mesh.clone(),
                     colors[color].clone(),
-                    Transform3d::from_translation(translation),
+                    Transform::from_translation(translation),
                 ))
                 .id();
             if row % 24 == 12 && column == 15 + row {
@@ -125,7 +125,7 @@ fn retained_draws_render_and_update_at_sixty_thousand_instances() {
         wait_for_submission(&gpu, report.submission);
     }
     for &(entity, ..) in &edits {
-        world.get_mut::<Transform3d>(entity).unwrap().translation.x += step / CELL as f32;
+        world.get_mut::<Transform>(entity).unwrap().translation.x += step / CELL as f32;
     }
     propagate_scene(&mut world);
     let (output, report) = renderer.render_to_image(&world, &input).unwrap();

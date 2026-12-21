@@ -28,7 +28,7 @@ use nara_render_data::{
     model_scene::ModelMorphWeights,
     skinning::{SkinWinding, skin_joint_range, skinned_bounds},
 };
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, MorphWeights3d};
 
 use crate::material::{LiveMaterialSnapshots, Material3d, Material3dOptions, MaterialLayoutTier};
 
@@ -62,7 +62,7 @@ const USES_SCENE_COLOR: u32 = 1 << 5;
 type LodQuery = (
     EntityRef<'static>,
     Ref<'static, LodGroup3d>,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
 );
 

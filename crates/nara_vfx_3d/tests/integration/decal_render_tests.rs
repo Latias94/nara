@@ -18,7 +18,7 @@ use nara_render_core::{
     },
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::{
     Camera3d, DirectionalLight, Fog3d, FogMode3d, Material3d, Mesh3d, MsaaSamples, Projection3d,
@@ -77,9 +77,9 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
             order: 0,
         })
         .id();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
     let mut probe = Probe::new(
         camera,
@@ -127,7 +127,7 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
     // With no transparent pass and all decals culled in capture, opaque rendering resolves
     // directly into the destination.
     world.despawn(glass);
-    world.get_mut::<Transform3d>(decal).unwrap().translation.x = 40.0;
+    world.get_mut::<Transform>(decal).unwrap().translation.x = 40.0;
     spatial.run(&mut world);
     let (output, _) = probe.render(&world, 11);
     let pixels = read_image(&probe.gpu, &output);
@@ -141,7 +141,7 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
     let sample_point = Vec3::new(32.375 - 32.0, 32.0 - 28.125, 0.0) * units_per_pixel;
     world.get_mut::<Decal3d>(decal).unwrap().half_extents =
         Vec3::new(0.25, 0.10, 0.05) * units_per_pixel;
-    world.get_mut::<Transform3d>(decal).unwrap().translation = sample_point;
+    world.get_mut::<Transform>(decal).unwrap().translation = sample_point;
     spatial.run(&mut world);
     let (output, _) = probe.render(&world, 12);
     let pixels = read_image(&probe.gpu, &output);
@@ -214,7 +214,7 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
             order: 1,
             ..decal
         },
-        Transform3d::from_translation(Vec3::new(-0.61, 0.61, 0.0)),
+        Transform::from_translation(Vec3::new(-0.61, 0.61, 0.0)),
         layer,
     ));
     world.spawn((
@@ -224,7 +224,7 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
             order: 2,
             ..decal
         },
-        Transform3d::from_translation(Vec3::new(-0.53, 0.53, 0.0)),
+        Transform::from_translation(Vec3::new(-0.53, 0.53, 0.0)),
         material,
         layer,
     ));
@@ -280,9 +280,9 @@ fn decals_reject_perpendicular_walls_and_feather_projector_depth() {
     world.spawn((
         rect(Vec2::new(-1.8, -1.5), Vec2::new(1.8, 0.85), 0.0),
         gray.clone(),
-        Transform3d {
+        Transform {
             rotation: floor_rotation,
-            ..Transform3d::IDENTITY
+            ..Transform::IDENTITY
         },
     ));
     world.spawn((rect(Vec2::new(-1.8, 0.0), Vec2::new(1.8, 1.5), -0.85), gray));
@@ -297,10 +297,10 @@ fn decals_reject_perpendicular_walls_and_feather_projector_depth() {
                 coverage: DecalCoverage3d::Box { feather: 0.0 },
                 ..Default::default()
             },
-            Transform3d {
+            Transform {
                 translation: center,
                 rotation: floor_rotation,
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
         ));
     }
@@ -347,9 +347,9 @@ fn decals_and_billboards_match_opaque_fog_without_steady_allocations() {
         .id();
     world.spawn((
         DirectionalLight::default(),
-        Transform3d {
+        Transform {
             rotation: Quat::from_rotation_y(std::f32::consts::PI),
-            ..Transform3d::IDENTITY
+            ..Transform::IDENTITY
         },
     ));
     let reference = unlit(Color::rgb(0.5, 0.0, 0.0));
@@ -372,7 +372,7 @@ fn decals_and_billboards_match_opaque_fog_without_steady_allocations() {
                 coverage: DecalCoverage3d::Box { feather: 0.0 },
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(0.0, y, z)),
+            Transform::from_translation(Vec3::new(0.0, y, z)),
         ));
         world.spawn((
             Billboard3d {
@@ -380,7 +380,7 @@ fn decals_and_billboards_match_opaque_fog_without_steady_allocations() {
                 color: tint,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(1.0, y, z + 0.01)),
+            Transform::from_translation(Vec3::new(1.0, y, z + 0.01)),
         ));
     }
     prepare_world(&mut world);
@@ -425,9 +425,9 @@ fn assert_pixel_near(actual: [u8; 4], expected: [u8; 4], samples: MsaaSamples) {
 }
 
 fn prepare_world(world: &mut World) {
-    register_spatial_3d(world);
+    register_spatial(world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(world);
 }
 

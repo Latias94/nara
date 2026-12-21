@@ -100,7 +100,7 @@ fn cascade_and_reflection_filters_also_control_caster_bounds() {
     let entity = world
         .spawn((
             field,
-            nara_scene::spatial::GlobalTransform3d::IDENTITY,
+            nara_scene::spatial::GlobalTransform::IDENTITY,
             nara_scene::spatial::InheritedVisibility::VISIBLE,
         ))
         .id();
@@ -202,7 +202,7 @@ fn blade_budgets_saturate_and_zero_skips_extraction() {
     let entity = world
         .spawn((
             baseline.clone(),
-            nara_scene::spatial::GlobalTransform3d::IDENTITY,
+            nara_scene::spatial::GlobalTransform::IDENTITY,
             nara_scene::spatial::InheritedVisibility::VISIBLE,
         ))
         .id();

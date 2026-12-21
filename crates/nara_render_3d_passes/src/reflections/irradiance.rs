@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::BoundingSphere;
 use nara_ecs::{Entity, EntityRef, World};
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 
 use nara_render_data::IrradianceProbe3d;
 
@@ -41,7 +41,7 @@ impl IrradianceProbe {
 
 type ProbeQuery = (
     EntityRef<'static>,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static IrradianceProbe3d,
 );
 

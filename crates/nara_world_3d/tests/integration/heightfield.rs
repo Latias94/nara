@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nara_core::{Quat, Vec2, Vec3};
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 use nara_world_3d::{Heightfield3dAsset, HeightfieldError};
 
 fn field() -> Heightfield3dAsset {
@@ -160,8 +160,8 @@ fn normalized_splats_and_world_queries_follow_the_centered_local_axes() {
 
     let rotation = Quat::from_rotation_z(0.4) * Quat::from_rotation_y(-0.3);
     let scale = Vec3::new(2.0, 3.0, 0.5);
-    let transform = GlobalTransform3d::from_transform(
-        Transform3d::from_xyz(15.0, 4.0, -2.0)
+    let transform = GlobalTransform::from_transform(
+        Transform::from_xyz(15.0, 4.0, -2.0)
             .with_rotation(rotation)
             .with_scale(scale),
     );
@@ -185,7 +185,6 @@ fn normalized_splats_and_world_queries_follow_the_centered_local_axes() {
         field.sample_splat_world(transform, center),
         [0.0, 0.5, 0.25, 0.25]
     );
-    let singular =
-        GlobalTransform3d::from_transform(Transform3d::from_scale(Vec3::new(0.0, 1.0, 1.0)));
+    let singular = GlobalTransform::from_transform(Transform::from_scale(Vec3::new(0.0, 1.0, 1.0)));
     assert_eq!(field.sample_height_world(singular, position), None);
 }

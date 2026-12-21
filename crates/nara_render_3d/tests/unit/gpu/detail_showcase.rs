@@ -16,7 +16,7 @@ use nara_render_core::{
     gpu::{RenderInput, Renderer, post_process::HdrSettings},
 };
 use nara_render_host::{OffscreenRunner, write_rgba8_png};
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 use std::{f32::consts::TAU, sync::Arc};
 
 const WIDTH: usize = 1152;
@@ -184,7 +184,7 @@ fn detail_showcase_and_zero_mask_identity() {
                 intensity,
                 ..Default::default()
             },
-            GlobalTransform3d::from_transform(Transform3d::from_rotation(Quat::from_rotation_arc(
+            GlobalTransform::from_transform(Transform::from_rotation(Quat::from_rotation_arc(
                 Vec3::Z,
                 direction.normalize(),
             ))),
@@ -228,7 +228,7 @@ fn detail_showcase_and_zero_mask_identity() {
                 .spawn((
                     Mesh3d::from_mesh(mesh.clone()),
                     StandardMaterial::from_asset(asset.clone()),
-                    GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::new(
+                    GlobalTransform::from_transform(Transform::from_translation(Vec3::new(
                         x, y, 0.0,
                     ))),
                 ))

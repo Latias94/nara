@@ -1,5 +1,5 @@
 use nara_render_3d::{Projection3d, RenderFeature3d};
-use nara_scene::spatial::GlobalTransform3d;
+use nara_scene::spatial::GlobalTransform;
 
 use super::*;
 
@@ -35,6 +35,122 @@ fn stale_reflections_retire_in_camera_order_across_insertion_orders() {
 
 fn extent() -> Extent2d {
     Extent2d::new(64, 64).unwrap()
+}
+
+#[test]
+fn unified_renderer_world_and_vfx_schedules_have_no_ambiguities() {
+    use nara_app::FixedTime;
+    use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+    use nara_scene::{
+        FloatingOrigin3d,
+        spatial::{SpatialPlugin, Transform},
+    };
+
+    let mut app = App::new();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        SpatialPlugin,
+        nara_render_core::RenderPlugin::default(),
+        nara_render_3d::Render3dCorePlugin,
+        crate::World3dSimulationPlugin,
+        crate::World3dRenderPlugin,
+        nara_vfx_3d::Vfx3dSimulationPlugin,
+        nara_vfx_3d::Vfx3dRenderPlugin,
+    ))
+    .unwrap();
+    for stage in [
+        CoreStage::FixedUpdate,
+        CoreStage::PostUpdate,
+        CoreStage::Extract,
+    ] {
+        app.set_schedule_build_settings(
+            stage,
+            ScheduleBuildSettings {
+                ambiguity_detection: LogLevel::Error,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    app.set_schedule_build_settings(
+        WorldOriginRebase,
+        ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(48_000.0, 0.0, 0.0)));
+    world.spawn(nara_render_3d::DayNightCycle3d::default());
+    world.spawn(Camera3d::default());
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    app.update().unwrap();
+}
+
+#[test]
+fn rebase_moves_reflection_planes_in_their_owner_domains() {
+    use nara_app::FixedTime;
+    use nara_ecs::{
+        ChildOf, Disabled,
+        bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
+    };
+    use nara_scene::{
+        FloatingOrigin3d, WorldOriginOffset3d,
+        spatial::{OriginExempt, SpatialPlugin, Transform},
+    };
+
+    let mut app = App::new();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        SpatialPlugin,
+        crate::World3dSimulationPlugin,
+    ))
+    .unwrap();
+    install_planar_reflection_extraction(&mut app).unwrap();
+    app.set_schedule_build_settings(
+        WorldOriginRebase,
+        ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let delta = Vec3::X * 16_777_216.0;
+    let plane = delta + Vec3::X * 4.0;
+    let root = world
+        .spawn((FloatingOrigin3d, Transform::from_translation(delta)))
+        .id();
+    let exempt = world.spawn((OriginExempt, Disabled)).id();
+    let movable_rig = WaterPlanarReflectionRig3d::create(world, plane, Vec3::Y, extent()).unwrap();
+    let exempt_rig = WaterPlanarReflectionRig3d::create(world, plane, Vec3::Y, extent()).unwrap();
+    let movable = world
+        .spawn((
+            movable_rig,
+            ChildOf(root),
+            Transform::from_xyz(3.0, 0.0, 0.0),
+        ))
+        .id();
+    let exempt = world.spawn((exempt_rig, ChildOf(exempt), Disabled)).id();
+
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let world = app.world();
+    assert_eq!(world.resource::<WorldOriginOffset3d>().last_delta, delta);
+    assert_eq!(
+        world
+            .get::<WaterPlanarReflectionRig3d>(movable)
+            .unwrap()
+            .plane_origin,
+        Vec3::X * 3.0
+    );
+    assert_eq!(
+        world
+            .get::<WaterPlanarReflectionRig3d>(exempt)
+            .unwrap()
+            .plane_origin,
+        plane
+    );
 }
 
 fn primary_view(camera: Entity) -> ExtractedView {
@@ -78,14 +194,14 @@ fn reflection_excludes_bound_entities_and_preserves_the_default_layer() {
         .spawn((
             water,
             binding,
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ))
         .id();
     let sibling = world
         .spawn((
             Water3d::default(),
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ))
         .id();
@@ -256,7 +372,7 @@ fn producer_cuts_follow_the_primary_and_change_once_on_a_camera_swap() {
 fn disabled_planar_reflection_rig_preserves_producer_camera_and_reappears_on_enable() {
     use nara_ecs::Disabled;
     use nara_render_3d::Projection3d;
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::Transform;
 
     let mut world = World::new();
     let extent = Extent2d::new(64, 64).unwrap();
@@ -268,7 +384,7 @@ fn disabled_planar_reflection_rig_preserves_producer_camera_and_reappears_on_ena
     let owner = world.spawn(rig.clone()).id();
     let camera = world.spawn((Camera3d::default(), RenderLayers::ALL)).id();
     let viewport = ViewportRect::from_extent(extent).unwrap();
-    let pose = Transform3d::from_translation(Vec3::new(0., 3., 6.))
+    let pose = Transform::from_translation(Vec3::new(0., 3., 6.))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap()
         .affine()
@@ -477,12 +593,12 @@ fn automatic_reflection_follows_pond_visibility_and_external_consumers() {
     world.spawn((
         water,
         binding,
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
     let owner = world.spawn(rig).id();
     let mut away = main;
-    let pose = nara_scene::spatial::Transform3d::from_xyz(0.0, 3.0, 6.0)
+    let pose = nara_scene::spatial::Transform::from_xyz(0.0, 3.0, 6.0)
         .try_looking_at(Vec3::Z * 12.0, Vec3::Y)
         .unwrap();
     away.mapping = Projection3d::Perspective {
@@ -518,7 +634,7 @@ fn automatic_reflection_follows_pond_visibility_and_external_consumers() {
 
 fn view_at(camera: Entity, eye: Vec3, look_at: Vec3, fov_y: f32) -> ExtractedView {
     let viewport = ViewportRect::from_extent(extent()).unwrap();
-    let pose = nara_scene::spatial::Transform3d::from_translation(eye)
+    let pose = nara_scene::spatial::Transform::from_translation(eye)
         .try_looking_at(look_at, Vec3::Y)
         .unwrap()
         .affine()
@@ -611,7 +727,7 @@ fn refresh_policy_defaults_to_every_frame_and_clamps_zero_safely() {
             .spawn((
                 water,
                 binding,
-                GlobalTransform3d::IDENTITY,
+                GlobalTransform::IDENTITY,
                 InheritedVisibility::VISIBLE,
             ))
             .id();
@@ -641,7 +757,7 @@ fn every_n_frames_reuses_live_history_and_never_skips_when_history_is_missing() 
         world.spawn((
             water,
             binding,
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ));
         let image = rig.target.image();
@@ -688,7 +804,7 @@ fn every_n_frames_forces_immediate_refresh_on_plane_resize_camera_jump_cut_and_h
     world.spawn((
         water,
         binding,
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
     let image = rig.target.image();

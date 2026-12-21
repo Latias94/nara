@@ -14,7 +14,7 @@ pub(crate) use nara_render_data::atmosphere3d::{
 pub use nara_render_data::atmosphere3d::{AtmosphericSky3d, DayNightCycle3d, DayNightSample};
 use nara_scene::components::EnvironmentMapSource;
 use nara_scene::spatial::{
-    GlobalTransform3d, InheritedVisibility, SpatialPropagation3d, Transform3d, propagate_spatial_3d,
+    GlobalTransform, InheritedVisibility, SpatialPropagation, Transform, propagate_spatial,
 };
 /// Marks a directional light driven by the sun's ground-level illumination.
 #[derive(Clone, Copy, Debug, Default, Component)]
@@ -92,7 +92,7 @@ type CelestialLights<'w, 's> = Query<
     's,
     (
         &'static mut DirectionalLight,
-        &'static mut Transform3d,
+        &'static mut Transform,
         Option<&'static ChildOf>,
         Has<DayNightSunLight>,
     ),
@@ -118,7 +118,7 @@ pub(crate) fn update_day_night(
     mut lights: CelestialLights,
     mut ambient: Query<&mut AmbientLight>,
     mut camera_fog: Query<(&Camera3d, &InheritedVisibility, &mut Fog3d), Without<DayNightCycle3d>>,
-    transforms: Query<&GlobalTransform3d>,
+    transforms: Query<&GlobalTransform>,
     mut scene: ResMut<SceneDayNight3d>,
 ) {
     let mut scene_cycle: Option<DrivenEnvironment> = None;
@@ -221,13 +221,13 @@ pub(crate) fn update_day_night(
         } else {
             Vec3::Y
         };
-        if let Some(pose) = Transform3d::from_looking_to(position, toward_origin, up) {
+        if let Some(pose) = Transform::from_looking_to(position, toward_origin, up) {
             transform.set_if_neq(pose);
         }
     }
 }
 
 // This second spatial pass publishes the local celestial light edits before view extraction.
-pub(crate) fn propagate_celestial_lights(spatial: SpatialPropagation3d) {
-    propagate_spatial_3d(spatial);
+pub(crate) fn propagate_celestial_lights(spatial: SpatialPropagation) {
+    propagate_spatial(spatial);
 }

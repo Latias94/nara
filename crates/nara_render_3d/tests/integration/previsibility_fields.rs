@@ -28,7 +28,7 @@ use nara_render_core::{
     },
     graph::PassId,
 };
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use super::common::{ImageReadback, capture_pixels, wait_for_submission};
 
@@ -382,7 +382,7 @@ fn feature_only_casters_record_every_point_face_and_spot_tile_per_view() {
             range: 18.0,
             ..Default::default()
         },
-        Transform3d::from_xyz(0.0, 2.0, -3.0),
+        Transform::from_xyz(0.0, 2.0, -3.0),
     ));
     fixture.world.spawn((
         SpotLight {
@@ -390,10 +390,10 @@ fn feature_only_casters_record_every_point_face_and_spot_tile_per_view() {
             range: 18.0,
             ..Default::default()
         },
-        Transform3d::from_xyz(0.0, 2.0, -3.0),
+        Transform::from_xyz(0.0, 2.0, -3.0),
     ));
     let mut schedule = nara_ecs::Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(&mut fixture.world);
     let output = fixture.record(A, false).unwrap();
     let report = fixture.verify_pixels(output, A);
@@ -510,7 +510,7 @@ impl Fixture {
                 shadows_enabled: true,
                 ..Default::default()
             },
-            Transform3d::default(),
+            Transform::default(),
         ));
         let mut views = ExtractedViews::default();
         let images = [0.0, 0.25].map(|x| {
@@ -537,9 +537,9 @@ impl Fixture {
             ));
             image
         });
-        register_spatial_3d(&mut world);
+        register_spatial(&mut world);
         let mut schedule = nara_ecs::Schedule::default();
-        schedule.add_systems(propagate_spatial_3d);
+        schedule.add_systems(propagate_spatial);
         schedule.run(&mut world);
         let mut builder = RenderFrameBuilder::new(
             RenderFrameSourceGeneration::try_acquire().unwrap(),

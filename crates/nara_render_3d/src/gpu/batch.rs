@@ -182,6 +182,7 @@ impl ViewDraws {
                     .map_err(|_| "3D view draw lists")?;
                 self.batches.push(ViewBatches {
                     camera,
+                    view_reflected: super::pipeline::view_reflected(camera.mapping),
                     frustum,
                     shading,
                     visibility: ViewVisibility::default(),
@@ -210,6 +211,7 @@ impl ViewDraws {
             }
             let batches = &mut self.batches[slot];
             batches.camera = camera;
+            batches.view_reflected = super::pipeline::view_reflected(camera.mapping);
             batches.viewport = view.viewport;
             batches.min_screen_pixels = min_screen_pixels;
             batches.frustum = frustum;
@@ -585,6 +587,7 @@ pub(super) struct MaterialSample {
 }
 
 pub(super) struct ViewBatches {
+    pub(super) view_reflected: bool,
     pub(super) materials: Vec<MaterialSample>,
     pub(super) shadow_materials: Vec<usize>,
     pub(super) outline_materials: HashMap<(Entity, MeshPipeline), usize>,

@@ -179,7 +179,7 @@ fn scene_color_includes_decals_and_clamps_to_the_active_viewport() {
             coverage: DecalCoverage3d::Box { feather: 0.0 },
             order: 0,
         },
-        Transform3d::from_translation(Vec3::new(-0.9, 0.0, -5.0)),
+        Transform::from_translation(Vec3::new(-0.9, 0.0, -5.0)),
     ));
     let material = Material3d::from_wgsl_with_options(
         r#"
@@ -198,7 +198,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     .unwrap();
     world.spawn((
         quad(Vec2::splat(0.5)),
-        Transform3d::from_translation(Vec3::NEG_Z * 4.0),
+        Transform::from_translation(Vec3::NEG_Z * 4.0),
         material,
     ));
     let left = world
@@ -308,7 +308,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {{
         .unwrap();
     let mut normals = renderer(&gpu, Gpu3dPass::default());
     register_probe(&mut normals);
-    let plane = |z, angle| Transform3d {
+    let plane = |z, angle| Transform {
         translation: Vec3::NEG_Z * z,
         rotation: Quat::from_rotation_y(angle),
         ..Default::default()

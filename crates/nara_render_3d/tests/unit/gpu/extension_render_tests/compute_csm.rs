@@ -12,7 +12,7 @@ use nara_render_core::{
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, post_process::HdrSettings},
 };
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 use crate::{
     Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, Projection3d, RenderFeature3d,
@@ -219,20 +219,15 @@ fn fs_main() -> @location(0) vec4f {
     let mat = StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor::default()).unwrap(),
     ));
-    world.spawn((
-        cube,
-        mat,
-        Transform3d::IDENTITY,
-        GlobalTransform3d::IDENTITY,
-    ));
+    world.spawn((cube, mat, Transform::IDENTITY, GlobalTransform::IDENTITY));
     world.spawn((
         DirectionalLight {
             color: Color::WHITE,
             intensity: 2.0,
             shadows_enabled: true,
         },
-        GlobalTransform3d::from_transform(
-            Transform3d::from_translation(Vec3::new(3.0, 6.0, 3.0))
+        GlobalTransform::from_transform(
+            Transform::from_translation(Vec3::new(3.0, 6.0, 3.0))
                 .try_looking_at(Vec3::ZERO, Vec3::Y)
                 .unwrap(),
         ),
@@ -248,7 +243,7 @@ fn fs_main() -> @location(0) vec4f {
         near: 0.1,
         far: Some(50.0),
     };
-    let pose = Transform3d::from_translation(Vec3::new(0.0, 2.0, 5.0))
+    let pose = Transform::from_translation(Vec3::new(0.0, 2.0, 5.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap()
         .affine()

@@ -7,7 +7,7 @@ use nara_render_3d::{
     PortalVisibilityConfig, RenderLayers, SoftwareOccluder3d, SoftwareOccluderConfig, geometry,
 };
 use nara_render_data::{MeshletView, VisibilityScene3d, VisibilityScratch3d};
-use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility, Transform3d};
+use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility, Transform};
 fn view() -> MeshletView {
     let clip = perspective_infinite_reverse(std::f32::consts::FRAC_PI_2, 1., 0.1);
     MeshletView {
@@ -83,7 +83,7 @@ fn software_visibility_respects_transform_layer_and_disable_without_stale_depth(
     let wall = world
         .spawn((
             SoftwareOccluder3d::quad_occluder(Vec2::ONE),
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(0., 0., -2.)),
+            GlobalTransform::from_transform(Transform::from_xyz(0., 0., -2.)),
             RenderLayers::layer(1),
         ))
         .id();
@@ -206,7 +206,7 @@ fn occluder_winding_and_singular_models_match_draw_admission() {
         wall.double_sided = double_sided;
         world.spawn((
             wall,
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(0., 0., -2.).with_scale(scale)),
+            GlobalTransform::from_transform(Transform::from_xyz(0., 0., -2.).with_scale(scale)),
         ));
         let object = world.spawn_empty().id();
         let mut scene = VisibilityScene3d::default();
@@ -241,7 +241,7 @@ fn wall_in_invisible_room_cannot_occlude_untagged_draws() {
     for (z, open) in [(-3., true), (-3., false), (-2., false), (-2., true)] {
         world
             .entity_mut(wall)
-            .insert(GlobalTransform3d::from_transform(Transform3d::from_xyz(
+            .insert(GlobalTransform::from_transform(Transform::from_xyz(
                 0., 0., z,
             )));
         world.get_mut::<PortalLink3d>(door).unwrap().open = open;
@@ -267,7 +267,7 @@ fn large_camera_translation_preserves_sub_ulp_occluder_offset() {
     }
     world.spawn((
         wall,
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(0., 0., 49998.)),
+        GlobalTransform::from_transform(Transform::from_xyz(0., 0., 49998.)),
     ));
     let object = world.spawn_empty().id();
     let mut scene = VisibilityScene3d::default();

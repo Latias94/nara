@@ -1,6 +1,6 @@
 use nara_core::Vec3;
 use nara_ecs::Component;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use nara_ibl_3d::EnvironmentMap;
 use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
@@ -8,7 +8,7 @@ use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
 /// Supplies local specular lighting inside a box placed by the entity's 3D transform.
 /// The renderer prefilters a supplied linear environment or captures the surrounding scene.
 #[derive(Clone, Debug, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct ReflectionProbe3d {
     pub environment: Option<EnvironmentMap>,
     /// Distances from the center to each face in the entity's local axes.

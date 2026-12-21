@@ -5,7 +5,7 @@ use nara_ecs::{
     bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
 };
 use nara_render_core::{Extent2d, RenderImage2d, RenderImagePacket, RenderTarget, ViewportRect};
-use nara_scene::spatial::Spatial3dPlugin;
+use nara_scene::spatial::SpatialPlugin;
 
 use crate::camera::{
     Camera3d, Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d, Projection3d,
@@ -14,7 +14,7 @@ use crate::camera::{
 
 fn fixture() -> App {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     app.set_schedule_build_settings(
         CoreStage::Extract,
         ScheduleBuildSettings {

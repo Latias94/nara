@@ -28,7 +28,7 @@ use nara_render_core::{
     graph::PassId,
 };
 use nara_render_host::{OffscreenRunner, write_rgba8_png};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
 
 use crate::common::{ImageReadback, capture_pixels};
 
@@ -217,10 +217,10 @@ impl Fixture {
     }
 }
 
-fn pose(center: Vec3, angle: f32) -> GlobalTransform3d {
-    GlobalTransform3d::from_transform(Transform3d {
+fn pose(center: Vec3, angle: f32) -> GlobalTransform {
+    GlobalTransform::from_transform(Transform {
         rotation: Quat::from_rotation_y(angle),
-        ..Transform3d::from_translation(center)
+        ..Transform::from_translation(center)
     })
 }
 
@@ -431,7 +431,7 @@ fn transmission_absorption_uses_the_geometric_interface_under_nonuniform_scale()
     fixture
         .world
         .entity_mut(entity)
-        .insert(GlobalTransform3d::from_transform(Transform3d {
+        .insert(GlobalTransform::from_transform(Transform {
             translation: Vec3::NEG_Z * 3.0,
             scale: Vec3::new(10.0, 1.0, 1.0),
             ..Default::default()

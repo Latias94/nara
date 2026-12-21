@@ -14,9 +14,7 @@ use nara_render_core::{
         WgpuRenderError, post_process::HdrSettings,
     },
 };
-use nara_scene::spatial::{
-    GlobalTransform3d, Transform3d, propagate_spatial_3d, register_spatial_3d,
-};
+use nara_scene::spatial::{GlobalTransform, Transform, propagate_spatial, register_spatial};
 
 #[cfg(feature = "shader-reflect")]
 use crate::Material3d;
@@ -130,7 +128,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.9, 1.6, 0.9)).unwrap()),
         material.clone(),
-        Transform3d::from_translation(Vec3::Y * 0.8),
+        Transform::from_translation(Vec3::Y * 0.8),
     ));
     let mut transparent = material.0.inline_asset().unwrap().descriptor().clone();
     transparent.alpha_mode = AlphaMode::Blend(nara_asset::BlendMode::Premultiplied);
@@ -138,7 +136,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.4)).unwrap()),
         StandardMaterial::from_asset(Arc::new(Material3dAsset::new(transparent).unwrap())),
-        Transform3d::from_translation(Vec3::new(1.5, 0.5, 0.0)),
+        Transform::from_translation(Vec3::new(1.5, 0.5, 0.0)),
     ));
     let light = world
         .spawn((
@@ -148,12 +146,12 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
                 shadows_enabled: true,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(-2.3, 2.8, -0.9)),
+            Transform::from_translation(Vec3::new(-2.3, 2.8, -0.9)),
         ))
         .id();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(&mut world);
 
     const WIDTH: u32 = 192;
@@ -168,9 +166,9 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
         for order in 0..2 {
             let viewport = ViewportRect::new(order as u32 * WIDTH, 0, WIDTH, HEIGHT).unwrap();
             let eye = Vec3::new(3.5, 3.2, 5.0);
-            let camera_to_world = Transform3d {
+            let camera_to_world = Transform {
                 rotation: Quat::from_rotation_arc(Vec3::NEG_Z, -eye.normalize()),
-                ..Transform3d::from_translation(eye)
+                ..Transform::from_translation(eye)
             }
             .matrix();
             let mapping = Projection3d::default()
@@ -345,7 +343,7 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
             "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color * 0.5; }",
         )
         .unwrap(),
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         nara_scene::spatial::InheritedVisibility::VISIBLE,
     ));
     let viewport = ViewportRect::from_extent(target).unwrap();
@@ -641,9 +639,9 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     let sun = world
         .spawn((
             DirectionalLight::default(),
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_y(std::f32::consts::PI),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
         ))
         .id();
@@ -657,9 +655,9 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
         ))
         .id();
     crate::authored::hydrate(&mut world);
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
 
     let extent = Extent2d::new(8, 8).unwrap();
@@ -761,7 +759,7 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     expect(ground_color[0], 0.75);
     expect(ground_color[1], ground_color[0]);
     drop(ground);
-    world.get_mut::<Transform3d>(quad).unwrap().translation.y = 4.0;
+    world.get_mut::<Transform>(quad).unwrap().translation.y = 4.0;
     world.entity_mut(sun).despawn();
     spatial.run(&mut world);
     let eye = Vec3::new(0.0, 4.0, 3.0);
@@ -797,7 +795,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     world.init_resource::<Assets<ImageAsset>>();
     let camera = world.spawn(HdrSettings::linear()).id();
     let sun = world
-        .spawn((DirectionalLight::default(), GlobalTransform3d::IDENTITY))
+        .spawn((DirectionalLight::default(), GlobalTransform::IDENTITY))
         .id();
     let uv0 = [Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
     let mesh = |normal| {
@@ -820,9 +818,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
             .unwrap(),
         ))
     };
-    let quad = world
-        .spawn((mesh(Vec3::Z), GlobalTransform3d::IDENTITY))
-        .id();
+    let quad = world.spawn((mesh(Vec3::Z), GlobalTransform::IDENTITY)).id();
     let mut put_image = |id, extent, pixels: Vec<u8>| {
         let mut key = [0; 32];
         key[15] = 1;
@@ -1092,7 +1088,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     let probe = world
         .spawn((
             ReflectionProbe3d::new(blue_environment.clone(), Vec3::splat(0.3)),
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
     let probe_pixels = render(&mut world, fabric.clone()).0;
@@ -1221,7 +1217,7 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
         .spawn((
             Mesh3d::from_mesh(Arc::new(morph)),
             crate::SkinnedMesh::new(vec![Mat4::from_translation(Vec3::Y * 0.25)]).unwrap(),
-            Transform3d::from_translation(Vec3::Y),
+            Transform::from_translation(Vec3::Y),
             crate::model_scene::ModelMorphWeights(parent),
             ChildOf(parent),
         ))
@@ -1234,15 +1230,15 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
                 shadows_enabled: true,
                 ..Default::default()
             },
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_x(-0.95),
                 ..Default::default()
             },
         ))
         .id();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
 
     let extent = Extent2d::new(96, 96).unwrap();

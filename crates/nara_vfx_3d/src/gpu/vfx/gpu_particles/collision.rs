@@ -9,6 +9,8 @@ use nara_render_core::{
 };
 use nara_render_data::RenderLayers;
 
+use crate::vfx::gpu_origin::ParticleOrigin;
+
 use super::Emitter;
 
 #[derive(Clone, Copy)]
@@ -23,10 +25,7 @@ impl ParticleCamera {
         Self {
             clip: view.raster_relative_world_to_clip,
             viewport: view.viewport,
-            origin: view
-                .temporal
-                .world_position_f64(view.raster_origin())
-                .to_array(),
+            origin: view.raster_origin().as_dvec3().to_array(),
         }
     }
 }
@@ -52,10 +51,12 @@ impl Source {
 struct CameraIdentity {
     layers: RenderLayers,
     cut: Option<u64>,
+    exempt: bool,
 }
 
 struct CollisionCamera {
     identity: CameraIdentity,
+    origin: ParticleOrigin,
     source: Option<Source>,
 }
 
@@ -71,18 +72,23 @@ impl CollisionCameras {
             {
                 let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
                 if emitter.layers.intersects(layers) {
-                    self.0.entry(camera).or_insert_with(|| CollisionCamera {
-                        identity: CameraIdentity {
-                            layers,
-                            cut: entity
-                                .get::<Camera3d>()
-                                .and_then(|camera| camera.history_cut)
-                                .into_iter()
-                                .chain(entity.get::<CameraCut3d>().copied())
-                                .map(CameraCut3d::revision)
-                                .max(),
-                        },
-                        source: None,
+                    self.0.entry(camera).or_insert_with(|| {
+                        let origin = ParticleOrigin::capture(world, camera);
+                        CollisionCamera {
+                            identity: CameraIdentity {
+                                layers,
+                                cut: entity
+                                    .get::<Camera3d>()
+                                    .and_then(|camera| camera.history_cut)
+                                    .into_iter()
+                                    .chain(entity.get::<CameraCut3d>().copied())
+                                    .map(CameraCut3d::revision)
+                                    .max(),
+                                exempt: origin.exempt,
+                            },
+                            origin,
+                            source: None,
+                        }
                     });
                 }
             }
@@ -103,14 +109,27 @@ impl CollisionCameras {
         &self,
         depths: &'a CollisionDepths,
         emitter: &Emitter,
-    ) -> Option<&'a CollisionSample> {
+        global_origin: [f64; 3],
+    ) -> Option<(&'a CollisionSample, ParticleCamera)> {
         let entity = emitter.settings.collision_camera?;
         let camera = self.0.get(&entity)?;
         let sample = depths.0.get(&entity)?.committed.as_ref()?;
         (sample.identity == camera.identity
             && emitter.layers.intersects(sample.identity.layers)
             && camera.source.is_none_or(|source| source == sample.source))
-        .then_some(sample)
+        .then(|| {
+            let basis = camera.origin.basis(global_origin);
+            let origin = std::array::from_fn(|axis| {
+                sample.pose.origin[axis] + (sample.basis[axis] - basis[axis])
+            });
+            (
+                sample,
+                ParticleCamera {
+                    origin,
+                    ..sample.pose
+                },
+            )
+        })
     }
 
     pub fn capture(
@@ -162,6 +181,7 @@ impl CollisionCameras {
         frames.pending = Some(CollisionSample {
             texture,
             pose,
+            basis: camera.origin.basis(view.temporal.world_origin_offset),
             source,
             stamp: context.frame_packet().presentation_stamp(),
             identity: camera.identity,
@@ -176,7 +196,8 @@ pub(super) struct CollisionTexture {
 
 pub(super) struct CollisionSample {
     pub texture: CollisionTexture,
-    pub pose: ParticleCamera,
+    pose: ParticleCamera,
+    basis: [f64; 3],
     source: Source,
     stamp: RenderPresentationStamp,
     identity: CameraIdentity,

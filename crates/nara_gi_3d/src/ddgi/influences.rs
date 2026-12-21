@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat3, Vec3};
 use nara_ecs::{Entity, World};
-use nara_render_3d::prelude::{GlobalTransform3d, InheritedVisibility};
+use nara_render_3d::prelude::{GlobalTransform, InheritedVisibility};
 use nara_render_data::RenderLayers;
 
 use crate::{
@@ -41,7 +41,7 @@ struct Candidate {
 impl Candidate {
     fn new(
         entity: Entity,
-        transform: &GlobalTransform3d,
+        transform: &GlobalTransform,
         layers: RenderLayers,
         extents: Vec3,
         is_box: bool,
@@ -95,7 +95,7 @@ impl ExtractedInfluences {
         }
         if let Some(mut query) = world.try_query::<(
             Entity,
-            &GlobalTransform3d,
+            &GlobalTransform,
             &InheritedVisibility,
             &GiDirtyRegion3d,
         )>() {
@@ -121,7 +121,7 @@ impl ExtractedInfluences {
         }
         if let Some(mut query) = world.try_query::<(
             Entity,
-            &GlobalTransform3d,
+            &GlobalTransform,
             &InheritedVisibility,
             &GiEmissiveProxy3d,
         )>() {
@@ -234,7 +234,7 @@ impl ExtractedInfluences {
 
 #[cfg(test)]
 mod tests {
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::Transform;
 
     use super::*;
 
@@ -246,7 +246,7 @@ mod tests {
             .iter()
             .enumerate()
         {
-            let transform = Transform3d::from_translation(origin + position);
+            let transform = Transform::from_translation(origin + position);
             for source in 0..40 {
                 let layers = if index == 0 && source % 2 == 0 {
                     RenderLayers::layer(3)
@@ -254,7 +254,7 @@ mod tests {
                     RenderLayers::ALL
                 };
                 world.spawn((
-                    GlobalTransform3d::from_transform(transform),
+                    GlobalTransform::from_transform(transform),
                     GiDirtyRegion3d {
                         render_layers: layers,
                         urgency: source as f32 / 40.0,
@@ -293,8 +293,8 @@ mod tests {
                 .iter()
                 .all(|proxy| proxy.center_box[0] == 0.5)
         );
-        for mut transform in world.query::<&mut GlobalTransform3d>().iter_mut(&mut world) {
-            *transform = GlobalTransform3d::from_transform(Transform3d::from_translation(
+        for mut transform in world.query::<&mut GlobalTransform>().iter_mut(&mut world) {
+            *transform = GlobalTransform::from_transform(Transform::from_translation(
                 transform.translation() - origin,
             ));
         }

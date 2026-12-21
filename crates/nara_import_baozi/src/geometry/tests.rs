@@ -361,6 +361,120 @@ fn gltf_animation_keys_use_names_only_when_unique_in_the_document() {
 }
 
 #[test]
+fn animated_glb_cache_reimports_the_transform_binding_and_reuses_the_new_bundle() {
+    use std::{fs, path::PathBuf, time::SystemTime};
+
+    use nara_animation::PropertyAnimationClip;
+    use nara_asset::{ImporterRegistry, NpakEntryKind, cook::ImportCache};
+    use nara_reflect::{ComponentFieldPath, ComponentTypeId};
+
+    struct CacheDirectory(PathBuf);
+    impl Drop for CacheDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = std::env::var_os("AGENT_SCRATCH")
+        .map(|root| PathBuf::from(root).join("ephemeral"))
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&scratch).unwrap();
+    let directory = scratch.join(format!("nara-baozi-{}-{timestamp}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let directory = CacheDirectory(directory);
+    let cache = ImportCache::new(&directory.0).unwrap();
+
+    let source = glb(
+        br#"{
+          "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}], "nodes":[{}],
+          "buffers":[{"byteLength":32}],
+          "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":24}],
+          "accessors":[
+            {"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+            {"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"}
+          ],
+          "animations":[{"name":"Lift","samplers":[{"input":0,"output":1}],
+            "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}]
+        }"#,
+        [0.0_f32, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    );
+    let meta = meta();
+    let path = AssetSourcePath::new("assets/animated.glb").unwrap();
+    let context = ImportContext::new(&meta, "pc").with_source_path(&path);
+    let animation = context.named_subproduct("animation:name:Lift").unwrap();
+    let retired_id = ComponentTypeId::new(concat!("nara.Transform", "3d"));
+    let mut previous = ImporterRegistry::default();
+    previous
+        .register_adapter(
+            crate::IMPORTER_ID,
+            "nara.baozi.v3+baozi-0.2.2",
+            move |bytes, ctx| {
+                let bundle = crate::BaoziImporter.import(bytes, ctx)?;
+                let mut products = bundle.subproducts().to_vec();
+                let product = products
+                    .iter_mut()
+                    .find(|product| product.reference == animation)
+                    .unwrap();
+                let clip = PropertyAnimationClip::from_cooked(&product.bytes).unwrap();
+                let mut tracks = clip.tracks().to_vec();
+                tracks[0].component = retired_id.clone();
+                product.bytes =
+                    PropertyAnimationClip::new(clip.duration(), clip.mode(), tracks, Vec::new())
+                        .unwrap()
+                        .encode_cooked()
+                        .unwrap();
+                ImportedBundle::new(bundle.primary().clone(), products)
+            },
+        )
+        .unwrap();
+    assert!(
+        !cache
+            .get_or_import_bundle(&previous, &source, &context)
+            .unwrap()
+            .1
+    );
+    let (stale, hit) = cache
+        .get_or_import_bundle(&previous, &source, &context)
+        .unwrap();
+    assert!(hit);
+    let stale_clip =
+        PropertyAnimationClip::from_cooked(&stale.get(animation).unwrap().bytes).unwrap();
+    assert_eq!(
+        stale_clip.tracks()[0].component.as_str(),
+        concat!("nara.Transform", "3d")
+    );
+
+    let mut current = ImporterRegistry::default();
+    crate::register(&mut current).unwrap();
+    let (cold, hit) = cache
+        .get_or_import_bundle(&current, &source, &context)
+        .unwrap();
+    assert!(!hit);
+    let (warm, hit) = cache
+        .get_or_import_bundle(&current, &source, &context)
+        .unwrap();
+    assert!(hit);
+    assert_eq!(cold, warm);
+    for bundle in [&cold, &warm] {
+        let product = bundle.get(animation).unwrap();
+        assert_eq!(product.kind, NpakEntryKind::PropertyAnimation);
+        let clip = PropertyAnimationClip::from_cooked(&product.bytes).unwrap();
+        let [track] = clip.tracks() else {
+            panic!("expected one translation track")
+        };
+        assert_eq!(track.component.as_str(), "nara.Transform");
+        assert_eq!(track.path, ComponentFieldPath::from_fields(["translation"]));
+    }
+}
+
+#[test]
 fn gltf_without_normals_cooks_flat_faces_and_ignores_authored_tangents() {
     let mut buffer = Vec::new();
     for position in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {

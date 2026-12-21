@@ -1,15 +1,16 @@
-use nara_app::{App, CoreStage, FixedUpdateSet, PluginError};
+use nara_app::{App, CoreStage, PluginError};
 use nara_core::Vec3;
 use nara_ecs::{
     Entity, bevy_ecs,
     prelude::{Commands, IntoScheduleConfigs, Query, Res},
     resource_exists,
 };
-use nara_physics3d::{
-    MassProperties3d, Physics3dSet, PhysicsWorld3d, RigidBody3d, StepForce3d, Velocity3d,
-};
+use nara_physics3d::{MassProperties3d, PhysicsWorld3d, RigidBody3d, StepForce3d, Velocity3d};
 use nara_render_data::HydrologySample3d;
-use nara_scene::{WorldOriginOffset3d, spatial::GlobalTransform3d};
+use nara_scene::{
+    WorldOriginOffset3d,
+    spatial::{GlobalTransform, SpatialFixedSet},
+};
 
 use crate::{HydrologyField3d, WORLD_3D_SIMULATION_PLUGIN_ID, WaterFloater3d};
 
@@ -18,9 +19,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(
         CoreStage::FixedUpdate,
         apply_water_forces
-            .in_set(FixedUpdateSet::Simulate)
-            .after(crate::hydrology::update_water)
-            .before(Physics3dSet::Step)
+            .in_set(SpatialFixedSet::ApplyWaterForces)
             .run_if(resource_exists::<PhysicsWorld3d>),
     )?;
     Ok(())
@@ -31,7 +30,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 struct FloaterBody {
     entity: Entity,
     floater: &'static WaterFloater3d,
-    transform: &'static GlobalTransform3d,
+    transform: &'static GlobalTransform,
     body: &'static RigidBody3d,
     velocity: &'static Velocity3d,
     mass: Option<&'static MassProperties3d>,
@@ -135,7 +134,7 @@ mod tests {
     use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsWorld3d};
 
     use super::*;
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::Transform;
 
     #[test]
     fn fft_buoyancy_samples_the_resolved_wind_and_integrated_clock() {
@@ -230,7 +229,7 @@ mod tests {
                     shape,
                     ..Default::default()
                 },
-                Transform3d {
+                Transform {
                     translation: center,
                     rotation,
                     scale: Vec3::new(2.0, 1.0, 0.5),
@@ -239,7 +238,7 @@ mod tests {
             let [dry, wet, control] = [1.9, 2.1, 4.0].map(|x| {
                 world
                     .spawn((
-                        Transform3d::from_translation(center + rotation * Vec3::X * x),
+                        Transform::from_translation(center + rotation * Vec3::X * x),
                         RigidBody3d::Dynamic,
                         Collider3d::Cuboid {
                             half_extents: Vec3::splat(0.025),
@@ -279,7 +278,7 @@ mod tests {
                     half_extents: Vec3::new(0.6, 0.1, 0.6),
                 },
                 MassProperties3d::mass(1.0),
-                Transform3d::from_translation(start),
+                Transform::from_translation(start),
                 Velocity3d {
                     linear: drift,
                     angular: Vec3::ZERO,
@@ -377,7 +376,7 @@ mod tests {
                     half_extents: Vec3::new(0.6, 0.1, 0.6),
                 },
                 MassProperties3d::mass(1.0),
-                Transform3d::from_translation(Vec3::new(0.0, -0.2, 0.0)),
+                Transform::from_translation(Vec3::new(0.0, -0.2, 0.0)),
                 ExternalForce3d {
                     force: Vec3::new(4.0, 0.0, 0.0),
                     torque: Vec3::ZERO,
@@ -468,7 +467,7 @@ mod tests {
                     half_extents: Vec3::new(0.6, 0.1, 0.6),
                 },
                 MassProperties3d::mass(1.0),
-                Transform3d::from_translation(Vec3::new(0.0, -0.25, 0.0)),
+                Transform::from_translation(Vec3::new(0.0, -0.25, 0.0)),
                 WaterFloater3d::hull_box(Vec3::splat(0.55), -0.1),
             ))
             .id();

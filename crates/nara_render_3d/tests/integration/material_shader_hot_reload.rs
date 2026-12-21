@@ -26,7 +26,7 @@ use nara_render_core::{
     gpu::{GpuContext, RenderInput, Renderer, readback_rgba8},
 };
 use nara_render_host::write_rgba8_png;
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 // Supply source through the runtime reload API so this test also runs in a standalone
 // renderer checkout without authoring and the native project watcher features.
@@ -131,12 +131,12 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
             mesh,
             stock,
             live,
-            Transform3d::from_translation(Vec3::new(-0.5, 0.0, -3.0)),
+            Transform::from_translation(Vec3::new(-0.5, 0.0, -3.0)),
         ))
         .id();
-    register_spatial_3d(world);
+    register_spatial(world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(world);
 
     let extent = Extent2d::new(32, 32).unwrap();
@@ -351,7 +351,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     world.spawn((
         geometry,
         shared,
-        Transform3d::from_translation(Vec3::new(0.5, 0.0, -3.0)),
+        Transform::from_translation(Vec3::new(0.5, 0.0, -3.0)),
     ));
     spatial.run(world);
     let step = Duration::from_millis(25);

@@ -69,7 +69,7 @@ mod simulation {
                     .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                     .requires_plugins(&[
                         nara_asset::ASSET_PLUGIN_ID,
-                        nara_scene::spatial::SPATIAL_3D_PLUGIN_ID,
+                        nara_scene::spatial::SPATIAL_PLUGIN_ID,
                     ]);
             &DECLARATION
         }

@@ -146,7 +146,7 @@ mod gpu_tests {
             GpuContext, GpuDeviceRequirements, RenderInput, Renderer, post_process::HdrSettings,
         },
     };
-    use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
 
     use super::*;
 
@@ -346,7 +346,7 @@ mod gpu_tests {
                 quad.clone(),
                 mat.clone(),
                 lm_left,
-                GlobalTransform3d::from_transform(Transform3d::from_xyz(-1.0, 0.0, 0.0)),
+                GlobalTransform::from_transform(Transform::from_xyz(-1.0, 0.0, 0.0)),
                 InheritedVisibility::VISIBLE,
             ))
             .id();
@@ -357,7 +357,7 @@ mod gpu_tests {
             quad.clone(),
             mat.clone(),
             lm_center,
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, 0.0)),
+            GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.0, 0.0)),
             InheritedVisibility::VISIBLE,
         ));
 
@@ -365,7 +365,7 @@ mod gpu_tests {
         world.spawn((
             quad,
             mat,
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(1.0, 0.0, 0.0)),
+            GlobalTransform::from_transform(Transform::from_xyz(1.0, 0.0, 0.0)),
             InheritedVisibility::VISIBLE,
         ));
 
@@ -377,7 +377,7 @@ mod gpu_tests {
         low_probe.blend_distance = 0.0;
         world.spawn((
             low_probe,
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(1.0, 0.0, 0.0)),
+            GlobalTransform::from_transform(Transform::from_xyz(1.0, 0.0, 0.0)),
             InheritedVisibility::VISIBLE,
         ));
 
@@ -389,7 +389,7 @@ mod gpu_tests {
         high_probe.blend_distance = 0.0;
         world.spawn((
             high_probe,
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(1.0, 0.0, 0.0)),
+            GlobalTransform::from_transform(Transform::from_xyz(1.0, 0.0, 0.0)),
             InheritedVisibility::VISIBLE,
         ));
 
@@ -400,7 +400,7 @@ mod gpu_tests {
                 intensity: 0.0,
                 shadows_enabled: true,
             },
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
         ));
         let env = EnvironmentMap::try_equirectangular(2, 1, vec![[0.6, 0.6, 0.6]; 2]).unwrap();
         let camera = world

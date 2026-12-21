@@ -9,7 +9,7 @@ use nara_render_core::{
     RenderImagePacket, RenderTarget, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 use crate::{
     Camera3d, CameraEntityExclusions3d, Mesh3d, NotShadowCaster, Projection3d, ShadowConfig3d,
@@ -78,7 +78,7 @@ fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
     world.spawn((
         Mesh3d::from_mesh(mesh),
         material,
-        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::X * 50.0)),
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::X * 50.0)),
     ));
     let frame = batch_frame(&mut world);
     let mut scene = Scene::default();
@@ -272,7 +272,7 @@ fn local_atlas_sharing_compares_effective_caster_lods() {
                 range: 20.,
                 ..Default::default()
             },
-            GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::Z)),
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::Z)),
         ));
         world.insert_resource(ShadowConfig3d {
             lod_distance_scale: scale,
@@ -314,7 +314,7 @@ fn feature_only_lighting_updates_transmission_rtt_when_demand_changes() {
     )
     .unwrap();
     let packet = shadow_packet(&mut world, image, &[0.]);
-    let transform = |p| GlobalTransform3d::from_transform(Transform3d::from_translation(p));
+    let transform = |p| GlobalTransform::from_transform(Transform::from_translation(p));
     world.spawn((
         crate::SpotLight {
             shadows_enabled: true,
@@ -455,8 +455,7 @@ fn frozen_selection_keeps_material_mesh_and_camera_after_world_edits() {
     let RenderTarget::Image(image) = view.target else {
         unreachable!()
     };
-    let pose =
-        |position| GlobalTransform3d::from_transform(Transform3d::from_translation(position));
+    let pose = |position| GlobalTransform::from_transform(Transform::from_translation(position));
     let camera_pose = pose(Vec3::new(1.0, 2.0, 5.0));
     world.entity_mut(view.camera_entity).insert(camera_pose);
     // A later ECS pose edit must not replace the packet's extracted camera.

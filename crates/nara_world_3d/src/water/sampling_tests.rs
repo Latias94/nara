@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use nara_app::App;
+use nara_app::{App, VirtualTime};
 use nara_core::{Affine3A, Vec2, Vec3};
-use nara_ecs::{ChildOf, World};
+use nara_ecs::{ChildOf, Disabled, World};
 use nara_render_data::world3d::Gerstner;
 use nara_scene::{
-    WorldOriginOffset3d,
-    spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
+    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
+    spatial::{GlobalTransform, OriginExempt, SpatialPlugin, Transform},
 };
 
 use crate::gpu::Surface;
@@ -81,21 +81,21 @@ fn water_and_fft_shader_buffer_layouts_match_rust() {
 #[test]
 fn subpixel_child_edits_invalidate_foam_even_if_the_global_is_unchanged() {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    let parent = world.spawn(Transform3d::from_xyz(50_000.0, 0.0, 0.0)).id();
+    let parent = world.spawn(Transform::from_xyz(50_000.0, 0.0, 0.0)).id();
     let node = world.spawn(ChildOf(parent)).id();
     let water = world
         .spawn((
             Water3d::default(),
             ChildOf(node),
-            Transform3d::from_xyz(0.125, 0.0, 0.0),
+            Transform::from_xyz(0.125, 0.0, 0.0),
         ))
         .id();
     app.update_with_delta(Duration::ZERO).unwrap();
     let mut path = FoamPosePath::default();
     let surface = |world: &World| {
-        let world_from_local = world.get::<GlobalTransform3d>(water).unwrap().affine();
+        let world_from_local = world.get::<GlobalTransform>(water).unwrap().affine();
         Surface {
             entity: water,
             component: Water3d::default(),
@@ -107,7 +107,7 @@ fn subpixel_child_edits_invalidate_foam_even_if_the_global_is_unchanged() {
     let previous = path.capture(app.world(), &before, WorldOriginOffset3d::default());
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(water)
+        .get_mut::<Transform>(water)
         .unwrap()
         .translation
         .x += 0.0005;
@@ -116,6 +116,58 @@ fn subpixel_child_edits_invalidate_foam_even_if_the_global_is_unchanged() {
     assert_eq!(before.world_from_local, after.world_from_local);
     let current = path.capture(app.world(), &after, WorldOriginOffset3d::default());
     assert!(!previous.matches(current));
+}
+
+#[test]
+fn paused_foam_under_an_exempt_relay_matches_across_committed_and_skipped_rebases() {
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<FloatingOriginSettings3d>()
+        .rebase_threshold = 1.0;
+    let anchor = world.spawn(FloatingOrigin3d).id();
+    let relay = world.spawn((OriginExempt, Disabled)).id();
+    let water = world
+        .spawn((
+            Water3d::default(),
+            Transform::from_xyz(0.125, 0.0, -2.0),
+            ChildOf(relay),
+        ))
+        .id();
+    let mut path = FoamPosePath::default();
+    let mut capture = |world: &World| {
+        let transform = world.get::<GlobalTransform>(water).unwrap().affine();
+        let surface = Surface::new(water, Water3d::default(), transform).unwrap();
+        path.capture(world, &surface, *world.resource::<WorldOriginOffset3d>())
+    };
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let first = capture(app.world());
+    let mut previous = first;
+    for (generation, delta) in [(1, Vec3::X * 16.125), (2, Vec3::NEG_Z * 7.5)] {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(anchor)
+            .insert(Transform::from_translation(delta));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        assert_eq!(world.resource::<VirtualTime>().elapsed, Duration::ZERO);
+        assert_eq!(
+            world.resource::<WorldOriginOffset3d>().generation,
+            generation
+        );
+        let current = capture(world);
+        assert!(previous.matches(current));
+        assert!(first.matches(current));
+        previous = current;
+    }
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(relay)
+        .remove::<OriginExempt>();
+    let movable = capture(app.world());
+    assert!(!previous.matches(movable));
 }
 
 #[test]

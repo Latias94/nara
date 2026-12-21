@@ -28,7 +28,7 @@ fn cloud_shadow_shared_texture_attenuates_only_its_light_and_reaches_consumer() 
             intensity: 2.0,
             ..Default::default()
         },
-        Transform3d::default(),
+        Transform::default(),
     ));
     let moon_rotation = Quat::from_rotation_y(0.5);
     world.entity_mut(moon).insert((
@@ -37,7 +37,7 @@ fn cloud_shadow_shared_texture_attenuates_only_its_light_and_reaches_consumer() 
             intensity: 1.5,
             ..Default::default()
         },
-        Transform3d {
+        Transform {
             rotation: moon_rotation,
             ..Default::default()
         },
@@ -251,7 +251,7 @@ fn late_features_read_their_views_lighting_without_stock_meshes() {
     .collect::<Vec<_>>();
     world.spawn((
         IrradianceProbe3d::default(),
-        Transform3d::from_translation(Vec3::NEG_Z * 2.0),
+        Transform::from_translation(Vec3::NEG_Z * 2.0),
         RenderLayers::layer(0).union(RenderLayers::layer(1)),
     ));
     propagate_scene(&mut world);

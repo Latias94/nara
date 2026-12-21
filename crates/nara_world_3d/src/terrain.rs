@@ -4,7 +4,7 @@ use nara_asset::{AssetProductRef, AssetSlot, image::ImageAsset};
 use nara_core::Vec3;
 use nara_ecs::Component;
 use nara_render_data::{Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d, TerrainSettings3d};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use crate::Heightfield3dAsset;
 
@@ -32,7 +32,7 @@ fn layer_texture_slots(layer: &TerrainLayer3d) -> [Option<&AssetSlot<ImageAsset>
 
 /// A finite heightfield rendered with camera-centered, nested levels of detail.
 #[derive(Clone, Debug, PartialEq, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct Terrain3d {
     pub heightfield: Arc<Heightfield3dAsset>,
     pub settings: TerrainSettings3d,

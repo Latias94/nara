@@ -19,7 +19,7 @@ use nara_render_core::{
     view::AdditionalViews,
 };
 use nara_render_data::{Mesh3d, SkinnedMesh, StandardMaterial, StandardMaterial3d};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 use std::sync::Arc;
 
 const LABEL: &str = "3d.selection_mask";
@@ -48,7 +48,7 @@ fn selection_camera(
     let camera = world.get::<Camera3d>(entity);
     let Some(view) = view else {
         // Manually constructed overlay-only frames may have no view extraction.
-        let pose = world.get::<GlobalTransform3d>(entity)?.matrix();
+        let pose = world.get::<GlobalTransform>(entity)?.matrix();
         return Some((camera?.view_mapping(pose, target)?, target));
     };
     let mapping = view.mapping_3d()?;
@@ -408,7 +408,7 @@ impl SelectionMask3dPass {
     fn extract_meshes(&mut self, world: &World, snapshot: &mut SelectionSnapshot3d) {
         let visibility = ViewVisibility::capture(world, self.camera);
         let Some(mut query) =
-            world.try_query::<(Entity, &Mesh3d, &GlobalTransform3d, &InheritedVisibility)>()
+            world.try_query::<(Entity, &Mesh3d, &GlobalTransform, &InheritedVisibility)>()
         else {
             return;
         };

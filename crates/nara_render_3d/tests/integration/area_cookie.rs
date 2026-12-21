@@ -23,8 +23,8 @@ use nara_render_core::{
 };
 use nara_render_host::OffscreenRunner;
 use nara_scene::spatial::{
-    ChildOf, GlobalTransform3d, InheritedVisibility, Transform3d, Visibility, propagate_spatial_3d,
-    register_spatial_3d,
+    ChildOf, GlobalTransform, InheritedVisibility, Transform, Visibility, propagate_spatial,
+    register_spatial,
 };
 
 use crate::common::{ImageReadback, capture_pixels};
@@ -120,7 +120,7 @@ impl Fixture {
             .spawn((
                 mesh,
                 material(Color::WHITE, 0.0, 1.0),
-                GlobalTransform3d::IDENTITY,
+                GlobalTransform::IDENTITY,
                 InheritedVisibility::VISIBLE,
             ))
             .id();
@@ -178,8 +178,8 @@ fn image_rgba(extent: ImageExtent, pixels: &[[u8; 4]]) -> ImageAsset {
     .unwrap()
 }
 
-fn transform(translation: Vec3, rotation: Quat) -> GlobalTransform3d {
-    GlobalTransform3d::from_transform(Transform3d {
+fn transform(translation: Vec3, rotation: Quat) -> GlobalTransform {
+    GlobalTransform::from_transform(Transform {
         translation,
         rotation,
         ..Default::default()
@@ -235,7 +235,7 @@ fn visible_camera_lightmap_keeps_priority_over_idle_and_scheduled_probe_pages() 
         .spawn((
             ReflectionProbe3d::new(sky, Vec3::splat(3.0)),
             capture,
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
     let (initial, report) = fixture.render("lightmap-initial-probe");
@@ -311,7 +311,7 @@ fn inactive_and_offscreen_lights_do_not_reserve_cookie_regions() {
     }
     let light = fixture
         .world
-        .spawn((DirectionalLight::default(), GlobalTransform3d::IDENTITY))
+        .spawn((DirectionalLight::default(), GlobalTransform::IDENTITY))
         .id();
     let (white, _) = fixture.render("");
     assert!(pixel(&white, 0.0, 0.0)[0] > 100);
@@ -354,7 +354,7 @@ fn vulkan_projects_cookies_and_reuses_the_shared_lightmap_array() {
                 directional_tile_size: Vec2::splat(2.0),
                 ..LightCookie3d::from_asset(product)
             },
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
     // This cookie neighbors the checker in its shelf. Its light is outside the cluster grid.
@@ -488,7 +488,7 @@ fn minified_repeat_cookie_keeps_linear_average_across_phase_and_atlas_neighbors(
                 directional_tile_size: Vec2::splat(VIEW_HEIGHT / SIDE as f32),
                 ..LightCookie3d::from_image(image_rgba(extent, &checker))
             },
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
         ))
         .id();
     fixture.world.spawn((
@@ -551,7 +551,7 @@ fn vulkan_lean_pbr_samples_cookies_at_thirteen_texture_slots() {
             directional_tile_size: Vec2::splat(2.0),
             ..LightCookie3d::from_image(checker)
         },
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
     ));
     let (pixels, _) = fixture.render("cookie-lean");
     assert_checker(&pixels, 0, false);
@@ -569,7 +569,7 @@ fn large_area_light_illuminates_the_in_range_portion_in_the_near_field() {
             range: 1.0,
             ..Default::default()
         },
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, 0.1)),
+        GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.0, 0.1)),
     ));
     let (lit, _) = fixture.render("area-near-field");
     let center = pixel(&lit, 0.0, 0.0);
@@ -588,7 +588,7 @@ fn clearcoat_area_highlight_survives_an_out_of_range_base_lobe() {
             intensity: 3.0,
             ..Default::default()
         },
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, 1.0)),
+        GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.0, 1.0)),
     ));
     let image = AssetProductRef::from_bytes([0x45; 32]).unwrap();
     let handle = fixture
@@ -648,8 +648,8 @@ fn clearcoat_area_highlight_survives_an_out_of_range_base_lobe() {
 fn vulkan_area_light_resolves_roughness_sidedness_layers_and_visibility() {
     let mut fixture = Fixture::new(16);
     let center = Vec3::Z * 2.0;
-    let local = Transform3d::from_translation(center);
-    let parent = fixture.world.spawn(Transform3d::IDENTITY).id();
+    let local = Transform::from_translation(center);
+    let parent = fixture.world.spawn(Transform::IDENTITY).id();
     let emitter = fixture
         .world
         .spawn((
@@ -663,9 +663,9 @@ fn vulkan_area_light_resolves_roughness_sidedness_layers_and_visibility() {
             ChildOf(parent),
         ))
         .id();
-    register_spatial_3d(&mut fixture.world);
+    register_spatial(&mut fixture.world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut fixture.world);
 
     let metal = Color::rgb(0.75, 0.75, 0.75);

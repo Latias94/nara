@@ -7,7 +7,7 @@ use nara_render_core::{
     RenderFrameTarget, RenderPlugin, gpu::GpuDeviceRequirements, shader::WeslSource,
 };
 use nara_render_host::OffscreenRunner;
-use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin};
+use nara_scene::spatial::SpatialPlugin;
 
 use super::*;
 
@@ -38,7 +38,6 @@ fn custom_per_light_material_tints_csm_shadows_and_preserves_local_light() {
     app.add_plugins((
         AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         RenderPlugin::default(),
         Render3dCorePlugin,
     ))
@@ -67,7 +66,7 @@ fn custom_per_light_material_tints_csm_shadows_and_preserves_local_light() {
                 shadows_enabled: true,
                 ..Default::default()
             },
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_x(-0.375_f32.atan()),
                 ..Default::default()
             },
@@ -81,7 +80,7 @@ fn custom_per_light_material_tints_csm_shadows_and_preserves_local_light() {
                 range: 0.95,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(0.55, -0.43, -4.35)),
+            Transform::from_translation(Vec3::new(0.55, -0.43, -4.35)),
         ))
         .id();
     spawn_quad(

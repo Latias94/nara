@@ -24,6 +24,7 @@ fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
         shading: CameraShading3d::Lit,
         background: None,
         camera_position: Some(origin),
+        camera_origin_exempt: false,
         gtao: None,
         ssil: None,
         visibility: ViewVisibility::default(),
@@ -126,7 +127,7 @@ fn negative_joints_can_blend_into_positive_winding() {
     world.spawn((
         Mesh3d::from_mesh(Arc::new(mesh)),
         SkinnedMesh::new(vec![a, b]).unwrap(),
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
     let mut scene = Scene::default();

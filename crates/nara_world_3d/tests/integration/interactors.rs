@@ -7,8 +7,9 @@ use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource};
 #[cfg(feature = "render")]
 use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
 use nara_scene::{
-    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebaseSet,
-    spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d},
+    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebaseEvent,
+    WorldOriginRebasePoses3d, WorldOriginRebaseSet,
+    spatial::{GlobalTransform, SpatialPlugin, SpatialSet, Transform},
 };
 use nara_world_3d::{
     GpuWorldInteractor3d, World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
@@ -27,14 +28,14 @@ fn simulation_samples_interactors_at_their_propagated_position() {
     );
 
     let mut app = App::new();
-    app.add_plugins((World3dSimulationPlugin, AssetPlugin, Spatial3dPlugin))
+    app.add_plugins((World3dSimulationPlugin, AssetPlugin, SpatialPlugin))
         .unwrap();
     let position = Vec3::new(3.0, 5.0, -8.0);
     let entity = app
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(position),
+            Transform::from_translation(position),
             WorldInteractor3d::default(),
         ))
         .id();
@@ -49,7 +50,7 @@ fn simulation_samples_interactors_at_their_propagated_position() {
 fn sample_preview(
     time: Res<VirtualTime>,
     origin: Res<WorldOriginOffset3d>,
-    interactors: Query<(Entity, &WorldInteractor3d, &GlobalTransform3d)>,
+    interactors: Query<(Entity, &WorldInteractor3d, &GlobalTransform)>,
     mut preview: ResMut<PreviewState>,
 ) {
     preview
@@ -61,7 +62,7 @@ fn sample_preview(
 fn orthographic_view(
     camera: Entity,
     viewport: ViewportRect,
-    transform: Transform3d,
+    transform: Transform,
     viewport_height: f32,
 ) -> ExtractedView {
     let projection = nara_render_data::Projection3d::Orthographic {
@@ -93,7 +94,7 @@ fn base_influence_outranks_closer_wake_margin_candidates() {
     let view = orthographic_view(
         world.spawn_empty().id(),
         viewport,
-        Transform3d::from_xyz(42.0, 0.0, 0.0),
+        Transform::from_xyz(42.0, 0.0, 0.0),
         4.0,
     );
     let mut candidate = |x, z, half_height, falloff, identifier| {
@@ -206,7 +207,7 @@ mod native {
         let mut app = App::new();
         app.add_plugins((
             AssetPlugin,
-            Spatial3dPlugin,
+            SpatialPlugin,
             Render3dCorePlugin,
             World3dPlugin,
         ))
@@ -238,8 +239,8 @@ mod native {
         let mut views = ExtractedViews::default();
         for (panel, x) in [0.0, right_x].into_iter().enumerate() {
             let layers = RenderLayers::layer(panel as u8);
-            world.spawn((grass.clone(), Transform3d::from_xyz(x, 0.0, 0.0), layers));
-            let pose = Transform3d::from_translation(Vec3::new(x, 2.7, 7.0))
+            world.spawn((grass.clone(), Transform::from_xyz(x, 0.0, 0.0), layers));
+            let pose = Transform::from_translation(Vec3::new(x, 2.7, 7.0))
                 .try_looking_at(Vec3::new(x, 1.45, 0.0), Vec3::Y)
                 .unwrap();
             let camera = world.spawn((Camera3d::default(), pose, layers)).id();
@@ -319,7 +320,7 @@ mod native {
             ..Default::default()
         };
         let spawn_contact = |world: &mut World, x, z, layer| {
-            let mut entity = world.spawn((contact, Transform3d::from_xyz(x, 1.38, z)));
+            let mut entity = world.spawn((contact, Transform::from_xyz(x, 1.38, z)));
             if layered_contacts {
                 entity.insert(RenderLayers::layer(layer));
             }
@@ -383,14 +384,14 @@ mod native {
 #[test]
 fn preview_sampling_leaves_teleport_reset_for_world_extraction() {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, World3dSimulationPlugin))
+    app.add_plugins((AssetPlugin, SpatialPlugin, World3dSimulationPlugin))
         .unwrap();
     app.init_resource::<PreviewState>()
         .unwrap()
         .add_systems(
             CoreStage::PostUpdate,
             sample_preview
-                .after(SpatialSet::PostUpdate)
+                .after(SpatialSet::PostRebaseRefresh)
                 .before(WorldInteractorExtractSet),
         )
         .unwrap();
@@ -409,14 +410,14 @@ fn preview_sampling_leaves_teleport_reset_for_world_extraction() {
                 reset_velocity: true,
                 ..Default::default()
             },
-            Transform3d::from_scale(Vec3::new(f32::NAN, 1.0, 1.0)),
+            Transform::from_scale(Vec3::new(f32::NAN, 1.0, 1.0)),
         ))
         .id();
     let dt = Duration::from_millis(125);
     app.update_with_delta(dt).unwrap();
 
     let world = app.world_mut().unwrap();
-    world.get_mut::<Transform3d>(moving).unwrap().translation.x = 64.0;
+    world.get_mut::<Transform>(moving).unwrap().translation.x = 64.0;
     world
         .get_mut::<WorldInteractor3d>(moving)
         .unwrap()
@@ -448,7 +449,7 @@ fn preview_sampling_leaves_teleport_reset_for_world_extraction() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(moving)
+        .get_mut::<Transform>(moving)
         .unwrap()
         .translation
         .x = 65.0;
@@ -463,27 +464,27 @@ fn preview_sampling_leaves_teleport_reset_for_world_extraction() {
 #[test]
 fn interactor_velocity_preserves_real_movement_on_a_rebase_frame() {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, World3dSimulationPlugin))
+    app.add_plugins((AssetPlugin, SpatialPlugin, World3dSimulationPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
-    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(50_000.0, 0.0, 0.0)));
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(50_000.0, 0.0, 0.0)));
     let moving = world
         .spawn((
             WorldInteractor3d::default(),
-            Transform3d::from_xyz(50_001.0, 1.0, 0.0),
+            Transform::from_xyz(50_001.0, 1.0, 0.0),
         ))
         .id();
     let still = world
         .spawn((
             WorldInteractor3d::default(),
-            Transform3d::from_xyz(50_002.0, 0.0, 0.0),
+            Transform::from_xyz(50_002.0, 0.0, 0.0),
         ))
         .id();
     let dt = Duration::from_millis(125);
     app.update_with_delta(dt).unwrap();
     let world = app.world_mut().unwrap();
-    world.get_mut::<Transform3d>(moving).unwrap().translation.x += 0.5;
+    world.get_mut::<Transform>(moving).unwrap().translation.x += 0.5;
     world.resource_mut::<FloatingOriginSettings3d>().enabled = true;
     app.update_with_delta(dt).unwrap();
     let world = app.world();
@@ -512,7 +513,7 @@ fn fixed_origin_barrier_refreshes_interactor_rows_and_preserves_the_next_velocit
     struct PausedInteractor;
 
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, World3dSimulationPlugin))
+    app.add_plugins((AssetPlugin, SpatialPlugin, World3dSimulationPlugin))
         .unwrap();
     app.init_resource::<FixedSamples>()
         .unwrap()
@@ -530,32 +531,32 @@ fn fixed_origin_barrier_refreshes_interactor_rows_and_preserves_the_next_velocit
     world.register_disabling_component::<PausedInteractor>();
     let base = Vec3::new(48_000.0, 14_000.0, 0.0);
     let anchor = world
-        .spawn((FloatingOrigin3d, Transform3d::from_translation(base)))
+        .spawn((FloatingOrigin3d, Transform::from_translation(base)))
         .id();
     let actor = world
         .spawn((
             WorldInteractor3d::default(),
-            Transform3d::from_translation(base + Vec3::Y),
+            Transform::from_translation(base + Vec3::Y),
         ))
         .id();
     let paused = world
         .spawn((
             WorldInteractor3d::default(),
-            Transform3d::from_translation(base),
+            Transform::from_translation(base),
         ))
         .id();
     let dt = Duration::from_millis(125);
     app.update_with_delta(dt).unwrap();
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(actor)
+        .get_mut::<Transform>(actor)
         .unwrap()
         .translation
         .x += 0.5;
     app.update_with_delta(dt).unwrap();
 
     let world = app.world_mut().unwrap();
-    world.get_mut::<Transform3d>(actor).unwrap().translation.x += 0.25;
+    world.get_mut::<Transform>(actor).unwrap().translation.x += 0.25;
     world.get_mut::<WorldInteractor3d>(actor).unwrap().shape =
         nara_world_3d::InteractorShape3d::Sphere { radius: 3.0 };
     world.entity_mut(paused).insert(PausedInteractor);
@@ -580,7 +581,7 @@ fn fixed_origin_barrier_refreshes_interactor_rows_and_preserves_the_next_velocit
     let second_delta = Vec3::NEG_X * 2048.0;
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(anchor)
+        .get_mut::<Transform>(anchor)
         .unwrap()
         .translation = second_delta;
     app.step_fixed(dt).unwrap();
@@ -616,7 +617,7 @@ fn standalone_interactor_extract_uses_the_supplied_origin_and_preserves_velocity
     let [still, moving, teleported, overridden] = [(); 4].map(|()| world.spawn_empty().id());
     let mut preview = WorldInteractorState3d::default();
     let base = Vec3::new(48_000.0, 14_000.0, 0.0);
-    let initial = GlobalTransform3d::from_transform(Transform3d::from_translation(base));
+    let initial = GlobalTransform::from_transform(Transform::from_translation(base));
     let interactor = WorldInteractor3d::default();
     preview.extract(
         0.125,
@@ -630,7 +631,15 @@ fn standalone_interactor_extract_uses_the_supplied_origin_and_preserves_velocity
         generation: 1,
         last_delta: base,
     };
-    let moved = GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -0.25, 0.5));
+    preview.rebase(
+        &WorldOriginRebaseEvent {
+            delta: base,
+            accumulated_offset: origin.accumulated_offset,
+            generation: origin.generation,
+        },
+        &WorldOriginRebasePoses3d::default(),
+    );
+    let moved = GlobalTransform::from_transform(Transform::from_xyz(0.0, -0.25, 0.5));
     let reset = WorldInteractor3d {
         reset_velocity: true,
         ..interactor
@@ -643,7 +652,7 @@ fn standalone_interactor_extract_uses_the_supplied_origin_and_preserves_velocity
         0.125,
         origin,
         [
-            (still, &interactor, &GlobalTransform3d::IDENTITY),
+            (still, &interactor, &GlobalTransform::IDENTITY),
             (moving, &interactor, &moved),
             (teleported, &reset, &moved),
             (overridden, &explicit, &moved),

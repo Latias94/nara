@@ -4,7 +4,7 @@ use nara_asset::{AssetResolver, AssetSlot, image::ImageAsset, model::MeshAsset};
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::{CachedQuery, EntityRef, World};
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use super::{
     Billboard3d, BillboardAlignment3d, FULL_UV_RECT, MAX_VFX_INSTANCES_PER_FRAME,
@@ -17,7 +17,7 @@ pub(crate) struct VfxQueries {
     billboards: CachedQuery<(
         EntityRef<'static>,
         &'static Billboard3d,
-        &'static GlobalTransform3d,
+        &'static GlobalTransform,
     )>,
     emitters: CachedQuery<(EntityRef<'static>, &'static ParticleEmitter3d)>,
     trails: CachedQuery<(EntityRef<'static>, &'static Trail3d)>,
@@ -200,8 +200,8 @@ impl VfxScene {
                 Vec2::new(0.5 / extent.width as f32, 0.5 / extent.height as f32)
             });
             let local_frame = entity
-                .get::<GlobalTransform3d>()
-                .map(GlobalTransform3d::affine)
+                .get::<GlobalTransform>()
+                .map(GlobalTransform::affine)
                 .filter(|affine| affine.is_finite())
                 .map(|affine| {
                     let orientation = if style.mesh.is_some() {

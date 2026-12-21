@@ -78,7 +78,7 @@ impl RenderFeature3d for HydrologyObserver {
 fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
-    let pose = Transform3d::from_xyz(8.0, 19.0, 16.0)
+    let pose = Transform::from_xyz(8.0, 19.0, 16.0)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     world.spawn((
@@ -87,9 +87,8 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
             intensity: 2.4,
             shadows_enabled: false,
         },
-        GlobalTransform3d::from_transform(
-            Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.28, -1.0, -0.25), Vec3::Z)
-                .unwrap(),
+        GlobalTransform::from_transform(
+            Transform::from_looking_to(Vec3::ZERO, Vec3::new(0.28, -1.0, -0.25), Vec3::Z).unwrap(),
         ),
     ));
     world.spawn((AmbientLight {
@@ -98,7 +97,7 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
     },));
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::splat(75.0)).unwrap()),
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -0.54, 0.0)),
+        GlobalTransform::from_transform(Transform::from_xyz(0.0, -0.54, 0.0)),
         StandardMaterial::unlit(Color::rgb(0.25, 0.24, 0.14)),
         NotShadowCaster,
     ));
@@ -210,7 +209,7 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
     }
     let (_, baseline) = renderer.render(&world, camera, pose, projection);
     assert_eq!(*generation.lock().unwrap(), None);
-    world.spawn((flat_water(), GlobalTransform3d::IDENTITY));
+    world.spawn((flat_water(), GlobalTransform::IDENTITY));
     for _ in 0..5 {
         renderer.render(&world, camera, pose, projection);
     }
@@ -234,13 +233,13 @@ fn gerstner_water_with_zero_wave_amplitude_animates_caustics() {
             intensity: 3.0,
             ..Default::default()
         },
-        GlobalTransform3d::from_transform(
-            Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.1, -1.0, 0.2), Vec3::Z).unwrap(),
+        GlobalTransform::from_transform(
+            Transform::from_looking_to(Vec3::ZERO, Vec3::new(0.1, -1.0, 0.2), Vec3::Z).unwrap(),
         ),
     ));
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::splat(12.0)).unwrap()),
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -0.65, 0.0)),
+        GlobalTransform::from_transform(Transform::from_xyz(0.0, -0.65, 0.0)),
         StandardMaterial::unlit(Color::rgb(0.22, 0.19, 0.14)),
         NotShadowCaster,
     ));
@@ -249,7 +248,7 @@ fn gerstner_water_with_zero_wave_amplitude_animates_caustics() {
             refraction_strength: 0.0,
             ..flat_water()
         },
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
     ));
     world.insert_resource(WaterPhase3d::default());
     let mut renderer = Offscreen::new(128, 128).without_post_processing();
@@ -362,7 +361,7 @@ fn foliage_receives_warm_point_light_and_feature_atlas_shadow() {
         ..Default::default()
     });
     let camera = world.spawn(Camera3d::default()).id();
-    let pose = Transform3d::from_xyz(3.2, 7.5, 9.0)
+    let pose = Transform::from_xyz(3.2, 7.5, 9.0)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
     world.spawn((AmbientLight {
@@ -382,12 +381,12 @@ fn foliage_receives_warm_point_light_and_feature_atlas_shadow() {
     grass.settings.wind_strength = 0.0;
     world.spawn((
         grass,
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::splat(32.0)).unwrap()),
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         StandardMaterial::unlit(Color::rgb(0.018, 0.027, 0.016)),
         NotShadowCaster,
         NotShadowReceiver,
@@ -414,14 +413,14 @@ fn foliage_receives_warm_point_light_and_feature_atlas_shadow() {
             range: 9.0,
             shadows_enabled: false,
         },
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(-3.0, 2.6, -0.4)),
+        GlobalTransform::from_transform(Transform::from_xyz(-3.0, 2.6, -0.4)),
     ));
     let (warm, _) = renderer.render(&world, camera, pose, projection);
     assert!(
         brightest_increase(&ambient, &warm, 0) > 28,
         "point light failed to warm the grass"
     );
-    let spot = Transform3d::from_looking_to(
+    let spot = Transform::from_looking_to(
         Vec3::new(1.4, 4.5, -1.0),
         Vec3::new(0.0, -1.0, 0.24),
         Vec3::Z,
@@ -436,7 +435,7 @@ fn foliage_receives_warm_point_light_and_feature_atlas_shadow() {
             outer_angle: 0.62,
             shadows_enabled: true,
         },
-        GlobalTransform3d::from_transform(spot),
+        GlobalTransform::from_transform(spot),
     ));
     let (open, _) = renderer.render(&world, camera, pose, projection);
     enabled.store(true, Relaxed);
@@ -463,7 +462,7 @@ fn terrain_receives_local_lights_and_casts_local_shadows() {
         ..Default::default()
     });
     let camera = world.spawn(Camera3d::default()).id();
-    let pose = Transform3d::from_xyz(0.0, 12.5, 11.5)
+    let pose = Transform::from_xyz(0.0, 12.5, 11.5)
         .try_looking_at(Vec3::new(0.0, 0.5, 0.0), Vec3::Y)
         .unwrap();
     world.spawn((AmbientLight {
@@ -504,7 +503,7 @@ fn terrain_receives_local_lights_and_casts_local_shadows() {
     let terrain_entity = world
         .spawn((
             terrain.clone(),
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ))
         .id();
@@ -525,7 +524,7 @@ fn terrain_receives_local_lights_and_casts_local_shadows() {
             range: 9.0,
             shadows_enabled: false,
         },
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(-4.5, 2.2, 1.2)),
+        GlobalTransform::from_transform(Transform::from_xyz(-4.5, 2.2, 1.2)),
     ));
     let (warm, _) = renderer.render(&world, camera, pose, projection);
     assert!(
@@ -534,7 +533,7 @@ fn terrain_receives_local_lights_and_casts_local_shadows() {
     );
 
     // Cool spotlight shining from +X across x=1.2 toward the flat receiving plain on x < 0.
-    let spot_pose = Transform3d::from_looking_to(
+    let spot_pose = Transform::from_looking_to(
         Vec3::new(6.2, 2.8, 0.0),
         Vec3::new(-1.0, -0.34, 0.0).normalize(),
         Vec3::Y,
@@ -549,7 +548,7 @@ fn terrain_receives_local_lights_and_casts_local_shadows() {
             outer_angle: 0.68,
             shadows_enabled: true,
         },
-        GlobalTransform3d::from_transform(spot_pose),
+        GlobalTransform::from_transform(spot_pose),
     ));
     let (unoccluded, _) = renderer.render(&world, camera, pose, projection);
 

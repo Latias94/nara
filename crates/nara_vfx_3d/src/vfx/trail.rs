@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec3};
 use nara_ecs::Component;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use super::{LifetimeCurve, nonnegative};
 
@@ -47,7 +47,7 @@ impl Default for TrailSettings3d {
 
 /// Samples the entity's world path after transform propagation and draws it as a ribbon.
 #[derive(Debug, Default, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct Trail3d {
     pub settings: TrailSettings3d,
     points: VecDeque<TrailPoint>,
@@ -79,9 +79,9 @@ impl Trail3d {
         &self.points
     }
 
-    pub(super) fn translate_origin(&mut self, delta: Vec3) {
+    pub(super) fn rebase_positions(&mut self, position: impl Fn(Vec3) -> Vec3) {
         for point in &mut self.points {
-            point.position += delta;
+            point.position = position(point.position);
         }
     }
 

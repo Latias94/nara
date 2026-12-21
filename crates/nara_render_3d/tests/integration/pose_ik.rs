@@ -20,7 +20,7 @@ use nara_core::{Affine3A, AssetId, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{ModelScene3d, Render3dCorePlugin};
 use nara_scene::spatial::{
-    ChildOf, GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin, Transform3d,
+    ChildOf, GlobalTransform, InheritedVisibility, SpatialPlugin, Transform,
 };
 
 const STEP: Duration = Duration::from_millis(100);
@@ -30,7 +30,7 @@ fn tick(app: &mut App) {
     app.update_with_delta(STEP).unwrap();
 }
 
-fn spawn(world: &mut World, transform: Transform3d, parent: Option<Entity>) -> Entity {
+fn spawn(world: &mut World, transform: Transform, parent: Option<Entity>) -> Entity {
     let mut entity = world.spawn(transform);
     if let Some(parent) = parent {
         entity.insert(ChildOf(parent));
@@ -38,8 +38,8 @@ fn spawn(world: &mut World, transform: Transform3d, parent: Option<Entity>) -> E
     entity.id()
 }
 
-fn global(world: &World, entity: Entity) -> GlobalTransform3d {
-    *world.get::<GlobalTransform3d>(entity).unwrap()
+fn global(world: &World, entity: Entity) -> GlobalTransform {
+    *world.get::<GlobalTransform>(entity).unwrap()
 }
 
 fn position(world: &World, entity: Entity) -> Vec3 {
@@ -59,7 +59,6 @@ fn model_socket_app() -> (App, AssetProductRef, ModelAsset) {
     app.add_plugins((
         AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         Render3dCorePlugin,
         PosePostProcessPlugin,
     ))
@@ -150,7 +149,7 @@ fn wait_for_model_joint(app: &mut App, root: Entity) -> Entity {
 fn named_socket_resolves_hydrated_model_primitives_and_replaced_joints() {
     let (mut app, model_ref, model) = model_socket_app();
     let world = app.world_mut().unwrap();
-    let root = world.spawn(Transform3d::from_xyz(2.0, 0.0, 0.0)).id();
+    let root = world.spawn(Transform::from_xyz(2.0, 0.0, 0.0)).id();
     let socket = world
         .spawn(BoneSocket::new(BoneSocketTarget::Named {
             skeleton_entity: root.into(),
@@ -200,14 +199,11 @@ fn named_socket_falls_back_to_model_skin_when_the_explicit_joint_is_dead() {
     let world = app.world_mut().unwrap();
     let model = load_asset_product_sync::<ModelAsset>(world, model_ref).unwrap();
     let root = world
-        .spawn((
-            Transform3d::from_xyz(2.0, 1.0, 0.0),
-            ModelScene3d::new(model),
-        ))
+        .spawn((Transform::from_xyz(2.0, 1.0, 0.0), ModelScene3d::new(model)))
         .id();
     let joint = wait_for_model_joint(&mut app, root);
     let world = app.world_mut().unwrap();
-    let removed = spawn(world, Transform3d::IDENTITY, None);
+    let removed = spawn(world, Transform::IDENTITY, None);
     let skeleton = Arc::new(
         SkeletonAsset::new(vec![SkeletonJoint {
             name: "Grip".into(),
@@ -244,7 +240,7 @@ fn named_socket_scopes_duplicate_bone_names_to_the_requested_model_instance() {
     let handle = load_asset_product_sync::<ModelAsset>(world, model_ref).unwrap();
     let root = world
         .spawn((
-            Transform3d::from_xyz(2.0, 0.0, 0.0),
+            Transform::from_xyz(2.0, 0.0, 0.0),
             ModelScene3d::new(handle),
         ))
         .id();
@@ -254,7 +250,7 @@ fn named_socket_scopes_duplicate_bone_names_to_the_requested_model_instance() {
         .unwrap()
         .spawn((
             ChildOf(outer_joint),
-            Transform3d::from_xyz(0.0, 4.0, 0.0),
+            Transform::from_xyz(0.0, 4.0, 0.0),
             ModelScene3d::new(handle),
         ))
         .id();

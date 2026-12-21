@@ -66,6 +66,11 @@ impl MeshPipeline {
         }
     }
 
+    pub(super) fn for_view(mut self, reflected: bool) -> Self {
+        self.reflected ^= reflected;
+        self
+    }
+
     fn wireframe(self) -> Self {
         Self {
             topology: match self.topology {
@@ -94,6 +99,16 @@ impl MeshPipeline {
             ..Default::default()
         }
     }
+}
+
+pub(super) fn view_reflected(mapping: nara_core::ViewMapping3d) -> bool {
+    mapping
+        .world_to_view_normal_matrix()
+        .map_or_else(
+            || mapping.world_to_clip_matrix().determinant(),
+            |normal| normal.determinant(),
+        )
+        .is_sign_negative()
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]

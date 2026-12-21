@@ -25,7 +25,7 @@ use nara_render_core::{
 use nara_render_host::{
     OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig, write_rgba8_png,
 };
-use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 
 const EXTENT: Extent2d = Extent2d {
     width: 192,
@@ -54,7 +54,6 @@ fn fixture() -> OffscreenRunnerBuilder {
     app.add_plugins((
         AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         RenderPlugin::default(),
         nara_post_process::PostProcessPlugin,
         Render3dCorePlugin,
@@ -84,10 +83,10 @@ fn cuboid(
     size: Vec3,
     translation: Vec3,
     material: StandardMaterial,
-) -> (Mesh3d, Transform3d, StandardMaterial) {
+) -> (Mesh3d, Transform, StandardMaterial) {
     (
         Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
-        Transform3d::from_translation(translation),
+        Transform::from_translation(translation),
         material,
     )
 }
@@ -157,6 +156,154 @@ impl Pixels {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn mirrored_camera_preserves_single_sided_draws_and_publishes_its_origin_domain() {
+    use std::sync::{Arc, Mutex};
+
+    use nara_ecs::Entity;
+    use nara_render_3d::{
+        FeatureDescriptor, Outline3d, OutlineSettings3d, RenderFeature3d, RenderFeature3dAppExt,
+        RenderFeature3dPrepare, RenderFeature3dStage, SELECTION_OUTLINE_3D_PASS_ID, ViewBlackboard,
+    };
+    use nara_render_core::{ViewPipelineId, gpu::WgpuRenderError};
+    use nara_scene::spatial::{ChildOf, OriginExempt};
+
+    struct CameraDomains(Arc<Mutex<Vec<(Entity, bool)>>>);
+
+    impl RenderFeature3d for CameraDomains {
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+        }
+
+        fn prepare(
+            &mut self,
+            _: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            let view = board.attachments();
+            self.0
+                .lock()
+                .unwrap()
+                .push((view.view.camera_entity, view.camera_origin_exempt));
+            Ok(())
+        }
+    }
+
+    let mut builder = fixture();
+    let domains = Arc::new(Mutex::new(Vec::new()));
+    builder
+        .app_mut()
+        .add_render_feature_3d(ViewPipelineId::RENDER_3D, CameraDomains(domains.clone()))
+        .unwrap();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let mirrored = image(world, EXTENT);
+    let outline = OutlineSettings3d {
+        enabled: true,
+        color: Color::rgb(0.0, 1.0, 0.0),
+        width_px: 2.0,
+    };
+    let [plain_camera, mirrored_camera] = [primary, mirrored].map(|target| {
+        world
+            .spawn((
+                Camera3d {
+                    msaa: MsaaSamples::X4,
+                    ..camera(target, ORTHOGRAPHIC)
+                },
+                HdrSettings::linear(),
+                MotionVectors3d::default(),
+                outline,
+            ))
+            .id()
+    });
+    let relay = world
+        .spawn((
+            OriginExempt,
+            Transform {
+                scale: Vec3::new(-1.0, 1.0, 1.0),
+                ..Transform::IDENTITY
+            },
+        ))
+        .id();
+    world.entity_mut(mirrored_camera).insert(ChildOf(relay));
+
+    let quad = Mesh3d::from_mesh(geometry::quad(Vec2::splat(0.75)).unwrap());
+    for (position, rotation, scale, color) in [
+        (
+            Vec3::new(-1.0, 0.0, -3.0),
+            Quat::IDENTITY,
+            Vec3::ONE,
+            Color::rgb(1.0, 0.0, 0.0),
+        ),
+        (
+            Vec3::new(1.0, 0.0, -3.0),
+            Quat::IDENTITY,
+            Vec3::new(-1.0, 1.0, 1.0),
+            Color::rgb(0.0, 0.0, 1.0),
+        ),
+        (
+            Vec3::new(0.0, 1.0, -3.0),
+            Quat::from_rotation_y(std::f32::consts::PI),
+            Vec3::ONE,
+            Color::WHITE,
+        ),
+    ] {
+        world.spawn((
+            quad.clone(),
+            Transform {
+                translation: position,
+                rotation,
+                scale,
+            },
+            StandardMaterial::unlit(color),
+            Outline3d::VISIBLE,
+        ));
+    }
+
+    let mut runner = builder.start().unwrap();
+    let output = frame(&mut runner);
+    for (image, label, red_x, blue_x) in [
+        (primary, "normal-camera", 60, 132),
+        (mirrored, "mirrored-camera", 132, 60),
+    ] {
+        let target = RenderFrameTarget::Image(image);
+        assert!(
+            output
+                .report
+                .shared_outputs(target)
+                .contains(&Render3dShared::VELOCITY_LABEL)
+        );
+        assert!(
+            output
+                .report
+                .pass_ids(target)
+                .contains(&SELECTION_OUTLINE_3D_PASS_ID)
+        );
+        let pixels = Pixels::read(&runner, &output, image);
+        pixels.capture(label);
+        assert!(pixels.at(red_x, 72)[0] > 200, "{label}, ordinary model");
+        assert!(pixels.at(blue_x, 72)[2] > 200, "{label}, reflected model");
+        assert_eq!(
+            &pixels.at(96, 36)[..3],
+            &[0, 0, 0],
+            "{label}, back-facing quad"
+        );
+        assert!(
+            pixels
+                .rgba
+                .chunks_exact(4)
+                .filter(|pixel| pixel[1] > 200 && pixel[0] < 30 && pixel[2] < 30)
+                .count()
+                > 80,
+            "{label}, visible outlines"
+        );
+    }
+    let domains = domains.lock().unwrap();
+    assert!(domains.contains(&(plain_camera, false)));
+    assert!(domains.contains(&(mirrored_camera, true)));
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -183,7 +330,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
             StandardMaterial::unlit(Color::WHITE),
         ))
         .id();
-    world.get_mut::<Transform3d>(edge).unwrap().rotation = Quat::from_rotation_z(0.28);
+    world.get_mut::<Transform>(edge).unwrap().rotation = Quat::from_rotation_z(0.28);
     let mut runner = builder.start().unwrap();
 
     let mut raw_frames = Vec::new();
@@ -286,7 +433,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
     );
 
     change(&mut runner, |world| {
-        world.get_mut::<Transform3d>(edge).unwrap().translation.y = 1.1
+        world.get_mut::<Transform>(edge).unwrap().translation.y = 1.1
     });
     let moved = frame(&mut runner);
     let disocclusion = Pixels::read(&runner, &moved, primary);
@@ -294,7 +441,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
     assert!((54..90).all(|y| (48..144).all(|x| disocclusion.at(x, y)[0] == 0)));
 
     change(&mut runner, |world| {
-        world.get_mut::<Transform3d>(edge).unwrap().translation.y = -0.8;
+        world.get_mut::<Transform>(edge).unwrap().translation.y = -0.8;
         world
             .get_mut::<TaaSettings>(filtered)
             .unwrap()
@@ -397,7 +544,7 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
     );
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::splat(2.0)).unwrap()),
-        Transform3d::from_xyz(0.0, 0.0, -3.0),
+        Transform::from_xyz(0.0, 0.0, -3.0),
         StandardMaterial::matte(Color::WHITE, 0.5)
             .with_base_color_texture(TextureBinding3d {
                 texture: (product).into(),
@@ -879,7 +1026,7 @@ fn bloom_reprojects_velocity_and_discards_history_for_both_camera_resets() {
     let edge = world
         .spawn((
             Mesh3d::from_mesh(geometry::quad(Vec2::new(2.27, 0.14)).unwrap()),
-            Transform3d {
+            Transform {
                 translation: Vec3::new(0.0, 0.0, -3.0),
                 rotation: Quat::from_rotation_z(0.32),
                 ..Default::default()
@@ -902,7 +1049,7 @@ fn bloom_reprojects_velocity_and_discards_history_for_both_camera_resets() {
             world
                 .entity_mut(edge)
                 .insert(material(if step % 2 == 0 { 0.8 } else { 0.24 }));
-            world.get_mut::<Transform3d>(edge).unwrap().translation.x = step as f32 * 0.038;
+            world.get_mut::<Transform>(edge).unwrap().translation.x = step as f32 * 0.038;
         });
         let output = frame(&mut runner);
         let target = RenderFrameTarget::Image(primary);
@@ -950,7 +1097,7 @@ fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
             HdrSettings::linear(),
             camera(primary, ORTHOGRAPHIC),
             motion,
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_x(-0.28),
                 ..Default::default()
             },
@@ -965,7 +1112,7 @@ fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
         .id();
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::new(12.0, 12.0)).unwrap()),
-        Transform3d::from_translation(Vec3::new(0.0, -1.15, -5.0)),
+        Transform::from_translation(Vec3::new(0.0, -1.15, -5.0)),
         StandardMaterial::unlit(Color::rgb(0.03, 0.08, 0.17)),
     ));
     for z in [-2.0, -2.5, -3.0, -4.0, -5.0, -6.0] {
@@ -978,7 +1125,7 @@ fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
     let mut runner = builder.start().unwrap();
     frame(&mut runner);
     change(&mut runner, |world| {
-        world.get_mut::<Transform3d>(cube).unwrap().translation.x = 0.32
+        world.get_mut::<Transform>(cube).unwrap().translation.x = 0.32
     });
     let active = frame(&mut runner);
     let blurred = Pixels::read(&runner, &active, primary);
@@ -1031,7 +1178,7 @@ fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
     }
 
     change(&mut runner, |world| {
-        world.get_mut::<Transform3d>(cube).unwrap().translation.x = -0.4;
+        world.get_mut::<Transform>(cube).unwrap().translation.x = -0.4;
         *world.get_mut::<MotionBlurSettings>(camera).unwrap() = motion;
         world.get_mut::<Camera3d>(camera).unwrap().reset_history();
     });
@@ -1114,8 +1261,8 @@ fn depth_of_field_separates_near_focus_and_far_layers() {
     assert_eq!(bokeh.at(92, 72), sharp.at(92, 72), "focused face");
 }
 
-fn ssr_camera_pose() -> Transform3d {
-    Transform3d::from_translation(Vec3::new(0.0, 2.6, 1.0))
+fn ssr_camera_pose() -> Transform {
+    Transform::from_translation(Vec3::new(0.0, 2.6, 1.0))
         .try_looking_at(Vec3::new(0.0, 0.58, -4.3), Vec3::Y)
         .unwrap()
 }
@@ -1158,7 +1305,7 @@ fn ssr_behind_transparent_foreground_scales_with_transmittance() {
     });
     world.spawn((
         floor_mesh(),
-        Transform3d::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.0, -5.0)),
         glossy(),
     ));
     world.spawn(cuboid(
@@ -1186,7 +1333,7 @@ fn ssr_behind_transparent_foreground_scales_with_transmittance() {
             material(0.0),
         ))
         .id();
-    world.get_mut::<Transform3d>(foreground).unwrap().rotation = pose.rotation;
+    world.get_mut::<Transform>(foreground).unwrap().rotation = pose.rotation;
     let mut runner = builder.start().unwrap();
     let linear_red = |pixel: [u8; 4]| Color::from_srgb_u8(pixel[0], 0, 0, 255).r;
     let difference = |a: &Pixels, b: &Pixels, x, y| linear_red(a.at(x, y)) - linear_red(b.at(x, y));
@@ -1257,7 +1404,7 @@ fn ssr_reflects_hdr_emission_on_glossy_pbr_and_rejects_matte() {
         let floor = world
             .spawn((
                 floor_mesh(),
-                Transform3d::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+                Transform::from_translation(Vec3::new(0.0, 0.0, -5.0)),
                 glossy(),
             ))
             .id();
@@ -1342,11 +1489,7 @@ fn ssr_history_reprojects_glossy_hits_and_resets_without_touching_empty_tiles() 
             ))
             .id()
     });
-    world.spawn((
-        floor_mesh(),
-        Transform3d::from_xyz(0.0, 0.0, -5.0),
-        glossy(),
-    ));
+    world.spawn((floor_mesh(), Transform::from_xyz(0.0, 0.0, -5.0), glossy()));
     let emission = |brightness| {
         StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(
             brightness,
@@ -1377,7 +1520,7 @@ fn ssr_history_reprojects_glossy_hits_and_resets_without_touching_empty_tiles() 
                 .entity_mut(emitter)
                 .insert(emission(if step % 2 == 0 { 2.0 } else { 0.38 }));
             for entity in [active, fresh] {
-                world.get_mut::<Transform3d>(entity).unwrap().translation.x += 0.045;
+                world.get_mut::<Transform>(entity).unwrap().translation.x += 0.045;
             }
         });
         let output = frame(&mut runner);
@@ -1439,7 +1582,7 @@ fn ssr_uses_the_metal_tint_and_normal_map() {
     let floor = world
         .spawn((
             floor_mesh(),
-            Transform3d::from_xyz(0.0, 0.0, -5.0),
+            Transform::from_xyz(0.0, 0.0, -5.0),
             metal.clone(),
         ))
         .id();
@@ -1523,7 +1666,7 @@ fn ssr_uses_the_anisotropic_reflection_axes() {
         ssr_settings(),
     ));
     let floor = world
-        .spawn((floor_mesh(), Transform3d::from_xyz(0.0, 0.0, -5.0)))
+        .spawn((floor_mesh(), Transform::from_xyz(0.0, 0.0, -5.0)))
         .id();
     world.spawn(cuboid(
         Vec3::new(1.25, 1.45, 0.65),
@@ -1619,7 +1762,7 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
             world.spawn((
                 layer,
                 floor_mesh(),
-                Transform3d::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+                Transform::from_translation(Vec3::new(0.0, 0.0, -5.0)),
                 glossy(),
             ));
             let cube = world
@@ -1636,7 +1779,7 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
         for index in 0..12 {
             change(&mut runner, |world| {
                 for &(cube, direction, _) in &objects {
-                    world.get_mut::<Transform3d>(cube).unwrap().translation.x =
+                    world.get_mut::<Transform>(cube).unwrap().translation.x =
                         direction * (0.65 + index as f32 * 0.06);
                 }
             });
@@ -1765,7 +1908,7 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
     let mut runner = builder.start().unwrap();
     for i in 0..10 {
         change(&mut runner, |world| {
-            world.get_mut::<Transform3d>(subject).unwrap().translation.x = -0.4 + i as f32 * 0.09;
+            world.get_mut::<Transform>(subject).unwrap().translation.x = -0.4 + i as f32 * 0.09;
             if i == 6 {
                 world.despawn(pip);
             }

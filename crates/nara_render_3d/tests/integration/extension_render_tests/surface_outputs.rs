@@ -305,7 +305,7 @@ fn custom_transmission_refracts_background_with_stylized_pbr_hooks() {
             intensity: 1.0,
             ..Default::default()
         },
-        Transform3d::default(),
+        Transform::default(),
     ));
     for (x, color) in [
         (-0.5, Color::rgb(0.0, 0.8, 0.05)),
@@ -324,7 +324,7 @@ fn custom_transmission_refracts_background_with_stylized_pbr_hooks() {
         Vec3::NEG_Z * 3.0,
         StandardMaterial::default(),
     );
-    world.get_mut::<Transform3d>(glass).unwrap().rotation = Quat::from_rotation_y(0.6);
+    world.get_mut::<Transform>(glass).unwrap().rotation = Quat::from_rotation_y(0.6);
     let source = r"
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     return SurfaceOverrideOutput(vec4f(0.1, 0.85, 0.6, 1.0), input.world_normal,

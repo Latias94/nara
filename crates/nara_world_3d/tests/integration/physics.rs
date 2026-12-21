@@ -8,14 +8,14 @@ use nara_physics3d::{
     Collider3d, LockedAxes3d, Physics3dPlugin, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d,
     Velocity3d,
 };
-use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 use nara_world_3d::{Heightfield3dAsset, Terrain3d, TerrainCollider3d, World3dSimulationPlugin};
 
 fn app() -> App {
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         Physics3dPlugin,
         World3dSimulationPlugin,
     ))
@@ -36,8 +36,7 @@ fn rapier_heightfield_supports_falling_spheres_at_multiple_local_coordinates() {
         .unwrap(),
     );
     let mut app = app();
-    let transform =
-        Transform3d::from_xyz(5.0, 2.0, -3.0).with_rotation(Quat::from_rotation_y(0.37));
+    let transform = Transform::from_xyz(5.0, 2.0, -3.0).with_rotation(Quat::from_rotation_y(0.37));
     let terrain = app
         .world_mut()
         .unwrap()
@@ -89,7 +88,7 @@ fn rapier_heightfield_supports_falling_spheres_at_multiple_local_coordinates() {
                     lock_translation_z: true,
                     ..Default::default()
                 },
-                Transform3d::from_translation(origin),
+                Transform::from_translation(origin),
             ))
             .id();
         spheres.push((entity, plane));

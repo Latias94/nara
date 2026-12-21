@@ -10,9 +10,7 @@ use nara_render_3d::{
     atmospheric_sky_for_view,
 };
 use nara_render_core::RenderPlugin;
-use nara_scene::spatial::{
-    GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility, propagate_spatial_3d,
-};
+use nara_scene::spatial::{GlobalTransform, SpatialPlugin, SpatialSet, Transform, Visibility};
 
 #[test]
 fn solar_path_crosses_east_and_west_at_the_equinox() {
@@ -167,7 +165,7 @@ fn day_night_app() -> App {
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         RenderPlugin::default(),
         Render3dCorePlugin,
     ))
@@ -225,14 +223,14 @@ fn plugin_advances_and_drives_camera_and_lights_before_extraction() {
         );
         assert!(
             world
-                .get::<Transform3d>(entity)
+                .get::<Transform>(entity)
                 .unwrap()
                 .translation
                 .abs_diff_eq(direction, 1e-5)
         );
         assert!(
             world
-                .get::<GlobalTransform3d>(entity)
+                .get::<GlobalTransform>(entity)
                 .unwrap()
                 .forward()
                 .abs_diff_eq(-direction, 1e-5)
@@ -349,7 +347,7 @@ fn standalone_cycle_supplies_the_sky_and_lights_with_per_camera_overrides() {
     );
     assert!(
         world
-            .get::<GlobalTransform3d>(sun)
+            .get::<GlobalTransform>(sun)
             .unwrap()
             .forward()
             .abs_diff_eq(-sample.sun_direction, 1e-5)
@@ -463,12 +461,12 @@ fn parented_celestial_lights_use_the_current_ancestor_transform() {
     let mut app = day_night_app();
     app.add_systems(
         CoreStage::Extract,
-        (|mut parents: Query<&mut Transform3d, With<Rotating>>| {
+        (|mut parents: Query<&mut Transform, With<Rotating>>| {
             for mut parent in &mut parents {
                 parent.rotation *= Quat::from_rotation_y(0.8);
             }
         })
-        .before(propagate_spatial_3d),
+        .before(SpatialSet::ExtractPropagate),
     )
     .unwrap();
     let world = app.world_mut().unwrap();
@@ -480,13 +478,13 @@ fn parented_celestial_lights_use_the_current_ancestor_transform() {
     let ancestor = world
         .spawn((
             Rotating,
-            Transform3d::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+            Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)),
         ))
         .id();
     let parent = world
         .spawn((
             ChildOf(ancestor),
-            Transform3d::from_translation(Vec3::X).with_scale(Vec3::new(2.0, 1.0, 0.5)),
+            Transform::from_translation(Vec3::X).with_scale(Vec3::new(2.0, 1.0, 0.5)),
         ))
         .id();
     let sun = world.spawn((DayNightSunLight, ChildOf(parent))).id();
@@ -499,7 +497,7 @@ fn parented_celestial_lights_use_the_current_ancestor_transform() {
             (sun, expected.sun_direction),
             (moon, expected.moon_direction),
         ] {
-            let world_pose = app.world().get::<GlobalTransform3d>(light).unwrap();
+            let world_pose = app.world().get::<GlobalTransform>(light).unwrap();
             assert!(world_pose.translation().abs_diff_eq(direction, 1e-5));
             let forward = world_pose
                 .affine()
@@ -529,9 +527,7 @@ fn shared_lights_follow_the_first_enabled_and_visible_camera() {
         },
         cycle_at(0.0),
     ));
-    let hidden = world
-        .spawn((Transform3d::default(), Visibility::Hidden))
-        .id();
+    let hidden = world.spawn((Transform::default(), Visibility::Hidden)).id();
     world.spawn((Camera3d::default(), cycle_at(7.0), ChildOf(hidden)));
     let visible_cycle = cycle_at(12.0);
     let first_visible = world.spawn((Camera3d::default(), visible_cycle)).id();
@@ -547,7 +543,7 @@ fn shared_lights_follow_the_first_enabled_and_visible_camera() {
                 .enabled = false;
         }
         app.update_with_delta(Duration::ZERO).unwrap();
-        let pose = app.world().get::<GlobalTransform3d>(sun).unwrap();
+        let pose = app.world().get::<GlobalTransform>(sun).unwrap();
         assert!(
             pose.forward()
                 .abs_diff_eq(-expected.evaluate().sun_direction, 1e-5)
@@ -772,7 +768,7 @@ mod gpu_tests {
             } else {
                 Vec3::Y
             };
-            let pose = Transform3d::from_looking_to(eye, direction, up).unwrap();
+            let pose = Transform::from_looking_to(eye, direction, up).unwrap();
             let projection = Projection3d::Perspective {
                 fov_y,
                 near: 0.1,
@@ -1316,7 +1312,7 @@ mod gpu_tests {
             model::TextureBinding3d,
         };
         use nara_render_3d::Material3d;
-        use nara_scene::spatial::GlobalTransform3d;
+        use nara_scene::spatial::GlobalTransform;
 
         let (pass, probe) = record_sky();
         let mut render = Offscreen::with_gpu(device_without_bc(), SIDE, pass);
@@ -1400,13 +1396,13 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 }",
         )
         .unwrap();
-        let pose = Transform3d {
+        let pose = Transform {
             rotation: nara_core::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
-            ..Transform3d::from_translation(Vec3::NEG_Z * 3.0)
+            ..Transform::from_translation(Vec3::NEG_Z * 3.0)
         };
         world.spawn((
             Mesh3d::from_mesh(geometry::plane(nara_core::Vec2::splat(3.0)).unwrap()),
-            GlobalTransform3d::from_transform(pose),
+            GlobalTransform::from_transform(pose),
             StandardMaterial::from_asset(Arc::new(material)),
             shader,
         ));
@@ -1561,7 +1557,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         world.spawn((
             Mesh3d::from_mesh(geometry::sphere(1.0, 64, 32).unwrap()),
             StandardMaterial::from_asset(Arc::new(material)),
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ));
         let view = render.camera(camera, 0, Vec3::NEG_Y, Vec3::Y * 3.0, 0.85);
@@ -1598,7 +1594,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         world.spawn((
             Mesh3d::from_mesh(geometry::sphere(1.0, 64, 32).unwrap()),
             StandardMaterial::from_asset(Arc::new(material)),
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ));
         let reflection = Vec3::new(dusk.sun_direction.x, 0.055, dusk.sun_direction.z).normalize();
@@ -1672,7 +1668,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         world.spawn((
             Mesh3d::from_mesh(geometry::sphere(1.0, 32, 16).unwrap()),
             StandardMaterial::from_asset(Arc::new(material)),
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ));
         let other = RenderImagePacket::new(

@@ -6,7 +6,7 @@ use nara_render_core::{
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::{
     AmbientLight, Camera3d, Gpu3dPass, GtaoSettings, Mesh3d, MsaaSamples, Projection3d, geometry,
@@ -27,11 +27,11 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
     ));
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::new(6.0, 2.0, 0.25)).unwrap()),
-        Transform3d::from_translation(Vec3::new(0.0, 1.0, -1.125)),
+        Transform::from_translation(Vec3::new(0.0, 1.0, -1.125)),
     ));
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     let extent = Extent2d::new(232, 128).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();

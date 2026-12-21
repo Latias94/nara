@@ -8,7 +8,7 @@ use nara_render_core::{
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use crate::{
     DirectionalLight, Gpu3dPass, Material3d, Mesh3d, PointLight, Projection3d, SpotLight, geometry,
@@ -27,7 +27,7 @@ fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
     let tower = world
         .spawn((
             Mesh3d::from_mesh(geometry::cuboid(Vec3::new(2.0, 4.0, 2.0)).unwrap()),
-            Transform3d::from_translation(Vec3::new(2.0, 2.0, -2.0)),
+            Transform::from_translation(Vec3::new(2.0, 2.0, -2.0)),
         ))
         .id();
     world.spawn((
@@ -35,7 +35,7 @@ fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
             intensity: 0.15,
             ..Default::default()
         },
-        Transform3d {
+        Transform {
             rotation: Quat::from_rotation_x(-1.0),
             ..Default::default()
         },
@@ -76,9 +76,9 @@ fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
             },
         });
     }
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
         None,
@@ -123,7 +123,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             let x = (index % 24) as f32 * 1.25 - 14.0;
             let z = (index / 24) as f32 * 1.4 - 13.0;
             let height = 0.75 + (index % 7) as f32 * 0.45;
-            let transform = Transform3d {
+            let transform = Transform {
                 translation: Vec3::new(x, height, z),
                 rotation: Quat::from_rotation_x(-1.4),
                 ..Default::default()

@@ -11,6 +11,7 @@ use nara_ecs::{
 };
 use nara_render_core::runtime_integration::RenderExtractSet;
 use nara_render_data::model_scene::Render3dPrepStats;
+use nara_scene::spatial::SpatialExtractSet;
 
 pub use nara_render_data::{LodGroup3d, LodLevel3d, LodSettings3d, ShadowLodPolicy};
 
@@ -56,7 +57,9 @@ pub fn install(app: &mut App) -> Result<(), PluginError> {
         })?;
     app.add_systems(
         CoreStage::Extract,
-        hydrate_lod_products.before(RenderExtractSet::Views),
+        hydrate_lod_products
+            .before(SpatialExtractSet::PrepareCamera)
+            .before(RenderExtractSet::Views),
     )?;
     Ok(())
 }

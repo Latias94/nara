@@ -37,7 +37,7 @@ fn check_mask_coverage(tier: MaterialLayoutTier) {
             shadows_enabled: true,
             ..Default::default()
         },
-        Transform3d {
+        Transform {
             rotation: Quat::from_rotation_x(-0.375_f32.atan()),
             ..Default::default()
         },
@@ -95,7 +95,7 @@ fn check_mask_coverage(tier: MaterialLayoutTier) {
         world
             .spawn((
                 mesh.clone(),
-                Transform3d::from_translation(original_center + Vec3::X * offset),
+                Transform::from_translation(original_center + Vec3::X * offset),
                 unlit(Color::rgb(0.0, 1.0, 0.0), AlphaMode::Mask { cutoff: 0.875 }),
                 MaterialInstanceData3d(Vec4::new(displacement, 2.0, 0.0, 0.0)),
                 Outline3d::VISIBLE,
@@ -310,7 +310,7 @@ fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
             shadows_enabled: true,
             ..Default::default()
         },
-        Transform3d::from_translation(Vec3::new(0.0, 0.7, -1.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.7, -1.0)),
     ));
     let receiver = spawn_quad(
         &mut world,
@@ -341,7 +341,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let caster = world
         .spawn((
             quad(Vec2::splat(0.20)),
-            Transform3d::from_translation(center),
+            Transform::from_translation(center),
             unlit(Color::rgb(0.0, 1.0, 0.0), AlphaMode::Opaque),
             MaterialInstanceData3d(offset.extend(0.0)),
             shader,
@@ -359,7 +359,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     world
         .entity_mut(caster)
         .remove::<MaterialInstanceData3d>()
-        .insert(Transform3d::from_translation(center + offset));
+        .insert(Transform::from_translation(center + offset));
     propagate_scene(&mut world);
     let translated = render(&world);
     world.entity_mut(caster).insert(NotShadowCaster);

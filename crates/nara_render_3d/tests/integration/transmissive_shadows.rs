@@ -23,7 +23,7 @@ use nara_render_core::{
     gpu::{GpuContext, GpuDeviceRequirements, RenderInput, Renderer},
 };
 use nara_render_host::{OffscreenRunner, write_rgba8_png};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
 
 use crate::common::ImageReadback;
 
@@ -270,10 +270,10 @@ fn camera_mapping(viewport: ViewportRect, yaw: f32) -> nara_render_core::ViewMap
     .into()
 }
 
-fn global(translation: Vec3, rotation: Quat) -> GlobalTransform3d {
-    GlobalTransform3d::from_transform(Transform3d {
+fn global(translation: Vec3, rotation: Quat) -> GlobalTransform {
+    GlobalTransform::from_transform(Transform {
         rotation,
-        ..Transform3d::from_translation(translation)
+        ..Transform::from_translation(translation)
     })
 }
 

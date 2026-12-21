@@ -136,7 +136,7 @@ pub const CLOUD_LIGHT_MASK: nara_render_core::gpu::GraphResourceKey =
 
 #[cfg(feature = "render")]
 use nara_render_core::gpu::RenderPassRegistry;
-use nara_scene::spatial::SPATIAL_3D_PLUGIN_ID;
+use nara_scene::spatial::SPATIAL_PLUGIN_ID;
 
 pub const WORLD_3D_SIMULATION_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d.simulation");
 #[cfg(feature = "render")]
@@ -151,7 +151,7 @@ impl Plugin for World3dSimulationPlugin {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(WORLD_3D_SIMULATION_PLUGIN_ID, PluginCategory::Runtime)
                 .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
-                .requires_plugins(&[ASSET_PLUGIN_ID, SPATIAL_3D_PLUGIN_ID]);
+                .requires_plugins(&[ASSET_PLUGIN_ID, SPATIAL_PLUGIN_ID]);
         &DECLARATION
     }
 

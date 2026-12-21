@@ -34,7 +34,7 @@ use nara_render_core::{
 use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig, write_rgba8_png};
 use nara_scene::{
     FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
-    spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d},
+    spatial::{ChildOf, OriginExempt, SpatialPlugin, Transform},
 };
 
 const EXTENT: Extent2d = Extent2d {
@@ -88,13 +88,22 @@ fn capture(name: &str, rgba: &[u8]) {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
+    check_dynamic_probe_rebases(false);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn origin_exempt_dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
+    check_dynamic_probe_rebases(true);
+}
+
+fn check_dynamic_probe_rebases(origin_exempt: bool) {
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
     assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         RenderPlugin::default(),
         Render3dCorePlugin,
     ))
@@ -104,15 +113,29 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
     let primary = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
-    let base = Vec3::X * 4096.0;
+    let anchor_position = Vec3::X * 4096.0;
+    let base = if origin_exempt {
+        Vec3::ZERO
+    } else {
+        anchor_position
+    };
+    let mut scene = world.spawn_empty();
+    if origin_exempt {
+        scene.insert(OriginExempt);
+    }
+    let scene_root = scene.id();
     let anchor = world
-        .spawn((FloatingOrigin3d, Transform3d::from_translation(base)))
+        .spawn((
+            FloatingOrigin3d,
+            Transform::from_translation(anchor_position),
+        ))
         .id();
     let secondary =
         RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap();
     world.resource_mut::<RenderImageTargets>().insert(secondary);
     for image in [primary, secondary] {
         world.spawn((
+            ChildOf(scene_root),
             HdrSettings::linear(),
             Camera3d {
                 target: RenderTarget::Image(image.image()),
@@ -124,35 +147,39 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
                 clear_color: Some(Color::rgba(0.015, 0.025, 0.045, 1.0)),
                 ..Default::default()
             },
-            Transform3d::from_translation(base + Vec3::Z * 5.0),
+            Transform::from_translation(base + Vec3::Z * 5.0),
         ));
     }
     let chrome = StandardMaterial::metal(Color::WHITE, 0.055);
     world.spawn((
+        ChildOf(scene_root),
         Mesh3d::from_mesh(geometry::quad(Vec2::new(3.8, 0.75)).unwrap()),
-        Transform3d::from_translation(base),
+        Transform::from_translation(base),
         chrome.clone(),
     ));
     // The sphere center projects to (80.5, 25.5). Two pixels below it, the
     // front normal reflects toward the same emitter as the flat receiver.
     world.spawn((
+        ChildOf(scene_root),
         Mesh3d::from_mesh(geometry::icosphere(0.55, 3).unwrap()),
-        Transform3d::from_translation(base + Vec3::new(65.0 / 48.0, 0.9375, 0.35)),
+        Transform::from_translation(base + Vec3::new(65.0 / 48.0, 0.9375, 0.35)),
         chrome,
     ));
     let mesh = geometry::cuboid(Vec3::new(0.7, 1.0, 0.35)).unwrap();
     let emitter = world
         .spawn((
+            ChildOf(scene_root),
             Mesh3d::from_mesh(mesh.clone()),
-            Transform3d::from_translation(base + Vec3::new(0.95, 0.0, 3.0)),
+            Transform::from_translation(base + Vec3::new(0.95, 0.0, 3.0)),
             CAPTURE_LAYER,
             emissive(Vec3::X),
         ))
         .id();
     // This occluder matches the reflected direction but belongs to a different layer.
     world.spawn((
+        ChildOf(scene_root),
         Mesh3d::from_mesh(mesh),
-        Transform3d::from_translation(base + Vec3::new(0.55, 0.0, 2.0)),
+        Transform::from_translation(base + Vec3::new(0.55, 0.0, 2.0)),
         RenderLayers::layer(6),
         emissive(Vec3::Y),
     ));
@@ -164,9 +191,10 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
     let (dynamic, capture_settings) = ReflectionProbe3d::dynamic(Vec3::splat(3.0), settings);
     let probe = world
         .spawn((
+            ChildOf(scene_root),
             dynamic,
             capture_settings,
-            Transform3d::from_translation(base + Vec3::Z * 0.75),
+            Transform::from_translation(base + Vec3::Z * 0.75),
             CAPTURE_LAYER.with(0),
             Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.8)).unwrap()),
             emissive(Vec3::Y).double_sided(true),
@@ -229,11 +257,13 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
             outside[..3].iter().all(|&channel| channel <= 3),
             "frame {frame}: {outside:?}"
         );
-        match frame {
-            5 => capture("probe-frame-5", &primary_pixels),
-            6 => capture("probe-frame-6", &primary_pixels),
-            12 => capture("probe-frame-12", &primary_pixels),
-            _ => {}
+        if [5, 6, 12].contains(&frame) {
+            let name = if origin_exempt {
+                "exempt-probe"
+            } else {
+                "probe"
+            };
+            capture(&format!("{name}-frame-{frame}"), &primary_pixels);
         }
         if frame >= 7 {
             let work = output.report.work;
@@ -249,7 +279,7 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
     change(&mut runner, |world| {
         world.get_mut::<ReflectionCapture3d>(probe).unwrap().mode = ReflectionCaptureMode::OnDemand;
         *world.get_mut::<StandardMaterial>(emitter).unwrap() = emissive(Vec3::Y);
-        world.get_mut::<Transform3d>(anchor).unwrap().translation = -base;
+        world.get_mut::<Transform>(anchor).unwrap().translation = -anchor_position;
     });
     let idle = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
     assert!(
@@ -319,7 +349,6 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
     app.add_plugins((
         AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         RenderPlugin::default(),
         Render3dCorePlugin,
     ))
@@ -350,7 +379,7 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
                 clear_color: Some(Color::BLACK),
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(if index == 1 { 20.0 } else { 0.0 }, 0.0, 5.0)),
+            Transform::from_translation(Vec3::new(if index == 1 { 20.0 } else { 0.0 }, 0.0, 5.0)),
         ));
         if index == 1 {
             camera.insert(cube(Vec3::Y));
@@ -361,13 +390,13 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
     for x in [0.0, 20.0] {
         world.spawn((
             Mesh3d::from_mesh(geometry::quad(Vec2::new(3.8, 1.0)).unwrap()),
-            Transform3d::from_translation(Vec3::X * x),
+            Transform::from_translation(Vec3::X * x),
             StandardMaterial::metal(Color::WHITE, 0.045),
         ));
     }
     world.spawn((
         ReflectionProbe3d::new(cube(Vec3::Z), Vec3::splat(3.0)),
-        Transform3d::from_translation(Vec3::new(20.0, 0.0, 0.75)),
+        Transform::from_translation(Vec3::new(20.0, 0.0, 0.75)),
     ));
     let mut settings =
         ReflectionCapture3d::new(ReflectionCaptureMode::RealtimeAmortized { faces_per_frame: 1 });
@@ -378,13 +407,13 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
         .spawn((
             ReflectionProbe3d::new(cube(Vec3::ZERO), Vec3::splat(3.0)),
             settings,
-            Transform3d::from_translation(Vec3::Z * 0.75),
+            Transform::from_translation(Vec3::Z * 0.75),
         ))
         .id();
     let emitter = world
         .spawn((
             Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.38, 1.0, 0.25)).unwrap()),
-            Transform3d::from_translation(Vec3::new(0.95, 0.0, 3.0)),
+            Transform::from_translation(Vec3::new(0.95, 0.0, 3.0)),
             CAPTURE_LAYER,
             emissive(Vec3::X),
         ))
@@ -393,7 +422,7 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
     for frame in 1..=12 {
         change(&mut runner, |world| {
             // Hold the 6-face cycle at the first origin, yet the box continues to move.
-            world.get_mut::<Transform3d>(probe).unwrap().translation.x = (frame - 1) as f32 * 0.045;
+            world.get_mut::<Transform>(probe).unwrap().translation.x = (frame - 1) as f32 * 0.045;
             if frame == 7 {
                 *world.get_mut::<StandardMaterial>(emitter).unwrap() = emissive(Vec3::Z);
             }
@@ -435,7 +464,6 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
     app.add_plugins((
         AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         RenderPlugin::default(),
         Render3dCorePlugin,
     ))
@@ -456,13 +484,13 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
             clear_color: Some(Color::BLACK),
             ..Default::default()
         },
-        Transform3d::from_translation(Vec3::Z * 5.0),
+        Transform::from_translation(Vec3::Z * 5.0),
     ));
     let mirror = Mesh3d::from_mesh(geometry::quad(Vec2::splat(3.8)).unwrap());
     world.spawn((
         mirror,
         StandardMaterial::metal(Color::WHITE, 0.045),
-        Transform3d::default(),
+        Transform::default(),
     ));
     let sky = EnvironmentMap::try_cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
     let mut probe = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
@@ -472,7 +500,7 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
     world.spawn((
         ReflectionProbe3d::new(sky, Vec3::splat(4.0)),
         probe,
-        Transform3d::from_translation(Vec3::Z * 0.75),
+        Transform::from_translation(Vec3::Z * 0.75),
     ));
 
     let mesh: nara_asset::Handle<MeshAsset> = allocate_anonymous_handle().unwrap();
@@ -492,7 +520,7 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
         },
         CAPTURE_LAYER,
         NotShadowCaster,
-        Transform3d::from_translation(Vec3::new(0.0, 0.0, 3.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.0, 3.0)),
     ));
     let instances = MultiMesh3dInstances::new(
         (0..256)
@@ -506,7 +534,7 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
     world.spawn((
         MultiMesh3d::new(mesh, instances),
         CAPTURE_LAYER,
-        Transform3d::from_translation(Vec3::new(1.2, 0.0, 3.0)),
+        Transform::from_translation(Vec3::new(1.2, 0.0, 3.0)),
         emissive(Vec3::Y),
     ));
 
@@ -571,7 +599,6 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
     app.add_plugins((
         AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         RenderPlugin::default(),
         Render3dCorePlugin,
     ))
@@ -597,13 +624,13 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
             clear_color: Some(Color::BLACK),
             ..Default::default()
         },
-        Transform3d::from_translation(Vec3::Z * 5.0),
+        Transform::from_translation(Vec3::Z * 5.0),
     ));
     let quad = |size| Mesh3d::from_mesh(geometry::quad(size).unwrap());
     world.spawn((
         quad(Vec2::splat(3.8)),
         StandardMaterial::metal(Color::WHITE, 0.045),
-        Transform3d::default(),
+        Transform::default(),
     ));
     let origin = Vec3::Z * 0.75;
     let sky = EnvironmentMap::try_cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
@@ -615,7 +642,7 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
     world.spawn((
         ReflectionProbe3d::new(sky, Vec3::splat(8.0)),
         probe,
-        Transform3d::from_translation(origin),
+        Transform::from_translation(origin),
     ));
 
     let material = |descriptor| {
@@ -629,7 +656,7 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
         world.spawn((
             quad(Vec2::new(8.0, 4.0)),
             CAPTURE_LAYER,
-            Transform3d::from_translation(origin + position),
+            Transform::from_translation(origin + position),
             material(Material3dDescriptor {
                 shading_model: ShadingModel3d::Unlit,
                 base_color: center_color,
@@ -657,7 +684,7 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
     world.spawn((
         quad(Vec2::ONE),
         CAPTURE_LAYER,
-        Transform3d::from_translation(Vec3::Z * 20.0),
+        Transform::from_translation(Vec3::Z * 20.0),
         material(Material3dDescriptor {
             base_color_texture: Some(TextureBinding3d {
                 texture: (product).into(),

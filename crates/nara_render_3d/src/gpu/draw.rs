@@ -15,11 +15,41 @@ use super::{
     shadows,
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct MeshDrawContext<'a> {
+    pub(super) scene: &'a Scene,
+    pub(super) pool: Option<&'a MeshPool>,
+    pub(super) frame: u64,
+    pub(super) wireframe: bool,
+    pub(super) cloud: bool,
+    pub(super) view_reflected: bool,
+}
+
+impl<'a> MeshDrawContext<'a> {
+    pub(super) fn new(scene: &'a Scene, pool: Option<&'a MeshPool>, frame: u64) -> Self {
+        Self {
+            scene,
+            pool,
+            frame,
+            wireframe: false,
+            cloud: false,
+            view_reflected: false,
+        }
+    }
+}
+
 impl DeviceData {
     pub(super) fn command(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        (scene, pool, frame, wireframe, cloud): (&Scene, Option<&MeshPool>, u64, bool, bool),
+        MeshDrawContext {
+            scene,
+            pool,
+            frame,
+            wireframe,
+            cloud,
+            view_reflected,
+        }: MeshDrawContext<'_>,
         index: usize,
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
@@ -34,7 +64,7 @@ impl DeviceData {
         };
         let key = MeshPipeline {
             indirect,
-            ..MeshPipeline::for_draw(draw, alpha)
+            ..MeshPipeline::for_draw(draw, alpha).for_view(view_reflected)
         };
         let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
         let layer = DrawLayer::new(key.alpha, draw.route.scene_color, wireframe);

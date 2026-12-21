@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use nara_ecs::{Component, Entity};
 use nara_render_data::{FoliageField3dSource, FoliageSettings3d, RenderQualityTier};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use crate::Heightfield3dAsset;
 
@@ -88,7 +88,7 @@ fn effective_spacing(settings: &FoliageSettings3d, distance: f32, limits: Foliag
 /// the entity's optional [`nara_render_data::RenderLayers`]. A linked or colocated [`crate::Terrain3d`]
 /// supplies the rendered surface in views that draw it. This field still supplies the splat mask.
 #[derive(Clone, Debug, PartialEq, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct FoliageField3d {
     pub heightfield: Arc<Heightfield3dAsset>,
     /// A separate terrain entity. A visible, valid terrain also supplies the field's transform.

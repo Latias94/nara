@@ -4,7 +4,7 @@ use nara_render_core::{
     ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, ViewMapping3d, ViewportRect,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use nara_window::{Window, WindowResolution};
 
 use crate::camera::Projection3d;
@@ -111,7 +111,7 @@ fn prepare(frame: &mut LodFrame, world: &World, group: Entity, views: &LodViews)
         views,
         entity,
         entity.get_ref().unwrap(),
-        &GlobalTransform3d::IDENTITY,
+        &GlobalTransform::IDENTITY,
         RenderLayers::DEFAULT,
     );
 }
@@ -299,8 +299,8 @@ fn combined_orthographic_matrix_uses_the_camera_pose_not_the_near_plane() {
     let entity = group(&mut world, [mesh; 2]);
     let eye = Vec3::Z * 6.0;
     let camera = world
-        .spawn(GlobalTransform3d::from_transform(
-            Transform3d::from_translation(eye),
+        .spawn(GlobalTransform::from_transform(
+            Transform::from_translation(eye),
         ))
         .id();
     let primary = window(WindowId::PRIMARY);
@@ -370,19 +370,11 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
         geometry::quad,
         model_scene::{ModelScene3dPlugin, Render3dPrepStats},
     };
-    use nara_scene::{
-        components::ModelScene3dSource,
-        spatial::{Spatial3dPlugin, SpatialPlugin},
-    };
+    use nara_scene::{components::ModelScene3dSource, spatial::SpatialPlugin};
     use std::time::Duration;
     let mut app = App::new();
-    app.add_plugins((
-        AssetPlugin,
-        SpatialPlugin,
-        Spatial3dPlugin,
-        ModelScene3dPlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin, ModelScene3dPlugin))
+        .unwrap();
     crate::lod::install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
     let source = "0193f601-2100-7000-8000-000000000017".parse().unwrap();

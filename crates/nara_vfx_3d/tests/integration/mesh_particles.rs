@@ -27,12 +27,15 @@ use nara_render_core::{
 use nara_render_data::{RenderLayers, geometry::MeshBuilder3d};
 use nara_render_host::write_rgba8_png;
 use nara_scene::{
-    EnvironmentFrame3d, EnvironmentHistory3d, WorldWind3d,
-    spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d},
+    EnvironmentFrame3d, EnvironmentHistory3d, WorldOriginOffset3d, WorldWind3d,
+    spatial::{
+        ChildOf, FloatingOrigin3d, FloatingOriginSettings3d, OriginExempt, SpatialPlugin, Transform,
+    },
 };
 use nara_vfx_3d::{
-    GpuParticleAtlas3d, GpuParticleEmitter3d, GpuParticleMesh3d, GpuParticleRenderer3d,
-    GpuParticleSpawnShape3d, GpuParticleWorldInteraction3d, Vfx3dSimulationPlugin,
+    GpuParticleAtlas3d, GpuParticleEmitter3d, GpuParticleMesh3d, GpuParticlePlayback,
+    GpuParticleRenderer3d, GpuParticleSpawnShape3d, GpuParticleWorldInteraction3d,
+    Vfx3dSimulationPlugin,
 };
 
 use crate::common::{pass_with_vfx, read_image};
@@ -125,6 +128,39 @@ impl RenderFeature3d for Field {
 
 struct FieldMetadata(Field, RenderLayers);
 
+#[derive(Default)]
+struct RebasedTerrainMetadata([f64; 3]);
+
+impl RenderFeature3d for RebasedTerrainMetadata {
+    fn descriptor(&self) -> FeatureDescriptor {
+        FeatureDescriptor {
+            flags: FeatureFlags::COMPUTE_ONLY,
+            ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+        }
+    }
+
+    fn extract(&mut self, world: &nara_ecs::World, _: &[&nara_render_core::RenderFramePacket]) {
+        self.0 = world.resource::<WorldOriginOffset3d>().accumulated_offset;
+    }
+
+    fn publish_view_metadata(&self, _: &ExtractedView, metadata: &mut ViewMetadata) {
+        let bounds = WorldFieldBounds3d {
+            min_xz: [-0.5 + self.0[0], -0.5 + self.0[2]],
+            extent_xz: [1.0, 1.0],
+            height_origin_y: self.0[1],
+        };
+        metadata.insert(WorldTerrainHeightFieldMetadata {
+            bounds,
+            render_layers: RenderLayers::ALL,
+        });
+        metadata.insert(WorldAccumulationFieldMetadata {
+            cascades: [bounds; 3],
+            cascade_count: 1,
+            render_layers: RenderLayers::ALL,
+        });
+    }
+}
+
 impl RenderFeature3d for FieldMetadata {
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
@@ -196,13 +232,8 @@ impl Probe {
             adapter.name, adapter.backend
         );
         let mut app = App::new();
-        app.add_plugins((
-            AssetPlugin,
-            SpatialPlugin,
-            Spatial3dPlugin,
-            Vfx3dSimulationPlugin,
-        ))
-        .unwrap();
+        app.add_plugins((AssetPlugin, SpatialPlugin, Vfx3dSimulationPlugin))
+            .unwrap();
         let wind = wind.map(|wind| {
             EnvironmentHistory3d::new(EnvironmentFrame3d {
                 wind,
@@ -229,7 +260,7 @@ impl Probe {
                 intensity: 1.1,
                 ..Default::default()
             },
-            Transform3d::from_rotation(Quat::from_rotation_x(-1.0) * Quat::from_rotation_y(-0.45)),
+            Transform::from_rotation(Quat::from_rotation_x(-1.0) * Quat::from_rotation_y(-0.45)),
         ));
         let handle = allocate_anonymous_handle::<MeshAsset>().unwrap();
         world
@@ -270,7 +301,7 @@ impl Probe {
             .spawn((
                 settings,
                 self.leaf.clone(),
-                Transform3d::from_translation(origin),
+                Transform::from_translation(origin),
             ))
             .id()
     }
@@ -319,6 +350,12 @@ impl Probe {
             order: 0,
             load: ViewLoadOp::Clear(Color::rgb(0.026, 0.047, 0.054)),
         });
+        views.set_world_origin_offset(
+            self.app
+                .world()
+                .resource::<WorldOriginOffset3d>()
+                .accumulated_offset,
+        );
         let packet = build_image_render_frame_packet(self.generation, frame, &views, self.image)
             .unwrap()
             .unwrap();
@@ -462,6 +499,115 @@ fn save(name: &str, pixels: &[[u8; 4]]) {
     if let Some(directory) = std::env::var_os("NARA_PARTICLE_ARTIFACT_DIR") {
         let path = PathBuf::from(directory).join(name);
         write_rgba8_png(path, WIDTH, HEIGHT, bytemuck::cast_slice(pixels)).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn exempt_particles_sample_current_world_fields_with_a_retained_collision_camera() {
+    for camera_exempt in [false, true] {
+        let mut probe = Probe::new(MsaaSamples::Off, &[], None);
+        let mut pass = pass_with_vfx();
+        pass.register_feature(Field::Terrain);
+        pass.register_feature(Field::Accumulation);
+        pass.register_feature(RebasedTerrainMetadata::default());
+        probe
+            .renderer
+            .passes_mut()
+            .remove_view_pass(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap();
+        probe
+            .renderer
+            .passes_mut()
+            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
+            .unwrap();
+        let emitter = probe.emitter(
+            Vec3::new(0.25, 0.2, 0.0),
+            GpuParticleEmitter3d {
+                max_particles: 8,
+                initial_burst: 1,
+                spawn_rate: 0.0,
+                lifetime_range: Vec2::splat(60.0),
+                initial_velocity: Vec3::ZERO,
+                velocity_spread: Vec3::ZERO,
+                gravity: Vec3::ZERO,
+                drag: 0.0,
+                start_size: 0.4,
+                end_size: 0.4,
+                start_color: Color::rgb(0.0, 1.0, 0.0),
+                end_color: Color::rgb(0.0, 1.0, 0.0),
+                collision_camera: Some(probe.camera),
+                soft_depth: 0.0,
+                world_interaction: GpuParticleWorldInteraction3d {
+                    collide_terrain_field: true,
+                    settle_lifetime_seconds: 60.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let world = probe.app.world_mut().unwrap();
+        let relay = world.spawn(OriginExempt).id();
+        world.entity_mut(emitter).insert(ChildOf(relay));
+        if camera_exempt {
+            world.entity_mut(probe.camera).insert(ChildOf(relay));
+        }
+        world
+            .resource_mut::<FloatingOriginSettings3d>()
+            .rebase_threshold = 0.0625;
+        let anchor = world.spawn(FloatingOrigin3d).id();
+        for frame in 0..=7 {
+            if matches!(frame, 2 | 3 | 4) {
+                let world = probe.app.world_mut().unwrap();
+                world
+                    .get_mut::<GpuParticlePlayback>(emitter)
+                    .unwrap()
+                    .pause();
+                world.get_mut::<Transform>(anchor).unwrap().translation =
+                    Vec3::new(0.375, 2.0, 0.25);
+            }
+            if frame == 5 {
+                let world = probe.app.world_mut().unwrap();
+                world.get_mut::<Transform>(emitter).unwrap().translation =
+                    Vec3::new(-0.25, -0.1, 0.0);
+                let mut playback = world.get_mut::<GpuParticlePlayback>(emitter).unwrap();
+                playback.play();
+                playback.burst(1);
+            }
+            let (output, _) = probe.render(frame, 0.0);
+            if frame >= 1 {
+                let pixels = read_image(&probe.gpu, &output);
+                let positions = if frame >= 6 {
+                    vec![Vec3::new(0.25, 0.542, 0.0), Vec3::new(-0.25, 0.002, 0.0)]
+                } else {
+                    vec![Vec3::new(0.25, 0.542, 0.0)]
+                };
+                for position in positions {
+                    let screen = pixel(position, 0.0);
+                    let [red, green, blue, _] =
+                        pixels[(screen.y as u32 * WIDTH + screen.x as u32) as usize];
+                    assert!(
+                        green > 200 && red < 20 && blue < 20,
+                        "camera exempt={camera_exempt}, frame {frame}, {position:?}: {red},{green},{blue}"
+                    );
+                }
+                if frame == 7 {
+                    save(
+                        &format!("exempt-particle-fields-{camera_exempt}.png"),
+                        &pixels,
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            probe
+                .app
+                .world()
+                .resource::<WorldOriginOffset3d>()
+                .generation,
+            3
+        );
+        probe.renderer.check_errors().unwrap();
     }
 }
 
@@ -905,7 +1051,7 @@ fn atlas_billboards_animate_with_alpha_coverage_and_missing_world_fields() {
     .unwrap();
     let position = Vec3::Y;
     probe.app.world_mut().unwrap().spawn((
-        Transform3d::from_translation(position),
+        Transform::from_translation(position),
         GpuParticleAtlas3d(AssetSlot::inline(image)),
         GpuParticleEmitter3d {
             renderer: GpuParticleRenderer3d::Atlas {

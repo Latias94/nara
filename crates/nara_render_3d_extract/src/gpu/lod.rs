@@ -11,7 +11,7 @@ use nara_ecs::{
 use nara_ibl_3d::CaptureRequest;
 use nara_render_core::{RenderFramePacket, RenderTarget, RenderViewId};
 use nara_render_data::{NotShadowCaster, RenderLayers, view_geometry::CameraGeometry3d as Camera};
-use nara_scene::spatial::GlobalTransform3d;
+use nara_scene::spatial::GlobalTransform;
 use nara_window::{PrimaryWindowId, WindowId};
 
 use crate::lod::{
@@ -59,8 +59,8 @@ impl LodViews {
                             camera.eye.truncate()
                         } else {
                             world
-                                .get::<GlobalTransform3d>(view.camera_entity)
-                                .map(GlobalTransform3d::translation)
+                                .get::<GlobalTransform>(view.camera_entity)
+                                .map(GlobalTransform::translation)
                                 .filter(|position| position.is_finite())
                                 .unwrap_or(camera.near_center)
                         }
@@ -250,7 +250,7 @@ impl LodFrame {
         views: &LodViews,
         entity: EntityRef<'_>,
         group: nara_ecs::Ref<'_, LodGroup3d>,
-        transform: &GlobalTransform3d,
+        transform: &GlobalTransform,
         layers: RenderLayers,
     ) {
         self.assets.clear();

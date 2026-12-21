@@ -21,7 +21,7 @@ use nara_render_data::{
         evaluate_hlod_launch_gate,
     },
 };
-use nara_scene::spatial::{Frustum, GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{Frustum, GlobalTransform, Transform};
 
 fn view_at(eye: Vec3) -> MeshletView {
     let proj = perspective_infinite_reverse(std::f32::consts::FRAC_PI_2, 1.0, 0.1);
@@ -47,7 +47,7 @@ fn render_3d_visibility_and_meshlet_telemetry_gate_occluded_and_open_vista_paths
     let wall = world
         .spawn((
             SoftwareOccluder3d::quad_occluder(Vec2::splat(6.0)),
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, -3.0)),
+            GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.0, -3.0)),
             RenderLayers::DEFAULT,
         ))
         .id();

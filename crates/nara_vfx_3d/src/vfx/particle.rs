@@ -7,7 +7,7 @@ use nara_asset::{AssetSlot, image::ImageAsset, model::MeshAsset};
 use nara_core::{Affine3A, Color, Quat, Vec3, try_decompose_affine_trs};
 use nara_ecs::Component;
 use nara_render_data::EmissionState;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use super::{LifetimeCurve, nonnegative};
 
@@ -143,7 +143,7 @@ impl Default for ParticleSettings3d {
 /// Particles simulate in world space by default. Mesh particles inherit the emitter orientation
 /// at birth and keep it as they travel.
 #[derive(Debug, Default, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct ParticleEmitter3d {
     pub settings: ParticleSettings3d,
     pub emission_shape: EmissionShape3d,
@@ -219,7 +219,7 @@ impl ParticleEmitter3d {
         &self.particles
     }
 
-    pub(super) fn translate_origin(&mut self, delta: Vec3) {
+    pub(super) fn translate_origin(&mut self, delta: [f64; 3]) {
         if let Some(position) = &mut self.previous_origin {
             add_offset(position, delta);
         }
@@ -292,7 +292,13 @@ impl ParticleEmitter3d {
             let (position, velocity) = match space {
                 ParticleSpace::Local => (offset.as_dvec3().to_array(), velocity),
                 ParticleSpace::World(_) => {
-                    add_offset(&mut position, transform.transform_vector3(offset));
+                    add_offset(
+                        &mut position,
+                        transform
+                            .transform_vector3(offset)
+                            .to_array()
+                            .map(f64::from),
+                    );
                     (position, transform.transform_vector3(velocity))
                 }
             };
@@ -329,9 +335,9 @@ impl ParticleEmitter3d {
     }
 }
 
-fn add_offset(position: &mut [f64; 3], offset: Vec3) {
-    for (position, offset) in position.iter_mut().zip(offset.to_array()) {
-        *position += f64::from(offset);
+fn add_offset(position: &mut [f64; 3], offset: [f64; 3]) {
+    for (position, offset) in position.iter_mut().zip(offset) {
+        *position += offset;
     }
 }
 
@@ -440,7 +446,7 @@ pub(super) fn emitter_orientation(transform: Affine3A) -> Quat {
         .map(|(_, rotation, _)| rotation)
         .or_else(|| {
             // Preserve the emitter's forward and up directions when ancestors introduce shear.
-            Transform3d::from_looking_to(
+            Transform::from_looking_to(
                 Vec3::ZERO,
                 -Vec3::from(transform.matrix3.z_axis),
                 transform.matrix3.y_axis.into(),

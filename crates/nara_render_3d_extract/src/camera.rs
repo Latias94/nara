@@ -12,10 +12,7 @@ pub use nara_render_data::Projection3d;
 use nara_render_data::RenderLayers;
 use nara_scene::{
     WorldOriginOffset3d,
-    spatial::{
-        GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial,
-        propagate_spatial_3d,
-    },
+    spatial::{GlobalTransform, InheritedVisibility, SpatialExtractSet, Transform},
 };
 use nara_window::{PrimaryWindowId, Window};
 
@@ -108,9 +105,9 @@ impl CameraLightingCut3d {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Component)]
 pub struct CameraEntityExclusions3d(pub HashSet<Entity>);
 
-/// A 3D scene camera using the entity's completed [`GlobalTransform3d`].
+/// A 3D scene camera using the entity's completed [`GlobalTransform`].
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(Transform3d, CameraIdentity)]
+#[require(Transform, CameraIdentity)]
 #[component(on_remove = CameraIdentity::retire)]
 pub struct Camera3d {
     /// Disabled cameras remain queryable and do not submit views.
@@ -361,24 +358,25 @@ pub fn install_camera3d_extraction(app: &mut App) -> Result<(), PluginError> {
         }))?
         .configure_sets(
             CoreStage::Extract,
+            RenderExtractSet::Views.in_set(SpatialExtractSet::MergeViews),
+        )?
+        .configure_sets(
+            CoreStage::Extract,
             (
                 Camera3dExtractSet::PrepareOverrides,
                 Camera3dExtractSet::ExtractViews,
             )
                 .chain()
-                .after(propagate_spatial_3d)
+                .in_set(SpatialExtractSet::Camera3d)
                 .in_set(RenderExtractSet::Camera3d)
                 .in_set(RenderExtractSet::AdditionalViews),
         )?
         .add_systems(
             CoreStage::Extract,
             (
-                propagate_spatial_3d
-                    .after(propagate_spatial)
-                    .before(RenderExtractSet::AdditionalViews),
                 clear_shot_overrides
-                    .after(propagate_spatial_3d)
                     .before(Camera3dExtractSet::PrepareOverrides)
+                    .in_set(SpatialExtractSet::Camera3d)
                     .in_set(RenderExtractSet::Camera3d)
                     .in_set(RenderExtractSet::AdditionalViews),
                 extract_views.in_set(Camera3dExtractSet::ExtractViews),
@@ -406,7 +404,7 @@ struct CameraExtraction<'w, 's> {
         (
             Entity,
             &'static Camera3d,
-            &'static GlobalTransform3d,
+            &'static GlobalTransform,
             &'static InheritedVisibility,
             &'static mut CameraIdentity,
         ),

@@ -6,7 +6,7 @@ use nara_core::{Vec2, Vec3};
 use nara_physics3d::{
     Collider3d, MassProperties3d, Physics3dPlugin, PhysicsWorld3d, RigidBody3d, Velocity3d,
 };
-use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 use nara_world_3d::{
     Heightfield3dAsset, Terrain3d, Terrain3dSource, TerrainCollider3d, Water3d, WaterFloater3d,
     World3dSimulationPlugin,
@@ -16,7 +16,7 @@ fn app() -> App {
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         Physics3dPlugin,
         World3dSimulationPlugin,
     ))
@@ -49,7 +49,7 @@ fn water_floater_drifts_downstream_and_rests_on_ice() {
     let [center, bank] = [0.0, 2.75].map(|x| {
         world
             .spawn((
-                Transform3d::from_xyz(x, 0.15, 8.0),
+                Transform::from_xyz(x, 0.15, 8.0),
                 RigidBody3d::Dynamic,
                 Collider3d::Sphere { radius: 0.06 },
                 MassProperties3d::mass(1.0),
@@ -138,7 +138,7 @@ fn terrain_collision_and_hydrostatic_buoyancy_share_headless_fixed_steps() {
     let radius = 0.25;
     let falling = world
         .spawn((
-            Transform3d::from_xyz(0.0, 2.0, 0.0),
+            Transform::from_xyz(0.0, 2.0, 0.0),
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius },
             Velocity3d::default(),
@@ -151,13 +151,13 @@ fn terrain_collision_and_hydrostatic_buoyancy_share_headless_fixed_steps() {
         ..Water3d::default()
     };
     let surface = water.sample_surface(Vec2::ZERO, 0.0);
-    world.spawn((water, Transform3d::from_xyz(20.0, 0.0, 0.0)));
+    world.spawn((water, Transform::from_xyz(20.0, 0.0, 0.0)));
     let floater = WaterFloater3d::default();
     let expected_draft =
         9.81 * floater.max_submersion_depth / (floater.buoyancy_force * floater.fluid_density);
     let floating = world
         .spawn((
-            Transform3d::from_xyz(20.0, 2.0, 0.0),
+            Transform::from_xyz(20.0, 2.0, 0.0),
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius },
             MassProperties3d::mass(1.0),

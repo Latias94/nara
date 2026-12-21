@@ -14,7 +14,7 @@ use nara_render_core::{
     ViewLoadOp, graph::PassId,
 };
 use nara_render_data::{HdrSettings, RenderLayers};
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 use nara_world_3d::{
     CloudIblSummary3d, CloudWeatherMap3d, Heightfield3dAsset, HeroCloudVolume3d,
     PlanarReflectionError, PlanarReflectionGuard, Terrain3d, VolumetricClouds3d, Water3d,
@@ -60,7 +60,7 @@ fn sparse_cloud_phases_keep_a_one_pixel_hero_stationary_in_deck_wind() {
                 billow_strength: 0.0,
                 ..Default::default()
             },
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(x, 96., -80.)),
+            GlobalTransform::from_transform(Transform::from_xyz(x, 96., -80.)),
         ));
     }
     let eye = Vec3::Y * 96.;
@@ -138,9 +138,7 @@ fn hero_clouds_keep_the_same_density_on_coincident_world_rays() {
             billow_strength: 1.0,
             ..Default::default()
         },
-        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::new(
-            0.0, 96.0, -80.0,
-        ))),
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::new(0.0, 96.0, -80.0))),
     ));
     let mut views = ExtractedViews::default();
     let targets = [15.0, -20.0].map(|z| {
@@ -368,7 +366,7 @@ fn hero_cloud_towers_and_ground_shadow() {
     .unwrap();
     let mut terrain = Terrain3d::new(Arc::new(terrain));
     terrain.settings.layers[0].base_color = Color::rgb(0.16, 0.32, 0.055);
-    world.spawn((terrain, GlobalTransform3d::IDENTITY));
+    world.spawn((terrain, GlobalTransform::IDENTITY));
     world.spawn(VolumetricClouds3d {
         coverage: 0.0,
         density: 0.0,
@@ -416,7 +414,7 @@ fn hero_cloud_towers_and_ground_shadow() {
                 density: 0.58,
                 ..Default::default()
             },
-            GlobalTransform3d::from_transform(Transform3d::from_translation(center)),
+            GlobalTransform::from_transform(Transform::from_translation(center)),
         ));
     }
     for _ in 0..7 {
@@ -532,7 +530,7 @@ fn planar_reflection_auto_renders_landmark_and_clips_submerged_object() {
         ..Default::default()
     };
     let reflection = rig.bind_water(&mut water);
-    world.spawn((water, reflection, GlobalTransform3d::IDENTITY));
+    world.spawn((water, reflection, GlobalTransform::IDENTITY));
     world.spawn((
         Water3d {
             size: Vec2::ZERO,
@@ -545,7 +543,7 @@ fn planar_reflection_auto_renders_landmark_and_clips_submerged_object() {
             shading_model: ShadingModel3d::Unlit,
             ..Default::default()
         }),
-        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::new(2.2, 1.0, -5.0))),
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::new(2.2, 1.0, -5.0))),
     ));
     light(&mut world, Vec3::new(0.5, 0.65, 0.4).normalize(), 3.0);
     world.spawn(AmbientLight {

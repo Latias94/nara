@@ -13,7 +13,7 @@ use nara_render_core::{
     },
     graph::PassId,
 };
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use crate::{
     EnvironmentMap, Gpu3dPass, Mesh3d, PointLight, Projection3d, ReflectionProbe3d,
@@ -54,9 +54,9 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
             .unwrap(),
         )),
     ));
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
     let extent = Extent2d::new(128, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -130,7 +130,7 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     .unwrap();
     world.spawn((
         ReflectionProbe3d::new(environment, Vec3::new(1.45, 0.65, 0.32)),
-        Transform3d {
+        Transform {
             translation: center,
             rotation,
             ..Default::default()
@@ -165,7 +165,7 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     let inner = world
         .spawn((
             inner,
-            Transform3d {
+            Transform {
                 translation: center,
                 rotation,
                 ..Default::default()
@@ -191,7 +191,7 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
             range: 0.75,
             ..Default::default()
         },
-        Transform3d::from_translation(light_hit + Vec3::Z * 0.5),
+        Transform::from_translation(light_hit + Vec3::Z * 0.5),
     ));
     spatial.run(&mut world);
     let nested = read_image(&gpu, &render(&mut renderer, &world, 5).0);

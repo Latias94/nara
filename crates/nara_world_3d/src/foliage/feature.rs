@@ -17,7 +17,7 @@ use nara_render_core::{
     gpu::WgpuRenderError,
 };
 use nara_render_data::{FoliageSettings3d, RenderLayers};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{
     GpuWorldInteractor3d, Heightfield3dAsset, MAX_WORLD_INTERACTORS, Terrain3d,
@@ -33,12 +33,12 @@ use super::{FoliageField3d, view_distance};
 type FieldQuery = (
     Entity,
     &'static FoliageField3d,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
 );
 type TerrainQuery = (
     &'static Terrain3d,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
 );
 

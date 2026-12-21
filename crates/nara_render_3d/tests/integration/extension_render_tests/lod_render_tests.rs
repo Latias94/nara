@@ -104,7 +104,7 @@ fn lod_multiview_renders_distinct_bounds_and_shares_the_shadow_policy() {
         .spawn((
             Mesh3d::from_mesh(Arc::clone(&original)),
             authored.clone(),
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             LodGroup3d {
                 levels: vec![near, far, middle],
                 ..Default::default()
@@ -114,7 +114,7 @@ fn lod_multiview_renders_distinct_bounds_and_shares_the_shadow_policy() {
         .id();
     world.spawn((
         quad(Vec2::splat(2.0)),
-        Transform3d::from_translation(Vec3::NEG_Z * 1.5),
+        Transform::from_translation(Vec3::NEG_Z * 1.5),
         StandardMaterial::default(),
         NotShadowCaster,
     ));
@@ -131,7 +131,7 @@ fn lod_multiview_renders_distinct_bounds_and_shares_the_shadow_policy() {
                 shadows_enabled: true,
                 ..Default::default()
             },
-            Transform3d::from_rotation(Quat::from_rotation_y(-0.588)),
+            Transform::from_rotation(Quat::from_rotation_y(-0.588)),
         ))
         .id();
     let spot = world
@@ -144,7 +144,7 @@ fn lod_multiview_renders_distinct_bounds_and_shares_the_shadow_policy() {
                 shadows_enabled: true,
                 ..Default::default()
             },
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_y(-0.588),
                 translation: Vec3::new(-4.0, 0.0, 6.0),
                 ..Default::default()

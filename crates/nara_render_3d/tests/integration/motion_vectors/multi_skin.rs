@@ -9,7 +9,7 @@ use super::*;
 #[ignore = "requires native Vulkan WGPU"]
 fn multi_mesh_skin_preserves_instance_motion_and_shadows() {
     let mut fixture = Fixture::new();
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
     let quad = geometry::quad(Vec2::splat(0.8)).unwrap();
     let skinned = MeshAsset::from_streams(
         quad.positions().to_vec(),
@@ -33,7 +33,7 @@ fn multi_mesh_skin_preserves_instance_motion_and_shadows() {
     world
         .get_resource_or_init::<Assets<MeshAsset>>()
         .insert(mesh, skinned);
-    let host_pose = Transform3d::from_xyz(0.2, 0.0, -4.0)
+    let host_pose = Transform::from_xyz(0.2, 0.0, -4.0)
         .with_rotation(Quat::from_rotation_z(0.25))
         .with_scale(Vec3::new(1.1, 0.85, 1.0));
     let placements = [Vec3::NEG_X, Vec3::X];
@@ -45,7 +45,7 @@ fn multi_mesh_skin_preserves_instance_motion_and_shadows() {
     let host = world
         .spawn((MultiMesh3d::new(mesh, instances), host_pose))
         .id();
-    let joint = world.spawn((Transform3d::IDENTITY, ChildOf(host))).id();
+    let joint = world.spawn((Transform::IDENTITY, ChildOf(host))).id();
     let skeleton = SkeletonAsset::new(vec![SkeletonJoint {
         name: "root".into(),
         parent: None,
@@ -63,7 +63,7 @@ fn multi_mesh_skin_preserves_instance_motion_and_shadows() {
     let offset = Vec3::new(0.18, 0.15, 0.0);
     let moved = [placements[0], placements[1] + 0.12 * Vec3::X];
     harness.change(|world| {
-        world.get_mut::<Transform3d>(joint).unwrap().translation = offset;
+        world.get_mut::<Transform>(joint).unwrap().translation = offset;
         world
             .get_mut::<MultiMesh3d>(host)
             .unwrap()
@@ -113,7 +113,7 @@ fn multi_mesh_skin_preserves_instance_motion_and_shadows() {
                 shadows_enabled: true,
                 ..Default::default()
             },
-            Transform3d::from_rotation(Quat::from_rotation_x(angle)),
+            Transform::from_rotation(Quat::from_rotation_x(angle)),
         ));
     });
     let frame = harness.frame();
@@ -141,7 +141,7 @@ fn multi_mesh_skin_preserves_instance_motion_and_shadows() {
 fn multi_mesh_preserves_sub_ulp_coverage_and_zero_motion_across_rebase() {
     let mut fixture = Fixture::new();
     let base = Vec3::X * 2_097_152.0;
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::from_translation(base));
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::from_translation(base));
     let world = fixture.world();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
     world.entity_mut(camera).insert(FloatingOrigin3d);
@@ -159,7 +159,7 @@ fn multi_mesh_preserves_sub_ulp_coverage_and_zero_motion_across_rebase() {
             }])
             .unwrap(),
         ),
-        Transform3d::from_translation(base),
+        Transform::from_translation(base),
     ));
     let mut harness = fixture.start();
     harness.frame();
@@ -195,7 +195,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 ";
     let mut fixture = Fixture::new();
     let base = Vec3::X * 8192.0;
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::from_translation(base));
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::from_translation(base));
     let world = fixture.world();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
     world.entity_mut(camera).insert(FloatingOrigin3d);
@@ -210,7 +210,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let position = Vec3::NEG_Z * 4.0;
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::splat(0.5)).unwrap()),
-        Transform3d::from_translation(base + position),
+        Transform::from_translation(base + position),
         material,
     ));
     let mut harness = fixture.start();
@@ -246,14 +246,11 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 ";
     let mut fixture = Fixture::new();
     let eye = Vec3::X * 0.125;
-    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::from_translation(eye));
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::from_translation(eye));
     let origin_delta = Vec3::NEG_X * 2_097_152.0;
     let world = fixture.world();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
-    world.spawn((
-        FloatingOrigin3d,
-        Transform3d::from_translation(origin_delta),
-    ));
+    world.spawn((FloatingOrigin3d, Transform::from_translation(origin_delta)));
     world.spawn(WorldWind3d {
         speed: 0.0,
         noise_scale: 1.0,
@@ -270,7 +267,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let position = eye + Vec3::NEG_Z * 4.0;
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::splat(0.5)).unwrap()),
-        Transform3d::from_translation(position),
+        Transform::from_translation(position),
         material,
     ));
     let mut harness = fixture.start();

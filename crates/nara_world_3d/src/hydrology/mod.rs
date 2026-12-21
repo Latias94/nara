@@ -1,11 +1,15 @@
-use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError};
-use nara_ecs::prelude::{Entity, IntoScheduleConfigs, Local, Query, Res, ResMut};
+use nara_app::{App, CoreStage, FixedTime, PluginError};
+use nara_ecs::{
+    bevy_ecs::{archetype::Archetype, entity_disabling::DefaultQueryFilters},
+    prelude::{Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, SystemParam},
+};
 use nara_render_data::HydrologyWaterBody3d;
 use nara_scene::{
-    EnvironmentHistory3d, WindPhase3d, WorldOriginOffset3d, WorldWind3d,
+    EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldOriginOffset3d, WorldOriginRebase,
+    WorldWind3d,
     spatial::{
-        GlobalTransform3d, InheritedVisibility, Visibility, propagate_spatial_3d,
-        wind3d::EnvironmentSnapshot3d,
+        GlobalTransform, InheritedVisibility, OriginRebaseHandlerSet, SpatialFixedSet, Visibility,
+        propagate_spatial, wind3d::EnvironmentSnapshot3d,
     },
 };
 
@@ -22,7 +26,7 @@ pub const MAX_WATER_EXCLUSIONS: usize = 32;
 pub(crate) type ExclusionQuery<'a> = (
     Entity,
     &'a WaterExclusion3d,
-    &'a GlobalTransform3d,
+    &'a GlobalTransform,
     &'a InheritedVisibility,
     &'a Visibility,
 );
@@ -74,69 +78,127 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<HydrologyField3d>()?;
     app.add_systems(
         CoreStage::FixedUpdate,
-        (propagate_spatial_3d, update_water)
-            .chain()
-            .in_set(FixedUpdateSet::Simulate),
+        (
+            propagate_spatial.in_set(SpatialFixedSet::PropagateTerrain),
+            update_water.in_set(SpatialFixedSet::UpdateWater),
+        ),
+    )?;
+    app.add_systems(
+        WorldOriginRebase,
+        refresh_water.in_set(OriginRebaseHandlerSet::World),
     )?;
     Ok(())
 }
 
-pub(crate) fn update_water(
+fn update_water(
     time: Res<FixedTime>,
-    (history, wind_phase): (Option<Res<EnvironmentHistory3d>>, Option<Res<WindPhase3d>>),
-    (mut phase, mut field): (ResMut<WaterPhase3d>, ResMut<HydrologyField3d>),
-    origin: Option<Res<WorldOriginOffset3d>>,
-    (rivers, volumes, mut exclusions): (
-        Query<&River3d>,
-        Query<ExclusionQuery<'static>>,
-        Local<Exclusions>,
-    ),
-    winds: Query<(nara_ecs::Entity, &WorldWind3d)>,
-    waters: Query<(&Water3d, &GlobalTransform3d)>,
+    mut phase: ResMut<WaterPhase3d>,
+    mut inputs: HydrologyInputs,
 ) {
-    let seconds = time.elapsed().as_secs_f64();
-    let environment =
-        EnvironmentSnapshot3d::resolve(history.as_deref(), wind_phase.as_deref(), || {
-            WorldWind3d::select(winds.iter())
-        });
-    let frame = environment.current(seconds);
+    let frame = inputs.publish(time.elapsed().as_secs_f64(), None);
     phase.advance_environment(time.delta().as_secs_f64(), frame);
-    let origin_offset = origin
-        .as_deref()
-        .copied()
-        .unwrap_or_default()
-        .accumulated_offset;
-    field.rebuild(
-        rivers.iter(),
-        waters.iter().map(|(water, transform)| {
-            // These inputs animate the buoyancy surface after the calm column determines ice.
-            let (seconds, wind) = water.environment_inputs(environment, seconds);
-            HydrologyWaterBody3d {
-                water: *water,
-                world_from_local: transform.affine(),
-                origin_offset,
-                seconds,
-                wind,
-            }
-        }),
-        frame,
-    );
-    exclusions.capture(volumes.iter());
-    field.set_exclusions(
-        origin_offset,
-        exclusions
-            .active
-            .iter()
-            .map(|&(_, volume, inverse)| (volume, inverse)),
-    );
+}
+
+fn refresh_water(
+    time: Res<FixedTime>,
+    filters: Option<Res<DefaultQueryFilters>>,
+    mut inputs: HydrologyInputs,
+) {
+    inputs.publish(time.elapsed().as_secs_f64(), filters.as_deref());
+}
+
+#[derive(SystemParam)]
+struct HydrologyInputs<'w, 's> {
+    history: Option<Res<'w, EnvironmentHistory3d>>,
+    wind_phase: Option<Res<'w, WindPhase3d>>,
+    origin: Option<Res<'w, WorldOriginOffset3d>>,
+    field: ResMut<'w, HydrologyField3d>,
+    rivers: Query<'w, 's, (&'static Archetype, &'static River3d)>,
+    waters: Query<
+        'w,
+        's,
+        (
+            &'static Archetype,
+            &'static Water3d,
+            &'static GlobalTransform,
+        ),
+    >,
+    volumes: Query<'w, 's, (&'static Archetype, ExclusionQuery<'static>)>,
+    winds: Query<'w, 's, (&'static Archetype, Entity, &'static WorldWind3d)>,
+    exclusions: Local<'s, Exclusions>,
+}
+
+impl HydrologyInputs<'_, '_> {
+    fn publish(
+        &mut self,
+        seconds: f64,
+        filters: Option<&DefaultQueryFilters>,
+    ) -> EnvironmentFrame3d {
+        let active = |archetype: &Archetype| {
+            filters.is_none_or(|filters| !filters.disabling_ids().any(|id| archetype.contains(id)))
+        };
+        let environment = EnvironmentSnapshot3d::resolve(
+            self.history.as_deref(),
+            self.wind_phase.as_deref(),
+            || {
+                WorldWind3d::select(
+                    self.winds
+                        .iter()
+                        .filter(|(archetype, ..)| active(archetype))
+                        .map(|(_, entity, wind)| (entity, wind)),
+                )
+            },
+        );
+        let frame = environment.current(seconds);
+        let origin_offset = self
+            .origin
+            .as_deref()
+            .copied()
+            .unwrap_or_default()
+            .accumulated_offset;
+        self.field.rebuild(
+            self.rivers
+                .iter()
+                .filter(|(archetype, _)| active(archetype))
+                .map(|(_, river)| river),
+            self.waters
+                .iter()
+                .filter(|(archetype, ..)| active(archetype))
+                .map(|(_, water, transform)| {
+                    let (seconds, wind) = water.environment_inputs(environment, seconds);
+                    HydrologyWaterBody3d {
+                        water: *water,
+                        world_from_local: transform.affine(),
+                        origin_offset,
+                        seconds,
+                        wind,
+                    }
+                }),
+            frame,
+        );
+        self.exclusions.capture(
+            self.volumes
+                .iter()
+                .filter(|(archetype, _)| active(archetype))
+                .map(|(_, volume)| volume),
+        );
+        self.field.set_exclusions(
+            origin_offset,
+            self.exclusions
+                .active
+                .iter()
+                .map(|&(_, volume, inverse)| (volume, inverse)),
+        );
+        frame
+    }
 }
 
 #[test]
 fn exclusion_selection_tracks_visibility_motion_and_capacity() {
     use nara_app::FixedTime;
-    use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+    use nara_scene::spatial::{SpatialPlugin, Transform};
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
     world.spawn(Water3d::default().with_infinite_ocean(true));
@@ -144,7 +206,7 @@ fn exclusion_selection_tracks_visibility_motion_and_capacity() {
     for x in 1..=MAX_WATER_EXCLUSIONS {
         world.spawn((
             WaterExclusion3d::default(),
-            Transform3d::from_xyz(x as f32 * 4.0, 0.0, 0.0),
+            Transform::from_xyz(x as f32 * 4.0, 0.0, 0.0),
         ));
     }
     let wet = |app: &App, x| {
@@ -167,7 +229,7 @@ fn exclusion_selection_tracks_visibility_motion_and_capacity() {
     app.world_mut()
         .unwrap()
         .entity_mut(first)
-        .insert((Visibility::Visible, Transform3d::from_xyz(-4.0, 0.0, 0.0)));
+        .insert((Visibility::Visible, Transform::from_xyz(-4.0, 0.0, 0.0)));
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     assert!(!wet(&app, -4.0));
     app.world_mut()

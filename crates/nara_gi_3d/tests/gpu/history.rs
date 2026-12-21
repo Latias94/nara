@@ -7,7 +7,7 @@ use nara_render_3d::{
     RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, ViewBlackboard,
 };
 use nara_render_core::gpu::{RasterPipeline, WgpuRenderError};
-use nara_scene::spatial::GlobalTransform3d;
+use nara_scene::spatial::GlobalTransform;
 use nara_world_3d::{FoliageField3d, Heightfield3dAsset, Terrain3d, install_world_3d_features};
 
 use super::{
@@ -43,10 +43,10 @@ fn opaque_history_captures_after_opaque_depth_with_terrain_foliage_and_gi() {
         let field = Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(10.0), 0.0).unwrap());
         scene
             .world
-            .spawn((Terrain3d::new(field.clone()), GlobalTransform3d::IDENTITY));
+            .spawn((Terrain3d::new(field.clone()), GlobalTransform::IDENTITY));
         scene
             .world
-            .spawn((FoliageField3d::new(field), GlobalTransform3d::IDENTITY));
+            .spawn((FoliageField3d::new(field), GlobalTransform::IDENTITY));
         scene.draw();
         let frame = scene.draw();
         let passes = frame.passes();

@@ -6,7 +6,7 @@ use nara_render_3d::{
     AmbientLight, Camera3d, CameraLightingCut3d, DirectionalLight, GtaoSettings, MsaaSamples,
     NotShadowCaster, PointLight, ShadowConfig3d, StandardMaterial,
 };
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 use super::support::{RenderTest, cuboid, material};
 
@@ -195,8 +195,7 @@ pub(super) fn neutral() -> StandardMaterial {
 }
 
 pub(super) fn sun(world: &mut World, toward: Vec3, color: Color, shadows_enabled: bool) -> Entity {
-    let transform =
-        Transform3d::from_rotation(Quat::from_rotation_arc(Vec3::Z, toward.normalize()));
+    let transform = Transform::from_rotation(Quat::from_rotation_arc(Vec3::Z, toward.normalize()));
     world
         .spawn((
             DirectionalLight {
@@ -205,7 +204,7 @@ pub(super) fn sun(world: &mut World, toward: Vec3, color: Color, shadows_enabled
                 shadows_enabled,
             },
             transform,
-            GlobalTransform3d::from_transform(transform),
+            GlobalTransform::from_transform(transform),
         ))
         .id()
 }
@@ -250,7 +249,7 @@ pub(super) fn contacts(world: &mut World) {
         Vec3::new(0.5, 1.2, 0.7),
         neutral(),
     );
-    let transform = Transform3d::from_translation(Vec3::new(-2.0, 1.8, -1.6));
+    let transform = Transform::from_translation(Vec3::new(-2.0, 1.8, -1.6));
     world.spawn((
         PointLight {
             color: Color::rgb(0.0, 0.0, 1.0),
@@ -259,7 +258,7 @@ pub(super) fn contacts(world: &mut World) {
             shadows_enabled: true,
         },
         transform,
-        GlobalTransform3d::from_transform(transform),
+        GlobalTransform::from_transform(transform),
     ));
     cuboid(
         world,

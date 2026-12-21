@@ -118,9 +118,7 @@ mod native {
     };
     use nara_render_data::RenderLayers;
     use nara_render_host::write_rgba8_png;
-    use nara_scene::spatial::{
-        GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin, Transform3d,
-    };
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialPlugin, Transform};
     use nara_vfx_3d::{GpuParticleEmitter3d, Vfx3dSimulationPlugin, install_vfx_3d};
     use nara_world_3d::{VolumetricClouds3d, install_world_3d_features};
 
@@ -187,7 +185,7 @@ mod native {
     struct TestView {
         id: RenderViewId,
         camera: Entity,
-        pose: Transform3d,
+        pose: Transform,
         projection: Projection3d,
     }
 
@@ -196,7 +194,7 @@ mod native {
             Self {
                 id: RenderViewId::try_acquire().unwrap(),
                 camera,
-                pose: Transform3d::IDENTITY,
+                pose: Transform::IDENTITY,
                 projection,
             }
         }
@@ -329,13 +327,13 @@ mod native {
     }
 
     fn cuboid(world: &mut World, position: Vec3, size: Vec3) -> Entity {
-        let transform = Transform3d::from_translation(position);
+        let transform = Transform::from_translation(position);
         world
             .spawn((
                 Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
                 StandardMaterial::unlit(Color::rgb(0.035, 0.05, 0.075)),
                 transform,
-                GlobalTransform3d::from_transform(transform),
+                GlobalTransform::from_transform(transform),
             ))
             .id()
     }
@@ -343,11 +341,11 @@ mod native {
     fn volume(
         world: &mut World,
         fog: FogVolume3d,
-        pose: Transform3d,
+        pose: Transform,
         layers: RenderLayers,
     ) -> Entity {
         world
-            .spawn((fog, pose, GlobalTransform3d::from_transform(pose), layers))
+            .spawn((fog, pose, GlobalTransform::from_transform(pose), layers))
             .id()
     }
 
@@ -401,7 +399,7 @@ mod native {
                 edge_falloff: 0.0,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::NEG_Z * 4.0),
+            Transform::from_translation(Vec3::NEG_Z * 4.0),
             RenderLayers::default(),
         );
         let initial = render.draw(&world, &cameras).pixel(32, 32);
@@ -455,7 +453,7 @@ mod native {
             shadow_distance: 36.0,
             ..Default::default()
         });
-        let sun_pose = Transform3d::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::Z).unwrap();
+        let sun_pose = Transform::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::Z).unwrap();
         world.spawn((
             DirectionalLight {
                 color: Color::rgb(1.0, 0.83, 0.63),
@@ -463,7 +461,7 @@ mod native {
                 shadows_enabled: true,
             },
             sun_pose,
-            GlobalTransform3d::from_transform(sun_pose),
+            GlobalTransform::from_transform(sun_pose),
         ));
         let blocker = cuboid(
             &mut world,
@@ -528,7 +526,7 @@ mod native {
             local_shadow_budget: 8,
             ..Default::default()
         });
-        let point_pose = Transform3d::from_xyz(-2.55, 1.55, -8.0);
+        let point_pose = Transform::from_xyz(-2.55, 1.55, -8.0);
         let point = world
             .spawn((
                 PointLight {
@@ -538,12 +536,11 @@ mod native {
                     shadows_enabled: true,
                 },
                 point_pose,
-                GlobalTransform3d::from_transform(point_pose),
+                GlobalTransform::from_transform(point_pose),
             ))
             .id();
         let spot_pose =
-            Transform3d::from_looking_to(Vec3::new(2.55, 1.65, -8.0), Vec3::NEG_Y, Vec3::Z)
-                .unwrap();
+            Transform::from_looking_to(Vec3::new(2.55, 1.65, -8.0), Vec3::NEG_Y, Vec3::Z).unwrap();
         let spot = world
             .spawn((
                 SpotLight {
@@ -555,7 +552,7 @@ mod native {
                     shadows_enabled: true,
                 },
                 spot_pose,
-                GlobalTransform3d::from_transform(spot_pose),
+                GlobalTransform::from_transform(spot_pose),
             ))
             .id();
         for x in [-2.55, 2.55] {
@@ -597,7 +594,7 @@ mod native {
         let mut render = FogRenderTest::new(384, 128);
         let clear = render.draw(&world, &cameras);
         assert_eq!(clear.fog_passes, 0);
-        let box_pose = Transform3d::from_xyz(-1.35, 0.0, -7.0)
+        let box_pose = Transform::from_xyz(-1.35, 0.0, -7.0)
             .with_rotation(Quat::from_rotation_z(0.15))
             .with_scale(Vec3::new(1.1, 0.9, 1.0));
         let box_id = volume(
@@ -622,7 +619,7 @@ mod native {
                 edge_falloff: 0.18,
                 ..Default::default()
             },
-            Transform3d::from_xyz(1.35, 0.0, -8.0).with_scale(Vec3::new(1.0, 1.18, 1.2)),
+            Transform::from_xyz(1.35, 0.0, -8.0).with_scale(Vec3::new(1.0, 1.18, 1.2)),
             layers,
         );
         for (position, visible) in [
@@ -638,7 +635,7 @@ mod native {
                     emissive: nara_core::LinearRgb::WHITE,
                     ..Default::default()
                 },
-                Transform3d::from_translation(position),
+                Transform::from_translation(position),
                 layers,
             );
             if !visible {
@@ -713,7 +710,7 @@ mod native {
                         emissive: emissive.into(),
                         ..Default::default()
                     },
-                    Transform3d::from_xyz(0.0, 0.0, -8.0),
+                    Transform::from_xyz(0.0, 0.0, -8.0),
                     layers,
                 )
             })
@@ -807,7 +804,7 @@ mod native {
                     edge_falloff: 0.35,
                     ..Default::default()
                 },
-                Transform3d::from_xyz(0.0, 0.0, -9.0),
+                Transform::from_xyz(0.0, 0.0, -9.0),
                 RenderLayers::DEFAULT,
             );
             for _ in 0..4 {
@@ -857,7 +854,6 @@ mod native {
             app.add_plugins((
                 AssetPlugin,
                 SpatialPlugin,
-                Spatial3dPlugin,
                 RenderPlugin::default(),
                 Render3dCorePlugin,
                 Vfx3dSimulationPlugin,
@@ -883,7 +879,7 @@ mod native {
             world.spawn((
                 Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.9, 0.9, 0.035)).unwrap()),
                 StandardMaterial::from_asset(std::sync::Arc::new(material)),
-                Transform3d::from_xyz(-1.0, 0.0, -1.4),
+                Transform::from_xyz(-1.0, 0.0, -1.4),
             ));
             world.spawn((
                 GpuParticleEmitter3d {
@@ -902,7 +898,7 @@ mod native {
                     soft_depth: 0.0,
                     ..Default::default()
                 },
-                Transform3d::from_xyz(1.0, 0.0, -5.0),
+                Transform::from_xyz(1.0, 0.0, -5.0),
             ));
             app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
             let mut render = FogRenderTest::new(192, 128);
@@ -917,7 +913,7 @@ mod native {
                     edge_falloff: 0.0,
                     ..Default::default()
                 },
-                Transform3d::from_xyz(0.0, 0.0, -5.0),
+                Transform::from_xyz(0.0, 0.0, -5.0),
                 RenderLayers::DEFAULT,
             );
             let fog = render.draw(app.world(), &[camera]);

@@ -21,7 +21,7 @@ use nara_render_core::{
     },
     graph::PassId,
 };
-use nara_scene::spatial::{MorphWeights3d, Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{MorphWeights3d, Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::{
     Camera3d, CameraShading3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass, GtaoSettings, Mesh3d,
@@ -58,7 +58,7 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
     ));
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::new(6.0, 2.0, 0.25)).unwrap()),
-        Transform3d::from_translation(Vec3::new(0.0, 1.0, -1.125)),
+        Transform::from_translation(Vec3::new(0.0, 1.0, -1.125)),
     ));
     let directional = world
         .spawn((
@@ -66,7 +66,7 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
                 shadows_enabled: true,
                 ..Default::default()
             },
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_x(-0.95),
                 ..Default::default()
             },
@@ -79,7 +79,7 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
                 shadows_enabled: true,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(0.0, 3.0, 0.0)),
+            Transform::from_translation(Vec3::new(0.0, 3.0, 0.0)),
         ))
         .id();
     let decal_settings = Decal3d {
@@ -89,7 +89,7 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
     let decal = world
         .spawn((
             decal_settings,
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_x(-FRAC_PI_2),
                 ..Default::default()
             },
@@ -311,7 +311,7 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
     let point_offset = Vec3::X * -4.28;
     let points = mesh(vec![point], vec![0], MeshTopology::PointList);
     world.spawn(points.clone());
-    world.spawn((points, Transform3d::from_translation(point_offset)));
+    world.spawn((points, Transform::from_translation(point_offset)));
     let camera = world
         .spawn((
             Camera3d {
@@ -417,7 +417,7 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
 fn wireframe_renders_sloped_triangles_without_depth_fighting() {
     let mut world = World::new();
     let rotation = Quat::from_rotation_x(0.85) * Quat::from_rotation_y(0.65);
-    let transform = Transform3d {
+    let transform = Transform {
         rotation,
         ..Default::default()
     };
@@ -502,9 +502,9 @@ fn set_shading(world: &mut World, camera: Entity, shading: CameraShading3d) {
 }
 
 fn propagate_scene(world: &mut World) {
-    register_spatial_3d(world);
+    register_spatial(world);
     let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
+    spatial.add_systems(propagate_spatial);
     spatial.run(world);
 }
 
@@ -684,13 +684,13 @@ fn visibility_readback_reacts_to_portals_and_software_depth() {
     world.insert_resource(MeshletCullingSeam);
     let mut wall = SoftwareOccluder3d::quad_occluder(Vec2::ONE);
     wall.enabled = false;
-    let wall = world.spawn((wall, Transform3d::from_xyz(0., 0., -2.))).id();
+    let wall = world.spawn((wall, Transform::from_xyz(0., 0., -2.))).id();
     let mesh = geometry::quad(Vec2::splat(1.5)).unwrap();
     world.spawn((
         MeshletData3d::new(mesh.clone(), 1).unwrap(),
         Mesh3d::from_mesh(mesh),
         PortalRoomId(1),
-        Transform3d::from_xyz(0., 0., -4.),
+        Transform::from_xyz(0., 0., -4.),
     ));
     let camera = world
         .spawn((

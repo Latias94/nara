@@ -17,7 +17,7 @@ use nara_render_core::{
     gpu::{PooledTextureDescriptor, ViewHistory, WgpuRenderError},
 };
 use nara_render_data::{DayNightSample, RenderLayers};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, WorldOriginOffset3d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, WorldOriginOffset3d};
 use nara_scene::{WindPhase3d, WorldWind3d};
 
 use crate::gpu::{
@@ -475,7 +475,7 @@ impl CloudGpu {
 type DirectionalQuery = (
     EntityRef<'static>,
     &'static DirectionalLight,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
 );
 
 /// Captures the cloud shadow producer before the graph plans its shared texture receivers.

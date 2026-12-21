@@ -16,7 +16,7 @@ use nara_render_core::{
 };
 use nara_scene::{
     SceneUpdateSet,
-    spatial::{InheritedVisibility, propagate_spatial_3d},
+    spatial::{InheritedVisibility, SpatialExtractSet},
 };
 
 /// Adds camera extraction and the native 3D view pass to the render host.
@@ -33,7 +33,7 @@ impl nara_app::PluginGroup for Render3dPlugins {
         nara_app::PluginGroupBuilder::new()
             .add(nara_asset::AssetPlugin)
             .add(nara_render_core::image::ImagePlugin)
-            .add(nara_scene::spatial::Spatial3dPlugin)
+            .add(nara_scene::spatial::SpatialPlugin)
             .add_default::<nara_render_core::RenderPlugin>()
             .add(Render3dCorePlugin)
     }
@@ -65,7 +65,7 @@ impl Plugin for Render3dCorePlugin {
             PluginDeclaration::new(RENDER_3D_CORE_PLUGIN_ID, PluginCategory::Render)
                 .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[
-                    nara_scene::spatial::SPATIAL_3D_PLUGIN_ID,
+                    nara_scene::spatial::SPATIAL_PLUGIN_ID,
                     nara_asset::ASSET_PLUGIN_ID,
                 ]);
         &DECLARATION
@@ -111,7 +111,7 @@ impl Plugin for Render3dCorePlugin {
                 sky::propagate_celestial_lights.run_if(any_match_filter::<With<DayNightCycle3d>>),
             )
                 .chain()
-                .after(propagate_spatial_3d)
+                .in_set(SpatialExtractSet::Sky)
                 .before(RenderExtractSet::AdditionalViews),
         )?;
         app.init_resource::<ShadowConfig3d>()?;

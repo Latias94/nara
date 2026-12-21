@@ -157,7 +157,7 @@ mod native {
         gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats},
     };
     use nara_scene::WorldWind3d;
-    use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+    use nara_scene::spatial::{GlobalTransform, Transform};
     use nara_world_3d::install_world_3d_features;
 
     use super::*;
@@ -346,7 +346,7 @@ mod native {
     }
 
     fn camera_pose(position: Vec3, target: Vec3) -> Mat4 {
-        Transform3d::from_translation(position)
+        Transform::from_translation(position)
             .try_looking_at(target, Vec3::Y)
             .unwrap()
             .affine()
@@ -354,7 +354,7 @@ mod native {
     }
 
     fn sun(world: &mut World, position: Vec3, intensity: f32, shadows_enabled: bool) -> Entity {
-        let transform = Transform3d::from_translation(position)
+        let transform = Transform::from_translation(position)
             .try_looking_at(Vec3::ZERO, Vec3::Z)
             .unwrap();
         world
@@ -364,13 +364,13 @@ mod native {
                     intensity,
                     shadows_enabled,
                 },
-                GlobalTransform3d::from_transform(transform),
+                GlobalTransform::from_transform(transform),
             ))
             .id()
     }
 
     fn box_mesh(world: &mut World, center: Vec3, size: Vec3, color: Color) -> Entity {
-        let transform = Transform3d::from_translation(center);
+        let transform = Transform::from_translation(center);
         let material = Material3dAsset::new(Material3dDescriptor {
             base_color: color,
             shading_model: ShadingModel3d::Unlit,
@@ -382,7 +382,7 @@ mod native {
                 Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
                 StandardMaterial::from_asset(Arc::new(material)),
                 transform,
-                GlobalTransform3d::from_transform(transform),
+                GlobalTransform::from_transform(transform),
             ))
             .id()
     }
@@ -518,8 +518,8 @@ mod native {
                     foam_depth: 0.0,
                     ..Default::default()
                 },
-                Transform3d::IDENTITY,
-                GlobalTransform3d::IDENTITY,
+                Transform::IDENTITY,
+                GlobalTransform::IDENTITY,
             ))
             .id();
         let camera = world.spawn(Camera3d::default()).id();
@@ -799,12 +799,12 @@ mod native {
         let mut test = RenderTest::new(129, 97);
         let mut world = World::new();
         sun(&mut world, Vec3::new(4.0, 11.0, -3.0), 2.5, false);
-        let pose = Transform3d::from_translation(Vec3::NEG_Y * 0.5);
+        let pose = Transform::from_translation(Vec3::NEG_Y * 0.5);
         world.spawn((
             Mesh3d::from_mesh(geometry::cuboid(Vec3::new(120.0, 1.0, 120.0)).unwrap()),
             StandardMaterial::default(),
             pose,
-            GlobalTransform3d::from_transform(pose),
+            GlobalTransform::from_transform(pose),
         ));
         let camera = world.spawn(Camera3d::default()).id();
         let view = test.view(
@@ -870,7 +870,7 @@ mod native {
                 Vec3::new(-3.0, 12.0, 0.0),
             ),
         ] {
-            let transform = Transform3d::from_translation(position)
+            let transform = Transform::from_translation(position)
                 .try_looking_at(Vec3::ZERO, Vec3::Z)
                 .unwrap();
             world.entity_mut(entity).insert((
@@ -880,29 +880,29 @@ mod native {
                     shadows_enabled: shadows,
                 },
                 transform,
-                GlobalTransform3d::from_transform(transform),
+                GlobalTransform::from_transform(transform),
             ));
         }
         world.insert_resource(ShadowConfig3d {
             cascade_resolution: 256,
             ..Default::default()
         });
-        let mesh_pose = Transform3d::from_xyz(-3.0, -0.5, 0.0);
+        let mesh_pose = Transform::from_xyz(-3.0, -0.5, 0.0);
         world.spawn((
             Mesh3d::from_mesh(geometry::cuboid(Vec3::new(5.6, 1.0, 8.0)).unwrap()),
             StandardMaterial::default(),
             mesh_pose,
-            GlobalTransform3d::from_transform(mesh_pose),
+            GlobalTransform::from_transform(mesh_pose),
         ));
         let mut terrain =
             Terrain3d::new(Heightfield3dAsset::flat(17, 17, Vec2::new(5.6, 8.0), 1.0).unwrap());
         terrain.settings.layers[0].base_color = Color::WHITE;
         terrain.settings.layers[0].uv_scale = 0.0;
-        let terrain_pose = Transform3d::from_xyz(3.0, 0.0, 0.0);
+        let terrain_pose = Transform::from_xyz(3.0, 0.0, 0.0);
         world.spawn((
             terrain,
             terrain_pose,
-            GlobalTransform3d::from_transform(terrain_pose),
+            GlobalTransform::from_transform(terrain_pose),
         ));
         let camera = world.spawn(Camera3d::default()).id();
         let view = test.view(

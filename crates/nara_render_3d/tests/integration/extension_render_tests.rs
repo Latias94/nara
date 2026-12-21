@@ -55,7 +55,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
 ",
         )
         .unwrap(),
-        Transform3d {
+        Transform {
             rotation: tilt,
             translation: plane_center,
             ..Default::default()
@@ -283,7 +283,7 @@ fn render_features_write_color_and_depth_before_and_after_transparent_vfx() {
             color: Color::rgb(0.0, 1.0, 1.0),
             ..Default::default()
         },
-        Transform3d::from_translation(Vec3::new(0.0, 0.57, -3.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.57, -3.0)),
     ));
     let camera = world
         .spawn((Camera3d::default(), HdrSettings::linear()))
@@ -404,7 +404,7 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
     let screen = world
         .spawn((
             quad(Vec2::new(1.5, 1.0)),
-            Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+            Transform::from_translation(Vec3::NEG_Z * 3.0),
             unlit(Color::WHITE, AlphaMode::Mask { cutoff: 0.5 })
                 .base_color_texture(nara_asset::TextureRef::render_target(producer.image())),
         ))
@@ -609,7 +609,7 @@ fn shared_csm_publishes_offscreen_caster_with_no_visible_batches() {
             shadows_enabled: true,
             ..Default::default()
         },
-        Transform3d {
+        Transform {
             rotation: Quat::from_rotation_y(-0.7),
             ..Default::default()
         },
@@ -617,7 +617,7 @@ fn shared_csm_publishes_offscreen_caster_with_no_visible_batches() {
     // Orthographic X spans [-1,1]. The light projects this cube onto the far split.
     world.spawn((
         Mesh3d::from_mesh(nara_render_3d::geometry::cuboid(Vec3::splat(0.25)).unwrap()),
-        Transform3d::from_translation(Vec3::new(-1.4, 0., -5.0)),
+        Transform::from_translation(Vec3::new(-1.4, 0., -5.0)),
     ));
     propagate_scene(&mut world);
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
