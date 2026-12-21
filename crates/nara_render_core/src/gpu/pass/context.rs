@@ -390,11 +390,13 @@ impl<'a> RenderPassContext<'a> {
     }
 
     /// Stages camera state that becomes visible to the next frame at submission.
+    /// An origin-exempt camera keeps its basis when the frame's world origin shifts.
     pub fn prepare_view_temporal(
         &mut self,
         view: &ExtractedView,
         layers: RenderLayerMask,
         camera: ViewTemporalCamera,
+        camera_origin_exempt: bool,
         cuts: super::ViewTemporalCuts,
     ) -> ViewTemporalContext {
         let clock = self.frame.virtual_time();
@@ -407,6 +409,7 @@ impl<'a> RenderPassContext<'a> {
                 camera_entity: view.camera_entity,
                 layers,
                 camera,
+                camera_origin_exempt,
                 world_origin_offset: self.frame.world_origin_offset(),
                 cuts,
                 time_seconds: clock.map_or(0.0, |time| time.elapsed_seconds()),

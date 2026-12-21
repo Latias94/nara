@@ -34,6 +34,7 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
             viewport: ViewportRect::from_extent(extent).unwrap(),
             extent,
         },
+        camera_origin_exempt: false,
         cuts: ViewTemporalCuts::default(),
         time_seconds: 1.0,
         delta_seconds: 0.016,
@@ -135,34 +136,39 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     );
 }
 
-#[test]
-fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_clip() {
+fn manual_temporal_sample(position: Vec3, relative: Mat4) -> TemporalSample {
     let extent = Extent2d::new(64, 64).unwrap();
-    let relative = Mat4::from_rotation_z(0.35) * Mat4::from_scale(Vec3::new(1.5, 1.5, 1.0));
-    let position = Vec3::new(10_001.0, 23_456.0, 0.0);
-    let shift = Vec3::new(40_000.0, 0.0, 0.0);
-    let previous = TemporalSample {
+    TemporalSample {
         source: RenderFrameSourceGeneration::try_acquire().unwrap(),
         target: RenderTarget::PrimaryWindow,
         submission_sequence: 1,
         camera_entity: Entity::PLACEHOLDER,
         layers: RenderLayerMask::DEFAULT,
         camera: ViewTemporalCamera {
-            world_to_clip: relative * Mat4::from_translation(-position - shift),
+            world_to_clip: relative * Mat4::from_translation(-position),
             relative_world_to_clip: relative,
             projection: None,
-            position: position + shift,
+            position,
             forward: Vec3::NEG_Z,
             right: Vec3::X,
             extent,
             viewport: ViewportRect::from_extent(extent).unwrap(),
         },
-        world_origin_offset: [0.0; 3],
+        camera_origin_exempt: false,
+        world_origin_offset: [1_000_000_000_000.0, 0.0, 0.0],
         cuts: ViewTemporalCuts::default(),
         time_seconds: 0.0,
         delta_seconds: 0.0,
         has_clock: false,
-    };
+    }
+}
+
+#[test]
+fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_clip() {
+    let relative = Mat4::from_rotation_z(0.35) * Mat4::from_scale(Vec3::new(1.5, 1.5, 1.0));
+    let position = Vec3::new(10_001.0, 23_456.0, 0.0);
+    let shift = Vec3::new(40_000.0, 0.0, 0.0);
+    let previous = manual_temporal_sample(position + shift, relative);
     let mut current = TemporalSample {
         submission_sequence: 2,
         camera: ViewTemporalCamera {
@@ -170,7 +176,8 @@ fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_cli
             position,
             ..previous.camera
         },
-        world_origin_offset: shift.as_dvec3().to_array(),
+        world_origin_offset: (DVec3::from_array(previous.world_origin_offset) + shift.as_dvec3())
+            .to_array(),
         ..previous
     };
     assert!(
@@ -181,6 +188,10 @@ fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_cli
     );
     let temporal = current.context(Some(&previous), 1);
     assert!(!temporal.reset_geometry);
+    assert_eq!(
+        temporal.prev_world_to_clip,
+        absolute_clip(relative, position)
+    );
     assert_eq!(temporal.prev_relative_world_to_clip, relative);
     assert_eq!(temporal.prev_origin, position);
 
@@ -206,6 +217,62 @@ fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_cli
     current.camera.world_to_clip =
         current.camera.relative_world_to_clip * Mat4::from_translation(-position);
     assert!(current.context(Some(&previous), 1).reset_geometry);
+}
+
+#[test]
+fn exempt_camera_uses_its_own_basis_for_previous_clip_and_projection_changes() {
+    let position = Vec3::new(2.0, -1.0, 0.0);
+    let relative = Mat4::from_scale(Vec3::new(1.5, 1.5, 1.0));
+    let previous = TemporalSample {
+        camera_origin_exempt: true,
+        ..manual_temporal_sample(position, relative)
+    };
+    for shift in [8.0, 256.0] {
+        let origin = DVec3::from_array(previous.world_origin_offset) + DVec3::X * shift;
+        let mut current = TemporalSample {
+            submission_sequence: 2,
+            world_origin_offset: origin.to_array(),
+            ..previous
+        };
+        let temporal = current.context(Some(&previous), 1);
+        assert!(!temporal.reset_geometry, "rebase of {shift} m");
+        assert!(!temporal.reset_lighting);
+        assert_eq!(temporal.prev_origin, position);
+        assert_eq!(temporal.prev_world_to_clip, previous.camera.world_to_clip);
+        assert_eq!(temporal.prev_relative_world_to_clip, relative);
+        assert_eq!(temporal.world_position_f64(Vec3::ONE), origin + DVec3::ONE);
+
+        current.camera.relative_world_to_clip.x_axis *= 1.25;
+        current.camera.world_to_clip =
+            current.camera.relative_world_to_clip * Mat4::from_translation(-position);
+        let cut = current.context(Some(&previous), 1);
+        assert!(cut.reset_geometry, "lens change during rebase of {shift} m");
+        assert_eq!(cut.prev_world_to_clip, current.camera.world_to_clip);
+    }
+}
+
+#[test]
+fn either_camera_domain_transition_cuts_geometry_and_keeps_the_clock() {
+    for camera_origin_exempt in [false, true] {
+        let previous = TemporalSample {
+            camera_origin_exempt: !camera_origin_exempt,
+            time_seconds: 1.0,
+            has_clock: true,
+            ..manual_temporal_sample(Vec3::ZERO, Mat4::IDENTITY)
+        };
+        let current = TemporalSample {
+            camera_origin_exempt,
+            time_seconds: 1.25,
+            submission_sequence: 2,
+            ..previous
+        };
+        let cut = current.context(Some(&previous), 1);
+        assert!(cut.reset_geometry);
+        assert!(cut.reset_lighting);
+        assert_eq!(cut.frame_index, 1);
+        assert_eq!(cut.delta_seconds, 0.25);
+        assert!(!current.context(Some(&current), 2).reset_geometry);
+    }
 }
 
 #[test]
@@ -443,6 +510,7 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
                 camera_entity: Entity::PLACEHOLDER,
                 layers: RenderLayerMask::DEFAULT,
                 camera,
+                camera_origin_exempt: false,
                 cuts: ViewTemporalCuts::default(),
                 time_seconds: f64::from(step) * 0.016,
                 delta_seconds: 0.016,
@@ -534,6 +602,7 @@ fn temporal_camera_resets_on_view_gaps_and_texture_gaps_only_reset_their_slot() 
                         extent,
                         viewport,
                     },
+                    camera_origin_exempt: false,
                     cuts: ViewTemporalCuts::default(),
                     time_seconds: 1.0,
                     delta_seconds: 0.016,
@@ -631,6 +700,7 @@ fn temporal_view_identity_and_layers_commit_only_with_the_submission() {
             extent,
             viewport: ViewportRect::from_extent(extent).unwrap(),
         },
+        camera_origin_exempt: false,
         world_origin_offset: [0.0; 3],
         cuts: ViewTemporalCuts::default(),
         time_seconds: 0.0,
@@ -719,6 +789,7 @@ fn check_target_history(change: Change) {
                 extent,
                 viewport,
             },
+            camera_origin_exempt: false,
             cuts: ViewTemporalCuts {
                 geometry: cut.then_some(1),
                 lighting: None,

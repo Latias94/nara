@@ -47,6 +47,8 @@ mod multimesh_lod;
 #[cfg(feature = "shader-reflect")]
 #[path = "opaque_mrt.rs"]
 mod opaque_mrt;
+#[path = "origin_domains.rs"]
+mod origin_domains;
 
 // One binary16 spacing at the expected magnitude, including the subnormal interval.
 #[track_caller]

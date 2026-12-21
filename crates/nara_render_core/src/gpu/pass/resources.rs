@@ -127,6 +127,7 @@ pub(super) struct TemporalSample {
     pub(super) camera_entity: Entity,
     pub(super) layers: RenderLayerMask,
     pub(super) camera: ViewTemporalCamera,
+    pub(super) camera_origin_exempt: bool,
     pub(super) world_origin_offset: [f64; 3],
     pub(super) cuts: ViewTemporalCuts,
     pub(super) time_seconds: f64,
@@ -143,33 +144,38 @@ struct TemporalState {
 
 impl TemporalSample {
     fn context(&self, previous: Option<&Self>, frame_index: u32) -> ViewTemporalContext {
-        let projection_jump = previous.is_some_and(|prev| {
-            let delta = DVec3::from_array(self.world_origin_offset)
-                - DVec3::from_array(prev.world_origin_offset);
-            prev.camera
-                .projection_changed(&self.camera, delta.to_array())
+        let previous_camera = previous
+            .filter(|prev| prev.camera_origin_exempt == self.camera_origin_exempt)
+            .and_then(|prev| {
+                let delta = if self.camera_origin_exempt {
+                    DVec3::ZERO
+                } else {
+                    DVec3::from_array(self.world_origin_offset)
+                        - DVec3::from_array(prev.world_origin_offset)
+                };
+                let mut camera = prev.camera;
+                if camera.projection_changed(&self.camera, delta.to_array()) {
+                    return None;
+                }
+                if delta != DVec3::ZERO {
+                    camera.position = (camera.position.as_dvec3() - delta).as_vec3();
+                    camera.world_to_clip =
+                        absolute_clip(camera.relative_world_to_clip, camera.position);
+                }
+                Some(camera)
+            });
+        let reset_geometry = previous_camera.is_none_or(|camera| {
+            camera.extent != self.camera.extent
+                || camera.viewport != self.camera.viewport
+                || camera.position.distance_squared(self.camera.position) > 32.0_f32.powi(2)
+                || camera.forward.dot(self.camera.forward) < 0.5
+                || camera.right.dot(self.camera.right) < 0.5
+        }) || previous.is_some_and(|prev| {
+            self.cuts.geometry.is_some() && prev.cuts.geometry != self.cuts.geometry
         });
-        let previous = previous.copied().map(|mut prev| {
-            if prev.world_origin_offset != self.world_origin_offset {
-                let delta = DVec3::from_array(self.world_origin_offset)
-                    - DVec3::from_array(prev.world_origin_offset);
-                prev.camera.position = (prev.camera.position.as_dvec3() - delta).as_vec3();
-                prev.camera.world_to_clip =
-                    absolute_clip(prev.camera.relative_world_to_clip, prev.camera.position);
-            }
-            prev
-        });
-        let previous = previous.as_ref();
-        let reset_geometry = previous.is_none_or(|prev| {
-            prev.camera.extent != self.camera.extent
-                || prev.camera.viewport != self.camera.viewport
-                || projection_jump
-                || (self.cuts.geometry.is_some() && prev.cuts.geometry != self.cuts.geometry)
-                || prev.camera.position.distance_squared(self.camera.position) > 32.0_f32.powi(2)
-                || prev.camera.forward.dot(self.camera.forward) < 0.5
-                || prev.camera.right.dot(self.camera.right) < 0.5
-        });
-        let previous_camera = &previous.filter(|_| !reset_geometry).unwrap_or(self).camera;
+        let previous_camera = previous_camera
+            .filter(|_| !reset_geometry)
+            .unwrap_or(self.camera);
         let time_seconds = self.time_seconds;
         let delta_seconds = match previous {
             Some(prev) if self.has_clock && prev.has_clock => {

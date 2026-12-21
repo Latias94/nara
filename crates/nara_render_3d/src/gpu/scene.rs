@@ -789,6 +789,7 @@ pub(super) fn prepare_temporal(
             extent,
             viewport: view.viewport,
         },
+        settings.is_some_and(|s| s.camera_origin_exempt),
         nara_render_core::gpu::ViewTemporalCuts {
             geometry: settings.and_then(|settings| settings.cut),
             lighting: settings.and_then(|settings| settings.lighting_cut),

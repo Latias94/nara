@@ -8,7 +8,9 @@ use super::AnimationGraphError;
 mod compiled;
 
 use crate::{PropertyAnimationClip, PropertyPlaybackMode};
-pub(super) use compiled::{Condition, GraphData, Machine, Node, State, Transition, Weight};
+#[cfg(feature = "cooked")]
+pub(super) use compiled::{Condition, Machine, State, Transition};
+pub(super) use compiled::{GraphData, Node, Weight};
 
 pub(super) const MAX_NODES: usize = 1024;
 pub(super) const MAX_PARAMETERS: usize = 1024;

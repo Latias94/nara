@@ -65,6 +65,7 @@ impl RenderViewPass for HistoryPass {
                 viewport: view.viewport,
                 extent: EXTENT,
             },
+            false,
             Default::default(),
         ));
         if self.requests == [COLOR, GEOMETRY] {
