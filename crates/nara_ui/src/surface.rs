@@ -96,13 +96,10 @@ impl UiSurfaceMode {
         else {
             return None;
         };
-        if !size_meters.is_finite()
-            || size_meters.min_element() <= 0.0
-            || !transform.is_finite()
-            || resolution.is_empty()
-        {
+        if !size_meters.is_finite() || size_meters.min_element() <= 0.0 || resolution.is_empty() {
             return None;
         }
+        world_panel_normal(transform)?;
         let (width, height) = (resolution.width as f32, resolution.height as f32);
         let scale = Vec3::new(size_meters.x / width, size_meters.y / height, 1.0);
         let surface = UiSurface::WorldSpace3D {
@@ -116,6 +113,18 @@ impl UiSurfaceMode {
         WorldUiQuad::from_surface(surface)?;
         Some((surface, double_sided))
     }
+}
+
+pub(crate) fn world_panel_normal(transform: Mat4) -> Option<Vec3> {
+    if !transform.is_finite() {
+        return None;
+    }
+    let right = transform.x_axis.truncate().as_dvec3();
+    let up = transform.y_axis.truncate().as_dvec3();
+    right
+        .cross(up)
+        .try_normalize()
+        .map(|normal| normal.as_vec3())
 }
 
 /// The GPU work attributed to one UI surface.

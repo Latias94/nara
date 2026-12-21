@@ -23,7 +23,8 @@ use nara_ecs::{
     },
 };
 use nara_input::InputSet;
-use nara_render_core::RenderTarget;
+use nara_render_core::{RenderTarget, view::RenderExtractSet};
+use nara_scene::spatial::SpatialExtractSet;
 
 use crate::{
     Ui, UiAssetError, UiDocument, UiDocumentAsset, UiId, UiSurfaceMode, binding, mounted_asset,
@@ -371,19 +372,18 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
         .add_systems(
             CoreStage::Extract,
             sync_overlays
-                .before(mounted_asset::patch_bundles)
-                .before(binding::UiBindingSet),
+                .in_set(SpatialExtractSet::PublishViews)
+                .after(RenderExtractSet::Views),
         )?
         .add_systems(
             FrameCleanup,
             sync_overlays
                 .run_if(binding::is_exact_step)
-                .before(binding::UiBindingSet)
                 .in_set(FrameCleanupSet::Prepare),
         )
 }
 
-fn sync_overlays(
+pub(crate) fn sync_overlays(
     mut ui: NonSendMut<Ui>,
     mut overlays: Query<(Entity, &mut UiOverlay, Has<Disabled>), Allow<Disabled>>,
     mut server: ResMut<AssetServer>,

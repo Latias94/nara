@@ -5,8 +5,11 @@ use std::{
     thread,
 };
 
+use nara_core::{Quat, Vec3};
+
 use super::super::{
-    EditorIpcHandshakeAck, MAX_PROPOSAL_ID_BYTES, ProposalOpWire, SubmitProposalWire,
+    EditorIpcHandshake, EditorIpcHandshakeAck, MAX_PROPOSAL_ID_BYTES, ProposalOpWire,
+    ProposalStateWire, SubmitProposalWire,
 };
 use super::*;
 
@@ -43,11 +46,11 @@ fn proposal() -> SubmitProposalWire {
         base_scene_rev: "a".repeat(64),
         expected_entity_revs: Default::default(),
         spatial_read_revs: Default::default(),
-        ops: vec![ProposalOpWire::CreateEntity {
+        ops: vec![ProposalOpWire::SetTransform {
             entity: "eacc9233-14de-434b-b8ba-96a74e659710".parse().unwrap(),
-            parent: None,
-            name: None,
-            components_ron: Default::default(),
+            translation: Vec3::new(1.0, -2.0, 3.0),
+            rotation: Quat::from_rotation_z(0.5),
+            scale: Vec3::new(-1.0, 2.0, 0.5),
         }],
         verify_badges: None,
         summary: Some(String::new()),
@@ -73,7 +76,8 @@ fn accept_handshake(server: &ControlTransport) -> Stream {
             Err(error) => panic!("accept failed: {error}"),
         }
     };
-    let hello = receive(&mut stream, AUTH_FRAME_BYTES, deadline).unwrap();
+    let hello: EditorIpcHandshake = receive(&mut stream, AUTH_FRAME_BYTES, deadline).unwrap();
+    assert_eq!(hello.protocol_version, 2);
     server.publication.info.verify_handshake(&hello).unwrap();
     stream
 }
@@ -167,6 +171,43 @@ fn older_boot_epoch_cannot_replace_the_published_endpoint() {
 }
 
 #[test]
+fn discovery_rejects_v1_and_publication_respects_its_boot_epoch() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = bind(root, 7);
+    let path = server.discovery_path();
+    let mut record: Discovery = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(record.endpoint.protocol_version, 2);
+    assert_eq!(
+        DiscoveredEndpoint::discover(root, root).unwrap().record(),
+        &record.endpoint
+    );
+    record.endpoint.protocol_version = 1;
+    let v1_record = serde_json::to_vec(&record).unwrap();
+    fs::write(path, &v1_record).unwrap();
+    assert_eq!(
+        DiscoveredEndpoint::discover(root, root)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        EditorIpcErrorCode::ProtocolMismatch
+    );
+    assert_eq!(
+        ControlTransport::bind(root, root, 6)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        EditorIpcErrorCode::Conflict
+    );
+    assert_eq!(fs::read(path).unwrap(), v1_record);
+    let newer = bind(root, 8);
+    let discovered = DiscoveredEndpoint::discover(root, root).unwrap();
+    assert_eq!(discovered.record(), newer.record());
+    assert_eq!(discovered.record().protocol_version, 2);
+    assert_eq!(discovered.record().boot_epoch, 8);
+}
+
+#[test]
 fn client_reuses_connection_and_reply_port_echoes_id() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -215,11 +256,19 @@ fn rejects_wrong_client_version_identity_and_token_without_replying() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let mut server = bind(root, 3);
-    for field in ["version", "workspace", "owner", "epoch", "token"] {
+    for field in [
+        "v1",
+        "future version",
+        "workspace",
+        "owner",
+        "epoch",
+        "token",
+    ] {
         let mut stream = wire(&server, root);
         let mut hello = server.publication.info.handshake();
         match field {
-            "version" => hello.protocol_version += 1,
+            "v1" => hello.protocol_version = 1,
+            "future version" => hello.protocol_version += 1,
             "workspace" => hello.workspace_hash.push('0'),
             "owner" => hello.owner_nonce.clear(),
             "epoch" => hello.boot_epoch += 1,
@@ -246,10 +295,18 @@ fn client_rejects_bad_server_acknowledgments() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let server = bind(root, 7);
-    for field in ["version", "workspace", "owner", "epoch", "token"] {
+    for field in [
+        "v1",
+        "future version",
+        "workspace",
+        "owner",
+        "epoch",
+        "token",
+    ] {
         let mut ack = server.publication.info.acknowledgment();
         match field {
-            "version" => ack.protocol_version += 1,
+            "v1" => ack.protocol_version = 1,
+            "future version" => ack.protocol_version += 1,
             "workspace" => ack.workspace_hash.push('0'),
             "owner" => ack.owner_nonce.clear(),
             "epoch" => ack.boot_epoch += 1,
@@ -263,7 +320,7 @@ fn client_rejects_bad_server_acknowledgments() {
             let mut stream = accept_handshake(&server);
             send(&mut stream, &ack);
             let error = client.join().unwrap().unwrap_err();
-            let code = if field == "version" {
+            let code = if matches!(field, "v1" | "future version") {
                 EditorIpcErrorCode::ProtocolMismatch
             } else {
                 EditorIpcErrorCode::AuthFailed
@@ -302,31 +359,50 @@ fn client_reuses_the_connection_after_rejecting_unsent_proposals() {
             }
             for non_finite in [f32::NAN, f32::INFINITY] {
                 let mut invalid = proposal();
-                invalid.ops.push(ProposalOpWire::SetTransform3d {
-                    entity: "eacc9233-14de-434b-b8ba-96a74e659710".parse().unwrap(),
-                    translation: [non_finite, 0.0, 0.0].into(),
-                    rotation: Default::default(),
-                    scale: [1.0; 3].into(),
-                });
+                let ProposalOpWire::SetTransform { translation, .. } = &mut invalid.ops[0] else {
+                    panic!("expected a transform in the fixture");
+                };
+                translation.x = non_finite;
                 assert_eq!(
                     client.request(submit(3, invalid)).unwrap_err().code,
                     InvalidRequest
                 );
             }
-            assert_eq!(client.request(ping(4)).unwrap().request_id, 4);
+            let mut invalid = proposal();
+            let ProposalOpWire::SetTransform { rotation, .. } = &mut invalid.ops[0] else {
+                panic!("expected a transform in the fixture");
+            };
+            *rotation = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+            assert_eq!(
+                client.request(submit(3, invalid)).unwrap_err().code,
+                InvalidRequest
+            );
+            let reply = client.request(submit(4, proposal())).unwrap();
+            assert_eq!(reply.request_id, 4);
+            assert!(matches!(
+                reply.response,
+                EditorControlResponse::ProposalStatus {
+                    state: ProposalStateWire::Pending,
+                    ..
+                }
+            ));
         });
         let mut stream = accept_handshake(&server);
-        send(&mut stream, &server.publication.info.acknowledgment());
+        let ack = server.publication.info.acknowledgment();
+        assert_eq!(ack.protocol_version, 2);
+        send(&mut stream, &ack);
         let request: EditorControlEnvelope =
             receive(&mut stream, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
-        assert_eq!(request, ping(4));
+        assert_eq!(request, submit(4, proposal()));
         send(
             &mut stream,
             &EditorControlReply {
                 request_id: 4,
-                response: EditorControlResponse::Pong {
-                    boot_epoch: server.record().boot_epoch,
-                    protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
+                response: EditorControlResponse::ProposalStatus {
+                    proposal_id: proposal().proposal_id,
+                    state: ProposalStateWire::Pending,
+                    conflict_entities: Vec::new(),
+                    message: None,
                 },
             },
         );

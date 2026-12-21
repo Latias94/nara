@@ -16,7 +16,7 @@ use nara_render_core::{
     gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::GlobalTransform3d;
+use nara_scene::spatial::GlobalTransform;
 use nara_window::{
     Window, WindowCursorHint, WindowId, WindowImeClient, WindowImeRect, WindowImeState,
     WindowSafeAreaInsets,
@@ -207,7 +207,7 @@ impl RenderPass for FretOverlay {
                             .unwrap_or_default(),
                         billboard: BillboardCamera::from_mapping(
                             mapping,
-                            world.get::<GlobalTransform3d>(view.camera_entity),
+                            world.get::<GlobalTransform>(view.camera_entity),
                         ),
                     },
                 ))
@@ -288,7 +288,10 @@ impl RenderPass for FretOverlay {
                     (cached.mode, cached.draw)
                 } else {
                     let mut mode = key.mode;
-                    if let UiSurfaceMode::WorldSpace3d { transform, .. } = &mut mode {
+                    if key.billboard != crate::WorldUiBillboard::None
+                        && mode.world_surface().is_some()
+                        && let UiSurfaceMode::WorldSpace3d { transform, .. } = &mut mode
+                    {
                         *transform = billboard_transform(*transform, key.billboard, key.camera);
                     }
                     let draw = self.kind.project(mode, context)?;
@@ -618,9 +621,9 @@ impl OverlayKind {
             let Some(view) = context.active_view() else {
                 return Ok(None);
             };
-            let (surface, double_sided) = mode.world_surface().ok_or(
-                WgpuRenderError::InvalidTarget("invalid Fret world panel geometry"),
-            )?;
+            let Some((surface, double_sided)) = mode.world_surface() else {
+                return Ok(None);
+            };
             let Some(camera) = view.mapping_3d() else {
                 return Ok(None);
             };

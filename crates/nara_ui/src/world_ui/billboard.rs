@@ -1,8 +1,9 @@
-use nara_core::{Mat4, Vec2, Vec3};
+use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_render_core::ViewMapping3d;
-use nara_scene::spatial::GlobalTransform3d;
+use nara_scene::spatial::GlobalTransform;
 
 use super::WorldUiBillboard;
+use crate::surface::world_panel_normal;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct BillboardCamera {
@@ -19,7 +20,7 @@ enum CameraFacing {
 impl BillboardCamera {
     pub(crate) fn from_mapping(
         mapping: ViewMapping3d,
-        fallback: Option<&GlobalTransform3d>,
+        fallback: Option<&GlobalTransform>,
     ) -> Option<Self> {
         let clip_to_world = mapping.clip_to_world_matrix();
         let facing = if mapping.world_to_clip_matrix().row(3).truncate() == Vec3::ZERO {
@@ -39,7 +40,7 @@ impl BillboardCamera {
                     .or_else(|| eye.is_finite().then_some(eye))
                     .or_else(|| {
                         fallback
-                            .map(GlobalTransform3d::translation)
+                            .map(GlobalTransform::translation)
                             .filter(|eye| eye.is_finite())
                     })?,
             )
@@ -67,6 +68,19 @@ pub(crate) fn billboard_transform(
     let Some(camera) = camera.filter(|_| billboard != WorldUiBillboard::None) else {
         return transform;
     };
+    let Some(mut panel_back) = world_panel_normal(transform) else {
+        return transform;
+    };
+    if panel_back
+        .as_dvec3()
+        .dot(transform.z_axis.truncate().as_dvec3())
+        < 0.0
+    {
+        panel_back = -panel_back;
+    }
+    let panel_up = transform.y_axis.truncate().as_dvec3().normalize().as_vec3();
+    let panel_frame = Mat3::from_cols(panel_up.cross(panel_back), panel_up, panel_back);
+
     let position = transform.w_axis.truncate();
     let mut back = match camera.facing {
         CameraFacing::Eye(eye) => eye - position,
@@ -84,10 +98,17 @@ pub(crate) fn billboard_transform(
         || back.any_orthonormal_pair(),
         |right| (right, back.cross(right)),
     );
+    let camera_frame = Mat3::from_cols(right, up, back);
+    let rotation = (camera_frame * panel_frame.transpose()).as_dmat3();
+    let rotate = |axis: Vec4| {
+        (rotation * axis.truncate().as_dvec3())
+            .as_vec3()
+            .extend(axis.w)
+    };
     Mat4::from_cols(
-        (right * transform.x_axis.truncate().length()).extend(0.0),
-        (up * transform.y_axis.truncate().length()).extend(0.0),
-        (back * transform.z_axis.truncate().length()).extend(0.0),
+        rotate(transform.x_axis),
+        rotate(transform.y_axis),
+        rotate(transform.z_axis),
         transform.w_axis,
     )
 }

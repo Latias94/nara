@@ -6,14 +6,14 @@ use nara_input::InputPlugin;
 use nara_render_core::{
     ExtractedView, ExtractedViews, RenderTarget, RenderViewId, ViewMapping3d, ViewportRect,
 };
-use nara_scene::spatial::{ChildOf, Spatial3dPlugin, Transform3d, Visibility};
+use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform, Visibility};
 
 use super::*;
 use crate::{UiDocument, UiPlugin};
 
 fn app() -> App {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, InputPlugin, Spatial3dPlugin, UiPlugin))
+    app.add_plugins((AssetPlugin, InputPlugin, SpatialPlugin, UiPlugin))
         .unwrap();
     app
 }
@@ -362,16 +362,88 @@ fn zero_resolution_hides_and_disables_a_panel_until_it_recovers() {
 }
 
 #[test]
+fn invalid_affines_hide_panels_without_unmounting_and_recover() {
+    use nara_scene::spatial::{DAffine3, SpatialAffineOverride};
+
+    for billboard in [
+        WorldUiBillboard::None,
+        WorldUiBillboard::Spherical,
+        WorldUiBillboard::CylindricalY,
+    ] {
+        let mut app = app();
+        let (id, (mut panel, mount)) = mount(&mut app);
+        panel.billboard = billboard;
+        let world = app.world_mut().unwrap();
+        let parent = world.spawn(Transform::IDENTITY).id();
+        let entity = world
+            .spawn((
+                panel,
+                mount,
+                ChildOf(parent),
+                Transform::from_rotation_z(std::f32::consts::FRAC_PI_4),
+            ))
+            .id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let tree = app
+            .world()
+            .non_send::<Ui>()
+            .document(id)
+            .unwrap()
+            .tree()
+            .id();
+        for invalid in [
+            DAffine3::from_scale(Vec3::new(0.0, 1.0, 1.0).as_dvec3()),
+            DAffine3::from_scale(Vec3::new(1.0, 0.0, 1.0).as_dvec3()),
+            DAffine3::from_translation(Vec3::new(f32::NAN, 0.0, 0.0).as_dvec3()),
+            DAffine3::from_scale(Vec3::new(1.0, 1.0, f32::INFINITY).as_dvec3()),
+        ] {
+            app.world_mut()
+                .unwrap()
+                .entity_mut(parent)
+                .insert(SpatialAffineOverride(invalid));
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let ui = app.world().non_send::<Ui>();
+            assert_eq!(ui.world_ui_id(entity), Some(id));
+            assert_eq!(ui.document(id).unwrap().tree().id(), tree);
+            assert!(ui.surface_mode(id).unwrap().world_surface().is_none());
+            assert!(!ui.surfaces.borrow()[&id].world.visible);
+            #[cfg(feature = "wgpu")]
+            assert!(!ui.surfaces.borrow()[&id].world.interactive);
+            app.world_mut()
+                .unwrap()
+                .entity_mut(parent)
+                .remove::<SpatialAffineOverride>();
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let ui = app.world().non_send::<Ui>();
+            assert_eq!(ui.world_ui_id(entity), Some(id));
+            assert_eq!(ui.document(id).unwrap().tree().id(), tree);
+            assert!(ui.surface_mode(id).unwrap().world_surface().is_some());
+            assert!(ui.surfaces.borrow()[&id].world.visible);
+            #[cfg(feature = "wgpu")]
+            assert!(ui.surfaces.borrow()[&id].world.interactive);
+        }
+    }
+}
+
+#[test]
 fn ecs_mount_follows_hierarchy_visibility_and_component_lifetime() {
     let mut app = app();
     let (id, panel) = mount(&mut app);
     let world = app.world_mut().unwrap();
     let parent = world
-        .spawn((Transform3d::from_translation(Vec3::X), Visibility::Visible))
+        .spawn((Transform::from_translation(Vec3::X), Visibility::Visible))
         .id();
     let entity = world.spawn((panel, ChildOf(parent))).id();
-    assert!(world.get::<Transform3d>(entity).is_some());
-    world.get_mut::<Transform3d>(entity).unwrap().translation = Vec3::Y;
+    assert!(world.get::<Transform>(entity).is_some());
+    app.add_systems(
+        CoreStage::Extract,
+        (move |mut transforms: Query<&mut Transform>| {
+            transforms.get_mut(entity).unwrap().translation = Vec3::Y;
+        })
+        .run_if(nara_ecs::bevy_ecs::schedule::common_conditions::run_once)
+        .in_set(SpatialExtractSet::PrepareCamera),
+    )
+    .unwrap();
 
     app.update_with_delta(Duration::ZERO).unwrap();
     let ui = app.world().non_send::<Ui>();
@@ -452,15 +524,15 @@ fn billboard_mounts_keep_the_authored_world_pose_during_extraction() {
     let mut app = app();
     let (id, mut panel) = mount(&mut app);
     panel.0.billboard = WorldUiBillboard::Spherical;
-    let transform = Transform3d {
+    let transform = Transform {
         translation: Vec3::X,
         scale: Vec3::new(2.0, 3.0, 1.0),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     };
     let world = app.world_mut().unwrap();
     let entity = world.spawn((panel, transform)).id();
     let eye = Vec3::new(4.0, 4.0, 3.0);
-    let camera = world.spawn(Transform3d::from_translation(eye)).id();
+    let camera = world.spawn(Transform::from_translation(eye)).id();
     let projection =
         nara_core::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.0, 0.1);
     let view = ExtractedView::from_camera(
@@ -483,9 +555,9 @@ fn billboard_mounts_keep_the_authored_world_pose_during_extraction() {
     else {
         panic!("missing panel")
     };
-    assert_eq!(world.get::<Transform3d>(entity), Some(&transform));
+    assert_eq!(world.get::<Transform>(entity), Some(&transform));
     assert_eq!(
-        world.get::<GlobalTransform3d>(entity).unwrap().matrix(),
+        world.get::<GlobalTransform>(entity).unwrap().matrix(),
         transform.matrix()
     );
     assert_eq!(mounted, transform.matrix());
@@ -500,7 +572,7 @@ fn temporarily_disabling_world_ui_entity_preserves_mounted_document() {
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn((Transform3d::IDENTITY, panel))
+        .spawn((Transform::IDENTITY, panel))
         .id();
 
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -539,7 +611,7 @@ fn steady_world_panels_skip_sync_and_invalidate_on_geometry_visibility_and_data(
     tick(&mut app, 1);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(entity)
+        .get_mut::<Transform>(entity)
         .unwrap()
         .translation = Vec3::Z;
     tick(&mut app, 2);

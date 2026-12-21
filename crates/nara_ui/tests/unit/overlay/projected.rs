@@ -4,7 +4,7 @@ use nara_app::App;
 use nara_asset::AssetPlugin;
 use nara_input::InputPlugin;
 use nara_render_core::gpu::{RenderInput, RenderTargetView, Renderer};
-use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 
 const HUD: &str = r#"@fret(1)
 export struct Item {
@@ -46,7 +46,7 @@ fn projected_rows_share_one_fret_surface() {
         ..Default::default()
     };
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, InputPlugin, Spatial3dPlugin, UiPlugin))
+    app.add_plugins((AssetPlugin, InputPlugin, SpatialPlugin, UiPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
     let projection = nara_core::camera::rh::proj::directx::perspective_infinite_reverse(
@@ -64,7 +64,7 @@ fn projected_rows_share_one_fret_surface() {
     world.insert_resource(views.clone());
     for (x, name, value) in [(-1.0, "Scout", 0.75), (1.0, "Sentinel", 0.25)] {
         world.spawn((
-            Transform3d::from_xyz(x, 0.0, -1.0),
+            Transform::from_xyz(x, 0.0, -1.0),
             WorldLabel::new(name),
             WorldBar {
                 value,

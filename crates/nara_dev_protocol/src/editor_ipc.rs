@@ -52,8 +52,8 @@ pub fn explicit_client_runtime_dir(
         .or_else(|| std::env::var_os(EDITOR_IPC_DIR_ENV).map(std::path::PathBuf::from))
 }
 
-/// Wire protocol version for Editor Control IPC.
-pub const EDITOR_IPC_PROTOCOL_VERSION: u32 = 1;
+/// Wire protocol version for Editor Control IPC with unified spatial proposals.
+pub const EDITOR_IPC_PROTOCOL_VERSION: u32 = 2;
 /// Maximum encoded frame body size, excluding the length prefix.
 pub const MAX_EDITOR_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum UTF-8 byte length of the live snapshot before escaping it into a reply frame.
@@ -166,8 +166,8 @@ pub enum ProposalOpWire {
         field_path: String,
         value_ron: String,
     },
-    /// Updates local-space `Transform3d` pose directly.
-    SetTransform3d {
+    /// Updates an entity's local-space `Transform`.
+    SetTransform {
         entity: EntityUuid,
         translation: Vec3,
         rotation: Quat,
@@ -222,8 +222,9 @@ pub struct SubmitProposalWire {
 impl SubmitProposalWire {
     /// Checks proposal-specific limits after the transport has enforced the frame size.
     ///
-    /// An empty ID or a non-finite transform is invalid. Exceeding a size cap returns
-    /// [`EditorIpcErrorCode::PayloadTooLarge`]. The two maps share one entry budget.
+    /// A proposal requires a nonempty ID, finite translation and scale, and a unit rotation
+    /// quaternion. Exceeding a size cap returns [`EditorIpcErrorCode::PayloadTooLarge`].
+    /// The two revision maps share one entry budget.
     pub fn validate_bounds(&self) -> Result<(), EditorIpcErrorCode> {
         if self.proposal_id.is_empty() {
             return Err(EditorIpcErrorCode::InvalidRequest);
@@ -239,13 +240,13 @@ impl SubmitProposalWire {
             return Err(EditorIpcErrorCode::PayloadTooLarge);
         }
         for op in &self.ops {
-            if let ProposalOpWire::SetTransform3d {
+            if let ProposalOpWire::SetTransform {
                 translation,
                 rotation,
                 scale,
                 ..
             } = op
-                && !(translation.is_finite() && rotation.is_finite() && scale.is_finite())
+                && !(translation.is_finite() && rotation.is_normalized() && scale.is_finite())
             {
                 return Err(EditorIpcErrorCode::InvalidRequest);
             }
@@ -261,7 +262,7 @@ impl SubmitProposalWire {
     /// their supplied order. RON strings are hashed as sent. Both signs of zero hash identically.
     #[must_use]
     pub fn canonical_digest(&self) -> String {
-        let mut payload = ProposalPayload(b"nara.editor-ipc.proposal.v1\0".to_vec());
+        let mut payload = ProposalPayload(b"nara.editor-ipc.proposal.v2\0".to_vec());
         payload
             .0
             .extend_from_slice(self.document_id.as_uuid().as_bytes());
@@ -347,7 +348,7 @@ impl ProposalPayload {
                 self.text(field_path);
                 self.text(value_ron);
             }
-            ProposalOpWire::SetTransform3d {
+            ProposalOpWire::SetTransform {
                 entity,
                 translation,
                 rotation,
@@ -542,7 +543,7 @@ mod tests {
                     field_path: "open".to_owned(),
                     value_ron: "true".to_owned(),
                 },
-                ProposalOpWire::SetTransform3d {
+                ProposalOpWire::SetTransform {
                     entity: target,
                     translation: Vec3::new(0.0, 2.0, 3.0),
                     rotation: Quat::IDENTITY,
@@ -642,6 +643,27 @@ mod tests {
                 request_id: 11,
                 request,
             });
+        }
+    }
+
+    #[test]
+    fn transform_proposal_uses_the_v2_wire_tag_and_trs_fields() {
+        let proposal = proposal();
+        let target = entity(1);
+        let mut value = serde_json::to_value(&proposal.ops[1]).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "op": "set_transform",
+                "entity": target,
+                "translation": [0.0, 2.0, 3.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+                "scale": [1.0, 1.0, 1.0],
+            })
+        );
+        for retired_tag in ["set_transform2d", "set_transform3d"] {
+            value["op"] = json!(retired_tag);
+            assert!(serde_json::from_value::<ProposalOpWire>(value.clone()).is_err());
         }
     }
 
@@ -779,7 +801,7 @@ mod tests {
         let digest = original.canonical_digest();
         assert_eq!(
             digest,
-            "95964bed09cb93ef369462d95b7c7148a43e22489f4f5b1fd2e0dd22c17291fc"
+            "d8e8846ff2a90dcb24dbef822f69196c55d8ee916a57a9ffdfcf0feda8bcfbc0"
         );
         let mut reordered: SubmitProposalWire =
             serde_json::from_str(&round_trip(&original)).unwrap();
@@ -795,7 +817,7 @@ mod tests {
             .rev()
             .map(|(&id, rev)| (id, rev.clone()))
             .collect();
-        let ProposalOpWire::SetTransform3d { translation, .. } = &mut reordered.ops[1] else {
+        let ProposalOpWire::SetTransform { translation, .. } = &mut reordered.ops[1] else {
             panic!("expected a transform in the fixture");
         };
         translation.x = -0.0;
@@ -907,7 +929,7 @@ mod tests {
             ),
             (Vec3::ZERO, Quat::IDENTITY, Vec3::splat(f32::NEG_INFINITY)),
         ] {
-            proposal.ops[1] = ProposalOpWire::SetTransform3d {
+            proposal.ops[1] = ProposalOpWire::SetTransform {
                 entity: entity(1),
                 translation,
                 rotation,
@@ -917,6 +939,30 @@ mod tests {
                 proposal.validate_bounds(),
                 Err(EditorIpcErrorCode::InvalidRequest)
             );
+        }
+    }
+
+    #[test]
+    fn transform_requires_unit_rotation_and_allows_signed_or_zero_scale() {
+        let mut proposal = proposal();
+        for (rotation, expected) in [
+            (
+                Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+                Err(EditorIpcErrorCode::InvalidRequest),
+            ),
+            (
+                Quat::from_xyzw(0.0, 0.0, 0.0, 2.0),
+                Err(EditorIpcErrorCode::InvalidRequest),
+            ),
+            (-Quat::from_rotation_y(0.7), Ok(())),
+        ] {
+            proposal.ops[1] = ProposalOpWire::SetTransform {
+                entity: entity(1),
+                translation: Vec3::new(1.0, 2.0, 3.0),
+                rotation,
+                scale: Vec3::new(0.0, -2.0, 3.0),
+            };
+            assert_eq!(proposal.validate_bounds(), expected);
         }
     }
 

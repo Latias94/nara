@@ -39,6 +39,90 @@ fn overlay_can_register_derived_bindings_before_mounting() {
     assert_eq!(doc.data().get(score), Some(&UiValue::I64(42)));
 }
 
+#[test]
+fn mixed_binding_sources_are_ordered_in_strict_extract_and_fixed_cleanup() {
+    use nara_app::{CoreStage, FrameCleanup};
+    use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+
+    #[derive(UiBindable, Resource)]
+    struct Readout {
+        score: i32,
+    }
+
+    #[derive(UiBindable, Component)]
+    struct ComponentReadout {
+        score: i32,
+    }
+
+    for component_first in [false, true] {
+        let mut app = App::new();
+        app.add_plugins((
+            AssetPlugin,
+            InputPlugin,
+            nara_scene::spatial::SpatialPlugin,
+            nara_render_core::RenderPlugin::default(),
+            UiPlugin,
+        ))
+        .unwrap();
+        let source = app
+            .world_mut()
+            .unwrap()
+            .spawn(ComponentReadout { score: 23 })
+            .id();
+        app.insert_resource(Readout { score: 42 }).unwrap();
+        let mut mounted = Vec::new();
+        for _ in 0..2 {
+            let overlay = UiOverlay::new(document());
+            let id = overlay.id();
+            app.world_mut().unwrap().spawn(overlay);
+            if component_first {
+                app.bind_ui_component::<ComponentReadout>(id, source, "component")
+                    .unwrap();
+                app.bind_ui_resource::<Readout>(id, "resource").unwrap();
+            } else {
+                app.bind_ui_resource::<Readout>(id, "resource").unwrap();
+                app.bind_ui_component::<ComponentReadout>(id, source, "component")
+                    .unwrap();
+            }
+            mounted.push(id);
+        }
+        let strict = || ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        };
+        app.set_schedule_build_settings(CoreStage::Extract, strict())
+            .unwrap();
+        app.set_schedule_build_settings(FrameCleanup, strict())
+            .unwrap();
+        let report = app.inspect_schedule(CoreStage::Extract).unwrap();
+        assert!(report.ambiguities.is_empty(), "{report:#?}");
+        let report = app.inspect_schedule(FrameCleanup).unwrap();
+        assert!(report.ambiguities.is_empty(), "{report:#?}");
+        let check_values = |app: &App, resource, component| {
+            for &id in &mounted {
+                let doc = app.world().non_send::<Ui>().document(id).unwrap();
+                for (path, value) in [("resource.score", resource), ("component.score", component)]
+                {
+                    assert_eq!(
+                        doc.data().get(doc.data().find_path(path).unwrap()),
+                        Some(&UiValue::I64(value))
+                    );
+                }
+            }
+        };
+        app.update_with_delta(Duration::ZERO).unwrap();
+        check_values(&app, 42, 23);
+        app.world_mut().unwrap().resource_mut::<Readout>().score = 17;
+        app.world_mut()
+            .unwrap()
+            .get_mut::<ComponentReadout>(source)
+            .unwrap()
+            .score = 81;
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        check_values(&app, 17, 81);
+    }
+}
+
 #[derive(Clone, Default)]
 struct ManualTransport(Arc<Mutex<Vec<(nara_asset::SegmentGet, nara_asset::SegmentSink)>>>);
 
@@ -370,7 +454,7 @@ fn fixed_step_retires_world_mount_bindings_and_diagnostics() {
     app.add_plugins((
         AssetPlugin,
         InputPlugin,
-        nara_scene::spatial::Spatial3dPlugin,
+        nara_scene::spatial::SpatialPlugin,
         UiPlugin,
     ))
     .unwrap();

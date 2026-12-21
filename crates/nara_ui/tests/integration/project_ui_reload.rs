@@ -435,7 +435,7 @@ fn app_kit_button_publishes_click_with_optional_playback() -> Result<(), Box<dyn
 fn world_panel_selects_its_only_public_template_and_rejects_an_internal_row()
 -> Result<(), Box<dyn Error>> {
     use nara_asset::load_asset_product_sync;
-    use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+    use nara_scene::spatial::{SpatialPlugin, Transform};
     use nara_ui::{Extent2d, UiAssetError, UiDocumentAsset, WorldUiMount};
 
     let project = tempfile::tempdir()?;
@@ -467,7 +467,7 @@ export component Row() {
 }"#,
     )?;
     let mut app = watch_project(project.path())?;
-    app.add_plugin(Spatial3dPlugin)?;
+    app.add_plugin(SpatialPlugin)?;
     let world = app.world_mut()?;
     let reference = AssetProductRef::primary(HUD_ID.parse()?);
     let handle = load_asset_product_sync::<UiDocumentAsset>(world, reference)?;
@@ -476,13 +476,9 @@ export component Row() {
         nara_core::Vec2::ONE,
         Extent2d::new(100, 100).unwrap(),
     );
-    let automatic = world.spawn((panel.clone(), Transform3d::default())).id();
+    let automatic = world.spawn((panel.clone(), Transform::default())).id();
     let explicit = world
-        .spawn((
-            panel.0,
-            panel.1.with_template("Row"),
-            Transform3d::default(),
-        ))
+        .spawn((panel.0, panel.1.with_template("Row"), Transform::default()))
         .id();
     app.update_with_delta(Duration::ZERO)?;
     let ui = app.world().non_send::<Ui>();

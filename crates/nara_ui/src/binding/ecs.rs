@@ -43,6 +43,9 @@ pub struct UiProjectionRejection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub struct UiBindingSet;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+struct BindingProjectionSet(usize);
+
 /// Installs bindings to a specific mounted UI during [`App`] configuration.
 ///
 /// Use an empty prefix for fields at the document root. Each host path in a document has one
@@ -414,20 +417,22 @@ fn install<M>(
             .add_message::<UiTransactionOutcome>()?;
     }
     let binding_type = (type_id, source.target.kind());
-    if !app
-        .world()
-        .resource::<Bindings>()
-        .installed
-        .contains(&binding_type)
-    {
-        app.add_systems(CoreStage::Extract, project.clone().in_set(UiBindingSet))?
-            .add_systems(
-                FrameCleanup,
-                project
-                    .in_set(FrameCleanupSet::Prepare)
-                    .in_set(UiBindingSet)
-                    .run_if(needs_cleanup_projection),
-            )?;
+    let installed = &app.world().resource::<Bindings>().installed;
+    if !installed.contains(&binding_type) {
+        let index = installed.len();
+        let set = BindingProjectionSet(index);
+        let mut extract = project.clone().in_set(UiBindingSet).in_set(set);
+        let mut cleanup = project
+            .in_set(UiBindingSet)
+            .in_set(FrameCleanupSet::Prepare)
+            .in_set(set)
+            .run_if(needs_cleanup_projection);
+        if let Some(previous) = index.checked_sub(1).map(BindingProjectionSet) {
+            extract = extract.after(previous);
+            cleanup = cleanup.after(previous);
+        }
+        app.add_systems(CoreStage::Extract, extract)?
+            .add_systems(FrameCleanup, cleanup)?;
     }
 
     let mut state = app.world_mut()?.resource_mut::<Bindings>();

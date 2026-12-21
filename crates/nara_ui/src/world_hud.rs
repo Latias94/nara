@@ -7,14 +7,16 @@ use std::sync::{Arc, Mutex};
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{
-    Commands, Component, Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, With,
-    bevy_ecs::query::Or,
+    Commands, Component, Entity, IntoScheduleConfigs, Local, ParamSet, Query, Res, ResMut,
+    Resource, With, World, bevy_ecs::query::Or,
 };
 use nara_render_core::{
     ExtractedView, ExtractedViews, RenderTarget, RenderViewId, ViewMapping, WorldCanvasFrame,
-    view::RenderExtractSet,
+    view::{RenderExtractSet, ViewEntityTransform2d},
 };
-use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{
+    GlobalTransform, InheritedVisibility, SpatialConsumerSet, SpatialExtractSet,
+};
 
 use crate::{RenderLayers, UiValue, binding::UiBindingSet};
 
@@ -263,13 +265,21 @@ impl ProjectedWorldHud {
 
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     app.init_resource::<ProjectedWorldHud>()?
-        .add_systems(CoreStage::PostUpdate, advance_floating_text)?
+        .add_systems(
+            CoreStage::PostUpdate,
+            advance_floating_text.in_set(SpatialConsumerSet::FloatingText),
+        )?
         .add_systems(
             CoreStage::Extract,
-            collect_world_hud
+            queue_world_hud
+                .in_set(SpatialExtractSet::PublishViews)
                 .after(RenderExtractSet::Views)
                 .before(UiBindingSet),
         )
+}
+
+fn queue_world_hud(mut commands: Commands) {
+    commands.run_system_cached(collect_world_hud);
 }
 
 fn advance_floating_text(
@@ -299,21 +309,17 @@ struct Projection<'a> {
 impl<'a> Projection<'a> {
     fn new(
         view: &'a ExtractedView,
-        camera: Option<&GlobalTransform3d>,
         canvas: Option<WorldCanvasFrame>,
         pixels_per_point: f32,
     ) -> Self {
         let eye = match view.mapping {
             ViewMapping::TwoD(mapping) => Some(mapping.clip_to_world(Vec2::ZERO).extend(0.0)),
-            ViewMapping::ThreeD(mapping) => mapping
-                .camera_world_position()
-                .or_else(|| {
-                    let origin = mapping.clip_to_world_matrix().z_axis;
-                    let position = origin.truncate() / origin.w;
-                    position.is_finite().then_some(position)
-                })
-                .or_else(|| camera.map(GlobalTransform3d::translation)),
-        };
+            ViewMapping::ThreeD(mapping) => mapping.camera_world_position().or_else(|| {
+                let origin = mapping.clip_to_world_matrix().z_axis;
+                (origin.w != 0.0).then(|| origin.truncate() / origin.w)
+            }),
+        }
+        .filter(|eye| eye.is_finite());
         let viewport = view.viewport;
         let min = Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
         let max = min
@@ -344,18 +350,21 @@ impl<'a> Projection<'a> {
     }
 
     fn project(&self, point: Vec3, max_distance: f32) -> Option<Vec2> {
-        if !point.is_finite() || max_distance.is_nan() || max_distance < 0.0 {
+        if max_distance.is_nan() || max_distance < 0.0 {
             return None;
         }
         let pixel = match self.view.mapping {
             ViewMapping::TwoD(_) => {
-                if point.truncate().distance(self.eye?.truncate()) > max_distance {
+                let point = point.truncate();
+                if !point.is_finite() || point.distance(self.eye?.truncate()) > max_distance {
                     return None;
                 }
-                self.view.world_to_viewport(point.truncate())?
+                self.view.world_to_viewport(point)?
             }
             ViewMapping::ThreeD(_) => {
-                if max_distance.is_finite() && point.distance(self.eye?) > max_distance {
+                if !point.is_finite()
+                    || (max_distance.is_finite() && point.distance(self.eye?) > max_distance)
+                {
                     return None;
                 }
                 let pixel = self.view.world_to_viewport_3d(point)?;
@@ -375,8 +384,7 @@ impl<'a> Projection<'a> {
 
 type HudSource<'a> = (
     Entity,
-    Option<&'a GlobalTransform2d>,
-    Option<&'a GlobalTransform3d>,
+    &'a GlobalTransform,
     Option<&'a InheritedVisibility>,
     Option<&'a RenderLayers>,
     Option<&'a WorldLabel>,
@@ -387,20 +395,22 @@ type HasHud = Or<(With<WorldLabel>, With<WorldBar>, With<FloatingText>)>;
 
 fn collect_world_hud(
     views: Option<Res<ExtractedViews>>,
-    cameras: Query<(Option<&GlobalTransform3d>, Option<&RenderLayers>)>,
+    cameras: Query<&RenderLayers>,
     sources: Query<HudSource, HasHud>,
     windows: Query<&Window>,
     primary: Option<Res<PrimaryWindowId>>,
     mut scratch: Local<Vec<ProjectedWorldHudItem>>,
-    mut hud: ResMut<ProjectedWorldHud>,
+    mut access: ParamSet<(&World, ResMut<ProjectedWorldHud>)>,
 ) {
+    let world = access.p0();
+    let resolve = world.get_resource::<ViewEntityTransform2d>();
     let primary = primary.map(|primary| primary.0);
     let canvas = views.as_ref().and_then(|views| views.world_canvas());
     for view in views.iter().flat_map(|views| views.as_slice()) {
         if view.viewport.extent().is_empty() {
             continue;
         }
-        let (camera, layers) = cameras.get(view.camera_entity).unwrap_or_default();
+        let layers = cameras.get(view.camera_entity).copied().unwrap_or_default();
         let window = view.target.window_id(primary);
         let resolution = window
             .and_then(|id| windows.iter().find(|window| window.id == id))
@@ -420,22 +430,25 @@ fn collect_world_hud(
         if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
             continue;
         }
-        let projection = Projection::new(view, camera, frame, pixels_per_point);
+        let projection = Projection::new(view, frame, pixels_per_point);
         let start = scratch.len();
-        for (entity, two, three, visibility, source_layers, label, bar, floating) in &sources {
-            if visibility.is_some_and(|visible| !visible.get())
-                || !layers
-                    .copied()
-                    .unwrap_or_default()
-                    .intersects(source_layers.copied().unwrap_or_default())
-            {
+        for (entity, transform, visibility, source_layers, label, bar, floating) in &sources {
+            if visibility.is_some_and(|visible| !visible.get()) {
                 continue;
             }
-            let origin = match view.mapping {
-                ViewMapping::TwoD(_) => two.map(|transform| transform.translation().extend(0.0)),
-                ViewMapping::ThreeD(_) => three.map(GlobalTransform3d::translation),
+            let origin = if view.mapping_2d().is_some()
+                && let Some(resolve) = resolve
+            {
+                let Some(pose) = (resolve.0)(world, entity, view) else {
+                    continue;
+                };
+                pose.translation.extend(0.0)
+            } else {
+                if !layers.intersects(source_layers.copied().unwrap_or_default()) {
+                    continue;
+                }
+                transform.translation()
             };
-            let Some(origin) = origin else { continue };
             let mut push = |position, content| {
                 scratch.push(ProjectedWorldHudItem {
                     pixels_per_point,
@@ -512,6 +525,7 @@ fn collect_world_hud(
             )
         });
     }
+    let mut hud = access.p1();
     if hud.items != *scratch {
         hud.publish(&mut scratch);
     }

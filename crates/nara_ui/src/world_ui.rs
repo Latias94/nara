@@ -17,9 +17,12 @@ use nara_ecs::{
 use nara_render_core::Extent2d;
 #[cfg(feature = "wgpu")]
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialExtractSet};
 
-use crate::{Ui, UiAssetError, UiDocumentAsset, UiId, UiSurfaceMode, mounted_asset};
+use crate::{
+    Ui, UiAssetError, UiDocumentAsset, UiId, UiSurfaceMode, mounted_asset,
+    ui_overlay::sync_overlays,
+};
 
 pub use nara_render_data::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 
@@ -108,7 +111,7 @@ pub(crate) struct MountedWorldSurface {
 
 struct PanelSnapshot {
     panel: WorldUi3d,
-    spatial: Option<(GlobalTransform3d, bool)>,
+    spatial: Option<(GlobalTransform, bool)>,
     mode: UiSurfaceMode,
     revision: u64,
 }
@@ -157,20 +160,21 @@ impl Default for WorldSurfaceSettings {
 
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     app.register_required_components::<WorldUi3d, WorldUiMount>(crate::UI_PLUGIN_ID)?;
-    // Extract runs after PostUpdate spatial propagation.
     app.init_resource::<DiscardedMounts>()?
         .add_systems(
             CoreStage::Extract,
             (maintain_mounts, sync_world_ui)
                 .chain()
-                .before(mounted_asset::patch_bundles)
-                .before(crate::binding::UiBindingSet),
+                .in_set(SpatialExtractSet::PublishViews)
+                .after(sync_overlays)
+                .before(mounted_asset::patch_bundles),
         )?
         .add_systems(
             FrameCleanup,
             (maintain_mounts, sync_world_ui)
                 .chain()
                 .in_set(FrameCleanupSet::Prepare)
+                .after(sync_overlays)
                 .before(crate::binding::UiBindingSet)
                 .run_if(crate::binding::is_exact_step),
         )
@@ -181,7 +185,7 @@ type WorldUiPanelItem<'a> = (
     &'a WorldUi3d,
     Option<&'a WorldUiMount>,
     Has<Disabled>,
-    Option<(&'a GlobalTransform3d, &'a InheritedVisibility)>,
+    Option<(&'a GlobalTransform, &'a InheritedVisibility)>,
 );
 
 type MissingWorldUiMount = (With<WorldUi3d>, Without<WorldUiMount>, Allow<Disabled>);
@@ -368,13 +372,14 @@ fn sync_world_ui(
             };
         }
         if let Some(id) = mount.id {
+            let valid_geometry = mode.world_surface().is_some();
             ui.sync_world_surface(
                 id,
                 mode,
                 WorldSurfaceSettings {
-                    visible: panel.visible && inherited,
+                    visible: valid_geometry && panel.visible && inherited,
                     #[cfg(feature = "wgpu")]
-                    interactive: panel.interactive,
+                    interactive: valid_geometry && panel.interactive,
                     #[cfg(feature = "wgpu")]
                     layers: Some(panel.render_layers),
                     #[cfg(feature = "wgpu")]

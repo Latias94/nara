@@ -1,19 +1,26 @@
 use std::time::Duration;
 
-use nara_app::App;
+use nara_app::{App, CoreStage, FrameCleanup};
 use nara_asset::AssetPlugin;
-use nara_core::{Mat3, Mat4, Vec2, Vec3, camera::rh::proj::directx};
+use nara_core::{Affine2, Mat3, Mat4, Vec2, Vec3, camera::rh::proj::directx};
+use nara_ecs::{
+    Commands, Entity, IntoScheduleConfigs, Query, Res, ResMut, World,
+    bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
+};
 use nara_input::InputPlugin;
 use nara_render_core::{
-    ExtractedView, ExtractedViews, RenderTarget, RenderViewId, ViewMapping, ViewMapping2d,
-    ViewMapping3d, ViewportRect,
+    ExtractedView, ExtractedViews, RenderPlugin, RenderTarget, RenderViewId, ViewDimension,
+    ViewMapping, ViewMapping2d, ViewMapping3d, ViewportRect,
+    view::{AdditionalViews, RenderExtractSet, ViewEntityTransform2d},
 };
 use nara_scene::spatial::{
-    GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d, Transform3d,
+    FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform, InheritedVisibility,
+    RenderOrder2d, SpatialConsumerSet, SpatialExtractSet, SpatialPlugin, Transform,
+    WorldOriginOffset3d,
 };
 use nara_ui::{
     FloatingText, ProjectedWorldHud, RenderLayers, UiPlugin, UiValue, WorldBar, WorldHudContent,
-    WorldLabel,
+    WorldLabel, binding::UiBindingSet,
 };
 
 fn app_with_view(mapping: impl Into<ViewMapping>) -> App {
@@ -45,35 +52,40 @@ fn two_dimensional_batch_clamps_anchors_filters_visibility_and_clears_stale_rows
     let world = app.world_mut().unwrap();
     let mut label = WorldLabel::new("Name");
     label.offset = Vec3::new(1.0, 2.0, 0.0);
+    label.max_distance = 4.0;
     let mut bar = WorldBar::health();
     bar.value = 1.5;
     bar.offset = Vec3::new(20.0, -30.0, 0.0);
     let host = world
         .spawn((
-            GlobalTransform2d::from_transform(Transform2d::from_xyz(1.0, 1.0, 0.0)),
+            GlobalTransform::from_transform(Transform::from_xyz(1.0, 1.0, 50.0)),
+            RenderOrder2d {
+                sub_order: 100.0,
+                ..Default::default()
+            },
             label,
             bar,
         ))
         .id();
     world.spawn((
-        GlobalTransform2d::IDENTITY,
+        GlobalTransform::IDENTITY,
         WorldLabel::new("hidden"),
         InheritedVisibility::HIDDEN,
     ));
     world.spawn((
-        GlobalTransform2d::IDENTITY,
+        GlobalTransform::IDENTITY,
         WorldLabel::new("layer"),
         RenderLayers::layer(1),
     ));
     world.spawn((
-        GlobalTransform2d::IDENTITY,
+        GlobalTransform::IDENTITY,
         WorldLabel {
             visible: false,
             ..WorldLabel::new("off")
         },
     ));
     world.spawn((
-        GlobalTransform2d::IDENTITY,
+        GlobalTransform::IDENTITY,
         WorldBar {
             offset: Vec3::X,
             max_distance: 0.5,
@@ -129,7 +141,7 @@ fn hundreds_of_labels_are_batched_in_stable_order_per_view() {
     };
     views.push(second);
     for index in 0..256 {
-        let mut host = world.spawn((GlobalTransform2d::IDENTITY, WorldLabel::new("Name")));
+        let mut host = world.spawn((GlobalTransform::IDENTITY, WorldLabel::new("Name")));
         if index % 2 == 0 {
             host.insert(WorldBar::health());
         }
@@ -157,7 +169,7 @@ fn perspective_uses_captured_eye_distance_and_culls_behind_camera() {
     let mut app = app_with_view(mapping);
     for z in [5.0, -1.0, 0.0] {
         app.world_mut().unwrap().spawn((
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(19.0, 0.0, z)),
+            GlobalTransform::from_transform(Transform::from_xyz(19.0, 0.0, z)),
             WorldLabel {
                 offset: Vec3::X,
                 max_distance: 4.0,
@@ -182,7 +194,7 @@ fn floating_text_moves_fades_and_expires_without_despawning_host() {
         .world_mut()
         .unwrap()
         .spawn((
-            GlobalTransform2d::IDENTITY,
+            GlobalTransform::IDENTITY,
             FloatingText {
                 velocity: Vec3::Y * 10.0,
                 lifetime_secs: 0.1,
@@ -199,13 +211,349 @@ fn floating_text_moves_fades_and_expires_without_despawning_host() {
     );
     app.update_with_delta(Duration::from_millis(50)).unwrap();
     assert!(app.world().get::<FloatingText>(host).is_none());
-    assert!(app.world().get::<GlobalTransform2d>(host).is_some());
+    assert!(app.world().get::<GlobalTransform>(host).is_some());
     assert!(
         app.world()
             .resource::<ProjectedWorldHud>()
             .items()
             .is_empty()
     );
+}
+
+#[test]
+fn mixed_views_publish_hud_from_late_spatial_changes_before_bindings() {
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        InputPlugin,
+        SpatialPlugin,
+        RenderPlugin::default(),
+        UiPlugin,
+    ))
+    .unwrap();
+    for stage in [CoreStage::PostUpdate, CoreStage::Extract] {
+        app.set_schedule_build_settings(
+            stage,
+            ScheduleBuildSettings {
+                ambiguity_detection: LogLevel::Error,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    app.set_schedule_build_settings(
+        FrameCleanup,
+        ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let camera = app.world_mut().unwrap().spawn_empty().id();
+    app.init_resource::<ExtractedViews>().unwrap();
+    let perspective = ViewMapping3d::from_camera(
+        Mat4::IDENTITY,
+        directx::perspective_infinite_reverse(std::f32::consts::FRAC_PI_2, 2.0, 0.1),
+    )
+    .unwrap();
+    let views = [
+        ViewMapping::from(mapping_2d()),
+        ViewMapping::from(perspective),
+    ]
+    .map(|mapping| {
+        ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            RenderTarget::PrimaryWindow,
+            ViewportRect::new(10, 20, 200, 100).unwrap(),
+            mapping,
+            i32::from(matches!(mapping, ViewMapping::ThreeD(_))),
+            Some(nara_core::Color::BLACK),
+        )
+    });
+    app.add_systems(
+        CoreStage::PostUpdate,
+        (|mut commands: Commands| {
+            commands.spawn((
+                Transform::from_xyz(0.0, 0.0, -1.0),
+                FloatingText {
+                    velocity: Vec3::Y * 10.0,
+                    ..FloatingText::new("+5")
+                },
+            ));
+        })
+        .in_set(SpatialConsumerSet::VirtualParticles),
+    )
+    .unwrap();
+    app.add_systems(
+        CoreStage::Extract,
+        (move |mut additional: ResMut<AdditionalViews>| {
+            for (dimension, view) in [ViewDimension::TwoD, ViewDimension::ThreeD]
+                .into_iter()
+                .zip(views)
+            {
+                additional
+                    .capture(dimension, |output| {
+                        output.push(view);
+                        Ok::<_, std::convert::Infallible>(())
+                    })
+                    .unwrap();
+            }
+        })
+        .in_set(RenderExtractSet::AdditionalViews),
+    )
+    .unwrap();
+    app.add_systems(
+        CoreStage::Extract,
+        (move |hud: Res<ProjectedWorldHud>| {
+            let items = hud.items();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].entity, items[1].entity);
+            for ((item, view), y) in items.iter().zip(views).zip([65.0, 45.0]) {
+                assert_eq!(item.view, view.id);
+                assert!(item.position.abs_diff_eq(Vec2::new(110.0, y), 1e-4));
+            }
+        })
+        .in_set(UiBindingSet),
+    )
+    .unwrap();
+    for stage in [CoreStage::PostUpdate, CoreStage::Extract] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert!(report.ambiguities.is_empty(), "{report:#?}");
+    }
+    let report = app.inspect_schedule(FrameCleanup).unwrap();
+    assert!(report.ambiguities.is_empty(), "{report:#?}");
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+}
+
+#[test]
+fn orthographic_distance_culling_uses_only_the_captured_finite_eye() {
+    let projection = directx::orthographic(-2.0, 2.0, -2.0, 2.0, 10.0, 0.1);
+    for captured in [true, false] {
+        let mapping = if captured {
+            ViewMapping3d::from_camera(Mat4::IDENTITY, projection)
+        } else {
+            ViewMapping3d::new(projection)
+        }
+        .unwrap();
+        let mut app = app_with_view(mapping);
+        let camera = app.world().resource::<ExtractedViews>().as_slice()[0].camera_entity;
+        let host = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.0, -1.0)),
+                WorldLabel {
+                    max_distance: 2.0,
+                    ..WorldLabel::new("near")
+                },
+                WorldBar {
+                    max_distance: 2.0,
+                    ..WorldBar::health()
+                },
+            ))
+            .id();
+        for position in [Vec3::X * 100.0, Vec3::new(f32::NAN, 0.0, 0.0)] {
+            app.world_mut()
+                .unwrap()
+                .entity_mut(camera)
+                .insert(GlobalTransform::from_transform(
+                    Transform::from_translation(position),
+                ));
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let hud = app.world().resource::<ProjectedWorldHud>();
+            assert_eq!(hud.items().len(), if captured { 2 } else { 0 });
+            assert!(hud.items().iter().all(|item| item.entity == host
+                && item.position.abs_diff_eq(Vec2::new(110.0, 70.0), 1e-4)));
+        }
+        app.world_mut()
+            .unwrap()
+            .get_mut::<WorldLabel>(host)
+            .unwrap()
+            .max_distance = f32::INFINITY;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().resource::<ProjectedWorldHud>().items().len(),
+            if captured { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
+fn hud_uses_per_view_parallax_anchors_across_rebases_with_world_unit_offsets() {
+    use nara_render_data::ParallaxLayer2d;
+
+    fn resolve_root(world: &World, entity: Entity, view: &ExtractedView) -> Option<Affine2> {
+        let layer = world.get::<ParallaxLayer2d>(entity)?;
+        let global = world.get::<GlobalTransform>(entity)?;
+        let center = view.mapping_2d()?.clip_to_world(Vec2::ZERO).as_dvec2();
+        let offset = world.resource::<WorldOriginOffset3d>().accumulated_offset;
+        let origin = Vec2::new(offset[0] as f32, offset[1] as f32).as_dvec2();
+        let presented =
+            layer.offset.as_dvec2() - origin + (center + origin) * layer.factor.as_dvec2();
+        let (_, right, up, _) = global.affine_2d_axes();
+        Some(Affine2::from_cols(right, up, presented.as_vec2()))
+    }
+
+    let mut app = app_with_view(mapping_2d());
+    app.add_plugins(SpatialPlugin).unwrap();
+    app.insert_resource(ViewEntityTransform2d(resolve_root))
+        .unwrap();
+    app.insert_resource(FloatingOriginSettings3d {
+        rebase_threshold: 100.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let anchor = world.spawn((FloatingOrigin3d, Transform::IDENTITY)).id();
+    let cameras = [Vec2::new(2.0, 0.0), Vec2::new(-4.0, 3.0)].map(|center| {
+        world
+            .spawn(Transform::from_translation(center.extend(0.0)))
+            .id()
+    });
+    let first = world.resource::<ExtractedViews>().as_slice()[0];
+    let views = cameras
+        .into_iter()
+        .enumerate()
+        .map(|(index, camera_entity)| ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity,
+            viewport: ViewportRect::new(10 + index as u32 * 200, 20, 200, 100).unwrap(),
+            ..first
+        })
+        .collect::<Vec<_>>();
+    {
+        let mut extracted = world.resource_mut::<ExtractedViews>();
+        extracted.clear();
+        for view in views {
+            extracted.push(view);
+        }
+    }
+    let layer = ParallaxLayer2d {
+        factor: Vec2::new(1.0, 0.5),
+        offset: Vec2::new(0.25, -0.5),
+    };
+    let label_offset = Vec3::new(1.0, 2.0, 100.0);
+    let bar_offset = Vec3::new(-1.0, 0.5, -100.0);
+    let velocity = Vec3::new(2.0, -2.0, 7.0);
+    let elapsed = 0.25;
+    let host = world
+        .spawn((
+            Transform::from_scale(Vec3::new(3.0, -2.0, 1.0)).with_rotation_z(0.6),
+            layer,
+            WorldLabel {
+                offset: label_offset,
+                ..WorldLabel::new("parallax")
+            },
+            WorldBar {
+                offset: bar_offset,
+                ..WorldBar::health()
+            },
+            FloatingText {
+                velocity,
+                elapsed_secs: elapsed,
+                ..FloatingText::new("+5")
+            },
+        ))
+        .id();
+    world.spawn((
+        Transform::IDENTITY,
+        WorldLabel::new("resolver returned none"),
+    ));
+    world.spawn((
+        Transform::IDENTITY,
+        ParallaxLayer2d {
+            offset: Vec2::splat(f32::NAN),
+            ..layer
+        },
+        WorldLabel::new("invalid resolver pose"),
+    ));
+    app.add_systems(
+        CoreStage::Extract,
+        (|cameras: Query<&GlobalTransform>, mut views: ResMut<ExtractedViews>| {
+            let updated = views
+                .as_slice()
+                .iter()
+                .map(|view| ExtractedView {
+                    mapping: ViewMapping2d::from_orthographic_half_extents(
+                        Mat3::from_translation(
+                            cameras
+                                .get(view.camera_entity)
+                                .unwrap()
+                                .translation()
+                                .truncate(),
+                        ),
+                        Vec2::new(10.0, 5.0),
+                    )
+                    .unwrap()
+                    .into(),
+                    ..*view
+                })
+                .collect::<Vec<_>>();
+            views.clear();
+            for view in updated {
+                views.push(view);
+            }
+        })
+        .in_set(SpatialExtractSet::Camera2d),
+    )
+    .unwrap();
+    let mut initial = Vec::new();
+    for generation in 0..3 {
+        if generation > 0 {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<Transform>(anchor)
+                .unwrap()
+                .translation = Vec3::new(1024.0, -512.0, 0.0);
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        assert_eq!(
+            world.resource::<WorldOriginOffset3d>().generation,
+            generation
+        );
+        let items = world.resource::<ProjectedWorldHud>().items();
+        assert_eq!(items.len(), 6);
+        for (view_items, view) in items
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(world.resource::<ExtractedViews>().as_slice())
+        {
+            let position = resolve_root(world, host, view).unwrap().translation;
+            for (item, offset) in
+                view_items
+                    .iter()
+                    .zip([label_offset, bar_offset, velocity * elapsed])
+            {
+                assert_eq!((item.entity, item.view), (host, view.id));
+                assert!(
+                    item.position.abs_diff_eq(
+                        view.world_to_viewport(position + offset.truncate())
+                            .unwrap(),
+                        1e-3
+                    )
+                );
+            }
+        }
+        let positions = items.iter().map(|item| item.position).collect::<Vec<_>>();
+        if generation == 0 {
+            initial = positions;
+        } else {
+            assert!(
+                positions
+                    .iter()
+                    .zip(&initial)
+                    .all(|(current, initial)| current.abs_diff_eq(*initial, 2e-3)),
+                "generation {generation}: {positions:?} != {initial:?}; origin {:?}",
+                world.resource::<WorldOriginOffset3d>()
+            );
+        }
+        let floating = world.get::<FloatingText>(host).unwrap();
+        assert_eq!(floating.elapsed_secs, elapsed);
+        assert_eq!(floating.velocity, velocity);
+    }
 }
 
 #[test]
@@ -257,7 +605,7 @@ fn canvas_maps_center_and_clamps_to_letterboxed_window_points() {
             time,
         );
         world.spawn((
-            GlobalTransform2d::IDENTITY,
+            GlobalTransform::IDENTITY,
             WorldLabel::new("center"),
             WorldBar {
                 offset: Vec3::new(30.0, 30.0, 0.0),
@@ -288,7 +636,7 @@ fn static_frames_reuse_fret_rows_without_marking_the_hud_changed() {
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn((GlobalTransform2d::IDENTITY, WorldLabel::new("static")))
+        .spawn((GlobalTransform::IDENTITY, WorldLabel::new("static")))
         .id();
     app.update_with_delta(Duration::ZERO).unwrap();
     let sample = |app: &App, scale| {

@@ -163,7 +163,9 @@ impl Discovery {
         if version != EDITOR_IPC_PROTOCOL_VERSION {
             return Err(EditorIpcError::new(
                 EditorIpcErrorCode::ProtocolMismatch,
-                "unsupported editor control protocol version",
+                format!(
+                    "unsupported editor control protocol version {version} (expected {EDITOR_IPC_PROTOCOL_VERSION})"
+                ),
             ));
         }
         if workspace_hash != self.endpoint.workspace_hash
@@ -277,9 +279,10 @@ impl Publication {
             file.sync_all().map_err(publish_error)?;
             drop(file);
             let _lock = lock_workspace(&directory, hash).map_err(publish_error)?;
-            if read(&directory, hash)
-                .is_ok_and(|current| current.endpoint.boot_epoch > info.endpoint.boot_epoch)
-            {
+            if read_record(&directory, &name).is_ok_and(|current| {
+                &current.endpoint.workspace_hash == hash
+                    && current.endpoint.boot_epoch > info.endpoint.boot_epoch
+            }) {
                 return Err(EditorIpcError::new(
                     EditorIpcErrorCode::Conflict,
                     "a newer editor boot epoch is already published for this workspace",

@@ -18,7 +18,7 @@ use nara_render_core::{
     graph::PassId,
     runtime_integration::publish_presented_world_frame,
 };
-use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 
 use super::*;
 use crate::{UiActionEvent, UiPlugin, WorldUiBillboard, WorldUiMount};
@@ -76,7 +76,7 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
     };
 
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, InputPlugin, Spatial3dPlugin, UiPlugin))
+    app.add_plugins((AssetPlugin, InputPlugin, SpatialPlugin, UiPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
     world.spawn(window.clone());
@@ -110,9 +110,9 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
     let (mut panel, mount) = WorldUiMount::from_ui_id(id, PANEL_SIZE, image_extent);
     panel.billboard = WorldUiBillboard::Spherical;
     panel.render_layers = RenderLayers::layer(3);
-    let authored = Transform3d {
+    let authored = Transform {
         rotation: Quat::from_rotation_y(0.15),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     };
     let entity = world.spawn((authored, panel, mount)).id();
     let eyes = [Vec3::Z * 4.0, Vec3::X * 4.0, Vec3::new(0.0, 2.4, 3.2)];
@@ -124,7 +124,7 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
         // Deliberately supply a conflicting ECS camera pose to exercise the captured mapping.
         let camera = world
             .spawn((
-                Transform3d::from_translation(Vec3::NEG_Z),
+                Transform::from_translation(Vec3::NEG_Z),
                 RenderLayers::layer(3),
             ))
             .id();
@@ -216,9 +216,9 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
         let stamp = window_packet.presentation_stamp();
         assert_eq!(Some(stamp), output.images[0].1.presentation_stamp());
         let ui = world.non_send::<Ui>();
-        assert_eq!(world.get::<Transform3d>(entity), Some(&authored));
+        assert_eq!(world.get::<Transform>(entity), Some(&authored));
         assert_eq!(
-            world.get::<GlobalTransform3d>(entity).unwrap().matrix(),
+            world.get::<GlobalTransform>(entity).unwrap().matrix(),
             authored.matrix()
         );
         let presentations: Vec<_> = extracted
@@ -474,6 +474,222 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
             .is_some()
     );
     renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn invalid_panels_skip_draw_and_input_without_blocking_the_target_and_resume() {
+    use nara_scene::spatial::{ChildOf, DAffine3, SpatialAffineOverride};
+
+    let gpu = ui_gpu();
+    let extent = Extent2d::new(256, 128).unwrap();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("World UI invalid geometry recovery"),
+        size: wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let texture_view = texture.create_view(&Default::default());
+    let target_view = RenderTargetView {
+        view: &texture_view,
+        format,
+        extent,
+    };
+    let window = Window {
+        resolution: WindowResolution::new(extent.width, extent.height),
+        ..Default::default()
+    };
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, SpatialPlugin, UiPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn(window.clone());
+    let camera = world.spawn_empty().id();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        RenderTarget::PrimaryWindow,
+        ViewportRect::from_extent(extent).unwrap(),
+        ViewMapping3d::from_camera(
+            Mat4::from_translation(Vec3::Z * 4.0),
+            directx::orthographic(-4.0, 4.0, -2.0, 2.0, 10.0, 0.1),
+        )
+        .unwrap(),
+        0,
+        Some(Color::BLACK),
+    );
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let make_document = || {
+        let mut document = UiDocument::from_fretb_with_bindings(
+            include_bytes!("../../fixtures/multiview.fretb"),
+            "Panel",
+            crate::FretHostBindings {
+                externs: vec!["warm".into(), "button_width".into()],
+                actions: ["orange".into(), "blue".into()].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let warm = document.data_mut().path("warm");
+        let width = document.data_mut().path("button_width");
+        assert!(document.data_mut().set(warm, UiValue::Bool(true)));
+        assert!(
+            document
+                .data_mut()
+                .set(width, UiValue::Length(Length::Px(64.0)))
+        );
+        document
+    };
+    let mode = |transform| UiSurfaceMode::WorldSpace3d {
+        transform,
+        size_meters: PANEL_SIZE,
+        resolution: Extent2d::new(128, 128).unwrap(),
+        double_sided: true,
+        depth_test: true,
+    };
+    let healthy = world
+        .non_send_mut::<Ui>()
+        .mount(make_document(), mode(Mat4::from_translation(Vec3::X * 2.0)));
+    let manual = world
+        .non_send_mut::<Ui>()
+        .mount(make_document(), mode(Mat4::IDENTITY));
+    let mounted = world.non_send_mut::<Ui>().mount_overlay(make_document());
+    let (mut panel, mount) =
+        WorldUiMount::from_ui_id(mounted, PANEL_SIZE, Extent2d::new(128, 128).unwrap());
+    panel.billboard = WorldUiBillboard::Spherical;
+    let parent = world
+        .spawn(Transform::from_translation(Vec3::NEG_X * 2.0))
+        .id();
+    let entity = world
+        .spawn((
+            panel,
+            mount,
+            ChildOf(parent),
+            Transform::from_rotation_z(std::f32::consts::FRAC_PI_4),
+        ))
+        .id();
+    world
+        .non_send_mut::<Ui>()
+        .surfaces
+        .borrow_mut()
+        .get_mut(&manual)
+        .unwrap()
+        .world
+        .billboard = WorldUiBillboard::Spherical;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let tree = app
+        .world()
+        .non_send::<Ui>()
+        .document(mounted)
+        .unwrap()
+        .tree()
+        .id();
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer.adopt_passes(app.world_mut().unwrap()).unwrap();
+    renderer
+        .passes_mut()
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, DepthClear)
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let collapsed = Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0))
+        * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4);
+    let cases = [
+        None,
+        Some(collapsed),
+        Some(Mat4::from_translation(Vec3::new(f32::NAN, 0.0, 0.0))),
+        Some(Mat4::from_scale(Vec3::new(1.0, 1.0, f32::INFINITY))),
+        None,
+    ];
+    for (index, invalid) in cases.into_iter().enumerate() {
+        let world = app.world_mut().unwrap();
+        if let Some(invalid) = invalid {
+            world
+                .entity_mut(parent)
+                .insert(SpatialAffineOverride(DAffine3::from_mat4(
+                    invalid.as_dmat4(),
+                )));
+        } else {
+            world.entity_mut(parent).remove::<SpatialAffineOverride>();
+        }
+        world
+            .non_send_mut::<Ui>()
+            .set_surface(manual, mode(invalid.unwrap_or(Mat4::IDENTITY)));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let mut frame = RenderFrameBuilder::new(generation, index as u64 + 1, &views);
+        frame.primary_window(Some(window.id));
+        frame.add_window(&window, true);
+        let frame = frame.build().unwrap();
+        let output = renderer
+            .render_frame(app.world(), &frame, &[(window.id, target_view)])
+            .unwrap();
+        let target = RenderTarget::Window(window.id);
+        assert!(output.report.includes_target(frame.packets()[0].target()));
+        let presented = output
+            .report
+            .presented_packet(frame.packets()[0].target())
+            .unwrap();
+        let stamp = presented.presentation_stamp();
+        renderer
+            .passes_mut()
+            .on_presented(app.world_mut().unwrap(), presented)
+            .unwrap();
+        let ui = app.world().non_send::<Ui>();
+        assert!(
+            ui.world_presentation(healthy, target, view.id, stamp)
+                .is_some()
+        );
+        assert_eq!(ui.world_ui_id(entity), Some(mounted));
+        assert_eq!(ui.document(mounted).unwrap().tree().id(), tree);
+        for id in [mounted, manual] {
+            assert!(ui.document(id).is_some());
+            let geometry = ui.world_presentation(id, target, view.id, stamp);
+            assert_eq!(geometry.is_some(), invalid.is_none());
+            if let Some(geometry) = geometry {
+                assert!(geometry.work.draw_calls > 0);
+                let UiSurfaceMode::WorldSpace3d { transform, .. } = geometry.mode else {
+                    panic!()
+                };
+                let pixel = view
+                    .world_to_viewport_3d(transform.w_axis.truncate())
+                    .unwrap()
+                    .truncate();
+                assert!(
+                    geometry
+                        .mode
+                        .intersect_world_ray(view.viewport_to_ray(pixel).unwrap())
+                        .is_some()
+                );
+            } else {
+                let ray = view.viewport_to_ray(Vec2::new(64.0, 64.0)).unwrap();
+                assert!(
+                    ui.surface_mode(id)
+                        .unwrap()
+                        .intersect_world_ray(ray)
+                        .is_none()
+                );
+            }
+        }
+        let pixels = readback(&gpu, &texture, extent);
+        let sample = (80 * extent.width as usize + 176) * 4;
+        assert!(pixels[sample] > 150 && pixels[sample + 2] < 100);
+        if index == 1 {
+            dump_readback("world-ui-invalid-panel-skipped", extent, &pixels);
+        }
+        if index == 4 {
+            dump_readback("world-ui-invalid-panel-recovered", extent, &pixels);
+        }
+        renderer.check_errors().unwrap();
+    }
 }
 
 fn panel_pixel(view: ExtractedView, eye: Vec3, local: Vec2) -> Vec2 {
