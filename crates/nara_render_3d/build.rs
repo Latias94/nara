@@ -29,10 +29,6 @@ const fn motion_features(per_sample: bool) -> [(&'static str, bool); 10] {
 #[cfg(feature = "wgpu")]
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader {
-        capabilities: BuiltinCapabilities::Empty,
-        ..BuiltinShader::stock("PBR_PACK_LAYER", "pbr::pack_layer")
-    },
-    BuiltinShader {
         name: "ATMOSPHERIC_SKY",
         entry: "pbr::sky",
         hooks: &[],
@@ -48,11 +44,7 @@ const SHADERS: &[BuiltinShader] = &[
         ],
         capabilities: BuiltinCapabilities::Default,
     },
-    BuiltinShader::stock("AUTO_EXPOSURE", "pbr::auto_exposure"),
-    BuiltinShader::stock("GTAO", "pbr::gtao"),
-    BuiltinShader::stock("SELECTION", "pbr::selection"),
     BuiltinShader::stock("SSR_RESOLVE", "pbr::reflectance_resolve"),
-    BuiltinShader::stock("FEATURE_SURFACES", "pbr::feature_surfaces"),
     BuiltinShader::stock("MOTION_FULLSCREEN", "pbr::motion_fullscreen"),
     BuiltinShader {
         features: &motion_features(false),
@@ -80,7 +72,10 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
     let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone(), pbr.clone(), core]);
     let mut fragments = Vec::new();
-    let motion = ["pbr/motion_view.wesl", "pbr/motion_mesh.wesl"].map(|path| shaders.join(path));
+    let motion = [
+        pbr.join("pbr/motion_view.wesl"),
+        shaders.join("pbr/motion_mesh.wesl"),
+    ];
     for (name, per_sample) in [("motion_material", false), ("motion_material_msaa", true)] {
         add_replay(
             &mut fragments,

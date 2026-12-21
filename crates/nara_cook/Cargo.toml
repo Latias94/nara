@@ -9,8 +9,8 @@ repository.workspace = true
 
 [features]
 default = ["2d", "3d", "baozi-importer", "web-export"]
-2d = ["delivery", "schema-2d", "dep:nara_render_2d", "nara_nav/bake-2d"]
-3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_nav/bake-3d"]
+2d = ["delivery", "schema-2d", "dep:nara_render_2d", "nara_nav/2d", "nara_nav_bake/2d"]
+3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_nav/3d", "nara_nav_bake/physics-3d"]
 baozi-importer = ["3d", "dep:nara_import_baozi"]
 schema-2d = ["dep:nara_physics2d", "nara_camera_rig/schema-2d"]
 schema-3d = ["dep:nara_physics3d", "nara_camera_rig/schema-3d", "nara_animation/skeletal-3d"]
@@ -43,6 +43,7 @@ nara_core = { workspace = true, features = ["serde"] }
 nara_import_baozi = { workspace = true, optional = true }
 nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_nav = { workspace = true, optional = true }
+nara_nav_bake = { workspace = true, optional = true }
 nara_pbr_shader = { workspace = true, optional = true, features = ["authoring", "shader-reflect", "shader-wesl"] }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }

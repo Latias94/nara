@@ -13,76 +13,14 @@ use nara_render_core::{
     },
     graph::PassId,
 };
-use nara_render_data::RenderLayers;
-use nara_scene::spatial::{Frustum, Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 use crate::{
     EnvironmentMap, Gpu3dPass, Mesh3d, PointLight, Projection3d, ReflectionProbe3d,
     StandardMaterial,
 };
 
-use super::super::readback::{read_image, wait_for_submission};
-use super::ReflectionExtractor;
-
-#[test]
-fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
-    let mut world = World::new();
-    register_spatial_3d(&mut world);
-    let environment = EnvironmentMap::try_equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap();
-    for (x, extent, priority, scale) in [
-        (-2.0, 1.5, 0, Vec3::ONE),
-        (-1.0, 1.0, 0, Vec3::ONE),
-        (0.0, 1.0, 0, Vec3::ONE),
-        (1.0, 2.0, 1, Vec3::ONE),
-        (2.0, 0.5, -1, Vec3::ONE),
-        (3.0, 1.0, 2, Vec3::new(0.0, 1.0, 1.0)),
-    ] {
-        let mut probe = ReflectionProbe3d::new(environment.clone(), Vec3::splat(extent));
-        probe.priority = priority;
-        let layers = if x == 2.0 {
-            RenderLayers::layer(2)
-        } else {
-            RenderLayers::DEFAULT
-        };
-        world.spawn((
-            probe,
-            layers,
-            Transform3d {
-                translation: Vec3::X * x,
-                scale,
-                ..Default::default()
-            },
-        ));
-    }
-    let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial_3d);
-    spatial.run(&mut world);
-
-    let mapping = Projection3d::default()
-        .view_mapping(
-            Mat4::from_translation(Vec3::Z * 6.0),
-            ViewportRect::new(0, 0, 64, 64).unwrap(),
-        )
-        .unwrap();
-    let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix()).unwrap();
-    let mut probes = Vec::new();
-    ReflectionExtractor::default().capture(
-        &world,
-        [
-            (1, RenderLayers::DEFAULT, frustum),
-            (2, RenderLayers::layer(2), frustum),
-        ]
-        .into_iter(),
-        &mut probes,
-    );
-    assert_eq!(
-        probes
-            .iter()
-            .map(|probe| (probe.bounds().0.x, probe.views()))
-            .collect::<Vec<_>>(),
-        [(1.0, 1), (-1.0, 1), (0.0, 1), (-2.0, 1), (2.0, 2)],
-    );
-}
+use super::readback::{read_image, wait_for_submission};
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]

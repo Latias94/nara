@@ -13,6 +13,7 @@ use glam::{IVec2, Vec2};
 
 mod partition;
 mod search;
+mod tilemap;
 pub use partition::{
     GlobalGridCell, NavChunkCoord2d, PartitionedGridNav2d, PartitionedGridNavError,
     PartitionedGridPath2d,
@@ -61,6 +62,12 @@ pub enum GridNavError {
     InvalidDimensions { max_cells: usize },
     #[error("grid requires finite world bounds and a positive finite cell size")]
     InvalidGeometry,
+    #[error(
+        "grid must match the tile size and have tile-aligned bounds within the tile coordinate range"
+    )]
+    InvalidTilemapGrid,
+    #[error("agent radius must be finite and non-negative")]
+    InvalidAgentRadius,
     #[error("could not allocate grid storage")]
     Allocate(#[from] std::collections::TryReserveError),
 }

@@ -40,15 +40,20 @@ DEPENDENCY_BANS = re.compile(
     r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
 )
 FRET_SOURCE_BANS = r"^fret[-_](?:compiler|syntax)$"
-SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{FRET_SOURCE_BANS}")
+SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|rerecast)$")
 ASSET_CRATES = ("nara_asset", "nara_asset_core", "nara_asset_npak", "nara_asset_formats", "nara_asset_authoring")
 ASSET_CLASSIFICATION = Path("crates/nara_asset_core/src/classification.rs")
 SHIPPING_ASSET_BANS = re.compile(
-    rf"{SHIPPING_BANS.pattern}|^(?:nara_asset_authoring|notify|png|ron|image|block_compression|serde_json|rerecast)$"
+    rf"{SHIPPING_BANS.pattern}|^(?:nara_asset_authoring|notify|png|ron|image|block_compression|serde_json)$"
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
 STOCK_WASM_SHADER_COMPILERS = re.compile(rf"^(?:naga|nara_shader_build)$|{RUNTIME_WESL.pattern}")
 PHYSICS_3D_PACKAGES = r"^(?:nara_physics3d|(?:rapier|parry)3d.*|rerecast)$"
+RENDER_3D_EXTENSIONS = (
+    "nara_render_3d_extract", "nara_render_3d_passes", "nara_gpu_driven_3d", "nara_ibl_3d",
+    "nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d",
+)
+RENDER_3D_EXTENSIONS_PATTERN = "|".join(RENDER_3D_EXTENSIONS)
 NET_HOST_PACKAGES = r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_window|nara_render_.*|nara_ui|nara_audio)$"
 TOOL_COMMAND_DOCS = (
     "README.md",
@@ -132,9 +137,9 @@ def check_core_dependency_boundaries():
     headless_tooling_bans = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
     check_dependencies("nara_dev_protocol", headless_tooling_bans, *all_configurations)
     for profile in SHIPPING_PROFILES:
-        extra_opposite = "|nara_gpu_driven_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d" if profile in ("2d", "full-2d") else ""
+        extra_opposite = f"|{RENDER_3D_EXTENSIONS_PATTERN}" if profile in ("2d", "full-2d") else ""
         check_dependencies(
-            "nara", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|^(?:tempfile|nara_asset_authoring|nara_dev_protocol{extra_opposite})$"),
+            "nara", re.compile(rf"{SHIPPING_BANS.pattern}|^(?:tempfile|nara_asset_authoring|nara_dev_protocol{extra_opposite})$"),
             "--no-default-features", "--features", profile, "--target", "all",
         )
 
@@ -188,9 +193,11 @@ def check_renderer_boundaries():
         ("nara_render_core", "winit|nara_render_host|nara_post_process|nara_ui|nara_render_2d|nara_render_3d|nara_gpu_driven_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
         ("nara_render_host", "nara_post_process|nara_ui|nara_render_2d|nara_render_3d|nara_gpu_driven_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d|nara_world_3d"),
         ("nara_post_process", "winit|nara_render_host|nara_render_2d|nara_render_3d|nara_post_process_3d|nara_gpu_driven_3d|nara_ibl_3d|nara_gi_3d|nara_vfx_3d|nara_world_3d|nara_ui"),
-        ("nara_render_2d", "nara_render_host|nara_post_process|nara_ui|nara_render_3d|nara_gpu_driven_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_render_2d", f"nara_render_host|nara_post_process|nara_ui|nara_render_3d|{RENDER_3D_EXTENSIONS_PATTERN}"),
         ("nara_gpu_driven_3d", "nara_render_host|nara_post_process|nara_ui|nara_render_2d|nara_render_3d|nara_ibl_3d|nara_pbr_shader|nara_world_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d|winit"),
         ("nara_ibl_3d", "nara_render_host|nara_ui|nara_render_2d|nara_render_3d|nara_gpu_driven_3d|nara_world_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d|winit"),
+        ("nara_render_3d_extract", "winit|nara_render_host|nara_ui|nara_render_2d|nara_render_3d|nara_render_3d_passes|nara_world_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_render_3d_passes", "winit|nara_render_host|nara_ui|nara_render_2d|nara_render_3d|nara_world_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
         ("nara_render_3d", "nara_render_host|nara_ui|nara_render_2d|nara_vfx_3d|nara_gi_3d"),
         ("nara_gi_3d", "nara_render_host|nara_ui|nara_render_2d|nara_world_3d|nara_post_process_3d|nara_vfx_3d"),
         ("nara_post_process_3d", "nara_render_host|nara_ui|nara_render_2d"),
@@ -255,7 +262,9 @@ def check_render_core_host_isolation(
 def check_webgpu_binding_budgets():
     subprocess.run([
         "cargo", "test", "--locked", "--lib",
-        "-p", "nara_pbr_shader", "-p", "nara_gpu_driven_3d", "-p", "nara_ibl_3d", "-p", "nara_render_3d", "-p", "nara_world_3d", "-p", "nara_gi_3d",
+        "-p", "nara_pbr_shader", "-p", "nara_gpu_driven_3d", "-p", "nara_ibl_3d",
+        "-p", "nara_render_3d", "-p", "nara_render_3d_extract", "-p", "nara_render_3d_passes",
+        "-p", "nara_world_3d", "-p", "nara_gi_3d",
         "-p", "nara_vfx_3d", "-p", "nara_post_process_3d", "-p", "nara_render_2d",
         "--features", "nara_world_3d/render,nara_vfx_3d/wgpu,nara_render_2d/wgpu,nara_render_2d/sprite-render", "webgpu_core_",
     ], check=True)
@@ -323,7 +332,7 @@ def check_vfx_3d_runtime():
 def check_tooling_boundaries():
     all_configurations = ("--all-features", "--target", "all")
     headless = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
-    for package in ("nara_bake_lighting", "nara_cook", "nara_project", "nara_cli"):
+    for package in ("nara_bake_lighting", "nara_nav_bake", "nara_cook", "nara_project", "nara_cli"):
         check_dependencies(package, headless, *all_configurations)
     check_dependencies(
         "nara_manifest",
@@ -340,37 +349,41 @@ def check_tooling_boundaries():
         re.compile(rf"{PHYSICS_3D_PACKAGES}|^(?:wgpu|winit|nara_bake_lighting|nara_pbr_shader|"
                    r"nara_render_3d|nara_window|nara_input)$"),
         "--no-default-features", "--features", "2d", "--target", "all",
-        required=("nara_nav", "nara_physics2d", "nara_render_2d"),
+        required=("nara_nav", "nara_nav_bake", "nara_physics2d", "nara_render_2d"),
     )
     check_dependencies(
         "nara_cook", re.compile(r"^(?:wgpu|winit|nara_render_[23]d|nara_window|nara_input)$"),
         "--no-default-features", "--features", "3d", "--target", "all",
+        required=("nara_nav", "nara_nav_bake", "nara_physics3d"),
     )
 
 
 def check_navigation_boundaries():
     presentation = r"fret(?:[-_]|$)|^(?:wgpu|winit|nara_ui|nara_render_.*)$"
     runtime_bans = (
-        r"^(?:rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics[23]d|(?:rapier|parry)[23]d.*|zstd-sys)$"
+        r"^(?:nara_nav_bake|rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics[23]d|(?:rapier|parry)[23]d.*|zstd-sys)$"
     )
     # The optional developer overlay shares the CPU drawing queues with other domains.
-    check_dependencies("nara_nav", re.compile(presentation), "--all-features", "--target", "all",
-                       allowed=("nara_render_frame",))
-    for features, banned, baker in (
-        (("2d",), runtime_bans, None),
-        (("3d",), runtime_bans, None),
-        (("2d", "bake-2d"), PHYSICS_3D_PACKAGES, "spade"),
-        (("3d", "bake-3d"), r"^(?:nara_physics2d|(?:rapier|parry)2d.*|spade)$", "rerecast"),
+    check_dependencies("nara_nav", re.compile(rf"{presentation}|{runtime_bans}"),
+                       "--all-features", "--target", "all", allowed=("nara_render_frame",))
+    opposite_2d = r"^(?:nara_physics2d|(?:rapier|parry)2d.*|spade)$"
+    physics_3d = r"^(?:nara_physics3d|(?:rapier|parry)3d.*)$"
+    for package, profile, dimension, banned, required in (
+        ("nara_nav", "2d", "2d", runtime_bans, ()),
+        ("nara_nav", "3d", "3d", runtime_bans, ()),
+        ("nara_nav_bake", "2d", "2d", PHYSICS_3D_PACKAGES, ("spade",)),
+        ("nara_nav_bake", "3d", "3d", rf"{opposite_2d}|{physics_3d}", ("rerecast",)),
+        ("nara_nav_bake", "physics-3d", "3d", opposite_2d, ("rerecast", "nara_physics3d")),
     ):
-        profile = features[-1]
         options = ("--no-default-features", "--features", profile, "--target", "all")
-        graph = resolved_features("-p", "nara_nav", *options)
+        graph = resolved_features("-p", package, *options)
         actual = graph.get("nara_nav", set())
-        if actual != set(features):
-            raise SystemExit(f"nara_nav {profile} resolves features {sorted(actual)}, expected {sorted(features)}")
-        check_dependency_bans("nara_nav", graph, re.compile(rf"{presentation}|{banned}"), options)
-        if baker and baker not in graph:
-            raise SystemExit(f"nara_nav {profile} is missing required package {baker}")
+        if actual != {dimension}:
+            raise SystemExit(f"{package} {profile} resolves nara_nav features {sorted(actual)}, expected {dimension}")
+        check_dependency_bans(package, graph, re.compile(rf"{presentation}|{banned}"), options)
+        missing = sorted(set(required) - graph.keys())
+        if missing:
+            raise SystemExit(f"{package} {profile} is missing required packages: {', '.join(missing)}")
 
 
 def check_shipping_profile_features(features):
@@ -409,7 +422,8 @@ def check_dev_2d():
     check_dev_profile("dev-2d", {
         "nara_render_2d": {"sprite-render"},
         "nara_physics2d": set(),
-        "nara_nav": {"2d", "bake-2d"},
+        "nara_nav": {"2d"},
+        "nara_nav_bake": {"2d"},
         "nara_audio": {"device"},
         "nara_input": {"gamepad", "replay"},
         "nara_scene": {"runtime"},
@@ -429,7 +443,8 @@ def check_dev_3d():
         "nara_world_3d": set(),
         "nara_vfx_3d": {"runtime", "wgpu"},
         "nara_physics3d": set(),
-        "nara_nav": {"3d", "bake-3d"},
+        "nara_nav": {"3d"},
+        "nara_nav_bake": {"3d", "physics-3d"},
         "nara_audio": {"device"},
         "nara_input": {"gamepad", "replay"},
         "nara_scene": {"runtime"},
@@ -509,10 +524,11 @@ def check_camera_and_picking_boundaries():
         )
     for package in ("nara_camera_rig", "nara_picking"):
         check_dependencies(package, no_renderer_backend, "--all-features", "--target", "all", edges="normal,build,dev")
-    check_dependencies(
-        "nara_render_3d", no_renderer_backend,
-        "--no-default-features", "--features", "runtime", "--target", "all",
-    )
+    for package in ("nara_render_3d", "nara_render_3d_extract"):
+        check_dependencies(
+            package, no_renderer_backend,
+            "--no-default-features", "--features", "runtime", "--target", "all",
+        )
 
 
 def check_pbr_ownership(
@@ -593,6 +609,23 @@ def check_reference_game_defaults(game, *target):
     forbidden = re.compile(rf"{SHIPPING_BANS.pattern}|^nara_asset_authoring$")
     check_dependency_bans(package, graph, forbidden, options)
     check_play_graph(graph, options)
+
+
+def check_reference_game_profiles(game):
+    package = f"nara-{game}"
+    manifest = ("--manifest-path", f"{game}/Cargo.toml", "--no-default-features")
+    for feature, target in (("desktop", ()), ("web", ("--target", "wasm32-unknown-unknown"))):
+        check_reference_game_defaults(game, *target)
+        options = (*manifest, "--features", feature, *target)
+        graph = check_game_ui(package, *options)
+        forbidden = rf"{SHIPPING_ASSET_BANS.pattern}|^{'zstd-sys' if feature == 'web' else 'web-sys'}$"
+        if game == "reference-game-3d":
+            forbidden += r"|^spade$"
+        allowed = fret_bitmap_png(package, *options) if "png" in graph else ()
+        check_dependencies(package, re.compile(forbidden), *options, allowed=allowed)
+        check_play_features("-p", package, *options)
+        check_runtime_wesl(package, *options)
+    check_play_features(*manifest, "--features", "editor-play", development=True)
 
 
 def check_play_graph(graph, arguments, *, development=False):
@@ -721,8 +754,7 @@ HEAVY_DEPENDENCIES = {
 }
 CRATES_2D = {"nara_render_2d", "nara_physics2d"}
 CRATES_3D = {
-    "nara_render_3d", "nara_physics3d", "nara_world_3d", "nara_vfx_3d", "nara_ibl_3d",
-    "nara_gi_3d", "nara_gpu_driven_3d", "nara_post_process_3d",
+    "nara_render_3d", "nara_physics3d", "nara_world_3d", *RENDER_3D_EXTENSIONS,
 }
 MAX_REQUIRED_DEPTH = 7
 
@@ -1360,7 +1392,10 @@ def check_source_size(root=Path(".")):
                              f"above the {PROJECT_SOURCE_LIMIT:,}-line limit")
         if package.name in TOOLING_PACKAGES:
             print(f"{source.as_posix()}: {total:,} Rust lines")
-        report_production = package.name in (*ASSET_CRATES, *EDITOR_CRATES)
+        report_production = package.name in (
+            *ASSET_CRATES, *EDITOR_CRATES, "nara_nav", "nara_nav_bake",
+            "nara_render_3d", "nara_render_3d_extract", "nara_render_3d_passes",
+        )
         if total <= limit and not report_production:
             continue
         unit_tests = rust_test_lines(sources)
@@ -1469,7 +1504,7 @@ def main(argv=None):
         "nav-3d": SHIPPING_BANS.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
-        extra_opposite = "|nara_gpu_driven_3d|nara_ibl_3d|nara_world_3d|nara_pbr_shader|nara_post_process_3d|nara_vfx_3d|nara_gi_3d" if other == "3d" else ""
+        extra_opposite = f"|nara_world_3d|nara_pbr_shader|{RENDER_3D_EXTENSIONS_PATTERN}" if other == "3d" else ""
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}{extra_opposite})$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
@@ -1507,20 +1542,7 @@ def main(argv=None):
         if profile == "full-3d" and "nara_world_3d" not in navigation:
             raise SystemExit("full-3d must include nara_world_3d")
     for game in ("reference-game", "reference-game-3d"):
-        package = f"nara-{game}"
-        manifest = ("--manifest-path", f"{game}/Cargo.toml", "--no-default-features")
-        desktop = (*manifest, "--features", "desktop")
-        for target in ((), wasm):
-            check_reference_game_defaults(game, *target)
-            graph = check_game_ui(package, *desktop, *target)
-            forbidden = rf"{export_assets.pattern}|^{'zstd-sys' if target == wasm else 'web-sys'}$"
-            if game == "reference-game-3d":
-                forbidden += r"|^spade$"
-            allowed = fret_bitmap_png(package, *desktop, *target) if "png" in graph else ()
-            check_dependencies(package, re.compile(forbidden), *desktop, *target, allowed=allowed)
-            check_play_features("-p", package, *desktop, *target)
-            check_runtime_wesl(package, *desktop, *target)
-        check_play_features(*manifest, "--features", "editor-play", development=True)
+        check_reference_game_profiles(game)
     check_dependencies(
         "nara", re.compile(rf"{SHIPPING_BANS.pattern}|{RUNTIME_WESL.pattern}"),
         "--no-default-features", "--features", "desktop-winit,debug-hud,audio-device,gamepad", edges="normal",

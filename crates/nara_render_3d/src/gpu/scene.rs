@@ -2,7 +2,6 @@ use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
     ops::Deref,
-    sync::Arc,
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -20,9 +19,9 @@ use nara_scene::{
 };
 
 use crate::{
-    Camera3d, CameraEntityExclusions3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d,
-    Fog3d, GtaoSettings, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky,
-    RadianceMap, ShadowConfig3d, Skybox, resolve_image_product,
+    Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, GtaoSettings,
+    ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, RadianceMap, ShadowConfig3d,
+    Skybox, resolve_image_product,
     sky::{environment_intensity, scale_atmosphere_radiance},
 };
 
@@ -42,7 +41,7 @@ use super::{
     shadows::CASCADE_COUNT,
 };
 
-pub(super) use nara_render_data::skinning::{SkinWinding, skin_joint_range, skinned_bounds};
+pub(super) use nara_render_3d_extract::visibility::ViewVisibility;
 
 pub(super) type Matrix = [[f32; 4]; 4];
 
@@ -136,7 +135,7 @@ pub(super) struct CapturedScene {
     pub(super) transparency: crate::TransparencyMode,
     pub(super) world_origin: WorldOriginOffset3d,
     environments: OnceCell<Environments>,
-    pub(super) probes: Vec<Probe>,
+    probes: Vec<Probe>,
     pub(super) irradiance_probes: Vec<IrradianceProbe>,
     pub(super) ambient_cubes: Vec<AmbientCube>,
     pub(super) ambient_issues: super::reflections::AmbientGridIssues,
@@ -185,58 +184,6 @@ pub(super) struct ViewSettings {
     fog: Option<Fog3d>,
     exposure: f32,
     environment: EnvironmentSettings3d,
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct ViewVisibility {
-    pub(super) layers: RenderLayers,
-    excluded_entities: Option<Arc<HashSet<Entity>>>,
-}
-
-impl ViewVisibility {
-    pub fn capture(world: &World, camera: Entity) -> Self {
-        Self {
-            layers: world
-                .get::<RenderLayers>(camera)
-                .copied()
-                .unwrap_or_default(),
-            excluded_entities: world
-                .get::<CameraEntityExclusions3d>(camera)
-                .filter(|entities| !entities.0.is_empty())
-                .map(|entities| Arc::new(entities.0.clone())),
-        }
-    }
-    pub fn layers(&self) -> RenderLayers {
-        self.layers
-    }
-    pub fn sees(&self, entity: Entity, layers: RenderLayers) -> bool {
-        self.layers.intersects(layers)
-            && self
-                .excluded_entities
-                .as_ref()
-                .is_none_or(|set| !set.contains(&entity))
-    }
-    pub fn sees_sphere(
-        &self,
-        entity: Entity,
-        layers: RenderLayers,
-        bounds: Option<(&nara_scene::spatial::Frustum, nara_core::BoundingSphere)>,
-    ) -> bool {
-        self.sees(entity, layers)
-            && bounds.is_none_or(|(frustum, sphere)| frustum.intersects_sphere(sphere))
-    }
-    pub(super) fn includes(&self, draw: &Draw) -> bool {
-        self.sees(draw.entity, draw.layers)
-    }
-}
-
-impl From<RenderLayers> for ViewVisibility {
-    fn from(layers: RenderLayers) -> Self {
-        Self {
-            layers,
-            excluded_entities: None,
-        }
-    }
 }
 
 pub(super) enum Background {
@@ -606,8 +553,22 @@ impl Scene {
         device: &wgpu::Device,
         ibl: Option<&IblCache>,
     ) -> &Environments {
-        self.environments
-            .get_or_init(|| Environments::new(self, device, ibl))
+        self.environments.get_or_init(|| {
+            Environments::new(
+                &self.view_order,
+                &self.probes,
+                |id| self.camera_environment(id),
+                device,
+                ibl,
+            )
+        })
+    }
+
+    pub(super) fn environment_sources<'a>(
+        &'a self,
+        environments: &'a Environments,
+    ) -> impl Iterator<Item = IblSource<'a>> {
+        environments.sources(|id| self.camera_environment(id))
     }
 
     pub(super) fn view_fog(&self, id: RenderViewId, camera: Camera) -> ViewFog {

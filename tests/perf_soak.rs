@@ -2,7 +2,7 @@
 //! startup, reporting and output capture on other threads.
 //! Set NARA_PERF_SOAK_REPORT to a JSON path to publish the per-scenario results.
 //! Set NARA_PERF_SOAK_JSON to append one JSON line per measured phase.
-//! Enable presentation-2d for world text and nav-bake-2d for grid navigation sync.
+//! Enable presentation-2d for world text and nav-2d for grid navigation sync.
 //! For comparable timings run the suite serially on an idle machine.
 #![cfg(not(target_arch = "wasm32"))]
 

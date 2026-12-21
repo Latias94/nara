@@ -5,6 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
 use nara_pbr_shader::{CLOUD_SHADOW_BINDING, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING};
+use nara_render_3d_passes::bindings::{CachedBindingKey, binding_key};
 use nara_render_core::{
     RenderViewId,
     gpu::{
@@ -58,24 +59,6 @@ pub(super) struct PbrLightingBindings {
     pub(super) contact_shadows: wgpu::TextureView,
     pub(super) cloud_shadow: Option<wgpu::TextureView>,
     pub(super) residency: [Option<GpuAllocationId>; 6],
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) enum CachedBindingKey {
-    Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
-    TextureView(wgpu::TextureView),
-    Sampler(wgpu::Sampler),
-}
-
-pub(super) fn binding_key(entry: &wgpu::BindGroupEntry<'_>) -> (u32, CachedBindingKey) {
-    use wgpu::BindingResource::*;
-    let resource = match entry.resource {
-        Buffer(ref b) => CachedBindingKey::Buffer(b.buffer.clone(), b.offset, b.size),
-        TextureView(v) => CachedBindingKey::TextureView(v.clone()),
-        Sampler(s) => CachedBindingKey::Sampler(s.clone()),
-        _ => unreachable!("unexpected view binding resource"),
-    };
-    (entry.binding, resource)
 }
 
 pub(super) type PbrViewGroupKey = (
@@ -339,7 +322,7 @@ impl FrameData {
             data.reflection_view[0] = view_index as u32;
             let view_mask = 1 << view_index;
             let probes = environments
-                .ready_probes(scene, ibl)
+                .ready_probes(ibl)
                 .enumerate()
                 .filter(|(_, probe)| probe.views() & view_mask != 0);
             let has_lights = !local_lights.is_empty();

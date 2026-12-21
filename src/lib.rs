@@ -47,8 +47,30 @@ pub use nara_content as content;
 pub use nara_gi_3d as gi3d;
 #[cfg(feature = "runtime-input")]
 pub use nara_input as input;
+/// Cooked navigation, steering, and optional mesh baking.
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
-pub use nara_nav as nav;
+pub mod nav {
+    pub use nara_nav::*;
+    #[cfg(feature = "nav-bake-3d")]
+    pub use nara_nav_bake::RerecastTileBaker;
+    #[cfg(any(feature = "nav-bake-2d", feature = "nav-bake-3d"))]
+    pub use nara_nav_bake::bake;
+
+    /// Navigation types selected by the facade's runtime and baking features.
+    pub mod prelude {
+        pub use nara_nav::prelude::*;
+        #[cfg(feature = "nav-bake-2d")]
+        pub use nara_nav_bake::{
+            NavAreaPolygon2d, NavBake2dError, NavBake2dInput, NavBake2dSettings, bake_nav_mesh_2d,
+        };
+        #[cfg(feature = "nav-bake-3d")]
+        pub use nara_nav_bake::{
+            NavBake3dGeometry, NavBake3dSettings, NavBakeError, NavBakeRegion, RerecastTileBaker,
+        };
+    }
+}
+#[cfg(any(feature = "nav-bake-2d", feature = "nav-bake-3d"))]
+pub use nara_nav_bake as nav_bake;
 #[cfg(feature = "net")]
 pub use nara_net as net;
 #[cfg(feature = "render-3d")]
@@ -206,6 +228,8 @@ pub use plugins::{DefaultPlugins, MinimalPlugins};
 pub mod prelude {
     #[cfg(feature = "debug-draw")]
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
+    #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
+    pub use crate::nav::prelude::*;
     #[cfg(any(feature = "render-3d", feature = "camera-rig-3d"))]
     pub use crate::render3d::prelude::*;
     #[cfg(all(feature = "scene-hot-reload", any(unix, windows)))]
@@ -273,8 +297,6 @@ pub mod prelude {
     pub use nara_input::replay::{
         FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog,
     };
-    #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
-    pub use nara_nav::prelude::*;
     #[cfg(feature = "net-rollback")]
     pub use nara_net::prelude::*;
     #[cfg(feature = "physics-2d")]

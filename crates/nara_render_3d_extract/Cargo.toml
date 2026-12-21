@@ -1,0 +1,47 @@
+[package]
+name = "nara_render_3d_extract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "3D camera extraction, instance preparation, and material resources for Nara."
+
+[dependencies]
+blake3 = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+nara_animation = { workspace = true, features = ["runtime", "skeletal-3d"], optional = true }
+nara_app = { workspace = true, optional = true }
+nara_asset = { workspace = true, optional = true }
+nara_core = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+nara_gpu_driven_3d = { workspace = true, optional = true }
+nara_ibl_3d = { workspace = true, optional = true }
+nara_pbr_shader = { workspace = true, optional = true }
+nara_render_core = { workspace = true, optional = true }
+nara_render_data = { workspace = true, features = ["runtime"], optional = true }
+nara_scene = { workspace = true, features = ["runtime"], optional = true }
+nara_window = { workspace = true, features = ["runtime"], optional = true }
+thiserror = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+
+[features]
+default = []
+runtime = [
+    "dep:nara_app", "dep:nara_core", "dep:nara_ecs", "dep:nara_render_core",
+    "dep:nara_render_data", "dep:nara_scene", "dep:nara_window", "dep:thiserror",
+    "nara_render_core/runtime",
+]
+wgpu = [
+    "runtime", "dep:blake3", "dep:bytemuck", "dep:nara_animation", "dep:nara_asset",
+    "dep:nara_gpu_driven_3d", "dep:nara_ibl_3d", "dep:nara_pbr_shader",
+    "dep:wgpu", "nara_app/diagnostics", "nara_asset/cooked",
+    "nara_render_core/wgpu", "nara_render_core/image-runtime", "nara_render_data/model-scene",
+    "nara_render_data/material-animation",
+]
+shader-reflect = ["nara_pbr_shader?/shader-reflect", "nara_render_core?/shader-reflect"]
+shader-wesl = ["shader-reflect", "nara_pbr_shader?/shader-wesl", "nara_render_core?/shader-wesl"]
+test-support = ["wgpu"]
+
+[dev-dependencies]
+naga.workspace = true

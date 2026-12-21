@@ -30,7 +30,8 @@ share exact component identities. The native shell connects the UI-framework-ind
 bindings and depends inward on scene services. `nara_camera_rig` and `nara_picking` own paired 2D
 and 3D features. They use CPU camera and presentation contracts. `nara_physics3d/ragdoll` owns
 physical skeletons, and `nara_audio/occlusion-3d` samples the committed collision world.
-The 3D renderer's production graph excludes input, Rapier, camera rigs, and picking.
+`nara_render_3d` depends on `nara_render_3d_passes` and `nara_render_3d_extract`. Passes may use
+extraction. The renderer's production graph excludes input, Rapier, camera rigs, and picking.
 
 `nara_core::source` owns `AssetId`, source paths, and product references. `nara_reflect` uses
 those values directly and owns native Schema field access independently of `nara_asset`.
@@ -65,18 +66,17 @@ Fret's runtime PNG decoder is limited to bitmap font rasterization through `fret
 `full-2d`, `full-3d`, `nara_ui/runtime`, and both reference-game shipping `desktop` profiles
 mount `.fretb` and cooked UI with zero `fret-compiler` or `fret-syntax` dependencies.
 Source authoring uses `ui-source` (included in `dev-2d` and `dev-3d`) or `ui-authoring` for Cook.
-Project tooling includes `nara_manifest`, `nara_cook`, `nara_bake_lighting`, `nara_project`, `nara_cli`,
-and `nara_shot`. The headless tooling crates stay free of WGPU and Winit. `nara_manifest` also excludes
-Rapier, Recast, and `nara_audio`. The isolated `nara_cook/2d` graph excludes Rapier 3D, Recast,
+Headless project tooling, including `nara_nav_bake`, stays free of WGPU and Winit. `nara_manifest`
+also excludes Rapier, Recast, and `nara_audio`. `nara_cook/2d` excludes Rapier 3D, Recast,
 `nara_bake_lighting`, and `nara_pbr_shader`.
 `nara_dev_protocol` owns supervised Play transport, Editor Control IPC, and visual verification DTOs.
 `physics-2d` extends `runtime-core` and works independently of `runtime-2d` and `render-2d`.
 `3d`, `full-2d`, and `full-3d` include cooked asset and scene loading by default; `headless` and
 `2d` stay leaner and opt into `asset-cooked` or `scene-cooked` when needed. `nav-2d` and `nav-3d`
-let `2d` and `3d` games opt into cooked `nara_nav`. `bake-2d` adds Spade CDT baking and `bake-3d`
-adds Recast baking for Cook and explicit baker users. `nara_save` is independent of cooked scene loading. The full
-profiles enable `save` on every target and provide `IndexedDbSaveBackend` on
-`wasm32-unknown-unknown`, where the facade's `web-save` selects `nara_save/web-save` and links
+let `2d` and `3d` games opt into cooked `nara_nav`. `nara_nav_bake` provides Spade CDT, Recast,
+and optional Rapier 3D scene baking. Runtime navigation dispatches rebakes through `NavTileBaker`.
+`nara_save` is independent of scene loading. Both full profiles enable `save` on every target.
+On `wasm32-unknown-unknown`, the facade's `web-save` selects `IndexedDbSaveBackend` and links
 `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles avoid `zstd-sys`.
 
 Compile stock WESL in each owning renderer with GPU-free `nara_shader_build` and ship validated

@@ -777,10 +777,11 @@ fn local_waypoints(points: &[DVec3], source_to_local: DVec3) -> Vec<Vec3> {
         .collect()
 }
 
+/// An authored 3D off-mesh link and its allowed endpoint projection distance.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LinkDeclaration {
-    pub(crate) link: OffMeshLink3d,
-    pub(crate) max_snap_distance: f32,
+pub struct LinkDeclaration {
+    pub link: OffMeshLink3d,
+    pub max_snap_distance: f32,
 }
 
 impl LinkDeclaration {

@@ -10,60 +10,11 @@ use nara_render_core::{
     gpu::{GpuContext, RenderInput, Renderer},
 };
 
-use super::super::{
+use crate::gpu::{
     Gpu3dPass,
     readback::{read_image, wait_for_submission},
 };
 use crate::{Camera3d, CameraCut3d, Mesh3d, PointLight, StandardMaterial};
-
-#[test]
-fn low_light_parameters_sanitize_nonfinite_and_extreme_ev_values() {
-    use super::{AutoExposure3d, Extent2d, Params, ViewportRect};
-
-    let viewport = ViewportRect::from_extent(Extent2d::new(16, 8).unwrap()).unwrap();
-    let defaults = AutoExposure3d::default();
-    for value in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
-        let params = Params::new(
-            AutoExposure3d {
-                low_light_threshold_ev: value,
-                low_light_bias_ev: value,
-                ..defaults
-            },
-            viewport,
-            value,
-        );
-        assert_eq!(
-            params.low_light_threshold_ev,
-            defaults.low_light_threshold_ev
-        );
-        assert_eq!(params.low_light_bias_ev, defaults.low_light_bias_ev);
-        assert_eq!(params.adaptation[2], 0.0);
-    }
-    let params = Params::new(
-        AutoExposure3d {
-            low_light_threshold_ev: f32::MAX,
-            low_light_bias_ev: f32::MIN,
-            ..defaults
-        },
-        viewport,
-        1.0,
-    );
-    assert_eq!(params.low_light_threshold_ev, 20.0);
-    assert_eq!(params.low_light_bias_ev, -20.0);
-    assert_eq!(params.adaptation[2], 0.25);
-
-    let params = Params::new(
-        AutoExposure3d {
-            low_light_threshold_ev: f32::MIN,
-            low_light_bias_ev: f32::MAX,
-            ..defaults
-        },
-        viewport,
-        0.0,
-    );
-    assert_eq!(params.low_light_threshold_ev, -20.0);
-    assert_eq!(params.low_light_bias_ev, 0.0);
-}
 
 #[test]
 #[ignore = "requires native Vulkan WGPU"]
@@ -116,8 +67,8 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
         ))
     };
     let image = RenderImage2d::allocate_handle().unwrap();
-    let extent = super::Extent2d::new(256, 256).unwrap();
-    let viewport = super::ViewportRect::from_extent(extent).unwrap();
+    let extent = nara_render_core::Extent2d::new(256, 256).unwrap();
+    let viewport = nara_render_core::ViewportRect::from_extent(extent).unwrap();
     let image_packet = RenderImagePacket::new(image, extent).unwrap();
     let camera = Camera3d::default();
     let mut render = |origin: Vec3, lateral: f32| {
@@ -153,7 +104,7 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
         schedule.add_systems(propagate_spatial_3d);
         schedule.run(&mut world);
         let mut views = ExtractedViews::default();
-        views.push(super::ExtractedView {
+        views.push(nara_render_core::ExtractedView {
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             target: RenderTarget::Image(image),
@@ -208,18 +159,18 @@ fn histogram_adapts_and_snaps_in_hdr_composite_without_steady_state_allocations(
         .unwrap();
     let mut world = World::new();
     let camera = world
-        .spawn((Camera3d::default(), super::AutoExposure3d::default()))
+        .spawn((Camera3d::default(), crate::AutoExposure3d::default()))
         .id();
     let image = RenderImage2d::allocate_handle().unwrap();
-    let extent = super::Extent2d::new(16, 8).unwrap();
-    let viewport = super::ViewportRect::from_extent(extent).unwrap();
+    let extent = nara_render_core::Extent2d::new(16, 8).unwrap();
+    let viewport = nara_render_core::ViewportRect::from_extent(extent).unwrap();
     let image_packet = RenderImagePacket::new(image, extent).unwrap();
     let id = RenderViewId::try_acquire().unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let mut frames = 0;
     let mut render = |world: &World, luminance| {
         frames += 1;
-        let mut candidate = vec![super::ExtractedView {
+        let mut candidate = vec![nara_render_core::ExtractedView {
             id,
             camera_entity: camera,
             target: RenderTarget::Image(image),
@@ -277,7 +228,7 @@ fn histogram_adapts_and_snaps_in_hdr_composite_without_steady_state_allocations(
     world.entity_mut(camera).insert(CameraCut3d::default());
     let (dark_reset, _) = render(&world, 0.02);
     assert_eq!(dark_reset, dark_snap);
-    world.entity_mut(camera).remove::<super::AutoExposure3d>();
+    world.entity_mut(camera).remove::<crate::AutoExposure3d>();
     let (neutral, _) = render(&world, 0.02);
     assert!(neutral < dark_reset);
 }

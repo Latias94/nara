@@ -26,6 +26,8 @@ test-group = "subprocess-tools"
 [[profile.default.overrides]]
 filter = '''
   (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
+  | (binary_id(=nara_render_3d_extract) & test(/^gpu::/))
+  | (binary_id(=nara_render_3d_passes) & test(/^(bindings|material)::tests::/))
   | (binary_id(=nara_ibl_3d) & test(/^(cache::tests::|ibl_tests::)/))
   | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|persistent_fields|renderer)::/))
   | (binary_id(=nara_post_process) & test(/^custom::tests::/))
@@ -93,6 +95,8 @@ inherits = "ci"
 [[profile.ci-sw-gpu.overrides]]
 filter = '''
   (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
+  | (binary_id(=nara_render_3d_extract) & test(/^gpu::/))
+  | (binary_id(=nara_render_3d_passes) & test(/^(bindings|material)::tests::/))
   | (binary_id(=nara_ibl_3d) & test(/^(cache::tests::|ibl_tests::)/))
   | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|persistent_fields|renderer)::/))
   | (binary_id(=nara_post_process) & test(/^custom::tests::/))

@@ -32,7 +32,8 @@ nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 nara_bake_lighting = { workspace = true, optional = true }
 nara_cook = { workspace = true, optional = true, features = ["schema-2d", "schema-3d"] }
 nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
-nara_nav = { workspace = true, optional = true, features = ["bake-3d"] }
+nara_nav = { workspace = true, optional = true, features = ["3d"] }
+nara_nav_bake = { workspace = true, optional = true, features = ["physics-3d"] }
 nara_physics = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
@@ -62,6 +63,7 @@ delivery = [
     "nara_cook/web-export",
     "nara_asset/cook",
     "dep:nara_nav",
+    "dep:nara_nav_bake",
     "nara_render_data/cooked",
     "nara_scene/cook",
 ]

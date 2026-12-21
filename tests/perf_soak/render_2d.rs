@@ -241,7 +241,7 @@ fn tilemap_edit_sync() {
         };
         let definitions = [TileDefinition::default(), solid];
         let (mut map, log) = filled_map().into_synced_bundle(&definitions);
-        #[cfg(feature = "nav-bake-2d")]
+        #[cfg(feature = "nav-2d")]
         let mut sync = {
             use nara_nav::{GridCell, GridNav2d};
 
@@ -251,8 +251,8 @@ fn tilemap_edit_sync() {
                 (scanned, !grid.is_walkable(GridCell::new(32, 31), 1))
             }
         };
-        // The runtime-only profile has the mutation log without the navigation baker.
-        #[cfg(not(feature = "nav-bake-2d"))]
+        // A renderer-only profile can still exercise the mutation log.
+        #[cfg(not(feature = "nav-2d"))]
         let mut sync = {
             use nara_render_2d::tilemap::TilemapConsumer;
 
@@ -291,7 +291,7 @@ fn tilemap_edit_sync() {
             &[
                 ("dirty_cells", 1),
                 ("scanned_cells", 1),
-                ("nav_bake", usize::from(cfg!(feature = "nav-bake-2d"))),
+                ("grid_nav", usize::from(cfg!(feature = "nav-2d"))),
             ],
             tick,
         );

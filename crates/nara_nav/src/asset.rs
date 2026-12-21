@@ -30,8 +30,10 @@ pub(crate) use two_d::{LinkAnchor2d, ResolvedLink2d};
 pub use two_d::{NavMesh2dAsset, OffMeshLink2d};
 
 pub(crate) mod binding;
-pub(crate) const MAX_ROWS: usize = 1 << 18;
-pub(crate) const MAX_COORDINATE: f32 = 1e8;
+/// Maximum number of vertices, triangles, or links in a navigation mesh.
+pub const MAX_ROWS: usize = 1 << 18;
+/// Maximum absolute source coordinate accepted by navigation meshes.
+pub const MAX_COORDINATE: f32 = 1e8;
 pub(crate) const MAX_LINKS_PER_FACE: usize = 64;
 
 #[cfg(feature = "3d")]
@@ -180,7 +182,8 @@ impl NavMesh3dAsset {
         })
     }
 
-    pub(crate) fn with_navigation(
+    /// Assigns cooked areas, traversal costs, and off-mesh links to this surface.
+    pub fn with_navigation(
         mut self,
         triangle_areas: Vec<NavAreaId>,
         area_costs: [f32; AREA_COUNT],

@@ -14,10 +14,16 @@ use nara_render_core::{
     },
 };
 
-mod auto_exposure;
+use nara_render_3d_passes::{auto_exposure, gtao, selection};
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../tests/unit/gpu/auto_exposure.rs"]
+mod auto_exposure_tests;
 mod batch;
 pub mod clusters;
 mod custom_bindings;
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../tests/unit/gpu/detail_showcase.rs"]
+mod detail_showcase;
 mod draw;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/extension_render_tests.rs"]
@@ -27,7 +33,6 @@ mod frame;
 mod frame_images;
 pub(crate) mod gi_status;
 mod gpu_driven;
-mod gtao;
 use nara_ibl_3d as ibl;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/ibl_capture_tests.rs"]
@@ -35,15 +40,13 @@ mod ibl_capture_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/ibl_render_tests.rs"]
 mod ibl_render_tests;
-mod instances;
+use nara_render_3d_extract::gpu::instances;
 pub(crate) mod lighting;
-mod lightmap;
+use nara_render_3d_extract::gpu::{lightmap, lod, morph};
+use nara_render_3d_passes::material;
 mod local_shadows;
-mod lod;
-mod material;
-mod morph;
 mod motion;
-mod oit;
+use nara_render_3d_passes::oit;
 mod pipeline;
 pub use pipeline::scene_lighting_layout_entries;
 
@@ -55,10 +58,12 @@ mod raster;
 mod readback;
 mod record;
 mod reflectance;
-mod reflections;
+use nara_render_3d_passes::reflections;
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../tests/unit/gpu/reflections/tests.rs"]
+mod reflection_tests;
 mod scene;
-pub use scene::ViewVisibility;
-mod selection;
+pub use nara_render_3d_extract::visibility::ViewVisibility;
 pub use selection::{SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d};
 mod schedule;
 mod shadow_pass;
@@ -138,6 +143,15 @@ pub struct Gpu3dPass {
 }
 
 impl Gpu3dPass {
+    /// Returns a copy of the latest instance work counters.
+    #[must_use]
+    pub fn multi_mesh_update_metrics(&self) -> MultiMesh3dUpdateMetrics {
+        MultiMesh3dUpdateMetrics {
+            motion_upload_bytes: self.motion.pose_upload_bytes,
+            ..self.scene.instances.metrics_snapshot()
+        }
+    }
+
     /// Returns the last lightmap and light-cookie admission report on the active device.
     pub fn light_atlas_admission(&self) -> Option<&LightAtlasAdmission> {
         self.gpu.as_ref().map(|gpu| gpu.lightmaps.admission())
@@ -496,7 +510,7 @@ struct DeviceData {
         wgpu::BindGroup,
     >,
     msaa: Option<MsaaPipelines>,
-    oit: HashMap<(wgpu::TextureFormat, u32), oit::Composite>,
+    oit: oit::OitComposite,
     motion: motion::MotionPipelines,
 }
 
@@ -531,7 +545,7 @@ impl DeviceData {
             surface_replay_resolve: [None, None],
             surface_resolve_groups: Default::default(),
             msaa: None,
-            oit: HashMap::new(),
+            oit: oit::OitComposite::default(),
             motion: motion::MotionPipelines::default(),
         }
     }

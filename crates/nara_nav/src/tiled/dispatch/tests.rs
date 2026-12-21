@@ -533,6 +533,53 @@ fn permanent_errors_stop_and_retries_back_off_without_starving_distant_work() {
 }
 
 #[test]
+fn external_baker_errors_discard_stale_results_and_allow_explicit_rescheduling() {
+    let mut driver = Driver::default();
+    let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
+    grid.insert_tile(WEST, tile(WEST, 0.0)).unwrap();
+    let abandoned = grid.mark_dirty(WEST).unwrap().generation();
+    driver.frame(&mut grid, 1);
+    grid.insert_tile(WEST, tile(WEST, 1.0)).unwrap();
+    let pending = grid.mark_dirty(WEST).unwrap().generation();
+    let error = |message| {
+        let source = std::io::Error::other(message);
+        Err(NavTileBakeError::Baker(Box::new(source)))
+    };
+    *driver.jobs.remove(&abandoned).unwrap().1.lock().unwrap() = Some(error("abandoned"));
+    driver.frame(&mut grid, 1);
+    assert_eq!(driver.stats.discarded_stale_bakes, 1);
+    assert_eq!(driver.stats.failed_bakes, 0);
+    assert!(driver.stats.last_failure.is_none());
+
+    *driver.jobs.remove(&pending).unwrap().1.lock().unwrap() = Some(error("invalid geometry"));
+    driver.frame(&mut grid, 1);
+    for _ in 0..3 {
+        driver.frame(&mut grid, 1);
+    }
+    assert_eq!(driver.stats.failed_bakes, 1);
+    assert_eq!(driver.stats.dirty_queue_len, 0);
+    assert!(driver.jobs.is_empty());
+    let failure = &driver.stats.last_failure.as_ref().unwrap().2;
+    assert_eq!(
+        std::error::Error::source(failure)
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .to_string(),
+        "invalid geometry"
+    );
+    assert_eq!(grid.tile(WEST).unwrap().mesh().vertices()[0].y, 1.0);
+
+    let refreshed = grid.mark_dirty(WEST).unwrap().generation();
+    driver.frame(&mut grid, 1);
+    driver.complete(refreshed, Some(tile(WEST, 2.0)));
+    driver.frame(&mut grid, 1);
+    assert_eq!(grid.tile_generation(WEST), Some(refreshed));
+    assert_eq!(driver.stats.completed_swaps, 1);
+    assert_eq!(driver.stats.dirty_queue_len, 0);
+}
+
+#[test]
 fn sustained_nearby_requests_yield_to_an_older_distant_tile() {
     let mut grid = TiledNavMesh3d::default();
     let distant = NavTileCoord::new(100, 100);

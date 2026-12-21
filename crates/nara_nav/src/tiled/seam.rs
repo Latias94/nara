@@ -233,7 +233,16 @@ impl NavMeshTile3d {
         }
     }
 
-    #[cfg(feature = "bake-3d")]
+    /// Clips a surface to exact tile bounds in the mesh's source coordinate system and
+    /// preserves its areas and costs. Register off-mesh links on the grid separately.
+    /// Returns no tile when the rectangle contains no walkable triangles.
+    pub fn from_clipped_mesh(
+        mesh: &NavMesh3dAsset,
+        bounds: NavTileBounds,
+    ) -> Result<Option<Self>, NavTileError> {
+        super::grid::clip_mesh(mesh, bounds)
+    }
+
     pub(super) fn clipped(mesh: NavMesh3dAsset) -> Self {
         Self {
             clipped: true,

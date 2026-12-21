@@ -9,10 +9,11 @@ extern crate self as nara_render_3d;
 
 #[cfg(feature = "wgpu")]
 mod authored;
-#[cfg(feature = "wgpu")]
-mod binding_budget;
 #[cfg(feature = "runtime")]
-pub mod camera;
+pub use nara_render_3d_extract::camera;
+#[cfg(all(test, feature = "wgpu"))]
+#[path = "../tests/unit/camera/selection.rs"]
+mod camera_selection_tests;
 #[cfg(feature = "wgpu")]
 mod components;
 #[cfg(all(feature = "debug-draw", feature = "wgpu"))]
@@ -26,9 +27,9 @@ mod gpu;
 #[cfg(feature = "wgpu")]
 mod lightmap;
 #[cfg(feature = "wgpu")]
-mod lod;
+use nara_render_3d_extract::lod;
 #[cfg(feature = "wgpu")]
-pub mod material;
+pub use nara_render_3d_extract::material;
 #[cfg(feature = "wgpu")]
 mod material_shader_loader;
 #[cfg(feature = "wgpu")]
@@ -39,8 +40,6 @@ mod motion;
 mod plugin;
 #[cfg(feature = "wgpu")]
 mod presented_meshes;
-#[cfg(feature = "wgpu")]
-mod reflection_probe;
 #[cfg(feature = "wgpu")]
 mod render_effects;
 #[cfg(feature = "wgpu")]
@@ -68,8 +67,6 @@ pub use world_fields::{
 mod auto_exposure;
 #[cfg(feature = "wgpu")]
 pub use auto_exposure::AutoExposure3d;
-#[cfg(feature = "wgpu")]
-pub use binding_budget::assert_webgpu_core_layout;
 #[cfg(feature = "runtime")]
 pub use camera::{
     Camera3d, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraShading3d,
@@ -79,26 +76,6 @@ pub use camera::{
 pub use components::*;
 #[cfg(feature = "wgpu")]
 pub use fog::{Fog3d, FogMode3d};
-#[cfg(feature = "wgpu")]
-pub use material_shader_loader::Material3dShaderLoader;
-#[cfg(feature = "runtime")]
-pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
-#[cfg(feature = "wgpu")]
-pub(crate) use nara_ibl_3d::RadianceMap;
-#[cfg(feature = "wgpu")]
-pub use nara_ibl_3d::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
-#[cfg(feature = "runtime")]
-pub use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
-#[cfg(feature = "runtime")]
-pub use nara_render_data::{
-    AlphaMode, BlendMode, DetailLayer3d, Mesh3dExt, Mesh3dSpawn, MeshletCullingSeam, MeshletData3d,
-    PortalLink3d, PortalRoom3d, PortalRoomId, PortalVisibilityCamera3d, PortalVisibilityConfig,
-    RenderQualityTier, SoftwareOccluder3d, SoftwareOccluderConfig, StandardMaterial,
-    SurfaceMapping3d, TextureRef, register_visibility_schemas,
-};
-#[cfg(feature = "runtime")]
-pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
-    nara_app::PluginId::new("nara.render.3d.core");
 #[cfg(feature = "wgpu")]
 pub use gpu::gi_status::{Gi3dIssue, Gi3dViewStatus};
 #[cfg(all(feature = "wgpu", any(unix, windows)))]
@@ -129,14 +106,37 @@ pub use material::{
     StandardMaterial3d,
 };
 #[cfg(feature = "wgpu")]
+pub use material_shader_loader::Material3dShaderLoader;
+#[cfg(feature = "wgpu")]
 pub use model_scene::{
     ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneError, ModelSceneFailure,
     ModelSceneOverrides, Render3dPrepStats,
 };
 #[cfg(feature = "wgpu")]
 pub use motion::{ViewJitter3d, ViewJitters3d, halton_2_3};
+#[cfg(feature = "runtime")]
+pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
+#[cfg(feature = "wgpu")]
+pub(crate) use nara_ibl_3d::RadianceMap;
+#[cfg(feature = "wgpu")]
+pub use nara_ibl_3d::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
+#[cfg(feature = "runtime")]
+pub use nara_render_3d_extract::RENDER_3D_CORE_PLUGIN_ID;
+#[cfg(feature = "wgpu")]
+pub use nara_render_3d_passes::ReflectionProbe3d;
+#[cfg(feature = "wgpu")]
+pub use nara_render_3d_passes::assert_webgpu_core_layout;
 #[cfg(feature = "wgpu")]
 pub use nara_render_core::gpu::{ViewFrameContext3d, ViewTemporalContext};
+#[cfg(feature = "runtime")]
+pub use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
+#[cfg(feature = "runtime")]
+pub use nara_render_data::{
+    AlphaMode, BlendMode, DetailLayer3d, Mesh3dExt, Mesh3dSpawn, MeshletCullingSeam, MeshletData3d,
+    PortalLink3d, PortalRoom3d, PortalRoomId, PortalVisibilityCamera3d, PortalVisibilityConfig,
+    RenderQualityTier, SoftwareOccluder3d, SoftwareOccluderConfig, StandardMaterial,
+    SurfaceMapping3d, TextureRef, register_visibility_schemas,
+};
 #[cfg(feature = "runtime")]
 pub use nara_render_data::{
     AmbientCubeGrid3d, AreaLight3d, DepthOfFieldSettings, GtaoSettings, LightCookie3d,
@@ -151,8 +151,6 @@ pub use nara_scene::components::MeshColliderMode;
 pub use plugin::{
     Render3dCorePlugin, Render3dPlugins, SELECTION_OUTLINE_3D_PASS_ID, selection_outline_3d,
 };
-#[cfg(feature = "wgpu")]
-pub use reflection_probe::ReflectionProbe3d;
 #[cfg(feature = "wgpu")]
 pub use render_effects::{
     DecalTargets3d, EffectView3d, RenderEffects3d, SortedTransparency3d, TransparencyMode,

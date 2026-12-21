@@ -1,0 +1,66 @@
+[package]
+name = "nara_nav_bake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "2D contour and 3D geometry baking for Nara navigation."
+repository.workspace = true
+
+[dependencies]
+glam = { workspace = true, optional = true }
+nara_asset = { workspace = true, optional = true }
+nara_core = { workspace = true, optional = true }
+nara_nav = { workspace = true, optional = true }
+nara_physics3d = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true }
+nara_scene = { workspace = true, optional = true }
+rerecast = { version = "=1.0.0", optional = true }
+ron = { workspace = true, optional = true }
+rstar = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+spade = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[dev-dependencies]
+nara_app.workspace = true
+nara_ecs.workspace = true
+nara_input = { workspace = true, features = ["replay"] }
+nara_nav = { workspace = true, features = ["rollback"] }
+
+[features]
+default = []
+2d = [
+    "dep:glam",
+    "dep:nara_core",
+    "dep:nara_nav",
+    "dep:nara_scene",
+    "dep:ron",
+    "dep:rstar",
+    "dep:serde",
+    "dep:spade",
+    "dep:thiserror",
+    "nara_asset/authoring",
+    "nara_nav/2d",
+    "nara_scene/authoring",
+]
+3d = [
+    "dep:glam",
+    "dep:nara_asset",
+    "dep:nara_core",
+    "dep:nara_nav",
+    "dep:nara_scene",
+    "dep:rerecast",
+    "dep:rstar",
+    "dep:serde",
+    "dep:thiserror",
+    "nara_nav/3d",
+]
+physics-3d = [
+    "3d",
+    "dep:nara_physics3d",
+    "dep:nara_reflect",
+    "dep:ron",
+    "nara_asset/authoring",
+    "nara_scene/authoring",
+]

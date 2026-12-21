@@ -404,6 +404,18 @@ class BoundaryCliTests(unittest.TestCase):
             self.assertTrue(checks["check_rust_sources"].called)
             self.assertTrue(checks["check_shipping_profile_selection"].called)
             self.assertEqual(
+                [call.args for call in checks["check_reference_game_profiles"].call_args_list],
+                [("reference-game",), ("reference-game-3d",)],
+            )
+            selections = {
+                (profile, tuple(target)): forbidden
+                for (profile, forbidden, *target), _ in checks["check_shipping_profile_selection"].call_args_list
+            }
+            for profile in ("2d", "full-2d"):
+                for target in ((), ("--target", "wasm32-unknown-unknown")):
+                    for forbidden in ("nara_render_3d_extract", "nara_render_3d_passes"):
+                        self.assertRegex(forbidden, selections[profile, target])
+            self.assertEqual(
                 [call.args for call in checks["check_stock_wasm_shader_compilers"].call_args_list],
                 [("full-2d",), ("full-3d",)],
             )
@@ -606,7 +618,12 @@ class WorkspaceDagTests(unittest.TestCase):
                     check_boundaries.check_workspace_dag_health(self.root)
 
     def test_dimension_edges_in_both_directions(self):
-        for owner, dep in (("nara_render_2d", "nara_ibl_3d"), ("nara_physics3d", "nara_physics2d")):
+        for owner, dep in (
+            ("nara_render_2d", "nara_ibl_3d"),
+            ("nara_render_2d", "nara_render_3d_extract"),
+            ("nara_render_3d_passes", "nara_render_2d"),
+            ("nara_physics3d", "nara_physics2d"),
+        ):
             with self.subTest(owner=owner):
                 self.crate(owner, f'[dependencies]\n{dep} = {{ version = "1", optional = true }}')
                 with self.assertRaisesRegex(SystemExit, f"cross-dimension dependency: {owner} -> {dep}"):
@@ -616,10 +633,14 @@ class WorkspaceDagTests(unittest.TestCase):
 
 class CoreDependencyTests(unittest.TestCase):
     nav_profiles = {
-        "2d": {"nara_nav": {"2d"}},
-        "3d": {"nara_nav": {"3d"}},
-        "bake-2d": {"nara_nav": {"2d", "bake-2d"}, "spade": set()},
-        "bake-3d": {"nara_nav": {"3d", "bake-3d"}, "rerecast": set()},
+        ("nara_nav", "2d"): {"nara_nav": {"2d"}},
+        ("nara_nav", "3d"): {"nara_nav": {"3d"}},
+        ("nara_nav_bake", "2d"): {"nara_nav": {"2d"}, "nara_nav_bake": {"2d"}, "spade": set()},
+        ("nara_nav_bake", "3d"): {"nara_nav": {"3d"}, "nara_nav_bake": {"3d"}, "rerecast": set()},
+        ("nara_nav_bake", "physics-3d"): {
+            "nara_nav": {"3d"}, "nara_nav_bake": {"3d", "physics-3d"},
+            "rerecast": set(), "nara_physics3d": set(),
+        },
     }
 
     def test_asset_authoring_is_native_and_optional(self):
@@ -653,7 +674,7 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_rejects_3d_render_extensions_from_2d_profiles(self):
         for profile in ("2d", "full-2d"):
-            for package in ("nara_post_process_3d", "nara_vfx_3d"):
+            for package in ("nara_post_process_3d", "nara_vfx_3d", "nara_render_3d_extract", "nara_render_3d_passes"):
                 with self.subTest(profile=profile, package=package):
                     def graph(*args, edges):
                         if args == ("-p", "nara", "--no-default-features", "--features", profile, "--target", "all"):
@@ -712,6 +733,12 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_render_2d", "nara_post_process"),
             ("nara_render_2d", "nara_ui"),
             ("nara_render_2d", "nara_post_process_3d"),
+            ("nara_render_2d", "nara_render_3d_extract"),
+            ("nara_render_2d", "nara_render_3d_passes"),
+            ("nara_render_3d_extract", "nara_render_3d_passes"),
+            ("nara_render_3d_extract", "nara_render_3d"),
+            ("nara_render_3d_passes", "nara_render_3d"),
+            ("nara_render_3d_passes", "winit"),
             ("nara_render_3d", "nara_render_host"),
             ("nara_render_3d", "nara_render_2d"),
             ("nara_render_3d", "nara_vfx_3d"),
@@ -810,6 +837,7 @@ class CoreDependencyTests(unittest.TestCase):
             for forbidden in (
                 "tempfile", "nara_dev_protocol", "nara_editor_ipc", "nara_manifest",
                 "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot",
+                "nara_nav_bake", "rerecast",
             ):
                 with self.subTest(profile=profile, forbidden=forbidden):
                     def graph(*args, edges):
@@ -850,6 +878,7 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_manifest", ("--all-features", "--target", "all"),
              ("wgpu", "winit", "rapier2d", "rapier3d", "rerecast", "nara_audio")),
             ("nara_bake_lighting", ("--all-features", "--target", "all"), ("wgpu", "winit")),
+            ("nara_nav_bake", ("--all-features", "--target", "all"), ("wgpu", "winit")),
             ("nara_cook", ("--all-features", "--target", "all"), ("wgpu", "winit")),
             ("nara_cook", ("--no-default-features", "--features", "schema-2d", "--target", "all"),
              ("nara_render_frame", "nara_render_2d", "nara_window", "nara_input")),
@@ -866,7 +895,12 @@ class CoreDependencyTests(unittest.TestCase):
                 with self.subTest(owner=owner, options=options, dependency=dependency):
                     def graph(*args, edges):
                         self.assertEqual(edges, "normal,build")
-                        allowed = {"nara_nav", "nara_physics2d", "nara_render_2d"} if "2d" in args else set()
+                        allowed = {"nara_nav", "nara_nav_bake"}
+                        if args[:2] == ("-p", "nara_cook"):
+                            if "2d" in args:
+                                allowed.update(("nara_physics2d", "nara_render_2d"))
+                            if "3d" in args:
+                                allowed.add("nara_physics3d")
                         if args == ("-p", owner, *options):
                             return allowed | {dependency}
                         return allowed
@@ -877,21 +911,22 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_navigation_graphs_reject_unselected_dimension_and_baking_dependencies(self):
         three_d = ("nara_physics3d", "rapier3d", "parry3d", "rerecast")
+        other_2d = ("nara_physics2d", "rapier2d", "parry2d", "spade")
         cases = (
-            ("2d", (*three_d, "spade", "ron")),
-            ("bake-2d", three_d),
-            ("3d", ("rapier2d", "rerecast", "spade", "ron")),
-            ("bake-3d", ("nara_physics2d", "rapier2d", "parry2d", "spade")),
+            ("nara_nav", "2d", (*three_d, "nara_nav_bake", "spade", "ron")),
+            ("nara_nav", "3d", (*other_2d, "nara_nav_bake", "rerecast", "ron")),
+            ("nara_nav_bake", "2d", three_d),
+            ("nara_nav_bake", "3d", (*other_2d, "nara_physics3d")),
+            ("nara_nav_bake", "physics-3d", other_2d),
         )
-        for feature, forbidden in cases:
+        for package, feature, forbidden in cases:
             for dependency in forbidden:
-                with self.subTest(feature=feature, dependency=dependency):
+                with self.subTest(package=package, feature=feature, dependency=dependency):
                     def graph(*args):
-                        self.assertEqual(args[:2], ("-p", "nara_nav"))
                         self.assertEqual(args[-2:], ("--target", "all"))
-                        selected = args[4]
+                        selected = (args[1], args[4])
                         packages = self.nav_profiles[selected]
-                        return packages | {dependency: set()} if selected == feature else packages
+                        return packages | {dependency: set()} if selected == (package, feature) else packages
 
                     with patch.object(check_boundaries, "packages", return_value={"nara_nav"}), \
                             patch.object(check_boundaries, "resolved_features", side_effect=graph):
@@ -899,18 +934,18 @@ class CoreDependencyTests(unittest.TestCase):
                             check_boundaries.check_navigation_boundaries()
 
     def test_navigation_does_not_activate_the_opposite_runtime_feature(self):
-        for feature, opposite in (("2d", "3d"), ("bake-2d", "3d"), ("3d", "2d"), ("bake-3d", "2d")):
-            with self.subTest(feature=feature):
+        for package, feature in self.nav_profiles:
+            with self.subTest(package=package, feature=feature):
                 def graph(*args):
-                    selected = args[4]
+                    selected = (args[1], args[4])
                     packages = self.nav_profiles[selected]
-                    if selected == feature:
-                        return packages | {"nara_nav": packages["nara_nav"] | {opposite}}
+                    if selected == (package, feature):
+                        return packages | {"nara_nav": {"2d", "3d"}}
                     return packages
 
                 with patch.object(check_boundaries, "packages", return_value={"nara_nav"}), \
                         patch.object(check_boundaries, "resolved_features", side_effect=graph):
-                    with self.assertRaisesRegex(SystemExit, rf"nara_nav {feature} resolves features"):
+                    with self.assertRaisesRegex(SystemExit, rf"{package} {feature} resolves nara_nav features"):
                         check_boundaries.check_navigation_boundaries()
 
     def test_play_requires_the_protocol_package_and_the_window_feature(self):
@@ -1074,6 +1109,23 @@ class ShippingFretTests(unittest.TestCase):
                 check_boundaries.check_game_ui(
                     f"nara-{game}", "--manifest-path", f"{game}/Cargo.toml", "--features", "desktop",
                 )
+
+    def test_reference_games_reject_dependencies_selected_only_by_wasm_web(self):
+        for game in ("reference-game", "reference-game-3d"):
+            for forbidden in ("nara_nav_bake", "rerecast"):
+                web = (
+                    "-p", f"nara-{game}", "--manifest-path", f"{game}/Cargo.toml",
+                    "--no-default-features", "--features", "web", "--target", "wasm32-unknown-unknown",
+                )
+
+                def graph(*args, edges):
+                    return self.packages | {forbidden} if args == web else self.packages
+
+                with self.subTest(game=game, forbidden=forbidden), patch.object(
+                    check_boundaries, "packages", side_effect=graph,
+                ), patch.object(check_boundaries, "resolved_features", return_value={}):
+                    with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {forbidden}$"):
+                        check_boundaries.check_reference_game_profiles(game)
 
     def test_reference_games_reject_source_packages_on_host_and_wasm(self):
         for game in ("reference-game", "reference-game-3d"):
@@ -1356,7 +1408,8 @@ class Dev2dGraphTests(unittest.TestCase):
         "nara": "dev-2d",
         "nara_render_2d": "sprite-render",
         "nara_physics2d": "",
-        "nara_nav": "2d,bake-2d",
+        "nara_nav": "2d",
+        "nara_nav_bake": "2d",
         "nara_audio": "device",
         "nara_input": "gamepad,replay",
         "nara_scene": "runtime",
@@ -1391,7 +1444,8 @@ class Dev3dGraphTests(unittest.TestCase):
         "nara_world_3d": "",
         "nara_vfx_3d": "runtime,wgpu",
         "nara_physics3d": "",
-        "nara_nav": "3d,bake-3d",
+        "nara_nav": "3d",
+        "nara_nav_bake": "3d,physics-3d",
         "nara_audio": "device",
         "nara_input": "gamepad,replay",
         "nara_scene": "runtime",

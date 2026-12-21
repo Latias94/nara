@@ -22,6 +22,8 @@ nara_gpu_driven_3d = { workspace = true, optional = true }
 nara_ibl_3d = { workspace = true, optional = true }
 nara_pbr_shader = { workspace = true, optional = true }
 nara_post_process = { workspace = true, optional = true }
+nara_render_3d_extract = { workspace = true, optional = true }
+nara_render_3d_passes = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true }
 nara_render_shaders = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
@@ -39,17 +41,18 @@ default = []
 runtime = [
     "dep:nara_app", "dep:nara_asset", "dep:nara_core", "dep:nara_ecs", "dep:nara_render_core",
     "dep:nara_render_data", "dep:nara_scene", "dep:nara_window", "dep:thiserror",
-    "nara_render_core/runtime",
+    "nara_render_core/runtime", "nara_render_3d_extract/runtime",
 ]
 wgpu = [
     "runtime", "dep:bitflags", "dep:blake3", "dep:bytemuck", "dep:nara_animation", "dep:nara_gpu_driven_3d", "dep:nara_ibl_3d", "dep:nara_pbr_shader", "dep:nara_post_process",
     "dep:nara_render_shaders", "dep:nara_shader_build", "dep:wesl", "dep:wgpu", "dep:js-sys", "dep:wasm-bindgen",
     "nara_app/diagnostics", "nara_asset/cooked", "nara_render_core/wgpu", "nara_render_core/image-runtime",
     "nara_render_data/model-scene", "nara_render_data/material-animation",
+    "nara_render_3d_extract/wgpu", "dep:nara_render_3d_passes",
 ]
 debug-draw = ["nara_render_core?/debug-draw"]
-shader-reflect = ["dep:naga", "nara_pbr_shader?/shader-reflect", "nara_render_core?/shader-reflect", "nara_post_process?/shader-reflect"]
-shader-wesl = ["shader-reflect", "nara_pbr_shader?/shader-wesl"]
+shader-reflect = ["dep:naga", "nara_pbr_shader?/shader-reflect", "nara_render_core?/shader-reflect", "nara_post_process?/shader-reflect", "nara_render_3d_extract?/shader-reflect"]
+shader-wesl = ["shader-reflect", "nara_pbr_shader?/shader-wesl", "nara_render_3d_extract?/shader-wesl"]
 
 [dev-dependencies]
 naga.workspace = true
@@ -58,6 +61,8 @@ nara_picking = { workspace = true, features = ["physics-3d"] }
 nara_input.workspace = true
 nara_physics3d.workspace = true
 nara_post_process_3d.workspace = true
+nara_render_3d_extract = { workspace = true, features = ["test-support"] }
+nara_render_3d_passes = { workspace = true, features = ["test-support"] }
 nara_shader_build.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]

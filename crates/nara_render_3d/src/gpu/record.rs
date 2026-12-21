@@ -15,7 +15,7 @@ use crate::{
 use super::{
     FeatureViewBase, FrameData, Gpu3dPass, GtaoPipelines, ViewRecord, auto_exposure,
     begin_depth_pass, begin_depth_pass_with_load, color_load,
-    gtao::SsilHistoryAdmission,
+    gtao::{FeatureSurfaceInputs, OpaqueHistoryInputs, SsilHistoryAdmission},
     motion,
     raster::{self, DepthPhase},
     reflectance::SurfaceReplay,
@@ -551,7 +551,24 @@ impl Gpu3dPass {
 
         match step {
             schedule::OIT_COMPOSITE => {
-                return gpu.record_oit_composite(context, view, pass, samples);
+                let resolve = pass
+                    .has_write(texture::RESOLVE_COLOR)
+                    .then(|| {
+                        pass.write(texture::RESOLVE_COLOR)
+                            .map(|texture| texture.target)
+                    })
+                    .transpose()?;
+                gpu.oit.record(
+                    context,
+                    view.viewport,
+                    (
+                        pass.read(texture::OIT_ACCUM)?,
+                        pass.read(texture::OIT_REVEAL)?,
+                    ),
+                    (pass.write(texture::COLOR)?.target, resolve),
+                    samples.count(),
+                );
+                return Ok(());
             }
             schedule::CULL_MAIN => {
                 return super::gpu_driven::cull_main(
@@ -632,7 +649,14 @@ impl Gpu3dPass {
                 return pipelines.capture(
                     context,
                     view,
-                    pass,
+                    OpaqueHistoryInputs {
+                        depth: pass.read(texture::DEPTH)?,
+                        opaque_color: pass.read(texture::OPAQUE_COLOR)?,
+                        indirect: pass
+                            .has_read(texture::GTAO)
+                            .then(|| pass.read(texture::GTAO))
+                            .transpose()?,
+                    },
                     feature_base.fog_uniform[4][3],
                     &fallback.indirect,
                 );
@@ -643,7 +667,7 @@ impl Gpu3dPass {
                     .texture
                     .ok_or(WgpuRenderError::DeviceLost)?;
                 let environments = self.scene.environments(context.device, Some(&gpu.ibl));
-                for source in environments.sources(&self.scene) {
+                for source in self.scene.environment_sources(environments) {
                     gpu.ibl
                         .bake(context, source, scratch, environments.keys())?;
                 }
@@ -671,12 +695,35 @@ impl Gpu3dPass {
                 return gpu.normal.feature_surfaces(
                     context,
                     (view, jitter),
-                    pass,
-                    gpu.motion.prepared.as_ref(),
+                    FeatureSurfaceInputs {
+                        depth: pass.read(texture::DEPTH)?,
+                        prior_depth: pass.read(texture::DEPTH_SNAPSHOT)?,
+                        normal: pass
+                            .has_write(texture::NORMAL)
+                            .then(|| pass.write(texture::NORMAL).map(|texture| texture.target))
+                            .transpose()?,
+                        velocity: pass
+                            .has_write(texture::VELOCITY)
+                            .then(|| pass.write(texture::VELOCITY).map(|texture| texture.target))
+                            .transpose()?,
+                        motion: gpu
+                            .motion
+                            .prepared
+                            .as_ref()
+                            .map(|geometry| (geometry.view(), geometry.residency())),
+                    },
                 );
             }
             schedule::NORMAL | schedule::NORMAL_LOAD => {
-                return gpu.normal.record(context, (view, jitter), pass, step);
+                return gpu.normal.record(
+                    context,
+                    (view, jitter),
+                    (
+                        pass.read(texture::DEPTH)?,
+                        pass.write(texture::NORMAL)?.target,
+                    ),
+                    step == schedule::NORMAL_LOAD,
+                );
             }
             schedule::SSR_RESOLVE | schedule::SHADING_NORMALS_RESOLVE => {
                 let output = if step == schedule::SSR_RESOLVE {
@@ -733,7 +780,7 @@ impl Gpu3dPass {
                 self.lightmap_views.get_mut(),
             );
             let environments = self.scene.environments(context.device, Some(&gpu.ibl));
-            for request in environments.captures(&self.scene) {
+            for request in environments.captures() {
                 gpu.ibl
                     .restore_capture(context, request.key(), environments.keys())?;
             }

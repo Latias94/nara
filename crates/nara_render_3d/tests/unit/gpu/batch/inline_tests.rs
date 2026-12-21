@@ -770,12 +770,22 @@ fn subpixel_draws_do_not_reserve_pool_or_lightmap_capacity() {
     let visible = world
         .spawn(Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()))
         .id();
-    world.spawn(multi_quads(&[Affine3A::from_scale(Vec3::splat(0.01))]));
+    world.spawn((
+        multi_quads(&[Affine3A::from_scale(Vec3::splat(0.01))]),
+        nara_render_data::Lightmap3dSource {
+            atlas: Some("00000000-0000-0000-0000-000000000001".parse().unwrap()),
+            ..Default::default()
+        },
+    ));
     let mut scene = Scene::default();
     scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
-    for draw in &mut scene.instances.draws {
-        draw.unresolved_lightmap = draw.multi.is_some();
-    }
+    assert!(
+        scene
+            .instances
+            .draws
+            .iter()
+            .any(|draw| draw.multi.is_some() && draw.has_lightmap_request())
+    );
     let mut limits = indirect_limits();
     limits.pool = nara_render_core::gpu::mesh_asset::PageCapacity::new(&wgpu::Limits {
         max_buffer_size: 512,

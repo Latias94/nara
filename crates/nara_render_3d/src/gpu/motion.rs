@@ -5,11 +5,12 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3, Vec4};
 use nara_ecs::Entity;
+use nara_render_3d_passes::bindings::PassBindings;
 use nara_render_core::{
     ExtractedView, RenderViewId,
     gpu::{
         BindGroupKind, RenderPassContext, ViewPassResources, WgpuRenderError, begin_raster_pass,
-        bind_group_with_kind, buffer_binding, color_attachment, depth_attachment, texture_binding,
+        buffer_binding, color_attachment, depth_attachment, texture_binding,
     },
 };
 
@@ -20,7 +21,7 @@ use super::{
     DeviceData, DrawPass, ViewDraws, ViewRecord,
     batch::DrawBatch,
     custom_bindings::PreparedResourceKey,
-    frame::{Binding, CachedBindingKey, append, append_storage, binding_key, nonempty},
+    frame::{Binding, append, append_storage, nonempty},
     instances::{DrawData, InstanceTable},
     pipeline::{DEPTH_FORMAT, Pipelines, RasterPipeline, depth_state},
     scene::{Camera, Matrix, ViewSettings},
@@ -835,7 +836,7 @@ pub(super) struct MotionPipelines {
     poses: HashMap<(nara_render_core::RenderTarget, RenderViewId), PoseBuffer>,
     shader: Option<wgpu::ShaderModule>,
     fullscreen: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 4],
-    groups: MotionBindings,
+    groups: PassBindings,
 }
 
 #[derive(Clone, Copy)]
@@ -846,38 +847,8 @@ enum Fullscreen {
     Resolve,
 }
 
-type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, CachedBindingKey)>; 6]);
 type Residency = [Option<GpuAllocationId>; 2];
 
-#[derive(Default)]
-pub(super) struct MotionBindings {
-    entries: nara_render_core::gpu::ResidencyBindGroupCache<GroupKey>,
-}
-impl MotionBindings {
-    pub(super) fn group<const N: usize>(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        layout: &wgpu::BindGroupLayout,
-        (label, entries): (&str, &[wgpu::BindGroupEntry<'_>]),
-        residency: [Option<GpuAllocationId>; N],
-    ) -> wgpu::BindGroup {
-        let key = (
-            layout.clone(),
-            std::array::from_fn(|i| entries.get(i).map(binding_key)),
-        );
-        let kind = if label == "nara_3d_motion_geometry" {
-            BindGroupKind::Geometry
-        } else {
-            BindGroupKind::PostProcess
-        };
-        self.entries.optional(key, residency, || {
-            bind_group_with_kind(context.device, kind, label, layout, entries)
-        })
-    }
-    pub(super) fn begin_frame(&mut self) {
-        self.entries.begin_frame();
-    }
-}
 impl MotionPipelines {
     pub(super) fn prune(&mut self, frame: u64) {
         self.prepared = None;
@@ -918,9 +889,13 @@ impl MotionPipelines {
             .as_ref()
             .expect("prepared fullscreen pipeline");
         let group = self.groups.group(
-            context,
+            context.device,
             layout,
-            ("nara_3d_motion_fullscreen", entries),
+            (
+                BindGroupKind::PostProcess,
+                "nara_3d_motion_fullscreen",
+                entries,
+            ),
             residency,
         );
         (pipeline.clone(), group)
@@ -1084,9 +1059,9 @@ impl DeviceData {
                     entries.extend(wind.entries());
                 }
                 Ok(self.motion.groups.group(
-                    context,
+                    context.device,
                     self.pipelines.view_layout(key),
-                    ("nara_3d_motion_geometry", &entries),
+                    (BindGroupKind::Geometry, "nara_3d_motion_geometry", &entries),
                     [
                         Some(upload.residency),
                         key.wind_field.then_some(wind.residency),

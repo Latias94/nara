@@ -129,7 +129,7 @@ impl Gpu3dPass {
         let mut materials = self.target_captures.requests().borrow_mut();
         let mut lightmaps = self.lightmap_views.borrow_mut();
         let mut scheduled = false;
-        for request in environments.captures(&self.scene) {
+        for request in environments.captures() {
             let Some((request, faces)) = IblCache::plan_capture(ibl, request) else {
                 continue;
             };
@@ -198,7 +198,7 @@ impl Gpu3dPass {
             return Ok(());
         };
         let mut captures = Vec::new();
-        for request in environments.captures(&self.scene) {
+        for request in environments.captures() {
             if let Some(work) = gpu.ibl.prepare_capture(context, request) {
                 captures.push(work);
             }

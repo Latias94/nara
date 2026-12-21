@@ -4,7 +4,6 @@ use std::{
     borrow::Cow,
     cell::{OnceCell, RefCell},
     collections::HashMap,
-    mem::size_of,
     task::Waker,
 };
 
@@ -19,6 +18,7 @@ use nara_pbr_shader::{
     CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
     PsoAlphaMode,
 };
+pub(super) use nara_render_3d_passes::bindings::{buffer_entry, depth_texture_entry};
 use nara_render_core::gpu::mesh_asset::primitive_topology;
 use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
@@ -834,45 +834,12 @@ fn custom_entry(binding: u32, kind: Material3dBindingKind) -> wgpu::BindGroupLay
     }
 }
 
-pub(super) fn depth_texture_entry(
-    binding: u32,
-    view_dimension: wgpu::TextureViewDimension,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Depth,
-            view_dimension,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
 fn storage_entry<T>(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     buffer_entry::<T>(
         binding,
         visibility,
         wgpu::BufferBindingType::Storage { read_only: true },
     )
-}
-
-pub(super) fn buffer_entry<T>(
-    binding: u32,
-    visibility: wgpu::ShaderStages,
-    ty: wgpu::BufferBindingType,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: wgpu::BufferSize::new(size_of::<T>() as u64),
-        },
-        count: None,
-    }
 }
 
 #[cfg(test)]

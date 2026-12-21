@@ -8,6 +8,8 @@ use nara_asset::{
 #[cfg(feature = "baozi-importer")]
 use nara_asset::{ImportedBundle, NpakEntryKind};
 use nara_core::AssetId;
+#[cfg(feature = "delivery")]
+use nara_nav_bake::{NavSceneAssetError, NavSceneGeometryResolver};
 
 use crate::workflow::inspect::{Diagnostic, Inspection};
 
@@ -178,21 +180,17 @@ impl<'a> MeshSources<'a> {
 
 #[cfg(feature = "delivery")]
 impl MeshSources<'_> {
-    fn nav_error(
-        &self,
-        reference: AssetProductRef,
-        error: MeshSourceError,
-    ) -> nara_nav::bake::NavSceneAssetError {
+    fn nav_error(&self, reference: AssetProductRef, error: MeshSourceError) -> NavSceneAssetError {
         let indexed_path = self
             .index
             .record_for_id(reference.source_id())
             .map(|record| record.path().as_str().to_owned());
         match error {
-            MeshSourceError::Unavailable(reason) => nara_nav::bake::NavSceneAssetError {
+            MeshSourceError::Unavailable(reason) => NavSceneAssetError {
                 source_path: indexed_path,
                 reason,
             },
-            MeshSourceError::Import(diagnostic) => nara_nav::bake::NavSceneAssetError {
+            MeshSourceError::Import(diagnostic) => NavSceneAssetError {
                 source_path: diagnostic.path.clone().or(indexed_path),
                 reason: diagnostic.message.clone(),
             },
@@ -201,11 +199,11 @@ impl MeshSources<'_> {
 }
 
 #[cfg(feature = "delivery")]
-impl nara_nav::bake::NavSceneGeometryResolver for MeshSources<'_> {
+impl NavSceneGeometryResolver for MeshSources<'_> {
     fn resolve_model(
         &mut self,
         reference: AssetProductRef,
-    ) -> Result<Arc<ModelAsset>, nara_nav::bake::NavSceneAssetError> {
+    ) -> Result<Arc<ModelAsset>, NavSceneAssetError> {
         self.model(reference)
             .map_err(|error| self.nav_error(reference, error))
     }
@@ -213,7 +211,7 @@ impl nara_nav::bake::NavSceneGeometryResolver for MeshSources<'_> {
     fn resolve_mesh(
         &mut self,
         reference: AssetProductRef,
-    ) -> Result<Arc<MeshAsset>, nara_nav::bake::NavSceneAssetError> {
+    ) -> Result<Arc<MeshAsset>, NavSceneAssetError> {
         self.mesh(reference)
             .map_err(|error| self.nav_error(reference, error))
     }
@@ -221,7 +219,7 @@ impl nara_nav::bake::NavSceneGeometryResolver for MeshSources<'_> {
     fn resolve_convex_hull_set(
         &mut self,
         reference: AssetProductRef,
-    ) -> Result<Arc<ConvexHullSetAsset>, nara_nav::bake::NavSceneAssetError> {
+    ) -> Result<Arc<ConvexHullSetAsset>, NavSceneAssetError> {
         self.hull_set(reference)
             .map_err(|error| self.nav_error(reference, error))
     }

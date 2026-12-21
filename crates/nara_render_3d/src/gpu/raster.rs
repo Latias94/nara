@@ -20,7 +20,7 @@ use super::{
     frame::{PbrLightingBindings, PbrViewGroups},
     ibl::IblBindings,
     pipeline::{OpaqueMrt, PbrViewLayoutKey, Pipelines},
-    reflections::ProbeBinding,
+    reflections::{ProbeBinding, ProbeInputs},
     scene::Background,
     schedule::{self, texture},
     set_viewport,
@@ -92,11 +92,18 @@ impl DeviceData {
             || feature_lighting
             || matches!(record.background, Some(Background::Skybox { .. }))
         {
+            let environments = record.scene.environments(context.device, Some(&self.ibl));
             let probes = self.probe_buffer.upload(
                 context,
                 &mut self.ibl,
-                record.scene,
-                &record.data.irradiance_grids,
+                ProbeInputs {
+                    environments,
+                    view_order: &record.scene.view_order,
+                    irradiance_probes: &record.scene.irradiance_probes,
+                    ambient_cubes: &record.scene.ambient_cubes,
+                    grids: &record.data.irradiance_grids,
+                },
+                |id| record.scene.camera_environment(id),
             )?;
             let ibl = self
                 .ibl

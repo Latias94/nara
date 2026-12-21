@@ -48,6 +48,12 @@ impl NavTileBounds {
             max: self.max + Vec2::splat(margin),
         }
     }
+
+    /// Clips a world-space triangle to this rectangle and keeps its winding and provenance.
+    #[must_use]
+    pub fn clip_triangle(self, points: [DVec3; 3]) -> Vec<NavTileClipVertex> {
+        clip(points, self)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -215,13 +221,17 @@ impl NavTileConfig {
         (first <= last).then_some((first as i32, last as i32))
     }
 
-    /// Scan a convex triangle one tile column at a time. Each column visits only the Z interval
-    /// cut by that strip, including thin diagonal and vertical triangles.
-    pub(crate) fn visit_triangle_tiles(
+    /// Visits the tiles touched by a world-space triangle. Each column visits only the Z
+    /// interval cut by that strip.
+    pub fn visit_triangle_tiles(
         self,
         points: [DVec3; 3],
         mut visit: impl FnMut(NavTileCoord) -> Result<(), NavTileError>,
     ) -> Result<(), NavTileError> {
+        self.validate()?;
+        if let Some(index) = points.iter().position(|point| !point.is_finite()) {
+            return Err(NavMeshError::InvalidVertex(index).into());
+        }
         let [a, b, c] = points;
         let min = a.min(b).min(c);
         let max = a.max(b).max(c);
@@ -349,8 +359,7 @@ pub(super) fn split_mesh(
     Ok(output)
 }
 
-#[cfg(feature = "bake-3d")]
-pub(crate) fn clip_mesh(
+pub(super) fn clip_mesh(
     mesh: &NavMesh3dAsset,
     bounds: NavTileBounds,
 ) -> Result<Option<NavMeshTile3d>, NavTileError> {
@@ -364,21 +373,34 @@ pub(crate) fn clip_mesh(
         .map(|(mesh, _)| NavMeshTile3d::clipped(mesh)))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ClippedVertex {
-    pub(crate) point: DVec3,
+/// A clipped vertex carrying the identity of the input corner, edge, or face it lies on.
+#[derive(Clone, Copy, Debug)]
+pub struct NavTileClipVertex {
+    point: DVec3,
     source: u8,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub(crate) enum ClippedVertexId {
+enum ClippedVertexId {
     Vertex(u32),
     Edge([u32; 2], [u32; 3]),
     Face(usize, [u32; 3]),
 }
 
-impl ClippedVertex {
-    pub(crate) fn id(self, indices: [u32; 3], face: usize) -> ClippedVertexId {
+impl NavTileClipVertex {
+    /// Position in the same world basis as the input triangle.
+    #[must_use]
+    pub fn position(self) -> DVec3 {
+        self.point
+    }
+
+    /// A mesh-local key for sharing clipped corners while preserving disconnected faces.
+    /// Supply the input triangle's indexed corners and unique face index.
+    pub fn vertex_key(self, indices: [u32; 3], face: usize) -> impl Eq + std::hash::Hash {
+        self.id(indices, face)
+    }
+
+    fn id(self, indices: [u32; 3], face: usize) -> ClippedVertexId {
         let first = self.source.trailing_zeros() as usize;
         let last = (u8::BITS - 1 - self.source.leading_zeros()) as usize;
         let point = || {
@@ -399,7 +421,7 @@ fn ordered_edge(a: u32, b: u32) -> [u32; 2] {
     [a.min(b), a.max(b)]
 }
 
-pub(crate) fn clip(points: [DVec3; 3], bounds: NavTileBounds) -> Vec<ClippedVertex> {
+fn clip(points: [DVec3; 3], bounds: NavTileBounds) -> Vec<NavTileClipVertex> {
     clip_planes(
         points,
         [
@@ -414,11 +436,11 @@ pub(crate) fn clip(points: [DVec3; 3], bounds: NavTileBounds) -> Vec<ClippedVert
 fn clip_planes(
     points: [DVec3; 3],
     planes: impl IntoIterator<Item = (usize, f64, bool)>,
-) -> Vec<ClippedVertex> {
+) -> Vec<NavTileClipVertex> {
     let mut polygon: Vec<_> = points
         .into_iter()
         .enumerate()
-        .map(|(i, point)| ClippedVertex {
+        .map(|(i, point)| NavTileClipVertex {
             point,
             source: 1 << i,
         })
@@ -460,7 +482,7 @@ fn clip_planes(
                     }
                 }
                 point[axis] = plane;
-                next.push(ClippedVertex { point, source });
+                next.push(NavTileClipVertex { point, source });
             }
         }
         std::mem::swap(&mut polygon, &mut next);
@@ -488,7 +510,7 @@ impl SourceFace {
         }
     }
 
-    fn seam(self, a: ClippedVertex, b: ClippedVertex) -> Option<SeamSource> {
+    fn seam(self, a: NavTileClipVertex, b: NavTileClipVertex) -> Option<SeamSource> {
         let mask = a.source | b.source;
         if mask.count_ones() == 3 {
             return Some(SeamSource::Face(self.index));
@@ -515,7 +537,7 @@ struct MeshBuilder {
 impl MeshBuilder {
     fn push_polygon(
         &mut self,
-        polygon: &[ClippedVertex],
+        polygon: &[NavTileClipVertex],
         source: SourceFace,
         area: NavAreaId,
     ) -> Result<(), NavTileError> {

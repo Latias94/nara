@@ -188,7 +188,7 @@ impl Triangle {
 
 /// Orientation with an exact sign for the coordinates used by the mesh and its rays.
 /// Near collinearity, sum the six signed products and their roundoff as an expansion.
-pub(crate) fn orient(a: DVec2, b: DVec2, c: DVec2) -> f64 {
+pub fn orient(a: DVec2, b: DVec2, c: DVec2) -> f64 {
     let ac = a - c;
     let bc = b - c;
     let left = ac.x * bc.y;

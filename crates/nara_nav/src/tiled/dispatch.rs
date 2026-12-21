@@ -78,9 +78,9 @@ pub enum NavTileBakeError {
     Panicked,
     #[error(transparent)]
     Tile(#[from] NavTileError),
-    #[cfg(feature = "bake-3d")]
-    #[error(transparent)]
-    Recast(#[from] crate::bake::NavBakeError),
+    /// A terminal error from a bake implementation, with its typed diagnostic as the source.
+    #[error("{0}")]
+    Baker(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Re-bake counters updated after dispatch. The last failure is retained for diagnostics.

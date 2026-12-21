@@ -1,5 +1,4 @@
 use nara_render_core::gpu::WgpuRenderError;
-pub(super) use nara_render_data::clusters::CELLS;
 pub use nara_render_data::clusters::{ClusterGrid, ClusterSpan, ClusterView};
 
 /// Adapts the CPU table limit to the renderer's binding capacity error.

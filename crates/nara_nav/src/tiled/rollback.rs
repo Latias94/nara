@@ -187,42 +187,4 @@ mod tests {
                 .unwrap()
         );
     }
-
-    #[cfg(feature = "bake-3d")]
-    #[test]
-    fn digest_distinguishes_baker_geometry_and_agent_radius_on_identical_tiles() {
-        use crate::{
-            RerecastTileBaker,
-            bake::{NavBake3dGeometry, NavBake3dSettings},
-        };
-
-        let digest = |extent, agent_radius| {
-            let mut geometry = NavBake3dGeometry::default();
-            geometry
-                .extend_triangles(
-                    &[Vec3::ZERO, Vec3::Z * extent, Vec3::X * extent],
-                    &[[0, 1, 2]],
-                    nara_core::Affine3A::IDENTITY,
-                )
-                .unwrap();
-            let mut grid = TiledNavMesh3d::default().with_baker(
-                RerecastTileBaker::new(
-                    geometry,
-                    NavBake3dSettings {
-                        agent_radius,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            );
-            grid.insert_tile(NavTileCoord::new(0, 0), tile()).unwrap();
-            let mut digest = CanonicalDigest::new("tiled-test");
-            grid.write_digest(&mut digest, &|_| None).unwrap();
-            digest.finish()
-        };
-        let initial = digest(4.0, 0.3);
-        assert_eq!(initial, digest(4.0, 0.3));
-        assert_ne!(initial, digest(5.0, 0.3));
-        assert_ne!(initial, digest(4.0, 0.4));
-    }
 }

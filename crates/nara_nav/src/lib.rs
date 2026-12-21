@@ -1,15 +1,12 @@
 //! Cooked walkable surfaces, any-angle paths, and fixed-step crowd steering.
 //!
 //! Enable `2d` for XY navigation or `3d` for XYZ navigation and streamed tiles.
-//! `bake-2d` adds contour and tile-grid baking. `bake-3d` adds Recast baking and
-//! dynamic tile carving. Install `Nav2dPlugin` or `Nav3dPlugin` to load cooked products
-//! and run fixed-step steering.
+//! Install `Nav2dPlugin` or `Nav3dPlugin` to load cooked products and run fixed-step steering.
+//! Use `nara_nav_bake` to generate navigation meshes and supply a tiled bake source.
 
 #![cfg(any(feature = "2d", feature = "3d"))]
 
 mod asset;
-#[cfg(any(feature = "bake-2d", feature = "bake-3d"))]
-pub mod bake;
 #[cfg(all(feature = "3d", feature = "debug-draw"))]
 pub mod debug_draw;
 mod filter;
@@ -46,19 +43,18 @@ mod tiled;
 
 #[cfg(feature = "3d")]
 pub use asset::NavMesh3dAsset;
-#[cfg(feature = "2d")]
-pub use asset::{NavMesh2dAsset, OffMeshLink2d};
 pub use asset::{
-    NavMeshError,
+    MAX_COORDINATE as MAX_NAV_MESH_COORDINATE, MAX_ROWS as MAX_NAV_MESH_ROWS, NavMeshError,
     binding::{NavBinding, NavBindingTarget},
 };
-#[cfg(feature = "bake-3d")]
-pub use bake::RerecastTileBaker;
+#[cfg(feature = "2d")]
+pub use asset::{NavMesh2dAsset, OffMeshLink2d};
 #[cfg(feature = "3d")]
 pub use filter::OffMeshLink3d;
 pub use filter::{
-    NavAreaId, NavAreaMask, NavQueryError, NavQueryFilter, NavReachability, OffMeshLinkId,
-    OffMeshLinkPolicy,
+    AREA_COUNT as NAV_AREA_COUNT, DEFAULT_AREA_COSTS, NavAreaId, NavAreaMask, NavQueryError,
+    NavQueryFilter, NavReachability, OffMeshLinkId, OffMeshLinkPolicy,
+    valid_cost as is_valid_nav_cost,
 };
 pub use gate::{OffMeshLinkController3d, OffMeshLinkGateTransition};
 #[cfg(feature = "2d")]
@@ -68,11 +64,13 @@ pub use grid2d::{
 };
 #[cfg(feature = "3d")]
 pub use query::{
-    NavMesh3dQuery, NavPath3d, NavPath3dResult, NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
+    LinkDeclaration as OffMeshLinkDeclaration3d, NavMesh3dQuery, NavPath3d, NavPath3dResult,
+    NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
 };
 #[cfg(feature = "2d")]
 pub use query2d::{
-    NavMesh2dQuery, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d, NavRaycastOutcome2d,
+    NavMesh2dQuery, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d,
+    NavRaycastOutcome2d, surface::orient as orient_2d,
 };
 #[cfg(feature = "3d")]
 pub use steering::{
@@ -86,18 +84,14 @@ pub use steering2d::{
 #[cfg(feature = "3d")]
 pub use tiled::{
     DirtyNavTiles, NavMeshTile3d, NavObstacleShape3d, NavTileBakeError, NavTileBakeFocus,
-    NavTileBakeRequest, NavTileBakeTicket, NavTileBaker, NavTileBounds, NavTileConfig,
-    NavTileCoord, NavTileError, NavTileObstacle, NavTilePortalEdge, NavTileRevision,
+    NavTileBakeRequest, NavTileBakeTicket, NavTileBaker, NavTileBounds, NavTileClipVertex,
+    NavTileConfig, NavTileCoord, NavTileError, NavTileObstacle, NavTilePortalEdge, NavTileRevision,
     TiledNavMesh3d, TiledNavMesh3dPlugin, TiledNavMeshBakeSettings, TiledNavMeshStats,
     TiledNavRaycastHit, TiledNavRaycastOutcome,
 };
 
 /// Path queries, steering, and plugins for the selected navigation dimensions.
 pub mod prelude {
-    #[cfg(feature = "bake-2d")]
-    pub use crate::bake::{
-        NavAreaPolygon2d, NavBake2dError, NavBake2dInput, NavBake2dSettings, bake_nav_mesh_2d,
-    };
     #[cfg(feature = "2d")]
     pub use crate::grid2d::{
         FlowField2d, GlobalGridCell, GridCell, GridNav2d, GridNavError, GridPath2d,
@@ -124,11 +118,6 @@ pub mod prelude {
         NavQueryError, NavQueryFilter, NavReachability, NavRepathConfig, NavTraversalKind,
         NavTraversalRequest, OffMeshLinkController3d, OffMeshLinkGateTransition, OffMeshLinkId,
         OffMeshLinkPolicy, OffMeshLinkSnapshot,
-    };
-    #[cfg(feature = "bake-3d")]
-    pub use crate::{
-        RerecastTileBaker,
-        bake::{NavBake3dGeometry, NavBake3dSettings, NavBakeError, NavBakeRegion},
     };
 }
 

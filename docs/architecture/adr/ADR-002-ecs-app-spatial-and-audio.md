@@ -69,8 +69,8 @@ replaceable without changing game systems.
   Each queries triangle portals and steers agents in its dimension. Fixed ticks latch the shared
   `NavRepathConfig` resource (default 32 searches per tick per dimension, clamped `>= 1`, falling
   back to 32 if absent, captured and restored deterministically in rollback checkpoints) and serve
-  agents in deterministic priority/entity order. `bake-2d` adds Spade and `bake-3d` adds Recast for
-  Cook and explicit baker users.
+  agents in deterministic priority/entity order. `nara_nav_bake` provides Spade and Recast for Cook,
+  and supplies dynamic rebakes through the runtime's `NavTileBaker` contract.
 - `nara_audio` owns ECS playback, streams, mixer buses, spatial audio, and meters. Kira remains
   behind that API and supplies a headless mock backend. Native output uses CPAL, with ALSA via
   `audio-device` on Linux. The full profiles keep `audio-device` portable without PipeWire headers,

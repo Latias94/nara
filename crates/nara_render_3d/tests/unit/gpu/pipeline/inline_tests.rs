@@ -11,11 +11,7 @@ use super::*;
 #[cfg(feature = "shader-reflect")]
 use crate::Material3d;
 use crate::gpu::{
-    clusters::ClusterView,
-    fog::ViewFog,
-    lighting::LightData,
-    local_shadows::TileData,
-    reflections::{ProbeHeader, ReflectionProbeData},
+    clusters::ClusterView, fog::ViewFog, lighting::LightData, local_shadows::TileData,
 };
 #[cfg(feature = "shader-reflect")]
 use nara_pbr_shader::replay;
@@ -259,9 +255,6 @@ fn pbr_buffer_structs_match_host_sizes() {
         ("ViewData", size_of::<ViewData>()),
         ("ViewFog", size_of::<ViewFog>()),
         ("ClusterView", size_of::<ClusterView>()),
-        ("ProbeData", size_of::<ProbeBufferLayout>()),
-        ("ProbeHeader", size_of::<ProbeHeader>()),
-        ("ReflectionProbeData", size_of::<ReflectionProbeData>()),
         ("DrawData", size_of::<DrawData>()),
         ("DrawAppearance", size_of::<DrawAppearance>()),
         ("SurfaceData", size_of::<SurfaceData>()),

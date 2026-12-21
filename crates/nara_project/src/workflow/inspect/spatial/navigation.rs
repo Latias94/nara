@@ -53,9 +53,9 @@ mod available {
 
     use nara_asset::{AssetPathScope, ImportContext, NAV_MESH_3D_IMPORTER};
     use nara_core::Vec3;
-    use nara_nav::{
-        NavMesh3dQuery, NavRaycastOutcome3d, NavReachability,
-        bake::{MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides_and_resolver},
+    use nara_nav::{NavMesh3dQuery, NavRaycastOutcome3d, NavReachability};
+    use nara_nav_bake::{
+        MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides_and_resolver,
     };
 
     use super::{

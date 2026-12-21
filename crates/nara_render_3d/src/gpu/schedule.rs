@@ -188,8 +188,9 @@ pub(super) fn plan(
         ));
     }
     if environments.bake_view == Some(view.id)
-        && environments
-            .sources(&renderer.scene)
+        && renderer
+            .scene
+            .environment_sources(environments)
             .any(|source| baked.is_none_or(|gpu| gpu.ibl.needs_bake(source)))
     {
         let scratch = graph.transient(texture::ENVIRONMENT_BAKE, ibl::radiance_descriptor());

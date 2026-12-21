@@ -28,7 +28,7 @@ pub use dispatch::{
     NavTileBakeError, NavTileBakeFocus, NavTileBakeRequest, NavTileBaker, TiledNavMesh3dPlugin,
     TiledNavMeshBakeSettings, TiledNavMeshStats,
 };
-pub use grid::{NavTileBounds, NavTileConfig, NavTileCoord, NavTileError};
+pub use grid::{NavTileBounds, NavTileClipVertex, NavTileConfig, NavTileCoord, NavTileError};
 pub use obstacle::{NavObstacleShape3d, NavTileObstacle};
 pub use query::{TiledNavRaycastHit, TiledNavRaycastOutcome};
 pub use queue::{DirtyNavTiles, NavTileBakeTicket};

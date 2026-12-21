@@ -41,6 +41,8 @@ impl PluginGroup for MinimalPlugins {
 
 /// Installs the game plugins selected by the enabled Cargo features.
 /// Optional bridges build when their prerequisites are active in the plugin plan.
+/// With `nav-bake-3d`, install the grid returned by
+/// `nara::nav::RerecastTileBaker::bake_initial` to supply a source for dynamic tile rebakes.
 #[derive(Clone, Debug)]
 pub struct DefaultPlugins {
     #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
@@ -349,11 +351,10 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "nav-3d")]
         let plugins = plugins.add_default::<nara_nav::Nav3dPlugin>();
         #[cfg(feature = "nav-3d")]
-        let plugins = if self.deterministic_rollback {
-            plugins.add(nara_nav::TiledNavMesh3dPlugin::default().with_deterministic_bakes(true))
-        } else {
-            plugins.add_default::<nara_nav::TiledNavMesh3dPlugin>()
-        };
+        let plugins = plugins.add(
+            nara_nav::TiledNavMesh3dPlugin::default()
+                .with_deterministic_bakes(self.deterministic_rollback),
+        );
         let _ = (self.deterministic_rollback, wants_render);
 
         cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]

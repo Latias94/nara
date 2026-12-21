@@ -337,14 +337,21 @@ impl Pipelines {
         state.resource_error = None;
         let rebound;
         let material = if let Some(last_good) = last_good {
+            rebound = match last_good.material.with_resources_from(requested) {
+                Ok(material) => material,
+                Err(error) => {
+                    let error = WgpuRenderError::Validation(error.to_string());
+                    state.resource_error = Some((generation, error.clone()));
+                    return Poll::Ready(Err(error));
+                }
+            };
             if last_good
                 .resources
-                .matches(last_good.material.resource_layout(), requested)
-                && last_good.material.uniform_data() == requested.uniform_data()
+                .matches(rebound.resource_layout(), &rebound)
+                && last_good.material.uniform_data() == rebound.uniform_data()
             {
                 return Poll::Pending;
             }
-            rebound = last_good.material.with_resources_from(requested);
             &rebound
         } else {
             requested

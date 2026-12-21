@@ -95,6 +95,13 @@ impl NavTileObstacle {
         let center = Vec3::from(world_transform.translation).as_dvec3();
         SourceObstacle::new(entity, obstacle, world_transform, center)?.snapshot()
     }
+
+    /// Prepares repeated intersection tests with axis-aligned boxes in the obstacle's world basis.
+    /// The returned function takes the lower and upper corners and includes contact and padding.
+    pub fn box_intersector(self) -> impl Fn(DVec3, DVec3) -> bool {
+        let shape = WorldShape::new(self);
+        move |min, max| shape.intersects_box(min, max)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

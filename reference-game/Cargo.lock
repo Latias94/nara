@@ -2455,6 +2455,7 @@ dependencies = [
  "nara_core",
  "nara_manifest",
  "nara_nav",
+ "nara_nav_bake",
  "nara_physics2d",
  "nara_reflect",
  "nara_render_2d",
@@ -2600,6 +2601,19 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_scene",
+ "rstar 0.14.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_nav_bake"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.3",
+ "nara_asset",
+ "nara_core",
+ "nara_nav",
  "nara_scene",
  "ron",
  "rstar 0.14.0",
@@ -2778,6 +2792,8 @@ dependencies = [
  "nara_ibl_3d",
  "nara_pbr_shader",
  "nara_post_process",
+ "nara_render_3d_extract",
+ "nara_render_3d_passes",
  "nara_render_core",
  "nara_render_data",
  "nara_render_shaders",
@@ -2787,6 +2803,49 @@ dependencies = [
  "thiserror 2.0.21",
  "wasm-bindgen",
  "wesl",
+ "wgpu",
+]
+
+[[package]]
+name = "nara_render_3d_extract"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "nara_animation",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_gpu_driven_3d",
+ "nara_ibl_3d",
+ "nara_pbr_shader",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_scene",
+ "nara_window",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
+name = "nara_render_3d_passes"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "nara_animation",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_ibl_3d",
+ "nara_pbr_shader",
+ "nara_render_3d_extract",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_render_shaders",
+ "nara_scene",
+ "nara_shader_build",
  "wgpu",
 ]
 

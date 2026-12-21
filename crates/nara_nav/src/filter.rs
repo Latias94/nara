@@ -2,10 +2,13 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::asset::MAX_LINKS_PER_FACE;
 
-pub(crate) const AREA_COUNT: usize = u64::BITS as usize;
-pub(crate) const DEFAULT_AREA_COSTS: [f32; AREA_COUNT] = [1.0; AREA_COUNT];
+/// Number of navigation areas addressable by a mask.
+pub const AREA_COUNT: usize = u64::BITS as usize;
+/// Default traversal multiplier for each navigation area.
+pub const DEFAULT_AREA_COSTS: [f32; AREA_COUNT] = [1.0; AREA_COUNT];
 
-pub(crate) fn valid_cost(cost: f32) -> bool {
+/// Whether a traversal cost is finite and positive.
+pub fn valid_cost(cost: f32) -> bool {
     cost.is_finite() && cost > 0.0
 }
 
