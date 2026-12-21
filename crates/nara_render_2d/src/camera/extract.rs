@@ -50,6 +50,10 @@ impl Plugin for Camera2dPlugin {
             .init_resource::<CameraShotOverrides2d>()?
             .configure_sets(
                 CoreStage::Extract,
+                RenderExtractSet::Views.in_set(SpatialExtractSet::MergeViews),
+            )?
+            .configure_sets(
+                CoreStage::Extract,
                 SpatialExtractSet::Camera2d
                     .in_set(RenderExtractSet::AdditionalViews)
                     .after(RenderExtractSet::Camera3d),
@@ -84,6 +88,10 @@ impl Plugin for Camera2dPlugin {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/camera/extract.rs"]
+mod tests;
 
 /// The base camera views are ready before controllers publish lens or pose overrides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]

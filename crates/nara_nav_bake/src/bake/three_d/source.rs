@@ -21,6 +21,7 @@ use nara_scene::{
 };
 use serde::Deserialize;
 
+use super::scene::reject_retired_transforms;
 use super::{NavBake3dGeometry, NavBake3dSettings, NavBakeRegion, NavSceneGeometryResolver};
 use crate::bake::recipe::{
     MAX_NAV_RECIPE_SOURCE_BYTES, OffMeshLinkSource, decode_area_costs, parse_recipe,
@@ -45,7 +46,7 @@ impl AssetImporter for NavImporter3d {
     }
 
     fn version(&self) -> &str {
-        "nara.nav-mesh-3d.nnav.v1"
+        "nara.nav-mesh-3d.nnav.v2"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -183,6 +184,7 @@ fn bake_3d<'r>(
             None => Cow::Owned(read_scene(context, path)?),
         };
         if scene.entities.iter().any(|row| row.prefab.is_some()) {
+            reject_retired_transforms(&scene).map_err(ImportError::adapter)?;
             let schemas = match &mut schemas {
                 Some(schemas) => schemas,
                 slot => slot.insert(
@@ -272,7 +274,9 @@ fn read_scene(context: &ImportContext<'_>, path: &str) -> Result<SceneDocument, 
 fn read_prefab(context: &ImportContext<'_>, id: AssetId) -> Result<SceneDocument, ImportError> {
     #[cfg(any(unix, windows))]
     {
-        parse_document(&context.read_dependency_source(id, MAX_SCENE_SOURCE_BYTES)?)
+        let prefab = parse_document(&context.read_dependency_source(id, MAX_SCENE_SOURCE_BYTES)?)?;
+        reject_retired_transforms(&prefab).map_err(ImportError::adapter)?;
+        Ok(prefab)
     }
     #[cfg(not(any(unix, windows)))]
     {

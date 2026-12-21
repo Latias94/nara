@@ -125,6 +125,7 @@ impl NavBake3dGeometry {
         scene
             .validate()
             .map_err(|error| NavBakeError::Scene(Box::new(error)))?;
+        reject_retired_transforms(scene)?;
         let rows: BTreeMap<_, _> = scene.entities.iter().map(|row| (row.id, row)).collect();
         let transforms = world_transforms(&rows)?;
         let hints: BTreeMap<AssetId, &str> = scene
@@ -466,6 +467,31 @@ fn model_frames(
         .into_iter()
         .map(|frame| frame.ok_or(NavBakeError::InvalidSceneTransform(entity)))
         .collect()
+}
+
+pub(super) fn reject_retired_transforms(document: &SceneDocument) -> Result<(), NavBakeError> {
+    let retired = ["nara.Transform2d", "nara.Transform3d"].map(ComponentTypeId::new);
+    let added_children = document
+        .variant
+        .iter()
+        .flat_map(|variant| &variant.added_children);
+    for row in document.entities.iter().chain(added_children) {
+        for component in &retired {
+            if row.components.contains_key(component)
+                || row.prefab.as_ref().is_some_and(|instance| {
+                    instance.added_components.contains_key(component)
+                        || instance.removed_components.contains(component)
+                })
+            {
+                return Err(NavBakeError::RetiredSceneTransform {
+                    document: document.id,
+                    entity: row.id,
+                    component: component.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn world_transforms(

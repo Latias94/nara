@@ -248,15 +248,22 @@ impl ViewMapping3d {
         ndc.is_finite().then_some(ndc)
     }
 
-    /// Starts on the near plane and supports both finite and infinite far planes.
+    /// Starts at the first visible point and supports both bounded and unbounded rays.
     #[must_use]
     pub fn ray(self, clip: Vec2) -> Option<Ray3d> {
         self.ray_range(clip).map(|(ray, _)| ray)
     }
 
-    /// Unprojects a clip point into a world-space ray and optional finite far-plane distance.
+    /// Returns the visible world-space ray interval at the given NDC coordinates.
+    ///
+    /// The ray starts at the first point with reverse-Z depth in `[0, 1]` and positive clip W.
+    /// A finite interval gives its length, capped at `f32::MAX`. An unbounded interval gives
+    /// `None` for the distance.
     #[must_use]
     pub fn ray_range(self, clip: Vec2) -> Option<(Ray3d, Option<f32>)> {
+        if !clip.is_finite() {
+            return None;
+        }
         // When built via `from_camera`, unproject in camera-relative space before adding the
         // world-space camera origin so large coordinates (e.g. Z = 2^26 orthographic near/far)
         // never suffer f32 endpoint cancellation.
@@ -265,22 +272,32 @@ impl ViewMapping3d {
                 (Some(rel_c2w), Some(cam_origin)) => (rel_c2w, cam_origin),
                 _ => (self.clip_to_world, Vec3::ZERO),
             };
-        let near = clip_to_space * clip.extend(1.0).extend(1.0);
-        let far = clip_to_space * clip.extend(0.0).extend(1.0);
-        let local_origin = near.truncate() / near.w;
-        // The far plane can be at infinity, in which case far.w is zero.
-        let direction = far.truncate() - local_origin * far.w;
-        let ray = Ray3d::new(local_origin + origin_offset, direction)?;
-        let distance = if far.w == 0.0 {
-            None
+        let depth = clip_to_space.z_axis.as_dvec4();
+        let far = clip_to_space.as_dmat4() * clip.as_dvec2().extend(0.0).extend(1.0);
+        let near = far + depth;
+        // The inverse maps the depth range to a homogeneous segment. Its w varies linearly,
+        // and only the positive-w portion projects in front of the eye. A zero crossing at
+        // or before the opposite endpoint sends the visible ray to infinity.
+        let (start, step, end_w) = if near.w > 0.0 {
+            (near, -depth, far.w)
+        } else if far.w > 0.0 {
+            (far, depth, near.w)
         } else {
-            let distance =
-                (direction.as_dvec3() / f64::from(far.w)).dot(ray.direction().as_dvec3());
-            if !distance.is_finite() || distance < 0.0 {
-                return None;
-            }
-            (distance <= f64::from(f32::MAX)).then_some(distance as f32)
+            return None;
         };
+        // Dividing start + t * step by its w gives origin + t * direction / w(t).
+        let origin = start.truncate() / start.w;
+        let direction = step.truncate() - origin * step.w;
+        let length = direction.length();
+        let ray = Ray3d::new(
+            (origin + origin_offset.as_dvec3()).as_vec3(),
+            (direction / length).as_vec3(),
+        )?;
+        let distance = (end_w > 0.0).then(|| (length / end_w).min(f64::from(f32::MAX)) as f32);
         Some((ray, distance))
     }
 }
+
+#[cfg(test)]
+#[path = "viewport/tests.rs"]
+mod view_mapping_tests;

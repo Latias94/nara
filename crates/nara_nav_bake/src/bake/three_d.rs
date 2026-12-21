@@ -20,9 +20,9 @@ use nara_asset::{
     Heightfield3dAsset,
     model::{MeshAsset, MeshTopology},
 };
-#[cfg(feature = "physics-3d")]
-use nara_core::EntityUuid;
 use nara_core::{Affine3A, UVec3, Vec3};
+#[cfg(feature = "physics-3d")]
+use nara_core::{DocumentId, EntityUuid};
 use nara_nav::{
     DEFAULT_AREA_COSTS, NAV_AREA_COUNT as AREA_COUNT, NavAreaId, NavAreaMask, NavMesh3dAsset,
     NavMeshError, NavTileBakeError, OffMeshLinkDeclaration3d as LinkDeclaration,
@@ -30,6 +30,8 @@ use nara_nav::{
 };
 #[cfg(feature = "physics-3d")]
 use nara_physics3d::{Collider3d, CompoundCollider3d, PhysicsPose3d, PhysicsWorld3d};
+#[cfg(feature = "physics-3d")]
+use nara_reflect::ComponentTypeId;
 #[cfg(feature = "physics-3d")]
 use nara_scene::authoring::{SceneComponentError, SceneDocumentError};
 use nara_scene::spatial::Transform;
@@ -155,6 +157,15 @@ pub enum NavBakeError {
         entity: EntityUuid,
         #[source]
         source: Box<SceneComponentError>,
+    },
+    #[cfg(feature = "physics-3d")]
+    #[error(
+        "navigation source {document} entity {entity} references retired component '{component}'. Migrate the source with 'nara migrate-spatial' and recook"
+    )]
+    RetiredSceneTransform {
+        document: DocumentId,
+        entity: EntityUuid,
+        component: ComponentTypeId,
     },
     #[cfg(feature = "physics-3d")]
     #[error("navigation scene entity {0} has an unresolved prefab")]

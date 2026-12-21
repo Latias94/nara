@@ -28,6 +28,9 @@ nara_ecs.workspace = true
 nara_input = { workspace = true, features = ["replay"] }
 nara_nav = { workspace = true, features = ["rollback"] }
 
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+nara_asset = { workspace = true, features = ["cook"] }
+
 [features]
 default = []
 2d = [

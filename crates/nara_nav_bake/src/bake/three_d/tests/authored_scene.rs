@@ -26,6 +26,9 @@ use crate::bake::{
     NavSceneGeometryResolver, bake_recipe_with_scene_overrides,
 };
 
+#[cfg(any(unix, windows))]
+mod cache;
+
 fn row(index: u8) -> SceneEntity {
     SceneEntity::new(
         format!("0193f300-657f-7000-8000-{index:012x}")
@@ -240,6 +243,32 @@ fn an_opaque_sensor_cannot_silently_exclude_a_collider() {
             if entity == id
                 && matches!(source.as_ref(), SceneComponentError::Opaque { component } if component == &sensor)
     ));
+}
+
+#[test]
+fn scene_bake_rejects_retired_parent_poses_before_appending_geometry() {
+    for id in ["nara.Transform2d", "nara.Transform3d"] {
+        let component = ComponentTypeId::new(id);
+        let mut parent = row(1);
+        parent.components.insert(
+            component.clone(),
+            SceneComponent::Unknown(UnknownComponent {
+                type_id: component.clone(),
+                version: ComponentSchemaVersion::ONE,
+                raw: RawRon::from_ron("()").unwrap(),
+            }),
+        );
+        let parent_id = parent.id;
+        let mut floor = cuboid(2, Vec3::NEG_Y, Vec3::ONE);
+        floor.parent = Some(parent_id);
+        let mut geometry = NavBake3dGeometry::default();
+        assert!(matches!(
+            geometry.extend_scene_document(&scene([parent, floor])),
+            Err(NavBakeError::RetiredSceneTransform { entity, component: retired, .. })
+                if entity == parent_id && retired == component
+        ));
+        assert!(geometry.vertices.is_empty() && geometry.indices.is_empty());
+    }
 }
 
 #[test]
