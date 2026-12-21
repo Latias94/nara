@@ -580,6 +580,14 @@ impl Probe {
         if !blend.is_finite() || !visible(&entity) {
             return None;
         }
+        let transform = GlobalTransform::from_affine(
+            world
+                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                .map_or_else(
+                    || transform.affine(),
+                    |poses| poses.resolve(entity.id(), transform),
+                ),
+        );
         let ProbeBox {
             world_to_box,
             bounds,

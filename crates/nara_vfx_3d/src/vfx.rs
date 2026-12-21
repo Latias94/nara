@@ -140,18 +140,31 @@ fn rebase_vfx(
 
 fn advance_particles(
     time: Res<VirtualTime>,
-    mut emitters: Query<(&GlobalTransform, &mut ParticleEmitter3d)>,
+    presentation: Option<Res<nara_render_data::CameraPresentationPoses3d>>,
+    mut emitters: Query<(Entity, &GlobalTransform, &mut ParticleEmitter3d)>,
 ) {
     let delta = time.delta.as_secs_f64();
-    for (transform, mut emitter) in &mut emitters {
-        emitter.advance(transform.affine(), delta);
+    for (entity, transform, mut emitter) in &mut emitters {
+        let pose = presentation.as_deref().map_or_else(
+            || transform.affine(),
+            |poses| poses.resolve(entity, transform),
+        );
+        emitter.advance(pose, delta);
     }
 }
 
-fn record_trails(time: Res<VirtualTime>, mut trails: Query<(&GlobalTransform, &mut Trail3d)>) {
+fn record_trails(
+    time: Res<VirtualTime>,
+    presentation: Option<Res<nara_render_data::CameraPresentationPoses3d>>,
+    mut trails: Query<(Entity, &GlobalTransform, &mut Trail3d)>,
+) {
     let delta = time.delta_seconds();
-    for (transform, mut trail) in &mut trails {
-        trail.advance(transform.translation(), delta);
+    for (entity, transform, mut trail) in &mut trails {
+        let pose = presentation.as_deref().map_or_else(
+            || transform.affine(),
+            |poses| poses.resolve(entity, transform),
+        );
+        trail.advance(pose.translation.into(), delta);
     }
 }
 

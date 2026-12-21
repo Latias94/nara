@@ -18,7 +18,10 @@ use nara_ecs::{
 use nara_scene::{
     EntityIdentity, EntityOrderKey, WorldOriginRebase,
     spatial::OriginRebaseHandlerSet,
-    spatial::{ChildOf, GlobalTransform, InheritedVisibility, SpatialAffineOverride, Transform},
+    spatial::{
+        AudioListenerPoses3d, ChildOf, GlobalTransform, InheritedVisibility, SpatialAffineOverride,
+        Transform,
+    },
 };
 
 use crate::{
@@ -387,6 +390,7 @@ pub struct AudioPlayerUpdate<'w, 's> {
     states: Option<Res<'w, AssetStates>>,
     listeners: Query<'w, 's, (Entity, PoseQuery2d), With<AudioListener2d>>,
     listeners_3d: Query<'w, 's, ListenerQuery3d, With<AudioListener3d>>,
+    listener_poses_3d: Option<Res<'w, AudioListenerPoses3d>>,
     zones: Query<'w, 's, ReverbZoneQuery>,
     resolved_zones: Local<'s, Vec<ResolvedReverbZone>>,
     doppler: Res<'w, AudioDopplerSettings>,

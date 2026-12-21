@@ -70,7 +70,13 @@ impl IrradianceExtractor {
             {
                 continue;
             }
-            let Some(volume) = ProbeBox::new(transform.matrix(), probe.half_extents) else {
+            let pose = world
+                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                .map_or_else(
+                    || transform.affine(),
+                    |poses| poses.resolve(entity, transform),
+                );
+            let Some(volume) = ProbeBox::new(pose.into(), probe.half_extents) else {
                 continue;
             };
             let layers = layers.copied().unwrap_or_default();

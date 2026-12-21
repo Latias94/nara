@@ -153,7 +153,7 @@ fn hydrology_fingerprint_tracks_effective_freeze_only() {
     let mut rebuild = |frame| {
         scope.rebuild(
             vec![],
-            vec![(Entity::PLACEHOLDER, &water, &GlobalTransform::IDENTITY)],
+            vec![(Entity::PLACEHOLDER, &water, GlobalTransform::IDENTITY)],
             frame,
             WorldOriginOffset3d::default(),
         );
@@ -189,9 +189,9 @@ fn ocean_tide_changes_metadata_but_not_relative_texels() {
     let mut scope = HydrologyScope::default();
     let mut rebuild = |water: &Water3d, pose: Transform, second: bool| {
         let transform = GlobalTransform::from_transform(pose);
-        let mut bodies = vec![(Entity::PLACEHOLDER, water, &transform)];
+        let mut bodies = vec![(Entity::PLACEHOLDER, water, transform)];
         if second {
-            bodies.push((Entity::PLACEHOLDER, &ocean, &GlobalTransform::IDENTITY));
+            bodies.push((Entity::PLACEHOLDER, &ocean, GlobalTransform::IDENTITY));
         }
         scope.rebuild(
             vec![],

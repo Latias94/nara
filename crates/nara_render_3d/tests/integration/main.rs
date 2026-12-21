@@ -4,6 +4,7 @@
 mod area_cookie;
 mod atmospheric_sky;
 mod authored_wind;
+mod camera_presentation;
 #[cfg(not(target_family = "wasm"))]
 #[path = "../common/mod.rs"]
 mod common;

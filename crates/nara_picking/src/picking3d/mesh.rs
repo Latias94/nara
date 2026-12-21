@@ -6,7 +6,7 @@ use nara_asset::{
 };
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
 use nara_ecs::{Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
-use nara_render_data::{RenderLayers, SkinnedMesh};
+use nara_render_data::{CameraPresentationPoses3d, RenderLayers, SkinnedMesh};
 use nara_render_frame::{
     PresentedMeshDraw, PresentedMeshPick3d, PresentedMeshes3d, PresentedRay3d,
 };
@@ -50,6 +50,7 @@ pub(super) struct MeshPicker<'w, 's> {
     pickable: Query<'w, 's, &'static Pickable3d>,
     entities: &'w Entities,
     presented: Option<Res<'w, PresentedMeshes3d>>,
+    presentation: Option<Res<'w, CameraPresentationPoses3d>>,
     pub(super) origins: OriginDomains<'w, 's>,
 }
 
@@ -218,7 +219,10 @@ impl MeshPicker<'_, '_> {
                 Some(Candidate {
                     entity,
                     mesh,
-                    transform: global.affine(),
+                    transform: self
+                        .presentation
+                        .as_deref()
+                        .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)),
                     surface,
                 })
             },
@@ -291,7 +295,10 @@ impl MeshPicker<'_, '_> {
             let host = Candidate {
                 entity,
                 mesh,
-                transform: global.affine(),
+                transform: self
+                    .presentation
+                    .as_deref()
+                    .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)),
                 surface,
             };
             let revision = resolved

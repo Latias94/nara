@@ -263,7 +263,6 @@ fn capture_freezes_propagated_positions_bounds_and_visibility() {
             translation: Vec2::new(10.0, 20.0).extend(0.0),
             rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
             scale: Vec2::new(-2.0, 3.0).extend(1.0),
-            ..Default::default()
         })
         .id();
     world.spawn((

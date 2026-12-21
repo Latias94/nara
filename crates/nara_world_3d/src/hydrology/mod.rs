@@ -37,7 +37,11 @@ pub(crate) struct Exclusions {
 }
 
 impl Exclusions {
-    pub(crate) fn capture<'a>(&mut self, volumes: impl Iterator<Item = ExclusionQuery<'a>>) {
+    pub(crate) fn capture<'a>(
+        &mut self,
+        volumes: impl Iterator<Item = ExclusionQuery<'a>>,
+        presentation: Option<&nara_render_data::CameraPresentationPoses3d>,
+    ) {
         self.active.clear();
         self.active.extend(volumes.filter_map(
             |(entity, volume, transform, inherited, visibility)| {
@@ -48,7 +52,10 @@ impl Exclusions {
                     return None;
                 }
                 volume.half_extents()?;
-                let transform = transform.affine();
+                let transform = presentation.map_or_else(
+                    || transform.affine(),
+                    |poses| poses.resolve(entity, transform),
+                );
                 let det = transform.matrix3.determinant();
                 if !transform.is_finite() || !det.is_finite() || det == 0.0 {
                     return None;
@@ -181,6 +188,7 @@ impl HydrologyInputs<'_, '_> {
                 .iter()
                 .filter(|(archetype, _)| active(archetype))
                 .map(|(_, volume)| volume),
+            None,
         );
         self.field.set_exclusions(
             origin_offset,

@@ -537,8 +537,12 @@ impl CloudShadowProjections {
                     if !radiance.is_finite() || radiance.max_element() <= 0.0 {
                         return None;
                     }
-                    let direction = transform
-                        .affine()
+                    let direction = world
+                        .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                        .map_or_else(
+                            || transform.affine(),
+                            |poses| poses.resolve(entity.id(), transform),
+                        )
                         .transform_vector3(Vec3::NEG_Z)
                         .try_normalize()?;
                     // Match CSM selection. If no light requests CSM, project the dominant light.

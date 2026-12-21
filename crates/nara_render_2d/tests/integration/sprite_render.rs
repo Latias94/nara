@@ -443,7 +443,6 @@ fn parented_sprite_uses_the_completed_global_affine() {
         translation: Vec2::new(20.0, 30.0).extend(0.0),
         rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
         scale: Vec2::new(2.0, 3.0).extend(1.0),
-        ..Transform::IDENTITY
     };
     let child_transform = Transform::from_translation(Vec2::new(4.0, -2.0).extend(0.0));
     let (parent, child) = {
@@ -545,7 +544,6 @@ fn parented_tilemap_uses_the_completed_global_affine() {
         translation: Vec2::new(-10.0, 15.0).extend(0.0),
         rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
         scale: Vec2::new(2.0, 2.0).extend(1.0),
-        ..Transform::IDENTITY
     };
     let child_transform = Transform::from_translation(Vec2::new(3.0, 4.0).extend(0.0));
     let child = {

@@ -303,9 +303,18 @@ impl Scene {
                     samples,
                     shading,
                     background,
-                    camera_position: world
-                        .get::<GlobalTransform>(view.camera_entity)
-                        .map(GlobalTransform::translation),
+                    camera_position: world.get::<GlobalTransform>(view.camera_entity).map(
+                        |global| {
+                            world
+                                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                                .map_or_else(
+                                    || global.affine(),
+                                    |poses| poses.resolve(view.camera_entity, global),
+                                )
+                                .translation
+                                .into()
+                        },
+                    ),
                     camera_origin_exempt: is_origin_exempt(world, view.camera_entity),
                     gtao: world
                         .get::<GtaoSettings>(view.camera_entity)

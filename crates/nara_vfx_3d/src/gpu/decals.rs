@@ -64,7 +64,13 @@ impl DecalScene {
                 .get::<RenderLayers>(entity)
                 .copied()
                 .unwrap_or_default();
-            if let Some(mut projector) = Decal::new(entity, *decal, transform.matrix(), layers)
+            let pose = world
+                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                .map_or_else(
+                    || transform.affine(),
+                    |poses| poses.resolve(entity, transform),
+                );
+            if let Some(mut projector) = Decal::new(entity, *decal, pose.into(), layers)
                 && self
                     .frusta
                     .iter()

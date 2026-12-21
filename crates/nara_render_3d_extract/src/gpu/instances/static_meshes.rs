@@ -112,6 +112,7 @@ pub(super) struct StaticMeshes {
     meshes: Store,
     materials: Store,
     origin: Option<WorldOriginOffset3d>,
+    presentation: bool,
     lightmaps: bool,
     material: Column<StandardMaterial>,
     surface: Column<StandardMaterial3d>,
@@ -198,6 +199,8 @@ impl StaticMeshes {
         let refresh_detail = inspect || self.detail_images != revision;
         self.detail_images = revision;
         let origin = world.get_resource::<WorldOriginOffset3d>().copied();
+        let presentation = world.get_resource::<CameraPresentationPoses3d>();
+        let directed = presentation.is_some_and(|poses| !poses.is_empty());
         let lightmaps = has_lightmaps(world);
         for cached in cache.values_mut() {
             cached.seen = false;
@@ -228,6 +231,8 @@ impl StaticMeshes {
                 && collect_changes(&mut self.teleport, world, since, now, cache)
         });
         self.origin = origin;
+        let refresh_presentation = directed || self.presentation;
+        self.presentation = directed;
         self.lightmaps = lightmaps;
         let global = world
             .component_id::<GlobalTransform>()
@@ -258,6 +263,17 @@ impl StaticMeshes {
                 }
                 cached.collect(mesh_ticks.changed(), since, now);
                 cached.collect(visibility_ticks.changed(), since, now);
+                if refresh_presentation {
+                    for (row, (&entity, global)) in entities.iter().zip(transforms).enumerate() {
+                        let pose = presentation
+                            .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global));
+                        if cached.offsets[row] == cached.offsets[row + 1]
+                            || table.draws[table.order[cached.offsets[row]]].transform != pose
+                        {
+                            cached.dirty.push(row);
+                        }
+                    }
+                }
                 if cached.dirty.is_empty() {
                     table.live = cached.offsets[entities.len()];
                     continue;
@@ -336,7 +352,9 @@ impl InstanceTable {
                 DrawSource {
                     entity,
                     mesh: &mesh,
-                    transform: transform.affine(),
+                    transform: world
+                        .get_resource::<CameraPresentationPoses3d>()
+                        .map_or_else(|| transform.affine(), |poses| poses.resolve(id, transform)),
                     layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
                     request: DrawRequest::AUTHORED,
                     lod_group: false,

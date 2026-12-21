@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nara_asset::{AssetResolver, AssetSlot, image::ImageAsset, model::MeshAsset};
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::{CachedQuery, EntityRef, World};
-use nara_render_data::RenderLayers;
+use nara_render_data::{CameraPresentationPoses3d, RenderLayers};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use super::{
@@ -130,8 +130,13 @@ impl VfxScene {
             let Some(entity_layers) = visible_layers(entity, layers) else {
                 continue;
             };
-            let affine = transform.affine();
-            let center = transform.translation();
+            let affine = world
+                .get_resource::<CameraPresentationPoses3d>()
+                .map_or_else(
+                    || transform.affine(),
+                    |poses| poses.resolve(entity.id(), transform),
+                );
+            let center = Vec3::from(affine.translation);
             let size = Vec2::new(
                 scaled_length(affine.transform_vector3(Vec3::X), billboard.size.x),
                 scaled_length(affine.transform_vector3(Vec3::Y), billboard.size.y),
@@ -201,7 +206,14 @@ impl VfxScene {
             });
             let local_frame = entity
                 .get::<GlobalTransform>()
-                .map(GlobalTransform::affine)
+                .map(|global| {
+                    world
+                        .get_resource::<CameraPresentationPoses3d>()
+                        .map_or_else(
+                            || global.affine(),
+                            |poses| poses.resolve(entity.id(), global),
+                        )
+                })
                 .filter(|affine| affine.is_finite())
                 .map(|affine| {
                     let orientation = if style.mesh.is_some() {

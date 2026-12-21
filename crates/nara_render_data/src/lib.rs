@@ -18,6 +18,7 @@ macro_rules! render_setters {
 pub mod animation;
 pub mod atmosphere3d;
 mod auto_exposure3d;
+mod camera_presentation;
 mod canvas_group_2d;
 #[cfg(feature = "runtime")]
 pub mod cascade_fit;
@@ -97,6 +98,7 @@ pub use atmosphere3d::{
     DayNightCycle3d, DayNightSample, HeroCloudVolume3d,
 };
 pub use auto_exposure3d::AutoExposure3d;
+pub use camera_presentation::CameraPresentationPoses3d;
 pub use canvas_group_2d::{
     BackBufferCopy2d, BackBufferSprite2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
     SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,

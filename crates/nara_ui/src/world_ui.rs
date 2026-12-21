@@ -2,7 +2,7 @@ use nara_app::{App, CoreStage, FrameCleanup, FrameCleanupSet, PluginError};
 use nara_asset::{
     AssetResolver, AssetServer, AssetSlot, AssetSlotRevision, AssetStates, Assets, Handle,
 };
-use nara_core::Vec2;
+use nara_core::{Affine3A, Vec2};
 use nara_ecs::{
     Commands, Component, Entity, IntoScheduleConfigs, NonSendMut, Query, Res, ResMut, Resource,
     With, Without,
@@ -15,6 +15,7 @@ use nara_ecs::{
     },
 };
 use nara_render_core::Extent2d;
+use nara_render_data::CameraPresentationPoses3d;
 #[cfg(feature = "wgpu")]
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialExtractSet};
@@ -111,7 +112,7 @@ pub(crate) struct MountedWorldSurface {
 
 struct PanelSnapshot {
     panel: WorldUi3d,
-    spatial: Option<(GlobalTransform, bool)>,
+    spatial: Option<(Affine3A, bool)>,
     mode: UiSurfaceMode,
     revision: u64,
 }
@@ -166,6 +167,7 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
             (maintain_mounts, sync_world_ui)
                 .chain()
                 .in_set(SpatialExtractSet::PublishViews)
+                .after(SpatialExtractSet::MergeViews)
                 .after(sync_overlays)
                 .before(mounted_asset::patch_bundles),
         )?
@@ -248,6 +250,7 @@ fn sync_world_ui(
     assets: (Res<Assets<UiDocumentAsset>>, Res<AssetStates>),
     mut server: ResMut<AssetServer>,
     mut discarded: ResMut<DiscardedMounts>,
+    presentation: Option<Res<CameraPresentationPoses3d>>,
 ) {
     #[cfg(feature = "wgpu")]
     ui.retire_expired_world_images();
@@ -265,9 +268,17 @@ fn sync_world_ui(
 
     for (entity, panel, live, disabled, spatial) in &panels {
         let resolution = Extent2d::new(panel.resolution.width, panel.resolution.height);
-        let pose = spatial
-            .filter(|_| !disabled && resolution.is_some())
-            .map(|(global, visibility)| (*global, visibility.get()));
+        let pose =
+            spatial
+                .filter(|_| !disabled && resolution.is_some())
+                .map(|(global, visibility)| {
+                    (
+                        presentation
+                            .as_deref()
+                            .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)),
+                        visibility.get(),
+                    )
+                });
         let mount = match mounts.entry(entity) {
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -338,7 +349,7 @@ fn sync_world_ui(
             continue;
         };
         let mode = UiSurfaceMode::WorldSpace3d {
-            transform: global.matrix(),
+            transform: global.into(),
             size_meters: panel.size_meters,
             resolution,
             double_sided: panel.double_sided,

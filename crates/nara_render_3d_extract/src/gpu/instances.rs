@@ -22,9 +22,9 @@ use nara_gpu_driven_3d::InstanceBounds;
 use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::{RenderViewId, gpu::mesh_asset::MeshKey};
 use nara_render_data::{
-    DetailLayer3d, LodGroup3d, MaterialInstanceData3d, Mesh3d, MultiMesh3dInstance,
-    NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d, RenderLayers, SkinnedMesh,
-    StandardMaterial,
+    CameraPresentationPoses3d, DetailLayer3d, LodGroup3d, MaterialInstanceData3d, Mesh3d,
+    MultiMesh3dInstance, NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d,
+    RenderLayers, SkinnedMesh, StandardMaterial,
     model_scene::ModelMorphWeights,
     skinning::{SkinWinding, skin_joint_range, skinned_bounds},
 };
@@ -537,7 +537,12 @@ impl InstanceTable {
                             DrawSource {
                                 entity,
                                 mesh,
-                                transform: transform.affine(),
+                                transform: world
+                                    .get_resource::<CameraPresentationPoses3d>()
+                                    .map_or_else(
+                                        || transform.affine(),
+                                        |poses| poses.resolve(entity.id(), transform),
+                                    ),
                                 layers,
                                 request,
                                 lod_group: true,
@@ -968,7 +973,12 @@ impl InstanceTable {
             &[][..]
         } else if let Some(binding) = entity.get::<MeshSkin3d>() {
             if let Some(host_from_world) = Mat4::from(world_from_host).try_inverse() {
-                binding.write_palette(world, host_from_world, &mut self.skin_palette);
+                nara_render_data::skinning::write_presentation_palette(
+                    binding,
+                    world,
+                    host_from_world,
+                    &mut self.skin_palette,
+                );
                 self.skin_palette.as_slice()
             } else {
                 &[]

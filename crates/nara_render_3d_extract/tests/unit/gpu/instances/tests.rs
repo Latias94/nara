@@ -15,6 +15,9 @@ use super::*;
 #[path = "caster_summary.rs"]
 mod caster_summary;
 
+#[path = "presentation.rs"]
+mod presentation;
+
 #[cfg(feature = "shader-reflect")]
 #[path = "material_animation.rs"]
 mod material_animation;

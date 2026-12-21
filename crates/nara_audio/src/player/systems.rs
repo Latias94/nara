@@ -95,6 +95,10 @@ impl AudioPlayerUpdate<'_, '_> {
         )
         .and_then(|(entity, global)| {
             let (_, _, velocity) = self.listeners_3d.get(entity).ok()?;
+            let global = self
+                .listener_poses_3d
+                .as_ref()
+                .map_or(*global, |poses| poses.resolve(entity, global));
             Some((entity, global, velocity))
         });
         let [gameplay_listener, realtime_listener] =
@@ -110,7 +114,7 @@ impl AudioPlayerUpdate<'_, '_> {
                         elapsed,
                     )
                 });
-                ListenerPose3d::from_global(global, velocity.or(estimated.as_ref()))
+                ListenerPose3d::from_global(&global, velocity.or(estimated.as_ref()))
             });
         let zones_active = !simulation && self.mixer.has_reverb_sends();
         let mut zones_resolved = false;

@@ -238,7 +238,12 @@ impl MultiExtractor {
                 .get::<RenderLayers>()
                 .copied()
                 .unwrap_or(RenderLayers(multi.layers));
-            let world_from_host = transform.affine();
+            let world_from_host = world
+                .get_resource::<super::CameraPresentationPoses3d>()
+                .map_or_else(
+                    || transform.affine(),
+                    |poses| poses.resolve(entity.id(), transform),
+                );
             // Each record places the same completed host-local pose.
             let deformation = if has_deformation(&mesh) {
                 Some(table.prepare_deformation(

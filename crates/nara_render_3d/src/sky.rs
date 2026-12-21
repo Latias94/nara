@@ -5,27 +5,19 @@ use crate::{
 use nara_app::VirtualTime;
 use nara_core::Vec3;
 use nara_ecs::{
-    ChildOf, Component, DetectChanges, DetectChangesMut, Entity, Has, Or, Query, Res, ResMut,
-    Resource, With, Without, World, bevy_ecs::entity::EntityIndex,
+    ChildOf, DetectChanges, DetectChangesMut, Entity, Has, Or, Query, Res, ResMut, Resource, With,
+    Without, World, bevy_ecs::entity::EntityIndex,
 };
 pub(crate) use nara_render_data::atmosphere3d::{
     AtmosphereParams, DayNightClock, environment_intensity, scale_atmosphere_radiance, unit,
 };
-pub use nara_render_data::atmosphere3d::{AtmosphericSky3d, DayNightCycle3d, DayNightSample};
+pub use nara_render_data::atmosphere3d::{
+    AtmosphericSky3d, DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight,
+};
 use nara_scene::components::EnvironmentMapSource;
 use nara_scene::spatial::{
     GlobalTransform, InheritedVisibility, SpatialPropagation, Transform, propagate_spatial,
 };
-/// Marks a directional light driven by the sun's ground-level illumination.
-#[derive(Clone, Copy, Debug, Default, Component)]
-#[require(DirectionalLight)]
-pub struct DayNightSunLight;
-
-/// Marks a directional light driven by the moon's ground-level illumination.
-#[derive(Clone, Copy, Debug, Default, Component)]
-#[require(DirectionalLight)]
-pub struct DayNightMoonLight;
-
 #[derive(Default, PartialEq, Resource)]
 pub(crate) struct SceneDayNight3d(Option<(Entity, AtmosphericSky3d)>);
 

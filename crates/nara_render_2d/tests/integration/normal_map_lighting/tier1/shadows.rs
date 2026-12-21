@@ -165,7 +165,6 @@ fn rotated_singular_rect_and_tile_casters_cast_no_shadow() {
         scale: Vec2::new(0.0, 2.0).extend(1.0),
         rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
         translation: Vec2::new(0.0, -0.45).extend(0.0),
-        ..Default::default()
     };
     world.spawn((LightOccluder2d::rect(Vec2::ONE), transform));
     let mut tilemap = Tilemap::new(Vec2::ONE);

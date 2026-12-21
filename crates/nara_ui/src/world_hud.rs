@@ -395,10 +395,10 @@ type HasHud = Or<(With<WorldLabel>, With<WorldBar>, With<FloatingText>)>;
 
 fn collect_world_hud(
     views: Option<Res<ExtractedViews>>,
+    presentation: Option<Res<nara_render_data::CameraPresentationPoses3d>>,
     cameras: Query<&RenderLayers>,
     sources: Query<HudSource, HasHud>,
-    windows: Query<&Window>,
-    primary: Option<Res<PrimaryWindowId>>,
+    (windows, primary): (Query<&Window>, Option<Res<PrimaryWindowId>>),
     mut scratch: Local<Vec<ProjectedWorldHudItem>>,
     mut access: ParamSet<(&World, ResMut<ProjectedWorldHud>)>,
 ) {
@@ -447,7 +447,14 @@ fn collect_world_hud(
                 if !layers.intersects(source_layers.copied().unwrap_or_default()) {
                     continue;
                 }
-                transform.translation()
+                presentation
+                    .as_deref()
+                    .map_or_else(
+                        || transform.affine(),
+                        |poses| poses.resolve(entity, transform),
+                    )
+                    .translation
+                    .into()
             };
             let mut push = |position, content| {
                 scratch.push(ProjectedWorldHudItem {

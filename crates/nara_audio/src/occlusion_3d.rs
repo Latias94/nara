@@ -15,7 +15,7 @@ use nara_physics3d::{
     PHYSICS_3D_PLUGIN_ID, PhysicsBodyOwner3d, PhysicsQueryFilter3d, PhysicsWorld3d,
 };
 use nara_scene::spatial::{
-    ChildOf, GlobalTransform, SPATIAL_PLUGIN_ID, SpatialFixedSet, SpatialSet,
+    AudioListenerPoses3d, ChildOf, GlobalTransform, SPATIAL_PLUGIN_ID, SpatialFixedSet, SpatialSet,
 };
 
 use nara_physics3d::PhysicsProxyLookup3d;
@@ -78,6 +78,7 @@ struct OcclusionUpdate<'w, 's> {
     bodies: OcclusionBodies<'w, 's>,
     identities: Query<'w, 's, &'static nara_scene::EntityIdentity>,
     listeners: Query<'w, 's, (Entity, &'static GlobalTransform), With<AudioListener3d>>,
+    listener_poses: Option<Res<'w, AudioListenerPoses3d>>,
     emitters: Emitters<'w, 's>,
 }
 
@@ -92,7 +93,13 @@ fn update_realtime_occlusion(time: Res<RealTime>, mut update: OcclusionUpdate) {
 impl OcclusionUpdate<'_, '_> {
     fn run(&mut self, clock: AudioClockMode, dt: f32) {
         let listener = ordered_listener_3d(self.listeners.iter(), |e| self.identities.get(e).ok())
-            .map(|(entity, global)| (global.translation(), self.bodies.for_endpoint(entity)));
+            .map(|(entity, global)| {
+                let pose = self
+                    .listener_poses
+                    .as_ref()
+                    .map_or(*global, |poses| poses.resolve(entity, global));
+                (pose.translation(), self.bodies.for_endpoint(entity))
+            });
         for (entity, mut occlusion, global, probe, player) in &mut self.emitters {
             if self.simulation.is_some() && !player.is_some_and(|p| p.virtualizes(true)) {
                 continue;

@@ -398,6 +398,7 @@ struct CameraExtraction<'w, 's> {
     image_targets: Option<Res<'w, RenderImageTargets>>,
     world_origin: Option<Res<'w, WorldOriginOffset3d>>,
     overrides: ResMut<'w, CameraShotOverrides3d>,
+    presentation: Option<Res<'w, nara_render_data::CameraPresentationPoses3d>>,
     cameras: Query<
         'w,
         's,
@@ -442,9 +443,13 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             }) else {
                 continue;
             };
+            let pose = scene
+                .presentation
+                .as_deref()
+                .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global));
             let mapping = match overrides.get(&entity) {
-                Some(shot) => shot.mapping(camera, global.matrix(), viewport),
-                None => camera.view_mapping(global.matrix(), viewport),
+                Some(shot) => shot.mapping(camera, pose.into(), viewport),
+                None => camera.view_mapping(pose.into(), viewport),
             };
             let mapping = mapping.ok_or(CameraExtractionError::InvalidMapping { entity })?;
             let id = CameraIdentity::acquire(identity)

@@ -23,7 +23,7 @@ use nara_render_core::{
         SubmissionPassPlan, WgpuRenderError,
     },
 };
-use nara_render_data::RenderLayers;
+use nara_render_data::{CameraPresentationPoses3d, RenderLayers};
 use nara_scene::{
     EnvironmentFrame3d, WorldOriginOffset3d,
     spatial::{GlobalTransform, is_origin_exempt, local_affine, wind3d::EnvironmentSnapshot3d},
@@ -475,7 +475,14 @@ fn relative(world: [f64; 3], basis: [f64; 3]) -> Vec3 {
 fn position(world: &World, entity: Entity) -> Option<Vec3> {
     world
         .get::<GlobalTransform>(entity)
-        .map(GlobalTransform::translation)
+        .map(|global| {
+            Vec3::from(
+                world
+                    .get_resource::<CameraPresentationPoses3d>()
+                    .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global))
+                    .translation,
+            )
+        })
         .or_else(|| local_affine(world, entity).map(|affine| affine.translation.into()))
         .filter(|position| position.is_finite())
 }
@@ -590,6 +597,10 @@ fn capture_sources(
         )
     };
     let in_field = |position: Vec3| relative(position.as_dvec3().to_array(), local_basis);
+    let presentation = world.get_resource::<CameraPresentationPoses3d>();
+    let resolve = |entity, global: &GlobalTransform| {
+        presentation.map_or_else(|| global.affine(), |poses| poses.resolve(entity, global))
+    };
     if let Some(mut query) =
         world.try_query::<(Entity, &SurfaceAccumulationShelter3d, &GlobalTransform)>()
     {
@@ -597,8 +608,8 @@ fn capture_sources(
             query
                 .iter(world)
                 .filter(|(entity, _, _)| matches(*entity))
-                .filter_map(|(_, shelter, transform)| {
-                    let mut transform = transform.affine();
+                .filter_map(|(entity, shelter, transform)| {
+                    let mut transform = resolve(entity, transform);
                     transform.translation = in_field(transform.translation.into()).into();
                     let inverse = transform.inverse();
                     (inverse.is_finite()
@@ -627,8 +638,8 @@ fn capture_sources(
             query
                 .iter(world)
                 .filter(|(entity, _, _)| matches(*entity))
-                .filter_map(|(_, source, transform)| {
-                    let position = in_field(transform.translation());
+                .filter_map(|(entity, source, transform)| {
+                    let position = in_field(resolve(entity, transform).translation.into());
                     (position.is_finite() && source.radius.is_finite() && source.radius > 0.0).then(
                         || Source {
                             local_from_field: [[0.0; 4]; 4],
@@ -1019,6 +1030,53 @@ mod tests {
         capture_sources(&world, [0.0; 3], field_layers, 1.0, &mut sources);
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].params[3], 2.0);
+    }
+
+    #[test]
+    fn directed_accumulation_anchors_shelters_and_heat_restore_canonical_together() {
+        let mut world = World::new();
+        let entity = world
+            .spawn((
+                SurfaceAccumulation3d::default(),
+                SurfaceAccumulationShelter3d::default(),
+                SurfaceAccumulationWarmSource3d::default(),
+                GlobalTransform::from_transform(Transform::from_xyz(100.0, 0.0, 0.0)),
+            ))
+            .id();
+        let mut poses = CameraPresentationPoses3d::default();
+        poses.insert_pose(entity, Affine3A::from_translation(Vec3::X * 20.0));
+        world.insert_resource(poses);
+        let mut sources = Vec::new();
+        for expected in [20.0, 100.0] {
+            sources.clear();
+            capture_sources(
+                &world,
+                [0.0; 3],
+                RenderLayers::default(),
+                0.02,
+                &mut sources,
+            );
+            assert_eq!(position(&world, entity), Some(Vec3::X * expected));
+            assert_eq!(sources.len(), 2);
+            assert_eq!(
+                Mat4::from_cols_array_2d(&sources[0].local_from_field)
+                    .transform_point3(Vec3::ZERO)
+                    .x,
+                -expected
+            );
+            assert_eq!(sources[1].shape[0], expected);
+            assert_eq!(
+                world
+                    .get::<GlobalTransform>(entity)
+                    .unwrap()
+                    .translation()
+                    .x,
+                100.0
+            );
+            world
+                .resource_mut::<CameraPresentationPoses3d>()
+                .clear_poses();
+        }
     }
 
     #[test]

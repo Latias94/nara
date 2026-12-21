@@ -348,7 +348,9 @@ fn gpu_origin_shift_rounds_the_combined_birth_origin_once() {
         assert_eq!(expected_world - camera_x, visible_x);
         let row = &pixels[(HEIGHT as usize / 2 * WIDTH as usize * 4)..];
         let lit_columns = row
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(WIDTH as usize)
             .enumerate()
             .filter_map(|(column, rgba)| (rgba[0] > 240).then_some(column))

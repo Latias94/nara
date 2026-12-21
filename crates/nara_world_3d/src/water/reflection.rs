@@ -958,7 +958,10 @@ fn extract_planar_reflections(world: &mut World) {
         if visibility.is_some_and(|v| !v.get()) || !water.has_surface() {
             continue;
         }
-        if let Some(surface) = Surface::new(entity, *water, pose.affine()) {
+        let pose = world
+            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+            .map_or_else(|| pose.affine(), |poses| poses.resolve(entity, pose));
+        if let Some(surface) = Surface::new(entity, *water, pose) {
             managed.receivers.push((binding.0, surface));
         }
     }

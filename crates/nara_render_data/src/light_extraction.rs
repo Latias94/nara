@@ -6,7 +6,8 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{AreaLight3d, LightCookie3d, RenderLayers};
+use crate::atmosphere3d::{DayNightMoonLight, DayNightSunLight};
+use crate::{AreaLight3d, CameraPresentationPoses3d, LightCookie3d, RenderLayers};
 use nara_asset::{
     AssetResolver,
     image::{ImageAsset, ImageFlags, ImageFormat},
@@ -253,6 +254,12 @@ impl SceneLights {
         shadowmask_key: impl Fn(Option<nara_scene::SceneInstanceId>, nara_core::EntityUuid) -> [u32; 4],
     ) {
         let warned = world.get_resource::<CookieWarnings>();
+        let presentation = world.get_resource::<CameraPresentationPoses3d>();
+        let resolve = |entity, global: &GlobalTransform| {
+            GlobalTransform::from_affine(
+                presentation.map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)),
+            )
+        };
         if let Some(warnings) = warned {
             let mut entities = warnings.0.lock().unwrap_or_else(PoisonError::into_inner);
             entities.retain(|&entity| world.get::<LightCookie3d>(entity).is_some());
@@ -287,13 +294,20 @@ impl SceneLights {
                 .with_cookie(entity, transform, world, warned, &report)
             };
         for (entity, light, transform) in self.directional_query.iter(world) {
+            let transform = if entity.contains::<DayNightSunLight>()
+                || entity.contains::<DayNightMoonLight>()
+            {
+                *transform
+            } else {
+                resolve(entity.id(), transform)
+            };
             if visible(&entity)
                 && let Some(radiance) = radiance(light.color, light.intensity)
-                && let Some(direction) = direction(transform)
+                && let Some(direction) = direction(&transform)
             {
                 self.directional.push(capture(
                     &entity,
-                    transform,
+                    &transform,
                     light.shadows_enabled,
                     LightData {
                         direction_outer: direction.extend(0.0).to_array(),
@@ -307,6 +321,7 @@ impl SceneLights {
         self.directional
             .sort_unstable_by_key(|light| light.entity.to_bits());
         for (entity, light, transform) in self.point_query.iter(world) {
+            let transform = resolve(entity.id(), transform);
             let position = transform.translation();
             if visible(&entity)
                 && position.is_finite()
@@ -315,7 +330,7 @@ impl SceneLights {
             {
                 self.local.push(capture(
                     &entity,
-                    transform,
+                    &transform,
                     light.shadows_enabled,
                     LightData {
                         position_range: position.extend(light.range).to_array(),
@@ -327,6 +342,7 @@ impl SceneLights {
             }
         }
         for (entity, light, transform) in self.spot_query.iter(world) {
+            let transform = resolve(entity.id(), transform);
             let position = transform.translation();
             if visible(&entity)
                 && position.is_finite()
@@ -334,11 +350,11 @@ impl SceneLights {
                 && (0.0..=light.outer_angle).contains(&light.inner_angle)
                 && (0.0..=FRAC_PI_2).contains(&light.outer_angle)
                 && let Some(radiance) = radiance(light.color, light.intensity)
-                && let Some(direction) = direction(transform)
+                && let Some(direction) = direction(&transform)
             {
                 self.local.push(capture(
                     &entity,
-                    transform,
+                    &transform,
                     light.shadows_enabled,
                     LightData {
                         position_range: position.extend(light.range).to_array(),
@@ -353,11 +369,12 @@ impl SceneLights {
             }
         }
         for (entity, light, transform) in self.area_query.iter(world) {
+            let transform = resolve(entity.id(), transform);
             if light.visible
                 && visible(&entity)
                 && Vec3::new(light.color.r, light.color.g, light.color.b).is_finite()
                 && let Some(radiance) = radiance(light.color, light.intensity)
-                && let Some(rect) = light.world_rect(transform)
+                && let Some(rect) = light.world_rect(&transform)
             {
                 self.local.push(CapturedLight {
                     entity: entity.id(),

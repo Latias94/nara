@@ -2,7 +2,7 @@
 
 use nara_animation::MeshSkin3d;
 use nara_core::{Color, Ray3d, Vec3};
-use nara_ecs::{World, bevy_ecs::entity::EntityHashSet};
+use nara_ecs::{Entity, World, bevy_ecs::entity::EntityHashSet};
 use nara_render_core::DebugDraw3d;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
@@ -15,10 +15,20 @@ use crate::{DirectionalLight, PointLight, SpotLight};
 /// of intensity. A positive, finite `directional_length` draws rays for directional lights.
 /// Ambient lighting has no world-space geometry.
 pub fn lights_3d(draw: &mut DebugDraw3d, world: &World, directional_length: f32, color: Color) {
-    if let Some(mut lights) =
-        world.try_query::<(&PointLight, &GlobalTransform, Option<&InheritedVisibility>)>()
-    {
-        for (light, transform, visibility) in lights.iter(world) {
+    let presentation = world.get_resource::<nara_render_data::CameraPresentationPoses3d>();
+    let resolve = |entity, global: &GlobalTransform| {
+        GlobalTransform::from_affine(
+            presentation.map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)),
+        )
+    };
+    if let Some(mut lights) = world.try_query::<(
+        Entity,
+        &PointLight,
+        &GlobalTransform,
+        Option<&InheritedVisibility>,
+    )>() {
+        for (entity, light, transform, visibility) in lights.iter(world) {
+            let transform = resolve(entity, transform);
             if visibility.is_none_or(|visibility| visibility.get())
                 && light.range.is_finite()
                 && light.range > 0.0
@@ -28,28 +38,34 @@ pub fn lights_3d(draw: &mut DebugDraw3d, world: &World, directional_length: f32,
             }
         }
     }
-    if let Some(mut lights) =
-        world.try_query::<(&SpotLight, &GlobalTransform, Option<&InheritedVisibility>)>()
-    {
-        for (light, transform, visibility) in lights.iter(world) {
+    if let Some(mut lights) = world.try_query::<(
+        Entity,
+        &SpotLight,
+        &GlobalTransform,
+        Option<&InheritedVisibility>,
+    )>() {
+        for (entity, light, transform, visibility) in lights.iter(world) {
+            let transform = resolve(entity, transform);
             if visibility.is_none_or(|visibility| visibility.get())
                 && light.range.is_finite()
                 && light.range > 0.0
                 && (0.0..=std::f32::consts::FRAC_PI_2).contains(&light.outer_angle)
-                && let Some(ray) = light_ray(transform)
+                && let Some(ray) = light_ray(&transform)
             {
                 spot_cone(draw, ray, light.range, light.outer_angle, color);
             }
         }
     }
     if let Some(mut lights) = world.try_query::<(
+        Entity,
         &DirectionalLight,
         &GlobalTransform,
         Option<&InheritedVisibility>,
     )>() {
-        for (_, transform, visibility) in lights.iter(world) {
+        for (entity, _, transform, visibility) in lights.iter(world) {
+            let transform = resolve(entity, transform);
             if visibility.is_none_or(|visibility| visibility.get())
-                && let Some(ray) = light_ray(transform)
+                && let Some(ray) = light_ray(&transform)
             {
                 draw.ray(ray, directional_length, color);
             }
@@ -103,7 +119,13 @@ pub fn skeletons(draw: &mut DebugDraw3d, world: &World) {
                 world.get::<GlobalTransform>(joint),
             ) && drawn.insert(joint)
             {
-                draw.line(start.translation(), end.translation(), color);
+                let presentation =
+                    world.get_resource::<nara_render_data::CameraPresentationPoses3d>();
+                let start = presentation
+                    .map_or_else(|| start.affine(), |poses| poses.resolve(*parent, start));
+                let end =
+                    presentation.map_or_else(|| end.affine(), |poses| poses.resolve(joint, end));
+                draw.line(start.translation.into(), end.translation.into(), color);
             }
         }
     }

@@ -201,7 +201,15 @@ impl AuthoredClouds {
                 .into_iter()
                 .flat_map(|query| query.iter_manual(world))
                 .filter_map(|(entity, volume, transform)| {
-                    let center = transform.translation();
+                    let center = Vec3::from(
+                        world
+                            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                            .map_or_else(
+                                || transform.affine(),
+                                |poses| poses.resolve(entity.id(), transform),
+                            )
+                            .translation,
+                    );
                     (visible(entity)
                         && volume.enabled
                         && volume.density.is_finite()

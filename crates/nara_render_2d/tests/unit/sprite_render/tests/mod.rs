@@ -696,13 +696,11 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
             translation: Vec2::new(10.0, -6.0).extend(0.0),
             rotation: nara_core::Quat::from_rotation_z(0.41),
             scale: Vec2::new(-1.5, 0.75).extend(1.0),
-            ..Transform::IDENTITY
         },
         Transform {
             translation: Vec2::new(-2.0, 3.0).extend(0.0),
             rotation: nara_core::Quat::from_rotation_z(-0.23),
             scale: Vec2::new(0.5, 2.5).extend(1.0),
-            ..Transform::IDENTITY
         },
         Transform::default(),
     ];

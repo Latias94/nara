@@ -180,6 +180,14 @@ impl RenderFeature3d for GpuParticles {
         self.emitters.clear();
         self.emitters.extend(self.query.iter(world).filter_map(
             |(entity, settings, clock, playback, transform)| {
+                let transform = GlobalTransform::from_affine(
+                    world
+                        .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                        .map_or_else(
+                            || transform.affine(),
+                            |poses| poses.resolve(entity.id(), transform),
+                        ),
+                );
                 let visibility = entity.get::<InheritedVisibility>();
                 let layers = entity.get::<RenderLayers>();
                 if playback.mode() == GpuParticlePlaybackMode::Stopped
@@ -217,7 +225,7 @@ impl RenderFeature3d for GpuParticles {
                 Some(Emitter {
                     entity: entity.id(),
                     settings: *settings,
-                    transform: *transform,
+                    transform,
                     origin: ParticleOrigin::capture(world, entity.id()),
                     clock: clock.clone(),
                     identity: Arc::clone(playback.generation(GpuParticleDimension::ThreeD)),

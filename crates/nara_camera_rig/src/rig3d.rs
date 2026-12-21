@@ -20,6 +20,8 @@ pub use fly::FlyCameraCommand3d;
 #[cfg(feature = "3d")]
 pub use lens::{LensTrack3d, LensTracks, sync_lens_to_camera};
 #[cfg(feature = "3d")]
+pub use nara_render_data::CameraPresentationPoses3d;
+#[cfg(feature = "3d")]
 pub use orbit::OrbitCameraState3d;
 #[cfg(feature = "3d")]
 pub use runtime::{CAMERA_RIG_3D_PLUGIN_ID, CameraRig3dPlugin, CameraTarget3d};
@@ -33,8 +35,6 @@ pub use shots::{CameraBrain3d, VirtualCamera3d};
 pub use spring_arm::SpringArmCollision3d;
 #[cfg(feature = "3d")]
 pub use spring_arm::SpringArmState3d;
-#[cfg(feature = "3d")]
-pub use virtual_camera::CameraPresentationPoses3d;
 
 macro_rules! visit_schemas {
     ($visit:ident $(, $args:expr)*) => {

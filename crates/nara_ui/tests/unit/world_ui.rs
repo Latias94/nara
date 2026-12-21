@@ -18,6 +18,65 @@ fn app() -> App {
     app
 }
 
+#[test]
+fn directed_panel_mount_resolves_after_camera_publication_and_restores_next_frame() {
+    use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+    use nara_ecs::{IntoScheduleConfigs, ResMut};
+
+    let mut app = app();
+    app.set_schedule_build_settings(
+        CoreStage::Extract,
+        ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (id, panel) = mount(&mut app);
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn(Transform::from_xyz(100.0, 0.0, 0.0)).id();
+    let child = world
+        .spawn((panel, Transform::from_xyz(0.0, 0.0, -3.0), ChildOf(parent)))
+        .id();
+    world.init_resource::<CameraPresentationPoses3d>();
+    app.add_systems(
+        CoreStage::Extract,
+        (move |mut poses: ResMut<CameraPresentationPoses3d>| {
+            poses.clear_poses();
+            if poses.get_director(parent).is_some() {
+                poses.insert_pose(
+                    child,
+                    Affine3A::from_translation(Vec3::new(20.0, 0.0, -3.0)),
+                );
+            }
+        })
+        .in_set(SpatialExtractSet::Camera3d),
+    )
+    .unwrap();
+    for directed in [true, false, true, false] {
+        let mut poses = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<CameraPresentationPoses3d>();
+        poses.clear_directors();
+        if directed {
+            poses.insert_director(parent, Affine3A::from_translation(Vec3::X * 20.0));
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        let Some(UiSurfaceMode::WorldSpace3d { transform, .. }) =
+            world.non_send::<Ui>().surface_mode(id)
+        else {
+            panic!("missing panel")
+        };
+        assert_eq!(transform.w_axis.x, if directed { 20.0 } else { 100.0 });
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation().x,
+            100.0
+        );
+    }
+}
+
 fn mount(app: &mut App) -> (UiId, (WorldUi3d, WorldUiMount)) {
     let document = UiDocument::from_fretb(
         include_bytes!("../fixtures/simple.fretb"),

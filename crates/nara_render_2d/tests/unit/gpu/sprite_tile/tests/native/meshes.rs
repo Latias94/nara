@@ -28,7 +28,6 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
                 sub_order: -1.0,
                 sort_group: Some(8),
                 y_sort_offset: Some(0.5),
-                ..Default::default()
             },
         ))
         .id();

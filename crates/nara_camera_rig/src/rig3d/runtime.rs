@@ -1,15 +1,15 @@
 #[cfg(feature = "physics-3d")]
 use super::SpringArmCollision3d;
 use super::{
-    CameraBrain3d, CameraLens3d, CameraShake3d, CameraShake3dState, FlyCamera3d, OrbitCamera3d,
-    OrbitCameraState3d, SpringArm3d, SpringArmState3d, VirtualCamera3d,
+    CameraBrain3d, CameraLens3d, CameraPresentationPoses3d, CameraShake3d, CameraShake3dState,
+    FlyCamera3d, OrbitCamera3d, OrbitCameraState3d, SpringArm3d, SpringArmState3d, VirtualCamera3d,
     lens::{sync_lens_dof, sync_lens_projection},
     shake,
     spring_arm::ArmGoal,
     virtual_camera::{
-        CameraPresentationPoses3d, advance_camera_frame, publish_brain_poses,
-        queue_fixed_timeline_cuts, rebase_brains, refresh_active_brains, refresh_presented_lenses,
-        resample_active_brains, resample_camera_frame,
+        advance_camera_frame, publish_brain_poses, queue_fixed_timeline_cuts, rebase_brains,
+        refresh_active_brains, refresh_presented_lenses, resample_active_brains,
+        resample_camera_frame,
     },
 };
 
@@ -84,6 +84,7 @@ impl Plugin for CameraRig3dPlugin {
         app.init_resource::<RigPoseWrites>()?;
         app.init_resource::<PreparedCameraFrame>()?;
         app.init_resource::<CameraPresentationPoses3d>()?;
+        app.init_resource::<nara_scene::spatial::AudioListenerPoses3d>()?;
         shake::install(app)?;
         app.add_systems(
             WorldOriginRebase,

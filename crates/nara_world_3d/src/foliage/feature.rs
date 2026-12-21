@@ -178,13 +178,28 @@ impl RenderFeature3d for FoliageFeature3d {
                         if !visibility.get() {
                             return None;
                         }
-                        let surface = Surface::new(entity, field.clone(), pose.affine())?;
+                        let pose = world
+                            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                            .map_or_else(
+                                || pose.affine(),
+                                |poses| poses.resolve(field.terrain.unwrap_or(entity), pose),
+                            );
+                        let surface = Surface::new(entity, field.clone(), pose)?;
                         Some((surface, TerrainClipmap::from(terrain)))
                     });
                     let (surface, terrain) = match terrain {
                         Some((surface, terrain)) => (surface, Some(terrain)),
                         None => (
-                            Surface::new(entity, field.clone(), transform.affine())?,
+                            Surface::new(
+                                entity,
+                                field.clone(),
+                                world
+                                    .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                                    .map_or_else(
+                                        || transform.affine(),
+                                        |poses| poses.resolve(entity, transform),
+                                    ),
+                            )?,
                             None,
                         ),
                     };

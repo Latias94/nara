@@ -4,6 +4,38 @@ use std::ops::Range;
 use nara_asset::model::VertexSkin;
 use nara_core::{Aabb3d, Affine3A, Mat3, Mat4};
 
+#[cfg(feature = "model-scene")]
+pub fn write_presentation_palette(
+    binding: &nara_animation::MeshSkin3d,
+    world: &nara_ecs::World,
+    mesh_from_world: Mat4,
+    matrices: &mut Vec<Mat4>,
+) {
+    let Some(poses) = world.get_resource::<crate::CameraPresentationPoses3d>() else {
+        binding.write_palette(world, mesh_from_world, matrices);
+        return;
+    };
+    matrices.clear();
+    if !mesh_from_world.is_finite() {
+        return;
+    }
+    matrices.reserve(binding.joints().len());
+    for (&entity, joint) in binding.joints().iter().zip(binding.skeleton().joints()) {
+        let Some(global) = world.get::<nara_scene::spatial::GlobalTransform>(entity) else {
+            matrices.clear();
+            return;
+        };
+        let skin = mesh_from_world
+            * Mat4::from(poses.resolve(entity, global))
+            * Mat4::from(joint.inverse_bind);
+        if !skin.is_finite() {
+            matrices.clear();
+            return;
+        }
+        matrices.push(skin);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkinWinding {
     Positive,

@@ -10,7 +10,10 @@ use nara_ecs::{
 };
 use nara_ibl_3d::CaptureRequest;
 use nara_render_core::{RenderFramePacket, RenderTarget, RenderViewId};
-use nara_render_data::{NotShadowCaster, RenderLayers, view_geometry::CameraGeometry3d as Camera};
+use nara_render_data::{
+    CameraPresentationPoses3d, NotShadowCaster, RenderLayers,
+    view_geometry::CameraGeometry3d as Camera,
+};
 use nara_scene::spatial::GlobalTransform;
 use nara_window::{PrimaryWindowId, WindowId};
 
@@ -60,7 +63,16 @@ impl LodViews {
                         } else {
                             world
                                 .get::<GlobalTransform>(view.camera_entity)
-                                .map(GlobalTransform::translation)
+                                .map(|global| -> Vec3 {
+                                    world
+                                        .get_resource::<CameraPresentationPoses3d>()
+                                        .map_or_else(
+                                            || global.affine(),
+                                            |poses| poses.resolve(view.camera_entity, global),
+                                        )
+                                        .translation
+                                        .into()
+                                })
                                 .filter(|position| position.is_finite())
                                 .unwrap_or(camera.near_center)
                         }
@@ -273,6 +285,12 @@ impl LodFrame {
         let assets = self.resident.as_deref().unwrap_or(&self.assets);
         let resident = |index| assets.get(index).is_some_and(Option::is_some);
         let settings = entity.get::<LodSettings3d>().copied().unwrap_or_default();
+        let transform = world
+            .get_resource::<CameraPresentationPoses3d>()
+            .map_or_else(
+                || transform.affine(),
+                |poses| poses.resolve(entity.id(), transform),
+            );
         let transition_width = if settings.transition_width.is_finite() {
             settings.transition_width.max(0.0)
         } else {
@@ -296,7 +314,7 @@ impl LodFrame {
                 .get(&view.target)
                 .and_then(|selections| selections.get(&key))
                 .filter(|state| state.config == config && state.camera == view.camera);
-            let distance = view.eye.distance(transform.translation());
+            let distance = view.eye.distance(transform.translation.into());
             // The deadband holds a continuous distance for dithering across reversals.
             let dither = transition_width > 0.0 && distance.is_finite();
             let filtered_distance = dither.then(|| {
@@ -370,7 +388,7 @@ impl LodFrame {
             if probe.key().1 == entity.id() || !layers.intersects(probe.settings().capture_layers) {
                 continue;
             }
-            let distance = origin.distance(transform.translation());
+            let distance = origin.distance(transform.translation.into());
             let selected = match select(bands, distance, None, 0.0) {
                 Selection::Level(index) if !resident(index) => {
                     nara_render_data::lod_selection::nearest_resident(bands, index, None, resident)

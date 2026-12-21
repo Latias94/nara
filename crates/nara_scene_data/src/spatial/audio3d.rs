@@ -1,5 +1,5 @@
 use nara_core::Vec3;
-use nara_ecs::{Component, Resource};
+use nara_ecs::{Component, Entity, Resource, bevy_ecs::entity::EntityHashMap};
 
 use super::Transform;
 
@@ -18,6 +18,33 @@ use super::Transform;
 )]
 #[require(Transform)]
 pub struct AudioListener3d;
+
+/// Listener-only presentation poses supplied without changing canonical spatial state.
+#[derive(Default, Resource)]
+pub struct AudioListenerPoses3d {
+    poses: EntityHashMap<super::GlobalTransform>,
+}
+
+impl AudioListenerPoses3d {
+    pub fn clear(&mut self) {
+        self.poses.clear();
+    }
+
+    pub fn insert(&mut self, entity: Entity, pose: super::GlobalTransform) {
+        if pose.affine().is_finite() {
+            self.poses.insert(entity, pose);
+        }
+    }
+
+    #[must_use]
+    pub fn resolve(
+        &self,
+        entity: Entity,
+        canonical: &super::GlobalTransform,
+    ) -> super::GlobalTransform {
+        self.poses.get(&entity).copied().unwrap_or(*canonical)
+    }
+}
 
 /// Spatial attenuation for an audio player. Sound is silent without valid world poses and
 /// attenuates linearly from full gain at `min_distance` to silence at `max_distance`.

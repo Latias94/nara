@@ -102,7 +102,13 @@ impl<T: Component, S> SurfaceExtraction<T, S> {
                     visibility
                         .get()
                         .then(|| {
-                            Surface::new(entity, snapshot(entity, component), transform.affine())
+                            let pose = world
+                                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                                .map_or_else(
+                                    || transform.affine(),
+                                    |poses| poses.resolve(entity, transform),
+                                );
+                            Surface::new(entity, snapshot(entity, component), pose)
                         })
                         .flatten()
                 },
@@ -167,7 +173,16 @@ pub(crate) fn camera_position(world: &World, view: &ExtractedView) -> Option<Vec
         // Prefer its ECS pose when it agrees with the captured center ray.
         if let Some(eye) = world
             .get::<GlobalTransform>(view.camera_entity)
-            .map(GlobalTransform::translation)
+            .map(|global| {
+                world
+                    .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                    .map_or_else(
+                        || global.affine(),
+                        |poses| poses.resolve(view.camera_entity, global),
+                    )
+                    .translation
+                    .into()
+            })
             && mapping
                 .project(eye)
                 .is_some_and(|clip| clip.truncate().abs().max_element() <= 1.0e-4)

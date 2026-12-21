@@ -5,7 +5,7 @@ use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema};
-use nara_scene::spatial::Transform;
+use nara_scene::{components::DirectionalLight, spatial::Transform};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 const YEAR_DAYS: f32 = 365.2422;
 const SOLSTICE_DAY: f32 = 172.0;
@@ -14,6 +14,16 @@ const LUNAR_MONTH_DAYS: f32 = 29.53059;
 const CIRRUS_TILE_METRES: f64 = 262_144.0;
 pub const DEFAULT_IBL_SUN_ANGLE: f32 = 0.025;
 pub const MAX_RADIANCE: f32 = 65_504.0;
+
+/// Marks a directional light driven by the sun's world-space illumination.
+#[derive(Clone, Copy, Debug, Default, Component)]
+#[require(DirectionalLight)]
+pub struct DayNightSunLight;
+
+/// Marks a directional light driven by the moon's world-space illumination.
+#[derive(Clone, Copy, Debug, Default, Component)]
+#[require(DirectionalLight)]
+pub struct DayNightMoonLight;
 
 /// World-space weather tile. Import the image as linear RGBA data.
 /// R controls coverage, G controls cloud type/height, B controls moisture, and A darkens rain.

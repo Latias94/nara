@@ -97,7 +97,12 @@ impl VisibilityScene3d {
                 if wall.enabled && active(id) {
                     let model = world
                         .get::<GlobalTransform>(id)
-                        .map_or(Mat4::IDENTITY, |t| Mat4::from(t.affine()));
+                        .map_or(Mat4::IDENTITY, |global| {
+                            world
+                                .get_resource::<crate::CameraPresentationPoses3d>()
+                                .map_or_else(|| global.affine(), |poses| poses.resolve(id, global))
+                                .into()
+                        });
                     let layers = world.get::<RenderLayers>(id).copied().unwrap_or_default();
                     self.occluders.push((id, layers, model, wall.clone()));
                 }

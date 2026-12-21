@@ -149,6 +149,81 @@ fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
     assert_eq!(playback(&app, emitter).1, 20_000.0);
 }
 
+#[cfg(feature = "integration-tests")]
+#[test]
+fn directed_listener_occlusion_restores_canonical_pose_on_disable_and_detach() {
+    use nara_input::InputPlugin;
+    use nara_render_3d::Camera3d;
+    use nara_scene::{Easing, spatial::GlobalTransform};
+
+    let mut app = app();
+    app.add_plugins((InputPlugin, CameraRig3dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world);
+    let listener = world
+        .spawn((
+            Camera3d::default(),
+            CameraBrain3d::default().with_default_blend(0.0, Easing::Linear),
+            AudioListener3d,
+            Transform::from_xyz(100.0, 0.0, 0.0),
+        ))
+        .id();
+    let director = world
+        .spawn((
+            VirtualCamera3d::default(),
+            Transform::from_xyz(20.0, 0.0, 0.0),
+        ))
+        .id();
+    let blocker = world
+        .spawn((
+            Transform::from_xyz(20.0, 0.0, -3.0),
+            Collider3d::Sphere { radius: 0.4 },
+        ))
+        .id();
+    let emitter = world
+        .spawn((
+            AudioPlayer::new(clip).with_looping(true),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d {
+                smoothing_speed: 0.0,
+                ..Default::default()
+            },
+            Transform::from_xyz(20.0, 0.0, -6.0),
+        ))
+        .id();
+    for (enabled, attached, expected) in [
+        (true, true, 1.0),
+        (false, true, 0.0),
+        (true, true, 1.0),
+        (true, false, 0.0),
+    ] {
+        let world = app.world_mut().unwrap();
+        world.get_mut::<VirtualCamera3d>(director).unwrap().enabled = enabled;
+        if !attached {
+            world.entity_mut(listener).remove::<CameraBrain3d>();
+        }
+        app.update_with_delta(STEP).unwrap();
+        app.step_fixed(STEP).unwrap();
+        assert_eq!(factor(&app, emitter), expected);
+        assert_eq!(
+            app.world()
+                .get::<GlobalTransform>(listener)
+                .unwrap()
+                .translation()
+                .x,
+            100.0
+        );
+        assert_eq!(
+            app.world()
+                .get::<GlobalTransform>(blocker)
+                .unwrap()
+                .translation()
+                .x,
+            20.0
+        );
+    }
+}
+
 #[test]
 fn a_realtime_voice_starts_occluded_while_virtual_time_is_paused() {
     let mut app = app();

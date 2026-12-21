@@ -198,6 +198,18 @@ impl RenderPass for FretOverlay {
             self.cameras.clear();
             self.cameras.extend(frame.views().iter().filter_map(|view| {
                 let mapping = view.mapping_3d()?;
+                let camera_pose = world
+                    .get::<GlobalTransform>(view.camera_entity)
+                    .map(|global| {
+                        GlobalTransform::from_affine(
+                            world
+                                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                                .map_or_else(
+                                    || global.affine(),
+                                    |poses| poses.resolve(view.camera_entity, global),
+                                ),
+                        )
+                    });
                 Some((
                     view.id,
                     ViewCamera {
@@ -205,10 +217,7 @@ impl RenderPass for FretOverlay {
                             .get::<RenderLayers>(view.camera_entity)
                             .copied()
                             .unwrap_or_default(),
-                        billboard: BillboardCamera::from_mapping(
-                            mapping,
-                            world.get::<GlobalTransform>(view.camera_entity),
-                        ),
+                        billboard: BillboardCamera::from_mapping(mapping, camera_pose.as_ref()),
                     },
                 ))
             }));

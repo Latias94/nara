@@ -48,7 +48,11 @@ fn selection_camera(
     let camera = world.get::<Camera3d>(entity);
     let Some(view) = view else {
         // Manually constructed overlay-only frames may have no view extraction.
-        let pose = world.get::<GlobalTransform>(entity)?.matrix();
+        let global = world.get::<GlobalTransform>(entity)?;
+        let pose = world
+            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+            .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global))
+            .into();
         return Some((camera?.view_mapping(pose, target)?, target));
     };
     let mapping = view.mapping_3d()?;
@@ -417,6 +421,11 @@ impl SelectionMask3dPass {
             .joints
             .push(nara_core::Mat4::IDENTITY.to_cols_array_2d());
         for (entity, mesh, pose, visible) in query.iter(world) {
+            let pose = GlobalTransform::from_affine(
+                world
+                    .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                    .map_or_else(|| pose.affine(), |poses| poses.resolve(entity, pose)),
+            );
             if !visible.get()
                 || !visibility.sees(
                     entity,
@@ -449,7 +458,12 @@ impl SelectionMask3dPass {
                 let matrices = if let Some(skin) = world.get::<MeshSkin3d>(entity)
                     && let Some(inverse) = pose.matrix().try_inverse()
                 {
-                    skin.write_palette(world, inverse, &mut palette);
+                    nara_render_data::skinning::write_presentation_palette(
+                        skin,
+                        world,
+                        inverse,
+                        &mut palette,
+                    );
                     palette.as_slice()
                 } else {
                     world

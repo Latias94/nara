@@ -47,6 +47,59 @@ fn mapping_2d() -> ViewMapping2d {
 }
 
 #[test]
+fn world_hud_3d_resolves_directed_anchor_and_restores_canonical_fallback() {
+    use nara_core::Affine3A;
+    use nara_render_data::CameraPresentationPoses3d;
+    let mapping = ViewMapping3d::from_camera(
+        Mat4::from_translation(Vec3::X * 20.0),
+        directx::perspective_infinite_reverse(1.0, 2.0, 0.1),
+    )
+    .unwrap();
+    let mut app = app_with_view(mapping);
+    let world = app.world_mut().unwrap();
+    let host = world
+        .spawn((
+            GlobalTransform::from_transform(Transform::from_xyz(100.0, 0.0, -3.0)),
+            WorldLabel {
+                offset: Vec3::ZERO,
+                ..WorldLabel::new("directed")
+            },
+        ))
+        .id();
+    let mut poses = CameraPresentationPoses3d::default();
+    poses.insert_pose(host, Affine3A::from_translation(Vec3::new(20.0, 0.0, -3.0)));
+    world.insert_resource(poses);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let items = app.world().resource::<ProjectedWorldHud>().items();
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0]
+            .position
+            .abs_diff_eq(Vec2::new(110.0, 70.0), 1.0e-4)
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<CameraPresentationPoses3d>()
+        .clear_poses();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let items = app.world().resource::<ProjectedWorldHud>().items();
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0]
+            .position
+            .abs_diff_eq(Vec2::new(210.0, 70.0), 1.0e-4)
+    );
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(host)
+            .unwrap()
+            .translation()
+            .x,
+        100.0
+    );
+}
+
+#[test]
 fn two_dimensional_batch_clamps_anchors_filters_visibility_and_clears_stale_rows() {
     let mut app = app_with_view(mapping_2d());
     let world = app.world_mut().unwrap();

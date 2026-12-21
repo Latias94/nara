@@ -164,7 +164,16 @@ impl ViewBounds {
             } else {
                 world
                     .get::<GlobalTransform>(view.camera_entity)
-                    .map(GlobalTransform::translation)
+                    .map(|global| {
+                        world
+                            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                            .map_or_else(
+                                || global.affine(),
+                                |poses| poses.resolve(view.camera_entity, global),
+                            )
+                            .translation
+                            .into()
+                    })
                     .or_else(|| mapping.ray(Vec2::ZERO).map(|ray| ray.origin()))
             }
         })?;

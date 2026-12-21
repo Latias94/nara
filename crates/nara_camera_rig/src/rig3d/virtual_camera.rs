@@ -1,6 +1,6 @@
 use super::{
-    CameraBrain3d, CameraShot3d, FlyCamera3d, LensTracks, OrbitCamera3d, OrbitCameraState3d,
-    SpringArm3d, SpringArmState3d, VirtualCamera3d,
+    CameraBrain3d, CameraPresentationPoses3d, CameraShot3d, FlyCamera3d, LensTracks, OrbitCamera3d,
+    OrbitCameraState3d, SpringArm3d, SpringArmState3d, VirtualCamera3d,
 };
 use crate::{
     blend::{EntityOrigin, ShotIndex, ShotOrigin},
@@ -9,16 +9,16 @@ use crate::{
 use nara_app::{FixedTime, VirtualTime};
 use nara_core::{Affine3A, ViewportRect};
 use nara_ecs::{
-    ChildOf, Children, Entity, In, Local, Query, QueryState, Res, Resource, SystemParam,
-    SystemResult, Without, World, bevy_ecs::entity::EntityHashMap,
+    ChildOf, Children, Entity, In, Local, Query, QueryState, Res, SystemParam, SystemResult, With,
+    Without, World,
 };
 use nara_render_3d::Camera3d;
 use nara_render_data::Projection3d;
 use nara_scene::{
     Name, SceneMember, SpatialRoots, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
     spatial::{
-        DAffine3, GlobalTransform, InheritedVisibility, SpatialAffineOverride, Transform,
-        has_valid_spatial_ancestry,
+        AudioListener3d, AudioListenerPoses3d, DAffine3, GlobalTransform, InheritedVisibility,
+        SpatialAffineOverride, Transform, has_valid_spatial_ancestry,
     },
 };
 
@@ -31,22 +31,6 @@ type Candidate<'a> = (
     Option<&'a SceneMember>,
 );
 type VirtualCameras3d<'w, 's> = Query<'w, 's, Candidate<'static>>;
-
-/// Unshaken world poses of directed cameras and their descendants. View extraction reads
-/// these poses before applying per-camera effects. Presentation consumers can fall back to
-/// the entity's spatial pose when it has no entry in this snapshot.
-#[derive(Default, Resource)]
-pub struct CameraPresentationPoses3d {
-    directors: EntityHashMap<Affine3A>,
-    poses: EntityHashMap<Affine3A>,
-}
-
-impl CameraPresentationPoses3d {
-    #[must_use]
-    pub fn get(&self, entity: Entity) -> Option<Affine3A> {
-        self.poses.get(&entity).copied()
-    }
-}
 
 pub(super) fn rebase_brains(
     mut brains: Query<(Entity, &mut CameraBrain3d)>,
@@ -445,21 +429,30 @@ type DirectedCameras = QueryState<(
 pub(super) fn publish_brain_poses(
     world: &mut World,
     cameras: &mut DirectedCameras,
+    listeners: &mut QueryState<Entity, With<AudioListener3d>>,
     mut pending: Local<Vec<(Entity, DAffine3)>>,
 ) {
     world.resource_scope(
         |world, mut presentation: nara_ecs::Mut<CameraPresentationPoses3d>| {
-            presentation.directors.clear();
+            presentation.clear_directors();
             for (entity, camera, visibility, brain) in cameras.iter(world) {
                 if camera.enabled
                     && visibility.get()
                     && has_valid_spatial_ancestry(world, entity)
                     && let Some(pose) = directed_pose(brain)
                 {
-                    presentation.directors.insert(entity, pose);
+                    presentation.insert_director(entity, pose);
                 }
             }
             publish_directed_descendants(world, &mut presentation, &mut pending);
+            world.resource_scope(|world, mut audio: nara_ecs::Mut<AudioListenerPoses3d>| {
+                audio.clear();
+                for entity in listeners.iter(world) {
+                    if let Some(pose) = presentation.get(entity) {
+                        audio.insert(entity, GlobalTransform::from_affine(pose));
+                    }
+                }
+            });
         },
     );
 }
@@ -480,20 +473,19 @@ fn publish_directed_descendants(
     presentation: &mut CameraPresentationPoses3d,
     pending: &mut Vec<(Entity, DAffine3)>,
 ) {
-    presentation.poses.clear();
+    presentation.clear_poses();
     pending.extend(
         presentation
-            .directors
-            .keys()
-            .map(|&entity| (entity, DAffine3::IDENTITY)),
+            .director_entities()
+            .map(|entity| (entity, DAffine3::IDENTITY)),
     );
     while let Some((entity, parent)) = pending.pop() {
-        if presentation.poses.contains_key(&entity) {
+        if presentation.contains_pose(entity) {
             continue;
         }
         // A nested director supplies its own world pose. Relays pass the parent's exact pose
         // through, including a disabled relay and an attachment's parent-relative affine.
-        let pose = if let Some(shot) = presentation.directors.get(&entity) {
+        let pose = if let Some(shot) = presentation.get_director(entity) {
             shot.as_daffine3()
         } else if let Some(exact) = world.get::<SpatialAffineOverride>(entity) {
             parent * exact.0
@@ -506,7 +498,7 @@ fn publish_directed_descendants(
         if !pose_f32.is_finite() {
             continue;
         }
-        presentation.poses.insert(entity, pose_f32);
+        presentation.insert_pose(entity, pose_f32);
         if let Some(children) = world.get::<Children>(entity) {
             pending.extend(children.iter().map(|&child| (child, pose)));
         }

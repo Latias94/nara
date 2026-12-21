@@ -557,7 +557,7 @@ fn exempt_particles_sample_current_world_fields_with_a_retained_collision_camera
             .rebase_threshold = 0.0625;
         let anchor = world.spawn(FloatingOrigin3d).id();
         for frame in 0..=7 {
-            if matches!(frame, 2 | 3 | 4) {
+            if matches!(frame, 2..=4) {
                 let world = probe.app.world_mut().unwrap();
                 world
                     .get_mut::<GpuParticlePlayback>(emitter)

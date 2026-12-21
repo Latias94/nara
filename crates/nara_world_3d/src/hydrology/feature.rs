@@ -205,7 +205,12 @@ impl RenderFeature3d for HydrologyFeature3d {
                 .iter()
                 .copied()
                 .filter(|(e, w, ..)| visibility.sees(*e, w.render_layers))
-                .map(|(e, w, t, _)| (e, w, t))
+                .map(|(entity, water, global, _)| {
+                    let pose = world
+                        .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                        .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global));
+                    (entity, water, GlobalTransform::from_affine(pose))
+                })
                 .collect();
             field.rebuild(rivers, waters, environment, origin);
         }
@@ -255,7 +260,7 @@ impl HydrologyScope {
     fn rebuild(
         &mut self,
         rivers: Vec<(Entity, &River3d)>,
-        waters: Vec<(Entity, &Water3d, &GlobalTransform)>,
+        waters: Vec<(Entity, &Water3d, GlobalTransform)>,
         environment: EnvironmentFrame3d,
         origin: WorldOriginOffset3d,
     ) {

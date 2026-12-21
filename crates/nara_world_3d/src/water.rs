@@ -402,7 +402,10 @@ impl RenderFeature3d for WaterFeature3d {
             }
             if let Some(query) = &mut self.exclusion_query {
                 query.update_archetypes(world);
-                self.exclusions.capture(query.iter_manual(world));
+                self.exclusions.capture(
+                    query.iter_manual(world),
+                    world.get_resource::<nara_render_data::CameraPresentationPoses3d>(),
+                );
             }
             for ExtractedWater { surface, .. } in &self.surfaces {
                 let entity = surface.entity;
@@ -1194,6 +1197,55 @@ mod culling_tests {
     use nara_render_core::{RenderViewId, ViewLoadOp, ViewportRect};
 
     use super::*;
+
+    #[test]
+    fn directed_water_exclusions_move_only_in_render_capture() {
+        use nara_render_data::CameraPresentationPoses3d;
+        use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
+
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        world.spawn((
+            Water3d::default(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let volume = world
+            .spawn((
+                crate::WaterExclusion3d::default(),
+                GlobalTransform::from_transform(Transform::from_xyz(100.0, 0.0, 0.0)),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let mut poses = CameraPresentationPoses3d::default();
+        poses.insert_pose(volume, Affine3A::from_translation(Vec3::X * 20.0));
+        world.insert_resource(poses);
+        let frame = crate::gpu::test_frame([(
+            camera,
+            nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+        )]);
+        let mut feature = WaterFeature3d::default();
+        for expected in [20.0, 100.0] {
+            feature.extract(&world, &[&frame]);
+            assert_eq!(feature.exclusions.active.len(), 1);
+            assert_eq!(feature.exclusions.active[0].2.translation.x, -expected);
+            let mut canonical = Exclusions::default();
+            let mut query = world.query::<ExclusionQuery>();
+            canonical.capture(query.iter(&world), None);
+            assert_eq!(canonical.active[0].2.translation.x, -100.0);
+            assert_eq!(
+                world
+                    .get::<GlobalTransform>(volume)
+                    .unwrap()
+                    .translation()
+                    .x,
+                100.0
+            );
+            world
+                .resource_mut::<CameraPresentationPoses3d>()
+                .clear_poses();
+        }
+    }
 
     #[test]
     fn finite_water_culling_includes_wave_displacement_and_keeps_infinite_oceans() {

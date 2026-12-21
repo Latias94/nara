@@ -1,3 +1,4 @@
+mod camera_presentation;
 mod environment_3d;
 mod ergonomics;
 mod gi3d;

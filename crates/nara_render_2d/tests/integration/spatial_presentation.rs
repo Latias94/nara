@@ -230,7 +230,6 @@ fn latest_parent_global_aligns_the_camera_sprite_and_tile_geometry() {
         translation: Vec2::new(3.0, 4.0).extend(0.0),
         rotation: nara_core::Quat::from_rotation_z(0.25),
         scale: Vec2::new(0.8, 1.2).extend(1.0),
-        ..Transform::IDENTITY
     };
     world.spawn((camera(), camera_local, ChildOf(parent)));
     let sprite = world
