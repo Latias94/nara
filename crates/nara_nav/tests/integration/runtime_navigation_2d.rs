@@ -14,7 +14,7 @@ use nara_nav::{
     NavMeshError, NavObstacle2d, NavQueryFilter, NavRaycastOutcome2d, NavReachability,
     OffMeshLink2d,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 fn grid(width: u32, height: u32, keep: impl Fn(u32, u32) -> bool) -> NavMesh2dAsset {
     let vertices = (0..=height)
@@ -269,7 +269,7 @@ fn set_meshes(app: &mut App, meshes: impl IntoIterator<Item = (AssetId, Vec<u8>)
 }
 
 fn position(app: &App, entity: Entity) -> Vec2 {
-    app.world().get::<Transform2d>(entity).unwrap().translation
+    app.world().get::<Transform>(entity).unwrap().xy()
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn check_resident_replacement(bind_handle: bool) {
     let target = Vec2::new(3.5, 0.5);
     let agent = world
         .spawn((
-            Transform2d::from_translation(start),
+            Transform::from_translation((start).extend(0.0)),
             NavAgent2d::autonomous(target).with_arrival_distance(0.001),
         ))
         .id();
@@ -350,7 +350,7 @@ fn closing_a_cooked_link_mid_crossing_replans_from_the_near_bank() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::from_translation(direct.start),
+            Transform::from_translation((direct.start).extend(0.0)),
             NavAgent2d::autonomous(direct.end)
                 .with_radius(0.)
                 .with_speed(4.)
@@ -399,7 +399,7 @@ fn agent_reprojects_after_entering_the_mesh() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::from_translation(start),
+            Transform::from_translation((start).extend(0.0)),
             NavAgent2d::autonomous(goal)
                 .with_arrival_distance(0.001)
                 .with_max_snap_distance(0.25)
@@ -415,9 +415,9 @@ fn agent_reprojects_after_entering_the_mesh() {
     let entry = Vec2::splat(0.5);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(entity)
+        .get_mut::<Transform>(entity)
         .unwrap()
-        .translation = entry;
+        .set_xy(entry);
     app.step_fixed(step).unwrap();
     assert!(app.world().get::<NavAgent2d>(entity).unwrap().has_path());
     assert!(position(&app, entity).x > entry.x);
@@ -453,7 +453,7 @@ fn autonomous_motion_accumulates_sub_ulp_steps_on_a_distant_surface() {
         .with_arrival_distance(0.001)
         .with_radius(0.0);
     let entity = world
-        .spawn((Transform2d::from_translation(start), agent))
+        .spawn((Transform::from_translation((start).extend(0.0)), agent))
         .id();
     let step = Duration::from_millis(50);
     app.step_fixed(step).unwrap();
@@ -488,7 +488,7 @@ fn large_x_does_not_skip_a_waypoint_one_unit_away_on_y() {
                 .with_arrival_distance(0.0);
             agent.follow_path(path.clone());
             world
-                .spawn((Transform2d::from_translation(position), agent))
+                .spawn((Transform::from_translation((position).extend(0.0)), agent))
                 .id()
         });
     app.step_fixed(Duration::from_millis(10)).unwrap();
@@ -515,15 +515,15 @@ fn autonomous_disc_avoids_a_stationary_obstacle_while_manual_cursor_stays_put() 
     assert_eq!(manual.advance(start, 1.0), Vec2::new(1.5, 2.0));
     let world = app.world_mut().unwrap();
     world.insert_resource(nav);
-    let manual = world.spawn((Transform2d::from_xy(0.5, 0.5), manual)).id();
+    let manual = world.spawn((Transform::from_xy(0.5, 0.5), manual)).id();
     let center = Vec2::new(4.0, 2.0);
     world.spawn((
-        Transform2d::from_translation(center),
+        Transform::from_translation((center).extend(0.0)),
         NavObstacle2d::default().with_radius(0.5),
     ));
     let agent = world
         .spawn((
-            Transform2d::from_translation(start),
+            Transform::from_translation((start).extend(0.0)),
             NavAgent2d::autonomous(goal)
                 .with_speed(3.5)
                 .with_acceleration(12.0)
@@ -572,10 +572,10 @@ fn auto_move_follows_an_explicit_path_like_a_target() {
     let explicit = world.spawn(explicit).id();
     let target = world.spawn(target).id();
     for entity in [explicit, target] {
-        world.get_mut::<Transform2d>(entity).unwrap().translation = start;
+        world.get_mut::<Transform>(entity).unwrap().set_xy(start);
     }
     let obstacle = world.spawn(NavObstacle2d::default().with_enabled(false));
-    assert!(obstacle.contains::<Transform2d>());
+    assert!(obstacle.contains::<Transform>());
 
     for _ in 0..80 {
         app.step_fixed(Duration::from_millis(16)).unwrap();
@@ -604,7 +604,7 @@ fn retargeting_a_physics_driven_agent_preserves_manual_motion() {
     agent.set_destination(Vec2::new(3.5, 0.5));
     assert_eq!(agent.motion_mode, MotionMode::Velocity);
     let entity = world
-        .spawn((agent, Transform2d::from_translation(start)))
+        .spawn((agent, Transform::from_translation((start).extend(0.0))))
         .id();
 
     app.step_fixed(Duration::from_millis(16)).unwrap();
@@ -629,13 +629,13 @@ fn explicit_auto_paths_reject_stale_queries_and_distant_entry_points() {
     let stale = find(&query(grid(4, 4, |_, _| true)));
     world.insert_resource(nav);
     let distant = Vec2::new(0.5, 3.5);
-    let spawn = |world: &mut nara_ecs::World, path, origin| {
+    let spawn = |world: &mut nara_ecs::World, path, origin: Vec2| {
         let mut agent = NavAgent2d::default()
             .with_motion_mode(MotionMode::Transform)
             .with_max_snap_distance(0.25);
         agent.follow_path(path);
         world
-            .spawn((agent, Transform2d::from_translation(origin)))
+            .spawn((agent, Transform::from_translation((origin).extend(0.0))))
             .id()
     };
     let stale_agent = spawn(world, stale, start);
@@ -685,7 +685,7 @@ fn explicit_link_checks_first_filter_and_stops_on_mask_changes() {
     let world = app.world_mut().unwrap();
     world.insert_resource(nav);
     let entity = world
-        .spawn((agent, Transform2d::from_translation(start)))
+        .spawn((agent, Transform::from_translation((start).extend(0.0))))
         .id();
     let tick = Duration::from_millis(16);
     let status = |app: &App| app.world().get::<NavAgent2d>(entity).unwrap().path_status();
@@ -731,7 +731,7 @@ fn unrelated_area_closure_accepts_a_rounded_projected_endpoint() {
         let world = app.world_mut().unwrap();
         world.insert_resource(nav);
         let entity = world
-            .spawn((agent, Transform2d::from_translation(start)))
+            .spawn((agent, Transform::from_translation((start).extend(0.0))))
             .id();
         app.step_fixed(Duration::from_millis(16)).unwrap();
         let before = position(&app, entity);
@@ -810,7 +810,7 @@ fn moving_carves_repair_only_intersecting_routes_and_restore_direct_motion() {
         app.world_mut()
             .unwrap()
             .spawn((
-                Transform2d::from_xy(1., y),
+                Transform::from_xy(1., y),
                 NavAgent2d::autonomous(Vec2::new(11., y))
                     .with_radius(0.)
                     .with_speed(1.)
@@ -850,7 +850,7 @@ fn moving_carves_repair_only_intersecting_routes_and_restore_direct_motion() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::from_xy(6., 2.),
+            Transform::from_xy(6., 2.),
             NavObstacle2d::rectangle(Vec2::ONE)
                 .with_avoid(false)
                 .with_carve(true),
@@ -868,7 +868,7 @@ fn moving_carves_repair_only_intersecting_routes_and_restore_direct_motion() {
     assert_eq!(nav(&app), version);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(obstacle)
+        .get_mut::<Transform>(obstacle)
         .unwrap()
         .translation
         .y = 6.;
@@ -907,7 +907,7 @@ fn jump_progress_is_explicit_even_when_the_pose_projects_beyond_the_endpoint() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::from_translation(spec.start),
+            Transform::from_translation((spec.start).extend(0.0)),
             NavAgent2d::autonomous(spec.end).with_radius(0.),
         ))
         .id();
@@ -921,7 +921,7 @@ fn jump_progress_is_explicit_even_when_the_pose_projects_beyond_the_endpoint() {
                     .get_mut::<NavAgent2d>(entity)
                     .unwrap()
                     .submit_traversal_progress(&nav, id, progress, pose)?;
-                world.get_mut::<Transform2d>(entity).unwrap().translation = result;
+                world.get_mut::<Transform>(entity).unwrap().set_xy(result);
                 Ok::<_, NavQueryError>(result)
             })
     };
@@ -988,10 +988,10 @@ fn replay_restores_carved_areas_costs_and_dynamic_link_state() {
         .with_navigation(vec![NavAreaId(2); 144], costs, vec![])
         .unwrap();
     let world = app.world_mut().unwrap();
-    let anchor = world.spawn(Transform2d::from_xy(4.5, 0.5)).id();
+    let anchor = world.spawn(Transform::from_xy(4.5, 0.5)).id();
     let obstacle = world
         .spawn((
-            Transform2d::from_xy(6., 3.),
+            Transform::from_xy(6., 3.),
             NavObstacle2d::circle(0.75)
                 .with_padding(0.25)
                 .with_carve(true),
@@ -1166,7 +1166,7 @@ fn queued_agent_boards_only_after_a_runtime_bridge_opens_and_retreats_on_removal
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::from_translation(spec.start),
+            Transform::from_translation((spec.start).extend(0.0)),
             NavAgent2d::autonomous(spec.end)
                 .with_max_snap_distance(0.01)
                 .with_radius(0.)
@@ -1207,7 +1207,7 @@ fn queued_agent_boards_only_after_a_runtime_bridge_opens_and_retreats_on_removal
         );
         nav.set_off_mesh_link_policy(id, OffMeshLinkPolicy::Open);
         rider.submit_traversal_progress(&nav, id, 0.5, mid).unwrap();
-        world.get_mut::<Transform2d>(entity).unwrap().translation = mid;
+        world.get_mut::<Transform>(entity).unwrap().set_xy(mid);
         assert!(nav.remove_off_mesh_link(id));
     });
     app.step_fixed(step).unwrap();
@@ -1229,13 +1229,13 @@ fn agent_reaches_goal_around_a_circle_inside_a_single_cooked_face() {
     let world = app.world_mut().unwrap();
     let center = Vec2::new(6., 3.);
     world.spawn((
-        Transform2d::from_translation(center),
+        Transform::from_translation((center).extend(0.0)),
         NavObstacle2d::circle(1.).with_carve(true).with_avoid(false),
     ));
     let goal = Vec2::new(11., 3.);
     let id = world
         .spawn((
-            Transform2d::from_xy(1., 3.),
+            Transform::from_xy(1., 3.),
             NavAgent2d::autonomous(goal)
                 .with_radius(0.)
                 .with_speed(5.)
@@ -1312,7 +1312,7 @@ fn explicit_external_cancel_recovers_original_launch_after_closure_or_despawn() 
         let platform = app
             .world_mut()
             .unwrap()
-            .spawn(Transform2d::from_translation(spec.start))
+            .spawn(Transform::from_translation((spec.start).extend(0.0)))
             .id();
         let mut nav = query(grid(5, 2, |x, _| x == 0 || x == 4));
         let id = nav.add_off_mesh_link(spec).unwrap();
@@ -1337,14 +1337,15 @@ fn explicit_external_cancel_recovers_original_launch_after_closure_or_despawn() 
         let rider = app
             .world_mut()
             .unwrap()
-            .spawn((Transform2d::from_translation(pose), agent))
+            .spawn((Transform::from_translation((pose).extend(0.0)), agent))
             .id();
         let step = Duration::from_millis(50);
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform2d>(platform)
+            .get_mut::<Transform>(platform)
             .unwrap()
-            .translation += Vec2::Y;
+            .translation
+            .y += 1.0;
         app.step_fixed(step).unwrap();
         assert_eq!(
             app.world()
@@ -1539,7 +1540,7 @@ fn unrelated_carves_preserve_weighted_detour_and_search_budget() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::from_translation(start),
+            Transform::from_translation((start).extend(0.0)),
             NavAgent2d::autonomous(goal).with_speed(0.),
         ))
         .id();
@@ -1561,7 +1562,7 @@ fn unrelated_carves_preserve_weighted_detour_and_search_budget() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::from_xy(5., 3.5),
+            Transform::from_xy(5., 3.5),
             NavObstacle2d::rectangle(Vec2::splat(0.25)).with_carve(true),
         ))
         .id();
@@ -1607,7 +1608,7 @@ fn fixed_linear_lands_and_walks_the_rest_of_an_explicit_path() {
     let rider = app
         .world_mut()
         .unwrap()
-        .spawn((Transform2d::from_translation(spec.start), agent))
+        .spawn((Transform::from_translation((spec.start).extend(0.0)), agent))
         .id();
     let step = Duration::from_millis(50);
     app.step_fixed(step).unwrap();

@@ -1,7 +1,7 @@
 use super::prelude::*;
 use nara_app::{App, FixedTime};
 use nara_core::Vec2;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 #[test]
 fn collider_capsules_preserve_the_cap_distance_on_the_selected_axis() {
@@ -26,7 +26,7 @@ fn prepared_queries_match_convenience_methods_and_filter_multiple_entities() {
             .spawn((
                 RigidBody2d::Static,
                 ball.clone(),
-                Transform2d::from_xy(x, 0.0),
+                Transform::from_xy(x, 0.0),
             ))
             .id()
     });

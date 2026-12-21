@@ -26,8 +26,7 @@ use nara_ecs::{
 };
 use nara_reflect::{ComponentValue, ComponentValueShape, Schema};
 use nara_scene::spatial::{
-    ChildOf, GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin, SpatialSet,
-    Transform2d, Transform3d,
+    ChildOf, GlobalTransform, InheritedVisibility, SpatialPlugin, SpatialSet, Transform,
 };
 
 const CLIP_ID: &str = "0193a100-1111-7000-8000-000000000001";
@@ -87,7 +86,7 @@ fn authored_sources_hydrate_and_use_the_existing_transport() {
                 spatial: true,
                 ..authored.clone()
             },
-            Transform2d::from_xy(5.0, 0.0),
+            Transform::from_xy(5.0, 0.0),
         ))
         .id();
     let manual = world
@@ -795,14 +794,20 @@ fn moving_listener_and_emitter_change_stereo_levels() {
     assert_level(near.peak_left, 0.5);
     assert_level(near.peak_right, 0.5);
 
-    world.get_mut::<Transform2d>(listener).unwrap().translation = Vec2::new(-6.0, 0.0);
+    world
+        .get_mut::<Transform>(listener)
+        .unwrap()
+        .set_xy(Vec2::new(-6.0, 0.0));
     schedule.run(&mut world);
     advance(&mut world, &mut schedule, 20);
     let farther = meter(&world, &AudioBusId::SFX);
     assert!(farther.peak_left > 0.0 && farther.peak_left < farther.peak_right);
     assert!(farther.peak_right < near.peak_right);
 
-    world.get_mut::<Transform2d>(emitter).unwrap().translation = Vec2::new(12.0, 0.0);
+    world
+        .get_mut::<Transform>(emitter)
+        .unwrap()
+        .set_xy(Vec2::new(12.0, 0.0));
     schedule.run(&mut world);
     advance(&mut world, &mut schedule, 20);
     assert_silent(meter(&world, &AudioBusId::SFX));
@@ -812,15 +817,15 @@ fn moving_listener_and_emitter_change_stereo_levels() {
 #[test]
 fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
     let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+    app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
         .unwrap();
     let world = app.world_mut().unwrap();
     let clip = add_tone(world, 1_000);
     let rig = world
-        .spawn(Transform3d::from_translation(Vec3::Z * 20.0))
+        .spawn(Transform::from_translation(Vec3::Z * 20.0))
         .id();
     let listener = world
-        .spawn((AudioListener3d, Transform3d::default(), ChildOf(rig)))
+        .spawn((AudioListener3d, Transform::default(), ChildOf(rig)))
         .id();
     let emitter = world
         .spawn((
@@ -830,7 +835,7 @@ fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
                 max_distance: 10.0,
                 ..SpatialAudio3d::default()
             },
-            Transform3d::from_translation(Vec3::new(2.0, 0.0, 20.0)),
+            Transform::from_translation(Vec3::new(2.0, 0.0, 20.0)),
         ))
         .id();
 
@@ -842,7 +847,7 @@ fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(rig)
+        .get_mut::<Transform>(rig)
         .unwrap()
         .rotation = Quat::from_rotation_y(std::f32::consts::PI);
     app.step_fixed(STEP).unwrap();
@@ -853,7 +858,7 @@ fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(emitter)
+        .get_mut::<Transform>(emitter)
         .unwrap()
         .translation
         .z = 30.0;
@@ -864,7 +869,7 @@ fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
     let world = app.world_mut().unwrap();
     world.entity_mut(listener).remove::<AudioListener3d>();
     world.spawn(AudioListener2d);
-    world.get_mut::<Transform3d>(emitter).unwrap().translation.z = 20.0;
+    world.get_mut::<Transform>(emitter).unwrap().translation.z = 20.0;
     app.step_fixed(STEP).unwrap();
     app.step_fixed(STEP).unwrap();
     assert_silent(meter(app.world(), &AudioBusId::SFX));
@@ -883,7 +888,7 @@ fn attenuation_curves_reach_the_same_endpoints_and_change_rendered_gain() {
                 min_distance: 1.0,
                 max_distance: 9.0,
             },
-            Transform2d::from_xy(0.0, 5.0),
+            Transform::from_xy(0.0, 5.0),
         ))
         .id();
     for (model, expected) in [
@@ -917,10 +922,7 @@ fn rotated_2d_listener_pans_nearby_sounds_using_the_configured_width() {
     let world = app.world_mut().unwrap();
     let clip = add_tone(world, 500);
     let rig = world
-        .spawn(Transform2d {
-            rotation: FRAC_PI_2,
-            ..Default::default()
-        })
+        .spawn(Transform::IDENTITY.with_rotation_z(FRAC_PI_2))
         .id();
     world.spawn((AudioListener2d, ChildOf(rig)));
     world.spawn((
@@ -929,7 +931,7 @@ fn rotated_2d_listener_pans_nearby_sounds_using_the_configured_width() {
             min_distance: 5.0,
             max_distance: 5_000.0,
         },
-        Transform2d::from_xy(0.0, 2.0),
+        Transform::from_xy(0.0, 2.0),
         AudioAttenuation {
             pan_width: Some(2.0),
             ..Default::default()
@@ -943,9 +945,9 @@ fn rotated_2d_listener_pans_nearby_sounds_using_the_configured_width() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(rig)
+        .get_mut::<Transform>(rig)
         .unwrap()
-        .rotation = -FRAC_PI_2;
+        .rotation = Quat::from_rotation_z(-FRAC_PI_2);
     app.step_fixed(STEP).unwrap();
     app.step_fixed(STEP * 2).unwrap();
     let left = meter(app.world(), &AudioBusId::SFX);
@@ -958,15 +960,15 @@ fn emitter_cone_uses_propagated_forward_and_smoothly_transitions_to_outer_gain()
     use std::f32::consts::{FRAC_PI_3, FRAC_PI_4, PI};
 
     let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+    app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
         .unwrap();
     let world = app.world_mut().unwrap();
     let clip = add_tone(world, 500);
-    let parent = world.spawn(Transform3d::default()).id();
-    world.spawn((AudioListener3d, Transform3d::from_translation(-Vec3::Z)));
+    let parent = world.spawn(Transform::default()).id();
+    world.spawn((AudioListener3d, Transform::from_translation(-Vec3::Z)));
     world.spawn((
         AudioPlayer::new(clip),
-        Transform3d::default(),
+        Transform::default(),
         ChildOf(parent),
         SpatialAudio3d {
             max_distance: 20.0,
@@ -981,7 +983,7 @@ fn emitter_cone_uses_propagated_forward_and_smoothly_transitions_to_outer_gain()
     for (rotation, expected) in [(0.0, 0.5), (FRAC_PI_4, 0.3125), (PI, 0.125)] {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(parent)
+            .get_mut::<Transform>(parent)
             .unwrap()
             .rotation = Quat::from_rotation_y(rotation);
         app.step_fixed(STEP).unwrap();
@@ -1031,7 +1033,7 @@ fn spatial_occlusion_filters_only_one_voice_on_a_shared_bus_and_recovers_clear_a
     // One period of a 6 kHz sine wave at the mock clock's 48 kHz sample rate.
     let period = [0, 11_585, 16_384, 11_585, 0, -11_585, -16_384, -11_585];
     let clip = add_clip(&mut world, periodic_tone_wav(1_000, &period));
-    world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+    world.spawn((AudioListener3d, GlobalTransform::IDENTITY));
     let emitter = spawn_spatial_voice(&mut world, clip, -Vec3::X);
     spawn_spatial_voice(&mut world, clip, Vec3::X);
     schedule.run(&mut world);
@@ -1104,7 +1106,7 @@ fn spatial_occlusion_filters_only_one_voice_on_a_shared_bus_and_recovers_clear_a
 fn spatial_occlusion_crossfades_keep_a_correlated_signal_at_unity_gain() {
     let (mut world, mut schedule) = runtime();
     let clip = add_tone(&mut world, 1_000);
-    world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+    world.spawn((AudioListener3d, GlobalTransform::IDENTITY));
     let emitter = spawn_spatial_voice(&mut world, clip, Vec3::ZERO);
     world.entity_mut(emitter).insert(AudioOcclusion3d {
         max_gain_attenuation_db: 0.0,
@@ -1134,7 +1136,7 @@ fn spatial_occlusion_crossfades_keep_a_correlated_signal_at_unity_gain() {
 fn spatial_occlusion_applies_decibels_independently_of_filtering() {
     let (mut world, mut schedule) = runtime();
     let clip = add_clip(&mut world, alternating_tone_wav(1_000));
-    world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+    world.spawn((AudioListener3d, GlobalTransform::IDENTITY));
     let emitter = spawn_spatial_voice(&mut world, clip, Vec3::ZERO);
     let settings = AudioOcclusion3d {
         occluded_cutoff_hz: 20_000.0,
@@ -1171,14 +1173,14 @@ fn spatial_occlusion_filters_and_attenuates_the_voice_reverb_send() {
                 },
             )
             .unwrap();
-        world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+        world.spawn((AudioListener3d, GlobalTransform::IDENTITY));
         world.spawn((
             AudioReverbZone3d {
                 send_track: "room".into(),
                 wet_level: 1.0,
                 ..Default::default()
             },
-            GlobalTransform3d::IDENTITY,
+            GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
         ));
         let mut wav = alternating_tone_wav(15);
@@ -1313,30 +1315,30 @@ fn spatial_occlusion_spawns_from_a_cooked_scene_with_the_audio_plugin() {
 #[test]
 fn spatial_occlusion_producers_see_propagated_poses_before_fixed_player_updates() {
     let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+    app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
         .unwrap();
     app.add_systems(
         CoreStage::FixedUpdate,
-        (|mut emitters: Query<(&GlobalTransform3d, &mut AudioOcclusion3d)>| {
+        (|mut emitters: Query<(&GlobalTransform, &mut AudioOcclusion3d)>| {
             for (pose, mut occlusion) in &mut emitters {
                 occlusion.occlusion_factor = pose.translation().z;
             }
         })
-        .after(SpatialSet::AfterFixed)
+        .after(SpatialSet::PostRebaseRefresh)
         .before(AudioSpatialSet)
         .in_set(FixedUpdateSet::Finalize),
     )
     .unwrap();
     let world = app.world_mut().unwrap();
     let clip = add_tone(world, 1_000);
-    let parent = world.spawn(Transform3d::default()).id();
-    world.spawn((AudioListener3d, Transform3d::default()));
+    let parent = world.spawn(Transform::default()).id();
+    world.spawn((AudioListener3d, Transform::default()));
     let emitter = world
         .spawn((
             AudioPlayer::new(clip),
             SpatialAudio3d::default(),
             AudioOcclusion3d::default(),
-            Transform3d::default(),
+            Transform::default(),
             ChildOf(parent),
         ))
         .id();
@@ -1348,7 +1350,7 @@ fn spatial_occlusion_producers_see_propagated_poses_before_fixed_player_updates(
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(parent)
+        .get_mut::<Transform>(parent)
         .unwrap()
         .translation
         .z = 1.0;
@@ -1364,13 +1366,13 @@ fn active_listener_selection_skips_invalid_poses_and_orders_by_entity_bits() {
     let mut entities: [_; 4] = std::array::from_fn(|_| world.spawn_empty().id());
     entities.sort_unstable_by_key(|entity| entity.to_bits());
     let poses = [
-        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::splat(f32::NAN))),
-        GlobalTransform3d::from_transform(Transform3d {
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::splat(f32::NAN))),
+        GlobalTransform::from_transform(Transform {
             scale: Vec3::ZERO,
             ..Default::default()
         }),
-        GlobalTransform3d::IDENTITY,
-        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::Z * 20.0)),
+        GlobalTransform::IDENTITY,
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::Z * 20.0)),
     ];
     let listeners = entities.into_iter().zip(&poses).rev();
     assert_eq!(select_audio_listener_3d(listeners).unwrap().0, entities[2]);
@@ -2019,7 +2021,7 @@ fn spawn_spatial_voice(world: &mut World, clip: Handle<AudioClip>, position: Vec
         .spawn((
             AudioPlayer::new(clip),
             SpatialAudio3d::default(),
-            GlobalTransform3d::from_transform(Transform3d::from_translation(position)),
+            GlobalTransform::from_transform(Transform::from_translation(position)),
         ))
         .id()
 }

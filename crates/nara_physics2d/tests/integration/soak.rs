@@ -5,7 +5,7 @@ use nara_physics2d::{
     Collider2d, Physics2dPlugin, PhysicsQueryFilter2d, PhysicsWorld2d, RigidBody2d, Sensor2d,
     Velocity2d,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 const BALL: Collider2d = Collider2d::Circle { radius: 0.25 };
 
@@ -20,9 +20,9 @@ fn advance(app: &mut App, entities: [Entity; 3], ticks: usize) -> [[u32; 3]; 3] 
         let sensor = physics.colliders().find(|c| c.sensor).unwrap();
         assert_eq!(sensor.entity, entities[2]);
         for (i, entity) in entities.into_iter().enumerate() {
-            let transform = world.get::<Transform2d>(entity).unwrap();
+            let transform = world.get::<Transform>(entity).unwrap();
             assert!(transform.translation.is_finite() && transform.rotation.is_finite());
-            assert!(transform.scale.is_finite() && transform.z.is_finite());
+            assert!(transform.scale.is_finite() && transform.translation.z.is_finite());
             let pose = physics.body_pose(entity).unwrap();
             assert!(pose.translation.is_finite() && pose.rotation.is_finite());
             bits[i] = [pose.translation.x, pose.translation.y, pose.rotation].map(f32::to_bits);
@@ -43,7 +43,7 @@ fn run() -> Vec<[[u32; 3]; 3]> {
             .spawn((
                 RigidBody2d::Dynamic,
                 BALL,
-                Transform2d::from_xy(x, 2.0),
+                Transform::from_xy(x, 2.0),
                 Velocity2d::default(),
             ))
             .id();
@@ -51,12 +51,12 @@ fn run() -> Vec<[[u32; 3]; 3]> {
             .spawn((
                 RigidBody2d::KinematicVelocity,
                 BALL,
-                Transform2d::from_xy(x, 0.0),
+                Transform::from_xy(x, 0.0),
                 Velocity2d::linear(Vec2::X),
             ))
             .id();
         let sensor = world
-            .spawn((Sensor2d, BALL, Transform2d::from_xy(x, 2.0)))
+            .spawn((Sensor2d, BALL, Transform::from_xy(x, 2.0)))
             .id();
         let entities = [ball, mover, sensor];
         let initial = advance(&mut app, entities, 6);
@@ -68,7 +68,7 @@ fn run() -> Vec<[[u32; 3]; 3]> {
         let inputs = [ball, mover].map(|entity| {
             let world = app.world();
             (
-                *world.get::<Transform2d>(entity).unwrap(),
+                *world.get::<Transform>(entity).unwrap(),
                 *world.get::<Velocity2d>(entity).unwrap(),
             )
         });

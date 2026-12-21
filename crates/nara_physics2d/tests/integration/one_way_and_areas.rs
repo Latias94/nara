@@ -10,7 +10,7 @@ use nara_physics2d::{
     PlatformerConfig, RigidBody2d, Teleport2d, TopDownCharacter, Velocity2d,
 };
 use nara_reflect::Schema;
-use nara_scene::{EntityIdentity, spatial::Transform2d};
+use nara_scene::{EntityIdentity, spatial::Transform};
 
 use nara_physics2d::{
     Buoyancy2d, CollisionGroups2d, CollisionLayerMask, Damping2d, ExternalForce2d, GravityScale2d,
@@ -43,7 +43,7 @@ fn step(app: &mut App, count: usize) {
 }
 
 fn position(app: &App, entity: Entity) -> Vec2 {
-    app.world().get::<Transform2d>(entity).unwrap().translation
+    app.world().get::<Transform>(entity).unwrap().xy()
 }
 
 fn velocity(app: &App, entity: Entity) -> Velocity2d {
@@ -61,7 +61,7 @@ fn ball(app: &mut App, start: Vec2, linear: Vec2) -> Entity {
     app.world_mut()
         .unwrap()
         .spawn((
-            Transform2d::from_translation(start),
+            Transform::from_translation((start).extend(0.0)),
             BALL,
             RigidBody2d::Dynamic,
             Velocity2d {
@@ -81,7 +81,7 @@ fn platform(app: &mut App) -> Entity {
 
 fn reset_ball(app: &mut App, entity: Entity, start: Vec2, linear: Vec2) {
     app.world_mut().unwrap().entity_mut(entity).insert((
-        Transform2d::from_translation(start),
+        Transform::from_translation((start).extend(0.0)),
         Teleport2d,
         Velocity2d {
             linear,
@@ -329,7 +329,7 @@ fn kinematic_lift_carries_a_rider_while_a_ball_jumps_through_it() {
         y += ((70 - tick) as f32 * 0.0003).clamp(-0.003, 0.003);
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform2d>(lift)
+            .get_mut::<Transform>(lift)
             .unwrap()
             .translation
             .y = y;
@@ -362,7 +362,7 @@ fn platformer_motor_jumps_lands_and_drops_using_the_solver_platform() {
                 ..Default::default()
             },
             PlatformerCharacter::new(BALL, PlatformerConfig::default()).unwrap(),
-            Transform2d::from_xy(0.0, -0.75),
+            Transform::from_xy(0.0, -0.75),
         ))
         .id();
     step(&mut app, 50);
@@ -409,8 +409,8 @@ fn rotated_platform_uses_its_world_normal_for_the_solver_and_top_down_motor() {
     app.world_mut().unwrap().spawn((
         PLATFORM,
         OneWayCollider2d::default(),
-        Transform2d {
-            rotation: -FRAC_PI_2,
+        Transform {
+            rotation: nara_core::Quat::from_rotation_z(-FRAC_PI_2),
             ..Default::default()
         },
     ));
@@ -434,7 +434,7 @@ fn rotated_platform_uses_its_world_normal_for_the_solver_and_top_down_motor() {
                 velocity: Vec2::X * 4.0,
                 ..Default::default()
             },
-            Transform2d::from_xy(-1.0, 1.0),
+            Transform::from_xy(-1.0, 1.0),
         ))
         .id();
     step(&mut app, 50);
@@ -568,7 +568,7 @@ fn dynamic_ccd_consumes_only_executed_drop_through_crossings() {
                     Collider2d::Box {
                         half_extents: Vec2::new(3.0, 0.01),
                     },
-                    Transform2d::from_xy(0.0, 0.5),
+                    Transform::from_xy(0.0, 0.5),
                 ));
             }
             step(&mut app, 1);
@@ -592,7 +592,7 @@ fn one_motor_tick_crosses_a_thin_platform_and_completes_the_request() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::from_xy(0.0, 0.65),
+            Transform::from_xy(0.0, 0.65),
             CharacterMotor2d {
                 velocity: Vec2::NEG_Y * 150.0,
                 ..Default::default()
@@ -643,7 +643,7 @@ fn retiring_a_platform_clears_active_solver_and_character_requests_only() {
             .world_mut()
             .unwrap()
             .spawn((
-                Transform2d::from_xy(1.0, 0.4),
+                Transform::from_xy(1.0, 0.4),
                 CharacterMotor2d {
                     velocity: Vec2::NEG_Y * 5.0,
                     ..Default::default()
@@ -680,7 +680,7 @@ fn slow_side_entry_keeps_passing_when_the_manifold_turns_upward() {
     app.world_mut().unwrap().spawn((
         PLATFORM,
         OneWayCollider2d::default(),
-        Transform2d::from_xy(3.0, -0.125),
+        Transform::from_xy(3.0, -0.125),
     ));
     let body = ball(&mut app, Vec2::new(-0.32, 0.05), Vec2::X);
     for _ in 0..120 {
@@ -714,7 +714,7 @@ fn rotating_platform_keeps_its_rider_supported_as_the_angle_changes() {
     step(&mut app, 15);
     let control = ball(&mut app, Vec2::new(5.0, REST_HEIGHT), Vec2::NEG_Y * 0.02);
     let world = app.world_mut().unwrap();
-    world.get_mut::<Transform2d>(floor).unwrap().rotation = 0.25;
+    world.get_mut::<Transform>(floor).unwrap().rotation = nara_core::Quat::from_rotation_z(0.25);
     world.get_mut::<Velocity2d>(rider).unwrap().linear.y = -0.02;
     step(&mut app, 1);
     let supported = velocity(&app, rider).linear.y;
@@ -731,13 +731,13 @@ fn autostep_forward_respects_a_rotated_one_way_wall() {
         Collider2d::Box {
             half_extents: Vec2::new(5.0, 0.5),
         },
-        Transform2d::from_xy(0.0, -0.5),
+        Transform::from_xy(0.0, -0.5),
     ));
     world.spawn((
         Collider2d::Box {
             half_extents: Vec2::new(1.5, 0.075),
         },
-        Transform2d::from_xy(1.5, 0.075),
+        Transform::from_xy(1.5, 0.075),
     ));
     let character = PlatformerCharacter::new(
         Collider2d::Box {
@@ -772,9 +772,9 @@ fn autostep_forward_respects_a_rotated_one_way_wall() {
         Collider2d::Box {
             half_extents: Vec2::new(0.4, 0.01),
         },
-        Transform2d {
-            rotation: FRAC_PI_2,
-            ..Transform2d::from_xy(0.21, 0.6)
+        Transform {
+            rotation: nara_core::Quat::from_rotation_z(FRAC_PI_2),
+            ..Transform::from_xy(0.21, 0.6)
         },
         OneWayCollider2d::default(),
     ));
@@ -804,13 +804,13 @@ fn distant_one_way_geometry_preserves_top_down_solid_obstacle_resolution() {
             app.world_mut().unwrap().spawn((
                 PLATFORM,
                 OneWayCollider2d::default(),
-                Transform2d::from_xy(80.0, 80.0),
+                Transform::from_xy(80.0, 80.0),
             ));
         }
         step(&mut app, 1);
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform2d>(obstacle)
+            .get_mut::<Transform>(obstacle)
             .unwrap()
             .translation
             .x = 0.15;
@@ -854,7 +854,7 @@ fn manual_drop_through(exclude_floor: bool) {
             .unwrap()
             .spawn((
                 RigidBody2d::KinematicPosition,
-                Transform2d::from_xy(0.0, 0.65),
+                Transform::from_xy(0.0, 0.65),
             ))
             .id();
         ignore_platform(&mut app, body, floor);
@@ -900,7 +900,7 @@ fn manual_drop_through(exclude_floor: bool) {
                     .unwrap()
                     .translation
             };
-            world.get_mut::<Transform2d>(body).unwrap().translation += translation;
+            world.get_mut::<Transform>(body).unwrap().translation += translation.extend(0.0);
             step(app, 1);
         };
         sweep(&mut app, Vec2::NEG_Y * 1.5);
@@ -951,7 +951,7 @@ fn area(app: &mut App, settings: PhysicsArea2d, center: Vec2, half_extents: Vec2
             settings,
             Sensor2d,
             Collider2d::Box { half_extents },
-            Transform2d::from_translation(center),
+            Transform::from_translation((center).extend(0.0)),
         ))
         .id()
 }
@@ -1190,9 +1190,9 @@ fn rotated_finite_maximum_point_gravity_offset_keeps_its_direction() {
     );
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(field)
+        .get_mut::<Transform>(field)
         .unwrap()
-        .rotation = std::f32::consts::FRAC_PI_4;
+        .rotation = nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
     let body = ball(&mut app, Vec2::ZERO, Vec2::ZERO);
     step(&mut app, 1);
     near(velocity(&app, body).linear.x, 0.0, 0.00001);
@@ -1301,7 +1301,7 @@ fn authored_damping_gravity_and_external_force_are_restored_bit_exactly_on_the_e
         let world = app.world_mut().unwrap();
         match exit {
             Exit::Teleport => {
-                world.get_mut::<Transform2d>(body).unwrap().translation = Vec2::X * 12.0
+                world.get_mut::<Transform>(body).unwrap().translation = (Vec2::X * 12.0).extend(0.0)
             }
             Exit::Disable => world.get_mut::<PhysicsArea2d>(field).unwrap().enabled = false,
             Exit::Remove => {
@@ -1480,7 +1480,7 @@ fn invalid_areas_report_diagnostics_and_repair_without_poisoning_the_world() {
         .spawn((
             PhysicsArea2d::default(),
             Collider2d::circle(2.0),
-            Transform2d::from_xy(10.0, 0.0),
+            Transform::from_xy(10.0, 0.0),
         ))
         .remove::<Sensor2d>()
         .id();
@@ -1971,7 +1971,7 @@ fn code_first_tilemap_log_collides_without_asset_storage() {
     );
     app.world_mut()
         .unwrap()
-        .spawn((Transform2d::IDENTITY, log.clone()));
+        .spawn((Transform::IDENTITY, log.clone()));
     for solid in [true, false] {
         if !solid {
             log.record((2, 0), TileDefinition::default());

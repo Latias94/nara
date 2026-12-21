@@ -32,6 +32,12 @@ pub enum NetError {
     },
     #[error("invalid or conflicting network entity {id:?}")]
     InvalidEntity { id: NetEntityId },
+    #[cfg(feature = "ecs")]
+    #[error("cannot retire replica ancestor of {entity:?}: {reason}")]
+    ReplicaPromotion {
+        entity: nara_ecs::Entity,
+        reason: &'static str,
+    },
     #[error("invalid generation {generation:?} for network entity {id:?}")]
     InvalidGeneration {
         id: NetEntityId,

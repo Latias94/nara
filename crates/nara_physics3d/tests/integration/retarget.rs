@@ -8,7 +8,7 @@ use nara_asset::model::{SkeletonAsset, SkeletonJoint};
 use nara_core::{EntityUuid, Vec3};
 use nara_ecs::{Entity, World};
 use nara_reflect::{ComponentTypeId, Schema};
-use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const STEP: Duration = Duration::from_millis(16);
@@ -17,7 +17,7 @@ fn assert_vec(actual: Vec3, expected: Vec3) {
     assert!(actual.abs_diff_eq(expected, 1e-5), "{actual} != {expected}");
 }
 
-fn spawn_skin(world: &mut World, name: &str, rest: Transform3d) -> (Entity, Entity) {
+fn spawn_skin(world: &mut World, name: &str, rest: Transform) -> (Entity, Entity) {
     let joint = world.spawn(rest).id();
     let affine = rest.affine();
     let skeleton = Arc::new(
@@ -54,15 +54,15 @@ fn fixed_animation_retargets_each_tick_and_drives_the_next_physics_step() {
         app.add_plugins((
             AssetPlugin,
             AnimationPlugin,
-            Spatial3dPlugin,
+            SpatialPlugin,
             Physics3dPlugin,
             Ragdoll3dPlugin,
             AnimationRetargetPlugin,
         ))
         .unwrap();
         let world = app.world_mut().unwrap();
-        let (source, source_bone) = spawn_skin(world, "pelvis", Transform3d::IDENTITY);
-        let (target, target_bone) = spawn_skin(world, "hips", Transform3d::IDENTITY);
+        let (source, source_bone) = spawn_skin(world, "pelvis", Transform::IDENTITY);
+        let (target, target_bone) = spawn_skin(world, "hips", Transform::IDENTITY);
         let uuid: EntityUuid = "0193f990-1111-7000-8000-000000000002".parse().unwrap();
         let clip = add_asset(
             world,
@@ -72,7 +72,7 @@ fn fixed_animation_retargets_each_tick_and_drives_the_next_physics_step() {
                 vec![
                     PropertyTrack::new(
                         Some(uuid),
-                        ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                        ComponentTypeId::new(Transform::COMPONENT_ID),
                         "translation".parse().unwrap(),
                         vec![
                             PropertyKeyframe::new(
@@ -143,12 +143,12 @@ fn fixed_animation_retargets_each_tick_and_drives_the_next_physics_step() {
             let world = app.world();
             let expected = Vec3::X * distance;
             assert_eq!(
-                world.get::<Transform3d>(source_bone).unwrap().translation,
+                world.get::<Transform>(source_bone).unwrap().translation,
                 expected,
                 "source sample with graph={graph}"
             );
             assert_vec(
-                world.get::<Transform3d>(target_bone).unwrap().translation,
+                world.get::<Transform>(target_bone).unwrap().translation,
                 expected,
             );
             let proxy = proxy_translation(world);
@@ -168,15 +168,12 @@ fn fixed_animation_retargets_each_tick_and_drives_the_next_physics_step() {
             player.clock = SimClock::Virtual;
             player.restart();
         }
-        world
-            .get_mut::<Transform3d>(source_bone)
-            .unwrap()
-            .translation = Vec3::ZERO;
+        world.get_mut::<Transform>(source_bone).unwrap().translation = Vec3::ZERO;
         app.step_fixed(STEP).unwrap();
         assert_vec(proxy_translation(app.world()), Vec3::X * 4.0);
         assert_vec(
             app.world()
-                .get::<Transform3d>(target_bone)
+                .get::<Transform>(target_bone)
                 .unwrap()
                 .translation,
             Vec3::X * 4.0,
@@ -184,7 +181,7 @@ fn fixed_animation_retargets_each_tick_and_drives_the_next_physics_step() {
         app.update_with_delta(STEP).unwrap();
         assert_vec(
             app.world()
-                .get::<Transform3d>(target_bone)
+                .get::<Transform>(target_bone)
                 .unwrap()
                 .translation,
             Vec3::X,

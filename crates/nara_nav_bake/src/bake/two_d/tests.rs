@@ -63,6 +63,58 @@ fn tilemap_and_polygon_obstacles_bake_in_the_same_xy_space() {
     assert_eq!(total_area(&mesh, 0), 65.5);
 }
 
+#[test]
+fn nonuniformly_scaled_rounded_obstacles_cover_their_runtime_colliders() {
+    use nara_scene::{components::ColliderShapeSource, spatial::Transform};
+
+    for (shape, half_segment) in [
+        (ColliderShapeSource::Circle { radius: 1.0 }, Vec2::ZERO),
+        (
+            ColliderShapeSource::Capsule {
+                radius: 1.0,
+                half_height: 0.5,
+                horizontal: true,
+            },
+            Vec2::X * 2.0,
+        ),
+        (
+            ColliderShapeSource::Capsule {
+                radius: 1.0,
+                half_height: 0.5,
+                horizontal: false,
+            },
+            Vec2::Y * 0.5,
+        ),
+    ] {
+        let center = Vec2::new(1.0, -2.0);
+        let angle = 0.3;
+        let rotation = Vec2::from_angle(angle);
+        let pose = Transform::from_xy(center.x, center.y)
+            .with_rotation_z(angle)
+            .with_scale(nara_core::Vec3::new(-4.0, 1.0, 2.0));
+        let mut input = NavBake2dInput {
+            walkable: vec![rectangle(-10.0, -10.0, 10.0, 10.0)],
+            ..Default::default()
+        };
+        input.add_authored_obstacle(&shape, &pose, 0.0).unwrap();
+        let mesh = bake_nav_mesh_2d(input, NavBake2dSettings::default()).unwrap();
+        for index in 0..64 {
+            let direction = Vec2::from_angle((index as f32 + 0.25) * std::f32::consts::TAU / 64.0);
+            let cap = if direction.dot(half_segment) > 0.0 {
+                half_segment
+            } else {
+                -half_segment
+            };
+            let point = center + rotation.rotate(cap + direction * 3.999);
+            assert!(
+                area_at(&mesh, point).is_none(),
+                "{shape:?} permits {point:?}"
+            );
+        }
+        assert!(area_at(&mesh, center + rotation.rotate(Vec2::Y * 5.0)).is_some());
+    }
+}
+
 fn area_at(mesh: &NavMesh2dAsset, point: Vec2) -> Option<NavAreaId> {
     let point = point.as_dvec2();
     mesh.triangles()
@@ -471,9 +523,9 @@ fn rejects_malformed_contours_and_collapsed_clearance() {
 
 #[test]
 fn authored_obstacles_bake_scaled_hulls_capsules_and_open_edges() {
-    use nara_scene::{components::ColliderShapeSource as Shape, spatial::Transform2d};
+    use nara_scene::{components::ColliderShapeSource as Shape, spatial::Transform};
     let mut input = NavBake2dInput::default();
-    let pose = Transform2d::from_xy(2.0, 3.0).with_scale(Vec2::new(-2.0, 1.0));
+    let pose = Transform::from_xy(2.0, 3.0).with_scale(nara_core::Vec3::new(-2.0, 1.0, 1.0));
     let hull = Shape::ConvexPolygon {
         vertices: vec![Vec2::X, Vec2::ZERO, Vec2::splat(0.2), Vec2::Y],
     };

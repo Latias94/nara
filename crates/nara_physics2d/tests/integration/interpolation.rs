@@ -1,13 +1,16 @@
 use std::time::Duration;
 
 use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, RenderTime};
-use nara_core::Vec2;
-use nara_ecs::{Disabled, Entity, IntoScheduleConfigs, Query, Res};
+use nara_core::{Quat, Vec2, Vec3};
+use nara_ecs::{DetectChanges, Disabled, Entity, IntoScheduleConfigs, Query, Res};
 use nara_physics2d::{
     Collider2d, Physics2dPlugin, PhysicsInterpolation, PhysicsInterpolationSettings,
     PhysicsWorld2d, RigidBody2d, Teleport2d, Velocity2d,
 };
-use nara_scene::spatial::{GlobalTransform2d, SpatialPlugin, Transform2d};
+use nara_scene::spatial::{
+    FloatingOrigin3d, GlobalTransform, OriginExempt, RenderOrder2d, SpatialPlugin, Transform,
+    WorldOriginOffset3d,
+};
 
 fn app(half_step: Duration) -> App {
     let mut app = App::new();
@@ -27,15 +30,12 @@ fn app(half_step: Duration) -> App {
 
 fn visual(app: &App, entity: Entity) -> Vec2 {
     let world = app.world();
-    let local = world.get::<Transform2d>(entity).unwrap().translation;
+    let local = world.get::<Transform>(entity).unwrap().translation;
     assert_eq!(
         local,
-        world
-            .get::<GlobalTransform2d>(entity)
-            .unwrap()
-            .translation()
+        world.get::<GlobalTransform>(entity).unwrap().translation()
     );
-    local
+    local.truncate()
 }
 
 fn authoritative(app: &App, entity: Entity) -> Vec2 {
@@ -71,9 +71,9 @@ fn high_refresh_frames_interpolate_against_committed_fixed_poses() {
         let actor = body(&mut app, Vec2::X * 6.0);
         app.add_systems(
             CoreStage::FixedUpdate,
-            (move |physics: Res<PhysicsWorld2d>, poses: Query<&Transform2d>| {
+            (move |physics: Res<PhysicsWorld2d>, poses: Query<&Transform>| {
                 if let Some(pose) = physics.body_pose(actor) {
-                    assert_eq!(poses.get(actor).unwrap().translation, pose.translation);
+                    assert_eq!(poses.get(actor).unwrap().xy(), pose.translation);
                 }
             })
             .in_set(FixedUpdateSet::Prepare),
@@ -123,7 +123,7 @@ fn teleports_and_edited_poses_snap_and_stationary_frames_do_not_drift() {
     for (position, explicit) in [(5.0, true), (10.0, false)] {
         let world = app.world_mut().unwrap();
         let mut body = world.entity_mut(actor);
-        body.get_mut::<Transform2d>().unwrap().translation = Vec2::X * position;
+        body.get_mut::<Transform>().unwrap().translation = (Vec2::X * position).extend(0.0);
         if explicit {
             body.insert(Teleport2d);
         }
@@ -207,7 +207,7 @@ fn editing_one_axis_preserves_authoritative_other_axis_across_interpolation() {
     // Modify only Y on the interpolated transform; X must stay at the authoritative committed X.
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(actor)
+        .get_mut::<Transform>(actor)
         .unwrap()
         .translation
         .y = 3.0;
@@ -220,4 +220,171 @@ fn editing_one_axis_preserves_authoritative_other_axis_across_interpolation() {
         next.x
     );
     assert!((next.y - 3.0).abs() < 1.0e-4);
+}
+
+#[test]
+fn stationary_pose_and_change_tick_survive_equivalent_rotation_and_visual_edits() {
+    let half_step = Duration::from_millis(5);
+    let mut app = app(half_step);
+    let actor = body(&mut app, Vec2::ZERO);
+    let initial = Transform::from_xyz(1.0, -3.0, 7.0).with_rotation_z(2.713_529_3);
+    app.world_mut().unwrap().entity_mut(actor).insert(initial);
+    app.update_with_delta(half_step * 2).unwrap();
+    let solver_pose = |app: &App| {
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .body_pose(actor)
+            .unwrap()
+    };
+    let pose = solver_pose(&app);
+    let check = |app: &mut App, expected: Transform| {
+        let stamp = app
+            .world()
+            .entity(actor)
+            .get_ref::<Transform>()
+            .unwrap()
+            .last_changed();
+        for elapsed in [Duration::ZERO, half_step * 2, half_step * 6, half_step] {
+            app.update_with_delta(elapsed).unwrap();
+            let transform = app.world().entity(actor).get_ref::<Transform>().unwrap();
+            assert_eq!(*transform, expected);
+            assert_eq!(transform.last_changed(), stamp);
+            assert_eq!(solver_pose(app), pose);
+        }
+    };
+    check(&mut app, initial);
+    let edited = Transform {
+        translation: Vec3::new(1.0, -3.0, 14.0),
+        rotation: -initial.rotation,
+        scale: Vec3::new(-2.0, 3.0, 4.0),
+    };
+    app.world_mut().unwrap().entity_mut(actor).insert((
+        edited,
+        RenderOrder2d {
+            sub_order: 4.0,
+            ..Default::default()
+        },
+    ));
+    check(&mut app, edited);
+}
+
+#[test]
+fn x_edit_restores_interpolated_y_and_rotation_before_physics() {
+    let half_step = Duration::from_millis(5);
+    let mut app = app(half_step);
+    let actor = body(&mut app, Vec2::new(2.0, 3.0));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Velocity2d>(actor)
+        .unwrap()
+        .angular = 2.0;
+    app.update_with_delta(half_step * 5).unwrap();
+    let pose = |app: &App| {
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .body_pose(actor)
+            .unwrap()
+    };
+    let committed = pose(&app);
+    let world = app.world_mut().unwrap();
+    let mut transform = world.get_mut::<Transform>(actor).unwrap();
+    assert_ne!(transform.translation.y, committed.translation.y);
+    assert_ne!(
+        transform.rotation,
+        Quat::from_rotation_z(committed.rotation)
+    );
+    transform.translation.x = 5.0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.step_fixed(half_step * 2).unwrap();
+    let result = pose(&app);
+    assert!(
+        result
+            .translation
+            .abs_diff_eq(Vec2::new(5.02, committed.translation.y + 0.03), 1e-5)
+    );
+    assert!((result.rotation - committed.rotation - 0.02).abs() < 1e-5);
+}
+
+#[test]
+fn presentation_z_scale_and_order_edits_keep_the_planar_history() {
+    let half_step = Duration::from_millis(5);
+    let run = |edited| {
+        let mut app = app(half_step);
+        let actor = body(&mut app, Vec2::new(2.0, 3.0));
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Velocity2d>(actor)
+            .unwrap()
+            .angular = 2.0;
+        app.update_with_delta(half_step * 5).unwrap();
+        let scale = Vec3::new(-2.0, 3.0, 4.0);
+        if edited {
+            let mut entity = app.world_mut().unwrap().entity_mut(actor);
+            let mut transform = entity.get_mut::<Transform>().unwrap();
+            transform.translation.z = 12.0;
+            transform.scale = scale;
+            transform.rotation = -transform.rotation;
+            entity.insert(RenderOrder2d {
+                sub_order: 4.0,
+                ..Default::default()
+            });
+        }
+        app.update_with_delta(half_step * 4).unwrap();
+        let world = app.world();
+        let transform = world.get::<Transform>(actor).unwrap();
+        assert_eq!(transform.translation.z, if edited { 12.0 } else { 0.0 });
+        assert_eq!(transform.scale, if edited { scale } else { Vec3::ONE });
+        (
+            world.resource::<PhysicsWorld2d>().body_pose(actor).unwrap(),
+            transform.xy(),
+            transform.rotation,
+        )
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn frame_rebase_moves_committed_and_interpolated_poses_and_refreshes_queries() {
+    let half_step = Duration::from_millis(5);
+    let mut app = app(half_step);
+    let shift = Vec2::new(4096.0, -2048.0);
+    let actor = body(&mut app, Vec2::new(2.0, 3.0));
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<Transform>(actor)
+        .unwrap()
+        .set_xy(shift + Vec2::X * 3.0);
+    let exempt = world
+        .spawn((
+            OriginExempt,
+            Collider2d::circle(1.0),
+            Transform::from_xy(-5.0, 0.0),
+        ))
+        .id();
+    app.update_with_delta(half_step * 5).unwrap();
+    let committed = authoritative(&app, actor);
+    let presentation = visual(&app, actor);
+    assert_ne!(committed, presentation);
+    app.world_mut().unwrap().spawn((
+        FloatingOrigin3d,
+        Transform::from_translation(shift.extend(0.0)),
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    assert_eq!(world.resource::<WorldOriginOffset3d>().generation, 1);
+    assert_eq!(authoritative(&app, actor), committed - shift);
+    assert_eq!(visual(&app, actor), presentation - shift);
+    let physics = world.resource::<PhysicsWorld2d>();
+    let query = |point| {
+        physics
+            .overlap_circle(point, 0.05, Default::default())
+            .unwrap()
+    };
+    assert_eq!(query(committed - shift), [actor]);
+    assert_eq!(query(Vec2::NEG_X * 5.0), [exempt]);
+    assert!(query(committed).is_empty());
+    app.step_fixed(half_step * 2).unwrap();
+    assert!(
+        authoritative(&app, actor).abs_diff_eq(committed - shift + Vec2::new(0.02, 0.03), 1e-5)
+    );
 }

@@ -15,7 +15,7 @@ nara_ecs.workspace = true
 nara_physics.workspace = true
 nara_reflect.workspace = true
 nara_render_frame = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
-nara_scene.workspace = true
+nara_scene = { workspace = true, features = ["cooked"] }
 rapier2d.workspace = true
 thiserror.workspace = true
 

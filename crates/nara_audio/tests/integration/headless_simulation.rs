@@ -13,13 +13,13 @@ use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsWorld3d};
 use nara_physics3d::{
     PhysicalBone3d, PhysicalBoneShape3d, Ragdoll3d, Ragdoll3dPlugin, RagdollBodies3d, RagdollMode,
 };
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform};
 
 #[test]
 fn pose_ragdoll_retarget_and_occlusion_step_in_one_headless_app() {
     let mut app = App::new();
     app.add_plugins((
-        Spatial3dPlugin,
+        SpatialPlugin,
         Physics3dPlugin,
         AudioPlugin::mock(),
         PosePostProcessPlugin,
@@ -34,19 +34,19 @@ fn pose_ragdoll_retarget_and_occlusion_step_in_one_headless_app() {
     );
 
     let world = app.world_mut().unwrap();
-    let ik_root = world.spawn(Transform3d::IDENTITY).id();
+    let ik_root = world.spawn(Transform::IDENTITY).id();
     let ik_middle = world
-        .spawn((ChildOf(ik_root), Transform3d::from_translation(Vec3::X)))
+        .spawn((ChildOf(ik_root), Transform::from_translation(Vec3::X)))
         .id();
     let ik_tip = world
-        .spawn((ChildOf(ik_middle), Transform3d::from_translation(Vec3::X)))
+        .spawn((ChildOf(ik_middle), Transform::from_translation(Vec3::X)))
         .id();
     let ik_target = Vec3::new(1.0, 1.0, 0.0);
     world.spawn(FabrikIk3d::new([ik_root, ik_middle, ik_tip], ik_target));
 
-    let spring_root = world.spawn(Transform3d::from_xyz(-10.0, 0.0, 0.0)).id();
+    let spring_root = world.spawn(Transform::from_xyz(-10.0, 0.0, 0.0)).id();
     let spring_tip = world
-        .spawn((ChildOf(spring_root), Transform3d::from_translation(Vec3::X)))
+        .spawn((ChildOf(spring_root), Transform::from_translation(Vec3::X)))
         .id();
     world.spawn(SpringBone3d::new([spring_root, spring_tip]));
 
@@ -60,13 +60,11 @@ fn pose_ragdoll_retarget_and_occlusion_step_in_one_headless_app() {
         .unwrap(),
     );
     let source_rotation = Quat::from_rotation_z(0.6);
-    let source_joint = world
-        .spawn(Transform3d::from_rotation(source_rotation))
-        .id();
+    let source_joint = world.spawn(Transform::from_rotation(source_rotation)).id();
     let source = world
         .spawn(MeshSkin3d::new(rest.clone(), vec![source_joint]).unwrap())
         .id();
-    let target_joint = world.spawn(Transform3d::IDENTITY).id();
+    let target_joint = world.spawn(Transform::IDENTITY).id();
     world.spawn((
         MeshSkin3d::new(rest, vec![target_joint]).unwrap(),
         AnimationRetarget3d::new(source),
@@ -82,7 +80,7 @@ fn pose_ragdoll_retarget_and_occlusion_step_in_one_headless_app() {
                 mode: RagdollMode::Physical,
                 ..Default::default()
             },
-            Transform3d::from_xyz(20.0, 10.0, 0.0),
+            Transform::from_xyz(20.0, 10.0, 0.0),
         ))
         .id();
     let physical_joint = world
@@ -92,10 +90,10 @@ fn pose_ragdoll_retarget_and_occlusion_step_in_one_headless_app() {
         ))
         .id();
 
-    world.spawn((AudioListener3d, Transform3d::from_xyz(0.0, 4.0, 0.0)));
+    world.spawn((AudioListener3d, Transform::from_xyz(0.0, 4.0, 0.0)));
     let emitter = world
         .spawn((
-            Transform3d::from_xyz(0.0, 4.0, -6.0),
+            Transform::from_xyz(0.0, 4.0, -6.0),
             SpatialAudio3d::default(),
             AudioOcclusion3d {
                 smoothing_speed: 0.0,
@@ -105,7 +103,7 @@ fn pose_ragdoll_retarget_and_occlusion_step_in_one_headless_app() {
         .id();
     let wall = world
         .spawn((
-            Transform3d::from_xyz(0.0, 4.0, -3.0),
+            Transform::from_xyz(0.0, 4.0, -3.0),
             Collider3d::Cuboid {
                 half_extents: Vec3::ONE,
             },
@@ -116,17 +114,12 @@ fn pose_ragdoll_retarget_and_occlusion_step_in_one_headless_app() {
         app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
     }
     let world = app.world();
-    let position = |entity| {
-        world
-            .get::<GlobalTransform3d>(entity)
-            .unwrap()
-            .translation()
-    };
+    let position = |entity| world.get::<GlobalTransform>(entity).unwrap().translation();
     assert!(position(ik_tip).abs_diff_eq(ik_target, 1e-3));
     assert!(position(spring_tip).y < -0.02);
     assert!(
         world
-            .get::<Transform3d>(target_joint)
+            .get::<Transform>(target_joint)
             .unwrap()
             .rotation
             .dot(source_rotation)

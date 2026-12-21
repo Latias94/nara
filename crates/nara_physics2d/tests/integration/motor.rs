@@ -6,7 +6,7 @@ use nara_physics2d::{
     CharacterMotor2d, CharacterMotorMode2d, CharacterMovement2d, CharacterState2d, Collider2d,
     Physics2dPlugin, PhysicsInterpolation, PhysicsWorld2d, PlatformerCharacter, PlatformerConfig,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 #[test]
 fn both_ecs_controllers_submit_and_publish_kinematic_motion() {
@@ -27,7 +27,7 @@ fn both_ecs_controllers_submit_and_publish_kinematic_motion() {
         .spawn((
             PlatformerCharacter::new(circle, PlatformerConfig::default()).unwrap(),
             motor,
-            Transform2d::from_xy(0.0, 3.0),
+            Transform::from_xy(0.0, 3.0),
         ))
         .id();
 
@@ -46,7 +46,7 @@ fn both_ecs_controllers_submit_and_publish_kinematic_motion() {
         read(platformer),
         CharacterMovement2d::Platformer(_)
     ));
-    let visible = world.get::<Transform2d>(top_down).unwrap().translation;
+    let visible = world.get::<Transform>(top_down).unwrap().xy();
     assert!(visible.abs_diff_eq(Vec2::X * 0.03, 1.0e-5));
     assert!(
         world
@@ -59,9 +59,9 @@ fn both_ecs_controllers_submit_and_publish_kinematic_motion() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(top_down)
+        .get_mut::<Transform>(top_down)
         .unwrap()
-        .rotation = 0.5;
+        .rotation = nara_core::Quat::from_rotation_z(0.5);
     // An edit to rotation leaves the translation channel's interpolation history intact.
     app.update_with_delta(Duration::ZERO).unwrap();
     app.update_with_delta(step).unwrap();
@@ -73,7 +73,7 @@ fn both_ecs_controllers_submit_and_publish_kinematic_motion() {
     assert!(pose.translation.abs_diff_eq(Vec2::X * 0.06, 1.0e-5));
     assert!((pose.rotation - 0.5).abs() < 1.0e-5);
     assert_eq!(
-        world.get::<Transform2d>(top_down).unwrap().translation,
+        world.get::<Transform>(top_down).unwrap().xy(),
         pose.translation
     );
 }
@@ -85,18 +85,18 @@ fn motor_uses_the_live_collider_and_reports_resolved_motion() {
     let world = app.world_mut().unwrap();
     world.spawn((
         Collider2d::rect(Vec2::new(6.0, 1.0)),
-        Transform2d::from_xy(0.0, -0.5),
+        Transform::from_xy(0.0, -0.5),
     ));
     world.spawn((
         Collider2d::rect(Vec2::new(1.0, 6.0)),
-        Transform2d::from_xy(2.5, 2.0),
+        Transform::from_xy(2.5, 2.0),
     ));
     let character = world
         .spawn((
             Collider2d::circle(0.5),
             CharacterMotor2d::default()
                 .with_mode(CharacterMotorMode2d::Platformer(PlatformerConfig::default())),
-            Transform2d::from_xy(0.0, 0.52),
+            Transform::from_xy(0.0, 0.52),
         ))
         .id();
     let step = Duration::from_millis(100);
@@ -107,7 +107,7 @@ fn motor_uses_the_live_collider_and_reports_resolved_motion() {
         .unwrap()
         .velocity = Vec2::new(30.0, -0.5);
     app.step_fixed(step).unwrap();
-    let pose = app.world().get::<Transform2d>(character).unwrap();
+    let pose = app.world().get::<Transform>(character).unwrap();
     let state = app.world().get::<CharacterState2d>(character).unwrap();
     assert!(state.is_grounded());
     assert!(state.on_wall());
@@ -118,7 +118,7 @@ fn motor_uses_the_live_collider_and_reports_resolved_motion() {
     let world = app.world_mut().unwrap();
     world.entity_mut(character).insert(Collider2d::circle(0.25));
     app.step_fixed(step).unwrap();
-    let pose = app.world().get::<Transform2d>(character).unwrap();
+    let pose = app.world().get::<Transform>(character).unwrap();
     assert!((1.65..1.75).contains(&pose.translation.x), "{pose:?}");
 }
 
@@ -131,7 +131,7 @@ fn platformer_rebuilds_its_sweep_and_committed_geometry_for_every_collider() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             CharacterMotor2d {
                 velocity: Vec2::X,
                 mode: CharacterMotorMode2d::Platformer(PlatformerConfig::default()),

@@ -56,11 +56,11 @@ impl SurfaceIndex {
 
     pub(crate) fn project_anchor(
         &self,
-        point: Vec2,
+        point: DVec2,
         max_distance: f32,
     ) -> Option<(Projection, AnchorFeature)> {
-        let triangle = self.nearest(point.as_dvec2(), max_distance, |_| Some(true))?;
-        let (position, feature) = triangle.closest_feature(point.as_dvec2());
+        let triangle = self.nearest(point, max_distance, |_| Some(true))?;
+        let (position, feature) = triangle.closest_feature(point);
         Some((
             Projection {
                 position,

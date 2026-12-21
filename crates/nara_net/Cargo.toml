@@ -9,12 +9,13 @@ description = "Transport-independent game replication and fixed-tick rollback fo
 
 [features]
 default = []
-ecs = ["dep:nara_ecs"]
-rollback = ["ecs", "dep:nara_app", "dep:nara_input", "dep:nara_scene_data", "nara_nav?/rollback"]
+ecs = ["dep:nara_ecs", "dep:nara_scene_data"]
+rollback = ["ecs", "dep:nara_app", "dep:nara_input", "nara_nav?/rollback"]
 physics-2d = ["dep:nara_physics", "dep:nara_physics2d"]
 physics-3d = ["dep:nara_physics", "dep:nara_physics3d"]
 nav-2d = ["dep:nara_nav", "nara_nav/2d"]
 nav-3d = ["dep:nara_nav", "nara_nav/3d"]
+spatial-replication-tests = ["ecs", "nara_scene_data/schema"]
 
 [dependencies]
 blake3.workspace = true

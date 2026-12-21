@@ -4,7 +4,7 @@ use nara_physics3d::{
     CharacterConfig3d, CharacterController3d, Collider3d, CollisionGroups3d, Physics3dPlugin,
     PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 fn physics_app() -> App {
     let mut app = App::new();
@@ -30,7 +30,7 @@ fn aabb_uses_closed_collider_bounds_and_orders_filtered_hits_by_identity() {
         .spawn((ball.clone(), low, CollisionGroups3d::new(2, 8)))
         .id();
     let sensor = world.spawn((ball.clone(), Sensor3d)).id();
-    world.spawn((ball, Transform3d::from_translation(Vec3::X * 6.0)));
+    world.spawn((ball, Transform::from_translation(Vec3::X * 6.0)));
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     let physics = app.world().resource::<PhysicsWorld3d>();
     let filter = PhysicsQueryFilter3d::default();
@@ -115,7 +115,7 @@ fn equal_distance_ray_hits_use_entity_order() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();
     let shape = Collider3d::Sphere { radius: 1.0 };
-    let pose = Transform3d::from_translation(Vec3::X * 3.0);
+    let pose = Transform::from_translation(Vec3::X * 3.0);
     let first = world.spawn((shape.clone(), pose)).id();
     let second = world.spawn((shape, pose)).id();
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
@@ -138,7 +138,7 @@ fn ray_and_shape_sweeps_return_hits_from_the_committed_world() {
             Collider3d::Cuboid {
                 half_extents: Vec3::new(0.5, 3.0, 3.0),
             },
-            Transform3d::from_translation(Vec3::X * 4.5),
+            Transform::from_translation(Vec3::X * 4.5),
             CollisionGroups3d::new(0b010, 0b100),
         ))
         .id();
@@ -146,7 +146,7 @@ fn ray_and_shape_sweeps_return_hits_from_the_committed_world() {
         .spawn((
             ball.clone(),
             Sensor3d,
-            Transform3d::from_translation(Vec3::X * 2.0),
+            Transform::from_translation(Vec3::X * 2.0),
         ))
         .id();
     let default = PhysicsQueryFilter3d::default();
@@ -314,7 +314,7 @@ fn every_collider_shape_is_queryable_and_bad_mesh_indices_are_reported() {
             world
                 .spawn((
                     shape,
-                    Transform3d::from_translation(Vec3::X * slot as f32 * 8.0),
+                    Transform::from_translation(Vec3::X * slot as f32 * 8.0),
                 ))
                 .id()
         })
@@ -370,13 +370,13 @@ fn character_sweep_lands_and_slides_along_a_wall() {
         Collider3d::Cuboid {
             half_extents: Vec3::new(10.0, 0.5, 10.0),
         },
-        Transform3d::from_translation(Vec3::NEG_Y * 0.5),
+        Transform::from_translation(Vec3::NEG_Y * 0.5),
     ));
     world.spawn((
         Collider3d::Cuboid {
             half_extents: Vec3::new(0.5, 1.5, 8.0),
         },
-        Transform3d::from_translation(Vec3::new(2.5, 1.5, 0.0)),
+        Transform::from_translation(Vec3::new(2.5, 1.5, 0.0)),
     ));
     let shape = Collider3d::CapsuleY {
         half_height: 0.5,
@@ -387,7 +387,7 @@ fn character_sweep_lands_and_slides_along_a_wall() {
         .spawn((
             shape.clone(),
             RigidBody3d::KinematicPosition,
-            Transform3d::from_translation(start),
+            Transform::from_translation(start),
         ))
         .id();
 

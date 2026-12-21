@@ -9,7 +9,7 @@ use nara_ecs::{
 };
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
-    spatial::{ChildOf, Transform3d},
+    spatial::{ChildOf, Transform},
 };
 
 use crate::{
@@ -112,7 +112,7 @@ pub(super) struct MotorInput {
     posture: Option<&'static mut CharacterPosture>,
     push: Option<&'static CharacterPush>,
     result: &'static mut CharacterState3d,
-    transform: &'static mut Transform3d,
+    transform: &'static mut Transform,
     kind: Option<&'static RigidBody3d>,
     groups: Option<&'static CollisionGroups3d>,
     parented: Has<ChildOf>,

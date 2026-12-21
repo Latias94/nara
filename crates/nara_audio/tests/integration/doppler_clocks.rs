@@ -9,7 +9,7 @@ use nara_audio::{
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, World};
 use nara_scene::{
     FloatingOrigin3d, WorldOriginOffset3d, WorldOriginRebaseSet,
-    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d},
+    spatial::{ChildOf, GlobalTransform, OriginExempt, SpatialPlugin, SpatialSet, Transform},
 };
 
 const TICK: Duration = Duration::from_millis(20);
@@ -144,7 +144,7 @@ fn rebase_corrects_retained_samples_of_custom_disabled_children() {
         scene.move_z(scene.listener, 49_990.0);
         let parent = scene
             .world()
-            .spawn(Transform3d::from_xyz(0.0, 0.0, 50_000.0))
+            .spawn(Transform::from_xyz(0.0, 0.0, 50_000.0))
             .id();
         let stationary = scene.emitter(clock, 0.0018);
         let moving = scene.emitter(clock, 8.0);
@@ -163,7 +163,7 @@ fn rebase_corrects_retained_samples_of_custom_disabled_children() {
         scene.move_z(moving, 7.875);
         scene
             .world()
-            .spawn((FloatingOrigin3d, Transform3d::from_xyz(0.0, 0.0, 50_000.0)));
+            .spawn((FloatingOrigin3d, Transform::from_xyz(0.0, 0.0, 50_000.0)));
         let rebase = match clock {
             Gameplay => scene.app.update_with_delta(Duration::ZERO).unwrap(),
             Realtime => scene.app.step_fixed(tick).unwrap(),
@@ -199,6 +199,123 @@ enum Driver {
     Direct(CoreStage),
 }
 
+#[test]
+fn rebase_preserves_doppler_history_in_exempt_domains() {
+    use AudioClockMode::{Gameplay, Realtime};
+
+    let tick = Duration::from_millis(1);
+    for (driver, clock) in [
+        (Driver::Plugin, Gameplay),
+        (Driver::Direct(CoreStage::FixedUpdate), Gameplay),
+        (Driver::Plugin, Realtime),
+        (Driver::Direct(CoreStage::Last), Realtime),
+    ] {
+        let mut scene = DopplerScene::new(driver);
+        scene
+            .world()
+            .register_disabling_component::<OutsideAudioQueries>();
+        let parent = scene
+            .world()
+            .spawn((OriginExempt, Transform::from_xyz(0.0, 0.0, 50_000.0)))
+            .id();
+        let stationary = scene.emitter(clock, 0.0018);
+        let moving = scene.emitter(clock, 8.0);
+        scene.move_z(scene.listener, -10.0);
+        for child in [scene.listener, stationary, moving] {
+            scene.world().entity_mut(child).insert(ChildOf(parent));
+        }
+        match clock {
+            Gameplay => scene.app.step_fixed(tick).unwrap(),
+            Realtime => scene.app.update_with_delta(tick).unwrap(),
+        };
+        for entity in [parent, scene.listener, stationary, moving] {
+            scene.world().entity_mut(entity).insert(OutsideAudioQueries);
+        }
+        scene.move_z(moving, 7.875);
+        scene
+            .world()
+            .spawn((FloatingOrigin3d, Transform::from_xyz(0.0, 0.0, 50_000.0)));
+        match clock {
+            Gameplay => scene.app.update_with_delta(Duration::ZERO).unwrap(),
+            Realtime => scene.app.step_fixed(tick).unwrap(),
+        };
+        assert_eq!(
+            scene
+                .app
+                .world()
+                .resource::<WorldOriginOffset3d>()
+                .generation,
+            1
+        );
+        assert_eq!(scene.global_z(stationary), 50_000.0);
+        assert_eq!(scene.global_z(moving), 50_007.875);
+        for entity in [parent, scene.listener, stationary, moving] {
+            scene
+                .world()
+                .entity_mut(entity)
+                .remove::<OutsideAudioQueries>();
+        }
+        match clock {
+            Gameplay => scene.app.step_fixed(tick).unwrap(),
+            Realtime => scene.app.update_with_delta(Duration::ZERO).unwrap(),
+        };
+        scene.assert_rates(&[(stationary, 1.0), (moving, pitch_ratio(0.0, 125.0))]);
+    }
+}
+
+#[test]
+fn unified_audio_spatial_schedules_have_no_ambiguities() {
+    use nara_app::StartupStage;
+    use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+    use nara_scene::WorldOriginRebase;
+
+    let mut scene = DopplerScene::new(Driver::Plugin);
+    let strict = ScheduleBuildSettings {
+        ambiguity_detection: LogLevel::Error,
+        ..Default::default()
+    };
+    scene
+        .app
+        .set_schedule_build_settings(StartupStage::Scene, strict.clone())
+        .unwrap();
+    scene
+        .app
+        .set_schedule_build_settings(WorldOriginRebase, strict.clone())
+        .unwrap();
+    for stage in [
+        CoreStage::FixedUpdate,
+        CoreStage::PostUpdate,
+        CoreStage::Extract,
+        CoreStage::Last,
+    ] {
+        scene
+            .app
+            .set_schedule_build_settings(stage, strict.clone())
+            .unwrap();
+        let report = scene.app.inspect_schedule(stage).unwrap();
+        assert!(report.ambiguities.is_empty(), "{report:#?}");
+    }
+    for report in [
+        scene.app.inspect_schedule(StartupStage::Scene).unwrap(),
+        scene.app.inspect_schedule(WorldOriginRebase).unwrap(),
+    ] {
+        assert!(report.ambiguities.is_empty(), "{report:#?}");
+    }
+    scene
+        .world()
+        .spawn((FloatingOrigin3d, Transform::from_xyz(4096.0, 0.0, 0.0)));
+    scene.app.update_with_delta(TICK).unwrap();
+    scene.app.step_fixed(TICK).unwrap();
+    assert_eq!(
+        scene
+            .app
+            .world()
+            .resource::<WorldOriginOffset3d>()
+            .generation,
+        1
+    );
+}
+
 struct DopplerScene {
     app: App,
     listener: Entity,
@@ -208,7 +325,7 @@ struct DopplerScene {
 impl DopplerScene {
     fn new(driver: Driver) -> Self {
         let mut app = App::new();
-        app.add_plugin(Spatial3dPlugin).unwrap();
+        app.add_plugin(SpatialPlugin).unwrap();
         match driver {
             Driver::Plugin => {
                 app.add_plugin(AudioPlugin::mock()).unwrap();
@@ -219,7 +336,7 @@ impl DopplerScene {
                     app.add_systems(
                         stage,
                         update_audio_players
-                            .after(SpatialSet::AfterFixed)
+                            .after(SpatialSet::PostRebaseRefresh)
                             .after(WorldOriginRebaseSet)
                             .in_set(FixedUpdateSet::Finalize),
                     )
@@ -235,7 +352,7 @@ impl DopplerScene {
         world
             .resource_mut::<Assets<AudioClip>>()
             .insert(clip, silent_clip());
-        let listener = world.spawn((AudioListener3d, Transform3d::default())).id();
+        let listener = world.spawn((AudioListener3d, Transform::default())).id();
         Self {
             app,
             listener,
@@ -256,14 +373,14 @@ impl DopplerScene {
                     doppler_factor: 1.0,
                     ..SpatialAudio3d::default()
                 },
-                Transform3d::from_xyz(0.0, 0.0, z),
+                Transform::from_xyz(0.0, 0.0, z),
             ))
             .id()
     }
 
     fn move_z(&mut self, entity: Entity, z: f32) {
         self.world()
-            .get_mut::<Transform3d>(entity)
+            .get_mut::<Transform>(entity)
             .unwrap()
             .translation
             .z = z;
@@ -272,7 +389,7 @@ impl DopplerScene {
     fn global_z(&self, entity: Entity) -> f32 {
         self.app
             .world()
-            .get::<GlobalTransform3d>(entity)
+            .get::<GlobalTransform>(entity)
             .unwrap()
             .translation()
             .z

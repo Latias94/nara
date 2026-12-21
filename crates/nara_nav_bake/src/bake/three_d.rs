@@ -32,7 +32,7 @@ use nara_nav::{
 use nara_physics3d::{Collider3d, CompoundCollider3d, PhysicsPose3d, PhysicsWorld3d};
 #[cfg(feature = "physics-3d")]
 use nara_scene::authoring::{SceneComponentError, SceneDocumentError};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use rerecast::{
     Aabb3d, AreaType, Config, ConfigBuilder, ConvexVolume, HeightfieldBuilder, PolygonNavmesh,
     TriMesh,
@@ -222,7 +222,7 @@ impl NavBake3dGeometry {
     pub fn extend_heightfield(
         &mut self,
         field: &Heightfield3dAsset,
-        transform: Transform3d,
+        transform: Transform,
     ) -> Result<(), NavBakeError> {
         if !transform.rotation.is_finite() {
             return Err(NavBakeError::InvalidGeometry);
@@ -519,7 +519,7 @@ fn build_polygons(
 /// Bakes a standalone heightfield into an NNAV-ready walkable surface.
 pub fn bake_nav_mesh_from_heightfield(
     field: &Heightfield3dAsset,
-    transform: Transform3d,
+    transform: Transform,
     settings: NavBake3dSettings,
 ) -> Result<NavMesh3dAsset, NavBakeError> {
     let mut geometry = NavBake3dGeometry::default();

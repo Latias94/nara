@@ -4,7 +4,7 @@ use nara_physics3d::{
     CharacterConfig3d, CharacterController3d, CharacterMotor3d, CharacterState3d, Collider3d,
     Physics3dPlugin, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 const BALL: Collider3d = Collider3d::Sphere { radius: 0.5 };
 
@@ -31,7 +31,7 @@ fn character_support_and_rays_follow_recycled_bodies_over_90_ticks() {
                 Collider3d::Cuboid {
                     half_extents: Vec3::new(5.0, 0.5, 5.0),
                 },
-                Transform3d::from_xyz(0.0, -0.5, 0.0),
+                Transform::from_xyz(0.0, -0.5, 0.0),
             ))
             .id();
         let actor = world
@@ -42,14 +42,14 @@ fn character_support_and_rays_follow_recycled_bodies_over_90_ticks() {
                     ..Default::default()
                 },
                 BALL,
-                Transform3d::from_xyz(0.0, 0.52, 0.0),
+                Transform::from_xyz(0.0, 0.52, 0.0),
             ))
             .id();
         let ball = world
             .spawn((
                 RigidBody3d::Dynamic,
                 BALL,
-                Transform3d::from_xyz(2.0, 3.0, 0.0),
+                Transform::from_xyz(2.0, 3.0, 0.0),
             ))
             .id();
 
@@ -65,7 +65,7 @@ fn character_support_and_rays_follow_recycled_bodies_over_90_ticks() {
             assert_eq!(physics.colliders().count(), bodies.len());
             assert_eq!(ray(physics), Some(if tick == 8 { floor } else { ball }));
             for body in bodies {
-                let transform = world.get::<Transform3d>(body.entity).unwrap();
+                let transform = world.get::<Transform>(body.entity).unwrap();
                 assert!(transform.translation.is_finite() && transform.rotation.is_finite());
                 assert!(transform.scale.is_finite());
                 assert!(body.pose.translation.is_finite() && body.pose.rotation.is_finite());

@@ -513,7 +513,7 @@ impl RollbackWorldRunner {
         let scope = self.entity_scope()?;
         let clock = self.app.capture_fixed_clock()?;
         let time = clock.time();
-        let mut digest = CanonicalDigest::new("nara.net.rollback.v1");
+        let mut digest = CanonicalDigest::new("nara.net.rollback.v2");
         digest.push_u64(time.tick());
         for span in [time.delta(), time.elapsed(), time.timestep()] {
             push_duration(&mut digest, span);

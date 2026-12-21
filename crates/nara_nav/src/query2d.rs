@@ -39,6 +39,12 @@ impl PartialEq for NavPath2d {
 }
 
 impl NavPath2d {
+    pub fn translate_origin(&mut self, delta: Vec2) {
+        for (point, precise) in self.points.iter_mut().zip(&mut self.precise) {
+            *precise += delta.as_dvec2();
+            *point = precise.as_vec2();
+        }
+    }
     pub(crate) fn waypoint(&self, index: usize) -> Option<DVec2> {
         self.precise.get(index).copied()
     }
@@ -88,13 +94,31 @@ pub struct NavPath2dResult {
 }
 
 /// Planar pathfinding over a cooked mesh, with weighted portals and directed links.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LinkDeclaration {
+    spec: OffMeshLink2d,
+    source_endpoints: [DVec2; 2],
+}
+
+impl LinkDeclaration {
+    fn new(spec: OffMeshLink2d, source_endpoints: [DVec2; 2]) -> Self {
+        let [start, end] = source_endpoints.map(DVec2::as_vec2);
+        Self {
+            spec: OffMeshLink2d { start, end, ..spec },
+            source_endpoints,
+        }
+    }
+}
+
 #[derive(Debug, Default, Resource)]
 #[cfg_attr(feature = "rollback", derive(Clone))]
 pub struct NavMesh2dQuery {
+    origin_translation: DVec2,
     mesh: Option<Arc<NavMesh2dAsset>>,
     base: Option<Arc<NavMesh2dAsset>>,
     rings: Vec<Vec<DVec2>>,
-    declarations: BTreeMap<OffMeshLinkId, OffMeshLink2d>,
+    pub(crate) ecs_carves: bool,
+    declarations: BTreeMap<OffMeshLinkId, LinkDeclaration>,
     motions: crate::traversal::Motions<DVec2>,
     links: Arc<BTreeMap<OffMeshLinkId, ResolvedLink2d>>,
     topology: u64,
@@ -112,6 +136,48 @@ pub struct NavMesh2dQuery {
 }
 
 impl NavMesh2dQuery {
+    pub(crate) fn sync_origin(&mut self, translation: DVec2, carves: Option<Vec<Vec<DVec2>>>) {
+        let delta = translation - self.origin_translation;
+        if delta == DVec2::ZERO {
+            if let Some(rings) = carves {
+                self.set_ecs_carves(rings);
+            }
+            return;
+        }
+        self.origin_translation = translation;
+        #[cfg(feature = "rollback")]
+        {
+            self.rollback_digest = Default::default();
+        }
+        if let Some(base) = &mut self.base {
+            Arc::make_mut(base).translate_origin(delta);
+        }
+        if let Some(rings) = carves {
+            self.ecs_carves = true;
+            let uniformly_shifted = self.rings.len() == rings.len()
+                && self.rings.iter().zip(&rings).all(|(before, after)| {
+                    before
+                        .iter()
+                        .map(|point| *point + delta)
+                        .eq(after.iter().copied())
+                });
+            if !uniformly_shifted {
+                self.publish_carves(rings);
+                return;
+            }
+            self.rings = rings;
+        } else {
+            for ring in &mut self.rings {
+                for point in ring {
+                    *point += delta;
+                }
+            }
+        }
+        if let Some(mesh) = &mut self.mesh {
+            Arc::make_mut(mesh).translate_origin(delta);
+        }
+        self.reindex();
+    }
     pub(crate) fn resolve_crossing(
         &self,
         saved: &crate::ActiveOffMeshLink2d,
@@ -207,8 +273,11 @@ impl NavMesh2dQuery {
             link_bound: 1.0,
             ..Self::default()
         };
-        for spec in mesh.resolved_links().iter().map(|link| link.declaration) {
-            nav.declarations.insert(OffMeshLinkId::allocate()?, spec);
+        for link in mesh.resolved_links() {
+            nav.declarations.insert(
+                OffMeshLinkId::allocate()?,
+                LinkDeclaration::new(link.declaration, link.endpoints),
+            );
         }
         nav.base = Some(mesh.clone());
         nav.mesh = Some(mesh);
@@ -284,6 +353,7 @@ impl NavMesh2dQuery {
         };
         let (changed, candidate) = binding.poll(server, assets, Self::new);
         if let Some(mut candidate) = candidate {
+            candidate.sync_origin(self.origin_translation, None);
             candidate.restore_links(self);
             candidate.binding = self.binding.take();
             candidate.filter = std::mem::take(&mut self.filter);

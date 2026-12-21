@@ -25,15 +25,16 @@ pub struct OffMeshLink2d {
     pub tag: u32,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LinkAnchor2d {
     pub(crate) position: DVec2,
     pub(crate) faces: Arc<[u32]>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ResolvedLink2d {
     pub(crate) declaration: OffMeshLink2d,
+    pub(crate) endpoints: [DVec2; 2],
     pub(crate) start: LinkAnchor2d,
     pub(crate) end: LinkAnchor2d,
 }
@@ -87,6 +88,28 @@ impl PartialEq for NavMesh2dAsset {
 }
 
 impl NavMesh2dAsset {
+    pub(crate) fn translate_origin(&mut self, delta: DVec2) {
+        let precise: Vec<_> = (0..self.vertices.len())
+            .map(|index| {
+                self.precise
+                    .as_ref()
+                    .map_or(self.vertices[index].as_dvec2(), |points| points[index])
+                    + delta
+            })
+            .collect();
+        self.vertices = precise.iter().map(|point| point.as_vec2()).collect();
+        self.precise = Some(precise.into());
+        for link in Arc::make_mut(&mut self.links) {
+            link.start.position += delta;
+            link.end.position += delta;
+            link.endpoints = link.endpoints.map(|point| point + delta);
+            let [start, end] = link.endpoints.map(DVec2::as_vec2);
+            link.declaration.start = start;
+            link.declaration.end = end;
+        }
+        self.surfaces = Arc::default();
+    }
+
     /// Validates a planar mesh and normalizes triangle winding to counterclockwise.
     pub fn new(
         mut vertices: Vec<Vec2>,
@@ -181,7 +204,7 @@ impl NavMesh2dAsset {
             .enumerate()
             .map(|(index, link)| {
                 let link = self
-                    .resolve_link(link)
+                    .resolve_link(link, [link.start.as_dvec2(), link.end.as_dvec2()])
                     .map_err(|err| link_error(index, err))?;
                 budget
                     .insert(link.key(), link.incident_faces())
@@ -208,7 +231,8 @@ impl NavMesh2dAsset {
 
     pub(crate) fn resolve_link(
         &self,
-        link: OffMeshLink2d,
+        mut link: OffMeshLink2d,
+        endpoints: [DVec2; 2],
     ) -> Result<ResolvedLink2d, NavQueryError> {
         if !NavAreaMask::ALL.contains(link.area) {
             return Err(NavQueryError::InvalidArea(link.area));
@@ -243,10 +267,14 @@ impl NavMesh2dAsset {
                 faces,
             })
         };
+        let [start, end] = endpoints;
+        link.start = start.as_vec2();
+        link.end = end.as_vec2();
         Ok(ResolvedLink2d {
             declaration: link,
-            start: snap(link.start)?,
-            end: snap(link.end)?,
+            endpoints,
+            start: snap(start)?,
+            end: snap(end)?,
         })
     }
 

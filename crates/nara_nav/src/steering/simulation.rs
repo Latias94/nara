@@ -4,7 +4,7 @@ use glam::{DVec3, Vec3Swizzles};
 use nara_app::FixedTime;
 use nara_core::Vec3;
 use nara_ecs::{DetectChangesMut, Entity, Local, ParamSet, Query, Res, ResMut, Resource, With};
-use nara_scene::{EntityIdentity, EntityOrderKey, WorldOriginRebasePoses3d, spatial::Transform3d};
+use nara_scene::{EntityIdentity, EntityOrderKey, WorldOriginRebasePoses3d, spatial::Transform};
 use rstar::{AABB, RTree};
 
 use crate::{
@@ -30,7 +30,7 @@ type TransformAccess<'w, 's> = ParamSet<
     's,
     (
         PoseQuery<'static, 'static>,
-        Query<'static, 'static, &'static mut Transform3d>,
+        Query<'static, 'static, &'static mut Transform>,
     ),
 >;
 
@@ -71,7 +71,7 @@ pub(crate) struct SteeringScratch {
     crowd: Crowd,
     moving: Vec<AgentFrame>,
     motions: Vec<Motion>,
-    staged: Vec<(Entity, Transform3d)>,
+    staged: Vec<(Entity, Transform)>,
     orca: Vec<OrcaScratch>,
 }
 
@@ -93,8 +93,8 @@ pub(crate) fn update(
     mut nav: ResMut<NavMesh3dQuery>,
     mut tiled: Option<ResMut<TiledNavMesh3d>>,
     mut transforms: TransformAccess<'_, '_>,
-    mut agents: Query<(Entity, &mut NavAgent3d), With<Transform3d>>,
-    obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
+    mut agents: Query<(Entity, &mut NavAgent3d), With<Transform>>,
+    obstacles: Query<(Entity, &NavObstacle3d), With<Transform>>,
     (mut state, mut scratch, mut metrics): (
         ResMut<NavSteeringState3d>,
         Local<SteeringScratch>,
@@ -456,7 +456,10 @@ pub(crate) fn update(
         cache.clear();
         for motion in motions.drain(..) {
             let result = cache.parent(motion.entity, &poses).and_then(|parent| {
-                let (local, _) = poses.get(motion.entity).ok()?;
+                let (local, _, exact) = poses.get(motion.entity).ok()?;
+                if exact.is_some() {
+                    return None;
+                }
                 let local = pose::local_motion(
                     *local?,
                     parent.affine,

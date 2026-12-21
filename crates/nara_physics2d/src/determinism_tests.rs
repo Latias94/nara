@@ -1,6 +1,6 @@
 use nara_app::FixedTime;
 use nara_input::replay::CanonicalDigest;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use crate::{
     App, Collider2d, Physics2dPlugin, PhysicsError2d, PhysicsMaterial2d, PhysicsWorld2d,
@@ -16,7 +16,7 @@ fn simulate(columns: u8, height: u8) -> Vec<[u8; 32]> {
             Collider2d::Box {
                 half_extents: Vec2::new(12.0, 0.5),
             },
-            Transform2d::from_xy(0.0, -0.5),
+            Transform::from_xy(0.0, -0.5),
         ))
         .id();
     let mut bodies = Vec::new();
@@ -31,7 +31,7 @@ fn simulate(columns: u8, height: u8) -> Vec<[u8; 32]> {
                         Collider2d::Box {
                             half_extents: Vec2::splat(0.5),
                         },
-                        Transform2d::from_xy(x, y),
+                        Transform::from_xy(x, y),
                         Velocity2d::default(),
                     ))
                     .id(),
@@ -132,14 +132,14 @@ fn scaled_trajectory(scale: f32) -> Vec<(Vec2, Velocity2d, bool)> {
     };
     world.spawn((
         Collider2d::rect(Vec2::new(20.0, 1.0) * scale),
-        Transform2d::from_xy(0.0, -0.5 * scale),
+        Transform::from_xy(0.0, -0.5 * scale),
         frictionless,
     ));
     let ball = world
         .spawn((
             RigidBody2d::Dynamic,
             Collider2d::circle(0.5 * scale),
-            Transform2d::from_translation(Vec2::new(-1.0, 3.0) * scale),
+            Transform::from_translation((Vec2::new(-1.0, 3.0) * scale).extend(0.0)),
             Velocity2d {
                 linear: Vec2::new(1.25, 1.0) * scale,
                 angular: 0.5,
@@ -152,7 +152,7 @@ fn scaled_trajectory(scale: f32) -> Vec<(Vec2, Velocity2d, bool)> {
             app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
             let world = app.world();
             let physics = world.resource::<PhysicsWorld2d>();
-            let position = world.get::<Transform2d>(ball).unwrap().translation / scale;
+            let position = world.get::<Transform>(ball).unwrap().xy() / scale;
             let mut velocity = *world.get::<Velocity2d>(ball).unwrap();
             velocity.linear /= scale;
             (position, velocity, !physics.contacts_with(ball).is_empty())
@@ -195,7 +195,10 @@ fn motor_excludes_both_self_and_requested_collider() {
     let world = app.world_mut().unwrap();
     let shape = Collider2d::Circle { radius: 0.4 };
     let wall = world
-        .spawn((shape.clone(), Transform2d::from_translation(Vec2::X * 1.5)))
+        .spawn((
+            shape.clone(),
+            Transform::from_translation((Vec2::X * 1.5).extend(0.0)),
+        ))
         .id();
     let actor = world.spawn((shape, CharacterMotor2d::default())).id();
     let dt = std::time::Duration::from_millis(100);
@@ -212,7 +215,7 @@ fn motor_excludes_both_self_and_requested_collider() {
             ..Default::default()
         });
     app.step_fixed(dt).unwrap();
-    assert!((app.world().get::<Transform2d>(actor).unwrap().translation.x - 3.).abs() < 1e-4);
+    assert!((app.world().get::<Transform>(actor).unwrap().translation.x - 3.).abs() < 1e-4);
 }
 
 fn walking_motor() -> crate::CharacterMotor2d {
@@ -231,13 +234,13 @@ fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
         Collider2d::Box {
             half_extents: Vec2::splat(10.0),
         },
-        Transform2d::from_translation(Vec2::NEG_Y * 10.0),
+        Transform::from_translation((Vec2::NEG_Y * 10.0).extend(0.0)),
     ));
     world.spawn((
         Collider2d::Box {
             half_extents: Vec2::splat(0.7),
         },
-        Transform2d::from_translation(Vec2::Y * 2.0),
+        Transform::from_translation((Vec2::Y * 2.0).extend(0.0)),
     ));
     let mut posture = CharacterPosture::new(2.0, 1.0);
     posture.speed = Some(5.0);
@@ -249,7 +252,7 @@ fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
                 half_height: 0.75,
                 radius: 0.25,
             },
-            Transform2d::from_translation(Vec2::Y * 1.02 - Vec2::X * 2.0),
+            Transform::from_translation((Vec2::Y * 1.02 - Vec2::X * 2.0).extend(0.0)),
         ))
         .id();
     let step = std::time::Duration::from_millis(100);
@@ -295,7 +298,7 @@ fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
         assert!(world.get::<CharacterPosture>(actor).unwrap().stand_blocked);
         let state = world.get::<CharacterState2d>(actor).unwrap();
         assert!(state.is_grounded() && !state.hit_ceiling());
-        assert!((world.get::<Transform2d>(actor).unwrap().translation.y - 0.52).abs() < 0.001);
+        assert!((world.get::<Transform>(actor).unwrap().translation.y - 0.52).abs() < 0.001);
     }
     drive(&mut app, 20.0);
     app.step_fixed(step).unwrap();
@@ -309,7 +312,7 @@ fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
             .unwrap()
             .stand_blocked
     );
-    assert!((app.world().get::<Transform2d>(actor).unwrap().translation.y - 1.02).abs() < 0.001);
+    assert!((app.world().get::<Transform>(actor).unwrap().translation.y - 1.02).abs() < 0.001);
 }
 
 #[test]
@@ -338,7 +341,7 @@ fn capped_push_after_crouch_replays_from_checkpoint() {
             .spawn((
                 RigidBody2d::Dynamic,
                 shape.clone(),
-                Transform2d::from_translation(Vec2::X * 1.5),
+                Transform::from_translation((Vec2::X * 1.5).extend(0.0)),
                 Velocity2d::default(),
             ))
             .id();
@@ -365,11 +368,11 @@ fn capped_push_after_crouch_replays_from_checkpoint() {
             walking_motor(),
             CharacterPosture::new(1.0, 0.6),
             shape,
-            Transform2d::default(),
+            Transform::default(),
             state,
         ));
         world.entity_mut(block).insert((
-            Transform2d::from_translation(Vec2::X * 1.5),
+            Transform::from_translation((Vec2::X * 1.5).extend(0.0)),
             Velocity2d::default(),
         ));
         world
@@ -414,7 +417,7 @@ fn standing_ignores_sensors_and_incompatible_layers() {
     let ceiling = Collider2d::Box {
         half_extents: Vec2::splat(0.2),
     };
-    let pose = Transform2d::from_translation(Vec2::Y * 1.1);
+    let pose = Transform::from_translation((Vec2::Y * 1.1).extend(0.0));
     world.spawn((ceiling.clone(), pose, Sensor2d));
     world.spawn((ceiling, pose, CollisionGroups2d::new(2, 2)));
     let actor = world
@@ -437,7 +440,7 @@ fn standing_ignores_sensors_and_incompatible_layers() {
             .stand_blocked
     );
     assert_eq!(
-        app.world().get::<Transform2d>(actor).unwrap().translation.y,
+        app.world().get::<Transform>(actor).unwrap().translation.y,
         0.5
     );
 }
@@ -460,7 +463,7 @@ fn stationary_capsule_and_smooth_large_coordinate_posture_preserve_feet() {
             walking_motor(),
             shape.clone(),
             posture,
-            Transform2d::from_translation(Vec2::Y * 0.25),
+            Transform::from_translation((Vec2::Y * 0.25).extend(0.0)),
         ))
         .id();
     let start = 131_072.0;
@@ -469,7 +472,7 @@ fn stationary_capsule_and_smooth_large_coordinate_posture_preserve_feet() {
             walking_motor(),
             shape,
             posture,
-            Transform2d::from_translation(Vec2::Y * start),
+            Transform::from_translation((Vec2::Y * start).extend(0.0)),
         ))
         .id();
     app.step_fixed(dt).unwrap();
@@ -482,19 +485,19 @@ fn stationary_capsule_and_smooth_large_coordinate_posture_preserve_feet() {
         for _ in 0..85 {
             app.step_fixed(dt).unwrap();
             let world = app.world();
-            assert_eq!(world.get::<Transform2d>(idle).unwrap().translation.y, 0.25);
+            assert_eq!(world.get::<Transform>(idle).unwrap().translation.y, 0.25);
             let Collider2d::CapsuleY { half_height, .. } = world.get::<Collider2d>(actor).unwrap()
             else {
                 unreachable!()
             };
             let expected = (f64::from(start) + f64::from(*half_height) - f64::from(half)) as f32;
             assert_eq!(
-                world.get::<Transform2d>(actor).unwrap().translation.y,
+                world.get::<Transform>(actor).unwrap().translation.y,
                 expected
             );
         }
         assert_eq!(
-            app.world().get::<Transform2d>(actor).unwrap().translation.y,
+            app.world().get::<Transform>(actor).unwrap().translation.y,
             if crouching { start - 0.4 } else { start }
         );
     }
@@ -512,8 +515,8 @@ fn posture_rejects_misaligned_local_y_even_without_height_change() {
             walking_motor(),
             CharacterPosture::new(2.0, 1.0),
             Collider2d::capsule_y(0.75, 0.25),
-            Transform2d {
-                rotation: 0.2,
+            Transform {
+                rotation: nara_core::Quat::from_rotation_z(0.2),
                 ..Default::default()
             },
         ))
@@ -564,7 +567,7 @@ fn platform_carry_alone_pushes_a_dynamic_body() {
         Collider2d::Box {
             half_extents: Vec2::splat(5.0),
         },
-        Transform2d::from_translation(Vec2::NEG_Y * 5.0),
+        Transform::from_translation((Vec2::NEG_Y * 5.0).extend(0.0)),
         Velocity2d {
             linear: Vec2::X * 10.0,
             ..Default::default()
@@ -575,7 +578,7 @@ fn platform_carry_alone_pushes_a_dynamic_body() {
         .spawn((
             RigidBody2d::Dynamic,
             Collider2d::Circle { radius: 0.25 },
-            Transform2d::from_translation(start + Vec2::X),
+            Transform::from_translation((start + Vec2::X).extend(0.0)),
         ))
         .id();
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
@@ -600,13 +603,13 @@ fn slide_then_hit_uses_projected_velocity_and_pushes_once() {
         Collider2d::Box {
             half_extents: Vec2::splat(4.0),
         },
-        Transform2d::from_translation(Vec2::X * 5.0),
+        Transform::from_translation((Vec2::X * 5.0).extend(0.0)),
     ));
     let block = world
         .spawn((
             RigidBody2d::Dynamic,
             Collider2d::Circle { radius: 0.25 },
-            Transform2d::from_translation(Vec2::X * 0.45 + Vec2::Y * 1.7),
+            Transform::from_translation((Vec2::X * 0.45 + Vec2::Y * 1.7).extend(0.0)),
         ))
         .id();
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
@@ -636,7 +639,7 @@ fn spinning_obstacle_push_uses_local_witness_across_checkpoint() {
             Collider2d::Box {
                 half_extents: Vec2::splat(0.5),
             },
-            Transform2d::from_translation(Vec2::X),
+            Transform::from_translation((Vec2::X).extend(0.0)),
         ))
         .id();
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
@@ -682,7 +685,7 @@ fn standing_through_one_way_respects_facing_and_pass_requests() {
                     normal,
                     ..Default::default()
                 },
-                Transform2d::from_xy(0.0, 1.15),
+                Transform::from_xy(0.0, 1.15),
             ))
             .id();
         let mut posture = CharacterPosture::new(2.0, 1.0);
@@ -711,7 +714,7 @@ fn standing_through_one_way_respects_facing_and_pass_requests() {
             "{normal:?} {timed} {named}"
         );
         assert_eq!(
-            world.get::<Transform2d>(actor).unwrap().translation.y,
+            world.get::<Transform>(actor).unwrap().translation.y,
             if blocked { 0.0 } else { 0.5 }
         );
     }

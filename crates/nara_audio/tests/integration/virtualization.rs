@@ -2,7 +2,7 @@ use super::mock_audio::add_tone;
 use nara_app::{App, FixedBytes};
 use nara_audio::prelude::*;
 use nara_ecs::{Entity, bevy_ecs::system::RunSystemOnce};
-use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 use std::time::Duration;
 
 const STEP: Duration = Duration::from_millis(10);
@@ -18,7 +18,7 @@ fn digest(app: &App, emitters: &[Entity]) -> Vec<u8> {
 fn harbor_500_spatial_loops_keep_phase_and_replay_every_allocation() {
     for limit in [32, 64] {
         let mut app = App::new();
-        app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+        app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
             .unwrap();
         let world = app.world_mut().unwrap();
         world.insert_resource(AudioVoiceBudget {
@@ -26,7 +26,7 @@ fn harbor_500_spatial_loops_keep_phase_and_replay_every_allocation() {
             audibility_threshold: 0.001,
         });
         let clip = add_tone(world, 173);
-        let listener = world.spawn((AudioListener3d, Transform3d::IDENTITY)).id();
+        let listener = world.spawn((AudioListener3d, Transform::IDENTITY)).id();
         let emitters: Vec<_> = (0..500)
             .map(|i| {
                 world
@@ -37,7 +37,7 @@ fn harbor_500_spatial_loops_keep_phase_and_replay_every_allocation() {
                             max_distance: 180.0,
                             doppler_factor: 0.0,
                         },
-                        Transform3d::from_xyz(i as f32 * 1000.0 / 499.0, 0.0, 0.0),
+                        Transform::from_xyz(i as f32 * 1000.0 / 499.0, 0.0, 0.0),
                     ))
                     .id()
             })
@@ -65,7 +65,7 @@ fn harbor_500_spatial_loops_keep_phase_and_replay_every_allocation() {
                     let x = tick.min(120 - tick) as f32 * (1000.0 / 60.0);
                     app.world_mut()
                         .unwrap()
-                        .get_mut::<Transform3d>(listener)
+                        .get_mut::<Transform>(listener)
                         .unwrap()
                         .translation
                         .x = x;
@@ -384,7 +384,7 @@ fn loop_player(world: &mut nara_ecs::World) -> AudioPlayer {
 fn mixed_competitors_and_mixer_overrides_do_not_change_fixed_replay() {
     for case in 0..3 {
         let mut app = App::new();
-        app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+        app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
             .unwrap();
         let world = app.world_mut().unwrap();
         let player = loop_player(world);
@@ -392,10 +392,10 @@ fn mixed_competitors_and_mixer_overrides_do_not_change_fixed_replay() {
             .spawn((
                 player.clone(),
                 SpatialAudio3d::default(),
-                Transform3d::from_xyz(2., 0., 0.),
+                Transform::from_xyz(2., 0., 0.),
             ))
             .id();
-        let listener = world.spawn((AudioListener3d, Transform3d::IDENTITY)).id();
+        let listener = world.spawn((AudioListener3d, Transform::IDENTITY)).id();
         world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 1;
         match case {
             0 => {
@@ -445,7 +445,7 @@ fn mixed_competitors_and_mixer_overrides_do_not_change_fixed_replay() {
         );
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(listener)
+            .get_mut::<Transform>(listener)
             .unwrap()
             .translation
             .x = 9.;
@@ -463,7 +463,7 @@ fn mixed_competitors_and_mixer_overrides_do_not_change_fixed_replay() {
         assert_eq!(base, digest(&app, &[e]));
         assert_eq!(
             app.world()
-                .get::<Transform3d>(listener)
+                .get::<Transform>(listener)
                 .unwrap()
                 .translation
                 .x,
@@ -522,7 +522,7 @@ fn authored_ids_order_listeners_and_competing_voices_across_spawn_orders() {
     let identity = |n: u32| EntityIdentity(format!("{n:032x}").parse().unwrap());
     for order in [[1, 2], [2, 1]] {
         let mut app = App::new();
-        app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+        app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
             .unwrap();
         let world = app.world_mut().unwrap();
         let player = loop_player(world);
@@ -531,14 +531,14 @@ fn authored_ids_order_listeners_and_competing_voices_across_spawn_orders() {
             world.spawn((
                 identity(id),
                 AudioListener3d,
-                Transform3d::from_xyz(if id == 1 { 0. } else { 1000. }, 0., 0.),
+                Transform::from_xyz(if id == 1 { 0. } else { 1000. }, 0., 0.),
             ));
             world
                 .spawn((
                     identity(id + 2),
                     player.clone(),
                     SpatialAudio3d::default(),
-                    Transform3d::IDENTITY,
+                    Transform::IDENTITY,
                 ))
                 .id()
         });

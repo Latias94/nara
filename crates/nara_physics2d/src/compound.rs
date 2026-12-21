@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use nara_core::Vec2;
 use nara_ecs::Component;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 use rapier2d::{math::Pose, prelude::SharedShape};
 
 use crate::{
@@ -40,7 +40,7 @@ impl From<CompoundBox2d> for CompoundPart2d {
 /// Parts follow the entity's translation and rotation using the same rules as [`Collider2d`].
 /// A compound made entirely of lines requires a static or kinematic body.
 #[derive(Component, Clone, Debug)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[component(summary_tick)]
 pub struct CompoundCollider2d {
     boxes: Arc<[CompoundBox2d]>,

@@ -13,7 +13,7 @@ use nara_ecs::{
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
     components::MeshCollider3d,
-    spatial::{ChildOf, Children, GlobalTransform3d, Transform3d},
+    spatial::{ChildOf, Children, GlobalTransform, Transform},
 };
 
 use crate::{
@@ -163,8 +163,8 @@ pub(crate) struct BodyEdits<'w, 's> {
     compound: Edits<'w, 's, CompoundCollider3d>,
     offset: Edits<'w, 's, ColliderOffset3d>,
     mesh_collider: Edits<'w, 's, MeshCollider3d>,
-    transform: Edits<'w, 's, Transform3d, TransformFilter>,
-    global: Edits<'w, 's, GlobalTransform3d>,
+    transform: Edits<'w, 's, Transform, TransformFilter>,
+    global: Edits<'w, 's, GlobalTransform>,
     velocity: Edits<'w, 's, Velocity3d>,
     sleeping: Edits<'w, 's, Sleeping3d>,
     mass: Edits<'w, 's, MassProperties3d>,

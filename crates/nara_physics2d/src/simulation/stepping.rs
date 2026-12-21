@@ -1,5 +1,5 @@
 use super::*;
-use nara_ecs::DetectChanges;
+use nara_ecs::{DetectChanges, DetectChangesMut};
 
 type DisabledBodies<'w, 's> = Query<
     'w,
@@ -192,7 +192,7 @@ pub(crate) fn step_physics(
 pub(crate) fn write_back_dynamic_state(
     time: Res<FixedTime>,
     mut physics: ResMut<PhysicsWorld2d>,
-    mut state: Query<(&mut Transform2d, Option<&mut Velocity2d>), With<RigidBody2d>>,
+    mut state: Query<(&mut Transform, Option<&mut Velocity2d>), With<RigidBody2d>>,
 ) {
     let PhysicsWorld2d {
         native,
@@ -244,12 +244,20 @@ pub(crate) fn write_back_dynamic_state(
             {
                 written += 1;
             }
-            let local = PhysicsPose2d::from_transform(&transform);
             let pose = if body.body_type() != RigidBodyType::KinematicPositionBased {
                 let pose = PhysicsPose2d::from_native(body.position());
-                if local != pose {
-                    pose.write_transform(&mut transform);
+                if pose != entry.pose.current || !same_planar_pose(&transform, &entry.accepted) {
+                    let mut snapshot = *transform;
+                    pose.write_transform(&mut snapshot);
+                    if transform.set_if_neq(snapshot) {
+                        entry.written = Some(TransformWrite {
+                            snapshot,
+                            tick: transform.last_changed(),
+                        });
+                    }
                 }
+                entry.accepted = *transform;
+                entry.local_target = pose;
                 if body.is_dynamic()
                     && let Some(mut velocity) = velocity
                 {
@@ -260,7 +268,7 @@ pub(crate) fn write_back_dynamic_state(
                 }
                 pose
             } else {
-                local
+                entry.local_target
             };
             if entry.pose.commit(pose, time.tick()) {
                 moving_bodies.push(entity);
@@ -301,14 +309,14 @@ mod tests {
             (
                 RigidBody2d::Static,
                 ball.clone(),
-                Transform2d::from_xy(index as f32 * 4.0, 0.0),
+                Transform::from_xy(index as f32 * 4.0, 0.0),
             )
         }));
         let sleeper = world
             .spawn((
                 RigidBody2d::Dynamic,
                 ball,
-                Transform2d::from_xy(0.0, 8.0),
+                Transform::from_xy(0.0, 8.0),
                 Velocity2d::default(),
             ))
             .id();

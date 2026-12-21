@@ -3,7 +3,7 @@ use nara_core::Vec2;
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res, World};
 use nara_input::{FixedActionState, InputPlugin};
 use nara_physics2d::prelude::*;
-use nara_scene_data::spatial::Transform2d;
+use nara_scene_data::spatial::Transform;
 
 use super::*;
 
@@ -38,19 +38,19 @@ fn runner(extra_entities: bool) -> (RollbackWorldRunner, [Entity; 4]) {
     let floor = world
         .spawn((
             identity(1),
-            Transform2d::from_xy(0.0, -0.25),
+            Transform::from_xy(0.0, -0.25),
             Collider2d::rect(Vec2::new(20.0, 0.5)),
         ))
         .id();
     if extra_entities {
         for index in 0..13 {
-            world.spawn((LocalCamera, Transform2d::from_xy(index as f32, 30.0)));
+            world.spawn((LocalCamera, Transform::from_xy(index as f32, 30.0)));
         }
     }
     let wall = world
         .spawn((
             identity(2),
-            Transform2d::from_xy(2.0, 1.0),
+            Transform::from_xy(2.0, 1.0),
             Collider2d::rect(Vec2::new(0.5, 5.0)),
         ))
         .id();
@@ -59,7 +59,7 @@ fn runner(extra_entities: bool) -> (RollbackWorldRunner, [Entity; 4]) {
             .spawn((
                 identity(id),
                 Player(seat),
-                Transform2d::from_xy(x, 0.39),
+                Transform::from_xy(x, 0.39),
                 Collider2d::circle(0.4),
                 RigidBody2d::Dynamic,
                 Velocity2d::default(),
@@ -72,7 +72,7 @@ fn runner(extra_entities: bool) -> (RollbackWorldRunner, [Entity; 4]) {
     let remote = player(world, 4, REMOTE, -0.55);
     world.spawn((
         identity(5),
-        Transform2d::from_xy(-5.0, 1.0),
+        Transform::from_xy(-5.0, 1.0),
         Collider2d::circle(0.25),
         CharacterMotor2d {
             velocity: Vec2::new(0.2, 0.0),
@@ -160,7 +160,7 @@ fn checkpoint_replays_a_one_way_passage_and_restores_initial_solver_scale() {
     let platform = world
         .spawn((
             identity(1),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Collider2d::rect(Vec2::new(4.0, 0.2)),
             OneWayCollider2d::default(),
         ))
@@ -168,7 +168,7 @@ fn checkpoint_replays_a_one_way_passage_and_restores_initial_solver_scale() {
     let actor = world
         .spawn((
             identity(2),
-            Transform2d::from_xy(0.0, 0.49),
+            Transform::from_xy(0.0, 0.49),
             RigidBody2d::Dynamic,
             Collider2d::circle(0.4),
             OneWayPassThrough2d::default(),
@@ -288,7 +288,7 @@ fn equidistant_rays_and_sweeps_use_the_same_identity_in_both_2d_spawn_orders() {
             let actor = world
                 .spawn((
                     identity(id),
-                    Transform2d::from_xy(2.0, 0.0),
+                    Transform::from_xy(2.0, 0.0),
                     Collider2d::rect(Vec2::ONE),
                 ))
                 .id();
@@ -342,7 +342,7 @@ fn replacing_a_polyline_during_passage_replays_after_checkpoint_restore() {
     let body = world
         .spawn((
             identity(2),
-            Transform2d::from_xy(4.5, -0.2),
+            Transform::from_xy(4.5, -0.2),
             Collider2d::circle(0.25),
             RigidBody2d::Dynamic,
             Velocity2d {
@@ -367,7 +367,7 @@ fn replacing_a_polyline_during_passage_replays_after_checkpoint_restore() {
         assert_eq!(physics.body_error(platform), None);
         assert_eq!(physics.body_error(body), None);
         assert!(physics.contacts_with(body).is_empty());
-        let y = world.get::<Transform2d>(body).unwrap().translation.y;
+        let y = world.get::<Transform>(body).unwrap().translation.y;
         assert!((y - (-0.2 + 2.0 * STEP.as_secs_f32())).abs() < 1e-5, "{y}");
         runner.canonical_digest().unwrap()
     };

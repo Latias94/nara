@@ -4,7 +4,7 @@ use nara_app::{
 };
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoader, AssetServer, RuntimeAssetSource};
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, SystemSet, resource_exists};
-use nara_scene::{WorldOriginRebaseSet, spatial::SpatialSet};
+use nara_scene::spatial::{SpatialFixedSet, SpatialSet};
 
 use crate::{
     AudioClipLoader, AudioClockMode, AudioMixLoader, AudioMixer, AudioOcclusion, AudioOcclusion3d,
@@ -20,7 +20,7 @@ const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(AUDIO_PLUGIN_ID, PluginCategory::Runtime)
         .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
 
-/// Gameplay audio player updates in fixed-step finalization, after [`SpatialSet::AfterFixed`].
+/// Gameplay audio player updates in fixed-step finalization, after [`SpatialSet::PostRebaseRefresh`].
 /// Realtime audio player updates in [`CoreStage::Last`] use the latest propagated poses.
 /// Order obstruction producers before this set in the relevant schedule.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
@@ -37,7 +37,7 @@ pub struct AudioSpatialSet;
 /// `AssetPlugin` first to load these assets synchronously during app setup.
 /// With the `scene-runtime` feature, install `ScenePlugin` first to load scenes containing
 /// authored clip sources during app setup.
-/// `SpatialPlugin` and `Spatial3dPlugin` propagate poses for parented 2D and 3D audio.
+/// `SpatialPlugin` propagates poses for parented 2D and 3D audio.
 /// Reverb zones use named sends configured on
 /// the mixer. [`crate::AudioDopplerSettings`] controls Doppler, and [`AudioOcclusion3d`] applies
 /// the obstruction supplied by gameplay to individual spatial voices.
@@ -106,9 +106,11 @@ impl Plugin for AudioPlugin {
             CoreStage::FixedUpdate,
             (
                 hydrate_audio_sources
+                    .in_set(SpatialFixedSet::HydrateAudioSources)
                     .run_if(resource_exists::<RuntimeAssetSource>)
                     .run_if(nara_ecs::not(resource_exists::<nara_app::FixedSimulation>)),
                 advance_gameplay_clock
+                    .in_set(SpatialFixedSet::GameplayClock)
                     .run_if(nara_ecs::not(resource_exists::<nara_app::FixedSimulation>)),
                 (
                     update_gameplay_players,
@@ -119,11 +121,12 @@ impl Plugin for AudioPlugin {
                         .run_if(nara_ecs::not(resource_exists::<nara_app::FixedSimulation>)),
                 )
                     .chain_ignore_deferred()
-                    .in_set(AudioSpatialSet),
+                    .in_set(AudioSpatialSet)
+                    .in_set(SpatialFixedSet::AudioSpatial)
+                    .after(SpatialFixedSet::GameplayOcclusion),
             )
                 .chain()
-                .after(SpatialSet::AfterFixed)
-                .after(WorldOriginRebaseSet)
+                .after(SpatialSet::PostRebaseRefresh)
                 .in_set(FixedUpdateSet::Finalize),
         )?;
         app.add_systems(

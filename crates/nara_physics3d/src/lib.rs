@@ -36,9 +36,9 @@ use nara_ecs::{
 };
 use nara_physics::{PhysicsStep, install_physics_schedule};
 use nara_reflect::Schema;
-use nara_scene::{
-    SpatialSet, WorldOriginRebase, WorldOriginRebaseSet,
-    spatial::{SpatialPropagation3d, propagate_spatial_3d, register_spatial_3d},
+use nara_scene::spatial::{
+    OriginRebaseHandlerSet, SpatialFixedSet, SpatialPropagation, SpatialRestoreSet, SpatialSet,
+    WorldOriginRebase, propagate_spatial, register_spatial,
 };
 use rapier3d::math::{Pose, Rotation, Vector};
 use thiserror::Error;
@@ -132,7 +132,7 @@ pub enum Physics3dSet {
 /// Installs [`PhysicsWorld3d`] and [`CollisionEvent3d`] messages for fixed simulation.
 ///
 /// Author kinematic targets and dynamic inputs before [`Physics3dSet::Step`]. Read physics
-/// results after it. Install the scene's 3D spatial plugin for propagation in frame schedules.
+/// results after it. Install the scene's spatial plugin for propagation in frame schedules.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Physics3dPlugin;
 
@@ -148,18 +148,24 @@ impl Plugin for Physics3dPlugin {
             .init_resource::<ModelColliderProvider>()?
             .add_systems(
                 WorldOriginRebase,
-                simulation::rebase_physics.in_set(WorldOriginRebaseSet),
+                simulation::rebase_physics.in_set(OriginRebaseHandlerSet::Physics3d),
             )?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
-                    Physics3dSet::RestoreTransforms.before(FixedUpdateSet::Prepare),
+                    Physics3dSet::RestoreTransforms
+                        .in_set(SpatialFixedSet::RestorePhysics3d)
+                        .after(SpatialFixedSet::RestorePhysics2d)
+                        .before(FixedUpdateSet::Prepare),
                     Physics3dSet::Step.in_set(FixedUpdateSet::Simulate),
                     Physics3dSet::DriveCharacters
                         .in_set(Physics3dSet::Step)
-                        .in_set(FixedSimSet::CharacterMotor),
+                        .in_set(FixedSimSet::CharacterMotor)
+                        .in_set(SpatialFixedSet::DriveCharacters3d)
+                        .after(SpatialFixedSet::DriveCharacters2d),
                     Physics3dSet::SimulateBodies
                         .in_set(Physics3dSet::Step)
+                        .in_set(SpatialFixedSet::Physics3d)
                         .in_set(PhysicsStep::ThreeD),
                 ),
             )?
@@ -169,7 +175,10 @@ impl Plugin for Physics3dPlugin {
             )?
             .add_systems(
                 CoreStage::PostUpdate,
-                simulation::interpolate_physics_transforms.before(SpatialSet::PostUpdate),
+                simulation::interpolate_physics_transforms
+                    .in_set(SpatialSet::Restore)
+                    .in_set(SpatialRestoreSet::Interpolate3d)
+                    .after(SpatialRestoreSet::Interpolate2d),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
@@ -218,7 +227,7 @@ impl Plugin for Physics3dPlugin {
             authored::hydrate_model_mesh_colliders.after(nara_asset::AssetLoadSet::Publish),
         )?;
         let world = app.world_mut()?;
-        register_spatial_3d(world);
+        register_spatial(world);
         simulation::register_structural_edits(world);
         authored::register_asset_loaders(app)?;
         #[cfg(feature = "scene-runtime")]
@@ -304,8 +313,8 @@ fn setup_error(error: impl std::fmt::Display) -> PluginError {
     }
 }
 
-fn propagate_physics_spatial(spatial: SpatialPropagation3d) {
-    propagate_spatial_3d(spatial);
+fn propagate_physics_spatial(spatial: SpatialPropagation) {
+    propagate_spatial(spatial);
 }
 
 /// Associates a separate body entity with the character or rig that owns it.
@@ -313,7 +322,7 @@ fn propagate_physics_spatial(spatial: SpatialPropagation3d) {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysicsBodyOwner3d(pub Entity);
 
-/// Use the authored [`nara_scene::spatial::Transform3d`] as an immediate pose once, before the next physics step.
+/// Use the authored [`nara_scene::spatial::Transform`] as an immediate pose once, before the next physics step.
 ///
 /// Insert alongside a transform edit. Physics removes the marker when it accepts the pose.
 /// A teleported dynamic body keeps its velocities and can move again during that step.

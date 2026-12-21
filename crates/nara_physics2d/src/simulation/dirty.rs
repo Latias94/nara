@@ -3,7 +3,7 @@ use crate::{
     Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d, GravityScale2d, LockedAxes2d,
 };
 use bevy_ecs::{
-    change_detection::{ContiguousRef, DetectChanges, Ref},
+    change_detection::{ContiguousRef, DetectChanges, Ref, Tick},
     entity_disabling::DefaultQueryFilters,
     lifecycle::{AddEvent, RemoveEvent},
     observer::{Observer, On},
@@ -23,26 +23,38 @@ struct FilteredEdits<'w, 's, T: Component, F: ArchetypeFilter + 'static> {
 
 impl<T: Component, F: ArchetypeFilter + 'static> FilteredEdits<'_, '_, T, F> {
     fn collect(&mut self, dirty: &mut EntityHashSet, ticks: &SystemChangeTick) -> bool {
+        self.collect_matching(dirty, ticks, |_, _, _| true)
+    }
+
+    fn collect_matching(
+        &mut self,
+        dirty: &mut EntityHashSet,
+        ticks: &SystemChangeTick,
+        mut relevant: impl FnMut(Entity, &T, Tick) -> bool,
+    ) -> bool {
         if let Ok(tables) = self.changed.contiguous_iter() {
             for (entities, values) in tables {
-                let (_, changes) = ContiguousRef::split(values);
+                let (values, changes) = ContiguousRef::split(values);
                 if changes.summary_tick_is_changed() == Some(false) {
                     continue;
                 }
-                dirty.extend(entities.iter().zip(changes.changed()).filter_map(
-                    |(&entity, &changed)| {
-                        changed
-                            .is_newer_than(ticks.last_run(), ticks.this_run())
+                dirty.extend(
+                    entities
+                        .iter()
+                        .zip(values)
+                        .zip(changes.changed())
+                        .filter_map(|((&entity, value), &changed)| {
+                            (changed.is_newer_than(ticks.last_run(), ticks.this_run())
+                                && relevant(entity, value, changed))
                             .then_some(entity)
-                    },
-                ));
+                        }),
+                );
             }
         } else {
-            dirty.extend(
-                self.changed
-                    .iter()
-                    .filter_map(|(entity, value)| value.is_changed().then_some(entity)),
-            );
+            dirty.extend(self.changed.iter().filter_map(|(entity, value)| {
+                (value.is_changed() && relevant(entity, &value, value.last_changed()))
+                    .then_some(entity)
+            }));
         }
         let missed = self
             .removed
@@ -98,6 +110,8 @@ pub(crate) struct BodyEdits<'w, 's> {
     ticks: SystemChangeTick,
     point_forces: Query<'w, 's, Entity, (BodyFilter, With<ExternalForceAtPoint2d>)>,
     rigid_body: Edits<'w, 's, RigidBody2d>,
+    body_3d: Edits<'w, 's, RigidBody3d>,
+    motor: Edits<'w, 's, CharacterMotor2d>,
     entity_identity: Edits<'w, 's, EntityIdentity>,
     tilemap_collider_order: Edits<'w, 's, crate::tilemap::TilemapColliderOrder>,
     collider: Edits<'w, 's, Collider2d>,
@@ -111,9 +125,9 @@ pub(crate) struct BodyEdits<'w, 's> {
     child_of: Edits<'w, 's, ChildOf>,
     sensor: Edits<'w, 's, Sensor2d>,
     teleport: Edits<'w, 's, Teleport2d>,
-    transform: Edits<'w, 's, Transform2d>,
+    transform: Edits<'w, 's, Transform>,
     // The propagated global covers edits on ancestors, including transformless relays.
-    global_transform: Edits<'w, 's, GlobalTransform2d>,
+    global_transform: FilteredEdits<'w, 's, GlobalTransform, (BodyFilter, With<ChildOf>)>,
     velocity: Edits<'w, 's, Velocity2d>,
     external_force: Edits<'w, 's, ExternalForce2d>,
     external_impulse: Edits<'w, 's, ExternalImpulse2d>,
@@ -136,6 +150,8 @@ impl BodyEdits<'_, '_> {
         let missed = [
             self.policy.collect(dirty, &self.ticks),
             self.rigid_body.collect(dirty, &self.ticks),
+            self.body_3d.collect(dirty, &self.ticks),
+            self.motor.collect(dirty, &self.ticks),
             self.entity_identity.collect(dirty, &self.ticks),
             self.tilemap_collider_order.collect(dirty, &self.ticks),
             self.collider.collect(dirty, &self.ticks),
@@ -149,7 +165,16 @@ impl BodyEdits<'_, '_> {
             self.child_of.collect(dirty, &self.ticks),
             self.sensor.collect(dirty, &self.ticks),
             self.teleport.collect(dirty, &self.ticks),
-            self.transform.collect(dirty, &self.ticks),
+            self.transform
+                .collect_matching(dirty, &self.ticks, |entity, local, tick| {
+                    let Some(entry) = physics.bodies.get(&entity) else {
+                        return true;
+                    };
+                    !entry
+                        .written
+                        .is_some_and(|write| write.tick == tick && write.snapshot == *local)
+                        || !same_planar_pose(local, &entry.accepted)
+                }),
             self.global_transform.collect(dirty, &self.ticks),
             self.velocity.collect(dirty, &self.ticks),
             self.external_force.collect(dirty, &self.ticks),
@@ -196,7 +221,7 @@ fn static_bodies_sync_only_on_edits_and_reconcile_after_restore() {
     let mut app = nara_app::App::new();
     app.add_plugin(crate::Physics2dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    let parent = world.spawn(Transform2d::default()).id();
+    let parent = world.spawn(Transform::default()).id();
     let child = world.spawn((Collider2d::circle(1.0), ChildOf(parent))).id();
     for _ in 0..128 {
         world.spawn(Collider2d::circle(1.0));
@@ -209,9 +234,9 @@ fn static_bodies_sync_only_on_edits_and_reconcile_after_restore() {
     assert_eq!(step(&mut app), 0);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(parent)
+        .get_mut::<Transform>(parent)
         .unwrap()
-        .translation = Vec2::X;
+        .set_xy(Vec2::X);
     assert_eq!(step(&mut app), 1);
     let physics = app.world().resource::<PhysicsWorld2d>();
     assert_eq!(physics.body_pose(child).unwrap().translation, Vec2::X);

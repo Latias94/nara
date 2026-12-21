@@ -24,7 +24,7 @@ use nara_net::{
     rollback::{RollbackConfig, RollbackLocal, RollbackSession, RollbackWorldRunner},
 };
 use nara_physics2d::prelude::Physics2dPlugin;
-use nara_scene_data::spatial::Transform2d;
+use nara_scene_data::spatial::Transform;
 
 const SEAT: InputSeatId = InputSeatId::PRIMARY;
 const TICKS: u64 = 115;
@@ -108,15 +108,15 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
         world.spawn((
             LocalCamera,
             RollbackLocal,
-            Transform2d::from_xy(index as f32, 40.),
+            Transform::from_xy(index as f32, 40.),
         ));
     }
     let camera = world
-        .spawn((LocalCamera, RollbackLocal, Transform2d::from_xy(0., 40.)))
+        .spawn((LocalCamera, RollbackLocal, Transform::from_xy(0., 40.)))
         .id();
     let actor = world
         .spawn((
-            Transform2d::from_translation(START),
+            Transform::from_translation(START.extend(0.0)),
             NavAgent2d::autonomous(GOAL)
                 .with_speed(3.)
                 .with_acceleration(7.)
@@ -126,7 +126,7 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
         .id();
     let obstacle = world
         .spawn((
-            Transform2d::from_xy(2., 2.06),
+            Transform::from_xy(2., 2.06),
             NavObstacle2d::default().with_radius(0.29),
         ))
         .id();
@@ -152,11 +152,7 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
             } else {
                 3.65
             };
-            world
-                .get_mut::<Transform2d>(obstacle)
-                .unwrap()
-                .translation
-                .y = y;
+            world.get_mut::<Transform>(obstacle).unwrap().translation.y = y;
         })
         .in_set(FixedSimSet::GameplayIntent),
     )
@@ -172,9 +168,9 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
                 world.resource::<FixedTime>().tick(),
                 Gameplay {
                     position: world
-                        .get::<Transform2d>(actor)
+                        .get::<Transform>(actor)
                         .unwrap()
-                        .translation
+                        .xy()
                         .to_array()
                         .map(f32::to_bits),
                     velocity: agent.velocity().to_array().map(f32::to_bits),
@@ -189,7 +185,7 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
 
     let mut runner = RollbackWorldRunner::new(app).unwrap();
     // An explicit broad registration must still honor the local marker.
-    runner.register_component::<Transform2d>().unwrap();
+    runner.register_component::<Transform>().unwrap();
     let config = RollbackConfig {
         fixed_dt: Duration::from_millis(100),
         max_rollback_ticks: 12,
@@ -218,11 +214,11 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
         }
         session.advance().unwrap();
         let camera_x = (delay * 1000 + tick) as f32;
-        let camera_pose = Transform2d::from_xy(camera_x, 40.);
+        let camera_pose = Transform::from_xy(camera_x, 40.);
         let world = session.app_mut().world_mut().unwrap();
         world.entity_mut(camera).insert(camera_pose);
         let added = world
-            .spawn((LocalCamera, RollbackLocal, Transform2d::from_xy(24., 40.)))
+            .spawn((LocalCamera, RollbackLocal, Transform::from_xy(24., 40.)))
             .id();
         if tick > delay {
             let at = tick - delay;
@@ -237,10 +233,10 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
             collect(&session, at);
         }
         let world = session.app_mut().world_mut().unwrap();
-        assert_eq!(world.get::<Transform2d>(camera), Some(&camera_pose));
+        assert_eq!(world.get::<Transform>(camera), Some(&camera_pose));
         assert_eq!(
-            world.get::<Transform2d>(added),
-            Some(&Transform2d::from_xy(24., 40.))
+            world.get::<Transform>(added),
+            Some(&Transform::from_xy(24., 40.))
         );
         assert!(world.despawn(added));
     }
@@ -257,7 +253,7 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
         session
             .app()
             .world()
-            .get::<Transform2d>(camera)
+            .get::<Transform>(camera)
             .unwrap()
             .translation
             .x,

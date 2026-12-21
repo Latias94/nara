@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use nara_app::{App, FixedTime};
 use nara_ecs::DetectChanges;
-use nara_scene::spatial::{ChildOf, Transform3d};
+use nara_scene::spatial::{ChildOf, Transform};
 
 use super::*;
 use crate::{
@@ -37,7 +37,7 @@ fn prepared_shapes_match_sphere_queries_and_reuse_overlap_storage() {
     let target = app
         .world_mut()
         .unwrap()
-        .spawn((BALL, Transform3d::from_xyz(4.0, 0.0, 0.0)))
+        .spawn((BALL, Transform::from_xyz(4.0, 0.0, 0.0)))
         .id();
     tick(&mut app);
     let physics = physics(&app);
@@ -101,7 +101,7 @@ fn area_exit_restores_native_parameters_without_dirty_body_sync() {
         .spawn((
             BALL,
             RigidBody3d::Dynamic,
-            Transform3d::default(),
+            Transform::default(),
             Velocity3d::default(),
             GravityScale3d(1.75),
             Damping3d {
@@ -135,7 +135,7 @@ fn two_thousand_settled_bodies_do_no_sync_or_writeback_work() {
         (
             RigidBody3d::Static,
             BALL,
-            Transform3d::from_translation(Vec3::X * (index * 4) as f32),
+            Transform::from_translation(Vec3::X * (index * 4) as f32),
         )
     }));
     let dynamic: Vec<_> = world
@@ -143,13 +143,13 @@ fn two_thousand_settled_bodies_do_no_sync_or_writeback_work() {
             (
                 RigidBody3d::Dynamic,
                 BALL,
-                Transform3d::from_translation(Vec3::X * (index * 4 + 2) as f32),
+                Transform::from_translation(Vec3::X * (index * 4 + 2) as f32),
                 Velocity3d::default(),
             )
         }))
         .collect();
     let unrelated: Vec<_> = world
-        .spawn_batch((0..2_000).map(|_| Transform3d::default()))
+        .spawn_batch((0..2_000).map(|_| Transform::default()))
         .collect();
     tick(&mut app);
     assert_eq!(physics(&app).bodies_synced_last_tick, 2_000);
@@ -164,7 +164,7 @@ fn two_thousand_settled_bodies_do_no_sync_or_writeback_work() {
     for entity in unrelated {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(entity)
+            .get_mut::<Transform>(entity)
             .unwrap()
             .translation = Vec3::X;
     }
@@ -221,11 +221,11 @@ fn custom_disabling_retires_and_restores_the_same_ecs_body() {
 fn descendant_poses_follow_moving_reparented_and_detached_branches() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let parent = world.spawn(Transform3d::default()).id();
+    let parent = world.spawn(Transform::default()).id();
     let other = world
         .spawn((
             RigidBody3d::Static,
-            Transform3d::from_translation(Vec3::Y * 3.0),
+            Transform::from_translation(Vec3::Y * 3.0),
         ))
         .id();
     let branch = world.spawn(ChildOf(parent)).id();
@@ -234,14 +234,14 @@ fn descendant_poses_follow_moving_reparented_and_detached_branches() {
             BALL,
             RigidBody3d::KinematicPosition,
             ChildOf(branch),
-            Transform3d::from_translation(Vec3::Z),
+            Transform::from_translation(Vec3::Z),
         ))
         .id();
     tick(&mut app);
     assert_eq!(physics(&app).body_pose(child).unwrap().translation, Vec3::Z);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(parent)
+        .get_mut::<Transform>(parent)
         .unwrap()
         .translation = Vec3::X;
     tick(&mut app);
@@ -261,7 +261,7 @@ fn descendant_poses_follow_moving_reparented_and_detached_branches() {
     );
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(other)
+        .get_mut::<Transform>(other)
         .unwrap()
         .translation = Vec3::Y * 4.0;
     tick(&mut app);
@@ -360,7 +360,7 @@ fn falling_asleep_publishes_the_last_pose_and_velocity_once() {
         Velocity3d::default()
     );
     assert!(physics(&app).bodies[&entity].velocity_written.is_some());
-    let transform = app.world().entity(entity).get_ref::<Transform3d>().unwrap();
+    let transform = app.world().entity(entity).get_ref::<Transform>().unwrap();
     assert_eq!(
         transform.translation,
         physics(&app).body_pose(entity).unwrap().translation
@@ -388,7 +388,7 @@ fn falling_asleep_publishes_the_last_pose_and_velocity_once() {
         assert_eq!(
             app.world()
                 .entity(entity)
-                .get_ref::<Transform3d>()
+                .get_ref::<Transform>()
                 .unwrap()
                 .last_changed(),
             final_tick
@@ -456,7 +456,7 @@ fn dirty_body_creation_is_sorted_across_archetypes_and_repeated_runs() {
                 let mut body = world.spawn((
                     RigidBody3d::Dynamic,
                     BALL,
-                    Transform3d::from_translation(Vec3::X * (index * 2) as f32),
+                    Transform::from_translation(Vec3::X * (index * 2) as f32),
                 ));
                 if index % 2 == 0 {
                     body.insert(Velocity3d {
@@ -512,7 +512,7 @@ fn joint_handle_allocation_and_reuse_follow_entity_order() {
             let (entity, spec) = pairs[index];
             world.entity_mut(entity).insert(spec);
             if index % 2 == 0 {
-                world.entity_mut(entity).insert(Transform3d::default());
+                world.entity_mut(entity).insert(Transform::default());
             }
         }
         let handles = |app: &App| {

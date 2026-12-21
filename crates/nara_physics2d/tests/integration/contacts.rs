@@ -8,7 +8,7 @@ use nara_physics2d::{
     Collider2d, CollisionEvent2d, ContactEvent2d, ContactForceEvent2d, Physics2dPlugin,
     PhysicsWorld2d, RigidBody2d, Sensor2d,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 fn pair(a: Entity, b: Entity) -> (Entity, Entity) {
     (a.min(b), a.max(b))
@@ -26,28 +26,28 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
             Collider2d::Box {
                 half_extents: Vec2::new(5.0, 0.5),
             },
-            Transform2d::from_xy(0.0, -0.5),
+            Transform::from_xy(0.0, -0.5),
         ))
         .id();
     let ball = world
         .spawn((
             RigidBody2d::Dynamic,
             Collider2d::Circle { radius: 0.5 },
-            Transform2d::from_xy(0.0, 0.45),
+            Transform::from_xy(0.0, 0.45),
         ))
         .id();
     let sensor = world
         .spawn((
             Sensor2d,
             Collider2d::Circle { radius: 0.5 },
-            Transform2d::from_xy(10.0, 0.0),
+            Transform::from_xy(10.0, 0.0),
         ))
         .id();
     let actor = world
         .spawn((
             RigidBody2d::KinematicPosition,
             Collider2d::Circle { radius: 0.5 },
-            Transform2d::from_xy(10.25, 0.0),
+            Transform::from_xy(10.25, 0.0),
         ))
         .id();
     let (solid_a, solid_b) = pair(floor, ball);
@@ -182,7 +182,7 @@ fn sensor_overlap_publishes_only_sensor_edges() {
             app.world_mut()
                 .unwrap()
                 .entity_mut(actor)
-                .insert((Transform2d::from_xy(5.0, 0.0), nara_physics2d::Teleport2d));
+                .insert((Transform::from_xy(5.0, 0.0), nara_physics2d::Teleport2d));
         }
         app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
         let world = app.world();
@@ -210,14 +210,14 @@ fn falling_speed_scales_solved_impulse() {
                 Collider2d::Box {
                     half_extents: Vec2::splat(0.5),
                 },
-                Transform2d::from_xy(0.0, -0.5),
+                Transform::from_xy(0.0, -0.5),
             ))
             .id();
         let ball = world
             .spawn((
                 RigidBody2d::Dynamic,
                 Collider2d::Circle { radius: 0.5 },
-                Transform2d::from_xy(0.0, 0.5),
+                Transform::from_xy(0.0, 0.5),
                 Velocity2d {
                     linear: Vec2::NEG_Y * speed + Vec2::X,
                     ..Default::default()
@@ -259,14 +259,14 @@ fn persistent_witnesses_and_solved_loads_replay_then_clear_on_separation() {
             Collider2d::Box {
                 half_extents: Vec2::splat(0.5),
             },
-            Transform2d::from_xy(0.0, -0.5),
+            Transform::from_xy(0.0, -0.5),
         ))
         .id();
     let ball = world
         .spawn((
             RigidBody2d::Dynamic,
             Collider2d::Circle { radius: 0.5 },
-            Transform2d::from_xy(0.0, 0.5),
+            Transform::from_xy(0.0, 0.5),
             Velocity2d::default(),
         ))
         .id();
@@ -275,7 +275,7 @@ fn persistent_witnesses_and_solved_loads_replay_then_clear_on_separation() {
         app.step_fixed(step).unwrap();
     }
     let world = app.world_mut().unwrap();
-    let pose = *world.get::<Transform2d>(ball).unwrap();
+    let pose = *world.get::<Transform>(ball).unwrap();
     let velocity = *world.get::<Velocity2d>(ball).unwrap();
     world.resource_mut::<Messages<ImpactEvent2d>>().clear();
     let physics = world.resource::<PhysicsWorld2d>();
@@ -356,7 +356,7 @@ fn resting_box_reports_multiple_witnesses_and_distinct_peak_impulse() {
             Collider2d::Box {
                 half_extents: Vec2::splat(2.0),
             },
-            Transform2d::from_translation(Vec2::NEG_Y * 2.0),
+            Transform::from_translation((Vec2::NEG_Y * 2.0).extend(0.0)),
         ))
         .id();
     let box_entity = world
@@ -365,7 +365,7 @@ fn resting_box_reports_multiple_witnesses_and_distinct_peak_impulse() {
             Collider2d::Box {
                 half_extents: Vec2::splat(0.5),
             },
-            Transform2d::from_translation(Vec2::Y * 0.5),
+            Transform::from_translation((Vec2::Y * 0.5).extend(0.0)),
         ))
         .id();
     app.step_fixed(Duration::from_millis(10)).unwrap();

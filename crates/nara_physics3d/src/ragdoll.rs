@@ -11,7 +11,7 @@ use crate::{
     PhysicsBodyOwner3d, PhysicsInterpolation, PhysicsMaterial3d, PhysicsPose3d, PhysicsWorld3d,
     RigidBody3d, Teleport3d, Velocity3d,
 };
-use nara_animation::{AnimationHydrationSet, AnimationSet};
+use nara_animation::{AnimationSet, PosePostProcessSet};
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, SpatialDiscontinuity,
@@ -23,12 +23,11 @@ use nara_ecs::{
     bevy_ecs::entity::{EntityHashMap, EntityHashSet},
     error::BevyError,
 };
-use nara_scene::{
-    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
-    spatial::{ChildOf, SpatialSet, Transform3d, propagate_spatial, propagate_spatial_3d},
+use nara_scene::spatial::{
+    ChildOf, OriginExempt, OriginRebaseHandlerSet, SpatialAffineOverride, SpatialFixedSet,
+    SpatialRestoreSet, SpatialSet, Transform, WorldOriginRebase, WorldOriginRebaseEvent,
+    WorldOriginRebasePoses3d, WorldOriginRebaseSet, is_origin_exempt, propagate_dirty_entities,
 };
-
-use nara_animation::{AnimationRetargetSet, PosePostProcessSet};
 
 /// Chooses how animation and the physics simulation drive the skeleton.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -129,7 +128,7 @@ impl PhysicalBoneJoint3d {
 /// Physics specification on a skeleton joint. The bridge uses an owned root entity for its
 /// rigid body and leaves the joint in the original ECS hierarchy.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct PhysicalBone3d {
     pub ragdoll: Entity,
     pub enabled: bool,
@@ -187,13 +186,12 @@ impl RagdollBodies3d {
         self.bones.get(&bone).map(|proxy| proxy.entity)
     }
 
-    fn restore(&mut self, world: &mut World) -> bool {
-        let mut changed = false;
+    fn restore(&mut self, world: &mut World, mut changed: impl FnMut(Entity)) {
         for (&bone, proxy) in &mut self.bones {
             let Some(saved) = proxy.saved.take() else {
                 continue;
             };
-            if let Some(mut local) = world.get_mut::<Transform3d>(bone) {
+            if let Some(mut local) = world.get_mut::<Transform>(bone) {
                 // Preserve writes made since the previous pose pass, independently per channel.
                 let mut base = *local;
                 for axis in 0..3 {
@@ -206,11 +204,10 @@ impl RagdollBodies3d {
                 }
                 if base != *local {
                     *local = base;
-                    changed = true;
+                    changed(bone);
                 }
             }
         }
-        changed
     }
 }
 
@@ -249,22 +246,27 @@ impl Plugin for Ragdoll3dPlugin {
                 (
                     restore_pose
                         .in_set(Ragdoll3dSet::RestorePose)
+                        .in_set(SpatialFixedSet::RestoreRagdollPose)
                         .in_set(FixedUpdateSet::Prepare)
-                        .after(PosePostProcessSet::Restore)
-                        .before(PosePostProcessSet::CaptureRest)
-                        .before(AnimationHydrationSet)
-                        .before(AnimationSet::Fixed),
+                        .after(SpatialFixedSet::RestoreProceduralPose)
+                        .before(SpatialFixedSet::CaptureReferences),
                     prepare_bodies
                         .in_set(Ragdoll3dSet::PrepareBodies)
                         .in_set(Physics3dSet::Step)
+                        .in_set(nara_physics::PhysicsStep::ThreeD)
+                        .in_set(SpatialFixedSet::Physics3d)
                         .after(Physics3dSet::DriveCharacters)
                         .before(Physics3dSet::SimulateBodies),
                     apply_pose
                         .in_set(Ragdoll3dSet::ApplyPose)
                         .in_set(FixedUpdateSet::Finalize)
+                        .in_set(SpatialFixedSet::ApplyRagdollPose)
                         .after(Physics3dSet::Step)
-                        .after(AnimationRetargetSet)
-                        .before(SpatialSet::AfterFixed),
+                        .before(nara_app::FixedSimSet::TransformCommit),
+                    sync_proxy_origin_domains
+                        .in_set(FixedUpdateSet::Finalize)
+                        .after(SpatialFixedSet::Camera3d)
+                        .before(WorldOriginRebaseSet),
                 ),
             )?
             .add_systems(
@@ -282,41 +284,70 @@ impl Plugin for Ragdoll3dPlugin {
             )?
             .add_systems(
                 WorldOriginRebase,
-                rebase_ragdoll.in_set(WorldOriginRebaseSet),
+                rebase_ragdoll.in_set(OriginRebaseHandlerSet::Ragdoll),
             )?
             .add_systems(
                 CoreStage::PostUpdate,
                 (
                     restore_pose
                         .in_set(Ragdoll3dSet::RestorePose)
-                        .in_set(SpatialSet::PostUpdate)
-                        .after(PosePostProcessSet::Restore)
-                        .after(propagate_spatial)
-                        .before(nara_scene::spatial::Spatial3dPass(SpatialSet::PostUpdate)),
+                        .in_set(SpatialSet::Restore)
+                        .in_set(SpatialRestoreSet::RagdollPose)
+                        .after(SpatialRestoreSet::ProceduralPose)
+                        .before(SpatialRestoreSet::Retarget),
                     apply_pose
                         .in_set(Ragdoll3dSet::ApplyPose)
-                        .in_set(SpatialSet::PostUpdate)
-                        .after(nara_scene::spatial::Spatial3dPass(SpatialSet::PostUpdate))
-                        .before(WorldOriginRebaseSet)
+                        .in_set(SpatialSet::PosePostProcess)
                         .after(PosePostProcessSet::Prepare)
                         .before(PosePostProcessSet::SolveIk),
+                    sync_proxy_origin_domains
+                        .after(SpatialSet::CameraBrain)
+                        .before(WorldOriginRebaseSet),
                 ),
             )?;
         Ok(())
     }
 }
 
+fn sync_proxy_origin_domains(world: &mut World) {
+    world.resource_scope(|world, bodies: Mut<RagdollBodies3d>| {
+        for (&bone, proxy) in &bodies.bones {
+            let exempt = is_origin_exempt(world, bone);
+            if let Ok(mut proxy) = world.get_entity_mut(proxy.entity) {
+                set_proxy_origin_domain(&mut proxy, exempt);
+            }
+        }
+    });
+}
+
+fn set_proxy_origin_domain(proxy: &mut EntityWorldMut<'_>, exempt: bool) {
+    if exempt != proxy.contains::<OriginExempt>() {
+        if exempt {
+            proxy.insert(OriginExempt);
+        } else {
+            proxy.remove::<OriginExempt>();
+        }
+    }
+}
+
 fn rebase_ragdoll(world: &mut World, mut hierarchy: Local<Hierarchy>) {
     let delta = world.resource::<WorldOriginRebaseEvent>().delta;
     world.resource_scope(|world, mut bodies: Mut<RagdollBodies3d>| {
+        let poses = world.resource::<WorldOriginRebasePoses3d>();
         for (&bone, proxy) in &mut bodies.bones {
-            proxy.animated.root -= delta;
+            if is_origin_exempt(world, bone) || hierarchy.collect(world, bone).is_none() {
+                continue;
+            }
+            let root = hierarchy
+                .ancestors
+                .iter()
+                .rev()
+                .copied()
+                .find(|&ancestor| world.get::<Transform>(ancestor).is_some());
+            proxy.animated.root =
+                poses.translate_position(root.unwrap_or(bone), proxy.animated.root, -delta);
             if let Some(saved) = &mut proxy.saved
-                && hierarchy.collect(world, bone).is_some()
-                && hierarchy
-                    .ancestors
-                    .iter()
-                    .all(|&ancestor| world.get::<Transform3d>(ancestor).is_none())
+                && root.is_none()
             {
                 saved.base.translation -= delta;
                 saved.output.translation -= delta;
@@ -327,8 +358,8 @@ fn rebase_ragdoll(world: &mut World, mut hierarchy: Local<Hierarchy>) {
 
 #[derive(Clone, Copy)]
 struct SavedPose {
-    base: Transform3d,
-    output: Transform3d,
+    base: Transform,
+    output: Transform,
 }
 
 #[derive(Clone, Copy)]
@@ -376,6 +407,7 @@ impl BoneProxy {
             PhysicsInterpolation::None,
             Velocity3d::default(),
         ));
+        set_proxy_origin_domain(&mut proxy, input.exempt);
         update_optional_component(&mut proxy, None, input.spec.damping);
         update_optional_component(&mut proxy, None, input.spec.material);
         Self {
@@ -508,8 +540,8 @@ fn update_optional_component<T: Component + PartialEq>(
     }
 }
 
-fn pose_transform(pose: PhysicsPose3d) -> Transform3d {
-    Transform3d::from_translation(pose.translation).with_rotation(pose.rotation)
+fn pose_transform(pose: PhysicsPose3d) -> Transform {
+    Transform::from_translation(pose.translation).with_rotation(pose.rotation)
 }
 
 fn pose_velocity(
@@ -533,6 +565,7 @@ fn pose_velocity(
 
 struct BodyInput {
     bone: Entity,
+    exempt: bool,
     spec: PhysicalBone3d,
     animated: AnimatedPose,
     body_owner: Entity,
@@ -554,7 +587,7 @@ struct BodyWork {
     rig_hierarchy: Hierarchy,
 }
 
-type ActiveBones = QueryState<(Entity, &'static PhysicalBone3d, &'static Transform3d)>;
+type ActiveBones = QueryState<(Entity, &'static PhysicalBone3d, &'static Transform)>;
 type ActiveOwners = QueryState<&'static Ragdoll3d>;
 
 fn prepare_bodies(
@@ -578,8 +611,8 @@ fn prepare_bodies(
         }
         let Some(animated) = work
             .hierarchy
-            .frame(|_, entity| world.get::<Transform3d>(entity).copied())
-            .and_then(|parent| parent.world_pose(local))
+            .frame(world, |_, entity| world.get::<Transform>(entity).copied())
+            .and_then(|parent| parent.world_pose(local, world.get::<SpatialAffineOverride>(bone)))
         else {
             continue;
         };
@@ -603,6 +636,7 @@ fn prepare_bodies(
         let groups = owner.collision_groups;
         work.inputs.push(BodyInput {
             bone,
+            exempt: is_origin_exempt(world, bone),
             spec,
             animated,
             body_owner,
@@ -677,13 +711,7 @@ fn discontinuity_stamp(world: &World, lineage: impl Iterator<Item = Entity>) -> 
 }
 
 fn restore_pose(world: &mut World) {
-    restore_base_pose(world);
-}
-
-fn restore_base_pose(world: &mut World) -> bool {
-    world
-        .try_resource_scope(|world, mut bodies: Mut<RagdollBodies3d>| bodies.restore(world))
-        .unwrap_or(false)
+    world.resource_scope(|world, mut bodies: Mut<RagdollBodies3d>| bodies.restore(world, |_| {}));
 }
 
 struct PoseInput {
@@ -698,7 +726,8 @@ struct PoseInput {
 struct PoseWork {
     hierarchy: Hierarchy,
     inputs: Vec<PoseInput>,
-    physical_locals: EntityHashMap<(Entity, Transform3d)>,
+    physical_locals: EntityHashMap<(Entity, Transform)>,
+    changed: Vec<Entity>,
 }
 
 fn apply_pose(
@@ -707,8 +736,9 @@ fn apply_pose(
     mut work: Local<PoseWork>,
 ) -> Result<(), BevyError> {
     let work = &mut *work;
-    let changed = world.resource_scope(|world, mut bodies: Mut<RagdollBodies3d>| {
-        let mut changed = bodies.restore(world);
+    work.changed.clear();
+    world.resource_scope(|world, mut bodies: Mut<RagdollBodies3d>| {
+        bodies.restore(world, |bone| work.changed.push(bone));
         let physics = world.resource::<PhysicsWorld3d>();
         let owners = owners.query(world);
         work.inputs.clear();
@@ -746,7 +776,7 @@ fn apply_pose(
             .sort_unstable_by_key(|input| (input.depth, bone_order(input.bone)));
         work.physical_locals.clear();
         for input in &work.inputs {
-            let Some(&base) = world.get::<Transform3d>(input.bone) else {
+            let Some(&base) = world.get::<Transform>(input.bone) else {
                 continue;
             };
             if work.hierarchy.collect(world, input.bone).is_none() {
@@ -766,13 +796,13 @@ fn apply_pose(
                 .count();
             let Some(physical) = work
                 .hierarchy
-                .frame(|depth, ancestor| {
+                .frame(world, |depth, ancestor| {
                     if depth < shared_ancestors
                         && let Some((_, pose)) = work.physical_locals.get(&ancestor)
                     {
                         return Some(*pose);
                     }
-                    world.get::<Transform3d>(ancestor).copied()
+                    world.get::<Transform>(ancestor).copied()
                 })
                 .and_then(|parent| parent.local_pose(input.physical, base.scale))
             else {
@@ -783,7 +813,7 @@ fn apply_pose(
             let output = if input.weight == 1.0 {
                 physical
             } else {
-                Transform3d {
+                Transform {
                     translation: base.translation.lerp(physical.translation, input.weight),
                     rotation: base
                         .orientation()
@@ -794,18 +824,17 @@ fn apply_pose(
             };
             if output != base
                 && output.affine().is_finite()
-                && let Some(mut local) = world.get_mut::<Transform3d>(input.bone)
+                && let Some(mut local) = world.get_mut::<Transform>(input.bone)
                 && let Some(proxy) = bodies.bones.get_mut(&input.bone)
             {
                 *local = output;
                 proxy.saved = Some(SavedPose { base, output });
-                changed = true;
+                work.changed.push(input.bone);
             }
         }
-        changed
     });
-    if changed {
-        world.run_system_cached(propagate_spatial_3d)?;
+    if !work.changed.is_empty() {
+        propagate_dirty_entities(world, &work.changed)?;
     }
     Ok(())
 }
@@ -841,27 +870,41 @@ impl Hierarchy {
         std::iter::once(entity).chain(self.ancestors.iter().copied())
     }
 
-    fn frame(&self, local: impl Fn(usize, Entity) -> Option<Transform3d>) -> Option<ParentFrame> {
+    fn frame(
+        &self,
+        world: &World,
+        local: impl Fn(usize, Entity) -> Option<Transform>,
+    ) -> Option<ParentFrame> {
         let mut affine = Affine3A::IDENTITY;
         let mut root = None;
         let mut rotation = Quat::IDENTITY;
-        for transform in self
+        for (entity, transform) in self
             .ancestors
             .iter()
             .copied()
             .enumerate()
             .rev()
-            .filter_map(|(depth, entity)| local(depth, entity))
+            .filter_map(|(depth, entity)| local(depth, entity).map(|pose| (entity, pose)))
         {
             if !transform.rotation.is_finite() {
                 return None;
             }
-            let mut local = transform.affine();
-            if root.is_none() {
-                root = Some(transform.translation);
-                local.translation = Default::default();
+            if let Some(exact) = world.get::<SpatialAffineOverride>(entity) {
+                let mut local = exact.0;
+                if root.is_none() {
+                    let translation = local.translation.as_vec3();
+                    root = Some(translation);
+                    local.translation -= translation.as_dvec3();
+                }
+                affine = (affine.as_daffine3() * local).as_affine3a();
+            } else {
+                let mut local = transform.affine();
+                if root.is_none() {
+                    root = Some(transform.translation);
+                    local.translation = Default::default();
+                }
+                affine *= local;
             }
-            affine *= local;
             rotation = (rotation * transform.orientation()).normalize();
         }
         (affine.is_finite() && root.is_none_or(Vec3::is_finite)).then_some(ParentFrame {
@@ -883,10 +926,28 @@ struct ParentFrame {
 mod rebase_tests;
 
 impl ParentFrame {
-    fn world_pose(&self, local: Transform3d) -> Option<AnimatedPose> {
-        let (root, offset) = self.root.map_or((local.translation, Vec3::ZERO), |root| {
-            (root, self.affine.transform_point3(local.translation))
-        });
+    fn world_pose(
+        &self,
+        local: Transform,
+        exact: Option<&SpatialAffineOverride>,
+    ) -> Option<AnimatedPose> {
+        let translation =
+            exact.map_or_else(|| local.translation.as_dvec3(), |exact| exact.0.translation);
+        let (root, offset) = self.root.map_or_else(
+            || {
+                let root = translation.as_vec3();
+                (root, (translation - root.as_dvec3()).as_vec3())
+            },
+            |root| {
+                (
+                    root,
+                    self.affine
+                        .as_daffine3()
+                        .transform_point3(translation)
+                        .as_vec3(),
+                )
+            },
+        );
         ((root + offset).is_finite() && local.rotation.is_finite() && local.scale.is_finite()).then(
             || AnimatedPose {
                 root,
@@ -896,12 +957,12 @@ impl ParentFrame {
         )
     }
 
-    fn local_pose(&self, physical: PhysicsPose3d, scale: Vec3) -> Option<Transform3d> {
+    fn local_pose(&self, physical: PhysicsPose3d, scale: Vec3) -> Option<Transform> {
         let affine = self.affine.as_daffine3();
         if affine.matrix3.determinant() == 0.0 || !physical.rotation.is_finite() {
             return None;
         }
-        let local = Transform3d {
+        let local = Transform {
             translation: affine
                 .inverse()
                 .transform_point3(

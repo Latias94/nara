@@ -12,7 +12,7 @@ use nara_physics2d::{
     PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerMovement,
     RigidBody2d, merge_solid_grid_rects,
 };
-use nara_scene::spatial::{ChildOf, Transform2d};
+use nara_scene::spatial::{ChildOf, Transform};
 
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 const CIRCLE: Collider2d = Collider2d::Circle { radius: 0.25 };
@@ -54,7 +54,7 @@ fn ground_prediction_scales_with_pixels_per_meter() {
             Collider2d::Box {
                 half_extents: Vec2::new(2.0, 0.5) * scale,
             },
-            Transform2d::from_xy(0.0, -0.5 * scale),
+            Transform::from_xy(0.0, -0.5 * scale),
         ));
         app.step_fixed(STEP).unwrap();
         let character = PlatformerCharacter::new(
@@ -155,9 +155,9 @@ fn compound_geometry_uses_parent_pose_and_updates_the_committed_world() {
     let parent = app
         .world_mut()
         .unwrap()
-        .spawn(Transform2d {
-            rotation: FRAC_PI_2,
-            ..Transform2d::from_xy(3.0, 0.0)
+        .spawn(Transform {
+            rotation: nara_core::Quat::from_rotation_z(FRAC_PI_2),
+            ..Transform::from_xy(3.0, 0.0)
         })
         .id();
     let boxes = [
@@ -248,9 +248,9 @@ fn platformer_distinguishes_climbable_and_sliding_slopes() {
         Collider2d::Box {
             half_extents: Vec2::new(5.0, 0.25),
         },
-        Transform2d {
-            rotation: FRAC_PI_6,
-            ..Transform2d::IDENTITY
+        Transform {
+            rotation: nara_core::Quat::from_rotation_z(FRAC_PI_6),
+            ..Transform::IDENTITY
         },
     ));
     app.step_fixed(STEP).unwrap();
@@ -304,7 +304,7 @@ fn platformer_launch_step_does_not_refresh_coyote_time() {
         Collider2d::Box {
             half_extents: Vec2::new(2.0, 0.5),
         },
-        Transform2d::from_xy(0.0, -0.5),
+        Transform::from_xy(0.0, -0.5),
     ));
     app.step_fixed(STEP).unwrap();
     let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
@@ -340,9 +340,9 @@ fn platformer_slope_probe_and_snap_agree_across_repeated_slides() {
         Collider2d::Box {
             half_extents: Vec2::new(5.0, 0.25),
         },
-        Transform2d {
-            rotation: FRAC_PI_6,
-            ..Transform2d::IDENTITY
+        Transform {
+            rotation: nara_core::Quat::from_rotation_z(FRAC_PI_6),
+            ..Transform::IDENTITY
         },
     ));
     app.step_fixed(STEP).unwrap();
@@ -395,13 +395,13 @@ fn platformer_steps_up_a_small_solid_ledge() {
         Collider2d::Box {
             half_extents: Vec2::new(5.0, 0.5),
         },
-        Transform2d::from_xy(0.0, -0.5),
+        Transform::from_xy(0.0, -0.5),
     ));
     world.spawn((
         Collider2d::Box {
             half_extents: Vec2::new(1.5, 0.075),
         },
-        Transform2d::from_xy(1.5, 0.075),
+        Transform::from_xy(1.5, 0.075),
     ));
     app.step_fixed(STEP).unwrap();
     let shape = Collider2d::Box {
@@ -452,7 +452,7 @@ fn platformer_jumps_through_one_way_shapes_and_lands_from_above() {
         Collider2d::Box {
             half_extents: Vec2::new(2.0, 0.125),
         },
-        Transform2d::from_xy(0.0, 2.0),
+        Transform::from_xy(0.0, 2.0),
     ));
     app.step_fixed(STEP).unwrap();
     let config = PlatformerConfig::default();
@@ -525,12 +525,12 @@ fn platformer_jumps_through_one_way_shapes_and_lands_from_above() {
     );
 }
 
-fn one_way_floor(half_width: f32) -> (Collider2d, Transform2d, OneWayCollider2d) {
+fn one_way_floor(half_width: f32) -> (Collider2d, Transform, OneWayCollider2d) {
     (
         Collider2d::Box {
             half_extents: Vec2::new(half_width, 0.125),
         },
-        Transform2d::from_xy(0.0, -0.125),
+        Transform::from_xy(0.0, -0.125),
         OneWayCollider2d::default(),
     )
 }
@@ -549,7 +549,7 @@ fn platformer_carries_solid_and_one_way_support_velocity_once() {
         app.step_fixed(STEP).unwrap();
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform2d>(platform)
+            .get_mut::<Transform>(platform)
             .unwrap()
             .translation
             .x = 0.5;
@@ -609,20 +609,20 @@ fn platformer_stops_carry_when_it_reaches_another_support() {
         .spawn((
             RigidBody2d::KinematicPosition,
             shape,
-            Transform2d::from_xy(-0.5, transform.translation.y),
+            Transform::from_xy(-0.5, transform.translation.y),
             surface,
         ))
         .id();
     let (shape, transform, surface) = one_way_floor(1.0);
     world.spawn((
         shape,
-        Transform2d::from_xy(2.0, transform.translation.y - 0.04),
+        Transform::from_xy(2.0, transform.translation.y - 0.04),
         surface,
     ));
     app.step_fixed(STEP).unwrap();
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(platform)
+        .get_mut::<Transform>(platform)
         .unwrap()
         .translation
         .x = 0.0;
@@ -664,7 +664,7 @@ fn platformer_follows_a_lift_in_both_directions() {
         for _ in 0..3 {
             app.world_mut()
                 .unwrap()
-                .get_mut::<Transform2d>(platform)
+                .get_mut::<Transform>(platform)
                 .unwrap()
                 .translation
                 .y += lift;
@@ -689,13 +689,13 @@ fn platformer_lands_during_takeoff_carry_from_a_descending_lift() {
         .spawn((
             RigidBody2d::KinematicPosition,
             shape.clone(),
-            Transform2d::from_xy(0.0, transform.translation.y + 0.4),
+            Transform::from_xy(0.0, transform.translation.y + 0.4),
             surface,
         ))
         .id();
     world.spawn((
         shape,
-        Transform2d::from_xy(0.0, transform.translation.y - 0.14),
+        Transform::from_xy(0.0, transform.translation.y - 0.14),
         surface,
     ));
     app.step_fixed(STEP).unwrap();
@@ -725,16 +725,16 @@ fn platformer_takeoff_carry_lands_on_a_solid_floor() {
         .spawn((
             RigidBody2d::KinematicPosition,
             shape.clone(),
-            Transform2d::from_xy(0.0, 0.325),
+            Transform::from_xy(0.0, 0.325),
         ))
         .id();
     let floor_top = -0.32;
-    world.spawn((shape, Transform2d::from_xy(0.0, floor_top - 0.125)));
+    world.spawn((shape, Transform::from_xy(0.0, floor_top - 0.125)));
     app.step_fixed(STEP).unwrap();
     app.world_mut()
         .unwrap()
         .entity_mut(lift)
-        .insert(Transform2d::from_xy(0.0, -0.125));
+        .insert(Transform::from_xy(0.0, -0.125));
     app.step_fixed(STEP).unwrap();
 
     let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
@@ -760,12 +760,12 @@ fn platformer_carry_can_be_blocked_by_a_wall() {
         Collider2d::Box {
             half_extents: Vec2::new(0.125, 1.0),
         },
-        Transform2d::from_xy(1.125, 0.5),
+        Transform::from_xy(1.125, 0.5),
     ));
     app.step_fixed(STEP).unwrap();
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(platform)
+        .get_mut::<Transform>(platform)
         .unwrap()
         .translation
         .x = 0.6;
@@ -799,9 +799,9 @@ fn platformer_inherits_angular_velocity_at_the_support_point() {
     let angle = 0.1_f32;
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(platform)
+        .get_mut::<Transform>(platform)
         .unwrap()
-        .rotation = angle;
+        .rotation = nara_core::Quat::from_rotation_z(angle);
     app.step_fixed(STEP).unwrap();
 
     let tangent = Vec2::new(angle.cos(), angle.sin());
@@ -893,7 +893,7 @@ fn polyline_and_segment_share_one_way_edge_support_and_snap() {
     world.spawn(one_way_floor(1.0));
     world.spawn((
         Collider2d::rect(Vec2::new(2.0, 0.25)),
-        Transform2d::from_xy(-2.0, -0.325),
+        Transform::from_xy(-2.0, -0.325),
         OneWayCollider2d::default(),
     ));
     app.step_fixed(STEP).unwrap();
@@ -982,7 +982,7 @@ fn platformer_one_way_landing_does_not_restore_motion_blocked_by_a_wall() {
         Collider2d::Box {
             half_extents: Vec2::new(0.125, 0.35),
         },
-        Transform2d::from_xy(1.125, 0.95),
+        Transform::from_xy(1.125, 0.95),
     ));
     app.step_fixed(STEP).unwrap();
     let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
@@ -1014,9 +1014,9 @@ fn assert_ceiling_slide_respects_one_way_top(desired_y: f32) {
         Collider2d::Box {
             half_extents: Vec2::new(4.0, 0.125),
         },
-        Transform2d {
-            rotation: -FRAC_PI_6,
-            ..Transform2d::from_xy(0.0, 0.95)
+        Transform {
+            rotation: nara_core::Quat::from_rotation_z(-FRAC_PI_6),
+            ..Transform::from_xy(0.0, 0.95)
         },
     ));
     app.step_fixed(STEP).unwrap();
@@ -1080,10 +1080,10 @@ fn ground_snap_reaches_a_lower_one_way_platform() {
     let shape = Collider2d::Box {
         half_extents: Vec2::new(2.0, 0.5),
     };
-    world.spawn((shape.clone(), Transform2d::from_xy(-2.0, -0.5)));
+    world.spawn((shape.clone(), Transform::from_xy(-2.0, -0.5)));
     world.spawn((
         shape,
-        Transform2d::from_xy(2.0, -0.7),
+        Transform::from_xy(2.0, -0.7),
         OneWayCollider2d::default(),
     ));
     app.step_fixed(STEP).unwrap();
@@ -1194,9 +1194,9 @@ fn rotated_23_degree_ramp_stays_climbable_without_double_rotating_normal() {
         Collider2d::Box {
             half_extents: Vec2::new(4.0, 0.25),
         },
-        Transform2d {
-            translation: Vec2::new(0.0, -0.25),
-            rotation: angle,
+        Transform {
+            translation: Vec2::new(0.0, -0.25).extend(0.0),
+            rotation: nara_core::Quat::from_rotation_z(angle),
             ..Default::default()
         },
     ));
@@ -1229,7 +1229,7 @@ fn autostep_does_not_embed_into_thin_curb_over_a_drop() {
         Collider2d::Box {
             half_extents: Vec2::new(0.02, 0.075),
         },
-        Transform2d::from_xy(0.50, 0.075),
+        Transform::from_xy(0.50, 0.075),
     ));
     app.step_fixed(STEP).unwrap();
 
@@ -1264,13 +1264,13 @@ fn snap_to_ground_works_when_walking_off_a_flat_floor_with_downward_gravity() {
         Collider2d::Box {
             half_extents: Vec2::new(1.0, 0.25),
         },
-        Transform2d::from_xy(0.0, -0.25),
+        Transform::from_xy(0.0, -0.25),
     ));
     app.world_mut().unwrap().spawn((
         Collider2d::Box {
             half_extents: Vec2::new(2.0, 0.25),
         },
-        Transform2d::from_xy(3.0, -0.45),
+        Transform::from_xy(3.0, -0.45),
     ));
     app.step_fixed(STEP).unwrap();
 
@@ -1307,7 +1307,7 @@ fn authored_capsule_climbs_paths_and_convex_ramps_with_matching_inspection_hits(
         horizontal: false,
     };
     let player = PlatformerCharacter::new(
-        resolve_authored_shape(&capsule, &Transform2d::IDENTITY).unwrap(),
+        resolve_authored_shape(&capsule, &Transform::IDENTITY).unwrap(),
         PlatformerConfig::default(),
     )
     .unwrap();
@@ -1325,7 +1325,7 @@ fn authored_capsule_climbs_paths_and_convex_ramps_with_matching_inspection_hits(
         },
     ] {
         let mut app = physics_app();
-        let expected = resolve_authored_shape(&shape, &Transform2d::IDENTITY).unwrap();
+        let expected = resolve_authored_shape(&shape, &Transform::IDENTITY).unwrap();
         let obstacle = app
             .world_mut()
             .unwrap()
@@ -1407,7 +1407,7 @@ fn authored_capsule_passes_through_and_rides_a_one_way_lift() {
                 },
             },
             RigidBody2d::KinematicPosition,
-            Transform2d::from_xy(0.0, -0.125),
+            Transform::from_xy(0.0, -0.125),
             OneWayCollider2d::default(),
         ))
         .id();
@@ -1417,7 +1417,7 @@ fn authored_capsule_passes_through_and_rides_a_one_way_lift() {
         horizontal: false,
     };
     let player = PlatformerCharacter::new(
-        nara_physics2d::resolve_authored_shape(&capsule, &Transform2d::IDENTITY).unwrap(),
+        nara_physics2d::resolve_authored_shape(&capsule, &Transform::IDENTITY).unwrap(),
         PlatformerConfig::default(),
     )
     .unwrap();
@@ -1428,7 +1428,7 @@ fn authored_capsule_passes_through_and_rides_a_one_way_lift() {
     assert!(landing.grounded);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(lift)
+        .get_mut::<Transform>(lift)
         .unwrap()
         .translation
         .y += 0.4;

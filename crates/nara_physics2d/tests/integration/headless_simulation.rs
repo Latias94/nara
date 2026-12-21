@@ -8,7 +8,7 @@ use nara_physics2d::{
     PhysicsWorld2d, RigidBody2d, TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d,
     Velocity2d,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 #[test]
 fn a_physics_area_and_one_way_tilemap_replay_bit_for_bit_headlessly() {
@@ -51,7 +51,7 @@ fn jump_through_tilemap() -> Vec<[u32; 3]> {
     let radius = 0.2;
     let body = world
         .spawn((
-            Transform2d::from_xy(0.5, -0.6),
+            Transform::from_xy(0.5, -0.6),
             RigidBody2d::Dynamic,
             Collider2d::Circle { radius },
             Velocity2d {
@@ -73,7 +73,7 @@ fn jump_through_tilemap() -> Vec<[u32; 3]> {
                 .read(world.resource::<Messages<PhysicsAreaEvent2d>>())
                 .copied(),
         );
-        let position = world.get::<Transform2d>(body).unwrap().translation;
+        let position = world.get::<Transform>(body).unwrap().translation;
         let velocity = world.get::<Velocity2d>(body).unwrap().linear;
         apex = apex.max(position.y);
         trace.push([
@@ -90,7 +90,7 @@ fn jump_through_tilemap() -> Vec<[u32; 3]> {
     assert!(world.get::<OneWayCollider2d>(*platform).is_some());
     assert_eq!(area_events, [PhysicsAreaEvent2d::Entered { area, body }]);
     assert!((1.5..3.0).contains(&apex), "{apex}");
-    let landing = world.get::<Transform2d>(body).unwrap().translation;
+    let landing = world.get::<Transform>(body).unwrap().xy();
     assert!(
         landing.abs_diff_eq(Vec2::new(0.5, 1.0 + radius), 0.008),
         "{landing}"

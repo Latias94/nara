@@ -9,7 +9,7 @@ use nara_nav::{
     MotionMode, Nav2dPlugin, NavAgent2d, NavMesh2dAsset, NavMesh2dQuery, NavObstacle2d,
     NavPathStatus, NavRepathConfig, NavStepMetrics2d,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 #[test]
 fn moving_obstacles_leave_no_history_after_replanning_64_routes() {
@@ -41,14 +41,14 @@ fn moving_obstacles_leave_no_history_after_replanning_64_routes() {
                     .with_speed(2.0)
                     .with_radius(0.25);
                 agent.neighbor_distance = 3.0;
-                let id = world.spawn((Transform2d::from_xy(2.0, y), agent)).id();
+                let id = world.spawn((Transform::from_xy(2.0, y), agent)).id();
                 (id, goal)
             })
             .collect();
         let obstacle = world
             .spawn((
                 NavObstacle2d::default().with_radius(0.5),
-                Transform2d::from_xy(3.0, 2.0),
+                Transform::from_xy(3.0, 2.0),
             ))
             .id();
 
@@ -57,7 +57,7 @@ fn moving_obstacles_leave_no_history_after_replanning_64_routes() {
             if phase == 1 {
                 world
                     .entity_mut(obstacle)
-                    .insert(Transform2d::from_xy(3.0, 6.0));
+                    .insert(Transform::from_xy(3.0, 6.0));
             } else if phase == 2 {
                 assert!(world.despawn(obstacle));
             }

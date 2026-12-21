@@ -11,7 +11,7 @@ use nara_physics3d::{
     SensorEvent3d, Teleport3d, Velocity3d,
 };
 use nara_scene::components::{Collider3dSource, MeshCollider3d, MeshColliderMode};
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform, Transform};
 
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 const BALL: Collider3d = Collider3d::Sphere { radius: 0.5 };
@@ -48,10 +48,10 @@ fn mesh_colliders_follow_offset_bounds_reflection_and_changed_parent_scale() {
         let mut app = physics_app();
         let world = app.world_mut().unwrap();
         let parent = world
-            .spawn(Transform3d {
+            .spawn(Transform {
                 translation: Vec3::X * 10.0,
                 scale: Vec3::new(-2.0, 3.0, 1.0),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             })
             .id();
         let entity = world
@@ -92,7 +92,7 @@ fn mesh_colliders_follow_offset_bounds_reflection_and_changed_parent_scale() {
 
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(parent)
+            .get_mut::<Transform>(parent)
             .unwrap()
             .scale
             .x = -4.0;
@@ -246,15 +246,15 @@ fn dynamic_pose_uses_the_fixed_delta_and_solver_authority() {
         Collider3d::Cuboid {
             half_extents: Vec3::new(8.0, 0.5, 8.0),
         },
-        Transform3d::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+        Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
     ));
     let ball = world
         .spawn((
             BALL,
             RigidBody3d::Dynamic,
-            Transform3d {
+            Transform {
                 scale,
-                ..Transform3d::from_translation(Vec3::Y * 3.0)
+                ..Transform::from_translation(Vec3::Y * 3.0)
             },
             Velocity3d {
                 linear: Vec3::X,
@@ -278,11 +278,11 @@ fn dynamic_pose_uses_the_fixed_delta_and_solver_authority() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(ball)
+        .get_mut::<Transform>(ball)
         .unwrap()
         .translation = Vec3::splat(100.0);
     tick(&mut app, 120);
-    let transform = app.world().get::<Transform3d>(ball).unwrap();
+    let transform = app.world().get::<Transform>(ball).unwrap();
     assert!(
         (transform.translation - Vec3::Y * 0.5).length() < 0.02,
         "{transform:?}"
@@ -290,7 +290,7 @@ fn dynamic_pose_uses_the_fixed_delta_and_solver_authority() {
     assert_eq!(transform.scale, scale);
     assert_eq!(
         app.world()
-            .get::<GlobalTransform3d>(ball)
+            .get::<GlobalTransform>(ball)
             .unwrap()
             .translation(),
         transform.translation,
@@ -299,7 +299,7 @@ fn dynamic_pose_uses_the_fixed_delta_and_solver_authority() {
     app.world_mut()
         .unwrap()
         .entity_mut(ball)
-        .insert((Transform3d::from_translation(Vec3::Y * 3.0), Teleport3d));
+        .insert((Transform::from_translation(Vec3::Y * 3.0), Teleport3d));
     tick(&mut app, 1);
     assert!(physics(&app).body_pose(ball).unwrap().translation.y > 2.9);
     assert!(app.world().get::<Teleport3d>(ball).is_none());
@@ -348,7 +348,7 @@ fn teleports_advance_spatial_discontinuity_only_when_accepted() {
         app.world_mut()
             .unwrap()
             .entity_mut(entity)
-            .insert((Transform3d::from_translation(Vec3::Y * 6.0), Teleport3d));
+            .insert((Transform::from_translation(Vec3::Y * 6.0), Teleport3d));
         tick(&mut app, 2);
         assert_eq!(generation(&app), 2);
         assert!(app.world().get::<Teleport3d>(entity).is_none());
@@ -378,9 +378,9 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
     .unwrap();
     let world = app.world_mut().unwrap();
     let parent = world
-        .spawn(Transform3d {
+        .spawn(Transform {
             scale: Vec3::new(2.0, 3.0, 4.0),
-            ..Transform3d::from_translation(Vec3::new(5.0, 0.0, 4.0))
+            ..Transform::from_translation(Vec3::new(5.0, 0.0, 4.0))
         })
         .id();
     let local_rotation = Quat::from_rotation_x(0.3);
@@ -388,10 +388,10 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
         .spawn((
             BALL,
             RigidBody3d::KinematicPosition,
-            Transform3d {
+            Transform {
                 rotation: local_rotation,
                 scale: Vec3::ZERO,
-                ..Transform3d::from_translation(Vec3::X)
+                ..Transform::from_translation(Vec3::X)
             },
             ChildOf(parent),
             CollisionGroups3d::new(0b01, 0b10),
@@ -403,7 +403,7 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
         .spawn((
             BALL,
             Sensor3d,
-            Transform3d::from_translation(target),
+            Transform::from_translation(target),
             sensor_groups,
         ))
         .id();
@@ -413,7 +413,7 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
     let parent_rotation = Quat::from_rotation_y(FRAC_PI_2);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(parent)
+        .get_mut::<Transform>(parent)
         .unwrap()
         .rotation = parent_rotation;
     tick(&mut app, 1);
@@ -421,7 +421,7 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
     assert!((pose.translation - target).length() < 0.001, "{pose:?}");
     assert!(pose.rotation.dot(parent_rotation * local_rotation).abs() > 0.9999);
     assert_eq!(
-        app.world().get::<Transform3d>(actor).unwrap().translation,
+        app.world().get::<Transform>(actor).unwrap().translation,
         Vec3::X
     );
     tick(&mut app, 1);
@@ -438,7 +438,7 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
     let world = app.world_mut().unwrap();
     assert!(world.despawn(sensor));
     let replacement = world
-        .spawn((BALL, Transform3d::from_translation(target), sensor_groups))
+        .spawn((BALL, Transform::from_translation(target), sensor_groups))
         .id();
     tick(&mut app, 1);
     assert!(physics(&app).body_pose(sensor).is_none());
@@ -553,7 +553,7 @@ fn ccd_checks_motion_through_a_thin_wall() {
         (
             Collider3d::Sphere { radius: 0.1 },
             RigidBody3d::Dynamic,
-            Transform3d::from_translation(Vec3::new(-4.0, 0.0, z)),
+            Transform::from_translation(Vec3::new(-4.0, 0.0, z)),
             GravityScale3d(0.0),
             Velocity3d {
                 linear: Vec3::X * 100.0,
@@ -578,10 +578,10 @@ fn fixed_joint_holds_under_gravity_and_reconnects_after_body_recreation() {
     let anchor = world
         .spawn((
             RigidBody3d::Static,
-            Transform3d::from_translation(Vec3::Y * 3.0),
+            Transform::from_translation(Vec3::Y * 3.0),
         ))
         .id();
-    let start = Transform3d::from_translation(Vec3::Y * 2.0);
+    let start = Transform::from_translation(Vec3::Y * 2.0);
     let ball = world
         .spawn((RigidBody3d::Dynamic, BALL, start, Velocity3d::default()))
         .id();

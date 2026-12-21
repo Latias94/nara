@@ -12,7 +12,7 @@ pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
         world.init_resource::<DopplerHistory>();
         world.get_resource_or_init::<Schedules>().add_systems(
             WorldOriginRebase,
-            rebase_doppler.in_set(WorldOriginRebaseSet),
+            rebase_doppler.in_set(OriginRebaseHandlerSet::Audio),
         );
     }
     world.insert_resource(mixer);
@@ -186,7 +186,7 @@ impl AudioPlayerUpdate<'_, '_> {
                             *spatial,
                             attenuation,
                             transforms
-                                .map(|transforms| pose_2d(transforms).translation())
+                                .map(|transforms| pose_2d(transforms).translation().truncate())
                                 .filter(|position| position.is_finite()),
                             listener,
                         )

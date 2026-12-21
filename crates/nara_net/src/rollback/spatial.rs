@@ -4,27 +4,28 @@ use nara_ecs::{ChildOf, Disabled, Entity, World};
 use nara_scene_data::{
     SpatialDiscontinuity,
     spatial::{
-        FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform2d, GlobalTransform3d,
-        Transform2d, Transform3d, WorldOriginOffset3d,
+        FloatingOrigin3d, FloatingOriginSettings3d, GlobalRenderOrder2d, GlobalTransform,
+        OriginExempt, RenderOrder2d, SpatialAffineOverride, Transform, WorldOriginOffset3d,
+        is_origin_exempt,
     },
 };
 
-use crate::NetError;
-
 use super::{
     CanonicalDigest, RollbackLocal, RollbackWorldRunner,
-    digest::entity_order,
+    digest::{entity_order, push_rotation},
     scope::{EntityScope, entities_with},
 };
+use crate::NetError;
 
 pub(super) fn register(runner: &mut RollbackWorldRunner) {
     runner.register_component_capture::<FloatingOrigin3d>(PartialEq::eq);
     runner.register_resource_capture::<FloatingOriginSettings3d>();
-
-    runner.register_scoped_capture::<Transform2d>(PartialEq::eq);
-    runner.register_scoped_capture::<GlobalTransform2d>(PartialEq::eq);
-    runner.register_scoped_capture::<Transform3d>(PartialEq::eq);
-    runner.register_scoped_capture::<GlobalTransform3d>(PartialEq::eq);
+    runner.register_scoped_capture::<Transform>(PartialEq::eq);
+    runner.register_scoped_capture::<GlobalTransform>(PartialEq::eq);
+    runner.register_scoped_capture::<RenderOrder2d>(PartialEq::eq);
+    runner.register_scoped_capture::<GlobalRenderOrder2d>(PartialEq::eq);
+    runner.register_scoped_capture::<OriginExempt>(PartialEq::eq);
+    runner.register_scoped_capture::<SpatialAffineOverride>(PartialEq::eq);
     runner.register_scoped_capture::<SpatialDiscontinuity>(PartialEq::eq);
     runner.register_scoped_capture::<ChildOf>(|left, right| left.parent() == right.parent());
     runner.register_scoped_capture::<Disabled>(|_, _| true);
@@ -57,31 +58,30 @@ pub(super) fn restore_host_origin(
         nara_core::Vec3::from_array(position.map(|value| value as f32))
     };
     let mut visited = HashSet::new();
-    let roots: Vec<_> = entities_with::<Transform3d>(world)
+    let roots: Vec<_> = entities_with::<Transform>(world)
         .chain(
-            entities_with::<GlobalTransform3d>(world)
-                .filter(|&entity| world.get::<Transform3d>(entity).is_none()),
+            entities_with::<GlobalTransform>(world)
+                .filter(|&entity| world.get::<Transform>(entity).is_none()),
         )
         .filter(|entity| {
             (!saved_entities.contains(entity) || world.get::<RollbackLocal>(*entity).is_some())
+                && !is_origin_exempt(world, *entity)
                 && is_spatial_root(world, *entity, &mut visited)
         })
         .collect();
     for entity in roots {
-        let local = world.get::<Transform3d>(entity).copied();
-        if let Some(mut transform) = world.get_mut::<Transform3d>(entity) {
+        if let Some(mut transform) = world.get_mut::<Transform>(entity) {
             transform.translation = translate(transform.translation);
         }
-        if let Some(mut global) = world.get_mut::<GlobalTransform3d>(entity) {
-            let pose = local
-                .filter(|local| local.affine() == global.affine())
-                .or_else(|| global.to_transform())
-                .or(local);
-            if let Some(pose) = pose {
-                *global = GlobalTransform3d::from_transform(
-                    pose.with_translation(translate(global.translation())),
-                );
+        if let Some(mut exact) = world.get_mut::<SpatialAffineOverride>(entity) {
+            for axis in 0..3 {
+                exact.0.translation[axis] += current[axis] - saved[axis];
             }
+        }
+        if let Some(mut global) = world.get_mut::<GlobalTransform>(entity) {
+            let mut affine = global.affine();
+            affine.translation = translate(global.translation()).into();
+            *global = GlobalTransform::from_affine(affine);
         }
     }
 }
@@ -91,7 +91,7 @@ fn is_spatial_root(world: &World, entity: Entity, visited: &mut HashSet<Entity>)
     let mut cursor = entity;
     while let Some(edge) = world.get::<ChildOf>(cursor) {
         cursor = edge.parent();
-        if world.get::<Transform3d>(cursor).is_some() || !visited.insert(cursor) {
+        if world.get::<Transform>(cursor).is_some() || !visited.insert(cursor) {
             return false;
         }
     }
@@ -103,8 +103,70 @@ pub(super) fn write_digest(
     scope: &EntityScope,
     digest: &mut CanonicalDigest,
 ) -> Result<(), NetError> {
-    digest_2d(world, scope, digest)?;
-    digest_3d(world, scope, digest)?;
+    let rows: Vec<_> = scope
+        .entities()
+        .iter()
+        .copied()
+        .filter(|&entity| {
+            world.get::<Transform>(entity).is_some()
+                || world.get::<SpatialAffineOverride>(entity).is_some()
+                || world.get::<GlobalTransform>(entity).is_some()
+                || world.get::<RenderOrder2d>(entity).is_some()
+                || world.get::<GlobalRenderOrder2d>(entity).is_some()
+                || world.get::<OriginExempt>(entity).is_some()
+        })
+        .collect();
+    if !rows.is_empty() {
+        digest.push_str("spatial");
+        digest.push_u64(rows.len() as u64);
+        for entity in rows {
+            scope.push_entity(digest, entity_order(world, entity));
+            let local = world.get::<Transform>(entity);
+            digest.push_bool(local.is_some());
+            if let Some(local) = local {
+                digest.push_vec3(local.translation)?;
+                push_rotation(digest, local.rotation)?;
+                digest.push_vec3(local.scale)?;
+            }
+            let exact = world.get::<SpatialAffineOverride>(entity);
+            digest.push_bool(exact.is_some());
+            if let Some(exact) = exact {
+                for value in exact.0.to_cols_array() {
+                    digest.push_f64(value)?;
+                }
+            }
+            let global = world.get::<GlobalTransform>(entity);
+            digest.push_bool(global.is_some());
+            if let Some(global) = global {
+                for value in global.affine().to_cols_array() {
+                    digest.push_f32(value)?;
+                }
+            }
+            let local_order = world.get::<RenderOrder2d>(entity);
+            digest.push_bool(local_order.is_some());
+            if let Some(order) = local_order {
+                write_order(
+                    digest,
+                    order.layer,
+                    order.sub_order,
+                    order.y_sort_offset,
+                    order.sort_group,
+                )?;
+            }
+            let global_order = world.get::<GlobalRenderOrder2d>(entity);
+            digest.push_bool(global_order.is_some());
+            if let Some(order) = global_order {
+                write_order(
+                    digest,
+                    order.layer,
+                    order.sub_order,
+                    order.y_sort_offset,
+                    order.sort_group,
+                )?;
+            }
+            digest.push_bool(world.get::<OriginExempt>(entity).is_some());
+        }
+    }
     let origin = world.get_resource::<WorldOriginOffset3d>();
     let settings = world.get_resource::<FloatingOriginSettings3d>();
     let anchors: Vec<_> = scope.rows::<FloatingOrigin3d>(world).collect();
@@ -136,78 +198,69 @@ pub(super) fn write_digest(
     Ok(())
 }
 
-fn digest_2d(
-    world: &World,
-    scope: &EntityScope,
+fn write_order(
     digest: &mut CanonicalDigest,
+    layer: i32,
+    sub_order: f32,
+    y_sort_offset: Option<f32>,
+    sort_group: Option<i32>,
 ) -> Result<(), NetError> {
-    let rows: Vec<_> = scope
-        .entities()
-        .iter()
-        .filter_map(|&entity| {
-            let local = world.get::<Transform2d>(entity);
-            let global = world.get::<GlobalTransform2d>(entity);
-            (local.is_some() || global.is_some()).then_some((entity, local, global))
-        })
-        .collect();
-    if rows.is_empty() {
-        return Ok(());
+    digest.push_i32(layer);
+    digest.push_f32(sub_order)?;
+    digest.push_bool(y_sort_offset.is_some());
+    if let Some(value) = y_sort_offset {
+        digest.push_f32(value)?;
     }
-    digest.push_str("spatial-2d");
-    digest.push_u64(rows.len() as u64);
-    for (entity, local, global) in rows {
-        scope.push_entity(digest, entity_order(world, entity));
-        digest.push_bool(local.is_some());
-        if let Some(local) = local {
-            digest.push_vec2(local.translation)?;
-            digest.push_vec2(local.scale)?;
-            digest.push_f32(local.rotation)?;
-            digest.push_f32(local.z)?;
-        }
-        digest.push_bool(global.is_some());
-        if let Some(global) = global {
-            for value in global.affine().to_cols_array() {
-                digest.push_f32(value)?;
-            }
-            digest.push_f32(global.z())?;
-        }
+    digest.push_bool(sort_group.is_some());
+    if let Some(value) = sort_group {
+        digest.push_i32(value);
     }
     Ok(())
 }
 
-fn digest_3d(
-    world: &World,
-    scope: &EntityScope,
-    digest: &mut CanonicalDigest,
-) -> Result<(), NetError> {
-    let rows: Vec<_> = scope
-        .entities()
-        .iter()
-        .filter_map(|&entity| {
-            let local = world.get::<Transform3d>(entity);
-            let global = world.get::<GlobalTransform3d>(entity);
-            (local.is_some() || global.is_some()).then_some((entity, local, global))
-        })
-        .collect();
-    if rows.is_empty() {
-        return Ok(());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_scene_data::spatial::propagate_dirty_entities;
+
+    #[test]
+    fn spatial_digest_encodes_exact_affine_presence_precision_and_signed_zero() {
+        let mut world = World::new();
+        let entity = world
+            .spawn(Transform::from_xyz(16_777_216.0, 0.0, 0.0))
+            .id();
+        let scope = EntityScope::collect(&world, vec![entity]).unwrap();
+        let digest = |world: &World| {
+            let mut digest = CanonicalDigest::new("nara.net.rollback.v2");
+            write_digest(world, &scope, &mut digest)?;
+            Ok::<_, NetError>(digest.finish())
+        };
+        propagate_dirty_entities(&mut world, &[entity]).unwrap();
+        let published = *world.get::<GlobalTransform>(entity).unwrap();
+        let absent = digest(&world).unwrap();
+        let mut exact = published.affine().as_daffine3();
+        world
+            .entity_mut(entity)
+            .insert(SpatialAffineOverride(exact));
+        let initial = digest(&world).unwrap();
+        assert_ne!(absent, initial);
+        exact.translation.y = -0.0;
+        exact.matrix3.x_axis.z = -0.0;
+        world
+            .entity_mut(entity)
+            .insert(SpatialAffineOverride(exact));
+        assert_eq!(digest(&world).unwrap(), initial);
+        exact.translation.x += 0.25;
+        world
+            .entity_mut(entity)
+            .insert(SpatialAffineOverride(exact));
+        propagate_dirty_entities(&mut world, &[entity]).unwrap();
+        assert_eq!(*world.get::<GlobalTransform>(entity).unwrap(), published);
+        assert_ne!(digest(&world).unwrap(), initial);
+        exact.translation.z = f64::INFINITY;
+        world
+            .entity_mut(entity)
+            .insert(SpatialAffineOverride(exact));
+        assert!(matches!(digest(&world), Err(NetError::Digest(_))));
     }
-    digest.push_str("spatial-3d");
-    digest.push_u64(rows.len() as u64);
-    for (entity, local, global) in rows {
-        scope.push_entity(digest, entity_order(world, entity));
-        digest.push_bool(local.is_some());
-        if let Some(local) = local {
-            digest.push_vec3(local.translation)?;
-            digest.push_vec3(local.scale)?;
-            digest.push_quat(local.rotation)?;
-        }
-        digest.push_bool(global.is_some());
-        if let Some(global) = global {
-            for value in global.affine().to_cols_array() {
-                digest.push_f32(value)?;
-            }
-        }
-    }
-    Ok(())
 }

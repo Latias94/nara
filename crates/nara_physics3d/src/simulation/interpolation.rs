@@ -3,7 +3,7 @@ use nara_core::Vec3;
 use nara_ecs::DetectChanges;
 use nara_ecs::{Has, Mut, Query, Res, ResMut, World};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use super::PhysicsWorld3d;
 use crate::{PhysicsPose3d, Teleport3d, normalize_rotation};
@@ -69,11 +69,11 @@ impl PreviousPhysicsPose3d {
 }
 
 impl PhysicsPose3d {
-    pub(crate) fn from_transform(transform: &Transform3d) -> Self {
+    pub(crate) fn from_transform(transform: &Transform) -> Self {
         Self::new(transform.translation, transform.rotation)
     }
 
-    pub(crate) fn write_transform(self, transform: &mut Transform3d) {
+    pub(crate) fn write_transform(self, transform: &mut Transform) {
         transform.translation = self.translation;
         transform.rotation = self.rotation;
     }
@@ -101,7 +101,7 @@ pub(crate) fn restore_physics_transforms(world: &mut World) {
             if actor.contains::<Teleport3d>() {
                 continue;
             }
-            let Some(mut transform) = actor.get_mut::<Transform3d>() else {
+            let Some(mut transform) = actor.get_mut::<Transform>() else {
                 continue;
             };
             let local = PhysicsPose3d::from_transform(&transform);
@@ -147,7 +147,7 @@ pub(crate) fn interpolate_physics_transforms(
     settings: Res<PhysicsInterpolationSettings>,
     mut physics: ResMut<PhysicsWorld3d>,
     mut transforms: Query<(
-        &mut Transform3d,
+        &mut Transform,
         Option<&PhysicsInterpolation>,
         Has<Teleport3d>,
     )>,

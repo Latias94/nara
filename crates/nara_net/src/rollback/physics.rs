@@ -433,7 +433,7 @@ mod three_d {
         for body in bodies {
             scope.push_entity(digest, entity_order(world, body.entity));
             digest.push_vec3(body.pose.translation)?;
-            digest.push_quat(body.pose.rotation)?;
+            crate::rollback::digest::push_rotation(digest, body.pose.rotation)?;
             digest.push_vec3(body.velocity.linear)?;
             digest.push_vec3(body.velocity.angular)?;
             digest.push_bool(body.sleeping);

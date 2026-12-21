@@ -10,7 +10,9 @@ use nara_ecs::{
         world::DeferredWorld,
     },
 };
-use nara_scene::{WorldOriginOffset3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
+use nara_scene::{
+    SpatialRoots, WorldOriginOffset3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+};
 
 use crate::{
     NavAgent3d, NavMesh3dQuery, NavObstacle3d, NavSteeringState3d, NavTileBakeFocus,
@@ -39,6 +41,7 @@ pub(crate) fn rebase_obstacle_origins(
     rebased: Res<WorldOriginRebasePoses3d>,
     poses: PoseQuery<'_, '_>,
     obstacles: Query<Entity, With<NavObstacle3d>>,
+    mut spatial_roots: SpatialRoots,
     mut cache: Local<PoseCache>,
     mut origins: ResMut<ObstacleOrigins>,
 ) {
@@ -46,6 +49,10 @@ pub(crate) fn rebase_obstacle_origins(
     let roots: HashSet<_> = obstacles
         .iter()
         .filter_map(|entity| cache.resolve(entity, &poses)?.root)
+        .filter(|&root| {
+            spatial_roots.contains(root)
+                && poses.get(root).is_ok_and(|(_, _, exact)| exact.is_none())
+        })
         .collect();
     origins.0.retain(|root, _| roots.contains(root));
     for root in roots {
@@ -76,7 +83,17 @@ pub(crate) fn sync_navigation(
     origin: Option<Res<WorldOriginOffset3d>>,
     mut query: ResMut<NavMesh3dQuery>,
     tiled: Option<ResMut<TiledNavMesh3d>>,
+    poses: PoseQuery<'_, '_>,
+    mut roots: SpatialRoots,
+    mut origins: ResMut<ObstacleOrigins>,
 ) {
+    let count = origins.0.len();
+    origins.bypass_change_detection().0.retain(|&root, _| {
+        roots.contains(root) && poses.get(root).is_ok_and(|(_, _, exact)| exact.is_none())
+    });
+    if count != origins.0.len() {
+        origins.set_changed();
+    }
     let Some(origin) = origin else {
         return;
     };
@@ -114,10 +131,23 @@ pub(crate) fn rebase_navigation(world: &mut World) {
     world.resource_scope(|world, mut state: Mut<NavSteeringState3d>| {
         state.translate_origin(world.resource::<WorldOriginRebasePoses3d>(), delta);
     });
-    let mut agents = QueryBuilder::<&mut NavAgent3d>::new(world);
+    let mut agents = QueryBuilder::<(Entity, &mut NavAgent3d)>::new(world);
     include_disabled(&mut agents);
-    for mut agent in agents.build().iter_mut(world) {
-        agent.translate_origin(delta);
+    let entities: Vec<_> = agents
+        .build()
+        .iter(world)
+        .map(|(entity, _)| entity)
+        .collect();
+    for entity in entities {
+        let shift = world
+            .resource::<WorldOriginRebasePoses3d>()
+            .translate_position(entity, nara_core::Vec3::ZERO, delta);
+        if shift != nara_core::Vec3::ZERO {
+            world
+                .get_mut::<NavAgent3d>(entity)
+                .unwrap()
+                .translate_origin(shift);
+        }
     }
 }
 
@@ -129,4 +159,76 @@ pub(crate) fn include_disabled<D: QueryData, F: QueryFilter>(builder: &mut Query
         }
     }
     builder.extend_access(access);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_app::App;
+    use nara_asset::AssetPlugin;
+    use nara_core::Vec3;
+    use nara_scene::spatial::{
+        FloatingOrigin3d, FloatingOriginSettings3d, OriginExempt, SpatialPlugin, Transform,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn obstacle_rounding_is_discarded_on_domain_change_and_never_added_for_exempt_roots() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, SpatialPlugin, crate::Nav3dPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
+        settings.rebase_threshold = 0.5;
+        settings.grid_snap = 1.0;
+        let obstacle = world
+            .spawn((
+                NavObstacle3d::default(),
+                Transform::from_xyz(16_777_216.0, 0.0, 0.0),
+            ))
+            .id();
+        let anchor = world
+            .spawn((FloatingOrigin3d, Transform::from_xy(-1.0, 0.0)))
+            .id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().resource::<ObstacleOrigins>().0.get(&obstacle),
+            Some(&DVec3::X)
+        );
+
+        app.world_mut()
+            .unwrap()
+            .entity_mut(obstacle)
+            .insert((OriginExempt, Transform::from_xy(8.0, 0.0)));
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        assert!(
+            !app.world()
+                .resource::<ObstacleOrigins>()
+                .0
+                .contains_key(&obstacle)
+        );
+        app.world_mut()
+            .unwrap()
+            .entity_mut(anchor)
+            .insert(Transform::from_xy(33.0, 0.0));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        let offset = world.resource::<WorldOriginOffset3d>();
+        assert_eq!(offset.accumulated_offset, [32.0, 0.0, 0.0]);
+        let origins = world.resource::<ObstacleOrigins>();
+        assert!(!origins.0.contains_key(&obstacle));
+        let mut pose = WorldPose::default();
+        pose.root = Some(obstacle);
+        pose.precise_translation = world
+            .get::<Transform>(obstacle)
+            .unwrap()
+            .translation
+            .as_dvec3();
+        assert_eq!(
+            origins
+                .source_position(pose, -DVec3::from_array(offset.accumulated_offset))
+                .as_vec3(),
+            Vec3::X * 40.0
+        );
+    }
 }

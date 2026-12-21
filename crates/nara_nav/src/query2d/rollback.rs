@@ -23,7 +23,9 @@ impl NavMesh2dQuery {
     }
 
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.publication, &other.publication)
+        self.origin_translation == other.origin_translation
+            && self.ecs_carves == other.ecs_carves
+            && Arc::ptr_eq(&self.publication, &other.publication)
             && self.policies == other.policies
             && Arc::ptr_eq(&self.generation, &other.generation)
             && Arc::ptr_eq(&self.filter_revision, &other.filter_revision)
@@ -36,6 +38,8 @@ impl NavMesh2dQuery {
         ordinal: &impl Fn(nara_ecs::Entity) -> Option<u64>,
     ) -> DigestResult {
         self.filter.write_digest(digest)?;
+        crate::rollback::dvec2(digest, self.origin_translation)?;
+        digest.push_bool(self.ecs_carves);
         // The publication counter is history. Only plan validity affects replay.
         digest.push_u64(self.rings.len() as u64);
         for ring in &self.rings {
@@ -53,7 +57,8 @@ impl NavMesh2dQuery {
             });
             digest.push_bytes(hash);
             digest.push_u64(self.declarations.len() as u64);
-            for (&id, spec) in &self.declarations {
+            for (&id, declaration) in &self.declarations {
+                let spec = declaration.spec;
                 digest.push_u8(self.off_mesh_link_policy(id).unwrap() as u8);
                 crate::rollback::write_motion(
                     digest,
@@ -61,8 +66,9 @@ impl NavMesh2dQuery {
                     ordinal,
                     crate::rollback::dvec2,
                 )?;
-                digest.push_vec2(spec.start)?;
-                digest.push_vec2(spec.end)?;
+                for endpoint in declaration.source_endpoints {
+                    crate::rollback::dvec2(digest, endpoint)?;
+                }
                 digest.push_u32(spec.tag);
                 digest.push_bool(spec.bidirectional);
                 digest.push_u8(spec.area.0);

@@ -19,7 +19,7 @@ use nara_net::{
     NetError, NetTick,
     rollback::{RollbackConfig, RollbackSession, RollbackWorldRunner},
 };
-use nara_scene_data::spatial::Transform3d;
+use nara_scene_data::spatial::Transform;
 
 const SEAT: InputSeatId = InputSeatId::PRIMARY;
 const REBUILT_TILE: NavTileCoord = NavTileCoord::new(1, 0);
@@ -107,7 +107,7 @@ fn run(tiled: bool, late: bool) -> ResultState {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_xyz(0.5, 0., 1.),
+            Transform::from_xyz(0.5, 0., 1.),
             NavAgent3d::autonomous(Vec3::new(7., 0., 1.))
                 .with_acceleration(5.)
                 .with_speed(3.)
@@ -169,7 +169,7 @@ fn run(tiled: bool, late: bool) -> ResultState {
         );
     }
     let world = session.app().world();
-    let pose = world.get::<Transform3d>(actor).unwrap().translation;
+    let pose = world.get::<Transform>(actor).unwrap().translation;
     assert!(pose.x > 1. && pose.z > 1.5, "{pose:?}");
     let tile_generation = generation(world);
     if tiled {

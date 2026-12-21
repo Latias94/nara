@@ -7,7 +7,7 @@ crate::traversal::motion_api!(
     DVec2,
     as_dvec2,
     as_vec2,
-    |_: &NavMesh2dQuery| DVec2::ZERO
+    |query: &NavMesh2dQuery| query.origin_translation
 );
 
 impl NavMesh2dQuery {
@@ -38,7 +38,8 @@ impl NavMesh2dQuery {
             return Err(NavQueryError::LinkLimit);
         }
 
-        let link = self.resolve_live(mesh, spec)?;
+        let endpoints = [spec.start.as_dvec2(), spec.end.as_dvec2()];
+        let link = self.resolve_live(mesh, spec, endpoints)?;
         if link.start.position == link.end.position {
             return Err(NavQueryError::InvalidLinkEndpoints);
         }
@@ -48,7 +49,10 @@ impl NavMesh2dQuery {
         }
         budget.insert(link.key(), link.incident_faces())?;
         let id = OffMeshLinkId::allocate()?;
-        self.declarations.insert(id, spec);
+        self.declarations.insert(
+            id,
+            LinkDeclaration::new(spec, endpoints.map(|point| point - self.origin_translation)),
+        );
         self.motion_changed(id);
         Ok(id)
     }
@@ -69,14 +73,13 @@ impl NavMesh2dQuery {
     ) -> std::collections::BTreeSet<OffMeshLinkId> {
         let mut moved = std::collections::BTreeSet::new();
         for &(id, points) in changes {
-            if let Some([start, end]) = points
+            if let Some(endpoints) = points
                 && let Some(mesh) = self.base.as_ref()
                 && mesh
-                    .resolve_link(OffMeshLink2d {
-                        start: start.as_vec2(),
-                        end: end.as_vec2(),
-                        ..self.declarations[&id]
-                    })
+                    .resolve_link(
+                        self.declarations[&id].spec,
+                        endpoints.map(|point| point + self.origin_translation),
+                    )
                     .is_ok_and(|link| link.start.position != link.end.position)
             {
                 moved.insert(id);
@@ -104,6 +107,12 @@ impl NavMesh2dQuery {
         for (obstacle, pose) in obstacles {
             obstacle.world_shape(pose, &mut rings);
         }
+        self.ecs_carves = false;
+        self.set_carves(rings)
+    }
+
+    pub(crate) fn set_ecs_carves(&mut self, rings: Vec<Vec<DVec2>>) -> bool {
+        self.ecs_carves = true;
         self.set_carves(rings)
     }
 
@@ -111,6 +120,11 @@ impl NavMesh2dQuery {
         if self.rings == rings {
             return false;
         }
+        self.publish_carves(rings);
+        true
+    }
+
+    pub(super) fn publish_carves(&mut self, rings: Vec<Vec<DVec2>>) {
         self.mesh = self
             .base
             .as_ref()
@@ -119,18 +133,18 @@ impl NavMesh2dQuery {
         self.carve_revision = Arc::new(());
         self.bump();
         self.reindex();
-        true
     }
 
     fn resolve_live(
         &self,
         mesh: &NavMesh2dAsset,
         spec: OffMeshLink2d,
+        endpoints: [DVec2; 2],
     ) -> Result<ResolvedLink2d, NavQueryError> {
-        let link = mesh.resolve_link(spec)?;
+        let link = mesh.resolve_link(spec, endpoints)?;
         // A carve may cover a dock. Never snap across the cut to another bank.
         if let Some(base) = self.base.as_deref().filter(|_| !self.rings.is_empty()) {
-            let original = base.resolve_link(spec)?;
+            let original = base.resolve_link(spec, endpoints)?;
             if original.start.position.as_vec2() != link.start.position.as_vec2()
                 || original.end.position.as_vec2() != link.end.position.as_vec2()
             {
@@ -147,15 +161,15 @@ impl NavMesh2dQuery {
         if let Some(mesh) = self.mesh().filter(|_| !self.declarations.is_empty()) {
             let mut budget = LinkBudget::default();
             for (&id, &declaration) in &self.declarations {
-                let mut spec = declaration;
-                if let Some(motion) = self.motions.get(&id)
-                    && motion.ready
-                    && let Some([a, b]) = motion.last
-                {
-                    spec.start = a.as_vec2();
-                    spec.end = b.as_vec2();
-                }
-                let Ok(link) = self.resolve_live(mesh, spec) else {
+                let spec = declaration.spec;
+                let endpoints = self
+                    .motions
+                    .get(&id)
+                    .filter(|motion| motion.ready)
+                    .and_then(|motion| motion.last)
+                    .unwrap_or(declaration.source_endpoints)
+                    .map(|point| point + self.origin_translation);
+                let Ok(link) = self.resolve_live(mesh, spec, endpoints) else {
                     continue;
                 };
                 if budget.insert(link.key(), link.incident_faces()).is_err() {
@@ -188,18 +202,28 @@ impl NavMesh2dQuery {
         let mut fresh = std::mem::take(&mut self.declarations);
         let base = self.base.as_ref().unwrap();
 
-        for (&id, &spec) in &old.declarations {
-            if let Some((&other, _)) = fresh.iter().find(|(_, s)| **s == spec) {
+        for (&id, &declaration) in &old.declarations {
+            if let Some((&other, _)) = fresh.iter().find(|(_, value)| **value == declaration) {
                 fresh.remove(&other);
-            } else if old
-                .base
-                .as_ref()
-                .is_some_and(|b| b.off_mesh_links().any(|s| s == spec))
-                || base.resolve_link(spec).is_err()
+            } else if old.base.as_ref().is_some_and(|asset| {
+                asset.resolved_links().iter().any(|link| {
+                    LinkDeclaration::new(
+                        link.declaration,
+                        link.endpoints.map(|point| point - old.origin_translation),
+                    ) == declaration
+                })
+            }) || base
+                .resolve_link(
+                    declaration.spec,
+                    declaration
+                        .source_endpoints
+                        .map(|point| point + self.origin_translation),
+                )
+                .is_err()
             {
                 continue;
             }
-            self.declarations.insert(id, spec);
+            self.declarations.insert(id, declaration);
             if let Some(&motion) = old.motions.get(&id) {
                 self.motions.insert(id, motion);
             }
@@ -209,6 +233,7 @@ impl NavMesh2dQuery {
         }
         self.declarations.append(&mut fresh);
         self.topology = old.topology;
+        self.ecs_carves = old.ecs_carves;
         if !self.set_carves(old.rings.clone()) {
             self.bump();
             self.reindex();

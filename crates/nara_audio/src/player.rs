@@ -16,8 +16,9 @@ use nara_ecs::{
     bevy_ecs::{lifecycle::HookContext, schedule::Schedules, world::DeferredWorld},
 };
 use nara_scene::{
-    EntityIdentity, EntityOrderKey, WorldOriginRebase, WorldOriginRebaseSet,
-    spatial::{ChildOf, GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d},
+    EntityIdentity, EntityOrderKey, WorldOriginRebase,
+    spatial::OriginRebaseHandlerSet,
+    spatial::{ChildOf, GlobalTransform, InheritedVisibility, SpatialAffineOverride, Transform},
 };
 
 use crate::{
@@ -327,7 +328,7 @@ type PlayerQuery = (
     Option<&'static SpatialAudio2d>,
     Option<PoseQuery2d>,
     Option<&'static SpatialAudio3d>,
-    Option<&'static GlobalTransform3d>,
+    Option<&'static GlobalTransform>,
     Option<&'static AudioVelocity3d>,
     Option<&'static AudioAttenuation>,
     Option<&'static AudioCone3d>,
@@ -336,31 +337,39 @@ type PlayerQuery = (
 );
 
 type PoseQuery2d = (
-    &'static Transform2d,
-    &'static GlobalTransform2d,
+    &'static Transform,
+    &'static GlobalTransform,
     Has<ChildOf>,
+    Option<&'static SpatialAffineOverride>,
 );
 
 fn pose_2d(
-    (local, global, parented): (&Transform2d, &GlobalTransform2d, bool),
-) -> GlobalTransform2d {
+    (local, global, parented, exact): (
+        &Transform,
+        &GlobalTransform,
+        bool,
+        Option<&SpatialAffineOverride>,
+    ),
+) -> GlobalTransform {
     if parented {
         *global
+    } else if let Some(exact) = exact {
+        GlobalTransform::from_affine(exact.0.as_affine3a())
     } else {
         // Root emitters also work in an audio-only app without a propagation schedule.
-        GlobalTransform2d::from_transform(*local)
+        GlobalTransform::from_transform(*local)
     }
 }
 
 type ListenerQuery3d = (
     Entity,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     Option<&'static AudioVelocity3d>,
 );
 
 type ReverbZoneQuery = (
     &'static AudioReverbZone3d,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
 );
 

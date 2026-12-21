@@ -7,7 +7,7 @@ use nara_nav::{
     NavMesh2dAsset, NavMesh2dQuery, NavMesh3dAsset, NavMesh3dQuery, NavPathStatus, NavQueryFilter,
     NavRepathConfig, TiledNavMesh3d,
 };
-use nara_scene::spatial::{Transform2d, Transform3d};
+use nara_scene::spatial::Transform;
 use std::sync::Arc;
 
 fn xyz(p: Vec2) -> Vec3 {
@@ -29,32 +29,37 @@ fn surfaces(app: &mut App, tiled: bool) {
 }
 
 // Run XY and XYZ side by side with externally driven poses and identical stable order.
-fn fixture(count: usize, tiled: bool) -> (App, Vec<Entity>) {
+fn fixture(count: usize, tiled: bool) -> (App, Vec<(Entity, Entity)>) {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Nav2dPlugin, Nav3dPlugin))
         .unwrap();
     populate(app, count, tiled)
 }
 
-fn populate(mut app: App, count: usize, tiled: bool) -> (App, Vec<Entity>) {
+fn populate(mut app: App, count: usize, tiled: bool) -> (App, Vec<(Entity, Entity)>) {
     surfaces(&mut app, tiled);
     let mut entities: Vec<_> = (0..count)
         .map(|_| {
-            app.world_mut()
-                .unwrap()
+            let world = app.world_mut().unwrap();
+            let flat = world
                 .spawn((
-                    Transform2d::from_translation(Vec2::ONE),
-                    Transform3d::from_translation(xyz(Vec2::ONE)),
+                    Transform::from_xy(1., 1.),
                     NavAgent2d::autonomous(Vec2::splat(6.))
                         .with_radius(0.)
                         .with_motion_mode(MotionMode::Velocity)
                         .with_auto_repath(false),
+                ))
+                .id();
+            let spatial = world
+                .spawn((
+                    Transform::from_translation(xyz(Vec2::ONE)),
                     NavAgent3d::autonomous(xyz(Vec2::splat(6.)))
                         .with_radius(0.)
                         .with_motion_mode(MotionMode::Velocity)
                         .with_auto_repath(false),
                 ))
-                .id()
+                .id();
+            (flat, spatial)
         })
         .collect();
     entities.sort_unstable();
@@ -65,13 +70,13 @@ fn step(app: &mut App) {
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
 }
 
-fn assert_path(app: &App, id: Entity, expected: bool) {
+fn assert_path(app: &App, id: (Entity, Entity), expected: bool) {
     assert_eq!(
-        app.world().get::<NavAgent2d>(id).unwrap().has_path(),
+        app.world().get::<NavAgent2d>(id.0).unwrap().has_path(),
         expected
     );
     assert_eq!(
-        app.world().get::<NavAgent3d>(id).unwrap().has_path(),
+        app.world().get::<NavAgent3d>(id.1).unwrap().has_path(),
         expected
     );
 }
@@ -92,9 +97,9 @@ fn each_standalone_plugin_defaults_to_32_after_config_removal() {
         step(&mut app);
         for (index, id) in ids.into_iter().enumerate() {
             let served = if spatial {
-                app.world().get::<NavAgent3d>(id).unwrap().has_path()
+                app.world().get::<NavAgent3d>(id.1).unwrap().has_path()
             } else {
-                app.world().get::<NavAgent2d>(id).unwrap().has_path()
+                app.world().get::<NavAgent2d>(id.0).unwrap().has_path()
             };
             assert_eq!(served, index < 32);
         }
@@ -152,18 +157,18 @@ fn zero_acceleration_reaches_the_same_speed_in_both_dimensions_from_rest() {
     let (mut app, ids) = fixture(1, false);
     let id = ids[0];
     let world = app.world_mut().unwrap();
-    let mut xy = world.get_mut::<NavAgent2d>(id).unwrap();
+    let mut xy = world.get_mut::<NavAgent2d>(id.0).unwrap();
     xy.speed = 4.0;
     xy.acceleration = 0.0;
     assert_eq!(xy.path_status(), NavPathStatus::Pending);
-    let mut xz = world.get_mut::<NavAgent3d>(id).unwrap();
+    let mut xz = world.get_mut::<NavAgent3d>(id.1).unwrap();
     xz.speed = 4.0;
     xz.acceleration = 0.0;
     xz.stopping_distance = 0.0;
     assert_eq!(xz.path_status(), NavPathStatus::Pending);
     step(&mut app);
-    let xy = app.world().get::<NavAgent2d>(id).unwrap();
-    let xz = app.world().get::<NavAgent3d>(id).unwrap();
+    let xy = app.world().get::<NavAgent2d>(id.0).unwrap();
+    let xz = app.world().get::<NavAgent3d>(id.1).unwrap();
     assert_eq!(xy.path_status(), NavPathStatus::Following);
     assert_eq!(xz.path_status(), NavPathStatus::Following);
     assert!((xy.velocity().length() - 4.0).abs() < 1e-5);
@@ -206,12 +211,12 @@ fn area_cost_edits_keep_valid_routes_moving_until_admission_in_all_planners() {
         let start = Vec2::new(0.5, 1.5);
         let goal = Vec2::new(7.5, 1.5);
         for &id in &ids {
-            world.get_mut::<Transform2d>(id).unwrap().translation = start;
-            world.get_mut::<Transform3d>(id).unwrap().translation = xyz(start);
-            let mut flat = world.get_mut::<NavAgent2d>(id).unwrap();
+            world.get_mut::<Transform>(id.0).unwrap().set_xy(start);
+            world.get_mut::<Transform>(id.1).unwrap().translation = xyz(start);
+            let mut flat = world.get_mut::<NavAgent2d>(id.0).unwrap();
             flat.set_destination(goal);
             flat.auto_repath = true;
-            let mut spatial = world.get_mut::<NavAgent3d>(id).unwrap();
+            let mut spatial = world.get_mut::<NavAgent3d>(id.1).unwrap();
             spatial.set_destination(xyz(goal));
             spatial.auto_repath = true;
         }
@@ -220,11 +225,11 @@ fn area_cost_edits_keep_valid_routes_moving_until_admission_in_all_planners() {
         }
         for &id in &ids {
             assert_eq!(
-                app.world().get::<NavAgent2d>(id).unwrap().remaining(),
+                app.world().get::<NavAgent2d>(id.0).unwrap().remaining(),
                 &[goal]
             );
             assert_eq!(
-                app.world().get::<NavAgent3d>(id).unwrap().remaining(),
+                app.world().get::<NavAgent3d>(id.1).unwrap().remaining(),
                 &[xyz(goal)]
             );
         }
@@ -243,8 +248,8 @@ fn area_cost_edits_keep_valid_routes_moving_until_admission_in_all_planners() {
             step(&mut app);
             let mut switched = [0, 0];
             for &id in &ids {
-                let flat = app.world().get::<NavAgent2d>(id).unwrap();
-                let spatial = app.world().get::<NavAgent3d>(id).unwrap();
+                let flat = app.world().get::<NavAgent2d>(id.0).unwrap();
+                let spatial = app.world().get::<NavAgent3d>(id.1).unwrap();
                 assert_eq!(flat.path_status(), NavPathStatus::Following);
                 assert_eq!(spatial.path_status(), NavPathStatus::Following);
                 assert!(flat.velocity().length() > 0. && spatial.velocity().length() > 0.);
@@ -256,8 +261,8 @@ fn area_cost_edits_keep_valid_routes_moving_until_admission_in_all_planners() {
         // A policy edit can close an existing corridor even when the surface stamp is unchanged.
         for &id in &ids {
             let world = app.world_mut().unwrap();
-            world.get_mut::<NavAgent2d>(id).unwrap().area_mask = NavAreaMask::NONE;
-            world.get_mut::<NavAgent3d>(id).unwrap().area_mask = NavAreaMask::NONE;
+            world.get_mut::<NavAgent2d>(id.0).unwrap().area_mask = NavAreaMask::NONE;
+            world.get_mut::<NavAgent3d>(id.1).unwrap().area_mask = NavAreaMask::NONE;
         }
         step(&mut app);
         for &id in &ids {
@@ -275,26 +280,26 @@ fn tightening_snap_rejects_old_projected_goals_and_starts_in_all_planners() {
             let world = app.world_mut().unwrap();
             let outside = Vec2::new(-0.4, 3.);
             if start_outside {
-                world.get_mut::<Transform2d>(id).unwrap().translation = outside;
-                world.get_mut::<Transform3d>(id).unwrap().translation = xyz(outside);
+                world.get_mut::<Transform>(id.0).unwrap().set_xy(outside);
+                world.get_mut::<Transform>(id.1).unwrap().translation = xyz(outside);
             } else {
                 world
-                    .get_mut::<NavAgent2d>(id)
+                    .get_mut::<NavAgent2d>(id.0)
                     .unwrap()
                     .set_destination(outside);
                 world
-                    .get_mut::<NavAgent3d>(id)
+                    .get_mut::<NavAgent3d>(id.1)
                     .unwrap()
                     .set_destination(xyz(outside));
             }
             step(&mut app);
             assert_path(&app, id, true);
             let world = app.world_mut().unwrap();
-            world.get_mut::<NavAgent2d>(id).unwrap().max_snap_distance = 0.05;
-            world.get_mut::<NavAgent3d>(id).unwrap().max_snap_distance = 0.05;
+            world.get_mut::<NavAgent2d>(id.0).unwrap().max_snap_distance = 0.05;
+            world.get_mut::<NavAgent3d>(id.1).unwrap().max_snap_distance = 0.05;
             step(&mut app);
-            let flat = app.world().get::<NavAgent2d>(id).unwrap().path_status();
-            let spatial = app.world().get::<NavAgent3d>(id).unwrap().path_status();
+            let flat = app.world().get::<NavAgent2d>(id.0).unwrap().path_status();
+            let spatial = app.world().get::<NavAgent3d>(id.1).unwrap().path_status();
             if start_outside {
                 assert_eq!([flat, spatial], [NavPathStatus::WaitingForSurface; 2]);
             } else {
@@ -321,31 +326,37 @@ fn explicit_repath_after_teleport_cannot_keep_a_stale_arrival_or_active_route() 
             step(&mut app);
             if arrived {
                 let world = app.world_mut().unwrap();
-                world.get_mut::<Transform2d>(id).unwrap().translation = Vec2::splat(6.);
-                world.get_mut::<Transform3d>(id).unwrap().translation = xyz(Vec2::splat(6.));
+                world
+                    .get_mut::<Transform>(id.0)
+                    .unwrap()
+                    .set_xy(Vec2::splat(6.));
+                world.get_mut::<Transform>(id.1).unwrap().translation = xyz(Vec2::splat(6.));
                 step(&mut app);
                 assert_eq!(
-                    app.world().get::<NavAgent2d>(id).unwrap().path_status(),
+                    app.world().get::<NavAgent2d>(id.0).unwrap().path_status(),
                     NavPathStatus::Arrived
                 );
                 assert_eq!(
-                    app.world().get::<NavAgent3d>(id).unwrap().path_status(),
+                    app.world().get::<NavAgent3d>(id.1).unwrap().path_status(),
                     NavPathStatus::Arrived
                 );
             }
             let world = app.world_mut().unwrap();
-            world.get_mut::<Transform2d>(id).unwrap().translation = Vec2::splat(100.);
-            world.get_mut::<Transform3d>(id).unwrap().translation = xyz(Vec2::splat(100.));
-            world.get_mut::<NavAgent2d>(id).unwrap().request_repath();
-            world.get_mut::<NavAgent3d>(id).unwrap().request_repath();
+            world
+                .get_mut::<Transform>(id.0)
+                .unwrap()
+                .set_xy(Vec2::splat(100.));
+            world.get_mut::<Transform>(id.1).unwrap().translation = xyz(Vec2::splat(100.));
+            world.get_mut::<NavAgent2d>(id.0).unwrap().request_repath();
+            world.get_mut::<NavAgent3d>(id.1).unwrap().request_repath();
             step(&mut app);
             assert_path(&app, id, false);
             assert_eq!(
-                app.world().get::<NavAgent2d>(id).unwrap().path_status(),
+                app.world().get::<NavAgent2d>(id.0).unwrap().path_status(),
                 NavPathStatus::WaitingForSurface
             );
             assert_eq!(
-                app.world().get::<NavAgent3d>(id).unwrap().path_status(),
+                app.world().get::<NavAgent3d>(id.1).unwrap().path_status(),
                 NavPathStatus::WaitingForSurface
             );
         }
@@ -357,7 +368,7 @@ fn planar_default_filter_revision_stops_closed_routes_and_keeps_cost_only_edits(
     let (mut app, ids) = fixture(1, false);
     let id = ids[0];
     step(&mut app);
-    let status = |app: &App| app.world().get::<NavAgent2d>(id).unwrap().path_status();
+    let status = |app: &App| app.world().get::<NavAgent2d>(id.0).unwrap().path_status();
     let mut filter = NavQueryFilter::default();
     filter.set_area_cost(nara_nav::NavAreaId(0), 2.0).unwrap();
     let install = |app: &mut App, filter| {
@@ -375,7 +386,7 @@ fn planar_default_filter_revision_stops_closed_routes_and_keeps_cost_only_edits(
     assert_eq!(status(&app), NavPathStatus::Invalidated);
     app.world_mut()
         .unwrap()
-        .get_mut::<NavAgent2d>(id)
+        .get_mut::<NavAgent2d>(id.0)
         .unwrap()
         .request_repath();
     step(&mut app);
@@ -407,22 +418,25 @@ fn planar_filter_can_close_an_area_already_traversed_on_the_current_segment() {
     let goal = Vec2::new(10.0, 2.0);
     let world = app.world_mut().unwrap();
     world.insert_resource(NavMesh2dQuery::new(Arc::new(mesh)).unwrap());
-    world.get_mut::<Transform2d>(id).unwrap().translation = start;
+    world.get_mut::<Transform>(id.0).unwrap().set_xy(start);
     world
-        .get_mut::<NavAgent2d>(id)
+        .get_mut::<NavAgent2d>(id.0)
         .unwrap()
         .set_destination(goal);
     step(&mut app);
-    let agent = app.world().get::<NavAgent2d>(id).unwrap();
+    let agent = app.world().get::<NavAgent2d>(id.0).unwrap();
     assert_eq!(agent.remaining(), &[goal]);
 
     let world = app.world_mut().unwrap();
-    world.get_mut::<Transform2d>(id).unwrap().translation = Vec2::new(4.0, 2.0);
+    world
+        .get_mut::<Transform>(id.0)
+        .unwrap()
+        .set_xy(Vec2::new(4.0, 2.0));
     let mut filter = NavQueryFilter::default();
     filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
     world.resource_mut::<NavMesh2dQuery>().set_filter(filter);
     step(&mut app);
-    let agent = app.world().get::<NavAgent2d>(id).unwrap();
+    let agent = app.world().get::<NavAgent2d>(id.0).unwrap();
     assert_eq!(agent.path_status(), NavPathStatus::Following);
     assert!(agent.velocity().x > 0.0);
 }
@@ -440,14 +454,14 @@ fn disabled_auto_repath_honors_policy_and_explicit_requests_but_stops_on_surface
             step(&mut app);
             assert_path(&app, id, false);
             let world = app.world_mut().unwrap();
-            let mut flat = world.get_mut::<NavAgent2d>(id).unwrap();
+            let mut flat = world.get_mut::<NavAgent2d>(id.0).unwrap();
             match action {
                 0 => flat.area_mask = NavAreaMask(1),
                 1 => flat.max_snap_distance = 0.125,
                 2 => flat.request_repath(),
                 _ => flat.set_destination(Vec2::splat(7.)),
             }
-            let mut spatial = world.get_mut::<NavAgent3d>(id).unwrap();
+            let mut spatial = world.get_mut::<NavAgent3d>(id.1).unwrap();
             match action {
                 0 => spatial.area_mask = NavAreaMask(1),
                 1 => spatial.max_snap_distance = 0.125,
@@ -478,17 +492,17 @@ fn losing_the_last_surface_does_not_turn_an_invalid_route_into_a_new_request() {
     }
 }
 
-fn track(app: &mut App, entities: &[Entity], tick: usize) -> Vec<bool> {
+fn track(app: &mut App, entities: &[(Entity, Entity)], tick: usize) -> Vec<bool> {
     let goal = Vec2::new(6. + (tick % 32) as f32 * 0.125, 3.);
     let position = Vec2::new(1.0 + (tick % 32) as f32 * 0.0625, 1.0);
     let world = app.world_mut().unwrap();
     for &id in entities {
-        world.get_mut::<Transform2d>(id).unwrap().translation = position;
-        world.get_mut::<Transform3d>(id).unwrap().translation = xyz(position);
-        let mut flat = world.get_mut::<NavAgent2d>(id).unwrap();
+        world.get_mut::<Transform>(id.0).unwrap().set_xy(position);
+        world.get_mut::<Transform>(id.1).unwrap().translation = xyz(position);
+        let mut flat = world.get_mut::<NavAgent2d>(id.0).unwrap();
         flat.set_destination(Vec2::splat(5.));
         flat.set_destination(goal);
-        let mut spatial = world.get_mut::<NavAgent3d>(id).unwrap();
+        let mut spatial = world.get_mut::<NavAgent3d>(id.1).unwrap();
         spatial.set_destination(xyz(Vec2::splat(5.)));
         spatial.set_destination(xyz(goal));
     }
@@ -496,8 +510,8 @@ fn track(app: &mut App, entities: &[Entity], tick: usize) -> Vec<bool> {
     let served: Vec<_> = entities
         .iter()
         .map(|&id| {
-            let flat = app.world().get::<NavAgent2d>(id).unwrap();
-            let spatial = app.world().get::<NavAgent3d>(id).unwrap();
+            let flat = app.world().get::<NavAgent2d>(id.0).unwrap();
+            let spatial = app.world().get::<NavAgent3d>(id.1).unwrap();
             assert_eq!(flat.has_path(), spatial.has_path());
             if flat.has_path() {
                 assert_eq!(flat.remaining().last(), Some(&goal));
@@ -523,8 +537,8 @@ fn first_search_precedes_repeat_requests_and_deferred_agents_keep_their_place() 
         let newcomer = ids[32];
         let toggle = |app: &mut App, enabled| {
             let world = app.world_mut().unwrap();
-            world.get_mut::<NavAgent2d>(newcomer).unwrap().enabled = enabled;
-            world.get_mut::<NavAgent3d>(newcomer).unwrap().enabled = enabled;
+            world.get_mut::<NavAgent2d>(newcomer.0).unwrap().enabled = enabled;
+            world.get_mut::<NavAgent3d>(newcomer.1).unwrap().enabled = enabled;
         };
         toggle(&mut app, false);
         step(&mut app);
@@ -568,20 +582,24 @@ mod rollback {
     use nara_input::replay::CanonicalDigest;
     use nara_nav::rollback::{NavCheckpoint2d, NavCheckpoint3d};
 
-    fn digest(app: &App, ids: &[Entity]) -> [u8; 32] {
+    fn digest(app: &App, ids: &[(Entity, Entity)]) -> [u8; 32] {
         let world = app.world();
         let mut digest = CanonicalDigest::new("nav.scheduler");
-        let ordinal = |e| ids.iter().position(|&id| id == e).map(|i| i as u64);
+        let ordinal = |e| {
+            ids.iter()
+                .position(|&(flat, spatial)| flat == e || spatial == e)
+                .map(|i| i as u64)
+        };
         NavCheckpoint2d::write_digest(world, ordinal, &mut digest).unwrap();
         NavCheckpoint3d::write_digest(world, ordinal, &mut digest).unwrap();
         for &id in ids {
             world
-                .get::<NavAgent2d>(id)
+                .get::<NavAgent2d>(id.0)
                 .unwrap()
                 .write_checkpoint_digest(world.get_resource(), &mut digest)
                 .unwrap();
             world
-                .get::<NavAgent3d>(id)
+                .get::<NavAgent3d>(id.1)
                 .unwrap()
                 .write_checkpoint_digest(world.get_resource(), world.get_resource(), &mut digest)
                 .unwrap();
@@ -601,8 +619,8 @@ mod rollback {
         let before = digest(&app, &ids);
         let first = ids[0];
         let agents = (
-            app.world().get::<NavAgent2d>(first).unwrap().clone(),
-            app.world().get::<NavAgent3d>(first).unwrap().clone(),
+            app.world().get::<NavAgent2d>(first.0).unwrap().clone(),
+            app.world().get::<NavAgent3d>(first.1).unwrap().clone(),
         );
         app.world_mut()
             .unwrap()
@@ -615,7 +633,8 @@ mod rollback {
         xy.restore(world);
         xyz.restore(world);
         for &id in &ids {
-            world.entity_mut(id).insert(agents.clone());
+            world.entity_mut(id.0).insert(agents.0.clone());
+            world.entity_mut(id.1).insert(agents.1.clone());
         }
         assert!(!world.contains_resource::<NavRepathConfig>());
         assert_eq!(digest(&app, &ids), before);
@@ -642,10 +661,10 @@ mod rollback {
                     .map(|&id| {
                         (
                             id,
-                            *app.world().get::<Transform2d>(id).unwrap(),
-                            *app.world().get::<Transform3d>(id).unwrap(),
-                            app.world().get::<NavAgent2d>(id).unwrap().clone(),
-                            app.world().get::<NavAgent3d>(id).unwrap().clone(),
+                            *app.world().get::<Transform>(id.0).unwrap(),
+                            *app.world().get::<Transform>(id.1).unwrap(),
+                            app.world().get::<NavAgent2d>(id.0).unwrap().clone(),
+                            app.world().get::<NavAgent3d>(id.1).unwrap().clone(),
                         )
                     })
                     .collect();
@@ -659,9 +678,8 @@ mod rollback {
                 app.restore_fixed_clock(clock).unwrap();
                 let world = app.world_mut().unwrap();
                 for (id, xy_pose, xyz_pose, flat, spatial) in agents {
-                    world
-                        .entity_mut(id)
-                        .insert((xy_pose, xyz_pose, flat, spatial));
+                    world.entity_mut(id.0).insert((xy_pose, flat));
+                    world.entity_mut(id.1).insert((xyz_pose, spatial));
                 }
                 world.insert_resource(NavRepathConfig::new(1));
                 xy.restore(world);
@@ -679,8 +697,11 @@ fn off_surface_starts_share_the_projection_budget_with_valid_requests() {
         let (mut app, entities) = fixture(65, tiled);
         let world = app.world_mut().unwrap();
         for &id in &entities[..64] {
-            world.get_mut::<Transform2d>(id).unwrap().translation = Vec2::splat(-100.);
-            world.get_mut::<Transform3d>(id).unwrap().translation = xyz(Vec2::splat(-100.));
+            world
+                .get_mut::<Transform>(id.0)
+                .unwrap()
+                .set_xy(Vec2::splat(-100.));
+            world.get_mut::<Transform>(id.1).unwrap().translation = xyz(Vec2::splat(-100.));
         }
         for expected in [false, false, true] {
             step(&mut app);

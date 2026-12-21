@@ -15,7 +15,7 @@ use nara_ecs::{
 use nara_scene::{
     Name,
     components::{MeshCollider3d, MeshColliderMode, ModelScene3dSource},
-    spatial::{ChildOf, Transform3d},
+    spatial::{ChildOf, Transform},
 };
 
 /// Selects which subsystem instantiates node transforms and primitive `MeshCollider3d` components
@@ -62,7 +62,7 @@ struct PreparedNode {
     id: EntityUuid,
     name: String,
     parent: Option<usize>,
-    pose: Transform3d,
+    pose: Transform,
     primitives: Vec<Arc<MeshAsset>>,
 }
 
@@ -314,7 +314,7 @@ fn prepare_model(
 
     let mut nodes = Vec::with_capacity(model.nodes().len());
     for node in model.nodes() {
-        let Some(pose) = Transform3d::try_from_affine(node.local_transform) else {
+        let Some(pose) = Transform::try_from_affine(node.local_transform) else {
             return PrepareOutcome::Failed(format!(
                 "model node {} cannot be represented by a finite local TRS",
                 node.id
@@ -392,7 +392,7 @@ fn publish(world: &mut World, root: Entity, prepared: PreparedCollisionModel) {
                     mode: prepared.mode,
                     mesh,
                 },
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 ChildOf(entity),
             ));
         }

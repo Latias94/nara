@@ -14,7 +14,7 @@ use nara_ecs::{
     Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, With,
     bevy_ecs::system::{ParamBuilder, SystemParamBuilder},
 };
-use nara_scene::{EntityIdentity, EntityOrderKey, spatial::Transform3d};
+use nara_scene::{EntityIdentity, EntityOrderKey, spatial::Transform};
 
 use crate::{
     Nav3dPlugin, Nav3dUpdateSet, NavMesh3dQuery, NavObstacle3d, SolveNavigation, origin,
@@ -188,7 +188,7 @@ impl Plugin for TiledNavMesh3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.register_required_components::<NavObstacle3d, Transform3d>(
+        app.register_required_components::<NavObstacle3d, Transform>(
             TiledNavMesh3dPlugin::declaration().id,
         )?;
         if !app.world().contains_resource::<TiledNavMeshBakeSettings>() {
@@ -331,7 +331,7 @@ struct BakeResources<'w> {
 fn dispatch_bakes<const FIXED: bool>(
     resources: BakeResources<'_>,
     mut state: ResMut<BakeState>,
-    obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
+    obstacles: Query<(Entity, &NavObstacle3d), With<Transform>>,
     identities: Query<&EntityIdentity>,
     poses: PoseQuery<'_, '_>,
 ) {

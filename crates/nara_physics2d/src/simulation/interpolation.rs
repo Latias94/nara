@@ -1,20 +1,20 @@
 use std::f32::consts::{PI, TAU};
 
 use nara_app::{FixedTime, RenderTime};
-use nara_core::Vec2;
-use nara_ecs::{Has, Mut, Query, Res, ResMut, World};
+use nara_core::Quat;
+use nara_ecs::{DetectChanges, DetectChangesMut, Has, Mut, Query, Res, ResMut, World};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
-use super::PhysicsWorld2d;
+use super::{MotorTarget, PhysicsWorld2d, TransformWrite};
 use crate::{PhysicsPose2d, Teleport2d};
 
 #[derive(Clone)]
 pub(super) struct PreviousPhysicsPose2d {
     pub(super) previous: PhysicsPose2d,
     pub(super) current: PhysicsPose2d,
-    visual: Option<PhysicsPose2d>,
-    pub(super) character_target: Option<PhysicsPose2d>,
+    pub(super) visual: Option<Transform>,
+    pub(super) character_target: Option<MotorTarget>,
     pub(super) snap: bool,
     pub(super) tick: u64,
 }
@@ -60,18 +60,27 @@ impl PreviousPhysicsPose2d {
 }
 
 impl PhysicsPose2d {
-    pub(crate) fn from_transform(transform: &Transform2d) -> Self {
-        Self::new(transform.translation, transform.rotation)
+    pub(crate) fn from_transform(transform: &Transform) -> Self {
+        let angle = transform.z_angle();
+        Self::new(transform.xy(), if angle == -PI { PI } else { angle })
     }
 
-    pub(crate) fn write_transform(self, transform: &mut Transform2d) {
-        transform.translation = self.translation;
-        transform.rotation = self.rotation;
+    pub(crate) fn write_transform(self, transform: &mut Transform) {
+        transform.set_xy(self.translation);
+        transform.rotation = Quat::from_rotation_z(self.rotation);
     }
 }
 
+pub(super) fn same_rotation(left: Quat, right: Quat) -> bool {
+    left == right || left == -right
+}
+
+pub(super) fn same_planar_pose(left: &Transform, right: &Transform) -> bool {
+    left.xy() == right.xy() && same_rotation(left.rotation, right.rotation)
+}
+
 /// Hand fixed-step gameplay the authoritative local transform. Preserve user writes made
-/// since the last render frame, including writes to visual scale and draw depth.
+/// since the last render frame, including geometric Z and all scale axes.
 pub(crate) fn restore_physics_transforms(world: &mut World) {
     if world.resource::<PhysicsWorld2d>().visual_bodies.is_empty() {
         return;
@@ -92,32 +101,28 @@ pub(crate) fn restore_physics_transforms(world: &mut World) {
             if actor.contains::<Teleport2d>() {
                 continue;
             }
-            let Some(mut transform) = actor.get_mut::<Transform2d>() else {
+            let Some(mut transform) = actor.get_mut::<Transform>() else {
                 continue;
             };
-            let local = PhysicsPose2d::from_transform(&transform);
-            let current = entry.pose.current;
-            let authoritative = PhysicsPose2d::new(
-                Vec2::new(
-                    if local.translation.x == visual.translation.x {
-                        current.translation.x
-                    } else {
-                        local.translation.x
-                    },
-                    if local.translation.y == visual.translation.y {
-                        current.translation.y
-                    } else {
-                        local.translation.y
-                    },
-                ),
-                if local.rotation == visual.rotation {
-                    current.rotation
-                } else {
-                    local.rotation
-                },
-            );
-            if authoritative != local {
-                authoritative.write_transform(&mut transform);
+            let mut restored = *transform;
+            if restored.translation.x == visual.translation.x {
+                restored.translation.x = entry.accepted.translation.x;
+            }
+            if restored.translation.y == visual.translation.y {
+                restored.translation.y = entry.accepted.translation.y;
+            }
+            if same_rotation(restored.rotation, visual.rotation) {
+                restored.rotation = entry.accepted.rotation;
+            }
+            let wrote = transform.set_if_neq(restored);
+            if same_planar_pose(&restored, &entry.accepted) {
+                entry.accepted = restored;
+                if wrote {
+                    entry.written = Some(TransformWrite {
+                        snapshot: restored,
+                        tick: transform.last_changed(),
+                    });
+                }
             }
         }
     });
@@ -129,7 +134,7 @@ pub(crate) fn interpolate_physics_transforms(
     settings: Res<PhysicsInterpolationSettings>,
     mut physics: ResMut<PhysicsWorld2d>,
     mut transforms: Query<(
-        &mut Transform2d,
+        &mut Transform,
         Option<&PhysicsInterpolation>,
         Has<Teleport2d>,
     )>,
@@ -141,19 +146,25 @@ pub(crate) fn interpolate_physics_transforms(
             continue;
         };
         if let Ok((mut transform, mode, teleported)) = transforms.get_mut(entity) {
-            let local = PhysicsPose2d::from_transform(&transform);
-            let last = entry.pose.visual.unwrap_or(entry.pose.current);
+            let last = entry.pose.visual.unwrap_or(entry.accepted);
             if teleported {
                 entry.pose.visual = None;
-            } else if local == last {
+            } else if same_planar_pose(&transform, &last) {
                 let mode = mode.copied().unwrap_or(settings.default_mode);
                 let visual = entry
                     .pose
                     .sample(mode, time.interpolation_alpha(), fixed.tick());
-                if visual != local {
-                    visual.write_transform(&mut transform);
+                let mut snapshot = *transform;
+                visual.write_transform(&mut snapshot);
+                if visual.rotation == entry.pose.current.rotation {
+                    snapshot.rotation = entry.accepted.rotation;
                 }
-                entry.pose.visual = (visual != entry.pose.current).then_some(visual);
+                if visual.translation == entry.pose.current.translation {
+                    snapshot.set_xy(entry.accepted.xy());
+                }
+                transform.set_if_neq(snapshot);
+                entry.pose.visual =
+                    (!same_planar_pose(&snapshot, &entry.accepted)).then_some(snapshot);
             }
         }
         if entry.pose.visual.is_some() {

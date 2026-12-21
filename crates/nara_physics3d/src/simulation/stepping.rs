@@ -6,7 +6,7 @@ use nara_ecs::{
     bevy_ecs::{self, error::warn, query::QueryData},
 };
 use nara_physics::PhysicsInterpolationSettings;
-use nara_scene::{EntityOrderKey, spatial::Transform3d};
+use nara_scene::{EntityOrderKey, spatial::Transform};
 use rapier3d::prelude::RigidBodyType;
 
 use crate::{
@@ -152,7 +152,7 @@ pub(crate) fn step_physics(
 #[derive(QueryData)]
 #[query_data(mutable)]
 pub(crate) struct BodyOutput {
-    transform: &'static mut Transform3d,
+    transform: &'static mut Transform,
     velocity: Option<&'static mut Velocity3d>,
     sleeping: Option<&'static mut Sleeping3d>,
 }

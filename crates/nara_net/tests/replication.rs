@@ -18,6 +18,10 @@ use nara_net::{
 };
 use nara_reflect::Schema;
 
+#[cfg(feature = "ecs")]
+#[path = "replication/retirement.rs"]
+mod retirement;
+
 const SESSION: NetSessionId = NetSessionId(42);
 const CLIENT: NetClientId = NetClientId(7);
 const ENTITY: NetEntityId = NetEntityId(8);
@@ -977,6 +981,7 @@ fn prepared_packets_match_individual_encodings_across_interest_and_ack_baselines
 fn correction_keeps_unaffected_predictions_and_local_children() {
     use nara_ecs::{ChildOf, World};
     use nara_net::replication::EcsClientReplicator;
+    use nara_scene_data::spatial::{GlobalTransform, Transform};
     let mut registry = ReplicationRegistry::default();
     registry.register_ecs::<Health>().unwrap();
     registry.register_ecs::<Position>().unwrap();
@@ -1019,47 +1024,21 @@ fn correction_keeps_unaffected_predictions_and_local_children() {
     let other = client.entities().get(NetEntityId(2)).unwrap().0;
     world.entity_mut(other).insert(Health { value: 9 });
     let cosmetic = world.spawn((ChildOf(parent), Health { value: 7 })).id();
-    #[cfg(feature = "rollback")]
-    {
-        use nara_scene_data::spatial::{
-            GlobalTransform2d, GlobalTransform3d, Transform2d, Transform3d,
-        };
-        let local_2d = Transform2d::from_xy(2., 0.);
-        world.entity_mut(cosmetic).insert((
-            local_2d,
-            GlobalTransform2d::from_transform(
-                Transform2d::from_xy(100., 0.).mul_transform(local_2d),
-            ),
-        ));
-        let parent_pose = Transform3d::from_translation(nara_core::Vec3::X * 100.);
-        let local = Transform3d::from_translation(nara_core::Vec3::X * 2.);
-        world.entity_mut(parent).insert(parent_pose);
-        world.entity_mut(cosmetic).insert((
-            local,
-            GlobalTransform3d::from_transform(parent_pose.mul_transform(local)),
-        ));
-    }
+    world
+        .entity_mut(parent)
+        .insert(Transform::from_xy(100., 0.));
+    world
+        .entity_mut(cosmetic)
+        .insert((Transform::from_xy(2., 0.), GlobalTransform::IDENTITY));
     client.apply(&mut world, &snapshot(2, &[1, 2])).unwrap();
     assert_eq!(world.get::<Position>(parent).unwrap().x, 2.);
     assert_eq!(world.get::<Health>(other).unwrap().value, 9);
     client.apply(&mut world, &snapshot(3, &[2])).unwrap();
     assert_eq!(world.get::<Health>(cosmetic).unwrap().value, 7);
     assert!(world.get::<ChildOf>(cosmetic).is_none());
-    #[cfg(feature = "rollback")]
     assert_eq!(
-        world
-            .get::<nara_scene_data::spatial::Transform3d>(cosmetic)
-            .unwrap()
-            .translation,
+        world.get::<Transform>(cosmetic).unwrap().translation,
         nara_core::Vec3::X * 102.
-    );
-    #[cfg(feature = "rollback")]
-    assert_eq!(
-        world
-            .get::<nara_scene_data::spatial::Transform2d>(cosmetic)
-            .unwrap()
-            .translation,
-        Vec2::X * 102.
     );
 }
 

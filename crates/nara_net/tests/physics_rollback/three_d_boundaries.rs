@@ -3,7 +3,7 @@ use nara_physics3d::AuthoredCollider;
 use nara_scene_data::{
     SpatialDiscontinuity,
     components::{Collider3dSource, ModelScene3dSource},
-    spatial::{ChildOf, GlobalTransform3d},
+    spatial::{ChildOf, GlobalTransform},
 };
 
 use super::*;
@@ -88,12 +88,12 @@ fn late_input_rehydrates_model_convex_hulls_from_tick_zero() {
         let entity = app
             .world_mut()
             .unwrap()
-            .spawn((source.clone(), Transform3d::from_xyz(3.0, 0.0, 0.0)))
+            .spawn((source.clone(), Transform::from_xyz(3.0, 0.0, 0.0)))
             .id();
         app.add_systems(
             CoreStage::FixedUpdate,
             (move |world: &mut World| {
-                world.get_mut::<Transform3d>(entity).unwrap().translation.x += 1.0;
+                world.get_mut::<Transform>(entity).unwrap().translation.x += 1.0;
             })
             .in_set(FixedSimSet::GameplayIntent),
         )
@@ -154,8 +154,8 @@ fn late_input_rehydrates_model_convex_hulls_from_tick_zero() {
         let world = session.app().world();
         assert_eq!(world.get::<ModelScene3dSource>(entity), Some(&source));
         assert_eq!(
-            world.get::<Transform3d>(entity),
-            Some(&Transform3d::from_xyz(4.0, 0.0, 0.0))
+            world.get::<Transform>(entity),
+            Some(&Transform::from_xyz(4.0, 0.0, 0.0))
         );
         assert!(world.get::<AuthoredCollider>(entity).is_some());
         assert!(world.get::<CompoundCollider3d>(entity).is_some());
@@ -177,19 +177,19 @@ fn cancelling_a_collider_swap_preserves_existing_3d_spatial_components() {
     let mut app = App::new();
     app.add_plugins((InputPlugin, Physics3dPlugin)).unwrap();
     let world = app.world_mut().unwrap();
-    let new_pose = Transform3d::from_xyz(6.0, 3.0, 1.0);
+    let new_pose = Transform::from_xyz(6.0, 3.0, 1.0);
     let spatial = world
         .spawn((
             identity(1),
             RollbackTracked,
             new_pose,
-            GlobalTransform3d::from_transform(new_pose),
+            GlobalTransform::from_transform(new_pose),
         ))
         .id();
     let solid = world
         .spawn((
             identity(2),
-            Transform3d::from_xyz(-6.0, 3.0, 1.0),
+            Transform::from_xyz(-6.0, 3.0, 1.0),
             Collider3d::Sphere { radius: 0.5 },
         ))
         .id();
@@ -226,12 +226,12 @@ fn cancelling_a_collider_swap_preserves_existing_3d_spatial_components() {
         world.get::<Collider3d>(solid),
         Some(&Collider3d::Sphere { radius: 0.5 })
     );
-    assert_eq!(world.get::<Transform3d>(spatial), Some(&new_pose));
+    assert_eq!(world.get::<Transform>(spatial), Some(&new_pose));
     assert_eq!(
-        world.get::<GlobalTransform3d>(spatial),
-        Some(&GlobalTransform3d::from_transform(new_pose))
+        world.get::<GlobalTransform>(spatial),
+        Some(&GlobalTransform::from_transform(new_pose))
     );
-    assert!(world.get::<GlobalTransform3d>(solid).is_some());
+    assert!(world.get::<GlobalTransform>(solid).is_some());
 }
 
 #[test]
@@ -244,7 +244,7 @@ fn authored_3d_hydration_replays_from_tick_zero_and_respects_gameplay_removal() 
         .spawn((
             identity(1),
             Collider3dSource::default(),
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
         ))
         .id();
     let mut runner = RollbackWorldRunner::new(app).unwrap();
@@ -310,7 +310,7 @@ fn replay_restores_3d_teleport_generation_and_removes_cancelled_discontinuities(
                 {
                     world
                         .entity_mut(body)
-                        .insert((Transform3d::from_xyz(2.0, 7.0, 1.0), Teleport3d));
+                        .insert((Transform::from_xyz(2.0, 7.0, 1.0), Teleport3d));
                 }
             })
             .in_set(FixedSimSet::GameplayIntent),
@@ -354,7 +354,7 @@ fn simultaneous_3d_retirement_orders_area_exits_and_stopped_contacts_by_uuid() {
         let floor = world
             .spawn((
                 identity(3),
-                Transform3d::from_xyz(0.0, -0.25, 0.0),
+                Transform::from_xyz(0.0, -0.25, 0.0),
                 cuboid(6.0, 0.25, 6.0),
             ))
             .id();
@@ -374,7 +374,7 @@ fn simultaneous_3d_retirement_orders_area_exits_and_stopped_contacts_by_uuid() {
                     identity(id),
                     RigidBody3d::Dynamic,
                     cuboid(0.5, 0.5, 0.5),
-                    Transform3d::from_xyz(if slot == 0 { -2.0 } else { 2.0 }, 0.45, 0.0),
+                    Transform::from_xyz(if slot == 0 { -2.0 } else { 2.0 }, 0.45, 0.0),
                 ))
                 .id();
         }
@@ -415,7 +415,7 @@ fn vehicle(reverse: bool) -> (RollbackWorldRunner, [Entity; 4]) {
     let world = app.world_mut().unwrap();
     world.spawn((
         identity(1),
-        Transform3d::from_xyz(0.0, -0.5, 0.0),
+        Transform::from_xyz(0.0, -0.5, 0.0),
         cuboid(100.0, 0.5, 100.0),
     ));
     let chassis = world
@@ -426,7 +426,7 @@ fn vehicle(reverse: bool) -> (RollbackWorldRunner, [Entity; 4]) {
                 ..Default::default()
             },
             cuboid(0.9, 0.2, 1.5),
-            Transform3d::from_xyz(0.0, 0.73, 0.0),
+            Transform::from_xyz(0.0, 0.73, 0.0),
             MassProperties3d::mass(1_200.0),
             Velocity3d::default(),
             VehicleInput3d::default(),

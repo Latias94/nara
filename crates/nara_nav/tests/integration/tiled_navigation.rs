@@ -16,7 +16,7 @@ use nara_nav::{
     NavTileBaker, NavTileBounds, NavTileConfig, NavTileCoord, TiledNavMesh3d, TiledNavMesh3dPlugin,
     TiledNavMeshBakeSettings, TiledNavMeshStats, TiledNavRaycastOutcome,
 };
-use nara_scene::spatial::{ChildOf, Transform3d};
+use nara_scene::spatial::{ChildOf, Transform};
 
 fn point(x: f32, z: f32) -> Vec3 {
     Vec3::new(x, 0.0, z)
@@ -71,7 +71,7 @@ fn removing_and_republishing_a_bridge_tile_only_interrupts_its_crossers() {
                 app.world_mut()
                     .unwrap()
                     .spawn((
-                        Transform3d::from_translation(point(0.5, 2.)),
+                        Transform::from_translation(point(0.5, 2.)),
                         NavAgent3d::autonomous(goal).with_radius(0.).with_speed(1.),
                     ))
                     .id()
@@ -145,7 +145,7 @@ fn path_search_budget_recovers_an_agent_after_it_enters_a_tile() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(start),
+            Transform::from_translation(start),
             NavAgent3d::autonomous(goal).with_auto_repath(false),
         ))
         .id();
@@ -156,7 +156,7 @@ fn path_search_budget_recovers_an_agent_after_it_enters_a_tile() {
     let entry = point(1.0, 2.0);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(entity)
+        .get_mut::<Transform>(entity)
         .unwrap()
         .translation = entry;
     step(&mut app);
@@ -164,14 +164,7 @@ fn path_search_budget_recovers_an_agent_after_it_enters_a_tile() {
     assert!(!recovered.is_unreachable());
     assert!(recovered.has_path());
     assert!(recovered.velocity().x > 0.0);
-    assert!(
-        app.world()
-            .get::<Transform3d>(entity)
-            .unwrap()
-            .translation
-            .x
-            > entry.x
-    );
+    assert!(app.world().get::<Transform>(entity).unwrap().translation.x > entry.x);
 }
 
 #[test]
@@ -192,7 +185,7 @@ fn path_searches_are_allocated_per_tick_at_every_frame_rate() {
         app.init_resource::<Trace>().unwrap();
         app.add_systems(
             CoreStage::FixedUpdate,
-            (|mut trace: ResMut<Trace>, agents: Query<(Entity, &NavAgent3d, &Transform3d)>| {
+            (|mut trace: ResMut<Trace>, agents: Query<(Entity, &NavAgent3d, &Transform)>| {
                 let mut tick = agents
                     .iter()
                     .map(|(entity, agent, pose)| {
@@ -207,7 +200,7 @@ fn path_searches_are_allocated_per_tick_at_every_frame_rate() {
         .unwrap();
         for index in 0..70 {
             let mut entity = app.world_mut().unwrap().spawn((
-                Transform3d::from_translation(point(1.0, 2.0)),
+                Transform::from_translation(point(1.0, 2.0)),
                 NavAgent3d::autonomous(point(7.0, 2.0)).with_radius(0.0),
             ));
             if index % 2 == 0 {
@@ -543,7 +536,7 @@ fn a_failed_bake_keeps_the_published_tile_and_requeues_its_footprint_for_the_nex
     )
     .unwrap();
     app.world_mut().unwrap().spawn((
-        Transform3d::from_translation(point(-2.0, -2.0)),
+        Transform::from_translation(point(-2.0, -2.0)),
         NavObstacle3d {
             shape: NavObstacleShape3d::Box {
                 half_extents: Vec3::splat(0.5),
@@ -614,7 +607,7 @@ fn obstacle_without_an_authored_transform_gets_tracked_at_its_required_default_p
             ..Default::default()
         })
         .id();
-    assert!(app.world().get::<Transform3d>(entity).is_some());
+    assert!(app.world().get::<Transform>(entity).is_some());
     step(&mut app);
     assert_eq!(grid(&app).dirty_tiles().queued(), 4);
     for coord in [
@@ -663,7 +656,7 @@ fn an_agent_crosses_an_offset_height_seam_without_stalling_on_vertical_waypoints
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(start),
+            Transform::from_translation(start),
             NavAgent3d::autonomous(goal)
                 .with_speed(3.0)
                 .with_stopping_distance(0.05),
@@ -675,7 +668,7 @@ fn an_agent_crosses_an_offset_height_seam_without_stalling_on_vertical_waypoints
             break;
         }
     }
-    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let position = app.world().get::<Transform>(agent).unwrap().translation;
     let state = app.world().get::<NavAgent3d>(agent).unwrap();
     assert!(
         position.x > 5.9 && state.is_finished(),
@@ -703,14 +696,14 @@ fn moving_rotating_scaling_and_removing_an_obstacle_marks_only_its_two_footprint
     let parent = app
         .world_mut()
         .unwrap()
-        .spawn(Transform3d::from_xyz(-2.0, 0.0, -2.0))
+        .spawn(Transform::from_xyz(-2.0, 0.0, -2.0))
         .id();
     let obstacle = app
         .world_mut()
         .unwrap()
         .spawn((
             ChildOf(parent),
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             NavObstacle3d {
                 shape: NavObstacleShape3d::Box {
                     half_extents: Vec3::new(0.4, 0.5, 1.2),
@@ -731,11 +724,11 @@ fn moving_rotating_scaling_and_removing_an_obstacle_marks_only_its_two_footprint
     let bounds = footprint[0];
     assert!(bounds.min.abs_diff_eq(Vec2::new(-2.5, -3.3), 1.0e-6));
     assert!(bounds.max.abs_diff_eq(Vec2::new(-1.5, -0.7), 1.0e-6));
-    set_pose(&mut app, parent, Transform3d::from_xyz(-1.9995, 0.0, -2.0));
+    set_pose(&mut app, parent, Transform::from_xyz(-1.9995, 0.0, -2.0));
     step(&mut app);
     assert_dirty(&app, &[a], &[b, bridge]);
     assert_eq!(grid(&app).dirty_tiles().desired_generation(a), first);
-    set_pose(&mut app, parent, Transform3d::from_xyz(6.0, 0.0, 6.0));
+    set_pose(&mut app, parent, Transform::from_xyz(6.0, 0.0, 6.0));
     step(&mut app);
     assert_dirty(&app, &[a, b], &[bridge]);
     assert!(grid(&app).dirty_tiles().desired_generation(a) > first);
@@ -743,7 +736,7 @@ fn moving_rotating_scaling_and_removing_an_obstacle_marks_only_its_two_footprint
     set_pose(
         &mut app,
         parent,
-        Transform3d::from_xyz(6.0, 0.0, 6.0)
+        Transform::from_xyz(6.0, 0.0, 6.0)
             .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
             .with_scale(Vec3::new(0.5, 1.0, 1.25)),
     );
@@ -792,7 +785,7 @@ fn a_blocked_agent_retries_when_a_new_revision_restores_its_tiles() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(start),
+            Transform::from_translation(start),
             NavAgent3d::autonomous(goal),
         ))
         .id();
@@ -837,10 +830,10 @@ fn frame(app: &mut App) {
     }
 }
 
-fn set_pose(app: &mut App, entity: Entity, pose: Transform3d) {
+fn set_pose(app: &mut App, entity: Entity, pose: Transform) {
     *app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(entity)
+        .get_mut::<Transform>(entity)
         .unwrap() = pose;
 }
 
@@ -998,7 +991,7 @@ fn tiled_agent_follows_the_planned_raised_branch_to_the_goal_surface() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(start),
+            Transform::from_translation(start),
             NavAgent3d::autonomous(goal),
         ))
         .id();
@@ -1008,7 +1001,7 @@ fn tiled_agent_follows_the_planned_raised_branch_to_the_goal_surface() {
             break;
         }
     }
-    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let position = app.world().get::<Transform>(agent).unwrap().translation;
     let state = app.world().get::<NavAgent3d>(agent).unwrap();
     assert!(
         state.is_finished(),
@@ -1054,7 +1047,7 @@ fn tiled_agent_app(nav: TiledNavMesh3d, start: Vec3, agent: NavAgent3d) -> (App,
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn((Transform3d::from_translation(start), agent))
+        .spawn((Transform::from_translation(start), agent))
         .id();
     (app, entity)
 }
@@ -1074,7 +1067,7 @@ fn default_tiled_plugin_uses_single_mesh_until_tiles_are_available() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(start),
+            Transform::from_translation(start),
             NavAgent3d::autonomous(first_goal),
         ))
         .id();
@@ -1082,7 +1075,7 @@ fn default_tiled_plugin_uses_single_mesh_until_tiles_are_available() {
     for _ in 0..150 {
         step(&mut app);
     }
-    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let position = app.world().get::<Transform>(agent).unwrap().translation;
     let state = app.world().get::<NavAgent3d>(agent).unwrap();
     assert!(state.is_finished() && state.tile_corridor().is_empty());
     assert!(position.distance(first_goal) < 0.001, "{position:?}");
@@ -1100,7 +1093,7 @@ fn default_tiled_plugin_uses_single_mesh_until_tiles_are_available() {
     for _ in 0..150 {
         step(&mut app);
     }
-    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let position = app.world().get::<Transform>(agent).unwrap().translation;
     assert!(position.distance(goal) < 0.001, "{position:?}");
 }
 
@@ -1117,11 +1110,11 @@ fn unloading_a_passed_tile_keeps_the_remaining_corridor_without_replanning() {
     );
     for _ in 0..150 {
         step(&mut app);
-        if app.world().get::<Transform3d>(agent).unwrap().translation.x > 1.0 {
+        if app.world().get::<Transform>(agent).unwrap().translation.x > 1.0 {
             break;
         }
     }
-    assert!(app.world().get::<Transform3d>(agent).unwrap().translation.x > 1.0);
+    assert!(app.world().get::<Transform>(agent).unwrap().translation.x > 1.0);
     let passed = NavTileCoord::new(0, 1);
     assert_eq!(
         app.world()
@@ -1147,7 +1140,7 @@ fn unloading_a_passed_tile_keeps_the_remaining_corridor_without_replanning() {
     assert!(app.world().get::<NavAgent3d>(agent).unwrap().is_finished());
     assert!(
         app.world()
-            .get::<Transform3d>(agent)
+            .get::<Transform>(agent)
             .unwrap()
             .translation
             .distance(goal)
@@ -1196,7 +1189,7 @@ fn the_initial_vertical_approach_reaches_the_surface_before_arrival() {
     let (mut app, agent) =
         tiled_agent_app(nav, start, NavAgent3d::autonomous(goal).with_speed(1.0));
     step(&mut app);
-    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let position = app.world().get::<Transform>(agent).unwrap().translation;
     assert!(position.y > 0.0 && position.y < start.y);
     assert!(app.world().get::<NavAgent3d>(agent).unwrap().has_path());
     for _ in 0..100 {
@@ -1208,7 +1201,7 @@ fn the_initial_vertical_approach_reaches_the_surface_before_arrival() {
     assert!(app.world().get::<NavAgent3d>(agent).unwrap().is_finished());
     assert!(
         app.world()
-            .get::<Transform3d>(agent)
+            .get::<Transform>(agent)
             .unwrap()
             .translation
             .distance(goal)
@@ -1242,7 +1235,7 @@ fn a_45_degree_ramp_keeps_the_world_speed_budget() {
     );
     for _ in 0..60 {
         step(&mut app);
-        let next = app.world().get::<Transform3d>(agent).unwrap().translation;
+        let next = app.world().get::<Transform>(agent).unwrap().translation;
         assert!(
             (next.distance(position) - speed * 0.025).abs() < 0.0001,
             "{position:?} -> {next:?}"
@@ -1269,23 +1262,23 @@ fn external_vertical_displacement_limits_rebinding_to_the_old_floor() {
     assert!(app.world().get::<NavAgent3d>(agent).unwrap().has_path());
     let raised = app
         .world()
-        .get::<Transform3d>(agent)
+        .get::<Transform>(agent)
         .unwrap()
         .translation
         .with_y(0.2);
-    set_pose(&mut app, agent, Transform3d::from_translation(raised));
+    set_pose(&mut app, agent, Transform::from_translation(raised));
     step(&mut app);
-    let landed_toward = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let landed_toward = app.world().get::<Transform>(agent).unwrap().translation;
     assert!(landed_toward.y < raised.y && landed_toward.y > 0.0);
     let displaced = landed_toward.with_y(3.0);
-    set_pose(&mut app, agent, Transform3d::from_translation(displaced));
+    set_pose(&mut app, agent, Transform::from_translation(displaced));
     step(&mut app);
     let state = app.world().get::<NavAgent3d>(agent).unwrap();
     assert!(!state.has_path());
     assert!(!state.is_finished());
     assert_eq!(state.velocity(), Vec3::ZERO);
     assert_eq!(
-        app.world().get::<Transform3d>(agent).unwrap().translation,
+        app.world().get::<Transform>(agent).unwrap().translation,
         displaced
     );
 }
@@ -1305,7 +1298,7 @@ fn standalone_carves_remain_active_alongside_tiled_steering() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(point(2.0, 2.0)),
+            Transform::from_translation(point(2.0, 2.0)),
             NavObstacle3d {
                 carve: true,
                 ..Default::default()
@@ -1340,7 +1333,7 @@ fn tiled_steering_can_pass_a_noncarving_obstacle_centered_on_the_route() {
     let goal = point(14.0, 8.0);
     let (mut app, agent) = tiled_agent_app(nav, start, NavAgent3d::autonomous(goal));
     app.world_mut().unwrap().spawn((
-        Transform3d::from_xyz(8.0, 0.5, 8.0),
+        Transform::from_xyz(8.0, 0.5, 8.0),
         NavObstacle3d {
             shape: NavObstacleShape3d::Box {
                 half_extents: Vec3::new(0.25, 0.5, 0.75),
@@ -1350,7 +1343,7 @@ fn tiled_steering_can_pass_a_noncarving_obstacle_centered_on_the_route() {
     ));
     for _ in 0..500 {
         step(&mut app);
-        let feet = app.world().get::<Transform3d>(agent).unwrap().translation;
+        let feet = app.world().get::<Transform>(agent).unwrap().translation;
         let clearance = ((feet.x - 8.0).abs() - 0.25)
             .max(0.0)
             .hypot(((feet.z - 8.0).abs() - 0.75).max(0.0));
@@ -1359,7 +1352,7 @@ fn tiled_steering_can_pass_a_noncarving_obstacle_centered_on_the_route() {
             break;
         }
     }
-    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let position = app.world().get::<Transform>(agent).unwrap().translation;
     assert!(
         position.distance(goal) < 0.001,
         "agent stopped at {position:?}"
@@ -1368,7 +1361,7 @@ fn tiled_steering_can_pass_a_noncarving_obstacle_centered_on_the_route() {
 
 #[test]
 fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
-    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d, spatial::Spatial3dPlugin};
+    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d, spatial::SpatialPlugin};
 
     struct CountingBaker {
         mesh: NavMesh3dAsset,
@@ -1409,7 +1402,7 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
             }),
     )
     .unwrap();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
     world.insert_resource(NavMesh3dQuery::new(Arc::new(mesh)).unwrap());
     let anchor = world.spawn(FloatingOrigin3d).id();
@@ -1419,7 +1412,7 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
             shape: NavObstacleShape3d::Sphere { radius: 0.25 },
             ..Default::default()
         },
-        Transform3d::from_translation(point(base + 5.0, 3.0)),
+        Transform::from_translation(point(base + 5.0, 3.0)),
     ));
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -1429,7 +1422,7 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(from),
+            Transform::from_translation(from),
             NavAgent3d::autonomous(to).with_auto_repath(false),
         ))
         .id();
@@ -1443,7 +1436,7 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
         accumulated += delta;
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(anchor)
+            .get_mut::<Transform>(anchor)
             .unwrap()
             .translation
             .x = delta;
@@ -1470,7 +1463,7 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
         }
     }
     let world = app.world();
-    let position = world.get::<Transform3d>(agent).unwrap().translation;
+    let position = world.get::<Transform>(agent).unwrap().translation;
     assert!(
         position.distance(point(10.0, 1.0)) < 0.25,
         "arrival at {position:?}"

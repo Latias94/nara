@@ -1,7 +1,7 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara_app::{App, CoreStage, FixedTime};
-use nara_core::Vec2;
+use nara_core::{Vec2, Vec3};
 use nara_ecs::{
     Commands, Entity, IntoScheduleConfigs, MessageReader, Messages, Query, Res, ResMut, Resource,
     bevy_ecs::message::MessageCursor,
@@ -13,7 +13,8 @@ use nara_physics2d::{
     PhysicsWorld2d, RigidBody2d, Sensor2d, SensorEvent2d, Teleport2d, TopDownCharacter, Velocity2d,
 };
 use nara_reflect::{ComponentValue, Schema};
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
+use nara_scene::components::RigidBody3d;
+use nara_scene::spatial::{ChildOf, GlobalTransform, Transform};
 
 const CIRCLE: Collider2d = Collider2d::Circle { radius: 0.25 };
 const UNIT_BOX: Collider2d = Collider2d::Box {
@@ -57,6 +58,103 @@ fn pair(first: Entity, second: Entity) -> (Entity, Entity) {
 }
 
 #[test]
+fn reflected_parent_axes_determine_collider_orientation() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let parent = world
+        .spawn(Transform {
+            scale: Vec3::new(-2.0, 1.0, 1.0),
+            ..Transform::from_xy(10.0, 4.0)
+        })
+        .id();
+    let local = Transform {
+        scale: Vec3::new(-1.0, 1.5, 1.0),
+        ..Transform::from_xy(2.0, 3.0).with_rotation_z(FRAC_PI_2 * 0.5)
+    };
+    let collider = world.spawn((CIRCLE, ChildOf(parent), local)).id();
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let (origin, x, _, determinant) = world
+        .get::<GlobalTransform>(collider)
+        .unwrap()
+        .affine_2d_axes();
+    let committed = world
+        .resource::<PhysicsWorld2d>()
+        .body_pose(collider)
+        .unwrap();
+    assert_eq!(committed.translation, origin);
+    assert!(determinant > 0.0);
+    assert!(Vec2::from_angle(committed.rotation).abs_diff_eq(-x.normalize(), 1e-6));
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(parent)
+        .unwrap()
+        .scale = Vec3::Z;
+    app.step_fixed(STEP).unwrap();
+    let physics = app.world().resource::<PhysicsWorld2d>();
+    assert_eq!(
+        physics.body_error(collider),
+        Some(PhysicsError2d::InvalidPose)
+    );
+    assert!(physics.body_pose(collider).is_none());
+}
+
+#[test]
+fn a_three_dimensional_body_excludes_dynamic_and_motor_pose_writers() {
+    use nara_physics2d::{CharacterMotor2d, CharacterState2d};
+
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let dynamic = world
+        .spawn((CIRCLE, RigidBody2d::Dynamic, RigidBody3d::Dynamic))
+        .id();
+    let motor_pose = Transform::from_xyz(4.0, 3.0, 5.0);
+    let motor = world
+        .spawn((
+            CIRCLE,
+            CharacterMotor2d {
+                velocity: Vec2::X,
+                ..Default::default()
+            },
+            RigidBody3d::KinematicPosition,
+            motor_pose,
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let physics = world.resource::<PhysicsWorld2d>();
+    for entity in [dynamic, motor] {
+        assert_eq!(
+            physics.body_error(entity),
+            Some(PhysicsError2d::ConflictingPoseWriters)
+        );
+        assert!(physics.body_pose(entity).is_none());
+    }
+    assert_eq!(*world.get::<Transform>(motor).unwrap(), motor_pose);
+    assert_eq!(
+        world.get::<CharacterState2d>(motor).unwrap().movement,
+        Some(Err(PhysicsError2d::ConflictingPoseWriters))
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(motor)
+        .remove::<RigidBody3d>();
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let transform = world.get::<Transform>(motor).unwrap();
+    let physics = world.resource::<PhysicsWorld2d>();
+    assert_eq!(physics.body_error(motor), None);
+    assert_eq!(
+        physics.body_pose(motor).unwrap().translation,
+        transform.xy()
+    );
+    assert!(transform.translation.x > motor_pose.translation.x);
+    assert_eq!(transform.translation.z, motor_pose.translation.z);
+}
+
+#[test]
 fn dynamics_use_the_fixed_delta_and_resolve_contacts_before_writing_back() {
     let mut app = physics_app();
     let floor = app
@@ -66,7 +164,7 @@ fn dynamics_use_the_fixed_delta_and_resolve_contacts_before_writing_back() {
             Collider2d::Box {
                 half_extents: Vec2::new(10.0, 0.5),
             },
-            Transform2d::from_xy(0.0, -0.5),
+            Transform::from_xy(0.0, -0.5),
         ))
         .id();
     let ball = app
@@ -75,41 +173,36 @@ fn dynamics_use_the_fixed_delta_and_resolve_contacts_before_writing_back() {
         .spawn((
             RigidBody2d::Dynamic,
             Collider2d::Circle { radius: 0.5 },
-            Transform2d {
-                scale: Vec2::new(2.0, 3.0),
-                z: 17.0,
-                ..Transform2d::from_xy(0.0, 3.0)
+            Transform {
+                scale: Vec2::new(2.0, 3.0).extend(1.0),
+                ..Transform::from_xyz(0.0, 3.0, 17.0)
             },
         ))
         .id();
 
     app.step_fixed(Duration::from_millis(100)).unwrap();
-    let initial_fall = app.world().get::<Transform2d>(ball).unwrap().translation.y;
+    let initial_fall = app.world().get::<Transform>(ball).unwrap().translation.y;
     assert!((2.92..2.96).contains(&initial_fall), "{initial_fall}");
     {
-        let mut transform = app
-            .world_mut()
-            .unwrap()
-            .get_mut::<Transform2d>(ball)
-            .unwrap();
-        transform.translation = Vec2::new(100.0, 100.0);
-        transform.rotation = 1.0;
+        let mut transform = app.world_mut().unwrap().get_mut::<Transform>(ball).unwrap();
+        transform.set_xy(Vec2::new(100.0, 100.0));
+        transform.rotation = nara_core::Quat::from_rotation_z(1.0);
     }
     for _ in 0..120 {
         app.step_fixed(STEP).unwrap();
     }
-    let transform = app.world().get::<Transform2d>(ball).unwrap();
+    let transform = app.world().get::<Transform>(ball).unwrap();
     assert!(transform.translation.x.abs() < 0.001);
     assert!(
         (transform.translation.y - 0.5).abs() < 0.02,
         "{transform:?}"
     );
-    assert!(transform.rotation.abs() < 0.001);
-    assert_eq!(transform.scale, Vec2::new(2.0, 3.0));
-    assert_eq!(transform.z, 17.0);
+    assert!(transform.z_angle().abs() < 0.001);
+    assert_eq!(transform.scale, Vec2::new(2.0, 3.0).extend(1.0));
+    assert_eq!(transform.translation.z, 17.0);
     assert_eq!(
         app.world()
-            .get::<GlobalTransform2d>(ball)
+            .get::<GlobalTransform>(ball)
             .unwrap()
             .translation(),
         transform.translation
@@ -126,9 +219,9 @@ fn dynamics_use_the_fixed_delta_and_resolve_contacts_before_writing_back() {
     app.world_mut()
         .unwrap()
         .entity_mut(ball)
-        .insert((Transform2d::from_xy(0.0, 3.0), Teleport2d));
+        .insert((Transform::from_xy(0.0, 3.0), Teleport2d));
     app.step_fixed(STEP).unwrap();
-    assert!(app.world().get::<Transform2d>(ball).unwrap().translation.y > 2.9);
+    assert!(app.world().get::<Transform>(ball).unwrap().translation.y > 2.9);
     assert!(app.world().get::<Teleport2d>(ball).is_none());
     assert_eq!(
         app.world().resource::<CollisionLog>().0,
@@ -151,7 +244,7 @@ fn kinematic_targets_follow_the_propagated_parent_and_receive_sensor_events() {
     let parent = app
         .world_mut()
         .unwrap()
-        .spawn(Transform2d::from_xy(4.0, 0.0))
+        .spawn(Transform::from_xy(4.0, 0.0))
         .id();
     let actor = app
         .world_mut()
@@ -159,20 +252,21 @@ fn kinematic_targets_follow_the_propagated_parent_and_receive_sensor_events() {
         .spawn((
             RigidBody2d::KinematicPosition,
             CIRCLE,
-            Transform2d::from_xy(1.0, 0.0),
+            Transform::from_xy(1.0, 0.0),
             ChildOf(parent),
         ))
         .id();
     let sensor = app
         .world_mut()
         .unwrap()
-        .spawn((CIRCLE, Sensor2d, Transform2d::from_xy(4.0, 1.0)))
+        .spawn((CIRCLE, Sensor2d, Transform::from_xy(4.0, 1.0)))
         .id();
     app.add_systems(
         CoreStage::FixedUpdate,
-        (move |time: Res<FixedTime>, mut transforms: Query<&mut Transform2d>| {
+        (move |time: Res<FixedTime>, mut transforms: Query<&mut Transform>| {
             if time.tick() == 2 {
-                transforms.get_mut(parent).unwrap().rotation = FRAC_PI_2;
+                transforms.get_mut(parent).unwrap().rotation =
+                    nara_core::Quat::from_rotation_z(FRAC_PI_2);
             }
         })
         .before(Physics2dSet::Step),
@@ -190,10 +284,7 @@ fn kinematic_targets_follow_the_propagated_parent_and_receive_sensor_events() {
         .unwrap();
     assert!((geometry.pose.translation - Vec2::new(4.0, 1.0)).length() < 0.001);
     assert!((geometry.pose.rotation - FRAC_PI_2).abs() < 0.001);
-    assert_eq!(
-        world.get::<Transform2d>(actor).unwrap().translation,
-        Vec2::X
-    );
+    assert_eq!(world.get::<Transform>(actor).unwrap().xy(), Vec2::X);
     assert_eq!(
         physics
             .overlap_circle(Vec2::new(4.0, 1.0), 0.1, PhysicsQueryFilter2d::default())
@@ -214,7 +305,7 @@ fn kinematic_targets_follow_the_propagated_parent_and_receive_sensor_events() {
     let replacement = app
         .world_mut()
         .unwrap()
-        .spawn((CIRCLE, Sensor2d, Transform2d::from_xy(4.0, 1.0)))
+        .spawn((CIRCLE, Sensor2d, Transform::from_xy(4.0, 1.0)))
         .id();
     app.step_fixed(STEP).unwrap();
     let events = &app.world().resource::<SensorLog>().0;
@@ -246,7 +337,7 @@ fn velocity_kinematic_schema_v1_drives_root_poses() {
         linear: Vec2::X * 5.0,
         angular: 2.0,
     };
-    let parent = world.spawn(Transform2d::default()).id();
+    let parent = world.spawn(Transform::default()).id();
     let actor = world.spawn((body, CIRCLE, velocity, ChildOf(parent))).id();
     let step = Duration::from_millis(10);
     app.step_fixed(step).unwrap();
@@ -260,29 +351,29 @@ fn velocity_kinematic_schema_v1_drives_root_poses() {
         .entity_mut(actor)
         .remove::<ChildOf>();
     app.step_fixed(step).unwrap();
-    let pose = *app.world().get::<Transform2d>(actor).unwrap();
+    let pose = *app.world().get::<Transform>(actor).unwrap();
     assert!(
-        pose.translation
+        pose.xy()
             .abs_diff_eq(velocity.linear * step.as_secs_f32(), 1.0e-5)
     );
     // The solver linearizes rotation over its substeps.
     let angle = velocity.angular * step.as_secs_f32();
-    assert!((pose.rotation - angle).abs() < 1.0e-5, "{pose:?}");
+    assert!((pose.z_angle() - angle).abs() < 1.0e-5, "{pose:?}");
     assert_eq!(app.world().get::<Velocity2d>(actor), Some(&velocity));
 
-    let edited = Transform2d {
-        rotation: 0.5,
-        ..Transform2d::from_xy(4.0, 3.0)
+    let edited = Transform {
+        rotation: nara_core::Quat::from_rotation_z(0.5),
+        ..Transform::from_xy(4.0, 3.0)
     };
     app.world_mut().unwrap().entity_mut(actor).insert(edited);
     app.step_fixed(step).unwrap();
-    let pose = *app.world().get::<Transform2d>(actor).unwrap();
-    assert!(pose.translation.abs_diff_eq(
-        edited.translation + velocity.linear * step.as_secs_f32(),
-        1.0e-5
-    ));
+    let pose = *app.world().get::<Transform>(actor).unwrap();
     assert!(
-        (pose.rotation - edited.rotation - angle).abs() < 1.0e-5,
+        pose.xy()
+            .abs_diff_eq(edited.xy() + velocity.linear * step.as_secs_f32(), 1.0e-5)
+    );
+    assert!(
+        (pose.z_angle() - edited.z_angle() - angle).abs() < 1.0e-5,
         "{pose:?}"
     );
     assert_eq!(app.world().get::<Velocity2d>(actor), Some(&velocity));
@@ -292,9 +383,9 @@ fn velocity_kinematic_schema_v1_drives_root_poses() {
         .entity_mut(actor)
         .remove::<Velocity2d>();
     app.step_fixed(step).unwrap();
-    let stopped = app.world().get::<Transform2d>(actor).unwrap();
+    let stopped = app.world().get::<Transform>(actor).unwrap();
     assert!(stopped.translation.abs_diff_eq(pose.translation, 1.0e-5));
-    assert!((stopped.rotation - pose.rotation).abs() < 1.0e-5);
+    assert!((stopped.z_angle() - pose.z_angle()).abs() < 1.0e-5);
 }
 
 #[test]
@@ -324,9 +415,10 @@ fn sensor_readers_observe_every_tick_and_queues_expire_during_catch_up() {
             } else {
                 Vec2::X * 10.0
             };
-            commands
-                .entity(actor)
-                .insert((Transform2d::from_translation(position), Teleport2d));
+            commands.entity(actor).insert((
+                Transform::from_translation((position).extend(0.0)),
+                Teleport2d,
+            ));
         })
         .before(Physics2dSet::Step),
     )
@@ -412,7 +504,7 @@ fn ccd_can_be_enabled_and_removed_on_a_live_projectile() {
 
     for ccd in [false, true, false] {
         let mut entity = app.world_mut().unwrap().entity_mut(projectile);
-        entity.insert((Transform2d::from_xy(-2.0, 0.0), Teleport2d, speed));
+        entity.insert((Transform::from_xy(-2.0, 0.0), Teleport2d, speed));
         if ccd {
             entity.insert(Ccd2d);
         } else {
@@ -421,7 +513,7 @@ fn ccd_can_be_enabled_and_removed_on_a_live_projectile() {
         app.step_fixed(Duration::from_millis(50)).unwrap();
         let x = app
             .world()
-            .get::<Transform2d>(projectile)
+            .get::<Transform>(projectile)
             .unwrap()
             .translation
             .x;
@@ -442,7 +534,7 @@ fn fixed_joint_can_be_replaced_by_a_hinge_and_removed() {
         .spawn((
             RigidBody2d::Dynamic,
             CIRCLE,
-            Transform2d::from_xy(1.0, 0.0),
+            Transform::from_xy(1.0, 0.0),
             GravityScale2d(0.0),
             ExternalForce2d {
                 force: Vec2::Y * 8.0,
@@ -457,18 +549,18 @@ fn fixed_joint_can_be_replaced_by_a_hinge_and_removed() {
     for _ in 0..15 {
         app.step_fixed(STEP).unwrap();
     }
-    let fixed = app.world().get::<Transform2d>(body).unwrap();
-    assert!((fixed.translation - Vec2::X).length() < 0.01, "{fixed:?}");
-    assert!(fixed.rotation.abs() < 0.01, "{fixed:?}");
+    let fixed = app.world().get::<Transform>(body).unwrap();
+    assert!((fixed.xy() - Vec2::X).length() < 0.01, "{fixed:?}");
+    assert!(fixed.z_angle().abs() < 0.01, "{fixed:?}");
 
     joint.kind = JointKind2d::Revolute { limits: None };
     app.world_mut().unwrap().entity_mut(owner).insert(joint);
     for _ in 0..15 {
         app.step_fixed(STEP).unwrap();
     }
-    let hinged = app.world().get::<Transform2d>(body).unwrap();
-    assert!((hinged.translation - Vec2::X).length() < 0.01, "{hinged:?}");
-    assert!(hinged.rotation > 0.1, "{hinged:?}");
+    let hinged = app.world().get::<Transform>(body).unwrap();
+    assert!((hinged.xy() - Vec2::X).length() < 0.01, "{hinged:?}");
+    assert!(hinged.z_angle() > 0.1, "{hinged:?}");
 
     app.world_mut()
         .unwrap()
@@ -477,7 +569,7 @@ fn fixed_joint_can_be_replaced_by_a_hinge_and_removed() {
     for _ in 0..8 {
         app.step_fixed(STEP).unwrap();
     }
-    let released = app.world().get::<Transform2d>(body).unwrap();
+    let released = app.world().get::<Transform>(body).unwrap();
     assert!(released.translation.y > 0.1, "{released:?}");
 }
 
@@ -509,13 +601,13 @@ fn prismatic_limits_and_spring_rest_length_constrain_motion() {
     world.entity_mut(slider).insert(rail);
 
     let spring_anchor = world
-        .spawn((RigidBody2d::Static, Transform2d::from_xy(10.0, 0.0)))
+        .spawn((RigidBody2d::Static, Transform::from_xy(10.0, 0.0)))
         .id();
     let spring_load = world
         .spawn((
             RigidBody2d::Dynamic,
             CIRCLE,
-            Transform2d::from_xy(13.0, 0.0),
+            Transform::from_xy(13.0, 0.0),
             GravityScale2d(0.0),
         ))
         .id();
@@ -532,13 +624,9 @@ fn prismatic_limits_and_spring_rest_length_constrain_motion() {
     for _ in 0..60 {
         app.step_fixed(STEP).unwrap();
     }
-    let slide = app.world().get::<Transform2d>(slider).unwrap().translation;
+    let slide = app.world().get::<Transform>(slider).unwrap().xy();
     assert!((slide - Vec2::Y * 0.75).length() < 0.02, "{slide:?}");
-    let load = app
-        .world()
-        .get::<Transform2d>(spring_load)
-        .unwrap()
-        .translation;
+    let load = app.world().get::<Transform>(spring_load).unwrap().xy();
     assert!((load - Vec2::X * 11.0).length() < 0.05, "{load:?}");
 }
 
@@ -618,7 +706,7 @@ fn changing_joint_contacts_refreshes_an_existing_collider_pair() {
         .spawn((
             RigidBody2d::KinematicPosition,
             CIRCLE,
-            Transform2d::from_xy(0.4, 0.0),
+            Transform::from_xy(0.4, 0.0),
         ))
         .id();
     let (first, second) = pair(left, right);
@@ -661,13 +749,13 @@ fn native_queries_use_the_committed_world_and_apply_entity_and_sensor_filters() 
             Collider2d::Box {
                 half_extents: Vec2::new(0.05, 4.0),
             },
-            Transform2d::from_xy(2.0, 0.0),
+            Transform::from_xy(2.0, 0.0),
         ))
         .id();
     let sensor = app
         .world_mut()
         .unwrap()
-        .spawn((CIRCLE, Sensor2d, Transform2d::from_xy(1.0, 0.0)))
+        .spawn((CIRCLE, Sensor2d, Transform::from_xy(1.0, 0.0)))
         .id();
     let actor = app
         .world_mut()
@@ -750,7 +838,7 @@ fn native_queries_use_the_committed_world_and_apply_entity_and_sensor_filters() 
 #[test]
 fn invalid_inputs_are_excluded_until_ecs_repairs_the_entity() {
     let mut app = physics_app();
-    let parent = app.world_mut().unwrap().spawn(Transform2d::IDENTITY).id();
+    let parent = app.world_mut().unwrap().spawn(Transform::IDENTITY).id();
     let child = app
         .world_mut()
         .unwrap()
@@ -763,7 +851,7 @@ fn invalid_inputs_are_excluded_until_ecs_repairs_the_entity() {
             Collider2d::Circle {
                 radius: f32::INFINITY,
             },
-            Transform2d::from_xy(5.0, 0.0),
+            Transform::from_xy(5.0, 0.0),
         ))
         .id();
     app.add_systems(
@@ -846,7 +934,7 @@ fn bilateral_masks_update_contacts_and_committed_queries() {
         .unwrap()
         .spawn((
             UNIT_BOX,
-            Transform2d::from_xy(2.0, 0.0),
+            Transform::from_xy(2.0, 0.0),
             CollisionGroups2d::new(WALL, ENEMY),
         ))
         .id();
@@ -857,7 +945,7 @@ fn bilateral_masks_update_contacts_and_committed_queries() {
         .spawn((
             RigidBody2d::KinematicPosition,
             CIRCLE,
-            Transform2d::from_xy(2.0, 0.0),
+            Transform::from_xy(2.0, 0.0),
             actor_groups,
         ))
         .id();
@@ -1115,7 +1203,7 @@ fn damping_gravity_scale_and_locks_apply_and_reset_from_ecs() {
     assert!(velocity.linear.y > 0.0, "{velocity:?}");
     assert!((0.0..2.0).contains(&velocity.angular), "{velocity:?}");
 
-    let pose = *app.world().get::<Transform2d>(body).unwrap();
+    let pose = *app.world().get::<Transform>(body).unwrap();
     app.world_mut().unwrap().entity_mut(body).insert((
         LockedAxes2d {
             lock_translation_x: true,
@@ -1132,9 +1220,9 @@ fn damping_gravity_scale_and_locks_apply_and_reset_from_ecs() {
         },
     ));
     app.step_fixed(dt).unwrap();
-    let locked = app.world().get::<Transform2d>(body).unwrap();
+    let locked = app.world().get::<Transform>(body).unwrap();
     assert!((locked.translation - pose.translation).length() < 0.001);
-    assert!((locked.rotation - pose.rotation).abs() < 0.001);
+    assert!((locked.z_angle() - pose.z_angle()).abs() < 0.001);
     assert_eq!(
         app.world().get::<Velocity2d>(body),
         Some(&Velocity2d::default())
@@ -1170,7 +1258,7 @@ fn restitution_changes_take_effect_on_existing_colliders() {
             half_extents: Vec2::new(0.25, 2.0),
         })
         .id();
-    let initial_pose = Transform2d::from_xy(-1.0, 0.0);
+    let initial_pose = Transform::from_xy(-1.0, 0.0);
     let initial_velocity = Velocity2d {
         linear: Vec2::X * 5.0,
         angular: 0.0,

@@ -1,14 +1,14 @@
 use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
 use nara_animation::{
-    BoneSocket, BoneSocketTarget, Easing, LookAtIk3d, MeshSkin3d, PosePostProcessPlugin, SimClock,
-    Tween3d, TweenPlugin,
+    BoneSocket, BoneSocketTarget, Easing, LookAtIk3d, MeshSkin3d, PosePostProcessPlugin,
+    PosePostProcessSet, SimClock, SpringCollider3d, Tween3d, TweenPlugin,
 };
 use nara_app::{App, CoreStage, FixedTime, SpatialDiscontinuity};
 use nara_asset::model::{SkeletonAsset, SkeletonJoint};
 use nara_core::{Mat4, Quat, Vec3};
 use nara_ecs::{
-    Component, Entity, World,
+    Component, Entity, IntoScheduleConfigs, Query, World,
     bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
 };
 use nara_physics3d::ragdoll::{
@@ -22,7 +22,10 @@ use nara_physics3d::{
 };
 use nara_scene::{
     FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
-    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
+    spatial::{
+        ChildOf, DAffine3, GlobalTransform, OriginExempt, SpatialAffineOverride, SpatialPlugin,
+        Transform,
+    },
 };
 
 const STEP: Duration = Duration::from_millis(20);
@@ -30,7 +33,7 @@ const BALL: PhysicalBoneShape3d = PhysicalBoneShape3d::Sphere { radius: 0.2 };
 
 fn app(gravity: Vec3) -> App {
     let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, Physics3dPlugin, Ragdoll3dPlugin))
+    app.add_plugins((SpatialPlugin, Physics3dPlugin, Ragdoll3dPlugin))
         .unwrap();
     app.insert_resource(FixedTime::new(STEP).unwrap()).unwrap();
     app.world_mut()
@@ -53,12 +56,12 @@ fn physics(world: &World) -> &PhysicsWorld3d {
     world.resource::<PhysicsWorld3d>()
 }
 
-fn local(world: &World, bone: Entity) -> Transform3d {
-    *world.get::<Transform3d>(bone).unwrap()
+fn local(world: &World, bone: Entity) -> Transform {
+    *world.get::<Transform>(bone).unwrap()
 }
 
-fn global(world: &World, bone: Entity) -> GlobalTransform3d {
-    *world.get::<GlobalTransform3d>(bone).unwrap()
+fn global(world: &World, bone: Entity) -> GlobalTransform {
+    *world.get::<GlobalTransform>(bone).unwrap()
 }
 
 fn assert_vec(actual: Vec3, expected: Vec3) {
@@ -79,11 +82,11 @@ fn assert_rotation(actual: Quat, expected: Quat) {
 fn kinematic_handoff_keeps_world_linear_and_angular_velocity() {
     let mut app = app(Vec3::ZERO);
     let world = app.world_mut().unwrap();
-    let parent = Transform3d::from_xyz(2.0, 4.0, -1.0)
+    let parent = Transform::from_xyz(2.0, 4.0, -1.0)
         .with_rotation(Quat::from_rotation_z(0.65))
         .with_scale(Vec3::new(1.5, 0.6, 2.1));
     let owner = world.spawn((Ragdoll3d::default(), parent)).id();
-    let base = Transform3d::from_xyz(1.0, -0.25, 0.5).with_rotation(Quat::from_rotation_y(0.45));
+    let base = Transform::from_xyz(1.0, -0.25, 0.5).with_rotation(Quat::from_rotation_y(0.45));
     let offset = Vec3::new(0.12, 0.23, -0.08);
     let bone = world
         .spawn((
@@ -111,10 +114,7 @@ fn kinematic_handoff_keeps_world_linear_and_angular_velocity() {
     let next = base
         .with_translation(base.translation + Vec3::new(0.05, -0.02, 0.03))
         .with_rotation(Quat::from_rotation_x(angle) * base.rotation);
-    *app.world_mut()
-        .unwrap()
-        .get_mut::<Transform3d>(bone)
-        .unwrap() = next;
+    *app.world_mut().unwrap().get_mut::<Transform>(bone).unwrap() = next;
     fixed(&mut app);
     let translation = parent.transform_point(next.translation);
     let rotation = parent.rotation * next.rotation;
@@ -156,20 +156,20 @@ fn handoff_across_rebase_distinguishes_a_stationary_child_from_subpixel_motion()
             .spawn((
                 Ragdoll3d::default(),
                 FloatingOrigin3d,
-                Transform3d::from_xyz(50_000.0, 0.0, 0.0),
+                Transform::from_xyz(50_000.0, 0.0, 0.0),
             ))
             .id();
         let bone = world
             .spawn((
                 PhysicalBone3d::new(parent, BALL),
-                Transform3d::from_xyz(-0.125, 0.0, 0.0),
+                Transform::from_xyz(-0.125, 0.0, 0.0),
                 ChildOf(parent),
             ))
             .id();
         fixed(&mut app);
         let local_x = 0.0018;
         let world = app.world_mut().unwrap();
-        let mut transform = world.get_mut::<Transform3d>(bone).unwrap();
+        let mut transform = world.get_mut::<Transform>(bone).unwrap();
         transform.translation.x = local_x;
         transform.rotation = Quat::from_rotation_y(0.0625);
         fixed(&mut app);
@@ -187,7 +187,7 @@ fn handoff_across_rebase_distinguishes_a_stationary_child_from_subpixel_motion()
         );
         assert_eq!(global(app.world(), bone).translation().x, local_x);
         let world = app.world_mut().unwrap();
-        world.get_mut::<Transform3d>(bone).unwrap().translation.x += movement;
+        world.get_mut::<Transform>(bone).unwrap().translation.x += movement;
         world.get_mut::<Ragdoll3d>(parent).unwrap().mode = RagdollMode::Physical;
         fixed(&mut app);
 
@@ -213,6 +213,126 @@ fn handoff_across_rebase_distinguishes_a_stationary_child_from_subpixel_motion()
 }
 
 #[test]
+fn ragdoll_proxies_inherit_and_follow_bone_origin_domains() {
+    let mut app = app(Vec3::ZERO);
+    let world = app.world_mut().unwrap();
+    let owner = world
+        .spawn((
+            Ragdoll3d {
+                mode: RagdollMode::Physical,
+                ..Default::default()
+            },
+            OriginExempt,
+            Transform::from_translation(Vec3::X * 3.0),
+        ))
+        .id();
+    let bone = world
+        .spawn((
+            PhysicalBone3d::new(owner, BALL),
+            ChildOf(owner),
+            Transform::from_translation(Vec3::Y),
+        ))
+        .id();
+    fixed(&mut app);
+    let body = proxy(app.world(), bone);
+    assert!(app.world().get::<OriginExempt>(body).is_some());
+    let base = Vec3::new(3.0, 1.0, 0.0);
+    let delta = Vec3::X * 8192.0;
+    let anchor = app
+        .world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform::from_translation(delta)))
+        .id();
+
+    for (generation, exempt, fixed_step, expected) in [
+        (1, true, false, base),
+        (2, false, false, base - delta),
+        (3, true, true, base - delta),
+    ] {
+        let world = app.world_mut().unwrap();
+        if exempt {
+            world.entity_mut(owner).insert(OriginExempt);
+        } else {
+            world.entity_mut(owner).remove::<OriginExempt>();
+        }
+        world
+            .entity_mut(anchor)
+            .insert(Transform::from_translation(delta));
+        if fixed_step {
+            fixed(&mut app);
+        } else {
+            app.update_with_delta(Duration::ZERO).unwrap();
+        }
+        let world = app.world();
+        assert_eq!(
+            world.resource::<WorldOriginOffset3d>().generation,
+            generation
+        );
+        assert_eq!(proxy(world, bone), body);
+        assert_eq!(world.get::<OriginExempt>(body).is_some(), exempt);
+        assert_vec(
+            physics(world).body_pose(body).unwrap().translation,
+            expected,
+        );
+        assert_vec(global(world, bone).translation(), expected);
+    }
+}
+
+#[test]
+fn ragdoll_samples_and_applies_bones_in_a_sheared_attachment_frame() {
+    let mut app = app(Vec3::ZERO);
+    let world = app.world_mut().unwrap();
+    let owner = world
+        .spawn((
+            Ragdoll3d::default(),
+            SpatialAffineOverride(DAffine3::from_cols(
+                Vec3::X.as_dvec3(),
+                (Vec3::X + Vec3::Y).as_dvec3(),
+                Vec3::Z.as_dvec3(),
+                Vec3::ZERO.as_dvec3(),
+            )),
+        ))
+        .id();
+    let bone = world
+        .spawn((
+            PhysicalBone3d::new(owner, BALL),
+            ChildOf(owner),
+            Transform::from_translation(Vec3::Y),
+        ))
+        .id();
+    fixed(&mut app);
+    let body = proxy(app.world(), bone);
+    let expected = Vec3::X + Vec3::Y;
+    assert_vec(global(app.world(), bone).translation(), expected);
+    assert_vec(
+        physics(app.world()).body_pose(body).unwrap().translation,
+        expected,
+    );
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Ragdoll3d>(owner)
+        .unwrap()
+        .mode = RagdollMode::Physical;
+    fixed(&mut app);
+    let target = Vec3::new(7.0, 3.0, 1.0);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(body)
+        .insert((Transform::from_translation(target), Teleport3d));
+    fixed(&mut app);
+    assert_vec(
+        physics(app.world()).body_pose(body).unwrap().translation,
+        target,
+    );
+    assert_vec(global(app.world(), bone).translation(), target);
+    assert_vec(
+        local(app.world(), bone).translation,
+        Vec3::new(4.0, 3.0, 1.0),
+    );
+}
+
+#[test]
 fn handoff_integrates_the_current_animation_delta_once() {
     let mut app = app(Vec3::ZERO);
     let world = app.world_mut().unwrap();
@@ -225,7 +345,7 @@ fn handoff_integrates_the_current_animation_delta_once() {
     let world = app.world_mut().unwrap();
     world
         .entity_mut(bone)
-        .insert(Transform3d::from_translation(Vec3::X).with_rotation(Quat::from_rotation_y(angle)));
+        .insert(Transform::from_translation(Vec3::X).with_rotation(Quat::from_rotation_y(angle)));
     world.get_mut::<Ragdoll3d>(owner).unwrap().mode = RagdollMode::Physical;
     fixed(&mut app);
 
@@ -264,7 +384,7 @@ fn proxy_sampling_uses_the_character_motor_target_from_the_same_tick() {
     let bone = world
         .spawn((
             PhysicalBone3d::new(rig, BALL),
-            Transform3d::from_translation(Vec3::Y),
+            Transform::from_translation(Vec3::Y),
             ChildOf(rig),
         ))
         .id();
@@ -294,7 +414,7 @@ fn character_motor_ignores_its_rig_but_collides_with_another_characters_proxy() 
     let own_rig = world.spawn((Ragdoll3d::default(), ChildOf(character))).id();
     world.spawn((
         PhysicalBone3d::new(own_rig, BALL),
-        Transform3d::from_xyz(0.65, 0.0, 0.0),
+        Transform::from_xyz(0.65, 0.0, 0.0),
         ChildOf(own_rig),
     ));
     let other = moving_character(world);
@@ -303,7 +423,7 @@ fn character_motor_ignores_its_rig_but_collides_with_another_characters_proxy() 
     let other_bone = world
         .spawn((
             PhysicalBone3d::new(other, BALL),
-            Transform3d::from_xyz(0.95, 0.0, 0.0),
+            Transform::from_xyz(0.95, 0.0, 0.0),
             ChildOf(other),
         ))
         .id();
@@ -344,7 +464,7 @@ fn teleport_on_a_joint_ancestor_does_not_feed_handoff_velocity() {
 
         let world = app.world_mut().unwrap();
         let mut rig = world.entity_mut(owner);
-        rig.insert(Transform3d::from_xyz(100.0, 0.0, 0.0));
+        rig.insert(Transform::from_xyz(100.0, 0.0, 0.0));
         if marker {
             let mut discontinuity = SpatialDiscontinuity::default();
             discontinuity.bump();
@@ -364,7 +484,7 @@ fn teleport_on_a_joint_ancestor_does_not_feed_handoff_velocity() {
 
             app.world_mut()
                 .unwrap()
-                .get_mut::<Transform3d>(owner)
+                .get_mut::<Transform>(owner)
                 .unwrap()
                 .translation
                 .x += 1.0;
@@ -407,13 +527,13 @@ fn blend_restores_translation_channels_that_the_game_did_not_edit() {
     let world = app.world_mut().unwrap();
     world
         .entity_mut(body)
-        .insert((Transform3d::from_xyz(0.0, -2.0, 0.0), Teleport3d));
+        .insert((Transform::from_xyz(0.0, -2.0, 0.0), Teleport3d));
     fixed(&mut app);
     assert_vec(local(app.world(), bone).translation, Vec3::NEG_Y);
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(bone)
+        .get_mut::<Transform>(bone)
         .unwrap()
         .translation
         .x = 4.0;
@@ -445,7 +565,7 @@ fn full_physical_child_uses_the_blended_parent_frame_of_another_rig() {
     let child = world
         .spawn((
             PhysicalBone3d::new(child_owner, BALL),
-            Transform3d::from_translation(Vec3::Y),
+            Transform::from_translation(Vec3::Y),
             ChildOf(relay),
         ))
         .id();
@@ -453,7 +573,7 @@ fn full_physical_child_uses_the_blended_parent_frame_of_another_rig() {
 
     let body = proxy(app.world(), parent);
     app.world_mut().unwrap().entity_mut(body).insert((
-        Transform3d::from_xyz(2.0, 0.0, 0.0).with_rotation(Quat::from_rotation_z(0.8)),
+        Transform::from_xyz(2.0, 0.0, 0.0).with_rotation(Quat::from_rotation_z(0.8)),
         Teleport3d,
     ));
     fixed(&mut app);
@@ -487,7 +607,7 @@ fn look_at_added_during_ragdoll_captures_the_restored_base_rotation() {
     app.world_mut()
         .unwrap()
         .entity_mut(body)
-        .insert((Transform3d::from_rotation(fallen), Teleport3d));
+        .insert((Transform::from_rotation(fallen), Teleport3d));
     fixed(&mut app);
     assert_rotation(local(app.world(), bone).rotation, fallen);
 
@@ -508,10 +628,77 @@ fn look_at_added_during_ragdoll_captures_the_restored_base_rotation() {
 }
 
 #[test]
+fn secondary_motion_sees_ragdoll_updates_and_restores_in_the_same_pass() {
+    #[derive(nara_ecs::Resource, Default)]
+    struct SpringCenters(Vec<Vec3>);
+
+    let mut app = app(Vec3::ZERO);
+    app.add_plugin(PosePostProcessPlugin).unwrap();
+    app.init_resource::<SpringCenters>().unwrap();
+    let world = app.world_mut().unwrap();
+    let owner = world
+        .spawn(Ragdoll3d {
+            mode: RagdollMode::Physical,
+            ..Default::default()
+        })
+        .id();
+    let bone = world
+        .spawn((PhysicalBone3d::new(owner, BALL), Transform::IDENTITY))
+        .id();
+    let collider = world
+        .spawn((
+            ChildOf(bone),
+            Transform::IDENTITY,
+            SpringCollider3d::Sphere {
+                offset: Vec3::X,
+                radius: 0.2,
+            },
+        ))
+        .id();
+    app.add_systems(
+        CoreStage::PostUpdate,
+        (
+            (move |mut owners: Query<&mut Ragdoll3d>, centers: nara_ecs::Res<SpringCenters>| {
+                if !centers.0.is_empty() {
+                    owners.get_mut(owner).unwrap().mode = RagdollMode::Kinematic;
+                }
+            })
+            .in_set(PosePostProcessSet::Prepare),
+            (move |colliders: Query<(&SpringCollider3d, &GlobalTransform)>,
+                   mut centers: nara_ecs::ResMut<SpringCenters>| {
+                let (collider, global) = colliders.get(collider).unwrap();
+                let SpringCollider3d::Sphere { offset, .. } = *collider else {
+                    unreachable!()
+                };
+                centers.0.push(global.transform_point(offset));
+            })
+            .in_set(PosePostProcessSet::SecondaryMotion),
+        ),
+    )
+    .unwrap();
+
+    fixed(&mut app);
+    let body = proxy(app.world(), bone);
+    app.world_mut().unwrap().entity_mut(body).insert((
+        Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2)),
+        Teleport3d,
+    ));
+    fixed(&mut app);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let &[applied, restored] = app.world().resource::<SpringCenters>().0.as_slice() else {
+        panic!("expected one spring collider sample per presentation frame");
+    };
+    assert_vec(applied, Vec3::Y);
+    assert_vec(restored, Vec3::X);
+    assert_rotation(local(app.world(), bone).rotation, Quat::IDENTITY);
+}
+
+#[test]
 fn physical_fall_publishes_a_scaled_hierarchy_to_the_skin_palette() {
     let mut app = app(Vec3::NEG_Y * 9.81);
     let world = app.world_mut().unwrap();
-    let parent = Transform3d::from_xyz(0.0, 6.0, 0.0)
+    let parent = Transform::from_xyz(0.0, 6.0, 0.0)
         .with_rotation(Quat::from_rotation_z(0.7))
         .with_scale(Vec3::new(1.5, 0.8, 2.0));
     let owner = world
@@ -524,8 +711,8 @@ fn physical_fall_publishes_a_scaled_hierarchy_to_the_skin_palette() {
         ))
         .id();
     let root_base =
-        Transform3d::from_rotation(Quat::from_rotation_y(0.4)).with_scale(Vec3::new(1.1, 0.7, 1.3));
-    let tip_base = Transform3d::from_xyz(0.8, 0.3, 0.0)
+        Transform::from_rotation(Quat::from_rotation_y(0.4)).with_scale(Vec3::new(1.1, 0.7, 1.3));
+    let tip_base = Transform::from_xyz(0.8, 0.3, 0.0)
         .with_rotation(Quat::from_rotation_x(0.35))
         .with_scale(Vec3::new(0.8, 1.4, 1.0));
     let tip = world.spawn(tip_base).id();
@@ -629,7 +816,7 @@ fn native_joint_limits_enforce_the_spherical_cone_and_hinge() {
                 }),
                 ..PhysicalBone3d::new(owner, BALL)
             },
-            Transform3d::from_rotation(Quat::from_rotation_z(0.7)),
+            Transform::from_rotation(Quat::from_rotation_z(0.7)),
         ))
         .id();
     let hinge = world
@@ -647,7 +834,7 @@ fn native_joint_limits_enforce_the_spherical_cone_and_hinge() {
                 }),
                 ..PhysicalBone3d::new(owner, BALL)
             },
-            Transform3d::from_rotation(Quat::from_rotation_z(0.65) * Quat::from_rotation_y(0.4)),
+            Transform::from_rotation(Quat::from_rotation_z(0.65) * Quat::from_rotation_y(0.4)),
         ))
         .id();
     fixed(&mut app);
@@ -702,10 +889,8 @@ fn blended_pose_keeps_its_animation_base_across_fixed_and_virtual_frames() {
         let bone = world.spawn(PhysicalBone3d::new(owner, BALL)).id();
         fixed(&mut app);
         let body = proxy(app.world(), bone);
-        let animated =
-            Transform3d::from_xyz(1.0, 0.0, 0.0).with_rotation(Quat::from_rotation_y(0.3));
-        let physical =
-            Transform3d::from_xyz(5.0, 0.0, 0.0).with_rotation(Quat::from_rotation_y(0.8));
+        let animated = Transform::from_xyz(1.0, 0.0, 0.0).with_rotation(Quat::from_rotation_y(0.3));
+        let physical = Transform::from_xyz(5.0, 0.0, 0.0).with_rotation(Quat::from_rotation_y(0.8));
         let world = app.world_mut().unwrap();
         world.entity_mut(body).insert((physical, Teleport3d));
         world.entity_mut(bone).insert((
@@ -721,7 +906,7 @@ fn blended_pose_keeps_its_animation_base_across_fixed_and_virtual_frames() {
         ));
         let socket = world
             .spawn(BoneSocket {
-                local_offset: Transform3d::from_translation(Vec3::NEG_Z),
+                local_offset: Transform::from_translation(Vec3::NEG_Z),
                 ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
             })
             .id();
@@ -767,7 +952,7 @@ fn unjointed_bones_filter_each_other_and_still_contact_the_world() {
     let world = app.world_mut().unwrap();
     let floor = world
         .spawn((
-            Transform3d::from_xyz(0.0, -0.5, 0.0),
+            Transform::from_xyz(0.0, -0.5, 0.0),
             Collider3d::Cuboid {
                 half_extents: Vec3::new(3.0, 0.5, 3.0),
             },
@@ -782,7 +967,7 @@ fn unjointed_bones_filter_each_other_and_still_contact_the_world() {
     let bones = [0.0, 0.1].map(|x| {
         world
             .spawn((
-                Transform3d::from_xyz(x, 0.18, 0.0),
+                Transform::from_xyz(x, 0.18, 0.0),
                 PhysicalBone3d::new(owner, BALL),
             ))
             .id()
@@ -819,7 +1004,7 @@ fn a_custom_disabling_component_pauses_ragdoll_pose_before_retiring_proxies() {
             ..Default::default()
         })
         .id();
-    let base = Transform3d::from_xyz(0.0, 3.0, 0.0);
+    let base = Transform::from_xyz(0.0, 3.0, 0.0);
     let bone = world.spawn((PhysicalBone3d::new(owner, BALL), base)).id();
     for _ in 0..3 {
         fixed(&mut app);
@@ -858,7 +1043,7 @@ fn fixed_boundary_retires_disabled_removed_and_despawned_proxy_bodies_and_joints
     let child = world
         .spawn((
             child_spec,
-            Transform3d::from_translation(Vec3::Y),
+            Transform::from_translation(Vec3::Y),
             ChildOf(root),
         ))
         .id();
@@ -922,7 +1107,7 @@ fn fixed_boundary_retires_disabled_removed_and_despawned_proxy_bodies_and_joints
         .unwrap()
         .spawn((
             child_spec,
-            Transform3d::from_translation(Vec3::Y),
+            Transform::from_translation(Vec3::Y),
             ChildOf(root),
         ))
         .id();

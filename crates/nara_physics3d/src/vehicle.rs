@@ -15,7 +15,7 @@ use nara_ecs::{
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 use nara_reflect::{ComponentCodecError, Schema};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use crate::{CollisionLayerMask, RayHit3d, RigidBody3d, nonnegative_finite, positive_finite};
 
@@ -82,7 +82,7 @@ impl RaycastVehicle3d {
 /// scale, so non-uniform scale can shear it. Put mesh-specific orientation on a child mesh.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
 #[component(summary_tick, on_remove = reset_wheel_state)]
-#[require(Transform3d, VehicleWheelState3d)]
+#[require(Transform, VehicleWheelState3d)]
 #[schema(
     id = "nara.VehicleWheel3d",
     version = 1,

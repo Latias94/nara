@@ -17,7 +17,7 @@ use nara_reflect::{ComponentSchemaCatalog, Schema};
 use nara_scene::{
     authoring::{SceneDocument, builtin_component_schemas, prefab::expand_prefabs_for_editor},
     components::{Collider3dSource, ModelScene3dSource, RigidBody3d, Sensor3d},
-    spatial::Transform3d,
+    spatial::Transform,
 };
 use serde::Deserialize;
 
@@ -204,7 +204,7 @@ fn bake_3d<'r>(
             if let Some(edit) = expanded.deferred_overrides.iter().find(|edit| {
                 matches!(
                     edit.component.as_str(),
-                    Transform3d::COMPONENT_ID
+                    Transform::COMPONENT_ID
                         | Collider3dSource::COMPONENT_ID
                         | ModelScene3dSource::COMPONENT_ID
                         | RigidBody3d::COMPONENT_ID

@@ -107,7 +107,7 @@ mod two_d {
     use nara_input::FixedActionState;
     use nara_nav::{Nav2dPlugin, NavAgent2d, NavMesh2dAsset, NavMesh2dQuery, NavObstacle2d};
     use nara_net::rollback::RollbackTracked;
-    use nara_scene_data::spatial::{GlobalTransform2d, Transform2d};
+    use nara_scene_data::spatial::{GlobalTransform, Transform};
 
     use super::*;
 
@@ -128,8 +128,8 @@ mod two_d {
         let run = |late: bool| {
             let mut app = app_with_mesh();
             let world = app.world_mut().unwrap();
-            let start = world.spawn(Transform2d::from_xy(1.0, 2.0)).id();
-            let other = world.spawn(Transform2d::from_xy(7.0, 2.0)).id();
+            let start = world.spawn(Transform::from_xy(1.0, 2.0)).id();
+            let other = world.spawn(Transform::from_xy(7.0, 2.0)).id();
             let middle = world.spawn(ChildOf(start)).id();
             let agent = world
                 .spawn((
@@ -140,7 +140,7 @@ mod two_d {
             app.add_systems(
                 CoreStage::FixedUpdate,
                 (move |world: &mut World| {
-                    world.get_mut::<Transform2d>(start).unwrap().translation.x += 1.0;
+                    world.get_mut::<Transform>(start).unwrap().translation.x += 1.0;
                     if !world
                         .resource::<FixedActionState>()
                         .for_seat(SEAT)
@@ -181,7 +181,7 @@ mod two_d {
             let world = session.app().world();
             assert_eq!(world.get::<ChildOf>(agent).unwrap().parent(), middle);
             assert_eq!(world.get::<ChildOf>(middle).unwrap().parent(), start);
-            assert_eq!(world.get::<Transform2d>(start).unwrap().translation.x, 2.0);
+            assert_eq!(world.get::<Transform>(start).unwrap().translation.x, 2.0);
             session
                 .digest_record(NetTick(1))
                 .unwrap()
@@ -195,7 +195,7 @@ mod two_d {
     fn a_nonlocal_navigation_child_cannot_depend_on_a_local_ancestor() {
         let mut app = app_with_nav(Nav2dPlugin);
         let world = app.world_mut().unwrap();
-        let root = world.spawn((RollbackLocal, Transform2d::IDENTITY)).id();
+        let root = world.spawn((RollbackLocal, Transform::IDENTITY)).id();
         let middle = world.spawn(ChildOf(root)).id();
         world.spawn((ChildOf(middle), NavAgent2d::default()));
         let runner = RollbackWorldRunner::new(app).unwrap();
@@ -208,8 +208,8 @@ mod two_d {
     fn digest_distinguishes_parents_with_identical_spatial_state() {
         let mut app = app_with_nav(Nav2dPlugin);
         let world = app.world_mut().unwrap();
-        let first = world.spawn((RollbackTracked, Transform2d::IDENTITY)).id();
-        let second = world.spawn((RollbackTracked, Transform2d::IDENTITY)).id();
+        let first = world.spawn((RollbackTracked, Transform::IDENTITY)).id();
+        let second = world.spawn((RollbackTracked, Transform::IDENTITY)).id();
         let agent = world.spawn((ChildOf(first), NavAgent2d::default())).id();
         let mut runner = RollbackWorldRunner::new(app).unwrap();
         let before = runner.canonical_digest().unwrap();
@@ -228,7 +228,7 @@ mod two_d {
         let world = app.world_mut().unwrap();
         let entity = world
             .spawn(NavAgent2d::default())
-            .remove::<(Transform2d, GlobalTransform2d)>()
+            .remove::<(Transform, GlobalTransform)>()
             .id();
         let mut runner = RollbackWorldRunner::new(app).unwrap();
         let checkpoint = runner.capture_checkpoint().unwrap();
@@ -242,8 +242,8 @@ mod two_d {
         runner.restore_checkpoint(&checkpoint).unwrap();
         let world = runner.app().world();
         assert!(world.get::<NavAgent2d>(entity).is_some());
-        assert!(world.get::<Transform2d>(entity).is_none());
-        assert!(world.get::<GlobalTransform2d>(entity).is_none());
+        assert!(world.get::<Transform>(entity).is_none());
+        assert!(world.get::<GlobalTransform>(entity).is_none());
         assert_eq!(runner.canonical_digest().unwrap(), digest);
     }
 
@@ -270,15 +270,15 @@ mod two_d {
                 .with_speed(3.0)
                 .with_radius(0.4);
             agent.enabled = false;
-            let actor = world.spawn((agent, Transform2d::from_xy(1.0, 2.0))).id();
+            let actor = world.spawn((agent, Transform::from_xy(1.0, 2.0))).id();
             let shape = NavObstacle2d::default().with_radius(0.4);
             let obstacle = world
-                .spawn((shape, Transform2d::from_xy(initial_x, 2.1)))
+                .spawn((shape, Transform::from_xy(initial_x, 2.1)))
                 .id();
             obstacle_reentry(
                 app,
                 obstacle,
-                (shape, Transform2d::from_xy(2.5, 2.1)),
+                (shape, Transform::from_xy(2.5, 2.1)),
                 move |world| world.get_mut::<NavAgent2d>(actor).unwrap().enabled = true,
                 |world| world.get::<NavAgent2d>(actor).unwrap().velocity(),
                 late,
@@ -295,8 +295,8 @@ mod three_d {
     use nara_core::Vec3;
     use nara_nav::{Nav3dPlugin, NavAgent3d, NavMesh3dAsset, NavMesh3dQuery, NavObstacle3d};
     use nara_scene_data::spatial::{
-        FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform3d, Spatial3dPlugin,
-        Transform3d, WorldOriginOffset3d,
+        FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform, SpatialPlugin, Transform,
+        WorldOriginOffset3d,
     };
 
     use super::*;
@@ -308,21 +308,21 @@ mod three_d {
     fn late_input_replays_a_rebase_without_double_shifting_host_camera_roots() {
         let run = |late: bool| {
             let mut app = app_with_nav(Nav3dPlugin);
-            app.add_plugins(Spatial3dPlugin).unwrap();
+            app.add_plugins(SpatialPlugin).unwrap();
             let world = app.world_mut().unwrap();
             let anchor = world
-                .spawn((FloatingOrigin3d, Transform3d::from_xyz(2048.0, 0.0, 0.0)))
+                .spawn((FloatingOrigin3d, Transform::from_xyz(2048.0, 0.0, 0.0)))
                 .id();
             let cameras = [
                 world
                     .spawn((
                         LocalCamera,
                         RollbackLocal,
-                        Transform3d::from_xyz(10.0, 0.0, 0.0),
+                        Transform::from_xyz(10.0, 0.0, 0.0),
                     ))
                     .id(),
                 world
-                    .spawn((LocalCamera, Transform3d::from_xyz(10.0, 0.0, 0.0)))
+                    .spawn((LocalCamera, Transform::from_xyz(10.0, 0.0, 0.0)))
                     .id(),
             ];
             let runner = RollbackWorldRunner::new(app).unwrap();
@@ -336,11 +336,8 @@ mod three_d {
             session.advance().unwrap();
             let assert_camera_pose = |world: &World, expected| {
                 for camera in cameras {
-                    let local = world.get::<Transform3d>(camera).unwrap().translation;
-                    let global = world
-                        .get::<GlobalTransform3d>(camera)
-                        .unwrap()
-                        .translation();
+                    let local = world.get::<Transform>(camera).unwrap().translation;
+                    let global = world.get::<GlobalTransform>(camera).unwrap().translation();
                     assert_eq!(local.x, expected);
                     assert_eq!(global, local);
                     assert_eq!(
@@ -370,7 +367,7 @@ mod three_d {
             assert_camera_pose(world, -2038.0);
             assert_eq!(world.resource::<WorldOriginOffset3d>().generation, 1);
             assert_eq!(
-                world.get::<Transform3d>(anchor).unwrap().translation,
+                world.get::<Transform>(anchor).unwrap().translation,
                 Vec3::ZERO
             );
             session
@@ -399,16 +396,16 @@ mod three_d {
                 .with_radius(0.4);
             agent.enabled = false;
             let actor = world
-                .spawn((agent, Transform3d::from_xyz(1.0, 0.0, 2.0)))
+                .spawn((agent, Transform::from_xyz(1.0, 0.0, 2.0)))
                 .id();
             let shape = NavObstacle3d::cylinder(0.4, 2.0);
             let obstacle = world
-                .spawn((shape, Transform3d::from_xyz(initial_x, 0.0, 2.1)))
+                .spawn((shape, Transform::from_xyz(initial_x, 0.0, 2.1)))
                 .id();
             obstacle_reentry(
                 app,
                 obstacle,
-                (shape, Transform3d::from_xyz(2.5, 0.0, 2.1)),
+                (shape, Transform::from_xyz(2.5, 0.0, 2.1)),
                 move |world| world.get_mut::<NavAgent3d>(actor).unwrap().enabled = true,
                 |world| world.get::<NavAgent3d>(actor).unwrap().velocity(),
                 late,

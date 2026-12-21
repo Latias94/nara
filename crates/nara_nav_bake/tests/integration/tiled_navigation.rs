@@ -9,7 +9,7 @@ use nara_nav::{
     TiledNavMesh3dPlugin, TiledNavMeshBakeSettings, TiledNavMeshStats,
 };
 use nara_nav_bake::{NavBake3dGeometry, RerecastTileBaker};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 fn point(x: f32, z: f32) -> Vec3 {
     Vec3::new(x, 0.0, z)
@@ -121,7 +121,7 @@ fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it(
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(start),
+            Transform::from_translation(start),
             NavAgent3d::autonomous(goal),
         ))
         .id();
@@ -141,7 +141,7 @@ fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it(
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(point(2.0, 2.0)),
+            Transform::from_translation(point(2.0, 2.0)),
             NavObstacle3d {
                 shape: NavObstacleShape3d::Box {
                     half_extents: Vec3::new(1.0, 1.0, 1.5),
@@ -174,7 +174,7 @@ fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it(
             assert_eq!(dirty.desired_generation(coord), None, "{coord:?}");
         }
     }
-    assert!(app.world().get::<Transform3d>(obstacle).is_some());
+    assert!(app.world().get::<Transform>(obstacle).is_some());
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut reported = 0;
     loop {
@@ -250,7 +250,7 @@ fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it(
         }
         step(&mut app);
     }
-    let final_position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let final_position = app.world().get::<Transform>(agent).unwrap().translation;
     let state = app.world().get::<NavAgent3d>(agent).unwrap();
     assert!(
         final_position.xz().distance(goal.xz()) < 0.25,

@@ -1,28 +1,130 @@
 use nara_app::FixedTime;
+use nara_core::Vec3;
 use nara_net::rollback::RollbackTracked;
 use nara_physics2d::{TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d};
-use nara_scene_data::spatial::{ChildOf, GlobalTransform2d};
+use nara_scene_data::spatial::{
+    ChildOf, FloatingOrigin3d, GlobalTransform, OriginExempt, RenderOrder2d, SpatialFixedSet,
+    SpatialPlugin, WorldOriginOffset3d,
+};
 
 use super::*;
+
+#[test]
+fn late_input_rewinds_solver_and_ecs_across_origin_generations() {
+    let run = |late: bool| {
+        let mut app = App::new();
+        app.add_plugins((InputPlugin, SpatialPlugin, Physics2dPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let shift = Vec2::new(4096.0, -2048.0);
+        let anchor = world.spawn((identity(1), FloatingOrigin3d)).id();
+        let actor = world
+            .spawn((
+                identity(2),
+                RigidBody2d::KinematicVelocity,
+                Collider2d::circle(0.5),
+                Transform::from_translation((shift + Vec2::X * 8.0).extend(7.0)),
+                RenderOrder2d {
+                    sub_order: 3.0,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let exempt = world
+            .spawn((
+                identity(3),
+                OriginExempt,
+                Collider2d::circle(0.5),
+                Transform::from_xy(-4.0, 0.0),
+            ))
+            .id();
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            (move |time: Res<FixedTime>,
+                   input: Res<FixedActionState>,
+                   origin: Res<WorldOriginOffset3d>,
+                   mut poses: Query<&mut Transform>| {
+                let held = time.tick() == 1 && input.for_seat(REMOTE).pressed("hold origin");
+                if origin.generation == 0 && !held {
+                    poses.get_mut(anchor).unwrap().set_xy(shift);
+                }
+            })
+            .in_set(SpatialFixedSet::TransformWriters),
+        )
+        .unwrap();
+        let mut session = short_session(app);
+        let correction = correction("hold origin");
+        if !late {
+            session
+                .submit_input(REMOTE, NetTick(1), correction.clone())
+                .unwrap();
+        }
+        session.advance().unwrap();
+        let generation = |session: &RollbackSession| {
+            session
+                .app()
+                .world()
+                .resource::<WorldOriginOffset3d>()
+                .generation
+        };
+        assert_eq!(generation(&session), u64::from(late));
+        if late {
+            assert_eq!(
+                session
+                    .submit_input(REMOTE, NetTick(1), correction)
+                    .unwrap(),
+                Some(NetTick(1))
+            );
+        }
+        assert_eq!(generation(&session), 0);
+        assert_eq!(
+            session.app().world().get::<Transform>(actor).unwrap().xy(),
+            shift + Vec2::X * 8.0
+        );
+        session.advance().unwrap();
+        let world = session.app().world();
+        assert_eq!(generation(&session), 1);
+        assert_eq!(
+            world.get::<Transform>(actor).unwrap().translation,
+            Vec3::new(8.0, 0.0, 7.0)
+        );
+        assert_eq!(world.get::<RenderOrder2d>(actor).unwrap().sub_order, 3.0);
+        let physics = world.resource::<PhysicsWorld2d>();
+        let query = |center| {
+            physics
+                .overlap_circle(center, 0.05, Default::default())
+                .unwrap()
+        };
+        assert_eq!(query(Vec2::X * 8.0), [actor]);
+        assert_eq!(query(Vec2::NEG_X * 4.0), [exempt]);
+        assert!(query(shift + Vec2::X * 8.0).is_empty());
+        session
+            .digest_record(NetTick(2))
+            .unwrap()
+            .predicted
+            .unwrap()
+    };
+    assert_eq!(run(false), run(true));
+}
 
 #[test]
 fn cancelling_a_collider_swap_preserves_existing_2d_spatial_components() {
     let mut app = App::new();
     app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
     let world = app.world_mut().unwrap();
-    let new_pose = Transform2d::from_xy(6.0, 3.0);
+    let new_pose = Transform::from_xy(6.0, 3.0);
     let spatial = world
         .spawn((
             identity(1),
             RollbackTracked,
             new_pose,
-            GlobalTransform2d::from_transform(new_pose),
+            GlobalTransform::from_transform(new_pose),
         ))
         .id();
     let solid = world
         .spawn((
             identity(2),
-            Transform2d::from_xy(-6.0, 3.0),
+            Transform::from_xy(-6.0, 3.0),
             Collider2d::circle(0.5),
         ))
         .id();
@@ -57,12 +159,12 @@ fn cancelling_a_collider_swap_preserves_existing_2d_spatial_components() {
         world.get::<Collider2d>(solid),
         Some(&Collider2d::circle(0.5))
     );
-    assert_eq!(world.get::<Transform2d>(spatial), Some(&new_pose));
+    assert_eq!(world.get::<Transform>(spatial), Some(&new_pose));
     assert_eq!(
-        world.get::<GlobalTransform2d>(spatial),
-        Some(&GlobalTransform2d::from_transform(new_pose))
+        world.get::<GlobalTransform>(spatial),
+        Some(&GlobalTransform::from_transform(new_pose))
     );
-    assert!(world.get::<GlobalTransform2d>(solid).is_some());
+    assert!(world.get::<GlobalTransform>(solid).is_some());
 }
 
 fn grid(column: i32) -> TilemapColliderGrid2d {
@@ -238,7 +340,7 @@ fn replay_rehydrates_tick_zero_tiles_and_recovers_retained_children_after_edits(
 fn generated_tilemap_colliders_keep_the_map_pose_in_scope_until_retired() {
     let mut app = App::new();
     app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
-    let pose = Transform2d::from_xy(2.0, 3.0);
+    let pose = Transform::from_xy(2.0, 3.0);
     let map = app.world_mut().unwrap().spawn((pose, grid(0))).id();
     let mut runner = RollbackWorldRunner::new(app).unwrap();
     runner.step(STEP, RecordedActions::default()).unwrap();
@@ -249,7 +351,7 @@ fn generated_tilemap_colliders_keep_the_map_pose_in_scope_until_retired() {
     let digest = runner.canonical_digest().unwrap();
 
     let world = runner.app_mut().world_mut().unwrap();
-    world.get_mut::<Transform2d>(map).unwrap().translation.x = 30.0;
+    world.get_mut::<Transform>(map).unwrap().translation.x = 30.0;
     assert_ne!(runner.canonical_digest().unwrap(), digest);
     runner.step(STEP, RecordedActions::default()).unwrap();
     let world = runner.app().world();
@@ -257,7 +359,7 @@ fn generated_tilemap_colliders_keep_the_map_pose_in_scope_until_retired() {
 
     runner.restore_checkpoint(&checkpoint).unwrap();
     let world = runner.app().world();
-    assert_eq!(world.get::<Transform2d>(map), Some(&pose));
+    assert_eq!(world.get::<Transform>(map), Some(&pose));
     assert_eq!(
         world.get::<TilemapColliders2d>(map).unwrap().entities(),
         &[child]
@@ -275,7 +377,7 @@ fn simultaneous_2d_retirement_orders_area_exits_and_stopped_contacts_by_uuid() {
         let floor = world
             .spawn((
                 identity(3),
-                Transform2d::from_xy(0.0, -0.25),
+                Transform::from_xy(0.0, -0.25),
                 Collider2d::rect(Vec2::new(12.0, 0.5)),
             ))
             .id();
@@ -295,7 +397,7 @@ fn simultaneous_2d_retirement_orders_area_exits_and_stopped_contacts_by_uuid() {
                     identity(id),
                     RigidBody2d::Dynamic,
                     Collider2d::circle(0.5),
-                    Transform2d::from_xy(if slot == 0 { -2.0 } else { 2.0 }, 0.45),
+                    Transform::from_xy(if slot == 0 { -2.0 } else { 2.0 }, 0.45),
                 ))
                 .id();
         }
@@ -338,7 +440,7 @@ fn an_uninstalled_physics_dimension_contributes_no_digest_bytes() {
     app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
     let runner = RollbackWorldRunner::new(app).unwrap();
     let physics = runner.app().world().resource::<PhysicsWorld2d>();
-    let mut expected = CanonicalDigest::new("nara.net.rollback.v1");
+    let mut expected = CanonicalDigest::new("nara.net.rollback.v2");
     expected.push_u64(0);
     for duration in [Duration::ZERO, Duration::ZERO, FixedTime::DEFAULT_TIMESTEP] {
         expected.push_u64(duration.as_secs());

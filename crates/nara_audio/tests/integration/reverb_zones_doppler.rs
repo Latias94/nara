@@ -14,7 +14,7 @@ use nara_scene::{
     authoring::{SceneDocument, builtin_component_schemas},
     cook::cook_flattened_scene,
     cooked::{CookedRegistry, CookedScene},
-    spatial::{ChildOf, Spatial3dPlugin, Transform3d, Visibility},
+    spatial::{ChildOf, SpatialPlugin, Transform, Visibility},
 };
 
 const BLOCK: Duration = Duration::from_millis(1);
@@ -73,7 +73,7 @@ fn visible_configured_zones_resolve_priority_and_blend_with_a_gain_cap() {
     assert!(room > 0.001);
 
     let loft = scene.spawn_zone("loft", 0.4, 1);
-    let parent = scene.world().spawn(Transform3d::default()).id();
+    let parent = scene.world().spawn(Transform::default()).id();
     scene.world().entity_mut(loft).insert(ChildOf(parent));
     scene.spawn_zone("missing", 1.0, i32::MAX);
     scene.settle();
@@ -302,7 +302,7 @@ struct MockScene {
 impl MockScene {
     fn new(listener_z: f32, emitter_z: f32) -> Self {
         let mut app = App::new();
-        app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+        app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
             .unwrap();
         let world = app.world_mut().unwrap();
         let clip = allocate_anonymous_handle().unwrap();
@@ -312,7 +312,7 @@ impl MockScene {
         let listener = world
             .spawn((
                 AudioListener3d,
-                Transform3d::from_translation(Vec3::Z * listener_z),
+                Transform::from_translation(Vec3::Z * listener_z),
             ))
             .id();
         let emitter = world
@@ -323,7 +323,7 @@ impl MockScene {
                     max_distance: 101.0,
                     ..Default::default()
                 },
-                Transform3d::from_translation(Vec3::Z * emitter_z),
+                Transform::from_translation(Vec3::Z * emitter_z),
             ))
             .id();
         world.get_mut::<AudioPlayback>(emitter).unwrap().seek(BLOCK);
@@ -344,7 +344,7 @@ impl MockScene {
 
     fn move_to(&mut self, entity: Entity, z: f32) {
         self.world()
-            .get_mut::<Transform3d>(entity)
+            .get_mut::<Transform>(entity)
             .unwrap()
             .translation
             .z = z;

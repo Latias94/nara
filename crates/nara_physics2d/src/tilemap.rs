@@ -21,7 +21,7 @@ use nara_ecs::{
 use nara_ecs::{DetectChanges, Ref};
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
-    spatial::{ChildOf, GlobalTransform2d, Transform2d},
+    spatial::{ChildOf, GlobalTransform, Transform},
 };
 #[cfg(feature = "scene-runtime")]
 use nara_scene::{TilemapAsset, components::TilemapSource};
@@ -72,7 +72,7 @@ impl TileCollision2d {
 /// transform. [`crate::Physics2dPlugin`] merges the cells and commits the collider children on
 /// the next fixed step. Replace the component after editing the grid.
 #[derive(Component, Clone, Debug, PartialEq)]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct TilemapColliderGrid2d {
     tile_size: Vec2,
     cells: Arc<[(i32, i32, TileCollision2d)]>,
@@ -213,7 +213,7 @@ type LiveGrids<'w, 's> = Query<
         Entity,
         Option<&'static EntityIdentity>,
         Option<&'static TilemapColliderGrid2d>,
-        Option<&'static GlobalTransform2d>,
+        Option<&'static GlobalTransform>,
         Option<&'static TilemapColliders2d>,
     ),
     (
@@ -271,7 +271,7 @@ type SceneGrids<'w, 's> = Query<
         Option<Ref<'static, TilemapSource>>,
         Option<&'static TilemapAsset>,
         Option<&'static TilemapMutationLog>,
-        Option<&'static GlobalTransform2d>,
+        Option<&'static GlobalTransform>,
         Option<&'static mut TilemapColliders2d>,
     ),
     (
@@ -399,7 +399,7 @@ fn spawn_chunk(
     let mut child = commands.spawn((
         ChildOf(entity),
         TilemapColliderOrder(order, index),
-        Transform2d::from_translation(built.position),
+        Transform::from_translation(built.position.extend(0.0)),
         CollisionGroups2d::new(built.memberships, u32::MAX),
         built.collider,
     ));
@@ -450,15 +450,12 @@ fn spawn_colliders(
     });
 }
 
-fn tile_scale(global: &GlobalTransform2d) -> Option<Vec2> {
-    let axes = global.affine().matrix2;
-    let right = axes.x_axis.try_normalize()?;
-    let up = axes.y_axis.try_normalize()?;
+fn tile_scale(global: &GlobalTransform) -> Option<Vec2> {
+    let (_, x, y, _) = global.affine_2d_axes();
+    let right = x.try_normalize()?;
+    let up = y.try_normalize()?;
     // Compound boxes require orthogonal map axes. The sign on Y preserves reflection.
-    let scale = Vec2::new(
-        axes.x_axis.length(),
-        right.perp_dot(up).signum() * axes.y_axis.length(),
-    );
+    let scale = Vec2::new(x.length(), right.perp_dot(up).signum() * y.length());
     (right.dot(up).abs() <= 1e-5 && scale.is_finite()).then_some(scale)
 }
 

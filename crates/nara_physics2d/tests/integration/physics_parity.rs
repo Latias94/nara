@@ -4,7 +4,7 @@ use nara_app::{App, FixedBytes, FixedTime};
 use nara_core::Vec2;
 use nara_ecs::Entity;
 use nara_physics2d::prelude::*;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 const STEP: Duration = Duration::from_millis(10);
 
@@ -167,7 +167,7 @@ fn compound_edges_must_survive_insertion_replacement_and_pose_edits() {
         Collider2d::polyline([Vec2::ZERO, Vec2::X * 0.01, Vec2::Y]),
     ] {
         let mut app = physics_app();
-        let far = Transform2d::from_xy(1_000_000.0, 0.0);
+        let far = Transform::from_xy(1_000_000.0, 0.0);
         let compound = CompoundCollider2d::from_parts([
             part(0.0, 0.0, Collider2d::circle(2.0)),
             part(4.0, 0.0, edge),
@@ -272,7 +272,7 @@ fn compound_solid_and_sensor_contacts_casts_and_character_sweeps() {
         .spawn((
             RigidBody2d::Dynamic,
             Collider2d::circle(0.5),
-            Transform2d::from_xy(0.9, 0.0),
+            Transform::from_xy(0.9, 0.0),
         ))
         .id();
     advance(&mut app, 1);
@@ -583,7 +583,7 @@ fn checkpoint_restores_compound_and_motor_edits_with_exact_solver_replay() {
         assert_eq!(physics(&app).body_error(body), None);
         let world = app.world();
         let inputs = (
-            *world.get::<Transform2d>(body).unwrap(),
+            *world.get::<Transform>(body).unwrap(),
             *world.get::<Velocity2d>(body).unwrap(),
         );
         assert!(inputs.1.linear.length() + inputs.1.angular.abs() > 0.01);
@@ -646,8 +646,8 @@ fn compound_aabb_keeps_asymmetric_and_wide_span_endpoints() {
         app.world_mut()
             .unwrap()
             .entity_mut(entity)
-            .insert(Transform2d {
-                rotation: FRAC_PI_2,
+            .insert(Transform {
+                rotation: nara_core::Quat::from_rotation_z(FRAC_PI_2),
                 ..Default::default()
             });
         advance(&mut app, 1);
@@ -680,7 +680,10 @@ fn aabb_uses_closed_collider_bounds_and_orders_filtered_hits_by_identity() {
         .spawn((ball.clone(), low, CollisionGroups2d::new(2, 8)))
         .id();
     let sensor = world.spawn((ball.clone(), Sensor2d)).id();
-    world.spawn((ball, Transform2d::from_translation(Vec2::X * 6.0)));
+    world.spawn((
+        ball,
+        Transform::from_translation((Vec2::X * 6.0).extend(0.0)),
+    ));
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     let physics = app.world().resource::<PhysicsWorld2d>();
     let filter = PhysicsQueryFilter2d::default();

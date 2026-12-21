@@ -233,12 +233,12 @@ fn globally_registered_transform<T: Component + Schema + Clone + PartialEq + Deb
 #[cfg(feature = "physics-2d")]
 mod two_d {
     use nara_physics2d::prelude::{Collider2d, Physics2dPlugin, PhysicsWorld2d, RigidBody2d};
-    use nara_scene_data::spatial::{GlobalTransform2d, Transform2d};
+    use nara_scene_data::spatial::{GlobalTransform, Transform};
 
     use super::*;
 
-    fn pose(x: f32) -> Transform2d {
-        Transform2d::from_xy(x, 0.)
+    fn pose(x: f32) -> Transform {
+        Transform::from_xy(x, 0.)
     }
 
     fn cameras(physics: Option<Physics2dPlugin>, explicit: bool) {
@@ -246,7 +246,7 @@ mod two_d {
             camera_run(
                 physics,
                 pose,
-                GlobalTransform2d::from_transform,
+                GlobalTransform::from_transform,
                 explicit,
                 late,
             )
@@ -289,7 +289,7 @@ mod two_d {
         let world = app.world_mut().unwrap();
         let parent = world.spawn_empty().id();
         let local = pose(3.0);
-        let global = GlobalTransform2d::from_transform(local);
+        let global = GlobalTransform::from_transform(local);
         let host = world.spawn((local, global, ChildOf(parent), Disabled)).id();
         app.add_systems(
             CoreStage::FixedUpdate,
@@ -318,8 +318,8 @@ mod two_d {
         );
         let world = session.app().world();
         assert!(world.get::<Collider2d>(host).is_none());
-        assert_eq!(world.get::<Transform2d>(host), Some(&local));
-        assert_eq!(world.get::<GlobalTransform2d>(host), Some(&global));
+        assert_eq!(world.get::<Transform>(host), Some(&local));
+        assert_eq!(world.get::<GlobalTransform>(host), Some(&global));
         assert_eq!(world.get::<ChildOf>(host).unwrap().parent(), parent);
         assert!(world.get::<Disabled>(host).is_some());
     }
@@ -350,7 +350,7 @@ mod two_d {
                 (
                     RigidBody2d::Dynamic,
                     Collider2d::circle(0.25),
-                    Transform2d::from_xy(body as f32 * 2.0, 0.0),
+                    Transform::from_xy(body as f32 * 2.0, 0.0),
                 )
             }));
             world.spawn_batch((0..presentation).map(|index| (pose(index as f32), RollbackLocal)));
@@ -403,12 +403,12 @@ mod two_d {
 #[cfg(feature = "physics-3d")]
 mod three_d {
     use nara_physics3d::prelude::{Collider3d, Physics3dPlugin};
-    use nara_scene_data::spatial::{GlobalTransform3d, Transform3d};
+    use nara_scene_data::spatial::{GlobalTransform, Transform};
 
     use super::*;
 
-    fn pose(x: f32) -> Transform3d {
-        Transform3d::from_xyz(x, 0., 0.)
+    fn pose(x: f32) -> Transform {
+        Transform::from_xyz(x, 0., 0.)
     }
 
     fn cameras(explicit: bool) {
@@ -416,7 +416,7 @@ mod three_d {
             camera_run(
                 Some(Physics3dPlugin),
                 pose,
-                GlobalTransform3d::from_transform,
+                GlobalTransform::from_transform,
                 explicit,
                 late,
             )

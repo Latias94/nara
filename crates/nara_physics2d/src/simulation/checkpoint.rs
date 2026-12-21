@@ -190,6 +190,7 @@ impl PhysicsWorld2d {
             retired_order,
             collider_entities,
             active_contacts,
+            pending_rebase_contacts,
             removed_colliders,
             visual_bodies,
             moving_bodies,
@@ -221,6 +222,7 @@ impl PhysicsWorld2d {
             retired_order: retired_order.clone(),
             collider_entities: collider_entities.clone(),
             active_contacts: active_contacts.clone(),
+            pending_rebase_contacts: pending_rebase_contacts.clone(),
             removed_colliders: removed_colliders.clone(),
             visual_bodies: visual_bodies.clone(),
             moving_bodies: moving_bodies.clone(),
@@ -298,6 +300,16 @@ impl PhysicsWorld2d {
         self.encode_pending_pushes(out);
         out.flag(self.configured);
         out.flag(self.custom_gravity);
+        out.len_prefix(self.pending_rebase_contacts.len());
+        for (pair, started) in &self.pending_rebase_contacts {
+            out.entity(pair.a);
+            out.entity(pair.b);
+            out.flag(*started);
+            out.flag(pair.is_sensor);
+            out.floats(pair.point.to_array());
+            out.floats(pair.normal.to_array());
+            out.f32(pair.penetration);
+        }
         self.one_way.encode(&self.native.colliders, out);
         self.areas.encode(out);
         for &e in entities {
@@ -341,7 +353,23 @@ impl PhysicsWorld2d {
                 pose(out, PhysicsPose2d::from_native(body.next_position()));
                 pose(out, entry.pose.previous);
                 pose(out, entry.pose.current);
-                out.option(entry.pose.character_target, pose);
+                out.option(entry.pose.character_target, |out, motor| {
+                    pose(out, motor.target);
+                    for snapshot in [motor.before, motor.written] {
+                        out.floats(snapshot.translation.to_array());
+                        let rotation = snapshot.rotation;
+                        if !rotation.is_finite() {
+                            out.fail(nara_app::FixedDigestError::NonFinite);
+                            return;
+                        }
+                        let [x, y, z, w] = rotation.to_array();
+                        let flip = w < 0.0
+                            || w == 0.0
+                                && (x < 0.0 || x == 0.0 && (y < 0.0 || y == 0.0 && z < 0.0));
+                        out.floats((if flip { -rotation } else { rotation }).to_array());
+                        out.floats(snapshot.scale.to_array());
+                    }
+                });
                 out.option(self.posture_residuals.get(&e), |out, residual| {
                     for &axis in residual {
                         out.f64(axis);
@@ -407,6 +435,109 @@ impl PhysicsWorld2d {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Physics2dPlugin, Physics2dSet};
+    use nara_app::{App, CoreStage, FixedDigestError};
+    use nara_core::Quat;
+    use nara_ecs::{Commands, Component, Disabled, IntoScheduleConfigs};
+    use std::time::Duration;
+
+    #[derive(Component)]
+    struct ParkAfterMotor;
+
+    fn parked_motor_bytes(rotation: Quat) -> Vec<u8> {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin).unwrap();
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            (|mut commands: Commands, motors: Query<Entity, With<ParkAfterMotor>>| {
+                for entity in &motors {
+                    commands.entity(entity).insert(Disabled);
+                }
+            })
+            .after(Physics2dSet::DriveCharacters)
+            .before(Physics2dSet::SimulateBodies),
+        )
+        .unwrap();
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Collider2d::circle(0.5),
+                CharacterMotor2d::default(),
+                PhysicsDisablePolicy2d::Sleep,
+            ))
+            .id();
+        let step = Duration::from_millis(20);
+        app.step_fixed(step).unwrap();
+        app.world_mut().unwrap().entity_mut(entity).insert((
+            Transform::from_rotation(rotation),
+            CharacterMotor2d {
+                velocity: Vec2::X,
+                ..Default::default()
+            },
+            ParkAfterMotor,
+        ));
+        app.step_fixed(step).unwrap();
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+        let checkpoint = physics.capture_checkpoint();
+        assert!(physics.bodies[&entity].parked);
+        let snapshot = physics.bodies[&entity].pose.character_target.unwrap();
+        assert_eq!(
+            snapshot.before.rotation.to_array().map(f32::to_bits),
+            rotation.to_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            snapshot.written.rotation.to_array().map(f32::to_bits),
+            rotation.to_array().map(f32::to_bits)
+        );
+        let encode = |physics: &PhysicsWorld2d| {
+            let mut bytes = FixedBytes::new(&|_| Some(1));
+            physics.encode_solver_state(&[entity], &mut bytes);
+            bytes.try_finish()
+        };
+        physics
+            .bodies
+            .get_mut(&entity)
+            .unwrap()
+            .pose
+            .character_target
+            .as_mut()
+            .unwrap()
+            .written
+            .rotation = Quat::from_xyzw(f32::INFINITY, 0.0, 0.0, 1.0);
+        assert!(matches!(encode(&physics), Err(FixedDigestError::NonFinite)));
+        physics.restore_checkpoint(&checkpoint);
+        assert_eq!(
+            physics.bodies[&entity]
+                .pose
+                .character_target
+                .unwrap()
+                .written
+                .rotation
+                .to_array()
+                .map(f32::to_bits),
+            rotation.to_array().map(f32::to_bits)
+        );
+        encode(&physics).unwrap()
+    }
+
+    #[test]
+    fn parked_motor_digests_use_canonical_quaternions_and_keep_raw_checkpoints() {
+        for rotation in [
+            Quat::from_rotation_z(3.5),
+            Quat::from_xyzw(-1.0, 0.0, 0.0, -0.0),
+            Quat::from_xyzw(-0.0, -1.0, 0.0, 0.0),
+            Quat::from_xyzw(0.0, -0.0, -1.0, 0.0),
+            Quat::from_xyzw(-0.0, -0.0, -0.0, -0.0),
+        ] {
+            assert_eq!(parked_motor_bytes(rotation), parked_motor_bytes(-rotation));
         }
     }
 }

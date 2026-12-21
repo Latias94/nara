@@ -18,7 +18,7 @@ use nara_scene::{
         UnknownComponent,
     },
     components::{Collider3dSource, ModelScene3dSource, RigidBody3d, Sensor3d},
-    spatial::{ChildOf, Transform3d},
+    spatial::{ChildOf, Transform},
 };
 
 use crate::bake::{
@@ -37,7 +37,7 @@ fn row(index: u8) -> SceneEntity {
 
 fn cuboid(index: u8, center: Vec3, half_extents: Vec3) -> SceneEntity {
     let mut entity = row(index);
-    entity.set(&Transform3d::from_translation(center)).unwrap();
+    entity.set(&Transform::from_translation(center)).unwrap();
     entity
         .set(&Collider3dSource {
             half_extents,
@@ -68,7 +68,7 @@ fn scene_geometry_matches_physics_under_scaled_and_reflected_ancestors() {
             Vec3::new(11.0, 3.5, 5.0),
         ),
     ] {
-        let parent_transform = Transform3d {
+        let parent_transform = Transform {
             translation: parent_center,
             rotation: Quat::from_rotation_y(FRAC_PI_2),
             scale: parent_scale,
@@ -80,7 +80,7 @@ fn scene_geometry_matches_physics_under_scaled_and_reflected_ancestors() {
         let local_center = Vec3::new(1.0, 0.5, 2.0);
         let mut child = cuboid(1, local_center, Vec3::new(0.5, 1.0, 0.75));
         let collider = child.typed::<Collider3dSource>().unwrap().unwrap();
-        let child_transform = Transform3d {
+        let child_transform = Transform {
             translation: local_center,
             rotation: Quat::from_rotation_x(FRAC_PI_2),
             scale: local_scale,
@@ -257,7 +257,7 @@ fn scene_bake_rejects_cycles_and_non_finite_world_transforms() {
     parent.parent = None;
     for (entity, scale) in [(&mut parent, f32::MAX), (&mut child, 2.0)] {
         entity
-            .set(&Transform3d {
+            .set(&Transform {
                 scale: Vec3::splat(scale),
                 ..Default::default()
             })
@@ -290,7 +290,7 @@ fn moving_an_authored_obstacle_changes_the_cooked_mesh_and_forces_a_detour() {
     };
     let baseline = bake(&document);
     document.entities[1]
-        .set(&Transform3d::from_translation(Vec3::new(0.0, 0.7, 0.0)))
+        .set(&Transform::from_translation(Vec3::new(0.0, 0.7, 0.0)))
         .unwrap();
     let blocked = bake(&document);
     assert_ne!(baseline.encode_cooked(), blocked.encode_cooked());
@@ -539,7 +539,7 @@ fn bake_query(document: &SceneDocument, resolver: &mut MemoryGeometryResolver) -
 
 fn model_entity(index: u8, model: AssetProductRef, collider: &str) -> SceneEntity {
     let mut entity = row(index);
-    entity.set(&Transform3d::IDENTITY).unwrap();
+    entity.set(&Transform::IDENTITY).unwrap();
     entity
         .set(&ModelScene3dSource {
             model,
@@ -577,7 +577,7 @@ fn model_scene_and_asset_backed_colliders_block_and_detour_paths() {
         ),
         ("collider:mesh_trimesh", {
             let mut entity = row(2);
-            entity.set(&Transform3d::IDENTITY).unwrap();
+            entity.set(&Transform::IDENTITY).unwrap();
             entity
                 .set(&Collider3dSource {
                     shape: "mesh_trimesh".into(),
@@ -589,7 +589,7 @@ fn model_scene_and_asset_backed_colliders_block_and_detour_paths() {
         }),
         ("collider:mesh_bounds", {
             let mut entity = row(2);
-            entity.set(&Transform3d::IDENTITY).unwrap();
+            entity.set(&Transform::IDENTITY).unwrap();
             entity
                 .set(&Collider3dSource {
                     shape: "mesh_bounds".into(),
@@ -601,7 +601,7 @@ fn model_scene_and_asset_backed_colliders_block_and_detour_paths() {
         }),
         ("collider:convex_hull_set", {
             let mut entity = row(2);
-            entity.set(&Transform3d::IDENTITY).unwrap();
+            entity.set(&Transform::IDENTITY).unwrap();
             entity
                 .set(&Collider3dSource {
                     shape: "convex_hull_set".into(),
@@ -662,7 +662,7 @@ fn model_obstacles_respect_sensor_body_filters_and_scaled_parents() {
     // winding or dropping geometry.
     let mut parent = row(10);
     parent
-        .set(&Transform3d {
+        .set(&Transform {
             translation: Vec3::new(0.0, 0.0, 0.0),
             rotation: Quat::IDENTITY,
             scale: Vec3::new(-1.0, 1.0, 2.0),

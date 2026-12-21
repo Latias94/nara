@@ -11,7 +11,7 @@ use nara_physics3d::{
 use nara_render_frame::{
     DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 const STEP: Duration = Duration::from_millis(16);
 const ORIGIN: Vec3 = Vec3::new(9.0, -7.0, 5.0);
@@ -64,7 +64,7 @@ fn draw_collider(collider: impl Bundle) -> DebugDraw3d {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d {
+            Transform {
                 translation: ORIGIN,
                 rotation: Quat::from_rotation_z(FRAC_PI_2),
                 scale: Vec3::new(3.0, 5.0, 7.0),
@@ -110,7 +110,7 @@ fn collider_layer_rebuilds_while_paused_and_preserves_other_layers() {
         .line(Vec3::ZERO, Vec3::X, Color::WHITE);
     let entity = world
         .spawn((
-            Transform3d::from_translation(ORIGIN),
+            Transform::from_translation(ORIGIN),
             Collider3d::Cuboid {
                 half_extents: Vec3::ONE,
             },
@@ -348,7 +348,7 @@ fn tetrahedron_trimesh_draws_all_six_edges_with_six_remaining_lines() {
     let vertices = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
     let mut app = physics_app();
     app.world_mut().unwrap().spawn((
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
         Collider3d::TriMesh {
             vertices: vertices.into(),
             indices: [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]].into(),
@@ -383,7 +383,7 @@ fn large_trimesh_samples_across_the_mesh_with_a_small_line_limit() {
         .map(|i| [3 * i, 3 * i + 1, 3 * i + 2])
         .collect();
     app.world_mut().unwrap().spawn((
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
         Collider3d::TriMesh {
             vertices: vertices.into(),
             indices,
@@ -492,7 +492,7 @@ fn downsampled_heightfield_edges_stay_on_alternating_ridges_and_valleys() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             Collider3d::Heightfield {
                 rows,
                 columns,
@@ -542,7 +542,7 @@ fn huge_heightfield_budget_is_shared_and_keeps_the_outer_boundaries() {
     };
     app.world_mut()
         .unwrap()
-        .spawn((Transform3d::from_translation(ORIGIN), shape.clone()));
+        .spawn((Transform::from_translation(ORIGIN), shape.clone()));
     app.step_fixed(STEP).unwrap();
     let config = PhysicsDebugDraw3dConfig {
         heightfield_max_lines: 127,
@@ -566,12 +566,9 @@ fn huge_heightfield_budget_is_shared_and_keeps_the_outer_boundaries() {
     }
 
     let world = app.world_mut().unwrap();
+    world.spawn((Transform::from_translation(ORIGIN + Vec3::X * 100.0), shape));
     world.spawn((
-        Transform3d::from_translation(ORIGIN + Vec3::X * 100.0),
-        shape,
-    ));
-    world.spawn((
-        Transform3d::from_translation(ORIGIN + Vec3::Y * 10.0),
+        Transform::from_translation(ORIGIN + Vec3::Y * 10.0),
         Collider3d::Cuboid {
             half_extents: Vec3::ONE,
         },
@@ -618,7 +615,7 @@ fn body_activation_kinematics_and_sensors_use_distinct_colors() {
     };
     let awake = world
         .spawn((
-            Transform3d::from_translation(Vec3::X * -50.0),
+            Transform::from_translation(Vec3::X * -50.0),
             RigidBody3d::Dynamic,
             shape.clone(),
             Sleeping3d {
@@ -629,7 +626,7 @@ fn body_activation_kinematics_and_sensors_use_distinct_colors() {
         .id();
     let sleeping = world
         .spawn((
-            Transform3d::from_translation(Vec3::X * -20.0),
+            Transform::from_translation(Vec3::X * -20.0),
             RigidBody3d::Dynamic,
             shape.clone(),
             Sleeping3d::default(),
@@ -637,24 +634,24 @@ fn body_activation_kinematics_and_sensors_use_distinct_colors() {
         .id();
     let kinematic = world
         .spawn((
-            Transform3d::from_translation(Vec3::X * -10.0),
+            Transform::from_translation(Vec3::X * -10.0),
             RigidBody3d::KinematicPosition,
             shape.clone(),
         ))
         .id();
     let velocity_kinematic = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             RigidBody3d::KinematicVelocity,
             shape.clone(),
         ))
         .id();
     let fixed = world
-        .spawn((Transform3d::from_translation(Vec3::X * 10.0), shape.clone()))
+        .spawn((Transform::from_translation(Vec3::X * 10.0), shape.clone()))
         .id();
     let sensor = world
         .spawn((
-            Transform3d::from_translation(Vec3::X * 20.0),
+            Transform::from_translation(Vec3::X * 20.0),
             RigidBody3d::KinematicPosition,
             shape,
             Sensor3d,
@@ -703,7 +700,7 @@ fn joint_lines_connect_committed_rotated_anchors() {
     let world = app.world_mut().unwrap();
     let first = world
         .spawn((
-            Transform3d {
+            Transform {
                 translation: Vec3::new(2.0, 3.0, 4.0),
                 rotation: Quat::from_rotation_z(FRAC_PI_2),
                 ..Default::default()
@@ -713,7 +710,7 @@ fn joint_lines_connect_committed_rotated_anchors() {
         .id();
     let second = world
         .spawn((
-            Transform3d::from_translation(Vec3::new(8.0, 3.0, 4.0)),
+            Transform::from_translation(Vec3::new(8.0, 3.0, 4.0)),
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.25 },
         ))

@@ -1,6 +1,8 @@
 use crate::{ContactEvent3d, ImpactEvent3d};
-use nara_ecs::{Local, MessageCursor, Messages, Query, Res, ResMut};
-use nara_scene::{SpatialRoots3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
+use nara_ecs::{
+    Entity, EntityHashSet, Local, MessageCursor, Messages, Query, Res, ResMut, SystemParam,
+};
+use nara_scene::{SpatialRoots, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 use rapier3d::prelude::{
     ActiveHooks, EventHandler, ImpulseJointSet, PairFilterContext, PhysicsHooks, PhysicsWorld,
     SolverFlags,
@@ -11,18 +13,27 @@ use crate::{
     scene_vector,
 };
 
-use super::{PhysicsWorld3d, events::RapierEvents};
+use super::{
+    PhysicsWorld3d,
+    events::RapierEvents,
+    hierarchy::{SpatialAncestors, composed_pose},
+};
+
+#[derive(SystemParam)]
+pub(crate) struct RebaseInputs<'w, 's> {
+    wheels: Query<'w, 's, (Entity, &'static mut VehicleWheelState3d)>,
+    forces: Query<'w, 's, (Entity, &'static mut ExternalForceAtPoint3d)>,
+    impulses: Query<'w, 's, (Entity, &'static mut ExternalImpulseAtPoint3d)>,
+    ancestors: SpatialAncestors<'w, 's>,
+    visited: Local<'s, EntityHashSet>,
+}
 
 pub(crate) fn rebase_physics(
     event: Res<WorldOriginRebaseEvent>,
     rebased: Res<WorldOriginRebasePoses3d>,
     mut physics: ResMut<PhysicsWorld3d>,
-    mut roots: SpatialRoots3d,
-    (mut wheels, mut forces, mut impulses): (
-        Query<&mut VehicleWheelState3d>,
-        Query<&mut ExternalForceAtPoint3d>,
-        Query<&mut ExternalImpulseAtPoint3d>,
-    ),
+    mut roots: SpatialRoots,
+    mut inputs: RebaseInputs,
     mut events: Local<RapierEvents>,
     (mut contacts, mut impacts): (
         ResMut<Messages<ContactEvent3d>>,
@@ -30,8 +41,16 @@ pub(crate) fn rebase_physics(
     ),
 ) {
     let delta = -event.delta;
-    let native_delta = native_vector(delta);
-    let exact_delta = delta.to_array().map(f64::from);
+    let translate_point = |entity, point| rebased.translate_position(entity, point, delta);
+    let translate_contact = |first, second, point| {
+        let first = translate_point(first, point);
+        let second = translate_point(second, point);
+        if first == second {
+            first
+        } else {
+            first * 0.5 + second * 0.5
+        }
+    };
     let physics = &mut *physics;
     for (&entity, entry) in &mut physics.bodies {
         if roots.contains(entity) {
@@ -48,61 +67,102 @@ pub(crate) fn rebase_physics(
         let body = &mut physics.native.bodies[entry.handle];
         let authored = entry.parented_position.as_mut().map(|position| {
             let previous = position.rounded();
-            let rounding = rebased.root_translation_rounding(position.root, event.delta);
-            for ((axis, shift), rounding) in position
-                .translation
-                .iter_mut()
-                .zip(exact_delta)
-                .zip(rounding.to_array())
+            let shift = if let Some(root) = position.translation_root
+                && let Ok((Some(local), Some(parent), _)) = inputs.ancestors.get(entity)
+                && let Ok((_, committed)) = composed_pose(
+                    entity,
+                    local,
+                    Some(parent),
+                    &inputs.ancestors,
+                    &mut inputs.visited,
+                )
+                && committed.translation_root == Some(root)
             {
-                *axis += shift + f64::from(rounding);
+                // A plain TRS chain inherits the root's exact shift. Keep the cached child
+                // offset and leave pending authored edits for the next physics step.
+                delta.as_dvec3()
+                    + rebased
+                        .root_translation_rounding(root, event.delta)
+                        .as_dvec3()
+            } else {
+                // Attachment refresh can move an affine branch independently of its root.
+                translate_point(entity, previous).as_dvec3() - previous.as_dvec3()
+            };
+            for (axis, delta) in position.translation.iter_mut().zip(shift.to_array()) {
+                *axis += delta;
             }
-            let current = position.rounded();
-            (previous.as_dvec3(), current.as_dvec3())
+            (previous.as_dvec3(), position.rounded().as_dvec3())
         });
         let translate = |position| {
-            authored.map_or(position + native_delta, |(previous, current)| {
-                native_vector((scene_vector(position).as_dvec3() - previous + current).as_vec3())
-            })
+            authored.map_or_else(
+                || native_vector(translate_point(entity, scene_vector(position))),
+                |(previous, current)| {
+                    native_vector(
+                        (scene_vector(position).as_dvec3() - previous + current).as_vec3(),
+                    )
+                },
+            )
         };
         let mut pose = *body.position();
         let mut next = *body.next_position();
         pose.translation = translate(pose.translation);
         next.translation = translate(next.translation);
-        body.set_position(pose, false);
-        if body.is_kinematic() && next != pose {
-            let activation = *body.activation();
-            body.set_next_kinematic_position(next);
-            *body.activation_mut() = activation;
+        if pose != *body.position() || next != *body.next_position() {
+            body.set_position(pose, false);
+            if body.is_kinematic() && next != pose {
+                let activation = *body.activation();
+                body.set_next_kinematic_position(next);
+                *body.activation_mut() = activation;
+            }
         }
     }
     for pair in physics.active_contacts.values_mut() {
-        pair.point += delta;
+        pair.point = translate_contact(pair.a, pair.b, pair.point);
     }
     for (pair, _) in &mut physics.pending_rebase_contacts {
-        pair.point += delta;
+        pair.point = translate_contact(pair.a, pair.b, pair.point);
     }
     for contact in MessageCursor::default().read_mut(&mut contacts) {
-        contact.point += delta;
+        contact.point = translate_contact(contact.a, contact.b, contact.point);
     }
     for impact in MessageCursor::default().read_mut(&mut impacts) {
-        impact.point += delta;
+        impact.point = translate_contact(impact.a, impact.b, impact.point);
     }
-    for mut wheel in &mut wheels {
-        if let Some(contact) = &mut wheel.contact {
-            contact.point += delta;
+    for (entity, mut wheel) in &mut inputs.wheels {
+        if let Some(mut contact) = wheel.contact {
+            let point = translate_point(contact.entity, contact.point);
+            if point != translate_point(entity, contact.point)
+                || translate_point(contact.entity, nara_core::Vec3::ZERO)
+                    != translate_point(entity, nara_core::Vec3::ZERO)
+            {
+                wheel.contact = None;
+                wheel.normal_load = 0.0;
+            } else if point != contact.point {
+                contact.point = point;
+                wheel.contact = Some(contact);
+            }
         }
     }
-    for mut force in &mut forces {
-        force.point += delta;
+    for (entity, mut force) in &mut inputs.forces {
+        let point = translate_point(entity, force.point);
+        if point != force.point {
+            force.point = point;
+        }
     }
-    for mut impulse in &mut impulses {
-        impulse.point += delta;
+    for (entity, mut impulse) in &mut inputs.impulses {
+        let point = translate_point(entity, impulse.point);
+        if point != impulse.point {
+            impulse.point = point;
+        }
     }
-    for (_, collider) in physics.native.colliders.iter_mut() {
+    for (handle, collider) in physics.native.colliders.iter_mut() {
         if collider.parent().is_none() {
             let mut pose = *collider.position();
-            pose.translation += native_delta;
+            let Some(&entity) = physics.collider_entities.get(&handle) else {
+                continue;
+            };
+            pose.translation =
+                native_vector(translate_point(entity, scene_vector(pose.translation)));
             collider.set_position(pose);
         }
     }

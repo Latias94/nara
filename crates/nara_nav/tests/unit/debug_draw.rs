@@ -1,5 +1,5 @@
 use nara_core::{Affine3A, Quat};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use super::*;
 
@@ -7,7 +7,7 @@ use super::*;
 fn navigation_lines_show_centered_cylinder_and_link_anchors() {
     let mut world = World::new();
     world.spawn((
-        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::X)),
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::X)),
         NavObstacle3d::default(),
     ));
     let mut draw = DebugDraw3d::default();
@@ -29,7 +29,7 @@ fn navigation_lines_show_centered_cylinder_and_link_anchors() {
 
 #[test]
 fn navigation_extracts_the_rotated_scaled_box_shape() {
-    let transform = Transform3d {
+    let transform = Transform {
         translation: Vec3::new(3.0, 4.0, 5.0),
         rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
         scale: Vec3::new(2.0, 1.0, 3.0),
@@ -41,7 +41,7 @@ fn navigation_extracts_the_rotated_scaled_box_shape() {
         ..Default::default()
     };
     let mut world = World::new();
-    world.spawn((GlobalTransform3d::from_transform(transform), obstacle));
+    world.spawn((GlobalTransform::from_transform(transform), obstacle));
 
     let mut draw = DebugDraw3d::default();
     navigation(&mut draw, &world);

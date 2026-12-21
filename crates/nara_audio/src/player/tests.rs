@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use kira::{Frame, sound::static_sound::StaticSoundData};
 use nara_asset::allocate_anonymous_handle;
-use nara_core::Vec3;
+use nara_core::{Quat, Vec3};
 use nara_ecs::bevy_ecs::system::RunSystemOnce;
 
 use crate::{AudioSendId, ReverbSendConfig};
@@ -131,7 +131,7 @@ fn only_gameplay_doppler_history_changes_the_fixed_digest() {
     app.add_plugin(crate::AudioPlugin::mock()).unwrap();
     let world = app.world_mut().unwrap();
     let e = world
-        .spawn((AudioListener3d, GlobalTransform3d::IDENTITY))
+        .spawn((AudioListener3d, GlobalTransform::IDENTITY))
         .id();
     let digest = |app: &nara_app::App| {
         let mut bytes = nara_app::FixedBytes::new(&|_| Some(1));
@@ -149,6 +149,93 @@ fn only_gameplay_doppler_history_changes_the_fixed_digest() {
     }
     app.restore_fixed_timeline(&checkpoint).unwrap();
     assert_eq!(initial, digest(&app));
+}
+
+#[test]
+fn root_2d_audio_uses_exact_source_and_listener_poses_without_propagation() {
+    for override_listener in [false, true] {
+        let mut world = World::new();
+        setup_audio(&mut world, AudioMixer::mock().unwrap());
+        let clip = allocate_anonymous_handle().unwrap();
+        world
+            .resource_mut::<Assets<AudioClip>>()
+            .insert(clip, impulse());
+        let audible_pose = Transform::from_xy(10.0, 0.0);
+        let exact = SpatialAffineOverride(audible_pose.affine().as_daffine3());
+        let listener = world.spawn(AudioListener2d).id();
+        let source = world
+            .spawn((
+                AudioPlayer::new(clip).with_looping(true),
+                SpatialAudio2d::new(1.0, 5.0),
+            ))
+            .id();
+        let (with_override, local_only) = if override_listener {
+            (listener, source)
+        } else {
+            (source, listener)
+        };
+        world.entity_mut(with_override).insert(exact);
+        world.entity_mut(local_only).insert(audible_pose);
+        world.run_system_once(update_audio_players).unwrap();
+        let voice = world.get::<AudioPlayback>(source).unwrap().live().unwrap();
+        let settings = voice.lock().unwrap().settings;
+        assert_eq!(settings.gain, 1.0);
+        assert_eq!(settings.pan, 0.0);
+    }
+}
+
+#[test]
+fn fixed_audio_pose_bytes_canonicalize_quaternion_sign_and_restore_raw_rotation() {
+    let mut app = nara_app::App::new();
+    app.add_plugin(crate::AudioPlugin::mock()).unwrap();
+    let listener = app.world_mut().unwrap().spawn(AudioListener2d).id();
+    let encode = |app: &nara_app::App| {
+        let mut bytes = nara_app::FixedBytes::new(&|_| Some(1));
+        app.encode_fixed_checkpoints(&[listener], &mut bytes);
+        bytes.try_finish()
+    };
+    for rotation in [
+        -Quat::IDENTITY,
+        Quat::from_xyzw(-1.0, 0.0, -0.0, 0.0),
+        Quat::from_xyzw(0.0, -1.0, -0.0, -0.0),
+        Quat::from_xyzw(-0.0, 0.0, -1.0, 0.0),
+        Quat::from_xyzw(-0.0, -0.0, -0.0, -0.0),
+    ] {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(listener)
+            .insert(Transform::from_rotation(rotation));
+        let saved = app.capture_fixed_timeline().unwrap();
+        let previous = encode(&app).unwrap();
+        app.world_mut()
+            .unwrap()
+            .entity_mut(listener)
+            .insert(Transform::from_rotation(-rotation));
+        assert_eq!(encode(&app).unwrap(), previous);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(listener)
+            .insert(Transform::from_rotation(Quat::from_rotation_y(0.7)));
+        app.restore_fixed_timeline(&saved).unwrap();
+        let restored = app.world().get::<Transform>(listener).unwrap().rotation;
+        assert_eq!(
+            restored.to_array().map(f32::to_bits),
+            rotation.to_array().map(f32::to_bits)
+        );
+    }
+    app.world_mut()
+        .unwrap()
+        .entity_mut(listener)
+        .insert(Transform::from_rotation(Quat::from_xyzw(
+            0.0,
+            0.0,
+            f32::NAN,
+            1.0,
+        )));
+    assert!(matches!(
+        encode(&app),
+        Err(nara_app::FixedDigestError::NonFinite)
+    ));
 }
 
 #[test]
@@ -319,11 +406,11 @@ fn repeated_origin_changes_preserve_pitch_attenuation_and_reverb_on_both_clocks(
     use nara_app::{App, FixedTime};
     use nara_scene::{
         FloatingOrigin3d, WorldOriginOffset3d,
-        spatial::{Spatial3dPlugin, Transform3d},
+        spatial::{SpatialPlugin, Transform},
     };
 
     let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, crate::AudioPlugin::mock()))
+    app.add_plugins((SpatialPlugin, crate::AudioPlugin::mock()))
         .unwrap();
     let world = app.world_mut().unwrap();
     world.insert_resource(room_mixer());
@@ -334,10 +421,10 @@ fn repeated_origin_changes_preserve_pitch_attenuation_and_reverb_on_both_clocks(
     let anchor = world.spawn(FloatingOrigin3d).id();
     world.spawn((
         AudioListener3d,
-        Transform3d::from_xyz(50_000.0, 0.0, 0.0),
+        Transform::from_xyz(50_000.0, 0.0, 0.0),
         AudioVelocity3d(Vec3::ZERO),
     ));
-    world.spawn((room_zone(), Transform3d::from_xyz(50_003.0, 0.0, 0.0)));
+    world.spawn((room_zone(), Transform::from_xyz(50_003.0, 0.0, 0.0)));
     let players = [AudioClockMode::Gameplay, AudioClockMode::Realtime].map(|clock| {
         world
             .spawn((
@@ -349,7 +436,7 @@ fn repeated_origin_changes_preserve_pitch_attenuation_and_reverb_on_both_clocks(
                     doppler_factor: 1.0,
                     ..Default::default()
                 },
-                Transform3d::from_xyz(50_004.0, 0.0, 0.0),
+                Transform::from_xyz(50_004.0, 0.0, 0.0),
             ))
             .id()
     });
@@ -374,7 +461,7 @@ fn repeated_origin_changes_preserve_pitch_attenuation_and_reverb_on_both_clocks(
     for delta in [10_000.0, 15_000.0, 25_000.0] {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(anchor)
+            .get_mut::<Transform>(anchor)
             .unwrap()
             .translation
             .x = delta;
@@ -397,7 +484,7 @@ fn repeated_origin_changes_preserve_pitch_attenuation_and_reverb_on_both_clocks(
     for player in players {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(player)
+            .get_mut::<Transform>(player)
             .unwrap()
             .translation
             .x -= 0.5;
@@ -430,15 +517,15 @@ fn one_millisecond_impulse_enters_the_zone_return_at_full_wet_gain() {
             .insert(clip, impulse());
         let emitter = world.spawn(AudioPlayer::new(clip)).id();
         if use_zone {
-            world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+            world.spawn((AudioListener3d, GlobalTransform::IDENTITY));
             world.spawn((
                 room_zone(),
-                GlobalTransform3d::IDENTITY,
+                GlobalTransform::IDENTITY,
                 InheritedVisibility::VISIBLE,
             ));
             world
                 .entity_mut(emitter)
-                .insert((SpatialAudio3d::default(), GlobalTransform3d::IDENTITY));
+                .insert((SpatialAudio3d::default(), GlobalTransform::IDENTITY));
         }
         world.run_system_once(update_audio_players).unwrap();
         let mut mixer = world.resource_mut::<AudioMixer>();
@@ -472,7 +559,7 @@ fn idle_and_finished_players_skip_zone_scans_and_send_updates() {
     };
     let mut playback = AudioPlayback::default();
     let zone = room_zone();
-    let pose = GlobalTransform3d::IDENTITY;
+    let pose = GlobalTransform::IDENTITY;
     let listener = ListenerPose3d::from_global(&pose, None).unwrap();
     let tick = || budget::Tick {
         delta: Duration::ZERO,

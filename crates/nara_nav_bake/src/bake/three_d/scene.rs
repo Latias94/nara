@@ -14,7 +14,7 @@ use nara_scene::{
         Collider3dSource, MeshCollider3d, MeshColliderMode, ModelScene3dSource, RigidBody3d,
         Sensor3d,
     },
-    spatial::Transform3d,
+    spatial::Transform,
 };
 
 use super::{NavBake3dGeometry, NavBakeError};
@@ -74,7 +74,7 @@ impl WorldFrame {
         orientation: Quat::IDENTITY,
     };
 
-    fn compose(self, local: Transform3d) -> Option<Self> {
+    fn compose(self, local: Transform) -> Option<Self> {
         if !local.rotation.is_finite() {
             return None;
         }
@@ -454,7 +454,7 @@ fn model_frames(
             next = nodes[index].parent.map(|index| index as usize);
         }
         for index in chain.drain(..).rev() {
-            let local = Transform3d::try_from_affine(nodes[index].local_transform)
+            let local = Transform::try_from_affine(nodes[index].local_transform)
                 .ok_or(NavBakeError::InvalidSceneTransform(entity))?;
             parent = parent
                 .compose(local)
@@ -489,7 +489,7 @@ fn world_transforms(
             if row.prefab.is_some() {
                 return Err(NavBakeError::UnexpandedPrefab(row.id));
             }
-            if let Some(local) = typed::<Transform3d>(row)? {
+            if let Some(local) = typed::<Transform>(row)? {
                 frame = frame
                     .compose(local)
                     .ok_or(NavBakeError::InvalidSceneTransform(row.id))?;

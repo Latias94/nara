@@ -27,7 +27,7 @@ fn heightfield_geometry_keeps_the_source_diagonal_and_upward_winding() {
     .unwrap();
     let mut geometry = NavBake3dGeometry::default();
     geometry
-        .extend_heightfield(&field, Transform3d::IDENTITY)
+        .extend_heightfield(&field, Transform::IDENTITY)
         .unwrap();
     assert_eq!(geometry.indices, [UVec3::new(0, 2, 1), UVec3::new(1, 2, 3)]);
     let local = geometry.vertices.clone();
@@ -40,7 +40,7 @@ fn heightfield_geometry_keeps_the_source_diagonal_and_upward_winding() {
             Vec3A::new(2.0, 18.0, 1.0)
         ]
     );
-    let reflected = Transform3d::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::new(-1.0, 1.0, 1.0));
+    let reflected = Transform::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::new(-1.0, 1.0, 1.0));
     geometry.extend_heightfield(&field, reflected).unwrap();
     assert_eq!(
         geometry.indices[2..],
@@ -401,7 +401,7 @@ fn static_compound_bake_composes_body_collider_and_part_poses() {
     let solid = world
         .spawn((
             compound.clone(),
-            Transform3d::from_translation(Vec3::new(3.0, 0.0, 4.0)),
+            Transform::from_translation(Vec3::new(3.0, 0.0, 4.0)),
             ColliderOffset3d(PhysicsPose3d::new(Vec3::Y, turn)),
         ))
         .id();

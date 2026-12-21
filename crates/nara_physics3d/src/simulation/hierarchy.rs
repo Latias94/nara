@@ -7,12 +7,19 @@ use nara_ecs::{
         system::{QueryParamBuilder, SystemParamBuilder},
     },
 };
-use nara_scene::spatial::{ChildOf, Transform3d};
+use nara_scene::spatial::{ChildOf, SpatialAffineOverride, Transform};
 
 use crate::{PhysicsError3d, normalize_rotation};
 
-pub(crate) type SpatialAncestors<'w, 's> =
-    Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>)>;
+pub(crate) type SpatialAncestors<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static Transform>,
+        Option<&'static ChildOf>,
+        Option<&'static SpatialAffineOverride>,
+    ),
+>;
 
 pub(crate) fn spatial_ancestors()
 -> impl SystemParamBuilder<SpatialAncestors<'static, 'static>> + Send + Sync {
@@ -32,7 +39,7 @@ pub(crate) fn spatial_ancestors()
 
 #[derive(Clone, Copy)]
 pub(crate) struct HierarchyPosition {
-    pub(super) root: Entity,
+    pub(super) translation_root: Option<Entity>,
     pub(super) translation: [f64; 3],
 }
 
@@ -44,7 +51,7 @@ impl HierarchyPosition {
 
 pub(crate) fn composed_pose(
     entity: Entity,
-    local: &Transform3d,
+    local: &Transform,
     parent: Option<&ChildOf>,
     ancestors: &SpatialAncestors,
     visited: &mut EntityHashSet,
@@ -53,7 +60,10 @@ pub(crate) fn composed_pose(
         return Err(PhysicsError3d::InvalidPose);
     }
     let mut rotation = normalize_rotation(local.rotation);
-    let mut translation = local.translation.as_dvec3();
+    let exact = ancestors.get(entity).ok().and_then(|(_, _, exact)| exact);
+    let mut translation =
+        exact.map_or_else(|| local.translation.as_dvec3(), |exact| exact.0.translation);
+    let mut has_override = exact.is_some();
     let mut root = entity;
     visited.clear();
     visited.insert(entity);
@@ -62,7 +72,7 @@ pub(crate) fn composed_pose(
         if !visited.insert(entity) {
             return Err(PhysicsError3d::InvalidPose);
         }
-        let (transform, parent) = ancestors
+        let (transform, parent, exact) = ancestors
             .get(entity)
             .map_err(|_| PhysicsError3d::InvalidPose)?;
         if let Some(transform) = transform {
@@ -70,16 +80,27 @@ pub(crate) fn composed_pose(
                 return Err(PhysicsError3d::InvalidPose);
             }
             rotation = transform.orientation() * rotation;
-            translation = transform.affine().matrix3.as_dmat3() * translation
-                + transform.translation.as_dvec3();
+            has_override |= exact.is_some();
+            translation = exact.map_or_else(
+                || {
+                    transform
+                        .affine()
+                        .as_daffine3()
+                        .transform_point3(translation)
+                },
+                |exact| exact.0.transform_point3(translation),
+            );
             root = entity;
         }
         ancestor = parent.map(ChildOf::parent);
     }
+    if !translation.is_finite() {
+        return Err(PhysicsError3d::InvalidPose);
+    }
     Ok((
         rotation,
         HierarchyPosition {
-            root,
+            translation_root: (!has_override).then_some(root),
             translation: translation.to_array(),
         },
     ))

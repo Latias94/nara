@@ -3,7 +3,7 @@ use std::sync::Arc;
 use glam::DVec3;
 use nara_core::Vec3;
 use nara_ecs::{Component, SystemSet};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use crate::repath::{RepathPolicy, Retreat};
 use crate::tiled::query::{CorridorCursor, SearchWatch};
@@ -26,7 +26,7 @@ pub struct Nav3dUpdateSet;
 /// Set `shape` for both standalone and tiled navigation. For a former base-anchored
 /// cylinder, use [`Self::cylinder`] and move its transform up by half the height.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct NavObstacle3d {
     /// Enables carving. A tiled baker receives the shape and its world transform.
     pub carve: bool,
@@ -65,14 +65,14 @@ impl NavObstacle3d {
 /// A manual waypoint cursor or an autonomous fixed-step agent.
 ///
 /// [`Self::set_destination`] requests planning. The plugin reads the world-space origin of
-/// the entity's `Transform3d` as the agent's feet. In [`MotionMode::Velocity`], a controller
+/// the entity's `Transform` as the agent's feet. In [`MotionMode::Velocity`], a controller
 /// can consume the solved [`Self::velocity`] and apply it to the pose itself.
 /// Surface steps follow shared portals and use the mesh height. A committed off-mesh crossing
 /// interpolates between the anchors, then resumes surface steering. XZ crowd avoidance uses
 /// overlapping height spans and yields to the walkable surface boundary.
 #[derive(Clone, Debug, Component)]
 #[cfg_attr(feature = "rollback", derive(PartialEq))]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct NavAgent3d {
     /// Travel speed in scene units per second. Nonpositive or nonfinite values stop steering.
     pub speed: f32,
@@ -757,7 +757,7 @@ mod tests {
     fn obstacle_spawns_with_a_default_transform() {
         let mut world = nara_ecs::World::new();
         let obstacle = world.spawn(NavObstacle3d::default());
-        assert_eq!(obstacle.get::<Transform3d>(), Some(&Transform3d::default()));
+        assert_eq!(obstacle.get::<Transform>(), Some(&Transform::default()));
     }
 
     #[test]

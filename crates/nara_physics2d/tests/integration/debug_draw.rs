@@ -11,7 +11,7 @@ use nara_physics2d::{
 use nara_render_frame::{
     DebugDraw2d, DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 const STEP: Duration = Duration::from_millis(16);
 const ORIGIN: Vec2 = Vec2::new(9.0, -7.0);
@@ -64,11 +64,10 @@ fn draw_collider(collider: impl Bundle) -> DebugDraw2d {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d {
-                translation: ORIGIN,
-                rotation: FRAC_PI_2,
-                scale: Vec2::new(3.0, 5.0),
-                ..Default::default()
+            Transform {
+                translation: ORIGIN.extend(0.0),
+                rotation: nara_core::Quat::from_rotation_z(FRAC_PI_2),
+                scale: Vec2::new(3.0, 5.0).extend(1.0),
             },
             collider,
         ))
@@ -110,7 +109,7 @@ fn collider_layer_rebuilds_while_paused_and_clears_on_toggle() {
         .resource_mut::<DebugDraw2d>()
         .line(Vec2::ZERO, Vec2::X, Color::WHITE);
     world.spawn((
-        Transform2d::from_xy(3.0, 4.0),
+        Transform::from_xy(3.0, 4.0),
         Collider2d::Box {
             half_extents: Vec2::ONE,
         },
@@ -333,7 +332,7 @@ fn sensors_and_body_activation_use_distinct_configured_colors() {
     };
     let awake = world
         .spawn((
-            Transform2d::from_xy(-50.0, 0.0),
+            Transform::from_xy(-50.0, 0.0),
             RigidBody2d::Dynamic,
             shape.clone(),
             Velocity2d {
@@ -344,24 +343,24 @@ fn sensors_and_body_activation_use_distinct_configured_colors() {
         .id();
     let sleeping = world
         .spawn((
-            Transform2d::from_xy(-10.0, 0.0),
+            Transform::from_xy(-10.0, 0.0),
             RigidBody2d::Dynamic,
             shape.clone(),
         ))
         .id();
     let kinematic = world
         .spawn((
-            Transform2d::from_xy(0.0, 0.0),
+            Transform::from_xy(0.0, 0.0),
             RigidBody2d::KinematicPosition,
             shape.clone(),
         ))
         .id();
     let fixed = world
-        .spawn((Transform2d::from_xy(10.0, 0.0), shape.clone()))
+        .spawn((Transform::from_xy(10.0, 0.0), shape.clone()))
         .id();
     let sensor = world
         .spawn((
-            Transform2d::from_xy(20.0, 0.0),
+            Transform::from_xy(20.0, 0.0),
             RigidBody2d::KinematicPosition,
             shape,
             Sensor2d,
@@ -407,9 +406,9 @@ fn joints_use_rotated_local_anchors_and_respect_remaining_queue_capacity() {
     let world = app.world_mut().unwrap();
     let first = world
         .spawn((
-            Transform2d {
-                translation: Vec2::new(2.0, 3.0),
-                rotation: FRAC_PI_2,
+            Transform {
+                translation: Vec2::new(2.0, 3.0).extend(0.0),
+                rotation: nara_core::Quat::from_rotation_z(FRAC_PI_2),
                 ..Default::default()
             },
             RigidBody2d::Static,
@@ -417,7 +416,7 @@ fn joints_use_rotated_local_anchors_and_respect_remaining_queue_capacity() {
         .id();
     let second = world
         .spawn((
-            Transform2d::from_xy(8.0, 3.0),
+            Transform::from_xy(8.0, 3.0),
             RigidBody2d::Dynamic,
             Collider2d::Circle { radius: 0.25 },
         ))

@@ -66,7 +66,7 @@ fn parked_body_reuses_both_handles_and_resets_history_across_rollback() {
                 .restore_checkpoint(&checkpoint);
         }
         app.world_mut().unwrap().entity_mut(entity).insert((
-            Transform2d::from_translation(destination),
+            Transform::from_translation((destination).extend(0.0)),
             Velocity2d::default(),
             ExternalForce2d::default(),
         ));
@@ -85,8 +85,8 @@ fn parked_body_reuses_both_handles_and_resets_history_across_rollback() {
             assert!(!physics.native.colliders[co].is_enabled());
             assert_eq!(physics.written_back_last_tick, 0);
             assert_eq!(
-                world.get::<Transform2d>(entity).unwrap().translation,
-                destination
+                world.get::<Transform>(entity).unwrap().translation,
+                destination.extend(0.0)
             );
             assert!(physics.colliders().next().is_none());
             assert!(
@@ -145,7 +145,7 @@ fn repeated_parking_reuses_the_same_slots_and_applies_new_velocity_on_resume() {
         assert!(world.resource::<PhysicsWorld2d>().native.bodies[slots.0].is_sleeping());
         world
             .entity_mut(entity)
-            .insert((Transform2d::from_xy(x, 0.0), Velocity2d::linear(Vec2::X)));
+            .insert((Transform::from_xy(x, 0.0), Velocity2d::linear(Vec2::X)));
         world.entity_mut(entity).remove::<Disabled>();
         app.step_fixed(STEP).unwrap();
         let physics = app.world().resource::<PhysicsWorld2d>();
@@ -173,7 +173,7 @@ fn parking_closes_contacts_sensors_and_areas_once() {
         ))
         .id();
     let floor = world
-        .spawn((Collider2d::circle(1.0), Transform2d::from_xy(0.0, -1.4)))
+        .spawn((Collider2d::circle(1.0), Transform::from_xy(0.0, -1.4)))
         .id();
     let body = world
         .spawn((
@@ -241,7 +241,7 @@ fn removing_pooled_components_or_despawning_retires_every_slot() {
             .spawn((
                 PhysicsDisablePolicy2d::Sleep,
                 RigidBody2d::Dynamic,
-                Transform2d::from_xy(x, 0.0),
+                Transform::from_xy(x, 0.0),
                 Collider2d::circle(0.25),
             ))
             .id()

@@ -5,7 +5,7 @@ use nara_core::Vec3;
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res, World};
 use nara_input::{FixedActionState, InputPlugin};
 use nara_physics3d::prelude::*;
-use nara_scene_data::spatial::Transform3d;
+use nara_scene_data::spatial::Transform;
 
 use super::*;
 
@@ -53,13 +53,13 @@ fn runner(reverse: bool) -> (RollbackWorldRunner, BTreeMap<u8, Entity>) {
         .collect();
     let entity = |id| entities[&id];
     world.entity_mut(entity(1)).insert((
-        Transform3d::from_xyz(0.0, -0.25, 0.0),
+        Transform::from_xyz(0.0, -0.25, 0.0),
         cuboid(12.0, 0.25, 12.0),
     ));
     for (id, y, seat) in [(2, 0.49, LOCAL), (3, 1.49, REMOTE)] {
         world.entity_mut(entity(id)).insert((
             Player(seat),
-            Transform3d::from_xyz(0.0, y, 0.0),
+            Transform::from_xyz(0.0, y, 0.0),
             cuboid(0.5, 0.5, 0.5),
             RigidBody3d::Dynamic,
             Velocity3d::default(),
@@ -70,7 +70,7 @@ fn runner(reverse: bool) -> (RollbackWorldRunner, BTreeMap<u8, Entity>) {
     }
     for (id, gravity) in [(4, -4.0), (5, 8.0)] {
         world.entity_mut(entity(id)).insert((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             cuboid(16.0, 16.0, 16.0),
             Sensor3d,
             PhysicsArea3d {
@@ -82,7 +82,7 @@ fn runner(reverse: bool) -> (RollbackWorldRunner, BTreeMap<u8, Entity>) {
         ));
     }
     world.entity_mut(entity(6)).insert((
-        Transform3d::from_xyz(4.0, 5.0, 0.0),
+        Transform::from_xyz(4.0, 5.0, 0.0),
         cuboid(0.3, 0.3, 0.3),
         RigidBody3d::Dynamic,
         Velocity3d::default(),
@@ -92,7 +92,7 @@ fn runner(reverse: bool) -> (RollbackWorldRunner, BTreeMap<u8, Entity>) {
     stack_joint.contacts_enabled = true;
     world.entity_mut(entity(7)).insert(stack_joint);
     world.entity_mut(entity(8)).insert((
-        Transform3d::from_xyz(0.0, 0.5, -1.5),
+        Transform::from_xyz(0.0, 0.5, -1.5),
         cuboid(0.3, 0.3, 0.3),
         RigidBody3d::Dynamic,
         Velocity3d::default(),
@@ -102,7 +102,7 @@ fn runner(reverse: bool) -> (RollbackWorldRunner, BTreeMap<u8, Entity>) {
             .with_anchors(Vec3::NEG_Z * 0.75, Vec3::Z * 0.75),
     );
     world.entity_mut(entity(10)).insert((
-        Transform3d::from_xyz(-4.0, 2.0, 0.0),
+        Transform::from_xyz(-4.0, 2.0, 0.0),
         cuboid(0.3, 0.3, 0.3),
         CharacterMotor3d::default().with_gravity_scale(1.0),
     ));
@@ -206,7 +206,7 @@ fn checkpoint_preserves_sleep_and_an_impulse_wakes_the_replayed_3d_body() {
     let actor = world
         .spawn((
             identity(1),
-            Transform3d::from_xyz(0.0, 1.0, 0.0),
+            Transform::from_xyz(0.0, 1.0, 0.0),
             RigidBody3d::Dynamic,
             cuboid(0.5, 0.5, 0.5),
             Sleeping3d {
@@ -286,7 +286,7 @@ fn equidistant_rays_and_sweeps_use_the_same_identity_in_both_3d_spawn_orders() {
             let actor = world
                 .spawn((
                     identity(id),
-                    Transform3d::from_xyz(2.0, 0.0, 0.0),
+                    Transform::from_xyz(2.0, 0.0, 0.0),
                     cuboid(0.5, 0.5, 0.5),
                 ))
                 .id();

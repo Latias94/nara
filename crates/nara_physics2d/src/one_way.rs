@@ -158,6 +158,28 @@ impl Clone for OneWayState {
 }
 
 impl OneWayState {
+    pub(super) fn translate_origin(
+        &mut self,
+        colliders: &rapier2d::prelude::ColliderSet,
+        poses: &nara_scene::WorldOriginRebasePoses3d,
+        delta: nara_core::Vec3,
+    ) {
+        let solver = self
+            .solver
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (&(first, second), (platform, body)) in &mut solver.swept_explicit {
+            for (key, sweep) in [(first, platform), (second, body)] {
+                if let Some(collider) = colliders.get(handle(key)) {
+                    let shift = poses
+                        .translate_position(owner(collider), nara_core::Vec3::ZERO, delta)
+                        .truncate();
+                    sweep.translate_origin(native_vector(shift));
+                }
+            }
+        }
+    }
+
     pub(super) fn has_surfaces(&self) -> bool {
         !self.surfaces.is_empty()
     }

@@ -150,6 +150,10 @@ pub(super) struct ColliderSweep {
 }
 
 impl ColliderSweep {
+    pub(super) fn translate_origin(&mut self, delta: Vector) {
+        self.start.translation += delta;
+    }
+
     fn from_collider(collider: &Collider, bodies: &RigidBodySet) -> (Self, Pose) {
         let start = *collider.position();
         let (end, local_com) = collider

@@ -7,7 +7,7 @@ use nara_physics3d::{
     ColliderOffset3d, JumpTimers, Physics3dPlugin, PhysicsPose3d, PhysicsQueryFilter3d,
     PhysicsWorld3d, RigidBody3d, Velocity3d,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 const BALL: Collider3d = Collider3d::Sphere { radius: 0.5 };
@@ -34,13 +34,13 @@ fn movement_reports_support_wall_and_ceiling_geometry() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let ground = world
-        .spawn((cuboid(5.0, 0.5, 5.0), Transform3d::from_xyz(0.0, -0.5, 0.0)))
+        .spawn((cuboid(5.0, 0.5, 5.0), Transform::from_xyz(0.0, -0.5, 0.0)))
         .id();
     let wall = world
-        .spawn((cuboid(0.5, 2.0, 5.0), Transform3d::from_xyz(2.5, 2.0, 0.0)))
+        .spawn((cuboid(0.5, 2.0, 5.0), Transform::from_xyz(2.5, 2.0, 0.0)))
         .id();
     let ceiling = world
-        .spawn((cuboid(5.0, 0.5, 5.0), Transform3d::from_xyz(0.0, 3.5, 0.0)))
+        .spawn((cuboid(5.0, 0.5, 5.0), Transform::from_xyz(0.0, 3.5, 0.0)))
         .id();
     app.step_fixed(STEP).unwrap();
     let physics = app.world().resource::<PhysicsWorld3d>();
@@ -97,7 +97,7 @@ fn an_idle_character_reports_angle_on_a_rotated_slope() {
     let ramp = app
         .world_mut()
         .unwrap()
-        .spawn((cuboid(5.0, 0.5, 5.0), Transform3d::from_rotation(rotation)))
+        .spawn((cuboid(5.0, 0.5, 5.0), Transform::from_rotation(rotation)))
         .id();
     app.step_fixed(STEP).unwrap();
     let controller = CharacterController3d::new(&BALL, CharacterConfig3d::default()).unwrap();
@@ -127,7 +127,7 @@ fn idle_characters_follow_kinematic_and_dynamic_platforms() {
             .spawn((
                 kind,
                 cuboid(4.0, 0.5, 4.0),
-                Transform3d::from_xyz(0.0, -0.5, 0.0),
+                Transform::from_xyz(0.0, -0.5, 0.0),
                 Velocity3d {
                     linear: Vec3::new(1.0, -0.75, 0.0),
                     angular: Vec3::ZERO,
@@ -138,7 +138,7 @@ fn idle_characters_follow_kinematic_and_dynamic_platforms() {
         if kind == RigidBody3d::KinematicPosition {
             app.world_mut()
                 .unwrap()
-                .get_mut::<Transform3d>(platform)
+                .get_mut::<Transform>(platform)
                 .unwrap()
                 .translation += Vec3::new(1.0, -0.75, 0.0) * STEP.as_secs_f32();
         }
@@ -178,7 +178,7 @@ fn dynamic_boxes_only_receive_impulses_from_opted_in_mutating_sweeps() {
             .spawn((
                 RigidBody3d::Dynamic,
                 cuboid(0.5, 0.5, 0.5),
-                Transform3d::from_xyz(1.5, 0.0, 0.0),
+                Transform::from_xyz(1.5, 0.0, 0.0),
                 Velocity3d::default(),
             ))
             .id();
@@ -225,17 +225,14 @@ fn ecs_motor_moves_and_publishes_ground_support() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let floor = world
-        .spawn((
-            cuboid(10.0, 0.5, 10.0),
-            Transform3d::from_xyz(0.0, -0.5, 0.0),
-        ))
+        .spawn((cuboid(10.0, 0.5, 10.0), Transform::from_xyz(0.0, -0.5, 0.0)))
         .id();
     let actor = world
         .spawn((
             CharacterController3d::new(&BALL, CharacterConfig3d::default()).unwrap(),
             CharacterMotor3d::default(),
             BALL,
-            Transform3d::from_xyz(0.0, 0.52, 0.0),
+            Transform::from_xyz(0.0, 0.52, 0.0),
         ))
         .id();
     app.step_fixed(STEP).unwrap();
@@ -278,14 +275,14 @@ fn motor_derives_its_shape_and_lands_with_gravity_and_a_collider_offset() {
         .set_gravity(Vec3::NEG_Y * 9.81)
         .unwrap();
     let floor = world
-        .spawn((cuboid(4.0, 0.5, 4.0), Transform3d::from_xyz(0.0, -0.5, 0.0)))
+        .spawn((cuboid(4.0, 0.5, 4.0), Transform::from_xyz(0.0, -0.5, 0.0)))
         .id();
     let actor = world
         .spawn((
             BALL,
             ColliderOffset3d(PhysicsPose3d::new(Vec3::Y * 0.25, Quat::IDENTITY)),
             CharacterMotor3d::default().with_gravity_scale(1.0),
-            Transform3d::from_xyz(0.0, 2.0, 0.0),
+            Transform::from_xyz(0.0, 2.0, 0.0),
             JumpTimers::new(STEP, STEP),
         ))
         .id();
@@ -326,13 +323,13 @@ fn grounded_jump_impulse_composes_with_motor_gravity() {
         .set_gravity(Vec3::NEG_Y * 9.81)
         .unwrap();
     let floor = world
-        .spawn((cuboid(4.0, 0.5, 4.0), Transform3d::from_xyz(0.0, -0.5, 0.0)))
+        .spawn((cuboid(4.0, 0.5, 4.0), Transform::from_xyz(0.0, -0.5, 0.0)))
         .id();
     let actor = world
         .spawn((
             BALL,
             CharacterMotor3d::default().with_gravity_scale(1.0),
-            Transform3d::from_xyz(0.0, 0.52, 0.0),
+            Transform::from_xyz(0.0, 0.52, 0.0),
         ))
         .id();
     for _ in 0..10 {
@@ -383,14 +380,14 @@ fn motor_keeps_tangential_gravity_along_floors_and_ceilings() {
         let surface = world
             .spawn((
                 cuboid(4.0, 0.5, 4.0),
-                Transform3d::from_xyz(0.0, 0.5 * direction, 0.0),
+                Transform::from_xyz(0.0, 0.5 * direction, 0.0),
             ))
             .id();
         let actor = world
             .spawn((
                 BALL,
                 CharacterMotor3d::default().with_gravity_scale(1.0),
-                Transform3d::from_xyz(0.0, -0.6 * direction, 0.0),
+                Transform::from_xyz(0.0, -0.6 * direction, 0.0),
             ))
             .id();
         for _ in 0..40 {
@@ -408,7 +405,7 @@ fn motor_keeps_tangential_gravity_along_floors_and_ceilings() {
         } else {
             assert!(movement.hit_ceiling);
         }
-        let position = world.get::<Transform3d>(actor).unwrap().translation;
+        let position = world.get::<Transform>(actor).unwrap().translation;
         assert!(
             position.x > 0.5,
             "tangential gravity stopped at {position:?}"
@@ -444,7 +441,7 @@ fn grounded_capsule_walks_smoothly_across_flat_trimesh_with_gravity() {
             .into(),
             indices: [[0, 2, 1], [0, 3, 2]].into(),
         },
-        Transform3d::from_xyz(0.0, -y, 0.0),
+        Transform::from_xyz(0.0, -y, 0.0),
     ));
     app.step_fixed(STEP).unwrap();
     let capsule = Collider3d::CapsuleY {

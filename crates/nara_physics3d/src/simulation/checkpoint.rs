@@ -247,7 +247,7 @@ impl PhysicsWorld3d {
                 out.flag(entry.pose.snap);
                 out.u64(entry.pose.tick);
                 out.option(entry.parented_position.as_ref(), |o, p| {
-                    o.entity(p.root);
+                    o.option(p.translation_root, |o, root| o.entity(root));
                     for x in p.translation {
                         o.f64(x);
                     }

@@ -2,7 +2,7 @@ use nara_app::{App, FixedTime};
 use nara_asset::AssetPlugin;
 use nara_core::Vec3;
 use nara_nav::prelude::*;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use std::{sync::Arc, time::Instant};
 
 #[derive(nara_ecs::Component)]
@@ -49,7 +49,7 @@ fn run(n: usize) -> (Vec<(u128, NavStepMetrics3d)>, u64) {
             world
                 .spawn((
                     CitizenId(i as u32),
-                    Transform3d::from_translation(start),
+                    Transform::from_translation(start),
                     NavAgent3d::autonomous(point(130., z)),
                 ))
                 .id(),
@@ -104,7 +104,7 @@ fn run(n: usize) -> (Vec<(u128, NavStepMetrics3d)>, u64) {
     let mut hash = 0u64;
     for e in agents {
         let id = app.world().get::<CitizenId>(e).unwrap().0;
-        let t = app.world().get::<Transform3d>(e).unwrap();
+        let t = app.world().get::<Transform>(e).unwrap();
         let v = app.world().get::<NavAgent3d>(e).unwrap().velocity();
         for x in t
             .translation
@@ -183,7 +183,7 @@ fn serial_and_parallel_motion_match_bit_for_bit() {
                     + if i < 256 { -40. } else { 20. };
                 let target = point(if i % 2 == 0 { 40. } else { -40. }, z + 1.);
                 w.spawn((
-                    Transform3d::from_translation(point(x, z)),
+                    Transform::from_translation(point(x, z)),
                     NavAgent3d::autonomous(target).with_acceleration(0.),
                 ))
                 .id()
@@ -198,7 +198,7 @@ fn serial_and_parallel_motion_match_bit_for_bit() {
                 assert!(m.avoidance_neighbors_tested > ids.len());
                 ids.iter()
                     .map(|&id| {
-                        let p = w.get::<Transform3d>(id).unwrap().translation;
+                        let p = w.get::<Transform>(id).unwrap().translation;
                         let v = w.get::<NavAgent3d>(id).unwrap().velocity();
                         [p.x, p.y, p.z, v.x, v.y, v.z].map(f32::to_bits)
                     })

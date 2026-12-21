@@ -8,7 +8,7 @@ use nara_physics3d::{
     Collider3d, CollisionEvent3d, ContactEvent3d, ContactForceEvent3d, Physics3dPlugin,
     PhysicsWorld3d, RigidBody3d, Sensor3d,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 fn pair(a: Entity, b: Entity) -> (Entity, Entity) {
     (a.min(b), a.max(b))
@@ -26,28 +26,28 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
             Collider3d::Cuboid {
                 half_extents: Vec3::new(5.0, 0.5, 5.0),
             },
-            Transform3d::from_xyz(0.0, -0.5, 0.0),
+            Transform::from_xyz(0.0, -0.5, 0.0),
         ))
         .id();
     let ball = world
         .spawn((
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.5 },
-            Transform3d::from_xyz(0.0, 0.45, 0.0),
+            Transform::from_xyz(0.0, 0.45, 0.0),
         ))
         .id();
     let sensor = world
         .spawn((
             Sensor3d,
             Collider3d::Sphere { radius: 0.5 },
-            Transform3d::from_xyz(10.0, 0.0, 0.0),
+            Transform::from_xyz(10.0, 0.0, 0.0),
         ))
         .id();
     let actor = world
         .spawn((
             RigidBody3d::KinematicPosition,
             Collider3d::Sphere { radius: 0.5 },
-            Transform3d::from_xyz(10.25, 0.0, 0.0),
+            Transform::from_xyz(10.25, 0.0, 0.0),
         ))
         .id();
     let (solid_a, solid_b) = pair(floor, ball);
@@ -169,11 +169,11 @@ fn repeated_rebases_keep_sleep_velocity_and_contact_without_edge_events() {
     use nara_physics3d::{
         GravityScale3d, Joint3d, JointKind3d, PhysicsInterpolation, Sleeping3d, Velocity3d,
     };
-    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d, spatial::Spatial3dPlugin};
+    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d, spatial::SpatialPlugin};
 
     let step = FixedTime::DEFAULT_TIMESTEP;
     let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, Physics3dPlugin)).unwrap();
+    app.add_plugins((SpatialPlugin, Physics3dPlugin)).unwrap();
     let world = app.world_mut().unwrap();
     let start = 50_000.0;
     let anchor = world.spawn(FloatingOrigin3d).id();
@@ -182,14 +182,14 @@ fn repeated_rebases_keep_sleep_velocity_and_contact_without_edge_events() {
             Collider3d::Cuboid {
                 half_extents: Vec3::new(10.0, 0.5, 10.0),
             },
-            Transform3d::from_xyz(start, -0.5, 0.0),
+            Transform::from_xyz(start, -0.5, 0.0),
         ))
         .id();
     let ball = world
         .spawn((
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.5 },
-            Transform3d::from_xyz(start, 0.5, 0.0),
+            Transform::from_xyz(start, 0.5, 0.0),
             Sleeping3d::default(),
         ))
         .id();
@@ -197,14 +197,14 @@ fn repeated_rebases_keep_sleep_velocity_and_contact_without_edge_events() {
         .spawn((
             Sensor3d,
             Collider3d::Sphere { radius: 1.0 },
-            Transform3d::from_xyz(start, 5.0, 0.0),
+            Transform::from_xyz(start, 5.0, 0.0),
         ))
         .id();
     let sensed = world
         .spawn((
             RigidBody3d::KinematicPosition,
             Collider3d::Sphere { radius: 0.5 },
-            Transform3d::from_xyz(start, 5.0, 0.25),
+            Transform::from_xyz(start, 5.0, 0.25),
         ))
         .id();
     let velocity = Velocity3d {
@@ -215,7 +215,7 @@ fn repeated_rebases_keep_sleep_velocity_and_contact_without_edge_events() {
         .spawn((
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.25 },
-            Transform3d::from_xyz(start, 8.0, 0.0),
+            Transform::from_xyz(start, 8.0, 0.0),
             GravityScale3d(0.0),
             velocity,
             PhysicsInterpolation::Interpolate,
@@ -225,14 +225,14 @@ fn repeated_rebases_keep_sleep_velocity_and_contact_without_edge_events() {
         .spawn((
             RigidBody3d::Static,
             Collider3d::Sphere { radius: 0.5 },
-            Transform3d::from_xyz(start, 12.0, 0.0),
+            Transform::from_xyz(start, 12.0, 0.0),
         ))
         .id();
     let tethered = world
         .spawn((
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.5 },
-            Transform3d::from_xyz(start, 12.0, 0.0),
+            Transform::from_xyz(start, 12.0, 0.0),
             GravityScale3d(0.0),
             Sleeping3d::default(),
         ))
@@ -269,7 +269,7 @@ fn repeated_rebases_keep_sleep_velocity_and_contact_without_edge_events() {
         );
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(anchor)
+            .get_mut::<Transform>(anchor)
             .unwrap()
             .translation
             .x = delta;
@@ -359,7 +359,7 @@ fn sensor_overlap_publishes_only_sensor_edges() {
     ] {
         if matches!(expected, SensorEvent3d::Exited { .. }) {
             app.world_mut().unwrap().entity_mut(actor).insert((
-                Transform3d::from_xyz(5.0, 0.0, 0.0),
+                Transform::from_xyz(5.0, 0.0, 0.0),
                 nara_physics3d::Teleport3d,
             ));
         }
@@ -392,14 +392,14 @@ fn falling_speed_scales_solved_impulse() {
                 Collider3d::Cuboid {
                     half_extents: Vec3::splat(0.5),
                 },
-                Transform3d::from_xyz(0.0, -0.5, 0.0),
+                Transform::from_xyz(0.0, -0.5, 0.0),
             ))
             .id();
         let ball = world
             .spawn((
                 RigidBody3d::Dynamic,
                 Collider3d::Sphere { radius: 0.5 },
-                Transform3d::from_xyz(0.0, 0.5, 0.0),
+                Transform::from_xyz(0.0, 0.5, 0.0),
                 Velocity3d {
                     linear: Vec3::NEG_Y * speed + Vec3::X,
                     ..Default::default()
@@ -441,14 +441,14 @@ fn persistent_witnesses_and_solved_loads_replay_then_clear_on_separation() {
             Collider3d::Cuboid {
                 half_extents: Vec3::splat(0.5),
             },
-            Transform3d::from_xyz(0.0, -0.5, 0.0),
+            Transform::from_xyz(0.0, -0.5, 0.0),
         ))
         .id();
     let ball = world
         .spawn((
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.5 },
-            Transform3d::from_xyz(0.0, 0.5, 0.0),
+            Transform::from_xyz(0.0, 0.5, 0.0),
             Velocity3d::default(),
         ))
         .id();
@@ -457,7 +457,7 @@ fn persistent_witnesses_and_solved_loads_replay_then_clear_on_separation() {
         app.step_fixed(step).unwrap();
     }
     let world = app.world_mut().unwrap();
-    let pose = *world.get::<Transform3d>(ball).unwrap();
+    let pose = *world.get::<Transform>(ball).unwrap();
     let velocity = *world.get::<Velocity3d>(ball).unwrap();
     world.resource_mut::<Messages<ImpactEvent3d>>().clear();
     let physics = world.resource::<PhysicsWorld3d>();
@@ -538,7 +538,7 @@ fn resting_box_reports_multiple_witnesses_and_distinct_peak_impulse() {
             Collider3d::Cuboid {
                 half_extents: Vec3::splat(2.0),
             },
-            Transform3d::from_translation(Vec3::NEG_Y * 2.0),
+            Transform::from_translation(Vec3::NEG_Y * 2.0),
         ))
         .id();
     let box_entity = world
@@ -547,7 +547,7 @@ fn resting_box_reports_multiple_witnesses_and_distinct_peak_impulse() {
             Collider3d::Cuboid {
                 half_extents: Vec3::splat(0.5),
             },
-            Transform3d::from_translation(Vec3::Y * 0.5),
+            Transform::from_translation(Vec3::Y * 0.5),
         ))
         .id();
     app.step_fixed(Duration::from_millis(10)).unwrap();

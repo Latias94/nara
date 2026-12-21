@@ -7,7 +7,7 @@ use nara_physics::CollisionGroups3d;
 use nara_reflect::Schema;
 use nara_scene::{
     components::{MeshCollider3d, MeshColliderMode},
-    spatial::Transform3d,
+    spatial::Transform,
 };
 use rapier3d::{
     math::{Pose, Vector},
@@ -28,7 +28,7 @@ pub use triangulate::ColliderMesh3d;
 /// Add [`ColliderOffset3d`] to offset the shape from the entity's origin.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[component(summary_tick)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub enum Collider3d {
     Cuboid {
         half_extents: Vec3,
@@ -205,7 +205,7 @@ pub struct ColliderOffset3d(pub PhysicsPose3d);
 /// Convex parts attached as a single collider with shared material and collision groups.
 #[derive(Component, Clone, Debug)]
 #[component(summary_tick)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct CompoundCollider3d {
     parts: Arc<[(PhysicsPose3d, Collider3d)]>,
     pub(super) shape: SharedShape,

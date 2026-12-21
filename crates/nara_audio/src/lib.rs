@@ -13,7 +13,7 @@
 //! PCM WAV, Ogg Vorbis, Ogg Opus, and cooked NAUD clips and a loader for NAMX mixes.
 //! [`AudioClipSource`] resolves a stable clip ID into an ECS player with the same transport as
 //! a player created in code. Spatial audio reads propagated scene transforms. 2D playback also
-//! reads [`nara_scene::spatial::Transform2d`] and follows the propagated hierarchy.
+//! reads [`nara_scene::spatial::Transform`] and follows the propagated hierarchy.
 //! Static clips and mixer buses share the same implementation for desktop and Web Audio output.
 
 mod backend;

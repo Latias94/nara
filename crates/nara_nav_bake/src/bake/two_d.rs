@@ -64,16 +64,38 @@ impl NavBake2dInput {
     pub fn add_authored_obstacle(
         &mut self,
         source: &nara_scene::components::ColliderShapeSource,
-        transform: &nara_scene::spatial::Transform2d,
+        transform: &nara_scene::spatial::Transform,
         half_thickness: f32,
     ) -> Result<&mut Self, NavBake2dError> {
-        let (mut vertices, closed) = source
-            .outline(transform.scale)
-            .map_err(|_| NavBake2dError::InvalidObstacle)?;
-        let axis = Vec2::from_angle(transform.rotation);
-        for vertex in &mut vertices {
-            *vertex = transform.translation + axis.rotate(*vertex);
-        }
+        use nara_scene::components::ColliderShapeSource;
+
+        let invalid = |_| NavBake2dError::InvalidObstacle;
+        let curved = matches!(
+            source,
+            ColliderShapeSource::Circle { .. } | ColliderShapeSource::Capsule { .. }
+        );
+        let (vertices, closed) = if curved {
+            let mut scaled = source.scaled(transform.scale.truncate()).map_err(invalid)?;
+            let (ColliderShapeSource::Circle { radius }
+            | ColliderShapeSource::Capsule { radius, .. }) = &mut scaled
+            else {
+                unreachable!("scaling a rounded primitive preserves its shape");
+            };
+            *radius /= (std::f32::consts::PI / 32.0).cos();
+            let (mut vertices, closed) = scaled.outline(Vec2::ONE).map_err(invalid)?;
+            let rotation = Vec2::from_angle(transform.z_angle());
+            for vertex in &mut vertices {
+                *vertex = transform.xy() + rotation.rotate(*vertex);
+            }
+            (vertices, closed)
+        } else {
+            let (mut vertices, closed) = source.outline(Vec2::ONE).map_err(invalid)?;
+            let affine = transform.affine();
+            for vertex in &mut vertices {
+                *vertex = affine.transform_point3(vertex.extend(0.0)).truncate();
+            }
+            (vertices, closed)
+        };
         if closed {
             return self.add_obstacle(vertices);
         }

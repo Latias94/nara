@@ -4,7 +4,7 @@ use super::*;
 use crate::AudioOcclusionProbe3d;
 use nara_app::{FixedBytes, FixedCheckpoint, FixedComponentRestore, FixedRestorePhase};
 use nara_ecs::{EntityHashMap, bevy_ecs::world::EntityWorldMut};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 impl AudioPlayback {
     fn checkpoint_eq(&self, saved: &Self) -> bool {
@@ -301,7 +301,7 @@ macro_rules! inputs {
     };
 }
 inputs!(player: AudioPlayer, spatial2: SpatialAudio2d, spatial3: SpatialAudio3d,
-    transform2: Transform2d, global2: GlobalTransform2d, transform3: Transform3d, global3: GlobalTransform3d,
+    transform: Transform, global: GlobalTransform, exact: SpatialAffineOverride,
     velocity: AudioVelocity3d, cone: AudioCone3d, attenuation: AudioAttenuation, probe: AudioOcclusionProbe3d,
     manual: AudioOcclusion, occlusion: AudioOcclusion3d);
 
@@ -341,10 +341,9 @@ impl Inputs {
         }
         marker::<nara_ecs::Disabled>(row, phase, self.disabled);
         restore(row, phase, &self.identity);
-        restore(row, phase, &self.transform2);
-        restore(row, phase, &self.global2);
-        restore(row, phase, &self.transform3);
-        restore(row, phase, &self.global3);
+        restore(row, phase, &self.transform);
+        restore(row, phase, &self.global);
+        restore(row, phase, &self.exact);
     }
 }
 
@@ -353,21 +352,25 @@ fn encode_pose(world: &World, e: Entity, out: &mut FixedBytes<'_>) {
     out.option(world.get::<EntityIdentity>(e), |out, v| {
         out.bytes(v.0.as_uuid().as_bytes())
     });
-    out.option(world.get::<Transform2d>(e), |out, v| {
+    out.option(world.get::<Transform>(e), |out, v| {
         out.floats(v.translation.to_array());
-        out.f32(v.rotation);
+        let rotation = v.rotation;
+        if !rotation.is_finite() {
+            out.fail(nara_app::FixedDigestError::NonFinite);
+            return;
+        }
+        let [x, y, z, w] = rotation.to_array();
+        let flip = w < 0.0 || w == 0.0 && (x < 0.0 || x == 0.0 && (y < 0.0 || y == 0.0 && z < 0.0));
+        out.floats((if flip { -rotation } else { rotation }).to_array());
         out.floats(v.scale.to_array());
     });
-    out.option(world.get::<GlobalTransform2d>(e), |out, v| {
+    out.option(world.get::<GlobalTransform>(e), |out, v| {
         out.floats(v.affine().to_cols_array())
     });
-    out.option(world.get::<Transform3d>(e), |out, v| {
-        out.floats(v.translation.to_array());
-        out.floats(v.rotation.to_array());
-        out.floats(v.scale.to_array());
-    });
-    out.option(world.get::<GlobalTransform3d>(e), |out, v| {
-        out.floats(v.affine().to_cols_array())
+    out.option(world.get::<SpatialAffineOverride>(e), |out, v| {
+        for channel in v.0.to_cols_array() {
+            out.f64(channel);
+        }
     });
     out.option(world.get::<AudioVelocity3d>(e), |out, v| {
         out.floats(v.0.to_array())

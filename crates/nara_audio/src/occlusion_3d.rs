@@ -14,7 +14,9 @@ use nara_physics3d::{
     CharacterController3d, CharacterMotor3d, CollisionGroups3d, CollisionLayerMask,
     PHYSICS_3D_PLUGIN_ID, PhysicsBodyOwner3d, PhysicsQueryFilter3d, PhysicsWorld3d,
 };
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet};
+use nara_scene::spatial::{
+    ChildOf, GlobalTransform, SPATIAL_PLUGIN_ID, SpatialFixedSet, SpatialSet,
+};
 
 use nara_physics3d::PhysicsProxyLookup3d;
 
@@ -26,7 +28,7 @@ pub const AUDIO_OCCLUSION_3D_PLUGIN_ID: PluginId =
 /// Supplies occlusion factors for spatial audio emitters after physics and spatial propagation.
 /// Gameplay emitters use fixed time. Realtime emitters use frame time and the latest committed
 /// collision world, including during gameplay pause.
-/// Install alongside `AudioPlugin`, `Physics3dPlugin`, and `Spatial3dPlugin`.
+/// Install alongside `AudioPlugin`, `Physics3dPlugin`, and `SpatialPlugin`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioOcclusion3dPlugin;
 
@@ -35,7 +37,7 @@ impl Plugin for AudioOcclusion3dPlugin {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(AUDIO_OCCLUSION_3D_PLUGIN_ID, PluginCategory::Runtime)
                 .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
-                .requires_plugins(&[AUDIO_PLUGIN_ID, PHYSICS_3D_PLUGIN_ID, SPATIAL_3D_PLUGIN_ID]);
+                .requires_plugins(&[AUDIO_PLUGIN_ID, PHYSICS_3D_PLUGIN_ID, SPATIAL_PLUGIN_ID]);
         &DECLARATION
     }
 
@@ -44,7 +46,9 @@ impl Plugin for AudioOcclusion3dPlugin {
             CoreStage::FixedUpdate,
             update_gameplay_occlusion
                 .in_set(FixedUpdateSet::Finalize)
-                .after(SpatialSet::AfterFixed)
+                .in_set(SpatialFixedSet::GameplayOcclusion)
+                .after(SpatialFixedSet::GameplayClock)
+                .after(SpatialSet::PostRebaseRefresh)
                 .before(AudioSpatialSet),
         )?
         .add_systems(
@@ -61,7 +65,7 @@ type Emitters<'w, 's> = Query<
     (
         Entity,
         &'static mut AudioOcclusion3d,
-        Option<&'static GlobalTransform3d>,
+        Option<&'static GlobalTransform>,
         Option<&'static AudioOcclusionProbe3d>,
         Option<&'static AudioPlayer>,
     ),
@@ -73,7 +77,7 @@ struct OcclusionUpdate<'w, 's> {
     simulation: Option<Res<'w, nara_app::FixedSimulation>>,
     bodies: OcclusionBodies<'w, 's>,
     identities: Query<'w, 's, &'static nara_scene::EntityIdentity>,
-    listeners: Query<'w, 's, (Entity, &'static GlobalTransform3d), With<AudioListener3d>>,
+    listeners: Query<'w, 's, (Entity, &'static GlobalTransform), With<AudioListener3d>>,
     emitters: Emitters<'w, 's>,
 }
 

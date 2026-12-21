@@ -6,10 +6,19 @@ use nara_ecs::{
     ChildOf, Entity, Query,
     bevy_ecs::system::{QueryParamBuilder, SystemParamBuilder},
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::{SpatialAffineOverride, Transform};
 
-pub(crate) type PoseQuery<'w, 's> =
-    Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>)>;
+type LocalPose = (Option<Transform>, Option<SpatialAffineOverride>);
+
+pub(crate) type PoseQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static Transform>,
+        Option<&'static ChildOf>,
+        Option<&'static SpatialAffineOverride>,
+    ),
+>;
 
 pub(crate) fn pose_query_builder()
 -> impl SystemParamBuilder<PoseQuery<'static, 'static>> + Send + Sync {
@@ -40,7 +49,7 @@ impl Default for WorldPose {
 #[derive(Default)]
 pub(crate) struct PoseCache {
     known: HashMap<Entity, Option<WorldPose>>,
-    chain: Vec<(Entity, Option<Transform3d>)>,
+    chain: Vec<(Entity, LocalPose)>,
     visiting: HashSet<Entity>,
 }
 
@@ -63,19 +72,21 @@ impl PoseCache {
                 result = known;
                 break;
             }
-            let Ok((local, parent)) = poses.get(ancestor) else {
+            let Ok((local, parent, exact)) = poses.get(ancestor) else {
                 break;
             };
             if !self.visiting.insert(ancestor) {
                 result = None;
                 break;
             }
-            self.chain.push((ancestor, local.copied()));
+            self.chain
+                .push((ancestor, (local.copied(), exact.copied())));
             cursor = parent.map(ChildOf::parent);
         }
         self.visiting.clear();
-        for (ancestor, local) in self.chain.drain(..).rev() {
-            result = result.and_then(|parent| combine(ancestor, parent, local.as_ref()));
+        for (ancestor, (local, exact)) in self.chain.drain(..).rev() {
+            result =
+                result.and_then(|parent| combine(ancestor, parent, local.as_ref(), exact.as_ref()));
             self.known.insert(ancestor, result);
         }
         result
@@ -87,9 +98,9 @@ impl PoseCache {
         entity: Entity,
         poses: &PoseQuery<'_, '_>,
     ) -> Option<WorldPose> {
-        let (local, parent) = poses.get(entity).ok()?;
+        let (local, parent, exact) = poses.get(entity).ok()?;
         if parent.is_none() {
-            combine(entity, WorldPose::default(), local)
+            combine(entity, WorldPose::default(), local, exact)
         } else {
             self.resolve(entity, poses)
         }
@@ -100,7 +111,7 @@ impl PoseCache {
         entity: Entity,
         poses: &PoseQuery<'_, '_>,
     ) -> Option<WorldPose> {
-        let (_, parent) = poses.get(entity).ok()?;
+        let (_, parent, _) = poses.get(entity).ok()?;
         match parent {
             Some(parent) => self.resolve(parent.parent(), poses),
             None => Some(WorldPose::default()),
@@ -111,24 +122,38 @@ impl PoseCache {
         &mut self,
         entity: Entity,
         parent: WorldPose,
-        local: &Transform3d,
+        local: &Transform,
     ) -> Option<Vec3> {
-        let pose = combine(entity, parent, Some(local))?;
+        let pose = combine(entity, parent, Some(local), None)?;
         self.known.insert(entity, Some(pose));
         Some(pose.affine.translation.into())
     }
 }
 
-fn combine(entity: Entity, parent: WorldPose, local: Option<&Transform3d>) -> Option<WorldPose> {
-    let affine = local.map_or(parent.affine, |local| parent.affine * local.affine());
-    let precise_translation = local.map_or(parent.precise_translation, |local| {
-        parent.precise_translation
-            + parent
-                .affine
-                .transform_vector3(local.translation)
-                .as_dvec3()
-    });
-    affine.is_finite().then_some(WorldPose {
+fn combine(
+    entity: Entity,
+    parent: WorldPose,
+    local: Option<&Transform>,
+    exact: Option<&SpatialAffineOverride>,
+) -> Option<WorldPose> {
+    let (affine, precise_translation) = if let Some(exact) = exact {
+        (
+            (parent.affine.as_daffine3() * exact.0).as_affine3a(),
+            parent.precise_translation + parent.affine.matrix3.as_dmat3() * exact.0.translation,
+        )
+    } else if let Some(local) = local {
+        (
+            parent.affine * local.affine(),
+            parent.precise_translation
+                + parent
+                    .affine
+                    .transform_vector3(local.translation)
+                    .as_dvec3(),
+        )
+    } else {
+        (parent.affine, parent.precise_translation)
+    };
+    (affine.is_finite() && precise_translation.is_finite()).then_some(WorldPose {
         affine,
         precise_translation,
         root: parent.root.or(local.map(|_| entity)),
@@ -146,12 +171,12 @@ pub(super) fn inverse(affine: Affine3A) -> Option<Affine3A> {
 }
 
 pub(super) fn local_motion(
-    mut local: Transform3d,
+    mut local: Transform,
     parent: Affine3A,
     destination: Vec3,
     velocity: Vec3,
     turn: f64,
-) -> Option<Transform3d> {
+) -> Option<Transform> {
     let inverse = inverse(parent)?;
     local.translation = inverse.transform_point3(destination);
     if !local.translation.is_finite() {
@@ -176,4 +201,56 @@ pub(super) fn local_motion(
         }
     }
     Some(local)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_ecs::{World, bevy_ecs::system::RunSystemOnce};
+    use nara_scene::spatial::{GlobalTransform, propagate_dirty_entities};
+
+    #[test]
+    fn live_spatial_pose_uses_precise_socket_affine_and_stages_child_motion() {
+        let mut world = World::new();
+        let mut affine = Affine3A::IDENTITY.as_daffine3();
+        affine.matrix3.y_axis.x = 1.0;
+        let socket = world
+            .spawn((Transform::IDENTITY, SpatialAffineOverride(affine)))
+            .id();
+        let agent = world
+            .spawn((Transform::from_translation(Vec3::Y), ChildOf(socket)))
+            .id();
+        let relay = world.spawn(ChildOf(agent)).id();
+        let child = world
+            .spawn((Transform::from_translation(Vec3::Y), ChildOf(relay)))
+            .id();
+        propagate_dirty_entities(&mut world, &[socket]).unwrap();
+        let published = *world.get::<GlobalTransform>(child).unwrap();
+        world
+            .run_system_once(move |poses: PoseQuery| {
+                let mut cache = PoseCache::default();
+                assert_eq!(
+                    cache.resolve(child, &poses).unwrap().affine,
+                    published.affine()
+                );
+                assert_eq!(published.translation(), Vec3::new(2.0, 2.0, 0.0));
+                cache.clear();
+                let parent = cache.parent(agent, &poses).unwrap();
+                let destination = Vec3::new(3.0, 2.0, 0.0);
+                let local = local_motion(
+                    Transform::IDENTITY,
+                    parent.affine,
+                    destination,
+                    Vec3::ZERO,
+                    0.0,
+                )
+                .unwrap();
+                assert_eq!(cache.stage(agent, parent, &local), Some(destination));
+                assert_eq!(
+                    Vec3::from(cache.resolve(child, &poses).unwrap().affine.translation),
+                    Vec3::new(4.0, 3.0, 0.0)
+                );
+            })
+            .unwrap();
+    }
 }

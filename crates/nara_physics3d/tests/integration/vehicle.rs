@@ -11,9 +11,10 @@ use nara_physics3d::{
 };
 use nara_reflect::{ComponentRegistryPlugin, Schema, component_registry};
 use nara_scene::{
+    FloatingOrigin3d, WorldOriginOffset3d,
     components::Collider3dSource,
     cooked::{CookedRegistry, CookedScene},
-    spatial::{ChildOf, GlobalTransform3d, Transform3d},
+    spatial::{ChildOf, GlobalTransform, OriginExempt, SpatialPlugin, Transform},
 };
 
 const MASS: f32 = 1_200.0;
@@ -37,7 +38,7 @@ impl Car {
                 Collider3d::Cuboid {
                     half_extents: Vec3::new(0.9, 0.2, 1.5),
                 },
-                Transform3d::from_xyz(0.0, height, 0.0),
+                Transform::from_xyz(0.0, height, 0.0),
                 MassProperties3d::mass(MASS),
                 Velocity3d::default(),
             ))
@@ -55,7 +56,7 @@ impl Car {
                         handbrake_force: if front { 0.0 } else { 5_000.0 },
                         ..Default::default()
                     },
-                    Transform3d::from_scale(Vec3::splat(1.1)),
+                    Transform::from_scale(Vec3::splat(1.1)),
                 ))
                 .id()
         });
@@ -73,8 +74,8 @@ impl Car {
         *app.world().get::<Velocity3d>(self.chassis).unwrap()
     }
 
-    fn transform<'a>(&self, app: &'a App) -> &'a Transform3d {
-        app.world().get::<Transform3d>(self.chassis).unwrap()
+    fn transform<'a>(&self, app: &'a App) -> &'a Transform {
+        app.world().get::<Transform>(self.chassis).unwrap()
     }
 
     fn wheel_states(&self, app: &App) -> [VehicleWheelState3d; 4] {
@@ -99,7 +100,7 @@ fn setup(anti_roll_stiffness: f32) -> (App, Car, Entity) {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();
     let floor = world
-        .spawn((FLOOR, Transform3d::from_xyz(0.0, -0.5, 0.0)))
+        .spawn((FLOOR, Transform::from_xyz(0.0, -0.5, 0.0)))
         .id();
     let car = Car::spawn(world, anti_roll_stiffness, 0.9);
     (app, car, floor)
@@ -145,7 +146,7 @@ fn default_suspension_arrests_a_light_chassis_drop_without_launching_it() {
         .entity_mut(car.chassis)
         .remove::<MassProperties3d>()
         .insert((
-            Transform3d::from_xyz(0.0, rest_height, 0.0),
+            Transform::from_xyz(0.0, rest_height, 0.0),
             Velocity3d {
                 linear: Vec3::Y * -0.1,
                 ..Default::default()
@@ -166,20 +167,71 @@ fn wheel_rays_see_same_tick_geometry_edits_and_ignore_chassis_and_sensors() {
     let (mut app, car, floor) = setup(0.0);
     app.world_mut()
         .unwrap()
-        .spawn((FLOOR, Sensor3d, Transform3d::from_xyz(0.0, -0.2, 0.0)));
+        .spawn((FLOOR, Sensor3d, Transform::from_xyz(0.0, -0.2, 0.0)));
     tick(&mut app, 1);
     for state in car.wheel_states(&app) {
         assert_eq!(state.contact.unwrap().entity, floor);
     }
 
     let world = app.world_mut().unwrap();
-    world.get_mut::<Transform3d>(floor).unwrap().translation.y = -9.0;
+    world.get_mut::<Transform>(floor).unwrap().translation.y = -9.0;
     tick(&mut app, 1);
     let wheel = VehicleWheel3d::default();
     for state in car.wheel_states(&app) {
         assert!(state.contact.is_none());
         assert_eq!(state.normal_load, 0.0);
         assert_eq!(state.suspension_length, wheel.rest_length + wheel.max_droop);
+    }
+}
+
+#[test]
+fn rebase_keeps_wheel_contacts_only_when_the_support_moves_with_the_wheel() {
+    for (floor_exempt, car_exempt) in [(false, false), (true, true), (false, true), (true, false)] {
+        let (mut app, car, floor) = setup(0.0);
+        app.add_plugin(SpatialPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let wheel = VehicleWheel3d::default();
+        world
+            .get_mut::<Transform>(car.chassis)
+            .unwrap()
+            .translation
+            .y = wheel.rest_length + wheel.radius - 0.05;
+        if floor_exempt {
+            world.entity_mut(floor).insert(OriginExempt);
+        }
+        if car_exempt {
+            world.entity_mut(car.chassis).insert(OriginExempt);
+        }
+        tick(&mut app, 1);
+        let before = car.wheel_states(&app);
+        assert!(
+            before
+                .iter()
+                .all(|wheel| wheel.contact.unwrap().entity == floor && wheel.normal_load > 0.0)
+        );
+
+        let delta = Vec3::X * 8192.0;
+        app.world_mut()
+            .unwrap()
+            .spawn((FloatingOrigin3d, Transform::from_translation(delta)));
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().resource::<WorldOriginOffset3d>().last_delta,
+            delta
+        );
+        for (before, after) in before.into_iter().zip(car.wheel_states(&app)) {
+            if floor_exempt == car_exempt {
+                let mut hit = before.contact.unwrap();
+                if !floor_exempt {
+                    hit.point -= delta;
+                }
+                assert_eq!(after.contact, Some(hit));
+                assert_eq!(after.normal_load, before.normal_load);
+            } else {
+                assert_eq!(after.contact, None);
+                assert_eq!(after.normal_load, 0.0);
+            }
+        }
     }
 }
 
@@ -192,7 +244,7 @@ fn wheel_rays_find_support_below_steep_and_interior_hits() {
             Collider3d::Cuboid {
                 half_extents: Vec3::new(0.2, 0.004, 0.1),
             },
-            Transform3d::from_xyz(-0.75, 0.48, -1.25).with_rotation(Quat::from_rotation_z(1.47)),
+            Transform::from_xyz(-0.75, 0.48, -1.25).with_rotation(Quat::from_rotation_z(1.47)),
         ))
         .id();
     let interior = world
@@ -200,7 +252,7 @@ fn wheel_rays_find_support_below_steep_and_interior_hits() {
             Collider3d::Cuboid {
                 half_extents: Vec3::splat(0.01),
             },
-            Transform3d::from_xyz(0.75, 0.9, -1.25),
+            Transform::from_xyz(0.75, 0.9, -1.25),
         ))
         .id();
     tick(&mut app, 1);
@@ -417,8 +469,8 @@ fn ackermann_steering_turns_the_chassis_and_spins_and_moves_wheel_visuals() {
     for (entity, state) in car.wheels.into_iter().zip(states) {
         let world = app.world();
         let wheel = world.get::<VehicleWheel3d>(entity).unwrap();
-        let local = world.get::<Transform3d>(entity).unwrap();
-        let global = world.get::<GlobalTransform3d>(entity).unwrap();
+        let local = world.get::<Transform>(entity).unwrap();
+        let global = world.get::<GlobalTransform>(entity).unwrap();
         let center = wheel.mount - Vec3::Y * state.suspension_length;
         assert!(local.translation.abs_diff_eq(center, 1e-6));
         assert_eq!(local.scale, Vec3::splat(1.1));
@@ -469,7 +521,7 @@ fn rear_steering_turns_left_for_positive_input() {
 fn scaled_chassis_preserves_the_world_wheel_center_and_axle() {
     let (mut app, car, _) = setup(0.0);
     let world = app.world_mut().unwrap();
-    let mut chassis = world.get_mut::<Transform3d>(car.chassis).unwrap();
+    let mut chassis = world.get_mut::<Transform>(car.chassis).unwrap();
     chassis.scale = Vec3::new(1.9, 0.7, 0.45);
     chassis.rotation = Quat::from_rotation_y(0.4);
     car.set_input(
@@ -487,7 +539,7 @@ fn scaled_chassis_preserves_the_world_wheel_center_and_axle() {
     let world = app.world();
     let settings = world.get::<VehicleWheel3d>(entity).unwrap();
     let state = world.get::<VehicleWheelState3d>(entity).unwrap();
-    let wheel = world.get::<GlobalTransform3d>(entity).unwrap();
+    let wheel = world.get::<GlobalTransform>(entity).unwrap();
     let center = chassis.translation
         + chassis.rotation * (settings.mount - Vec3::Y * state.suspension_length);
     assert!(wheel.translation().abs_diff_eq(center, 1e-5));
@@ -505,7 +557,7 @@ fn scaled_chassis_preserves_the_world_wheel_center_and_axle() {
     );
     assert!(visual_spoke.abs_diff_eq(rotation * Vec3::Y, 1e-5));
     assert_eq!(
-        world.get::<Transform3d>(entity).unwrap().scale,
+        world.get::<Transform>(entity).unwrap().scale,
         Vec3::splat(1.1)
     );
 }
@@ -588,7 +640,7 @@ fn tire_forces_use_ground_motion_and_kinematic_targets() {
     let before = car.velocity(&app).linear.x;
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(floor)
+        .get_mut::<Transform>(floor)
         .unwrap()
         .translation
         .x += 0.1;
@@ -617,7 +669,7 @@ fn suspension_applies_an_equal_and_opposite_load_to_dynamic_ground() {
             Collider3d::Cuboid {
                 half_extents: Vec3::new(4.0, 0.25, 4.0),
             },
-            Transform3d::from_xyz(0.0, -0.25, 0.0),
+            Transform::from_xyz(0.0, -0.25, 0.0),
             MassProperties3d::mass(2.0 * MASS),
             Velocity3d::default(),
         ))
@@ -684,7 +736,7 @@ fn removing_and_readding_a_wheel_clears_readback_and_spin_history() {
         VehicleWheelState3d::default()
     );
     world.entity_mut(wheel).insert(settings);
-    world.get_mut::<Transform3d>(floor).unwrap().translation.y = -9.0;
+    world.get_mut::<Transform>(floor).unwrap().translation.y = -9.0;
     tick(&mut app, 1);
     let state = car.wheel_states(&app)[0];
     assert!(state.active && state.contact.is_none());
@@ -781,7 +833,7 @@ fn replay() -> Vec<[u8; 32]> {
             push_bits(&mut digest, velocity.linear.to_array());
             push_bits(&mut digest, velocity.angular.to_array());
             for (wheel, state) in car.wheels.into_iter().zip(car.wheel_states(&app)) {
-                let visual = app.world().get::<Transform3d>(wheel).unwrap();
+                let visual = app.world().get::<Transform>(wheel).unwrap();
                 push_bits(&mut digest, visual.translation.to_array());
                 push_bits(&mut digest, visual.rotation.to_array());
                 push_bits(
@@ -831,7 +883,7 @@ fn cooked_vehicle(wheel: &VehicleWheel3d, input: &VehicleInput3d) -> Vec<u8> {
         scene_column(0, &RaycastVehicle3d::default()),
         scene_column(0, input),
         scene_column(1, wheel),
-        scene_column(0, &Transform3d::from_xyz(0.0, 0.8, 0.0)),
+        scene_column(0, &Transform::from_xyz(0.0, 0.8, 0.0)),
         scene_column(
             0,
             &Collider3dSource {
@@ -922,7 +974,7 @@ fn headless_schemas_and_cooked_hierarchies_preserve_wheel_bindings() {
     let scene = CookedScene::parse(&bytes).unwrap();
     let world = app.world_mut().unwrap();
     let floor = world
-        .spawn((FLOOR, Transform3d::from_xyz(0.0, -0.5, 0.0)))
+        .spawn((FLOOR, Transform::from_xyz(0.0, -0.5, 0.0)))
         .id();
     let chassis_id: EntityUuid = "00000000-0000-0000-0000-000000000001".parse().unwrap();
     let wheel_id: EntityUuid = "00000000-0000-0000-0000-000000000002".parse().unwrap();
@@ -931,7 +983,7 @@ fn headless_schemas_and_cooked_hierarchies_preserve_wheel_bindings() {
         let entities = scene.instantiate(world, &registry).unwrap();
         let chassis = entities[&chassis_id];
         let wheel = entities[&wheel_id];
-        world.get_mut::<Transform3d>(chassis).unwrap().translation.x = offset;
+        world.get_mut::<Transform>(chassis).unwrap().translation.x = offset;
         assert_eq!(world.get::<VehicleInput3d>(chassis), Some(&authored_input));
         assert_eq!(world.get::<VehicleWheel3d>(wheel), Some(&authored_wheel));
         assert_eq!(world.get::<ChildOf>(wheel).unwrap().parent(), chassis);
@@ -942,8 +994,8 @@ fn headless_schemas_and_cooked_hierarchies_preserve_wheel_bindings() {
         let world = app.world();
         let state = world.get::<VehicleWheelState3d>(wheel).unwrap();
         assert_eq!(state.contact.unwrap().entity, floor);
-        let chassis = world.get::<Transform3d>(chassis).unwrap();
-        let wheel = world.get::<GlobalTransform3d>(wheel).unwrap();
+        let chassis = world.get::<Transform>(chassis).unwrap();
+        let wheel = world.get::<GlobalTransform>(wheel).unwrap();
         let center = authored_wheel.mount - Vec3::Y * state.suspension_length;
         assert!(
             wheel

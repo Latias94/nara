@@ -1,6 +1,6 @@
 use nara_app::FixedTime;
 use nara_input::replay::CanonicalDigest;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use crate::{App, Collider3d, Physics3dPlugin, PhysicsWorld3d, RigidBody3d, Vec3, Velocity3d};
 
@@ -13,7 +13,7 @@ fn simulate(columns: u8, height: u8) -> Vec<[u8; 32]> {
             Collider3d::Cuboid {
                 half_extents: Vec3::new(12.0, 0.5, 6.0),
             },
-            Transform3d::from_translation(Vec3::NEG_Y * 0.5),
+            Transform::from_translation(Vec3::NEG_Y * 0.5),
         ))
         .id();
     let mut bodies = Vec::new();
@@ -28,7 +28,7 @@ fn simulate(columns: u8, height: u8) -> Vec<[u8; 32]> {
                         Collider3d::Cuboid {
                             half_extents: Vec3::splat(0.5),
                         },
-                        Transform3d::from_translation(Vec3::new(x, y, 0.0)),
+                        Transform::from_translation(Vec3::new(x, y, 0.0)),
                         Velocity3d::default(),
                     ))
                     .id(),
@@ -102,7 +102,7 @@ fn motor_excludes_both_self_and_requested_collider() {
     let world = app.world_mut().unwrap();
     let shape = Collider3d::sphere(0.4);
     let wall = world
-        .spawn((shape.clone(), Transform3d::from_translation(Vec3::X * 1.5)))
+        .spawn((shape.clone(), Transform::from_translation(Vec3::X * 1.5)))
         .id();
     let actor = world.spawn((shape, CharacterMotor3d::default())).id();
     let dt = std::time::Duration::from_millis(100);
@@ -119,7 +119,7 @@ fn motor_excludes_both_self_and_requested_collider() {
             ..Default::default()
         });
     app.step_fixed(dt).unwrap();
-    assert!((app.world().get::<Transform3d>(actor).unwrap().translation.x - 3.).abs() < 1e-4);
+    assert!((app.world().get::<Transform>(actor).unwrap().translation.x - 3.).abs() < 1e-4);
 }
 
 fn walking_motor() -> crate::CharacterMotor3d {
@@ -136,13 +136,13 @@ fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
         Collider3d::Cuboid {
             half_extents: Vec3::splat(10.0),
         },
-        Transform3d::from_translation(Vec3::NEG_Y * 10.0),
+        Transform::from_translation(Vec3::NEG_Y * 10.0),
     ));
     world.spawn((
         Collider3d::Cuboid {
             half_extents: Vec3::splat(0.7),
         },
-        Transform3d::from_translation(Vec3::Y * 2.0),
+        Transform::from_translation(Vec3::Y * 2.0),
     ));
     let mut posture = CharacterPosture::new(2.0, 1.0);
     posture.speed = Some(5.0);
@@ -154,7 +154,7 @@ fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
                 half_height: 0.75,
                 radius: 0.25,
             },
-            Transform3d::from_translation(Vec3::Y * 1.02 - Vec3::X * 2.0),
+            Transform::from_translation(Vec3::Y * 1.02 - Vec3::X * 2.0),
         ))
         .id();
     let step = std::time::Duration::from_millis(100);
@@ -200,7 +200,7 @@ fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
         assert!(world.get::<CharacterPosture>(actor).unwrap().stand_blocked);
         let state = world.get::<CharacterState3d>(actor).unwrap();
         assert!(state.is_grounded() && !state.hit_ceiling());
-        assert!((world.get::<Transform3d>(actor).unwrap().translation.y - 0.52).abs() < 0.001);
+        assert!((world.get::<Transform>(actor).unwrap().translation.y - 0.52).abs() < 0.001);
     }
     drive(&mut app, 20.0);
     app.step_fixed(step).unwrap();
@@ -214,7 +214,7 @@ fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
             .unwrap()
             .stand_blocked
     );
-    assert!((app.world().get::<Transform3d>(actor).unwrap().translation.y - 1.02).abs() < 0.001);
+    assert!((app.world().get::<Transform>(actor).unwrap().translation.y - 1.02).abs() < 0.001);
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn capped_push_after_crouch_replays_from_checkpoint() {
             .spawn((
                 RigidBody3d::Dynamic,
                 shape.clone(),
-                Transform3d::from_translation(Vec3::X * 1.5),
+                Transform::from_translation(Vec3::X * 1.5),
                 Velocity3d::default(),
             ))
             .id();
@@ -270,11 +270,11 @@ fn capped_push_after_crouch_replays_from_checkpoint() {
             walking_motor(),
             CharacterPosture::new(1.0, 0.6),
             shape,
-            Transform3d::default(),
+            Transform::default(),
             state,
         ));
         world.entity_mut(block).insert((
-            Transform3d::from_translation(Vec3::X * 1.5),
+            Transform::from_translation(Vec3::X * 1.5),
             Velocity3d::default(),
         ));
         world
@@ -319,7 +319,7 @@ fn standing_ignores_sensors_and_incompatible_layers() {
     let ceiling = Collider3d::Cuboid {
         half_extents: Vec3::splat(0.2),
     };
-    let pose = Transform3d::from_translation(Vec3::Y * 1.1);
+    let pose = Transform::from_translation(Vec3::Y * 1.1);
     world.spawn((ceiling.clone(), pose, Sensor3d));
     world.spawn((ceiling, pose, CollisionGroups3d::new(2, 2)));
     let actor = world
@@ -342,7 +342,7 @@ fn standing_ignores_sensors_and_incompatible_layers() {
             .stand_blocked
     );
     assert_eq!(
-        app.world().get::<Transform3d>(actor).unwrap().translation.y,
+        app.world().get::<Transform>(actor).unwrap().translation.y,
         0.5
     );
 }
@@ -365,7 +365,7 @@ fn stationary_capsule_and_smooth_large_coordinate_posture_preserve_feet() {
             walking_motor(),
             shape.clone(),
             posture,
-            Transform3d::from_translation(Vec3::Y * 0.25),
+            Transform::from_translation(Vec3::Y * 0.25),
         ))
         .id();
     let start = 131_072.0;
@@ -374,7 +374,7 @@ fn stationary_capsule_and_smooth_large_coordinate_posture_preserve_feet() {
             walking_motor(),
             shape,
             posture,
-            Transform3d::from_translation(Vec3::Y * start),
+            Transform::from_translation(Vec3::Y * start),
         ))
         .id();
     app.step_fixed(dt).unwrap();
@@ -387,19 +387,19 @@ fn stationary_capsule_and_smooth_large_coordinate_posture_preserve_feet() {
         for _ in 0..85 {
             app.step_fixed(dt).unwrap();
             let world = app.world();
-            assert_eq!(world.get::<Transform3d>(idle).unwrap().translation.y, 0.25);
+            assert_eq!(world.get::<Transform>(idle).unwrap().translation.y, 0.25);
             let Collider3d::CapsuleY { half_height, .. } = world.get::<Collider3d>(actor).unwrap()
             else {
                 unreachable!()
             };
             let expected = (f64::from(start) + f64::from(*half_height) - f64::from(half)) as f32;
             assert_eq!(
-                world.get::<Transform3d>(actor).unwrap().translation.y,
+                world.get::<Transform>(actor).unwrap().translation.y,
                 expected
             );
         }
         assert_eq!(
-            app.world().get::<Transform3d>(actor).unwrap().translation.y,
+            app.world().get::<Transform>(actor).unwrap().translation.y,
             if crouching { start - 0.4 } else { start }
         );
     }
@@ -469,7 +469,7 @@ fn platform_carry_alone_pushes_a_dynamic_body() {
         Collider3d::Cuboid {
             half_extents: Vec3::splat(5.0),
         },
-        Transform3d::from_translation(Vec3::NEG_Y * 5.0),
+        Transform::from_translation(Vec3::NEG_Y * 5.0),
         Velocity3d {
             linear: Vec3::X * 10.0,
             ..Default::default()
@@ -480,7 +480,7 @@ fn platform_carry_alone_pushes_a_dynamic_body() {
         .spawn((
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.25 },
-            Transform3d::from_translation(start + Vec3::X),
+            Transform::from_translation(start + Vec3::X),
         ))
         .id();
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
@@ -505,13 +505,13 @@ fn slide_then_hit_uses_projected_velocity_and_pushes_once() {
         Collider3d::Cuboid {
             half_extents: Vec3::splat(4.0),
         },
-        Transform3d::from_translation(Vec3::X * 5.0),
+        Transform::from_translation(Vec3::X * 5.0),
     ));
     let block = world
         .spawn((
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.25 },
-            Transform3d::from_translation(Vec3::X * 0.45 + Vec3::Y * 1.7),
+            Transform::from_translation(Vec3::X * 0.45 + Vec3::Y * 1.7),
         ))
         .id();
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
@@ -541,7 +541,7 @@ fn spinning_obstacle_push_uses_local_witness_across_checkpoint() {
             Collider3d::Cuboid {
                 half_extents: Vec3::splat(0.5),
             },
-            Transform3d::from_translation(Vec3::X),
+            Transform::from_translation(Vec3::X),
         ))
         .id();
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();

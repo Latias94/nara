@@ -7,7 +7,7 @@ use nara_ecs::{
 };
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
-    spatial::{ChildOf, Transform3d},
+    spatial::{ChildOf, Transform},
 };
 use rapier3d::prelude::{
     ColliderHandle, PhysicsWorld, RigidBody, RigidBodyHandle, RigidBodyPosition, RigidBodyType,
@@ -746,11 +746,11 @@ pub(crate) struct WheelVisual {
     parent: &'static ChildOf,
     wheel: &'static VehicleWheel3d,
     state: &'static VehicleWheelState3d,
-    transform: &'static mut Transform3d,
+    transform: &'static mut Transform,
 }
 
 pub(crate) fn write_wheel_visuals(
-    chassis: Query<&Transform3d, With<RaycastVehicle3d>>,
+    chassis: Query<&Transform, With<RaycastVehicle3d>>,
     mut wheels: Query<WheelVisual, Without<RaycastVehicle3d>>,
 ) {
     for mut wheel in &mut wheels {
@@ -766,7 +766,7 @@ pub(crate) fn write_wheel_visuals(
         if center.is_finite()
             && let Some(rotation) = wheel_local_rotation(orientation, chassis.scale)
         {
-            let transform = Transform3d {
+            let transform = Transform {
                 translation: center,
                 rotation,
                 scale: wheel.transform.scale,

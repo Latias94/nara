@@ -7,7 +7,8 @@ use nara_ecs::{
 };
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
-    spatial::{ChildOf, Transform2d},
+    components::RigidBody3d,
+    spatial::{ChildOf, Transform},
 };
 
 use crate::{
@@ -116,10 +117,12 @@ pub(super) struct MotorInput {
     posture: Option<&'static mut CharacterPosture>,
     push: Option<&'static CharacterPush>,
     result: &'static mut CharacterState2d,
-    transform: &'static mut Transform2d,
+    transform: &'static mut Transform,
     kind: Option<&'static RigidBody2d>,
+    body_3d: Option<&'static RigidBody3d>,
     groups: Option<&'static CollisionGroups2d>,
     parented: Has<ChildOf>,
+    teleported: Has<crate::Teleport2d>,
     collider: Option<&'static mut Collider2d>,
     platformer: Option<&'static mut PlatformerCharacter>,
     top_down: Option<&'static mut TopDownCharacter>,
@@ -185,7 +188,11 @@ pub(super) fn drive_characters(
             warnings.report(entity, "character", PhysicsError2d::InvalidCharacterBody);
             continue;
         };
-        let mut base = PhysicsPose2d::from_transform(&input.transform);
+        if input.teleported {
+            continue;
+        }
+        let before = *input.transform;
+        let mut base = physics.motor_base(entity, &before);
         let filter = crate::query::SweepFilter {
             owner: Some(entity),
             push: input.push.copied().filter(|p| p.push_dynamic_bodies),
@@ -195,48 +202,58 @@ pub(super) fn drive_characters(
             },
         };
         let displacement = input.motor.velocity * time.delta().as_secs_f32();
-        let movement = adjust_posture(
-            &mut input,
-            &mut physics,
-            entity,
-            &mut base,
-            time.delta().as_secs_f32(),
-            filter,
-        )
-        .and_then(|()| controller(&input, &mut derived, entity))
-        .and_then(|controller| match controller {
-            Sweep::Platformer(controller) => physics
-                .sweep_platformer_with_pass(
-                    controller,
-                    base,
-                    displacement,
-                    time.delta(),
-                    filter,
-                    input.pass,
-                )
-                .map(CharacterMovement2d::Platformer),
-            Sweep::TopDown(controller) => physics
-                .sweep_top_down_with_pass(
-                    controller,
-                    base,
-                    displacement,
-                    time.delta(),
-                    filter,
-                    input.pass,
-                )
-                .map(CharacterMovement2d::TopDown),
-        });
+        let movement = if crate::simulation::reserves_pose_3d(input.body_3d) {
+            Err(PhysicsError2d::ConflictingPoseWriters)
+        } else if !before.xy().is_finite() || !before.rotation.is_finite() {
+            Err(PhysicsError2d::InvalidPose)
+        } else {
+            adjust_posture(
+                &mut input,
+                &mut physics,
+                entity,
+                &mut base,
+                time.delta().as_secs_f32(),
+                filter,
+            )
+            .and_then(|()| controller(&input, &mut derived, entity))
+            .and_then(|controller| match controller {
+                Sweep::Platformer(controller) => physics
+                    .sweep_platformer_with_pass(
+                        controller,
+                        base,
+                        displacement,
+                        time.delta(),
+                        filter,
+                        input.pass,
+                    )
+                    .map(CharacterMovement2d::Platformer),
+                Sweep::TopDown(controller) => physics
+                    .sweep_top_down_with_pass(
+                        controller,
+                        base,
+                        displacement,
+                        time.delta(),
+                        filter,
+                        input.pass,
+                    )
+                    .map(CharacterMovement2d::TopDown),
+            })
+        };
         match movement {
             Ok(movement) => {
                 warnings.0.remove(&entity);
                 let target =
                     PhysicsPose2d::new(base.translation + movement.translation(), base.rotation);
                 if target != base {
-                    target.write_transform(&mut input.transform);
-                    physics.record_character_target(entity, base, target);
+                    input.transform.set_xy(target.translation);
                 }
             }
             Err(error) => warnings.report(entity, "character", error),
+        }
+        if input.transform.xy() != before.xy() {
+            let committed = *input.transform;
+            let target = PhysicsPose2d::new(committed.xy(), base.rotation);
+            physics.record_character_target(entity, before, target, committed);
         }
         let result = CharacterState2d {
             movement: Some(movement),
@@ -408,6 +425,6 @@ fn adjust_posture(
     }
     posture.stand_blocked = false;
     *base = new_base;
-    base.write_transform(&mut input.transform);
+    input.transform.set_xy(base.translation);
     Ok(())
 }

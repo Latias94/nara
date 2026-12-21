@@ -8,7 +8,7 @@ use nara_physics3d::{
     Physics3dPlugin, PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d,
     RigidBody3d, Sleeping3d, Velocity3d,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 const BALL: Collider3d = Collider3d::Sphere { radius: 0.5 };
 const STEP: Duration = Duration::from_millis(10);
@@ -39,14 +39,10 @@ fn offsets_and_compound_parts_are_committed_and_query_filters_compose() {
             ColliderOffset3d(PhysicsPose3d::new(Vec3::X * 2.0, Quat::IDENTITY)),
         ))
         .id();
-    let one = world
-        .spawn((BALL, Transform3d::from_xyz(6.0, 0.0, 0.0)))
-        .id();
-    let two = world
-        .spawn((BALL, Transform3d::from_xyz(8.0, 0.0, 0.0)))
-        .id();
+    let one = world.spawn((BALL, Transform::from_xyz(6.0, 0.0, 0.0))).id();
+    let two = world.spawn((BALL, Transform::from_xyz(8.0, 0.0, 0.0))).id();
     let three = world
-        .spawn((BALL, Transform3d::from_xyz(10.0, 0.0, 0.0)))
+        .spawn((BALL, Transform::from_xyz(10.0, 0.0, 0.0)))
         .id();
     app.step_fixed(STEP).unwrap();
     let physics = app.world().resource::<PhysicsWorld3d>();
@@ -196,7 +192,7 @@ fn velocity_kinematics_integrate_and_interpolate_with_no_pose_feedback() {
         .body_pose(actor)
         .unwrap()
         .translation;
-    let visual = world.get::<Transform3d>(actor).unwrap().translation;
+    let visual = world.get::<Transform>(actor).unwrap().translation;
     assert!(committed.abs_diff_eq(Vec3::X * 0.12, 1.0e-5));
     assert!(visual.abs_diff_eq(Vec3::X * 0.105, 1.0e-5));
 }
@@ -244,14 +240,14 @@ fn springs_and_spherical_cones_constrain_native_motion() {
         .spawn((
             RigidBody3d::Dynamic,
             BALL,
-            Transform3d::from_xyz(0.0, 3.0, 0.0),
+            Transform::from_xyz(0.0, 3.0, 0.0),
         ))
         .id();
     let swinger = world
         .spawn((
             RigidBody3d::Dynamic,
             BALL,
-            Transform3d::from_rotation(Quat::from_rotation_z(0.6)),
+            Transform::from_rotation(Quat::from_rotation_z(0.6)),
         ))
         .id();
     world.spawn(Joint3d::new(
@@ -291,7 +287,7 @@ fn headless_model_scene_colliders_work_without_render_3d_and_survive_reload_cycl
     use nara_physics3d::{ModelColliderFailure3d, ModelColliderProvider};
     use nara_scene::{
         components::{Collider3dSource, ModelScene3dSource},
-        spatial::{Spatial3dPlugin, SpatialPlugin},
+        spatial::SpatialPlugin,
     };
 
     let source_id: AssetId = "0193cfee-1971-7000-8000-000000000077".parse().unwrap();
@@ -357,7 +353,7 @@ fn headless_model_scene_colliders_work_without_render_3d_and_survive_reload_cycl
     let archive = NpakArchive::from_bytes(encode_npak(&inputs).unwrap()).unwrap();
 
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, SpatialPlugin, Spatial3dPlugin, Physics3dPlugin))
+    app.add_plugins((AssetPlugin, SpatialPlugin, Physics3dPlugin))
         .unwrap();
     app.set_asset_source(RuntimeAssetSource::from_npak_archive(Arc::new(archive)))
         .unwrap();
@@ -398,7 +394,7 @@ fn headless_model_scene_colliders_work_without_render_3d_and_survive_reload_cycl
                 .world_mut()
                 .unwrap()
                 .spawn((
-                    Transform3d::IDENTITY,
+                    Transform::IDENTITY,
                     ModelScene3dSource {
                         model: model_ref,
                         material: None,
@@ -497,7 +493,7 @@ fn headless_model_scene_colliders_work_without_render_3d_and_survive_reload_cycl
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             Collider3dSource {
                 shape: "mesh_trimesh".into(),
                 mesh: Some(mesh_ref),
@@ -532,7 +528,7 @@ fn headless_model_scene_colliders_work_without_render_3d_and_survive_reload_cycl
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             ModelScene3dSource {
                 model: model_ref,
                 material: None,

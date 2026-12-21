@@ -11,7 +11,7 @@ use nara_core::Vec3;
 use nara_ecs::Mut;
 use nara_scene::{
     FloatingOrigin3d,
-    spatial::{Spatial3dPlugin, Transform3d},
+    spatial::{SpatialPlugin, Transform},
 };
 
 use super::*;
@@ -134,13 +134,13 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(TAKEOFF),
+            Transform::from_translation(TAKEOFF),
             NavAgent3d::autonomous(GOAL).with_auto_repath(false),
         ))
         .id();
     let step = Duration::from_millis(50);
     app.step_fixed(step).unwrap();
-    let crossed = app.world().get::<Transform3d>(walker).unwrap().translation;
+    let crossed = app.world().get::<Transform>(walker).unwrap().translation;
     assert!(crossed.x > TAKEOFF.x);
     assert!(app.world().get::<NavAgent3d>(walker).unwrap().has_path());
 
@@ -156,7 +156,7 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
     assert_ne!(old_revision, new_revision);
     app.step_fixed(step).unwrap();
     assert_eq!(
-        app.world().get::<Transform3d>(walker).unwrap().translation,
+        app.world().get::<Transform>(walker).unwrap().translation,
         crossed
     );
     assert!(!app.world().get::<NavAgent3d>(walker).unwrap().has_path());
@@ -243,11 +243,11 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
 fn binding_a_new_query_and_reloading_at_an_existing_offset_are_idempotent() {
     let product = product();
     let (mut app, _) = bound_app(product, &islands(10));
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let shift = Vec3::new(50_000.0, 6.0, 0.0);
     app.world_mut()
         .unwrap()
-        .spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+        .spawn((FloatingOrigin3d, Transform::from_translation(shift)));
     app.update_with_delta(Duration::ZERO).unwrap();
 
     let world = app.world_mut().unwrap();
@@ -324,12 +324,12 @@ fn platform_docks_drains_and_retains_identity_across_reload_and_rebase() {
     use crate::{NavLinkAnchor, NavTraversalKind, OffMeshLinkPolicy};
     let product = product();
     let (mut app, _) = bound_app(product, &islands(10));
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    let platform = world.spawn(Transform3d::from_translation(LANDING)).id();
+    let platform = world.spawn(Transform::from_translation(LANDING)).id();
     let rider = world
         .spawn((
-            Transform3d::from_translation(TAKEOFF),
+            Transform::from_translation(TAKEOFF),
             NavAgent3d::autonomous(GOAL)
                 .with_radius(0.)
                 .with_max_snap_distance(0.1),
@@ -357,7 +357,7 @@ fn platform_docks_drains_and_retains_identity_across_reload_and_rebase() {
                     .get_mut::<NavAgent3d>(rider)
                     .unwrap()
                     .submit_traversal_progress(&nav, id, progress, point)?;
-                world.get_mut::<Transform3d>(rider).unwrap().translation = result;
+                world.get_mut::<Transform>(rider).unwrap().translation = result;
                 Ok::<_, NavQueryError>(result)
             })
     };
@@ -377,14 +377,10 @@ fn platform_docks_drains_and_retains_identity_across_reload_and_rebase() {
     world
         .resource_mut::<NavMesh3dQuery>()
         .set_off_mesh_link_policy(id, OffMeshLinkPolicy::DrainOnly);
-    world
-        .get_mut::<Transform3d>(platform)
-        .unwrap()
-        .translation
-        .x += 0.00001;
+    world.get_mut::<Transform>(platform).unwrap().translation.x += 0.00001;
     let waiter = world
         .spawn((
-            Transform3d::from_translation(TAKEOFF),
+            Transform::from_translation(TAKEOFF),
             NavAgent3d::autonomous(GOAL).with_radius(0.),
         ))
         .id();
@@ -398,7 +394,7 @@ fn platform_docks_drains_and_retains_identity_across_reload_and_rebase() {
     let between = Vec3::new(3., 2., 0.5);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(platform)
+        .get_mut::<Transform>(platform)
         .unwrap()
         .translation = between;
     app.step_fixed(step).unwrap();
@@ -431,7 +427,7 @@ fn platform_docks_drains_and_retains_identity_across_reload_and_rebase() {
     let dock = LANDING + Vec3::X * 0.5;
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(platform)
+        .get_mut::<Transform>(platform)
         .unwrap()
         .translation = dock;
     app.step_fixed(step).unwrap();
@@ -446,7 +442,7 @@ fn platform_docks_drains_and_retains_identity_across_reload_and_rebase() {
     let shift = Vec3::new(50_000., 0., 0.);
     app.world_mut()
         .unwrap()
-        .spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+        .spawn((FloatingOrigin3d, Transform::from_translation(shift)));
     app.update_with_delta(Duration::ZERO).unwrap();
     app.step_fixed(step).unwrap();
     let nav = app.world().resource::<NavMesh3dQuery>();
@@ -467,7 +463,7 @@ fn platform_docks_drains_and_retains_identity_across_reload_and_rebase() {
     assert_eq!(submit(&mut app, 1., between - shift), Ok(exit - shift));
     app.step_fixed(step).unwrap();
     assert!(agent(&app).traversal_request().is_none());
-    assert!(app.world().get::<Transform3d>(rider).unwrap().translation.x > (exit - shift).x);
+    assert!(app.world().get::<Transform>(rider).unwrap().translation.x > (exit - shift).x);
 }
 
 fn shifted_bridge(spec: OffMeshLink3d) -> OffMeshLink3d {

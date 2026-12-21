@@ -4,7 +4,7 @@ use kira::Decibels;
 use nara_core::{Vec2, Vec3};
 use nara_ecs::{Component, Entity};
 use nara_reflect::Schema;
-use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
 
 use crate::{
     AudioDopplerSettings, AudioMixer, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,
@@ -13,7 +13,7 @@ use crate::{
 
 /// Marks the active 2D listener. If several have finite positions, the lowest entity ID wins.
 #[derive(Component, Clone, Copy, Debug, Default)]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct AudioListener2d;
 
 /// Adds distance attenuation and horizontal panning to an [`AudioPlayer`](crate::AudioPlayer).
@@ -21,7 +21,7 @@ pub struct AudioListener2d;
 /// The listener hears full gain inside `min_distance` and silence at `max_distance`.
 /// A spatial player stays silent while it has no valid listener or position.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct SpatialAudio2d {
     pub min_distance: f32,
     pub max_distance: f32,
@@ -136,7 +136,7 @@ impl Default for AudioCone3d {
 }
 
 impl AudioCone3d {
-    fn gain(self, emitter: &GlobalTransform3d, to_listener: Vec3) -> f32 {
+    fn gain(self, emitter: &GlobalTransform, to_listener: Vec3) -> f32 {
         if !(0.0..=self.outer_angle).contains(&self.inner_angle)
             || self.outer_angle > std::f32::consts::TAU
             || !(0.0..=1.0).contains(&self.outer_gain)
@@ -311,14 +311,15 @@ pub(super) struct ListenerPose2d {
 }
 
 impl ListenerPose2d {
-    pub(super) fn from_pose(pose: GlobalTransform2d) -> Option<Self> {
-        let position = pose.translation();
+    pub(super) fn from_pose(pose: GlobalTransform) -> Option<Self> {
+        let position = pose.translation().truncate();
         position.is_finite().then_some(Self {
             position,
             right: pose
                 .affine()
-                .matrix2
+                .matrix3
                 .x_axis
+                .truncate()
                 .try_normalize()
                 .unwrap_or(Vec2::X),
         })
@@ -334,7 +335,7 @@ pub(super) struct ListenerPose3d {
 
 impl ListenerPose3d {
     pub(super) fn from_global(
-        global: &GlobalTransform3d,
+        global: &GlobalTransform,
         velocity: Option<&AudioVelocity3d>,
     ) -> Option<Self> {
         let position = global.translation();
@@ -352,15 +353,15 @@ impl ListenerPose3d {
 /// local entity among valid poses wins. ECS systems prefer authored identities.
 #[must_use]
 pub fn select_audio_listener_3d<'a>(
-    listeners: impl Iterator<Item = (Entity, &'a GlobalTransform3d)>,
-) -> Option<(Entity, &'a GlobalTransform3d)> {
+    listeners: impl Iterator<Item = (Entity, &'a GlobalTransform)>,
+) -> Option<(Entity, &'a GlobalTransform)> {
     ordered_listener_3d(listeners, |_| None)
 }
 
 pub(crate) fn ordered_listener_3d<'a, 'i>(
-    listeners: impl Iterator<Item = (Entity, &'a GlobalTransform3d)>,
+    listeners: impl Iterator<Item = (Entity, &'a GlobalTransform)>,
     identity: impl Fn(Entity) -> Option<&'i nara_scene::EntityIdentity>,
-) -> Option<(Entity, &'a GlobalTransform3d)> {
+) -> Option<(Entity, &'a GlobalTransform)> {
     listeners
         .filter(|(_, global)| ListenerPose3d::from_global(global, None).is_some())
         .min_by_key(|(entity, _)| nara_scene::EntityOrderKey::new(*entity, identity(*entity)))
@@ -416,7 +417,7 @@ impl SpatialMix {
         spatial: SpatialAudio3d,
         attenuation: AudioAttenuation,
         cone: Option<&AudioCone3d>,
-        emitter: Option<&GlobalTransform3d>,
+        emitter: Option<&GlobalTransform>,
         listener: Option<ListenerPose3d>,
         emitter_velocity: Option<&AudioVelocity3d>,
         doppler: AudioDopplerSettings,
@@ -531,7 +532,7 @@ pub(super) fn resolve_reverb_zones<'a>(
     zones: impl Iterator<
         Item = (
             &'a AudioReverbZone3d,
-            &'a GlobalTransform3d,
+            &'a GlobalTransform,
             &'a InheritedVisibility,
         ),
     >,
@@ -613,7 +614,7 @@ pub(super) fn reverb_sends(zones: &[ResolvedReverbZone], emitter: Vec3) -> Spati
 
 #[cfg(test)]
 mod tests {
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::Transform;
 
     use super::*;
 
@@ -644,8 +645,8 @@ mod tests {
 
     #[test]
     fn extreme_tangential_velocity_preserves_exact_unity_doppler_pitch() {
-        let emitter = GlobalTransform3d::from_transform(Transform3d::from_xyz(13.0, 24.0, 0.0));
-        let listener = GlobalTransform3d::from_transform(Transform3d::from_xyz(10.0, 20.0, 0.0));
+        let emitter = GlobalTransform::from_transform(Transform::from_xyz(13.0, 24.0, 0.0));
+        let listener = GlobalTransform::from_transform(Transform::from_xyz(10.0, 20.0, 0.0));
         let tangential = AudioVelocity3d(Vec3::new(4.0, -3.0, 0.0) * 2_147_483_648.0);
         let spatial = SpatialAudio3d {
             doppler_factor: 1.0,

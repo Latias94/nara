@@ -1,6 +1,6 @@
 use nara_core::{Affine2, Vec2};
 use nara_ecs::Component;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 /// A local-space simple ring with 3 to 16 corners. Inline storage keeps obstacles Copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +63,7 @@ pub enum NavObstacleShape2d {
 
 /// Local shape transformed by the full entity hierarchy. Avoidance uses a bounding disc.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct NavObstacle2d {
     pub radius: f32,
     pub shape: NavObstacleShape2d,

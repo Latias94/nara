@@ -1022,7 +1022,7 @@ mod tests {
     fn fixed_step_rewind_reproduces_portal_jump_and_landing() {
         use crate::{OffMeshLinkPolicy, TiledNavMesh3dPlugin, rollback::NavCheckpoint3d};
         use nara_app::App;
-        use nara_scene::spatial::Transform3d;
+        use nara_scene::spatial::Transform;
         use std::time::Duration;
 
         let mut grid = islands();
@@ -1037,7 +1037,7 @@ mod tests {
             .world_mut()
             .unwrap()
             .spawn((
-                Transform3d::from_translation(Vec3::new(8., 0., 4.)),
+                Transform::from_translation(Vec3::new(8., 0., 4.)),
                 NavAgent3d::autonomous(goal)
                     .with_radius(0.)
                     .with_speed(20.)
@@ -1046,7 +1046,7 @@ mod tests {
             .id();
         let step = Duration::from_millis(50);
         let agent = |app: &App| app.world().get::<NavAgent3d>(entity).unwrap().clone();
-        let pose = |app: &App| *app.world().get::<Transform3d>(entity).unwrap();
+        let pose = |app: &App| *app.world().get::<Transform>(entity).unwrap();
         for _ in 0..60 {
             app.step_fixed(step).unwrap();
             if agent(&app).active_off_mesh_link().is_some() {
@@ -1076,7 +1076,7 @@ mod tests {
         let world = app.world_mut().unwrap();
         checkpoint.restore(world);
         *world.get_mut::<NavAgent3d>(entity).unwrap() = saved;
-        *world.get_mut::<Transform3d>(entity).unwrap() = transform;
+        *world.get_mut::<Transform>(entity).unwrap() = transform;
         app.step_fixed(step).unwrap();
         assert!(expected.checkpoint_eq(&agent(&app)));
         for _ in 0..60 {

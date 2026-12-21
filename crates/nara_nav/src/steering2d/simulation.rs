@@ -2,12 +2,15 @@ use std::collections::{HashMap, HashSet};
 
 use glam::DVec2;
 use nara_app::FixedTime;
-use nara_core::{Affine2, Vec2};
+use nara_core::{Affine2, Affine3A, Vec2};
 use nara_ecs::{
     ChildOf, DetectChangesMut, Entity, Local, Mut, ParamSet, Query, Res, ResMut, Resource, With,
     bevy_ecs::{entity_disabling::Disabled, query::Allow},
 };
-use nara_scene::{EntityIdentity, EntityOrderKey, spatial::Transform2d};
+use nara_scene::{
+    EntityIdentity, EntityOrderKey,
+    spatial::{SpatialAffineOverride, Transform},
+};
 
 use crate::{
     MotionMode, NavAreaMask, NavMesh2dQuery, RepathBudget, nonnegative,
@@ -16,33 +19,44 @@ use crate::{
 
 use super::{NavAgent2d, NavObstacle2d, Travel};
 
-type Poses<'w, 's> =
-    Query<'w, 's, (Option<&'static Transform2d>, Option<&'static ChildOf>), Allow<Disabled>>;
+type LocalPose = (Option<Transform>, Option<SpatialAffineOverride>);
+type Poses<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static Transform>,
+        Option<&'static ChildOf>,
+        Option<&'static SpatialAffineOverride>,
+    ),
+    Allow<Disabled>,
+>;
 type TransformAccess<'w, 's> = ParamSet<
     'w,
     's,
     (
         Poses<'static, 'static>,
-        Query<'static, 'static, &'static mut Transform2d>,
+        Query<'static, 'static, &'static mut Transform>,
     ),
 >;
 
 #[derive(Clone, Copy)]
 struct Pose {
     affine: Affine2,
+    full: Affine3A,
     depth: usize,
 }
 
 #[derive(Default)]
 struct PoseCache {
     entries: HashMap<Entity, Option<Pose>>,
-    chain: Vec<(Entity, Option<Transform2d>)>,
+    chain: Vec<(Entity, LocalPose)>,
     visiting: HashSet<Entity>,
 }
 
 impl PoseCache {
     const ROOT: Pose = Pose {
         affine: Affine2::IDENTITY,
+        full: Affine3A::IDENTITY,
         depth: 0,
     };
 
@@ -58,15 +72,17 @@ impl PoseCache {
                 result = None;
                 break;
             }
-            let Ok((local, parent)) = poses.get(ancestor) else {
+            let Ok((local, parent, exact)) = poses.get(ancestor) else {
                 break;
             };
-            self.chain.push((ancestor, local.copied()));
+            self.chain
+                .push((ancestor, (local.copied(), exact.copied())));
             next = parent.map(ChildOf::parent);
         }
         self.visiting.clear();
-        for (entity, local) in self.chain.drain(..).rev() {
-            result = result.and_then(|parent| Self::compose(parent, local.as_ref()));
+        for (entity, (local, exact)) in self.chain.drain(..).rev() {
+            result =
+                result.and_then(|parent| Self::compose(parent, local.as_ref(), exact.as_ref()));
             self.entries.insert(entity, result);
         }
         result
@@ -79,10 +95,23 @@ impl PoseCache {
         }
     }
 
-    fn compose(parent: Pose, local: Option<&Transform2d>) -> Option<Pose> {
-        let affine = local.map_or(parent.affine, |local| parent.affine * local.affine());
-        affine.is_finite().then_some(Pose {
+    fn compose(
+        parent: Pose,
+        local: Option<&Transform>,
+        exact: Option<&SpatialAffineOverride>,
+    ) -> Option<Pose> {
+        let full = exact.map_or_else(
+            || local.map_or(parent.full, |local| parent.full * local.affine()),
+            |exact| (parent.full.as_daffine3() * exact.0).as_affine3a(),
+        );
+        let affine = Affine2::from_cols(
+            full.matrix3.x_axis.truncate(),
+            full.matrix3.y_axis.truncate(),
+            full.translation.truncate(),
+        );
+        full.is_finite().then_some(Pose {
             affine,
+            full,
             depth: parent.depth + 1,
         })
     }
@@ -129,7 +158,7 @@ pub(crate) struct Scratch {
     crowd: Crowd,
     moving: Vec<MovingAgent>,
     motions: Vec<Motion>,
-    staged: Vec<(Entity, Transform2d)>,
+    staged: Vec<(Entity, Transform)>,
     orca: OrcaScratch,
 }
 
@@ -137,8 +166,8 @@ pub(crate) fn update(
     (time, (repath, mut latch)): (Res<FixedTime>, crate::repath::RepathInputs<'_>),
     mut nav: ResMut<NavMesh2dQuery>,
     mut transforms: TransformAccess<'_, '_>,
-    mut agents: Query<(Entity, &mut NavAgent2d), With<Transform2d>>,
-    obstacles: Query<(Entity, &NavObstacle2d), With<Transform2d>>,
+    mut agents: Query<(Entity, &mut NavAgent2d), With<Transform>>,
+    obstacles: Query<(Entity, &NavObstacle2d), With<Transform>>,
     mut state: ResMut<NavSteeringState2d>,
     (mut scratch, identities, mut metrics): (
         Local<Scratch>,
@@ -213,7 +242,7 @@ pub(crate) fn update(
                 });
             }
         }
-        let carved = nav.bypass_change_detection().set_carves(rings);
+        let carved = nav.bypass_change_detection().set_ecs_carves(rings);
         let moved = nav
             .bypass_change_detection()
             .update_link_anchors(|entity, offset| {
@@ -413,11 +442,16 @@ pub(crate) fn update(
         cache.entries.clear();
         for motion in motions.drain(..) {
             let result = cache.parent(motion.entity, &poses).and_then(|parent| {
-                let (local, _) = poses.get(motion.entity).ok()?;
-                let local = local?.with_translation(
-                    inverse(parent.affine)?.transform_point2(motion.to.as_vec2()),
+                let (local, _, exact) = poses.get(motion.entity).ok()?;
+                if exact.is_some() {
+                    return None;
+                }
+                let mut local = *local?;
+                let z_offset = parent.full.matrix3.z_axis.truncate() * local.translation.z;
+                local.set_xy(
+                    inverse(parent.affine)?.transform_point2(motion.to.as_vec2() - z_offset),
                 );
-                let pose = PoseCache::compose(parent, Some(&local))?;
+                let pose = PoseCache::compose(parent, Some(&local), None)?;
                 Some((pose, local))
             });
             let Ok((_, mut agent)) = agents.get_mut(motion.entity) else {

@@ -9,7 +9,7 @@ use nara_nav::{
     NavMesh2dAsset, NavMesh2dQuery, NavMesh3dAsset, NavMesh3dQuery, NavPathStatus, NavQueryFilter,
     OffMeshLink2d, OffMeshLink3d, OffMeshLinkId,
 };
-use nara_scene::spatial::{Transform2d, Transform3d};
+use nara_scene::spatial::Transform;
 
 const ENTRY: Vec2 = Vec2::new(2., 1.);
 const LANDING: Vec2 = Vec2::new(8., 1.);
@@ -23,7 +23,7 @@ fn xyz(p: Vec2) -> Vec3 {
 // area, so the cooked XY graph can close them independently of the XZ runtime handles.
 struct Crossing {
     app: App,
-    agent: Entity,
+    agents: (Entity, Entity),
     bridges: [OffMeshLinkId; 2],
 }
 
@@ -84,28 +84,34 @@ impl Crossing {
         let world = app.world_mut().unwrap();
         world.insert_resource(NavMesh2dQuery::new(Arc::new(flat)).unwrap());
         world.insert_resource(spatial);
-        let agent = world
-            .spawn((
-                Transform2d::from_translation(ENTRY),
-                Transform3d::from_translation(xyz(ENTRY)),
-                NavAgent2d::autonomous(GOAL)
-                    .with_speed(6.)
-                    .with_acceleration(0.)
-                    .with_radius(0.)
-                    .with_arrival_distance(0.001)
-                    .with_max_snap_distance(0.1)
-                    .with_motion_mode(mode),
-                NavAgent3d::autonomous(xyz(GOAL))
-                    .with_speed(6.)
-                    .with_acceleration(0.)
-                    .with_radius(0.)
-                    .with_max_snap_distance(0.1)
-                    .with_motion_mode(mode),
-            ))
-            .id();
+        let agents = (
+            world
+                .spawn((
+                    Transform::from_translation(ENTRY.extend(0.0)),
+                    NavAgent2d::autonomous(GOAL)
+                        .with_speed(6.)
+                        .with_acceleration(0.)
+                        .with_radius(0.)
+                        .with_arrival_distance(0.001)
+                        .with_max_snap_distance(0.1)
+                        .with_motion_mode(mode),
+                ))
+                .id(),
+            world
+                .spawn((
+                    Transform::from_translation(xyz(ENTRY)),
+                    NavAgent3d::autonomous(xyz(GOAL))
+                        .with_speed(6.)
+                        .with_acceleration(0.)
+                        .with_radius(0.)
+                        .with_max_snap_distance(0.1)
+                        .with_motion_mode(mode),
+                ))
+                .id(),
+        );
         Self {
             app,
-            agent,
+            agents,
             bridges,
         }
     }
@@ -132,11 +138,11 @@ impl Crossing {
     fn teleport(&mut self, point: Vec2) {
         let world = self.app.world_mut().unwrap();
         world
-            .get_mut::<Transform2d>(self.agent)
+            .get_mut::<Transform>(self.agents.0)
             .unwrap()
-            .translation = point;
+            .set_xy(point);
         world
-            .get_mut::<Transform3d>(self.agent)
+            .get_mut::<Transform>(self.agents.1)
             .unwrap()
             .translation = xyz(point);
     }
@@ -144,8 +150,8 @@ impl Crossing {
     fn agents(&self) -> (&NavAgent2d, &NavAgent3d) {
         let world = self.app.world();
         (
-            world.get(self.agent).unwrap(),
-            world.get(self.agent).unwrap(),
+            world.get(self.agents.0).unwrap(),
+            world.get(self.agents.1).unwrap(),
         )
     }
 
@@ -221,17 +227,19 @@ fn teleport_to_valid_ground_releases_an_unprojectable_retreat_anchor() {
     run.close(0);
     let world = run.app.world_mut().unwrap();
     let mask = NavAreaMask::from_area(NavAreaId(0));
-    world.get_mut::<NavAgent2d>(run.agent).unwrap().area_mask = mask;
-    world.get_mut::<NavAgent3d>(run.agent).unwrap().area_mask = mask;
+    world.get_mut::<NavAgent2d>(run.agents.0).unwrap().area_mask = mask;
+    world.get_mut::<NavAgent3d>(run.agents.1).unwrap().area_mask = mask;
     run.step(2);
     run.check(NavPathStatus::WaitingForSurface);
     run.teleport(LANDING);
     // Initial requests outrank the retry. The deferred step must not forget the teleport.
     for _ in 0..32 {
         run.app.world_mut().unwrap().spawn((
-            Transform2d::from_translation(LANDING),
-            Transform3d::from_translation(xyz(LANDING)),
+            Transform::from_translation(LANDING.extend(0.0)),
             NavAgent2d::autonomous(GOAL).with_radius(0.),
+        ));
+        run.app.world_mut().unwrap().spawn((
+            Transform::from_translation(xyz(LANDING)),
             NavAgent3d::autonomous(xyz(GOAL)).with_radius(0.),
         ));
     }
@@ -272,11 +280,11 @@ impl Crossing {
             Some(p)
         );
     }
-    fn positions(&self, id: Entity) -> (Vec2, Vec3) {
+    fn positions(&self, id: (Entity, Entity)) -> (Vec2, Vec3) {
         let world = self.app.world();
         (
-            world.get::<Transform2d>(id).unwrap().translation,
-            world.get::<Transform3d>(id).unwrap().translation,
+            world.get::<Transform>(id.0).unwrap().xy(),
+            world.get::<Transform>(id.1).unwrap().translation,
         )
     }
 }
@@ -296,18 +304,23 @@ fn drain_admits_only_committed_crossings_and_preserves_local_traffic() {
     );
     let [local, a, b] = [Vec2::new(2.8, 1.), GOAL, GOAL].map(|goal| {
         let start = Vec2::new(0.2, 1.);
-        w.spawn((
-            Transform2d::from_translation(start),
-            Transform3d::from_translation(xyz(start)),
-            NavAgent2d::autonomous(goal)
-                .with_radius(0.)
-                .with_speed(1.)
-                .with_arrival_distance(0.),
-            NavAgent3d::autonomous(xyz(goal))
-                .with_radius(0.)
-                .with_speed(1.),
-        ))
-        .id()
+        (
+            w.spawn((
+                Transform::from_translation(start.extend(0.0)),
+                NavAgent2d::autonomous(goal)
+                    .with_radius(0.)
+                    .with_speed(1.)
+                    .with_arrival_distance(0.),
+            ))
+            .id(),
+            w.spawn((
+                Transform::from_translation(xyz(start)),
+                NavAgent3d::autonomous(xyz(goal))
+                    .with_radius(0.)
+                    .with_speed(1.),
+            ))
+            .id(),
+        )
     });
     run.step(15);
     let link = run.agents().1.active_off_mesh_link().unwrap();
@@ -330,10 +343,10 @@ fn drain_admits_only_committed_crossings_and_preserves_local_traffic() {
     );
     for tick in 0..46 {
         let before = run.positions(local);
-        let active = run.positions(run.agent);
+        let active = run.positions(run.agents);
         run.step(1);
         let next = run.positions(local);
-        let now = run.positions(run.agent);
+        let now = run.positions(run.agents);
         assert!(next.0.x > before.0.x && next.1.x > before.1.x);
         assert!(now.0.x > active.0.x && now.1.x > active.1.x);
         let world = run.app.world();
@@ -350,14 +363,14 @@ fn drain_admits_only_committed_crossings_and_preserves_local_traffic() {
             for id in [a, b] {
                 assert!(
                     world
-                        .get::<NavAgent2d>(id)
+                        .get::<NavAgent2d>(id.0)
                         .unwrap()
                         .remaining()
                         .contains(&(ENTRY + 2. * Vec2::Y))
                 );
                 assert!(
                     world
-                        .get::<NavAgent3d>(id)
+                        .get::<NavAgent3d>(id.1)
                         .unwrap()
                         .remaining()
                         .contains(&xyz(ENTRY + 2. * Vec2::Y))
@@ -394,8 +407,8 @@ fn drain_admits_only_committed_crossings_and_preserves_local_traffic() {
     for (id, previous) in walkers.into_iter().zip(before) {
         let current = run.positions(id);
         assert!(current.0.x > previous.0.x && current.1.x > previous.1.x);
-        assert!(world.get::<NavAgent2d>(id).unwrap().has_path());
-        assert!(world.get::<NavAgent3d>(id).unwrap().has_path());
+        assert!(world.get::<NavAgent2d>(id.0).unwrap().has_path());
+        assert!(world.get::<NavAgent3d>(id.1).unwrap().has_path());
     }
 }
 
@@ -437,8 +450,14 @@ fn fresh_app_rebinds_saved_direction_and_matches_uninterrupted_motion() {
         for run in [&mut live, &mut loaded] {
             if precise {
                 let world = run.app.world_mut().unwrap();
-                world.get_mut::<NavAgent2d>(run.agent).unwrap().acceleration = 9.;
-                world.get_mut::<NavAgent3d>(run.agent).unwrap().acceleration = 9.;
+                world
+                    .get_mut::<NavAgent2d>(run.agents.0)
+                    .unwrap()
+                    .acceleration = 9.;
+                world
+                    .get_mut::<NavAgent3d>(run.agents.1)
+                    .unwrap()
+                    .acceleration = 9.;
             }
         }
         live.step(23);
@@ -448,7 +467,7 @@ fn fresh_app_rebinds_saved_direction_and_matches_uninterrupted_motion() {
         let new_id = loaded.direct_2d();
         loaded.policy(new_id, DrainOnly);
         let w = loaded.app.world_mut().unwrap();
-        let mut x = w.get_mut::<NavAgent2d>(loaded.agent).unwrap();
+        let mut x = w.get_mut::<NavAgent2d>(loaded.agents.0).unwrap();
         let from = if precise {
             x.resume_off_mesh_link_snapshot(a.off_mesh_link_snapshot().unwrap())
         } else {
@@ -462,7 +481,7 @@ fn fresh_app_rebinds_saved_direction_and_matches_uninterrupted_motion() {
             assert!(x.resume_off_mesh_link(bad).is_err());
             assert_eq!(x.active_off_mesh_link(), Some(flat));
         }
-        let mut y = w.get_mut::<NavAgent3d>(loaded.agent).unwrap();
+        let mut y = w.get_mut::<NavAgent3d>(loaded.agents.1).unwrap();
         let from3 = if precise {
             y.resume_off_mesh_link_snapshot(b.off_mesh_link_snapshot().unwrap())
         } else {
@@ -472,13 +491,15 @@ fn fresh_app_rebinds_saved_direction_and_matches_uninterrupted_motion() {
         let mut bad = spatial;
         bad.progress = f32::NAN;
         assert!(y.resume_off_mesh_link(bad).is_err());
-        w.get_mut::<Transform2d>(loaded.agent).unwrap().translation = from;
-        w.get_mut::<Transform3d>(loaded.agent).unwrap().translation = from3;
+        w.get_mut::<Transform>(loaded.agents.0)
+            .unwrap()
+            .set_xy(from);
+        w.get_mut::<Transform>(loaded.agents.1).unwrap().translation = from3;
         for tick in 0..100 {
             live.step(1);
             loaded.step(1);
-            let expected = live.positions(live.agent);
-            let actual = loaded.positions(loaded.agent);
+            let expected = live.positions(live.agents);
+            let actual = loaded.positions(loaded.agents);
             if precise {
                 assert_eq!(actual, expected);
             } else {
@@ -526,8 +547,8 @@ fn checkpoints_preserve_policy_and_crossing_but_ignore_metrics() {
         let xy = NavCheckpoint2d::capture(world, |_| true);
         let spatial = NavCheckpoint3d::capture(world, |_| true);
         let row = (
-            *world.get::<Transform2d>(run.agent).unwrap(),
-            *world.get::<Transform3d>(run.agent).unwrap(),
+            *world.get::<Transform>(run.agents.0).unwrap(),
+            *world.get::<Transform>(run.agents.1).unwrap(),
             run.agents().0.clone(),
             run.agents().1.clone(),
         );
@@ -538,7 +559,7 @@ fn checkpoints_preserve_policy_and_crossing_but_ignore_metrics() {
             (0..50)
                 .map(|_| {
                     run.step(1);
-                    (digest(run), run.positions(run.agent))
+                    (digest(run), run.positions(run.agents))
                 })
                 .collect::<Vec<_>>()
         };
@@ -548,7 +569,8 @@ fn checkpoints_preserve_policy_and_crossing_but_ignore_metrics() {
         let world = run.app.world_mut().unwrap();
         xy.restore(world);
         spatial.restore(world);
-        world.entity_mut(run.agent).insert(row);
+        world.entity_mut(run.agents.0).insert((row.0, row.2));
+        world.entity_mut(run.agents.1).insert((row.1, row.3));
         world.resource_mut::<NavStepMetrics2d>().avoidance_us = u64::MAX;
         world.resource_mut::<NavStepMetrics3d>().searches_performed = usize::MAX;
         assert_eq!(digest(&run), saved);
@@ -621,10 +643,10 @@ fn a_later_draining_span_cannot_pull_an_agent_off_its_current_span() {
     assert!(flat.set_off_mesh_link_policy(later, Open));
     w.insert_resource(flat);
     w.insert_resource(spatial);
-    w.get_mut::<NavAgent2d>(run.agent)
+    w.get_mut::<NavAgent2d>(run.agents.0)
         .unwrap()
         .set_destination(ENTRY);
-    w.get_mut::<NavAgent3d>(run.agent)
+    w.get_mut::<NavAgent3d>(run.agents.1)
         .unwrap()
         .set_destination(xyz(ENTRY));
     run.teleport(links[1].end);
@@ -641,7 +663,7 @@ fn a_later_draining_span_cannot_pull_an_agent_off_its_current_span() {
     );
     run.step(45);
     run.check(NavPathStatus::Partial);
-    assert!(run.positions(run.agent).0.x >= 7. && run.positions(run.agent).1.x >= 7.);
+    assert!(run.positions(run.agents).0.x >= 7. && run.positions(run.agents).1.x >= 7.);
     run.policy(later, Open);
     run.step(110);
     run.check(NavPathStatus::Arrived);
@@ -655,11 +677,11 @@ fn resume_rejects_closed_links_on_a_new_query() {
     let flat = load.direct_2d();
     load.policy(flat, Closed);
     let w = load.app.world_mut().unwrap();
-    w.get_mut::<NavAgent2d>(load.agent)
+    w.get_mut::<NavAgent2d>(load.agents.0)
         .unwrap()
         .resume_off_mesh_link(run.agents().0.active_off_mesh_link().unwrap())
         .unwrap();
-    w.get_mut::<NavAgent3d>(load.agent)
+    w.get_mut::<NavAgent3d>(load.agents.1)
         .unwrap()
         .resume_off_mesh_link(run.agents().1.active_off_mesh_link().unwrap())
         .unwrap();
@@ -790,17 +812,17 @@ fn query_resume_is_atomic_and_deferred_mismatch_never_seeks_a_claimed_anchor() {
         assert_eq!(a.destination(), Some(GOAL));
         assert_eq!(b.destination(), Some(xyz(GOAL)));
         let w = load.app.world_mut().unwrap();
-        w.get_mut::<NavAgent2d>(load.agent)
+        w.get_mut::<NavAgent2d>(load.agents.0)
             .unwrap()
             .resume_off_mesh_link(flat)
             .unwrap();
-        w.get_mut::<NavAgent3d>(load.agent)
+        w.get_mut::<NavAgent3d>(load.agents.1)
             .unwrap()
             .resume_off_mesh_link(link)
             .unwrap();
         load.step(3);
         load.check(NavPathStatus::Invalidated);
-        assert_eq!(load.positions(load.agent), (ENTRY, xyz(ENTRY)));
+        assert_eq!(load.positions(load.agents), (ENTRY, xyz(ENTRY)));
         assert!(load.agents().0.remaining().is_empty() && load.agents().1.remaining().is_empty());
     }
     let mut load = Crossing::new(MotionMode::Transform);
@@ -902,12 +924,12 @@ fn resume_endpoints_are_uncommitted_or_landed_in_both_motion_modes() {
             let id = run.direct_2d();
             let w = run.app.world_mut().unwrap();
             let xy = w
-                .get_mut::<NavAgent2d>(run.agent)
+                .get_mut::<NavAgent2d>(run.agents.0)
                 .unwrap()
                 .resume_off_mesh_link(a)
                 .unwrap();
             let spatial = w
-                .get_mut::<NavAgent3d>(run.agent)
+                .get_mut::<NavAgent3d>(run.agents.1)
                 .unwrap()
                 .resume_off_mesh_link(b)
                 .unwrap();
@@ -999,11 +1021,11 @@ fn retargeting_preserves_committed_crossing_across_open_drain_closed_and_control
         let goal = if change { Vec2::new(9., 2.) } else { GOAL };
         let world = run.app.world_mut().unwrap();
         world
-            .get_mut::<NavAgent2d>(run.agent)
+            .get_mut::<NavAgent2d>(run.agents.0)
             .unwrap()
             .set_destination(goal);
         world
-            .get_mut::<NavAgent3d>(run.agent)
+            .get_mut::<NavAgent3d>(run.agents.1)
             .unwrap()
             .set_destination(xyz(goal));
         if tick == 30 {
@@ -1011,7 +1033,7 @@ fn retargeting_preserves_committed_crossing_across_open_drain_closed_and_control
             assert!(run.agents().1.active_off_mesh_link().is_some());
         }
         run.step(180);
-        let after = run.positions(run.agent);
+        let after = run.positions(run.agents);
         assert!(
             after.0.distance(goal) < 0.01 && after.1.distance(xyz(goal)) < 0.01,
             "tick={tick} drain={drain} change={change} after={after:?}"
@@ -1027,19 +1049,19 @@ fn retargeting_preserves_committed_crossing_across_open_drain_closed_and_control
     {
         let world = closed.app.world_mut().unwrap();
         world
-            .get_mut::<NavAgent2d>(closed.agent)
+            .get_mut::<NavAgent2d>(closed.agents.0)
             .unwrap()
             .set_destination(near);
         world
-            .get_mut::<NavAgent3d>(closed.agent)
+            .get_mut::<NavAgent3d>(closed.agents.1)
             .unwrap()
             .set_destination(xyz(near));
     }
     closed.step(1);
-    let first = closed.positions(closed.agent);
+    let first = closed.positions(closed.agents);
     assert!(first.0.x < 5. && first.1.x < 5., "first={first:?}");
     closed.step(179);
-    let final_pos = closed.positions(closed.agent);
+    let final_pos = closed.positions(closed.agents);
     assert!(final_pos.0.distance(near) < 0.01 && final_pos.1.distance(xyz(near)) < 0.01);
 }
 
@@ -1047,7 +1069,7 @@ fn retargeting_preserves_committed_crossing_across_open_drain_closed_and_control
 fn resumed_crossing_preserves_2d_remaining_distance_and_pre_step_retargets() {
     let mut live = Crossing::new(MotionMode::Transform);
     live.step(30);
-    let (p2, p3) = live.positions(live.agent);
+    let (p2, p3) = live.positions(live.agents);
     let (a, b) = live.agents();
     let before = (a.remaining_distance(p2), b.remaining_distance(p3));
     let snap2 = a.off_mesh_link_snapshot().unwrap();
@@ -1059,21 +1081,21 @@ fn resumed_crossing_preserves_2d_remaining_distance_and_pre_step_retargets() {
     let (from2, from3) = {
         let world = fresh.app.world_mut().unwrap();
         let x = world
-            .get_mut::<NavAgent2d>(fresh.agent)
+            .get_mut::<NavAgent2d>(fresh.agents.0)
             .unwrap()
             .resume_off_mesh_link_snapshot(snap2)
             .unwrap();
         let y = world
-            .get_mut::<NavAgent3d>(fresh.agent)
+            .get_mut::<NavAgent3d>(fresh.agents.1)
             .unwrap()
             .resume_off_mesh_link_snapshot(snap3)
             .unwrap();
         world
-            .get_mut::<Transform2d>(fresh.agent)
+            .get_mut::<Transform>(fresh.agents.0)
             .unwrap()
-            .translation = x;
+            .set_xy(x);
         world
-            .get_mut::<Transform3d>(fresh.agent)
+            .get_mut::<Transform>(fresh.agents.1)
             .unwrap()
             .translation = y;
         (x, y)
@@ -1087,16 +1109,16 @@ fn resumed_crossing_preserves_2d_remaining_distance_and_pre_step_retargets() {
     for goal in [Vec2::new(9., 2.), final_goal] {
         let world = fresh.app.world_mut().unwrap();
         world
-            .get_mut::<NavAgent2d>(fresh.agent)
+            .get_mut::<NavAgent2d>(fresh.agents.0)
             .unwrap()
             .set_destination(goal);
         world
-            .get_mut::<NavAgent3d>(fresh.agent)
+            .get_mut::<NavAgent3d>(fresh.agents.1)
             .unwrap()
             .set_destination(xyz(goal));
     }
     fresh.step(180);
-    let landed = fresh.positions(fresh.agent);
+    let landed = fresh.positions(fresh.agents);
     assert!(landed.0.distance(final_goal) < 0.01 && landed.1.distance(xyz(final_goal)) < 0.01);
 }
 
@@ -1112,11 +1134,11 @@ fn velocity_mode_mid_crossing_retarget_keeps_crossing_until_landing() {
     {
         let world = run.app.world_mut().unwrap();
         world
-            .get_mut::<NavAgent2d>(run.agent)
+            .get_mut::<NavAgent2d>(run.agents.0)
             .unwrap()
             .set_destination(goal);
         world
-            .get_mut::<NavAgent3d>(run.agent)
+            .get_mut::<NavAgent3d>(run.agents.1)
             .unwrap()
             .set_destination(xyz(goal));
     }

@@ -9,7 +9,7 @@ use nara_nav::{
     NavObstacle3d, NavPathStatus, NavQueryError, NavQueryFilter, NavRaycastOutcome3d,
     NavReachability, OffMeshLink3d,
 };
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform};
 
 const STEP: Duration = Duration::from_millis(50);
 
@@ -68,8 +68,8 @@ fn tick(app: &mut App) {
     app.step_fixed(STEP).unwrap();
 }
 
-fn pose(app: &App, entity: Entity) -> Transform3d {
-    *app.world().get::<Transform3d>(entity).unwrap()
+fn pose(app: &App, entity: Entity) -> Transform {
+    *app.world().get::<Transform>(entity).unwrap()
 }
 
 fn agent(app: &App, entity: Entity) -> &NavAgent3d {
@@ -83,7 +83,7 @@ fn nav(app: &App) -> &NavMesh3dQuery {
 fn spawn(app: &mut App, start: Vec3, agent: NavAgent3d) -> Entity {
     app.world_mut()
         .unwrap()
-        .spawn((Transform3d::from_translation(start), agent))
+        .spawn((Transform::from_translation(start), agent))
         .id()
 }
 
@@ -91,7 +91,7 @@ fn obstacle(app: &mut App, at: Vec3, radius: f32, carve: bool) -> Entity {
     app.world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(at + Vec3::Y * 0.875),
+            Transform::from_translation(at + Vec3::Y * 0.875),
             NavObstacle3d {
                 carve,
                 ..NavObstacle3d::cylinder(radius, 1.75)
@@ -115,7 +115,7 @@ fn link(start: Vec3, end: Vec3, cost_multiplier: f32, area: NavAreaId, tag: u32)
 fn agent_inserts_a_transform_on_spawn() {
     let mut world = nara_ecs::World::new();
     let agent = world.spawn(NavAgent3d::default());
-    assert_eq!(agent.get::<Transform3d>(), Some(&Transform3d::default()));
+    assert_eq!(agent.get::<Transform>(), Some(&Transform::default()));
 }
 
 #[test]
@@ -527,7 +527,7 @@ fn agent_reprojects_after_entering_the_mesh() {
     let entry = ground(1.0, 1.5);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(entity)
+        .get_mut::<Transform>(entity)
         .unwrap()
         .translation = entry;
     tick(&mut app);
@@ -564,7 +564,7 @@ fn autonomous_motion_accumulates_sub_ulp_steps_on_a_distant_surface() {
     let teleported = start + Vec3::X / 64.0;
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(entity)
+        .get_mut::<Transform>(entity)
         .unwrap()
         .translation = teleported;
     tick(&mut app);
@@ -658,7 +658,7 @@ fn agent_avoids_a_moving_non_carving_obstacle_crossing_its_route() {
         let center = ground(5.0, 1.3 + (tick_index.min(85) as f32) * 0.05);
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(circle)
+            .get_mut::<Transform>(circle)
             .unwrap()
             .translation = center + Vec3::Y * 0.875;
         tick(&mut app);
@@ -709,7 +709,7 @@ fn a_moved_carve_invalidates_the_corridor_and_a_distant_carve_preserves_progress
     let center = ground(4.5, 3.5);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(circle)
+        .get_mut::<Transform>(circle)
         .unwrap()
         .translation = center + Vec3::Y * 0.875;
     tick(&mut app);
@@ -1156,15 +1156,15 @@ fn interrupted_crossing_returns_to_takeoff_and_finishes_via_the_detour() {
 #[test]
 fn simultaneous_parent_and_child_motion_writes_world_destinations_through_a_spacer() {
     let mut app = app(query(grid(15, 13, |_, _| true)));
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let parent_start = ground(4.0, 7.0);
     let parent_goal = ground(4.0, 10.0);
-    let parent_pose = Transform3d {
+    let parent_pose = Transform {
         translation: parent_start,
         rotation: Quat::from_rotation_y(0.7),
         scale: Vec3::new(1.5, 2.0, 0.5),
     };
-    let child_local = Transform3d::from_xyz(2.0, 0.0, 0.0);
+    let child_local = Transform::from_xyz(2.0, 0.0, 0.0);
     let child_start = parent_pose
         .affine()
         .transform_point3(child_local.translation);
@@ -1188,7 +1188,7 @@ fn simultaneous_parent_and_child_motion_writes_world_destinations_through_a_spac
     tick(&mut app);
     let position = |app: &App, id| {
         app.world()
-            .get::<GlobalTransform3d>(id)
+            .get::<GlobalTransform>(id)
             .unwrap()
             .translation()
     };
@@ -1203,7 +1203,7 @@ fn simultaneous_parent_and_child_motion_writes_world_destinations_through_a_spac
     assert_eq!(pose(&app, child).scale, child_local.scale);
     let world_forward = app
         .world()
-        .get::<GlobalTransform3d>(child)
+        .get::<GlobalTransform>(child)
         .unwrap()
         .affine()
         .transform_vector3(Vec3::NEG_Z)

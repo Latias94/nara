@@ -103,7 +103,7 @@ mod two_d {
         NetTick,
         rollback::{RollbackConfig, RollbackSession, RollbackWorldRunner},
     };
-    use nara_scene_data::spatial::Transform2d;
+    use nara_scene_data::spatial::Transform;
 
     const SEAT: InputSeatId = InputSeatId::PRIMARY;
     const STEP: Duration = Duration::from_millis(100);
@@ -161,7 +161,7 @@ mod two_d {
             .world_mut()
             .unwrap()
             .spawn((
-                Transform2d::from_xy(1., 1.),
+                Transform::from_xy(1., 1.),
                 NavAgent2d::autonomous(Vec2::new(80., 1.))
                     .with_acceleration(acceleration)
                     .with_speed(10.)
@@ -169,7 +169,7 @@ mod two_d {
             ))
             .id();
         let mut runner = RollbackWorldRunner::new(app).unwrap();
-        runner.register_component::<Transform2d>().unwrap();
+        runner.register_component::<Transform>().unwrap();
         let config = RollbackConfig {
             fixed_dt: STEP,
             max_rollback_ticks: 8,
@@ -190,7 +190,7 @@ mod two_d {
         let world = session.app().world();
         (
             world
-                .get::<Transform2d>(entity)
+                .get::<Transform>(entity)
                 .unwrap()
                 .translation
                 .x

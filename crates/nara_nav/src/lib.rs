@@ -22,6 +22,8 @@ pub type NavStepMetrics2d = NavStepMetrics<2>;
 mod orca;
 #[cfg(feature = "3d")]
 mod origin;
+#[cfg(feature = "2d")]
+mod origin2d;
 #[cfg(feature = "3d")]
 mod query;
 #[cfg(feature = "2d")]
@@ -136,6 +138,7 @@ use nara_ecs::{
     SystemSet,
     bevy_ecs::system::{ParamBuilder, ParamSetBuilder, SystemParamBuilder},
 };
+use nara_scene::spatial::{OriginRebaseHandlerSet, SpatialConsumerSet, SpatialFixedSet};
 
 #[cfg(feature = "3d")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
@@ -157,7 +160,7 @@ impl Plugin for Nav3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.register_required_components::<NavObstacle3d, nara_scene::spatial::Transform3d>(
+        app.register_required_components::<NavObstacle3d, nara_scene::spatial::Transform>(
             Nav3dPlugin::declaration().id,
         )?;
         app.register_asset_loader(NavMesh3dLoader)?
@@ -187,7 +190,13 @@ struct Nav3dRollbackGuard;
 
 #[cfg(feature = "3d")]
 fn install_steering(app: &mut App) -> Result<(), PluginError> {
-    use nara_scene::{WorldOriginRebase, WorldOriginRebaseSet};
+    use nara_scene::WorldOriginRebase;
+    let rebase_navigation = origin::rebase_navigation;
+    let sync_navigation = origin::sync_navigation;
+    #[cfg(feature = "2d")]
+    let rebase_navigation = rebase_navigation.after(origin2d::rebase_navigation);
+    #[cfg(feature = "2d")]
+    let sync_navigation = sync_navigation.after(origin2d::sync_navigation);
     let steering = (
         ParamBuilder,
         ParamBuilder,
@@ -206,12 +215,16 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         .init_resource::<origin::ObstacleOrigins>()?
         .add_systems(
             WorldOriginRebase,
-            (origin::rebase_navigation, origin::rebase_obstacle_origins)
-                .in_set(WorldOriginRebaseSet),
+            (rebase_navigation, origin::rebase_obstacle_origins)
+                .chain()
+                .in_set(OriginRebaseHandlerSet::Navigation),
         )?
         .configure_sets(
             CoreStage::FixedUpdate,
-            Nav3dUpdateSet.in_set(FixedSimSet::NavPlan),
+            Nav3dUpdateSet
+                .in_set(FixedSimSet::NavPlan)
+                .in_set(SpatialFixedSet::Nav3d)
+                .after(SpatialFixedSet::Nav2d),
         )?
         .add_systems(
             CoreStage::TaskUpdate,
@@ -223,7 +236,7 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         )?
         .add_systems(
             CoreStage::PostUpdate,
-            origin::sync_navigation.after(WorldOriginRebaseSet),
+            sync_navigation.in_set(SpatialConsumerSet::SyncNavigation),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
@@ -283,9 +296,20 @@ impl Plugin for Nav2dPlugin {
             .init_resource::<NavStepMetrics2d>()?
             .init_resource::<NavSteeringState2d>()?
             .insert_resource(Nav2dRollbackGuard)?
+            .add_systems(
+                nara_scene::WorldOriginRebase,
+                origin2d::rebase_navigation.in_set(OriginRebaseHandlerSet::Navigation),
+            )?
+            .add_systems(
+                CoreStage::PostUpdate,
+                origin2d::sync_navigation.in_set(SpatialConsumerSet::SyncNavigation),
+            )?
             .configure_sets(
                 CoreStage::FixedUpdate,
-                Nav2dUpdateSet.in_set(FixedSimSet::NavPlan),
+                Nav2dUpdateSet
+                    .in_set(FixedSimSet::NavPlan)
+                    .in_set(SpatialFixedSet::Nav2d)
+                    .before(SpatialFixedSet::Nav3d),
             )?
             .add_systems(
                 CoreStage::TaskUpdate,
@@ -293,7 +317,11 @@ impl Plugin for Nav2dPlugin {
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
-                (query2d::refresh_bound_mesh, steering2d::update)
+                (
+                    origin2d::sync_navigation,
+                    query2d::refresh_bound_mesh,
+                    steering2d::update,
+                )
                     .chain()
                     .in_set(Nav2dUpdateSet),
             )?;

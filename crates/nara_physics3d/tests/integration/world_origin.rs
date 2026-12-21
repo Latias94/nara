@@ -10,7 +10,9 @@ use nara_physics3d::{
 };
 use nara_scene::{
     FloatingOrigin3d, WorldOriginOffset3d,
-    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
+    spatial::{
+        ChildOf, DAffine3, GlobalTransform, SpatialAffineOverride, SpatialPlugin, Transform,
+    },
 };
 
 const STEP: Duration = Duration::from_millis(20);
@@ -19,7 +21,7 @@ const FAR: f32 = 50_000.0;
 
 fn app(gravity: Vec3) -> App {
     let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, Physics3dPlugin)).unwrap();
+    app.add_plugins((SpatialPlugin, Physics3dPlugin)).unwrap();
     app.world_mut()
         .unwrap()
         .resource_mut::<PhysicsWorld3d>()
@@ -36,7 +38,7 @@ fn rebase(app: &mut App, delta: Vec3) {
     let world = app.world_mut().unwrap();
     let generation = world.resource::<WorldOriginOffset3d>().generation;
     let anchor = world
-        .spawn((FloatingOrigin3d, Transform3d::from_translation(delta)))
+        .spawn((FloatingOrigin3d, Transform::from_translation(delta)))
         .id();
     app.update_with_delta(Duration::ZERO).unwrap();
     let world = app.world_mut().unwrap();
@@ -76,7 +78,7 @@ fn compound_aabb_keeps_asymmetric_and_wide_span_endpoints_after_rebase() {
         let entity = app
             .world_mut()
             .unwrap()
-            .spawn((compound, Transform3d::from_translation(delta)))
+            .spawn((compound, Transform::from_translation(delta)))
             .id();
         step(&mut app);
         let check = |app: &App, center: Vec3| {
@@ -106,7 +108,7 @@ fn compound_aabb_keeps_asymmetric_and_wide_span_endpoints_after_rebase() {
         app.world_mut()
             .unwrap()
             .entity_mut(entity)
-            .insert(Transform3d::from_rotation(rotation));
+            .insert(Transform::from_rotation(rotation));
         step(&mut app);
         let point = Vec3::NEG_Y * 0.1;
         assert_eq!(
@@ -144,7 +146,7 @@ fn pair(first: Entity, second: Entity) -> (Entity, Entity) {
 
 fn spawn_pair(app: &mut App, sensor: bool, center: Vec3, separation: Vec3) -> (Entity, Entity) {
     let world = app.world_mut().unwrap();
-    let mut target = world.spawn((BALL, Transform3d::from_translation(center)));
+    let mut target = world.spawn((BALL, Transform::from_translation(center)));
     if sensor {
         target.insert(Sensor3d);
     }
@@ -153,7 +155,7 @@ fn spawn_pair(app: &mut App, sensor: bool, center: Vec3, separation: Vec3) -> (E
         .spawn((
             BALL,
             RigidBody3d::KinematicVelocity,
-            Transform3d::from_translation(center + separation),
+            Transform::from_translation(center + separation),
             Velocity3d::default(),
         ))
         .id();
@@ -347,7 +349,7 @@ fn disabled_force_impulse_and_wheel_points_stay_in_the_current_basis() {
         .spawn((
             RigidBody3d::Dynamic,
             BALL,
-            Transform3d::from_translation(point),
+            Transform::from_translation(point),
             Velocity3d::default(),
             ExternalForceAtPoint3d {
                 force: Vec3::X,
@@ -435,7 +437,7 @@ fn explicit_buoyancy_surface_remains_absolute_across_vertical_rebase() {
                 Collider3d::Cuboid {
                     half_extents: Vec3::splat(4.0),
                 },
-                Transform3d::from_xyz(0.0, altitude, 0.0),
+                Transform::from_xyz(0.0, altitude, 0.0),
             ))
             .id();
         let body = world
@@ -443,7 +445,7 @@ fn explicit_buoyancy_surface_remains_absolute_across_vertical_rebase() {
                 BALL,
                 RigidBody3d::Dynamic,
                 MassProperties3d::density(0.5),
-                Transform3d::from_xyz(0.0, altitude, 0.0),
+                Transform::from_xyz(0.0, altitude, 0.0),
                 Velocity3d {
                     linear: Vec3::X,
                     angular: Vec3::Z,
@@ -485,16 +487,12 @@ fn rebase_recomposes_committed_static_and_kinematic_child_positions() {
     let world = app.world_mut().unwrap();
     world.register_disabling_component::<CustomDisabled>();
     let root = world
-        .spawn((Transform3d::from_xyz(FAR, 0.0, 0.0), CustomDisabled))
+        .spawn((Transform::from_xyz(FAR, 0.0, 0.0), CustomDisabled))
         .id();
     let branch = world.spawn(ChildOf(root)).id();
     let bodies = [RigidBody3d::Static, RigidBody3d::KinematicPosition].map(|kind| {
         world
-            .spawn((
-                kind,
-                ChildOf(branch),
-                Transform3d::from_xyz(0.0018, 2.0, 0.0),
-            ))
+            .spawn((kind, ChildOf(branch), Transform::from_xyz(0.0018, 2.0, 0.0)))
             .id()
     });
     step(&mut app);
@@ -507,13 +505,13 @@ fn rebase_recomposes_committed_static_and_kinematic_child_positions() {
         assert_eq!(position, Vec3::new(0.0018, 2.0, 0.0));
         assert_eq!(
             app.world()
-                .get::<GlobalTransform3d>(body)
+                .get::<GlobalTransform>(body)
                 .unwrap()
                 .translation(),
             position
         );
         assert_eq!(
-            app.world().get::<Transform3d>(body).unwrap().translation,
+            app.world().get::<Transform>(body).unwrap().translation,
             position
         );
     }
@@ -524,15 +522,116 @@ fn rebase_recomposes_committed_static_and_kinematic_child_positions() {
 }
 
 #[test]
+fn parented_collider_uses_the_published_sheared_basis() {
+    let mut app = app(Vec3::ZERO);
+    let world = app.world_mut().unwrap();
+    let socket = world
+        .spawn(SpatialAffineOverride(DAffine3::from_cols(
+            Vec3::X.as_dvec3(),
+            (Vec3::X + Vec3::Y).as_dvec3(),
+            Vec3::Z.as_dvec3(),
+            Vec3::ZERO.as_dvec3(),
+        )))
+        .id();
+    let body = world
+        .spawn((BALL, ChildOf(socket), Transform::from_translation(Vec3::Y)))
+        .id();
+    step(&mut app);
+    let center = Vec3::X + Vec3::Y;
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(body)
+            .unwrap()
+            .translation(),
+        center
+    );
+    assert_eq!(physics(&app).body_pose(body).unwrap().translation, center);
+    assert_eq!(
+        physics(&app)
+            .overlap_aabb(center, center, Default::default())
+            .unwrap(),
+        [body]
+    );
+}
+
+#[cfg(feature = "ragdoll")]
+#[test]
+fn cross_domain_socket_collider_is_queryable_immediately_after_rebase() {
+    use nara_animation::{BoneSocket, BoneSocketTarget, PosePostProcessPlugin};
+    use nara_scene::spatial::OriginExempt;
+
+    let mut app = app(Vec3::ZERO);
+    app.add_plugin(PosePostProcessPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let bone_position = Vec3::new(3.0, 4.0, 5.0);
+    let bone = world
+        .spawn((OriginExempt, Transform::from_translation(bone_position)))
+        .id();
+    let parent = world.spawn(Transform::from_xyz(64.0, 0.0, 0.0)).id();
+    let socket = world
+        .spawn((
+            BoneSocket::new(BoneSocketTarget::Entity(bone.into())),
+            ChildOf(parent),
+        ))
+        .id();
+    let collider = world
+        .spawn((BALL, ChildOf(socket), Transform::from_translation(Vec3::Y)))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    step(&mut app);
+    let center = bone_position + Vec3::Y;
+    assert_eq!(
+        physics(&app).body_pose(collider).unwrap().translation,
+        center
+    );
+
+    let delta = Vec3::X * FAR;
+    rebase(&mut app, delta);
+    assert_eq!(
+        app.world().get::<Transform>(parent).unwrap().translation,
+        Vec3::X * 64.0 - delta
+    );
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(collider)
+            .unwrap()
+            .translation(),
+        center
+    );
+    assert_eq!(
+        physics(&app).body_pose(collider).unwrap().translation,
+        center
+    );
+    assert_eq!(
+        physics(&app)
+            .overlap_aabb(center, center, Default::default())
+            .unwrap(),
+        [collider]
+    );
+    let shifted = center - delta;
+    assert!(
+        physics(&app)
+            .overlap_aabb(shifted, shifted, Default::default())
+            .unwrap()
+            .is_empty()
+    );
+    step(&mut app);
+    assert_eq!(
+        physics(&app).body_pose(collider).unwrap().translation,
+        center
+    );
+}
+
+#[test]
 fn rounding_a_stationary_parent_does_not_move_its_kinematic_child_on_the_next_step() {
     let mut app = app(Vec3::ZERO);
     let world = app.world_mut().unwrap();
-    let root = world.spawn(Transform3d::from_xyz(0.0018, 0.0, 0.0)).id();
+    let root = world.spawn(Transform::from_xyz(0.0018, 0.0, 0.0)).id();
     let body = world
         .spawn((
             RigidBody3d::KinematicPosition,
             ChildOf(root),
-            Transform3d::from_xyz(0.0018, 0.0, 0.0),
+            Transform::from_xyz(0.0018, 0.0, 0.0),
         ))
         .id();
     step(&mut app);
@@ -552,18 +651,18 @@ fn rounding_a_stationary_parent_does_not_move_its_kinematic_child_on_the_next_st
 fn rebase_preserves_pending_parent_motion_for_the_next_physics_step() {
     let mut app = app(Vec3::ZERO);
     let world = app.world_mut().unwrap();
-    let root = world.spawn(Transform3d::from_xyz(FAR, 0.0, 0.0)).id();
+    let root = world.spawn(Transform::from_xyz(FAR, 0.0, 0.0)).id();
     let body = world
         .spawn((
             RigidBody3d::KinematicPosition,
             ChildOf(root),
-            Transform3d::from_xyz(0.0018, 0.0, 0.0),
+            Transform::from_xyz(0.0018, 0.0, 0.0),
         ))
         .id();
     step(&mut app);
     let rotation = Quat::from_rotation_x(0.25);
     let world = app.world_mut().unwrap();
-    let mut parent = world.get_mut::<Transform3d>(root).unwrap();
+    let mut parent = world.get_mut::<Transform>(root).unwrap();
     parent.translation.x += 2.0;
     parent.rotation = rotation;
     rebase(&mut app, Vec3::X * FAR);
@@ -573,7 +672,7 @@ fn rebase_preserves_pending_parent_motion_for_the_next_physics_step() {
     assert_eq!(committed.rotation, Quat::IDENTITY);
     let authored = app
         .world()
-        .get::<GlobalTransform3d>(body)
+        .get::<GlobalTransform>(body)
         .unwrap()
         .translation();
     assert!(authored.abs_diff_eq(Vec3::X * 2.0018, 1.0e-6));
@@ -588,12 +687,12 @@ fn rebase_preserves_pending_parent_motion_for_the_next_physics_step() {
 fn rebase_keeps_pending_kinematic_motion_below_the_old_world_precision() {
     let mut app = app(Vec3::ZERO);
     let world = app.world_mut().unwrap();
-    let root = world.spawn(Transform3d::from_xyz(FAR, 0.0, 0.0)).id();
+    let root = world.spawn(Transform::from_xyz(FAR, 0.0, 0.0)).id();
     let body = world
         .spawn((
             RigidBody3d::KinematicPosition,
             ChildOf(root),
-            Transform3d::from_xyz(0.0018, 0.0, 0.0),
+            Transform::from_xyz(0.0018, 0.0, 0.0),
         ))
         .id();
     step(&mut app);
@@ -601,7 +700,7 @@ fn rebase_keeps_pending_kinematic_motion_below_the_old_world_precision() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(body)
+        .get_mut::<Transform>(body)
         .unwrap()
         .translation
         .x = 0.0004;
@@ -694,7 +793,7 @@ fn rebase_mid_crouch_retains_sub_pixel_foot_anchor_on_replay() {
             CharacterMotor3d::default(),
             posture,
             Collider3d::capsule_y(1.9 * 0.5 - 0.4, 0.4),
-            Transform3d::from_translation(Vec3::Y * 0.37),
+            Transform::from_translation(Vec3::Y * 0.37),
         ))
         .id();
     step(&mut app);
@@ -702,7 +801,7 @@ fn rebase_mid_crouch_retains_sub_pixel_foot_anchor_on_replay() {
     let world = app.world();
     let saved = physics(&app).capture_checkpoint();
     let components = (
-        *world.get::<Transform3d>(actor).unwrap(),
+        *world.get::<Transform>(actor).unwrap(),
         world.get::<Collider3d>(actor).unwrap().clone(),
         *world.get::<CharacterPosture>(actor).unwrap(),
         *world.get::<CharacterState3d>(actor).unwrap(),

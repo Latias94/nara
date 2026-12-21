@@ -3,7 +3,7 @@
 use nara_core::{Aabb3d, Color, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_frame::DebugDraw3d;
-use nara_scene::spatial::GlobalTransform3d;
+use nara_scene::spatial::GlobalTransform;
 
 use crate::{
     NavAgent3d, NavMesh3dAsset, NavMesh3dQuery, NavObstacle3d, NavObstacleShape3d, NavTileObstacle,
@@ -17,7 +17,7 @@ pub struct DebugNavLinks3d(pub Vec<OffMeshLink3d>);
 /// Draws active paths, navmesh edges, obstacles and game-supplied links.
 pub fn navigation(draw: &mut DebugDraw3d, world: &World) {
     const LIFT: Vec3 = Vec3::new(0.0, 0.025, 0.0);
-    if let Some(mut agents) = world.try_query::<(&GlobalTransform3d, &NavAgent3d)>() {
+    if let Some(mut agents) = world.try_query::<(&GlobalTransform, &NavAgent3d)>() {
         for (pose, agent) in agents.iter(world) {
             let mut start = pose.translation();
             for &end in agent.remaining() {
@@ -47,7 +47,7 @@ pub fn navigation(draw: &mut DebugDraw3d, world: &World) {
     {
         draw_edges(mesh);
     }
-    if let Some(mut obstacles) = world.try_query::<(Entity, &GlobalTransform3d, &NavObstacle3d)>() {
+    if let Some(mut obstacles) = world.try_query::<(Entity, &GlobalTransform, &NavObstacle3d)>() {
         for (entity, pose, obstacle) in obstacles.iter(world) {
             if let Some(obstacle) = NavTileObstacle::new(entity, *obstacle, pose.affine()) {
                 draw_obstacle(draw, obstacle, Color::rgb(1.0, 0.4, 0.23));

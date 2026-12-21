@@ -14,7 +14,7 @@ use nara_nav::{
 use nara_nav_bake::{
     NavBake3dGeometry, NavBake3dSettings, NavBakeError, NavBakeRegion, RerecastTileBaker,
 };
-use nara_scene::{WorldOriginOffset3d, spatial::Transform3d};
+use nara_scene::{WorldOriginOffset3d, spatial::Transform};
 
 const FACES: [[u32; 3]; 2] = [[0, 2, 1], [0, 3, 2]];
 const CENTER: NavTileCoord = NavTileCoord::new(0, 0);
@@ -151,7 +151,7 @@ fn obstacle_rebakes_retain_authored_areas_override_order_and_costs() {
         .unwrap();
     let door = Vec3::new(4.0, 0.0, 2.0);
     app.world_mut().unwrap().spawn((
-        Transform3d::from_translation(door),
+        Transform::from_translation(door),
         NavObstacle3d {
             carve: true,
             ..Default::default()
@@ -419,7 +419,7 @@ fn the_world_bound_baker_replays_a_carved_tile_in_the_source_basis() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(source_door),
+            Transform::from_translation(source_door),
             NavObstacle3d {
                 carve: true,
                 ..Default::default()
@@ -432,7 +432,7 @@ fn the_world_bound_baker_replays_a_carved_tile_in_the_source_basis() {
             accumulated_offset: offset.as_dvec3().to_array(),
             ..Default::default()
         });
-        world.get_mut::<Transform3d>(obstacle).unwrap().translation = source_door - offset;
+        world.get_mut::<Transform>(obstacle).unwrap().translation = source_door - offset;
     };
     set_origin(&mut app, Vec3::ZERO);
     app.initialize_simulation().unwrap();

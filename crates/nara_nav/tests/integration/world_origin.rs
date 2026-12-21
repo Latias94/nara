@@ -11,7 +11,7 @@ use nara_nav::{
 };
 use nara_scene::{
     FloatingOrigin3d, WorldOriginOffset3d,
-    spatial::{ChildOf, Spatial3dPlugin, Transform3d},
+    spatial::{ChildOf, SpatialPlugin, Transform},
 };
 
 const TILE: NavTileCoord = NavTileCoord::new(0, 0);
@@ -191,17 +191,17 @@ fn custom_disabled_agents_rebase_and_an_active_child_resolves_its_hidden_parent(
         .unwrap()
         .register_disabling_component::<Hidden>();
     app.insert_resource(grid).unwrap();
-    app.add_plugins((Spatial3dPlugin, TiledNavMesh3dPlugin::default()))
+    app.add_plugins((SpatialPlugin, TiledNavMesh3dPlugin::default()))
         .unwrap();
     let world = app.world_mut().unwrap();
     let parent = world
-        .spawn((Hidden, Transform3d::from_translation(source)))
+        .spawn((Hidden, Transform::from_translation(source)))
         .id();
     let anchor = world.spawn(FloatingOrigin3d).id();
     let active = world
         .spawn((
             ChildOf(parent),
-            Transform3d::from_translation(start - source),
+            Transform::from_translation(start - source),
             NavAgent3d::autonomous(goal).with_motion_mode(MotionMode::Velocity),
         ))
         .id();
@@ -211,7 +211,7 @@ fn custom_disabled_agents_rebase_and_an_active_child_resolves_its_hidden_parent(
     assert!(app.world().get::<NavAgent3d>(active).unwrap().has_path());
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(anchor)
+        .get_mut::<Transform>(anchor)
         .unwrap()
         .translation = source;
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -227,11 +227,11 @@ fn custom_disabled_agents_rebase_and_an_active_child_resolves_its_hidden_parent(
         &[start - source, goal - source]
     );
     assert_eq!(
-        world.get::<Transform3d>(parent).unwrap().translation,
+        world.get::<Transform>(parent).unwrap().translation,
         Vec3::ZERO
     );
     assert_eq!(
-        world.get::<Transform3d>(active).unwrap().translation,
+        world.get::<Transform>(active).unwrap().translation,
         start - source
     );
 }
@@ -245,7 +245,7 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
     };
     let mesh = Arc::new(rectangle(config.tile_bounds(TILE).unwrap(), shift.y));
     let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, TiledNavMesh3dPlugin::default()))
+    app.add_plugins((SpatialPlugin, TiledNavMesh3dPlugin::default()))
         .unwrap();
     let mut replacement = TiledNavMesh3d::from_mesh(config, &mesh).unwrap();
     let tile = NavMeshTile3d::new(rectangle(config.tile_bounds(TILE).unwrap(), shift.y));
@@ -266,7 +266,7 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
     .unwrap();
     app.world_mut()
         .unwrap()
-        .spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+        .spawn((FloatingOrigin3d, Transform::from_translation(shift)));
     app.update_with_delta(Duration::ZERO).unwrap();
     let start = Vec3::new(2.0, 0.0, 2.0);
     let goal = Vec3::new(10.0, 0.0, 2.0);
@@ -297,7 +297,7 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(start),
+            Transform::from_translation(start),
             NavAgent3d::autonomous(goal),
         ))
         .id();
@@ -305,14 +305,7 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
     assert_eq!(current_grid(&app).tile_generation(TILE), fixed_generation);
     assert_ne!(current_grid(&app).tile_generation(TILE), frame_generation);
     assert!(app.world().get::<NavAgent3d>(walker).unwrap().has_path());
-    assert!(
-        app.world()
-            .get::<Transform3d>(walker)
-            .unwrap()
-            .translation
-            .x
-            > start.x
-    );
+    assert!(app.world().get::<Transform>(walker).unwrap().translation.x > start.x);
     assert_eq!(
         app.world().resource::<NavMesh3dQuery>().project(goal, 0.0),
         Some(goal)
@@ -349,18 +342,18 @@ fn a_small_child_offset_does_not_rebake_but_motion_during_rebase_does() {
     let mut app = App::new();
     app.insert_resource(grid).unwrap();
     app.add_plugins((
-        Spatial3dPlugin,
+        SpatialPlugin,
         TiledNavMesh3dPlugin::default().with_deterministic_bakes(true),
     ))
     .unwrap();
     let world = app.world_mut().unwrap();
     let parent = world
-        .spawn(Transform3d::from_translation(base + Vec3::Y * 0.002))
+        .spawn(Transform::from_translation(base + Vec3::Y * 0.002))
         .id();
     let obstacle = world
         .spawn((
             ChildOf(parent),
-            Transform3d::from_translation(Vec3::new(0.0018, 0.0, 2.0)),
+            Transform::from_translation(Vec3::new(0.0018, 0.0, 2.0)),
             NavObstacle3d {
                 carve: true,
                 shape: NavObstacleShape3d::Sphere { radius: 0.25 },
@@ -371,7 +364,7 @@ fn a_small_child_offset_does_not_rebake_but_motion_during_rebase_does() {
     let anchor = world.spawn(FloatingOrigin3d).id();
     app.add_systems(
         CoreStage::Update,
-        move |mut poses: Query<&mut Transform3d>| {
+        move |mut poses: Query<&mut Transform>| {
             if poses.get(anchor).unwrap().translation.x == -base.x {
                 poses.get_mut(obstacle).unwrap().translation.x += 0.004;
             }
@@ -387,7 +380,7 @@ fn a_small_child_offset_does_not_rebake_but_motion_during_rebase_does() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(anchor)
+        .get_mut::<Transform>(anchor)
         .unwrap()
         .translation = shift;
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -404,7 +397,7 @@ fn a_small_child_offset_does_not_rebake_but_motion_during_rebase_does() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(anchor)
+        .get_mut::<Transform>(anchor)
         .unwrap()
         .translation = -shift;
     app.update_with_delta(Duration::ZERO).unwrap();

@@ -7,7 +7,7 @@ use nara_physics2d::{
     Physics2dPlugin, PhysicsError2d, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d,
     RigidBody2d, TopDownCharacter, Velocity2d,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 #[test]
 fn authored_collider_bakes_local_scale_once_and_rejects_invalid_dimensions() {
@@ -22,8 +22,8 @@ fn authored_collider_bakes_local_scale_once_and_rejects_invalid_dimensions() {
         radius: Some(0.5),
         ..rect
     };
-    let mut pose = Transform2d {
-        scale: Vec2::new(2.0, 3.0),
+    let mut pose = Transform {
+        scale: Vec2::new(2.0, 3.0).extend(1.0),
         ..Default::default()
     };
     let shape = resolve_authored_collider(&rect, &pose).unwrap();
@@ -35,13 +35,13 @@ fn authored_collider_bakes_local_scale_once_and_rejects_invalid_dimensions() {
         resolve_authored_collider(&circle, &pose),
         Ok(Collider2d::circle(1.5))
     );
-    pose.scale = Vec2::new(-2.0, -3.0);
+    pose.scale = Vec2::new(-2.0, -3.0).extend(1.0);
     assert_eq!(resolve_authored_collider(&rect, &pose), Ok(shape.clone()));
     assert_eq!(
         resolve_authored_collider(&circle, &pose),
         Ok(Collider2d::circle(1.5))
     );
-    pose.scale = Vec2::splat(4.0);
+    pose.scale = Vec2::splat(4.0).extend(1.0);
     assert_eq!(
         resolve_authored_collider(&circle, &pose),
         Ok(Collider2d::circle(2.0))
@@ -79,7 +79,7 @@ fn authored_collider_bakes_local_scale_once_and_rejects_invalid_dimensions() {
         }
     }
     for invalid in [0.0, f32::NAN, f32::INFINITY] {
-        pose.scale = Vec2::new(invalid, 3.0);
+        pose.scale = Vec2::new(invalid, 3.0).extend(1.0);
         for source in [rect, circle] {
             assert_eq!(
                 resolve_authored_collider(&source, &pose),
@@ -123,13 +123,13 @@ fn lines_and_polygons_participate_in_rays_sweeps_and_point_projections() {
     let path = world
         .spawn((
             Collider2d::polyline([Vec2::NEG_X, Vec2::ZERO, Vec2::new(1.0, 0.25)]),
-            Transform2d::from_xy(0.0, -2.0),
+            Transform::from_xy(0.0, -2.0),
         ))
         .id();
     let polygon = world
         .spawn((
             Collider2d::convex_polygon([Vec2::NEG_X, Vec2::X, Vec2::Y]),
-            Transform2d::from_xy(0.0, -4.0),
+            Transform::from_xy(0.0, -4.0),
         ))
         .id();
     let malformed = world.spawn(Collider2d::segment(Vec2::X, Vec2::X)).id();

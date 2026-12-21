@@ -18,22 +18,22 @@
 //! use nara_app::App;
 //! use nara_core::Vec2;
 //! use nara_physics2d::{Collider2d, Physics2dPlugin, RigidBody2d};
-//! use nara_scene::spatial::Transform2d;
+//! use nara_scene::spatial::Transform;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut app = App::new();
 //! app.add_plugins(Physics2dPlugin)?;
 //! app.world_mut()?.spawn((
-//!     Transform2d::from_xy(0.0, -0.5),
+//!     Transform::from_xy(0.0, -0.5),
 //!     Collider2d::rect(Vec2::new(16.0, 1.0)),
 //! ));
 //! let ball = app.world_mut()?.spawn((
-//!     Transform2d::from_xy(0.0, 3.0),
+//!     Transform::from_xy(0.0, 3.0),
 //!     RigidBody2d::Dynamic,
 //!     Collider2d::circle(0.5),
 //! )).id();
 //! app.step_fixed(Duration::from_millis(16))?;
-//! assert!(app.world().get::<Transform2d>(ball).unwrap().translation.y < 3.0);
+//! assert!(app.world().get::<Transform>(ball).unwrap().translation.y < 3.0);
 //! # Ok(())
 //! # }
 //! ```
@@ -68,9 +68,9 @@ use nara_app::{
 use nara_core::Vec2;
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, SystemSet};
 use nara_reflect::Schema;
-use nara_scene::{
-    SpatialSet,
-    spatial::{SpatialPropagation, Transform2d, propagate_spatial, register_spatial},
+use nara_scene::spatial::{
+    OriginRebaseHandlerSet, SpatialFixedSet, SpatialPropagation, SpatialRestoreSet, SpatialSet,
+    Transform, WorldOriginRebase, propagate_spatial, register_spatial,
 };
 use rapier2d::{
     math::{Pose, Vector},
@@ -195,13 +195,19 @@ impl Plugin for Physics2dPlugin {
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
-                    Physics2dSet::RestoreTransforms.before(FixedUpdateSet::Prepare),
+                    Physics2dSet::RestoreTransforms
+                        .in_set(SpatialFixedSet::RestorePhysics2d)
+                        .before(SpatialFixedSet::RestorePhysics3d)
+                        .before(FixedUpdateSet::Prepare),
                     Physics2dSet::Step.in_set(FixedUpdateSet::Simulate),
                     Physics2dSet::DriveCharacters
                         .in_set(Physics2dSet::Step)
-                        .in_set(FixedSimSet::CharacterMotor),
+                        .in_set(FixedSimSet::CharacterMotor)
+                        .in_set(SpatialFixedSet::DriveCharacters2d)
+                        .before(SpatialFixedSet::DriveCharacters3d),
                     Physics2dSet::SimulateBodies
                         .in_set(Physics2dSet::Step)
+                        .in_set(SpatialFixedSet::Physics2d)
                         .in_set(nara_physics::PhysicsStep::TwoD),
                 ),
             )?
@@ -217,7 +223,14 @@ impl Plugin for Physics2dPlugin {
             )?
             .add_systems(
                 CoreStage::PostUpdate,
-                simulation::interpolate_physics_transforms.before(SpatialSet::PostUpdate),
+                simulation::interpolate_physics_transforms
+                    .in_set(SpatialSet::Restore)
+                    .in_set(SpatialRestoreSet::Interpolate2d)
+                    .before(SpatialRestoreSet::Interpolate3d),
+            )?
+            .add_systems(
+                WorldOriginRebase,
+                simulation::rebase_physics.in_set(OriginRebaseHandlerSet::Physics2d),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
@@ -319,11 +332,11 @@ pub enum PhysicsDisablePolicy2d {
 }
 
 /// The motion authority of a planar body. Use the same component in scenes and ECS.
-/// Position kinematics read `Transform2d` as their target. Velocity kinematics and dynamics
+/// Position kinematics read `Transform` as their target. Velocity kinematics and dynamics
 /// write back the solver pose. Use [`Teleport2d`] to reposition a dynamic body explicitly.
 /// With interpolation enabled, external pose edits also reposition dynamics and reset history.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[schema(
     id = "nara.RigidBody2d",
     version = 1,
@@ -369,7 +382,7 @@ fn native_groups(groups: CollisionGroups2d) -> InteractionGroups {
 #[component(summary_tick)]
 pub struct Sensor2d;
 
-/// Use the authored [`Transform2d`] as an immediate pose once, before the next physics step.
+/// Use the authored [`Transform`] as an immediate pose once, before the next physics step.
 ///
 /// Insert alongside a transform edit. Physics removes the marker when it accepts the pose.
 /// Dynamic velocity is preserved, and the object can move again during the same step.
@@ -410,13 +423,15 @@ impl PhysicsPose2d {
 /// An invalid simulation input or spatial query.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum PhysicsError2d {
+    #[error("2D physics cannot write the pose of an entity with active 3D motion authority")]
+    ConflictingPoseWriters,
     #[error("a dynamic rigid body must be a scene root")]
     ParentedDynamic,
     #[error("a velocity-driven kinematic body must be a scene root")]
     ParentedVelocityKinematic,
     #[error("the planar pose must have a finite translation and rotation")]
     InvalidPose,
-    #[error("a simulated body requires Transform2d and GlobalTransform2d")]
+    #[error("a simulated body requires Transform and GlobalTransform")]
     MissingBodyTransform,
     #[error("the collider must have positive, representable dimensions and bounds")]
     InvalidCollider,

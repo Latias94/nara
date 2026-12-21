@@ -18,14 +18,14 @@ use nara_physics3d::{CharacterController3d, CharacterMotor3d, PhysicsBodyOwner3d
 use nara_physics3d::{
     Collider3d, CollisionGroups3d, CollisionLayerMask, Physics3dPlugin, PhysicsWorld3d,
 };
-use nara_scene::spatial::{ChildOf, Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform};
 
 const STEP: Duration = Duration::from_millis(16);
 
 fn app() -> App {
     let mut app = App::new();
     app.add_plugins((
-        Spatial3dPlugin,
+        SpatialPlugin,
         Physics3dPlugin,
         AudioPlugin::mock(),
         AudioOcclusion3dPlugin,
@@ -112,7 +112,7 @@ fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
     ));
     world.spawn(VirtualCamera3d::default());
     world.spawn((
-        Transform3d::from_xyz(2.0, 0.0, -3.0),
+        Transform::from_xyz(2.0, 0.0, -3.0),
         Collider3d::Sphere { radius: 0.4 },
     ));
     let emitter = world
@@ -123,7 +123,7 @@ fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
                 smoothing_speed: 0.0,
                 ..Default::default()
             },
-            Transform3d::from_xyz(0.0, 0.0, -6.0),
+            Transform::from_xyz(0.0, 0.0, -6.0),
         ))
         .id();
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -135,7 +135,7 @@ fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
             priority: 1,
             ..Default::default()
         },
-        Transform3d::from_xyz(8.0, 0.0, 0.0),
+        Transform::from_xyz(8.0, 0.0, 0.0),
     ));
     app.update_with_delta(Duration::ZERO).unwrap();
     app.update_with_delta(Duration::from_millis(125)).unwrap();
@@ -154,15 +154,15 @@ fn a_realtime_voice_starts_occluded_while_virtual_time_is_paused() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let clip = add_tone(world);
-    world.spawn((AudioListener3d, Transform3d::IDENTITY));
+    world.spawn((AudioListener3d, Transform::IDENTITY));
     world.spawn((
-        Transform3d::from_xyz(0.0, 0.0, -3.0),
+        Transform::from_xyz(0.0, 0.0, -3.0),
         Collider3d::Sphere { radius: 1.0 },
     ));
     let emitter = world
         .spawn((
             SpatialAudio3d::default(),
-            Transform3d::from_xyz(0.0, 0.0, -6.0),
+            Transform::from_xyz(0.0, 0.0, -6.0),
         ))
         .id();
     app.step_fixed(STEP).unwrap();
@@ -194,9 +194,9 @@ fn realtime_occlusion_uses_post_update_poses_and_each_clock_smooths_once_per_tic
         .set_time_scale(2.0)
         .unwrap();
     let clip = add_tone(world);
-    world.spawn((AudioListener3d, Transform3d::IDENTITY));
+    world.spawn((AudioListener3d, Transform::IDENTITY));
     world.spawn((
-        Transform3d::from_xyz(0.0, 0.0, -3.0),
+        Transform::from_xyz(0.0, 0.0, -3.0),
         Collider3d::Sphere { radius: 1.0 },
     ));
     let gameplay = world
@@ -204,10 +204,10 @@ fn realtime_occlusion_uses_post_update_poses_and_each_clock_smooths_once_per_tic
             AudioPlayer::new(clip),
             AudioOcclusion3d::default(),
             SpatialAudio3d::default(),
-            Transform3d::from_xyz(0.0, 0.0, -6.0),
+            Transform::from_xyz(0.0, 0.0, -6.0),
         ))
         .id();
-    let parent = world.spawn(Transform3d::from_xyz(6.0, 0.0, 0.0)).id();
+    let parent = world.spawn(Transform::from_xyz(6.0, 0.0, 0.0)).id();
     let realtime = world
         .spawn((
             AudioPlayer::new(clip).with_clock_mode(AudioClockMode::Realtime),
@@ -216,13 +216,13 @@ fn realtime_occlusion_uses_post_update_poses_and_each_clock_smooths_once_per_tic
                 ..Default::default()
             },
             SpatialAudio3d::default(),
-            Transform3d::from_xyz(0.0, 0.0, -6.0),
+            Transform::from_xyz(0.0, 0.0, -6.0),
             ChildOf(parent),
         ))
         .id();
     app.add_systems(
         CoreStage::Update,
-        move |mut transforms: Query<&mut Transform3d>| {
+        move |mut transforms: Query<&mut Transform>| {
             transforms.get_mut(parent).unwrap().translation.x = 0.0;
         },
     )
@@ -239,7 +239,7 @@ fn wall_smoothly_occludes_a_playing_mock_voice_and_moving_it_away_restores_audio
     let mut app = app();
     let world = app.world_mut().unwrap();
     let clip = add_tone(world);
-    world.spawn((AudioListener3d, Transform3d::IDENTITY));
+    world.spawn((AudioListener3d, Transform::IDENTITY));
     let emitter = world
         .spawn((
             AudioPlayer {
@@ -251,7 +251,7 @@ fn wall_smoothly_occludes_a_playing_mock_voice_and_moving_it_away_restores_audio
                 max_distance: 10.0,
                 ..Default::default()
             },
-            Transform3d::from_xyz(0.0, 0.0, -6.0),
+            Transform::from_xyz(0.0, 0.0, -6.0),
             AudioOcclusion3d {
                 max_gain_attenuation_db: 20.0,
                 ..Default::default()
@@ -270,7 +270,7 @@ fn wall_smoothly_occludes_a_playing_mock_voice_and_moving_it_away_restores_audio
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_xyz(0.0, 0.0, -3.0),
+            Transform::from_xyz(0.0, 0.0, -3.0),
             Collider3d::Cuboid {
                 half_extents: Vec3::new(2.0, 2.0, 0.2),
             },
@@ -293,7 +293,7 @@ fn wall_smoothly_occludes_a_playing_mock_voice_and_moving_it_away_restores_audio
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(wall)
+        .get_mut::<Transform>(wall)
         .unwrap()
         .translation
         .x = 8.0;
@@ -314,7 +314,7 @@ fn cross_probe_respects_collision_layers_and_ignores_bodies_on_both_endpoints() 
     let world = app.world_mut().unwrap();
     let listener_body = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             Collider3d::Sphere { radius: 1.0 },
             CollisionGroups3d::new(1, u32::MAX),
         ))
@@ -322,12 +322,12 @@ fn cross_probe_respects_collision_layers_and_ignores_bodies_on_both_endpoints() 
     let listener_relay = world.spawn((Disabled, ChildOf(listener_body))).id();
     world.spawn((
         AudioListener3d,
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
         ChildOf(listener_relay),
     ));
     let source_body = world
         .spawn((
-            Transform3d::from_xyz(0.0, 0.0, -6.0),
+            Transform::from_xyz(0.0, 0.0, -6.0),
             Collider3d::Sphere { radius: 1.0 },
             CollisionGroups3d::new(1, u32::MAX),
         ))
@@ -345,12 +345,12 @@ fn cross_probe_respects_collision_layers_and_ignores_bodies_on_both_endpoints() 
                 collision_mask: CollisionLayerMask(2),
                 ..Default::default()
             },
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             ChildOf(source_relay),
         ))
         .id();
     world.spawn((
-        Transform3d::from_xyz(0.0, 0.0, -3.0),
+        Transform::from_xyz(0.0, 0.0, -3.0),
         Collider3d::Sphere { radius: 0.15 },
         CollisionGroups3d::new(2, u32::MAX),
     ));
@@ -404,26 +404,22 @@ fn occlusion_excludes_ragdoll_proxies_only_for_the_requested_endpoint_owners() {
     app.add_plugins(Ragdoll3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
     let listener_rig = world
-        .spawn((Ragdoll3d::default(), Transform3d::IDENTITY))
+        .spawn((Ragdoll3d::default(), Transform::IDENTITY))
         .id();
-    world.spawn((
-        AudioListener3d,
-        Transform3d::IDENTITY,
-        ChildOf(listener_rig),
-    ));
+    world.spawn((AudioListener3d, Transform::IDENTITY, ChildOf(listener_rig)));
     let shape = PhysicalBoneShape3d::Sphere { radius: 0.5 };
     world.spawn((
         PhysicalBone3d::new(listener_rig, shape),
-        Transform3d::from_xyz(0.0, 0.0, -1.0),
+        Transform::from_xyz(0.0, 0.0, -1.0),
     ));
     // Skeleton joints can be in a different hierarchy than the component owning the ragdoll.
     let source_rig = world
-        .spawn((Ragdoll3d::default(), Transform3d::IDENTITY))
+        .spawn((Ragdoll3d::default(), Transform::IDENTITY))
         .id();
     let source_bone = world
         .spawn((
             PhysicalBone3d::new(source_rig, shape),
-            Transform3d::from_xyz(0.0, 0.0, -5.0),
+            Transform::from_xyz(0.0, 0.0, -5.0),
         ))
         .id();
     let emitter = world
@@ -434,7 +430,7 @@ fn occlusion_excludes_ragdoll_proxies_only_for_the_requested_endpoint_owners() {
                 ..Default::default()
             },
             AudioOcclusionProbe3d::default(),
-            Transform3d::from_xyz(0.0, 0.0, -1.0),
+            Transform::from_xyz(0.0, 0.0, -1.0),
             ChildOf(source_bone),
         ))
         .id();
@@ -457,11 +453,11 @@ fn occlusion_excludes_ragdoll_proxies_only_for_the_requested_endpoint_owners() {
     let world = app.world_mut().unwrap();
     *world.get_mut::<AudioOcclusionProbe3d>(emitter).unwrap() = AudioOcclusionProbe3d::default();
     let other_rig = world
-        .spawn((Ragdoll3d::default(), Transform3d::IDENTITY))
+        .spawn((Ragdoll3d::default(), Transform::IDENTITY))
         .id();
     world.spawn((
         PhysicalBone3d::new(other_rig, shape),
-        Transform3d::from_xyz(0.0, 0.0, -3.0),
+        Transform::from_xyz(0.0, 0.0, -3.0),
     ));
     app.step_fixed(STEP).unwrap();
     assert_eq!(factor(&app, emitter), 1.0);
@@ -472,16 +468,16 @@ fn realtime_occlusion_walks_past_a_disabled_relay_with_a_committed_body() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let clip = add_tone(world);
-    world.spawn((AudioListener3d, Transform3d::IDENTITY));
+    world.spawn((AudioListener3d, Transform::IDENTITY));
     let body = world
         .spawn((
-            Transform3d::from_xyz(0.0, 0.0, -6.0),
+            Transform::from_xyz(0.0, 0.0, -6.0),
             Collider3d::Sphere { radius: 0.5 },
         ))
         .id();
     let relay = world
         .spawn((
-            Transform3d::from_xyz(2.0, 0.0, 0.0),
+            Transform::from_xyz(2.0, 0.0, 0.0),
             Collider3d::Sphere { radius: 0.5 },
             ChildOf(body),
         ))
@@ -494,7 +490,7 @@ fn realtime_occlusion_walks_past_a_disabled_relay_with_a_committed_body() {
                 smoothing_speed: 0.0,
                 ..Default::default()
             },
-            Transform3d::from_xyz(-2.0, 0.0, 0.0),
+            Transform::from_xyz(-2.0, 0.0, 0.0),
             ChildOf(relay),
         ))
         .id();
@@ -528,7 +524,7 @@ fn occlusion_finds_the_motor_owner_past_a_nearer_body_outside_the_rig() {
     let mut app = app();
     app.add_plugins(Ragdoll3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    world.spawn((AudioListener3d, Transform3d::IDENTITY));
+    world.spawn((AudioListener3d, Transform::IDENTITY));
     let shape = Collider3d::Sphere { radius: 0.5 };
     let motor = world
         .spawn((
@@ -537,12 +533,12 @@ fn occlusion_finds_the_motor_owner_past_a_nearer_body_outside_the_rig() {
         ))
         .id();
     let rig = world
-        .spawn((Ragdoll3d::default(), Transform3d::IDENTITY, ChildOf(motor)))
+        .spawn((Ragdoll3d::default(), Transform::IDENTITY, ChildOf(motor)))
         .id();
     let body = world
         .spawn((
             shape.clone(),
-            Transform3d::from_xyz(0.0, 0.0, -6.0),
+            Transform::from_xyz(0.0, 0.0, -6.0),
             ChildOf(motor),
         ))
         .id();
@@ -553,13 +549,13 @@ fn occlusion_finds_the_motor_owner_past_a_nearer_body_outside_the_rig() {
                 smoothing_speed: 0.0,
                 ..Default::default()
             },
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             ChildOf(body),
         ))
         .id();
     world.spawn((
         PhysicalBone3d::new(rig, PhysicalBoneShape3d::Sphere { radius: 0.5 }),
-        Transform3d::from_xyz(0.0, 0.0, -4.0),
+        Transform::from_xyz(0.0, 0.0, -4.0),
         ChildOf(rig),
     ));
     app.step_fixed(STEP).unwrap();
@@ -567,7 +563,7 @@ fn occlusion_finds_the_motor_owner_past_a_nearer_body_outside_the_rig() {
 
     app.world_mut()
         .unwrap()
-        .spawn((shape, Transform3d::from_xyz(0.0, 0.0, -3.0), ChildOf(motor)));
+        .spawn((shape, Transform::from_xyz(0.0, 0.0, -3.0), ChildOf(motor)));
     app.step_fixed(STEP).unwrap();
     assert_eq!(factor(&app, emitter), 1.0);
 }
@@ -578,18 +574,18 @@ fn occlusion_keeps_rigs_under_a_shared_static_body_separate() {
     let mut app = app();
     app.add_plugins(Ragdoll3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    world.spawn((AudioListener3d, Transform3d::IDENTITY));
+    world.spawn((AudioListener3d, Transform::IDENTITY));
     let scene_owner = world.spawn_empty().id();
     let scene = world
         .spawn((RigidBody3d::Static, PhysicsBodyOwner3d(scene_owner)))
         .id();
     let source = world
-        .spawn((Ragdoll3d::default(), Transform3d::IDENTITY, ChildOf(scene)))
+        .spawn((Ragdoll3d::default(), Transform::IDENTITY, ChildOf(scene)))
         .id();
     let shape = PhysicalBoneShape3d::Sphere { radius: 0.5 };
     world.spawn((
         PhysicalBone3d::new(source, shape),
-        Transform3d::from_xyz(0.0, 0.0, -5.0),
+        Transform::from_xyz(0.0, 0.0, -5.0),
         ChildOf(source),
     ));
     let emitter = world
@@ -599,7 +595,7 @@ fn occlusion_keeps_rigs_under_a_shared_static_body_separate() {
                 smoothing_speed: 0.0,
                 ..Default::default()
             },
-            Transform3d::from_xyz(0.0, 0.0, -6.0),
+            Transform::from_xyz(0.0, 0.0, -6.0),
             ChildOf(source),
         ))
         .id();
@@ -614,11 +610,11 @@ fn occlusion_keeps_rigs_under_a_shared_static_body_separate() {
 
     let world = app.world_mut().unwrap();
     let other = world
-        .spawn((Ragdoll3d::default(), Transform3d::IDENTITY, ChildOf(scene)))
+        .spawn((Ragdoll3d::default(), Transform::IDENTITY, ChildOf(scene)))
         .id();
     world.spawn((
         PhysicalBone3d::new(other, shape),
-        Transform3d::from_xyz(0.0, 0.0, -3.0),
+        Transform::from_xyz(0.0, 0.0, -3.0),
         ChildOf(other),
     ));
     app.step_fixed(STEP).unwrap();

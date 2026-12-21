@@ -9,7 +9,7 @@ use nara_physics::{PhysicsInterpolation, RigidBodyMode};
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
     components::MeshCollider3d,
-    spatial::{ChildOf, GlobalTransform3d, Transform3d},
+    spatial::{ChildOf, GlobalTransform, Transform},
 };
 use rapier3d::{
     math::Pose,
@@ -38,8 +38,8 @@ use super::{
 pub(crate) struct BodyInput {
     entity: Entity,
     identity: Option<&'static EntityIdentity>,
-    local: &'static Transform3d,
-    global: &'static GlobalTransform3d,
+    local: &'static Transform,
+    global: &'static GlobalTransform,
     parent: Option<&'static ChildOf>,
     kind: Option<&'static RigidBody3d>,
     collider: Option<Ref<'static, Collider3d>>,

@@ -4,7 +4,7 @@ use nara_core::Vec2;
 use nara_ecs::Component;
 use nara_scene::{
     components::{ColliderGeometrySource, ColliderShapeSource, ColliderSource},
-    spatial::Transform2d,
+    spatial::Transform,
 };
 use rapier2d::prelude::SharedShape;
 
@@ -16,7 +16,7 @@ use crate::{PhysicsError2d, native_vector, positive_finite, validate_local_shape
 /// static and kinematic colliders. Their orientation follows the transformed local X axis
 /// (or Y if X is collapsed), excluding the collider entity's own visual scale.
 #[derive(Component, Clone, Debug, PartialEq)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[component(summary_tick)]
 pub enum Collider2d {
     Box {
@@ -59,7 +59,7 @@ pub enum Collider2d {
 /// dimensions that cannot produce a valid Rapier shape.
 pub fn resolve_authored_collider(
     source: &ColliderSource,
-    transform: &Transform2d,
+    transform: &Transform,
 ) -> Result<Collider2d, PhysicsError2d> {
     resolve_authored_shape(&(*source).into(), transform)
 }
@@ -67,11 +67,11 @@ pub fn resolve_authored_collider(
 /// Resolve the same scaled geometry for simulation and stateless inspection.
 pub fn resolve_authored_shape(
     source: &ColliderShapeSource,
-    transform: &Transform2d,
+    transform: &Transform,
 ) -> Result<Collider2d, PhysicsError2d> {
     use ColliderShapeSource as Shape;
     let shape = match source
-        .scaled(transform.scale)
+        .scaled(transform.scale.truncate())
         .map_err(|_| PhysicsError2d::InvalidCollider)?
     {
         Shape::Rect { half_extents } => Collider2d::Box { half_extents },
@@ -223,7 +223,7 @@ type AuthoredShapes<'w, 's> = nara_ecs::Query<
     (
         nara_ecs::Entity,
         Option<nara_ecs::Ref<'static, ColliderGeometrySource>>,
-        Option<&'static Transform2d>,
+        Option<&'static Transform>,
         Option<&'static Collider2d>,
         Option<&'static GeneratedShape>,
     ),

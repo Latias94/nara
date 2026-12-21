@@ -23,7 +23,7 @@ use nara_ecs::{
 };
 use nara_scene::{
     components::{Collider3dSource, MeshCollider3d, ModelScene3dSource},
-    spatial::{ChildOf, GlobalTransform3d, Transform3d},
+    spatial::{ChildOf, GlobalTransform, Transform},
 };
 
 use crate::{
@@ -108,8 +108,8 @@ pub(super) struct ColliderInput {
     source: Option<Ref<'static, Collider3dSource>>,
     model: Option<&'static ModelScene3dSource>,
     authored: Option<&'static AuthoredCollider>,
-    local: &'static Transform3d,
-    global: &'static GlobalTransform3d,
+    local: &'static Transform,
+    global: &'static GlobalTransform,
     parent: Option<&'static ChildOf>,
 }
 

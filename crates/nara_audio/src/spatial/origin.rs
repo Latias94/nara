@@ -101,7 +101,11 @@ pub(crate) fn rebase_doppler(
         &mut history.host_gameplay,
         &mut history.realtime,
     ] {
-        for (&entity, sample) in &mut samples.previous {
+        for (&entity, sample) in samples
+            .previous
+            .iter_mut()
+            .chain(samples.current.iter_mut())
+        {
             sample.position = poses.as_ref().map_or_else(
                 || sample.position - event.delta,
                 |poses| poses.translate_position(entity, sample.position, -event.delta),

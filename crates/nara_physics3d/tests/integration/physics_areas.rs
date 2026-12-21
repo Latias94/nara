@@ -8,7 +8,7 @@ use nara_physics3d::{
     PhysicsWorld3d, RigidBody3d, Teleport3d, Velocity3d,
 };
 use nara_reflect::Schema;
-use nara_scene::{EntityIdentity, spatial::Transform3d};
+use nara_scene::{EntityIdentity, spatial::Transform};
 
 const STEP: Duration = Duration::from_millis(10);
 
@@ -30,7 +30,7 @@ fn step(app: &mut App, count: usize) {
 }
 
 fn position(app: &App, entity: Entity) -> Vec3 {
-    app.world().get::<Transform3d>(entity).unwrap().translation
+    app.world().get::<Transform>(entity).unwrap().translation
 }
 
 fn velocity(app: &App, entity: Entity) -> Velocity3d {
@@ -48,7 +48,7 @@ fn ball(app: &mut App, start: Vec3, linear: Vec3) -> Entity {
     app.world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(start),
+            Transform::from_translation(start),
             Collider3d::Sphere { radius: 0.25 },
             RigidBody3d::Dynamic,
             Velocity3d {
@@ -61,7 +61,7 @@ fn ball(app: &mut App, start: Vec3, linear: Vec3) -> Entity {
 
 fn reset_ball(app: &mut App, entity: Entity, start: Vec3, linear: Vec3) {
     app.world_mut().unwrap().entity_mut(entity).insert((
-        Transform3d::from_translation(start),
+        Transform::from_translation(start),
         Teleport3d,
         Velocity3d {
             linear,
@@ -84,7 +84,7 @@ fn area(app: &mut App, settings: PhysicsArea3d, center: Vec3, half_extents: Vec3
             settings,
             Sensor3d,
             Collider3d::Cuboid { half_extents },
-            Transform3d::from_translation(center),
+            Transform::from_translation(center),
         ))
         .id()
 }
@@ -328,7 +328,7 @@ fn rotated_finite_maximum_point_gravity_offset_keeps_its_direction() {
     );
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(field)
+        .get_mut::<Transform>(field)
         .unwrap()
         .rotation = nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
     let body = ball(&mut app, Vec3::ZERO, Vec3::ZERO);
@@ -437,7 +437,7 @@ fn authored_damping_gravity_and_external_force_are_restored_bit_exactly_on_the_e
         match exit {
             Exit::Teleport => {
                 world.entity_mut(body).insert(Teleport3d);
-                world.get_mut::<Transform3d>(body).unwrap().translation = Vec3::X * 12.0;
+                world.get_mut::<Transform>(body).unwrap().translation = Vec3::X * 12.0;
             }
             Exit::Disable => world.get_mut::<PhysicsArea3d>(field).unwrap().enabled = false,
             Exit::Remove => {
@@ -620,7 +620,7 @@ fn invalid_areas_report_diagnostics_and_repair_without_poisoning_the_world() {
         .spawn((
             PhysicsArea3d::default(),
             Collider3d::sphere(2.0),
-            Transform3d::from_translation(Vec3::X * 10.0),
+            Transform::from_translation(Vec3::X * 10.0),
         ))
         .remove::<Sensor3d>()
         .id();

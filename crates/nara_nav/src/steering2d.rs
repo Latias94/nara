@@ -3,7 +3,7 @@ use std::sync::Arc;
 use glam::DVec2;
 use nara_core::Vec2;
 use nara_ecs::{Component, SystemSet};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use crate::{
     MotionMode, NavAreaMask, NavMesh2dQuery, NavPath2d, NavPathStatus, NavQueryFilter, nonnegative,
@@ -28,7 +28,7 @@ pub use obstacle::{NavObstacle2d, NavObstacleShape2d, NavPolygon2d};
 /// Length defaults are sized for games using one scene unit per pixel.
 #[derive(Clone, Debug, Component)]
 #[cfg_attr(feature = "rollback", derive(PartialEq))]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct NavAgent2d {
     pub speed: f32,
     /// Speed change in scene units per second squared. Zero allows an immediate speed change.
@@ -126,6 +126,39 @@ impl Default for NavAgent2d {
 }
 
 impl NavAgent2d {
+    pub(crate) fn translate_origin(&mut self, delta: Vec2) {
+        if let Some((applied, remainder)) = &mut self.motion_remainder {
+            let precise = applied.as_dvec2() + *remainder + delta.as_dvec2();
+            *applied += delta;
+            *remainder = precise - applied.as_dvec2();
+        }
+        if let Some(active) = &mut self.resumed {
+            if let Some(pose) = &mut active.external_pose {
+                *pose += delta.as_dvec2();
+            }
+            active.launch += delta.as_dvec2();
+            active.start += delta.as_dvec2();
+            active.end += delta.as_dvec2();
+            active.link.start = active.start.as_vec2();
+            active.link.end = active.end.as_vec2();
+        }
+        if let Some(target) = &mut self.target {
+            *target += delta;
+        }
+        if let Some(retreat) = &mut self.retreat {
+            retreat.anchor += delta;
+            retreat.last_position += delta;
+        }
+        if let Some(path) = &mut self.path {
+            path.translate_origin(delta);
+        }
+        if let Some(plan) = &mut self.plan
+            && let Some(blocked) = &mut plan.blocked_direct
+        {
+            *blocked += delta;
+        }
+    }
+
     #[must_use]
     pub fn autonomous(target: Vec2) -> Self {
         let mut agent = Self::default().with_motion_mode(MotionMode::Transform);

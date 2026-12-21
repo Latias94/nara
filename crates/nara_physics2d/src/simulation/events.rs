@@ -289,11 +289,7 @@ impl RapierEvents {
         &self.collector
     }
 
-    pub(super) fn publish(
-        &mut self,
-        physics: &mut PhysicsWorld2d,
-        messages: &mut PhysicsMessages2d<'_>,
-    ) {
+    fn collect_contacts(&mut self, physics: &mut PhysicsWorld2d) {
         for (event, geometry) in self.collector.collisions.get_mut().unwrap().drain(..) {
             let is_sensor = event.sensor();
             let Some(pair) =
@@ -304,6 +300,20 @@ impl RapierEvents {
             self.contacts
                 .extend(physics.active_contacts.transition(pair, event.started()));
         }
+    }
+
+    pub(super) fn queue_rebase_contacts(&mut self, physics: &mut PhysicsWorld2d) {
+        self.collect_contacts(physics);
+        physics.pending_rebase_contacts.append(&mut self.contacts);
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        physics: &mut PhysicsWorld2d,
+        messages: &mut PhysicsMessages2d<'_>,
+    ) {
+        self.contacts.append(&mut physics.pending_rebase_contacts);
+        self.collect_contacts(physics);
         let contacts = nara_physics::drain_contact_transitions(&mut self.contacts, |entity| {
             physics.body_order_key(entity)
         });

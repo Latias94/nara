@@ -10,12 +10,12 @@ fn ragdoll_rebases_world_history_without_shifting_disabled_children_local_poses(
     let mut world = World::new();
     world.register_disabling_component::<SuspendedBone>();
     let root = world
-        .spawn((Transform3d::IDENTITY, SuspendedBone, Disabled))
+        .spawn((Transform::IDENTITY, SuspendedBone, Disabled))
         .id();
     let relay = world.spawn((ChildOf(root), SuspendedBone)).id();
-    let child = world.spawn((Transform3d::IDENTITY, ChildOf(relay))).id();
+    let child = world.spawn((Transform::IDENTITY, ChildOf(relay))).id();
     let disabled_child = world
-        .spawn((Transform3d::IDENTITY, ChildOf(relay), SuspendedBone))
+        .spawn((Transform::IDENTITY, ChildOf(relay), SuspendedBone))
         .id();
     let delta = Vec3::new(4096.0, 2048.0, -1024.0);
     let animated = AnimatedPose {
@@ -43,14 +43,15 @@ fn ragdoll_rebases_world_history_without_shifting_disabled_children_local_poses(
                     damping: None,
                     material: None,
                     saved: Some(SavedPose {
-                        base: Transform3d::from_translation(anchor + Vec3::Y),
-                        output: Transform3d::from_translation(anchor + Vec3::Z),
+                        base: Transform::from_translation(anchor + Vec3::Y),
+                        output: Transform::from_translation(anchor + Vec3::Z),
                     }),
                 },
             )
         })
         .collect();
     world.insert_resource(RagdollBodies3d { bones });
+    world.init_resource::<WorldOriginRebasePoses3d>();
     world.insert_resource(WorldOriginRebaseEvent {
         delta,
         accumulated_offset: delta.to_array().map(f64::from),
@@ -64,8 +65,8 @@ fn ragdoll_rebases_world_history_without_shifting_disabled_children_local_poses(
     for proxy in world.resource::<RagdollBodies3d>().bones.values() {
         assert_eq!(proxy.animated.body_pose().translation, Vec3::ONE);
         let saved = proxy.saved.unwrap();
-        assert_eq!(saved.base, Transform3d::from_translation(Vec3::Y));
-        assert_eq!(saved.output, Transform3d::from_translation(Vec3::Z));
+        assert_eq!(saved.base, Transform::from_translation(Vec3::Y));
+        assert_eq!(saved.output, Transform::from_translation(Vec3::Z));
         assert_eq!(proxy.kinematic_velocity, Some(velocity));
         assert_eq!(proxy.discontinuity, 7);
     }

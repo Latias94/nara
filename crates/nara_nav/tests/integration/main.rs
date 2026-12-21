@@ -16,3 +16,5 @@ mod soak;
 mod tiled_navigation;
 #[cfg(feature = "3d")]
 mod world_origin;
+#[cfg(feature = "2d")]
+mod world_origin_2d;
