@@ -57,7 +57,6 @@ wasm-bindgen-futures = "0.4"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_cook = { path = "../crates/nara_cook", default-features = false, features = ["3d", "baozi-importer"] }
-nara_editor_core = { path = "../crates/nara_editor_core" }
 nara_manifest = { path = "../crates/nara_manifest" }
 nara = { path = "..", default-features = false, features = ["audio-authoring", "scene-cook"] }
 tempfile = "3.27"

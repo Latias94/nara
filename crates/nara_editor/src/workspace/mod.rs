@@ -19,13 +19,14 @@ use std::{
 use anyhow::{Context as _, Result};
 use nara_core::{AssetId, DiagnosticSeverity, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
 use nara_editor_core::{
-    AssetBrowserModel, AssetKind, CloseRequirements, ConsoleModel, DocumentStamp,
-    DocumentWorkspace, EditorCommand, EditorJobScheduler, EditorProject, EditorRegistry,
-    EditorSession, HierarchyModel, JobLane, PrefabFieldOverride, PrefabStageBreadcrumb,
-    PrefabStageStack, PrefabVariantSummary, ProjectToolStatusSnapshot,
+    AssetBrowserModel, AssetKind, CloseRequirements, ConsoleModel, DocumentStamp, EditorCommand,
+    EditorError, EditorJobScheduler, EditorProject, EditorRegistry, EditorSession, HierarchyModel,
+    JobLane, PrefabFieldOverride, PrefabStageBreadcrumb, PrefabStageStack, PrefabVariantSummary,
+    ProjectToolStatusSnapshot, SelectionState,
     outliner::{OutlinerLens, OutlinerSnapshot},
-    play::{PlayControl, PlayState},
 };
+use nara_editor_ipc::spatial_ai::ProposalWorkspace;
+use nara_editor_play::play::{PlayControl, PlayState};
 use nara_project::{EditorPlayMode, workflow::ProjectTrust};
 use nara_reflect::{
     ComponentFieldPath, ComponentSchemaCatalog, ComponentTypeId, ComponentValue, Schema,
@@ -45,7 +46,9 @@ use self::{
     },
     jobs::{Job, Message, WakeCallback},
 };
-use crate::viewport::PreviewAssets;
+use nara_editor_viewport_wgpu::{
+    AssetRevision, PreviewAssets, PreviewStamp, assets::CollisionModels,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStatus {
@@ -111,18 +114,9 @@ struct DeferredSchema {
 /// Live-observed runtime field override captured during Play for `Baseline -> Live` UI diffing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveFieldDelta {
-    pub(crate) sample: nara_editor_core::play::LiveFieldSample,
+    pub(crate) sample: nara_editor_play::play::LiveFieldSample,
     bytes: usize,
     keep_conflict: Option<DocumentStamp>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AssetRevision(u64);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PreviewStamp {
-    pub document: DocumentStamp,
-    pub assets: AssetRevision,
 }
 
 pub struct DocumentTab {
@@ -157,7 +151,7 @@ pub struct Workspace {
     pub project: EditorProject,
     pub tabs: Vec<DocumentTab>,
     pub active_tab: usize,
-    pub documents: DocumentWorkspace,
+    pub documents: ProposalWorkspace,
     pub extensions: nara_editor_core::ExtensionHost,
     pub tool_status: ProjectToolStatusSnapshot,
     pub hierarchy: HierarchyModel,
@@ -177,7 +171,7 @@ pub struct Workspace {
     pub post_play_summary: String,
     prefab_stage: Option<PrefabStageStack>,
     live: live::LiveInspector,
-    ipc: Option<nara_editor_core::editor_ipc::EditorControlInbox>,
+    ipc: Option<nara_editor_ipc::editor_ipc::EditorControlInbox>,
     pending: Option<PendingPlayControl>,
     job: Option<ProjectJob>,
     deferred_schema: Option<DeferredSchema>,
@@ -203,7 +197,7 @@ impl Workspace {
     ) -> Result<Self> {
         let mut project = EditorProject::open(project_dir)
             .with_context(|| format!("Could not open project at {}", project_dir.display()))?;
-        project.set_model_products(crate::viewport::assets::CollisionModels::default());
+        project.set_model_products(CollisionModels::default());
         let mut console = ConsoleModel::default();
         match &project.save_recovery {
             nara_editor_core::SaveRecoveryReport::Clean => {}
@@ -258,7 +252,7 @@ impl Workspace {
             format!("Opened {}", project.manifest().project.name),
         );
 
-        let mut documents = DocumentWorkspace::new();
+        let mut documents = ProposalWorkspace::new();
         let tool_status = ProjectToolStatusSnapshot::read_cache(
             project.directory(),
             &project.manifest().project.name,
@@ -288,7 +282,7 @@ impl Workspace {
             trust,
             asset_scan_revision: 1,
             thumbnail_revision: 1,
-            preview_assets_revision: AssetRevision(1),
+            preview_assets_revision: AssetRevision::new(1),
             outliner_lens: OutlinerLensKind::Spatial,
             live_revision: 0,
             live_deltas: BTreeMap::new(),

@@ -40,12 +40,23 @@ preserves earlier results.
 | 3D world and effects | `nara_world_3d` simulates and renders terrain, foliage, water, and atmosphere. `nara_gi_3d` owns diffuse lighting probes and screen-space contact shadows. `nara_vfx_3d` owns particles, billboards, ribbons, and projected decals. |
 | Game facade | Root `nara` exposes `DefaultPlugins` and `prelude`. The boundary check measures `src/` against a 1,500-line target. |
 | Workflow and verification | `nara_manifest` owns `nara.toml`, project paths, and bitmask labels. `nara_cook` owns Schema discovery, source preview, Cook, and Export. `nara_bake_lighting` owns CPU lightmap and irradiance probe baking. `nara_project` coordinates project creation, inspection, supervised Play, MCP, capture, and replay. `nara_cli` builds the `nara` binary. `nara_shot` builds the `nara-shot` GPU helper from `tools/nara_shot`. `nara_dev_protocol` owns the supervised development channel, Editor Control IPC transport, and verification DTOs. `nara_import_baozi` adapts Baozi. |
-| Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. It re-exports the headless authoring modules from `nara_editor_animation`. `nara_editor_gizmo` draws world-space overlays. `nara_editor` hosts the `fret-host` + `dockspace` workbench and zero-copy shared-GPU viewport directly inside the main workspace. |
+| Editor documents | `nara_editor_core` owns project and scene state, selections, edit transactions, Undo, Inspector drafts, schemas, and extensions. It re-exports headless animation authoring from `nara_editor_animation`. |
+| Editor interactions and automation | `nara_editor_viewport` owns 2D and 3D cameras, picking, gizmo math, and viewport gestures. `nara_editor_play` owns Supervised Play, snapshot preparation, and Live Edit. `nara_editor_ipc` owns Editor Control IPC, Spatial AI queries, and the proposal queue. |
+| Editor rendering and shell | `nara_editor_viewport_wgpu` owns offscreen rendering, preview scene and asset preparation, GPU telemetry, and readback. `nara_editor_gizmo` draws world-space overlays. `nara_editor` owns the Fret and Dockspace workbench, native input, shared-device recovery, zero-copy texture presentation, and `--verify`. |
 
 Dependencies point inward toward the headless core. `nara_render_data` sits above `nara_scene` and
 stays excluded from `headless`. `nara_scene_data` owns the shared prefab target bindings.
 `nara_camera_rig` reads timeline cuts from `nara_animation`. Cook can use Spade to bake animation
 blend spaces, and `nara_animation/runtime` loads them without Spade or RON.
+
+The four headless editor crates stay free of WGPU, Winit, and UI frameworks. The viewport and Play
+crates use the document engine through their `authoring` features. IPC's `server` feature assembles
+the document observer, viewport contracts, and Play bridge. A client can use IPC with default
+features disabled. Proposal acceptance validates staged consumer projections before publishing
+the edit, and a promoted gizmo records acceptance after the document gesture commits.
+The WGPU viewport provides device setup, offscreen rendering, and readback as a standalone
+library. Its `scene-preview` feature adds the authoring preview scene and overlay passes. The
+shell keeps each offscreen output leased while Fret can sample it.
 
 `nara_editor_animation` edits property timelines with Dopesheet and previews animation graphs
 through `nara_animation`. Its default `flipbook` feature adds sprite clip editing through

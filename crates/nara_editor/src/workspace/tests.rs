@@ -1,10 +1,10 @@
 use super::*;
 use nara_core::Vec3;
-use nara_editor_core::play::{
+use nara_editor_play::play::{
     LiveFieldAddress, LiveFieldSample, LiveSampleStamp, LiveSceneInstanceId, PlayBaselineSnapshot,
     PostPlayReview, SamplePhase,
 };
-use nara_editor_core::viewport::{Gizmo2D, GizmoDelta2D, GizmoSelection2D, WorldPoint};
+use nara_editor_viewport::viewport::{Gizmo2D, GizmoDelta2D, GizmoSelection2D, WorldPoint};
 
 #[test]
 fn bad_tool_caches_warn_without_preventing_project_open() {

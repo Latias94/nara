@@ -10,7 +10,6 @@ publish = false
 nara_animation = { workspace = true, features = ["authoring"] }
 nara_asset.workspace = true
 nara_core = { workspace = true, features = ["serde"] }
-nara_dev_protocol = { workspace = true, features = ["editor-ipc-transport"] }
 nara_editor_animation.workspace = true
 nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_reflect.workspace = true
@@ -30,9 +29,3 @@ tempfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-
-[target.'cfg(unix)'.dev-dependencies]
-libc.workspace = true
-
-[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
-nara_project = { workspace = true, features = ["replay"] }

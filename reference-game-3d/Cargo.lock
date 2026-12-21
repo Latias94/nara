@@ -993,25 +993,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dopesheet"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2de22909692d8bde37d40ab7fbc5cc00c739cb663e35a12dfe56205a8ebd1cf"
-dependencies = [
- "dopesheet-core",
- "libm",
-]
-
-[[package]]
-name = "dopesheet-core"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8cb9a1e5cc3703f63a83f63d48e4fb09306a81033771445a44de75bae71bd79"
-dependencies = [
- "libm",
-]
-
-[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2456,7 +2437,6 @@ dependencies = [
  "nara",
  "nara_asset",
  "nara_cook",
- "nara_editor_core",
  "nara_import_baozi",
  "nara_manifest",
  "tempfile",
@@ -2649,7 +2629,6 @@ dependencies = [
  "nara_manifest",
  "nara_nav",
  "nara_pbr_shader",
- "nara_physics2d",
  "nara_physics3d",
  "nara_reflect",
  "nara_render_data",
@@ -2687,9 +2666,6 @@ dependencies = [
  "libc",
  "nara_core",
  "serde",
- "serde_json",
- "thiserror 2.0.21",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2710,38 +2686,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "nara_editor_animation"
-version = "0.1.0"
-dependencies = [
- "dopesheet",
- "nara_animation",
- "nara_asset",
- "nara_core",
- "nara_render_data",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "nara_editor_core"
-version = "0.1.0"
-dependencies = [
- "nara_animation",
- "nara_asset",
- "nara_core",
- "nara_dev_protocol",
- "nara_editor_animation",
- "nara_manifest",
- "nara_project",
- "nara_reflect",
- "nara_render_data",
- "nara_scene",
- "ron",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2992,27 +2936,6 @@ dependencies = [
  "nara_shader_build",
  "thiserror 2.0.21",
  "wgpu",
-]
-
-[[package]]
-name = "nara_project"
-version = "0.1.0"
-dependencies = [
- "nara_asset",
- "nara_cook",
- "nara_core",
- "nara_dev_protocol",
- "nara_manifest",
- "nara_physics",
- "nara_physics2d",
- "nara_physics3d",
- "nara_reflect",
- "nara_render_data",
- "nara_scene",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "toml",
 ]
 
 [[package]]

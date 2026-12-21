@@ -318,7 +318,7 @@ pub(super) fn validate_compact_assets(
 ) -> Result<(), EditorError> {
     for field in schema.fields() {
         if let Some(value) = value.get_path(field.path()).ok().or(field.default_value())
-            && !compact_assets(field.shape(), value)
+            && !contains_compact_assets(field.shape(), value)
         {
             return Err(EditorError::NonCompactAssetReference(field.path().clone()));
         }
@@ -326,7 +326,8 @@ pub(super) fn validate_compact_assets(
     Ok(())
 }
 
-pub(crate) fn compact_assets(shape: &ComponentValueShape, value: &ComponentValue) -> bool {
+/// Reports whether this schema value contains a compact, scene-local asset alias.
+pub fn contains_compact_assets(shape: &ComponentValueShape, value: &ComponentValue) -> bool {
     walk_asset_references(value, Some(shape), &mut |reference| {
         !matches!(reference, AssetRef::Path(_))
     })

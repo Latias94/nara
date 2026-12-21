@@ -47,7 +47,7 @@ impl EditorViewport {
     }
     pub(super) fn tile_count(&self, ws: &Workspace) -> Option<usize> {
         let (_, map) = self.brush_map(ws.session())?;
-        Some(ws.preview_assets().tilesets.get(&map.tileset)?.tiles.len())
+        Some(ws.preview_assets().tileset(map.tileset)?.tiles.len())
     }
     pub(crate) fn brush_command(&mut self, ws: &Workspace, action: TileBrushAction) -> bool {
         if !self.brushing() || self.dragging() {
@@ -96,44 +96,19 @@ impl EditorViewport {
         }
         text
     }
-    pub(super) fn brush_overlay(&self, session: &EditorSession, frame: &mut OverlayFrame) {
-        let Some(grid) = self.brush_grid(session) else {
-            return;
-        };
-        let Some(corners) = self.hover_cell(grid).and_then(|cell| grid.quad(cell)) else {
-            return;
-        };
+    pub(super) fn tile_brush_overlay(&self, session: &EditorSession) -> Option<TileBrushOverlay> {
+        let grid = self.brush_grid(session)?;
+        let corners = grid.quad(self.hover_cell(grid)?)?;
         let erase = match self.drag.as_ref().map(|d| &d.action) {
             Some(DragAction::Tiles { stroke, .. }) => stroke.erasing(),
             _ => self.brush.mode == TileBrushMode::Erase || self.quick_erase,
         };
-        let color = if erase {
-            Color::rgba(1., 0.1, 0.08, 1.)
-        } else {
-            Color::rgba(0.12, 1., 0.72, 1.)
-        };
-        frame.primitives.push(OverlayPrimitive::Rect {
-            corners,
-            stroke: OverlayStroke::new(Color::rgba(0., 0., 0., 0.7), 4.),
-        });
-        frame.primitives.push(OverlayPrimitive::Rect {
-            corners,
-            stroke: OverlayStroke::new(color, 2.),
-        });
-        if erase {
-            for i in 0..2 {
-                frame.primitives.push(OverlayPrimitive::Line {
-                    from: corners[i],
-                    to: corners[i + 2],
-                    stroke: OverlayStroke::new(color, 1.5),
-                });
-            }
-        }
+        Some(TileBrushOverlay { corners, erase })
     }
     pub(super) fn start_brush(
         &mut self,
         ws: &mut Workspace,
-        layout: Layout,
+        layout: ViewportLayout,
         shift: bool,
         input: ActiveDragInput,
         tree: &mut UiTree,
@@ -169,14 +144,14 @@ impl EditorViewport {
             let Some((_, map)) = self.brush_map(ws.session()) else {
                 return;
             };
-            let Some(tileset) = ws.preview_assets().tilesets.get(&map.tileset).cloned() else {
+            let Some(tileset) = ws.preview_assets().tileset(map.tileset).cloned() else {
                 ws.warn("Wait for the tileset to load before using Auto");
                 return;
             };
             TileStroke::begin_auto(&mut ws.documents, id, self.brush, tileset, erase)
         } else if let Some(tileset) = self
             .brush_map(ws.session())
-            .and_then(|(_, map)| ws.preview_assets().tilesets.get(&map.tileset).cloned())
+            .and_then(|(_, map)| ws.preview_assets().tileset(map.tileset).cloned())
         {
             TileStroke::begin_with_tileset(&mut ws.documents, id, self.brush, tileset, erase)
         } else {

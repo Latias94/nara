@@ -1,16 +1,11 @@
 use super::*;
-use crate::{
-    EditorGesture,
-    document::prefabs,
-    viewport_common::{GizmoLease, GizmoLeaseInfo},
-};
+use crate::{EditorGesture, GizmoLease, GizmoLeaseInfo, document::prefabs};
 
 impl DocumentWorkspace {
     pub fn begin_gesture(&mut self, document: DocumentId) -> Result<EditorGesture, EditorError> {
         self.require_idle_for_edit()?;
         let owner = self.session_mut(document)?.begin_gesture()?;
-        let source = self.source_asset(document).is_some();
-        self.proposals.set_source_preview(source);
+        self.notify_gesture_started(document, false);
         Ok(owner)
     }
 
@@ -22,41 +17,70 @@ impl DocumentWorkspace {
         self.start_gizmo_gesture(document, entities, None)
     }
 
-    pub(super) fn start_gizmo_gesture(
+    /// Reserves a gizmo gesture for an edit reviewed by the workspace observer.
+    pub fn begin_reviewed_gizmo_gesture(
+        &mut self,
+        document: DocumentId,
+        entities: impl IntoIterator<Item = EntityUuid>,
+        review_id: String,
+    ) -> Result<GizmoLease, EditorError> {
+        self.start_gizmo_gesture(document, entities, Some(review_id))
+    }
+
+    fn start_gizmo_gesture(
         &mut self,
         document: DocumentId,
         entities: impl IntoIterator<Item = EntityUuid>,
         proposal_id: Option<String>,
     ) -> Result<GizmoLease, EditorError> {
         self.require_idle_for_edit()?;
+        let entities: BTreeSet<_> = entities.into_iter().collect();
+        if let Some(id) = &proposal_id {
+            self.observer
+                .as_mut()
+                .ok_or(EditorError::StaleGesture)?
+                .validate_gizmo_start(id, document, &entities)?;
+        }
         let lease = self
             .session_mut(document)?
             .begin_gizmo_gesture_for(entities, proposal_id)?;
-        let source = self.source_asset(document).is_some();
-        self.proposals.set_source_preview(source);
-        self.proposals.refresh_document(&self.sessions[&document]);
+        self.notify_gesture_started(document, true);
         Ok(lease)
+    }
+
+    fn notify_gesture_started(&mut self, document: DocumentId, reserved: bool) {
+        let prefab_source = self.source_asset(document).is_some();
+        if let Some(observer) = &mut self.observer {
+            observer.workspace_changed(DocumentWorkspaceChange::GestureStarted {
+                prefab_source,
+                reservation: reserved.then(|| &self.sessions[&document]),
+            });
+        }
     }
 
     /// Ordinary local rows can update their already validated packed storage directly.
     /// Prefab sources and overrides use the regular workspace admission path below.
-    pub(crate) fn paint_local_cells(
+    pub fn paint_local_cells(
         &mut self,
         document: DocumentId,
         lease: &GizmoLease,
         entity: EntityUuid,
-        map: &nara_scene::components::TilemapSource,
         value: u16,
         indices: &[usize],
     ) -> Result<bool, EditorError> {
         use crate::document::{RowSlot, SceneChangeSet, history::TilePatch, row_index};
-        if self.source_asset(document).is_some() {
+        use nara_reflect::{ComponentTypeId, Schema};
+        use nara_scene::components::TilemapSource;
+        if indices.is_empty() || self.source_asset(document).is_some() {
             return Ok(false);
         }
         let session = self.session_mut(document)?;
         if !session.owns_gesture(lease.gesture()) || !lease.entities().contains(&entity) {
             return Err(EditorError::StaleGesture);
         }
+        session
+            .registry
+            .editable(&ComponentTypeId::new(TilemapSource::COMPONENT_ID))?;
         let scene = &mut session.document.scene;
         let Some(authored) = row_index(scene, entity) else {
             return Ok(false);
@@ -72,16 +96,24 @@ impl DocumentWorkspace {
             ),
             None => None,
         };
-        let Some(cells) = TilePatch::cells(&mut scene.entities[authored]) else {
+        let row = &mut scene.entities[authored];
+        let Some(cells) = TilePatch::cells(row) else {
             return Ok(false);
         };
-        let patch = TilePatch {
-            entity,
-            originals: Default::default(),
-            value,
-            extent: (map.width, map.height),
-            origin: (map.origin_x, map.origin_y),
-            tileset: map.tileset,
+        if indices.iter().any(|&index| index >= cells.len()) {
+            return Err(EditorError::TileCellOutOfBounds);
+        }
+        let preview = if let (SceneProjection::Expanded(expanded), Some(index)) =
+            (&mut session.projection, projected)
+        {
+            let cells = TilePatch::cells(&mut Arc::make_mut(expanded).document.entities[index])
+                .ok_or(EditorError::StaleGesture)?;
+            if indices.iter().any(|&index| index >= cells.len()) {
+                return Err(EditorError::TileCellOutOfBounds);
+            }
+            Some(cells)
+        } else {
+            None
         };
         let Some(active) = session
             .gesture
@@ -92,21 +124,24 @@ impl DocumentWorkspace {
                     authored,
                     projected,
                 },
-                patch,
+                entity,
+                value,
+                || {
+                    let map = row.typed::<TilemapSource>().ok()??;
+                    Some(TilePatch {
+                        entity,
+                        originals: BTreeMap::new(),
+                        value,
+                        extent: (map.width, map.height),
+                        origin: (map.origin_x, map.origin_y),
+                        tileset: map.tileset,
+                    })
+                },
             )
         else {
             return Ok(false);
         };
-        let preview = if let (SceneProjection::Expanded(expanded), Some(index)) =
-            (&mut session.projection, projected)
-        {
-            Some(
-                TilePatch::cells(&mut std::sync::Arc::make_mut(expanded).document.entities[index])
-                    .ok_or(EditorError::StaleGesture)?,
-            )
-        } else {
-            None
-        };
+        let cells = TilePatch::cells(row).expect("validated packed tile cells");
         for &i in indices {
             active.originals.entry(i).or_insert(cells[i]);
             cells[i] = value;
@@ -207,10 +242,6 @@ impl DocumentWorkspace {
         if !local.owns_gesture(gesture) {
             return Ok(false);
         }
-        let promoted = local
-            .gizmo_lease()
-            .and_then(GizmoLeaseInfo::proposal_id)
-            .map(str::to_owned);
         let changed = local
             .gesture
             .as_ref()
@@ -218,11 +249,19 @@ impl DocumentWorkspace {
         if changed {
             self.check_pair_insertion(&[local])?;
         }
-        if let Some(id) = &promoted {
-            let mut baseline = local.stage_edit();
-            baseline.cancel_gesture(gesture);
-            self.proposals.check_promotion(id, &baseline, local)?;
-        }
+        let reviewed_edit =
+            if let Some(id) = local.gizmo_lease().and_then(GizmoLeaseInfo::proposal_id) {
+                let mut baseline = local.stage_edit();
+                baseline.cancel_gesture(gesture);
+                self.observer
+                    .as_mut()
+                    .ok_or(EditorError::StaleGesture)?
+                    .validate_gizmo_commit(id, &baseline, local)?;
+                // A gesture can record touches while leaving the authored scene unchanged.
+                (baseline.document.scene != local.document.scene).then(|| id.to_owned())
+            } else {
+                None
+            };
         let changed = if changed && self.source_asset(document).is_some() {
             let mut staged = local.stage_edit();
             let changed = staged.end_gesture(gesture);
@@ -232,8 +271,11 @@ impl DocumentWorkspace {
         } else {
             self.session_mut(document)?.end_gesture(gesture)
         };
-        if let Some(id) = promoted {
-            self.proposals.finish_promotion(&id);
+        if changed && let Some(id) = &reviewed_edit {
+            self.notify(DocumentWorkspaceChange::ReviewedGizmoCommitted {
+                review_id: id,
+                document,
+            });
         }
         self.refresh_after_gesture(document);
         Ok(changed)
@@ -285,14 +327,16 @@ impl DocumentWorkspace {
     }
 
     fn refresh_after_gesture(&mut self, document: DocumentId) {
-        self.proposals.set_source_preview(false);
-        self.proposals.invalidate_consumer_conflicts();
-        if self.source_asset(document).is_some() {
-            for session in self.sessions.values() {
-                self.proposals.refresh_document(session);
+        let prefab_source = self.source_asset(document).is_some();
+        if let Some(observer) = &mut self.observer {
+            observer.workspace_changed(DocumentWorkspaceChange::GestureEnded);
+            for session in self
+                .sessions
+                .values()
+                .filter(|session| prefab_source || session.document().scene().id == document)
+            {
+                observer.workspace_changed(DocumentWorkspaceChange::GestureRefreshed(session));
             }
-        } else {
-            self.proposals.refresh_document(&self.sessions[&document]);
         }
     }
 }

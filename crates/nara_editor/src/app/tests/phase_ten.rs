@@ -399,7 +399,7 @@ fn scale_10000_entities_1000_assets_interactive_responsiveness() {
     };
     assert!((0..100).all(|i| flag(&store, i, "selected")));
     for enabled in [true, false] {
-        let state = ws.documents.selection_mut(ws.active_tab().id).unwrap();
+        let state = ws.active_selection_mut().unwrap();
         state.toggle_visibility(selected[0]);
         state.toggle_lock(selected[1]);
         viewport.sync_workspace(&ws);

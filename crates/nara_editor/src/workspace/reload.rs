@@ -202,7 +202,7 @@ impl Workspace {
             hot_reload.set_assets(prepared.assets);
         }
         if assets_changed {
-            self.preview_assets_revision.0 = self.preview_assets_revision.0.wrapping_add(1);
+            self.preview_assets_revision.advance();
         }
         index_changed || assets_changed || sources_changed
     }

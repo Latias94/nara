@@ -1,0 +1,59 @@
+[package]
+name = "nara_editor_viewport_wgpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+blake3 = { workspace = true, optional = true }
+nara_app.workspace = true
+nara_asset = { workspace = true, optional = true, features = ["authoring", "image-import"] }
+nara_core = { workspace = true, optional = true, features = ["native-fs"] }
+nara_ecs.workspace = true
+nara_editor_core = { workspace = true, optional = true }
+nara_editor_gizmo = { workspace = true, optional = true }
+nara_editor_viewport = { workspace = true, optional = true, features = ["authoring"] }
+nara_import_baozi = { workspace = true, optional = true }
+nara_manifest = { workspace = true, optional = true }
+nara_physics = { workspace = true, optional = true }
+nara_physics2d = { workspace = true, optional = true }
+nara_post_process = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true }
+nara_render_2d = { workspace = true, optional = true, features = ["wgpu", "sprite-render", "material-authoring"] }
+nara_render_3d = { workspace = true, optional = true, features = ["wgpu"] }
+nara_render_core = { workspace = true, features = ["wgpu", "gpu-timestamps"] }
+nara_render_data = { workspace = true, optional = true, features = ["runtime", "model-scene"] }
+nara_render_host = { workspace = true, features = ["png"] }
+nara_scene = { workspace = true, optional = true, features = ["authoring", "runtime"] }
+thiserror.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+default = ["scene-preview"]
+scene-preview = [
+    "dep:blake3",
+    "dep:nara_asset",
+    "dep:nara_core",
+    "dep:nara_editor_core",
+    "dep:nara_editor_gizmo",
+    "dep:nara_editor_viewport",
+    "dep:nara_import_baozi",
+    "dep:nara_manifest",
+    "dep:nara_physics",
+    "dep:nara_physics2d",
+    "dep:nara_post_process",
+    "dep:nara_reflect",
+    "dep:nara_render_2d",
+    "dep:nara_render_3d",
+    "dep:nara_render_data",
+    "dep:nara_scene",
+    "nara_render_core/debug-draw",
+]
+shader-reflect = ["nara_render_3d?/shader-reflect"]

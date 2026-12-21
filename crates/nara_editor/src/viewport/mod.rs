@@ -1,176 +1,44 @@
-pub mod assets;
 mod brush;
-pub mod gpu;
-pub mod scene;
+mod gpu;
 mod spatial;
-use nara_editor_core::viewport::{
-    TileBrushMode, TileBrushState, TileGrid, TileStroke, selected_tilemap,
-};
-use nara_editor_core::viewport3d::GizmoSelection3d;
-pub use spatial::{DebugOverlays3d, clearance_overlay_from_report};
-use spatial::{Layout, Snapshot, SpatialDrag, orientation_axis_at};
-use std::rc::Rc;
 
-use std::{io, path::Path};
+use std::{path::Path, rc::Rc};
 
-use crate::workspace::{PreviewStamp, Workspace};
 use fret_core::input::{CaptureRequest, CursorIcon, InputDeviceId, PointerCapture, PointerId};
 use fret_core::{
     InputEvent, InputResponse, KeyCode, NodeId, PointerButton, TextureResolution, UiTree,
 };
 use fret_host::SharedGpuContext;
-use nara_app::{AddPluginsError, AppRunError, PluginError, RuntimeDriveError, RuntimeScopeError};
-use nara_asset::{AssetError, AssetSourceKind, AssetStateError, image::ImageImportError};
-use nara_core::{AssetId, Color, EntityUuid, Vec2, Vec3};
-use nara_editor_core::{
-    EditorSession,
+use nara_core::{EntityUuid, Vec2, Vec3};
+use nara_editor_core::{EditorSession, TileBrushMode, ToolMode};
+use nara_editor_gizmo::OverlayFrame;
+use nara_editor_viewport::{
     viewport::{
-        CameraFramingGuide2d, Gizmo2D, GizmoDrag2D, GizmoGeometry2D, GizmoSelection2D, GizmoSnap,
-        GridSnap, PanelPoint, PanelSize, Pick2dPolicy, PickEntry2D, ToolMode, ViewportCamera2D,
-        WorldPoint,
+        CameraFramingGuide2d, Gizmo2D, GizmoDrag2D, GizmoSelection2D, GizmoSnap, GridSnap,
+        PanelPoint, PanelSize, Pick2dPolicy, PickEntry2D, TileBrushState, TileGrid, TileStroke,
+        ViewportCamera2D, WorldPoint, selected_tilemap,
     },
-    viewport3d::{ViewportCamera3D, ViewportProjection3D},
+    viewport3d::{GizmoSelection3d, ViewportCamera3D, ViewportProjection3D},
 };
-use nara_editor_gizmo::{OverlayFrame, OverlayGrid, OverlayPrimitive, OverlayStroke};
-use nara_render_2d::{material::SpriteMaterialAssetError, sprite_render::SpriteRenderStats};
+use nara_editor_viewport_wgpu::{
+    OverlaySettings2d, OverlayTool2d, PreviewAssets, PreviewError, PreviewScene, PreviewStamp,
+    TileBrushOverlay, ViewportError, ViewportLayout, ViewportSnapshot, is_3d, physical_extent,
+};
+use nara_render_2d::sprite_render::SpriteRenderStats;
 use nara_render_3d::CameraShading3d;
 use nara_render_core::{
-    Extent2d, RenderFramePacketError,
-    gpu::{TextureCacheStats, WgpuNativeWorkStats, WgpuRenderError},
+    Extent2d,
+    gpu::{TextureCacheStats, WgpuNativeWorkStats},
 };
-use nara_scene::authoring::{SceneComponentError, SceneDocument, SceneDocumentError};
+use nara_scene::authoring::SceneDocument;
 
-pub use self::assets::PreviewAssets;
-pub use self::gpu::{SCENE_TEXTURE_ID, ViewportGpu, create_shared_gpu};
-use self::scene::PreviewScene;
+use crate::workspace::Workspace;
+use gpu::HostedViewportGpu;
+use spatial::{SpatialDrag, read_layout};
 
-#[derive(Debug, thiserror::Error)]
-pub enum ViewportError {
-    #[error("invalid preview asset root: {0}")]
-    AssetRoot(String),
-    #[error("Could not preview model {model:?}: {source:#}")]
-    Model {
-        model: nara_asset::AssetProductRef,
-        #[source]
-        source: anyhow::Error,
-    },
-    #[error(transparent)]
-    Geometry(#[from] nara_render_data::geometry::MeshBuilderError),
-    #[error("Unsupported image preview for {0}. Supported formats: PNG, KTX2.")]
-    UnsupportedImage(String),
-    #[error(transparent)]
-    Document(#[from] SceneDocumentError),
-    #[error("entity {entity} has an invalid {component} component: {source}")]
-    Component {
-        entity: EntityUuid,
-        component: &'static str,
-        #[source]
-        source: SceneComponentError,
-    },
-    #[error("preview image {id} is not registered in the project asset database")]
-    MissingImageAsset { id: AssetId },
-    #[error("preview image {id} at '{path}' is registered as {kind}, expected an image")]
-    InvalidImageAssetKind {
-        id: AssetId,
-        path: String,
-        kind: AssetSourceKind,
-    },
-    #[error("preview source '{path}' exceeds its {limit}-byte size limit")]
-    SourceTooLarge { path: String, limit: u64 },
-    #[error("could not read preview image '{path}': {source}")]
-    ReadImage {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
-    #[error(transparent)]
-    DecodeImage(Box<ViewportImageDecodeError>),
-    #[error(transparent)]
-    DecodeKtx2(Box<ViewportKtx2DecodeError>),
-    #[error("preview {importer} asset {id} is missing or has the wrong importer")]
-    MaterialSource { id: AssetId, importer: &'static str },
-    #[error("could not read preview source '{path}': {source}")]
-    ReadMaterial {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
-    #[error(transparent)]
-    Material(Box<ViewportMaterialError>),
-    #[error("preview asset {0} has not been prepared")]
-    UnpreparedAsset(AssetId),
-    #[error(transparent)]
-    Asset(#[from] AssetError),
-    #[error(transparent)]
-    AssetState(#[from] AssetStateError),
-    #[error(transparent)]
-    AddPlugins(#[from] AddPluginsError),
-    #[error(transparent)]
-    Plugin(#[from] PluginError),
-    #[error(transparent)]
-    Start(#[from] AppRunError),
-    #[error(transparent)]
-    Scope(#[from] RuntimeScopeError),
-    #[error("preview extraction failed: {:?}", .0.fault())]
-    Drive(#[from] RuntimeDriveError),
-    #[error("the logical panel and display scale do not yield a valid physical extent")]
-    InvalidExtent,
-    #[error("the viewport camera cannot be projected into the physical target")]
-    InvalidCamera,
-    #[error("Could not preview tilemap: {0}")]
-    Tilemap(String),
-    #[error("the preview scene did not extract its camera")]
-    MissingCamera,
-    #[error(transparent)]
-    Packet(#[from] RenderFramePacketError),
-    #[error(transparent)]
-    Render(#[from] WgpuRenderError),
-    #[error("all viewport targets are still in use")]
-    TargetsBusy,
-    #[error("the renderer did not export a usable sRGB viewport texture")]
-    InvalidOutput,
-    #[error("Fret could not register or update the external viewport texture: {0}")]
-    FretTexture(String),
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("could not decode preview PNG '{path}': {source}")]
-pub struct ViewportImageDecodeError {
-    pub path: String,
-    #[source]
-    pub source: ImageImportError,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("could not decode preview KTX2 '{path}': {source}")]
-pub struct ViewportKtx2DecodeError {
-    pub path: String,
-    #[source]
-    pub source: assets::Ktx2DecodeError,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("could not prepare preview material or shader '{path}': {source}")]
-pub struct ViewportMaterialError {
-    pub path: String,
-    #[source]
-    pub source: SpriteMaterialAssetError,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ViewportMode {
-    TwoD,
-    ThreeD,
-}
-
-impl ViewportMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::TwoD => "2D",
-            Self::ThreeD => "3D",
-        }
-    }
-}
+pub use gpu::{SCENE_TEXTURE_ID, create_shared_gpu};
+pub use nara_editor_viewport_wgpu::{DebugOverlays3d, ViewportMode};
+pub use spatial::clearance_overlay_from_report;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewportStats {
@@ -199,11 +67,11 @@ enum DragAction {
     Tiles {
         stroke: Box<TileStroke>,
         grid: TileGrid,
-        layout: Layout,
+        layout: ViewportLayout,
         camera: ViewportCamera2D,
     },
     Marquee {
-        frame: Rc<Snapshot>,
+        frame: Rc<ViewportSnapshot>,
         start: PanelPoint,
     },
     Fly {
@@ -304,19 +172,19 @@ struct PickCache2dKey {
 /// zero-copy `ExternalTextureDesc::with_owner` publication, and Device-Loss recovery.
 pub struct EditorViewport {
     scene: PreviewScene,
-    gpu: Option<ViewportGpu>,
+    gpu: Option<HostedViewportGpu>,
     pub camera_2d: ViewportCamera2D,
     pub camera_3d: ViewportCamera3D,
     pub shading_3d: CameraShading3d,
     pub mode: ViewportMode,
     manual_mode: bool,
-    manual_space: Option<nara_editor_core::viewport3d::GizmoSpace>,
+    manual_space: Option<nara_editor_viewport::viewport3d::GizmoSpace>,
     pending_frame: bool,
     initial_models: Vec<nara_asset::AssetProductRef>,
     initial_camera: Option<ViewportCamera3D>,
-    layout: Option<Layout>,
-    pending_snapshot: Option<Rc<Snapshot>>,
-    presented_snapshot: Option<Rc<Snapshot>>,
+    layout: Option<ViewportLayout>,
+    pending_snapshot: Option<Rc<ViewportSnapshot>>,
+    presented_snapshot: Option<Rc<ViewportSnapshot>>,
     visible_spatial_count: usize,
     pub tool: ToolMode,
     pub(crate) brush: TileBrushState,
@@ -333,7 +201,7 @@ pub struct EditorViewport {
     pub debug_overlays_3d: DebugOverlays3d,
     pub dirty: bool,
     requested_frames: u32,
-    drop_preview: Option<nara_editor_core::viewport3d::PlacementPreview3D>,
+    drop_preview: Option<nara_editor_viewport::viewport3d::PlacementPreview3D>,
     last_revision: Option<PreviewStamp>,
     last_extent: Option<Extent2d>,
     last_selection: Vec<EntityUuid>,
@@ -347,17 +215,17 @@ pub struct EditorViewport {
 }
 
 impl EditorViewport {
-    pub fn new() -> Result<Self, ViewportError> {
-        let size = PanelSize::new(800.0, 520.0).ok_or(ViewportError::InvalidExtent)?;
+    pub fn new() -> Result<Self, PreviewError> {
+        let size = PanelSize::new(800.0, 520.0).ok_or(PreviewError::InvalidExtent)?;
         let camera_2d = ViewportCamera2D::new(size, WorldPoint(Vec2::ZERO), 1.0)
-            .ok_or(ViewportError::InvalidCamera)?;
+            .ok_or(PreviewError::InvalidCamera)?;
         let camera_3d = ViewportCamera3D::new(
             size,
             Vec3::new(6.0, 5.0, 8.0),
             Vec3::ZERO,
             ViewportProjection3D::default(),
         )
-        .ok_or(ViewportError::InvalidCamera)?;
+        .ok_or(PreviewError::InvalidCamera)?;
         Ok(Self {
             scene: PreviewScene::new()?,
             gpu: None,
@@ -406,27 +274,38 @@ impl EditorViewport {
     pub(crate) fn gpu_timestamps_supported(&self) -> bool {
         self.gpu
             .as_ref()
-            .is_some_and(ViewportGpu::timestamps_supported)
+            .is_some_and(|gpu| gpu.renderer.timestamps_supported())
     }
 
     pub(crate) fn sample_gpu(&mut self, sample: &mut nara_editor_core::ProfilerFrameSample) {
         if let Some(gpu) = &mut self.gpu {
-            gpu.sample_gpu(sample);
+            sample.gpu_timestamps_supported = gpu.renderer.timestamps_supported();
+            if let Some(timing) = gpu.renderer.sample_gpu() {
+                sample.gpu_ms = timing.frame_ms;
+                sample.gpu_passes = timing
+                    .passes
+                    .into_iter()
+                    .map(|span| nara_editor_core::GpuPassTimingSample {
+                        label: span.label,
+                        gpu_ms: span.duration_us as f32 / 1000.,
+                    })
+                    .collect();
+            }
         }
     }
     pub fn stats(&self) -> ViewportStats {
         self.stats
     }
 
-    pub fn preview_2d_support(&self) -> &nara_editor_core::viewport::Preview2dSupportReport {
+    pub fn preview_2d_support(&self) -> &nara_editor_viewport::viewport::Preview2dSupportReport {
         self.scene.support_2d()
     }
 
-    pub fn preview_3d_parity(&self) -> &nara_editor_core::viewport::Preview3dParityReport {
+    pub fn preview_3d_parity(&self) -> &nara_editor_viewport::viewport::Preview3dParityReport {
         self.scene.parity_3d()
     }
 
-    pub const fn view_mode_3d(&self) -> nara_editor_core::viewport::Preview3dViewMode {
+    pub const fn view_mode_3d(&self) -> nara_editor_viewport::viewport::Preview3dViewMode {
         self.scene.view_mode_3d()
     }
 
@@ -436,7 +315,7 @@ impl EditorViewport {
 
     pub fn set_3d_view_mode(
         &mut self,
-        mode: nara_editor_core::viewport::Preview3dViewMode,
+        mode: nara_editor_viewport::viewport::Preview3dViewMode,
     ) -> bool {
         if self.dragging() || self.scene.view_mode_3d() == mode {
             return false;
@@ -599,7 +478,7 @@ impl EditorViewport {
     }
 
     pub fn gizmo_snap(&self, shift: bool) -> GizmoSnap {
-        use nara_editor_core::viewport3d::{AngleSnap, ScaleSnap};
+        use nara_editor_viewport::viewport3d::{AngleSnap, ScaleSnap};
         if !self.snap_enabled && !shift {
             return GizmoSnap::default();
         }
@@ -619,7 +498,7 @@ impl EditorViewport {
             return;
         }
         let previous = self.mode;
-        self.mode = if document.entities.iter().any(scene::is_3d) {
+        self.mode = if document.entities.iter().any(is_3d) {
             ViewportMode::ThreeD
         } else {
             ViewportMode::TwoD
@@ -633,7 +512,7 @@ impl EditorViewport {
 
     #[cfg(test)]
     pub(crate) fn full_rebuilds(&self) -> u64 {
-        self.scene.full_rebuilds
+        self.scene.full_rebuilds()
     }
 
     pub(crate) fn sync_animation(
@@ -645,7 +524,7 @@ impl EditorViewport {
             return;
         }
         match self.scene.preview_animation(
-            ws.session(),
+            ws.session().preview_scene(),
             ws.preview_revision(),
             inspector.animation_preview(ws),
         ) {
@@ -735,10 +614,7 @@ impl EditorViewport {
                 self.frame_selection(&[]);
             }
         } else if !self.initial_models.is_empty()
-            && self
-                .initial_models
-                .iter()
-                .any(|key| assets.models.contains_key(key))
+            && self.initial_models.iter().any(|key| assets.has_model(*key))
         {
             self.pending_frame = self
                 .initial_camera
@@ -839,7 +715,7 @@ impl EditorViewport {
         scale: f32,
         session: &EditorSession,
     ) -> bool {
-        let Some(layout) = Layout::read(tree, viewport_node, scale) else {
+        let Some(layout) = read_layout(tree, viewport_node, scale) else {
             return false;
         };
         self.apply_layout(layout);
@@ -869,7 +745,7 @@ impl EditorViewport {
         }
 
         if self.gpu.is_none() {
-            match ViewportGpu::new(instance.clone(), shared) {
+            match HostedViewportGpu::new(instance.clone(), shared) {
                 Ok(gpu) => self.gpu = Some(gpu),
                 Err(error) => {
                     eprintln!("Nara viewport GPU init error: {error:#}");
@@ -903,7 +779,7 @@ impl EditorViewport {
             return false;
         };
         let spatial_frame = if game_camera {
-            self.visible_spatial_count = self.scene.visible_3d().count();
+            self.visible_spatial_count = self.scene.visible_3d_count();
             None
         } else {
             spatial.then(|| self.overlay_3d(&snapshot))
@@ -919,24 +795,28 @@ impl EditorViewport {
         let Some(gpu) = self.gpu.as_mut() else {
             return false;
         };
-        gpu.update_spatial_overlay(spatial_frame);
-        match gpu.render_and_publish(
-            self.scene.world(),
-            &input,
-            overlay,
-            extraction,
-            &mut shared.renderer,
-        ) {
-            Ok((rendered, imported)) => {
+        gpu.renderer.update_spatial_overlay(spatial_frame);
+        gpu.renderer.update_overlay(overlay);
+        match gpu.renderer.render(self.scene.world(), &input) {
+            Ok(rendered) => {
+                let imported = match gpu.publish(&mut shared.renderer, &rendered.output) {
+                    Ok(imported) => imported,
+                    Err(error) => {
+                        eprintln!("Nara viewport publication error: {error:#}");
+                        self.last_error = Some(format!("{error:#}"));
+                        return false;
+                    }
+                };
                 self.stats.rendered_frames += 1;
                 self.stats.last_work = rendered.report.work;
                 self.stats.draw_calls = rendered.report.draw_calls(input.packet().target());
                 self.stats.created_texture_calls += rendered.report.work.created_texture_calls;
                 self.stats.created_buffer_calls += rendered.report.work.created_buffer_calls;
                 self.stats.texture_cache = rendered.texture_cache;
-                self.stats.extraction = rendered.extraction;
+                self.stats.extraction = extraction;
                 self.stats.residency = rendered.residency;
-                gpu.retain_report(input.packet().frame_index(), rendered.report);
+                gpu.renderer
+                    .retain_report(input.packet().frame_index(), rendered.report);
                 if imported {
                     self.stats.image_imports += 1;
                 } else {
@@ -969,7 +849,7 @@ impl EditorViewport {
                 true
             }
             Err(error) => {
-                eprintln!("Nara viewport render_and_publish error: {error:#}");
+                eprintln!("Nara viewport render error: {error:#}");
                 self.last_error = Some(error.to_string());
                 false
             }
@@ -985,7 +865,7 @@ impl EditorViewport {
     }
 
     pub fn gpu_context(&self) -> Option<&nara_render_core::gpu::GpuContext> {
-        self.gpu.as_ref().map(ViewportGpu::gpu_context)
+        self.gpu.as_ref().map(|gpu| gpu.renderer.gpu_context())
     }
 
     pub fn camera_summary(&self) -> String {
@@ -1026,52 +906,27 @@ impl EditorViewport {
     }
 
     fn build_overlay(&self, session: &EditorSession) -> OverlayFrame {
-        let mut frame = OverlayFrame {
-            view: None,
-            grid: self.show_grid.then(OverlayGrid::default),
-            primitives: Vec::new(),
+        let tool = if self.brushing() {
+            OverlayTool2d::TileBrush {
+                hover: self.tile_brush_overlay(session),
+            }
+        } else {
+            OverlayTool2d::Gizmo(self.tool)
         };
-        if self.show_colliders {
-            self.scene.append_colliders(
-                &mut frame,
-                OverlayStroke::new(Color::rgba(0.28, 0.85, 0.56, 0.72), 1.5),
-            );
-        }
-        if let Some(corners) = self.framing_guide_2d.world_corners() {
-            frame.primitives.push(OverlayPrimitive::Rect {
-                corners,
-                stroke: OverlayStroke::new(Color::rgba(1.0, 0.78, 0.24, 0.90), 1.5),
-            });
-            if let Some(safe) = self.framing_guide_2d.safe_corners() {
-                frame.primitives.push(OverlayPrimitive::Rect {
-                    corners: safe,
-                    stroke: OverlayStroke::new(Color::rgba(1.0, 0.78, 0.24, 0.45), 1.0),
-                });
-            }
-        }
-        let selection_stroke = OverlayStroke::new(Color::rgba(0.32, 0.74, 1.0, 0.95), 2.0);
-        for &entity in session.selection().entities() {
-            if let Some(quad) = self.scene.selection_quad(entity) {
-                let corners = quad.world_corners().map(|pt| pt.0);
-                frame.primitives.push(OverlayPrimitive::Rect {
-                    corners,
-                    stroke: selection_stroke,
-                });
-            }
-        }
-        if self.brushing() {
-            self.brush_overlay(session, &mut frame);
-        } else if let Some(gizmo) = self.active_gizmo(session) {
-            append_gizmo_2d(&mut frame, gizmo, self.camera_2d, self.tool);
-        }
-        frame
+        self.scene.overlay_2d(
+            self.camera_2d,
+            session.selection().entities(),
+            OverlaySettings2d {
+                show_grid: self.show_grid,
+                show_colliders: self.show_colliders,
+                framing_guide: self.framing_guide_2d,
+                tool,
+            },
+        )
     }
 
     fn active_gizmo(&self, session: &EditorSession) -> Option<Gizmo2D> {
-        let active = *session.selection().entities().last()?;
-        let affine = self.scene.world_affine(active)?;
-        let angle = affine.matrix2.x_axis.y.atan2(affine.matrix2.x_axis.x);
-        Gizmo2D::new(WorldPoint(affine.translation), angle)
+        self.scene.active_gizmo_2d(session.selection().entities())
     }
 
     fn targets_busy(&mut self) {
@@ -1080,7 +935,7 @@ impl EditorViewport {
         self.dirty = true;
     }
 
-    fn apply_layout(&mut self, layout: Layout) {
+    fn apply_layout(&mut self, layout: ViewportLayout) {
         if self.layout != Some(layout) {
             self.camera_2d.resize(layout.size);
             let untouched = self.initial_camera == Some(self.camera_3d);
@@ -1113,7 +968,7 @@ impl EditorViewport {
             Some(DragAction::Marquee { frame, .. }) => frame.layout,
             _ => return false,
         };
-        if Layout::read(tree, node, scale) == Some(captured) {
+        if read_layout(tree, node, scale) == Some(captured) {
             return false;
         }
         let active = self.drag.take().expect("captured drag");
@@ -1306,7 +1161,7 @@ impl EditorViewport {
                     && selected_tilemap(workspace.session()).is_some() =>
             {
                 response.consumed = true;
-                if let Some(layout) = Layout::read(tree, viewport_node, scale) {
+                if let Some(layout) = read_layout(tree, viewport_node, scale) {
                     self.start_brush(
                         workspace,
                         layout,
@@ -1376,8 +1231,8 @@ impl EditorViewport {
                         && let Some(frame) = self
                             .presented_snapshot
                             .as_ref()
-                            .filter(|s| Some(s.layout) == Layout::read(tree, viewport_node, scale))
-                        && let Some(axis) = orientation_axis_at(frame, *point)
+                            .filter(|s| Some(s.layout) == read_layout(tree, viewport_node, scale))
+                        && let Some(axis) = frame.orientation_axis_at(*point)
                     {
                         let changed = self.snap_orientation_axis(axis);
                         response.consumed = true;
@@ -1386,7 +1241,7 @@ impl EditorViewport {
                     let panel_pt =
                         if self.mode == ViewportMode::ThreeD {
                             let Some(frame) = self.presented_snapshot.as_ref().filter(|s| {
-                                Some(s.layout) == Layout::read(tree, viewport_node, scale)
+                                Some(s.layout) == read_layout(tree, viewport_node, scale)
                             }) else {
                                 self.request_frames(1);
                                 response.consumed = true;
@@ -1580,63 +1435,5 @@ impl EditorViewport {
     }
 }
 
-fn append_gizmo_2d(
-    frame: &mut OverlayFrame,
-    gizmo: Gizmo2D,
-    camera: ViewportCamera2D,
-    tool: ToolMode,
-) {
-    let x_stroke = OverlayStroke::new(Color::rgba(0.95, 0.36, 0.36, 0.95), 2.5);
-    let y_stroke = OverlayStroke::new(Color::rgba(0.36, 0.88, 0.44, 0.95), 2.5);
-    let ring_stroke = OverlayStroke::new(Color::rgba(0.45, 0.72, 1.0, 0.90), 2.0);
-    match gizmo.geometry(&camera, tool) {
-        Some(GizmoGeometry2D::Move(axes) | GizmoGeometry2D::Scale(axes)) => {
-            frame.primitives.push(OverlayPrimitive::Line {
-                from: axes.pivot.0,
-                to: axes.x_end.0,
-                stroke: x_stroke,
-            });
-            frame.primitives.push(OverlayPrimitive::Line {
-                from: axes.pivot.0,
-                to: axes.y_end.0,
-                stroke: y_stroke,
-            });
-            frame.primitives.push(OverlayPrimitive::Circle {
-                center: axes.pivot.0,
-                radius: axes.center_radius,
-                stroke: ring_stroke,
-            });
-        }
-        Some(GizmoGeometry2D::Rotate(ring)) => {
-            frame.primitives.push(OverlayPrimitive::Circle {
-                center: ring.pivot.0,
-                radius: ring.radius,
-                stroke: ring_stroke,
-            });
-        }
-        None => {
-            frame.primitives.push(OverlayPrimitive::Circle {
-                center: gizmo.pivot().0,
-                radius: 8.0 / camera.zoom().max(0.01),
-                stroke: ring_stroke,
-            });
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;
-
-pub(crate) fn physical_extent(
-    camera: &ViewportCamera2D,
-    scale: f32,
-) -> Result<Extent2d, ViewportError> {
-    let physical = (camera.panel_size().as_vec2() * scale).round();
-    if physical.min_element() < 1.0
-        || !physical.is_finite()
-        || f64::from(physical.max_element()) > f64::from(i32::MAX)
-    {
-        return Err(ViewportError::InvalidExtent);
-    }
-    Extent2d::new(physical.x as u32, physical.y as u32).ok_or(ViewportError::InvalidExtent)
-}

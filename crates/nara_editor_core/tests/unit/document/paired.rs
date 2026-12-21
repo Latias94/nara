@@ -467,59 +467,6 @@ fn rename(entity: u64, name: impl Into<String>) -> EditorCommand {
 }
 
 #[test]
-fn ordinary_source_scene_and_spatial_edits_cannot_split_paired_redo() {
-    use nara_dev_protocol::editor_ipc::{
-        EditorIpcErrorCode, ProposalDecisionWire, ProposalOpWire, ProposalStateWire,
-        SubmitProposalWire,
-    };
-
-    let mut fixture = Fixture::new(None);
-    let transaction = apply_override(&mut fixture, &[10, 11]);
-    let Fixture {
-        mut workspace,
-        first,
-        source,
-        ..
-    } = fixture;
-    workspace.undo(first).unwrap();
-    let revisions = workspace.revisions();
-    for (document, partner, entity) in [(first, source, 2), (source, first, 1)] {
-        assert!(
-            matches!(workspace.apply(document, rename(entity, "Branch")),
-            Err(EditorError::PairedHistoryBlocked { transaction: found, blocking_doc, reason: PairedHistoryBlockReason::WouldDiscardPartnerBoundary })
-            if found == transaction && blocking_doc == partner)
-        );
-        let snapshot = workspace.authoring_snapshot(document).unwrap();
-        let proposal_id = document.to_string();
-        let proposal = SubmitProposalWire {
-            proposal_id: proposal_id.clone(),
-            document_id: document,
-            expected_entity_revs: snapshot.expected_entity_revs([id(entity)]),
-            base_scene_rev: snapshot.base_scene_rev,
-            spatial_read_revs: BTreeMap::new(),
-            ops: vec![ProposalOpWire::SetField {
-                entity: id(entity),
-                component: component().to_string(),
-                field_path: "slots[0]".into(),
-                value_ron: "99".into(),
-            }],
-            verify_badges: None,
-            summary: None,
-        };
-        let status = workspace.submit_proposal(proposal).unwrap();
-        assert_eq!(status.state, ProposalStateWire::Pending);
-        assert!(!status.diffs.is_empty());
-        let blocked = workspace
-            .decide_proposal(ProposalDecisionWire::AcceptAll { proposal_id })
-            .unwrap_err();
-        assert_eq!(blocked.code, EditorIpcErrorCode::Conflict);
-        assert!(blocked.message.contains(&partner.to_string()));
-    }
-    assert_eq!(workspace.revisions(), revisions);
-    assert!(workspace.redo(source).unwrap());
-}
-
-#[test]
 fn the_257th_push_cannot_evict_a_paired_undo_boundary() {
     let mut fixture = Fixture::new(None);
     let transaction = apply_override(&mut fixture, &[10, 11]);

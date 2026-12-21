@@ -286,7 +286,7 @@ impl ActionDescriptor {
             CMD_STEP => ws.status == JobStatus::Paused && !ws.control_pending(),
             CMD_STOP => !matches!(ws.status, JobStatus::Idle | JobStatus::Stopping),
             CMD_KEEP_LIVE => idle && !ws.live_deltas.is_empty(),
-            CMD_REVIEW_PROPOSALS => idle && ws.documents.queued_proposals().len() > 0,
+            CMD_REVIEW_PROPOSALS => idle && ws.documents.queued_proposal_count() > 0,
             CMD_OPEN_PREFAB_STAGE => {
                 idle && ws.session().selection().active().is_some_and(|entity| {
                     let rows = &ws.session().document().scene().entities;

@@ -1,6 +1,6 @@
 use super::*;
 use fret_render::UiSurface;
-use nara_core::vfs::DirAssetSource;
+use nara_core::{AssetId, vfs::DirAssetSource};
 use nara_scene::spatial::Transform2d;
 
 #[test]
@@ -63,12 +63,9 @@ fn orientation_triad_clicks_consume_input_without_selecting_behind_the_overlay()
             )
             .unwrap();
             let point = origin + layout.endpoints[axis];
+            assert_eq!(snapshot.orientation_axis_at(point.to_array()), Some(axis));
             assert_eq!(
-                spatial::orientation_axis_at(snapshot, point.to_array()),
-                Some(axis)
-            );
-            assert_eq!(
-                spatial::orientation_axis_at(snapshot, (origin + Vec2::splat(20.)).to_array()),
+                snapshot.orientation_axis_at((origin + Vec2::splat(20.)).to_array()),
                 None
             );
             assert!(
@@ -215,7 +212,8 @@ fn exercise_interleaved_buttons() {
 #[test]
 fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
     use nara_core::Quat;
-    use nara_editor_core::{EditorCommand, viewport3d::GizmoHandle3d};
+    use nara_editor_core::EditorCommand;
+    use nara_editor_viewport::viewport3d::GizmoHandle3d;
     use nara_scene::{authoring::SceneEntity, spatial::Transform3d};
     let (_copy, mut ws) = crate::workspace::fixture();
     let id = open_spatial_tab(&mut ws);
@@ -299,7 +297,7 @@ fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
                     .find(|g| g.handle == handle)
                     .unwrap()
                     .shape;
-                let nara_editor_core::viewport3d::GizmoShape3d::Quad { corners } = shape else {
+                let nara_editor_viewport::viewport3d::GizmoShape3d::Quad { corners } = shape else {
                     panic!("expected planar handle")
                 };
                 let start = corners[0].midpoint(corners[2]) - gizmo.pivot();
@@ -364,29 +362,6 @@ fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
         viewport.sync_workspace(&ws);
         assert_eq!(read(&ws), after);
     }
-}
-
-#[test]
-fn camera_wireframe_has_body_frustum_and_up_triangle() {
-    use nara_editor_gizmo::{OverlayFrame3d, OverlayPrimitive3d};
-    let mut frame = OverlayFrame3d::default();
-    spatial::camera_wireframe(
-        &mut frame,
-        nara_core::Mat4::IDENTITY,
-        OverlayStroke::new(Color::rgb(1., 0.6, 0.), 1.),
-    );
-    assert!(matches!(
-        frame.primitives[0],
-        OverlayPrimitive3d::BoxWire { .. }
-    ));
-    assert_eq!(
-        frame
-            .primitives
-            .iter()
-            .filter(|primitive| matches!(primitive, OverlayPrimitive3d::Line { .. }))
-            .count(),
-        11
-    );
 }
 
 fn scene_pane() -> (
@@ -513,7 +488,7 @@ fn spatial_pointer_capture_rolls_back_on_focus_loss_and_commits_once_on_release(
 }
 
 fn present(viewport: &mut EditorViewport, ws: &Workspace, origin: Vec2) {
-    let layout = Layout {
+    let layout = ViewportLayout {
         origin,
         size: viewport.camera_3d.panel_size(),
         scale: 1.,
@@ -597,7 +572,7 @@ fn first_layout_frames_once_and_manual_mode_survives_same_document_refresh() {
     viewport.sync_workspace(&ws);
     assert_eq!(initial, viewport.camera_3d);
     assert!(viewport.pending_frame);
-    let mut layout = Layout {
+    let mut layout = ViewportLayout {
         origin: Vec2::ZERO,
         size: PanelSize::new(180., 900.).unwrap(),
         scale: 1.,
@@ -828,7 +803,7 @@ fn orbit_fly_and_projection_and_gizmo_space_respect_capture() {
         assert!(pane.viewport.toggle_space());
         assert_eq!(
             pane.viewport.gizmo_3d(ws.session()).unwrap().space(),
-            nara_editor_core::viewport3d::GizmoSpace::Local
+            nara_editor_viewport::viewport3d::GizmoSpace::Local
         );
         assert!(pane.viewport.toggle_projection());
         assert!(matches!(
@@ -1070,9 +1045,13 @@ fn render_shaded_fixture() {
         PreviewAssets::load(doc, &directory, ws.project.asset_database(), previous).unwrap()
     };
     let assets = load(&PreviewAssets::default());
-    assert!(assets.diagnostics().next().is_none(), "{:?}", assets.errors);
+    assert!(
+        assets.diagnostics().next().is_none(),
+        "{:?}",
+        assets.diagnostics().collect::<Vec<_>>()
+    );
     assert!(assets.same_content(&load(&assets)));
-    assert!(!assets.models[&model].images.is_empty());
+    assert!(assets.has_model(model));
     let mut viewport = EditorViewport::new().unwrap();
     viewport.sync_scene(doc, &assets, ws.preview_revision(), &[front, back]);
     assert_eq!(
@@ -1086,12 +1065,12 @@ fn render_shaded_fixture() {
             .scene
             .marker(front)
             .unwrap()
-            .bounds
+            .bounds()
             .size()
             .abs_diff_eq(size, 1e-4)
     );
     let (mut ui, _mount, node) = scene_pane();
-    let layout = Layout::read(&ui.tree, node, 1.0).unwrap();
+    let layout = read_layout(&ui.tree, node, 1.0).unwrap();
     viewport.apply_layout(layout);
     let focus = Vec3::new(-0.60, 1.08, 0.0);
     viewport.camera_3d = ViewportCamera3D::new(
@@ -1321,30 +1300,13 @@ fn initial_async_model_load_frames_real_bounds_once() {
     };
     let large = load(20.);
     let larger = load(40.);
-    assert_eq!(large.models[&model].triangles.len(), 12);
-    let cached = PreviewAssets::load(
-        &doc,
-        &source,
-        &ProjectAssetDatabase::scan(
-            root.path(),
-            &[AssetSourcePath::new("assets").unwrap()],
-            AssetScanMode::ReadOnly,
-        )
-        .unwrap(),
-        &larger,
-    )
-    .unwrap();
-    assert!(std::sync::Arc::ptr_eq(
-        &larger.models[&model].triangles,
-        &cached.models[&model].triangles
-    ));
     let revision = || PreviewStamp {
         document: EditorSession::new_untitled(id, ws.session().registry().clone())
             .unwrap()
             .stamp(),
         ..ws.preview_revision()
     };
-    let layout = Layout {
+    let layout = ViewportLayout {
         origin: Vec2::ZERO,
         size: PanelSize::new(800., 520.).unwrap(),
         scale: 1.,
@@ -1401,7 +1363,7 @@ fn same_gpu_3d_2d_3d_switch_and_device_recovery() {
             viewport.presented();
             let gpu = viewport.gpu.as_mut().unwrap();
             assert_eq!(
-                gpu.spatial_overlay_active,
+                gpu.renderer.spatial_overlay_active(),
                 viewport.mode == ViewportMode::ThreeD
             );
             gpu.read_pixels()
@@ -1409,7 +1371,14 @@ fn same_gpu_3d_2d_3d_switch_and_device_recovery() {
         let first = render(&mut viewport, &mut shared, &instance);
         let camera = viewport.camera_3d;
         viewport.toggle_mode();
-        assert!(!viewport.gpu.as_ref().unwrap().spatial_overlay_active);
+        assert!(
+            !viewport
+                .gpu
+                .as_ref()
+                .unwrap()
+                .renderer
+                .spatial_overlay_active()
+        );
         let flat = render(&mut viewport, &mut shared, &instance);
         assert!(flat != first);
         viewport.toggle_mode();
@@ -1472,8 +1441,8 @@ fn incomplete_geometry_keeps_full_and_incremental_spatial_sync_live() {
             view.sync_workspace(&ws);
             assert!(view.last_error.is_none(), "{:?}", view.last_error);
             let marker = view.scene.marker(target).unwrap();
-            assert_eq!(marker.bounds.half_extents(), Vec3::splat(0.5));
-            assert!(marker.collider.is_none());
+            assert_eq!(marker.bounds().half_extents(), Vec3::splat(0.5));
+            assert!(marker.collider().is_none());
             assert_eq!(view.scene.world_3d(other).unwrap().translation.x, x);
         }
     }
@@ -1484,17 +1453,22 @@ fn tile_brush_captures_primary_and_secondary_and_rolls_back_focus_loss() {
     crate::blueprints::with_workbench_stack(|| {
         let (_copy, mut ws) = crate::workspace::fixture();
         assert!(ws.open_asset(&nara_core::vfs::VfsPath::new("sector-2.scene.ron").unwrap()));
-        let entity = ws
+        let row = ws
             .session()
             .preview_scene()
             .entities
             .iter()
             .find(|row| row.name == "Arena deck")
+            .unwrap();
+        let entity = row.id;
+        let tileset = row
+            .typed::<nara_scene::components::TilemapSource>()
             .unwrap()
-            .id;
+            .unwrap()
+            .tileset;
         ws.select([entity]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while ws.preview_assets().tilesets.is_empty() {
+        while ws.preview_assets().tileset(tileset).is_none() {
             ws.poll_background(false);
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1510,7 +1484,7 @@ fn tile_brush_captures_primary_and_secondary_and_rolls_back_focus_loss() {
         viewport.brush.active_tile = 1;
         let (mut ui, _mount, node) = scene_pane();
         let bounds = ui.tree.bounds(node).unwrap();
-        viewport.apply_layout(Layout::read(&ui.tree, node, 1.).unwrap());
+        viewport.apply_layout(read_layout(&ui.tree, node, 1.).unwrap());
         let center = viewport
             .camera_2d
             .world_to_panel(WorldPoint(Vec2::ZERO))
@@ -1702,8 +1676,8 @@ fn timeline_previews_relay_scale_only_in_the_viewport() {
 #[test]
 fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when_enabled() {
     use nara_core::UVec2;
-    use nara_editor_core::spatial_ai::{CapsuleProbe3d, ClearanceBlockKind};
     use nara_editor_gizmo::{DoorwayCalloutOverlay3d, JointOverlay3d};
+    use nara_editor_ipc::spatial_ai::{CapsuleProbe3d, ClearanceBlockKind};
     use nara_scene::{
         authoring::{SceneDocument, SceneEntity},
         components::Collider3dSource,
@@ -1772,7 +1746,7 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
     assert!(ws.apply(nara_editor_core::EditorCommand::Create(marker)));
     viewport.sync_workspace(&ws);
     assert_eq!(viewport.mode, ViewportMode::ThreeD);
-    let layout = Layout {
+    let layout = ViewportLayout {
         origin: Vec2::ZERO,
         size: viewport.camera_3d.panel_size(),
         scale: 1.0,
@@ -1808,8 +1782,8 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
 #[test]
 fn game_camera_blocks_asset_placement_drop_preview_and_picking() {
     use nara_core::vfs::VfsPath;
-    use nara_editor_core::{
-        EditorCommand,
+    use nara_editor_core::EditorCommand;
+    use nara_editor_viewport::{
         viewport::Preview3dViewMode,
         viewport3d::{PlacementPreview3D, PlacementSurface3D},
     };
@@ -1952,46 +1926,47 @@ fn game_camera_blocks_asset_placement_drop_preview_and_picking() {
 fn viewport_reuses_cached_2d_pick_entries_and_tile_occupancy_across_camera_redraws() {
     use std::sync::Arc;
 
-    use nara_asset::{
-        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
-        tilemap::{TileAtlasLayout, TileDefinition, TileSetAsset},
-    };
+    use nara_asset::{AssetScanMode, AssetSourcePath, ProjectAssetDatabase};
     use nara_editor_core::EditorCommand;
     use nara_reflect::PackedU16;
     use nara_scene::{authoring::SceneEntity, components::TilemapSource};
 
-    let (_tmp, mut ws) = crate::workspace::fixture();
+    let (project, mut ws) = crate::workspace::fixture();
     let doc = ws.active_tab().id;
     let map_id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
     let image_id: AssetId = "0193a200-1111-7000-8000-000000000501".parse().unwrap();
     let tileset_id: AssetId = "0193a200-1111-7000-8000-000000000502".parse().unwrap();
-
-    let mut assets = PreviewAssets::load(
-        ws.session().preview_scene(),
-        &DirAssetSource::new(ws.project.directory()).unwrap(),
-        ws.project.asset_database(),
-        ws.preview_assets(),
+    let assets_dir = project.path().join("assets");
+    let png = nara_render_host::encode_rgba8_png(16, 16, &[255; 16 * 16 * 4]).unwrap();
+    std::fs::write(assets_dir.join("cached-map.png"), png).unwrap();
+    std::fs::write(
+        assets_dir.join("cached-map.png.meta"),
+        format!(r#"AssetMeta(id:"{image_id}",importer:"nara.image",settings:())"#),
     )
     .unwrap();
-    let tile_image = ImageAsset::new(
-        ImageExtent::new(16, 16),
-        ImageFormat::Rgba8,
-        ImageColorSpace::Srgb,
-        vec![255u8; 16 * 16 * 4],
+    std::fs::write(
+        assets_dir.join("cached-map.tileset.ron"),
+        format!(r#"TileSet(
+    image: "{image_id}",
+    layout: (tile_size: (16.0, 16.0), columns: 1, rows: 1),
+    sampler: (min_filter: nearest, mag_filter: nearest, mipmap_filter: nearest, address_mode_u: clamp_to_edge, address_mode_v: clamp_to_edge),
+    tiles: [()],
+)"#),
+    ).unwrap();
+    std::fs::write(
+        assets_dir.join("cached-map.tileset.ron.meta"),
+        format!(
+            r#"AssetMeta(id:"{tileset_id}",importer:"{}",settings:())"#,
+            nara_asset::TILESET_IMPORTER
+        ),
     )
     .unwrap();
-    assets.images.insert(image_id, tile_image);
-    assets.tilesets.insert(
-        tileset_id,
-        TileSetAsset {
-            image: image_id,
-            layout: TileAtlasLayout::new(Vec2::splat(16.0), 1, 1).unwrap(),
-            sampler: SamplerDescriptor::NEAREST_CLAMP,
-            tiles: vec![TileDefinition::default()],
-            terrains: Vec::new(),
-            rules: Vec::new(),
-        },
-    );
+    let database = ProjectAssetDatabase::scan(
+        project.path(),
+        &[AssetSourcePath::new("assets").unwrap()],
+        AssetScanMode::ReadOnly,
+    )
+    .unwrap();
 
     let mut row = SceneEntity::new(map_id, "CachedMap");
     row.set(&Transform2d::from_xy(0.0, 0.0)).unwrap();
@@ -2007,6 +1982,14 @@ fn viewport_reuses_cached_2d_pick_entries_and_tile_occupancy_across_camera_redra
     })
     .unwrap();
     assert!(ws.apply(EditorCommand::Create(row)));
+
+    let assets = PreviewAssets::load(
+        ws.session().preview_scene(),
+        &DirAssetSource::new(project.path()).unwrap(),
+        &database,
+        ws.preview_assets(),
+    )
+    .unwrap();
 
     let mut viewport = EditorViewport::new().unwrap();
     viewport.sync_scene(

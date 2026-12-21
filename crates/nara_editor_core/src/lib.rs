@@ -1,5 +1,7 @@
 //! Headless authoring state for the Nara editor.
 
+#![forbid(unsafe_code)]
+
 pub mod actions;
 pub mod jobs;
 pub use animation_timeline::{
@@ -20,8 +22,6 @@ pub use asset_files::{
 mod collider;
 pub use collider::{Collider2dShape, ColliderProduct};
 mod document;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub mod editor_ipc;
 mod extension_host;
 pub use extension_host::*;
 pub mod extensions;
@@ -37,15 +37,11 @@ pub use profiler::{
     GpuPassTimingSample, ProfilerBar, ProfilerFrameSample, ProfilerHistory, ProfilerSeverity,
     ProfilerSource, ProfilerSummary,
 };
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub mod play;
 #[cfg(any(unix, windows))]
 mod project;
-pub mod spatial_ai;
+mod tools;
+pub use tools::{TileBrushMode, ToolMode};
 pub mod value_draft;
-pub mod viewport;
-pub mod viewport3d;
-pub mod viewport_common;
 
 #[cfg(any(unix, windows))]
 pub use document::{
@@ -54,11 +50,13 @@ pub use document::{
     recover_pending_save_journals,
 };
 pub use document::{
-    DocumentRevision, DocumentStamp, DocumentWorkspace, EditorClipboard, EditorCommand,
-    EditorDocument, EditorError, EditorGesture, EditorSession, EntityPreset,
-    MAX_PREFAB_STAGE_DEPTH, PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan,
-    PrefabFieldOverride, PrefabStageBreadcrumb, PrefabStageError, PrefabStageStack,
-    PrefabVariantSummary, SceneChangeSet, UndoActionStatus,
+    DocumentRevision, DocumentStamp, DocumentWorkspace, DocumentWorkspaceChange,
+    DocumentWorkspaceEdit, DocumentWorkspaceObserver, EditorClipboard, EditorCommand,
+    EditorDocument, EditorError, EditorGesture, EditorSession, EntityPreset, GizmoLease,
+    GizmoLeaseInfo, MAX_PREFAB_STAGE_DEPTH, PairedHistoryBlockReason, PairedTransactionId,
+    PrefabApplyPlan, PrefabFieldOverride, PrefabStageBreadcrumb, PrefabStageError,
+    PrefabStageStack, PrefabVariantSummary, SceneChangeSet, UndoActionStatus, check_editable_field,
+    contains_compact_assets,
 };
 pub use extensions::{
     CachedToolDescriptorSummary, EditorAssetAction, EditorExtensionBundle, EditorExtensionError,

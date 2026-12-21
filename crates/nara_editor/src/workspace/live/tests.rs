@@ -1,7 +1,7 @@
 use super::*;
 use crate::inspector::InspectorPanel;
 use fret_data::DataStore;
-use nara_editor_core::play::{LiveSampleStamp, LiveSceneInstanceId, SamplePhase};
+use nara_editor_play::play::{LiveSampleStamp, LiveSceneInstanceId, SamplePhase};
 use nara_reflect::{
     ComponentCapability, ComponentFieldId, ComponentSchema, ComponentSchemaVersion,
     ComponentValueKind, ComponentValueShape,

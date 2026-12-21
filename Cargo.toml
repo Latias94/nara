@@ -40,6 +40,10 @@ members = [
     "crates/nara_editor_animation",
     "crates/nara_editor_core",
     "crates/nara_editor_gizmo",
+    "crates/nara_editor_ipc",
+    "crates/nara_editor_play",
+    "crates/nara_editor_viewport",
+    "crates/nara_editor_viewport_wgpu",
     "crates/nara_import_baozi",
     "crates/nara_input",
     "crates/nara_manifest",
@@ -105,6 +109,10 @@ nara_ecs_derive = { version = "0.1.0", path = "crates/nara_ecs_derive" }
 nara_editor_animation = { version = "0.1.0", path = "crates/nara_editor_animation" }
 nara_editor_core = { version = "0.1.0", path = "crates/nara_editor_core" }
 nara_editor_gizmo = { version = "0.1.0", path = "crates/nara_editor_gizmo" }
+nara_editor_ipc = { version = "0.1.0", path = "crates/nara_editor_ipc" }
+nara_editor_play = { version = "0.1.0", path = "crates/nara_editor_play", default-features = false }
+nara_editor_viewport = { version = "0.1.0", path = "crates/nara_editor_viewport", default-features = false }
+nara_editor_viewport_wgpu = { version = "0.1.0", path = "crates/nara_editor_viewport_wgpu" }
 nara_import_baozi = { version = "0.1.0", path = "crates/nara_import_baozi" }
 nara_input = { version = "0.1.0", path = "crates/nara_input" }
 nara_manifest = { version = "0.1.0", path = "crates/nara_manifest" }
@@ -249,8 +257,9 @@ bytemuck.workspace = true
 raw-window-handle.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
-nara_cook = { workspace = true, features = ["2d", "3d"] }
+nara_cook = { workspace = true, features = ["2d", "3d", "baozi-importer"] }
 nara_editor_core.workspace = true
+nara_editor_play = { workspace = true, features = ["authoring"] }
 nara_manifest.workspace = true
 nara_render_3d = { workspace = true, features = ["shader-reflect"] }
 tempfile.workspace = true

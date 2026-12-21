@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{fs, io, path::Path};
 
 use nara::{
     asset::{
@@ -11,19 +11,17 @@ use nara::{
     core::{EntityUuid, vfs::VfsPath},
     input::ButtonTransitionPhase,
     prelude::*,
-    reflect::{ComponentTypeId, Schema},
+    reflect::{ComponentSchemaCatalog, Schema},
     scene::{
         SceneAsset, SceneManager,
         authoring::{
-            SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity, builtin_component_schemas,
+            SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
+            builtin_component_schemas, prefab::expand_prefabs,
         },
         components::{Collider3dSource, ModelScene3dSource, RigidBody3d},
     },
 };
-use nara_cook::{delivery::cook_project, process::ProjectTrust};
-use nara_editor_core::{
-    EditorCommand, EditorProject, EditorRegistry, EditorSession, play::flatten_snapshot,
-};
+use nara_cook::{delivery::cook_project, process::ProjectTrust, project::read_manifest_config};
 use nara_manifest::EditorPlayMode;
 
 use crate::{
@@ -437,31 +435,20 @@ fn assert_imported_model(
 fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> GameResult<()> {
     let temporary = copy_project()?;
     let root = temporary.path();
-    let project = EditorProject::open(root)?;
-    assert_eq!(project.manifest().editor.play, EditorPlayMode::Snapshot);
-    let document = project.open_document(&VfsPath::new(ROOM)?)?;
-    let scene_path = document
-        .path()
-        .expect("an opened scene has a path")
-        .to_owned();
+    assert_eq!(
+        read_manifest_config(root)?.editor.play,
+        EditorPlayMode::Snapshot
+    );
+    let scene_path = root.join("assets").join(ROOM);
     let saved_source = fs::read(&scene_path)?;
-    let registry = EditorRegistry::new(builtin_component_schemas()?, Default::default())?;
-    let prefabs = project.load_prefabs(document.scene(), registry.catalog().components())?;
-    let mut session = EditorSession::new(document, registry);
-    session.set_prefabs(prefabs.clone())?;
+    let mut draft = SceneDocument::read(&scene_path)?;
+    assert!(draft.entities.iter().any(|row| row.prefab.is_some()));
     let (station, cell) = (STATION.parse()?, AMBER_CELL.parse()?);
-    let old_station = position(&session, station);
-    let old_cell = position(&session, cell);
-    assert!(!session.is_dirty());
+    let old_station = position(&draft, station)?;
+    let old_cell = position(&draft, cell)?;
 
     let (straight, base_nav) = {
         let base = cook_archive(root)?;
-        assert!(
-            SceneDocument::read(&scene_path)?
-                .entities
-                .iter()
-                .any(|row| row.prefab.is_some())
-        );
         let unflattened = editor_play::mount_snapshot(root, &scene_path, None)?;
         for (id, kind) in [
             (VAULT_SCENE, NpakEntryKind::Scene),
@@ -488,9 +475,9 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
     };
 
     let snapshot_path = root.join("preview.scene.ron");
-    translate(&mut session, station, MOVED_STATION)?;
+    translate(&mut draft, station, MOVED_STATION)?;
     let (detour, moved_nav) = {
-        let preview = mount(&session, &prefabs, root, &snapshot_path)?;
+        let preview = mount_expanded_preview(&draft, root, &snapshot_path)?;
         let app = room_app(&preview)?;
         assert_station(&app, MOVED_STATION, old_station)?;
         assert_cell(&app, old_cell);
@@ -503,10 +490,9 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
     };
     assert_ne!(base_nav, moved_nav);
 
-    translate(&mut session, cell, MOVED_CELL)?;
-    assert!(session.is_dirty());
+    translate(&mut draft, cell, MOVED_CELL)?;
     let (preview_scene, preview_pickup) = {
-        let preview = mount(&session, &prefabs, root, &snapshot_path)?;
+        let preview = mount_expanded_preview(&draft, root, &snapshot_path)?;
         assert_eq!(fs::read(&scene_path)?, saved_source);
         assert_eq!(
             product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?,
@@ -518,19 +504,11 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         )
     };
 
-    assert!(session.undo()?);
-    assert_eq!(position(&session, cell), old_cell);
-    assert_eq!(position(&session, station), MOVED_STATION);
-    assert!(session.undo()?);
-    assert_eq!(position(&session, station), old_station);
-    assert_eq!(position(&session, cell), old_cell);
-    assert!(!session.is_dirty());
-
-    assert!(session.redo()?);
-    assert!(session.redo()?);
-    session.save()?;
-    assert!(!session.is_dirty());
+    draft.write(&scene_path)?;
     assert_ne!(fs::read(&scene_path)?, saved_source);
+    let reopened = SceneDocument::read(&scene_path)?;
+    assert_eq!(position(&reopened, station)?, MOVED_STATION);
+    assert_eq!(position(&reopened, cell)?, MOVED_CELL);
     let shipping = cook_archive(root)?;
     assert_eq!(
         product(&shipping, VAULT_SCENE, NpakEntryKind::Scene)?,
@@ -937,7 +915,8 @@ fn cooked_vault_navmesh_severs_closed_doorway_and_interlocks_courier_crossing() 
 }
 
 #[test]
-fn single_source_wall_drag_and_undo_keeps_raycast_nav_bake_and_reopen_in_sync() -> GameResult<()> {
+fn single_source_wall_move_and_restore_keeps_raycast_nav_bake_and_reopen_in_sync() -> GameResult<()>
+{
     use crate::level_geometry::VAULT_GEOMETRY;
 
     // Part A: single-source static geometry matches committed vault.nav3d.ron, rendered structure,
@@ -1005,8 +984,8 @@ fn single_source_wall_drag_and_undo_keeps_raycast_nav_bake_and_reopen_in_sync() 
         baseline_nav
     );
 
-    // Part B: dragging an authored interior wall in EditorSession updates raycast, nav path, and
-    // cooked nav bake dependency; undoing and reopening restores bit-identical results.
+    // Part B: moving an authored interior wall in a draft changes raycasts and navigation.
+    // Restoring its position and reopening the saved scene restores the baseline products.
     const BAFFLE_WALL: &str = "0193f300-657f-7000-8000-000000000199";
     const WALL_CLEAR: Vec3 = Vec3::new(-2.10, 0.76, -0.95);
     const WALL_BLOCKING: Vec3 = Vec3::new(0.0, 0.76, 0.40);
@@ -1025,14 +1004,8 @@ fn single_source_wall_drag_and_undo_keeps_raycast_nav_bake_and_reopen_in_sync() 
     })?;
     authored.entities.push(wall_row);
     authored.write(&scene_path)?;
-
-    let project = EditorProject::open(root)?;
-    let document = project.open_document(&VfsPath::new(ROOM)?)?;
-    let registry = EditorRegistry::new(builtin_component_schemas()?, Default::default())?;
-    let prefabs = project.load_prefabs(document.scene(), registry.catalog().components())?;
-    let mut session = EditorSession::new(document, registry);
-    session.set_prefabs(prefabs.clone())?;
-    let snapshot_path = root.join("wall-drag-preview.scene.ron");
+    let saved_source = fs::read(&scene_path)?;
+    let snapshot_path = root.join("wall-move-preview.scene.ron");
 
     let lane_raycast = |app: &App, from: Vec3, to: Vec3| -> GameResult<Option<Entity>> {
         let start = from.with_y(0.50);
@@ -1071,64 +1044,54 @@ fn single_source_wall_drag_and_undo_keeps_raycast_nav_bake_and_reopen_in_sync() 
     );
     assert!(lane_raycast(&base_app, LANE_START, LANE_END)?.is_none());
 
-    // Drag wall across the mid-chamber lane.
-    translate(&mut session, wall_id, WALL_BLOCKING)?;
-    assert_eq!(position(&session, wall_id), WALL_BLOCKING);
-    let dragged_source = mount(&session, &prefabs, root, &snapshot_path)?;
-    let dragged_nav = product(&dragged_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
+    translate(&mut authored, wall_id, WALL_BLOCKING)?;
+    assert_eq!(position(&authored, wall_id)?, WALL_BLOCKING);
+    let blocked_source = mount_expanded_preview(&authored, root, &snapshot_path)?;
+    assert_eq!(fs::read(&scene_path)?, saved_source);
+    let blocked_nav = product(&blocked_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
     assert_ne!(
-        dragged_nav, base_nav,
-        "dragging a static wall must invalidate and rebake the navmesh"
+        blocked_nav, base_nav,
+        "moving a static wall must invalidate and rebake the navmesh"
     );
-    let dragged_app = room_app(&dragged_source)?;
+    let blocked_app = room_app(&blocked_source)?;
     let wall_entity = {
-        let scenes = dragged_app.world().resource::<SceneManager>();
+        let scenes = blocked_app.world().resource::<SceneManager>();
         scenes.entities(scenes.main_instance().unwrap()).unwrap()[&wall_id]
     };
     assert_eq!(
-        lane_raycast(&dragged_app, LANE_START, LANE_END)?,
+        lane_raycast(&blocked_app, LANE_START, LANE_END)?,
         Some(wall_entity),
-        "raycast must hit the dragged wall at its new location"
+        "raycast must hit the moved wall at its new location"
     );
-    let detour = lane_path(&dragged_app);
+    let detour = lane_path(&blocked_app);
     assert!(
         detour.len() > 2,
-        "navmesh path must detour around the dragged wall: {detour:?}"
+        "navmesh path must detour around the moved wall: {detour:?}"
     );
     for segment in detour.windows(2) {
         assert!(
-            lane_raycast(&dragged_app, segment[0], segment[1])?.is_none(),
+            lane_raycast(&blocked_app, segment[0], segment[1])?.is_none(),
             "detour segment crosses solid geometry: {segment:?}"
         );
     }
 
-    // Undo the wall drag and verify raycast, path, and baked navmesh match baseline identically.
-    assert!(session.undo()?);
-    assert_eq!(position(&session, wall_id), WALL_CLEAR);
-    assert!(!session.is_dirty());
-    let undone_source = mount(&session, &prefabs, root, &snapshot_path)?;
+    translate(&mut authored, wall_id, WALL_CLEAR)?;
+    let restored_source = mount_expanded_preview(&authored, root, &snapshot_path)?;
     assert_eq!(
-        product(&undone_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?,
+        product(&restored_source, VAULT_SCENE, NpakEntryKind::Scene)?,
+        base_scene
+    );
+    assert_eq!(
+        product(&restored_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?,
         base_nav
     );
-    let undone_app = room_app(&undone_source)?;
-    assert!(lane_raycast(&undone_app, LANE_START, LANE_END)?.is_none());
-    assert_eq!(lane_path(&undone_app), straight);
+    let restored_app = room_app(&restored_source)?;
+    assert!(lane_raycast(&restored_app, LANE_START, LANE_END)?.is_none());
+    assert_eq!(lane_path(&restored_app), straight);
 
-    // Save, reopen the project, and verify reopened state + shipping cook match identically.
-    session.save()?;
-    let reopened_project = EditorProject::open(root)?;
-    let reopened_doc = reopened_project.open_document(&VfsPath::new(ROOM)?)?;
-    let reopened_pos = reopened_doc
-        .scene()
-        .entities
-        .iter()
-        .find(|row| row.id == wall_id)
-        .unwrap()
-        .typed::<Transform3d>()?
-        .unwrap()
-        .translation;
-    assert_eq!(reopened_pos, WALL_CLEAR);
+    authored.write(&scene_path)?;
+    let reopened = SceneDocument::read(&scene_path)?;
+    assert_eq!(position(&reopened, wall_id)?, WALL_CLEAR);
 
     let recooked = cook_archive(root)?;
     assert_eq!(
@@ -1182,44 +1145,42 @@ fn cook_archive(root: &Path) -> GameResult<RuntimeAssetSource> {
     Ok(RuntimeAssetSource::from_npak(report.archive)?)
 }
 
-fn translate(session: &mut EditorSession, entity: EntityUuid, translation: Vec3) -> GameResult<()> {
-    let transform = Transform3d::from_translation(translation).encode_component()?;
-    assert!(session.apply(EditorCommand::SetField {
-        entities: vec![entity],
-        component: ComponentTypeId::new(Transform3d::COMPONENT_ID),
-        path: "translation".parse()?,
-        value: transform.field("translation")?.clone(),
-    })?);
+fn translate(
+    document: &mut SceneDocument,
+    entity: EntityUuid,
+    translation: Vec3,
+) -> GameResult<()> {
+    let row = authored_row(document, entity);
+    let mut transform = row.typed::<Transform3d>()?.expect("authored transform");
+    transform.translation = translation;
+    row.set(&transform)?;
     Ok(())
 }
 
-fn position(session: &EditorSession, entity: EntityUuid) -> Vec3 {
-    session
-        .document()
-        .scene()
+fn position(document: &SceneDocument, entity: EntityUuid) -> GameResult<Vec3> {
+    let row = document
         .entities
         .iter()
         .find(|row| row.id == entity)
-        .unwrap()
-        .typed::<Transform3d>()
-        .unwrap()
-        .unwrap()
-        .translation
+        .expect("authored entity");
+    Ok(row
+        .typed::<Transform3d>()?
+        .expect("authored transform")
+        .translation)
 }
 
-fn mount(
-    session: &EditorSession,
-    prefabs: &BTreeMap<AssetId, SceneDocument>,
+fn mount_expanded_preview(
+    document: &SceneDocument,
     root: &Path,
     snapshot: &Path,
 ) -> GameResult<RuntimeAssetSource> {
-    flatten_snapshot(
-        session.document().scene(),
-        prefabs,
-        session.registry().catalog(),
-    )?
-    .ok_or("Relay Vault's prefabs did not flatten for Play")?
-    .write(snapshot)?;
+    let source = RuntimeAssetSource::from_project_dir(root, "assets")?;
+    let catalog = ComponentSchemaCatalog::from_components(builtin_component_schemas()?)?;
+    let expanded = expand_prefabs(document, &catalog, |id| -> GameResult<SceneDocument> {
+        let bytes = source.backend().read_asset(id, None)?;
+        Ok(SceneDocument::parse(std::str::from_utf8(&bytes)?)?)
+    })?;
+    expanded.document.write(snapshot)?;
     editor_play::mount_snapshot(root, snapshot, None)
 }
 

@@ -1,8 +1,6 @@
 use super::*;
-use nara_editor_core::{
-    DocumentStamp,
-    viewport::{SceneIssue, SceneReadinessReport},
-};
+use nara_editor_core::DocumentStamp;
+use nara_editor_viewport::viewport::{SceneIssue, SceneReadinessReport};
 
 pub(super) struct SceneChecks {
     stamp: DocumentStamp,
@@ -48,11 +46,9 @@ impl EditorApp {
 
     fn resolved_model_camera(&self, spatial: bool) -> Option<nara_core::EntityUuid> {
         match self.viewport.preview_3d_parity().camera {
-            nara_editor_core::viewport::Preview3dCameraStatus::ModelEmbedded { entity, .. }
-                if spatial =>
-            {
-                Some(entity)
-            }
+            nara_editor_viewport::viewport::Preview3dCameraStatus::ModelEmbedded {
+                entity, ..
+            } if spatial => Some(entity),
             _ => None,
         }
     }

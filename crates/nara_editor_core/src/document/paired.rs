@@ -13,9 +13,11 @@ use super::{
     DocumentRevision, EditorCommand, EditorError, EditorSession, PrefabFieldOverride, ScenePatch,
     SceneProjection, history::HistoryPair,
 };
-use crate::{SelectionState, spatial_ai::ProposalStore};
+use crate::SelectionState;
 
+mod edit;
 mod gestures;
+pub use edit::DocumentWorkspaceEdit;
 #[cfg(any(unix, windows))]
 mod references;
 mod replay;
@@ -23,7 +25,6 @@ mod replay;
 mod save;
 #[cfg(any(unix, windows))]
 pub use save::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
-mod spatial;
 
 /// Workspace-local identity shared by the two history entries of one prefab apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -91,6 +92,46 @@ pub struct UndoActionStatus {
     pub depth: usize,
 }
 
+/// Lifecycle events for services that track open documents and their published projections.
+pub enum DocumentWorkspaceChange<'a> {
+    Opened(&'a EditorSession),
+    Closed(DocumentId),
+    Edited,
+    GestureStarted {
+        prefab_source: bool,
+        reservation: Option<&'a EditorSession>,
+    },
+    GestureEnded,
+    GestureRefreshed(&'a EditorSession),
+    ReviewedGizmoCommitted {
+        review_id: &'a str,
+        document: DocumentId,
+    },
+}
+
+/// A workspace service can observe published edits and validate its reviewed gizmo gestures.
+pub trait DocumentWorkspaceObserver: Send + Sync {
+    fn workspace_changed(&mut self, change: DocumentWorkspaceChange<'_>);
+
+    fn validate_gizmo_start(
+        &mut self,
+        _review_id: &str,
+        _document: DocumentId,
+        _entities: &BTreeSet<EntityUuid>,
+    ) -> Result<(), EditorError> {
+        Err(EditorError::StaleGesture)
+    }
+
+    fn validate_gizmo_commit(
+        &mut self,
+        _review_id: &str,
+        _baseline: &EditorSession,
+        _candidate: &EditorSession,
+    ) -> Result<(), EditorError> {
+        Err(EditorError::StaleGesture)
+    }
+}
+
 /// Owns open sessions so no caller can advance one side of a paired history or bypass save order.
 pub struct DocumentWorkspace {
     #[cfg(any(unix, windows))]
@@ -99,7 +140,7 @@ pub struct DocumentWorkspace {
     sessions: BTreeMap<DocumentId, EditorSession>,
     sources: BTreeMap<AssetId, DocumentId>,
     pairs: BTreeMap<PairedTransactionId, ApplyTarget>,
-    proposals: ProposalStore,
+    observer: Option<Box<dyn DocumentWorkspaceObserver>>,
     clipboard: super::EditorClipboard,
     #[cfg(any(unix, windows))]
     obligations: BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>,
@@ -114,7 +155,7 @@ impl Default for DocumentWorkspace {
             sessions: BTreeMap::new(),
             sources: BTreeMap::new(),
             pairs: BTreeMap::new(),
-            proposals: ProposalStore::default(),
+            observer: None,
             clipboard: super::EditorClipboard::default(),
             #[cfg(any(unix, windows))]
             obligations: BTreeMap::new(),
@@ -127,13 +168,32 @@ impl DocumentWorkspace {
         Self::default()
     }
 
+    pub fn with_observer(observer: impl DocumentWorkspaceObserver + 'static) -> Self {
+        Self {
+            observer: Some(Box::new(observer)),
+            ..Self::default()
+        }
+    }
+
+    fn notify(&mut self, change: DocumentWorkspaceChange<'_>) {
+        if let Some(observer) = &mut self.observer {
+            observer.workspace_changed(change);
+        }
+    }
+
+    fn notify_opened(&mut self, document: DocumentId) {
+        if let Some(observer) = &mut self.observer {
+            observer.workspace_changed(DocumentWorkspaceChange::Opened(&self.sessions[&document]));
+        }
+    }
+
     pub fn open_scene(&mut self, mut session: EditorSession) -> Result<DocumentId, EditorError> {
         self.require_idle_for_edit()?;
         let document = self.check_new(&session)?;
         session.document.workspace_managed = true;
         let projections = self.validate(&self.sources, &[(document, &session)], None, true)?;
         self.publish([(document, session)], projections);
-        self.proposals.observe(&self.sessions[&document]);
+        self.notify_opened(document);
         Ok(document)
     }
 
@@ -153,7 +213,7 @@ impl DocumentWorkspace {
         let projections = self.validate(&sources, &[(document, &session)], None, true)?;
         self.sources = sources;
         self.publish([(document, session)], projections);
-        self.proposals.observe(&self.sessions[&document]);
+        self.notify_opened(document);
         Ok(document)
     }
 
@@ -309,7 +369,7 @@ impl DocumentWorkspace {
             Ok(!roots.is_empty())
         })?;
         if !roots.is_empty() {
-            self.proposals.invalidate_consumer_conflicts();
+            self.notify(DocumentWorkspaceChange::Edited);
         }
         Ok(roots)
     }
@@ -333,7 +393,7 @@ impl DocumentWorkspace {
             session.restore_autosave_with(Some(project))
         })?;
         if changed {
-            self.proposals.invalidate_consumer_conflicts();
+            self.notify(DocumentWorkspaceChange::Edited);
         }
         Ok(changed)
     }
@@ -348,9 +408,36 @@ impl DocumentWorkspace {
         document: DocumentId,
         command: EditorCommand,
     ) -> Result<bool, EditorError> {
-        let changed = self.edit_local(document, |session| session.apply(command))?;
+        self.apply_with_consumer_validation(document, command, |_, _, _| Ok(()))
+    }
+
+    /// Applies one edit and checks each affected consumer's projected scene before publishing.
+    /// An error from the validator preserves the authored scenes and all history cursors.
+    pub fn apply_with_consumer_validation(
+        &mut self,
+        document: DocumentId,
+        command: EditorCommand,
+        mut validate: impl FnMut(DocumentId, &SceneDocument, &SceneDocument) -> Result<(), EditorError>,
+    ) -> Result<bool, EditorError> {
+        let changed = self.edit_local_validated(
+            document,
+            |session| session.apply(command),
+            |workspace, projections| {
+                for (&consumer, (_, projection)) in projections {
+                    if consumer != document {
+                        let tab = &workspace.sessions[&consumer];
+                        validate(
+                            consumer,
+                            tab.preview_scene(),
+                            projection.scene(tab.document.scene()),
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
         if changed {
-            self.proposals.invalidate_consumer_conflicts();
+            self.notify(DocumentWorkspaceChange::Edited);
         }
         Ok(changed)
     }
@@ -389,7 +476,7 @@ impl DocumentWorkspace {
     pub fn undo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
         let changed = self.step_history(document, false)?;
         if changed {
-            self.proposals.invalidate_consumer_conflicts();
+            self.notify(DocumentWorkspaceChange::Edited);
         }
         Ok(changed)
     }
@@ -397,7 +484,7 @@ impl DocumentWorkspace {
     pub fn redo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
         let changed = self.step_history(document, true)?;
         if changed {
-            self.proposals.invalidate_consumer_conflicts();
+            self.notify(DocumentWorkspaceChange::Edited);
         }
         Ok(changed)
     }
@@ -478,7 +565,7 @@ impl DocumentWorkspace {
         #[cfg(any(unix, windows))]
         self.pending_saves.remove(&document);
         self.sessions.remove(&document);
-        self.proposals.close_document(document);
+        self.notify(DocumentWorkspaceChange::Closed(document));
         self.sources.retain(|_, id| *id != document);
         self.publish([], projections);
         Ok(())
@@ -819,7 +906,7 @@ impl DocumentWorkspace {
                 .expect("published tab")
                 .prune_selection();
         }
-        self.proposals.invalidate_consumer_conflicts();
+        self.notify(DocumentWorkspaceChange::Edited);
     }
 
     fn prune_records(&mut self) {

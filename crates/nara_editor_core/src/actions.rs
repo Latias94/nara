@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::viewport::{TileBrushMode, ToolMode};
+use crate::{TileBrushMode, ToolMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TileBrushAction {

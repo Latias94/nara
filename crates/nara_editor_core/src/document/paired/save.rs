@@ -606,9 +606,9 @@ impl DocumentWorkspace {
             nara_core::vfs::join_native_path(project.asset_directory(), path.as_str());
         let asset = project.write_new_scene(&mut staged, &destination)?;
         self.sessions.remove(&document);
-        self.proposals.close_document(document);
+        self.notify(DocumentWorkspaceChange::Closed(document));
         self.publish([(new_id, staged)], projections);
-        self.proposals.observe(&self.sessions[&new_id]);
+        self.notify_opened(new_id);
         Ok((asset, self.save_summary(project, vec![new_id], 0)))
     }
 

@@ -12,13 +12,11 @@ use std::{
 };
 
 use nara_core::{AssetId, Diagnostic, DiagnosticSeverity};
-use nara_editor_core::{
-    EditorRegistry,
-    editor_ipc::{EditorPlayRequest, EditorPlayService},
-    play::{
-        LiveFieldAddress, LiveReply, LiveRequestTicket, PlayBaselineSnapshot, PlayControl,
-        PlayError, PlayModeSession, PlayState, PostPlayReview, flatten_snapshot,
-    },
+use nara_editor_core::EditorRegistry;
+use nara_editor_ipc::editor_ipc::{EditorPlayRequest, EditorPlayService};
+use nara_editor_play::play::{
+    LiveFieldAddress, LiveReply, LiveRequestTicket, PlayBaselineSnapshot, PlayControl, PlayError,
+    PlayModeSession, PlayState, PostPlayReview, flatten_snapshot,
 };
 use nara_project::{
     EditorPlayMode,
@@ -60,7 +58,7 @@ pub enum PlayRequest {
 pub struct InspectorSample {
     pub reply: Result<LiveReply, String>,
     pub baseline: Option<PlayBaselineSnapshot>,
-    pub writes: BTreeMap<ComponentFieldPath, nara_editor_core::play::LiveWriteState>,
+    pub writes: BTreeMap<ComponentFieldPath, nara_editor_play::play::LiveWriteState>,
 }
 #[derive(Default)]
 struct Requests {

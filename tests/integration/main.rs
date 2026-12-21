@@ -28,6 +28,14 @@ mod gpu_profiling_api;
 mod ordered_hierarchy;
 #[cfg(feature = "runtime-core")]
 mod plugins;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "nav-bake-3d",
+    feature = "physics-3d",
+    feature = "render-3d",
+    feature = "scene-cook",
+))]
+mod relay_vault_editor;
 #[cfg(all(feature = "runtime-core", not(target_family = "wasm")))]
 mod scene_physics;
 #[cfg(feature = "shader-wesl")]

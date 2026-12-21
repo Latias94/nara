@@ -423,7 +423,7 @@ impl EditorApp {
                             ),
                         };
                         let point = drop_point.zip(ui.tree.bounds(*target)).map(|(point, b)| {
-                            nara_editor_core::viewport::PanelPoint(nara_core::Vec2::new(
+                            nara_editor_viewport::viewport::PanelPoint(nara_core::Vec2::new(
                                 point[0] - b.x,
                                 point[1] - b.y,
                             ))
@@ -730,7 +730,7 @@ impl EditorApp {
                                 .and_then(|key| self.hierarchy_panel.entity_for_row(key))
                                 && let Some(ws) = &mut self.workspace
                                 && !ws.session().gesture_active()
-                                && let Ok(state) = ws.documents.selection_mut(ws.active_tab().id)
+                                && let Ok(state) = ws.active_selection_mut()
                             {
                                 if name == "nara.hierarchy.visibility" {
                                     state.toggle_visibility(entity);
@@ -764,8 +764,7 @@ impl EditorApp {
                                     }
                                 } else if mods.shift {
                                     if !ws.session().gesture_active()
-                                        && let Ok(selection) =
-                                            ws.documents.selection_mut(ws.active_tab().id)
+                                        && let Ok(selection) = ws.active_selection_mut()
                                     {
                                         self.hierarchy_panel.select_range(selection, entity);
                                         selection_changed = true;

@@ -481,12 +481,13 @@ impl AssetsPanel {
             self.key_to_path.insert(key, entry.path.clone());
             let can_open =
                 matches!(kind, AssetKind::Scene | AssetKind::Prefab) || is_animation(&entry.path);
-            let can_place = match mode {
-                ViewportMode::TwoD => {
-                    kind == AssetKind::Image && crate::viewport::assets::supports_image(path_str)
-                }
-                ViewportMode::ThreeD => {
-                    workspace
+            let can_place =
+                match mode {
+                    ViewportMode::TwoD => {
+                        kind == AssetKind::Image
+                            && nara_editor_viewport_wgpu::assets::supports_image(path_str)
+                    }
+                    ViewportMode::ThreeD => workspace
                         .project
                         .asset_reference(&entry.path)
                         .is_some_and(|asset| {
@@ -494,9 +495,8 @@ impl AssetsPanel {
                                 workspace.project.asset_importer(asset.id),
                                 Some(nara_asset::MODEL_IMPORTER | nara_asset::PREFAB_IMPORTER)
                             )
-                        })
-                }
-            };
+                        }),
+                };
             let file_label = path_str.rsplit('/').next().unwrap_or(path_str);
             if selected {
                 selected_key = key;
@@ -665,7 +665,7 @@ fn file_label(path: &str) -> &'static str {
 #[cfg(test)]
 #[test]
 fn importer_labels_and_placement_follow_canonical_classification() {
-    use crate::viewport::assets::supports_image;
+    use nara_editor_viewport_wgpu::assets::supports_image;
     for filename in ["mesh.obj", "mesh.ply", "mesh.stl"] {
         assert_eq!(file_label(filename), "Model");
     }

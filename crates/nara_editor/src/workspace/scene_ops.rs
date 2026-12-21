@@ -6,18 +6,15 @@ impl Workspace {
     }
 
     pub fn undo(&mut self) -> bool {
-        self.mutate(DocumentWorkspace::undo)
+        self.mutate(ProposalWorkspace::undo)
     }
     pub fn redo(&mut self) -> bool {
-        self.mutate(DocumentWorkspace::redo)
+        self.mutate(ProposalWorkspace::redo)
     }
 
     fn mutate(
         &mut self,
-        operation: impl FnOnce(
-            &mut DocumentWorkspace,
-            DocumentId,
-        ) -> Result<bool, nara_editor_core::EditorError>,
+        operation: impl FnOnce(&mut ProposalWorkspace, DocumentId) -> Result<bool, EditorError>,
     ) -> bool {
         let id = self.active_tab().id;
         match operation(&mut self.documents, id) {
@@ -33,6 +30,11 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn active_selection_mut(&mut self) -> Result<&mut SelectionState, EditorError> {
+        let id = self.active_tab().id;
+        self.documents.selection_mut(id)
+    }
+
     pub fn select(&mut self, entities: impl IntoIterator<Item = EntityUuid>) -> bool {
         if self.session().gesture_active() {
             return false;
@@ -43,8 +45,7 @@ impl Workspace {
         {
             return false;
         }
-        let id = self.active_tab().id;
-        let Ok(selection) = self.documents.selection_mut(id) else {
+        let Ok(selection) = self.active_selection_mut() else {
             return false;
         };
         selection.replace(target);
@@ -55,7 +56,7 @@ impl Workspace {
         if self.session().gesture_active() {
             return false;
         }
-        let Ok(selection) = self.documents.selection_mut(self.active_tab().id) else {
+        let Ok(selection) = self.active_selection_mut() else {
             return false;
         };
         selection.select(entity, nara_editor_core::SelectionMode::Toggle, &[]);
@@ -65,7 +66,7 @@ impl Workspace {
     pub fn place_3d(
         &mut self,
         path: &VfsPath,
-        preview: nara_editor_core::viewport3d::PlacementPreview3D,
+        preview: nara_editor_viewport::viewport3d::PlacementPreview3D,
     ) -> Result<()> {
         use nara_scene::authoring::{PrefabInstance, SceneDocument};
         let asset = self
@@ -89,7 +90,7 @@ impl Workspace {
             )?;
             self.documents.reload_sources(document, None, prefabs)?;
         }
-        let command = nara_editor_core::viewport3d::project_asset_drop_command_3d(
+        let command = nara_editor_viewport::viewport3d::project_asset_drop_command_3d(
             &self.project,
             self.session(),
             entity,
@@ -158,7 +159,7 @@ impl Workspace {
         parent: Option<EntityUuid>,
     ) -> Option<EntityUuid> {
         if let Some(asset) = &image
-            && !crate::viewport::assets::supports_image(asset.hint.as_str())
+            && !nara_editor_viewport_wgpu::assets::supports_image(asset.hint.as_str())
         {
             self.warn("Placement requires a supported preview image (.png or .ktx2).");
             return None;

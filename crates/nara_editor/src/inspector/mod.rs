@@ -105,7 +105,7 @@ pub struct InspectorPanel {
     shape_override: Option<PrefabFieldOverride>,
     active_asset_picker: Option<String>,
     last_picker_query: String,
-    last_assets: Option<(crate::workspace::AssetRevision, u64)>,
+    last_assets: Option<(nara_editor_viewport_wgpu::AssetRevision, u64)>,
     linked_scales: BTreeSet<String>,
     collapsed_sections: BTreeSet<ComponentTypeId>,
     fields: HashMap<String, BoundField>,

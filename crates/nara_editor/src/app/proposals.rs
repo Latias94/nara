@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use nara_editor_core::spatial_ai::{
+use nara_editor_ipc::spatial_ai::{
     ProposalDecisionWire, ProposalOpWire, ProposalStateWire, ProposalStatus,
 };
 
@@ -24,7 +24,7 @@ impl EditorApp {
     pub(super) fn show_proposal_review(&mut self) -> bool {
         self.proposal_review = self.workspace.as_ref().and_then(|ws| {
             Some(ProposalReview {
-                id: ws.documents.queued_proposals().next()?.to_owned(),
+                id: ws.documents.queued_proposals().next()?,
                 displayed: None,
             })
         });
@@ -39,7 +39,7 @@ impl EditorApp {
             return false;
         };
         let ids: Vec<_> = ws.documents.queued_proposals().collect();
-        let Some(index) = ids.iter().position(|&id| id == review.id) else {
+        let Some(index) = ids.iter().position(|id| id == &review.id) else {
             return false;
         };
         let next = if choice == "next" {
@@ -66,7 +66,7 @@ impl EditorApp {
             self.show_proposal_review();
             return;
         };
-        let count = ws.documents.queued_proposals().len();
+        let count = ws.documents.queued_proposal_count();
         let index = ws
             .documents
             .queued_proposals()

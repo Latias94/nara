@@ -16,7 +16,7 @@ use nara_core::{AssetId, DocumentId, vfs::DirAssetSource};
 use nara_editor_core::{DocumentStamp, EditorDocument, EditorProject, EditorSession, ProjectError};
 use nara_scene::authoring::SceneDocument;
 
-use crate::viewport::PreviewAssets;
+use nara_editor_viewport_wgpu::PreviewAssets;
 
 pub(super) const PREVIEW: u8 = 1;
 pub(super) const EXTERNAL: u8 = 2;

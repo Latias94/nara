@@ -279,9 +279,9 @@ fn phase3_reset_camera_returns_to_default_framing() {
     with_workbench_stack(|| {
         let (project, _ws) = fixture();
         let mut ui = Workbench::new(project.path());
-        ui.app.viewport.camera_2d = nara_editor_core::viewport::ViewportCamera2D::new(
+        ui.app.viewport.camera_2d = nara_editor_viewport::viewport::ViewportCamera2D::new(
             ui.app.viewport.camera_2d.panel_size(),
-            nara_editor_core::viewport::WorldPoint(Vec2::new(500.0, -300.0)),
+            nara_editor_viewport::viewport::WorldPoint(Vec2::new(500.0, -300.0)),
             4.0,
         )
         .unwrap();

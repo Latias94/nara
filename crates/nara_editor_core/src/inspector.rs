@@ -37,7 +37,8 @@ impl InspectorPatch {
             )
     }
 
-    pub(crate) fn apply(
+    /// Evaluates the patch against a current value under the field's schema.
+    pub fn apply(
         &self,
         current: &ComponentValue,
         field: &ComponentFieldSchema,
@@ -123,7 +124,8 @@ impl EditorRegistry {
         &self.catalog
     }
 
-    pub(crate) fn editable(&self, id: &ComponentTypeId) -> Result<&ComponentSchema, EditorError> {
+    /// Returns the schema for a component that admits scene authoring edits.
+    pub fn editable(&self, id: &ComponentTypeId) -> Result<&ComponentSchema, EditorError> {
         self.schema(id)
             .filter(|schema| schema.has_capability(ComponentCapability::Edit))
             .ok_or_else(|| EditorError::ReadOnlyComponent(id.clone()))

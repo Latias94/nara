@@ -544,7 +544,7 @@ fn compact_hierarchy_fits_child_action_and_power_cell_suffixes() {
 
 #[test]
 fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
-    use nara_editor_core::{
+    use nara_editor_viewport::{
         viewport::Preview3dViewMode,
         viewport3d::{ViewportCamera3D, ViewportProjection3D},
     };
@@ -637,7 +637,8 @@ fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
             .bounds(editor.app.viewport_node)
             .expect("viewport bounds");
         editor.app.viewport.camera_3d = ViewportCamera3D::new(
-            nara_editor_core::viewport::PanelSize::new(vp_bounds.width, vp_bounds.height).unwrap(),
+            nara_editor_viewport::viewport::PanelSize::new(vp_bounds.width, vp_bounds.height)
+                .unwrap(),
             nara_core::Vec3::new(6.0, 5.0, 8.0),
             nara_core::Vec3::ZERO,
             ViewportProjection3D::default(),

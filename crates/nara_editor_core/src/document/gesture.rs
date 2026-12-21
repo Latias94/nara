@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use nara_scene::authoring::{SceneDocument, SceneEntity};
 
+use super::gizmo_lease::GizmoReservation;
 use super::history::TilePatch;
 use super::{EditorGesture, RowSlot, SceneChangeSet, ScenePatch, SceneProjection};
-use crate::viewport_common::GizmoReservation;
 
 #[derive(Clone)]
 pub(super) struct ActiveGesture {
@@ -40,13 +40,22 @@ impl ActiveGesture {
         }
     }
 
-    pub(super) fn tiles(&mut self, slot: RowSlot, patch: TilePatch) -> Option<&mut TilePatch> {
-        let entity = patch.entity;
+    pub(super) fn tiles(
+        &mut self,
+        slot: RowSlot,
+        entity: nara_core::EntityUuid,
+        value: u16,
+        start: impl FnOnce() -> Option<TilePatch>,
+    ) -> Option<&mut TilePatch> {
         if matches!(&self.baseline, GestureBaseline::Rows(rows) if rows.is_empty()) {
-            self.baseline = GestureBaseline::Tiles(slot, patch);
+            self.baseline = GestureBaseline::Tiles(slot, start()?);
         }
         match &mut self.baseline {
-            GestureBaseline::Tiles(_, active) if active.entity == entity => Some(active),
+            GestureBaseline::Tiles(_, active)
+                if active.entity == entity && active.value == value =>
+            {
+                Some(active)
+            }
             _ => None,
         }
     }
