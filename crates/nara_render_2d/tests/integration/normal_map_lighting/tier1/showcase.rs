@@ -20,7 +20,7 @@ use nara_render_data::{
     LightReceiver2d, LightSurface2d, LightTransmittance2d, LocalLightOptics2d, SelfShadow2d,
 };
 use nara_render_host::write_rgba8_png;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use super::Probe;
 use crate::normal_map_lighting::{fixture_for, image_asset, normal_pixel, sphere_images};
@@ -175,7 +175,7 @@ fn build_wall(world: &mut World) {
         Sprite::from_image(color, size)
             .with_alpha_mode(AlphaMode::Opaque)
             .with_layer(3),
-        Transform2d::from_xy(-2.62, 0.2),
+        Transform::from_xy(-2.62, 0.2),
         LightOccluder2d::rect(size),
         LightOccluderOptions2d {
             self_shadow: SelfShadow2d::ExcludeOwner,
@@ -214,7 +214,7 @@ fn build_bench(world: &mut World) {
             Sprite::from_image(albedo, Vec2::splat(side))
                 .with_tint(Color::from_hex(tint))
                 .with_layer(4),
-            Transform2d::from_translation(position),
+            Transform::from_translation(position.extend(0.0)),
             LightSurface2d {
                 normal_map: Some(normal.into()),
                 specular: Color::rgb(0.34, 0.31, 0.29),
@@ -245,7 +245,7 @@ fn build_glass(world: &mut World) {
             Sprite::from_image(pattern, pane)
                 .with_tint(tint)
                 .with_layer(3),
-            Transform2d::from_xy(2.15, y),
+            Transform::from_xy(2.15, y),
             LightOccluder2d::rect(pane),
             LightOccluderOptions2d {
                 self_shadow: SelfShadow2d::ExcludeOwner,
@@ -285,7 +285,7 @@ fn build_sign(world: &mut World) {
             .with_tint(Color::BLACK)
             .with_layer(4)
             .with_alpha_mode(AlphaMode::Blend(BlendMode::Additive)),
-        Transform2d::from_xy(5.0, 2.68),
+        Transform::from_xy(5.0, 2.68),
         Emissive2d {
             color: Color::rgb(0.04, 0.48, 1.0),
             intensity: 0.28,
@@ -310,7 +310,7 @@ fn build_sign(world: &mut World) {
     lettering.material.sampler = nara_render_2d::material::SamplerDescriptor::NEAREST_CLAMP;
     world.spawn((
         lettering,
-        Transform2d::from_xy(5.0, 2.68),
+        Transform::from_xy(5.0, 2.68),
         Unlit2d,
         Emissive2d {
             color: Color::rgb(0.15, 0.7, 1.0),
@@ -345,7 +345,7 @@ fn install_lights(world: &mut World) -> Entity {
             cookie: Some(shutter.into()),
             ..Default::default()
         },
-        Transform2d::from_xy(-5.5, 1.85),
+        Transform::from_xy(-5.5, 1.85),
     ));
     world.spawn((
         PointLight2d {
@@ -359,7 +359,7 @@ fn install_lights(world: &mut World) -> Entity {
             falloff_exponent: 1.15,
             ..Default::default()
         },
-        Transform2d::from_xy(0.88, -0.46),
+        Transform::from_xy(0.88, -0.46),
     ));
     world.spawn(DirectionalLight2d {
         color: Color::rgb(0.24, 0.41, 0.72),
@@ -392,7 +392,7 @@ fn install_lights(world: &mut World) -> Entity {
                 falloff_exponent: 1.2,
                 ..Default::default()
             },
-            Transform2d::from_xy(5.1, -1.29),
+            Transform::from_xy(5.1, -1.29),
         ))
         .id()
 }
@@ -403,7 +403,7 @@ fn prop(world: &mut World, position: [f32; 2], size: [f32; 2], color: u32, layer
             Sprite::from_color(Vec2::from_array(size), Color::from_hex(color))
                 .with_alpha_mode(AlphaMode::Opaque)
                 .with_layer(layer),
-            Transform2d::from_translation(Vec2::from_array(position)),
+            Transform::from_translation(Vec2::from_array(position).extend(0.0)),
         ))
         .id()
 }

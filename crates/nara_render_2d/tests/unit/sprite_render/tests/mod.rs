@@ -26,7 +26,7 @@ use nara_render_core::{
     ViewLoadOp, ViewMapping2d, ViewportRect,
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
+use nara_scene::spatial::{ChildOf, GlobalTransform, Transform};
 
 mod gameplay;
 #[cfg(feature = "shader-reflect")]
@@ -153,7 +153,7 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
             world_z: 0.0,
             sort_key: 0,
             world_sort_y: 0.0,
-            tracks_world_sort_y: false,
+
             center_from_entity: None,
             parallax_anchor: None,
             sort_y_from_entity: None,
@@ -166,7 +166,7 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
         .expect("app should allow world mutation")
         .spawn((
             Sprite::from_color(Vec2::new(16.0, 8.0), Color::WHITE),
-            Transform2d::default(),
+            Transform::default(),
         ));
 
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
@@ -194,7 +194,7 @@ fn missing_global_transform_preserves_the_prior_extraction() {
         } else {
             world.spawn(Sprite::from_color(Vec2::ONE, Color::WHITE))
         };
-        entity.remove::<GlobalTransform2d>();
+        entity.remove::<GlobalTransform>();
 
         let mut runtime = start_runtime(app);
         runtime
@@ -692,19 +692,19 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
     ];
     let changed_tile_size = Vec2::new(7.5, 2.25);
     let transforms = [
-        Transform2d {
-            translation: Vec2::new(10.0, -6.0),
-            rotation: 0.41,
-            scale: Vec2::new(-1.5, 0.75),
-            ..Transform2d::IDENTITY
+        Transform {
+            translation: Vec2::new(10.0, -6.0).extend(0.0),
+            rotation: nara_core::Quat::from_rotation_z(0.41),
+            scale: Vec2::new(-1.5, 0.75).extend(1.0),
+            ..Transform::IDENTITY
         },
-        Transform2d {
-            translation: Vec2::new(-2.0, 3.0),
-            rotation: -0.23,
-            scale: Vec2::new(0.5, 2.5),
-            ..Transform2d::IDENTITY
+        Transform {
+            translation: Vec2::new(-2.0, 3.0).extend(0.0),
+            rotation: nara_core::Quat::from_rotation_z(-0.23),
+            scale: Vec2::new(0.5, 2.5).extend(1.0),
+            ..Transform::IDENTITY
         },
-        Transform2d::default(),
+        Transform::default(),
     ];
     let mut tilesets = Assets::<TileSet>::default();
     for index in 0..2 {
@@ -788,7 +788,8 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
         let stage = usize::from(frame > 0);
         let mut expected = Vec::new();
         for map_index in [1, 0, 2] {
-            let affine = transforms[map_index].affine();
+            let affine =
+                crate::projected_affine(&GlobalTransform::from(transforms[map_index])).unwrap();
             let tile_size = if map_index == 0 && stage == 1 {
                 changed_tile_size
             } else {
@@ -856,12 +857,13 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                     world_z: 0.0,
                     sort_key: map_index as i32 - 2,
                     world_sort_y: affine.transform_point2(center + Vec2::new(1.0, -2.0)).y,
-                    tracks_world_sort_y: true,
+
                     center_from_entity: Some(affine.transform_vector2(center)),
                     parallax_anchor: None,
-                    sort_y_from_entity: Some(
+                    sort_y_from_entity: Some((
+                        entities[map_index],
                         affine.transform_vector2(center + Vec2::new(1.0, -2.0)).y,
-                    ),
+                    )),
                     pickable: false,
                     trail: None,
                     normal: SpriteInstance::DEFAULT_NORMAL,
@@ -896,7 +898,7 @@ fn placeholder_extracted_sprite() -> ExtractedSprite {
         world_z: 0.0,
         sort_key: 0,
         world_sort_y: 0.0,
-        tracks_world_sort_y: false,
+
         center_from_entity: None,
         parallax_anchor: None,
         sort_y_from_entity: None,
@@ -987,7 +989,7 @@ fn no_view_skips_source_validation_and_clears_stale_extraction() {
         .push(placeholder_extracted_sprite());
     world
         .spawn(Sprite::from_color(Vec2::ONE, Color::WHITE))
-        .remove::<GlobalTransform2d>();
+        .remove::<GlobalTransform>();
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(app.world().resource::<ExtractedSprites>().is_empty());
     assert!(app.world().resource::<SpriteBatches>().is_empty());

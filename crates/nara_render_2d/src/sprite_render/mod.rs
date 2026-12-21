@@ -1,6 +1,6 @@
 //! Backend-neutral sprite and tilemap render preparation.
 //!
-//! Within a view, draws paint in ascending order of authored layer plus world Z, then
+//! Within a view, draws paint in ascending order of resolved layer and painter depth, then
 //! ascending sort key and descending world Y. Equal keys use hierarchy order within each
 //! root and entity index across roots.
 
@@ -12,6 +12,8 @@ pub use extract::ExtractSpritesWithoutViews;
 #[cfg(feature = "wgpu")]
 pub(crate) mod presentation;
 mod queue;
+#[cfg(feature = "wgpu")]
+pub(crate) mod scene;
 #[cfg(feature = "wgpu")]
 pub(crate) mod subtrees;
 pub(crate) mod surface;
@@ -29,9 +31,9 @@ use nara_render_core::runtime_integration::RenderExtractSet;
 use crate::material::register_sprite_material_loader;
 use crate::sprite_render::extract::extract_sprites;
 #[cfg(feature = "wgpu")]
-pub(crate) use crate::sprite_render::extract::{capture_material, retains_tile_geometry};
-#[cfg(feature = "wgpu")]
-pub(crate) use crate::sprite_render::queue::painter_order;
+pub(crate) use crate::sprite_render::extract::{
+    capture_material, request_textures, retains_tile_geometry,
+};
 #[cfg(test)]
 use crate::sprite_render::queue::{
     build_sprite_batches, compare_queued_sprite_items, world_to_clip_instance,
@@ -102,6 +104,12 @@ impl Plugin for SpriteRenderPlugin {
         app.insert_resource(SpriteBatches::new())?;
         app.init_resource::<SpriteRenderStats>()?;
         app.add_systems(
+            nara_scene::spatial::WorldOriginRebase,
+            crate::trail::rebase_trails
+                .in_set(nara_scene::spatial::OriginRebaseHandlerSet::Particles2d)
+                .after(crate::particles::rebase_particles),
+        )?;
+        app.add_systems(
             CoreStage::Extract,
             (extract::request_textures, record_trails, extract_sprites)
                 .chain()
@@ -113,10 +121,11 @@ impl Plugin for SpriteRenderPlugin {
         {
             use nara_render_core::gpu::{GpuDeviceRequirements, RenderPassRegistry};
             subtrees::install(app)?;
+            app.init_resource::<scene::ExtractedScene2d>()?;
             crate::gpu::install_gpu_particles(app)?;
             app.add_systems(
                 CoreStage::Extract,
-                subtrees::extract_subtrees.after(RenderExtractSet::Views),
+                subtrees::extract_subtrees.after(extract::request_textures),
             )?;
             app.init_resource::<nara_render_core::PresentedSpritePicks2d>()?;
             app.init_resource::<crate::lighting::LightingDiagnostics2d>()?;

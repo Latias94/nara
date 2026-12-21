@@ -1,6 +1,4 @@
-use super::{
-    ExtractedLightOccluder2d, GlobalTransform2d, contour_bounds, nondegenerate_occluder_basis,
-};
+use super::{ExtractedLightOccluder2d, GlobalTransform, contour_bounds};
 use crate::tilemap::{Tilemap, TilemapConsumer, TilemapMutationLog};
 use nara_core::Vec2;
 use std::{collections::BTreeMap, sync::Mutex};
@@ -30,12 +28,11 @@ impl TilemapOccluder2d {
     pub fn capture(
         &self,
         map: &Tilemap,
-        global: &GlobalTransform2d,
+        global: &GlobalTransform,
     ) -> Vec<ExtractedLightOccluder2d> {
-        let affine = global.affine();
-        if !nondegenerate_occluder_basis(affine) {
+        let Some(affine) = crate::projected_affine(global) else {
             return Vec::new();
-        }
+        };
         let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
         let log = map.mutation_log();
         let mut state = log.snapshot();

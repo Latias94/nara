@@ -9,7 +9,7 @@ use nara_render_core::{
     gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats},
     image::ImagePreparePlugin,
 };
-use nara_scene::spatial::{SpatialPlugin, Transform2d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 
 use crate::{
     Camera2d, Camera2dPlugin, RenderLayers, Trail2d,
@@ -50,11 +50,11 @@ fn scene_lights_cast_shadows_and_reuse_gpu_resources() {
             viewport_height: 6.0,
             ..Default::default()
         },
-        Transform2d::default(),
+        Transform::default(),
     ));
     world.spawn((
         Sprite::from_color(Vec2::new(8.0, 6.0), Color::WHITE),
-        Transform2d::default(),
+        Transform::default(),
     ));
     world.spawn((
         PointLight2d {
@@ -62,14 +62,14 @@ fn scene_lights_cast_shadows_and_reuse_gpu_resources() {
             intensity: 2.5,
             radius: 6.0,
         },
-        Transform2d::from_translation(Vec2::new(-2.0, 0.0)),
+        Transform::from_translation(Vec2::new(-2.0, 0.0).extend(0.0)),
     ));
     let blocker = world
         .spawn((
             LightOccluder2d {
                 half_extents: Vec2::new(0.15, 1.0),
             },
-            Transform2d::default(),
+            Transform::default(),
         ))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -145,7 +145,7 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
             outer_angle: 0.7,
             ..Default::default()
         },
-        Transform2d::from_xy(-3.0, 1.25),
+        Transform::from_xy(-3.0, 1.25),
     ));
 
     let cyan = Color::rgb(0.0, 0.75, 0.9);
@@ -154,17 +154,17 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
             .with_layer(1)
             .with_alpha_mode(AlphaMode::Opaque),
         Unlit2d,
-        Transform2d::from_xy(-3.0, -2.5),
+        Transform::from_xy(-3.0, -2.5),
     ));
     world.spawn((
         Sprite::from_color(Vec2::new(1.0, 1.5), Color::WHITE.with_alpha(0.5)).with_layer(2),
-        Transform2d::from_xy(-2.5, -2.5),
+        Transform::from_xy(-2.5, -2.5),
     ));
     world.spawn((
         Sprite::from_color(Vec2::new(1.5, 0.75), Color::rgba(0.8, 0.1, 0.0, 0.5))
             .with_layer(3)
             .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive)),
-        Transform2d::from_xy(-4.0, -2.5),
+        Transform::from_xy(-4.0, -2.5),
     ));
     let trail = Trail2d {
         lifetime: 0.9,
@@ -177,7 +177,7 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
         ..Trail2d::default()
     };
     let trail = world
-        .spawn((trail, Unlit2d, Transform2d::from_xy(2.25, -3.65)))
+        .spawn((trail, Unlit2d, Transform::from_xy(2.25, -3.65)))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     runtime.drive(Duration::from_millis(200)).unwrap();
@@ -189,7 +189,7 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
         runtime
             .with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
-                    world.get_mut::<Transform2d>(trail).unwrap().translation = position;
+                    world.get_mut::<Transform>(trail).unwrap().set_xy(position);
                 })
             })
             .unwrap();
@@ -420,7 +420,7 @@ fn tiled_1024_lights_match_analytic_pixels_and_isolate_views() {
                         intensity,
                         radius,
                     },
-                    Transform2d::from_xy(x, y),
+                    Transform::from_xy(x, y),
                     layer,
                 ));
             }
@@ -489,7 +489,7 @@ fn shadow_scene() -> (App, RenderImagePacket, [nara_ecs::Entity; 2]) {
                 source_radius: 0.55,
                 ..Default::default()
             },
-            Transform2d::from_xy(-3.0, -2.2),
+            Transform::from_xy(-3.0, -2.2),
         ))
         .id();
     let green = world
@@ -503,7 +503,7 @@ fn shadow_scene() -> (App, RenderImagePacket, [nara_ecs::Entity; 2]) {
                 source_radius: 0.30,
                 ..Default::default()
             },
-            Transform2d::from_xy(-2.5, 6.1),
+            Transform::from_xy(-2.5, 6.1),
         ))
         .id();
     world.spawn((
@@ -516,14 +516,14 @@ fn shadow_scene() -> (App, RenderImagePacket, [nara_ecs::Entity; 2]) {
             Vec2::new(-0.24, 0.62),
         ])
         .unwrap(),
-        Transform2d::from_xy(-1.0, -2.2),
+        Transform::from_xy(-1.0, -2.2),
     ));
     // The rect is wholly above the viewport, between the offscreen light and visible receivers.
     world.spawn((
         LightOccluder2d {
             half_extents: Vec2::new(0.25, 0.18),
         },
-        Transform2d::from_xy(-2.5, 5.4),
+        Transform::from_xy(-2.5, 5.4),
     ));
     (app, image, [red, green])
 }
@@ -630,7 +630,7 @@ fn tiled_lighting_and_jfa_allocate_no_gpu_buffers_or_textures_for_eight_warm_fra
         runtime
             .with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
-                    world.get_mut::<Transform2d>(red).unwrap().translation.x =
+                    world.get_mut::<Transform>(red).unwrap().translation.x =
                         -3.0 + (index - 2) as f32 * 0.05;
                 })
             })
@@ -666,7 +666,7 @@ fn lit_additive_preserves_blue_with_clear_load_and_mixed_layers() {
             // A half-covered unlit blue sprite leaves the blue destination visible under its edge.
             world.spawn((
                 Sprite::from_color(Vec2::new(18.0, 24.0), blue.with_alpha(0.5)),
-                Transform2d::from_xy(-8.5, 0.0),
+                Transform::from_xy(-8.5, 0.0),
                 Unlit2d,
             ));
         }
@@ -713,7 +713,7 @@ fn differently_sized_shadow_views_reuse_one_target_scratch_trio() {
             radius: 20.0,
             ..Default::default()
         },
-        Transform2d::from_xy(-4.0, 0.0),
+        Transform::from_xy(-4.0, 0.0),
     ));
     world.spawn(LightOccluder2d {
         half_extents: Vec2::new(0.3, 4.0),
@@ -756,20 +756,20 @@ fn hard_shadow_checks_for_a_blocker_beyond_a_long_grazing_wall() {
             radius: 1500.0,
             ..Default::default()
         },
-        Transform2d::from_xy(390.0, 0.5),
+        Transform::from_xy(390.0, 0.5),
     ));
     world.spawn((
         LightOccluder2d {
             half_extents: Vec2::new(430.0, 0.5),
         },
-        Transform2d::from_xy(0.0, 4.0),
+        Transform::from_xy(0.0, 4.0),
     ));
     let blocker = world
         .spawn((
             LightOccluder2d {
                 half_extents: Vec2::new(1.25, 2.0),
             },
-            Transform2d::from_xy(220.0, 0.5),
+            Transform::from_xy(220.0, 0.5),
         ))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -805,7 +805,7 @@ fn full_budget_overlapping_occluder_polygons_preserve_the_silhouette() {
             radius: 1200.0,
             ..Default::default()
         },
-        Transform2d::from_xy(-250.0, 0.0),
+        Transform::from_xy(-250.0, 0.0),
     ));
     for i in 0..MAX_LIGHT_OCCLUDERS {
         let vertices = (0..64)
@@ -848,7 +848,7 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
                 intensity: 0.002,
                 radius: 60.0,
             },
-            Transform2d::from_xy(-8.0, -0.5),
+            Transform::from_xy(-8.0, -0.5),
         ));
     }
     for _ in 0..MAX_LIGHT_OCCLUDERS - 1 {
@@ -856,7 +856,7 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
             LightOccluder2d {
                 half_extents: Vec2::splat(0.5),
             },
-            Transform2d::from_xy(2.0, 8.0),
+            Transform::from_xy(2.0, 8.0),
         ));
     }
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -890,7 +890,7 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
                         intensity: 0.5,
                         radius: 60.0,
                     },
-                    Transform2d::from_xy(-8.0, -0.5),
+                    Transform::from_xy(-8.0, -0.5),
                 ));
             })
         })
@@ -913,7 +913,7 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
                         intensity: 2.0,
                         radius: 60.0,
                     },
-                    Transform2d::from_xy(28.0, -0.5),
+                    Transform::from_xy(28.0, -0.5),
                 ));
             })
         })
@@ -933,7 +933,7 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
                     LightOccluder2d {
                         half_extents: Vec2::new(1.25, 2.0),
                     },
-                    Transform2d::from_xy(2.0, -0.5),
+                    Transform::from_xy(2.0, -0.5),
                 ));
             })
         })
@@ -953,7 +953,7 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
                     LightOccluder2d {
                         half_extents: Vec2::splat(0.5),
                     },
-                    Transform2d::from_xy(26.0, -0.5),
+                    Transform::from_xy(26.0, -0.5),
                 ));
             })
         })
@@ -1050,7 +1050,7 @@ fn split_screen_viewport_clear_renders_unlit_and_lit_hdr_without_overwriting_oth
                 .with_clear_color(Color::rgb(1.0, 0.0, 0.0))
                 .with_viewport_clear(true)
                 .with_order(0),
-            Transform2d::default(),
+            Transform::default(),
         ));
         // Second view clears only the right half to blue via ClearViewport (must preserve red left).
         world.spawn((
@@ -1060,13 +1060,13 @@ fn split_screen_viewport_clear_renders_unlit_and_lit_hdr_without_overwriting_oth
                 .with_clear_color(Color::rgb(0.0, 0.0, 1.0))
                 .with_viewport_clear(true)
                 .with_order(1),
-            Transform2d::default(),
+            Transform::default(),
         ));
         if use_lighting {
             // Spawn a small white sprite at origin (center of each viewport) so the lighting pass runs.
             world.spawn((
                 Sprite::from_color(Vec2::new(20.0, 20.0), Color::rgb(0.0, 1.0, 0.0)),
-                Transform2d::default(),
+                Transform::default(),
             ));
         }
 

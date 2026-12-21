@@ -11,13 +11,13 @@ use nara_render_core::{
     ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewportRect,
     image::ImagePreparePlugin,
 };
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
+use nara_scene::spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform};
 use std::time::Duration;
 
 #[derive(Component)]
 struct MovingSprite;
 
-fn advance_sprite(mut sprites: Query<&mut Transform2d, With<MovingSprite>>) {
+fn advance_sprite(mut sprites: Query<&mut Transform, With<MovingSprite>>) {
     for mut transform in &mut sprites {
         transform.translation.x += 8.0;
     }
@@ -33,16 +33,13 @@ fn fixed_motion_is_extracted_from_the_latest_global_without_mutating_simulation(
     let rendered = rendered_center(&runtime, sprite);
     runtime.drive(Duration::ZERO).unwrap();
     let rendered_again = rendered_center(&runtime, sprite);
-    let simulation = runtime
-        .world()
-        .get::<Transform2d>(sprite)
-        .unwrap()
-        .translation;
+    let simulation = runtime.world().get::<Transform>(sprite).unwrap().xy();
     let simulation_global = runtime
         .world()
-        .get::<GlobalTransform2d>(sprite)
+        .get::<GlobalTransform>(sprite)
         .unwrap()
-        .translation();
+        .translation()
+        .truncate();
     let tick = runtime.world().resource::<FixedTime>().tick();
     // Physically retire before the behavioral assertion so a red result remains readable.
     runtime.finish().unwrap();
@@ -84,12 +81,12 @@ fn camera() -> Camera2d {
 fn motion_scene() -> (App, Entity) {
     let mut app = presentation_app();
     let world = app.world_mut().unwrap();
-    world.spawn((camera(), Transform2d::default()));
+    world.spawn((camera(), Transform::default()));
     let sprite = world
         .spawn((
             MovingSprite,
             Sprite::from_color(Vec2::ONE, Color::WHITE),
-            Transform2d::default(),
+            Transform::default(),
         ))
         .id();
     (app, sprite)
@@ -106,14 +103,116 @@ fn rendered_center(runtime: &RuntimeInstance, entity: Entity) -> Vec2 {
         .world_center
 }
 
+#[test]
+fn strict_render_schedules_publish_affine_and_optional_order_before_extraction() {
+    use nara_app::StartupStage;
+    use nara_core::{Quat, Vec3};
+    use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings, ScheduleLabel};
+    use nara_scene::spatial::{
+        FloatingOrigin3d, GlobalRenderOrder2d, RenderOrder2d, WorldOriginOffset3d,
+        WorldOriginRebase,
+    };
+
+    let mut app = presentation_app();
+    app.add_plugin(nara_asset::AssetPlugin).unwrap();
+    #[cfg(feature = "wgpu")]
+    app.add_plugin(nara_render_2d::mesh2d::Mesh2dPlugin)
+        .unwrap();
+    app.add_plugin(nara_render_2d::particles::ParticlePlugin)
+        .unwrap();
+    #[cfg(feature = "animation")]
+    app.add_plugin(nara_render_2d::animation::SpriteAnimationPlugin)
+        .unwrap();
+    let schedules = [
+        StartupStage::Scene.intern(),
+        CoreStage::FixedUpdate.intern(),
+        CoreStage::PostUpdate.intern(),
+        CoreStage::Extract.intern(),
+        WorldOriginRebase.intern(),
+    ];
+    for label in schedules {
+        app.set_schedule_build_settings(
+            label,
+            ScheduleBuildSettings {
+                ambiguity_detection: LogLevel::Error,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = app.inspect_schedule(label).unwrap();
+        assert!(report.ambiguities.is_empty(), "{report:#?}");
+    }
+
+    let world = app.world_mut().unwrap();
+    world.spawn((camera(), Transform::from_xy(2048.0, 0.0), FloatingOrigin3d));
+    let group_pose = Transform::from_xyz(2048.0, 4.0, 880.0).with_scale(Vec3::new(-2.0, 3.0, 1.0));
+    let group = world
+        .spawn((
+            group_pose,
+            RenderOrder2d {
+                sub_order: 1.25,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let relay = world.spawn(ChildOf(group)).id();
+    let child_pose = Transform::from_xy(1.0, -1.0).with_rotation(Quat::from_rotation_z(0.5));
+    let child = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(2.0), Color::WHITE),
+            child_pose,
+            ChildOf(relay),
+        ))
+        .id();
+    world.spawn((
+        Sprite::from_color(Vec2::ONE, Color::WHITE),
+        Transform::from_scale(Vec3::new(0.0, 1.0, 1.0)),
+    ));
+    world.spawn((
+        Sprite::from_color(Vec2::ONE, Color::WHITE),
+        Transform::from_xyz(f32::INFINITY, 0.0, 0.0),
+    ));
+    app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(app.world().resource::<WorldOriginOffset3d>().generation, 1);
+    let check = |app: &App, depth| {
+        let world = app.world();
+        let [quad] = world.resource::<ExtractedSprites>().as_slice() else {
+            panic!("expected one finite draw")
+        };
+        let expected = group_pose.affine() * child_pose.affine();
+        assert_eq!(quad.entity, child);
+        assert_eq!(quad.world_z, depth);
+        assert_eq!(
+            quad.world_x_axis,
+            Vec3::from(expected.matrix3.x_axis).truncate()
+        );
+        assert_eq!(
+            quad.world_y_axis,
+            Vec3::from(expected.matrix3.y_axis).truncate()
+        );
+        assert!(quad.world_x_axis.perp_dot(quad.world_y_axis) < 0.0);
+        assert!(quad.world_x_axis.dot(quad.world_y_axis).abs() > 0.1);
+        assert!(world.get::<RenderOrder2d>(child).is_none());
+        assert!(world.get::<GlobalRenderOrder2d>(child).is_none());
+    };
+    check(&app, 1.25);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(group)
+        .remove::<RenderOrder2d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    check(&app, 0.0);
+    assert!(app.world().get::<GlobalRenderOrder2d>(group).is_none());
+}
+
 #[derive(Component)]
 struct MovingParent;
 
-fn advance_parent(mut parents: Query<&mut Transform2d, With<MovingParent>>) {
+fn advance_parent(mut parents: Query<&mut Transform, With<MovingParent>>) {
     for mut transform in &mut parents {
-        transform.translation = Vec2::new(10.0, 20.0);
-        transform.rotation = std::f32::consts::FRAC_PI_2;
-        transform.scale = Vec2::new(2.0, 1.0);
+        transform.set_xy(Vec2::new(10.0, 20.0));
+        transform.rotation = nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        transform.scale = nara_core::Vec3::new(2.0, 1.0, 1.0);
     }
 }
 
@@ -126,19 +225,19 @@ fn latest_parent_global_aligns_the_camera_sprite_and_tile_geometry() {
     )
     .unwrap();
     let world = app.world_mut().unwrap();
-    let parent = world.spawn((MovingParent, Transform2d::default())).id();
-    let camera_local = Transform2d {
-        translation: Vec2::new(3.0, 4.0),
-        rotation: 0.25,
-        scale: Vec2::new(0.8, 1.2),
-        ..Transform2d::IDENTITY
+    let parent = world.spawn((MovingParent, Transform::default())).id();
+    let camera_local = Transform {
+        translation: Vec2::new(3.0, 4.0).extend(0.0),
+        rotation: nara_core::Quat::from_rotation_z(0.25),
+        scale: Vec2::new(0.8, 1.2).extend(1.0),
+        ..Transform::IDENTITY
     };
     world.spawn((camera(), camera_local, ChildOf(parent)));
     let sprite = world
         .spawn((
             MovingSprite,
             Sprite::from_color(Vec2::ONE, Color::WHITE),
-            Transform2d::from_translation(Vec2::new(10.0, 1.0)),
+            Transform::from_translation(Vec2::new(10.0, 1.0).extend(0.0)),
             ChildOf(parent),
         ))
         .id();
@@ -148,7 +247,7 @@ fn latest_parent_global_aligns_the_camera_sprite_and_tile_geometry() {
         nara_render_2d::tilemap::TileCell::new(nara_render_2d::tilemap::TileIndex::new(0)),
     );
     let tile = world
-        .spawn((tilemap, Transform2d::from_xy(-2.0, 0.0), ChildOf(parent)))
+        .spawn((tilemap, Transform::from_xy(-2.0, 0.0), ChildOf(parent)))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     runtime
@@ -164,9 +263,10 @@ fn latest_parent_global_aligns_the_camera_sprite_and_tile_geometry() {
         .clip_to_world(Vec2::new(0.5, -0.5));
     let simulation = runtime
         .world()
-        .get::<GlobalTransform2d>(sprite)
+        .get::<GlobalTransform>(sprite)
         .unwrap()
-        .matrix();
+        .translation()
+        .truncate();
     runtime.finish().unwrap();
 
     let parent_current = Mat3::from_scale_angle_translation(
@@ -174,7 +274,9 @@ fn latest_parent_global_aligns_the_camera_sprite_and_tile_geometry() {
         std::f32::consts::FRAC_PI_2,
         Vec2::new(10.0, 20.0),
     );
-    let expected_camera = parent_current * camera_local.matrix();
+    let camera_point_world = |point: Vec2| {
+        parent_current.transform_point2(camera_local.transform_point(point.extend(0.0)).truncate())
+    };
     assert!(sprite_center.abs_diff_eq(
         parent_current.transform_point2(Vec2::new(18.0, 1.0)),
         1.0e-5
@@ -183,12 +285,9 @@ fn latest_parent_global_aligns_the_camera_sprite_and_tile_geometry() {
         parent_current.transform_point2(Vec2::new(-1.5, 0.5)),
         1.0e-5
     ));
-    assert!(camera_origin.abs_diff_eq(expected_camera.transform_point2(Vec2::ZERO), 1.0e-5));
-    assert!(camera_point.abs_diff_eq(
-        expected_camera.transform_point2(Vec2::new(25.0, -25.0)),
-        2.0e-5
-    ));
-    assert_eq!(simulation.transform_point2(Vec2::ZERO), sprite_center);
+    assert!(camera_origin.abs_diff_eq(camera_point_world(Vec2::ZERO), 1.0e-5));
+    assert!(camera_point.abs_diff_eq(camera_point_world(Vec2::new(25.0, -25.0)), 2.0e-5));
+    assert_eq!(simulation, sprite_center);
 }
 
 #[derive(Default, Resource)]
@@ -201,11 +300,14 @@ fn apply_authoring_edit(world: &mut World) {
     let Some(entity) = world.resource_mut::<AuthoringEdit>().pending.take() else {
         return;
     };
-    world.get_mut::<Transform2d>(entity).unwrap().translation = Vec2::new(40.0, 0.0);
+    world
+        .get_mut::<Transform>(entity)
+        .unwrap()
+        .set_xy(Vec2::new(40.0, 0.0));
     let newborn = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE),
-            Transform2d::from_translation(Vec2::new(80.0, 0.0)),
+            Transform::from_translation(Vec2::new(80.0, 0.0).extend(0.0)),
         ))
         .id();
     world.resource_mut::<AuthoringEdit>().newborn = Some(newborn);

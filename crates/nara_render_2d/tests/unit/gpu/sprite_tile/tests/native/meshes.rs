@@ -3,7 +3,7 @@ use crate::sprite::Sprite;
 use nara_app::RuntimeInstance;
 use nara_asset::AssetPlugin;
 use nara_render_core::image::ImagePlugin;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::{ChildOf, RenderOrder2d, Transform};
 
 use super::*;
 
@@ -19,14 +19,32 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
     let geometry = nara_asset::allocate_anonymous_handle().unwrap();
     let texture = nara_asset::allocate_anonymous_handle().unwrap();
     let red = Color::rgb(1.0, 0.0, 0.0);
-    world.spawn((
-        Sprite::from_color(size, red),
-        Transform2d::IDENTITY.with_z(-1.0),
-    ));
-    world.spawn((
-        Sprite::from_color(size * Vec2::new(0.5, 1.0), red),
-        Transform2d::from_xy(2.0, 0.0).with_z(1.0),
-    ));
+    let parent = world
+        .spawn((
+            Sprite::from_color(size, red),
+            Transform::from_xyz(0.0, 0.0, 500.0),
+            RenderOrder2d {
+                layer: 3,
+                sub_order: -1.0,
+                sort_group: Some(8),
+                y_sort_offset: Some(0.5),
+                ..Default::default()
+            },
+        ))
+        .id();
+    let mut foreground = Sprite::from_color(size * Vec2::new(0.5, 1.0), red);
+    foreground.inherit_sort = true;
+    let child = world
+        .spawn((
+            foreground,
+            Transform::from_xyz(2.0, 0.0, -900.0),
+            ChildOf(parent),
+            RenderOrder2d {
+                sub_order: 2.0,
+                ..Default::default()
+            },
+        ))
+        .id();
     world.resource_mut::<Assets<Mesh2dAsset>>().insert(
         geometry,
         Mesh2dAsset::try_rect(size, [0.0, 1.0, 0.0, 0.5]).unwrap(),
@@ -46,9 +64,10 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
         Mesh2d {
             texture: Some(texture.into()),
             tint: Color::rgba(1.0, 0.5, 1.0, 1.0),
+            layer: 3,
             ..Mesh2d::new(geometry)
         },
-        Transform2d::IDENTITY,
+        Transform::IDENTITY,
     ));
 
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -59,6 +78,12 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
     };
     let frame = capture(&mut harness, &runtime);
     assert_eq!(frame.sprite_batches().next().unwrap().instances.len(), 2);
+    let sprites = runtime.world().resource::<SpriteBatches>();
+    let [back, front] = sprites.painter_orders.as_ref() else {
+        panic!("expected two sprites")
+    };
+    assert_eq!((back.z, front.z), (-1.0, 1.0));
+    assert_eq!((front.layer, front.sort_key, front.sort_y), (3, 8, 0.5));
     let (pixels, _) = harness.draw_pixels(&frame);
     if let Some(path) = std::env::var_os("NARA_MESH2D_READBACK") {
         std::fs::write(path, bytemuck::bytes_of(&pixels)).unwrap();
@@ -72,6 +97,32 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
     }
     let (_, warm) = harness.draw(&frame);
     assert_no_native_creates(warm);
+
+    let mut views = ExtractedViews::default();
+    let mut view = runtime.world().resource::<ExtractedViews>().as_slice()[0];
+    view.mapping =
+        ViewMapping2d::orthographic(Mat3::from_translation(Vec2::Y * 0.125), 4.0, view.viewport)
+            .unwrap()
+            .into();
+    views.push(view);
+    let retained = harness.capture(runtime.world(), &views);
+    runtime
+        .apply_command(move |world: &mut World| {
+            world.get_mut::<RenderOrder2d>(child).unwrap().sub_order = -2.0;
+        })
+        .unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let (pixels, _) = harness.draw(&retained);
+    for [r, g, b, a] in pixels[0] {
+        assert!(r.abs_diff(128) <= 1 && g.abs_diff(64) <= 1);
+        assert_eq!([b, a], [0, 255]);
+    }
+    assert_eq!(pixels[1], [RED; 4]);
+    runtime
+        .apply_command(move |world: &mut World| {
+            world.get_mut::<RenderOrder2d>(child).unwrap().sub_order = 2.0;
+        })
+        .unwrap();
 
     runtime
         .apply_command(move |world: &mut World| {
@@ -122,7 +173,7 @@ fn native_meshes_read_each_render_target_before_the_window_draw() {
     world.insert_resource(PrimaryWindowId(window.id));
     world.spawn((
         Camera2d::default().with_viewport_height(4.0),
-        Transform2d::IDENTITY,
+        Transform::IDENTITY,
     ));
     let extent = harness.packet_target.extent();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -133,7 +184,7 @@ fn native_meshes_read_each_render_target_before_the_window_draw() {
                 .with_target(RenderTarget::Image(packet.image()))
                 .with_clear_color(color),
             RenderLayers::NONE,
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
         ));
     }
     let size = Vec2::splat(4.0);
@@ -141,7 +192,7 @@ fn native_meshes_read_each_render_target_before_the_window_draw() {
         nara_asset::add_asset(world, Mesh2dAsset::try_rect(size, Color::WHITE).unwrap()).unwrap();
     world.spawn((
         Mesh2d::new(mesh).with_texture(harness.packet_target.image()),
-        Transform2d::from_xy(-2.0, 0.0),
+        Transform::from_xy(-2.0, 0.0),
     ));
     world.spawn((
         MultiMesh2d {
@@ -149,7 +200,7 @@ fn native_meshes_read_each_render_target_before_the_window_draw() {
             texture: Some(image.image().into()),
             ..MultiMesh2d::default().rect(size)
         },
-        Transform2d::from_xy(2.0, 0.0),
+        Transform::from_xy(2.0, 0.0),
     ));
 
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -231,14 +282,22 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
     let bottom = world
         .spawn((
             Sprite::from_color(Vec2::new(8.0, 4.0), Color::rgb(1.0, 0.0, 0.0)),
-            Transform2d::IDENTITY.with_z(-1.0),
+            Transform::IDENTITY,
+            nara_scene::spatial::RenderOrder2d {
+                sub_order: -1.0,
+                ..Default::default()
+            },
             Pickable2d,
         ))
         .id();
     let top = world
         .spawn((
             Sprite::from_color(Vec2::new(4.0, 4.0), Color::rgb(0.0, 0.0, 1.0)),
-            Transform2d::from_xy(2.0, 0.0).with_z(1.0),
+            Transform::from_xy(2.0, 0.0),
+            nara_scene::spatial::RenderOrder2d {
+                sub_order: 1.0,
+                ..Default::default()
+            },
             Pickable2d,
         ))
         .id();
@@ -261,7 +320,7 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
                 alpha_mode: AlphaMode::Opaque,
                 ..Mesh2d::new(geometry)
             },
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Pickable2d,
         ))
         .id();
@@ -311,7 +370,7 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
         geometry,
         Mesh2dAsset::try_rect(Vec2::ONE, [1.0; 4]).unwrap(),
     );
-    *world.get_mut::<Transform2d>(mesh).unwrap() = Transform2d::from_xy(100.0, 100.0);
+    *world.get_mut::<Transform>(mesh).unwrap() = Transform::from_xy(100.0, 100.0);
     for (position, entity) in checks {
         assert_eq!(
             RayPickQuery2d::pick_presented_pointer(
@@ -462,7 +521,7 @@ fn downlevel_skinning_stops_stock_and_custom_before_pipeline_creation() {
     )
     .unwrap();
     let mesh = nara_asset::add_asset(world, skinned).unwrap();
-    let bone = world.spawn((Bone2d::default(), Transform2d::IDENTITY)).id();
+    let bone = world.spawn((Bone2d::default(), Transform::IDENTITY)).id();
     let entity = world
         .spawn((
             Mesh2d::new(mesh),

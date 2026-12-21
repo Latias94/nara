@@ -30,7 +30,7 @@ use nara_render_core::{
 use nara_render_host::{
     OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError, render_offscreen_frame,
 };
-use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d};
+use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform};
 
 const WIDTH: u32 = 512;
 const HEIGHT: u32 = 320;
@@ -216,7 +216,7 @@ fn spawn_arm(
                 normal_map: Some(normal.into()),
                 ..Default::default()
             },
-            Transform2d::from_translation(origin),
+            Transform::from_translation(origin.extend(0.0)),
             Pickable2d,
         ))
         .id();
@@ -224,7 +224,7 @@ fn spawn_arm(
     let elbow = world
         .spawn((
             Bone2d::new(Affine2::from_translation(Vec2::new(-2.0, 0.0))),
-            Transform2d::from_xy(2.0, 0.0),
+            Transform::from_xy(2.0, 0.0),
             ChildOf(base),
         ))
         .id();
@@ -275,10 +275,10 @@ fn skinned_pick_matches_raster_at_cancelling_bone_translations() {
     )
     .unwrap();
     let positive = world
-        .spawn((Bone2d::default(), Transform2d::from_xy(16_777_216.0, 0.0)))
+        .spawn((Bone2d::default(), Transform::from_xy(16_777_216.0, 0.0)))
         .id();
     let negative = world
-        .spawn((Bone2d::default(), Transform2d::from_xy(-16_777_216.0, 0.0)))
+        .spawn((Bone2d::default(), Transform::from_xy(-16_777_216.0, 0.0)))
         .id();
     let host = world
         .spawn((
@@ -389,7 +389,7 @@ fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
     let against_v = texture(world, &[[128, 255, 128, 255]]);
     let stationary = world.spawn(Bone2d::default()).id();
     let shifted = world
-        .spawn((Bone2d::default(), Transform2d::from_xy(-3.0, 3.0)))
+        .spawn((Bone2d::default(), Transform::from_xy(-3.0, 3.0)))
         .id();
     let host = world
         .spawn((
@@ -411,7 +411,7 @@ fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
                 intensity: 2.9,
                 radius: 4.0,
             },
-            Transform2d::from_translation(sample + Vec2::Y),
+            Transform::from_translation((sample + Vec2::Y).extend(0.0)),
         ))
         .id();
     let mut runner = runner(app, target);
@@ -424,7 +424,10 @@ fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
         edit(&mut runner, |world| {
             world.get_mut::<Mesh2d>(host).unwrap().mesh = mesh;
             world.get_mut::<MeshSkin2d>(host).unwrap().normal_map = Some(normal.into());
-            world.get_mut::<Transform2d>(light).unwrap().translation = sample + light_offset;
+            world
+                .get_mut::<Transform>(light)
+                .unwrap()
+                .set_xy(sample + light_offset);
         });
         runner.warm_up_again(1);
         let output = runner.step(STEP).unwrap();
@@ -471,19 +474,19 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
                 corner_radius: 0.36,
                 inverted: false,
             },
-            Transform2d::from_translation(initial_origin + Vec2::new(2.0, 0.4)),
+            Transform::from_translation((initial_origin + Vec2::new(2.0, 0.4)).extend(0.0)),
         ))
         .id();
     world
         .entity_mut(arm)
-        .insert((ChildOf(group), Transform2d::from_xy(-2.0, -0.4)));
+        .insert((ChildOf(group), Transform::from_xy(-2.0, -0.4)));
     world.spawn((
         PointLight2d {
             color: Color::rgb(1.0, 0.65, 0.38),
             intensity: 1.9,
             radius: 6.0,
         },
-        Transform2d::from_xy(-0.3, -2.2),
+        Transform::from_xy(-0.3, -2.2),
     ));
     let light_position = Vec2::new(bent_origin.x + 2.0, 3.4);
     world.spawn((
@@ -496,7 +499,7 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
             source_radius: 0.25,
             ..Default::default()
         },
-        Transform2d::from_translation(light_position),
+        Transform::from_translation(light_position.extend(0.0)),
     ));
     world.spawn((
         SpotLight2d {
@@ -510,7 +513,7 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
             source_radius: 0.25,
             ..Default::default()
         },
-        Transform2d::from_translation(light_position),
+        Transform::from_translation(light_position.extend(0.0)),
     ));
     let mut runner = runner(app, target);
     let rest = runner.step_frames(4, STEP).unwrap();
@@ -525,8 +528,10 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
     drop(rest);
 
     edit(&mut runner, |world| {
-        world.get_mut::<Transform2d>(elbow).unwrap().rotation = FRAC_PI_2;
-        world.get_mut::<Transform2d>(group).unwrap().translation += bent_origin - initial_origin;
+        world.get_mut::<Transform>(elbow).unwrap().rotation =
+            nara_core::Quat::from_rotation_z(FRAC_PI_2);
+        world.get_mut::<Transform>(group).unwrap().translation +=
+            (bent_origin - initial_origin).extend(0.0);
     });
     let bent = runner.step(STEP).unwrap();
     assert_no_allocations(&bent);
@@ -579,7 +584,7 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
                     LightOccluder2d {
                         half_extents: Vec2::new(0.75, 0.28),
                     },
-                    Transform2d::from_xy(bent_tip.x, 1.5),
+                    Transform::from_xy(bent_tip.x, 1.5),
                 ))
                 .id(),
         );
@@ -608,8 +613,8 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
     drop(runner.step_frames(2, STEP).unwrap());
     for frame in 0..8 {
         edit(&mut runner, |world| {
-            world.get_mut::<Transform2d>(elbow).unwrap().rotation =
-                FRAC_PI_2 - 0.04 * (1 - frame % 2) as f32;
+            world.get_mut::<Transform>(elbow).unwrap().rotation =
+                nara_core::Quat::from_rotation_z(FRAC_PI_2 - 0.04 * (1 - frame % 2) as f32);
         });
         let steady = runner.step(STEP).unwrap();
         assert_no_allocations(&steady);
@@ -687,7 +692,7 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
         ..Default::default()
     };
     let entity = world
-        .spawn((emitter.clone(), Transform2d::from_xy(0.0, 2.0)))
+        .spawn((emitter.clone(), Transform::from_xy(0.0, 2.0)))
         .id();
     let dt = Duration::from_millis(40);
     let mut runner = runner(app, target);
@@ -856,7 +861,7 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
                 corner_radius: 0.5,
                 inverted: false,
             },
-            Transform2d::from_translation(origin),
+            Transform::from_translation(origin.extend(0.0)),
             ParallaxLayer2d {
                 offset: origin,
                 factor: Vec2::ZERO,
@@ -895,13 +900,16 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
         .id();
     world.spawn((
         Sprite::from_color(Vec2::splat(1.0), Color::rgb(0.0, 1.0, 0.0)),
-        Transform2d::from_z(1.0),
+        nara_scene::spatial::RenderOrder2d {
+            sub_order: 1.0,
+            ..Default::default()
+        },
         ChildOf(group),
     ));
     let right_origin = Vec2::new(0.8, 0.0);
     world.spawn((
         Sprite::from_color(Vec2::splat(1.0), Color::rgb(0.0, 0.2, 0.0)),
-        Transform2d::from_translation(right_origin),
+        Transform::from_translation(right_origin.extend(0.0)),
         RenderLayers::layer(1),
     ));
     let world_space = world
@@ -916,7 +924,7 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
                 layers: RenderLayerMask::layer(1),
                 ..single
             },
-            Transform2d::from_translation(right_origin),
+            Transform::from_translation(right_origin.extend(0.0)),
             ParallaxLayer2d {
                 offset: right_origin,
                 factor: Vec2::splat(0.5),
@@ -958,7 +966,7 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
     edit(&mut runner, |world| {
         world.get_mut::<GpuParticleEmitter2d>(local).unwrap().layer = 0;
         world
-            .get_mut::<Transform2d>(world_space)
+            .get_mut::<Transform>(world_space)
             .unwrap()
             .translation
             .x = 2.0;
@@ -1055,13 +1063,13 @@ fn gpu_particles_replay_unsubmitted_steps_including_cold_start_and_rejected_enco
             lifetime_max: 0.55,
             ..single_particle()
         },
-        Transform2d::from_xy(0.0, 1.0),
+        Transform::from_xy(0.0, 1.0),
     ));
     let mut runner = runner(app, target);
     let dt = Duration::from_millis(125);
     runner.runtime_mut().drive(dt).unwrap();
     edit(&mut runner, |world| {
-        world.get_mut::<Transform2d>(burst).unwrap().translation.x = 2.0;
+        world.get_mut::<Transform>(burst).unwrap().translation.x = 2.0;
     });
     runner.runtime_mut().drive(dt).unwrap();
     drop(runner.render_current().unwrap());
@@ -1153,7 +1161,7 @@ fn gpu_particle_restart_while_paused_survives_a_rejected_sibling() {
     drop(birth);
 
     edit(&mut runner, |world| {
-        world.get_mut::<Transform2d>(emitter).unwrap().translation.x = 2.0;
+        world.get_mut::<Transform>(emitter).unwrap().translation.x = 2.0;
         let mut playback = world.get_mut::<GpuParticlePlayback>(emitter).unwrap();
         playback.restart();
         playback.pause();
@@ -1210,7 +1218,7 @@ fn gpu_particle_restart_while_paused_survives_a_rejected_sibling() {
 fn gpu_particle_sub_ulp_quad_and_motion_survive_a_far_away_camera() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
-    let origin = Transform2d::from_xy(16_777_216.0, -16_777_216.0);
+    let origin = Transform::from_xy(16_777_216.0, -16_777_216.0);
     world.spawn((camera(target, Color::BLACK), origin));
     world.spawn((
         GpuParticleEmitter2d {
@@ -1371,5 +1379,89 @@ fn gpu_particles_share_fractional_emission_and_time_across_raster_targets() {
     runner.finish().unwrap();
 }
 
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn paused_gpu_particles_rebase_while_disabled_and_preserve_exempt_domains() {
+    use nara_scene::spatial::{FloatingOrigin3d, OriginExempt, WorldOriginOffset3d};
+
+    for exempt in [false, true] {
+        let (mut app, target) = fixture();
+        let world = app.world_mut().unwrap();
+        let camera = world
+            .spawn((camera(target, Color::BLACK), Transform::IDENTITY))
+            .id();
+        let emitter = world
+            .spawn((
+                GpuParticleEmitter2d {
+                    max_particles: 1,
+                    initial_burst: 1,
+                    one_shot: true,
+                    lifetime_min: 10.0,
+                    lifetime_max: 10.0,
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    gravity: Vec2::ZERO,
+                    start_size: 2.0,
+                    end_size: 2.0,
+                    start_color: Color::WHITE,
+                    end_color: Color::WHITE,
+                    ..Default::default()
+                },
+                Transform::from_xy(-2.0, 0.0),
+            ))
+            .id();
+        if exempt {
+            world.entity_mut(camera).insert(OriginExempt);
+            world.entity_mut(emitter).insert(OriginExempt);
+        }
+        let mut runner = runner(app, target);
+        let frame = runner.step_frames(5, STEP).unwrap();
+        let before = runner.readback_primary(&frame).unwrap();
+        assert!(before.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 200));
+        drop(frame);
+        edit(&mut runner, |world| {
+            world
+                .get_mut::<GpuParticlePlayback>(emitter)
+                .unwrap()
+                .pause();
+            world.entity_mut(emitter).insert(Disabled);
+            world.spawn((FloatingOrigin3d, Transform::from_xy(2048.0, 0.0)));
+        });
+        let hidden = runner.step(Duration::ZERO).unwrap();
+        assert!(
+            runner
+                .readback_primary(&hidden)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == BLACK)
+        );
+        assert_eq!(
+            runner
+                .runtime()
+                .world()
+                .resource::<WorldOriginOffset3d>()
+                .generation,
+            1
+        );
+        drop(hidden);
+        edit(&mut runner, |world| {
+            world.entity_mut(emitter).remove::<Disabled>();
+        });
+        let restored = runner.step(Duration::ZERO).unwrap();
+        assert_eq!(
+            runner.readback_primary(&restored).unwrap(),
+            before,
+            "exempt={exempt}"
+        );
+        drop(restored);
+        runner.renderer_mut().check_errors().unwrap();
+        runner.finish().unwrap();
+    }
+}
+
 #[cfg(feature = "shader-reflect")]
 mod mesh_materials;
+
+mod spatial_regressions;

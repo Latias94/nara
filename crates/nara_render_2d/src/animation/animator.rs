@@ -9,6 +9,7 @@ use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Mut, Query, Res, ResMut, SystemSet,
     bevy_ecs::message::{Message, Messages},
 };
+use nara_scene::spatial::SpatialFixedSet;
 use thiserror::Error;
 
 use super::{Clip, FrameSample, SpriteAnimationLoader, SpriteAnimationSet};
@@ -242,7 +243,7 @@ pub enum SpriteAnimationEvent {
 impl Message for SpriteAnimationEvent {}
 
 /// Advances animators and writes sprite regions and messages in `Update` and `FixedUpdate`.
-/// In `FixedUpdate`, this set runs in [`FixedUpdateSet::Finalize`].
+/// In `FixedUpdate`, this set runs in [`SpatialFixedSet::SpriteAnimation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub struct SpriteAnimationUpdateSet;
 
@@ -269,7 +270,10 @@ impl Plugin for SpriteAnimationPlugin {
             .init_resource::<Messages<SpriteAnimationEvent>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
-                SpriteAnimationUpdateSet.in_set(FixedUpdateSet::Finalize),
+                (
+                    SpatialFixedSet::SpriteAnimation.in_set(FixedUpdateSet::Finalize),
+                    SpriteAnimationUpdateSet.in_set(SpatialFixedSet::SpriteAnimation),
+                ),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,

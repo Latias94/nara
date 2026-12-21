@@ -36,7 +36,7 @@ fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
                     viewport_height: 2.0,
                     ..Camera2d::default()
                 },
-                Transform2d::from_translation(translation),
+                Transform::from_translation(translation.extend(0.0)),
             ))
             .id()
     });
@@ -82,7 +82,7 @@ fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
     ]
     .map(|(sprite, translation)| {
         world
-            .spawn((sprite, Transform2d::from_translation(translation)))
+            .spawn((sprite, Transform::from_translation(translation.extend(0.0))))
             .id()
     });
     world.entity_mut(sprites[7]).insert(binding);

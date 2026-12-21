@@ -140,7 +140,7 @@ fn synced_bundle_publishes_existing_solids_and_later_edits() {
         .get::<crate::tilemap::TilemapMutationLog>()
         .unwrap()
         .clone();
-    assert!(entity.contains::<nara_scene::spatial::Transform2d>());
+    assert!(entity.contains::<nara_scene::spatial::Transform>());
     assert!(log.source().is_none());
     assert!(log.snapshot().solid((32, 32)));
     entity.get_mut::<Tilemap>().unwrap().remove_cell(coord);

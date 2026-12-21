@@ -119,6 +119,28 @@ pub mod prelude {
     };
 }
 
+#[cfg(feature = "runtime")]
+fn finite_xy_affine(global: &nara_scene::spatial::GlobalTransform) -> Option<nara_core::Affine2> {
+    let (origin, x_axis, y_axis, _) = global.affine_2d_axes();
+    (origin.is_finite() && x_axis.is_finite() && y_axis.is_finite())
+        .then(|| nara_core::Affine2::from_cols(x_axis, y_axis, origin))
+}
+
+#[cfg(feature = "runtime")]
+fn xy_has_area(affine: nara_core::Affine2) -> bool {
+    let basis = affine.matrix2;
+    let area = basis.x_axis.as_dvec2().perp_dot(basis.y_axis.as_dvec2());
+    area.is_finite() && area != 0.0
+}
+
+#[cfg(feature = "runtime")]
+fn projected_affine(global: &nara_scene::spatial::GlobalTransform) -> Option<nara_core::Affine2> {
+    finite_xy_affine(global).filter(|&affine| xy_has_area(affine))
+}
+
+#[cfg(feature = "runtime")]
+mod inclusive_query;
+
 #[cfg(feature = "sprites")]
 fn register_resetting_state<T, R>(
     app: &mut nara_app::App,

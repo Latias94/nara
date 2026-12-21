@@ -97,7 +97,7 @@ fn chunk_geometry_is_invalidated_by_cell_instance_atlas_and_transform_changes() 
     );
 
     let world = app.world_mut().unwrap();
-    world.get_mut::<Transform2d>(entity).unwrap().translation.x = -64.0;
+    world.get_mut::<Transform>(entity).unwrap().translation.x = -64.0;
     let moved = capture(&mut app);
     assert_eq!(
         moved.entries[&far.chunk()].data.geometry[0].center,
@@ -142,14 +142,14 @@ fn chunks_preserve_authored_ties_and_sprite_interleaving_when_lighting_changes()
     let divider = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE).with_y_sort_anchor(Vec2::ZERO),
-            Transform2d::from_xy(0.0, 32.0),
+            Transform::from_xy(0.0, 32.0),
             Unlit2d,
         ))
         .id();
     let tie = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE).with_y_sort_anchor(Vec2::ZERO),
-            Transform2d::from_xy(0.0, 32.5),
+            Transform::from_xy(0.0, 32.5),
         ))
         .id();
 
@@ -213,10 +213,10 @@ fn chunks_preserve_authored_ties_and_sprite_interleaving_when_lighting_changes()
 #[test]
 fn chunk_visibility_uses_parallax_in_the_snapped_affine_view() {
     let mut app = sprite_app();
-    let pose = Transform2d::from_xy(0.49, -0.49)
-        .with_rotation(0.4)
-        .with_scale(Vec2::new(-1.25, 0.75));
-    let mut snapped = pose.affine();
+    let pose = Transform::from_xy(0.49, -0.49)
+        .with_rotation_z(0.4)
+        .with_scale(Vec2::new(-1.25, 0.75).extend(1.0));
+    let mut snapped = crate::projected_affine(&GlobalTransform::from(pose)).unwrap();
     snapped.translation = snapped.translation.round();
     app.add_systems(
         CoreStage::Extract,
@@ -232,9 +232,9 @@ fn chunk_visibility_uses_parallax_in_the_snapped_affine_view() {
     world.spawn((camera(8.0), pose));
     let parent = world
         .spawn(
-            Transform2d::IDENTITY
-                .with_rotation(-0.25)
-                .with_scale(Vec2::new(1.5, -0.5)),
+            Transform::IDENTITY
+                .with_rotation_z(-0.25)
+                .with_scale(Vec2::new(1.5, -0.5).extend(1.0)),
         )
         .id();
     let near = TileCoord::new(0, 0);
@@ -254,7 +254,7 @@ fn chunk_visibility_uses_parallax_in_the_snapped_affine_view() {
                 offset: Vec2::ZERO,
                 factor: Vec2::ONE,
             },
-            Transform2d::from_xy(200.0, -200.0).with_rotation(0.75),
+            Transform::from_xy(200.0, -200.0).with_rotation_z(0.75),
         ))
         .id();
 

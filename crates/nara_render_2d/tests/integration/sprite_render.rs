@@ -39,7 +39,7 @@ use nara_render_core::{
     ViewLoadOp, ViewMapping2d, ViewportRect, runtime_integration::RenderExtractSet,
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d, Visibility};
+use nara_scene::spatial::{ChildOf, GlobalTransform, Transform, Visibility};
 
 mod gameplay;
 #[cfg(feature = "shader-reflect")]
@@ -140,9 +140,9 @@ fn sprite_extraction_preserves_rotation_axes() {
     let mut app = sprite_app();
     app.world_mut().unwrap().spawn((
         Sprite::from_color(Vec2::new(4.0, 2.0), Color::WHITE),
-        Transform2d {
-            rotation: std::f32::consts::FRAC_PI_2,
-            ..Transform2d::default()
+        Transform {
+            rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            ..Transform::default()
         },
     ));
 
@@ -175,7 +175,7 @@ fn extraction_uses_sibling_order_when_entity_allocation_is_reversed() {
                 .unwrap()
                 .spawn((
                     Sprite::from_color(Vec2::ONE, blue_color),
-                    Transform2d::default(),
+                    Transform::default(),
                 ))
                 .id();
             let red = app
@@ -183,7 +183,7 @@ fn extraction_uses_sibling_order_when_entity_allocation_is_reversed() {
                 .unwrap()
                 .spawn((
                     Sprite::from_color(Vec2::ONE, red_color),
-                    Transform2d::default(),
+                    Transform::default(),
                 ))
                 .id();
             (red, blue)
@@ -193,7 +193,7 @@ fn extraction_uses_sibling_order_when_entity_allocation_is_reversed() {
                 .unwrap()
                 .spawn((
                     Sprite::from_color(Vec2::ONE, red_color),
-                    Transform2d::default(),
+                    Transform::default(),
                 ))
                 .id();
             let blue = app
@@ -201,7 +201,7 @@ fn extraction_uses_sibling_order_when_entity_allocation_is_reversed() {
                 .unwrap()
                 .spawn((
                     Sprite::from_color(Vec2::ONE, blue_color),
-                    Transform2d::default(),
+                    Transform::default(),
                 ))
                 .id();
             (red, blue)
@@ -249,15 +249,18 @@ fn world_depth_and_authored_layers_sort_together_before_sibling_order() {
             viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
             ..Camera2d::default()
         },
-        Transform2d::IDENTITY,
+        Transform::IDENTITY,
     ));
     let actor = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE).with_layer(2),
-            Transform2d {
-                z: -0.25,
-                ..Transform2d::IDENTITY
-            },
+            (
+                Transform::IDENTITY,
+                nara_scene::spatial::RenderOrder2d {
+                    sub_order: -0.25,
+                    ..Default::default()
+                },
+            ),
         ))
         .id();
     let mut tilemap = Tilemap::new(Vec2::ONE).with_layer(1);
@@ -265,25 +268,31 @@ fn world_depth_and_authored_layers_sort_together_before_sibling_order() {
     let foreground = world
         .spawn((
             tilemap,
-            Transform2d {
-                z: 0.75,
-                ..Transform2d::IDENTITY
-            },
+            (
+                Transform::IDENTITY,
+                nara_scene::spatial::RenderOrder2d {
+                    sub_order: 0.75,
+                    ..Default::default()
+                },
+            ),
         ))
         .id();
     world
-        .spawn(Transform2d {
-            z: 4.0,
-            ..Transform2d::IDENTITY
+        .spawn(nara_scene::spatial::RenderOrder2d {
+            sub_order: 4.0,
+            ..Default::default()
         })
         .add_children(&[foreground, actor]);
     let background = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::BLACK).with_layer(6),
-            Transform2d {
-                z: -0.5,
-                ..Transform2d::IDENTITY
-            },
+            (
+                Transform::IDENTITY,
+                nara_scene::spatial::RenderOrder2d {
+                    sub_order: -0.5,
+                    ..Default::default()
+                },
+            ),
         ))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -309,7 +318,7 @@ fn world_depth_and_authored_layers_sort_together_before_sibling_order() {
 }
 
 #[test]
-fn same_layer_sprites_sort_by_world_z_then_sibling_order() {
+fn same_layer_sprites_sort_by_painter_depth_then_sibling_order() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();
     world.spawn((
@@ -317,16 +326,19 @@ fn same_layer_sprites_sort_by_world_z_then_sibling_order() {
             viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
             ..Camera2d::default()
         },
-        Transform2d::IDENTITY,
+        Transform::IDENTITY,
     ));
     let mut spawn = |z| {
         world
             .spawn((
                 Sprite::from_color(Vec2::ONE, Color::WHITE).with_layer(2),
-                Transform2d {
-                    z,
-                    ..Transform2d::IDENTITY
-                },
+                (
+                    Transform::IDENTITY,
+                    nara_scene::spatial::RenderOrder2d {
+                        sub_order: z,
+                        ..Default::default()
+                    },
+                ),
             ))
             .id()
     };
@@ -334,9 +346,9 @@ fn same_layer_sprites_sort_by_world_z_then_sibling_order() {
     let earlier_sibling = spawn(1.0);
     let near = spawn(2.0);
     world
-        .spawn(Transform2d {
-            z: 4.0,
-            ..Transform2d::IDENTITY
+        .spawn(nara_scene::spatial::RenderOrder2d {
+            sub_order: 4.0,
+            ..Default::default()
         })
         .add_children(&[near, earlier_sibling, later_sibling]);
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -360,17 +372,17 @@ fn y_sort_anchors_use_world_affines_for_sprites_and_tile_cells() {
     let mut app = sprite_app();
     app.world_mut().unwrap().spawn((
         Sprite::from_color(Vec2::ONE, Color::WHITE).with_y_sort_anchor(Vec2::new(2.0, 0.0)),
-        Transform2d {
-            translation: Vec2::new(0.0, 10.0),
-            rotation: std::f32::consts::FRAC_PI_2,
-            ..Transform2d::default()
+        Transform {
+            translation: Vec2::new(0.0, 10.0).extend(0.0),
+            rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            ..Transform::default()
         },
     ));
     let mut tilemap = Tilemap::new(Vec2::new(4.0, 4.0)).with_y_sort_anchor(Vec2::new(0.0, -2.0));
     tilemap.set_cell(TileCoord::new(0, 1), TileCell::new(TileIndex::new(0)));
     app.world_mut()
         .unwrap()
-        .spawn((tilemap, Transform2d::from_xy(0.0, 3.0)));
+        .spawn((tilemap, Transform::from_xy(0.0, 3.0)));
     let mut runtime = RuntimeInstance::start(app).unwrap();
 
     runtime.drive(Duration::ZERO).unwrap();
@@ -399,9 +411,9 @@ fn tilemap_cells_lower_to_world_positions() {
         .expect("app should allow world mutation")
         .spawn((
             tilemap,
-            Transform2d {
-                translation: Vec2::new(5.0, 5.0),
-                ..Transform2d::default()
+            Transform {
+                translation: Vec2::new(5.0, 5.0).extend(0.0),
+                ..Transform::default()
             },
         ));
 
@@ -427,13 +439,13 @@ fn tilemap_cells_lower_to_world_positions() {
 #[test]
 fn parented_sprite_uses_the_completed_global_affine() {
     let mut app = sprite_app();
-    let parent_transform = Transform2d {
-        translation: Vec2::new(20.0, 30.0),
-        rotation: std::f32::consts::FRAC_PI_2,
-        scale: Vec2::new(2.0, 3.0),
-        ..Transform2d::IDENTITY
+    let parent_transform = Transform {
+        translation: Vec2::new(20.0, 30.0).extend(0.0),
+        rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        scale: Vec2::new(2.0, 3.0).extend(1.0),
+        ..Transform::IDENTITY
     };
-    let child_transform = Transform2d::from_translation(Vec2::new(4.0, -2.0));
+    let child_transform = Transform::from_translation(Vec2::new(4.0, -2.0).extend(0.0));
     let (parent, child) = {
         let world = app.world_mut().unwrap();
         let parent = world.spawn(parent_transform).id();
@@ -450,7 +462,9 @@ fn parented_sprite_uses_the_completed_global_affine() {
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
     runtime.drive(Duration::ZERO).unwrap();
 
-    let expected = parent_transform.matrix() * child_transform.matrix();
+    let expected = projected(GlobalTransform::from_affine(
+        parent_transform.affine() * child_transform.affine(),
+    ));
     let extracted = &runtime.world().resource::<ExtractedSprites>().as_slice()[0];
     assert_eq!(extracted.entity, child);
     assert!(
@@ -471,7 +485,7 @@ fn parented_sprite_uses_the_completed_global_affine() {
     assert_eq!(
         runtime
             .world()
-            .get::<GlobalTransform2d>(parent)
+            .get::<GlobalTransform>(parent)
             .unwrap()
             .affine(),
         parent_transform.affine()
@@ -482,10 +496,10 @@ fn parented_sprite_uses_the_completed_global_affine() {
 #[test]
 fn moving_a_sprite_parent_updates_extraction_without_mutating_child_local_state() {
     let mut app = sprite_app();
-    let child_local = Transform2d::from_translation(Vec2::new(4.0, -2.0));
+    let child_local = Transform::from_translation(Vec2::new(4.0, -2.0).extend(0.0));
     let (parent, child) = {
         let world = app.world_mut().unwrap();
-        let parent = world.spawn(Transform2d::default()).id();
+        let parent = world.spawn(Transform::default()).id();
         let child = world
             .spawn((
                 Sprite::from_color(Vec2::new(4.0, 2.0), Color::WHITE),
@@ -499,9 +513,12 @@ fn moving_a_sprite_parent_updates_extraction_without_mutating_child_local_state(
     app.add_systems(
         CoreStage::Update,
         move |time: nara_ecs::Res<nara_app::RealTime>,
-              mut transforms: nara_ecs::Query<&mut Transform2d>| {
+              mut transforms: nara_ecs::Query<&mut Transform>| {
             if time.frame == 2 {
-                transforms.get_mut(parent).unwrap().translation = Vec2::new(20.0, 30.0);
+                transforms
+                    .get_mut(parent)
+                    .unwrap()
+                    .set_xy(Vec2::new(20.0, 30.0));
             }
         },
     )
@@ -512,7 +529,7 @@ fn moving_a_sprite_parent_updates_extraction_without_mutating_child_local_state(
     runtime.drive(Duration::ZERO).unwrap();
 
     let world = runtime.world();
-    assert_eq!(*world.get::<Transform2d>(child).unwrap(), child_local);
+    assert_eq!(*world.get::<Transform>(child).unwrap(), child_local);
     assert_eq!(first_center, Vec2::new(4.0, -2.0));
     assert_eq!(
         world.resource::<ExtractedSprites>().as_slice()[0].world_center,
@@ -524,13 +541,13 @@ fn moving_a_sprite_parent_updates_extraction_without_mutating_child_local_state(
 #[test]
 fn parented_tilemap_uses_the_completed_global_affine() {
     let mut app = sprite_app();
-    let parent_transform = Transform2d {
-        translation: Vec2::new(-10.0, 15.0),
-        rotation: std::f32::consts::FRAC_PI_2,
-        scale: Vec2::new(2.0, 2.0),
-        ..Transform2d::IDENTITY
+    let parent_transform = Transform {
+        translation: Vec2::new(-10.0, 15.0).extend(0.0),
+        rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        scale: Vec2::new(2.0, 2.0).extend(1.0),
+        ..Transform::IDENTITY
     };
-    let child_transform = Transform2d::from_translation(Vec2::new(3.0, 4.0));
+    let child_transform = Transform::from_translation(Vec2::new(3.0, 4.0).extend(0.0));
     let child = {
         let world = app.world_mut().unwrap();
         let parent = world.spawn(parent_transform).id();
@@ -544,7 +561,9 @@ fn parented_tilemap_uses_the_completed_global_affine() {
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
     runtime.drive(Duration::ZERO).unwrap();
 
-    let expected = parent_transform.matrix() * child_transform.matrix();
+    let expected = projected(GlobalTransform::from_affine(
+        parent_transform.affine() * child_transform.affine(),
+    ));
     let extracted = &runtime.world().resource::<ExtractedSprites>().as_slice()[0];
     assert_eq!(extracted.entity, child);
     assert!(
@@ -574,19 +593,19 @@ fn hidden_hierarchy_leaves_only_explicitly_visible_world_renderables() {
             viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
             ..Camera2d::default()
         },
-        Transform2d::IDENTITY,
+        Transform::IDENTITY,
     ));
     let parent = world.spawn(Visibility::Inherited).id();
     let sprite = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             ChildOf(parent),
         ))
         .id();
     let mut tilemap = Tilemap::new(Vec2::ONE);
     tilemap.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(0)));
-    world.spawn((tilemap, Transform2d::IDENTITY, ChildOf(parent)));
+    world.spawn((tilemap, Transform::IDENTITY, ChildOf(parent)));
     app.add_systems(
         CoreStage::Update,
         move |time: nara_ecs::Res<nara_app::RealTime>, mut commands: nara_ecs::Commands| match time
@@ -643,8 +662,8 @@ fn deferred_tilemap_spawn_extracts_its_world_geometry_in_the_same_frame() {
     app.add_systems(CoreStage::PostUpdate, |mut commands: nara_ecs::Commands| {
         let mut tilemap = Tilemap::new(Vec2::splat(4.0));
         tilemap.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(0)));
-        let parent = commands.spawn(Transform2d::from_xy(5.0, 10.0)).id();
-        commands.spawn((tilemap, Transform2d::from_xy(7.0, 9.0), ChildOf(parent)));
+        let parent = commands.spawn(Transform::from_xy(5.0, 10.0)).id();
+        commands.spawn((tilemap, Transform::from_xy(7.0, 9.0), ChildOf(parent)));
     })
     .unwrap();
 
@@ -666,7 +685,7 @@ fn queueing_records_missing_prepared_texture_snapshot() {
                 viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
                 ..Camera2d::default()
             },
-            Transform2d::default(),
+            Transform::default(),
         ));
     app.world_mut()
         .expect("app should allow world mutation")
@@ -675,7 +694,7 @@ fn queueing_records_missing_prepared_texture_snapshot() {
                 nara_asset::allocate_anonymous_handle::<ImageAsset>().unwrap(),
                 Vec2::new(10.0, 10.0),
             ),
-            Transform2d::default(),
+            Transform::default(),
         ));
 
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
@@ -700,14 +719,14 @@ fn queueing_uses_prepared_image_resource_keys_and_uvs() {
                 viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
                 ..Camera2d::default()
             },
-            Transform2d::default(),
+            Transform::default(),
         ));
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
             Sprite::from_image(image, Vec2::new(10.0, 10.0))
                 .with_texture_region(TextureRegion::new(Vec2::new(0.25, 0.0), Vec2::splat(0.5))),
-            Transform2d::default(),
+            Transform::default(),
         ));
 
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
@@ -792,25 +811,25 @@ fn custom_material_captures_second_texture_and_preserves_stock_order() {
             viewport_height: 100.0,
             ..Default::default()
         },
-        Transform2d::default(),
+        Transform::default(),
     ));
     let stock = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE),
-            Transform2d::default(),
+            Transform::default(),
         ))
         .id();
     let custom = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE),
             material.clone(),
-            Transform2d::default(),
+            Transform::default(),
         ))
         .id();
     let mut tilemap = Tilemap::new(Vec2::ONE);
     tilemap.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(0)));
     let tile = world
-        .spawn((tilemap, material.clone(), Transform2d::default()))
+        .spawn((tilemap, material.clone(), Transform::default()))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
 
@@ -888,18 +907,18 @@ fn missing_custom_material_texture_skips_only_that_item() {
             viewport_height: 100.0,
             ..Default::default()
         },
-        Transform2d::default(),
+        Transform::default(),
     ));
     let stock = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE),
-            Transform2d::default(),
+            Transform::default(),
         ))
         .id();
     world.spawn((
         Sprite::from_color(Vec2::ONE, Color::WHITE),
         material,
-        Transform2d::default(),
+        Transform::default(),
     ));
     let mut runtime = RuntimeInstance::start(app).unwrap();
 
@@ -939,20 +958,20 @@ fn same_image_with_different_samplers_splits_batches() {
                 viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
                 ..Camera2d::default()
             },
-            Transform2d::default(),
+            Transform::default(),
         ));
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
             Sprite::from_image(image, Vec2::new(10.0, 10.0)),
-            Transform2d::default(),
+            Transform::default(),
         ));
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
             Sprite::from_image(image, Vec2::new(10.0, 10.0))
                 .with_sampler(SamplerDescriptor::NEAREST_CLAMP),
-            Transform2d::default(),
+            Transform::default(),
         ));
 
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
@@ -996,7 +1015,7 @@ fn app_pipeline_extracts_tilemaps_into_batches() {
                 viewport_height: 100.0,
                 ..Camera2d::default()
             },
-            Transform2d::default(),
+            Transform::default(),
         ));
     let mut tilemap = Tilemap::new(Vec2::new(10.0, 10.0));
     tilemap.set_cell(
@@ -1005,7 +1024,7 @@ fn app_pipeline_extracts_tilemaps_into_batches() {
     );
     app.world_mut()
         .expect("app should allow world mutation")
-        .spawn((tilemap, Transform2d::default()));
+        .spawn((tilemap, Transform::default()));
 
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
     runtime.drive(Duration::ZERO).unwrap();
@@ -1040,7 +1059,7 @@ fn tilemap_extraction_applies_tileset_image_and_atlas_uvs() {
     tilemap.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(5)));
     app.world_mut()
         .expect("app should allow world mutation")
-        .spawn((tilemap, Transform2d::default()));
+        .spawn((tilemap, Transform::default()));
 
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
     runtime.drive(Duration::ZERO).unwrap();
@@ -1075,14 +1094,14 @@ fn a_missing_tileset_handle_does_not_render_its_cells_as_white_quads() {
             viewport_height: 100.0,
             ..Camera2d::default()
         },
-        Transform2d::default(),
+        Transform::default(),
     ));
     let missing = nara_asset::allocate_anonymous_handle::<TileSet>().unwrap();
     let mut tilemap = Tilemap::new(Vec2::new(16.0, 16.0)).with_tileset(missing);
     tilemap.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(0)));
     app.world_mut()
         .unwrap()
-        .spawn((tilemap, Transform2d::default()));
+        .spawn((tilemap, Transform::default()));
 
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
     runtime.drive(Duration::ZERO).unwrap();
@@ -1122,7 +1141,7 @@ fn tilemap_extraction_skips_out_of_range_atlas_tiles() {
     tilemap.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(8)));
     app.world_mut()
         .expect("app should allow world mutation")
-        .spawn((tilemap, Transform2d::default()));
+        .spawn((tilemap, Transform::default()));
 
     let mut runtime = nara_app::RuntimeInstance::start(app).unwrap();
     runtime.drive(Duration::ZERO).unwrap();
@@ -1175,4 +1194,9 @@ fn test_image_with_pixels(pixels: Vec<u8>) -> ImageAsset {
         pixels,
     )
     .unwrap()
+}
+
+fn projected(global: GlobalTransform) -> nara_core::Affine2 {
+    let (origin, x_axis, y_axis, _) = global.affine_2d_axes();
+    nara_core::Affine2::from_cols(x_axis, y_axis, origin)
 }

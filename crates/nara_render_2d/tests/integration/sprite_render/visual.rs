@@ -29,7 +29,7 @@ fn visual_app(extent: ImageExtent) -> (App, Handle<ImageAsset>) {
             viewport_height: 200.0,
             ..Camera2d::default()
         },
-        Transform2d::default(),
+        Transform::default(),
     ));
     (app, handle)
 }
@@ -43,14 +43,14 @@ fn stretch_flips_uvs_on_either_axis_and_keeps_invalid_authored_regions_rejected(
     for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
         world.spawn((
             sprite.clone().with_flip(flip_x, flip_y),
-            Transform2d::default(),
+            Transform::default(),
         ));
     }
     world.spawn((
         sprite
             .with_flip(true, false)
             .with_texture_region(TextureRegion::new(Vec2::splat(0.5), Vec2::new(-0.25, 0.25))),
-        Transform2d::default(),
+        Transform::default(),
     ));
 
     let mut runtime = start_runtime(app);
@@ -92,15 +92,20 @@ fn sliced_atlas_preserves_asymmetric_borders_and_one_batch_through_flips() {
     sprite.anchor = SpriteAnchor {
         normalized: Vec2::new(0.25, -0.25),
     };
-    let transform = Transform2d {
-        translation: Vec2::new(10.0, -6.0),
-        rotation: std::f32::consts::FRAC_PI_2,
-        scale: Vec2::new(2.0, 1.0),
-        z: 4.0,
+    let transform = Transform {
+        translation: Vec2::new(10.0, -6.0).extend(0.0),
+        rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        scale: Vec2::new(2.0, 1.0).extend(1.0),
     };
     let world = app.world_mut().unwrap();
-    let regular = world.spawn((sprite.clone(), transform)).id();
-    let flipped = world.spawn((sprite.with_flip(true, true), transform)).id();
+    let order = nara_scene::spatial::RenderOrder2d {
+        sub_order: 4.0,
+        ..Default::default()
+    };
+    let regular = world.spawn((sprite.clone(), transform, order)).id();
+    let flipped = world
+        .spawn((sprite.with_flip(true, true), transform, order))
+        .id();
 
     let mut runtime = start_runtime(app);
     runtime.drive(Duration::ZERO).unwrap();
@@ -112,7 +117,7 @@ fn sliced_atlas_preserves_asymmetric_borders_and_one_batch_through_flips() {
     assert_eq!(batches[0].instances.len(), 18);
     assert_eq!(world.resource::<SpriteRenderStats>().extracted_sprites, 2);
 
-    let affine = transform.affine();
+    let affine = super::projected(GlobalTransform::from(transform));
     let sprite_center = Vec2::new(-7.5, 4.5);
     let expected = [
         (
@@ -146,7 +151,7 @@ fn sliced_atlas_preserves_asymmetric_borders_and_one_batch_through_flips() {
         let uv = TextureUvRect::new(start, end - start);
         assert_eq!(quad.entity, entity);
         assert_eq!(quad.source_order, index as u64);
-        assert_eq!(quad.world_z, transform.z);
+        assert_eq!(quad.world_z, order.sub_order);
         assert_eq!(
             quad.world_sort_y,
             affine.transform_point2(Vec2::new(1.0, 6.0)).y
@@ -183,7 +188,7 @@ fn sliced_borders_clamp_in_source_and_destination_without_gaps() {
         world.spawn((
             Sprite::from_image(image, Vec2::new(width, 6.0))
                 .with_scale_mode(SpriteScaleMode::Sliced(borders)),
-            Transform2d::default(),
+            Transform::default(),
         ));
     }
 
@@ -246,7 +251,7 @@ fn additive_sprite_keeps_its_custom_material_and_splits_the_blend_batch() {
     ] {
         world.spawn((
             Sprite::from_image(texture, Vec2::ONE).with_alpha_mode(alpha_mode),
-            Transform2d::default(),
+            Transform::default(),
             binding.clone(),
         ));
     }
@@ -284,7 +289,7 @@ fn particles_use_sprite_batches_and_follow_inherited_visibility() {
         ..ParticleEmitterConfig::default()
     };
     let world = app.world_mut().unwrap();
-    let parent = world.spawn(Transform2d::from_xy(5.0, -3.0)).id();
+    let parent = world.spawn(Transform::from_xy(5.0, -3.0)).id();
     let emitter = world
         .spawn((
             ParticleEmitter2d::new(config.clone()).unwrap(),
@@ -295,9 +300,7 @@ fn particles_use_sprite_batches_and_follow_inherited_visibility() {
         .get_mut::<ParticleEmitterState2d>(emitter)
         .unwrap()
         .set_texture(Some(texture));
-    let hidden_parent = world
-        .spawn((Transform2d::default(), Visibility::Hidden))
-        .id();
+    let hidden_parent = world.spawn((Transform::default(), Visibility::Hidden)).id();
     world.spawn((
         ParticleEmitter2d::new(config).unwrap(),
         ChildOf(hidden_parent),
@@ -307,7 +310,7 @@ fn particles_use_sprite_batches_and_follow_inherited_visibility() {
             .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive))
             .with_layer(3)
             .with_sort_key(8),
-        Transform2d::default(),
+        Transform::default(),
     ));
 
     let mut runtime = start_runtime(app);

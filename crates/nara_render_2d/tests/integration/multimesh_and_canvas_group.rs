@@ -26,7 +26,34 @@ use nara_render_core::{
 };
 use nara_render_data::ParallaxLayer2d;
 use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
-use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d, Visibility};
+use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform, Visibility};
+
+#[test]
+fn multimesh_batch_uses_unified_planar_transforms_and_rejects_shear_atomically() {
+    use nara_core::Vec3;
+    use nara_render_2d::MultiMesh2dInstancesError;
+
+    let mut instances = MultiMesh2dInstances::new(vec![MultiMesh2dInstance::default()]).unwrap();
+    let pose = Transform::from_xyz(11.0, 13.0, 19.0)
+        .with_rotation_z(0.25)
+        .with_scale(Vec3::new(-2.0, 3.0, 1.0));
+    instances
+        .edit_batch(|batch| batch.set_transform(0, pose).unwrap())
+        .unwrap();
+    let before = instances.as_slice()[0];
+    assert_eq!(before.translation, pose.xy());
+    assert!(before.scale.x * before.scale.y < 0.0);
+    let shear = Transform::from_rotation_x(0.8).with_rotation(
+        nara_core::Quat::from_rotation_x(0.8) * nara_core::Quat::from_rotation_z(0.5),
+    );
+    let expected = MultiMesh2dInstancesError::UnrepresentablePlanarTransform(0);
+    let error = instances.edit_batch(|batch| {
+        batch.set_transform(0, Transform::IDENTITY).unwrap();
+        assert_eq!(batch.set_transform(0, shear), Err(expected));
+    });
+    assert_eq!(error, Err(expected));
+    assert_eq!(instances.as_slice(), &[before]);
+}
 
 const WIDTH: u32 = 256;
 const HEIGHT: u32 = 192;
@@ -212,7 +239,7 @@ fn translucent_render_target_preserves_coverage_for_all_stock_2d_geometry() {
     let size = Vec2::splat(3.0);
     world.spawn((
         Sprite::from_image(source.image(), size).with_tint(tint),
-        Transform2d::from_xy(-4.0, 0.0),
+        Transform::from_xy(-4.0, 0.0),
     ));
     let geometry = add_asset(world, Mesh2dAsset::try_rect(size, Color::WHITE).unwrap()).unwrap();
     world.spawn(
@@ -230,7 +257,7 @@ fn translucent_render_target_preserves_coverage_for_all_stock_2d_geometry() {
             texture: Some(source.image().into()),
             ..MultiMesh2d::default().rect(size)
         },
-        Transform2d::from_xy(4.0, 0.0),
+        Transform::from_xy(4.0, 0.0),
     ));
 
     let mut runner = start(app, output);
@@ -260,7 +287,7 @@ fn text_and_animated_tiles_reuse_steady_gpu_resources() {
             color: Color::rgb(0.4, 0.9, 1.),
             ..Text2d::new("Hello!")
         },
-        Transform2d::from_xy(0., 32.),
+        Transform::from_xy(0., 32.),
     ));
     let image = texture(
         world,
@@ -285,7 +312,7 @@ fn text_and_animated_tiles_reuse_steady_gpu_resources() {
     let mut map = Tilemap::new(Vec2::splat(32.)).with_tileset(add_asset(world, set).unwrap());
     map.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex(0)));
     map.set_cell(TileCoord::new(1, 0), TileCell::new(TileIndex(2)));
-    world.spawn((map, Transform2d::from_xy(-32., -48.)));
+    world.spawn((map, Transform::from_xy(-32., -48.)));
     let mut runner = start(app, packet);
     let frame = runner.step_frames(5, STEP).unwrap();
     capture(&runner, &frame, "text-animated-tiles.png");
@@ -319,7 +346,7 @@ fn child_sprite(
     world
         .spawn((
             Sprite::from_color(size, color).with_layer(layer),
-            Transform2d::from_xy(x, 0.0),
+            Transform::from_xy(x, 0.0),
             ChildOf(parent),
         ))
         .id()
@@ -424,7 +451,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     );
     drop(updated);
     edit(&mut runner, |world| {
-        world.get_mut::<Transform2d>(entity).unwrap().translation.x = 1_000.0
+        world.get_mut::<Transform>(entity).unwrap().translation.x = 1_000.0
     });
     let culled = runner.step_frames(8, STEP).unwrap();
     assert_eq!(
@@ -436,7 +463,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     assert_eq!(culled.report.work.draw_data_uploaded_bytes, 0);
     drop(culled);
     edit(&mut runner, |world| {
-        world.get_mut::<Transform2d>(entity).unwrap().translation.x = 0.0
+        world.get_mut::<Transform>(entity).unwrap().translation.x = 0.0
     });
     let visible_again = runner.step(STEP).unwrap();
     assert_eq!(
@@ -625,8 +652,8 @@ fn multimesh_grid_preserves_per_instance_transform_color_and_uv() {
         texture: Some(atlas.into()),
         ..Default::default()
     };
-    world.spawn((mesh.clone(), Transform2d::from_xy(0.5, -0.25)));
-    world.spawn((mesh, Transform2d::from_xy(5.0, -0.25)));
+    world.spawn((mesh.clone(), Transform::from_xy(0.5, -0.25)));
+    world.spawn((mesh, Transform::from_xy(5.0, -0.25)));
     let mut runner = start(app, packet);
     let first = runner.step(STEP).unwrap();
     assert_eq!(
@@ -693,7 +720,7 @@ fn multimesh_and_sprites_share_tangent_normals_tiled_lights_and_jfa() {
             source_radius: 0.4,
             ..Default::default()
         },
-        Transform2d::from_xy(4.0, -1.0),
+        Transform::from_xy(4.0, -1.0),
     ));
     let mut runner = start(app, packet);
     let output = runner.step_frames(6, STEP).unwrap();
@@ -713,7 +740,7 @@ fn multimesh_and_sprites_share_tangent_normals_tiled_lights_and_jfa() {
             LightOccluder2d {
                 half_extents: Vec2::new(0.4, 0.55),
             },
-            Transform2d::from_xy(1.5, -1.0),
+            Transform::from_xy(1.5, -1.0),
         ));
     });
     runner.warm_up_again(3);
@@ -734,8 +761,8 @@ fn multimesh_and_sprites_share_tangent_normals_tiled_lights_and_jfa() {
                 Sprite::from_color(Vec2::splat(1.5), tint)
                     .with_normal_map(normal)
                     .with_normal_scale(1.25),
-                Transform2d::from_xy(instance.translation.x, instance.translation.y)
-                    .with_scale(instance.scale),
+                Transform::from_xy(instance.translation.x, instance.translation.y)
+                    .with_scale(instance.scale.extend(1.0)),
                 ChildOf(multi),
             ));
         }
@@ -768,11 +795,11 @@ fn multimesh_normals_match_sprites_when_both_f32_orientation_products_overflow()
             intensity: 3.0,
             ..Default::default()
         },
-        Transform2d::from_xy(1.2e19, -1.2e19),
+        Transform::from_xy(1.2e19, -1.2e19),
     ));
-    let parent_transform = Transform2d::default()
-        .with_rotation(FRAC_PI_4)
-        .with_scale(Vec2::new(4e20, 2e19));
+    let parent_transform = Transform::default()
+        .with_rotation_z(FRAC_PI_4)
+        .with_scale(Vec2::new(4e20, 2e19).extend(1.0));
     let parent = world.spawn(parent_transform).id();
     let reflected = MultiMesh2dInstance {
         rotation: FRAC_PI_4,
@@ -780,7 +807,7 @@ fn multimesh_normals_match_sprites_when_both_f32_orientation_products_overflow()
         ..Default::default()
     };
     let basis = nara_core::Affine2::from_scale_angle_translation(
-        parent_transform.scale,
+        parent_transform.scale.truncate(),
         FRAC_PI_4,
         Vec2::ZERO,
     )
@@ -817,9 +844,9 @@ fn multimesh_normals_match_sprites_when_both_f32_orientation_products_overflow()
         world.despawn(multi);
         world.spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE).with_normal_map(normal),
-            Transform2d::default()
-                .with_rotation(reflected.rotation)
-                .with_scale(reflected.scale),
+            Transform::default()
+                .with_rotation_z(reflected.rotation)
+                .with_scale(reflected.scale.extend(1.0)),
             ChildOf(parent),
         ));
     });
@@ -857,7 +884,7 @@ fn static_multimeshes_share_one_dynamic_uniform_binding() {
                     lit: false,
                     ..Default::default()
                 },
-                Transform2d::from_xy(point.x, point.y),
+                Transform::from_xy(point.x, point.y),
             ));
         }
     }
@@ -1022,7 +1049,7 @@ fn nested_canvas_tint_multiplies_partial_backdrops_and_reuses_pool() {
                 blend_mode: CanvasBlendMode2d::Additive,
                 ..Default::default()
             },
-            Transform2d::from_xy(5.0, 0.0),
+            Transform::from_xy(5.0, 0.0),
         ))
         .id();
     let sprite = child_sprite(
@@ -1084,7 +1111,7 @@ fn clip_masks_preserve_order_and_intersect_scissor_rounded_and_inverted_masks() 
                 corner_radius: 1.2,
                 inverted: false,
             },
-            Transform2d::from_xy(-3.0, 0.0),
+            Transform::from_xy(-3.0, 0.0),
             ChildOf(scissor),
         ))
         .id();
@@ -1095,7 +1122,7 @@ fn clip_masks_preserve_order_and_intersect_scissor_rounded_and_inverted_masks() 
                 size: Vec2::new(5.0, 2.0),
                 ..Default::default()
             },
-            Transform2d::from_xy(3.0, 0.0).with_rotation(FRAC_PI_4),
+            Transform::from_xy(3.0, 0.0).with_rotation_z(FRAC_PI_4),
             ChildOf(scissor),
         ))
         .id();
@@ -1112,7 +1139,7 @@ fn clip_masks_preserve_order_and_intersect_scissor_rounded_and_inverted_masks() 
     let green = child_sprite(world, cutout, Vec2::splat(8.0), GREEN, 0.0, 0);
     world.spawn((
         Sprite::from_color(Vec2::splat(1.0), BLUE).with_layer(1),
-        Transform2d::from_xy(-3.0, 0.0),
+        Transform::from_xy(-3.0, 0.0),
     ));
     child_sprite(world, rounded, Vec2::splat(0.6), GREEN, 0.0, 2);
     // A visible descendant of the aligned mask reaches beyond its scissor.
@@ -1183,7 +1210,7 @@ fn canvas_composite_order_remains_stable_through_culling_and_picking() {
     drop(visible);
 
     edit(&mut runner, |world| {
-        world.get_mut::<Transform2d>(camera).unwrap().translation.x = 1.5;
+        world.get_mut::<Transform>(camera).unwrap().translation.x = 1.5;
     });
     let culled = runner.step(STEP).unwrap();
     assert_eq!(
@@ -1329,7 +1356,7 @@ fn split_screen_keeps_canvas_masks_and_parallax_instancing_local_to_each_view() 
             .with_normalized_viewport(
                 NormalizedViewport::horizontal_split(u32::from(index), 2).unwrap(),
             ),
-            Transform2d::from_xy(x, 0.0).with_rotation(FRAC_PI_4),
+            Transform::from_xy(x, 0.0).with_rotation_z(FRAC_PI_4),
             layers,
         ));
         let group = world
@@ -1605,7 +1632,7 @@ fn downlevel_keeps_analytical_lights_and_shadows_without_gpu_particles() {
             ..Default::default()
         },
         LightShadow2d::default(),
-        Transform2d::from_xy(-3.0, 0.0),
+        Transform::from_xy(-3.0, 0.0),
     ));
     world.spawn(LightOccluder2d {
         half_extents: Vec2::ONE,
@@ -1615,7 +1642,7 @@ fn downlevel_keeps_analytical_lights_and_shadows_without_gpu_particles() {
             initial_burst: 32,
             ..Default::default()
         },
-        Transform2d::from_xy(5.0, 0.0),
+        Transform::from_xy(5.0, 0.0),
     ));
     let mut runner = start_tier(app, packet, Some(GpuFeatureTier::DownlevelNoCompute));
     let frame = runner.step_frames(7, STEP).unwrap();
@@ -1654,7 +1681,7 @@ fn sprite_mask_alpha_inversion_and_unmasked_runs_on_both_tiers() {
         ));
         world.spawn((
             Sprite::from_color(Vec2::new(14., 0.5), Color::WHITE),
-            Transform2d::from_xy(0., 1.5),
+            Transform::from_xy(0., 1.5),
             SpriteMaskReceiver2d::default(),
         ));
         for (y, color, mode) in [
@@ -1663,13 +1690,13 @@ fn sprite_mask_alpha_inversion_and_unmasked_runs_on_both_tiers() {
         ] {
             world.spawn((
                 Sprite::from_color(Vec2::new(14., 2.), color),
-                Transform2d::from_xy(0., y),
+                Transform::from_xy(0., y),
                 SpriteMaskReceiver2d { channel: 255, mode },
             ));
         }
         world.spawn((
             Sprite::from_color(Vec2::new(14., 2.), BLUE),
-            Transform2d::from_xy(0., -3.),
+            Transform::from_xy(0., -3.),
         ));
         let mut runner = start_tier(app, packet, tier);
         let frame = runner.step_frames(7, STEP).unwrap();
@@ -1714,7 +1741,7 @@ fn back_buffer_snapshot_freezes_color_and_refreshes_at_next_sort_key() {
         for (x, color) in [(-4., RED), (4., GREEN)] {
             world.spawn((
                 Sprite::from_color(Vec2::new(8., 12.), color),
-                Transform2d::from_xy(x, 0.),
+                Transform::from_xy(x, 0.),
             ));
         }
         world.spawn(BackBufferCopy2d::default());
@@ -1724,7 +1751,7 @@ fn back_buffer_snapshot_freezes_color_and_refreshes_at_next_sort_key() {
                 .with_sort_key(2)
                 .with_flip_x(true),
             BackBufferSprite2d,
-            Transform2d::from_xy(0., 4.),
+            Transform::from_xy(0., 4.),
         ));
         world.spawn(BackBufferCopy2d {
             sort_key: 2,
@@ -1733,7 +1760,7 @@ fn back_buffer_snapshot_freezes_color_and_refreshes_at_next_sort_key() {
         world.spawn((
             Sprite::from_color(Vec2::new(16., 4.), Color::WHITE).with_sort_key(3),
             BackBufferSprite2d,
-            Transform2d::from_xy(0., -4.),
+            Transform::from_xy(0., -4.),
         ));
         let mut runner = start_tier(app, packet, tier);
         let frame = runner.step_frames(7, STEP).unwrap();

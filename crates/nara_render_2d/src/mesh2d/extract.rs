@@ -7,9 +7,10 @@ use nara_ecs::{
 };
 use nara_render_core::runtime_integration::RenderExtractSet;
 use nara_render_data::{MeshSkin2d, Pickable2d, RenderLayers, Unlit2d};
-use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 use std::sync::Arc;
 
+use crate::sprite::{PainterOrder, RenderOrderScene, projected_sort_offset};
 use crate::sprite_render::{
     NormalMapState, PreparedMaterial2d, PreparedTexture2d, capture_material,
     subtrees::SubtreeAssets,
@@ -33,7 +34,8 @@ pub(crate) struct ExtractedMesh2d {
     pub(crate) revision: AssetSlotRevision,
     pub(crate) image: Option<PreparedTexture2d>,
     pub(crate) affine: Affine2,
-    pub(crate) z: f32,
+    pub(crate) order: PainterOrder,
+    pub(crate) sort_offset: Option<f32>,
     pub(crate) layers: RenderLayers,
     pub(crate) unlit: bool,
     pub(crate) pickable: bool,
@@ -54,8 +56,12 @@ impl ExtractedMesh2d {
 }
 
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.init_resource::<ExtractedMeshes2d>()?
-        .add_systems(CoreStage::Extract, extract.after(RenderExtractSet::Views))?;
+    app.init_resource::<ExtractedMeshes2d>()?.add_systems(
+        CoreStage::Extract,
+        extract
+            .after(RenderExtractSet::Views)
+            .after(crate::sprite_render::request_textures),
+    )?;
     Ok(())
 }
 
@@ -65,7 +71,7 @@ type MeshInstances<'w, 's> = Query<
     (
         Entity,
         &'static Mesh2d,
-        &'static GlobalTransform2d,
+        &'static GlobalTransform,
         Option<&'static InheritedVisibility>,
         Option<&'static RenderLayers>,
         Has<Unlit2d>,
@@ -85,6 +91,7 @@ fn extract(
     meshes: Res<Assets<Mesh2dAsset>>,
     images: SubtreeAssets,
     skin_scene: SkinScene,
+    orders: RenderOrderScene,
     mut warnings: Local<SkinWarnings>,
 ) {
     extracted.0.clear();
@@ -108,17 +115,15 @@ fn extract(
             if visible.is_some_and(|value| !value.get()) || !mesh.tint_is_finite() {
                 return None;
             }
-            let z = mesh.painter_order(global)?.z;
-            let affine = global.affine();
+            let affine = crate::projected_affine(global)?;
+            let scene_order = orders.get(entity);
+            let order = mesh.resolve_order(affine, scene_order)?;
             let geometry = meshes.get(mesh.mesh)?.clone();
             let palette = geometry
                 .skin_weights()
                 .map(|_| skin_scene.palette(entity, affine, &geometry))
                 .transpose();
             let palette = warnings.palette_for_draw(entity, palette, emit_diagnostic_to_tracing)?;
-            if !affine.is_finite() {
-                return None;
-            }
             let image = images.texture(mesh.texture.as_ref())?;
             let (normal, normal_scale) = skin
                 .filter(|_| palette.is_some() && !unlit)
@@ -164,7 +169,8 @@ fn extract(
                 revision: meshes.slot_revision(mesh.mesh),
                 image,
                 affine,
-                z,
+                order,
+                sort_offset: projected_sort_offset(scene_order, affine),
                 layers: layers.copied().unwrap_or_default(),
                 unlit,
                 pickable,

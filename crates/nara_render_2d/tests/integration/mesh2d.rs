@@ -6,7 +6,7 @@ use nara_render_2d::{
     Pickable2d, RenderLayers,
     mesh2d::{Mesh2d, Mesh2dAsset},
 };
-use nara_scene::spatial::{GlobalTransform2d, Transform2d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 #[test]
 fn picking_uses_transformed_triangles_instead_of_their_bounds() {
@@ -18,10 +18,10 @@ fn picking_uses_transformed_triangles_instead_of_their_bounds() {
     );
     let mut world = World::new();
     world.insert_resource(assets);
-    let transform = Transform2d::from_xy(8.0, -2.0)
-        .with_rotation(0.7)
-        .with_scale(Vec2::new(-2.0, 3.0));
-    let global = GlobalTransform2d::from_transform(transform);
+    let transform = Transform::from_xy(8.0, -2.0)
+        .with_rotation_z(0.7)
+        .with_scale(Vec2::new(-2.0, 3.0).extend(1.0));
+    let global = GlobalTransform::from_transform(transform);
     let layers = RenderLayers::layer(4);
     let picked = world
         .spawn((Mesh2d::new(handle), global, Pickable2d, layers))
@@ -30,12 +30,16 @@ fn picking_uses_transformed_triangles_instead_of_their_bounds() {
     singular.z_order = 42.0;
     world.spawn((
         singular,
-        GlobalTransform2d::from_transform(transform.with_scale(Vec2::X)),
+        GlobalTransform::from_transform(transform.with_scale(Vec2::X.extend(1.0))),
         Pickable2d,
         layers,
     ));
-    let inside = global.transform_point(Vec2::splat(0.25));
-    let outside = global.transform_point(Vec2::splat(0.75));
+    let inside = global
+        .transform_point(Vec2::splat(0.25).extend(0.0))
+        .truncate();
+    let outside = global
+        .transform_point(Vec2::splat(0.75).extend(0.0))
+        .truncate();
     assert_eq!(pick_mesh_2d(&world, inside, layers), Some(picked));
     assert_eq!(pick_mesh_2d(&world, outside, layers), None);
     assert_eq!(pick_mesh_2d(&world, inside, RenderLayers::layer(0)), None);
@@ -55,7 +59,7 @@ fn default_picking_arbitrates_mesh_triangles_and_sprite_quads() {
     );
     let mut world = World::new();
     world.insert_resource(assets);
-    let global = GlobalTransform2d::from_transform(Transform2d::IDENTITY);
+    let global = GlobalTransform::from_transform(Transform::IDENTITY);
     let sprite = world
         .spawn((
             Sprite::from_color(Vec2::splat(2.0), Color::WHITE),

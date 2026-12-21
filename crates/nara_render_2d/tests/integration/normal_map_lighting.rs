@@ -38,7 +38,7 @@ use nara_render_core::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin},
 };
 use nara_render_host::write_rgba8_png;
-use nara_scene::spatial::{SpatialPlugin, Transform2d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 
 mod tier1;
 
@@ -71,7 +71,7 @@ fn srgb_normal_interpolates_in_tangent_space() {
         .spawn((
             Sprite::from_color(Vec2::splat(5.0), Color::rgb(0.65, 0.65, 0.65))
                 .with_normal_map(flat),
-            Transform2d::from_xy(center, -center),
+            Transform::from_xy(center, -center),
         ))
         .id();
     spawn_side_light(world);
@@ -245,7 +245,7 @@ fn spawn_side_light(world: &mut World) {
             intensity: 2.1,
             ..Default::default()
         },
-        Transform2d::from_xy(3.8, 0.0),
+        Transform::from_xy(3.8, 0.0),
     ));
 }
 
@@ -306,12 +306,12 @@ fn point_light_reverses_relief_and_respects_sprite_orientation() {
                 intensity: 2.1,
                 ..Default::default()
             },
-            Transform2d::from_xy(-3.8, 0.0),
+            Transform::from_xy(-3.8, 0.0),
         ))
         .id();
     let mut probe = Probe::new(app, image);
     let (left, _) = probe.frame();
-    probe.edit(|world| world.get_mut::<Transform2d>(light).unwrap().translation.x = 3.8);
+    probe.edit(|world| world.get_mut::<Transform>(light).unwrap().translation.x = 3.8);
     let (right, _) = probe.frame();
     let left_pair = [red(&left, -1.5, 0.0), red(&left, 1.5, 0.0)];
     let right_pair = [red(&right, -1.5, 0.0), red(&right, 1.5, 0.0)];
@@ -331,7 +331,7 @@ fn point_light_reverses_relief_and_respects_sprite_orientation() {
         *world.get_mut::<Sprite>(sprite).unwrap() =
             Sprite::from_color(Vec2::splat(4.8), Color::rgb(0.65, 0.43, 0.20))
                 .with_normal_map(tilted);
-        world.get_mut::<Transform2d>(light).unwrap().translation.x = -3.8;
+        world.get_mut::<Transform>(light).unwrap().translation.x = -3.8;
     });
     let (facing, _) = probe.frame();
     probe.edit(|world| world.get_mut::<Sprite>(sprite).unwrap().flip_x = true);
@@ -346,7 +346,10 @@ fn point_light_reverses_relief_and_respects_sprite_orientation() {
         let mut sprite = world.get_mut::<Sprite>(sprite).unwrap();
         sprite.flip_x = false;
         sprite.normal_map = Some(up);
-        world.get_mut::<Transform2d>(light).unwrap().translation = Vec2::new(0.0, 3.8);
+        world
+            .get_mut::<Transform>(light)
+            .unwrap()
+            .set_xy(Vec2::new(0.0, 3.8));
     });
     let (facing, _) = probe.frame();
     probe.edit(|world| world.get_mut::<Sprite>(sprite).unwrap().flip_y = true);
@@ -361,10 +364,16 @@ fn point_light_reverses_relief_and_respects_sprite_orientation() {
         let mut sprite = world.get_mut::<Sprite>(sprite).unwrap();
         sprite.flip_y = false;
         sprite.normal_map = Some(side);
-        world.get_mut::<Transform2d>(light).unwrap().translation = Vec2::new(0.0, -3.8);
+        world
+            .get_mut::<Transform>(light)
+            .unwrap()
+            .set_xy(Vec2::new(0.0, -3.8));
     });
     let (unrotated, _) = probe.frame();
-    probe.edit(|world| world.get_mut::<Transform2d>(sprite).unwrap().rotation = FRAC_PI_2);
+    probe.edit(|world| {
+        world.get_mut::<Transform>(sprite).unwrap().rotation =
+            nara_core::Quat::from_rotation_z(FRAC_PI_2)
+    });
     let (rotated, _) = probe.frame();
     let before = red(&unrotated, 0.0, -1.3);
     let rotated_pair = [red(&rotated, 0.0, -1.3), red(&rotated, 0.0, 1.3)];
@@ -407,7 +416,7 @@ fn spotlight_penumbra_and_flat_sprites_survive_normal_lighting() {
         .spawn((
             Sprite::from_color(Vec2::new(4.7, 7.8), Color::rgba(0.8, 0.55, 0.32, 0.72))
                 .with_layer(1),
-            Transform2d::from_xy(2.0, 0.0),
+            Transform::from_xy(2.0, 0.0),
         ))
         .id();
     let light = world
@@ -423,14 +432,14 @@ fn spotlight_penumbra_and_flat_sprites_survive_normal_lighting() {
                 source_radius: 0.65,
                 ..Default::default()
             },
-            Transform2d::from_xy(-3.6, 0.0),
+            Transform::from_xy(-3.6, 0.0),
         ))
         .id();
     world.spawn((
         LightOccluder2d {
             half_extents: Vec2::new(0.18, 0.39),
         },
-        Transform2d::from_xy(-1.6, 0.0),
+        Transform::from_xy(-1.6, 0.0),
     ));
     let mut probe = Probe::new(app, image);
     let (baseline, _) = probe.frame();
@@ -524,7 +533,7 @@ fn subtexel_motion_reuses_shadow_seeds_and_a_long_pan_refreshes_them() {
             ..Default::default()
         },
         LightShadow2d::default(),
-        Transform2d::from_xy(-2., 0.),
+        Transform::from_xy(-2., 0.),
     ));
     world.spawn(LightOccluder2d {
         half_extents: Vec2::splat(0.5),
@@ -534,7 +543,7 @@ fn subtexel_motion_reuses_shadow_seeds_and_a_long_pan_refreshes_them() {
     let (_, initial) = probe.frame();
     assert!(initial.total_uploaded_bytes >= seed_min);
     let mut pan = |x| {
-        probe.edit(|world| world.get_mut::<Transform2d>(camera).unwrap().translation.x = x);
+        probe.edit(|world| world.get_mut::<Transform>(camera).unwrap().translation.x = x);
         probe.frame().1
     };
     for x in [0.01, -0.01, 0.] {
@@ -565,14 +574,14 @@ fn soft_shadow_checks_the_tail_past_a_long_parallel_wall() {
             source_radius: 0.07,
             ..Default::default()
         },
-        Transform2d::from_xy(-4.2, ray_y),
+        Transform::from_xy(-4.2, ray_y),
     ));
     // Adjacent cells keep distance stepping near its minimum over most of the 168-pixel ray.
     world.spawn((
         LightOccluder2d {
             half_extents: Vec2::new(4.0, 0.045),
         },
-        Transform2d::from_xy(0.0, ray_y + 0.15),
+        Transform::from_xy(0.0, ray_y + 0.15),
     ));
     let mut probe = Probe::new(app, image);
     let open = red(&probe.frame().0, 4.2, ray_y);
@@ -581,7 +590,7 @@ fn soft_shadow_checks_the_tail_past_a_long_parallel_wall() {
             LightOccluder2d {
                 half_extents: Vec2::new(0.09, 0.12),
             },
-            Transform2d::from_xy(-3.65, ray_y),
+            Transform::from_xy(-3.65, ray_y),
         ));
     });
     let shadow = red(&probe.frame().0, 4.2, ray_y);
@@ -652,7 +661,7 @@ fn normal_lighting_keeps_custom_texture_slots_discard_and_blending() {
             intensity: 2.0,
             ..Default::default()
         },
-        Transform2d::from_xy(-3.6, 0.0),
+        Transform::from_xy(-3.6, 0.0),
     ));
     let mut probe = Probe::new(app, image);
     let (background, _) = probe.frame();
@@ -955,7 +964,7 @@ fn directional_shadow_tail_accumulates_penumbra_along_a_parallel_wall() {
         LightOccluder2d {
             half_extents: Vec2::new(4.25, 0.045),
         },
-        Transform2d::from_xy(0.0, ray_y + 0.10),
+        Transform::from_xy(0.0, ray_y + 0.10),
     ));
     // Adjacent seeds force half-texel steps (0.025 units), so both lengths
     // reach the DDA tail after 96 steps (2.4 units).

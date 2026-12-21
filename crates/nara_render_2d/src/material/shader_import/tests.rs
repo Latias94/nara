@@ -18,7 +18,7 @@ use nara_render_core::{
     material::{MaterialParameters, Vec4},
     shader::PostProcessShaderAsset,
 };
-use nara_scene::spatial::{SpatialPlugin, Transform2d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 
 use crate::{Camera2d, Camera2dPlugin, gpu::tests::read};
 
@@ -111,7 +111,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
                 target: RenderTarget::Image(image.image()),
                 ..Default::default()
             },
-            Transform2d::default(),
+            Transform::default(),
             VignetteSettings {
                 enabled: true,
                 intensity: 1.0,

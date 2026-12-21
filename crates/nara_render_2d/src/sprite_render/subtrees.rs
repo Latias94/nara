@@ -5,22 +5,21 @@ use nara_asset::{
 };
 use nara_ecs::{
     Entity, Has, IntoScheduleConfigs, Local, Or, Query, Res, ResMut, Resource, SystemParam, With,
-    bevy_ecs::{entity_disabling::Disabled, query::Allow},
 };
 use nara_render_data::{
-    BackBufferCopy2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d, LightSurface2d, MeshSkin2d,
-    MultiMesh2d, RenderLayers, SpriteMask2d, Unlit2d,
+    BackBufferCopy2d, CanvasGroup2d, GpuParticleEmitter2d, LightSurface2d, MeshSkin2d, MultiMesh2d,
+    RenderLayers, Unlit2d,
 };
 use nara_scene::{
     SceneUpdateSet,
-    spatial::{GlobalTransform2d, InheritedVisibility},
+    spatial::{GlobalTransform, InheritedVisibility},
 };
 
 use nara_render_core::image::{ImageAsset, PreparedImageResource, PreparedImageSnapshot};
 use nara_render_data::TextureRef;
 
 use crate::mesh2d::{Mesh2d, Mesh2dMaterial, Mesh2dSourceHydrationSet};
-use crate::sprite::PainterOrder;
+use crate::sprite::{PainterOrder, projected_sort_offset};
 
 use super::{NormalMapState, PreparedTexture2d};
 
@@ -114,7 +113,9 @@ fn image_slot(texture: &TextureRef) -> Option<&AssetSlot<ImageAsset>> {
 pub(crate) struct ExtractedMultiMesh2d {
     pub entity: Entity,
     pub mesh: MultiMesh2d,
-    pub global: GlobalTransform2d,
+    pub affine: nara_core::Affine2,
+    pub order: PainterOrder,
+    pub sort_offset: Option<f32>,
     pub layers: RenderLayers,
     pub unlit: bool,
     pub texture: Option<PreparedTexture2d>,
@@ -136,7 +137,7 @@ type MultiMeshes<'w, 's> = Query<
     (
         Entity,
         &'static MultiMesh2d,
-        &'static GlobalTransform2d,
+        &'static GlobalTransform,
         Option<&'static InheritedVisibility>,
         Option<&'static RenderLayers>,
         Has<Unlit2d>,
@@ -145,15 +146,8 @@ type MultiMeshes<'w, 's> = Query<
         Option<&'static nara_render_data::Emissive2d>,
     ),
 >;
-type SubtreeEffects<'w, 's> = Query<
-    'w,
-    's,
-    Has<CanvasGroup2d>,
-    (
-        Allow<Disabled>,
-        Or<(With<CanvasGroup2d>, With<ClipMask2d>, With<SpriteMask2d>)>,
-    ),
->;
+type SubtreeEffects<'w, 's> =
+    crate::inclusive_query::InclusiveQuery<'w, 's, Has<CanvasGroup2d>, super::scene::CanvasEffects>;
 
 #[derive(SystemParam)]
 pub(crate) struct SubtreeAssets<'w> {
@@ -231,6 +225,7 @@ pub(super) fn extract_subtrees(
         Option<&InheritedVisibility>,
     )>,
     assets: SubtreeAssets,
+    orders: crate::sprite::RenderOrderScene,
 ) {
     extracted.copies.clear();
     for (copy, layers, visibility) in &copies {
@@ -250,8 +245,8 @@ pub(super) fn extract_subtrees(
             ));
         }
     }
-    extracted.has_effects = !effects.is_empty() || !extracted.copies.is_empty();
-    extracted.has_groups = effects.iter().any(|group| group);
+    extracted.has_effects = !effects.0.is_empty() || !extracted.copies.is_empty();
+    extracted.has_groups = effects.0.iter().any(|group| group);
     extracted.multi_meshes.clear();
     for (entity, mesh, global, visibility, layers, unlit, receiver, surface, emissive) in &meshes {
         if visibility.is_some_and(|visibility| !visibility.get())
@@ -262,6 +257,19 @@ pub(super) fn extract_subtrees(
         {
             continue;
         }
+        let Some(affine) = crate::projected_affine(global) else {
+            continue;
+        };
+        let scene_order = orders.get(entity);
+        let Some(order) = (PainterOrder {
+            layer: mesh.layer,
+            z: mesh.z_order,
+            sort_key: 0,
+            sort_y: 0.0,
+        })
+        .resolve(scene_order, affine) else {
+            continue;
+        };
         let Some(texture) = assets.texture(mesh.texture.as_ref()) else {
             continue;
         };
@@ -279,7 +287,9 @@ pub(super) fn extract_subtrees(
         extracted.multi_meshes.push(ExtractedMultiMesh2d {
             entity,
             mesh: mesh.clone(),
-            global: *global,
+            affine,
+            order,
+            sort_offset: projected_sort_offset(scene_order, affine),
             layers: layers.copied().unwrap_or_default(),
             unlit,
             texture,

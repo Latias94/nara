@@ -20,6 +20,92 @@ fn offscreen_camera() -> Camera2d {
 }
 
 #[test]
+fn optional_order_crosses_custom_disabled_relays_without_drawing_disabled_leaves() {
+    use nara_ecs::Component;
+    use nara_scene::spatial::{RenderOrder2d, effective_sub_order_2d};
+
+    #[derive(Component)]
+    struct Hidden;
+
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<Hidden>();
+    world.spawn(offscreen_camera());
+    let root = world
+        .spawn(RenderOrder2d {
+            sub_order: 1.25,
+            ..Default::default()
+        })
+        .id();
+    let relay = world.spawn((ChildOf(root), Hidden, Sprite::default())).id();
+    let optional = world.spawn((ChildOf(relay), Sprite::default())).id();
+    let explicit = world
+        .spawn((ChildOf(relay), Sprite::default(), RenderOrder2d::default()))
+        .id();
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let quads = world.resource::<ExtractedSprites>();
+    assert_eq!(quads.len(), 2);
+    for entity in [optional, explicit] {
+        let quad = quads
+            .as_slice()
+            .iter()
+            .find(|quad| quad.entity == entity)
+            .unwrap();
+        assert_eq!(quad.world_z, 1.25);
+        assert_eq!(quad.world_z, effective_sub_order_2d(world, entity));
+    }
+}
+
+#[test]
+fn inherit_sort_uses_rank_deficient_parent_metadata_and_child_depth() {
+    use nara_core::Quat;
+    use nara_scene::spatial::RenderOrder2d;
+
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(offscreen_camera());
+    let sideways = Quat::from_xyzw(0.5, 0.5, 0.5, 0.5);
+    let parent = world
+        .spawn((
+            Sprite::default(),
+            RenderOrder2d {
+                layer: 3,
+                sort_group: Some(8),
+                sub_order: 1.25,
+                y_sort_offset: Some(5.0),
+            },
+            Transform::from_xy(0.0, 3.0).with_rotation(sideways),
+        ))
+        .id();
+    let child = world
+        .spawn((
+            ChildOf(parent),
+            Sprite {
+                inherit_sort: true,
+                ..Sprite::default()
+            },
+            RenderOrder2d {
+                sub_order: 0.75,
+                ..Default::default()
+            },
+            Transform::from_rotation(sideways.inverse()),
+        ))
+        .id();
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let [quad] = app.world().resource::<ExtractedSprites>().as_slice() else {
+        panic!("only the full-rank child is drawable")
+    };
+    assert_eq!(quad.entity, child);
+    assert_eq!(
+        (quad.layer, quad.world_z, quad.sort_key, quad.world_sort_y),
+        (3, 2.0, 8, 3.0)
+    );
+}
+
+#[test]
 fn explicit_snapshot_and_same_key_queue_preserve_30k_sprite_order() {
     for with_view in [false, true] {
         let mut app = sprite_app();
@@ -33,7 +119,7 @@ fn explicit_snapshot_and_same_key_queue_preserve_30k_sprite_order() {
             .spawn_batch((0..30_000).map(|_| {
                 (
                     Sprite::from_color(Vec2::ONE, Color::WHITE),
-                    Transform2d::default(),
+                    Transform::default(),
                 )
             }))
             .for_each(drop);
@@ -91,6 +177,8 @@ fn explicit_snapshot_and_same_key_queue_preserve_30k_sprite_order() {
             assert_eq!(current.as_slice()[1].instances[0].color, Color::BLACK);
             #[cfg(feature = "wgpu")]
             {
+                assert!(retained.painter_orders.is_empty());
+                assert!(current.painter_orders.is_empty());
                 assert_eq!(retained.owners.as_ref().unwrap()[0], first);
                 assert_eq!(current.owners.as_ref().unwrap()[29_999], first);
             }
@@ -117,9 +205,7 @@ fn equal_length_pickable_toggle_preserves_retained_hits_and_order() {
     let [a, b] = [0, 1].map(|sort_key| {
         let mut sprite = Sprite::from_color(Vec2::ONE, Color::WHITE);
         sprite.sort_key = sort_key;
-        world
-            .spawn((sprite, Transform2d::default(), Pickable2d))
-            .id()
+        world.spawn((sprite, Transform::default(), Pickable2d)).id()
     });
     let mut runtime = start_runtime(app);
     runtime.drive(Duration::ZERO).unwrap();
@@ -220,7 +306,7 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
             .with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
                     world.get_mut::<Trail2d>(entity).unwrap().emitting = emitting;
-                    world.get_mut::<Transform2d>(entity).unwrap().translation = position;
+                    world.get_mut::<Transform>(entity).unwrap().set_xy(position);
                 })
             })
             .unwrap();
@@ -282,14 +368,14 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
 fn tile_centers_round_trip_and_cell_flags_reorient_atlas_uvs_in_place() {
     let mut tilemap = Tilemap::new(Vec2::new(4.0, 2.0));
     let coord = TileCoord::new(-2, 3);
-    let transform = Transform2d::from_xy(9.0, 11.0)
-        .with_rotation(FRAC_PI_2)
-        .with_scale(Vec2::new(-2.0, 3.0));
-    let global = GlobalTransform2d::from_transform(transform);
+    let transform = Transform::from_xy(9.0, 11.0)
+        .with_rotation_z(FRAC_PI_2)
+        .with_scale(Vec2::new(-2.0, 3.0).extend(1.0));
+    let global = GlobalTransform::from_transform(transform);
     let pos = tilemap.tile_to_world(coord, &global).unwrap();
     assert_eq!(tilemap.world_to_tile(pos, &global), Some(coord));
     assert_eq!(
-        tilemap.world_to_tile(Vec2::new(-0.25, -2.0), &GlobalTransform2d::IDENTITY),
+        tilemap.world_to_tile(Vec2::new(-0.25, -2.0), &GlobalTransform::IDENTITY),
         Some(TileCoord::new(-1, -1))
     );
     assert!(
@@ -301,7 +387,7 @@ fn tile_centers_round_trip_and_cell_flags_reorient_atlas_uvs_in_place() {
         tilemap
             .world_to_tile(
                 Vec2::ONE,
-                &GlobalTransform2d::from_transform(Transform2d::from_scale(Vec2::ZERO))
+                &GlobalTransform::from_transform(Transform::from_scale(nara_core::Vec3::Z))
             )
             .is_none()
     );
@@ -371,7 +457,7 @@ fn queue_keeps_world_particles_and_both_trail_samples_at_their_parallax_anchors(
     app.add_plugin(ParticlePlugin).unwrap();
     let world = app.world_mut().unwrap();
     world.spawn(offscreen_camera());
-    let parent = world.spawn(Transform2d::IDENTITY).id();
+    let parent = world.spawn(Transform::IDENTITY).id();
     let layer = world
         .spawn((
             ChildOf(parent),
@@ -409,7 +495,10 @@ fn queue_keeps_world_particles_and_both_trail_samples_at_their_parallax_anchors(
     runtime
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                world.get_mut::<Transform2d>(parent).unwrap().translation = Vec2::new(3.0, 0.0);
+                world
+                    .get_mut::<Transform>(parent)
+                    .unwrap()
+                    .set_xy(Vec2::new(3.0, 0.0));
             })
         })
         .unwrap();
@@ -434,7 +523,147 @@ fn queue_keeps_world_particles_and_both_trail_samples_at_their_parallax_anchors(
     let segment = instance(trail);
     assert!(segment.center.abs_diff_eq(first, 1e-5));
     assert!(segment.trail_end.unwrap().center.abs_diff_eq(second, 1e-5));
+
+    runtime
+        .apply_command(move |world: &mut World| {
+            world.get_mut::<Transform>(parent).unwrap().scale.y = 0.0;
+            world
+                .get_mut::<crate::particles::ParticleEmitterState2d>(world_particle)
+                .unwrap()
+                .burst(1);
+        })
+        .unwrap();
+    runtime.drive(Duration::from_millis(16)).unwrap();
+    let queued = runtime.world().resource::<QueuedSpriteItems>().as_slice();
+    assert!(!queued.iter().any(|quad| quad.entity == local_particle));
+    let particles: Vec<_> = queued
+        .iter()
+        .filter(|quad| quad.entity == world_particle)
+        .collect();
+    let [particle] = particles.as_slice() else {
+        panic!("only the pre-existing birth remains")
+    };
+    assert!(particle.instance.center.abs_diff_eq(first, 1e-5));
+    assert!(particle.instance.y_axis.length() > 0.0);
+    let trail = &queued
+        .iter()
+        .find(|quad| quad.entity == trail)
+        .unwrap()
+        .instance;
+    assert!(trail.center.abs_diff_eq(first, 1e-5));
+    assert!(trail.trail_end.unwrap().center.abs_diff_eq(second, 1e-5));
     runtime.finish().unwrap();
+}
+
+#[test]
+fn a_rounded_zero_entity_displacement_still_rebases_particle_and_trail_anchors() {
+    use crate::camera::ParallaxLayer2d;
+    use crate::particles::ParticleEmitterState2d;
+    use nara_scene::spatial::{FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d};
+
+    let mut app = sprite_app();
+    app.add_plugin(ParticlePlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(FloatingOriginSettings3d {
+        rebase_threshold: 0.5,
+        ..Default::default()
+    });
+    world.spawn((offscreen_camera(), Transform::from_xy(1.0, 0.0)));
+    let large = 2_f32.powi(26);
+    let emitter = world
+        .spawn((
+            Transform::from_xy(large, 0.0),
+            ParallaxLayer2d {
+                offset: Vec2::ZERO,
+                factor: Vec2::X * 0.5,
+            },
+            ParticleEmitter2d::new(ParticleEmitterConfig {
+                burst: 1,
+                clock: ParticleClock2d::Virtual,
+                ..Default::default()
+            })
+            .unwrap(),
+            Trail2d {
+                min_vertex_distance: 0.125,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let frame = Duration::from_millis(16);
+    app.update_with_delta(frame).unwrap();
+    let world = app.world_mut().unwrap();
+    world.get_mut::<ParallaxLayer2d>(emitter).unwrap().offset.y = 1.0;
+    app.update_with_delta(frame).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((FloatingOrigin3d, Transform::from_xy(1.0, 0.0)));
+    world.get_mut::<ParallaxLayer2d>(emitter).unwrap().offset.y = 2.0;
+    world
+        .get_mut::<ParticleEmitterState2d>(emitter)
+        .unwrap()
+        .burst(1);
+    app.update_with_delta(frame).unwrap();
+
+    let world = app.world();
+    assert_eq!(world.resource::<WorldOriginOffset3d>().generation, 1);
+    assert_eq!(
+        world
+            .get::<GlobalTransform>(emitter)
+            .unwrap()
+            .translation()
+            .x,
+        large
+    );
+    let mapping = world.resource::<ExtractedViews>().as_slice()[0]
+        .mapping_2d()
+        .unwrap();
+    let queued = world.resource::<QueuedSpriteItems>().as_slice();
+    assert_eq!(queued.len(), 4);
+    for quad in queued {
+        let center = mapping.clip_to_world(quad.instance.center);
+        assert!((center.x + 0.5).abs() < 1e-5, "{center:?}");
+        if let Some(end) = quad.instance.trail_end {
+            assert!((mapping.clip_to_world(end.center).x + 0.5).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn reflected_text_and_cpu_particles_capture_surface_normal_handedness() {
+    use crate::Text2d;
+    use nara_asset::allocate_anonymous_handle;
+    use nara_render_data::LightSurface2d;
+
+    let mut app = sprite_app();
+    app.add_plugin(ParticlePlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn(offscreen_camera());
+    let surface = LightSurface2d {
+        normal_map: Some(allocate_anonymous_handle::<ImageAsset>().unwrap().into()),
+        ..Default::default()
+    };
+    let reflected = Transform::from_scale(Vec2::new(-2.0, 1.0).extend(1.0));
+    let text = world
+        .spawn((Text2d::new("A"), surface.clone(), reflected))
+        .id();
+    let emitter = world
+        .spawn((
+            ParticleEmitter2d::new(ParticleEmitterConfig {
+                burst: 1,
+                clock: ParticleClock2d::Virtual,
+                ..Default::default()
+            })
+            .unwrap(),
+            surface,
+            reflected,
+        ))
+        .id();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let quads = app.world().resource::<ExtractedSprites>().as_slice();
+    assert_eq!(quads.len(), 2);
+    for entity in [text, emitter] {
+        let quad = quads.iter().find(|quad| quad.entity == entity).unwrap();
+        assert_eq!(quad.normal, [-1.0, 0.0, -1.0, 1.0]);
+    }
 }
 
 #[test]
@@ -457,13 +686,13 @@ fn authored_group_tracks_the_parent_foot_line_through_flips() {
             sprite
         };
         let tree = world
-            .spawn((make(Some(-3.0)), Transform2d::from_xy(0.0, 4.0)))
+            .spawn((make(Some(-3.0)), Transform::from_xy(0.0, 4.0)))
             .id();
         let actor = world
-            .spawn((make(Some(-1.0)), Transform2d::from_xy(0.0, y)))
+            .spawn((make(Some(-1.0)), Transform::from_xy(0.0, y)))
             .id();
         let weapon = world
-            .spawn((make(None), Transform2d::from_xy(0.0, 3.0), ChildOf(actor)))
+            .spawn((make(None), Transform::from_xy(0.0, 3.0), ChildOf(actor)))
             .id();
         let mut runtime = start_runtime(app);
         runtime.drive(Duration::ZERO).unwrap();

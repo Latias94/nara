@@ -5,10 +5,10 @@ use nara_scene::spatial::{ChildOf, Visibility, propagate_spatial, register_spati
 #[test]
 fn spotlight_outline_has_world_space_rays_arc_and_inner_hint() {
     let origin = Vec2::new(3.0, 4.0);
-    let pose = GlobalTransform2d::from_transform(
-        Transform2d::from_rotation(std::f32::consts::FRAC_PI_2)
-            .with_translation(origin)
-            .with_scale(Vec2::splat(2.0)),
+    let pose = GlobalTransform::from_transform(
+        Transform::from_rotation_z(std::f32::consts::FRAC_PI_2)
+            .with_translation(origin.extend(0.0))
+            .with_scale(Vec2::splat(2.0).extend(1.0)),
     );
     let light = SpotLight2d {
         radius: 2.0,
@@ -121,11 +121,9 @@ fn diagonal_misses_leave_room_for_a_blocker_later_in_entity_order() {
     for blocker in blockers {
         world
             .entity_mut(blocker)
-            .insert(Transform2d::from_xy(4.5, 4.5));
+            .insert(Transform::from_xy(4.5, 4.5));
     }
-    world
-        .entity_mut(last)
-        .insert(Transform2d::from_xy(2.0, 0.0));
+    world.entity_mut(last).insert(Transform::from_xy(2.0, 0.0));
     spatial_schedule(&mut world).run(&mut world);
 
     let snapshot = capture_lighting_2d(&world).unwrap();
@@ -148,9 +146,7 @@ fn neutral_ambient_hidden_lights_and_invalid_inputs_skip_lighting() {
     world.insert_resource(LightingDefaults2d(Lighting2d {
         ambient: Color::rgb(1.0, f32::INFINITY, 0.0),
     }));
-    let hidden = world
-        .spawn((Transform2d::default(), Visibility::Hidden))
-        .id();
+    let hidden = world.spawn((Transform::default(), Visibility::Hidden)).id();
     world.spawn((PointLight2d::default(), ChildOf(hidden)));
     world.spawn(PointLight2d {
         radius: f32::NAN,
@@ -199,13 +195,74 @@ fn black_mix_remains_an_active_light_for_all_light_kinds() {
 }
 
 #[test]
+fn sideways_pose_keeps_valid_light_ranges_and_axes_but_rejects_collapsed_geometry() {
+    use nara_core::Quat;
+
+    let pose = Transform::from_xy(2.0, -3.0).with_rotation(Quat::from_xyzw(0.5, 0.5, 0.5, 0.5));
+    let spot = SpotLight2d::default().with_direction(Vec2::X);
+    let sun = DirectionalLight2d {
+        direction: Vec2::X,
+        ..Default::default()
+    };
+    let mut world = World::new();
+    world.spawn((
+        PointLight2d::default(),
+        spot,
+        sun,
+        LightOccluder2d::rect(Vec2::ONE),
+        pose,
+    ));
+    world.spawn((
+        PointLight2d::default().with_radius(0.0),
+        spot.with_direction(Vec2::Y),
+        DirectionalLight2d {
+            direction: Vec2::Y,
+            ..sun
+        },
+        pose,
+    ));
+    spatial_schedule(&mut world).run(&mut world);
+
+    let snapshot = capture_lighting_2d(&world).unwrap();
+    let [point] = snapshot.point_lights() else {
+        panic!("one finite positive range")
+    };
+    let [spot] = snapshot.spot_lights() else {
+        panic!("one finite projected spot axis")
+    };
+    let [sun] = snapshot.directional_lights() else {
+        panic!("one finite projected sun axis")
+    };
+    assert_eq!(point.position, pose.xy());
+    assert_eq!(point.radius, PointLight2d::default().radius);
+    assert_eq!(spot.direction, Vec2::Y);
+    assert_eq!(sun.direction, Vec2::Y);
+    assert!(snapshot.occluders().is_empty());
+
+    #[cfg(feature = "debug-draw")]
+    {
+        use nara_render_core::DebugDraw2d;
+        let mut overlay = DebugDraw2d::default();
+        crate::debug_draw::lights_2d(&mut overlay, &world, Color::WHITE);
+        let mut expected = DebugDraw2d::default();
+        expected.circle(pose.xy(), point.radius, Color::WHITE);
+        SpotLight2d::default()
+            .with_direction(Vec2::X)
+            .outline(&GlobalTransform::from(pose), |from, to| {
+                expected.line(from, to, Color::WHITE)
+            });
+        assert_eq!(overlay.lines(), expected.lines());
+    }
+}
+
+#[test]
 fn capture_freezes_propagated_positions_bounds_and_visibility() {
     let mut world = World::new();
     let parent = world
-        .spawn(Transform2d {
-            translation: Vec2::new(10.0, 20.0),
-            rotation: std::f32::consts::FRAC_PI_2,
-            scale: Vec2::new(-2.0, 3.0),
+        .spawn(Transform {
+            translation: Vec2::new(10.0, 20.0).extend(0.0),
+            rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            scale: Vec2::new(-2.0, 3.0).extend(1.0),
             ..Default::default()
         })
         .id();
@@ -215,7 +272,7 @@ fn capture_freezes_propagated_positions_bounds_and_visibility() {
             intensity: 2.0,
             radius: 30.0,
         },
-        Transform2d::from_xy(2.0, 1.0),
+        Transform::from_xy(2.0, 1.0),
         ChildOf(parent),
     ));
     world.spawn((
@@ -226,14 +283,12 @@ fn capture_freezes_propagated_positions_bounds_and_visibility() {
     ));
     world.spawn((
         LightOccluder2d::default(),
-        Transform2d::from_xy(1000.0, 1000.0),
+        Transform::from_xy(1000.0, 1000.0),
     ));
     world.spawn(LightOccluder2d {
         half_extents: Vec2::ZERO,
     });
-    let hidden = world
-        .spawn((Transform2d::default(), Visibility::Hidden))
-        .id();
+    let hidden = world.spawn((Transform::default(), Visibility::Hidden)).id();
     world.spawn((LightOccluder2d::default(), ChildOf(hidden)));
 
     let mut schedule = spatial_schedule(&mut world);
@@ -265,7 +320,7 @@ fn occluder_and_light_caps_follow_entity_order_across_archetypes() {
     let mut lights = Vec::new();
     for index in 0..MAX_LIGHTS_2D + 4 {
         let x = index as f32;
-        let mut entity = world.spawn((PointLight2d::default(), Transform2d::from_xy(x, 0.0)));
+        let mut entity = world.spawn((PointLight2d::default(), Transform::from_xy(x, 0.0)));
         if index % 2 == 0 {
             entity.insert(Visibility::Visible);
         }
@@ -274,10 +329,8 @@ fn occluder_and_light_caps_follow_entity_order_across_archetypes() {
     let mut blockers = Vec::new();
     for index in 0..2 * MAX_LIGHT_OCCLUDERS + 4 {
         let x = index as f32;
-        let mut entity = world.spawn((
-            LightOccluder2d::default(),
-            Transform2d::from_xy(x * 0.5, 0.0),
-        ));
+        let mut entity =
+            world.spawn((LightOccluder2d::default(), Transform::from_xy(x * 0.5, 0.0)));
         if index % 2 == 0 {
             entity.insert(Visibility::Visible);
         }
@@ -316,7 +369,7 @@ fn view_selection_prefers_viewport_overlap_then_center_distance_minus_radius() {
                 radius: 1.0,
                 ..Default::default()
             },
-            Transform2d::from_xy(200.0 + index as f32, 0.0),
+            Transform::from_xy(200.0 + index as f32, 0.0),
         ));
     }
     let edge = Vec2::new(4.5, 0.0);
@@ -333,7 +386,7 @@ fn view_selection_prefers_viewport_overlap_then_center_distance_minus_radius() {
                 radius,
                 ..Default::default()
             },
-            Transform2d::from_translation(position),
+            Transform::from_translation(position.extend(0.0)),
         ));
     }
     let camera = world.spawn_empty().id();
@@ -378,7 +431,7 @@ fn view_lighting_follows_parallax_emitters_and_blockers() {
     let authored = Vec2::new(50.0, 60.0);
     let layer = world
         .spawn((
-            Transform2d::from_translation(authored),
+            Transform::from_translation(authored.extend(0.0)),
             ParallaxLayer2d {
                 factor: Vec2::splat(0.5),
                 offset: Vec2::ONE,
@@ -421,7 +474,11 @@ fn view_lighting_follows_parallax_emitters_and_blockers() {
         assert_eq!(snapshot.occluders()[0].max, expected + Vec2::splat(0.5));
     }
     assert_eq!(
-        world.get::<GlobalTransform2d>(child).unwrap().translation(),
+        world
+            .get::<GlobalTransform>(child)
+            .unwrap()
+            .translation()
+            .truncate(),
         authored
     );
 }
@@ -431,9 +488,9 @@ fn spotlights_capture_transformed_directions_and_validate_the_cone() {
     let mut world = World::new();
     let parent = world
         .spawn(
-            Transform2d::from_xy(4.0, 3.0)
-                .with_rotation(std::f32::consts::FRAC_PI_2)
-                .with_scale(Vec2::new(2.0, 3.0)),
+            Transform::from_xy(4.0, 3.0)
+                .with_rotation_z(std::f32::consts::FRAC_PI_2)
+                .with_scale(Vec2::new(2.0, 3.0).extend(1.0)),
         )
         .id();
     let spot = SpotLight2d {
@@ -442,7 +499,7 @@ fn spotlights_capture_transformed_directions_and_validate_the_cone() {
         outer_angle: 0.8,
         ..Default::default()
     };
-    world.spawn((spot, ChildOf(parent), Transform2d::from_xy(1.0, 0.0)));
+    world.spawn((spot, ChildOf(parent), Transform::from_xy(1.0, 0.0)));
     world.spawn(SpotLight2d {
         enabled: false,
         ..spot
@@ -490,7 +547,7 @@ fn eligible_offscreen_blockers_cannot_starve_the_visible_blocker() {
             radius: 0.65,
             ..Default::default()
         },
-        Transform2d::from_xy(13.0, 0.0),
+        Transform::from_xy(13.0, 0.0),
     ));
     let mut blockers: Vec<_> = (0..=MAX_LIGHT_OCCLUDERS)
         .map(|_| {
@@ -499,7 +556,7 @@ fn eligible_offscreen_blockers_cannot_starve_the_visible_blocker() {
                     LightOccluder2d {
                         half_extents: Vec2::splat(0.5),
                     },
-                    Transform2d::from_xy(13.0, 0.0),
+                    Transform::from_xy(13.0, 0.0),
                 ))
                 .id()
         })
@@ -507,7 +564,7 @@ fn eligible_offscreen_blockers_cannot_starve_the_visible_blocker() {
     blockers.sort_unstable_by_key(|entity| entity.to_bits());
     world
         .entity_mut(*blockers.last().unwrap())
-        .insert(Transform2d::default());
+        .insert(Transform::default());
     spatial_schedule(&mut world).run(&mut world);
     let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
     let view = ExtractedView::from_camera(
@@ -544,7 +601,7 @@ fn equal_distance_lights_sort_by_strength_then_entity_id() {
         };
         (
             world
-                .spawn((light, Transform2d::from_translation(position)))
+                .spawn((light, Transform::from_translation(position.extend(0.0))))
                 .id(),
             position,
         )
@@ -586,9 +643,9 @@ fn polygon_capture_preserves_a_concave_outline_under_affine_transform() {
     let blocker = world
         .spawn((
             polygon,
-            Transform2d::from_xy(2.0, 3.0)
-                .with_scale(Vec2::new(-2.0, 0.5))
-                .with_rotation(std::f32::consts::FRAC_PI_4),
+            Transform::from_xy(2.0, 3.0)
+                .with_scale(Vec2::new(-2.0, 0.5).extend(1.0))
+                .with_rotation_z(std::f32::consts::FRAC_PI_4),
         ))
         .id();
     world.spawn(PointLight2d::default());
@@ -597,7 +654,7 @@ fn polygon_capture_preserves_a_concave_outline_under_affine_transform() {
     let [blocker_shape] = snapshot.occluders() else {
         panic!("expected the polygon")
     };
-    let affine = world.get::<GlobalTransform2d>(blocker).unwrap().affine();
+    let affine = crate::projected_affine(world.get::<GlobalTransform>(blocker).unwrap()).unwrap();
     let transformed = points.map(|point| affine.transform_point2(point));
     assert_eq!(blocker_shape.vertices().collect::<Vec<_>>(), transformed);
     for point in transformed {
@@ -694,7 +751,7 @@ fn directional_layers_world_axis_and_shadow_selection_are_independent_of_local_b
         .with_color(Color::rgb(0.25, 0.5, 0.0))
         .with_intensity(2.0);
     let entity = world
-        .spawn((sun, Transform2d::from_rotation(std::f32::consts::FRAC_PI_2)))
+        .spawn((sun, Transform::from_rotation_z(std::f32::consts::FRAC_PI_2)))
         .id();
     world.spawn((LightOccluder2d::rect(Vec2::ONE), layers));
     world.spawn(LightOccluder2d::default());
@@ -797,15 +854,15 @@ fn directional_sweep_excludes_unrelated_overscan_before_local_blocker_budget() {
             radius: 0.6,
             ..Default::default()
         },
-        Transform2d::from_xy(1.9, 0.0),
+        Transform::from_xy(1.9, 0.0),
     ));
     let blocker = LightOccluder2d::rect(Vec2::splat(0.04));
     for _ in 0..MAX_LIGHT_OCCLUDERS {
-        world.spawn((blocker, Transform2d::from_xy(2.6, -1.5)));
+        world.spawn((blocker, Transform::from_xy(2.6, -1.5)));
     }
     // One local-only caster, one upstream, one beyond the ray, one in the soft cone.
     for (x, y) in [(2.2, 0.0), (-2.4, 0.0), (-2.7, 0.0), (-2.4, 2.08)] {
-        world.spawn((blocker, Transform2d::from_xy(x, y)));
+        world.spawn((blocker, Transform::from_xy(x, y)));
     }
     spatial_schedule(&mut world).run(&mut world);
     let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
@@ -860,7 +917,8 @@ fn snapshots_freeze_cookie_images_and_oriented_light_metadata() {
         .spawn((
             PointLight2d::default(),
             SpotLight2d::default().with_direction(Vec2::Y),
-            Transform2d::from_rotation(std::f32::consts::FRAC_PI_2).with_scale(Vec2::new(2.0, 3.0)),
+            Transform::from_rotation_z(std::f32::consts::FRAC_PI_2)
+                .with_scale(Vec2::new(2.0, 3.0).extend(1.0)),
             LightInfluence2d {
                 order: 8,
                 light_mask: 2,
@@ -899,8 +957,15 @@ fn snapshots_freeze_cookie_images_and_oriented_light_metadata() {
     );
     assert_eq!(point.optics.height, Some(3.0));
     assert_eq!(point.cookie.as_ref(), Some(&image));
-    assert!(point.cookie_basis.abs_diff_eq(Vec2::Y, 1e-5));
-    assert!(spot.cookie_basis.abs_diff_eq(Vec2::NEG_X, 1e-5));
+    for (actual, expected) in [
+        (point.cookie_basis, [0.0, 1.0, 1.0, 0.0]),
+        (spot.cookie_basis, [-1.0, 0.0, 0.0, 1.0]),
+    ] {
+        assert!(
+            nara_core::Vec4::from_array(actual)
+                .abs_diff_eq(nara_core::Vec4::from_array(expected), 1e-5)
+        );
+    }
     assert!(snapshot.requires_forward());
 }
 
@@ -953,13 +1018,13 @@ fn exact_shadows_keep_casters_outside_the_distance_field_and_into_snapped_cells(
     let distant = world
         .spawn((
             LightOccluder2d::rect(Vec2::splat(0.1)),
-            Transform2d::from_xy(-5.0, 0.0),
+            Transform::from_xy(-5.0, 0.0),
         ))
         .id();
     let snapped = world
         .spawn((
             LightOccluder2d::rect(Vec2::splat(0.1)),
-            Transform2d::from_xy(-3.0, 3.0),
+            Transform::from_xy(-3.0, 3.0),
         ))
         .id();
     spatial_schedule(&mut world).run(&mut world);
@@ -1029,7 +1094,7 @@ fn trimmed_caster_preserves_owner_options_and_optical_properties() {
                 Vec2::new(0.0, 2.0),
             ])
             .unwrap(),
-            Transform2d::from_xy(1.0, 2.0),
+            Transform::from_xy(1.0, 2.0),
             options,
             LightTransmittance2d {
                 opacity: 0.5,
@@ -1073,18 +1138,18 @@ fn unrelated_advanced_caster_only_routes_its_own_light_to_the_bvh() {
     for x in [-2.0, 2.0] {
         world.spawn((
             PointLight2d::default().with_radius(1.0),
-            Transform2d::from_xy(x, 0.0),
+            Transform::from_xy(x, 0.0),
         ));
     }
     let ordinary = world
         .spawn((
             LightOccluder2d::rect(Vec2::splat(0.3)),
-            Transform2d::from_xy(-2.0, 0.0),
+            Transform::from_xy(-2.0, 0.0),
         ))
         .id();
     world.spawn((
         LightOccluder2d::rect(Vec2::splat(0.3)),
-        Transform2d::from_xy(2.0, 0.0),
+        Transform::from_xy(2.0, 0.0),
         LightOccluderOptions2d {
             top: Some(1.0),
             ..Default::default()
@@ -1128,7 +1193,7 @@ fn trimmed_rect_and_polygon_collapse_before_occupying_caster_slots() {
         world.spawn((
             LightOccluder2d::default(),
             shape,
-            Transform2d::from_xy(8.0, 8.0).with_rotation(std::f32::consts::FRAC_PI_4),
+            Transform::from_xy(8.0, 8.0).with_rotation_z(std::f32::consts::FRAC_PI_4),
             LightOccluderOptions2d {
                 trim_scale: f32::EPSILON * 0.001,
                 ..Default::default()

@@ -333,7 +333,7 @@ mod hydration {
     use nara_render_core::image::ImagePlugin;
     use nara_scene::{
         authoring::{SceneAssetRecord, SceneDocument, SceneEntity},
-        components::{SpriteSource, Transform2d, builtin_component_schemas},
+        components::{SpriteSource, Transform, builtin_component_schemas},
         cook::cook_scene,
     };
 
@@ -449,8 +449,8 @@ mod hydration {
         tick(&mut app);
         let sprite = app.world().get::<Sprite>(entity).unwrap();
         assert_eq!(
-            app.world().get::<Transform2d>(entity),
-            Some(&Transform2d::default())
+            app.world().get::<Transform>(entity),
+            Some(&Transform::default())
         );
         assert_eq!(sprite.size, source().size);
         assert_eq!(sprite.material.tint, Color::BLACK);

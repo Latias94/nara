@@ -229,9 +229,8 @@ pub(super) struct ExtractedTilemap {
     pub(super) first_sprite: u64,
     pub(super) material: SpriteMaterial,
     pub(super) material_extension: Option<Arc<PreparedMaterial2d>>,
-    pub(super) layer: i32,
-    pub(super) world_z: f32,
-    pub(super) sort_key: i32,
+    pub(super) order: crate::sprite::PainterOrder,
+    pub(super) sort_offset: Option<f32>,
     pub(super) chunks: Arc<TilemapChunks>,
 }
 
@@ -265,8 +264,10 @@ impl ExtractedTilemap {
         TileCellView {
             animated,
             source_order: self.first_sprite + order as u64,
-            world_sort_y: cell.world_sort_y,
-            sort_y_from_entity: cell.sort_y_from_entity,
+            world_sort_y: self
+                .sort_offset
+                .map_or(cell.world_sort_y, |_| self.order.sort_y),
+            sort_y_from_entity: self.sort_offset.or(cell.sort_y_from_entity),
             center_from_entity: cell.center_from_entity,
             instance,
         }
@@ -292,14 +293,13 @@ impl ExtractedTilemap {
             world_x_axis: view.instance.x_axis,
             world_y_axis: view.instance.y_axis,
             color: view.instance.color,
-            layer: self.layer,
-            world_z: self.world_z,
-            sort_key: self.sort_key,
+            layer: self.order.layer,
+            world_z: self.order.z,
+            sort_key: self.order.sort_key,
             world_sort_y: view.world_sort_y,
-            tracks_world_sort_y: view.sort_y_from_entity.is_some(),
             center_from_entity: Some(view.center_from_entity),
             parallax_anchor: None,
-            sort_y_from_entity: view.sort_y_from_entity,
+            sort_y_from_entity: view.sort_y_from_entity.map(|offset| (self.entity, offset)),
             pickable: false,
             trail: None,
             normal: view.instance.normal,

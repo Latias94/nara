@@ -1,7 +1,7 @@
 use nara_app::{App, CoreStage};
 use nara_core::Mat3;
 use nara_render_core::ViewMapping2d;
-use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d};
+use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform};
 
 use crate::camera::{ParallaxLayer2d, parallax::world_placement};
 
@@ -16,7 +16,7 @@ fn moving_only_parallax_offset_records_a_non_degenerate_ribbon() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             ParallaxLayer2d {
                 offset: Vec2::ZERO,
                 factor: Vec2::ZERO,
@@ -52,12 +52,12 @@ fn trail_segment_ends_keep_their_sampled_placement_in_each_view() {
     app.add_systems(CoreStage::Extract, record_trails).unwrap();
     let world = app.world_mut().unwrap();
     let parent = world
-        .spawn(Transform2d::from_xy(12.0, 8.0).with_scale(Vec2::new(-2.0, 3.0)))
+        .spawn(Transform::from_xy(12.0, 8.0).with_scale(Vec2::new(-2.0, 3.0).extend(1.0)))
         .id();
     let outer = world
         .spawn((
             ChildOf(parent),
-            Transform2d::from_xy(30.0, -20.0),
+            Transform::from_xy(30.0, -20.0),
             ParallaxLayer2d {
                 offset: Vec2::new(3.0, 1.0),
                 factor: Vec2::new(0.5, 0.25),
@@ -76,7 +76,7 @@ fn trail_segment_ends_keep_their_sampled_placement_in_each_view() {
     let entity = world
         .spawn((
             ChildOf(inner),
-            Transform2d::from_xy(4.0, 2.0),
+            Transform::from_xy(4.0, 2.0),
             Trail2d::default(),
         ))
         .id();
@@ -98,7 +98,7 @@ fn trail_segment_ends_keep_their_sampled_placement_in_each_view() {
     let world = app.world_mut().unwrap();
     world
         .entity_mut(parent)
-        .insert(Transform2d::from_xy(-12.0, 16.0));
+        .insert(Transform::from_xy(-12.0, 16.0));
     world.entity_mut(inner).remove::<ParallaxLayer2d>();
     app.update_with_delta(std::time::Duration::from_millis(16))
         .unwrap();

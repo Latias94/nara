@@ -55,8 +55,7 @@ fn cookie_color(light: DirectLight, delta: vec2f) -> vec4f {
     if light.cookie_rect.z == 0u {
         return vec4f(1.0);
     }
-    let axis = light.cookie_basis.xy;
-    let projected = vec2f(dot(delta, axis), dot(delta, vec2f(axis.y, -axis.x)));
+    let projected = vec2f(dot(delta, light.cookie_basis.xy), dot(delta, light.cookie_basis.zw));
     let uv = (projected * 0.5 + 0.5) * light.cookie_uv.xy + light.cookie_uv.zw;
     if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
         return vec4f(0.0);

@@ -18,19 +18,19 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
                     viewport_height: 100.0,
                     ..Camera2d::default()
                 },
-                Transform2d::from_xy(center.x, center.y),
+                Transform::from_xy(center.x, center.y),
             ))
             .id()
     });
-    let parent_pose = Transform2d::from_xy(9.0, -1.0)
-        .with_scale(Vec2::new(2.0, -1.0))
-        .with_rotation(std::f32::consts::FRAC_PI_2);
+    let parent_pose = Transform::from_xy(9.0, -1.0)
+        .with_scale(Vec2::new(2.0, -1.0).extend(1.0))
+        .with_rotation_z(std::f32::consts::FRAC_PI_2);
     let parent = world.spawn(parent_pose).id();
     let outer = ParallaxLayer2d {
         offset: Vec2::new(3.0, -2.0),
         factor: Vec2::new(0.5, 0.25),
     };
-    let outer_pose = Transform2d::from_xy(100.0, 200.0);
+    let outer_pose = Transform::from_xy(100.0, 200.0);
     let outer_entity = world.spawn((outer, outer_pose, ChildOf(parent))).id();
     let transparent = world.spawn(ChildOf(outer_entity)).id();
     let inner = ParallaxLayer2d {
@@ -38,7 +38,7 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
         factor: Vec2::new(-0.25, 0.5),
     };
     let inner_entity = world.spawn((inner, ChildOf(transparent))).id();
-    let local = Transform2d::from_xy(1.0, 2.0);
+    let local = Transform::from_xy(1.0, 2.0);
     let sprite = world
         .spawn((
             Sprite::from_color(Vec2::splat(2.0), Color::WHITE).with_y_sort_anchor(Vec2::Y),
@@ -53,19 +53,20 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
     let update = |app: &mut App, centers: [Vec2; 2]| {
         app.update_with_delta(Duration::ZERO).unwrap();
         let world = app.world();
-        assert_eq!(world.get::<Transform2d>(outer_entity), Some(&outer_pose));
+        assert_eq!(world.get::<Transform>(outer_entity), Some(&outer_pose));
         assert_eq!(
-            world.get::<Transform2d>(inner_entity),
-            Some(&Transform2d::IDENTITY)
+            world.get::<Transform>(inner_entity),
+            Some(&Transform::IDENTITY)
         );
-        assert_eq!(world.get::<Transform2d>(sprite), Some(&local));
-        let parent = parent_pose.affine();
-        let authored = parent.transform_point2(outer_pose.translation + local.translation);
+        assert_eq!(world.get::<Transform>(sprite), Some(&local));
+        let parent = crate::projected_affine(&GlobalTransform::from(parent_pose)).unwrap();
+        let authored = parent.transform_point2(outer_pose.xy() + local.xy());
         assert!(
             world
-                .get::<GlobalTransform2d>(sprite)
+                .get::<GlobalTransform>(sprite)
                 .unwrap()
                 .translation()
+                .truncate()
                 .abs_diff_eq(authored, 1e-5)
         );
         let views = world.resource::<ExtractedViews>().as_slice();
@@ -82,7 +83,7 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
                 let anchor = parent.transform_point2(outer.offset + inner.offset)
                     + center * outer.factor
                     + center * inner.factor;
-                let sprite_center = anchor + parent.transform_vector2(local.translation);
+                let sprite_center = anchor + parent.transform_vector2(local.xy());
                 let transform =
                     world.resource::<ViewEntityTransform2d>().0(world, sprite, view).unwrap();
                 assert!(transform.translation.abs_diff_eq(sprite_center, 1e-5));
@@ -117,10 +118,11 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
                 );
                 let chunk = tile_item.tile_chunk.as_ref().unwrap();
                 assert_eq!(chunk.view, view.id);
-                assert!(chunk.geometry[0].center.abs_diff_eq(
-                    parent.transform_point2(outer_pose.translation + Vec2::ONE),
-                    1e-5
-                ));
+                assert!(
+                    chunk.geometry[0]
+                        .center
+                        .abs_diff_eq(parent.transform_point2(outer_pose.xy() + Vec2::ONE), 1e-5)
+                );
                 Arc::clone(&chunk.geometry)
             })
             .collect::<Vec<_>>();
@@ -132,7 +134,7 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
     app.world_mut()
         .unwrap()
         .entity_mut(cameras[0])
-        .insert(Transform2d::from_xy(moved.x, moved.y));
+        .insert(Transform::from_xy(moved.x, moved.y));
     let second = update(&mut app, [moved, centers[1]]);
     assert!(Arc::ptr_eq(&first, &second));
 }

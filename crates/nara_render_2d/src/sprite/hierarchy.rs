@@ -60,3 +60,45 @@ fn hierarchy_root(
     path.reverse();
     entity.index_u32()
 }
+#[cfg(feature = "sprite-render")]
+#[derive(nara_ecs::SystemParam)]
+pub(crate) struct RenderOrderScene<'w, 's> {
+    orders: crate::inclusive_query::InclusiveQuery<
+        'w,
+        's,
+        &'static nara_scene::spatial::GlobalRenderOrder2d,
+        nara_ecs::With<nara_scene::spatial::RenderOrder2d>,
+    >,
+    parents: crate::inclusive_query::InclusiveQuery<'w, 's, &'static nara_scene::spatial::ChildOf>,
+    entities: &'w nara_ecs::bevy_ecs::entity::Entities,
+}
+
+#[cfg(feature = "sprite-render")]
+impl RenderOrderScene<'_, '_> {
+    pub(crate) fn get(&self, entity: Entity) -> nara_scene::spatial::GlobalRenderOrder2d {
+        if self.orders.0.is_empty() {
+            return Default::default();
+        }
+        let mut ancestor = Some(entity);
+        for _ in 0..self.entities.len() {
+            let Some(current) = ancestor else { break };
+            if let Ok(&order) = self.orders.0.get(current) {
+                return if current == entity {
+                    order
+                } else {
+                    nara_scene::spatial::GlobalRenderOrder2d {
+                        sub_order: order.sub_order,
+                        ..Default::default()
+                    }
+                };
+            }
+            ancestor = self
+                .parents
+                .0
+                .get(current)
+                .ok()
+                .map(nara_scene::spatial::ChildOf::parent);
+        }
+        Default::default()
+    }
+}

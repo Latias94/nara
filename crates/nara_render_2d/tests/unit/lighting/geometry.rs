@@ -1,5 +1,5 @@
 use nara_ecs::World;
-use nara_scene::spatial::{InheritedVisibility, Transform2d};
+use nara_scene::spatial::{InheritedVisibility, Transform};
 
 use crate::lighting::{
     LightOccluder2d, LightOccluderShape2d, MAX_LIGHT_OCCLUDERS, PointLight2d, capture_lighting_2d,
@@ -26,7 +26,7 @@ fn maximum_contours_fit_the_storage_and_raster_arena() {
         world.spawn((
             LightOccluder2d::default(),
             shape.clone(),
-            Transform2d::default(),
+            Transform::default(),
             InheritedVisibility::VISIBLE,
         ));
     }

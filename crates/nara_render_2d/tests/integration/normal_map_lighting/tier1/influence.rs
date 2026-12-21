@@ -8,7 +8,7 @@ use nara_render_data::{
     DirectionalLight2d, LightBlendMode2d, LightInfluence2d, LightMaskChannel2d, LightReceiver2d,
     LightSurface2d, LightZRange2d, LocalLightOptics2d,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::{ChildOf, RenderOrder2d, Transform};
 
 use super::{HdrFrame, PIXEL_CENTER, Probe, TOLERANCE, assert_pixel, finish, rectangle, scene};
 use crate::normal_map_lighting::image_asset;
@@ -20,14 +20,25 @@ fn receiver_masks_and_inclusive_final_mesh_painter_z_filter_lights() {
     app.add_plugins(Mesh2dPlugin).unwrap();
     let world = app.world_mut().unwrap();
     let geometry = nara_asset::add_asset(world, super::materials::quad(false)).unwrap();
+    let parent = world
+        .spawn(RenderOrder2d {
+            sub_order: 1.25,
+            ..Default::default()
+        })
+        .id();
     let mesh = world
         .spawn((
-            Mesh2d::new(geometry).with_z_order(0.75),
+            Mesh2d::new(geometry).with_z_order(0.25),
             LightReceiver2d {
                 light_mask: 0b0010,
                 ..Default::default()
             },
-            Transform2d::from_xyz(PIXEL_CENTER.x, PIXEL_CENTER.y, 1.25),
+            Transform::from_xyz(PIXEL_CENTER.x, PIXEL_CENTER.y, 480.0),
+            ChildOf(parent),
+            RenderOrder2d {
+                sub_order: 0.5,
+                ..Default::default()
+            },
         ))
         .id();
     let light = world
@@ -54,8 +65,8 @@ fn receiver_masks_and_inclusive_final_mesh_painter_z_filter_lights() {
         "inclusive equal bounds",
     );
 
-    for (z, expected) in [(1.249, dark), (1.251, dark), (1.25, lit)] {
-        probe.edit(|world| world.get_mut::<Transform2d>(mesh).unwrap().z = z);
+    for (z, expected) in [(0.499, dark), (0.501, dark), (0.5, lit)] {
+        probe.edit(|world| world.get_mut::<RenderOrder2d>(mesh).unwrap().sub_order = z);
         assert_pixel(
             HdrFrame::read(&mut probe).at(PIXEL_CENTER),
             expected,
@@ -77,8 +88,8 @@ fn receiver_masks_and_inclusive_final_mesh_painter_z_filter_lights() {
         world.get_mut::<LightInfluence2d>(light).unwrap().z_range =
             Some(LightZRange2d { min: 1.0, max: 2.0 });
     });
-    for (z, expected) in [(0.25, lit), (1.25, lit), (0.249, dark), (1.251, dark)] {
-        probe.edit(|world| world.get_mut::<Transform2d>(mesh).unwrap().z = z);
+    for (z, expected) in [(-0.5, lit), (0.5, lit), (-0.501, dark), (0.501, dark)] {
+        probe.edit(|world| world.get_mut::<RenderOrder2d>(mesh).unwrap().sub_order = z);
         assert_pixel(
             HdrFrame::read(&mut probe).at(PIXEL_CENTER),
             expected,
@@ -86,6 +97,30 @@ fn receiver_masks_and_inclusive_final_mesh_painter_z_filter_lights() {
             "both inclusive endpoints",
         );
     }
+    probe.edit(|world| {
+        world.despawn(mesh);
+        let sprite = rectangle(world, PIXEL_CENTER, Vec2::splat(2.0), Color::WHITE);
+        world.entity_mut(sprite).insert((
+            ChildOf(parent),
+            Transform::from_xyz(PIXEL_CENTER.x, PIXEL_CENTER.y, -480.0),
+            RenderOrder2d {
+                sub_order: 0.75,
+                ..Default::default()
+            },
+            LightReceiver2d {
+                light_mask: 0b0010,
+                ..Default::default()
+            },
+        ));
+        world.get_mut::<LightInfluence2d>(light).unwrap().z_range =
+            Some(LightZRange2d { min: 2.0, max: 2.0 });
+    });
+    assert_pixel(
+        HdrFrame::read(&mut probe).at(PIXEL_CENTER),
+        lit,
+        TOLERANCE,
+        "sprite depth inherits the parent through the same range filter",
+    );
     finish(probe);
 }
 
@@ -132,7 +167,7 @@ fn ordered_blends(tier: Option<GpuFeatureTier>) {
                 blend_mode: LightBlendMode2d::Subtract,
                 ..Default::default()
             },
-            Transform2d::from_translation(PIXEL_CENTER),
+            Transform::from_translation(PIXEL_CENTER.extend(0.0)),
         ))
         .id();
     let mix = world
@@ -234,7 +269,7 @@ fn cookies(tier: Option<GpuFeatureTier>) {
                 cookie: Some(cookie.into()),
                 ..Default::default()
             },
-            Transform2d::from_translation(PIXEL_CENTER),
+            Transform::from_translation(PIXEL_CENTER.extend(0.0)),
         ))
         .id();
     let mut probe = Probe::with_tier(app, image, tier);
@@ -309,7 +344,10 @@ fn cookies(tier: Option<GpuFeatureTier>) {
             .get_mut::<LightInfluence2d>(light)
             .unwrap()
             .mask_channel = LightMaskChannel2d::None;
-        world.get_mut::<Transform2d>(light).unwrap().translation = PIXEL_CENTER - Vec2::X * 2.0;
+        world
+            .get_mut::<Transform>(light)
+            .unwrap()
+            .set_xy(PIXEL_CENTER - Vec2::X * 2.0);
     });
     for exponent in [0.25, 1.0, 2.0, 4.0, 16.0] {
         probe.edit(|world| {

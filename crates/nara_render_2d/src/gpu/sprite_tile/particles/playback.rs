@@ -14,6 +14,14 @@ pub(super) struct Playback {
     pending: VecDeque<StepRun>,
     simulated: Simulated,
     pending_reset: bool,
+    shifts: VecDeque<OriginShift>,
+    applied_origin: u64,
+}
+
+#[derive(Clone, Copy)]
+struct OriginShift {
+    generation: u64,
+    offset: [f64; 2],
 }
 
 #[derive(Clone)]
@@ -21,6 +29,7 @@ struct StepRun {
     first_frame: u64,
     steps: u64,
     params: SimulationParams,
+    origin: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -34,11 +43,12 @@ pub(super) struct RecordedSteps {
     steps: u64,
     simulated: Simulated,
     pub(super) reset: bool,
+    origin: u64,
 }
 
 impl Simulated {
     fn needs_dispatch(self, params: &SimulationParams) -> bool {
-        !self.started
+        (!self.started && params.allows_births())
             || self.youngest_age < self.lifetime_bound
             || params.emits_continuously()
             || params.immediate_burst() != 0
@@ -58,30 +68,46 @@ impl Simulated {
             self.lifetime_bound = surviving_bound.max(params.maximum_lifetime());
             self.youngest_age = 0.0;
         }
-        self.started = true;
+        self.started |= params.allows_births();
     }
 }
 
 impl Playback {
+    pub(super) fn rebase(&mut self, generation: u64, offset: [f64; 2]) {
+        if offset != [0.0; 2] && (self.simulated.started || !self.pending.is_empty()) {
+            self.shifts.push_back(OriginShift { generation, offset });
+        }
+    }
+
     pub(super) fn restart(&mut self) {
         self.pending.clear();
         self.simulated = Simulated::default();
         self.pending_reset = true;
+        self.shifts.clear();
     }
 
     pub(super) fn enqueue(
         &mut self,
-        time: VirtualTime,
+        (time, origin): (VirtualTime, u64),
         settings: &GpuParticleEmitter2d,
-        affine: Affine2,
+        affine: Option<Affine2>,
         burst: u32,
     ) {
-        let params = SimulationParams::new(settings, affine, time.delta_seconds(), burst);
+        let mut params = SimulationParams::new(
+            settings,
+            affine.unwrap_or(Affine2::IDENTITY),
+            time.delta_seconds(),
+            burst,
+        );
+        if affine.is_none() {
+            params.suspend_births();
+        }
         if self.pending.is_empty() && !self.simulated.needs_dispatch(&params) {
             return;
         }
         if let Some(run) = self.pending.back_mut()
             && burst == 0
+            && run.origin == origin
             && run.first_frame.checked_add(run.steps) == Some(time.frame)
             && bytemuck::bytes_of(&run.params) == bytemuck::bytes_of(&params)
         {
@@ -91,6 +117,7 @@ impl Playback {
                 first_frame: time.frame,
                 steps: 1,
                 params,
+                origin,
             });
         }
         self.bound_pending_steps();
@@ -111,7 +138,7 @@ impl Playback {
             let remainder = StepRun {
                 first_frame: first.first_frame + 1,
                 steps: first.steps - 1,
-                params: first.params,
+                ..first.clone()
             };
             first.steps = 1;
             self.pending.insert(1, remainder);
@@ -149,36 +176,55 @@ impl Playback {
         }
     }
 
-    /// A paused emitter can still record its pending reset with no simulation steps.
+    /// Paused emitters can submit a pending reset or origin shift without advancing time.
     pub(super) fn plan(
         &self,
         through_frame: Option<u64>,
+        origin: u64,
         uniforms: &mut Vec<SimulationParams>,
     ) -> Option<RecordedSteps> {
+        if origin < self.applied_origin {
+            return None;
+        }
+        let shift = shift_between(&self.shifts, self.applied_origin, origin);
+        if self.simulated.started && shift != [0.0; 2] {
+            uniforms.push(SimulationParams::origin_shift(shift));
+        }
         let mut simulated = self.simulated;
         let mut steps = 0;
         'runs: for run in &self.pending {
+            if run.origin > origin {
+                break;
+            }
             let Some(frame_distance) =
                 through_frame.and_then(|frame| frame.checked_sub(run.first_frame))
             else {
                 break;
             };
             let mut remaining = run.steps.min(frame_distance.saturating_add(1));
-            while remaining != 0 && simulated.needs_dispatch(&run.params) {
+            let mut params = run.params;
+            if run.origin < origin {
+                params.rebase_origin(shift_between(&self.shifts, run.origin, origin));
+            }
+            while remaining != 0 && simulated.needs_dispatch(&params) {
                 if uniforms.len() == MAX_STEPS_PER_SUBMISSION {
                     break 'runs;
                 }
-                uniforms.push(run.params);
-                simulated.dispatch(&run.params);
+                uniforms.push(params);
+                simulated.dispatch(&params);
                 remaining -= 1;
                 steps += 1;
             }
             steps += remaining;
         }
-        (steps != 0 || self.pending_reset).then_some(RecordedSteps {
+        (steps != 0
+            || self.pending_reset
+            || self.shifts.front().is_some_and(|s| s.generation <= origin))
+        .then_some(RecordedSteps {
             steps,
             simulated,
             reset: self.pending_reset,
+            origin,
         })
     }
 
@@ -198,7 +244,32 @@ impl Playback {
             steps -= run.steps;
             self.pending.pop_front();
         }
+        for run in &mut self.pending {
+            if run.origin < recorded.origin {
+                run.params
+                    .rebase_origin(shift_between(&self.shifts, run.origin, recorded.origin));
+                run.origin = recorded.origin;
+            }
+        }
+        while self
+            .shifts
+            .front()
+            .is_some_and(|s| s.generation <= recorded.origin)
+        {
+            self.shifts.pop_front();
+        }
+        self.applied_origin = recorded.origin;
     }
+}
+
+fn shift_between(shifts: &VecDeque<OriginShift>, after: u64, through: u64) -> [f64; 2] {
+    shifts
+        .iter()
+        .take_while(|shift| shift.generation <= through)
+        .filter(|shift| shift.generation > after)
+        .fold([0.0; 2], |sum, shift| {
+            [sum[0] + shift.offset[0], sum[1] + shift.offset[1]]
+        })
 }
 
 #[cfg(test)]

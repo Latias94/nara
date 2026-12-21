@@ -11,7 +11,7 @@ use nara_render_core::{
 #[cfg(feature = "shader-reflect")]
 use nara_render_data::RenderLayers;
 #[cfg(feature = "shader-reflect")]
-use nara_scene::spatial::{SpatialPlugin, Transform2d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 #[cfg(feature = "shader-reflect")]
 use nara_window::{PrimaryWindowId, Window, WindowId, WindowResolution};
 
@@ -247,7 +247,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
                 .with_target(RenderTarget::Image(image.image()))
                 .with_viewport_height(4.0)
                 .with_clear_color(Color::BLACK),
-            Transform2d::default(),
+            Transform::default(),
             layers,
         ));
     }
@@ -306,7 +306,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
         world
             .spawn((
                 Sprite::from_image(base, Vec2::splat(4.0)),
-                Transform2d::from_xy(x, 0.0),
+                Transform::from_xy(x, 0.0),
                 binding(&previous, rgba),
             ))
             .id()
@@ -505,7 +505,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     world.insert_resource(states);
     world.spawn((
         Sprite::from_image(oversized, Vec2::splat(4.0)).with_layer(1),
-        Transform2d::from_xy(2.0, 0.0),
+        Transform::from_xy(2.0, 0.0),
         binding(&recovered, Vec4::ONE),
     ));
     assert_eq!(render(&mut harness, &mut app, 7, &[1, 1, 1]), [GREEN, BLUE]);

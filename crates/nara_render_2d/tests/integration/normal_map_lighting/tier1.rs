@@ -12,7 +12,7 @@ use nara_render_core::{
     ViewPipelineId,
     gpu::{DEFAULT_GPU_TIMEOUT, FrameReadback, WgpuImageOutput},
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use super::{HEIGHT, PIXELS_PER_UNIT, Probe, VIEW_HEIGHT, WIDTH, fixture_for};
 
@@ -45,7 +45,7 @@ fn rectangle(world: &mut World, position: Vec2, size: Vec2, color: Color) -> Ent
     world
         .spawn((
             Sprite::from_color(size, color).with_alpha_mode(AlphaMode::Opaque),
-            Transform2d::from_translation(position),
+            Transform::from_translation(position.extend(0.0)),
         ))
         .id()
 }

@@ -28,7 +28,7 @@ fn nested_parallax_picks_follow_each_view_and_the_latest_scene() {
                 viewport_height: 100.0,
                 ..Default::default()
             },
-            Transform2d::from_xy(center, 0.0),
+            Transform::from_xy(center, 0.0),
         ));
     }
     let outer = world
@@ -37,7 +37,7 @@ fn nested_parallax_picks_follow_each_view_and_the_latest_scene() {
                 offset: Vec2::X * 3.0,
                 factor: Vec2::splat(0.5),
             },
-            Transform2d::from_xy(100.0, 200.0),
+            Transform::from_xy(100.0, 200.0),
         ))
         .id();
     let inner = world
@@ -52,7 +52,7 @@ fn nested_parallax_picks_follow_each_view_and_the_latest_scene() {
     let sprite = world
         .spawn((
             Sprite::from_color(Vec2::splat(2.0), Color::WHITE),
-            Transform2d::from_xy(1.0, 0.0),
+            Transform::from_xy(1.0, 0.0),
             ChildOf(inner),
             Pickable2d,
         ))
@@ -115,13 +115,10 @@ fn bare_draw_components_spawn_with_a_complete_spatial_bundle() {
     let trail = world.spawn(Trail2d::default()).id();
     let spot = world.spawn(SpotLight2d::default()).id();
     for entity in [camera, sprite, tilemap, trail, spot] {
+        assert_eq!(world.get::<Transform>(entity), Some(&Transform::IDENTITY));
         assert_eq!(
-            world.get::<Transform2d>(entity),
-            Some(&Transform2d::IDENTITY)
-        );
-        assert_eq!(
-            world.get::<GlobalTransform2d>(entity),
-            Some(&GlobalTransform2d::IDENTITY)
+            world.get::<GlobalTransform>(entity),
+            Some(&GlobalTransform::IDENTITY)
         );
     }
 }
@@ -167,12 +164,8 @@ fn views_isolate_sprites_tiles_particles_trails_and_lights_by_render_layer() {
             .set_texture(Some(image));
     }
     let trail = world.spawn((Trail2d::default(), layer)).id();
-    world.spawn((PointLight2d::default(), Transform2d::from_xy(0.0, 1.0)));
-    world.spawn((
-        PointLight2d::default(),
-        Transform2d::from_xy(1.0, 0.0),
-        layer,
-    ));
+    world.spawn((PointLight2d::default(), Transform::from_xy(0.0, 1.0)));
+    world.spawn((PointLight2d::default(), Transform::from_xy(1.0, 0.0), layer));
     world.spawn((SpotLight2d::default(), layer));
 
     app.add_systems(
@@ -189,7 +182,10 @@ fn views_isolate_sprites_tiles_particles_trails_and_lights_by_render_layer() {
     runtime
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                world.get_mut::<Transform2d>(trail).unwrap().translation = Vec2::X * 5.0;
+                world
+                    .get_mut::<Transform>(trail)
+                    .unwrap()
+                    .set_xy(Vec2::X * 5.0);
                 *world.get_mut::<RenderLayers>(camera1).unwrap() = layer;
             })
         })
@@ -279,7 +275,7 @@ fn reattaching_a_trail_before_extract_starts_a_new_path_at_the_teleport_destinat
                     if reattach {
                         item.remove::<Trail2d>();
                     }
-                    item.get_mut::<Transform2d>().unwrap().translation = position;
+                    item.get_mut::<Transform>().unwrap().set_xy(position);
                     if reattach {
                         item.insert(trail.clone());
                     }
@@ -323,9 +319,7 @@ fn picking_uses_anchored_transformed_quads_layers_and_painter_order() {
     let camera1 = world.spawn((camera.with_order(1), layer1)).id();
     let quad = Sprite::from_color(Vec2::splat(4.0), Color::WHITE);
     let default = world.spawn((quad.clone(), Pickable2d)).id();
-    let hidden_parent = world
-        .spawn((Transform2d::IDENTITY, Visibility::Hidden))
-        .id();
+    let hidden_parent = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();
     world.spawn((
         quad.clone().with_layer(99),
         Pickable2d,
@@ -340,21 +334,31 @@ fn picking_uses_anchored_transformed_quads_layers_and_painter_order() {
     anchored.anchor = SpriteAnchor {
         normalized: Vec2::new(0.5, -0.5),
     };
-    let transform = Transform2d::from_xy(1.0, 1.0)
-        .with_rotation(FRAC_PI_2)
-        .with_z(-2.5);
-    let top = world.spawn((anchored, transform, Pickable2d, layer1)).id();
+    let transform = Transform::from_xy(1.0, 1.0).with_rotation_z(FRAC_PI_2);
+    let top = world
+        .spawn((
+            anchored,
+            transform,
+            Pickable2d,
+            layer1,
+            nara_scene::spatial::RenderOrder2d {
+                sub_order: -2.5,
+                ..Default::default()
+            },
+        ))
+        .id();
     world.spawn((
         quad.with_layer(999),
         Pickable2d,
         layer1,
-        Transform2d::from_scale(Vec2::ZERO),
+        Transform::from_scale(nara_core::Vec3::Z),
     ));
 
     let mut runtime = start_runtime(app);
     runtime.drive(Duration::ZERO).unwrap();
     let world = runtime.world();
-    let point = transform.transform_point(Vec2::new(-1.0, 1.0));
+    let point =
+        super::projected(GlobalTransform::from(transform)).transform_point2(Vec2::new(-1.0, 1.0));
     assert_eq!(pick_2d(world, point, RenderLayers::DEFAULT), Some(default));
     assert_eq!(pick_2d(world, point, layer1), Some(top));
     assert_eq!(pick_2d(world, Vec2::new(1.0, 1.6), layer1), Some(broad));

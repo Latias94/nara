@@ -39,6 +39,69 @@ struct DrawIndirectArgs {
 @group(0) @binding(3) var<storage, read_write> args: DrawIndirectArgs;
 @group(0) @binding(4) var<storage, read_write> dead_ranks: array<u32>;
 
+const ORIGIN_DIGIT_BITS: u32 = 24u;
+const ORIGIN_DIGIT_MASK: i32 = 0xffffff;
+
+fn add_origin_term(digits: ptr<function, array<i32, 12>>, bits: u32) {
+    let exponent = (bits >> 23u) & 255u;
+    let mantissa = (bits & 0x7fffffu) | select(0u, 0x800000u, exponent != 0u);
+    let shift = max(exponent, 1u) - 1u;
+    let index = shift / ORIGIN_DIGIT_BITS;
+    let offset = shift % ORIGIN_DIGIT_BITS;
+    let direction = select(1, -1, (bits >> 31u) != 0u);
+    (*digits)[index] += direction * i32((mantissa << offset) & u32(ORIGIN_DIGIT_MASK));
+    (*digits)[index + 1u] += direction * i32(mantissa >> (ORIGIN_DIGIT_BITS - offset));
+}
+
+fn shift_origin_axis(origin: f32, high: f32, low: f32) -> f32 {
+    let bits = bitcast<vec3u>(vec3f(origin, high, low));
+    if (bits.z & 0x7fffffffu) == 0u { return origin + high; }
+    if any((bits & vec3u(0x7f800000u)) == vec3u(0x7f800000u)) {
+        return origin + high + low;
+    }
+
+    // Sum signed significands in units of 2^-149 to keep halfway cases exact on the GPU.
+    var digits: array<i32, 12>;
+    add_origin_term(&digits, bits.x);
+    add_origin_term(&digits, bits.y);
+    add_origin_term(&digits, bits.z);
+    var carry = 0;
+    for (var index = 0u; index < 12u; index += 1u) {
+        let value = digits[index] + carry;
+        digits[index] = value & ORIGIN_DIGIT_MASK;
+        carry = value >> ORIGIN_DIGIT_BITS;
+    }
+    let sign_bit = select(0u, 0x80000000u, carry < 0);
+    if sign_bit != 0u {
+        carry = 1;
+        for (var index = 0u; index < 12u; index += 1u) {
+            let value = ORIGIN_DIGIT_MASK - digits[index] + carry;
+            digits[index] = value & ORIGIN_DIGIT_MASK;
+            carry = value >> ORIGIN_DIGIT_BITS;
+        }
+    }
+
+    var leading = 11u;
+    while leading > 0u && digits[leading] == 0 { leading -= 1u; }
+    if digits[leading] == 0 { return 0.0; }
+    let leading_bit = leading * ORIGIN_DIGIT_BITS + firstLeadingBit(u32(digits[leading]));
+    let shift = max(leading_bit, 23u) - 23u;
+    let index = shift / ORIGIN_DIGIT_BITS;
+    let offset = shift % ORIGIN_DIGIT_BITS;
+    var mantissa = (u32(digits[index]) >> offset) | (u32(digits[index + 1u]) << (ORIGIN_DIGIT_BITS - offset));
+    mantissa &= u32(ORIGIN_DIGIT_MASK);
+    if shift > 0u {
+        let guard_index = (shift - 1u) / ORIGIN_DIGIT_BITS;
+        let guard_mask = 1u << ((shift - 1u) % ORIGIN_DIGIT_BITS);
+        let guard_digit = u32(digits[guard_index]);
+        var round_up = (guard_digit & (guard_mask - 1u)) != 0u || (mantissa & 1u) != 0u;
+        for (var lower = 0u; lower < guard_index && !round_up; lower += 1u) {
+            round_up = digits[lower] != 0;
+        }
+        mantissa += u32((guard_digit & guard_mask) != 0u && round_up);
+    }
+    return bitcast<f32>(sign_bit | min((shift << 23u) + mantissa, 0x7f800000u));
+}
 
 @compute @workgroup_size(PARTICLE_GROUP_SIZE)
 fn cs_advance(
@@ -46,6 +109,16 @@ fn cs_advance(
     @builtin(workgroup_id) group: vec3u,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    if sim.modes.w == 1u {
+        if id.x < arrayLength(&particles) && particles[id.x].age < particles[id.x].lifetime {
+            let origin = particles[id.x].birth_origin;
+            particles[id.x].birth_origin = vec2f(
+                shift_origin_axis(origin.x, sim.origin_shape.x, sim.emission.y),
+                shift_origin_axis(origin.y, sim.origin_shape.y, sim.emission.z),
+            );
+        }
+        return;
+    }
     let dt = sim.gravity_drag_dt.w;
     var dead = 0u;
     if id.x < sim.counts.x {
@@ -73,6 +146,7 @@ fn cs_advance(
 
 @compute @workgroup_size(1)
 fn cs_plan() {
+    if sim.modes.w == 1u { return; }
     var free = 0u;
     for (var group = 0u; group < sim.counts.y; group += 1u) {
         let index = sim.counts.x + group;
@@ -80,13 +154,16 @@ fn cs_plan() {
         dead_ranks[index] = free;
         free += count;
     }
-    var wanted = sim.modes.z + select(0u, sim.counts.w, args.started == 0u);
-    if sim.modes.y == 0u {
-        let emissions = sim.emission.x * sim.gravity_drag_dt.w + args.remainder;
-        args.remainder = fract(emissions);
-        wanted += u32(min(emissions, f32(sim.counts.x)));
+    var wanted = 0u;
+    if sim.modes.w == 0u {
+        wanted = sim.modes.z + select(0u, sim.counts.w, args.started == 0u);
+        if sim.modes.y == 0u {
+            let emissions = sim.emission.x * sim.gravity_drag_dt.w + args.remainder;
+            args.remainder = fract(emissions);
+            wanted += u32(min(emissions, f32(sim.counts.x)));
+        }
+        args.started = 1u;
     }
-    args.started = 1u;
     args.births = min(wanted, free);
     args.next_birth += args.births;
     args.vertex_count = 6u;
@@ -122,7 +199,7 @@ fn spawn(birth: u32) -> Particle {
 
 @compute @workgroup_size(PARTICLE_GROUP_SIZE)
 fn cs_compact(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u) {
-    if id.x >= sim.counts.x { return; }
+    if sim.modes.w == 1u || id.x >= sim.counts.x { return; }
     let dead_before = dead_ranks[sim.counts.x + group.x] + dead_ranks[id.x];
     if particles[id.x].age >= particles[id.x].lifetime {
         if dead_before >= args.births { return; }

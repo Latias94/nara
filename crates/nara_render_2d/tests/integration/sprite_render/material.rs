@@ -71,7 +71,7 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
     world.insert_resource(images);
     world.insert_resource(states);
     let cameras = [spawn_camera(world), spawn_camera(world)];
-    let offscreen = Transform2d::from_translation(Vec2::splat(10_000.0));
+    let offscreen = Transform::from_translation(Vec2::splat(10_000.0).extend(0.0));
     world.spawn((
         Sprite::from_color(Vec2::ONE, Color::WHITE),
         offscreen,
@@ -100,7 +100,7 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
     let visible = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE),
-            Transform2d::default(),
+            Transform::default(),
             binding.clone(),
         ))
         .id();
@@ -321,7 +321,7 @@ fn spawn_camera(world: &mut World) -> Entity {
                 viewport_height: 100.0,
                 ..Camera2d::default()
             },
-            Transform2d::default(),
+            Transform::default(),
         ))
         .id()
 }

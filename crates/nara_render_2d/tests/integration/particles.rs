@@ -12,7 +12,7 @@ use nara_render_2d::particles::{
     ParticleEmitterError, ParticleEmitterState2d, ParticlePlugin, ParticleRenderInstance,
 };
 use nara_render_2d::sprite::TextureRegion;
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
+use nara_scene::spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform};
 
 fn particle_app() -> App {
     let mut app = App::new();
@@ -31,8 +31,64 @@ fn instances(app: &App, entity: Entity) -> impl ExactSizeIterator<Item = Particl
     let world = app.world();
     let emitter = world.get::<ParticleEmitter2d>(entity).unwrap();
     let state = world.get::<ParticleEmitterState2d>(entity).unwrap();
-    let global = world.get::<GlobalTransform2d>(entity).unwrap();
+    let global = world.get::<GlobalTransform>(entity).unwrap();
     state.render_instances(emitter, global)
+}
+
+#[test]
+fn origin_shift_rebases_paused_and_disabled_particles_and_their_birth_anchors() {
+    use nara_ecs::bevy_ecs::entity_disabling::Disabled;
+    use nara_scene::spatial::{FloatingOrigin3d, OriginExempt, WorldOriginOffset3d};
+
+    let mut app = particle_app();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(Transform::from_xy(2048.0, 0.0)).id();
+    let relay = world.spawn((OriginExempt,)).id();
+    let spawn = |world: &mut nara_ecs::World, parent| {
+        world
+            .spawn((
+                ParticleEmitter2d::new(ParticleEmitterConfig {
+                    burst: 1,
+                    ..Default::default()
+                })
+                .unwrap(),
+                Transform::from_xy(1.0, 0.0),
+                ParallaxLayer2d {
+                    offset: Vec2::new(3.0, 0.0),
+                    ..Default::default()
+                },
+                ChildOf(parent),
+            ))
+            .id()
+    };
+    let movable = spawn(world, root);
+    let exempt = spawn(world, relay);
+    let tick = Duration::from_millis(10);
+    app.step_fixed(tick).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<ParticleEmitterState2d>(movable)
+        .unwrap()
+        .pause();
+    world.entity_mut(movable).insert(Disabled);
+    world.spawn((FloatingOrigin3d, Transform::from_xy(2048.0, 0.0)));
+    app.step_fixed(tick).unwrap();
+    assert_eq!(app.world().resource::<WorldOriginOffset3d>().generation, 1);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(movable)
+        .remove::<Disabled>();
+    for entity in [movable, exempt] {
+        let particle = instances(&app, entity).next().unwrap();
+        assert_eq!(particle.world_center, Vec2::X);
+        assert_eq!(
+            particle
+                .parallax_anchor()
+                .unwrap()
+                .place(particle.world_center, Vec2::ZERO),
+            Vec2::X * 3.0
+        );
+    }
 }
 
 #[test]
@@ -72,7 +128,7 @@ fn replacing_a_removed_emitter_restarts_its_burst_rng_and_playback() {
     let mut state = world.get_mut::<ParticleEmitterState2d>(entity).unwrap();
     state.pause();
     state.burst(13);
-    let location = Transform2d::from_xy(100.0, -30.0);
+    let location = Transform::from_xy(100.0, -30.0);
     world
         .entity_mut(entity)
         .remove::<ParticleEmitter2d>()
@@ -466,16 +522,14 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
     };
     let world = app.world_mut().unwrap();
     let parent = world
-        .spawn(Transform2d {
-            translation: Vec2::new(10.0, 20.0),
-            scale: Vec2::new(2.0, 3.0),
-            z: 4.0,
+        .spawn(Transform {
+            translation: Vec2::new(10.0, 20.0).extend(0.0),
+            scale: Vec2::new(2.0, 3.0).extend(1.0),
             ..Default::default()
         })
         .id();
-    let child_transform = Transform2d {
-        translation: Vec2::new(1.0, 2.0),
-        z: 3.0,
+    let child_transform = Transform {
+        translation: Vec2::new(1.0, 2.0).extend(0.0),
         ..Default::default()
     };
     let detached_space = world
@@ -504,13 +558,12 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
     }
     app.add_systems(
         CoreStage::FixedUpdate,
-        (move |time: Res<FixedTime>, mut transforms: Query<&mut Transform2d>| {
+        (move |time: Res<FixedTime>, mut transforms: Query<&mut Transform>| {
             if time.tick() == 2 {
-                *transforms.get_mut(parent).unwrap() = Transform2d {
-                    translation: Vec2::new(80.0, 40.0),
-                    rotation: FRAC_PI_2,
-                    scale: Vec2::new(4.0, 2.0),
-                    z: -3.0,
+                *transforms.get_mut(parent).unwrap() = Transform {
+                    translation: Vec2::new(80.0, 40.0).extend(0.0),
+                    rotation: nara_core::Quat::from_rotation_z(FRAC_PI_2),
+                    scale: Vec2::new(4.0, 2.0).extend(1.0),
                 };
             }
         })
@@ -523,7 +576,6 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
     for entity in [detached_space, local_space] {
         let born = instances(&app, entity).next().unwrap();
         assert_eq!(born.world_center, Vec2::new(12.0, 26.0));
-        assert_eq!(born.world_z, 7.0);
         app.world_mut()
             .unwrap()
             .get_mut::<ParticleEmitterState2d>(entity)
@@ -539,7 +591,6 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
     assert_eq!(world[0].world_center, Vec2::new(14.0, 25.5));
     assert_eq!(world[0].world_x_axis, Vec2::new(3.0, 0.0));
     assert_eq!(world[0].world_y_axis, Vec2::new(0.0, 4.5));
-    assert_eq!(world[0].world_z, 7.0);
     let anchor = world[0].parallax_anchor().unwrap();
     assert_eq!(
         anchor.place(world[0].world_center, Vec2::splat(20.0)),
@@ -557,7 +608,6 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
             .world_y_axis
             .abs_diff_eq(Vec2::new(-3.0, 0.0), 1e-5)
     );
-    assert_eq!(local[0].world_z, 0.0);
 
     for particle in [world[0], local[0]] {
         assert_eq!(particle.color, Color::rgba(0.5, 1.0, 0.75, 0.5));
@@ -574,7 +624,6 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
                 .world_center
                 .abs_diff_eq(Vec2::new(76.0, 44.0), 1e-5)
         );
-        assert_eq!(particle.world_z, 0.0);
     }
 }
 
@@ -583,7 +632,8 @@ fn world_particle_birth_anchors_keep_nested_camera_response_after_the_parent_mov
     for clock in [ParticleClock2d::Fixed, ParticleClock2d::Virtual] {
         let mut app = particle_app();
         let world = app.world_mut().unwrap();
-        let parent_pose = Transform2d::from_xy(10.0, 20.0).with_scale(Vec2::new(2.0, -3.0));
+        let parent_pose =
+            Transform::from_xy(10.0, 20.0).with_scale(Vec2::new(2.0, -3.0).extend(1.0));
         let parent = world.spawn(parent_pose).id();
         let outer_layer = ParallaxLayer2d {
             offset: Vec2::new(3.0, -2.0),
@@ -593,7 +643,7 @@ fn world_particle_birth_anchors_keep_nested_camera_response_after_the_parent_mov
             .spawn((
                 ChildOf(parent),
                 outer_layer,
-                Transform2d::from_xy(100.0, 200.0),
+                Transform::from_xy(100.0, 200.0),
             ))
             .id();
         let pass_through = world.spawn(ChildOf(outer)).id();
@@ -602,7 +652,7 @@ fn world_particle_birth_anchors_keep_nested_camera_response_after_the_parent_mov
             factor: Vec2::new(-0.25, 0.5),
         };
         let inner = world.spawn((ChildOf(pass_through), inner_layer)).id();
-        let local_pose = Transform2d::from_xy(1.0, 2.0);
+        let local_pose = Transform::from_xy(1.0, 2.0);
         let [world_emitter, local_emitter] = [false, true].map(|local_space| {
             world
                 .spawn((
@@ -630,8 +680,8 @@ fn world_particle_birth_anchors_keep_nested_camera_response_after_the_parent_mov
         let born = instances(&app, world_emitter).next().unwrap();
         let local_born = instances(&app, local_emitter).next().unwrap();
 
-        let moved_pose = Transform2d {
-            translation: Vec2::new(50.0, -10.0),
+        let moved_pose = Transform {
+            translation: Vec2::new(50.0, -10.0).extend(0.0),
             ..parent_pose
         };
         let world = app.world_mut().unwrap();
@@ -653,12 +703,10 @@ fn world_particle_birth_anchors_keep_nested_camera_response_after_the_parent_mov
         assert_eq!(local.world_center, new.world_center);
         assert_ne!(local.world_center, local_born.world_center);
 
-        let birth_origin = parent_pose
-            .affine()
-            .transform_point2(outer_layer.offset + inner_layer.offset + local_pose.translation);
-        let moved_origin = moved_pose
-            .affine()
-            .transform_point2(outer_layer.offset + local_pose.translation);
+        let birth_origin = projected(parent_pose)
+            .transform_point2(outer_layer.offset + inner_layer.offset + local_pose.xy());
+        let moved_origin =
+            projected(moved_pose).transform_point2(outer_layer.offset + local_pose.xy());
         for center in [Vec2::new(12.0, -8.0), Vec2::new(-4.0, 8.0)] {
             assert_eq!(
                 old.parallax_anchor()
@@ -680,7 +728,7 @@ fn world_particle_birth_anchors_keep_nested_camera_response_after_the_parent_mov
 fn despawning_the_hierarchy_removes_the_live_pool() {
     let mut app = particle_app();
     let world = app.world_mut().unwrap();
-    let parent = world.spawn(Transform2d::IDENTITY).id();
+    let parent = world.spawn(Transform::IDENTITY).id();
     let child = world
         .spawn((
             ChildOf(parent),
@@ -867,9 +915,9 @@ fn emission_shapes_use_local_coordinates_and_seeded_uniform_samples() {
             half_extents: Vec2::new(3.0, 1.0),
         },
     ];
-    let transform = Transform2d::from_xy(7.0, -11.0)
-        .with_scale(Vec2::new(-2.0, 0.5))
-        .with_rotation(FRAC_PI_2);
+    let transform = Transform::from_xy(7.0, -11.0)
+        .with_scale(Vec2::new(-2.0, 0.5).extend(1.0))
+        .with_rotation_z(FRAC_PI_2);
     let entities = shapes.map(|shape| {
         let entity = spawn_emitter(
             &mut app,
@@ -890,8 +938,7 @@ fn emission_shapes_use_local_coordinates_and_seeded_uniform_samples() {
     let positions = entities.map(|entity| {
         instances(&app, entity)
             .map(|particle| {
-                transform
-                    .affine()
+                projected(transform)
                     .inverse()
                     .transform_point2(particle.world_center)
             })
@@ -997,4 +1044,9 @@ fn virtual_emitters_advance_between_fixed_ticks_and_respect_clock_pause() {
         instances(&app, virtual_emitter).next(),
         Some(virtual_particle)
     );
+}
+
+fn projected(pose: Transform) -> nara_core::Affine2 {
+    let (origin, x_axis, y_axis, _) = GlobalTransform::from(pose).affine_2d_axes();
+    nara_core::Affine2::from_cols(x_axis, y_axis, origin)
 }

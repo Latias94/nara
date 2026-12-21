@@ -17,15 +17,21 @@ use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget, ViewMapping2d,
     gpu::{ComputeShader, GpuContext, RenderPassContext, WgpuRenderError},
     image::PreparedImageResource,
-    runtime_integration::RenderExtractSet,
 };
 pub use nara_render_data::GpuParticlePlayback;
 use nara_render_data::{
     GpuParticleDimension, GpuParticleEmitter2d, GpuParticlePlaybackMode, RenderLayers,
 };
-use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
+use nara_scene::spatial::{
+    GlobalTransform, InheritedVisibility, OriginRebaseHandlerSet, WorldOriginOffset3d,
+    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+};
 
-use crate::{material::SamplerDescriptor, sprite_render::subtrees::SubtreeAssets};
+use crate::{
+    material::SamplerDescriptor,
+    sprite::{PainterOrder, RenderOrderScene, projected_sort_offset},
+    sprite_render::subtrees::SubtreeAssets,
+};
 
 use super::{
     Draw, DrawGeometry, DrawPipelineKey, DrawSource, NativeScene, Projection, ViewLighting,
@@ -41,9 +47,43 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.world_mut()?.init_non_send::<ParticleExtraction>();
     app.add_systems(
         CoreStage::Extract,
-        prepare_emitters.after(RenderExtractSet::Views),
+        prepare_emitters.after(crate::sprite_render::request_textures),
+    )?;
+    app.add_systems(
+        WorldOriginRebase,
+        rebase_emitters
+            .in_set(OriginRebaseHandlerSet::Particles2d)
+            .after(crate::trail::rebase_trails),
     )?;
     Ok(())
+}
+
+fn rebase_emitters(
+    mut extraction: NonSendMut<ParticleExtraction>,
+    event: Res<WorldOriginRebaseEvent>,
+    poses: Res<WorldOriginRebasePoses3d>,
+) {
+    let rebase = |entity, playback: &mut Playback| {
+        let shift = crate::particles::rebase_displacement(&poses, entity, event.delta);
+        playback.rebase(event.generation, shift);
+    };
+    for (&entity, slot) in &mut extraction.startup {
+        if !slot.local_space {
+            rebase(entity, &mut slot.value);
+        }
+    }
+    for owner in extraction
+        .devices
+        .get_mut()
+        .iter()
+        .filter_map(OwnerRef::upgrade)
+    {
+        for (&entity, slot) in &mut owner.borrow_mut().residents {
+            if !slot.local_space {
+                rebase(entity, &mut slot.value.playback.borrow_mut());
+            }
+        }
+    }
 }
 
 type DeviceOwner = Rc<RefCell<DeviceParticles>>;
@@ -147,8 +187,10 @@ pub(super) struct ExtractedEmitter {
     pub(super) entity: Entity,
     pub(super) settings: GpuParticleEmitter2d,
     playing: bool,
+    origin: u64,
     pub(super) affine: Affine2,
-    pub(super) z: f32,
+    pub(super) order: PainterOrder,
+    pub(super) sort_offset: Option<f32>,
     pub(super) layers: RenderLayers,
     /// None while hidden, clipped by an invalid region, or waiting for a texture.
     pub(super) image: Option<Option<PreparedImageResource>>,
@@ -163,7 +205,7 @@ type Emitters<'w, 's> = Query<
         Entity,
         &'static GpuParticleEmitter2d,
         &'static mut GpuParticlePlayback,
-        &'static GlobalTransform2d,
+        &'static GlobalTransform,
         Option<&'static RenderLayers>,
         Option<&'static InheritedVisibility>,
     ),
@@ -171,15 +213,17 @@ type Emitters<'w, 's> = Query<
 
 fn prepare_emitters(
     mut extraction: NonSendMut<ParticleExtraction>,
-    time: Res<VirtualTime>,
+    (time, origin): (Res<VirtualTime>, Option<Res<WorldOriginOffset3d>>),
     mut emitters: Emitters,
     assets: SubtreeAssets,
+    orders: RenderOrderScene,
     mut bursts: Local<HashMap<Entity, u32>>,
     (mut removed_emitters, mut removed_playbacks): (
         RemovedComponents<GpuParticleEmitter2d>,
         RemovedComponents<GpuParticlePlayback>,
     ),
 ) {
+    let origin = origin.map_or(0, |offset| offset.generation);
     let ParticleExtraction {
         devices,
         startup,
@@ -194,7 +238,10 @@ fn prepare_emitters(
     bursts.clear();
     if step.is_some() {
         for (entity, settings, mut state, global, ..) in &mut emitters {
-            if state.is_playing() && settings.capacity() != 0 && global.affine().is_finite() {
+            if state.is_playing()
+                && settings.capacity() != 0
+                && crate::projected_affine(global).is_some()
+            {
                 let count = state.take_burst(GpuParticleDimension::TwoD);
                 if count != 0 {
                     bursts.insert(entity, count);
@@ -214,26 +261,30 @@ fn prepare_emitters(
     startup.retain(|_, slot| slot.generation.strong_count() != 0);
     if devices.is_empty() {
         for (entity, settings, state, global, ..) in emitters.iter() {
-            let affine = global.affine();
             if settings.capacity() == 0 || state.mode() == GpuParticlePlaybackMode::Stopped {
                 startup.remove(&entity);
-            } else if let Some(time) = step.filter(|_| state.is_playing() && affine.is_finite()) {
+            } else if let Some(time) = step.filter(|_| state.is_playing()) {
                 EmitterSlot::get_or_insert(startup, entity, settings, state, |playback| {
                     *playback = Playback::default();
                 })
                 .enqueue(
-                    time,
+                    (time, origin),
                     settings,
-                    affine,
+                    crate::projected_affine(global),
                     bursts.get(&entity).copied().unwrap_or(0),
                 );
             }
         }
     } else {
         for owner in devices.iter().filter_map(OwnerRef::upgrade) {
-            owner
-                .borrow_mut()
-                .prepare(&emitters, &assets, startup, step, &bursts);
+            owner.borrow_mut().prepare(
+                &emitters,
+                &assets,
+                &orders,
+                startup,
+                (step, origin),
+                &bursts,
+            );
         }
         startup.clear();
     }
@@ -244,8 +295,9 @@ impl DeviceParticles {
         &mut self,
         emitters: &Emitters<'_, '_>,
         assets: &SubtreeAssets<'_>,
+        orders: &RenderOrderScene<'_, '_>,
         startup: &EmitterSlots<Playback>,
-        step: Option<VirtualTime>,
+        (step, origin): (Option<VirtualTime>, u64),
         bursts: &HashMap<Entity, u32>,
     ) {
         self.emitters.clear();
@@ -301,15 +353,13 @@ impl DeviceParticles {
                 state,
                 |resident| resident.playback.borrow_mut().restart(),
             );
-            let affine = global.affine();
-            if !affine.is_finite() {
-                continue;
-            }
+            let projected = crate::finite_xy_affine(global);
+            let spawn_pose = projected.filter(|&affine| crate::xy_has_area(affine));
             if let Some(time) = step.filter(|_| state.is_playing()) {
                 slot.playback.borrow_mut().enqueue(
-                    time,
+                    (time, origin),
                     settings,
-                    affine,
+                    spawn_pose,
                     bursts.get(&entity).copied().unwrap_or(0),
                 );
             }
@@ -336,9 +386,19 @@ impl DeviceParticles {
                 }
                 None => continue,
             };
-            let z = global.z() + settings.z_order;
-            let image = (visibility.is_none_or(|visibility| visibility.get())
-                && z.is_finite()
+            let scene_order = orders.get(entity);
+            let affine = projected.unwrap_or(Affine2::IDENTITY);
+            let Some(order) = (PainterOrder {
+                layer: settings.layer,
+                z: settings.z_order,
+                sort_key: 0,
+                sort_y: 0.0,
+            })
+            .resolve(scene_order, affine) else {
+                continue;
+            };
+            let image = ((!settings.local_space || spawn_pose.is_some())
+                && visibility.is_none_or(|visibility| visibility.get())
                 && settings.uv_rect.is_valid_uv())
             .then(|| assets.image(settings.texture.as_ref()))
             .flatten();
@@ -346,8 +406,10 @@ impl DeviceParticles {
                 entity,
                 settings: settings.clone(),
                 playing: state.is_playing(),
+                origin,
                 affine,
-                z,
+                order,
+                sort_offset: projected_sort_offset(scene_order, affine),
                 layers: layers.copied().unwrap_or_else(|| settings.layers.into()),
                 image,
                 playback: Rc::clone(&slot.playback),
@@ -404,11 +466,11 @@ impl SimulationFrame {
         for emitter in emitters {
             let resident = &emitter.gpu;
             self.uniforms.clear();
-            let Some(recorded) = emitter
-                .playback
-                .borrow()
-                .plan(emitter.playing.then_some(time.frame), &mut self.uniforms)
-            else {
+            let Some(recorded) = emitter.playback.borrow().plan(
+                emitter.playing.then_some(time.frame),
+                emitter.origin,
+                &mut self.uniforms,
+            ) else {
                 continue;
             };
             // Claim the target before any fallible encoding so a discarded encoder rolls back

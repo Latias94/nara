@@ -1,31 +1,29 @@
 use std::{cmp::Reverse, sync::Arc};
 
+use crate::inclusive_query::InclusiveQuery;
 use crate::lighting::Unlit2d;
 use crate::material::Material2dBinding;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterState2d};
 use crate::sprite::{
-    NineSlice, SliceAxis, Sprite, SpriteMaterial, SpriteScaleMode, sanitize_normal_scale,
+    NineSlice, PainterOrder, RenderOrderScene, SliceAxis, Sprite, SpriteMaterial, SpriteScaleMode,
+    projected_sort_offset, sanitize_normal_scale,
 };
 use crate::tilemap::{TileSet, Tilemap};
 use crate::trail::{Trail2d, Trail2dRamps, Trail2dState};
 use nara_asset::{AssetServer, AssetStates, Assets, Handle, TextureRef};
-use nara_core::Vec2;
+use nara_core::{Affine2, Vec2};
 use nara_ecs::{
     Entity, Has, Or, Query, Res, ResMut, Resource, SystemParam, With,
-    bevy_ecs::{
-        self,
-        entity::EntityHashSet,
-        entity_disabling::Disabled,
-        error::BevyError,
-        query::{Allow, QueryData},
-    },
+    bevy_ecs::{self, entity::EntityHashSet, error::BevyError, query::QueryData},
 };
 use nara_render_core::image::{ImageAsset, ImageExtent, PreparedImageSnapshot};
 use nara_render_data::{
     FontAtlas2d, LightSurface2d, LocalLightOptics2d, Pickable2d, PointLight2d, RenderLayers,
     SpotLight2d, Text2d, TextLayout2d,
 };
-use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
+use nara_scene::spatial::{
+    ChildOf, Children, GlobalRenderOrder2d, GlobalTransform, InheritedVisibility,
+};
 
 use super::tile_chunks::{ExtractedTilemap, TileChunkCache};
 use crate::sprite_render::{
@@ -128,7 +126,7 @@ pub(crate) struct SpriteSource {
     ramps: Option<&'static Trail2dRamps>,
     binding: Option<&'static Material2dBinding>,
     overrides: Option<&'static nara_render_data::MaterialParameterOverrides>,
-    global: Option<&'static GlobalTransform2d>,
+    global: Option<&'static GlobalTransform>,
     visibility: Option<&'static InheritedVisibility>,
     layers: Option<&'static RenderLayers>,
     unlit: Has<Unlit2d>,
@@ -138,7 +136,7 @@ pub(crate) struct SpriteSource {
     pickable: Has<Pickable2d>,
 }
 
-type SpriteFilter = Or<(
+pub(super) type SpriteFilter = Or<(
     With<Sprite>,
     With<Text2d>,
     With<Tilemap>,
@@ -162,10 +160,39 @@ type LightingImageFilter = Or<(
 struct SourceStyle {
     layers: RenderLayers,
     unlit: bool,
+    has_normal_map: bool,
+    order: GlobalRenderOrder2d,
+    affine: Affine2,
+}
+
+impl SourceStyle {
+    fn painter(self, layer: i32, sort_key: i32, anchor: Option<Vec2>) -> Option<PainterOrder> {
+        let sort_y = anchor.map_or(0.0, |anchor| self.affine.transform_point2(anchor).y);
+        PainterOrder {
+            layer,
+            z: 0.0,
+            sort_key,
+            sort_y,
+        }
+        .resolve(self.order, self.affine)
+    }
+
+    fn sort_offset(self, anchor: Option<Vec2>) -> Option<f32> {
+        projected_sort_offset(self.order, self.affine)
+            .or_else(|| anchor.map(|anchor| self.affine.transform_vector2(anchor).y))
+    }
 }
 
 type SourceHierarchy<'w, 's> =
-    Query<'w, 's, (Option<&'static ChildOf>, Option<&'static Children>), Allow<Disabled>>;
+    InclusiveQuery<'w, 's, (Option<&'static ChildOf>, Option<&'static Children>)>;
+
+#[derive(SystemParam)]
+pub(crate) struct SpriteSources<'w, 's> {
+    sources: Query<'w, 's, SpriteSource, SpriteFilter>,
+    parented: Query<'w, 's, (), (With<ChildOf>, SpriteFilter)>,
+    hierarchy: SourceHierarchy<'w, 's>,
+    orders: RenderOrderScene<'w, 's>,
+}
 
 /// Insert this resource before extraction to refresh the world-space sprite snapshot even
 /// when no 2D camera is active. Headless consumers and editors that retain packets should
@@ -185,19 +212,24 @@ fn needs_sprites(views: Option<&nara_render_core::ExtractedViews>, headless: boo
         })
 }
 
-pub(super) fn request_textures(
+pub(crate) fn request_textures(
     world: &mut nara_ecs::World,
     mut pending: nara_ecs::Local<Vec<nara_asset::AssetProductRef>>,
     texts: &mut nara_ecs::QueryState<&Text2d>,
-    sprites: &mut nara_ecs::QueryState<&Sprite>,
-    bindings: &mut nara_ecs::QueryState<&Material2dBinding>,
+    (sprites, bindings): (
+        &mut nara_ecs::QueryState<&Sprite>,
+        &mut nara_ecs::QueryState<&Material2dBinding>,
+    ),
     tilemaps: &mut nara_ecs::QueryState<&Tilemap>,
     lighting_images: &mut nara_ecs::QueryState<LightingImageSources, LightingImageFilter>,
+    #[cfg(feature = "wgpu")] mut scene: nara_ecs::Local<super::scene::SceneCapture>,
 ) -> Result<(), BevyError> {
     if !needs_sprites(
         world.get_resource(),
         world.contains_resource::<ExtractSpritesWithoutViews>(),
     ) {
+        #[cfg(feature = "wgpu")]
+        scene.capture(world);
         return Ok(());
     }
     if !world.contains_resource::<BitmapFont>() && texts.iter(world).any(|t| t.font.is_none()) {
@@ -245,6 +277,8 @@ pub(super) fn request_textures(
             &nara_asset::AssetSlot::product(product),
         );
     }
+    #[cfg(feature = "wgpu")]
+    scene.capture(world);
     Ok(())
 }
 
@@ -262,18 +296,30 @@ pub(crate) struct SpriteAssets<'w> {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("2D draw entity {0:?} has no GlobalTransform2d")]
+#[error("2D draw entity {0:?} has no GlobalTransform")]
 struct MissingGlobalTransform(Entity);
 
 pub(crate) fn extract_sprites(
     mut extracted: ResMut<ExtractedSprites>,
     mut stats: ResMut<SpriteRenderStats>,
     mut scratch: ResMut<ExtractedSpriteScratch>,
-    sources: Query<SpriteSource, SpriteFilter>,
-    parented: Query<(), (With<ChildOf>, SpriteFilter)>,
-    hierarchy: SourceHierarchy,
+    sources: SpriteSources,
     assets: SpriteAssets,
+    #[cfg(feature = "wgpu")] batches: Option<ResMut<super::SpriteBatches>>,
 ) -> Result<(), BevyError> {
+    let publish = |extracted: &mut ExtractedSprites, next: &mut super::types::SpriteSnapshot| {
+        #[cfg(feature = "wgpu")]
+        if let Some(mut batches) = batches {
+            batches.snapshot = None;
+        }
+        extracted.publish(next);
+    };
+    let SpriteSources {
+        sources,
+        parented,
+        hierarchy: InclusiveQuery(hierarchy),
+        orders,
+    } = sources;
     let capture_image = |handle| {
         PreparedImageSnapshot::capture(handle, assets.images.as_deref()?, assets.states.as_deref()?)
     };
@@ -284,7 +330,7 @@ pub(crate) fn extract_sprites(
     scratch.pending.clear();
 
     if !needs_sprites(assets.views.as_deref(), assets.headless.is_some()) {
-        extracted.publish(&mut scratch.sprites);
+        publish(&mut extracted, &mut scratch.sprites);
         *stats = SpriteRenderStats::default();
         scratch.tile_chunks = TileChunkCache::default();
         scratch.layouts.entries.clear();
@@ -373,9 +419,15 @@ pub(crate) fn extract_sprites(
         if !roots_only && visibility.is_some_and(|visibility| !visibility.get()) {
             continue;
         }
+        let Some(affine) = crate::finite_xy_affine(global) else {
+            continue;
+        };
         let style = SourceStyle {
             layers: layers.copied().unwrap_or_default(),
             unlit,
+            has_normal_map: surface.is_some_and(|surface| surface.normal_map.is_some()),
+            order: orders.get(entity),
+            affine,
         };
         if receiver.is_some() || surface.is_some() || emissive.is_some() {
             let captured =
@@ -410,7 +462,10 @@ pub(crate) fn extract_sprites(
             );
         }
         if let Some((trail, state)) = trail {
-            extract_trail(scratch, entity, trail, state, ramps, global, style);
+            extract_trail(scratch, entity, trail, state, ramps, style);
+        }
+        if !crate::xy_has_area(affine) {
+            continue;
         }
         if let Some(text) = text {
             let font = match text.font {
@@ -437,14 +492,15 @@ pub(crate) fn extract_sprites(
                     sprite.layer = text.layer;
                     sprite.sort_key = text.sort_key;
                     sprite.texture_region = Some(glyph.region);
-                    let mut quad = extract_sprite(
+                    let Some(mut quad) = extract_sprite(
                         entity,
                         &sprite,
                         glyph.center,
-                        global,
                         style,
                         scratch.sprites.len() as u64,
-                    );
+                    ) else {
+                        continue;
+                    };
                     quad.pickable = pickable;
                     scratch.sprites.push(quad);
                     scratch.stats.extracted_sprites =
@@ -467,44 +523,19 @@ pub(crate) fn extract_sprites(
             };
             material = Some(captured);
         }
-        let has_normal_map = surface.is_some_and(|surface| surface.normal_map.is_some());
-        if let Some(sprite) = sprite {
-            let source_order = scratch.sprites.len() as u64;
-            let mut extracted = extract_sprite(
+        if let Some(sprite) = sprite
+            && let Some(mut extracted) = extract_sprite(
                 entity,
                 sprite,
                 sprite.local_center(),
-                global,
                 style,
-                source_order,
-            );
-            if has_normal_map {
-                extracted.normal = super::surface::normal_basis(
-                    extracted.world_x_axis,
-                    extracted.world_y_axis,
-                    extracted.texture_region,
-                );
-            }
+                scratch.sprites.len() as u64,
+            )
+        {
             if let Some(tint) = overrides.and_then(|o| o.base_color()) {
                 extracted.color = tint;
             }
-            // Hierarchy traversal emits the parent first. Share its painter keys so
-            // the weapon cannot cross another actor independently.
-            if sprite.inherit_sort
-                && sprite.y_sort_anchor.is_none()
-                && let Ok((Some(parent), _)) = hierarchy.get(entity)
-                && let Ok(parent) = sources.get(parent.parent())
-                && let (Some(body), Some(pose)) = (parent.sprite, parent.global)
-                && body.sort_key == sprite.sort_key
-            {
-                extracted.layer = body.layer;
-                extracted.world_z = pose.z();
-                extracted.world_sort_y = body.world_sort_y(pose);
-                extracted.tracks_world_sort_y = body.y_sort_anchor.is_some();
-                extracted.sort_y_from_entity = body
-                    .y_sort_anchor
-                    .map(|_| extracted.world_sort_y - global.affine().translation.y);
-            }
+            inherit_sort(&mut extracted, sprite, style, &sources, &hierarchy, &orders);
             extracted.pickable = pickable;
             extracted.material_extension = if tilemap.is_some() {
                 material.clone()
@@ -538,7 +569,8 @@ pub(crate) fn extract_sprites(
             scratch.stats.extracted_sprites = scratch.stats.extracted_sprites.saturating_add(1);
         }
 
-        let Some(tilemap) = tilemap else {
+        let Some(tilemap) = tilemap else { continue };
+        let Some(order) = style.painter(tilemap.layer.index, tilemap.sort_key, None) else {
             continue;
         };
         let tileset = match tilemap.tileset {
@@ -555,7 +587,7 @@ pub(crate) fn extract_sprites(
         let chunks =
             scratch
                 .tile_chunks
-                .capture(entity, tilemap, global.affine(), tileset, has_normal_map);
+                .capture(entity, tilemap, affine, tileset, style.has_normal_map);
         let value = tileset.map_or_else(SpriteMaterial::default, |tileset| {
             tileset.material().clone()
         });
@@ -591,9 +623,8 @@ pub(crate) fn extract_sprites(
                 }),
             material: value,
             material_extension: material,
-            layer: tilemap.layer.index,
-            world_z: global.z(),
-            sort_key: tilemap.sort_key,
+            order,
+            sort_offset: style.sort_offset(None),
             chunks,
         });
     }
@@ -610,7 +641,7 @@ pub(crate) fn extract_sprites(
             })
         })
     });
-    extracted.publish(&mut scratch.sprites);
+    publish(&mut extracted, &mut scratch.sprites);
     *stats = scratch.stats;
     Ok(())
 }
@@ -644,15 +675,78 @@ pub(crate) fn capture_material(
     Ok(Arc::new(PreparedMaterial2d { binding, textures }))
 }
 
+fn inherit_sort<'a>(
+    draw: &mut ExtractedSprite,
+    mut sprite: &'a Sprite,
+    mut style: SourceStyle,
+    sources: &'a Query<SpriteSource, SpriteFilter>,
+    hierarchy: &Query<(Option<&ChildOf>, Option<&Children>)>,
+    orders: &RenderOrderScene,
+) {
+    if !sprite.inherit_sort {
+        return;
+    }
+    let mut entity = draw.entity;
+    for _ in 0..sources.iter().len() {
+        if !sprite.inherit_sort
+            || sprite.layer != 0
+            || style.order.layer != 0
+            || style.order.sort_group.is_some()
+            || style.sort_offset(sprite.y_sort_anchor).is_some()
+        {
+            break;
+        }
+        let Ok((Some(parent), _)) = hierarchy.get(entity) else {
+            break;
+        };
+        let Ok(parent) = sources.get(parent.parent()) else {
+            break;
+        };
+        let (Some(parent_sprite), Some(affine)) = (
+            parent.sprite,
+            parent.global.and_then(crate::finite_xy_affine),
+        ) else {
+            break;
+        };
+        style = SourceStyle {
+            order: orders.get(parent.entity),
+            affine,
+            ..style
+        };
+        let Some(order) = style.painter(
+            parent_sprite.layer,
+            parent_sprite.sort_key,
+            parent_sprite.y_sort_anchor,
+        ) else {
+            break;
+        };
+        if sprite.sort_key != 0 && sprite.sort_key != order.sort_key {
+            break;
+        }
+        entity = parent.entity;
+        sprite = parent_sprite;
+        draw.layer = order.layer;
+        draw.sort_key = order.sort_key;
+        draw.world_sort_y = order.sort_y;
+        draw.sort_y_from_entity = style
+            .sort_offset(sprite.y_sort_anchor)
+            .map(|offset| (entity, offset));
+    }
+}
+
 fn extract_particles(
     scratch: &mut ExtractedSpriteScratch,
     entity: Entity,
     emitter: &ParticleEmitter2d,
     state: &ParticleEmitterState2d,
-    global: &GlobalTransform2d,
+    global: &GlobalTransform,
     style: SourceStyle,
     capture_image: impl Fn(Handle<ImageAsset>) -> Option<PreparedImageSnapshot>,
 ) {
+    let Some(order) = style.painter(emitter.config.layer, emitter.config.sort_key, None) else {
+        return;
+    };
+    let sort_anchor = style.sort_offset(None).map(|offset| (entity, offset));
     let mut instances = state.render_instances(emitter, global).peekable();
     if let Some(handle) = instances.peek().and_then(|particle| particle.texture) {
         scratch.sprites.pin_image(handle, capture_image);
@@ -662,6 +756,9 @@ fn extract_particles(
         .extracted_sprites
         .saturating_add(u32::try_from(instances.len()).unwrap_or(u32::MAX));
     for particle in instances {
+        let region = particle
+            .texture_region
+            .map_or(TextureUvRect::FULL, TextureUvRect::from_texture_region);
         scratch.sprites.push(ExtractedSprite {
             entity,
             layers: style.layers,
@@ -675,24 +772,25 @@ fn extract_particles(
             },
             normal_map: None,
             material_extension: None,
-            texture_region: particle
-                .texture_region
-                .map_or(TextureUvRect::FULL, TextureUvRect::from_texture_region),
+            texture_region: region,
             world_center: particle.world_center,
             world_x_axis: particle.world_x_axis,
             world_y_axis: particle.world_y_axis,
             color: particle.color,
-            layer: particle.layer,
-            world_z: particle.world_z,
-            sort_key: particle.sort_key,
-            world_sort_y: 0.0,
-            tracks_world_sort_y: false,
+            layer: order.layer,
+            world_z: order.z,
+            sort_key: order.sort_key,
+            world_sort_y: order.sort_y,
             center_from_entity: None,
             parallax_anchor: particle.parallax_anchor(),
-            sort_y_from_entity: None,
+            sort_y_from_entity: sort_anchor,
             pickable: false,
             trail: None,
-            normal: SpriteInstance::DEFAULT_NORMAL,
+            normal: if style.has_normal_map {
+                super::surface::normal_basis(particle.world_x_axis, particle.world_y_axis, region)
+            } else {
+                SpriteInstance::DEFAULT_NORMAL
+            },
             slice_uv: None,
         });
     }
@@ -704,9 +802,11 @@ fn extract_trail(
     trail: &Trail2d,
     state: &Trail2dState,
     ramps: Option<&Trail2dRamps>,
-    global: &GlobalTransform2d,
     style: SourceStyle,
 ) {
+    let Some(order) = style.painter(trail.layer, 0, None) else {
+        return;
+    };
     for [start, end] in state.segments(trail, ramps) {
         scratch.sprites.push(ExtractedSprite {
             entity,
@@ -725,14 +825,13 @@ fn extract_trail(
             world_x_axis: Vec2::ZERO,
             world_y_axis: Vec2::ZERO,
             color: start.color,
-            layer: trail.layer,
-            world_z: global.z(),
-            sort_key: 0,
-            world_sort_y: 0.0,
-            tracks_world_sort_y: false,
+            layer: order.layer,
+            world_z: order.z,
+            sort_key: order.sort_key,
+            world_sort_y: order.sort_y,
             center_from_entity: None,
             parallax_anchor: None,
-            sort_y_from_entity: None,
+            sort_y_from_entity: style.sort_offset(None).map(|offset| (entity, offset)),
             pickable: false,
             trail: Some([start, end]),
             normal: SpriteInstance::DEFAULT_NORMAL,
@@ -747,11 +846,11 @@ fn extract_sprite(
     entity: Entity,
     sprite: &Sprite,
     local_center: Vec2,
-    global: &GlobalTransform2d,
     style: SourceStyle,
     source_order: u64,
-) -> ExtractedSprite {
-    let affine = global.affine();
+) -> Option<ExtractedSprite> {
+    let affine = style.affine;
+    let order = style.painter(sprite.layer, sprite.sort_key, sprite.y_sort_anchor)?;
     let center_offset = affine.transform_vector2(local_center);
     let size = sprite.visible_size();
     let local_x_axis = Vec2::new(size.x * 0.5, 0.0);
@@ -759,23 +858,19 @@ fn extract_sprite(
     let world_x_axis = affine.transform_vector2(local_x_axis);
     let world_y_axis = affine.transform_vector2(local_y_axis);
     let normal_map = sprite.normal_map.filter(|_| !style.unlit);
-    let normal = normal_map.map_or(SpriteInstance::DEFAULT_NORMAL, |_| {
-        // Use the whole quad's axes so collapsed UV spans in nine-slices keep the same basis.
-        let x = world_x_axis.as_dvec2();
-        let y = world_y_axis.as_dvec2();
-        let tangent = x.try_normalize().map_or(Vec2::X, |axis| axis.as_vec2());
-        let tangent = if sprite.flip_x { -tangent } else { tangent };
-        let reflected = (x.perp_dot(y) < 0.0) ^ sprite.flip_x ^ sprite.flip_y;
-        let handedness = if reflected { -1.0 } else { 1.0 };
-        [
-            tangent.x,
-            tangent.y,
-            handedness,
-            sanitize_normal_scale(sprite.normal_scale),
-        ]
-    });
+    let region = sprite
+        .texture_region
+        .map_or(TextureUvRect::FULL, TextureUvRect::from_texture_region)
+        .flipped(sprite.flip_x, sprite.flip_y);
+    let mut normal = SpriteInstance::DEFAULT_NORMAL;
+    if style.has_normal_map || normal_map.is_some() {
+        normal = super::surface::normal_basis(world_x_axis, world_y_axis, region);
+        if !style.has_normal_map {
+            normal[3] = sanitize_normal_scale(sprite.normal_scale);
+        }
+    }
 
-    ExtractedSprite {
+    Some(ExtractedSprite {
         entity,
         layers: style.layers,
         unlit: style.unlit,
@@ -784,29 +879,25 @@ fn extract_sprite(
         material: sprite.material.clone(),
         normal_map,
         material_extension: None,
-        texture_region: sprite
-            .texture_region
-            .map_or(TextureUvRect::FULL, TextureUvRect::from_texture_region)
-            .flipped(sprite.flip_x, sprite.flip_y),
+        texture_region: region,
         world_center: center_offset + affine.translation,
         world_x_axis,
         world_y_axis,
         color: sprite.material.tint,
-        layer: sprite.layer,
-        world_z: global.z(),
-        sort_key: sprite.sort_key,
-        world_sort_y: sprite.world_sort_y(global),
-        tracks_world_sort_y: sprite.y_sort_anchor.is_some(),
+        layer: order.layer,
+        world_z: order.z,
+        sort_key: order.sort_key,
+        world_sort_y: order.sort_y,
         center_from_entity: Some(center_offset),
         parallax_anchor: None,
-        sort_y_from_entity: sprite
-            .y_sort_anchor
-            .map(|anchor| affine.transform_vector2(anchor).y),
+        sort_y_from_entity: style
+            .sort_offset(sprite.y_sort_anchor)
+            .map(|offset| (entity, offset)),
         pickable: false,
         trail: None,
         normal,
         slice_uv: None,
-    }
+    })
 }
 
 fn extract_slices(

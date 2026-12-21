@@ -134,7 +134,7 @@ impl super::SpriteBatches {
             .or_else(|| source.tile_chunk.as_ref().map(|chunk| chunk.entity));
         (
             owner,
-            self.lighting_depths.get(offset).copied().unwrap_or(0.0),
+            self.painter_orders.get(offset).map_or(0.0, |order| order.z),
         )
     }
 }

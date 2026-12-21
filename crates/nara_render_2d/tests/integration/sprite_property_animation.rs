@@ -14,7 +14,7 @@ use nara_core::{Color, Vec2};
 use nara_ecs::World;
 use nara_reflect::{ComponentTypeId, Schema};
 use nara_render_2d::sprite::{Sprite, SpritePropertyAnimationPlugin};
-use nara_scene::{components::SpriteSource, spatial::Transform2d};
+use nara_scene::{components::SpriteSource, spatial::RenderOrder2d};
 
 const CLIP_DURATION: Duration = Duration::from_millis(100);
 
@@ -89,8 +89,8 @@ fn sprite_clip_and_override_layer_apply_and_restore_every_runtime_field() {
     let base = clip(
         world,
         vec![track(
-            Transform2d::COMPONENT_ID,
-            "z",
+            RenderOrder2d::COMPONENT_ID,
+            "sub_order",
             KeyframeValue::F32(0.0),
             KeyframeValue::F32(1.0),
         )],
@@ -110,7 +110,11 @@ fn sprite_clip_and_override_layer_apply_and_restore_every_runtime_field() {
     let original = [rest.clone(), rest.with_texture_region(TextureRegion::FULL)];
     let layered = original.each_ref().map(|sprite| {
         world
-            .spawn((sprite.clone(), AnimationGraphPlayer::new(graph)))
+            .spawn((
+                sprite.clone(),
+                RenderOrder2d::default(),
+                AnimationGraphPlayer::new(graph),
+            ))
             .id()
     });
     app.step_fixed(CLIP_DURATION).unwrap();
@@ -154,7 +158,12 @@ fn sprite_layers_blend_from_the_live_rest_pose_and_restore_it() {
         let world = app.world_mut().unwrap();
         let base = clip(
             world,
-            vec![track(Transform2d::COMPONENT_ID, "z", F32(0.0), F32(3.0))],
+            vec![track(
+                RenderOrder2d::COMPONENT_ID,
+                "sub_order",
+                F32(0.0),
+                F32(3.0),
+            )],
         );
         let layer = clip(
             world,
@@ -188,7 +197,7 @@ fn sprite_layers_blend_from_the_live_rest_pose_and_restore_it() {
         let entity = world
             .spawn((
                 Sprite::from_color(rest_size, rest_tint),
-                Transform2d::default(),
+                RenderOrder2d::default(),
                 AnimationGraphPlayer::new(graph),
             ))
             .id();
@@ -200,7 +209,7 @@ fn sprite_layers_blend_from_the_live_rest_pose_and_restore_it() {
             let sprite = world.get::<Sprite>(entity).unwrap();
             assert_eq!(sprite.size, size, "{mode:?}");
             assert_eq!(sprite.material.tint, tint, "{mode:?}");
-            assert_eq!(world.get::<Transform2d>(entity).unwrap().z, 3.0);
+            assert_eq!(world.get::<RenderOrder2d>(entity).unwrap().sub_order, 3.0);
         };
 
         app.step_fixed(CLIP_DURATION).unwrap();
@@ -235,7 +244,12 @@ fn an_inactive_sprite_layer_restores_after_hydration_without_blocking_the_base()
     let world = app.world_mut().unwrap();
     let base = clip(
         world,
-        vec![track(Transform2d::COMPONENT_ID, "z", F32(0.0), F32(10.0))],
+        vec![track(
+            RenderOrder2d::COMPONENT_ID,
+            "sub_order",
+            F32(0.0),
+            F32(10.0),
+        )],
     );
     let layer = clip(
         world,
@@ -262,7 +276,7 @@ fn an_inactive_sprite_layer_restores_after_hydration_without_blocking_the_base()
         .spawn((
             Sprite::from_color(Vec2::splat(2.0), Color::WHITE),
             SpriteSource::default(),
-            Transform2d::default(),
+            RenderOrder2d::default(),
             AnimationGraphPlayer::new(graph),
         ))
         .id();
@@ -280,13 +294,19 @@ fn an_inactive_sprite_layer_restores_after_hydration_without_blocking_the_base()
         .unwrap();
 
     app.step_fixed(Duration::from_millis(25)).unwrap();
-    assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 5.0);
+    assert_eq!(
+        app.world().get::<RenderOrder2d>(entity).unwrap().sub_order,
+        5.0
+    );
     app.world_mut()
         .unwrap()
         .entity_mut(entity)
         .insert(Sprite::from_color(Vec2::splat(6.0), Color::WHITE));
     app.step_fixed(Duration::from_millis(25)).unwrap();
-    assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 7.5);
+    assert_eq!(
+        app.world().get::<RenderOrder2d>(entity).unwrap().sub_order,
+        7.5
+    );
     assert_eq!(
         app.world().get::<Sprite>(entity).unwrap().size,
         Vec2::splat(2.0)

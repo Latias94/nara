@@ -107,7 +107,7 @@ fn material_cancelling_a_cloned_running_tween_only_releases_its_entity() {
 
 #[test]
 fn material_failed_single_concurrent_and_sequence_tweens_release_prior_samples() {
-    use nara_scene::spatial::Transform2d;
+    use nara_scene::spatial::Transform;
     let mut app = app();
     let tween = Tween2d::new(STEP * 4, Easing::Linear)
         .with_material_base_color(Color::BLACK, Color::WHITE)
@@ -121,13 +121,13 @@ fn material_failed_single_concurrent_and_sequence_tweens_release_prior_samples()
     for entity in entities {
         world
             .entity_mut(entity)
-            .insert((Sprite::default(), Transform2d::default()));
+            .insert((Sprite::default(), Transform::default()));
     }
     app.step_fixed(STEP).unwrap();
     let world = app.world_mut().unwrap();
     for entity in entities {
         assert!(world.get::<Overrides>(entity).is_some());
-        world.entity_mut(entity).remove::<Transform2d>();
+        world.entity_mut(entity).remove::<Transform>();
     }
     app.step_fixed(STEP).unwrap();
     for entity in entities {

@@ -59,14 +59,13 @@ pub struct ExtractedSprite {
     pub world_y_axis: Vec2,
     pub color: Color,
     pub layer: i32,
-    /// Scene depth added to the authored layer for painter ordering.
+    /// Frozen painter depth: inherited sub-order plus the draw's local bias.
     pub world_z: f32,
     pub sort_key: i32,
     pub world_sort_y: f32,
-    pub(crate) tracks_world_sort_y: bool,
     pub(crate) center_from_entity: Option<Vec2>,
     pub(crate) parallax_anchor: Option<crate::particles::ParallaxAnchor2d>,
-    pub(crate) sort_y_from_entity: Option<f32>,
+    pub(crate) sort_y_from_entity: Option<(Entity, f32)>,
     pub(crate) pickable: bool,
     pub(crate) trail: Option<[TrailVertex; 2]>,
     pub(super) normal: [f32; 4],
@@ -554,7 +553,11 @@ pub struct QueuedSpriteItems {
     #[cfg(feature = "wgpu")]
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
     #[cfg(feature = "wgpu")]
+    pub(super) snapshot: Option<Arc<SpriteSnapshot>>,
+    #[cfg(feature = "wgpu")]
     pub(super) canvas_order: CanvasQueueOrder,
+    #[cfg(feature = "wgpu")]
+    pub(super) source_orders: Option<Arc<nara_ecs::EntityHashMap<u64>>>,
 }
 
 #[cfg(feature = "wgpu")]
@@ -579,12 +582,23 @@ impl QueuedSpriteItems {
 
     pub(crate) fn sort(&mut self) {
         use super::queue::compare_queued_sprite_items;
+        let compare = |a: &QueuedSpriteItem, b: &QueuedSpriteItem| {
+            #[cfg(feature = "wgpu")]
+            if let Some(orders) = self
+                .source_orders
+                .as_deref()
+                .filter(|orders| !orders.is_empty())
+            {
+                let order = |entity| super::scene::source_order(Some(orders), entity);
+                return super::queue::compare_painter_keys(a, b)
+                    .then_with(|| order(a.entity).cmp(&order(b.entity)))
+                    .then_with(|| a.source_order.cmp(&b.source_order));
+            }
+            compare_queued_sprite_items(a, b)
+        };
         // Stable sorting large records allocates scratch even for an ordered run.
-        if !self
-            .items
-            .is_sorted_by(|a, b| !compare_queued_sprite_items(a, b).is_gt())
-        {
-            self.items.sort_by(compare_queued_sprite_items);
+        if !self.items.is_sorted_by(|a, b| !compare(a, b).is_gt()) {
+            self.items.sort_by(compare);
         }
     }
 
@@ -694,6 +708,14 @@ pub struct SpriteBatch {
 
 #[cfg(feature = "wgpu")]
 impl SpriteBatch {
+    pub(crate) fn painter_order(&self) -> crate::sprite::PainterOrder {
+        crate::sprite::PainterOrder {
+            layer: self.layer,
+            sort_key: self.sort_key,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn frame_images(&self) -> impl Iterator<Item = Handle<RenderImage2d>> + '_ {
         self.image
             .iter()
@@ -711,7 +733,6 @@ impl SpriteBatch {
 pub struct SpriteBatches {
     pub(super) batches: Arc<Vec<SpriteBatch>>,
     pub(crate) surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
-    pub(crate) lighting_depths: Arc<[f32]>,
     #[cfg(feature = "wgpu")]
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
     #[cfg(feature = "wgpu")]
@@ -719,7 +740,10 @@ pub struct SpriteBatches {
     #[cfg(feature = "wgpu")]
     pub(crate) owners: Option<Arc<[Entity]>>,
     #[cfg(feature = "wgpu")]
+    /// Empty when each batch's layer and group describe every instance's painter key.
     pub(crate) painter_orders: Arc<[crate::sprite::PainterOrder]>,
+    #[cfg(feature = "wgpu")]
+    pub(super) snapshot: Option<Arc<SpriteSnapshot>>,
     #[cfg(feature = "wgpu")]
     pub(crate) canvas_orders: Arc<[(usize, Entity, crate::sprite::PainterOrder)]>,
 }
@@ -733,13 +757,13 @@ impl SpriteBatches {
     pub(crate) fn replace(&mut self, batches: Vec<SpriteBatch>) {
         self.batches = batches.into();
         self.surfaces = Arc::default();
-        self.lighting_depths = Arc::default();
         #[cfg(feature = "wgpu")]
         {
             self.views = None;
             self.picks = Arc::default();
             self.owners = None;
             self.painter_orders = Arc::default();
+            self.snapshot = None;
             self.canvas_orders = Arc::default();
         }
     }

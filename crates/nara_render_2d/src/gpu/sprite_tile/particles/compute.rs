@@ -194,6 +194,31 @@ pub(super) struct SimulationParams {
 }
 
 impl SimulationParams {
+    pub(super) fn origin_shift(shift: [f64; 2]) -> Self {
+        let mut params = Self::zeroed();
+        let coarse = shift.map(|axis| axis as f32);
+        for (axis, coarse) in coarse.into_iter().enumerate() {
+            params.origin_shape[axis] = coarse;
+            params.emission[axis + 1] = (shift[axis] - f64::from(coarse)) as f32;
+        }
+        params.modes[3] = 1;
+        params
+    }
+
+    pub(super) fn rebase_origin(&mut self, shift: [f64; 2]) {
+        for (origin, shift) in self.origin_shape.iter_mut().zip(shift) {
+            *origin = (f64::from(*origin) + shift) as f32;
+        }
+    }
+
+    pub(super) fn suspend_births(&mut self) {
+        self.modes[3] = 2;
+    }
+
+    pub(super) fn allows_births(&self) -> bool {
+        self.modes[3] == 0
+    }
+
     pub(super) fn new(
         value: &GpuParticleEmitter2d,
         transform: Affine2,
@@ -258,11 +283,15 @@ impl SimulationParams {
     }
 
     pub(super) fn bursts(&self) -> bool {
-        self.counts[3] != 0
+        self.allows_births() && self.counts[3] != 0
     }
 
     pub(super) fn immediate_burst(&self) -> u32 {
-        self.modes[2]
+        if self.allows_births() {
+            self.modes[2]
+        } else {
+            0
+        }
     }
 
     pub(super) fn add_burst(&mut self, count: u32) {
@@ -270,7 +299,7 @@ impl SimulationParams {
     }
 
     pub(super) fn emits_continuously(&self) -> bool {
-        self.modes[1] == 0 && self.emission[0] > 0.0
+        self.allows_births() && self.modes[1] == 0 && self.emission[0] > 0.0
     }
 
     pub(super) fn maximum_lifetime(&self) -> f32 {

@@ -1,29 +1,24 @@
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine2, Vec2};
-use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
+use nara_ecs::{Entity, bevy_ecs::entity::EntityHashMap};
 use nara_render_core::{ExtractedView, RenderFramePacket, ViewMapping2d, gpu::WgpuRenderError};
 use nara_render_data::{
-    BackBufferSprite2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, RenderLayers, SpriteMask2d,
-    SpriteMaskReceiver2d,
+    CanvasBlendMode2d, ClipMask2d, RenderLayers, SpriteMask2d, SpriteMaskReceiver2d,
 };
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, InheritedVisibility};
 
 use crate::{
-    camera::{CameraLayers2d, parallax::ParallaxScratch},
     sprite::PainterOrder,
     sprite_render::{
         SpriteBatches,
         clip::{ClipEntry, Mask, ViewClip},
+        scene::{CanvasNode, ExtractedScene2d, source_order},
         subtrees::ExtractedSubtrees,
     },
 };
 
-use super::{
-    Draw, DrawPosition, DrawSource, PreparedView, append_uniform,
-    meshes::{HierarchyOrders, QueuedGeometry},
-};
+use super::{Draw, DrawPosition, DrawSource, PreparedView, append_uniform, meshes::QueuedGeometry};
 
 mod composite;
 mod mask;
@@ -65,14 +60,14 @@ struct DrawOrder {
 }
 
 impl DrawOrder {
-    fn cmp(self, other: Self, hierarchy: &HierarchyOrders) -> std::cmp::Ordering {
+    fn cmp(self, other: Self, orders: Option<&EntityHashMap<u64>>) -> std::cmp::Ordering {
         self.painter
             .compare(&other.painter)
             .then(self.barrier.cmp(&other.barrier))
             .then_with(|| {
                 self.entity
-                    .map(|entity| hierarchy.order(entity))
-                    .cmp(&other.entity.map(|entity| hierarchy.order(entity)))
+                    .map(|entity| source_order(orders, entity))
+                    .cmp(&other.entity.map(|entity| source_order(orders, entity)))
             })
     }
 }
@@ -93,17 +88,15 @@ pub(super) struct CanvasViews {
     views: Vec<CanvasView>,
     owners: Vec<Range<usize>>,
     active: bool,
-    group_ordering: bool,
     ancestry: Vec<Entity>,
-    parallax: ParallaxScratch,
-    hierarchy: HierarchyOrders,
+    source_orders: Option<Arc<EntityHashMap<u64>>>,
 }
 
 impl CanvasViews {
     pub(super) fn clear(&mut self) {
         self.active = false;
         self.owners.clear();
-        self.hierarchy.clear();
+        self.source_orders = None;
         for view in &mut self.views {
             view.clear();
         }
@@ -111,27 +104,24 @@ impl CanvasViews {
 
     pub(super) fn capture(
         &mut self,
-        world: &World,
+        scene: &ExtractedScene2d,
+        effects: Option<&ExtractedSubtrees>,
         frame: &RenderFramePacket,
         sprites: &SpriteBatches,
     ) {
         self.clear();
-        let Some(effects) = world
-            .get_resource::<ExtractedSubtrees>()
-            .filter(|effects| effects.has_effects)
-        else {
+        let Some(effects) = effects.filter(|effects| effects.has_effects) else {
             return;
         };
         self.active = true;
-        self.group_ordering = effects.has_groups;
+        self.source_orders = scene.source_orders.clone();
         if self.views.len() < frame.views().len() {
             self.views
                 .resize_with(frame.views().len(), CanvasView::default);
         }
         if !effects.copies.is_empty() {
             for (index, view) in frame.views().iter().enumerate() {
-                let layers =
-                    CameraLayers2d::for_view(world.get_resource(), view, |e| world.get(e).copied());
+                let layers = scene.view(view).layers;
                 let canvas = &mut self.views[index];
                 canvas.copies.extend(
                     effects
@@ -148,7 +138,7 @@ impl CanvasViews {
             let Some(index) = frame.local_view_index(view) else {
                 continue;
             };
-            if let Some(mut capture) = self.view_capture(world, index, &frame.views()[index]) {
+            if let Some(mut capture) = self.view_capture(scene, index, &frame.views()[index]) {
                 capture.candidate(entity, order);
             }
         }
@@ -168,18 +158,18 @@ impl CanvasViews {
                 continue;
             };
             let orders = sprites.painter_orders.get(range);
-            let Some(mut capture) = self.view_capture(world, index, &frame.views()[index]) else {
+            let fallback = batch.painter_order();
+            let Some(mut capture) = self.view_capture(scene, index, &frame.views()[index]) else {
                 continue;
             };
             for (instance, &entity) in owners.iter().enumerate() {
-                if let Some(orders) = orders {
-                    capture.candidate(entity, orders[instance]);
-                }
+                capture.candidate(entity, orders.map_or(fallback, |orders| orders[instance]));
                 capture.draw(entity);
                 if batch.kind == crate::sprite_render::batching::SpriteBatchKind::Sprite
                     && capture.canvas.visible(entity)
+                    && let Some(node) = scene.canvas.get(&entity)
                 {
-                    capture.canvas.capture_sprite(world, entity);
+                    capture.canvas.capture_sprite(node, entity);
                 }
             }
         }
@@ -196,7 +186,7 @@ impl CanvasViews {
 
     pub(super) fn view_capture<'a>(
         &'a mut self,
-        world: &'a World,
+        scene: &'a ExtractedScene2d,
         index: usize,
         view: &'a ExtractedView,
     ) -> Option<ViewCapture<'a>> {
@@ -204,17 +194,12 @@ impl CanvasViews {
             return None;
         }
         Some(ViewCapture {
-            world,
+            scene,
             view,
             mapping: view.mapping_2d()?,
-            layers: CameraLayers2d::for_view(world.get_resource(), view, |entity| {
-                world.get(entity).copied()
-            }),
+            layers: scene.view(view).layers,
             canvas: &mut self.views[index],
             ancestry: &mut self.ancestry,
-            parallax: &mut self.parallax,
-            hierarchy: &mut self.hierarchy,
-            group_ordering: self.group_ordering,
         })
     }
 
@@ -335,18 +320,15 @@ pub(super) struct CanvasView {
 }
 
 impl CanvasView {
-    fn capture_sprite(&mut self, world: &World, entity: Entity) {
-        if let Some(&mask) = world.get::<SpriteMask2d>(entity).filter(|m| m.channel != 0) {
+    fn capture_sprite(&mut self, node: &CanvasNode, entity: Entity) {
+        if let Some(mask) = node.writer.filter(|m| m.channel != 0) {
             self.writers.insert(entity, Writer { mask, offset: 0 });
             self.active = true;
         }
-        if let Some(&receiver) = world
-            .get::<SpriteMaskReceiver2d>(entity)
-            .filter(|r| r.channel != 0)
-        {
+        if let Some(receiver) = node.receiver.filter(|r| r.channel != 0) {
             self.receivers.insert(entity, receiver);
         }
-        if !self.copies.is_empty() && world.get::<BackBufferSprite2d>(entity).is_some() {
+        if !self.copies.is_empty() && node.sample {
             self.samples.insert(entity);
         }
     }
@@ -372,15 +354,12 @@ impl CanvasView {
 }
 
 pub(super) struct ViewCapture<'a> {
-    world: &'a World,
+    scene: &'a ExtractedScene2d,
     view: &'a ExtractedView,
     mapping: ViewMapping2d,
     layers: RenderLayers,
     canvas: &'a mut CanvasView,
     ancestry: &'a mut Vec<Entity>,
-    parallax: &'a mut ParallaxScratch,
-    hierarchy: &'a mut HierarchyOrders,
-    group_ordering: bool,
 }
 
 impl ViewCapture<'_> {
@@ -394,15 +373,12 @@ impl ViewCapture<'_> {
             barrier: false,
         };
         let mut scope = placement.scope;
-        if self.group_ordering {
-            self.hierarchy.capture(self.world, entity);
-        }
         while scope != 0 {
             let group = &mut self.canvas.scopes[scope - 1];
-            if group
-                .order
-                .is_some_and(|previous| !key.cmp(previous, self.hierarchy).is_lt())
-            {
+            if group.order.is_some_and(|previous| {
+                !key.cmp(previous, self.scene.source_orders.as_deref())
+                    .is_lt()
+            }) {
                 break;
             }
             group.order = Some(key);
@@ -444,13 +420,13 @@ impl ViewCapture<'_> {
                 break *captured;
             }
             self.ancestry.push(current);
-            if self.ancestry.len() > self.world.entities().len() as usize {
-                break None;
-            }
-            let Some(parent) = self.world.get::<ChildOf>(current) else {
+            let Some(parent) = self.scene.canvas.get(&current).and_then(|node| node.parent) else {
                 break Some(Placement::root(self.view));
             };
-            current = parent.parent();
+            if self.ancestry.len() > self.scene.canvas.len() {
+                break None;
+            }
+            current = parent;
         };
         while let Some(entity) = self.ancestry.pop() {
             placement = placement.and_then(|parent| self.node(entity, parent));
@@ -460,24 +436,18 @@ impl ViewCapture<'_> {
     }
 
     fn node(&mut self, entity: Entity, mut placement: Placement) -> Option<Placement> {
-        let node = self.world.get_entity(entity).ok()?;
-        let group = node.get::<CanvasGroup2d>();
-        let mask = node.get::<ClipMask2d>();
+        let Some(node) = self.scene.canvas.get(&entity) else {
+            return Some(placement);
+        };
+        let (group, mask) = (node.group, node.clip);
         if group.is_none() && mask.is_none() {
             return Some(placement);
         }
         self.canvas.active = true;
-        if node.contains::<Disabled>()
-            || node
-                .get::<InheritedVisibility>()
-                .is_some_and(|visibility| !visibility.get())
-            || node
-                .get::<RenderLayers>()
-                .is_some_and(|layers| !self.layers.intersects(*layers))
-        {
+        if !node.visible || !self.layers.intersects(node.layers) {
             return None;
         }
-        let effect = group.copied().unwrap_or_default();
+        let effect = group.unwrap_or_default();
         let opacity = saturate_opacity(effect.opacity) * saturate_opacity(effect.tint.a);
         let effective_opacity = opacity
             * placement
@@ -488,13 +458,12 @@ impl ViewCapture<'_> {
             return None;
         }
         if effect.clip_rect.is_some() || mask.is_some() {
-            let pixel_from_local =
-                self.pixel_transform(entity, node.get::<GlobalTransform2d>()?)?;
+            let pixel_from_local = self.pixel_transform(entity, node.affine?)?;
             let group_clip = effect.clip_rect.map(|size| ClipMask2d {
                 size,
                 ..Default::default()
             });
-            for clip in group_clip.into_iter().chain(mask.copied()) {
+            for clip in group_clip.into_iter().chain(mask) {
                 let mask = Mask::clip(pixel_from_local, clip, &mut placement.clip.scissor)?;
                 if mask.uses_stencil() {
                     let index = self.canvas.masks.len();
@@ -530,12 +499,8 @@ impl ViewCapture<'_> {
         Some(placement)
     }
 
-    fn pixel_transform(&mut self, entity: Entity, global: &GlobalTransform2d) -> Option<Affine2> {
-        let mut affine = global.affine();
-        if let Some(pose) = self
-            .parallax
-            .world_placement(self.world, entity, self.mapping)
-        {
+    fn pixel_transform(&self, entity: Entity, mut affine: Affine2) -> Option<Affine2> {
+        if let Some(pose) = self.scene.placement(entity, self.mapping) {
             affine.translation = pose.presented;
         }
         let scale = Vec2::new(
@@ -709,7 +674,8 @@ impl CanvasViews {
         scopes[0]
             .children
             .extend((0..canvas.copies.len()).map(Child::Copy));
-        let compare = |left: DrawOrder, right: DrawOrder| left.cmp(right, &self.hierarchy);
+        let compare =
+            |left: DrawOrder, right: DrawOrder| left.cmp(right, self.source_orders.as_deref());
         for (index, group) in canvas.scopes.iter().enumerate() {
             if group.visible {
                 scopes[group.parent.scope]
@@ -738,12 +704,7 @@ impl CanvasViews {
             match draw.source {
                 DrawSource::Sprite(start) => {
                     let batch = &sprites.as_slice()[start.0];
-                    let fallback = PainterOrder {
-                        layer: batch.layer,
-                        z: 0.0,
-                        sort_key: batch.sort_key,
-                        sort_y: 0.0,
-                    };
+                    let fallback = batch.painter_order();
                     let range = self.sprite_range(start, draw.instances.len());
                     let orders = range.and_then(|range| sprites.painter_orders.get(range));
                     let owners = self.sprite_owners(sprites, start, draw.instances.len());

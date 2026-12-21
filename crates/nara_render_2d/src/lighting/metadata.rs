@@ -4,12 +4,12 @@ use nara_asset::AssetResolver;
 use nara_render_core::image::ImageAsset;
 
 use super::{
-    Color, Entity, ExtractedDirectionalLight2d, GlobalTransform2d, LightInfluence2d,
+    Color, Entity, ExtractedDirectionalLight2d, GlobalTransform, LightInfluence2d,
     LightOccluderOptions2d, LightTransmittance2d, LightingRaster2d, LightingSnap2d, LocalLight,
-    Vec3, World, nonnegative_rgb,
+    SelfShadow2d, Vec3, World, nonnegative_rgb,
 };
 #[cfg(any(feature = "wgpu", test))]
-use super::{LightMaskChannel2d, LocalLightOptics2d, SelfShadow2d, Vec2};
+use super::{LightMaskChannel2d, LocalLightOptics2d, Vec2};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LightMetadata2d {
@@ -45,7 +45,7 @@ pub(crate) struct SelectedLocalLight2d {
     #[cfg(any(feature = "wgpu", test))]
     pub(crate) optics: LocalLightOptics2d,
     #[cfg(any(feature = "wgpu", test))]
-    pub(crate) cookie_basis: Vec2,
+    pub(crate) cookie_basis: [f32; 4],
     #[cfg(any(feature = "wgpu", test))]
     pub(crate) cookie: Option<ImageAsset>,
 }
@@ -55,7 +55,7 @@ impl SelectedLocalLight2d {
         world: &World,
         metadata: LightMetadata2d,
         light: LocalLight,
-        transform: &GlobalTransform2d,
+        transform: &GlobalTransform,
     ) -> Self {
         #[cfg(not(any(feature = "wgpu", test)))]
         let _ = (world, transform);
@@ -74,20 +74,37 @@ impl SelectedLocalLight2d {
             if !optics.cookie_uv_offset.is_finite() {
                 optics.cookie_uv_offset = Vec2::ZERO;
             }
-            let cookie = AssetResolver::<ImageAsset>::resolve(world, optics.cookie.as_ref())
-                .value
-                .cloned();
-            let cookie_basis = match light {
-                LocalLight::Point(_) => transform
-                    .affine()
-                    .matrix2
-                    .x_axis
-                    .as_dvec2()
-                    .try_normalize()
-                    .map_or(Vec2::X, |axis| axis.as_vec2()),
-                LocalLight::Spot(spot) => spot.direction,
-            };
-            (optics, cookie, cookie_basis)
+            let mapping = optics.cookie.as_ref().and_then(|_| {
+                let basis = crate::projected_affine(transform)?.matrix2;
+                let (mut x, mut y) = (basis.x_axis.as_dvec2(), basis.y_axis.as_dvec2());
+                if matches!(light, LocalLight::Spot(_)) {
+                    let direction = world
+                        .get::<super::SpotLight2d>(metadata.entity)?
+                        .direction
+                        .as_dvec2()
+                        .try_normalize()?;
+                    (x, y) = (
+                        x * direction.x + y * direction.y,
+                        y * direction.x - x * direction.y,
+                    );
+                }
+                let x = x.try_normalize()?;
+                let y = y.try_normalize()?;
+                let area = x.perp_dot(y);
+                let rows = [
+                    (y.y / area) as f32,
+                    (-y.x / area) as f32,
+                    (x.y / area) as f32,
+                    (-x.x / area) as f32,
+                ];
+                rows.into_iter().all(f32::is_finite).then_some(rows)
+            });
+            let cookie = mapping.and_then(|_| {
+                AssetResolver::<ImageAsset>::resolve(world, optics.cookie.as_ref())
+                    .value
+                    .cloned()
+            });
+            (optics, cookie, mapping.unwrap_or([1.0, 0.0, 0.0, -1.0]))
         };
 
         Self {

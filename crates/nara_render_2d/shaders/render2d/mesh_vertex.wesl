@@ -68,7 +68,8 @@ fn project_mesh(input: MeshInput) -> VertexOutput {
             vec3f(1.0, 0.0, 1.0),
         );
         @else let fallback = tangent_frame(world[0], world[1], vec3f(1.0, 0.0, 1.0));
-        output.tangent_position = world * local;
+        // Center the varying before interpolation so sub-texel differences survive camera shear.
+        output.tangent_uv = input.uv - 0.5;
         output.normal_basis = vec4f(fallback, input.normal_scale);
         output.normal_encoding = input.normal_encoding;
         output.normal_uv_bounds = vec4f(0.0, 0.0, 1.0, 1.0);

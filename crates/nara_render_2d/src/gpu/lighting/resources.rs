@@ -218,7 +218,7 @@ impl GpuLight {
             falloff: [-f32::MAX, f32::MAX, 2.0, 1.0],
             cookie_rect: [0; 4],
             cookie_uv: [1.0, 1.0, 0.0, 0.0],
-            cookie_basis: [1.0, 0.0, 0.0, 0.0],
+            cookie_basis: [1.0, 0.0, 0.0, -1.0],
         }
     }
 }
@@ -311,7 +311,7 @@ impl ViewData {
                 source.optics.cookie_uv_offset.x,
                 source.optics.cookie_uv_offset.y,
             ];
-            gpu.cookie_basis = [source.cookie_basis.x, source.cookie_basis.y, 0.0, 0.0];
+            gpu.cookie_basis = source.cookie_basis;
             gpu.apply_influence(source.metadata.influence, use_field);
             ordered.push((
                 (

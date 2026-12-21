@@ -19,13 +19,13 @@ use nara_render_core::{
     view::{CameraViewIdentity, orthographic_half_extents},
     viewport_clip_to_physical, viewport_physical_to_clip,
 };
-use nara_scene::spatial::{GlobalTransform2d, Transform2d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 type CameraIdentity = CameraViewIdentity<Camera2d>;
 
 /// An orthographic scene camera.
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(CameraIdentity, Transform2d)]
+#[require(CameraIdentity, Transform)]
 #[component(on_remove = CameraIdentity::retire)]
 pub struct Camera2d {
     pub target: RenderTarget,
@@ -145,7 +145,7 @@ impl Camera2d {
     pub fn screen_to_world(
         &self,
         screen_pos: Vec2,
-        transform: &GlobalTransform2d,
+        transform: &GlobalTransform,
         viewport: ViewportRect,
     ) -> Option<Vec2> {
         let clip = viewport_physical_to_clip(viewport, screen_pos)?;
@@ -158,7 +158,7 @@ impl Camera2d {
     pub fn world_to_screen(
         &self,
         world_pos: Vec2,
-        transform: &GlobalTransform2d,
+        transform: &GlobalTransform,
         viewport: ViewportRect,
     ) -> Option<Vec2> {
         let screen = viewport_clip_to_physical(
@@ -170,10 +170,10 @@ impl Camera2d {
 
     fn mapping(
         &self,
-        transform: &GlobalTransform2d,
+        transform: &GlobalTransform,
         viewport: ViewportRect,
     ) -> Option<ViewMapping2d> {
-        CameraShot2d::new(transform.affine(), self).mapping(viewport)
+        CameraShot2d::new(crate::projected_affine(transform)?, self).mapping(viewport)
     }
 }
 

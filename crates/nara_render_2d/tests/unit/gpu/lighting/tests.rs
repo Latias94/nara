@@ -4,7 +4,7 @@ use crate::shader::builtin::{
 use nara_core::{Mat3, Vec2};
 use nara_ecs::{Schedule, World};
 use nara_render_core::{ViewMapping2d, ViewportRect};
-use nara_scene::spatial::{Transform2d, Visibility, propagate_spatial, register_spatial};
+use nara_scene::spatial::{Transform, Visibility, propagate_spatial, register_spatial};
 
 use crate::{
     RenderLayers,
@@ -37,7 +37,7 @@ fn per_view_budget_counts_match_selection_and_recover() {
     let spots: Vec<_> = (0..LOCAL_COUNT)
         .map(|_| {
             world
-                .spawn((spot, Transform2d::from_translation(spot_center)))
+                .spawn((spot, Transform::from_translation(spot_center.extend(0.0))))
                 .id()
         })
         .collect();
@@ -244,15 +244,41 @@ fn lighting_kernels_validate_without_extensions() {
 }
 
 #[test]
+fn shadow_grid_bounds_world_texels_under_shear_and_rejects_an_oversized_field() {
+    let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
+    let mapping = |slope| {
+        ViewMapping2d::orthographic(
+            Mat3::from_cols(
+                Vec2::ONE.extend(0.0),
+                Vec2::new(1.0, slope).extend(0.0),
+                nara_core::Vec3::Z,
+            ),
+            2.0,
+            viewport,
+        )
+        .unwrap()
+    };
+    let moderate = mapping(1.5);
+    let grid = crate::lighting::ShadowGrid::new(moderate, viewport.extent()).unwrap();
+    assert!(grid.extent.width > 64 && grid.extent.height > 80);
+    let largest_texel = grid.coordinates[2].max(grid.coordinates[3]);
+    for direction in [Vec2::X, Vec2::Y, Vec2::new(1.0, -1.0).normalize()] {
+        let pixels = moderate.world_vector_to_clip(direction * largest_texel) * 16.0;
+        assert!(pixels.length() <= 1.0 + 1e-5, "{pixels:?}");
+    }
+    assert!(crate::lighting::ShadowGrid::new(mapping(1.125), viewport.extent()).is_none());
+}
+
+#[test]
 fn shadow_grid_includes_world_margin_and_halves_to_one() {
     let mut world = World::new();
     let camera = world.spawn_empty().id();
-    world.spawn((PointLight2d::default(), Transform2d::from_xy(6.0, 0.0)));
+    world.spawn((PointLight2d::default(), Transform::from_xy(6.0, 0.0)));
     world.spawn((
         LightOccluder2d {
             half_extents: Vec2::splat(0.5),
         },
-        Transform2d::from_xy(5.75, 0.0),
+        Transform::from_xy(5.75, 0.0),
     ));
     register_spatial(&mut world);
     let mut schedule = Schedule::default();

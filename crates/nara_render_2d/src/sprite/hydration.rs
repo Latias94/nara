@@ -10,7 +10,7 @@ use nara_ecs::{
 };
 use nara_scene::{
     SceneUpdateSet,
-    components::{SceneAssetLinks, SpriteSource, Transform2d},
+    components::{SceneAssetLinks, SpriteSource, Transform},
     register_scene_dependency_kinds,
 };
 
@@ -354,7 +354,7 @@ fn hydrate_sprite_sources(
             hydrated.applied = authored_sprite(source);
             hydrated.applied.material.texture = image.map(nara_asset::TextureRef::handle);
             hydrated.applied.normal_map = normal_map;
-            commands.try_insert_if_new((hydrated.applied.clone(), Transform2d::default()));
+            commands.try_insert_if_new((hydrated.applied.clone(), Transform::default()));
         }
         hydrated.apply_binding(binding, material, &mut commands);
         if let Some(new) = new {

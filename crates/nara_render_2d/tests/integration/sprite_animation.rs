@@ -63,6 +63,55 @@ fn animation_app() -> App {
     app
 }
 
+#[test]
+fn standalone_fixed_animation_runs_after_simulate_under_strict_scheduling() {
+    use nara_app::FixedUpdateSet;
+    use nara_ecs::{
+        IntoScheduleConfigs,
+        bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
+    };
+
+    let mut app = animation_app();
+    let animation = add_asset(app.world_mut().unwrap(), animation_set()).unwrap();
+    let world = app.world_mut().unwrap();
+    let animator = SpriteAnimator::new(animation, "walk").with_clock(SpriteAnimationClock::Fixed);
+    world.spawn((Sprite::default(), animator));
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (|mut sprites: Query<&mut Sprite>| {
+            for mut sprite in &mut sprites {
+                sprite.texture_region = Some(region(3));
+            }
+        })
+        .in_set(FixedUpdateSet::Simulate),
+    )
+    .unwrap();
+    app.set_schedule_build_settings(
+        CoreStage::FixedUpdate,
+        ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        app.inspect_schedule(CoreStage::FixedUpdate)
+            .unwrap()
+            .ambiguities
+            .is_empty()
+    );
+    app.step_fixed(Duration::from_nanos(3)).unwrap();
+    let world = app.world_mut().unwrap();
+    assert_eq!(
+        world
+            .query::<&Sprite>()
+            .single(world)
+            .unwrap()
+            .texture_region,
+        Some(region(1))
+    );
+}
+
 fn cooked_source(entries: &[NpakInput<'_>]) -> RuntimeAssetSource {
     let archive = NpakArchive::from_bytes(encode_npak(entries).unwrap()).unwrap();
     RuntimeAssetSource::from_npak_archive(Arc::new(archive))

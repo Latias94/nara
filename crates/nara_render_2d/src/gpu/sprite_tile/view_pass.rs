@@ -13,15 +13,14 @@ use nara_render_core::{
     },
     graph::PassId,
 };
-use nara_render_data::LightingRaster2d;
 use nara_window::WindowId;
 
 use crate::{
-    lighting::LightingSources,
     material::AlphaMode,
     sprite_render::{
         batching::SpriteBatches,
         presentation::{PresentedPick2d, PresentedTarget2d},
+        scene::ExtractedScene2d,
     },
 };
 
@@ -169,18 +168,24 @@ impl RenderViewPass for SpriteTilePass {
             .cloned()
             .unwrap_or_default();
         self.capture_picks = world.contains_resource::<PresentedSpritePicks2d>();
+        let fallback = ExtractedScene2d::default();
+        let scene = world
+            .get_resource::<ExtractedScene2d>()
+            .unwrap_or(&fallback);
+        let effects = world.get_resource();
         let batches = world.get_resource::<SpriteBatches>();
         self.sprites = batches.map_or_else(SpriteBatches::default, |batches| {
-            batches.for_packet(world, frame)
+            batches.for_packet(scene, effects, frame)
         });
-        self.canvas.capture(world, frame, &self.sprites);
+        self.canvas.capture(scene, effects, frame, &self.sprites);
         self.particle_time = frame
             .captured_time()
             .map(|captured| captured.virtual_time())
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .unwrap_or_default();
         self.globals = nara_render_data::GlobalShaderParams::from_environment(
-            &nara_scene::spatial::wind3d::EnvironmentSnapshot3d::capture(world)
+            &scene
+                .environment
                 .current(self.particle_time.elapsed_seconds()),
             [0.0; 3],
         );
@@ -191,6 +196,7 @@ impl RenderViewPass for SpriteTilePass {
                 .and_then(|particles| particles.error.clone());
             self.auxiliary.capture(
                 world,
+                scene,
                 frame,
                 &self.sprites,
                 &mut self.canvas,
@@ -217,11 +223,7 @@ impl RenderViewPass for SpriteTilePass {
             lighting.tier = tier;
             lighting.hdr = hdr;
             lighting.msaa = ViewMsaa::select(
-                world
-                    .get::<LightingRaster2d>(view.camera_entity)
-                    .copied()
-                    .unwrap_or_default()
-                    .msaa,
+                scene.view(view).raster.msaa,
                 canvas,
                 lighting.lighting_tier(),
                 msaa_supported,
@@ -293,17 +295,17 @@ impl RenderViewPass for SpriteTilePass {
                 .iter()
                 .any(|lighting| lighting.has_lit || lighting.needs_neutral_snapshot())
         {
-            let sources = LightingSources::capture(world);
             for (index, (view, lighting)) in frame
                 .views()
                 .iter()
                 .zip(&mut self.view_lighting)
                 .enumerate()
             {
+                let settings = scene.view(view);
                 let snapshot = if lighting.needs_neutral_snapshot() {
-                    sources.for_view_or_neutral(world, view)
+                    scene.lights.for_view_or_neutral(view, settings)
                 } else if lighting.has_lit {
-                    sources.for_view(world, view)
+                    scene.lights.select_view(view, settings)
                 } else {
                     None
                 };
@@ -312,11 +314,7 @@ impl RenderViewPass for SpriteTilePass {
                 }
                 if lighting.tier != tier {
                     lighting.msaa = ViewMsaa::select(
-                        world
-                            .get::<LightingRaster2d>(view.camera_entity)
-                            .copied()
-                            .unwrap_or_default()
-                            .msaa,
+                        settings.raster.msaa,
                         self.canvas.get(index),
                         lighting.tier,
                         msaa_supported,
@@ -355,13 +353,18 @@ impl RenderViewPass for SpriteTilePass {
         _: &dyn Fn(nara_render_core::RenderViewId, &'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
+        let fallback = ExtractedScene2d::default();
+        let scene = world
+            .get_resource::<ExtractedScene2d>()
+            .unwrap_or(&fallback);
+        let effects = world.get_resource();
         let batches = world
             .get_resource::<SpriteBatches>()
             .map_or_else(SpriteBatches::default, |batches| {
-                batches.for_packet(world, frame)
+                batches.for_packet(scene, effects, frame)
             });
         let mut canvas = super::CanvasViews::default();
-        canvas.capture(world, frame, &batches);
+        canvas.capture(scene, effects, frame, &batches);
         for (index, batch) in batches.as_slice().iter().enumerate() {
             if let Some(view) = frame.local_view_index(batch.view_index)
                 && canvas
@@ -379,6 +382,7 @@ impl RenderViewPass for SpriteTilePass {
         }
         GeometryQueue::read_frame_images(
             world,
+            scene,
             frame,
             &batches,
             &mut canvas,

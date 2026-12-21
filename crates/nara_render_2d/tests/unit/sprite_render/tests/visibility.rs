@@ -148,17 +148,17 @@ fn direct_tile_changes_are_reobserved_even_after_dirty_chunks_are_cleared() {
             viewport_height: 2.0,
             ..Default::default()
         },
-        Transform2d::default(),
+        Transform::default(),
     ));
     let mut tiles = Tilemap::new(Vec2::ONE);
     tiles.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(0)));
     tiles.set_cell(TileCoord::new(4, 0), TileCell::new(TileIndex::new(0)));
-    let tilemap = world.spawn((tiles, Transform2d::default())).id();
+    let tilemap = world.spawn((tiles, Transform::default())).id();
     app.add_systems(
         CoreStage::Update,
         move |time: nara_ecs::Res<nara_app::RealTime>,
               mut maps: nara_ecs::Query<&mut Tilemap>,
-              mut transforms: nara_ecs::Query<&mut Transform2d>| {
+              mut transforms: nara_ecs::Query<&mut Transform>| {
             let mut map = maps.get_mut(tilemap).unwrap();
             match time.frame {
                 2 => {
@@ -179,7 +179,10 @@ fn direct_tile_changes_are_reobserved_even_after_dirty_chunks_are_cleared() {
                     map.set_cell(TileCoord::new(10, 0), TileCell::new(TileIndex::new(0)));
                 }
                 5 => {
-                    transforms.get_mut(tilemap).unwrap().translation = Vec2::new(-10.0, 0.0);
+                    transforms
+                        .get_mut(tilemap)
+                        .unwrap()
+                        .set_xy(Vec2::new(-10.0, 0.0));
                 }
                 _ => {}
             }

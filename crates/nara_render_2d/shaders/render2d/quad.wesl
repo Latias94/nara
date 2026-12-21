@@ -4,7 +4,8 @@ import package::render2d::vertex_output::VertexOutput;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::illumination::{lighting_draw, nara_2d_surface_illumination, nara_mask_channel};
 @if(NORMAL_LIGHTING) import package::core::color::linear_to_srgb;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::atlas::atlas_texel_centers;
-@if(NORMAL_LIGHTING && (SKINNED || DISPLACED)) import package::render2d::normal_basis::{axis_scale, tangent_frame};
+@if(NORMAL_LIGHTING && (SKINNED || DISPLACED || MESH_NORMALS)) import package::render2d::normal_basis::{axis_scale, tangent_frame};
+@if(NORMAL_LIGHTING && (SKINNED || DISPLACED || MESH_NORMALS)) import package::render2d::lighting_data::lighting;
 
 @group(0) @binding(0)
 var sprite_texture: texture_2d<f32>;
@@ -143,12 +144,13 @@ fn nara_sample_normal(input: VertexOutput) -> vec3<f32> {
     return encoded * 2.0 - 1.0;
 }
 
-@if(NORMAL_LIGHTING && (SKINNED || DISPLACED))
-fn nara_deformed_normal_basis(input: VertexOutput) -> vec3f {
-    let dp_x = dpdx(input.tangent_position);
-    let dp_y = dpdy(input.tangent_position);
-    let uv_x = dpdx(input.uv);
-    let uv_y = dpdy(input.uv);
+@if(NORMAL_LIGHTING && (SKINNED || DISPLACED || MESH_NORMALS))
+fn nara_mesh_normal_basis(input: VertexOutput) -> vec3f {
+    let dp_x = lighting.clip_to_world[0].xy * (2.0 / lighting.viewport.z);
+    let dp_y = lighting.clip_to_world[1].xy * (-2.0 / lighting.viewport.w);
+    let centered = abs(input.tangent_uv) < abs(input.uv);
+    let uv_x = select(dpdx(input.uv), dpdx(input.tangent_uv), centered);
+    let uv_y = select(dpdy(input.uv), dpdy(input.tangent_uv), centered);
     let du = vec2f(uv_x.x, uv_y.x);
     let dv = vec2f(uv_x.y, uv_y.y);
     let du_scale = axis_scale(du);
@@ -158,15 +160,23 @@ fn nara_deformed_normal_basis(input: VertexOutput) -> vec3f {
         vec2f(-input.normal_basis.y, input.normal_basis.x) * input.normal_basis.z,
         vec3f(1.0, 0.0, 1.0),
     );
-    if du_scale > 0.0 && dv_scale > 0.0 {
+    if du_scale > 0.0 && du_scale <= 3.402823e38 && dv_scale > 0.0 && dv_scale <= 3.402823e38 {
         let scaled_u = du / du_scale;
         let scaled_v = dv / dv_scale;
         let determinant = scaled_u.x * scaled_v.y - scaled_u.y * scaled_v.x;
-        if abs(determinant) > 1e-5 {
+        if determinant != 0.0 {
             let orientation = sign(determinant);
             let tangent = orientation * (dp_x * scaled_v.y - dp_y * scaled_v.x);
             let bitangent = orientation * (dp_x * scaled_u.y - dp_y * scaled_u.x);
-            return tangent_frame(tangent, bitangent, fallback);
+            let scale = vec2f(axis_scale(tangent), axis_scale(bitangent));
+            if all(scale > vec2f(0.0)) && all(scale <= vec2f(3.402823e38)) {
+                let t = tangent / scale.x;
+                let b = bitangent / scale.y;
+                let area = t.x * b.y - t.y * b.x;
+                if abs(area) > 0.0 {
+                    return tangent_frame(t, b, fallback);
+                }
+            }
         }
     }
     return fallback;
@@ -189,7 +199,7 @@ fn nara_surface_normal(input: VertexOutput) -> vec3f {
         tangent_normal = normalize(scaled / magnitude);
     }
     var basis = input.normal_basis.xyz;
-    @if(SKINNED || DISPLACED) { basis = nara_deformed_normal_basis(input); }
+    @if(SKINNED || DISPLACED || MESH_NORMALS) { basis = nara_mesh_normal_basis(input); }
     let bitangent = vec2(-basis.y, basis.x) * basis.z;
     return vec3(basis.xy * tangent_normal.x + bitangent * tangent_normal.y, tangent_normal.z);
 }

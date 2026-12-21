@@ -132,12 +132,20 @@ fn forward_msaa_and_raster_keep_default_receivers_batched() {
     let view = view(RenderTarget::PrimaryWindow, 0, 0, ViewLoadOp::Load);
     let mut world = World::new();
     let owners: Arc<[nara_ecs::Entity]> = (0..256).map(|_| world.spawn_empty().id()).collect();
-    let snapshot = LightingSources::capture(&world).for_view_or_neutral(&world, &view);
+    let snapshot = LightingSources::capture(&world).for_view_or_neutral(
+        &view,
+        crate::lighting::LightingView2d::capture(&world, &view),
+    );
     let mut batch = batch(&view, 0, Color::WHITE, None);
     batch.instances = vec![batch.instances[0]; owners.len()].into();
     let mut sprites = SpriteBatches::default();
     sprites.replace(vec![batch]);
-    sprites.lighting_depths = (0..owners.len()).map(|i| i as f32).collect();
+    sprites.painter_orders = (0..owners.len())
+        .map(|index| crate::sprite::PainterOrder {
+            z: index as f32,
+            ..Default::default()
+        })
+        .collect();
     sprites.owners = Some(owners.clone());
     let canvas = CanvasViews::default();
     for (tier, msaa) in [
@@ -206,6 +214,8 @@ fn forward_msaa_and_raster_keep_default_receivers_batched() {
 #[test]
 fn recording_reuses_each_targets_planned_lighting() {
     use crate::lighting::{Lighting2d, LightingDefaults2d};
+    use crate::sprite_render::scene::{ExtractedScene2d, SceneCapture};
+    use nara_ecs::FromWorld;
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImagePacket,
         build_image_render_frame_packet,
@@ -246,6 +256,8 @@ fn recording_reuses_each_targets_planned_lighting() {
     let phase = WindPhase3d::at_time(&wind, 3.0);
     world.spawn(wind);
     world.insert_resource(phase);
+    world.init_resource::<ExtractedScene2d>();
+    let mut scene = SceneCapture::from_world(&mut world);
     pass.begin_frame_extraction(&world, &[&first, &second], true);
     for (index, (packet, channel)) in [(&first, 0.25), (&second, 0.5)].into_iter().enumerate() {
         let mut environment = EnvironmentFrame3d {
@@ -261,6 +273,11 @@ fn recording_reuses_each_targets_planned_lighting() {
         batches.replace(vec![batch(&packet.views()[0], 0, Color::WHITE, None)]);
         world.insert_resource(batches);
         update_ambient(&mut world, Color::rgb(channel, 0.0, 0.0));
+        let mut views = ExtractedViews::default();
+        views.push(packet.views()[0]);
+        world.insert_resource(views);
+        scene.capture(&mut world);
+        update_ambient(&mut world, Color::WHITE);
         pass.extract(&world, packet, &|_, _| false);
         assert_eq!(capture(&pass).x, channel);
         assert_eq!(

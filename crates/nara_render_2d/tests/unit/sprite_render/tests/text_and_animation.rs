@@ -47,12 +47,17 @@ fn glyph_quads_follow_affine_tint_depth_and_inherited_visibility() {
     world.spawn(camera());
     let tint = Color::rgba(0.2, 0.3, 0.4, 0.8);
     let parent = world
-        .spawn(Transform2d {
-            translation: Vec2::new(10., 12.),
-            scale: Vec2::new(2., 3.),
-            rotation: std::f32::consts::FRAC_PI_2,
-            z: 3.,
-        })
+        .spawn((
+            Transform {
+                translation: Vec2::new(10., 12.).extend(0.0),
+                scale: Vec2::new(2., 3.).extend(1.0),
+                rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            },
+            nara_scene::spatial::RenderOrder2d {
+                sub_order: 3.0,
+                ..Default::default()
+            },
+        ))
         .id();
     let entity = world
         .spawn((
@@ -255,7 +260,7 @@ fn moving_text_reuses_local_quads_and_invalidates_on_content_and_atlas_changes()
     for i in 1..=10 {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform2d>(entity)
+            .get_mut::<Transform>(entity)
             .unwrap()
             .translation
             .x = i as f32;

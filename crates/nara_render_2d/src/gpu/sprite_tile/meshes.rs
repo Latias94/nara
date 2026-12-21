@@ -1,31 +1,26 @@
-use std::collections::HashMap;
-
 use bytemuck::{Pod, Zeroable};
 use nara_asset::Handle;
 use nara_core::{Affine2, Vec2};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderImage2d, ViewMapping2d,
+    RenderFramePacket, RenderImage2d, ViewMapping2d,
     gpu::{RenderPassContext, WgpuRenderError},
 };
-use nara_scene::spatial::GlobalTransform2d;
 
 use crate::{
-    camera::{CameraLayers2d, parallax::ParallaxScratch},
     mesh2d::{
         Mesh2dMaterialExtension,
         extract::{ExtractedMesh2d, ExtractedMeshes2d},
     },
-    sprite::{PainterOrder, SiblingIndices, Sprite, sanitize_normal_scale},
+    sprite::{PainterOrder, sanitize_normal_scale},
     sprite_render::{
         NormalMapState, PreparedTexture2d,
-        batching::{QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches},
-        painter_order,
+        batching::SpriteBatches,
         presentation::PickMesh2d,
+        scene::{ExtractedScene2d, source_order},
         subtrees::{ExtractedMultiMesh2d, ExtractedSubtrees},
         surface::LightingDraw2d,
     },
-    tilemap::Tilemap,
 };
 
 use nara_render_data::{AlphaMode, RenderLayers};
@@ -84,8 +79,6 @@ pub(super) struct GeometryQueue {
     mesh_sources: Vec<ExtractedMesh2d>,
     multi_mesh_sources: Vec<ExtractedMultiMesh2d>,
     pub(super) particles: Vec<ExtractedEmitter>,
-    hierarchy: HierarchyOrders,
-    parallax: ParallaxScratch,
     transforms: Vec<MeshInstance>,
 }
 
@@ -102,6 +95,7 @@ impl GeometryQueue {
 
     pub(super) fn read_frame_images(
         world: &World,
+        scene: &ExtractedScene2d,
         frame: &RenderFramePacket,
         sprites: &SpriteBatches,
         canvas: &mut CanvasViews,
@@ -118,7 +112,7 @@ impl GeometryQueue {
             return;
         }
         let mut draws = Self::default();
-        draws.capture(world, frame, sprites, canvas, &[]);
+        draws.capture(world, scene, frame, sprites, canvas, &[]);
         for mesh in &draws.mesh_sources {
             if let Some(image) = mesh.image.as_ref().and_then(PreparedTexture2d::target) {
                 read(image);
@@ -148,7 +142,6 @@ impl GeometryQueue {
         self.mesh_sources.clear();
         self.multi_mesh_sources.clear();
         self.particles.clear();
-        self.hierarchy.clear();
         self.transforms.clear();
     }
 
@@ -193,6 +186,7 @@ impl GeometryQueue {
     pub(super) fn capture(
         &mut self,
         world: &World,
+        scene: &ExtractedScene2d,
         frame: &RenderFramePacket,
         sprites: &SpriteBatches,
         canvas: &mut CanvasViews,
@@ -204,8 +198,7 @@ impl GeometryQueue {
         if meshes.is_empty() && multi_meshes.is_empty() && particles.is_empty() {
             return;
         }
-        let camera_layers = world.get_resource::<CameraLayers2d>();
-        let hierarchy = &mut self.hierarchy;
+        let source_order = |entity| source_order(scene.source_orders.as_deref(), entity);
         if self.views.len() < frame.views().len() {
             self.views
                 .resize_with(frame.views().len(), MeshView::default);
@@ -214,22 +207,27 @@ impl GeometryQueue {
             let Some(mapping) = view.mapping_2d() else {
                 continue;
             };
-            let layers =
-                CameraLayers2d::for_view(camera_layers, view, |entity| world.get(entity).copied());
+            let layers = scene.view(view).layers;
             let queued = &mut self.views[index];
             queued.layers = layers;
-            let mut canvas = canvas.view_capture(world, index, view);
+            let mut canvas = canvas.view_capture(scene, index, view);
             for mesh in meshes.iter().filter(|mesh| layers.intersects(mesh.layers)) {
-                let order = mesh_order(mesh);
+                let mut affine = mesh.affine;
+                let origin = scene.placement(mesh.entity, mapping);
+                if let Some(pose) = origin {
+                    affine.translation = pose.presented;
+                }
+                let Some(order) = mesh
+                    .order
+                    .for_view(mesh.sort_offset, origin.map(|pose| pose.presented))
+                else {
+                    continue;
+                };
                 if canvas
                     .as_mut()
                     .is_some_and(|canvas| !canvas.candidate(mesh.entity, order))
                 {
                     continue;
-                }
-                let mut affine = mesh.affine;
-                if let Some(pose) = self.parallax.world_placement(world, mesh.entity, mapping) {
-                    affine.translation = pose.presented;
                 }
                 let Some(transform) = MeshInstance::project(mapping, affine, mesh) else {
                     continue;
@@ -237,7 +235,6 @@ impl GeometryQueue {
                 if let Some(canvas) = &mut canvas {
                     canvas.draw(mesh.entity);
                 }
-                hierarchy.capture(world, mesh.entity);
                 let source = self.mesh_sources.len();
                 self.mesh_sources.push(ExtractedMesh2d {
                     affine,
@@ -260,24 +257,22 @@ impl GeometryQueue {
                 .iter()
                 .filter(|mesh| layers.intersects(mesh.layers))
             {
-                let order = PainterOrder {
-                    layer: mesh.mesh.layer,
-                    z: mesh.global.z() + mesh.mesh.z_order,
-                    sort_key: 0,
-                    sort_y: 0.0,
-                };
-                if !order.z.is_finite() {
-                    continue;
+                let mut affine = mesh.affine;
+                let origin = scene.placement(mesh.entity, mapping);
+                if let Some(pose) = origin {
+                    affine.translation = pose.presented;
                 }
+                let Some(order) = mesh
+                    .order
+                    .for_view(mesh.sort_offset, origin.map(|pose| pose.presented))
+                else {
+                    continue;
+                };
                 if canvas
                     .as_mut()
                     .is_some_and(|canvas| !canvas.candidate(mesh.entity, order))
                 {
                     continue;
-                }
-                let mut affine = mesh.global.affine();
-                if let Some(pose) = self.parallax.world_placement(world, mesh.entity, mapping) {
-                    affine.translation = pose.presented;
                 }
                 let Some(uniform) = MultiMeshUniform::project(mesh, affine, mapping) else {
                     continue;
@@ -285,7 +280,6 @@ impl GeometryQueue {
                 if let Some(canvas) = &mut canvas {
                     canvas.draw(mesh.entity);
                 }
-                hierarchy.capture(world, mesh.entity);
                 let source = self.multi_mesh_sources.len();
                 self.multi_mesh_sources.push(mesh.clone());
                 queued.draws.push(QueuedGeometry {
@@ -306,11 +300,18 @@ impl GeometryQueue {
                 .enumerate()
                 .filter(|(_, emitter)| layers.intersects(emitter.layers) && emitter.image.is_some())
             {
-                let order = PainterOrder {
-                    layer: emitter.settings.layer,
-                    z: emitter.z,
-                    sort_key: 0,
-                    sort_y: 0.0,
+                let presented_origin = if emitter.settings.local_space {
+                    scene
+                        .placement(emitter.entity, mapping)
+                        .map(|pose| pose.presented)
+                } else {
+                    None
+                };
+                let Some(order) = emitter
+                    .order
+                    .for_view(emitter.sort_offset, presented_origin)
+                else {
+                    continue;
                 };
                 if canvas
                     .as_mut()
@@ -318,13 +319,6 @@ impl GeometryQueue {
                 {
                     continue;
                 }
-                let presented_origin = if emitter.settings.local_space {
-                    self.parallax
-                        .world_placement(world, emitter.entity, mapping)
-                        .map(|pose| pose.presented)
-                } else {
-                    None
-                };
                 let Some(uniform) =
                     ParticleViewUniform::project(emitter, mapping, presented_origin)
                 else {
@@ -333,7 +327,6 @@ impl GeometryQueue {
                 if let Some(canvas) = &mut canvas {
                     canvas.draw(emitter.entity);
                 }
-                hierarchy.capture(world, emitter.entity);
                 queued.draws.push(QueuedGeometry {
                     geometry: Geometry::Particles { source, uniform },
                     order,
@@ -348,21 +341,15 @@ impl GeometryQueue {
                 });
             }
             queued.draws.sort_by(|left, right| {
-                left.order.compare(&right.order).then_with(|| {
-                    hierarchy
-                        .order(left.entity)
-                        .cmp(hierarchy.order(right.entity))
-                })
+                left.order
+                    .compare(&right.order)
+                    .then_with(|| source_order(left.entity).cmp(&source_order(right.entity)))
             });
         }
         if self.is_empty() {
             return;
         }
-        let items = world
-            .get_resource::<QueuedSpriteItems>()
-            .map(QueuedSpriteItems::as_slice);
         let owners = sprites.owners.as_deref();
-        let hierarchy = &mut self.hierarchy;
         let mut start = 0;
         for (index, batch) in sprites.as_slice().iter().enumerate() {
             let count = batch.instances.len();
@@ -380,41 +367,17 @@ impl GeometryQueue {
                 continue;
             }
             let entities = owners.and_then(|owners| owners.get(range.clone()));
-            // Retained packets can rebuild different batches. Only reuse the sorted queue
-            // when its instances still match this packet's geometry and owners.
-            let matching = items.and_then(|items| items.get(range)).filter(|items| {
-                items
-                    .iter()
-                    .zip(&batch.instances)
-                    .enumerate()
-                    .all(|(i, (item, instance))| {
-                        item.view_index == batch.view_index
-                            && item.instance == *instance
-                            && entities.is_some_and(|entities| entities[i] == item.entity)
-                    })
-            });
+            let orders = sprites.painter_orders.get(range);
+            let fallback = batch.painter_order();
             for instance in 0..count {
+                let order = orders.map_or(fallback, |orders| orders[instance]);
                 let entity = entities.map(|entities| entities[instance]);
-                let order = matching.map_or_else(
-                    || {
-                        sprite_order(
-                            world,
-                            &frame.views()[view_index],
-                            batch,
-                            instance,
-                            entity,
-                            &mut self.parallax,
-                        )
-                    },
-                    |items| painter_order(&items[instance]),
-                );
                 while let Some(mesh) = meshes.get_mut(*cursor) {
                     let mut compare = mesh.order.compare(&order);
                     if compare.is_eq()
                         && let Some(entity) = entity
                     {
-                        hierarchy.capture(world, entity);
-                        compare = hierarchy.order(mesh.entity).cmp(hierarchy.order(entity));
+                        compare = source_order(mesh.entity).cmp(&source_order(entity));
                     }
                     // Existing sprites on the same entity paint before its mesh at equal depth.
                     if !compare.is_lt() {
@@ -562,92 +525,6 @@ impl GeometryQueue {
     }
 }
 
-#[derive(Default)]
-pub(super) struct HierarchyOrders {
-    siblings: SiblingIndices,
-    indices: HashMap<Entity, usize>,
-    paths: Vec<(u32, Vec<usize>)>,
-}
-
-impl HierarchyOrders {
-    pub(super) fn clear(&mut self) {
-        self.indices.clear();
-        self.siblings.clear();
-    }
-
-    pub(super) fn capture(&mut self, world: &World, entity: Entity) {
-        let index = self.indices.len();
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.indices.entry(entity) {
-            if index == self.paths.len() {
-                self.paths.push((0, Vec::new()));
-            }
-            let (root, path) = &mut self.paths[index];
-            *root = self.siblings.root(world, entity, path);
-            entry.insert(index);
-        }
-    }
-
-    pub(super) fn order(&self, entity: Entity) -> &(u32, Vec<usize>) {
-        &self.paths[self.indices[&entity]]
-    }
-}
-
-fn mesh_order(mesh: &ExtractedMesh2d) -> PainterOrder {
-    PainterOrder {
-        layer: mesh.instance.layer,
-        z: mesh.z,
-        sort_key: 0,
-        sort_y: 0.0,
-    }
-}
-
-fn sprite_order(
-    world: &World,
-    view: &ExtractedView,
-    batch: &SpriteBatch,
-    instance: usize,
-    owner: Option<Entity>,
-    parallax: &mut ParallaxScratch,
-) -> PainterOrder {
-    let mut order = PainterOrder {
-        layer: batch.layer,
-        z: 0.0,
-        sort_key: batch.sort_key,
-        sort_y: 0.0,
-    };
-    let Some(entity) = owner.or_else(|| batch.tile_chunk.as_ref().map(|chunk| chunk.entity)) else {
-        return order;
-    };
-    let Some(global) = world.get::<GlobalTransform2d>(entity) else {
-        return order;
-    };
-    order.z = global.z();
-    let Some(mapping) = view.mapping_2d() else {
-        return order;
-    };
-    let affine = global.affine();
-    order.sort_y = match batch.kind {
-        SpriteBatchKind::Sprite => world
-            .get::<Sprite>(entity)
-            .and_then(|sprite| sprite.y_sort_anchor)
-            .map_or(0.0, |anchor| {
-                let translation = parallax
-                    .world_placement(world, entity, mapping)
-                    .map_or(affine.translation, |pose| pose.presented);
-                (affine.matrix2 * anchor + translation).y
-            }),
-        SpriteBatchKind::Tilemap => world
-            .get::<Tilemap>(entity)
-            .and_then(|map| map.y_sort_anchor)
-            .map_or(0.0, |anchor| {
-                (mapping.clip_to_world(batch.instances[instance].center) + affine.matrix2 * anchor)
-                    .y
-            }),
-        SpriteBatchKind::Trail => 0.0,
-    };
-    order
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct MeshInstance {
@@ -735,59 +612,6 @@ impl MeshInstance {
     }
 }
 
-#[test]
-fn skinned_bounds_include_f32_cancellation_before_projection() {
-    use crate::mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dVertex, SkinWeight2d};
-    use nara_render_core::ViewportRect;
-    let viewport = ViewportRect::new(0, 0, 128, 128).unwrap();
-    let mapping = ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap();
-    let x = 100_000_000.0_f32;
-    let scale = 1.0 + f32::EPSILON;
-    let translation = -(x + 8.0);
-    // Separate f32 multiply/add places the left edge on screen. Exact arithmetic
-    // puts the entire triangle to the right of the viewport.
-    assert_eq!(x * scale + translation, 0.0);
-    assert!(f64::from(x) * f64::from(scale) + f64::from(translation) > 2.0);
-    let vertices = [
-        Vec2::new(x, -1.0),
-        Vec2::new(x + 8.0, 0.0),
-        Vec2::new(x, 1.0),
-    ]
-    .map(|position| Mesh2dVertex {
-        position,
-        uv: Vec2::ZERO,
-        color: [1.0; 4],
-    });
-    let geometry = Mesh2dAsset::new_skinned(
-        vertices.to_vec(),
-        vec![0, 1, 2],
-        vec![SkinWeight2d::rigid(0); 3],
-    )
-    .unwrap();
-    let handle = nara_asset::allocate_anonymous_handle().unwrap();
-    let pose =
-        Affine2::from_scale_angle_translation(Vec2::new(scale, 1.0), 0.0, Vec2::X * translation);
-    let mesh = ExtractedMesh2d {
-        entity: Entity::PLACEHOLDER,
-        instance: Mesh2d::new(handle),
-        material: None,
-        capture: None,
-        geometry,
-        revision: nara_asset::Assets::default().slot_revision(handle),
-        image: None,
-        affine: Affine2::IDENTITY,
-        z: 0.0,
-        layers: RenderLayers::DEFAULT,
-        unlit: true,
-        pickable: false,
-        palette: Some(vec![pose].into()),
-        normal: NormalMapState::Absent,
-        normal_scale: 1.0,
-        surface: Default::default(),
-    };
-    assert!(MeshInstance::project(mapping, mesh.affine, &mesh).is_some());
-    assert!(
-        MeshInstance::project(mapping, Affine2::from_translation(Vec2::X * 1000.0), &mesh)
-            .is_none()
-    );
-}
+#[cfg(test)]
+#[path = "../../../tests/unit/gpu/sprite_tile/mesh_bounds.rs"]
+mod bounds_tests;

@@ -8,9 +8,7 @@ use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_render_core::image::ImageAsset;
-#[cfg(feature = "sprite-render")]
-use nara_scene::spatial::GlobalTransform2d;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::{GlobalRenderOrder2d, Transform};
 
 pub use crate::material::SpriteMaterial;
 
@@ -33,7 +31,7 @@ pub use visual::{NineSlice, SpriteScaleMode};
 pub use nara_render_data::{SpriteAnchor, TextureRegion};
 
 #[derive(Debug, Clone, PartialEq, Component)]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct Sprite {
     pub material: SpriteMaterial,
     /// Linear tangent-space normal texture using the sprite's UVs, with green pointing up.
@@ -53,7 +51,7 @@ pub struct Sprite {
     pub layer: i32,
     /// Explicit sort group within a layer. Y sorting never crosses this key.
     pub sort_key: i32,
-    /// Share a same-group parent's foot line when this sprite has no offset.
+    /// Share the parent's layer, sort group and Y anchor while keeping this sprite's depth.
     pub inherit_sort: bool,
     /// Local point used for descending world-Y order within the sort group.
     /// `None` participates at world Y = 0 and keeps authored order with equal anchors.
@@ -255,12 +253,6 @@ impl Sprite {
             self.flip_y,
         ))
     }
-
-    #[cfg(feature = "sprite-render")]
-    pub(crate) fn world_sort_y(&self, global: &GlobalTransform2d) -> f32 {
-        self.y_sort_anchor
-            .map_or(0.0, |anchor| global.transform_point(anchor).y)
-    }
 }
 
 pub(crate) fn sanitize_normal_scale(scale: f32) -> f32 {
@@ -271,15 +263,33 @@ pub(crate) fn sanitize_normal_scale(scale: f32) -> f32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct PainterOrder {
     pub layer: i32,
+    /// Resolved painter depth, including the draw's local bias.
     pub z: f32,
     pub sort_key: i32,
     pub sort_y: f32,
 }
 
 impl PainterOrder {
+    pub(crate) fn resolve(
+        self,
+        scene: GlobalRenderOrder2d,
+        affine: nara_core::Affine2,
+    ) -> Option<Self> {
+        let z = (scene.sub_order + self.z) + 0.0;
+        let sort_y = projected_sort_offset(scene, affine)
+            .map_or(self.sort_y, |offset| affine.translation.y + offset)
+            + 0.0;
+        (z.is_finite() && sort_y.is_finite()).then_some(Self {
+            layer: self.layer.saturating_add(scene.layer),
+            z,
+            sort_key: scene.sort_group.unwrap_or(self.sort_key),
+            sort_y,
+        })
+    }
+
     pub fn compare(&self, other: &Self) -> Ordering {
         self.layer
             .cmp(&other.layer)
@@ -287,6 +297,23 @@ impl PainterOrder {
             .then_with(|| self.sort_key.cmp(&other.sort_key))
             .then_with(|| compare_world_sort_y(self.sort_y, other.sort_y))
     }
+
+    #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+    pub(crate) fn for_view(mut self, offset: Option<f32>, origin: Option<Vec2>) -> Option<Self> {
+        if let (Some(offset), Some(origin)) = (offset, origin) {
+            self.sort_y = (origin.y + offset) + 0.0;
+        }
+        self.sort_y.is_finite().then_some(self)
+    }
+}
+
+pub(crate) fn projected_sort_offset(
+    scene: GlobalRenderOrder2d,
+    affine: nara_core::Affine2,
+) -> Option<f32> {
+    scene
+        .y_sort_offset
+        .map(|offset| affine.matrix2.y_axis.y * offset)
 }
 
 pub(crate) fn compare_world_sort_y(left: f32, right: f32) -> Ordering {
@@ -295,6 +322,8 @@ pub(crate) fn compare_world_sort_y(left: f32, right: f32) -> Ordering {
     right.total_cmp(&left)
 }
 
+#[cfg(feature = "sprite-render")]
+pub(crate) use hierarchy::RenderOrderScene;
 mod hierarchy;
 #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
 pub(crate) use hierarchy::SiblingIndices;

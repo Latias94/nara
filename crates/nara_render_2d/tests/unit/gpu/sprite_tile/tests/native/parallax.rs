@@ -5,7 +5,7 @@ use nara_render_core::{
     runtime_integration::publish_presented_world_frame,
 };
 use nara_render_data::{ParallaxLayer2d, Pickable2d};
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
+use nara_scene::spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform};
 use nara_window::{PrimaryWindowId, Window, WindowId, WindowResolution};
 
 use crate::{
@@ -79,7 +79,7 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
     let sprite = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::rgb(1.0, 0.0, 0.0)),
-            Transform2d::from_xy(1.0e20, -1.0e20),
+            Transform::from_xy(1.0e20, -1.0e20),
             ParallaxLayer2d {
                 offset: Vec2::new(-0.5, 0.5),
                 factor: Vec2::ONE,
@@ -321,7 +321,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
         .unwrap();
 
     let window = Window::new("parallax", WindowResolution::new(8, 4));
-    let authored = Transform2d::from_xy(50.0, 60.0);
+    let authored = Transform::from_xy(50.0, 60.0);
     let world = app.world_mut().unwrap();
     world.spawn(window.clone());
     world.insert_resource(PrimaryWindowId(window.id));
@@ -344,7 +344,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
                 order: order as i32,
                 ..Default::default()
             },
-            Transform2d::from_xy(center_x, 0.0),
+            Transform::from_xy(center_x, 0.0),
         ));
     }
     let layer = world
@@ -369,7 +369,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
         TileCoord::new(0, 0),
         TileCell::new(TileIndex::new(0)).with_color(Color::rgb(0.0, 1.0, 0.0)),
     );
-    world.spawn((tiles, Transform2d::from_xy(-0.5, -1.5), ChildOf(parent)));
+    world.spawn((tiles, Transform::from_xy(-0.5, -1.5), ChildOf(parent)));
 
     let attachment = RenderTargetView {
         view: &harness.view,
@@ -381,9 +381,9 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
     for index in 1..=7 {
         app.update_with_delta(Duration::ZERO).unwrap();
         let world = app.world();
-        assert_eq!(world.get::<Transform2d>(layer), Some(&authored));
+        assert_eq!(world.get::<Transform>(layer), Some(&authored));
         assert_eq!(
-            world.get::<GlobalTransform2d>(layer).unwrap().translation(),
+            world.get::<GlobalTransform>(layer).unwrap().translation(),
             authored.translation
         );
 
@@ -509,7 +509,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
     let camera = split.views()[0].camera_entity;
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform2d>(camera)
+        .get_mut::<Transform>(camera)
         .unwrap()
         .translation
         .x += 32.0;

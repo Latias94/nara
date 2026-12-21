@@ -23,7 +23,7 @@ use nara_render_core::{
     runtime_integration::RenderExtractSet, view::AdditionalViews,
 };
 use nara_scene::spatial::{
-    ChildOf, GlobalTransform2d, SpatialPlugin, SpatialSet, Transform2d, Visibility,
+    ChildOf, GlobalTransform, SpatialPlugin, SpatialSet, Transform, Visibility,
 };
 use nara_window::{Window, WindowId, WindowPlugin, WindowResolution};
 
@@ -82,7 +82,7 @@ fn camera_extraction_keeps_other_dimensions_and_clears_each_target_once() {
                 order: 4,
                 ..Camera2d::default()
             },
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
         ))
         .id();
     let left = world
@@ -91,7 +91,7 @@ fn camera_extraction_keeps_other_dimensions_and_clears_each_target_once() {
                 viewport: ViewportRect::new(0, 0, 640, 720),
                 ..Camera2d::default()
             },
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
         ))
         .id();
     let camera_3d = world.spawn_empty().id();
@@ -148,10 +148,10 @@ fn standalone_camera_extracts_completed_affine_projection_after_deferred_edits()
         CoreStage::PostUpdate,
         (|mut commands: Commands| {
             let parent = commands
-                .spawn(Transform2d {
-                    translation: Vec2::new(100.0, 40.0),
-                    scale: Vec2::new(-2.0, 3.0),
-                    ..Transform2d::IDENTITY
+                .spawn(Transform {
+                    translation: Vec2::new(100.0, 40.0).extend(0.0),
+                    scale: Vec2::new(-2.0, 3.0).extend(1.0),
+                    ..Transform::IDENTITY
                 })
                 .id();
             commands.spawn((
@@ -160,15 +160,15 @@ fn standalone_camera_extracts_completed_affine_projection_after_deferred_edits()
                     viewport_height: 180.0,
                     ..Camera2d::default()
                 },
-                Transform2d {
-                    translation: Vec2::new(10.0, -5.0),
-                    scale: Vec2::new(0.5, 2.0),
-                    ..Transform2d::IDENTITY
+                Transform {
+                    translation: Vec2::new(10.0, -5.0).extend(0.0),
+                    scale: Vec2::new(0.5, 2.0).extend(1.0),
+                    ..Transform::IDENTITY
                 },
                 ChildOf(parent),
             ));
         })
-        .after(SpatialSet::PostUpdate),
+        .after(SpatialSet::PostRebaseRefresh),
     )
     .unwrap();
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -216,7 +216,7 @@ fn camera_identity_survives_visibility_and_resize_but_changes_on_reinsertion() {
         .unwrap();
     let parent = world.spawn(Visibility::Inherited).id();
     let camera = world
-        .spawn((Camera2d::default(), Transform2d::IDENTITY, ChildOf(parent)))
+        .spawn((Camera2d::default(), Transform::IDENTITY, ChildOf(parent)))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     extract(&mut runtime);
@@ -269,7 +269,7 @@ fn canvas_capture_uses_the_raster_that_produced_the_views() {
             viewport: ViewportRect::new(200, 100, 200, 120),
             ..Camera2d::default()
         },
-        Transform2d::IDENTITY,
+        Transform::IDENTITY,
     ));
     app.add_systems(
         CoreStage::Extract,
@@ -307,10 +307,10 @@ fn captured_time_and_pose_survive_exact_step_and_image_adaptation() {
         .unwrap();
     app.world_mut()
         .unwrap()
-        .spawn((Camera2d::default(), Transform2d::IDENTITY));
+        .spawn((Camera2d::default(), Transform::IDENTITY));
     app.add_systems(
         CoreStage::FixedUpdate,
-        (|mut camera: Query<&mut Transform2d>| {
+        (|mut camera: Query<&mut Transform>| {
             camera.single_mut().unwrap().translation.x += 1.0;
         })
         .in_set(FixedUpdateSet::Simulate),
@@ -373,13 +373,13 @@ fn invalid_camera_extraction_preserves_the_previous_views_and_clock() {
     let camera = app
         .world_mut()
         .unwrap()
-        .spawn((Camera2d::default(), Transform2d::IDENTITY))
+        .spawn((Camera2d::default(), Transform::IDENTITY))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     extract(&mut runtime);
     let previous = views(&runtime).clone();
     edit(&mut runtime, |world| {
-        world.get_mut::<Transform2d>(camera).unwrap().scale = Vec2::ZERO;
+        world.get_mut::<Transform>(camera).unwrap().scale = nara_core::Vec3::Z;
     });
     assert!(runtime.drive(Duration::ZERO).is_err());
     assert_eq!(views(&runtime), &previous);
@@ -403,7 +403,7 @@ fn non_finite_camera_settings_preserve_the_previous_capture() {
         let camera = app
             .world_mut()
             .unwrap()
-            .spawn((Camera2d::default(), Transform2d::IDENTITY))
+            .spawn((Camera2d::default(), Transform::IDENTITY))
             .id();
         let mut runtime = RuntimeInstance::start(app).unwrap();
         extract(&mut runtime);
@@ -432,7 +432,7 @@ fn offscreen_extraction_uses_explicit_viewport_and_target() {
                 clear_color: Some(Color::WHITE),
                 ..Camera2d::default()
             },
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
         ))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -464,19 +464,19 @@ fn zoomed_projection_round_trips_physical_pixels_and_disabled_cameras_keep_their
             .with_clear_color(Color::WHITE)
             .with_order(7)
     };
-    let transform = Transform2d::from_xy(3.0, -5.0)
-        .with_rotation(std::f32::consts::FRAC_PI_2)
-        .with_scale(Vec2::new(-2.0, 0.5));
+    let transform = Transform::from_xy(3.0, -5.0)
+        .with_rotation_z(std::f32::consts::FRAC_PI_2)
+        .with_scale(Vec2::new(-2.0, 0.5).extend(1.0));
     let entity = app.world_mut().unwrap().spawn((camera, transform)).id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     extract(&mut runtime);
     let view = views(&runtime).as_slice()[0];
-    let global = runtime.world().get::<GlobalTransform2d>(entity).unwrap();
+    let global = runtime.world().get::<GlobalTransform>(entity).unwrap();
     let center = Vec2::new(110.0, 70.0);
     let top = Vec2::new(110.0, 20.0);
     assert_eq!(
         camera.screen_to_world(center, global, viewport),
-        Some(transform.translation)
+        Some(transform.xy())
     );
     let world = camera.screen_to_world(top, global, viewport).unwrap();
     assert!(world.abs_diff_eq(Vec2::new(-2.0, -5.0), 1e-5));
@@ -629,10 +629,10 @@ fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
     app.add_plugin(CameraRig2dPlugin).unwrap();
     let image = RenderImage2d::allocate_handle().unwrap();
     let world = app.world_mut().unwrap();
-    let left = world.spawn(Transform2d::from_xy(-70.0, 0.0)).id();
-    let right = world.spawn(Transform2d::from_xy(50.0, 0.0)).id();
+    let left = world.spawn(Transform::from_xy(-70.0, 0.0)).id();
+    let right = world.spawn(Transform::from_xy(50.0, 0.0)).id();
     let hidden = world
-        .spawn((Transform2d::from_xy(1000.0, 1000.0), Visibility::Hidden))
+        .spawn((Transform::from_xy(1000.0, 1000.0), Visibility::Hidden))
         .id();
     let camera = world
         .spawn((
@@ -675,7 +675,7 @@ fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
 
     let world = app.world_mut().unwrap();
     world.entity_mut(left).despawn();
-    world.get_mut::<Transform2d>(right).unwrap().translation.x = 95.0;
+    world.get_mut::<Transform>(right).unwrap().translation.x = 95.0;
     for _ in 0..16 {
         advance(&mut app);
     }
@@ -683,8 +683,8 @@ fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
     assert!(center.abs_diff_eq(Vec2::new(75.0, 0.0), 1e-4));
     assert!((half - 25.0).abs() < 1e-4);
     assert_eq!(
-        app.world().get::<Transform2d>(camera),
-        Some(&Transform2d::IDENTITY)
+        app.world().get::<Transform>(camera),
+        Some(&Transform::IDENTITY)
     );
     assert_eq!(app.world().get::<Camera2d>(camera).unwrap().zoom, 1.0);
 }
@@ -736,7 +736,7 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
         .id();
     let tied = [0.0, 4.0].map(|x| {
         world
-            .spawn((VirtualCamera2d::default(), Transform2d::from_xy(x, 0.0)))
+            .spawn((VirtualCamera2d::default(), Transform::from_xy(x, 0.0)))
             .id()
     });
     let other_shot = world
@@ -745,12 +745,10 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
                 channel: 9,
                 ..Default::default()
             },
-            Transform2d::from_xy(256.0, 0.0),
+            Transform::from_xy(256.0, 0.0),
         ))
         .id();
-    let hidden = world
-        .spawn((Transform2d::IDENTITY, Visibility::Hidden))
-        .id();
+    let hidden = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();
     world.spawn((
         VirtualCamera2d {
             priority: i32::MAX,
@@ -793,7 +791,7 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
                 zoom: Some(3.0),
                 ..Default::default()
             },
-            Transform2d::from_xy(40.0, 0.0),
+            Transform::from_xy(40.0, 0.0),
         ))
         .id();
     for shot in tied {
@@ -823,7 +821,7 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
                 blend_easing: Easing::QuadIn,
                 ..Default::default()
             },
-            Transform2d::from_xy(80.0, 0.0),
+            Transform::from_xy(80.0, 0.0),
         ))
         .id();
     world.get_mut::<VirtualCamera2d>(first).unwrap().enabled = false;
@@ -855,8 +853,8 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
             .abs_diff_eq(Vec2::ZERO, 1e-5)
     );
     assert_eq!(
-        app.world().get::<Transform2d>(camera),
-        Some(&Transform2d::IDENTITY)
+        app.world().get::<Transform>(camera),
+        Some(&Transform::IDENTITY)
     );
     assert_eq!(app.world().get::<Camera2d>(camera).unwrap().zoom, 1.0);
 }
@@ -885,18 +883,18 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
                 priority: 2,
                 ..Default::default()
             },
-            Transform2d::from_xy(2.0, 0.0),
+            Transform::from_xy(2.0, 0.0),
         ))
         .id();
     let cut = world
         .spawn((
             VirtualCamera2d::default(),
-            Transform2d::from_xy(10.0, 0.0),
+            Transform::from_xy(10.0, 0.0),
             Name::new("cut"),
         ))
         .id();
     let blend = world
-        .spawn((VirtualCamera2d::default(), Transform2d::from_xy(30.0, 0.0)))
+        .spawn((VirtualCamera2d::default(), Transform::from_xy(30.0, 0.0)))
         .id();
     let timeline = add_asset(
         world,
@@ -975,7 +973,7 @@ fn extreme_valid_v1_framing_zoom_preserves_validated_camera_shot() {
         ..Window::default()
     });
     let target = world
-        .spawn(Transform2d::from_translation(Vec2::new(4.0, 2.0)))
+        .spawn(Transform::from_translation(Vec2::new(4.0, 2.0).extend(0.0)))
         .id();
     let camera = world
         .spawn((
@@ -983,7 +981,7 @@ fn extreme_valid_v1_framing_zoom_preserves_validated_camera_shot() {
                 viewport_height: 100.0,
                 ..Default::default()
             },
-            Transform2d::default(),
+            Transform::default(),
             CameraRig2d::default(),
             CameraFraming2d {
                 min_zoom: f32::MIN_POSITIVE,

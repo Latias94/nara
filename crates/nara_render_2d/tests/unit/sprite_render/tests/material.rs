@@ -63,13 +63,13 @@ fn all_declared_textures_are_captured_in_binding_order_and_missing_draws_are_ski
     let stock = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE),
-            Transform2d::default(),
+            Transform::default(),
         ))
         .id();
     let custom = world
         .spawn((
             Sprite::from_color(Vec2::ONE, Color::WHITE),
-            Transform2d::default(),
+            Transform::default(),
             binding.clone(),
         ))
         .id();
@@ -78,7 +78,7 @@ fn all_declared_textures_are_captured_in_binding_order_and_missing_draws_are_ski
     tilemap.set_cell(TileCoord::new(1, 0), TileCell::new(TileIndex::new(1)));
     world.spawn((
         Sprite::from_color(Vec2::ONE, Color::WHITE),
-        Transform2d::default(),
+        Transform::default(),
         tilemap,
         missing_binding,
     ));
@@ -582,7 +582,7 @@ fn spawn_camera(world: &mut World) -> Entity {
                 viewport_height: 100.0,
                 ..Camera2d::default()
             },
-            Transform2d::default(),
+            Transform::default(),
         ))
         .id()
 }

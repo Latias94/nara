@@ -3,8 +3,8 @@
 use std::{collections::HashSet, mem, time::Duration};
 
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, VirtualTime,
+    App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    VirtualTime,
 };
 use nara_asset::{
     AssetLoadSet, AssetServer, AssetStates, Assets, Handle, LoadState, RuntimeAssetSource,
@@ -12,21 +12,19 @@ use nara_asset::{
 use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::schedule::{IntoScheduleConfigs, SystemSet};
 use nara_ecs::{
-    Commands, Component, DetectChanges, Entity, Has, Local, Query, Ref, Res, ResMut, SystemParam,
-    With, Without,
-    bevy_ecs::{
-        self,
-        entity::Entities,
-        entity_disabling::Disabled,
-        query::{Allow, QueryData},
-    },
+    Commands, Component, DetectChanges, Entity, Local, Query, Ref, Res, ResMut, SystemParam, With,
+    Without,
 };
 use nara_render_core::image::ImageAsset;
 use nara_render_data::{EmissionState, LifetimeRamp, RampLerp};
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, SPATIAL_PLUGIN_ID, SpatialSet, Transform2d};
+use nara_scene::spatial::{
+    GlobalTransform, OriginRebaseHandlerSet, SPATIAL_PLUGIN_ID, SpatialConsumerSet,
+    SpatialFixedSet, SpatialRoots, WorldOriginRebase, WorldOriginRebaseEvent,
+    WorldOriginRebasePoses3d,
+};
 
 use crate::{
-    camera::{Camera2d, ParallaxLayer2d},
+    camera::parallax::{ParallaxScene, ParallaxScratch},
     material::AlphaMode,
     sprite::TextureRegion,
 };
@@ -49,7 +47,6 @@ pub struct ParticleRenderInstance {
     pub world_center: Vec2,
     pub world_x_axis: Vec2,
     pub world_y_axis: Vec2,
-    pub world_z: f32,
     pub color: Color,
     pub texture: Option<Handle<ImageAsset>>,
     pub texture_region: Option<TextureRegion>,
@@ -68,119 +65,19 @@ impl ParticleRenderInstance {
     }
 }
 
-/// A sampled world-space translation and its response to the current view's camera center.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub struct ParallaxAnchor2d {
-    authored_origin: [f64; 2],
-    presented_origin: [f64; 2],
-    factor: [f64; 2],
-}
-
-impl ParallaxAnchor2d {
-    /// Applies the sampled parallax translation to a world-space point for one view.
-    #[must_use]
-    pub fn place(self, point: Vec2, camera_center: Vec2) -> Vec2 {
-        let placed = Vec2::from_array(
-            self.place_precise(point, camera_center)
-                .map(|axis| axis as f32),
-        );
-        if placed.is_finite() { placed } else { point }
-    }
-
-    pub(crate) fn place_precise(self, point: Vec2, camera_center: Vec2) -> [f64; 2] {
-        let point = point.to_array().map(f64::from);
-        let camera = camera_center.to_array().map(f64::from);
-        std::array::from_fn(|axis| {
-            (point[axis] - self.authored_origin[axis])
-                + self.presented_origin[axis]
-                + camera[axis] * self.factor[axis]
-        })
-    }
-}
-
-#[derive(QueryData)]
-struct ParallaxHistoryNode {
-    parent: Option<&'static ChildOf>,
-    global: Option<&'static GlobalTransform2d>,
-    local: Option<&'static Transform2d>,
-    layer: Option<&'static ParallaxLayer2d>,
-    camera: Has<Camera2d>,
-    disabled: Has<Disabled>,
-}
-
-struct Ancestor {
-    global: Affine2,
-    local: Option<Vec2>,
-    layer: Option<ParallaxLayer2d>,
-}
+pub use crate::camera::parallax::ParallaxAnchor2d;
 
 #[derive(SystemParam)]
 pub(crate) struct ParallaxHistory<'w, 's> {
-    layers: Query<'w, 's, (), (With<ParallaxLayer2d>, Without<Camera2d>)>,
-    nodes: Query<'w, 's, ParallaxHistoryNode, Allow<Disabled>>,
-    entities: &'w Entities,
-    ancestry: Local<'s, Vec<Ancestor>>,
+    scene: ParallaxScene<'w, 's>,
+    scratch: Local<'s, ParallaxScratch>,
 }
 
 impl ParallaxHistory<'_, '_> {
     pub(crate) fn capture(&mut self, entity: Entity) -> ParallaxAnchor2d {
-        self.capture_layered(entity).unwrap_or_default()
-    }
-
-    fn capture_layered(&mut self, entity: Entity) -> Option<ParallaxAnchor2d> {
-        if self.layers.is_empty() {
-            return None;
-        }
-        self.ancestry.clear();
-        let mut current = Some(entity);
-        let mut remaining = self.entities.len();
-        while let Some(node) = current.and_then(|entity| self.nodes.get(entity).ok()) {
-            remaining = remaining.checked_sub(1)?;
-            current = node.parent.map(ChildOf::parent);
-            if let Some(global) = node.global {
-                self.ancestry.push(Ancestor {
-                    global: global.affine(),
-                    local: node.local.map(|transform| transform.translation),
-                    layer: node
-                        .layer
-                        .filter(|_| !node.camera && !node.disabled)
-                        .copied(),
-                });
-            }
-        }
-
-        // Use the camera's parent-space placement rule and accumulate its camera terms in world space.
-        let authored = self.ancestry.first()?.global.translation;
-        let mut parent = Affine2::IDENTITY;
-        let mut origin = None;
-        let mut factor = Vec2::ZERO.as_dvec2();
-        for node in self.ancestry.iter().rev() {
-            let matrix = parent.matrix2.as_dmat2();
-            let determinant = matrix.determinant();
-            if let Some(layer) = node.layer.filter(|layer| {
-                parent.is_finite()
-                    && determinant.is_finite()
-                    && determinant != 0.0
-                    && node.local.is_some()
-                    && layer.offset.is_finite()
-                    && layer.factor.is_finite()
-            }) {
-                let parent_origin = origin.unwrap_or_else(|| parent.translation.as_dvec2());
-                origin = Some(parent_origin + matrix * layer.offset.as_dvec2());
-                factor += layer.factor.as_dvec2();
-            } else if let Some(origin) = &mut origin {
-                *origin += node.local.map_or_else(
-                    || node.global.translation.as_dvec2() - parent.translation.as_dvec2(),
-                    |local| matrix * local.as_dvec2(),
-                );
-            }
-            parent = node.global;
-        }
-        Some(ParallaxAnchor2d {
-            authored_origin: authored.as_dvec2().to_array(),
-            presented_origin: origin?.to_array(),
-            factor: factor.to_array(),
-        })
+        self.scene
+            .anchor(entity, &mut self.scratch)
+            .unwrap_or_default()
     }
 }
 
@@ -279,63 +176,74 @@ impl ParticleEmitterState2d {
     pub fn render_instances<'a>(
         &'a self,
         emitter: &'a ParticleEmitter2d,
-        global: &'a GlobalTransform2d,
+        global: &'a GlobalTransform,
     ) -> impl ExactSizeIterator<Item = ParticleRenderInstance> + 'a {
+        let affine = crate::projected_affine(global);
         let config = &emitter.config;
-        self.particles
-            .iter()
-            .take(if self.valid { self.particles.len() } else { 0 })
-            .map(move |particle| {
-                let (center, transform) = match &particle.birth {
-                    Some(birth) => (particle.position, &birth.transform),
-                    None => (global.transform_point(particle.position), global),
-                };
-                let progress = particle.age.as_secs_f32() / particle.lifetime;
-                let half_size = LifetimeRamp::sample_sorted(
-                    config.size_stops.as_deref().unwrap_or_default(),
-                    [config.size_over_life.start, config.size_over_life.end],
-                    progress,
-                    |stop| (stop.position, stop.size),
-                ) * 0.5;
-                let rotation = f64::from(particle.rotation)
-                    + f64::from(particle.angular_velocity) * particle.age.as_secs_f64();
-                let basis = transform.affine().matrix2;
-                let (world_x_axis, world_y_axis) = if rotation == 0.0 {
-                    (basis.x_axis, basis.y_axis)
-                } else {
-                    let (sin, cos) = rotation.sin_cos();
-                    (
-                        basis * Vec2::new(cos as f32, sin as f32),
-                        basis * Vec2::new(-sin as f32, cos as f32),
-                    )
-                };
-
-                ParticleRenderInstance {
-                    world_center: center,
-                    world_x_axis: world_x_axis * half_size,
-                    world_y_axis: world_y_axis * half_size,
-                    world_z: transform.z(),
-                    color: LifetimeRamp::sample_sorted(
-                        config.color_stops.as_deref().unwrap_or_default(),
-                        [config.color_over_life.start, config.color_over_life.end],
-                        progress,
-                        |stop| (stop.position, stop.color),
-                    ),
-                    texture: self.texture.or(self.resolved_texture),
-                    texture_region: config.texture_region,
-                    alpha_mode: config.alpha_mode,
-                    layer: config.layer,
-                    sort_key: config.sort_key,
-                    parallax_anchor: particle.birth.map(|birth| birth.parallax_anchor),
+        let particles = if self.valid {
+            self.particles.as_slice()
+        } else {
+            &[]
+        };
+        let remaining = if affine.is_some() {
+            particles.len()
+        } else {
+            particles.iter().filter(|p| p.birth.is_some()).count()
+        };
+        let inner = particles.iter().filter_map(move |particle| {
+            let (center, transform) = match particle.birth {
+                Some(birth) => (particle.position, birth.transform),
+                None => {
+                    let transform = affine?;
+                    (transform.transform_point2(particle.position), transform)
                 }
+            };
+            let progress = particle.age.as_secs_f32() / particle.lifetime;
+            let half_size = LifetimeRamp::sample_sorted(
+                config.size_stops.as_deref().unwrap_or_default(),
+                [config.size_over_life.start, config.size_over_life.end],
+                progress,
+                |stop| (stop.position, stop.size),
+            ) * 0.5;
+            let rotation = f64::from(particle.rotation)
+                + f64::from(particle.angular_velocity) * particle.age.as_secs_f64();
+            let basis = transform.matrix2;
+            let (world_x_axis, world_y_axis) = if rotation == 0.0 {
+                (basis.x_axis, basis.y_axis)
+            } else {
+                let (sin, cos) = rotation.sin_cos();
+                (
+                    basis * Vec2::new(cos as f32, sin as f32),
+                    basis * Vec2::new(-sin as f32, cos as f32),
+                )
+            };
+
+            Some(ParticleRenderInstance {
+                world_center: center,
+                world_x_axis: world_x_axis * half_size,
+                world_y_axis: world_y_axis * half_size,
+                color: LifetimeRamp::sample_sorted(
+                    config.color_stops.as_deref().unwrap_or_default(),
+                    [config.color_over_life.start, config.color_over_life.end],
+                    progress,
+                    |stop| (stop.position, stop.color),
+                ),
+                texture: self.texture.or(self.resolved_texture),
+                texture_region: config.texture_region,
+                alpha_mode: config.alpha_mode,
+                layer: config.layer,
+                sort_key: config.sort_key,
+                parallax_anchor: particle.birth.map(|birth| birth.parallax_anchor),
             })
+        });
+        RenderInstances { remaining, inner }
     }
 
     fn advance(
         &mut self,
         config: &ParticleEmitterConfig,
         delta: Duration,
-        global: &GlobalTransform2d,
+        global: &GlobalTransform,
         capture_anchor: impl FnOnce() -> ParallaxAnchor2d,
     ) {
         let Some((_, random)) = &mut self.random else {
@@ -353,6 +261,9 @@ impl ParticleEmitterState2d {
             true
         });
 
+        let Some(world_from_local) = crate::projected_affine(global) else {
+            return;
+        };
         let free = config
             .max_particles
             .saturating_sub(self.particles.len() as u32);
@@ -370,10 +281,10 @@ impl ParticleEmitterState2d {
             return;
         }
         let birth = (!config.local_space).then(|| ParticleBirth {
-            transform: *global,
+            transform: world_from_local,
             parallax_anchor: capture_anchor(),
         });
-        let affine = birth.map_or(Affine2::IDENTITY, |birth| birth.transform.affine());
+        let affine = birth.map_or(Affine2::IDENTITY, |birth| birth.transform);
 
         for _ in 0..count {
             let lifetime = sample(config.lifetime_range, random);
@@ -396,9 +307,30 @@ impl ParticleEmitterState2d {
 
 #[derive(Debug, Clone, Copy)]
 struct ParticleBirth {
-    transform: GlobalTransform2d,
+    transform: Affine2,
     parallax_anchor: ParallaxAnchor2d,
 }
+
+struct RenderInstances<I> {
+    remaining: usize,
+    inner: I,
+}
+
+impl<I: Iterator> Iterator for RenderInstances<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.inner.next()?;
+        self.remaining -= 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<I: Iterator> ExactSizeIterator for RenderInstances<I> {}
 
 #[derive(Debug)]
 struct Particle {
@@ -496,9 +428,7 @@ impl Plugin for ParticlePlugin {
         )?;
         app.configure_sets(
             CoreStage::FixedUpdate,
-            ParticleUpdateSet
-                .in_set(FixedUpdateSet::Finalize)
-                .after(SpatialSet::AfterFixed),
+            ParticleUpdateSet.in_set(SpatialFixedSet::Particles),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
@@ -506,11 +436,15 @@ impl Plugin for ParticlePlugin {
         )?
         .configure_sets(
             CoreStage::PostUpdate,
-            ParticleUpdateSet.after(SpatialSet::PostUpdate),
+            ParticleUpdateSet.in_set(SpatialConsumerSet::VirtualParticles),
         )?
         .add_systems(
             CoreStage::PostUpdate,
             advance_virtual.in_set(ParticleUpdateSet),
+        )?
+        .add_systems(
+            WorldOriginRebase,
+            rebase_particles.in_set(OriginRebaseHandlerSet::Particles2d),
         )?
         .add_systems(
             CoreStage::TaskUpdate,
@@ -529,6 +463,54 @@ impl Plugin for ParticlePlugin {
     }
 }
 
+pub(crate) fn rebase_particles(
+    event: Res<WorldOriginRebaseEvent>,
+    poses: Res<WorldOriginRebasePoses3d>,
+    mut roots: SpatialRoots,
+    mut emitters: Query<(Entity, &mut ParticleEmitterState2d)>,
+) {
+    for (entity, mut state) in &mut emitters {
+        let shift = rebase_displacement(&poses, entity, event.delta);
+        let camera_delta = history_camera_delta(&mut roots, entity, &event);
+        if shift == [0.0; 2] && camera_delta == Vec2::ZERO {
+            continue;
+        }
+        for particle in &mut state.particles {
+            if let Some(birth) = &mut particle.birth {
+                particle.position = poses
+                    .translate_position(entity, particle.position.extend(0.0), -event.delta)
+                    .truncate();
+                birth.parallax_anchor.rebase(shift, camera_delta);
+            }
+        }
+    }
+}
+
+pub(crate) fn history_camera_delta(
+    roots: &mut SpatialRoots,
+    entity: Entity,
+    event: &WorldOriginRebaseEvent,
+) -> Vec2 {
+    if roots.is_exempt(entity) {
+        Vec2::ZERO
+    } else {
+        event.delta.truncate()
+    }
+}
+
+pub(crate) fn rebase_displacement(
+    poses: &WorldOriginRebasePoses3d,
+    entity: Entity,
+    delta: nara_core::Vec3,
+) -> [f64; 2] {
+    let coarse = poses.translate_position(entity, nara_core::Vec3::ZERO, -delta);
+    if !coarse.is_finite() {
+        return [0.0; 2];
+    }
+    let residual = poses.translate_position(entity, -coarse, -delta);
+    (coarse.truncate().as_dvec2() + residual.truncate().as_dvec2()).to_array()
+}
+
 fn advance_fixed(time: Res<FixedTime>, mut emitters: Emitters) {
     emitters.advance(ParticleClock2d::Fixed, time.delta());
 }
@@ -540,7 +522,7 @@ fn advance_virtual(time: Res<VirtualTime>, mut emitters: Emitters) {
 type EmitterItem = (
     Entity,
     Ref<'static, ParticleEmitter2d>,
-    &'static GlobalTransform2d,
+    &'static GlobalTransform,
     Option<&'static mut ParticleEmitterState2d>,
 );
 
@@ -625,7 +607,3 @@ fn retry_deferred_particle_images(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/particles/anchor_tests.rs"]
-mod anchor_tests;

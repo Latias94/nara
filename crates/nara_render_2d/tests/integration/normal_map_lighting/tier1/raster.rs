@@ -5,7 +5,7 @@ use nara_render_2d::{
 };
 use nara_render_core::{Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderTarget};
 use nara_render_data::{LightReceiver2d, Lighting2d, LightingRaster2d, LightingSnap2d, Msaa2d};
-use nara_scene::spatial::{ChildOf, Transform2d};
+use nara_scene::spatial::{ChildOf, Transform};
 
 use super::{
     HdrFrame, PIXEL_CENTER, Probe, TOLERANCE, assert_pixel, assert_raster_settings, finish,
@@ -29,7 +29,7 @@ fn world_texel_snap_is_stable_under_pan_and_expands_light_bins() {
                 intensity: 0.8,
                 color: Color::WHITE,
             },
-            Transform2d::from_xy(-1.4, 0.5),
+            Transform::from_xy(-1.4, 0.5),
         ))
         .id();
     world.entity_mut(camera).insert(LightingRaster2d {
@@ -62,7 +62,7 @@ fn world_texel_snap_is_stable_under_pan_and_expands_light_bins() {
         Vec2::new(0.3, 0.25),
         Vec2::new(1.35, -0.75),
     ] {
-        probe.edit(|world| world.get_mut::<Transform2d>(camera).unwrap().translation = pan);
+        probe.edit(|world| world.get_mut::<Transform>(camera).unwrap().set_xy(pan));
         assert_pixel(
             HdrFrame::read(&mut probe).at(first - pan),
             reference,
@@ -71,7 +71,10 @@ fn world_texel_snap_is_stable_under_pan_and_expands_light_bins() {
         );
     }
     probe.edit(|world| {
-        world.get_mut::<Transform2d>(camera).unwrap().translation = Vec2::ZERO;
+        world
+            .get_mut::<Transform>(camera)
+            .unwrap()
+            .set_xy(Vec2::ZERO);
         world.get_mut::<LightingRaster2d>(camera).unwrap().snap = LightingSnap2d::Continuous;
     });
     let frame = HdrFrame::read(&mut probe);
@@ -83,7 +86,10 @@ fn world_texel_snap_is_stable_under_pan_and_expands_light_bins() {
     // Center a narrow light inside its 16-pixel bin. The snapped cell crosses both bin edges.
     let bin_center = PIXEL_CENTER + Vec2::X * 0.4;
     probe.edit(|world| {
-        world.get_mut::<Transform2d>(light).unwrap().translation = bin_center;
+        world
+            .get_mut::<Transform>(light)
+            .unwrap()
+            .set_xy(bin_center);
         world.get_mut::<PointLight2d>(light).unwrap().radius = 0.1;
         world.get_mut::<LightingRaster2d>(camera).unwrap().snap = LightingSnap2d::WorldTexel {
             size: 1.6,
@@ -117,7 +123,7 @@ fn msaa_x4_resolves_lighting_and_partial_geometry_coverage_together() {
     );
     world.entity_mut(receiver).insert((
         LightReceiver2d::default(),
-        Transform2d::from_translation(PIXEL_CENTER).with_rotation(0.37),
+        Transform::from_translation(PIXEL_CENTER.extend(0.0)).with_rotation_z(0.37),
     ));
     let mut probe = Probe::new(app, image);
     assert!(
@@ -201,9 +207,11 @@ fn msaa_load_prefill_preserves_background_and_transparent_painter_order() {
                 .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Straight)),
             LightReceiver2d::default(),
             RenderLayers::layer(1),
-            Transform2d::from_translation(PIXEL_CENTER)
-                .with_rotation(0.37)
-                .with_z(z),
+            Transform::from_translation(PIXEL_CENTER.extend(0.0)).with_rotation_z(0.37),
+            nara_scene::spatial::RenderOrder2d {
+                sub_order: z,
+                ..Default::default()
+            },
         ));
     }
     let mut probe = Probe::new(app, image);
@@ -266,7 +274,7 @@ fn inherit_load_msaa_additive_preserves_background() {
         Sprite::from_color(Vec2::splat(3.0), Color::rgba(0.6, 0.0, 0.0, 0.5))
             .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive)),
         RenderLayers::layer(1),
-        Transform2d::IDENTITY,
+        Transform::IDENTITY,
     ));
     let mut probe = Probe::new(app, image);
     let frame = HdrFrame::read(&mut probe);
@@ -293,7 +301,7 @@ fn msaa_unsupported_canvas_stencil_and_backbuffer_views_keep_single_sample_pixel
     let world = app.world_mut().unwrap();
     world.entity_mut(camera).insert(LightingRaster2d::default());
     let group = world
-        .spawn((CanvasGroup2d::default(), Transform2d::IDENTITY))
+        .spawn((CanvasGroup2d::default(), Transform::IDENTITY))
         .id();
     let receiver = rectangle(
         world,

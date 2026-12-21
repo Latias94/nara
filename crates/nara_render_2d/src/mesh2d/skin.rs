@@ -5,7 +5,7 @@ use nara_ecs::{
     Entity, World,
     bevy_ecs::{entity_disabling::Disabled, query::Allow, world::EntityRef},
 };
-use nara_scene::{SceneManager, SceneMember, spatial::GlobalTransform2d};
+use nara_scene::{SceneManager, SceneMember, spatial::GlobalTransform};
 
 use super::{Bone2d, Mesh2dAsset, MeshSkin2d, Skeleton2d, SkeletonEntity2d};
 
@@ -19,7 +19,7 @@ pub enum SkinError {
     MissingSkeleton,
     #[error("Skeleton2d joint {0} is missing or could not be resolved")]
     MissingJoint(u16),
-    #[error("joint {0} requires Bone2d and GlobalTransform2d")]
+    #[error("joint {0} requires Bone2d and GlobalTransform")]
     MissingBone(u16),
     #[error("joint {0} produces a non-finite skin transform")]
     InvalidBoneTransform(u16),
@@ -31,7 +31,7 @@ type RigComponents<'a> = (
     Option<&'a MeshSkin2d>,
     Option<&'a Skeleton2d>,
     Option<&'a Bone2d>,
-    Option<&'a GlobalTransform2d>,
+    Option<&'a GlobalTransform>,
     Option<&'a SceneMember>,
 );
 
@@ -113,9 +113,9 @@ fn palette<'w>(
             .and_then(|&reference| resolve(reference, root.4))
             .ok_or(SkinError::MissingJoint(joint))?;
         let (bone, pose) = bone.zip(pose).ok_or(SkinError::MissingBone(joint))?;
+        let pose = crate::finite_xy_affine(pose).ok_or(SkinError::InvalidBoneTransform(joint))?;
         let transform =
-            (mesh_from_world * pose.affine().as_daffine2() * bone.inverse_bind().as_daffine2())
-                .as_affine2();
+            (mesh_from_world * pose.as_daffine2() * bone.inverse_bind().as_daffine2()).as_affine2();
         if !transform.is_finite() {
             return Err(SkinError::InvalidBoneTransform(joint));
         }

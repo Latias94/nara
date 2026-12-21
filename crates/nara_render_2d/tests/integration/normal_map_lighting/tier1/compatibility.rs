@@ -7,7 +7,7 @@ use nara_render_data::{
     DirectionalLight2d, Emissive2d, LightInfluence2d, LightOccluderOptions2d, LightReceiver2d,
     LightSurface2d, LightingRaster2d, LocalLightOptics2d,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use super::{
     HdrFrame, PIXEL_CENTER, Probe, TOLERANCE, assert_pixel, assert_raster_settings, finish,
@@ -32,7 +32,7 @@ fn stock_light_and_shadow_literals_keep_their_pixels_with_default_companions() {
                 casts_shadows: true,
                 source_radius: 0.5,
             },
-            Transform2d::from_xy(-2.025, -0.025),
+            Transform::from_xy(-2.025, -0.025),
         ))
         .id();
     let wall = world
@@ -40,7 +40,7 @@ fn stock_light_and_shadow_literals_keep_their_pixels_with_default_companions() {
             LightOccluder2d {
                 half_extents: Vec2::new(0.15, 1.1),
             },
-            Transform2d::from_xy(0.5, 0.0),
+            Transform::from_xy(0.5, 0.0),
         ))
         .id();
     let mut probe = Probe::new(app, image);
@@ -102,7 +102,7 @@ fn forced_no_compute_shares_32_local_slots_and_keeps_four_directionals() {
     let (mut app, image, camera) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();
     rectangle(world, PIXEL_CENTER, Vec2::ONE, Color::WHITE);
-    let source = Transform2d::from_translation(PIXEL_CENTER - Vec2::X * 0.25);
+    let source = Transform::from_translation((PIXEL_CENTER - Vec2::X * 0.25).extend(0.0));
     for _ in 0..21 {
         world.spawn((
             PointLight2d {

@@ -7,7 +7,7 @@ use nara_render_data::{
     LightReceiver2d, LightTransmittance2d, LightingRaster2d, LightingSnap2d, LocalLightOptics2d,
     SelfShadow2d,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use super::{HdrFrame, PIXEL_CENTER, Probe, TOLERANCE, assert_pixel, finish, rectangle, scene};
 
@@ -24,18 +24,18 @@ fn jfa_captures_a_thin_wall_in_the_texel_snapped_fringe() {
             intensity: 1.0,
             ..Default::default()
         },
-        Transform2d::from_xy(6.742, receiver.y),
+        Transform::from_xy(6.742, receiver.y),
     ));
     // Keep a second caster present so the field would also be used with the wall missing.
     world.spawn((
         LightOccluder2d::rect(Vec2::splat(0.1)),
-        Transform2d::from_xy(5.0, 0.7),
+        Transform::from_xy(5.0, 0.7),
     ));
     // At this viewport size the unsnapped right edge is 6.72 and the snapped edge is >6.744.
     let wall = world
         .spawn((
             LightOccluder2d::rect(Vec2::new(0.004, 0.4)),
-            Transform2d::from_xy(6.734, receiver.y),
+            Transform::from_xy(6.734, receiver.y),
         ))
         .id();
     let mut probe = Probe::new(app, image);
@@ -68,16 +68,16 @@ fn soft_shadow_aperture_overhang_queries_geometry_outside_the_field() {
             source_radius: 0.9,
             ..Default::default()
         },
-        Transform2d::from_translation(light),
+        Transform::from_translation(light.extend(0.0)),
     ));
     world.spawn((
         LightOccluder2d::rect(Vec2::splat(0.1)),
-        Transform2d::from_xy(2.5, 3.3),
+        Transform::from_xy(2.5, 3.3),
     ));
     let wall = world
         .spawn((
             LightOccluder2d::rect(Vec2::new(0.14, 0.04)),
-            Transform2d::from_xy(1.25, 5.85),
+            Transform::from_xy(1.25, 5.85),
         ))
         .id();
     let mut probe = Probe::new(app, image);
@@ -159,12 +159,12 @@ fn rotated_singular_rect_and_tile_casters_cast_no_shadow() {
             radius: 10.0,
             ..Default::default()
         },
-        Transform2d::from_translation(light),
+        Transform::from_translation(light.extend(0.0)),
     ));
-    let transform = Transform2d {
-        scale: Vec2::new(0.0, 2.0),
-        rotation: std::f32::consts::FRAC_PI_4,
-        translation: Vec2::new(0.0, -0.45),
+    let transform = Transform {
+        scale: Vec2::new(0.0, 2.0).extend(1.0),
+        rotation: nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
+        translation: Vec2::new(0.0, -0.45).extend(0.0),
         ..Default::default()
     };
     world.spawn((LightOccluder2d::rect(Vec2::ONE), transform));
@@ -183,6 +183,65 @@ fn rotated_singular_rect_and_tile_casters_cast_no_shadow() {
         "both collapsed rotated contours contribute zero occlusion",
     );
     finish(probe);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn extreme_camera_shear_uses_geometric_shadows_instead_of_aliasing_a_receiver() {
+    use glam::{DAffine3, DMat3, DVec3};
+    use nara_render_2d::lighting::{Lighting2d, LightingDefaults2d};
+    use nara_render_core::{Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket};
+    use nara_scene::spatial::SpatialAffineOverride;
+
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(32, 32).unwrap(),
+    )
+    .unwrap()
+    .with_post_process_mode(PostProcessMode::Disabled);
+    for tier in [None, Some(GpuFeatureTier::DownlevelNoCompute)] {
+        let (mut app, camera) = crate::normal_map_lighting::fixture_for(image, 2.0);
+        let world = app.world_mut().unwrap();
+        world.insert_resource(LightingDefaults2d(Lighting2d {
+            ambient: Color::BLACK,
+        }));
+        world
+            .entity_mut(camera)
+            .insert(SpatialAffineOverride(DAffine3 {
+                matrix3: DMat3::from_cols(
+                    DVec3::new(1.0, 1.0, 0.0),
+                    DVec3::new(1.0, 1.125, 0.0),
+                    DVec3::Z,
+                ),
+                translation: DVec3::ZERO,
+            }));
+        let receiver = Vec2::new(0.0625, 0.01953125);
+        rectangle(world, receiver, Vec2::splat(0.1), Color::WHITE);
+        world.spawn((
+            PointLight2d::default().with_radius(1.0),
+            Transform::from_translation((receiver + Vec2::splat(0.25)).extend(0.0)),
+        ));
+        let blocker = world
+            .spawn((
+                LightOccluder2d::rect(Vec2::splat(0.002)),
+                Transform::from_xy(0.04375, 0.04375),
+            ))
+            .id();
+        let mut probe = Probe::with_tier(app, image, tier);
+        let red = |probe: &mut Probe| probe.frame().0[(21 * 32 + 22) * 4];
+        assert!(
+            red(&mut probe) > 125,
+            "the nearby blocker misses the actual ray"
+        );
+        probe.edit(|world| {
+            world
+                .get_mut::<Transform>(blocker)
+                .unwrap()
+                .set_xy(receiver + Vec2::splat(0.125))
+        });
+        assert_eq!(red(&mut probe), 0);
+        finish(probe);
+    }
 }
 
 #[test]
@@ -234,7 +293,7 @@ fn selective_shadows(tier: Option<GpuFeatureTier>) {
                 height: Some(4.0),
                 ..Default::default()
             },
-            Transform2d::from_translation(LIGHT),
+            Transform::from_translation(LIGHT.extend(0.0)),
         ))
         .id();
 
@@ -266,7 +325,7 @@ fn selective_shadows(tier: Option<GpuFeatureTier>) {
     probe.edit(|world| {
         foreign = Some(
             world
-                .spawn((caster, options, Transform2d::from_xy(0.04, 0.0)))
+                .spawn((caster, options, Transform::from_xy(0.04, 0.0)))
                 .id(),
         );
     });
@@ -369,7 +428,10 @@ fn selective_shadows(tier: Option<GpuFeatureTier>) {
             },
             ..Default::default()
         });
-        world.get_mut::<Transform2d>(light).unwrap().translation = Vec2::ZERO;
+        world
+            .get_mut::<Transform>(light)
+            .unwrap()
+            .set_xy(Vec2::ZERO);
         let mut foreign = world.get_mut::<LightOccluderOptions2d>(foreign).unwrap();
         foreign.occluder_mask = 0b0010;
         foreign.top = Some(2.5);
@@ -412,7 +474,7 @@ fn geometry_shadow_multiplies_rgb_transmittance_over_actual_thickness() {
     let first = world
         .spawn((
             LightOccluder2d::rect(Vec2::new(0.5, 2.0)),
-            Transform2d::from_xy(-0.5, 0.0),
+            Transform::from_xy(-0.5, 0.0),
             LightTransmittance2d {
                 opacity: 0.0,
                 ..Default::default()
@@ -422,7 +484,7 @@ fn geometry_shadow_multiplies_rgb_transmittance_over_actual_thickness() {
     let second = world
         .spawn((
             LightOccluder2d::rect(Vec2::new(1.0, 2.0)),
-            Transform2d::from_xy(0.8, 0.0),
+            Transform::from_xy(0.8, 0.0),
             LightTransmittance2d {
                 opacity: 0.0,
                 ..Default::default()
@@ -509,7 +571,7 @@ fn selective_soft_shadow_averages_five_aperture_rays_and_weights_mix() {
             occluder_mask: 2,
             ..Default::default()
         },
-        Transform2d::from_translation(PIXEL_CENTER - Vec2::X * 2.0),
+        Transform::from_translation((PIXEL_CENTER - Vec2::X * 2.0).extend(0.0)),
     ));
     let light = world
         .spawn((
@@ -524,7 +586,7 @@ fn selective_soft_shadow_averages_five_aperture_rays_and_weights_mix() {
                 blend_mode: LightBlendMode2d::Mix,
                 ..Default::default()
             },
-            Transform2d::from_translation(PIXEL_CENTER - Vec2::X * 4.0),
+            Transform::from_translation((PIXEL_CENTER - Vec2::X * 4.0).extend(0.0)),
         ))
         .id();
     let mut probe = Probe::new(app, image);

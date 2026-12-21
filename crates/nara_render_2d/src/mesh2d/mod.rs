@@ -4,8 +4,10 @@ use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, Plug
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, Handle};
 pub use nara_core::Affine2;
 use nara_core::Color;
-use nara_ecs::Component;
-use nara_scene::spatial::{GlobalTransform2d, Transform2d};
+use nara_ecs::{Component, Entity, World};
+use nara_scene::spatial::{
+    GlobalRenderOrder2d, GlobalTransform, RenderOrder2d, Transform, effective_sub_order_2d,
+};
 
 pub use nara_render_data::mesh2d::{
     Mesh2dAsset, Mesh2dError, Mesh2dLoader, Mesh2dSource, Mesh2dVertex,
@@ -37,15 +39,15 @@ pub use hydration::{
 /// An indexed mesh instance. Add `Mesh2dSourceHydrationPlugin` for authored scenes when
 /// `image-runtime` is enabled.
 #[derive(Debug, Clone, PartialEq, Component)]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct Mesh2d {
     pub mesh: Handle<Mesh2dAsset>,
     pub texture: Option<TextureRef>,
     pub tint: Color,
     pub alpha_mode: AlphaMode,
-    /// Primary painter order before the world Z and `z_order` offset.
+    /// Draw layer added to the entity's render-order layer.
     pub layer: i32,
-    /// Added to the entity's world Z for painter ordering.
+    /// Local bias added to the entity's inherited painter depth.
     pub z_order: f32,
 }
 
@@ -109,14 +111,36 @@ impl Mesh2d {
         self
     }
 
-    pub fn painter_order(&self, global: &GlobalTransform2d) -> Option<crate::sprite::PainterOrder> {
-        let z = global.z() + self.z_order;
-        z.is_finite().then_some(crate::sprite::PainterOrder {
+    /// Resolves the same painter key used by mesh extraction for an entity.
+    pub fn painter_order(
+        &self,
+        world: &World,
+        entity: Entity,
+    ) -> Option<crate::sprite::PainterOrder> {
+        let affine = crate::projected_affine(world.get::<GlobalTransform>(entity)?)?;
+        let order = world
+            .get::<RenderOrder2d>(entity)
+            .and_then(|_| world.get::<GlobalRenderOrder2d>(entity))
+            .copied()
+            .unwrap_or_else(|| GlobalRenderOrder2d {
+                sub_order: effective_sub_order_2d(world, entity),
+                ..Default::default()
+            });
+        self.resolve_order(affine, order)
+    }
+
+    pub(crate) fn resolve_order(
+        &self,
+        affine: Affine2,
+        scene: GlobalRenderOrder2d,
+    ) -> Option<crate::sprite::PainterOrder> {
+        crate::sprite::PainterOrder {
             layer: self.layer,
-            z,
+            z: self.z_order,
             sort_key: 0,
             sort_y: 0.0,
-        })
+        }
+        .resolve(scene, affine)
     }
 
     pub(crate) const fn tint_channels(&self) -> [f32; 4] {

@@ -10,7 +10,7 @@ use crate::material::{AlphaMode, SamplerDescriptor};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
-use nara_scene::spatial::{GlobalTransform2d, Transform2d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TileChunkSizeError {
@@ -397,7 +397,7 @@ struct TileChunkState {
 }
 
 #[derive(Debug, Component)]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct Tilemap {
     pub tileset: Option<Handle<TileSet>>,
     #[cfg(feature = "tilemap-source-hydration")]
@@ -550,36 +550,28 @@ impl Tilemap {
     /// Finds the grid cell containing a world point. Cells include their lower edges and
     /// exclude their upper edges in map-local space, including at negative coordinates.
     #[must_use]
-    pub fn world_to_tile(&self, world_pos: Vec2, global: &GlobalTransform2d) -> Option<TileCoord> {
+    pub fn world_to_tile(&self, world_pos: Vec2, global: &GlobalTransform) -> Option<TileCoord> {
         if !self.valid_tile_size() || !world_pos.is_finite() {
             return None;
         }
-        let affine = global.affine();
-        let a = f64::from(affine.matrix2.x_axis.x);
-        let b = f64::from(affine.matrix2.y_axis.x);
-        let c = f64::from(affine.matrix2.x_axis.y);
-        let d = f64::from(affine.matrix2.y_axis.y);
-        let det = a * d - b * c;
-        if !det.is_finite() || det == 0.0 {
-            return None;
-        }
-        let dx = f64::from(world_pos.x) - f64::from(affine.translation.x);
-        let dy = f64::from(world_pos.y) - f64::from(affine.translation.y);
-        let lx = (d * dx - b * dy) / det;
-        let ly = (-c * dx + a * dy) / det;
-        if !lx.is_finite() || !ly.is_finite() {
-            return None;
-        }
-        let cx = (lx / f64::from(self.tile_size.x)).floor();
-        let cy = (ly / f64::from(self.tile_size.y)).floor();
+        let affine = crate::projected_affine(global)?.as_daffine2();
+        let x = affine.matrix2.x_axis;
+        let y = affine.matrix2.y_axis;
+        let relative = world_pos.as_dvec2() - affine.translation;
+        let mut local = relative;
+        let det = x.perp_dot(y);
+        local.x = relative.perp_dot(y) / det;
+        local.y = x.perp_dot(relative) / det;
+        let cell = (local / self.tile_size.as_dvec2()).floor();
         let in_range = |value: f64| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value);
-        (in_range(cx) && in_range(cy)).then(|| TileCoord::new(cx as i32, cy as i32))
+        (in_range(cell.x) && in_range(cell.y)).then(|| TileCoord::new(cell.x as i32, cell.y as i32))
     }
 
     /// Returns the center of a grid cell in world space, including unoccupied cells.
     #[must_use]
-    pub fn tile_to_world(&self, coord: TileCoord, global: &GlobalTransform2d) -> Option<Vec2> {
-        let world = global.transform_point(self.local_tile_center(coord));
+    pub fn tile_to_world(&self, coord: TileCoord, global: &GlobalTransform) -> Option<Vec2> {
+        let world =
+            crate::projected_affine(global)?.transform_point2(self.local_tile_center(coord));
         (self.valid_tile_size() && world.is_finite()).then_some(world)
     }
 

@@ -99,14 +99,14 @@ fn triangle(
     let host = world
         .spawn((
             Mesh2d::new(mesh).with_alpha_mode(alpha),
-            Transform2d::from_translation(position),
+            Transform::from_translation(position.extend(0.0)),
         ))
         .id();
     if skinned {
         let joint = world
             .spawn((
                 Bone2d::default(),
-                Transform2d::from_rotation(FRAC_PI_2),
+                Transform::from_rotation_z(FRAC_PI_2),
                 ChildOf(host),
             ))
             .id();

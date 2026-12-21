@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_core::Mat3;
 use nara_ecs::{
     Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam, SystemSet,
     bevy_ecs::error::BevyError,
@@ -14,7 +13,7 @@ use nara_render_core::{
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{
-    GlobalTransform2d, InheritedVisibility, SPATIAL_PLUGIN_ID, propagate_spatial,
+    GlobalTransform, InheritedVisibility, SPATIAL_PLUGIN_ID, SpatialExtractSet,
 };
 use nara_window::{PrimaryWindowId, Window};
 
@@ -51,21 +50,25 @@ impl Plugin for Camera2dPlugin {
             .init_resource::<CameraShotOverrides2d>()?
             .configure_sets(
                 CoreStage::Extract,
+                SpatialExtractSet::Camera2d
+                    .in_set(RenderExtractSet::AdditionalViews)
+                    .after(RenderExtractSet::Camera3d),
+            )?
+            .configure_sets(
+                CoreStage::Extract,
                 (
                     Camera2dExtractSet::PrepareViews,
                     Camera2dExtractSet::PrepareOverrides,
                 )
                     .chain()
-                    .in_set(RenderExtractSet::AdditionalViews)
-                    .after(RenderExtractSet::Camera3d),
+                    .in_set(SpatialExtractSet::Camera2d),
             )?
             .add_systems(
                 CoreStage::Extract,
                 (
-                    propagate_spatial.before(RenderExtractSet::AdditionalViews),
                     prepare_views.in_set(Camera2dExtractSet::PrepareViews),
                     extract_views
-                        .in_set(RenderExtractSet::AdditionalViews)
+                        .in_set(SpatialExtractSet::Camera2d)
                         .after(Camera2dExtractSet::PrepareOverrides),
                 ),
             )?;
@@ -142,7 +145,7 @@ impl CameraLayers2d {
 enum CameraExtractionError {
     #[error("camera entity {entity:?} has no available view identity")]
     IdentityUnavailable { entity: Entity },
-    #[error("camera entity {entity:?} has no GlobalTransform2d")]
+    #[error("camera entity {entity:?} has no GlobalTransform")]
     MissingGlobalTransform { entity: Entity },
     #[error("camera entity {entity:?} has a non-finite completed transform")]
     NonFiniteTransform { entity: Entity },
@@ -155,7 +158,7 @@ enum CameraExtractionError {
 type CameraQuery = (
     Entity,
     &'static Camera2d,
-    Option<&'static GlobalTransform2d>,
+    Option<&'static GlobalTransform>,
     Option<&'static InheritedVisibility>,
     Option<&'static RenderLayers>,
     &'static mut CameraIdentity,
@@ -220,8 +223,15 @@ fn collect_views(scene: &mut CameraExtraction) -> Result<(), CameraExtractionErr
         }) else {
             continue;
         };
-        validate_camera_transform(entity, global.matrix())?;
-        let mapping = CameraShot2d::new(global.affine(), camera)
+        let affine = crate::projected_affine(global).ok_or_else(|| {
+            let (origin, x_axis, y_axis, _) = global.affine_2d_axes();
+            if origin.is_finite() && x_axis.is_finite() && y_axis.is_finite() {
+                CameraExtractionError::SingularTransform { entity }
+            } else {
+                CameraExtractionError::NonFiniteTransform { entity }
+            }
+        })?;
+        let mapping = CameraShot2d::new(affine, camera)
             .mapping(viewport)
             .ok_or(CameraExtractionError::InvalidProjection { entity })?;
         let id = CameraIdentity::acquire(identity)
@@ -271,15 +281,4 @@ fn extract_views(
         Err(error) => match error {},
     }
     std::mem::swap(&mut layers.0, &mut views.layers);
-}
-
-fn validate_camera_transform(entity: Entity, matrix: Mat3) -> Result<(), CameraExtractionError> {
-    if !matrix.is_finite() {
-        return Err(CameraExtractionError::NonFiniteTransform { entity });
-    }
-    let determinant = matrix.determinant();
-    if determinant == 0.0 || !determinant.is_finite() {
-        return Err(CameraExtractionError::SingularTransform { entity });
-    }
-    Ok(())
 }

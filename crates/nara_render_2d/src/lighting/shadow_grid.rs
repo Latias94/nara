@@ -20,15 +20,20 @@ impl ShadowGrid {
         // Derive scale independently of translation to keep the cache key bit-stable.
         let half = matrix.x_axis.truncate().abs() + matrix.y_axis.truncate().abs();
         let span = (half * (1.0 + 2.0 * SHADOW_OVERSCAN)).as_dvec2() * 2.0;
-        let x = matrix.x_axis.truncate().as_dvec2().length();
-        let y = matrix.y_axis.truncate().as_dvec2().length();
-        let world_per_pixel =
-            (2.0 * x / f64::from(pixels.width)).min(2.0 * y / f64::from(pixels.height));
-        let texel = world_per_pixel.max(span.max_element() / f64::from(MAX_FIELD_AXIS));
-        let size = (span / texel).ceil().clamp(
-            Vec2::ONE.as_dvec2(),
-            Vec2::splat(MAX_FIELD_AXIS as f32).as_dvec2(),
-        );
+        let area = matrix
+            .x_axis
+            .truncate()
+            .as_dvec2()
+            .perp_dot(matrix.y_axis.truncate().as_dvec2());
+        let pixels = Vec2::new(pixels.width as f32, pixels.height as f32).as_dvec2() * 0.5;
+        let x = Vec2::new(matrix.y_axis.y, -matrix.x_axis.y).as_dvec2() * pixels / area;
+        let y = Vec2::new(-matrix.y_axis.x, matrix.x_axis.x).as_dvec2() * pixels / area;
+        let (xx, yy) = (x.length_squared(), y.length_squared());
+        let pixels_per_world = ((xx + yy + (xx - yy).hypot(2.0 * x.dot(y))) * 0.5).sqrt();
+        let size = (span * pixels_per_world).ceil().max(Vec2::ONE.as_dvec2());
+        if !pixels_per_world.is_finite() || size.max_element() > f64::from(MAX_FIELD_AXIS) {
+            return None;
+        }
         let texel = (span / size).as_vec2();
         // Anchor on the camera center so odd extents do not place a snap boundary at zero.
         let center = matrix.z_axis.truncate().as_dvec2();

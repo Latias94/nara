@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use nara_scene::spatial::GlobalTransform2d;
+use nara_scene::spatial::GlobalTransform;
 
 use super::{
     ParallaxAnchor2d, ParticleEmitterConfig, ParticleEmitterError, ParticleEmitterState2d,
@@ -123,7 +123,7 @@ impl<'a> Particle2dPreview<'a> {
             self.state.advance(
                 cpu,
                 delta,
-                &GlobalTransform2d::IDENTITY,
+                &GlobalTransform::IDENTITY,
                 ParallaxAnchor2d::default,
             );
         }

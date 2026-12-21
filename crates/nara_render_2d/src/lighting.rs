@@ -21,8 +21,8 @@ pub use nara_render_data::{
 };
 use nara_render_data::{ParallaxLayer2d, RenderLayers};
 #[cfg(test)]
-use nara_scene::spatial::Transform2d;
-use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
+use nara_scene::spatial::Transform;
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::camera::{CameraLayers2d, parallax};
 
@@ -166,14 +166,16 @@ impl LightingDiagnostics2d {
     }
 }
 
+pub(crate) fn valid_light_range(position: Vec2, radius: f32) -> bool {
+    position.is_finite() && radius.is_finite() && radius > 0.0
+}
+
 fn capture_point(
     light: &PointLight2d,
     position: Vec2,
     blend_mode: LightBlendMode2d,
 ) -> Option<ExtractedPointLight2d> {
-    if !position.is_finite()
-        || !light.radius.is_finite()
-        || light.radius <= 0.0
+    if !valid_light_range(position, light.radius)
         || !light.intensity.is_finite()
         || light.intensity <= 0.0
     {
@@ -190,7 +192,7 @@ fn capture_point(
 
 fn capture_spot(
     spot: &SpotLight2d,
-    transform: &GlobalTransform2d,
+    transform: &GlobalTransform,
     blend_mode: LightBlendMode2d,
 ) -> Option<ExtractedSpotLight2d> {
     let direction = spot.world_direction(transform)?;
@@ -200,7 +202,7 @@ fn capture_spot(
             intensity: spot.intensity,
             radius: spot.radius,
         },
-        transform.translation(),
+        transform.translation().truncate(),
         blend_mode,
     )?;
     Some(ExtractedSpotLight2d {
@@ -214,14 +216,11 @@ fn capture_spot(
 fn capture_occluder(
     blocker: &LightOccluder2d,
     shape: Option<&LightOccluderShape2d>,
-    transform: &GlobalTransform2d,
+    transform: &GlobalTransform,
     metadata: CasterMetadata2d,
 ) -> Option<ExtractedLightOccluder2d> {
     let trim = metadata.options.trim_scale;
-    let affine = transform.affine();
-    if !nondegenerate_occluder_basis(affine) {
-        return None;
-    }
+    let affine = crate::projected_affine(transform)?;
     if let Some(LightOccluderShape2d::Polygon(vertices)) = shape {
         let vertices = vertices.as_slice();
         let center = (vertices.iter().copied().reduce(Vec2::min)? * 0.5)
@@ -265,17 +264,11 @@ fn capture_occluder(
         contour_bounds(&corners)?;
     }
     let half_extents = linear.x_axis.abs() * local_half.x + linear.y_axis.abs() * local_half.y;
-    let center = transform.translation();
+    let center = affine.translation;
     let min = center - half_extents;
     let max = center + half_extents;
     (min.is_finite() && max.is_finite() && min.cmplt(max).all())
         .then(|| ExtractedLightOccluder2d::rect(min, max).with_metadata(metadata))
-}
-
-fn nondegenerate_occluder_basis(transform: nara_core::Affine2) -> bool {
-    let basis = transform.matrix2;
-    let area = basis.x_axis.as_dvec2().perp_dot(basis.y_axis.as_dvec2());
-    area.is_finite() && area != 0.0
 }
 
 fn contour_bounds(vertices: &[Vec2]) -> Option<(Vec2, Vec2)> {
@@ -306,7 +299,7 @@ pub struct ExtractedDirectionalLight2d {
 
 fn capture_directional(
     light: &DirectionalLight2d,
-    transform: &GlobalTransform2d,
+    transform: &GlobalTransform,
     blend_mode: LightBlendMode2d,
 ) -> Option<ExtractedDirectionalLight2d> {
     let direction = light.world_direction(transform)?;
@@ -366,7 +359,7 @@ impl ExtractedLightOccluder2d {
         capture_occluder(
             world.get::<LightOccluder2d>(entity)?,
             world.get(entity),
-            world.get::<GlobalTransform2d>(entity)?,
+            world.get::<GlobalTransform>(entity)?,
             CasterMetadata2d::capture(world, entity),
         )
     }
@@ -551,9 +544,44 @@ pub(crate) struct LightingSources {
     lights: Vec<LightSource<SelectedLocalLight2d>>,
     directional: Vec<LightSource<SelectedDirectionalLight2d>>,
     occluders: Vec<LightSource<ExtractedLightOccluder2d>>,
-    has_parallax: bool,
+    anchors: nara_ecs::bevy_ecs::entity::EntityHashMap<parallax::ParallaxAnchor2d>,
     #[cfg(feature = "wgpu")]
     diagnostics: Option<LightingDiagnostics2d>,
+}
+
+impl Default for LightingSources {
+    fn default() -> Self {
+        Self {
+            ambient: Vec3::ONE,
+            lights: Vec::new(),
+            directional: Vec::new(),
+            occluders: Vec::new(),
+            anchors: Default::default(),
+            #[cfg(feature = "wgpu")]
+            diagnostics: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LightingView2d {
+    pub(crate) layers: RenderLayers,
+    pub(crate) raster: LightingRaster2d,
+    ambient: Option<Vec3>,
+}
+
+impl LightingView2d {
+    pub(crate) fn capture(world: &World, view: &ExtractedView) -> Self {
+        Self {
+            layers: CameraLayers2d::for_view(world.get_resource(), view, |entity| {
+                world.get::<RenderLayers>(entity).copied()
+            }),
+            ambient: world
+                .get::<Lighting2d>(view.camera_entity)
+                .and_then(|settings| ambient_radiance(settings.ambient)),
+            raster: metadata::camera_raster(world, view.camera_entity),
+        }
+    }
 }
 
 struct LightSource<T> {
@@ -627,28 +655,25 @@ impl LightingSources {
         world: &World,
         view: &ExtractedView,
     ) -> Option<LightingSnapshot2d> {
+        self.select_view(view, LightingView2d::capture(world, view))
+    }
+
+    pub(crate) fn select_view(
+        &self,
+        view: &ExtractedView,
+        settings: LightingView2d,
+    ) -> Option<LightingSnapshot2d> {
         let mapping = view.mapping_2d()?;
-        let layers = CameraLayers2d::for_view(world.get_resource(), view, |entity| {
-            world.get::<RenderLayers>(entity).copied()
-        });
-        let ambient = world
-            .get::<Lighting2d>(view.camera_entity)
-            .and_then(|settings| ambient_radiance(settings.ambient))
-            .unwrap_or(self.ambient);
-        let raster = metadata::camera_raster(world, view.camera_entity);
         self.select(
             Some((mapping, view.viewport.extent())),
-            layers,
-            ambient,
-            raster,
+            settings.layers,
+            settings.ambient.unwrap_or(self.ambient),
+            settings.raster,
             |entity, point| {
-                if self.has_parallax
-                    && let Some(pose) = parallax::world_placement(world, entity, mapping)
-                {
-                    pose.place(point)
-                } else {
-                    point
-                }
+                self.anchors
+                    .get(&entity)
+                    .and_then(|anchor| anchor.placement(mapping))
+                    .map_or(point, |pose| pose.place(point))
             },
         )
     }
@@ -656,10 +681,10 @@ impl LightingSources {
     #[cfg(feature = "wgpu")]
     pub(crate) fn for_view_or_neutral(
         &self,
-        world: &World,
         view: &ExtractedView,
+        settings: LightingView2d,
     ) -> Option<LightingSnapshot2d> {
-        self.for_view(world, view).or_else(|| {
+        self.select_view(view, settings).or_else(|| {
             view.mapping_2d()?;
             Some(LightingSnapshot2d(Arc::new(LightingData {
                 ambient: Vec3::ONE,
@@ -678,7 +703,7 @@ impl LightingSources {
 type SourceQuery<C> = (
     Entity,
     &'static C,
-    &'static GlobalTransform2d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
 );
 
@@ -706,7 +731,7 @@ impl LightingExtractor2d {
                 let metadata = LightMetadata2d::capture(world, entity);
                 let light = LocalLight::Point(capture_point(
                     light,
-                    transform.translation(),
+                    transform.translation().truncate(),
                     metadata.influence.blend_mode,
                 )?)
                 .with_shadow(world.get(entity));
@@ -789,9 +814,20 @@ impl LightingExtractor2d {
             }
             blockers
         };
+        let mut anchors = nara_ecs::bevy_ecs::entity::EntityHashMap::default();
+        if (!lights.is_empty() || !occluders.is_empty()) && self.has_parallax(world) {
+            let mut scratch = parallax::ParallaxScratch::default();
+            anchors.extend(
+                lights
+                    .iter()
+                    .map(|light| light.entity)
+                    .chain(occluders.iter().map(|blocker| blocker.entity))
+                    .filter_map(|entity| Some((entity, scratch.world_anchor(world, entity)?))),
+            );
+        }
         LightingSources {
             ambient,
-            has_parallax: (!lights.is_empty() || !occluders.is_empty()) && self.has_parallax(world),
+            anchors,
             directional,
             lights,
             occluders,
@@ -820,7 +856,7 @@ fn ambient_radiance(color: Color) -> Option<Vec3> {
 fn capture_sources<C: Component, T>(
     query: &mut Option<QueryState<SourceQuery<C>>>,
     world: &World,
-    capture: impl Fn(Entity, &C, &GlobalTransform2d) -> Option<T>,
+    capture: impl Fn(Entity, &C, &GlobalTransform) -> Option<T>,
 ) -> Vec<LightSource<T>> {
     capture_with_layers(
         query,
@@ -834,7 +870,7 @@ fn capture_with_layers<C: Component, T>(
     query: &mut Option<QueryState<SourceQuery<C>>>,
     world: &World,
     layers: impl Fn(&C, Option<RenderLayers>) -> RenderLayers,
-    capture: impl Fn(Entity, &C, &GlobalTransform2d) -> Option<T>,
+    capture: impl Fn(Entity, &C, &GlobalTransform) -> Option<T>,
 ) -> Vec<LightSource<T>> {
     let query = if let Some(query) = query {
         query.update_archetypes(world);

@@ -1,5 +1,5 @@
 use nara_app::{App, FixedTime, RuntimeInstance};
-use nara_scene::spatial::{SpatialPlugin, Transform2d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 
 use crate::Camera2d;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterConfig, ParticlePlugin};
@@ -41,12 +41,12 @@ fn native_sliced_sprites_mirror_borders_and_add_alpha_weighted_color() {
         .with_scale_mode(SpriteScaleMode::Sliced(NineSlice::new(1.0, 2.0, 2.0, 1.0)))
         .with_sampler(SamplerDescriptor::NEAREST_CLAMP)
         .with_tint(Color::rgba(1.0, 1.0, 1.0, 0.5));
-    world.spawn((sprite.clone(), Transform2d::from_xy(-2.0, 0.0)));
+    world.spawn((sprite.clone(), Transform::from_xy(-2.0, 0.0)));
     world.spawn((
         sprite
             .with_flip(true, true)
             .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive)),
-        Transform2d::from_xy(2.0, 0.0),
+        Transform::from_xy(2.0, 0.0),
     ));
 
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -113,7 +113,7 @@ fn native_particles_extract_after_fixed_step_and_add_to_the_target() {
     .unwrap();
     app.world_mut()
         .unwrap()
-        .spawn((emitter, Transform2d::from_xy(1.0, 0.0)));
+        .spawn((emitter, Transform::from_xy(1.0, 0.0)));
 
     let mut runtime = RuntimeInstance::start(app).unwrap();
     runtime.drive(Duration::ZERO).unwrap();
@@ -181,7 +181,7 @@ fn camera_pan_probe(mut harness: NativeSceneTest, view_writes: u64) {
                 order: 1,
                 ..Camera2d::default()
             },
-            Transform2d::from_xy(1.75, 0.0),
+            Transform::from_xy(1.75, 0.0),
         ))
         .id();
     let mut tilemap = Tilemap::new(Vec2::ONE);
@@ -199,14 +199,12 @@ fn camera_pan_probe(mut harness: NativeSceneTest, view_writes: u64) {
             TileCell::new(TileIndex::new(0)).with_color(color),
         );
     }
-    world.spawn((tilemap, Transform2d::from_xy(-32.0, -1.0)));
+    world.spawn((tilemap, Transform::from_xy(-32.0, -1.0)));
 
     let mut capture = |harness: &mut NativeSceneTest, first_x, second_x| {
         let world = app.world_mut().unwrap();
         for (camera, x) in [(moving_camera, first_x), (second_camera, second_x)] {
-            world
-                .entity_mut(camera)
-                .insert(Transform2d::from_xy(x, 0.0));
+            world.entity_mut(camera).insert(Transform::from_xy(x, 0.0));
         }
         app.update_with_delta(Duration::ZERO).unwrap();
         let world = app.world();
@@ -282,7 +280,7 @@ pub(super) fn sprite_scene(harness: &NativeSceneTest, clear: Color) -> App {
             clear_color: Some(clear),
             ..Camera2d::default()
         },
-        Transform2d::default(),
+        Transform::default(),
     ));
     app
 }

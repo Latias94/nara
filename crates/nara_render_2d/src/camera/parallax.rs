@@ -1,10 +1,23 @@
 use nara_core::{Affine2, Vec2};
-use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
+use nara_ecs::{
+    Entity, Has, Query, Res, SystemParam, With, Without, World,
+    bevy_ecs::{entity::Entities, entity_disabling::DefaultQueryFilters},
+};
 use nara_render_core::{ExtractedView, ViewMapping2d};
 use nara_render_data::{ParallaxLayer2d, RenderLayers};
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, InheritedVisibility, Transform2d};
+use nara_scene::spatial::{
+    ChildOf, GlobalTransform, InheritedVisibility, OriginExempt, SpatialAffineOverride, Transform,
+    WorldOriginOffset3d,
+};
 
 use super::{Camera2d, CameraLayers2d};
+use crate::inclusive_query::InclusiveQuery;
+
+pub(crate) fn is_disabled(world: &World, node: nara_ecs::bevy_ecs::world::EntityRef<'_>) -> bool {
+    world
+        .get_resource::<DefaultQueryFilters>()
+        .is_some_and(|filters| filters.disabling_ids().any(|id| node.contains_id(id)))
+}
 
 pub(crate) fn entity_transform(
     world: &World,
@@ -16,7 +29,7 @@ pub(crate) fn entity_transform(
     let layers = CameraLayers2d::for_view(world.get_resource(), view, |camera| {
         world.get::<RenderLayers>(camera).copied()
     });
-    if node.contains::<Disabled>()
+    if is_disabled(world, node)
         || node
             .get::<InheritedVisibility>()
             .is_some_and(|visibility| !visibility.get())
@@ -24,30 +37,103 @@ pub(crate) fn entity_transform(
     {
         return None;
     }
-    let mut transform = node.get::<GlobalTransform2d>()?.affine();
+    let mut transform = crate::projected_affine(node.get::<GlobalTransform>()?)?;
     if let Some(placement) = world_placement(world, entity, mapping) {
-        transform.translation = placement.place(transform.translation);
+        transform.translation = placement.presented;
     }
-    transform.is_finite().then_some(transform)
+    Some(transform)
 }
 
 #[derive(Clone, Copy)]
 pub struct ParallaxPlacement {
+    #[cfg(feature = "sprite-render")]
     pub(crate) authored: Vec2,
     pub presented: Vec2,
 }
 
+#[cfg(feature = "sprite-render")]
 impl ParallaxPlacement {
     pub(crate) fn place(self, point: Vec2) -> Vec2 {
         ((point.as_dvec2() - self.authored.as_dvec2()) + self.presented.as_dvec2()).as_vec2()
     }
 }
 
+/// A sampled world-space translation and its response to the current view's camera center.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ParallaxAnchor2d {
+    authored_origin: [f64; 2],
+    presented_origin: [f64; 2],
+    factor: [f64; 2],
+    root_layer: bool,
+}
+
+impl ParallaxAnchor2d {
+    /// Applies the sampled parallax translation to a world-space point for one view.
+    #[must_use]
+    pub fn place(self, point: Vec2, camera_center: Vec2) -> Vec2 {
+        let placed = Vec2::from_array(
+            self.place_precise(point, camera_center)
+                .map(|axis| axis as f32),
+        );
+        if placed.is_finite() { placed } else { point }
+    }
+
+    pub(crate) fn place_precise(self, point: Vec2, camera_center: Vec2) -> [f64; 2] {
+        let point = point.to_array().map(f64::from);
+        let camera = camera_center.to_array().map(f64::from);
+        std::array::from_fn(|axis| {
+            (point[axis] - self.authored_origin[axis])
+                + self.presented_origin[axis]
+                + camera[axis] * self.factor[axis]
+        })
+    }
+
+    #[cfg(feature = "sprites")]
+    pub(crate) fn rebase(&mut self, shift: [f64; 2], camera_delta: Vec2) {
+        for (axis, shift) in shift.into_iter().enumerate() {
+            self.authored_origin[axis] += shift;
+            let delta = f64::from(camera_delta[axis]);
+            let parallax_shift = if self.root_layer { -delta } else { shift };
+            self.presented_origin[axis] += parallax_shift + delta * self.factor[axis];
+        }
+    }
+
+    pub(crate) fn placement(self, mapping: ViewMapping2d) -> Option<ParallaxPlacement> {
+        let authored = Vec2::from_array(self.authored_origin.map(|axis| axis as f32));
+        let presented = Vec2::from_array(
+            self.place_precise(authored, mapping.clip_to_world(Vec2::ZERO))
+                .map(|axis| axis as f32),
+        );
+        presented.is_finite().then_some(ParallaxPlacement {
+            #[cfg(feature = "sprite-render")]
+            authored,
+            presented,
+        })
+    }
+}
+
 struct Node {
     parent: Option<Entity>,
-    global: Option<Affine2>,
-    local: Option<Vec2>,
+    global: Option<GlobalTransform>,
+    local: Option<[f64; 3]>,
     layer: Option<ParallaxLayer2d>,
+    exempt: bool,
+}
+
+fn origin_offset(origin: Option<&WorldOriginOffset3d>) -> [f64; 2] {
+    origin.map_or([0.0; 2], |origin| {
+        let [x, y, _] = origin.accumulated_offset;
+        [x, y]
+    })
+}
+
+fn local_origin(
+    local: Option<&Transform>,
+    exact: Option<&SpatialAffineOverride>,
+) -> Option<[f64; 3]> {
+    exact
+        .map(|affine| affine.0.translation.to_array())
+        .or_else(|| local.map(|transform| transform.translation.to_array().map(f64::from)))
 }
 
 pub fn world_placement(
@@ -68,151 +154,177 @@ impl ParallaxScratch {
         entity: Entity,
         mapping: ViewMapping2d,
     ) -> Option<ParallaxPlacement> {
-        placement(
+        self.world_anchor(world, entity)?.placement(mapping)
+    }
+
+    pub(crate) fn world_anchor(
+        &mut self,
+        world: &World,
+        entity: Entity,
+    ) -> Option<ParallaxAnchor2d> {
+        self.anchor(
             entity,
-            mapping,
             world.entities().len() as usize,
-            &mut self.0,
+            origin_offset(world.get_resource()),
             |entity| {
                 let node = world.get_entity(entity).ok()?;
                 Some(Node {
                     parent: node.get::<ChildOf>().map(ChildOf::parent),
-                    global: node
-                        .get::<GlobalTransform2d>()
-                        .map(GlobalTransform2d::affine),
-                    local: node
-                        .get::<Transform2d>()
-                        .map(|transform| transform.translation),
-                    layer: (!node.contains::<Camera2d>() && !node.contains::<Disabled>())
-                        .then(|| node.get::<ParallaxLayer2d>().copied())
-                        .flatten(),
+                    global: node.get::<GlobalTransform>().copied(),
+                    local: local_origin(
+                        node.get::<Transform>(),
+                        node.get::<SpatialAffineOverride>(),
+                    ),
+                    layer: node
+                        .get::<ParallaxLayer2d>()
+                        .copied()
+                        .filter(|_| !node.contains::<Camera2d>() && !is_disabled(world, node)),
+                    exempt: node.contains::<OriginExempt>(),
+                })
+            },
+        )
+    }
+
+    fn anchor(
+        &mut self,
+        entity: Entity,
+        mut remaining: usize,
+        origin_offset: [f64; 2],
+        read: impl Fn(Entity) -> Option<Node>,
+    ) -> Option<ParallaxAnchor2d> {
+        self.0.clear();
+        let mut current = Some(entity);
+        let mut has_layer = false;
+        while let Some(node) = current.and_then(&read) {
+            remaining = remaining.checked_sub(1)?;
+            has_layer |= node.layer.is_some();
+            current = node.parent;
+            self.0.push(node);
+        }
+        if !has_layer {
+            return None;
+        }
+        let authored = self.0.first()?.global?.translation().truncate().as_dvec2();
+        let mut parent = GlobalTransform::IDENTITY;
+        let mut origin = None;
+        let mut factor = Vec2::ZERO.as_dvec2();
+        let mut has_parent_pose = false;
+        let mut root_layer = false;
+        let exempt = self.0.iter().any(|node| node.exempt);
+        for node in self.0.iter().rev() {
+            let (Some(global), Some([lx, ly, lz])) = (node.global, node.local) else {
+                continue;
+            };
+            let (translation, x, y, _) = parent.affine_2d_axes();
+            let z = nara_core::Vec3::from(parent.affine().matrix3.z_axis)
+                .truncate()
+                .as_dvec2();
+            let (x, y) = (x.as_dvec2(), y.as_dvec2());
+            if let Some(layer) = node.layer.filter(|layer| {
+                layer.offset.is_finite()
+                    && layer.factor.is_finite()
+                    && translation.is_finite()
+                    && x.is_finite()
+                    && y.is_finite()
+                    && z.is_finite()
+            }) {
+                let mut parent_origin = origin.unwrap_or_else(|| translation.as_dvec2());
+                if !has_parent_pose {
+                    root_layer = true;
+                    if !exempt {
+                        parent_origin.x -= origin_offset[0];
+                        parent_origin.y -= origin_offset[1];
+                    }
+                }
+                origin = Some(
+                    parent_origin
+                        + x * f64::from(layer.offset.x)
+                        + y * f64::from(layer.offset.y)
+                        + z * lz,
+                );
+                factor += layer.factor.as_dvec2();
+            } else if let Some(origin) = &mut origin {
+                *origin += x * lx + y * ly + z * lz;
+            }
+            parent = global;
+            has_parent_pose = true;
+        }
+        let mut origin = origin?;
+        if !exempt {
+            origin.x += origin_offset[0] * factor.x;
+            origin.y += origin_offset[1] * factor.y;
+        }
+        (origin.is_finite() && authored.is_finite()).then_some(ParallaxAnchor2d {
+            authored_origin: authored.to_array(),
+            presented_origin: origin.to_array(),
+            factor: factor.to_array(),
+            root_layer,
+        })
+    }
+}
+
+type ParallaxNodes<'w, 's> = InclusiveQuery<
+    'w,
+    's,
+    (
+        Option<&'static ChildOf>,
+        Option<&'static GlobalTransform>,
+        Option<&'static Transform>,
+        Option<&'static SpatialAffineOverride>,
+        Option<&'static ParallaxLayer2d>,
+        Has<OriginExempt>,
+    ),
+>;
+
+#[derive(SystemParam)]
+pub struct ParallaxScene<'w, 's> {
+    layers: Query<'w, 's, (), (With<ParallaxLayer2d>, Without<Camera2d>)>,
+    nodes: ParallaxNodes<'w, 's>,
+    entities: &'w Entities,
+    origin: Option<Res<'w, WorldOriginOffset3d>>,
+}
+
+impl ParallaxScene<'_, '_> {
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    pub fn placement(&self, entity: Entity, mapping: ViewMapping2d) -> Option<ParallaxPlacement> {
+        self.anchor(entity, &mut ParallaxScratch::default())?
+            .placement(mapping)
+    }
+
+    pub(crate) fn anchor(
+        &self,
+        entity: Entity,
+        scratch: &mut ParallaxScratch,
+    ) -> Option<ParallaxAnchor2d> {
+        if self.is_empty() {
+            return None;
+        }
+        scratch.anchor(
+            entity,
+            self.entities.len() as usize,
+            origin_offset(self.origin.as_deref()),
+            |entity| {
+                let (parent, global, local, exact, layer, exempt) =
+                    self.nodes.0.get(entity).ok()?;
+                Some(Node {
+                    parent: parent.map(ChildOf::parent),
+                    global: global.copied(),
+                    local: local_origin(local, exact),
+                    layer: layer.filter(|_| self.layers.contains(entity)).copied(),
+                    exempt,
                 })
             },
         )
     }
 }
 
-fn placement(
-    entity: Entity,
-    mapping: ViewMapping2d,
-    mut remaining: usize,
-    ancestry: &mut Vec<Node>,
-    read: impl Fn(Entity) -> Option<Node>,
-) -> Option<ParallaxPlacement> {
-    let center = mapping.clip_to_world(Vec2::ZERO);
-    ancestry.clear();
-    let mut current = Some(entity);
-    let mut has_layer = false;
-    while let Some(node) = current.and_then(&read) {
-        remaining = remaining.checked_sub(1)?;
-        has_layer |= node.layer.is_some();
-        current = node.parent;
-        ancestry.push(node);
-    }
-    if !has_layer {
-        return None;
-    }
-    let authored = ancestry.first()?.global?.translation;
-    let mut parent = Affine2::IDENTITY;
-    let mut presented = None;
-    for node in ancestry.iter().rev() {
-        let Some(global) = node.global else { continue };
-        let matrix = parent.matrix2.as_dmat2();
-        let determinant = matrix.determinant();
-        let valid_parent = parent.is_finite() && determinant.is_finite() && determinant != 0.0;
-        let parent_position = presented.unwrap_or_else(|| parent.translation.as_dvec2());
-        let layered = node.layer.filter(|layer| {
-            valid_parent
-                && node.local.is_some()
-                && layer.offset.is_finite()
-                && layer.factor.is_finite()
-                && center.is_finite()
-        });
-        presented = if let Some(layer) = layered {
-            Some(
-                parent_position
-                    + matrix * layer.offset.as_dvec2()
-                    + center.as_dvec2() * layer.factor.as_dvec2(),
-            )
-        } else if presented.is_some() {
-            let offset = node.local.map_or_else(
-                || global.translation.as_dvec2() - parent.translation.as_dvec2(),
-                |local| matrix * local.as_dvec2(),
-            );
-            Some(parent_position + offset)
-        } else {
-            None
-        };
-        parent = global;
-    }
-    let presented = presented?.as_vec2();
-    presented.is_finite().then_some(ParallaxPlacement {
-        authored,
-        presented,
-    })
-}
-
-mod ecs {
-    use nara_ecs::{
-        Has, Query, SystemParam, With, Without,
-        bevy_ecs::{entity::Entities, query::Allow},
-    };
-
-    use super::*;
-
-    type Nodes<'w, 's> = Query<
-        'w,
-        's,
-        (
-            Option<&'static ChildOf>,
-            Option<&'static GlobalTransform2d>,
-            Option<&'static Transform2d>,
-            Option<&'static ParallaxLayer2d>,
-            Has<Camera2d>,
-            Has<Disabled>,
-        ),
-        Allow<Disabled>,
-    >;
-
-    #[derive(SystemParam)]
-    pub struct ParallaxScene<'w, 's> {
-        layers: Query<'w, 's, (), (With<ParallaxLayer2d>, Without<Camera2d>)>,
-        nodes: Nodes<'w, 's>,
-        entities: &'w Entities,
-    }
-
-    impl ParallaxScene<'_, '_> {
-        pub fn is_empty(&self) -> bool {
-            self.layers.is_empty()
-        }
-
-        pub fn placement(
-            &self,
-            entity: Entity,
-            mapping: ViewMapping2d,
-        ) -> Option<ParallaxPlacement> {
-            placement(
-                entity,
-                mapping,
-                self.entities.len() as usize,
-                &mut Vec::new(),
-                |entity| {
-                    let (parent, global, local, layer, camera, disabled) =
-                        self.nodes.get(entity).ok()?;
-                    Some(Node {
-                        parent: parent.map(ChildOf::parent),
-                        global: global.map(GlobalTransform2d::affine),
-                        local: local.map(|transform| transform.translation),
-                        layer: layer.filter(|_| !camera && !disabled).copied(),
-                    })
-                },
-            )
-        }
-    }
-}
-
-pub use ecs::ParallaxScene;
-
 #[cfg(test)]
 #[path = "../../tests/unit/camera/parallax/tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "sprites"))]
+#[path = "../../tests/unit/particles/anchor_tests.rs"]
+mod anchor_tests;
