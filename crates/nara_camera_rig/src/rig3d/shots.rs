@@ -7,7 +7,7 @@ use {
     crate::{CameraBlendState, CameraBlendTransition, CameraTransition},
     nara_core::Affine3A,
     nara_ecs::Entity,
-    nara_scene::spatial::Transform3d,
+    nara_scene::spatial::Transform,
 };
 
 #[cfg(feature = "3d")]
@@ -29,7 +29,7 @@ type BrainState = ();
     default,
     authoring_initial
 )]
-#[cfg_attr(feature = "3d", require(Transform3d))]
+#[cfg_attr(feature = "3d", require(Transform))]
 pub struct VirtualCamera3d {
     pub priority: i32,
     pub enabled: bool,
@@ -199,7 +199,7 @@ impl CameraShot3d {
             // A sheared hierarchy remains an exact affine shot. For standard TRS cameras,
             // interpolate the rotation on the shortest quaternion arc and retain the scale.
             if let Some((start, end)) =
-                Transform3d::try_from_affine(from.pose).zip(Transform3d::try_from_affine(to.pose))
+                Transform::try_from_affine(from.pose).zip(Transform::try_from_affine(to.pose))
             {
                 let scale = start.scale.abs().lerp(end.scale.abs(), weight) * start.scale.signum();
                 pose = Affine3A::from_scale_rotation_translation(

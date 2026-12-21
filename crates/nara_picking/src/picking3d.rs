@@ -19,14 +19,16 @@ use nara_render_frame::{
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
 #[cfg(feature = "physics-3d")]
-use nara_scene::spatial::InheritedVisibility;
+use nara_scene::{EntityIdentity, EntityOrderKey, spatial::InheritedVisibility};
 use nara_scene::{
-    WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
+    WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+    spatial::OriginRebaseHandlerSet,
 };
 use nara_window::{Window, WindowId};
 
 use crate::{
     focus::WindowFocus,
+    origin::{self, CaptureRebase, OriginHistory, PresentationShift},
     pointer::{PickHit, PointerPick, PointerPickEvent, PointerRoutes, geometry_retired},
 };
 
@@ -123,6 +125,7 @@ pub struct RayPickQuery3d<'w, 's> {
     meshes: MeshPicker<'w, 's>,
     pointer: WorldPointer<'w, 's>,
     origin: Option<Res<'w, WorldOriginOffset3d>>,
+    history: Option<Res<'w, OriginHistory>>,
     #[cfg(feature = "physics-3d")]
     physics: Option<Res<'w, PhysicsWorld3d>>,
     #[cfg(feature = "physics-3d")]
@@ -132,8 +135,16 @@ pub struct RayPickQuery3d<'w, 's> {
         (
             Option<&'static InheritedVisibility>,
             Option<&'static RenderLayers>,
+            Option<&'static EntityIdentity>,
         ),
     >,
+}
+
+#[derive(Clone, Copy)]
+struct PresentedSceneView<'a> {
+    ray: PresentedRay3d,
+    draws: Option<&'a [PresentedMeshDraw]>,
+    shift: PresentationShift<'a>,
 }
 
 impl RayPickQuery3d<'_, '_> {
@@ -166,30 +177,41 @@ impl RayPickQuery3d<'_, '_> {
         {
             options.max_distance = far;
         }
-        self.with_presented_view(ray, |current_ray, draws| {
-            self.cast_with_layers(current_ray, options, Some(layers), Some((ray, draws)))
+        self.with_presented_view(ray, |view| {
+            self.cast_with_layers(ray.ray, options, Some(layers), Some(view))
         })?
     }
 
     fn with_presented_view<T>(
         &self,
         ray: PresentedRay3d,
-        query: impl FnOnce(Ray3d, Option<&[PresentedMeshDraw]>) -> T,
+        query: impl FnOnce(PresentedSceneView) -> T,
     ) -> Option<T> {
         let current = self
             .origin
             .as_ref()
             .map_or([0.0; 3], |origin| origin.accumulated_offset);
+        let shift = |presented| {
+            self.history.as_ref().map_or_else(
+                || PresentationShift::without_history(presented, current),
+                |history| history.for_packet(ray.frame_index, presented, current),
+            )
+        };
         if ray.presentation.submission_id.is_some() {
             self.meshes.with_presented_draws(ray, |draws, presented| {
-                Some(query(
-                    ray.ray_in_world_origin(presented, current)?,
-                    Some(draws),
-                ))
-            })?
+                query(PresentedSceneView {
+                    ray,
+                    draws: Some(draws),
+                    shift: shift(presented),
+                })
+            })
         } else {
             let presented = self.pointer.world_origin_offset(ray)?;
-            Some(query(ray.ray_in_world_origin(presented, current)?, None))
+            Some(query(PresentedSceneView {
+                ray,
+                draws: None,
+                shift: shift(presented),
+            }))
         }
     }
 
@@ -198,7 +220,7 @@ impl RayPickQuery3d<'_, '_> {
         ray: Ray3d,
         options: RayPick3d,
         layers: Option<RenderLayers>,
-        presented: Option<(PresentedRay3d, Option<&[PresentedMeshDraw]>)>,
+        presented: Option<PresentedSceneView>,
     ) -> Option<RayPickHit3d> {
         if !options.max_distance.is_finite() || options.max_distance < 0.0 {
             return None;
@@ -206,9 +228,9 @@ impl RayPickQuery3d<'_, '_> {
         #[cfg(not(feature = "physics-3d"))]
         let collider: Option<RayPickHit3d> = None;
         #[cfg(feature = "physics-3d")]
-        let collider = options
-            .physics
-            .and_then(|filter| self.cast_collider(ray, options.max_distance, filter, layers));
+        let collider = options.physics.and_then(|filter| {
+            self.cast_collider(ray, presented, options.max_distance, filter, layers)
+        });
         let mesh = if options.meshes {
             let distance = collider.map_or(options.max_distance, |hit| hit.distance);
             self.meshes.cast(ray, distance, layers, presented)
@@ -237,30 +259,26 @@ impl RayPickQuery3d<'_, '_> {
     #[must_use]
     pub fn occluder_distance(&self, ray: PresentedRay3d, layers: RenderLayers) -> Option<f32> {
         let far = ray.far_distance.unwrap_or(f32::MAX);
-        self.with_presented_view(ray, |current_ray, draws| {
+        self.with_presented_view(ray, |view| {
             #[cfg(feature = "physics-3d")]
             {
                 let solid = self
                     .cast_collider(
-                        current_ray,
+                        ray.ray,
+                        Some(view),
                         far,
                         PhysicsQueryFilter3d::default(),
                         Some(layers),
                     )
                     .map(|hit| hit.distance);
                 self.meshes
-                    .occluder_distance(
-                        current_ray,
-                        solid.unwrap_or(far),
-                        layers,
-                        Some((ray, draws)),
-                    )
+                    .occluder_distance(ray.ray, solid.unwrap_or(far), layers, Some(view))
                     .or(solid)
             }
             #[cfg(not(feature = "physics-3d"))]
             {
                 self.meshes
-                    .occluder_distance(current_ray, far, layers, Some((ray, draws)))
+                    .occluder_distance(ray.ray, far, layers, Some(view))
             }
         })?
     }
@@ -269,24 +287,66 @@ impl RayPickQuery3d<'_, '_> {
     fn cast_collider(
         &self,
         ray: Ray3d,
+        presented: Option<PresentedSceneView>,
         distance: f32,
         filter: PhysicsQueryFilter3d,
         layers: Option<RenderLayers>,
     ) -> Option<RayPickHit3d> {
-        let hit = self
-            .physics
-            .as_ref()?
-            .cast_ray_with_predicate(ray.origin(), ray.direction(), distance, filter, |entity| {
-                self.colliders
-                    .get(entity)
-                    .is_ok_and(|(visibility, collider_layers)| {
-                        visibility.is_none_or(|visibility| visibility.get())
-                            && layers.is_none_or(|view| {
-                                view.intersects(collider_layers.copied().unwrap_or_default())
-                            })
-                    })
+        let physics = self.physics.as_ref()?;
+        let entity_shift = |entity| {
+            presented.map_or([0.0; 3], |view| {
+                view.shift.for_entity(entity, &self.meshes.origins)
             })
-            .ok()??;
+        };
+        let cast = |ray: Ray3d, shift: [f64; 3]| {
+            physics
+                .cast_ray_with_predicate(
+                    ray.origin(),
+                    ray.direction(),
+                    distance,
+                    filter,
+                    |entity| {
+                        self.colliders
+                            .get(entity)
+                            .is_ok_and(|(visibility, collider_layers, _)| {
+                                visibility.is_none_or(|visibility| visibility.get())
+                                    && entity_shift(entity) == shift
+                                    && layers.is_none_or(|view| {
+                                        view.intersects(
+                                            collider_layers.copied().unwrap_or_default(),
+                                        )
+                                    })
+                            })
+                    },
+                )
+                .ok()
+                .flatten()
+        };
+        let hit = if let Some(view) = presented {
+            let mut shifts = vec![[0.0; 3], view.shift.movable()];
+            shifts.extend(view.shift.exceptions().map(entity_shift));
+            shifts.sort_unstable_by_key(|shift| shift.map(|axis| (axis + 0.0).to_bits()));
+            shifts.dedup();
+            let key = |entity| {
+                EntityOrderKey::new(
+                    entity,
+                    self.colliders
+                        .get(entity)
+                        .ok()
+                        .and_then(|(_, _, identity)| identity),
+                )
+            };
+            shifts
+                .into_iter()
+                .filter_map(|shift| cast(view.ray.ray_in_world_origin(shift, [0.0; 3])?, shift))
+                .min_by(|a, b| {
+                    (a.distance + 0.0)
+                        .total_cmp(&(b.distance + 0.0))
+                        .then_with(|| key(a.entity).cmp(&key(b.entity)))
+                })
+        } else {
+            cast(ray, [0.0; 3])
+        }?;
         Some(RayPickHit3d {
             entity: hit.entity,
             instance_index: None,
@@ -320,6 +380,7 @@ impl Plugin for RayPick3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        origin::install(app)?;
         app.init_resource::<PresentedMeshes3d>()?
             .init_resource::<WorldPointerHits3d>()?
             .init_resource::<PickWindows3d>()?
@@ -327,7 +388,10 @@ impl Plugin for RayPick3dPlugin {
             .add_message::<PointerPickEvent3d>()?
             .add_systems(
                 WorldOriginRebase,
-                rebase_pointer_routes.in_set(WorldOriginRebaseSet),
+                rebase_pointer_routes
+                    .after(CaptureRebase)
+                    .in_set(OriginRebaseHandlerSet::Picking)
+                    .after(crate::PickRebase2d),
             )?
             .add_systems(
                 First,
@@ -353,9 +417,12 @@ impl Plugin for RayPick3dPlugin {
 
 fn rebase_pointer_routes(
     event: Res<WorldOriginRebaseEvent>,
+    poses: Res<WorldOriginRebasePoses3d>,
     mut routes: ResMut<PointerRoutes<RayPickHit3d>>,
 ) {
-    routes.for_each_pick_mut(|pick| pick.hit.point -= event.delta);
+    routes.for_each_pick_mut(|pick| {
+        pick.hit.point = poses.translate_position(pick.hit.entity, pick.hit.point, -event.delta);
+    });
 }
 
 fn dispatch_scene_picks(

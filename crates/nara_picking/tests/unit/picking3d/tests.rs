@@ -14,13 +14,16 @@ use nara_render_frame::{
     build_render_frame_packet_with_world_canvas,
     runtime_integration::publish_presented_world_frame,
 };
-use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 use nara_window::WindowResolution;
 
 use super::mesh::tests::test_cuboid;
 use nara_render_data::Mesh3d;
 
 use super::*;
+
+#[path = "tests/audit_regressions.rs"]
+mod audit_regressions;
 
 struct Fixture {
     app: App,
@@ -43,7 +46,7 @@ impl Fixture {
         let runtime = RuntimeInstance::start(App::new()).unwrap();
         let generation = runtime.generation();
         runtime.finish().unwrap();
-        app.add_plugins((AssetPlugin, Spatial3dPlugin, InputPlugin, RayPick3dPlugin))
+        app.add_plugins((AssetPlugin, SpatialPlugin, InputPlugin, RayPick3dPlugin))
             .unwrap();
         #[cfg(feature = "physics-3d")]
         app.add_plugin(nara_physics3d::Physics3dPlugin).unwrap();
@@ -63,7 +66,7 @@ impl Fixture {
             .spawn((
                 Mesh3d::from_mesh(test_cuboid(Vec3::splat(0.5))),
                 Pickable3d::Triangles,
-                Transform3d::from_translation(Vec3::Z * 0.5),
+                Transform::from_translation(Vec3::Z * 0.5),
             ))
             .id();
         let camera = world.spawn(RayPick3d::default()).id();
@@ -116,7 +119,7 @@ impl Fixture {
         let world = self.app.world_mut().unwrap();
         world
             .entity_mut(self.mesh)
-            .insert(Transform3d::from_translation(Vec3::Z * depth));
+            .insert(Transform::from_translation(Vec3::Z * depth));
         self.app.step_fixed(Duration::from_millis(17)).unwrap();
     }
 
@@ -394,17 +397,26 @@ fn losing_a_camera_or_view_cancels_a_live_capture_once() {
 
 #[test]
 fn captured_drag_and_hover_exit_report_current_coordinates_after_a_fixed_rebase() {
+    for exempt in [false, true] {
+        captured_drag_after_rebase(exempt);
+    }
+}
+
+fn captured_drag_after_rebase(exempt: bool) {
     use ButtonTransitionPhase::{Pressed, Released};
-    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
+    use nara_ecs::{ChildOf, Disabled};
+    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d, spatial::OriginExempt};
 
     let base = 10_000.0;
     let mut fixture = Fixture::with_projection(Mat4::from_translation(Vec3::NEG_X * base));
-    fixture
-        .app
-        .world_mut()
-        .unwrap()
+    let world = fixture.app.world_mut().unwrap();
+    let relay = world.spawn(Disabled).id();
+    if exempt {
+        world.entity_mut(relay).insert(OriginExempt);
+    }
+    world
         .entity_mut(fixture.mesh)
-        .insert(Transform3d::from_xyz(base, 0.0, 0.5));
+        .insert((ChildOf(relay), Transform::from_xyz(base, 0.0, 0.5)));
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
     let pressed = fixture.send(false, [pointer_move(CENTER), button(Pressed, CENTER)]);
     assert_eq!(pressed.len(), 2);
@@ -414,10 +426,13 @@ fn captured_drag_and_hover_exit_report_current_coordinates_after_a_fixed_rebase(
         .app
         .world_mut()
         .unwrap()
-        .spawn((FloatingOrigin3d, Transform3d::from_xyz(base, 0.0, 0.0)));
+        .spawn((FloatingOrigin3d, Transform::from_xyz(base, 0.0, 0.0)));
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
     let origin = fixture.app.world().resource::<WorldOriginOffset3d>();
     assert_eq!(origin.accumulated_offset, [f64::from(base), 0.0, 0.0]);
+    let expected = Vec3::new(if exempt { base } else { 0.0 }, 0.0, 0.75);
+    assert!(fixture.send(true, [pointer_move(CENTER)]).is_empty());
+    assert_eq!(fixture.hits().get(0).unwrap().1.unwrap().point, expected);
 
     let outside = Vec2::new(46.0, 25.0);
     let events = fixture.send(true, [pointer_move(outside), button(Released, outside)]);
@@ -436,7 +451,7 @@ fn captured_drag_and_hover_exit_report_current_coordinates_after_a_fixed_rebase(
     );
     for event in events {
         assert_eq!(event.pick().hit.entity, fixture.mesh);
-        assert_eq!(event.pick().hit.point, Vec3::Z * 0.75);
+        assert_eq!(event.pick().hit.point, expected);
         assert_eq!(event.pick().hit.distance, 0.25);
     }
 }
@@ -450,7 +465,7 @@ fn drag_fixture() -> (Fixture, Entity, Vec2) {
         .spawn((
             Mesh3d::from_mesh(test_cuboid(Vec3::splat(0.5))),
             Pickable3d::Triangles,
-            Transform3d::from_xyz(0.65, 0.0, 0.5),
+            Transform::from_xyz(0.65, 0.0, 0.5),
         ))
         .id();
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
@@ -665,7 +680,7 @@ fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
             || true,
         ),
     );
-    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(base, 0.0, 0.0)));
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(base, 0.0, 0.0)));
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
 
     let ray = PresentedRay3d {
@@ -749,7 +764,7 @@ fn presented_50k_instances_match_direct_ties_layers_and_reject_stale_ordinals() 
         .unwrap()
         .entity_mut(host)
         .remove::<Mesh3d>()
-        .insert((multi, Transform3d::default()));
+        .insert((multi, Transform::default()));
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
     let world = fixture.app.world_mut().unwrap();
     let target = RenderTarget::Window(WindowId::PRIMARY);
@@ -1076,7 +1091,7 @@ fn panel_depth_uses_the_nearest_mesh_or_solid_and_gameplay_can_pick_a_sensor() {
             Collider3d::Cuboid {
                 half_extents: Vec3::splat(0.03125),
             },
-            Transform3d::from_translation(Vec3::Z * 0.9375),
+            Transform::from_translation(Vec3::Z * 0.9375),
             Sensor3d,
         ))
         .id();
@@ -1084,7 +1099,7 @@ fn panel_depth_uses_the_nearest_mesh_or_solid_and_gameplay_can_pick_a_sensor() {
         Collider3d::Cuboid {
             half_extents: Vec3::splat(0.125),
         },
-        Transform3d::from_translation(Vec3::Z * 0.5),
+        Transform::from_translation(Vec3::Z * 0.5),
     ));
     world.entity_mut(fixture.camera).insert(RayPick3d {
         max_distance: 0.125,
@@ -1121,14 +1136,14 @@ fn old_presentation_queries_rebased_colliders_and_authored_meshes_without_hittin
     let world = fixture.app.world_mut().unwrap();
     world
         .entity_mut(fixture.mesh)
-        .insert(Transform3d::from_xyz(base, 0.0, 0.5));
+        .insert(Transform::from_xyz(base, 0.0, 0.5));
     let shape = Collider3d::Cuboid {
         half_extents: Vec3::splat(0.03125),
     };
     let collider = world
-        .spawn((shape.clone(), Transform3d::from_xyz(base, 0.0, 0.875)))
+        .spawn((shape.clone(), Transform::from_xyz(base, 0.0, 0.875)))
         .id();
-    world.spawn((shape, Transform3d::from_xyz(2.0 * base, 0.0, 0.9375)));
+    world.spawn((shape, Transform::from_xyz(2.0 * base, 0.0, 0.9375)));
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
     fixture.send(false, [pointer_move(CENTER)]);
     assert_eq!(fixture.hits().get(0).unwrap().1.unwrap().entity, collider);
@@ -1137,7 +1152,7 @@ fn old_presentation_queries_rebased_colliders_and_authored_meshes_without_hittin
         .app
         .world_mut()
         .unwrap()
-        .spawn((FloatingOrigin3d, Transform3d::from_xyz(base, 0.0, 0.0)));
+        .spawn((FloatingOrigin3d, Transform::from_xyz(base, 0.0, 0.0)));
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
     let origin = fixture.app.world().resource::<WorldOriginOffset3d>();
     assert_eq!(origin.accumulated_offset, [f64::from(base), 0.0, 0.0]);
@@ -1179,13 +1194,10 @@ fn panel_clicks_use_the_nearest_visible_solid_on_the_camera_layers() {
         .entity_mut(fixture.camera)
         .remove::<RayPick3d>()
         .insert(camera_layers);
+    world.spawn((shape.clone(), Transform::from_translation(Vec3::Z * 0.875)));
     world.spawn((
         shape.clone(),
-        Transform3d::from_translation(Vec3::Z * 0.875),
-    ));
-    world.spawn((
-        shape.clone(),
-        Transform3d::from_translation(Vec3::Z * 0.75),
+        Transform::from_translation(Vec3::Z * 0.75),
         camera_layers,
         Visibility::Hidden,
     ));
@@ -1201,7 +1213,7 @@ fn panel_clicks_use_the_nearest_visible_solid_on_the_camera_layers() {
     // This solid is in front of the panel at z=0.25, behind both rejected colliders.
     fixture.app.world_mut().unwrap().spawn((
         shape,
-        Transform3d::from_translation(Vec3::Z * 0.5),
+        Transform::from_translation(Vec3::Z * 0.5),
         camera_layers,
     ));
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
@@ -1222,21 +1234,19 @@ fn collider_pick_skips_hidden_hierarchy_and_other_layers_before_choosing_the_nea
     let world = fixture.app.world_mut().unwrap();
     world.despawn(fixture.mesh);
     world.entity_mut(fixture.camera).insert(layers);
-    let parent = world
-        .spawn((Transform3d::IDENTITY, Visibility::Hidden))
-        .id();
+    let parent = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();
     let shape = Collider3d::Cuboid {
         half_extents: Vec3::splat(0.03125),
     };
-    world.spawn((shape.clone(), Transform3d::from_xyz(0.0, 0.0, 0.125)));
+    world.spawn((shape.clone(), Transform::from_xyz(0.0, 0.0, 0.125)));
     world.spawn((
         shape.clone(),
-        Transform3d::from_xyz(0.0, 0.0, 0.25),
+        Transform::from_xyz(0.0, 0.0, 0.25),
         layers,
         ChildOf(parent),
     ));
     let visible = world
-        .spawn((shape, Transform3d::from_xyz(0.0, 0.0, 0.5), layers))
+        .spawn((shape, Transform::from_xyz(0.0, 0.0, 0.5), layers))
         .id();
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
 
@@ -1323,7 +1333,7 @@ fn multimesh_from_mesh_supports_ray_picking() {
         .spawn((
             MultiMesh3d::from_mesh(test_cuboid(Vec3::splat(0.5)), instances),
             Pickable3d::Triangles,
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
         ))
         .id();
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();

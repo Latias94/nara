@@ -7,33 +7,32 @@ use super::{
     shake,
     spring_arm::ArmGoal,
     virtual_camera::{
-        CameraBrainPose3d, advance_camera_frame, discard_brain_pose, publish_brain_poses,
-        queue_fixed_timeline_cuts, rebase_brain, rebase_brain_poses, resample_active_brains,
-        restore_brain_poses,
+        CameraPresentationPoses3d, advance_camera_frame, publish_brain_poses,
+        queue_fixed_timeline_cuts, rebase_brains, refresh_active_brains, refresh_presented_lenses,
+        resample_active_brains, resample_camera_frame,
     },
 };
 
 use std::{collections::HashMap, f32::consts::FRAC_PI_2};
 
-use nara_animation::{PoseEntity3d, PosePostProcessSet, timeline::TimelineUpdateSet};
+use nara_animation::PoseEntity3d;
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, RealTime, VirtualTime,
+    App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    RealTime, VirtualTime,
 };
 use nara_core::{Quat, Vec3};
 use nara_ecs::{
     ChildOf, Commands, Component, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query,
     Res, ResMut, Resource, SystemParam, With, Without, World,
     bevy_ecs::{self, entity::EntityHashSet, query::QueryData},
-    query_including_disabled,
 };
 use nara_input::INPUT_PLUGIN_ID;
 use nara_scene::spatial::{
-    GlobalTransform3d, InheritedVisibility, Spatial3dPass, SpatialPropagation3d, SpatialSet,
-    Transform3d, propagate_spatial_3d,
+    GlobalTransform, InheritedVisibility, OriginRebaseHandlerSet, SpatialExtractSet,
+    SpatialFixedSet, SpatialRoots, SpatialSet, Transform, propagate_dirty_entities,
 };
 use nara_scene::{
-    SceneManager, SceneMember, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
+    SceneManager, SceneMember, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
 };
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window};
 
@@ -56,7 +55,7 @@ use nara_render_3d::camera::{
 /// Follow targets should be written before the corresponding scene spatial propagation.
 /// Stock fly and orbit controls see only the selected seat's unconsumed input in the target window.
 /// Use [`CameraInputTarget::viewport`] when rigs share a window and seat.
-/// [`CameraBrain3d`] drives the physical camera and its descendants from virtual shots. The rig
+/// [`CameraBrain3d`] directs the presentation pose of cameras and their descendants. The rig
 /// supplies its fallback pose. [`CameraShake3d`] offsets the extracted view.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CameraRig3dPlugin;
@@ -69,7 +68,7 @@ impl Plugin for CameraRig3dPlugin {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(CAMERA_RIG_3D_PLUGIN_ID, PluginCategory::Render)
                 .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
-                .requires_plugins(&[INPUT_PLUGIN_ID, nara_scene::spatial::SPATIAL_3D_PLUGIN_ID]);
+                .requires_plugins(&[INPUT_PLUGIN_ID, nara_scene::spatial::SPATIAL_PLUGIN_ID]);
         &DECLARATION
     }
 
@@ -77,95 +76,86 @@ impl Plugin for CameraRig3dPlugin {
         crate::input::install(app)?;
         nara_render_3d::camera::install_camera3d_extraction(app)?;
         app.register_required_components::<CameraBrain3d, Camera3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
-        app.register_required_components::<CameraBrain3d, CameraBrainPose3d>(
-            CAMERA_RIG_3D_PLUGIN_ID,
-        )?;
-        app.add_observer(discard_brain_pose)?;
         app.register_required_components::<OrbitCamera3d, OrbitCameraState3d>(
             CAMERA_RIG_3D_PLUGIN_ID,
         )?;
         app.register_required_components::<SpringArm3d, SpringArmState3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
         app.init_resource::<CursorGrabLeases>()?;
+        app.init_resource::<RigPoseWrites>()?;
         app.init_resource::<PreparedCameraFrame>()?;
+        app.init_resource::<CameraPresentationPoses3d>()?;
         shake::install(app)?;
         app.add_systems(
             WorldOriginRebase,
-            (rebase_rigs, rebase_brain_poses)
+            (
+                rebase_orbit_focus,
+                rebase_rig_state,
+                refresh_rebased_rigs,
+                rebase_brains,
+                refresh_rebased_camera_frame,
+            )
                 .chain()
-                .in_set(WorldOriginRebaseSet),
+                .in_set(OriginRebaseHandlerSet::Cameras)
+                .in_set(crate::CameraRig3dSet),
         )?
         .add_systems(
             CoreStage::PostUpdate,
             (
-                restore_brain_poses.before(Spatial3dPass(SpatialSet::PostUpdate)),
                 (maintain_rig_state, advance_frame_rigs, propagate_rig_poses)
                     .chain()
                     .run_if(has_rigs_or_leases)
-                    .after(Spatial3dPass(SpatialSet::PostUpdate))
-                    .before(PosePostProcessSet::Prepare)
-                    .before(WorldOriginRebaseSet),
+                    .in_set(SpatialSet::CameraRig)
+                    .in_set(crate::CameraRig3dSet),
                 (
                     advance_camera_frame,
-                    (publish_brain_poses, propagate_directed_poses)
-                        .chain()
-                        .run_if(has_brains),
+                    publish_brain_poses,
+                    refresh_presented_lenses,
                     mark_camera_frame_prepared,
                 )
                     .chain()
-                    .after(Spatial3dPass(SpatialSet::PostUpdate))
-                    .after(propagate_rig_poses)
-                    .after(PosePostProcessSet::SyncSockets)
-                    .before(WorldOriginRebaseSet),
-            )
-                .in_set(SpatialSet::PostUpdate),
+                    .in_set(SpatialSet::CameraBrain),
+            ),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
             (
-                restore_brain_poses.before(Spatial3dPass(SpatialSet::AfterFixed)),
-                (
-                    (maintain_rig_state, advance_fixed_rigs, propagate_rig_poses)
-                        .chain()
-                        .run_if(exact_step)
-                        .run_if(has_rigs_or_leases),
-                    sync_lens_projection.run_if(has_brains),
-                    queue_fixed_timeline_cuts.after(TimelineUpdateSet::Commit),
-                    (
-                        resample_active_brains,
-                        publish_brain_poses,
-                        propagate_directed_poses,
-                    )
-                        .chain()
-                        .run_if(has_brains),
-                )
+                (maintain_rig_state, advance_fixed_rigs, propagate_rig_poses)
                     .chain()
-                    .after(Spatial3dPass(SpatialSet::AfterFixed))
-                    .before(WorldOriginRebaseSet),
+                    .run_if(exact_step)
+                    .run_if(has_rigs_or_leases),
+                sync_lens_projection.run_if(has_brains),
+                queue_fixed_timeline_cuts,
+                resample_active_brains.run_if(has_brains),
+                publish_brain_poses,
+                refresh_presented_lenses,
+                mark_camera_frame_prepared.run_if(exact_step),
             )
-                .in_set(SpatialSet::AfterFixed)
-                .in_set(FixedUpdateSet::Finalize),
+                .chain()
+                .in_set(SpatialFixedSet::Camera3d),
         )?
         .add_systems(
             CoreStage::Extract,
-            (restore_brain_poses, maintain_rig_state, advance_frame_rigs)
+            maintain_rig_state
+                .in_set(SpatialExtractSet::PrepareCamera)
+                .in_set(crate::CameraRig3dSet),
+        )?
+        .add_systems(
+            CoreStage::Extract,
+            (advance_extract_rigs, propagate_rig_poses)
                 .chain()
-                .before(propagate_spatial_3d)
-                .run_if(camera_frame_unprepared),
+                .after(SpatialSet::ExtractPropagate)
+                .before(SpatialExtractSet::Sky),
         )?
         .add_systems(
             CoreStage::Extract,
             (
-                (
-                    advance_camera_frame,
-                    (publish_brain_poses, propagate_directed_poses)
-                        .chain()
-                        .run_if(has_brains),
-                )
-                    .chain()
-                    .run_if(camera_frame_unprepared),
+                advance_unprepared_camera_frame,
+                publish_brain_poses,
+                refresh_presented_lenses,
                 shake::maintain_shake_state,
                 sync_lens_dof,
                 prepare_overrides,
+                mark_camera_frame_prepared,
             )
                 .chain()
                 .in_set(Camera3dExtractSet::PrepareOverrides),
@@ -185,60 +175,152 @@ fn mark_camera_frame_prepared(now: Res<RealTime>, mut frame: ResMut<PreparedCame
     frame.0 = Some(now.frame);
 }
 
-fn camera_frame_unprepared(now: Res<RealTime>, frame: Res<PreparedCameraFrame>) -> bool {
-    frame.0 != Some(now.frame)
-}
-
 fn has_brains(brains: Query<(), With<CameraBrain3d>>) -> bool {
     !brains.is_empty()
 }
 
-fn propagate_rig_poses(spatial: SpatialPropagation3d) {
-    propagate_spatial_3d(spatial);
+#[derive(Default, Resource)]
+struct RigPoseWrites(Vec<Entity>);
+
+fn propagate_rig_poses(world: &mut World) -> nara_ecs::SystemResult {
+    world.resource_scope(|world, writes: nara_ecs::Mut<RigPoseWrites>| {
+        propagate_dirty_entities(world, &writes.0)
+    })
 }
 
-fn propagate_directed_poses(spatial: SpatialPropagation3d) {
-    propagate_spatial_3d(spatial);
-}
-
-fn rebase_rigs(world: &mut World) {
-    let delta = world.resource::<WorldOriginRebaseEvent>().delta;
-    for mut spring in query_including_disabled::<&mut SpringArmState3d, ()>(world).iter_mut(world) {
-        spring.rebase(delta);
+fn advance_unprepared_camera_frame(world: &mut World) -> nara_ecs::SystemResult {
+    if world.resource::<PreparedCameraFrame>().0 == Some(world.resource::<RealTime>().frame) {
+        resample_camera_frame(world)
+    } else {
+        advance_camera_frame(world)
     }
-    let mut orbits = query_including_disabled::<
-        (
-            &mut OrbitCamera3d,
-            Option<&mut OrbitCameraState3d>,
-            Option<&SpringArm3d>,
-        ),
-        Without<CameraTarget3d>,
-    >(world);
-    for (mut settings, state, arm) in orbits.iter_mut(world) {
-        if settings.target.is_none() && arm.is_none_or(|arm| arm.target.is_none()) {
-            settings.focus -= delta;
+}
+
+type TargetlessOrbits<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut OrbitCamera3d,
+        Option<&'static mut OrbitCameraState3d>,
+        Option<&'static SpringArm3d>,
+    ),
+    Without<CameraTarget3d>,
+>;
+
+fn rebase_orbit_focus(
+    mut orbits: TargetlessOrbits,
+    mut roots: SpatialRoots,
+    event: Res<WorldOriginRebaseEvent>,
+) {
+    for (entity, mut settings, state, arm) in &mut orbits {
+        if !roots.is_exempt(entity)
+            && settings.target.is_none()
+            && arm.is_none_or(|arm| arm.target.is_none())
+        {
+            settings.focus -= event.delta;
             if let Some(mut state) = state {
-                state.rebase(delta);
+                state.rebase(|point| point - event.delta);
             }
         }
     }
-    let mut brains = query_including_disabled::<&mut CameraBrain3d, ()>(world);
-    for mut brain in brains.iter_mut(world) {
-        rebase_brain(&mut brain, delta);
+}
+
+fn rebase_rig_state(
+    mut springs: Query<(Entity, &mut SpringArmState3d)>,
+    mut orbits: Query<(Entity, &mut OrbitCameraState3d)>,
+    mut roots: SpatialRoots,
+    event: Res<WorldOriginRebaseEvent>,
+    poses: Res<WorldOriginRebasePoses3d>,
+) {
+    for (entity, mut spring) in &mut springs {
+        let anonymous_shift = if roots.is_exempt(entity) {
+            Vec3::ZERO
+        } else {
+            -event.delta
+        };
+        spring.rebase(|target, point| {
+            if target == entity {
+                point + anonymous_shift
+            } else {
+                poses.translate_position(target, point, -event.delta)
+            }
+        });
     }
+    for (entity, mut orbit) in &mut orbits {
+        orbit.rebase_target(|target, point| {
+            if target == entity {
+                point
+            } else {
+                poses.translate_position(target, point, -event.delta)
+            }
+        });
+    }
+}
+
+fn refresh_rebased_rigs(world: &mut World) -> nara_ecs::SystemResult {
+    // The rebase schedule includes disabled rigs for cache maintenance. Eye publication uses
+    // the normal camera filters and the physics state already moved by the earlier handler.
+    world.run_system_cached(refresh_rig_eyes)?;
+    propagate_rig_poses(world)
+}
+
+fn refresh_rig_eyes(
+    mut cameras: Query<RigCamera, HasRig>,
+    mut writes: ResMut<RigPoseWrites>,
+    #[cfg(feature = "physics-3d")] mut physics: super::spring_arm::SpringArmPhysics,
+) {
+    writes.0.clear();
+    for rig in &mut cameras {
+        if !rig_is_active(&rig) || rig.fly.is_some() {
+            continue;
+        }
+        let eye = match rig.spring {
+            Some((settings, mut spring)) => spring.refresh_eye(
+                settings,
+                #[cfg(feature = "physics-3d")]
+                &mut physics,
+                #[cfg(feature = "physics-3d")]
+                rig.collision.copied().unwrap_or_default(),
+            ),
+            None => rig
+                .orbit
+                .zip(rig.orbit_state)
+                .and_then(|(_, state)| state.eye()),
+        };
+        if let Some(eye) = eye
+            && rig
+                .pose
+                .map_unchanged(|pose| &mut pose.translation)
+                .set_if_neq(eye)
+        {
+            writes.0.push(rig.entity);
+        }
+    }
+}
+
+fn refresh_rebased_camera_frame(world: &mut World) -> nara_ecs::SystemResult {
+    if !world.resource::<RigPoseWrites>().0.is_empty() {
+        world.run_system_cached(refresh_active_brains)?;
+    }
+    world.run_system_cached(publish_brain_poses)?;
+    world.run_system_cached(refresh_presented_lenses)?;
+    Ok(())
 }
 
 /// The brain supplies the unshaken presentation pose. Shake is sampled once for the view.
 #[derive(SystemParam)]
 struct CameraEffects3d<'w, 's> {
     time: Res<'w, VirtualTime>,
+    now: Res<'w, RealTime>,
     brains: Query<'w, 's, &'static CameraBrain3d>,
+    presentation: Res<'w, CameraPresentationPoses3d>,
     shakes: Query<'w, 's, (&'static CameraShake3d, &'static mut CameraShake3dState)>,
 }
 
 fn prepare_overrides(
     mut effects: CameraEffects3d,
-    cameras: Query<(Entity, &Camera3d, &GlobalTransform3d)>,
+    cameras: Query<(Entity, &Camera3d, &GlobalTransform)>,
     mut overrides: ResMut<CameraShotOverrides3d>,
 ) {
     for (entity, camera, global) in &cameras {
@@ -252,12 +334,15 @@ fn prepare_overrides(
             .shakes
             .get_mut(entity)
             .ok()
-            .and_then(|(settings, mut state)| state.advance(settings, &effects.time));
-        if projection.is_some() || offset.is_some() {
+            .and_then(|(settings, mut state)| {
+                state.sample_frame(settings, effects.now.frame, &effects.time)
+            });
+        let presented = effects.presentation.get(entity);
+        if projection.is_some() || offset.is_some() || presented.is_some() {
             overrides.insert(
                 entity,
                 CameraShotOverride3d {
-                    world_from_camera: global.matrix(),
+                    world_from_camera: presented.map_or_else(|| global.matrix(), Into::into),
                     projection: projection.unwrap_or(camera.projection),
                     local_offset: offset,
                 },
@@ -302,7 +387,7 @@ struct RigCamera {
     camera: Option<&'static Camera3d>,
     visibility: Option<&'static InheritedVisibility>,
     child: Has<ChildOf>,
-    pose: &'static mut Transform3d,
+    pose: &'static mut Transform,
     fly: Option<&'static mut FlyCamera3d>,
     orbit: Option<&'static OrbitCamera3d>,
     orbit_state: Option<&'static mut OrbitCameraState3d>,
@@ -328,9 +413,10 @@ struct RigFrame<'w, 's> {
     primary: Option<Res<'w, PrimaryWindowId>>,
     windows: Query<'w, 's, (Entity, &'static Window, &'static mut CursorOptions)>,
     cursor_leases: ResMut<'w, CursorGrabLeases>,
+    writes: ResMut<'w, RigPoseWrites>,
     #[cfg(feature = "physics-3d")]
     physics: super::spring_arm::SpringArmPhysics<'w, 's>,
-    world_poses: Query<'w, 's, &'static GlobalTransform3d>,
+    world_poses: Query<'w, 's, &'static GlobalTransform>,
     cameras: Query<'w, 's, RigCamera, HasRig>,
     scenes: Option<Res<'w, SceneManager>>,
     commands: Commands<'w, 's>,
@@ -346,22 +432,46 @@ struct CursorGrabLease {
 }
 
 fn advance_frame_rigs(frame: RigFrame, time: Res<VirtualTime>) {
-    advance_rigs(frame, time.delta_seconds());
+    advance_rigs(frame, time.delta_seconds(), false);
 }
 
 fn advance_fixed_rigs(frame: RigFrame, time: Res<FixedTime>) {
-    advance_rigs(frame, time.delta().as_secs_f32());
+    advance_rigs(frame, time.delta().as_secs_f32(), false);
 }
 
-fn advance_rigs(mut frame: RigFrame, seconds: f32) {
+fn advance_extract_rigs(
+    frame: RigFrame,
+    now: Res<RealTime>,
+    time: Res<VirtualTime>,
+    prepared: Res<PreparedCameraFrame>,
+) {
+    let resample = prepared.0 == Some(now.frame);
+    advance_rigs(
+        frame,
+        if resample { 0.0 } else { time.delta_seconds() },
+        resample,
+    );
+}
+
+fn rig_is_active(rig: &RigCameraItem<'_, '_>) -> bool {
+    !rig.child
+        && rig.camera.is_some_and(|camera| camera.enabled)
+        && rig.visibility.is_some_and(|visibility| visibility.get())
+}
+
+fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
     let primary = frame.primary.as_ref().map(|primary| primary.0);
-    for lease in frame.cursor_leases.0.values_mut() {
-        lease.active_holders.clear();
+    frame.writes.0.clear();
+    if !resample {
+        for lease in frame.cursor_leases.0.values_mut() {
+            lease.active_holders.clear();
+        }
     }
     for mut rig in &mut frame.cameras {
-        let active = !rig.child
-            && rig.camera.is_some_and(|camera| camera.enabled)
-            && rig.visibility.is_some_and(|visibility| visibility.get());
+        let active = rig_is_active(&rig);
+        if resample && (!active || rig.fly.is_some()) {
+            continue;
+        }
         let window_id = rig
             .camera
             .and_then(|camera| camera.target.window_id(primary));
@@ -376,7 +486,7 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32) {
             (target != rig.entity)
                 .then(|| frame.world_poses.get(target).ok())
                 .flatten()
-                .map(GlobalTransform3d::translation)
+                .map(GlobalTransform::translation)
         };
         let resolve_target = |target: Option<PoseEntity3d>| {
             rig.target.map(|target| target.0).or_else(|| {
@@ -410,7 +520,11 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32) {
                 fly.wants_cursor_grab()
             }
             (None, Some((settings, mut orbit)), spring) if active => {
-                let controls = orbit.controls(&frame.input, input_target(settings.input_seat));
+                let controls = if resample {
+                    Default::default()
+                } else {
+                    orbit.controls(&frame.input, input_target(settings.input_seat))
+                };
                 let authored_target = settings.target.or_else(|| spring.as_ref()?.0.target);
                 let target = if authored_target.is_none() && rig.target.is_none() {
                     Some((rig.entity, Vec3::ZERO))
@@ -418,13 +532,16 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32) {
                     resolve_target(authored_target)
                         .and_then(|target| Some((target, target_position(target)?)))
                 };
-                if let Some((target, origin)) = target {
+                if let Some((target, origin)) = target
+                    && (!resample || orbit.target_changed(target, origin))
+                {
                     let controls = if seconds > 0.0 {
                         controls
                     } else {
                         Default::default()
                     };
-                    if let Some(shot) = orbit.advance(settings, origin, controls, seconds) {
+                    if let Some(shot) = orbit.advance(settings, (target, origin), controls, seconds)
+                    {
                         if let Some((settings, mut spring)) = spring {
                             spring.advance(
                                 settings,
@@ -452,6 +569,7 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32) {
             (None, None, Some((settings, mut spring))) if active => {
                 if let Some(target) = resolve_target(settings.target)
                     && let Some(position) = target_position(target)
+                    && (!resample || spring.target_changed(target, position))
                 {
                     spring.advance(
                         settings,
@@ -497,7 +615,12 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32) {
                 .active_holders
                 .insert(rig.entity);
         }
-        rig.pose.set_if_neq(next);
+        if rig.pose.set_if_neq(next) {
+            frame.writes.0.push(rig.entity);
+        }
+    }
+    if resample {
+        return;
     }
     frame.cursor_leases.0.retain(|&window, lease| {
         let Ok((_, _, mut cursor)) = frame.windows.get_mut(window) else {

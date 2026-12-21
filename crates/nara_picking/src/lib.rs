@@ -5,7 +5,13 @@ mod cache;
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod focus;
 #[cfg(any(feature = "2d", feature = "3d"))]
+mod origin;
+#[cfg(any(feature = "2d", feature = "3d"))]
 mod pointer;
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
+struct PickRebase2d;
 
 #[cfg(feature = "2d")]
 pub mod picking2d;
@@ -105,7 +111,7 @@ mod tests {
             build_render_frame_packet_with_world_canvas,
             runtime_integration::publish_presented_world_frame,
         };
-        use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin, Transform2d, Transform3d};
+        use nara_scene::spatial::{SpatialPlugin, Transform};
         use nara_window::{Window, WindowResolution};
 
         let unit_quad = Arc::new(
@@ -128,14 +134,8 @@ mod tests {
             runtime.finish().unwrap();
 
             let mut app = App::new();
-            app.add_plugins((
-                AssetPlugin,
-                SpatialPlugin,
-                Spatial3dPlugin,
-                InputPlugin,
-                PickingPlugin,
-            ))
-            .unwrap();
+            app.add_plugins((AssetPlugin, SpatialPlugin, InputPlugin, PickingPlugin))
+                .unwrap();
             let world = app.world_mut().unwrap();
             let window = Window {
                 resolution: WindowResolution::new(100, 100),
@@ -148,14 +148,14 @@ mod tests {
             let sprite = world
                 .spawn((
                     Sprite::from_color(Vec2::splat(100.0), Color::WHITE),
-                    Transform2d::IDENTITY,
+                    Transform::IDENTITY,
                     Pickable2d,
                 ))
                 .id();
             let mesh = world
                 .spawn((
                     Mesh3d::from_mesh(Arc::clone(&unit_quad)),
-                    Transform3d::from_translation(Vec3::Z * 0.5),
+                    Transform::from_translation(Vec3::Z * 0.5),
                     Pickable3d::Triangles,
                 ))
                 .id();

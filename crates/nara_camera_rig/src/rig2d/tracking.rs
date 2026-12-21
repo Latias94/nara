@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use nara_app::{App, PluginError, VirtualTime};
-use nara_core::{Affine2, Vec2};
+use nara_core::{Affine2, Vec2, Vec3};
 use nara_ecs::{
     Allow, Commands, Component, DetectChanges, DetectChangesMut, Disabled, Entity, On, Query, Ref,
     Res, SystemParam, With, Without,
@@ -7,13 +9,14 @@ use nara_ecs::{
 };
 use nara_render_frame::{RenderViewId, ViewportRect, view::orthographic_half_extents};
 use nara_scene::{
-    SceneManager, SceneMember,
-    spatial::{GlobalTransform2d, InheritedVisibility},
+    SceneManager, SceneMember, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+    spatial::{GlobalTransform, InheritedVisibility, SpatialRoots},
 };
 
 use nara_render_2d::camera::{Camera2d, CameraShot2d};
 
 use super::{CAMERA_RIG_2D_PLUGIN_ID, CameraBounds2d, CameraFraming2d, CameraRig2d, CameraShake2d};
+use crate::blend::{EntityOrigin, ShotOrigin};
 use crate::effects::{CameraShakeNoise, CameraTrauma, finite_nonnegative};
 
 /// A live follow target for a code-first camera. Overrides the authored scene reference.
@@ -57,9 +60,12 @@ impl CameraShake2dState {
     }
 
     fn advance(&mut self, shake: &CameraShake2d, time: &VirtualTime) -> Affine2 {
-        let strength = self
-            .0
-            .advance(shake.initial_trauma, shake.decay, time.delta_seconds());
+        let strength = self.0.advance(
+            shake.initial_trauma,
+            shake.decay,
+            time.delta_seconds(),
+            time.frame,
+        );
         if strength == 0.0 {
             return Affine2::IDENTITY;
         }
@@ -123,19 +129,55 @@ pub(super) fn ensure_rig_state(
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+pub(super) fn rebase_tracking(
+    mut tracking: Query<(Entity, &mut CameraTracking2d)>,
+    mut bounds: Query<(Entity, &mut CameraBounds2d)>,
+    mut roots: SpatialRoots,
+    event: Res<WorldOriginRebaseEvent>,
+    poses: Res<WorldOriginRebasePoses3d>,
+) {
+    let translate = |entity, point: Vec2| {
+        poses
+            .translate_position(entity, point.extend(0.0), -event.delta)
+            .truncate()
+    };
+    for (entity, mut state) in &mut tracking {
+        if let Some(current) = &mut state.0 {
+            current.anchor = translate(entity, current.anchor);
+            current.center = current
+                .center_origin
+                .rebase_point(current.center.extend(0.0), &poses, -event.delta)
+                .truncate();
+            if let Some(target) = &mut current.target {
+                target.position = target
+                    .origin
+                    .translate(target.position.extend(0.0), &poses, -event.delta)
+                    .truncate();
+            }
+        }
+    }
+    for (entity, mut bounds) in &mut bounds {
+        if !roots.is_exempt(entity) {
+            let shift = event.delta.truncate();
+            *bounds = CameraBounds2d::new(bounds.min - shift, bounds.max - shift);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 struct Tracking {
     view: RenderViewId,
     rig_added: Tick,
     anchor: Vec2,
     center: Vec2,
+    center_origin: ShotOrigin,
     framing_zoom: Option<f32>,
     target: Option<TargetSample>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct TargetSample {
-    entity: Entity,
+    origin: EntityOrigin,
     position: Vec2,
     velocity: Vec2,
     leading: [bool; 2],
@@ -144,7 +186,7 @@ struct TargetSample {
 
 impl TargetSample {
     fn capture(
-        entity: Entity,
+        origin: EntityOrigin,
         position: Vec2,
         previous: Option<Self>,
         elapsed: std::time::Duration,
@@ -152,16 +194,21 @@ impl TargetSample {
         rig: &CameraRig2d,
     ) -> Self {
         let mut sample = Self {
-            entity,
+            origin,
             position,
             velocity: Vec2::ZERO,
             leading: [false; 2],
             sampled_at: elapsed,
         };
-        if let Some(previous) = previous.filter(|previous| previous.entity == entity) {
-            let continuous = previous.sampled_at.checked_add(delta) == Some(elapsed);
-            let delta_seconds = delta.as_secs_f32();
-            if continuous && delta_seconds > 0.0 {
+        if let Some(previous) = previous.filter(|previous| previous.origin == origin)
+            && let Some(sample_delta) = elapsed.checked_sub(previous.sampled_at)
+        {
+            if sample_delta.is_zero() && position == previous.position {
+                return previous;
+            }
+            // On a display boundary, fixed ticks may have elapsed without a display delta.
+            if !sample_delta.is_zero() && (delta.is_zero() || sample_delta == delta) {
+                let delta_seconds = sample_delta.as_secs_f32();
                 let raw = (position - previous.position) / delta_seconds;
                 if raw.is_finite() {
                     let smooth_time = finite_nonnegative(rig.look_ahead_smooth_time);
@@ -185,8 +232,6 @@ impl TargetSample {
                         leading(sample.velocity.y, previous.leading[1]),
                     ];
                 }
-            } else if continuous && delta_seconds == 0.0 && position == previous.position {
-                return previous;
             }
         }
         sample
@@ -241,10 +286,11 @@ pub(super) struct CameraRigExtraction<'w, 's> {
         'w,
         's,
         (
-            &'static GlobalTransform2d,
+            &'static GlobalTransform,
             Option<&'static InheritedVisibility>,
         ),
     >,
+    roots: SpatialRoots<'w, 's>,
 }
 
 impl CameraRigExtraction<'_, '_> {
@@ -267,10 +313,11 @@ impl CameraRigExtraction<'_, '_> {
         mut shot: CameraShot2d,
         viewport: ViewportRect,
         time: &VirtualTime,
-    ) -> Option<CameraShot2d> {
+    ) -> Option<(CameraShot2d, ShotOrigin)> {
         let delta = time.delta_seconds();
+        let origin = ShotOrigin::new(entity, &mut self.roots);
         let Ok((rig, mut tracking)) = self.rigs.get_mut(entity) else {
-            return Some(shot);
+            return Some((shot, origin));
         };
         let base = shot.pose;
         let mut current = Tracking {
@@ -278,15 +325,16 @@ impl CameraRigExtraction<'_, '_> {
             rig_added: rig.added(),
             anchor: base.translation,
             center: base.translation,
+            center_origin: origin,
             framing_zoom: None,
             target: None,
         };
-        if let Some(previous) = tracking.0
+        if let Some(previous) = &tracking.0
             && previous.view == view
             && previous.rig_added == current.rig_added
             && previous.anchor == current.anchor
         {
-            current = previous;
+            current = previous.clone();
         }
         let bounds = self
             .bounds
@@ -298,7 +346,7 @@ impl CameraRigExtraction<'_, '_> {
         let entities = member.and_then(|member| self.scenes.as_deref()?.entities(member.0));
         let position = |target| {
             let (global, visibility) = self.globals.get(target).ok()?;
-            let point = global.translation();
+            let point = global.translation().truncate();
             (target != entity && point.is_finite()).then_some((point, visibility))
         };
         let framing = self.framing.get(entity).ok().and_then(|framing| {
@@ -308,17 +356,21 @@ impl CameraRigExtraction<'_, '_> {
                 .filter_map(|id| entities?.get(id).copied());
             let live = group.into_iter().flat_map(|group| group.0.iter().copied());
             let targets = live.chain(authored.filter(|_| group.is_none()));
-            let points = targets
-                .filter_map(position)
-                .filter_map(|(point, visibility)| {
+            let members = targets
+                .filter_map(|target| {
+                    let (point, visibility) = position(target)?;
                     visibility
                         .is_none_or(|visibility| visibility.get())
-                        .then_some(point)
-                });
-            frame_group(framing, shot, viewport, bounds, points)
+                        .then(|| (EntityOrigin::new(target, &mut self.roots), point))
+                })
+                .collect();
+            let basis = [base.matrix2.x_axis, base.matrix2.y_axis];
+            let origin = FramingOrigin2d { basis, members };
+            let frame = frame_group(framing, shot, viewport, bounds, &origin)?;
+            Some((frame, ShotOrigin::Framing(Arc::new(origin))))
         });
         let weight = rig.follow_weight(delta);
-        if let Some(frame) = framing.as_ref() {
+        if let Some((frame, _)) = framing.as_ref() {
             let from = current
                 .framing_zoom
                 .unwrap_or(shot.zoom)
@@ -350,17 +402,17 @@ impl CameraRigExtraction<'_, '_> {
         let half_footprint = world_half_footprint(base, shot.half_view(viewport)?);
         let limits = bounds.map(|bounds| bounds.center_limits(half_footprint));
         let center = constrain(current.center, limits, None);
-        let goal = if let Some(frame) = framing {
+        let (goal, goal_origin) = if let Some((frame, origin)) = framing {
             current.target = None;
-            frame.center
+            (frame.center, Some(origin))
         } else {
             let target = live
                 .map(|target| target.0)
                 .or_else(|| entities?.get(&rig.target?).copied());
-            current.target = target.and_then(|target| {
+            let sample = target.and_then(|target| {
                 let (point, _) = position(target)?;
                 Some(TargetSample::capture(
-                    target,
+                    EntityOrigin::new(target, &mut self.roots),
                     point,
                     current.target,
                     time.elapsed,
@@ -368,20 +420,32 @@ impl CameraRigExtraction<'_, '_> {
                     &rig,
                 ))
             });
-            current.target.map_or(center, |target| {
-                rig.tracking_goal(base, center, target.predicted(rig.look_ahead))
-            })
+            if let Some(sample) = sample {
+                current.target = Some(sample);
+                (
+                    rig.tracking_goal(base, center, sample.predicted(rig.look_ahead)),
+                    Some(ShotOrigin::Entity(sample.origin)),
+                )
+            } else {
+                (center, None)
+            }
         };
         let goal = constrain(goal, limits, None);
         let smoothed = center.lerp(goal, weight);
         current.center = if smoothed.is_finite() {
+            if weight > 0.0
+                && let Some(goal_origin) = goal_origin
+            {
+                current.center_origin = goal_origin;
+            }
             constrain(smoothed, limits, None)
         } else {
             center
         };
-        tracking.set_if_neq(CameraTracking2d(Some(current)));
         shot.pose.translation = current.center;
-        Some(shot)
+        let origin = current.center_origin.clone();
+        tracking.set_if_neq(CameraTracking2d(Some(current)));
+        Some((shot, origin))
     }
 
     pub(super) fn display_pose(
@@ -436,12 +500,50 @@ struct GroupFrame {
     max_zoom: f32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FramingOrigin2d {
+    basis: [Vec2; 2],
+    members: Vec<(EntityOrigin, Vec2)>,
+}
+
+impl FramingOrigin2d {
+    fn fit(&self) -> Option<([f64; 2], [f64; 2])> {
+        let [x_axis, y_axis] = self.basis;
+        let basis = Affine2::from_cols(x_axis, y_axis, Vec2::ZERO)
+            .matrix2
+            .as_dmat2();
+        let inverse = basis.inverse();
+        let anchor = self.members.first()?.1.as_dvec2();
+        let (min, max) = self.members.iter().fold(
+            (Vec2::ZERO.as_dvec2(), Vec2::ZERO.as_dvec2()),
+            |(min, max), (_, point)| {
+                let point = inverse * (point.as_dvec2() - anchor);
+                (min.min(point), max.max(point))
+            },
+        );
+        let center = anchor + basis * ((min + max) * 0.5);
+        Some((center.to_array(), ((max - min) * 0.5).to_array()))
+    }
+
+    pub(crate) fn rebase(&mut self, poses: &WorldOriginRebasePoses3d, shift: Vec3) -> Vec2 {
+        let Some((before, _)) = self.fit() else {
+            return Vec2::ZERO;
+        };
+        for (origin, point) in &mut self.members {
+            *point = origin.translate(point.extend(0.0), poses, shift).truncate();
+        }
+        self.fit().map_or(Vec2::ZERO, |(after, _)| {
+            Vec2::new((after[0] - before[0]) as f32, (after[1] - before[1]) as f32)
+        })
+    }
+}
+
 fn frame_group(
     framing: &CameraFraming2d,
     shot: CameraShot2d,
     viewport: ViewportRect,
     bounds: Option<CameraBounds2d>,
-    points: impl Iterator<Item = Vec2>,
+    origin: &FramingOrigin2d,
 ) -> Option<GroupFrame> {
     let CameraFraming2d {
         margin,
@@ -456,15 +558,10 @@ fn frame_group(
         return None;
     }
     let matrix = shot.pose.matrix2.as_dmat2();
-    let inverse = matrix.inverse();
-    let anchor = shot.pose.translation.as_dvec2();
-    let mut points = points.map(|point| inverse * (point.as_dvec2() - anchor));
-    let first = points.next()?;
-    let (min, max) = points.fold((first, first), |(min, max), point| {
-        (min.min(point), max.max(point))
-    });
-    let center = (anchor + matrix * ((min + max) * 0.5)).as_vec2();
-    let half_group = (max - min) * 0.5 + margin.as_dvec2();
+    let (center, half_group) = origin.fit()?;
+    let center = Vec2::from_array(center.map(|axis| axis as f32));
+    let margin = margin.to_array().map(f64::from);
+    let [half_x, half_y] = std::array::from_fn(|axis| half_group[axis] + margin[axis]);
     let half_view = orthographic_half_extents(shot.viewport_height, viewport)?;
     let fit_zoom = |available: f64, needed: f64| {
         if needed > 0.0 {
@@ -473,8 +570,8 @@ fn frame_group(
             f64::INFINITY
         }
     };
-    let desired = fit_zoom(f64::from(half_view.x), half_group.x)
-        .min(fit_zoom(f64::from(half_view.y), half_group.y));
+    let desired =
+        fit_zoom(f64::from(half_view.x), half_x).min(fit_zoom(f64::from(half_view.y), half_y));
     // A world that can contain the view sets a lower zoom limit. The authored maximum takes
     // precedence when the view cannot fit even at the tightest allowed zoom.
     let min_zoom = bounds.map_or(min_zoom, |bounds| {

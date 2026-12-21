@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn repeated_shake_sample_preserves_the_pre_decay_offset() {
+    let mut state = CameraShake2dState::default();
+    let settings = CameraShake2d {
+        initial_trauma: 1.0,
+        decay: 1.0,
+        ..Default::default()
+    };
+    let mut time = VirtualTime {
+        frame: 1,
+        delta: std::time::Duration::from_millis(100),
+        elapsed: std::time::Duration::from_millis(100),
+    };
+    let offset = state.advance(&settings, &time);
+    assert_ne!(offset, Affine2::IDENTITY);
+    assert_eq!(state.trauma(), 0.9);
+    time.delta = std::time::Duration::ZERO;
+    assert_eq!(state.advance(&settings, &time), offset);
+    assert_eq!(state.trauma(), 0.9);
+    state.set_trauma(0.5);
+    assert_ne!(state.advance(&settings, &time), offset);
+    assert_eq!(state.trauma(), 0.5);
+    state.clear(&settings);
+    assert_eq!(state.advance(&settings, &time), Affine2::IDENTITY);
+    state.add_trauma(0.25);
+    assert_ne!(state.advance(&settings, &time), Affine2::IDENTITY);
+    assert_eq!(state.trauma(), 0.25);
+    time.frame += 1;
+    time.delta = std::time::Duration::from_millis(100);
+    state.advance(&settings, &time);
+    assert_eq!(state.trauma(), 0.15);
+}
+
+#[test]
 fn shake_noise_is_seeded_bounded_and_smooth_across_lattice_points() {
     for lattice in 1..32 {
         let phase = f64::from(lattice);
@@ -45,7 +78,7 @@ fn trauma_setter_clamps_and_frequency_scales_the_seeded_phase() {
 
 #[test]
 fn look_ahead_damps_speed_and_uses_a_lower_threshold_to_stop_leading() {
-    let entity = Entity::PLACEHOLDER;
+    let origin = EntityOrigin::with_domain(Entity::PLACEHOLDER, false);
     let settings = CameraRig2d {
         look_ahead_smooth_time: 0.5,
         look_ahead_speed_threshold: 4.0,
@@ -54,7 +87,7 @@ fn look_ahead_damps_speed_and_uses_a_lower_threshold_to_stop_leading() {
     let dt = std::time::Duration::from_millis(500);
     let mut elapsed = std::time::Duration::ZERO;
     let mut sample = TargetSample::capture(
-        entity,
+        origin,
         Vec2::ZERO,
         None,
         elapsed,
@@ -63,7 +96,7 @@ fn look_ahead_damps_speed_and_uses_a_lower_threshold_to_stop_leading() {
     );
     let mut capture = |x| {
         elapsed += dt;
-        sample = TargetSample::capture(entity, Vec2::X * x, Some(sample), elapsed, dt, &settings);
+        sample = TargetSample::capture(origin, Vec2::X * x, Some(sample), elapsed, dt, &settings);
         sample
     };
     let below_start = capture(2.0);
@@ -83,7 +116,7 @@ fn look_ahead_damps_speed_and_uses_a_lower_threshold_to_stop_leading() {
     let frame_dt = std::time::Duration::from_millis(16);
     elapsed += gap;
     let resumed = TargetSample::capture(
-        entity,
+        origin,
         Vec2::X * 106.0,
         Some(active),
         elapsed,

@@ -11,10 +11,10 @@ fn orbit_supplies_direction_and_zoom_to_a_sweeping_spring_arm() {
     let mut app = app();
     app.add_plugin(Physics3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    let target = world.spawn(Transform3d::IDENTITY).id();
+    let target = world.spawn(Transform::IDENTITY).id();
     let wall = world
         .spawn((
-            Transform3d::from_xyz(5.0, 1.0, 0.0),
+            Transform::from_xyz(5.0, 1.0, 0.0),
             Collider3d::Cuboid {
                 half_extents: Vec3::new(0.25, 1.0, 1.0),
             },
@@ -54,21 +54,21 @@ fn spring_cast_filters_and_shortens_immediately_as_contact_moves() {
     app.add_plugin(Physics3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
     let player = world
-        .spawn((Transform3d::default(), Collider3d::Sphere { radius: 0.75 }))
+        .spawn((Transform::default(), Collider3d::Sphere { radius: 0.75 }))
         .id();
     world.spawn((
-        Transform3d::from_translation(Vec3::Z),
+        Transform::from_translation(Vec3::Z),
         Collider3d::Sphere { radius: 0.3 },
         Sensor3d,
     ));
     world.spawn((
-        Transform3d::from_translation(Vec3::Z * 2.0),
+        Transform::from_translation(Vec3::Z * 2.0),
         Collider3d::Sphere { radius: 0.3 },
         CollisionGroups3d::new(4, 1),
     ));
     let wall = world
         .spawn((
-            Transform3d::from_translation(Vec3::Z * 5.0),
+            Transform::from_translation(Vec3::Z * 5.0),
             Collider3d::Cuboid {
                 half_extents: Vec3::new(3.0, 3.0, 0.25),
             },
@@ -91,7 +91,7 @@ fn spring_cast_filters_and_shortens_immediately_as_contact_moves() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(wall)
+        .get_mut::<Transform>(wall)
         .unwrap()
         .translation
         .z = 3.0;
@@ -100,7 +100,7 @@ fn spring_cast_filters_and_shortens_immediately_as_contact_moves() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(wall)
+        .get_mut::<Transform>(wall)
         .unwrap()
         .translation
         .z = 0.1;
@@ -123,7 +123,7 @@ fn default_sweep_skips_target_and_descendants_but_hits_the_parent_platform() {
     let platform = world
         .spawn((
             RigidBody3d::KinematicPosition,
-            Transform3d::from_translation(Vec3::Z * 4.0),
+            Transform::from_translation(Vec3::Z * 4.0),
             Collider3d::Cuboid {
                 half_extents: Vec3::new(1.0, 1.0, 0.25),
             },
@@ -132,14 +132,14 @@ fn default_sweep_skips_target_and_descendants_but_hits_the_parent_platform() {
     let target = world
         .spawn((
             ChildOf(platform),
-            Transform3d::from_translation(Vec3::NEG_Z * 4.0),
+            Transform::from_translation(Vec3::NEG_Z * 4.0),
             Collider3d::Sphere { radius: 0.5 },
         ))
         .id();
     let joint = world.spawn(ChildOf(target)).id();
     world.spawn((
         ChildOf(joint),
-        Transform3d::from_translation(Vec3::Z * 2.0),
+        Transform::from_translation(Vec3::Z * 2.0),
         Collider3d::Sphere { radius: 0.25 },
     ));
     let mut arm = SpringArm3d::new(Vec3::Z * 8.0);
@@ -156,7 +156,7 @@ fn player_subtree_skips_capsule_and_sibling_weapon_but_hits_the_scene_wall() {
     let mut app = app();
     app.add_plugin(Physics3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    let scene = world.spawn(Transform3d::IDENTITY).id();
+    let scene = world.spawn(Transform::IDENTITY).id();
     let player = world
         .spawn((
             ChildOf(scene),
@@ -166,15 +166,15 @@ fn player_subtree_skips_capsule_and_sibling_weapon_but_hits_the_scene_wall() {
             },
         ))
         .id();
-    let pivot = world.spawn((ChildOf(player), Transform3d::IDENTITY)).id();
+    let pivot = world.spawn((ChildOf(player), Transform::IDENTITY)).id();
     world.spawn((
         ChildOf(player),
-        Transform3d::from_translation(Vec3::Z * 2.0),
+        Transform::from_translation(Vec3::Z * 2.0),
         Collider3d::Sphere { radius: 0.25 },
     ));
     world.spawn((
         ChildOf(scene),
-        Transform3d::from_translation(Vec3::Z * 5.0),
+        Transform::from_translation(Vec3::Z * 5.0),
         Collider3d::Cuboid {
             half_extents: Vec3::new(1.0, 1.0, 0.25),
         },
@@ -212,7 +212,7 @@ fn unrelated_cyclic_exclusion_root_leaves_target_collidable() {
     world.entity_mut(root).insert(ChildOf(child));
     let target = world
         .spawn((
-            Transform3d::from_translation(Vec3::X * 3.0),
+            Transform::from_translation(Vec3::X * 3.0),
             Collider3d::Sphere { radius: 0.3 },
         ))
         .id();
@@ -234,9 +234,9 @@ fn spring_sweeps_from_the_damped_pivot_not_the_unsmoothed_target() {
     let mut app = app();
     app.add_plugin(Physics3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    let player = world.spawn(Transform3d::default()).id();
+    let player = world.spawn(Transform::default()).id();
     world.spawn((
-        Transform3d::from_translation(Vec3::Z * 5.0),
+        Transform::from_translation(Vec3::Z * 5.0),
         Collider3d::Cuboid {
             half_extents: Vec3::new(0.5, 3.0, 0.25),
         },
@@ -250,7 +250,7 @@ fn spring_sweeps_from_the_damped_pivot_not_the_unsmoothed_target() {
     app.step_fixed(STEP).unwrap();
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(player)
+        .get_mut::<Transform>(player)
         .unwrap()
         .translation
         .x = 6.0;
@@ -269,10 +269,10 @@ fn spring_sweeps_from_the_rebased_pivot_and_preserves_extension_damping() {
     app.add_plugin(Physics3dPlugin).unwrap();
     let shift = Vec3::X * 4096.0;
     let world = app.world_mut().unwrap();
-    let player = world.spawn(Transform3d::from_translation(shift)).id();
+    let player = world.spawn(Transform::from_translation(shift)).id();
     let wall = world
         .spawn((
-            Transform3d::from_translation(shift + Vec3::Z * 5.0),
+            Transform::from_translation(shift + Vec3::Z * 5.0),
             Collider3d::Cuboid {
                 half_extents: Vec3::new(0.5, 3.0, 0.25),
             },
@@ -289,8 +289,8 @@ fn spring_sweeps_from_the_rebased_pivot_and_preserves_extension_damping() {
     assert_vec(camera_at(&app, camera).translation, shift + Vec3::Z * 4.45);
 
     let world = app.world_mut().unwrap();
-    world.spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
-    world.get_mut::<Transform3d>(player).unwrap().translation.x += 6.0;
+    world.spawn((FloatingOrigin3d, Transform::from_translation(shift)));
+    world.get_mut::<Transform>(player).unwrap().translation.x += 6.0;
     app.step_fixed(STEP).unwrap();
     let follow = -(-STEP.as_secs_f32()).exp_m1();
     let predicted_pivot = 6.0 * follow;
@@ -314,10 +314,10 @@ fn invalid_sweep_keeps_the_last_length_and_recovers_when_repaired() {
     let mut app = app();
     app.add_plugin(Physics3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    let target = world.spawn(Transform3d::IDENTITY).id();
+    let target = world.spawn(Transform::IDENTITY).id();
     let wall = world
         .spawn((
-            Transform3d::from_translation(Vec3::Z * 3.0),
+            Transform::from_translation(Vec3::Z * 3.0),
             Collider3d::Cuboid {
                 half_extents: Vec3::new(1.0, 1.0, 0.25),
             },
@@ -358,7 +358,7 @@ fn unrepresentable_sphere_bounds_at_a_distant_pivot_do_not_fault_the_rig() {
     // At 2^25, the sphere's radius rounds away on X, but the arm's displacement on Z is exact.
     let pivot = Vec3::X * 33_554_432.0;
     let offset = Vec3::Z * 5.0;
-    let target = world.spawn(Transform3d::from_translation(pivot)).id();
+    let target = world.spawn(Transform::from_translation(pivot)).id();
     let mut arm = SpringArm3d::new(offset);
     let collision = SpringArmSweep3d::default();
     arm.collision = Some(collision);

@@ -1,7 +1,10 @@
 use std::cmp::Reverse;
 
+use nara_core::Vec3;
 use nara_ecs::{Entity, Resource};
-use nara_scene::Easing;
+use nara_scene::{Easing, SpatialRoots, WorldOriginRebasePoses3d};
+#[cfg(feature = "2d")]
+use {crate::rig2d::FramingOrigin2d, nara_core::Vec2, std::sync::Arc};
 
 /// Determines how a virtual camera takes over from the current shot.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -34,8 +37,12 @@ pub struct CameraBlendState<T> {
     current: Option<T>,
     blend: Option<CameraBlendTransition<T>>,
     timeline: Option<(Entity, Option<f32>)>,
+    shot_origin: Option<ShotOrigin>,
+    blend_origins: Vec<(ShotOrigin, f64)>,
     #[cfg(feature = "3d")]
     directed: bool,
+    #[cfg(feature = "3d")]
+    pub(crate) fixed_cut_frame: Option<u64>,
 }
 
 /// Snapshot of an in-flight blend. Times are measured in seconds.
@@ -47,6 +54,112 @@ pub struct CameraBlendTransition<T> {
     pub easing: Easing,
 }
 
+impl<T> CameraBlendTransition<T> {
+    fn weight(&self) -> f32 {
+        self.easing
+            .sample((self.elapsed / self.duration) as f32)
+            .clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EntityOrigin {
+    entity: Entity,
+    exempt: bool,
+}
+
+impl EntityOrigin {
+    pub(crate) fn new(entity: Entity, roots: &mut SpatialRoots) -> Self {
+        Self::with_domain(entity, roots.is_exempt(entity))
+    }
+
+    pub(crate) const fn with_domain(entity: Entity, exempt: bool) -> Self {
+        Self { entity, exempt }
+    }
+
+    pub(crate) fn translate(
+        self,
+        pose: Vec3,
+        poses: &WorldOriginRebasePoses3d,
+        shift: Vec3,
+    ) -> Vec3 {
+        poses.translate_position(
+            self.entity,
+            pose,
+            if self.exempt { Vec3::ZERO } else { shift },
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ShotOrigin {
+    Entity(EntityOrigin),
+    #[cfg(feature = "3d")]
+    World {
+        exempt: bool,
+    },
+    #[cfg(feature = "2d")]
+    Framing(Arc<FramingOrigin2d>),
+}
+
+impl ShotOrigin {
+    pub(crate) fn new(entity: Entity, roots: &mut SpatialRoots) -> Self {
+        Self::Entity(EntityOrigin::new(entity, roots))
+    }
+
+    fn rebase(&mut self, poses: &WorldOriginRebasePoses3d, shift: Vec3) -> RebasedShotOrigin {
+        #[cfg(not(feature = "2d"))]
+        let _ = (poses, shift);
+        match self {
+            Self::Entity(origin) => RebasedShotOrigin::Entity(*origin),
+            #[cfg(feature = "3d")]
+            Self::World { exempt } => RebasedShotOrigin::World { exempt: *exempt },
+            #[cfg(feature = "2d")]
+            Self::Framing(origin) => {
+                RebasedShotOrigin::Framing(Arc::make_mut(origin).rebase(poses, shift))
+            }
+        }
+    }
+
+    #[cfg(feature = "2d")]
+    pub(crate) fn rebase_point(
+        &mut self,
+        point: Vec3,
+        poses: &WorldOriginRebasePoses3d,
+        shift: Vec3,
+    ) -> Vec3 {
+        self.rebase(poses, shift).translate(point, poses, shift)
+    }
+}
+
+enum RebasedShotOrigin {
+    Entity(EntityOrigin),
+    #[cfg(feature = "3d")]
+    World {
+        exempt: bool,
+    },
+    #[cfg(feature = "2d")]
+    Framing(Vec2),
+}
+
+impl RebasedShotOrigin {
+    fn translate(&self, point: Vec3, poses: &WorldOriginRebasePoses3d, shift: Vec3) -> Vec3 {
+        match self {
+            Self::Entity(origin) => origin.translate(point, poses, shift),
+            #[cfg(feature = "3d")]
+            Self::World { exempt } => {
+                if *exempt {
+                    point
+                } else {
+                    point + shift
+                }
+            }
+            #[cfg(feature = "2d")]
+            Self::Framing(displacement) => point + displacement.extend(0.0),
+        }
+    }
+}
+
 impl<T> Default for CameraBlendState<T> {
     fn default() -> Self {
         Self {
@@ -54,8 +167,12 @@ impl<T> Default for CameraBlendState<T> {
             current: None,
             blend: None,
             timeline: None,
+            shot_origin: None,
+            blend_origins: Vec::new(),
             #[cfg(feature = "3d")]
             directed: false,
+            #[cfg(feature = "3d")]
+            fixed_cut_frame: None,
         }
     }
 }
@@ -82,6 +199,58 @@ impl<T: Copy> CameraBlendState<T> {
         }
     }
 
+    pub(crate) fn set_shot_origin(&mut self, destination: ShotOrigin, fallback: ShotOrigin) {
+        self.shot_origin = Some(destination);
+        if self.blend.is_some() && self.blend_origins.is_empty() {
+            self.blend_origins.push((fallback, 1.0));
+        }
+    }
+
+    pub(crate) fn rebase_shots(
+        &mut self,
+        fallback: EntityOrigin,
+        poses: &WorldOriginRebasePoses3d,
+        shift: Vec3,
+        mut translate: impl FnMut(T, &dyn Fn(Vec3) -> Vec3) -> T,
+    ) {
+        let to = self
+            .shot_origin
+            .as_mut()
+            .map_or(RebasedShotOrigin::Entity(fallback), |origin| {
+                origin.rebase(poses, shift)
+            });
+        if let Some(blend) = &mut self.blend {
+            let origins: Vec<_> = self
+                .blend_origins
+                .iter_mut()
+                .map(|(origin, weight)| (origin.rebase(poses, shift), *weight))
+                .collect();
+            let from = |point: Vec3| {
+                if origins.is_empty() {
+                    return fallback.translate(point, poses, shift).as_dvec3();
+                }
+                origins
+                    .iter()
+                    .fold(Vec3::ZERO.as_dvec3(), |sum, (origin, weight)| {
+                        sum + origin.translate(point, poses, shift).as_dvec3() * *weight
+                    })
+            };
+            blend.from = translate(blend.from, &|point| from(point).as_vec3());
+            let weight = f64::from(blend.weight());
+            self.current = self.current.map(|shot| {
+                translate(shot, &|point| {
+                    from(point)
+                        .lerp(to.translate(point, poses, shift).as_dvec3(), weight)
+                        .as_vec3()
+                })
+            });
+        } else {
+            self.current = self
+                .current
+                .map(|shot| translate(shot, &|point| to.translate(point, poses, shift)));
+        }
+    }
+
     pub fn progress(&self) -> f32 {
         self.blend
             .as_ref()
@@ -94,6 +263,12 @@ impl<T: Copy> CameraBlendState<T> {
 
     pub fn clear_timeline_override(&mut self) {
         self.timeline = None;
+    }
+
+    #[cfg(feature = "3d")]
+    pub(crate) fn has_pending_cut(&self) -> bool {
+        self.timeline
+            .is_some_and(|(_, duration)| duration.is_some())
     }
 
     pub fn timeline_shot<C>(
@@ -118,6 +293,32 @@ impl<T: Copy> CameraBlendState<T> {
         if self.active == target && !cut {
             return false;
         }
+        // A new transition owns the displayed shot, including its origin contributions if it
+        // interrupted an earlier blend. Keep those contributions independent of entity lifetime.
+        let weight = self
+            .blend
+            .as_ref()
+            .map_or(1.0, CameraBlendTransition::weight);
+        if weight == 1.0 {
+            self.blend_origins.clear();
+        } else {
+            for (_, share) in &mut self.blend_origins {
+                *share *= 1.0 - f64::from(weight);
+            }
+        }
+        if weight > 0.0
+            && let Some(origin) = &self.shot_origin
+        {
+            if let Some((_, share)) = self
+                .blend_origins
+                .iter_mut()
+                .find(|(source, _)| source == origin)
+            {
+                *share += f64::from(weight);
+            } else {
+                self.blend_origins.push((origin.clone(), f64::from(weight)));
+            }
+        }
         self.active = target;
         #[cfg(feature = "3d")]
         {
@@ -133,6 +334,9 @@ impl<T: Copy> CameraBlendState<T> {
                 elapsed: 0.0,
                 easing,
             });
+        if self.blend.is_none() {
+            self.blend_origins.clear();
+        }
         true
     }
 
@@ -161,6 +365,7 @@ impl<T: Copy> CameraBlendState<T> {
     pub(crate) fn end_manual_transition(&mut self) {
         if !self.directed {
             self.blend = None;
+            self.blend_origins.clear();
         }
     }
 
@@ -169,13 +374,11 @@ impl<T: Copy> CameraBlendState<T> {
             blend.elapsed += delta;
             if blend.elapsed >= blend.duration {
                 self.blend = None;
+                self.blend_origins.clear();
                 to
             } else {
                 // Bound easing so lens parameters stay inside their authored range.
-                let weight = blend
-                    .easing
-                    .sample((blend.elapsed / blend.duration) as f32)
-                    .clamp(0.0, 1.0);
+                let weight = blend.weight();
                 if weight == 0.0 {
                     blend.from
                 } else {

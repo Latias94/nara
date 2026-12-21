@@ -9,8 +9,8 @@ use nara_core::{Affine3A, Quat, Ray3d, Vec3};
 use nara_ecs::{ChildOf, Entity, Schedule, World, bevy_ecs::system::SystemState};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{
-    GlobalTransform3d, InheritedVisibility, Transform3d, Visibility, propagate_spatial_3d,
-    register_spatial_3d,
+    GlobalTransform, InheritedVisibility, Transform, Visibility, propagate_spatial,
+    register_spatial,
 };
 
 use super::{Candidate, MeshPicker, Pickable3d, RayPickHit3d, bvh::QueryBvhs};
@@ -38,15 +38,15 @@ fn place(world: &mut World, mesh: &Mesh3d, precision: Pickable3d, depth: f32) ->
         .spawn((
             mesh.clone(),
             precision,
-            Transform3d::from_translation(Vec3::Z * depth),
+            Transform::from_translation(Vec3::Z * depth),
         ))
         .id()
 }
 
 fn propagate(world: &mut World) {
-    register_spatial_3d(world);
+    register_spatial(world);
     let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(world);
 }
 
@@ -65,20 +65,16 @@ fn forward(origin: Vec3) -> Ray3d {
 fn requires_opt_in_mesh_global_and_propagated_visibility() {
     let mut world = World::new();
     let mesh = plane();
-    world.spawn((mesh.clone(), Transform3d::from_translation(Vec3::Z)));
+    world.spawn((mesh.clone(), Transform::from_translation(Vec3::Z)));
     world.spawn(Pickable3d::Bounds);
-    let hidden_parent = world
-        .spawn((Transform3d::IDENTITY, Visibility::Hidden))
-        .id();
+    let hidden_parent = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();
     let hidden = place(&mut world, &mesh, Pickable3d::Triangles, 2.0);
     world.entity_mut(hidden).insert(ChildOf(hidden_parent));
     let without_global = place(&mut world, &mesh, Pickable3d::Triangles, 3.0);
     let without_visibility = place(&mut world, &mesh, Pickable3d::Triangles, 4.0);
     let visible = place(&mut world, &mesh, Pickable3d::Triangles, 5.0);
     propagate(&mut world);
-    world
-        .entity_mut(without_global)
-        .remove::<GlobalTransform3d>();
+    world.entity_mut(without_global).remove::<GlobalTransform>();
     world
         .entity_mut(without_visibility)
         .remove::<InheritedVisibility>();
@@ -105,7 +101,7 @@ fn world_ray_picks_the_visible_multimesh_instances_in_host_space() {
     let host = world
         .spawn((
             multi,
-            Transform3d::from_xyz(3.0, 4.0, 2.0)
+            Transform::from_xyz(3.0, 4.0, 2.0)
                 .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2))
                 .with_scale(Vec3::new(2.0, 1.0, 1.0)),
             Pickable3d::Triangles,
@@ -175,7 +171,7 @@ fn triangle_preserves_world_distance_and_face_forward_normal_through_shear() {
         Vec3::new(0.0, 2.0, 0.5),
     ];
     let parent = world
-        .spawn(Transform3d {
+        .spawn(Transform {
             translation: Vec3::new(-5.0, 3.0, 7.0),
             rotation: Quat::from_rotation_y(0.67),
             scale: Vec3::new(-2.0, 3.0, 0.5),
@@ -185,7 +181,7 @@ fn triangle_preserves_world_distance_and_face_forward_normal_through_shear() {
         .spawn((
             triangle(points),
             Pickable3d::Triangles,
-            Transform3d {
+            Transform {
                 translation: Vec3::new(1.0, 2.0, -3.0),
                 rotation: Quat::from_rotation_z(0.48),
                 scale: Vec3::new(1.0, 0.7, 2.0),
@@ -194,7 +190,7 @@ fn triangle_preserves_world_distance_and_face_forward_normal_through_shear() {
         ))
         .id();
     propagate(&mut world);
-    let transform = world.get::<GlobalTransform3d>(entity).unwrap().affine();
+    let transform = world.get::<GlobalTransform>(entity).unwrap().affine();
     let [first, second, third] = points.map(|point| transform.transform_point3(point));
     let point = first + (second - first) * 0.2 + (third - first) * 0.3;
     let normal = (second - first).cross(third - first).normalize();
@@ -217,9 +213,9 @@ fn bounds_are_local_and_pick_the_exit_from_inside() {
         .spawn((
             triangle([Vec3::NEG_ONE, Vec3::ONE, Vec3::new(1.0, -1.0, 1.0)]),
             Pickable3d::default(),
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
         ))
         .id();
@@ -326,10 +322,10 @@ fn rejects_nonfinite_limits_and_invalid_models_without_losing_small_finite_model
         world.spawn((
             mesh.clone(),
             Pickable3d::Bounds,
-            Transform3d {
+            Transform {
                 translation: Vec3::Z * depth,
                 scale,
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
         ));
     }
@@ -337,10 +333,10 @@ fn rejects_nonfinite_limits_and_invalid_models_without_losing_small_finite_model
         .spawn((
             mesh,
             Pickable3d::Triangles,
-            Transform3d {
+            Transform {
                 translation: Vec3::Z * 3.0,
                 scale: Vec3::splat(1e-20),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
         ))
         .id();
@@ -360,7 +356,7 @@ fn rejects_nonfinite_limits_and_invalid_models_without_losing_small_finite_model
 fn panel_occlusion_skips_blended_masked_hidden_and_uncovered_geometry() {
     let mut world = World::new();
     let cube = Mesh3d::from_mesh(test_cuboid(Vec3::splat(2.0)));
-    world.spawn((cube.clone(), Transform3d::from_translation(Vec3::NEG_Z)));
+    world.spawn((cube.clone(), Transform::from_translation(Vec3::NEG_Z)));
     let bounds = place(&mut world, &plane(), Pickable3d::Bounds, 1.0);
     for alpha_mode in [
         AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
@@ -368,7 +364,7 @@ fn panel_occlusion_skips_blended_masked_hidden_and_uncovered_geometry() {
     ] {
         world.spawn((
             cube.clone(),
-            Transform3d::from_translation(Vec3::Z),
+            Transform::from_translation(Vec3::Z),
             StandardMaterial::from_asset(Arc::new(
                 Material3dAsset::new(Material3dDescriptor {
                     alpha_mode,
@@ -378,12 +374,10 @@ fn panel_occlusion_skips_blended_masked_hidden_and_uncovered_geometry() {
             )),
         ));
     }
-    let hidden = world
-        .spawn((Transform3d::IDENTITY, Visibility::Hidden))
-        .id();
+    let hidden = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();
     world.spawn((
         cube,
-        Transform3d::from_translation(Vec3::Z * 1.5),
+        Transform::from_translation(Vec3::Z * 1.5),
         ChildOf(hidden),
     ));
     propagate(&mut world);
@@ -406,10 +400,10 @@ fn opaque_triangle_backfaces_follow_the_material_even_on_a_reflected_mesh() {
         .spawn((
             plane(),
             Pickable3d::Triangles,
-            Transform3d {
+            Transform {
                 translation: Vec3::Z,
                 scale: Vec3::new(-1.0, 1.0, 1.0),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
         ))
         .id();
@@ -455,7 +449,7 @@ fn sorted_bounds_keep_equal_reported_hit_distances_at_the_inclusive_limit() {
     let expected = first.min(second);
     world
         .entity_mut(expected)
-        .insert(Transform3d::from_translation(Vec3::Z * 0.5));
+        .insert(Transform::from_translation(Vec3::Z * 0.5));
     propagate(&mut world);
 
     // Both exact entries round to the same f32 as the limit. Entity order resolves the tie.

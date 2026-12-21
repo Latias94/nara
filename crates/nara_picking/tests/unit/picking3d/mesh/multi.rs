@@ -17,7 +17,7 @@ fn measured(world: &mut World, ray: Ray3d, max: f32) -> (Option<RayPickHit3d>, C
 fn brute_force(world: &World, host: Entity, ray: Ray3d, max: f32) -> Option<RayPickHit3d> {
     let multi = world.get::<MultiMesh3d>(host).unwrap();
     let mesh = multi.mesh.inline_asset().unwrap();
-    let parent = world.get::<GlobalTransform3d>(host).unwrap().affine();
+    let parent = world.get::<GlobalTransform>(host).unwrap().affine();
     multi
         .visible_instances()
         .iter()
@@ -64,7 +64,7 @@ fn multimesh_50k_rejects_host_and_matches_linear_scan_with_one_chunk() {
     let host = world
         .spawn((
             multi,
-            Transform3d::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::new(-2.0, 3.0, 0.5)),
+            Transform::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::new(-2.0, 3.0, 0.5)),
             Pickable3d::Triangles,
         ))
         .id();
@@ -279,7 +279,7 @@ fn multimesh_same_bind_pose_reloads_morph_extents_and_reuses_local_chunks() {
     );
     world
         .entity_mut(host)
-        .insert(Transform3d::from_translation(Vec3::Y * 8.0));
+        .insert(Transform::from_translation(Vec3::Y * 8.0));
     propagate(&mut world);
     let (hit, moved) = measured(&mut world, ray, 3.0);
     assert_eq!(hit.unwrap().instance_index, Some(0));
@@ -326,7 +326,7 @@ fn multimesh_underflow_in_composed_shear_matches_linear_scan() {
     let host = world
         .spawn((
             multi,
-            Transform3d::IDENTITY.with_scale(Vec3::new(s, 1.0, 1.0)),
+            Transform::IDENTITY.with_scale(Vec3::new(s, 1.0, 1.0)),
             Pickable3d::Triangles,
         ))
         .id();

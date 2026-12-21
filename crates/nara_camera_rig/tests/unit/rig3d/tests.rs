@@ -10,7 +10,7 @@ use nara_input::{
     InputWindowEvent, InputWindowId, KeyCode, MouseButton, MouseWheelUnit, TouchPhase,
 };
 use nara_render_frame::RenderTarget;
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility};
+use nara_scene::spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform, Visibility};
 use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
@@ -28,6 +28,41 @@ const WINDOW: InputWindowId = InputWindowId::new(11);
 const OTHER_WINDOW: InputWindowId = InputWindowId::new(12);
 const SEAT: InputSeatId = InputSeatId::new(3);
 const STEP: Duration = Duration::from_millis(40);
+
+#[test]
+fn repeated_shake_sample_preserves_the_pre_decay_offset() {
+    use super::{CameraShake3d, CameraShake3dState};
+
+    let mut state = CameraShake3dState::default();
+    let settings = CameraShake3d {
+        initial_trauma: 1.0,
+        decay: 1.0,
+        ..Default::default()
+    };
+    let time = nara_app::VirtualTime {
+        frame: 1,
+        delta: Duration::from_millis(100),
+        elapsed: Duration::from_millis(100),
+    };
+    let offset = state.sample_frame(&settings, 1, &time).unwrap();
+    assert_ne!(offset, nara_core::Mat4::IDENTITY);
+    assert_eq!(state.trauma(), 0.9);
+    assert_eq!(state.sample_frame(&settings, 1, &time), Some(offset));
+    assert_eq!(state.trauma(), 0.9);
+    assert_eq!(state.elapsed(), 0.1);
+    state.set_trauma(0.5);
+    assert_ne!(state.sample_frame(&settings, 1, &time), Some(offset));
+    assert_eq!(state.trauma(), 0.5);
+    state.reset();
+    assert_eq!(state.sample_frame(&settings, 1, &time), None);
+    assert_eq!(state.elapsed(), 0.0);
+    state.impulse(0.25);
+    assert!(state.sample_frame(&settings, 1, &time).is_some());
+    assert_eq!(state.trauma(), 0.25);
+    state.sample_frame(&settings, 2, &time);
+    assert_eq!(state.trauma(), 0.15);
+    assert_eq!(state.elapsed(), 0.1);
+}
 
 #[test]
 fn lens_from_fov_preserves_the_vertical_angle_within_the_optical_range() {
@@ -156,7 +191,7 @@ fn fly_camera_schema_registers_authored_controls() {
         AssetPlugin,
         ComponentRegistryPlugin,
         InputPlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         CameraRig3dPlugin,
     ))
     .unwrap();
@@ -293,7 +328,7 @@ fn lens_autofocus_uses_inverse_affine_view_depth() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let target = world
-        .spawn(Transform3d::from_translation(Vec3::new(2.0, 0.0, -12.0)))
+        .spawn(Transform::from_translation(Vec3::new(2.0, 0.0, -12.0)))
         .id();
     let shot = world
         .spawn((
@@ -301,9 +336,9 @@ fn lens_autofocus_uses_inverse_affine_view_depth() {
             LensTrack3d {
                 focus_target: Some(target),
             },
-            Transform3d {
+            Transform {
                 scale: Vec3::new(2.0, 1.0, 3.0),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
         ))
         .id();
@@ -327,9 +362,9 @@ fn lens_autofocus_uses_inverse_affine_view_depth() {
             LensTrack3d {
                 focus_target: Some(target),
             },
-            Transform3d {
+            Transform {
                 scale: Vec3::new(0.0, 1.0, 3.0),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
             DepthOfFieldSettings::default(),
         ))
@@ -361,7 +396,7 @@ fn lens_track_updates_camera_fov_and_thin_lens_settings_before_extraction() {
         ..Default::default()
     };
     let target = world
-        .spawn(Transform3d::from_translation(Vec3::new(3.0, 4.0, -9.0)))
+        .spawn(Transform::from_translation(Vec3::new(3.0, 4.0, -9.0)))
         .id();
     let track = LensTrack3d {
         focus_target: Some(target),
@@ -379,7 +414,7 @@ fn lens_track_updates_camera_fov_and_thin_lens_settings_before_extraction() {
         },
         lens,
         track,
-        Transform3d::from_translation(Vec3::Z),
+        Transform::from_translation(Vec3::Z),
     ));
     app.update_with_delta(STEP).unwrap();
     let Projection3d::Perspective { fov_y, .. } =
@@ -412,7 +447,7 @@ fn lens_track_updates_camera_fov_and_thin_lens_settings_before_extraction() {
     );
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(target)
+        .get_mut::<Transform>(target)
         .unwrap()
         .translation
         .z = -17.0;
@@ -432,16 +467,16 @@ fn app() -> App {
     let mut app = App::new();
     app.add_plugin(AssetPlugin).unwrap();
     app.add_plugin(InputPlugin).unwrap();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     app.add_plugin(CameraRig3dPlugin).unwrap();
     app.insert_resource(PrimaryWindowId(WindowId::new(WINDOW.get())))
         .unwrap();
     app
 }
 
-fn camera_at(app: &App, entity: Entity) -> Transform3d {
-    let pose = *app.world().get::<Transform3d>(entity).unwrap();
-    let world = app.world().get::<GlobalTransform3d>(entity).unwrap();
+fn camera_at(app: &App, entity: Entity) -> Transform {
+    let pose = *app.world().get::<Transform>(entity).unwrap();
+    let world = app.world().get::<GlobalTransform>(entity).unwrap();
     assert_vec(world.translation(), pose.translation);
     pose
 }
@@ -520,7 +555,7 @@ fn fly_commands_use_scene_forward_and_up_with_bounded_diagonal_boost() {
     let mut fly = FlyCamera3d::default();
     fly.speed = 4.0;
     fly.boost_multiplier = 3.0;
-    let mut pose = Transform3d {
+    let mut pose = Transform {
         rotation: Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
         scale: Vec3::splat(2.0),
         ..Default::default()
@@ -601,7 +636,7 @@ fn fly_wraps_large_finite_look_deltas_and_ignores_nonfinite_look() {
 
     let fly = FlyCamera3d::default().with_move_damping(0.0);
     for delta in [f32::MAX, -f32::MAX] {
-        let mut pose = Transform3d {
+        let mut pose = Transform {
             rotation: Quat::from_rotation_y(0.75),
             ..Default::default()
         };
@@ -820,7 +855,7 @@ fn fly_paused_time_drops_pointer_motion_and_a_rebound_seat_drops_held_input() {
         ],
     );
     app.update_with_delta(STEP).unwrap();
-    assert_eq!(camera_at(&app, entity), Transform3d::IDENTITY);
+    assert_eq!(camera_at(&app, entity), Transform::IDENTITY);
     app.world_mut()
         .unwrap()
         .get_mut::<FlyCamera3d>(entity)
@@ -831,18 +866,15 @@ fn fly_paused_time_drops_pointer_motion_and_a_rebound_seat_drops_held_input() {
         .resource_mut::<RuntimeTimeSettings>()
         .set_paused(false);
     app.update_with_delta(STEP).unwrap();
-    assert_eq!(camera_at(&app, entity), Transform3d::IDENTITY);
+    assert_eq!(camera_at(&app, entity), Transform::IDENTITY);
 }
 
 fn orbit_fixture() -> (App, Entity, Entity) {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let parent = world.spawn(Transform3d::from_translation(Vec3::X)).id();
+    let parent = world.spawn(Transform::from_translation(Vec3::X)).id();
     let target = world
-        .spawn((
-            Transform3d::from_translation(Vec3::Y * 2.0),
-            ChildOf(parent),
-        ))
+        .spawn((Transform::from_translation(Vec3::Y * 2.0), ChildOf(parent)))
         .id();
     let orbit = OrbitCamera3d {
         pitch_limit: 0.5,
@@ -861,7 +893,7 @@ fn orbit_pan_persists_with_a_hierarchical_target_and_pitch_stays_clamped() {
     let (mut app, parent, camera) = orbit_fixture();
     app.add_systems(
         CoreStage::Update,
-        move |mut transforms: Query<&mut Transform3d>| {
+        move |mut transforms: Query<&mut Transform>| {
             transforms.get_mut(parent).unwrap().translation += Vec3::X;
         },
     )
@@ -964,7 +996,7 @@ fn orbit_zoom_requires_a_located_scroll_unclaimed_by_the_hud() {
 fn hidden_rigs_hold_their_pose_and_discard_held_controls() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let target = world.spawn(Transform3d::IDENTITY).id();
+    let target = world.spawn(Transform::IDENTITY).id();
     let orbit = OrbitCamera3d::default();
     let cameras = [
         world
@@ -993,7 +1025,7 @@ fn hidden_rigs_hold_their_pose_and_discard_held_controls() {
     for camera in cameras {
         world.entity_mut(camera).insert(Visibility::Hidden);
     }
-    world.get_mut::<Transform3d>(target).unwrap().translation = Vec3::X;
+    world.get_mut::<Transform>(target).unwrap().translation = Vec3::X;
     app.step_fixed(STEP).unwrap();
     assert_eq!(cameras.map(|camera| camera_at(&app, camera)), visible);
 
@@ -1010,7 +1042,7 @@ fn hidden_rigs_hold_their_pose_and_discard_held_controls() {
 fn spring_follow(partitions: &[Duration]) -> Vec3 {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let target = world.spawn(Transform3d::default()).id();
+    let target = world.spawn(Transform::default()).id();
     let mut arm = SpringArm3d::new(Vec3::Z * 5.0);
     arm.pivot_offset = Vec3::Y;
     let camera = world
@@ -1023,7 +1055,7 @@ fn spring_follow(partitions: &[Duration]) -> Vec3 {
     );
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(target)
+        .get_mut::<Transform>(target)
         .unwrap()
         .translation = Vec3::X * 8.0;
     for &step in partitions {
@@ -1046,7 +1078,7 @@ fn spring_arm_preserves_follow_lag_through_a_rebase_while_disabled() {
     let shift = Vec3::new(4096.0, 0.0, -2048.0);
     let world = app.world_mut().unwrap();
     world.register_disabling_component::<SuspendedCamera>();
-    let target = world.spawn(Transform3d::from_translation(shift)).id();
+    let target = world.spawn(Transform::from_translation(shift)).id();
     let mut arm = SpringArm3d::new(Vec3::Z * 5.0);
     arm.pivot_offset = Vec3::Y;
     arm.follow_damping = 2.0;
@@ -1061,8 +1093,8 @@ fn spring_arm_preserves_follow_lag_through_a_rebase_while_disabled() {
 
     let world = app.world_mut().unwrap();
     world.entity_mut(camera).insert((SuspendedCamera, Disabled));
-    world.spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
-    world.get_mut::<Transform3d>(target).unwrap().translation += Vec3::X * 8.0;
+    world.spawn((FloatingOrigin3d, Transform::from_translation(shift)));
+    world.get_mut::<Transform>(target).unwrap().translation += Vec3::X * 8.0;
     app.step_fixed(STEP).unwrap();
     assert_eq!(
         app.world().resource::<WorldOriginOffset3d>().last_delta,
@@ -1096,7 +1128,7 @@ fn targetless_orbit_keeps_its_pending_pan_but_targeted_focus_stays_local() {
         ..OrbitCamera3d::default()
     };
     let camera = world.spawn((Camera3d::default(), settings)).id();
-    let target = world.spawn(Transform3d::from_translation(shift)).id();
+    let target = world.spawn(Transform::from_translation(shift)).id();
     let targeted = world
         .spawn((
             Camera3d::default(),
@@ -1126,7 +1158,7 @@ fn targetless_orbit_keeps_its_pending_pan_but_targeted_focus_stays_local() {
 
     let world = app.world_mut().unwrap();
     world.entity_mut(camera).insert(SuspendedCamera);
-    world.spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+    world.spawn((FloatingOrigin3d, Transform::from_translation(shift)));
     app.step_fixed(STEP).unwrap();
     app.world_mut()
         .unwrap()
@@ -1524,7 +1556,7 @@ fn fly_wheel_scales_speed_only_while_looking_and_clamps_to_range() {
 fn spring_arm_max_lag_distance_bounds_pivot_separation() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let target = world.spawn(Transform3d::default()).id();
+    let target = world.spawn(Transform::default()).id();
     let arm = SpringArm3d::new(Vec3::Z * 5.0)
         .with_follow_damping(2.0)
         .with_max_lag_distance(Some(1.5));
@@ -1535,7 +1567,7 @@ fn spring_arm_max_lag_distance_bounds_pivot_separation() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(target)
+        .get_mut::<Transform>(target)
         .unwrap()
         .translation = Vec3::X * 20.0;
     app.step_fixed(STEP).unwrap();
@@ -1554,7 +1586,7 @@ fn lens_focus_is_translation_invariant_at_large_world_coordinates() {
         let mut app = app();
         let world = app.world_mut().unwrap();
         let target = world
-            .spawn(Transform3d::from_translation(
+            .spawn(Transform::from_translation(
                 offset + Vec3::new(-1.0, 0.0, -1.0),
             ))
             .id();
@@ -1564,10 +1596,10 @@ fn lens_focus_is_translation_invariant_at_large_world_coordinates() {
                 LensTrack3d {
                     focus_target: Some(target),
                 },
-                Transform3d {
+                Transform {
                     translation: offset,
                     rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
-                    ..Transform3d::IDENTITY
+                    ..Transform::IDENTITY
                 },
                 DepthOfFieldSettings::default(),
             ))

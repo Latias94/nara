@@ -2,15 +2,15 @@ use std::f32::consts::PI;
 
 use nara_core::Affine3A;
 use nara_ecs::{
-    Component, DetectChangesMut, Disabled, Entity, Has, Local, Query, SystemParam, SystemResult,
-    World,
+    Component, DetectChangesMut, Disabled, Entity, Has, Local, Query, Res, SystemParam,
+    SystemResult, World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponents, query::Allow},
 };
 use nara_render_3d::Camera3d;
 use nara_render_data::{DepthOfFieldSettings, Projection3d};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
-use super::{CameraBrain3d, CameraLens3d};
+use super::{CameraBrain3d, CameraLens3d, CameraPresentationPoses3d};
 
 const MIN_FOCAL_LENGTH_MM: f32 = 1.0;
 const MAX_FOCAL_LENGTH_MM: f32 = 1000.0;
@@ -113,13 +113,14 @@ pub struct LensTrack3d {
 #[derive(SystemParam)]
 pub struct LensTracks<'w, 's> {
     lenses: Query<'w, 's, (&'static CameraLens3d, Option<&'static LensTrack3d>)>,
-    poses: Query<'w, 's, &'static GlobalTransform3d>,
+    poses: Query<'w, 's, &'static GlobalTransform>,
+    presentation: Option<Res<'w, CameraPresentationPoses3d>>,
 }
 
 type LensCamera<'w> = (
     Entity,
     &'w Camera3d,
-    &'w GlobalTransform3d,
+    &'w GlobalTransform,
     &'w InheritedVisibility,
     Option<&'w CameraBrain3d>,
     Option<&'w mut DepthOfFieldSettings>,
@@ -134,11 +135,39 @@ type LensProjection<'w> = (
 );
 
 impl LensTracks<'_, '_> {
-    pub(super) fn sample(&self, entity: Entity, pose: Affine3A) -> Option<CameraLens3d> {
+    pub(super) fn sample_presented(
+        &self,
+        entity: Entity,
+        global: &GlobalTransform,
+    ) -> Option<CameraLens3d> {
+        let posed = |entity| self.presentation.as_ref()?.get(entity);
+        self.sample_at(
+            entity,
+            posed(entity).unwrap_or_else(|| global.affine()),
+            |target| {
+                posed(target)
+                    .map(|pose| pose.translation.into())
+                    .or_else(|| {
+                        self.poses
+                            .get(target)
+                            .ok()
+                            .map(GlobalTransform::translation)
+                    })
+            },
+        )
+    }
+
+    fn sample_at(
+        &self,
+        entity: Entity,
+        pose: Affine3A,
+        target_position: impl FnOnce(Entity) -> Option<nara_core::Vec3>,
+    ) -> Option<CameraLens3d> {
         let (&lens, track) = self.lenses.get(entity).ok()?;
         let mut lens = lens.sanitized();
-        if let Some(target) = track.and_then(|track| track.focus_target)
-            && let Ok(target) = self.poses.get(target)
+        if let Some(target) = track
+            .and_then(|track| track.focus_target)
+            .and_then(target_position)
             && pose.is_finite()
             && let determinant = pose.matrix3.determinant()
             && determinant.is_finite()
@@ -147,7 +176,7 @@ impl LensTracks<'_, '_> {
             let inverse = pose.inverse();
             // Subtract before rotating so an exact relative offset is not rounded again by a large
             // world-to-camera translation.
-            let delta = target.translation() - nara_core::Vec3::from(pose.translation);
+            let delta = target - nara_core::Vec3::from(pose.translation);
             let distance = -inverse.transform_vector3(delta).z;
             if inverse.is_finite() && distance.is_finite() && distance > 0.0 {
                 lens.focus_distance = distance.clamp(lens.focal_length_mm * 0.001 + 0.001, 1e8);
@@ -218,9 +247,10 @@ pub(super) fn sync_lens_dof(
         }
         if let Some(mut dof) = dof {
             let lens = brain
+                .filter(|brain| brain.active().is_some() || brain.is_directed_blend())
                 .and_then(CameraBrain3d::current_shot)
                 .and_then(|shot| shot.lens)
-                .or_else(|| tracks.sample(entity, global.affine()));
+                .or_else(|| tracks.sample_presented(entity, global));
             if let Some(lens) = lens {
                 baselines.entry(entity).or_insert(*dof);
                 let settings = lens.dof(*dof);

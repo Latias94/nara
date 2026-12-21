@@ -5,15 +5,17 @@ use nara_camera_rig::{
     CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d, CameraShake2dState,
     CameraTarget2d,
 };
-use nara_core::Vec2;
+use nara_core::{Vec2, Vec3};
 use nara_ecs::{Commands, Entity, With};
 use nara_render_2d::{Camera2d, Camera2dPlugin, camera::ParallaxLayer2d};
 use nara_render_frame::{
     ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewportRect,
     WorldCanvas,
 };
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
+use nara_scene::spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform};
 use nara_window::{Window, WindowPlugin, WindowResolution};
+
+mod audit_regressions;
 
 #[test]
 fn public_blend_supports_2d_shots() {
@@ -71,6 +73,74 @@ fn advance(app: &mut App, millis: u64) {
         .unwrap();
 }
 
+#[test]
+fn paused_extract_resamples_without_advancing_blend_tracking_or_shake() {
+    use nara_camera_rig::{CameraBrain2d, VirtualCamera2d};
+    use nara_scene::Easing;
+
+    let mut app = app(false);
+    let world = app.world_mut().unwrap();
+    let target = world.spawn(Transform::IDENTITY).id();
+    let camera = world
+        .spawn((
+            image_camera(100.0),
+            CameraTarget2d(target),
+            CameraRig2d {
+                smooth_time: 0.5,
+                ..Default::default()
+            },
+            CameraBrain2d::default().with_default_blend(1.0, Easing::Linear),
+            CameraShake2d {
+                initial_trauma: 1.0,
+                decay: 1.0,
+                ..Default::default()
+            },
+        ))
+        .id();
+    world.spawn(VirtualCamera2d::default());
+    advance(&mut app, 0);
+    app.world_mut().unwrap().spawn((
+        VirtualCamera2d {
+            priority: 1,
+            ..Default::default()
+        },
+        Transform::from_xy(10.0, 0.0),
+    ));
+    advance(&mut app, 0);
+    advance(&mut app, 100);
+    let elapsed = |app: &App| {
+        app.world()
+            .get::<CameraBrain2d>(camera)
+            .unwrap()
+            .transition()
+            .unwrap()
+            .elapsed
+    };
+    assert_eq!(elapsed(&app), 0.1);
+    let trauma = app
+        .world()
+        .get::<CameraShake2dState>(camera)
+        .unwrap()
+        .trauma();
+    assert_eq!(trauma, 0.9);
+    let mapping = view(&app, camera).mapping_2d().unwrap();
+    assert_ne!(mapping.clip_to_world(Vec2::ZERO), Vec2::X);
+    app.update_display_boundary(true).unwrap();
+    let mapping = view(&app, camera).mapping_2d().unwrap();
+    for _ in 0..2 {
+        app.update_display_boundary(true).unwrap();
+        assert_eq!(view(&app, camera).mapping_2d(), Some(mapping));
+    }
+    assert_eq!(elapsed(&app), 0.1);
+    assert_eq!(
+        app.world()
+            .get::<CameraShake2dState>(camera)
+            .unwrap()
+            .trauma(),
+        trauma
+    );
+}
+
 fn resize(app: &mut App, window: Entity, width: u32, height: u32) {
     app.world_mut()
         .unwrap()
@@ -121,7 +191,7 @@ fn explicit_2d_cut_overrides_the_brain_blend_and_respects_channels() {
                 ..Default::default()
             }
             .with_transition(CameraTransition::Cut),
-            Transform2d::from_translation(position),
+            Transform::from_translation(position.extend(0.0)),
         ))
         .id();
     advance(&mut app, 0);
@@ -154,11 +224,11 @@ fn cuts_without_a_2d_brain_expire_before_the_next_tick() {
                     priority: 1,
                     ..Default::default()
                 },
-                Transform2d::IDENTITY,
+                Transform::IDENTITY,
             ))
             .id();
         let cut = world
-            .spawn((VirtualCamera2d::default(), Transform2d::IDENTITY))
+            .spawn((VirtualCamera2d::default(), Transform::IDENTITY))
             .id();
         super::schedule_cut(world, cut, clock);
         advance(&mut app, 0);
@@ -197,14 +267,14 @@ fn fixed_timeline_cut_survives_batches_without_2d_presentation() {
                 priority: 1,
                 ..Default::default()
             },
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
         ))
         .id();
     let cut_position = Vec2::new(10.0, 20.0);
     let cut = world
         .spawn((
             VirtualCamera2d::default(),
-            Transform2d::from_translation(cut_position),
+            Transform::from_translation(cut_position.extend(0.0)),
         ))
         .id();
     super::cut_to_self(world, cut);
@@ -247,7 +317,7 @@ fn same_frame_shake_reattachment_restarts_from_authored_trauma() {
         .unwrap()
         .entity_mut(entity)
         .remove::<CameraShake2d>()
-        .insert((Transform2d::from_xy(100.0, -20.0), shake));
+        .insert((Transform::from_xy(100.0, -20.0), shake));
     advance(&mut app, 16);
     assert_eq!(
         app.world()
@@ -275,7 +345,7 @@ fn camera_plugin_accepts_an_existing_tracking_requirement() {
 fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
     let mut app = app(false);
     let world = app.world_mut().unwrap();
-    let target = world.spawn(Transform2d::IDENTITY).id();
+    let target = world.spawn(Transform::IDENTITY).id();
     let rig = CameraRig2d::default().with_smooth_time(0.2);
     let ahead = world
         .spawn((
@@ -291,14 +361,14 @@ fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
     app.world_mut()
         .unwrap()
         .entity_mut(target)
-        .insert(Transform2d::from_xy(10.0, 5.0));
+        .insert(Transform::from_xy(10.0, 5.0));
     advance(&mut app, 100);
     let weight = 1.0 - (-0.5_f32).exp();
     assert!(center(&app, ahead).abs_diff_eq(Vec2::new(30.0, 5.0) * weight, 1e-5));
     assert!(center(&app, baseline).abs_diff_eq(Vec2::new(10.0, 5.0) * weight, 1e-5));
 
     let world = app.world_mut().unwrap();
-    let replacement = world.spawn(Transform2d::from_xy(-50.0, -2.0)).id();
+    let replacement = world.spawn(Transform::from_xy(-50.0, -2.0)).id();
     world.entity_mut(ahead).insert(CameraTarget2d(replacement));
     advance(&mut app, 100);
     let expected = (Vec2::new(30.0, 5.0) * weight).lerp(Vec2::new(-50.0, -2.0), weight);
@@ -309,7 +379,7 @@ fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
 fn parallax_preserves_authored_transforms_when_the_active_camera_changes() {
     let mut app = app(true);
     let world = app.world_mut().unwrap();
-    let target = world.spawn(Transform2d::from_xy(10.0, 20.0)).id();
+    let target = world.spawn(Transform::from_xy(10.0, 20.0)).id();
     let primary = world
         .spawn((
             Camera2d::default(),
@@ -320,15 +390,15 @@ fn parallax_preserves_authored_transforms_when_the_active_camera_changes() {
     let second = world
         .spawn((
             Camera2d::default().with_order(10),
-            Transform2d::from_xy(40.0, 50.0),
+            Transform::from_xy(40.0, 50.0),
         ))
         .id();
     world.spawn((
         image_camera(100.0).with_order(-1),
-        Transform2d::from_xy(1000.0, 1000.0),
+        Transform::from_xy(1000.0, 1000.0),
     ));
-    let root_transform = Transform2d::from_xy(4.0, 6.0);
-    let child_transform = Transform2d::from_xy(3.0, 4.0);
+    let root_transform = Transform::from_xy(4.0, 6.0);
+    let child_transform = Transform::from_xy(3.0, 4.0);
     let root = world
         .spawn((
             root_transform,
@@ -339,7 +409,7 @@ fn parallax_preserves_authored_transforms_when_the_active_camera_changes() {
         ))
         .id();
     let parent = world
-        .spawn(Transform2d::from_xy(8.0, 1.0).with_scale(Vec2::new(2.0, -2.0)))
+        .spawn(Transform::from_xy(8.0, 1.0).with_scale(Vec3::new(2.0, -2.0, 1.0)))
         .id();
     let child = world
         .spawn((
@@ -353,15 +423,15 @@ fn parallax_preserves_authored_transforms_when_the_active_camera_changes() {
         .id();
     let assert_authored = |app: &App| {
         let world = app.world();
-        assert_eq!(world.get::<Transform2d>(root), Some(&root_transform));
-        assert_eq!(world.get::<Transform2d>(child), Some(&child_transform));
+        assert_eq!(world.get::<Transform>(root), Some(&root_transform));
+        assert_eq!(world.get::<Transform>(child), Some(&child_transform));
         assert_eq!(
-            world.get::<GlobalTransform2d>(root).unwrap().translation(),
+            world.get::<GlobalTransform>(root).unwrap().translation(),
             root_transform.translation,
         );
         assert_eq!(
-            world.get::<GlobalTransform2d>(child).unwrap().translation(),
-            Vec2::new(14.0, -7.0),
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            Vec3::new(14.0, -7.0, 0.0),
         );
     };
     advance(&mut app, 16);
@@ -383,12 +453,12 @@ fn damping_uses_the_completed_target_and_the_same_result_at_different_frame_rate
     fn follow(steps: &[u64]) -> Vec2 {
         let mut app = app(false);
         let world = app.world_mut().unwrap();
-        let parent = world.spawn(Transform2d::from_xy(90.0, 20.0)).id();
-        let target = world.spawn(Transform2d::from_xy(10.0, 30.0)).id();
+        let parent = world.spawn(Transform::from_xy(90.0, 20.0)).id();
+        let target = world.spawn(Transform::from_xy(10.0, 30.0)).id();
         let camera = world
             .spawn((
                 image_camera(100.0),
-                Transform2d::IDENTITY,
+                Transform::IDENTITY,
                 CameraRig2d {
                     deadzone: Vec2::new(20.0, 10.0),
                     smooth_time: 0.2,
@@ -420,14 +490,14 @@ fn deadzone_and_world_bounds_follow_the_current_window_geometry() {
         .query_filtered::<Entity, With<Window>>()
         .single(world)
         .unwrap();
-    let target = world.spawn(Transform2d::from_xy(8.0, -6.0)).id();
+    let target = world.spawn(Transform::from_xy(8.0, -6.0)).id();
     let camera = world
         .spawn((
             Camera2d {
                 viewport_height: 60.0,
                 ..Camera2d::default()
             },
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             CameraRig2d {
                 deadzone: Vec2::new(20.0, 16.0),
                 ..CameraRig2d::default()
@@ -442,14 +512,14 @@ fn deadzone_and_world_bounds_follow_the_current_window_geometry() {
     app.world_mut()
         .unwrap()
         .entity_mut(target)
-        .insert(Transform2d::from_xy(30.0, -15.0));
+        .insert(Transform::from_xy(30.0, -15.0));
     advance(&mut app, 0);
     assert_eq!(center(&app, camera), Vec2::new(20.0, -7.0));
 
     app.world_mut()
         .unwrap()
         .entity_mut(target)
-        .insert(Transform2d::from_xy(500.0, 500.0));
+        .insert(Transform::from_xy(500.0, 500.0));
     advance(&mut app, 0);
     assert_eq!(center(&app, camera), Vec2::new(110.0, 60.0));
     assert_eq!(
@@ -482,7 +552,7 @@ fn bounds_and_pixel_snap_use_the_clipped_world_canvas_viewport() {
     app.insert_resource(WorldCanvas::new(100, 100).unwrap())
         .unwrap();
     let world = app.world_mut().unwrap();
-    let target = world.spawn(Transform2d::from_xy(200.0, 0.3)).id();
+    let target = world.spawn(Transform::from_xy(200.0, 0.3)).id();
     let camera = world
         .spawn((
             Camera2d {
@@ -490,7 +560,7 @@ fn bounds_and_pixel_snap_use_the_clipped_world_canvas_viewport() {
                 viewport_height: 100.0,
                 ..Camera2d::default()
             },
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             CameraRig2d {
                 pixel_snap: Some(2.0),
                 ..CameraRig2d::default()
@@ -531,7 +601,7 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
     let mut app = app(false);
     let world = app.world_mut().unwrap();
     let anchor = Vec2::new(8.0, -4.0);
-    let transform = Transform2d::from_translation(anchor);
+    let transform = Transform::from_translation(anchor.extend(0.0));
     let target = world.spawn(transform).id();
     let rig = CameraRig2d {
         deadzone: Vec2::splat(2.0),
@@ -595,7 +665,7 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
     advance(&mut app, 0);
     for camera in cameras {
         assert_eq!(center(&app, camera), anchor);
-        assert_eq!(app.world().get::<Transform2d>(camera), Some(&transform));
+        assert_eq!(app.world().get::<Transform>(camera), Some(&transform));
         assert_eq!(
             app.world()
                 .get::<CameraShake2dState>(camera)
@@ -622,12 +692,12 @@ fn shake_displays_the_full_impulse_before_a_long_frame_consumes_it() {
         ..Default::default()
     };
     let camera = world
-        .spawn((image_camera(100.0), Transform2d::IDENTITY, shake))
+        .spawn((image_camera(100.0), Transform::IDENTITY, shake))
         .id();
     let reference = world
         .spawn((
             image_camera(100.0),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             CameraShake2d {
                 decay: 0.0,
                 ..shake
@@ -654,11 +724,11 @@ fn shake_displays_the_full_impulse_before_a_long_frame_consumes_it() {
 fn invalid_effects_and_non_finite_targets_keep_the_camera_renderable() {
     let mut app = app(false);
     let world = app.world_mut().unwrap();
-    let target = world.spawn(Transform2d::from_xy(f32::NAN, 4.0)).id();
+    let target = world.spawn(Transform::from_xy(f32::NAN, 4.0)).id();
     let camera = world
         .spawn((
             image_camera(100.0),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             CameraRig2d {
                 deadzone: Vec2::splat(f32::NAN),
                 smooth_time: f32::NEG_INFINITY,
@@ -680,7 +750,7 @@ fn invalid_effects_and_non_finite_targets_keep_the_camera_renderable() {
     app.world_mut()
         .unwrap()
         .entity_mut(target)
-        .insert(Transform2d::from_xy(18.5, -3.25));
+        .insert(Transform::from_xy(18.5, -3.25));
     advance(&mut app, 0);
     assert_eq!(center(&app, camera), Vec2::new(18.5, -3.25));
 }
@@ -772,7 +842,7 @@ fn authored_activity_and_inherited_visibility_are_independent() {
 
     let mut app = app(true);
     let world = app.world_mut().unwrap();
-    let parent = world.spawn(Transform2d::from_xy(20.0, -5.0)).id();
+    let parent = world.spawn(Transform::from_xy(20.0, -5.0)).id();
     let default = world.spawn(Camera2dSource::default()).id();
     let color = Color::rgb(0.25, 0.5, 0.75);
     let authored = world
@@ -860,7 +930,7 @@ fn authored_activity_and_inherited_visibility_are_independent() {
     assert!(app.world().get::<Name>(authored).is_some());
     assert!(app.world().get::<ChildOf>(authored).is_some());
     assert_eq!(
-        app.world().get::<Transform2d>(authored),
-        Some(&Transform2d::IDENTITY)
+        app.world().get::<Transform>(authored),
+        Some(&Transform::IDENTITY)
     );
 }

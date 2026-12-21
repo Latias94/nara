@@ -3,7 +3,7 @@ use std::f32::consts::{PI, TAU};
 use super::OrbitCamera3d;
 use crate::input::{CameraInput, CameraInputTarget, RigControls, RoutedInput};
 use nara_core::{Quat, Vec3};
-use nara_ecs::Component;
+use nara_ecs::{Component, Entity};
 
 use super::runtime::{clamp_pitch, damping_weight, view_rotation};
 
@@ -14,6 +14,7 @@ pub struct OrbitCameraState3d {
     authored: Option<OrbitPose>,
     desired: OrbitPose,
     current: Option<OrbitPose>,
+    origin: Option<(Entity, Vec3)>,
     input: RoutedInput,
 }
 
@@ -37,14 +38,36 @@ impl OrbitCameraState3d {
         self.current = None;
     }
 
-    pub(super) fn rebase(&mut self, delta: Vec3) {
+    pub(super) fn rebase(&mut self, translate: impl Fn(Vec3) -> Vec3) {
         if let Some(authored) = &mut self.authored {
-            authored.focus -= delta;
+            authored.focus = translate(authored.focus);
         }
-        self.desired.focus -= delta;
+        self.desired.focus = translate(self.desired.focus);
         if let Some(current) = &mut self.current {
-            current.focus -= delta;
+            current.focus = translate(current.focus);
         }
+    }
+
+    pub(super) fn rebase_target(&mut self, translate: impl Fn(Entity, Vec3) -> Vec3) {
+        if let Some((target, origin)) = self.origin.as_mut() {
+            *origin = translate(*target, *origin);
+        }
+    }
+
+    pub(super) fn target(&self) -> Option<Entity> {
+        self.origin.map(|(target, _)| target)
+    }
+
+    pub(super) fn eye(&self) -> Option<Vec3> {
+        let (_, origin) = self.origin?;
+        let current = self.current?;
+        let rotation = view_rotation(current.yaw, -current.pitch);
+        let eye = origin + current.focus + rotation * (Vec3::Z * current.distance);
+        eye.is_finite().then_some(eye)
+    }
+
+    pub(super) fn target_changed(&self, target: Entity, position: Vec3) -> bool {
+        self.current.is_none() || self.origin != Some((target, position))
     }
 
     pub(super) fn controls(
@@ -62,7 +85,7 @@ impl OrbitCameraState3d {
     pub(super) fn advance(
         &mut self,
         settings: &OrbitCamera3d,
-        origin: Vec3,
+        (target, origin): (Entity, Vec3),
         controls: RigControls,
         seconds: f32,
     ) -> Option<OrbitShot> {
@@ -168,6 +191,7 @@ impl OrbitCameraState3d {
             pitch,
             focus,
         });
+        self.origin = Some((target, origin));
         Some(OrbitShot {
             pivot,
             offset,

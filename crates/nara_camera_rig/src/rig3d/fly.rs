@@ -6,7 +6,7 @@ use {
     super::runtime::{clamp_pitch, damping_weight, view_rotation},
     crate::input::{CameraInput, CameraInputTarget, RoutedInput},
     nara_core::Vec2,
-    nara_scene::spatial::Transform3d,
+    nara_scene::spatial::Transform,
     std::f32::consts::{PI, TAU},
 };
 
@@ -36,7 +36,7 @@ pub struct FlyCameraCommand3d {
     default,
     authoring_initial
 )]
-#[cfg_attr(feature = "3d", require(Transform3d))]
+#[cfg_attr(feature = "3d", require(Transform))]
 pub struct FlyCamera3d {
     /// `None` disables stock input, for example when an editor drives `Self::apply` directly.
     pub input_seat: Option<InputSeatId>,
@@ -177,7 +177,7 @@ impl FlyCamera3d {
 
     /// Applies look and then movement statelessly to a world-space pose, preserving its scale.
     /// Look is already a displacement and is not multiplied by `delta_seconds`.
-    pub fn apply(&self, pose: &mut Transform3d, command: FlyCameraCommand3d, delta_seconds: f32) {
+    pub fn apply(&self, pose: &mut Transform, command: FlyCameraCommand3d, delta_seconds: f32) {
         if !delta_seconds.is_finite() || delta_seconds < 0.0 {
             return;
         }
@@ -208,7 +208,7 @@ impl FlyCamera3d {
     /// exact closed-form exponential velocity damping (independent of frame rate partitioning).
     pub(super) fn advance(
         &mut self,
-        pose: &mut Transform3d,
+        pose: &mut Transform,
         command: FlyCameraCommand3d,
         wheel: f32,
         delta_seconds: f32,

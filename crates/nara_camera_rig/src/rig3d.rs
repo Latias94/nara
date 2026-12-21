@@ -33,6 +33,8 @@ pub use shots::{CameraBrain3d, VirtualCamera3d};
 pub use spring_arm::SpringArmCollision3d;
 #[cfg(feature = "3d")]
 pub use spring_arm::SpringArmState3d;
+#[cfg(feature = "3d")]
+pub use virtual_camera::CameraPresentationPoses3d;
 
 macro_rules! visit_schemas {
     ($visit:ident $(, $args:expr)*) => {

@@ -13,7 +13,7 @@ use nara_render_frame::{
     build_render_frame_packet_with_world_canvas,
     runtime_integration::publish_presented_world_frame,
 };
-use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 use nara_window::{PrimaryWindowId, Window, WindowResolution};
 
 use nara_camera_rig::{CameraInputTarget, CameraRig2dPlugin, CameraRig3dPlugin, FlyCamera3d};
@@ -28,7 +28,6 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
     app.add_plugins((
         InputPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         RenderPlugin::default(),
         Camera2dPlugin,
         CameraRig2dPlugin,
@@ -144,8 +143,8 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
             button(MouseButton::Middle, release, 150.0),
         ],
     );
-    let right_pose = *app.world().get::<Transform3d>(right).unwrap();
-    assert_eq!(right_pose, Transform3d::IDENTITY);
+    let right_pose = *app.world().get::<Transform>(right).unwrap();
+    assert_eq!(right_pose, Transform::IDENTITY);
     app.update_with_delta(Duration::ZERO).unwrap();
     let (center, half_width_sample) = left_shot(&app);
     assert!(center.abs_diff_eq(Vec2::new(-10.0, 0.0), 1e-4));
@@ -163,7 +162,7 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
             },
         ],
     );
-    let right_pose = app.world().get::<Transform3d>(right).unwrap();
+    let right_pose = app.world().get::<Transform>(right).unwrap();
     assert!(
         (right_pose.orientation() * Vec3::NEG_Z)
             .abs_diff_eq(nara_core::Quat::from_rotation_y(-0.1) * Vec3::NEG_Z, 1e-5)
@@ -183,7 +182,7 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
             button(MouseButton::Middle, release, 50.0),
         ],
     );
-    let right_pose = app.world().get::<Transform3d>(right).unwrap();
+    let right_pose = app.world().get::<Transform>(right).unwrap();
     assert!(
         (right_pose.orientation() * Vec3::NEG_Z)
             .abs_diff_eq(nara_core::Quat::from_rotation_y(-0.2) * Vec3::NEG_Z, 1e-5)
@@ -200,7 +199,7 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
         key: code,
         phase,
     };
-    let before_cross_release = *app.world().get::<Transform3d>(right).unwrap();
+    let before_cross_release = *app.world().get::<Transform>(right).unwrap();
     send(
         &mut app,
         [
@@ -213,12 +212,12 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
             button(MouseButton::Right, release, 50.0),
         ],
     );
-    let after_release = *app.world().get::<Transform3d>(right).unwrap();
+    let after_release = *app.world().get::<Transform>(right).unwrap();
     assert_eq!(after_release.translation, before_cross_release.translation);
     // Advancing another frame with no new pointer movement must keep the rig stationary.
     app.update_with_delta(Duration::from_millis(100)).unwrap();
     assert_eq!(
-        app.world().get::<Transform3d>(right).unwrap().translation,
+        app.world().get::<Transform>(right).unwrap().translation,
         after_release.translation
     );
 }

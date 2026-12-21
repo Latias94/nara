@@ -11,7 +11,7 @@ use nara_ecs::{Component, Entity};
 use nara_physics3d::{
     Collider3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PreparedShape3d,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 #[cfg(feature = "physics-3d")]
 use std::collections::HashMap;
 
@@ -25,7 +25,9 @@ pub struct SpringArmState3d(Option<ArmState>);
 #[derive(Clone, Copy, Debug)]
 struct ArmState {
     target: Entity,
+    target_position: Vec3,
     pivot: Vec3,
+    offset: Vec3,
     distance: f32,
 }
 
@@ -55,16 +57,49 @@ impl SpringArmState3d {
         self.0 = None;
     }
 
-    pub(super) fn rebase(&mut self, delta: Vec3) {
+    pub(super) fn target_changed(&self, target: Entity, position: Vec3) -> bool {
+        self.0
+            .is_none_or(|state| state.target != target || state.target_position != position)
+    }
+
+    pub(super) fn target(&self) -> Option<Entity> {
+        self.0.map(|state| state.target)
+    }
+
+    pub(super) fn rebase(&mut self, translate: impl Fn(Entity, Vec3) -> Vec3) {
         if let Some(state) = &mut self.0 {
-            state.pivot -= delta;
+            state.pivot = translate(state.target, state.pivot);
+            state.target_position = translate(state.target, state.target_position);
         }
+    }
+
+    pub(super) fn refresh_eye(
+        &mut self,
+        settings: &SpringArm3d,
+        #[cfg(feature = "physics-3d")] physics: &mut SpringArmPhysics,
+        #[cfg(feature = "physics-3d")] collision: SpringArmCollision3d,
+    ) -> Option<Vec3> {
+        let state = self.0.as_mut()?;
+        #[cfg(feature = "physics-3d")]
+        if let Some(safe) = settings.collision.and_then(|sweep| {
+            physics.clearance(sweep, collision, state.target, state.pivot, state.offset)
+        }) {
+            state.distance = if settings.extension_damping > 0.0 {
+                state.distance.min(safe)
+            } else {
+                safe
+            };
+        }
+        #[cfg(not(feature = "physics-3d"))]
+        let _ = settings;
+        let eye = eye_position(state.pivot, state.offset, state.distance);
+        eye.is_finite().then_some(eye)
     }
 
     pub(super) fn advance(
         &mut self,
         settings: &SpringArm3d,
-        pose: &mut Transform3d,
+        pose: &mut Transform,
         goal: ArmGoal,
         seconds: f32,
         #[cfg(feature = "physics-3d")] physics: &mut SpringArmPhysics,
@@ -72,11 +107,11 @@ impl SpringArmState3d {
     ) {
         let ArmGoal {
             target,
-            pivot,
+            pivot: target_position,
             offset,
             rotation,
         } = goal;
-        let target_pivot = pivot + settings.pivot_offset;
+        let target_pivot = target_position + settings.pivot_offset;
         let rest_distance = offset.length();
         if !target_pivot.is_finite()
             || !rest_distance.is_finite()
@@ -118,11 +153,7 @@ impl SpringArmState3d {
                 + (safe_distance - present) * damping_weight(settings.extension_damping, seconds))
             .min(safe_distance)
         });
-        let translation = if rest_distance > 0.0 {
-            pivot + offset * (distance / rest_distance)
-        } else {
-            pivot
-        };
+        let translation = eye_position(pivot, offset, distance);
         if !translation.is_finite() {
             return;
         }
@@ -132,9 +163,20 @@ impl SpringArmState3d {
         pose.translation = translation;
         self.0 = Some(ArmState {
             target,
+            target_position,
             pivot,
+            offset,
             distance,
         });
+    }
+}
+
+fn eye_position(pivot: Vec3, offset: Vec3, distance: f32) -> Vec3 {
+    let length = offset.length();
+    if length > 0.0 {
+        pivot + offset * (distance / length)
+    } else {
+        pivot
     }
 }
 

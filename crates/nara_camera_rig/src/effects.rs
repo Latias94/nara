@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use nara_animation::timeline::{TimelineCameraCutEvent, TimelineTarget};
 use nara_app::{FixedMessage, SimClock};
 use nara_ecs::{
@@ -27,12 +29,24 @@ impl CameraCutReader<'_, '_> {
         }
     }
 
-    pub fn for_each<const FIXED: bool>(&mut self, mut handle: impl FnMut(CameraCut<'_>)) {
+    pub fn for_each<'a, const FIXED: bool>(&'a mut self, mut handle: impl FnMut(CameraCut<'a>)) {
         let members = &self.members;
-        let mut accept = |event: &TimelineCameraCutEvent| {
+        let mut accept = |event: &'a TimelineCameraCutEvent| {
+            let target = if let Some(entity) = event.camera {
+                CameraCutTarget::Entity(entity)
+            } else {
+                match &event.marker.camera {
+                    TimelineTarget::SelfEntity => CameraCutTarget::Entity(event.entity),
+                    TimelineTarget::Named(name) => CameraCutTarget::Named(
+                        Cow::Borrowed(name.as_str()),
+                        members.get(event.entity).ok().copied(),
+                    ),
+                    TimelineTarget::EntityUuid(_) => return,
+                }
+            };
             handle(CameraCut {
-                event,
-                member: members.get(event.entity).ok(),
+                target,
+                duration: event.marker.blend_secs,
             });
         };
         if FIXED {
@@ -53,33 +67,54 @@ impl CameraCutReader<'_, '_> {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct CameraCut<'a> {
-    event: &'a TimelineCameraCutEvent,
-    member: Option<&'a SceneMember>,
+    target: CameraCutTarget<'a>,
+    duration: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CameraCutTarget<'a> {
+    Entity(Entity),
+    Named(Cow<'a, str>, Option<SceneMember>),
 }
 
 impl CameraCut<'_> {
+    #[cfg(feature = "2d")]
+    pub(crate) fn into_owned(self) -> CameraCut<'static> {
+        CameraCut {
+            target: match self.target {
+                CameraCutTarget::Entity(entity) => CameraCutTarget::Entity(entity),
+                CameraCutTarget::Named(name, member) => {
+                    CameraCutTarget::Named(Cow::Owned(name.into_owned()), member)
+                }
+            },
+            duration: self.duration,
+        }
+    }
+
+    #[cfg(feature = "2d")]
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        self.target == other.target
+    }
+
     pub fn matches(
         &self,
         entity: Entity,
         name: Option<&Name>,
         member: Option<&SceneMember>,
     ) -> bool {
-        if let Some(resolved) = self.event.camera {
-            return resolved == entity;
-        }
-        match &self.event.marker.camera {
-            TimelineTarget::SelfEntity => self.event.entity == entity,
-            TimelineTarget::Named(target) => {
-                self.member.is_none_or(|scene| Some(scene) == member)
-                    && name.is_some_and(|name| name.as_str() == target)
+        match &self.target {
+            CameraCutTarget::Entity(resolved) => *resolved == entity,
+            CameraCutTarget::Named(target, scene) => {
+                scene.as_ref().is_none_or(|scene| Some(scene) == member)
+                    && name.is_some_and(|name| name.as_str() == target.as_ref())
             }
-            TimelineTarget::EntityUuid(_) => false,
         }
     }
 
     pub const fn duration(&self) -> f32 {
-        self.event.marker.blend_secs
+        self.duration
     }
 }
 
@@ -89,6 +124,8 @@ pub struct CameraTrauma {
     initial: Option<f32>,
     value: f32,
     suppress_first_initial: bool,
+    sampled_frame: Option<u64>,
+    frame_strength: Option<f32>,
 }
 
 impl CameraTrauma {
@@ -102,6 +139,7 @@ impl CameraTrauma {
         } else {
             value.clamp(0.0, 1.0)
         };
+        self.frame_strength = None;
     }
 
     pub fn add(&mut self, impulse: f32) {
@@ -113,20 +151,21 @@ impl CameraTrauma {
     pub fn clear(&mut self, initial: f32) {
         self.initial = Some(finite_nonnegative(initial).min(1.0));
         self.suppress_first_initial = false;
-        self.value = 0.0;
+        self.set(0.0);
     }
 
     /// Clears live trauma and suppresses any not-yet-admitted initial impulse.
     #[cfg(feature = "3d")]
     pub fn reset(&mut self) {
-        self.value = 0.0;
+        self.set(0.0);
         if self.initial.is_none() {
             self.suppress_first_initial = true;
         }
     }
 
     /// Returns squared trauma for this frame and then consumes the elapsed decay.
-    pub fn advance(&mut self, initial: f32, decay: f32, delta: f32) -> f32 {
+    pub fn advance(&mut self, initial: f32, decay: f32, delta: f32, frame: u64) -> f32 {
+        let repeated = self.sampled_frame.replace(frame) == Some(frame);
         let initial = finite_nonnegative(initial).min(1.0);
         if self.initial.is_none() && self.suppress_first_initial {
             self.initial = Some(initial);
@@ -134,8 +173,17 @@ impl CameraTrauma {
         } else if self.initial.replace(initial) != Some(initial) {
             self.add(initial);
         }
+        if repeated && let Some(strength) = self.frame_strength {
+            return strength;
+        }
         let strength = self.value * self.value;
-        self.set(self.value - finite_nonnegative(decay) * finite_nonnegative(delta));
+        let delta = if repeated {
+            0.0
+        } else {
+            finite_nonnegative(delta)
+        };
+        self.set(self.value - finite_nonnegative(decay) * delta);
+        self.frame_strength = Some(strength);
         strength
     }
 }

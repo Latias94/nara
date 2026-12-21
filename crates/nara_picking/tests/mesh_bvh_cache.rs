@@ -10,7 +10,7 @@ use nara_picking::{
     prepare_mesh_bvh, set_mesh_bvh_cache_budget_bytes,
 };
 use nara_render_data::{Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 // A dedicated binary isolates global cache assertions from other picking tests. Also serialize
 // these cases when libtest runs them in one process instead of nextest's separate processes.
@@ -42,16 +42,16 @@ fn grid(side: u32) -> Arc<MeshAsset> {
 
 fn scene(meshes: &[Arc<MeshAsset>]) -> World {
     let mut world = World::new();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     for mesh in meshes {
         world.spawn((
             Mesh3d::from_mesh(Arc::clone(mesh)),
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             Pickable3d::Triangles,
         ));
     }
     let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(&mut world);
     world
 }
@@ -107,14 +107,14 @@ fn zero_budget_builds_once_per_cast_for_overlapping_instances() {
     let _guard = reset();
     set_mesh_bvh_cache_budget_bytes(0);
     let mut world = World::new();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 128]).unwrap();
     world.spawn((
         MultiMesh3d::from_mesh(grid(8), instances),
         Pickable3d::Triangles,
     ));
     let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial_3d);
+    schedule.add_systems(propagate_spatial);
     schedule.run(&mut world);
     let mut state = SystemState::<RayPickQuery3d>::new(&mut world);
     let picker = state.get(&world).unwrap();

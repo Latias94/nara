@@ -10,9 +10,10 @@ use nara_render_data::{RenderLayers, SkinnedMesh};
 use nara_render_frame::{
     PresentedMeshDraw, PresentedMeshPick3d, PresentedMeshes3d, PresentedRay3d,
 };
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, MorphWeights3d};
 
-use super::RayPickHit3d;
+use super::{PresentedSceneView, RayPickHit3d};
+use crate::origin::OriginDomains;
 use nara_render_data::{LodGroup3d, Mesh3d, MultiMesh3d, StandardMaterial};
 
 pub use nara_render_data::Pickable3d;
@@ -20,7 +21,7 @@ pub use nara_render_data::Pickable3d;
 type MeshInstance = (
     Entity,
     &'static Mesh3d,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
     Option<&'static StandardMaterial>,
     Option<&'static RenderLayers>,
@@ -30,7 +31,7 @@ type MeshInstance = (
 type MultiMeshHost = (
     Entity,
     &'static MultiMesh3d,
-    &'static GlobalTransform3d,
+    &'static GlobalTransform,
     &'static InheritedVisibility,
     Option<&'static StandardMaterial>,
     Option<&'static RenderLayers>,
@@ -49,6 +50,7 @@ pub(super) struct MeshPicker<'w, 's> {
     pickable: Query<'w, 's, &'static Pickable3d>,
     entities: &'w Entities,
     presented: Option<Res<'w, PresentedMeshes3d>>,
+    pub(super) origins: OriginDomains<'w, 's>,
 }
 
 #[derive(Clone, Copy)]
@@ -86,7 +88,7 @@ impl MeshPicker<'_, '_> {
         ray: Ray3d,
         max_distance: f32,
         layers: Option<RenderLayers>,
-        presented: Option<(PresentedRay3d, Option<&[PresentedMeshDraw]>)>,
+        presented: Option<PresentedSceneView>,
     ) -> Option<RayPickHit3d> {
         self.closest_view(ray, max_distance, layers, presented, false)
     }
@@ -98,7 +100,7 @@ impl MeshPicker<'_, '_> {
         ray: Ray3d,
         max_distance: f32,
         layers: RenderLayers,
-        presented: Option<(PresentedRay3d, Option<&[PresentedMeshDraw]>)>,
+        presented: Option<PresentedSceneView>,
     ) -> Option<f32> {
         self.closest_view(ray, max_distance, Some(layers), presented, true)
             .map(|hit| hit.distance)
@@ -109,7 +111,7 @@ impl MeshPicker<'_, '_> {
         ray: Ray3d,
         max_distance: f32,
         layers: Option<RenderLayers>,
-        presented: Option<(PresentedRay3d, Option<&[PresentedMeshDraw]>)>,
+        presented: Option<PresentedSceneView>,
         depth: bool,
     ) -> Option<RayPickHit3d> {
         if !max_distance.is_finite() || max_distance < 0.0 {
@@ -122,7 +124,12 @@ impl MeshPicker<'_, '_> {
             hit: None,
             trees: bvh::QueryBvhs::default(),
         };
-        if let Some((ray_info, Some(draws))) = presented {
+        if let Some(PresentedSceneView {
+            ray: ray_info,
+            draws: Some(draws),
+            ..
+        }) = presented
+        {
             closest.ray = ray_info.ray;
             let candidates = draws.iter().filter_map(|draw| {
                 if !self.entities.contains_spawned(draw.entity())
@@ -159,13 +166,22 @@ impl MeshPicker<'_, '_> {
                 ))
             });
             for (candidate, index) in candidates {
+                let Some(live) = self.live_ray(candidate.entity, ray, presented) else {
+                    continue;
+                };
+                closest.hit_origin = live.origin();
                 closest.test(candidate, index);
             }
         } else {
             for candidate in self.authored(layers, depth, presented.is_some()) {
+                let Some(live) = self.live_ray(candidate.entity, ray, presented) else {
+                    continue;
+                };
+                closest.ray = live;
+                closest.hit_origin = closest.ray.origin();
                 closest.test(candidate, None);
             }
-            self.authored_instances(layers, depth, &mut closest);
+            self.authored_instances(layers, depth, &mut closest, ray, presented);
         }
         closest.hit
     }
@@ -209,7 +225,28 @@ impl MeshPicker<'_, '_> {
         )
     }
 
-    fn authored_instances(&self, layers: Option<RenderLayers>, depth: bool, closest: &mut Closest) {
+    fn live_ray(
+        &self,
+        entity: Entity,
+        ray: Ray3d,
+        presented: Option<PresentedSceneView>,
+    ) -> Option<Ray3d> {
+        match presented {
+            Some(view) => view
+                .ray
+                .ray_in_world_origin(view.shift.for_entity(entity, &self.origins), [0.0; 3]),
+            None => Some(ray),
+        }
+    }
+
+    fn authored_instances(
+        &self,
+        layers: Option<RenderLayers>,
+        depth: bool,
+        closest: &mut Closest,
+        ray: Ray3d,
+        presented: Option<PresentedSceneView>,
+    ) {
         for (entity, multi, global, visibility, standard, render_layers, weights, skin) in
             &self.multi_meshes
         {
@@ -262,6 +299,11 @@ impl MeshPicker<'_, '_> {
                 .filter(|_| !mesh.morph_targets().is_empty())
                 .zip(assets)
                 .map(|(handle, assets)| assets.slot_revision(handle));
+            let Some(live) = self.live_ray(entity, ray, presented) else {
+                continue;
+            };
+            closest.ray = live;
+            closest.hit_origin = closest.ray.origin();
             multi::visit(closest, host, multi, weights, skin, revision);
         }
     }

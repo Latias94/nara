@@ -16,6 +16,7 @@ use super::CAMERA_RIG_3D_PLUGIN_ID;
 pub struct CameraShake3dState {
     trauma: CameraTrauma,
     elapsed: f64,
+    last_frame: Option<u64>,
 }
 
 impl CameraShake3dState {
@@ -61,12 +62,23 @@ impl CameraShake3dState {
         self.elapsed = 0.0;
     }
 
-    pub(super) fn advance(&mut self, settings: &CameraShake3d, time: &VirtualTime) -> Option<Mat4> {
-        self.elapsed += time.delta.as_secs_f64();
+    pub(super) fn sample_frame(
+        &mut self,
+        settings: &CameraShake3d,
+        frame: u64,
+        time: &VirtualTime,
+    ) -> Option<Mat4> {
+        let delta = if self.last_frame.replace(frame) == Some(frame) {
+            std::time::Duration::ZERO
+        } else {
+            time.delta
+        };
+        self.elapsed += delta.as_secs_f64();
         let strength = self.trauma.advance(
             settings.initial_trauma,
             settings.decay,
-            time.delta_seconds(),
+            delta.as_secs_f32(),
+            frame,
         );
         if strength == 0.0 {
             return None;

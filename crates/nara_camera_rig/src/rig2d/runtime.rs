@@ -1,16 +1,15 @@
 use super::{
     CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraShake2d, VirtualCamera2d,
     tracking::{self, CameraRigExtraction},
-    virtual_camera::{VirtualCameras2d, queue_timeline_cuts},
+    virtual_camera::{VirtualCameras2d, capture_fixed_timeline_cuts, index_shots, rebase_brains},
 };
-use nara_animation::timeline::TimelineUpdateSet;
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, VirtualTime,
+    App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    RealTime, VirtualTime,
 };
 use nara_core::Vec2;
 use nara_ecs::{
-    Component, IntoScheduleConfigs, On, Query, Res, ResMut, SystemParam,
+    Component, IntoScheduleConfigs, Local, On, Query, Res, ResMut, Resource, SystemParam,
     bevy_ecs::lifecycle::Remove,
 };
 use nara_render_2d::{
@@ -18,11 +17,18 @@ use nara_render_2d::{
     camera::{Camera2dExtractSet, CameraShot2d, CameraShotOverrides2d, CameraViews2d},
 };
 use nara_render_frame::view::CameraViewIdentity;
-use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility, SpatialSet};
+use nara_scene::{
+    WorldOriginRebase,
+    spatial::{
+        GlobalTransform, InheritedVisibility, OriginRebaseHandlerSet, SpatialExtractSet,
+        SpatialFixedSet, SpatialRoots, SpatialSet,
+    },
+};
 use nara_window::PrimaryWindowId;
 
 use crate::{
     blend::ShotIndex,
+    effects::CameraCutReader,
     exact_step,
     input::{CameraInput, CameraInputTarget, RoutedInput},
 };
@@ -47,29 +53,44 @@ impl Plugin for CameraRig2dPlugin {
         crate::input::install(app)?;
         tracking::register_rig_requirements(app)?;
         app.init_resource::<ShotIndex>()?;
+        app.init_resource::<PreparedControls>()?;
         app.register_required_components::<CameraInputTarget, CameraControls2d>(
             CAMERA_RIG_2D_PLUGIN_ID,
         )?;
         app.add_observer(reset_removed_input)?;
         app.add_systems(
-            CoreStage::Extract,
-            (
-                tracking::ensure_rig_state,
-                queue_timeline_cuts::<false>,
-                advance_frame_controls,
-                prepare_overrides,
-            )
+            WorldOriginRebase,
+            (tracking::rebase_tracking, rebase_brains)
                 .chain()
-                .in_set(Camera2dExtractSet::PrepareOverrides),
+                .in_set(OriginRebaseHandlerSet::Cameras)
+                .before(crate::CameraRig3dSet),
+        )?
+        .add_systems(
+            CoreStage::PostUpdate,
+            (tracking::ensure_rig_state, advance_frame_controls)
+                .chain()
+                .in_set(SpatialSet::CameraRig)
+                .before(crate::CameraRig3dSet),
+        )?
+        .add_systems(
+            CoreStage::Extract,
+            (tracking::ensure_rig_state, advance_frame_controls)
+                .chain()
+                .in_set(SpatialExtractSet::PrepareCamera)
+                .before(crate::CameraRig3dSet),
+        )?
+        .add_systems(
+            CoreStage::Extract,
+            prepare_overrides.in_set(Camera2dExtractSet::PrepareOverrides),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
             (
-                queue_timeline_cuts::<true>.after(TimelineUpdateSet::Commit),
+                capture_fixed_timeline_cuts,
                 advance_fixed_controls.run_if(exact_step),
             )
-                .in_set(FixedUpdateSet::Finalize)
-                .after(SpatialSet::AfterFixed),
+                .chain()
+                .in_set(SpatialFixedSet::Camera2d),
         )?;
         self.finish(app)
     }
@@ -115,12 +136,29 @@ struct ControlFrame<'w, 's> {
     cameras: ControlCameras<'w, 's>,
 }
 
-fn advance_frame_controls(frame: ControlFrame, time: Res<VirtualTime>) {
-    advance_controls(frame, time.delta);
+#[derive(Default, Resource)]
+struct PreparedControls(Option<u64>);
+
+fn advance_frame_controls(
+    frame: ControlFrame,
+    now: Res<RealTime>,
+    time: Res<VirtualTime>,
+    mut prepared: ResMut<PreparedControls>,
+) {
+    if prepared.0 != Some(now.frame) {
+        advance_controls(frame, time.delta);
+        prepared.0 = Some(now.frame);
+    }
 }
 
-fn advance_fixed_controls(frame: ControlFrame, time: Res<FixedTime>) {
+fn advance_fixed_controls(
+    frame: ControlFrame,
+    time: Res<FixedTime>,
+    now: Res<RealTime>,
+    mut prepared: ResMut<PreparedControls>,
+) {
     advance_controls(frame, time.delta());
+    prepared.0 = Some(now.frame);
 }
 
 fn advance_controls(mut frame: ControlFrame, delta: std::time::Duration) {
@@ -152,7 +190,7 @@ type Cameras<'w, 's> = Query<
     's,
     (
         &'static Camera2d,
-        &'static GlobalTransform2d,
+        &'static GlobalTransform,
         Option<&'static mut CameraBrain2d>,
         Option<(&'static CameraInputTarget, &'static CameraControls2d)>,
     ),
@@ -161,29 +199,53 @@ type Cameras<'w, 's> = Query<
 fn prepare_overrides(
     views: Res<CameraViews2d>,
     mut overrides: ResMut<CameraShotOverrides2d>,
-    time: Res<VirtualTime>,
+    (time, now, mut last_frame): (Res<VirtualTime>, Res<RealTime>, Local<Option<u64>>),
     mut rigs: CameraRigExtraction,
     shots: VirtualCameras2d,
     mut cameras: Cameras,
-    index: Res<ShotIndex>,
+    (mut index, mut roots, mut cuts): (ResMut<ShotIndex>, SpatialRoots, CameraCutReader),
 ) {
+    let mut time = *time;
+    if last_frame.replace(now.frame) == Some(now.frame) {
+        time.delta = std::time::Duration::ZERO;
+    }
     rigs.advance_shakes(&time);
+    let mut frame_cuts = Vec::new();
+    // The final viewport, globals and inherited visibility now belong to the same frame.
+    cuts.for_each::<false>(|cut| frame_cuts.push(cut));
+    if views.iter().next().is_some() {
+        index_shots(&shots, &mut index);
+    }
     for view in views.iter() {
         let entity = view.camera_entity;
         let Ok((camera, global, brain, controls)) = cameras.get_mut(entity) else {
             continue;
         };
-        let authored = CameraShot2d::new(global.affine(), camera);
+        let Some(pose) = crate::projected_pose(global) else {
+            continue;
+        };
+        let authored = CameraShot2d::new(pose, camera);
         let Some(fallback) = rigs.track(entity, view.id, authored, view.viewport, &time) else {
             continue;
         };
-        let mut shot = brain.map_or(fallback, |mut brain| {
-            brain.advance(&shots, &index, fallback, time.delta.as_secs_f64())
+        let apply_controls = |mut shot: CameraShot2d| {
+            if let Some((_, state)) = controls {
+                shot.pose.translation += state.pan;
+                shot.zoom *= state.log_zoom.exp();
+            }
+            shot
+        };
+        let shot = brain.map_or(fallback.0, |mut brain| {
+            brain.advance(
+                (&shots, &index),
+                fallback,
+                &mut roots,
+                time.delta.as_secs_f64(),
+                &frame_cuts,
+                |shot| apply_controls(shot).mapping(view.viewport).is_some(),
+            )
         });
-        if let Some((_, state)) = controls {
-            shot.pose.translation += state.pan;
-            shot.zoom *= state.log_zoom.exp();
-        }
+        let shot = apply_controls(shot);
         if let Some(mapping) = shot.half_view(view.viewport).and_then(|half_view| {
             let pose = rigs.display_pose(entity, shot.pose, half_view, rigs.shake(entity));
             CameraShot2d { pose, ..shot }

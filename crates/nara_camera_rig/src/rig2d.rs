@@ -14,6 +14,8 @@ pub use runtime::{CAMERA_RIG_2D_PLUGIN_ID, CameraRig2dPlugin};
 pub use settings::{CameraBounds2d, CameraFraming2d, CameraRig2d, CameraShake2d};
 pub use shots::{CameraBrain2d, VirtualCamera2d};
 #[cfg(feature = "2d")]
+pub(crate) use tracking::FramingOrigin2d;
+#[cfg(feature = "2d")]
 pub use tracking::{CameraShake2dState, CameraTarget2d, CameraTargetGroup2d, CameraTracking2d};
 
 macro_rules! visit_schemas {

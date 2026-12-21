@@ -37,6 +37,20 @@ pub mod rig3d;
 mod schema_values;
 
 #[cfg(any(feature = "2d", feature = "3d"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
+struct CameraRig3dSet;
+
+#[cfg(feature = "2d")]
+fn projected_pose(global: &nara_scene::spatial::GlobalTransform) -> Option<nara_core::Affine2> {
+    let (origin, x, y, _) = global.affine_2d_axes();
+    (origin.is_finite()
+        && x.is_finite()
+        && y.is_finite()
+        && x.as_dvec2().perp_dot(y.as_dvec2()) != 0.0)
+        .then(|| nara_core::Affine2::from_cols(x, y, origin))
+}
+
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub use blend::{CameraBlendState, CameraBlendTransition, CameraTransition};
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub use input::CameraInputTarget;
@@ -59,10 +73,10 @@ pub mod prelude {
     };
     #[cfg(feature = "3d")]
     pub use crate::{
-        CameraBrain3d, CameraLens3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState,
-        CameraShot3d, CameraTarget3d, FlyCamera3d, FlyCameraCommand3d, LensTrack3d, LensTracks,
-        OrbitCamera3d, OrbitCameraState3d, SpringArm3d, SpringArmState3d, SpringArmSweep3d,
-        VirtualCamera3d, sync_lens_to_camera,
+        CameraBrain3d, CameraLens3d, CameraPresentationPoses3d, CameraRig3dPlugin, CameraShake3d,
+        CameraShake3dState, CameraShot3d, CameraTarget3d, FlyCamera3d, FlyCameraCommand3d,
+        LensTrack3d, LensTracks, OrbitCamera3d, OrbitCameraState3d, SpringArm3d, SpringArmState3d,
+        SpringArmSweep3d, VirtualCamera3d, sync_lens_to_camera,
     };
     #[cfg(feature = "2d")]
     pub use nara_render_2d::camera::CameraShot2d;

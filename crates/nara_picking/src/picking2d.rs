@@ -4,11 +4,14 @@ use nara_asset::{
     AssetServer, AssetSlot, Assets, TextureRef,
     image::{ImageAsset, ImageFormat},
 };
-use nara_core::Vec2;
+use nara_core::{Affine2, Vec2};
 use nara_ecs::{Component, Entity, Resource, With, World};
 use nara_render_data::{CanvasGroup2d, ClipMask2d, RenderLayers};
 use nara_render_frame::{ExtractedView, RenderViewId};
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, InheritedVisibility};
+use nara_scene::spatial::{
+    ChildOf, GlobalRenderOrder2d, GlobalTransform, InheritedVisibility, RenderOrder2d,
+    effective_sub_order_2d,
+};
 
 use nara_render_2d::{
     camera::{CameraLayers2d, parallax},
@@ -142,56 +145,58 @@ impl PickTileLayer2d {
 
     fn hit_order(
         &self,
-        global: &GlobalTransform2d,
+        global: &GlobalTransform,
         world_position: Vec2,
         placement: Option<parallax::ParallaxPlacement>,
         skip_empty_tiles: bool,
+        (order, shift_y): (GlobalRenderOrder2d, f64),
     ) -> Option<PainterOrder> {
-        let affine = global.affine();
-        let determinant = affine.matrix2.determinant();
+        let affine = placed_affine(projected_affine(global)?, placement);
         if !self.tile_size.is_finite()
             || self.tile_size.min_element() <= 0.0
             || self.width == 0
             || self.height == 0
-            || !determinant.is_finite()
-            || determinant == 0.0
-            || !global.z().is_finite()
         {
             return None;
         }
-        let origin = placement.map_or(affine.translation, |pose| pose.presented);
-        let local = (affine.matrix2.as_dmat2().inverse()
-            * (world_position.as_dvec2() - origin.as_dvec2()))
-        .as_vec2();
+        let local = affine.matrix2.as_dmat2().inverse()
+            * (world_position.as_dvec2() - affine.translation.as_dvec2());
         if !local.is_finite() {
             return None;
         }
-        let cx = (f64::from(local.x) / f64::from(self.tile_size.x)).floor() as i64
-            - i64::from(self.origin_x);
-        let cy = (f64::from(local.y) / f64::from(self.tile_size.y)).floor() as i64
-            - i64::from(self.origin_y);
+        let cx = ((local.x / f64::from(self.tile_size.x)).floor() as i64)
+            .saturating_sub(i64::from(self.origin_x));
+        let cy = ((local.y / f64::from(self.tile_size.y)).floor() as i64)
+            .saturating_sub(i64::from(self.origin_y));
         if !(0..i64::from(self.width)).contains(&cx) || !(0..i64::from(self.height)).contains(&cy) {
             return None;
         }
         if skip_empty_tiles {
-            let index = cy as usize * self.width as usize + cx as usize;
+            let index = (cy as usize)
+                .checked_mul(self.width as usize)?
+                .checked_add(cx as usize)?;
             if self.cells.get(index).copied().unwrap_or(0) == 0 {
                 return None;
             }
         }
-        let sort_y = self.y_sort_anchor.map_or(0.0, |anchor| {
+        let anchor = self.y_sort_anchor.map(|anchor| {
             let cell_center = Vec2::new(
                 (self.origin_x as f32 + cx as f32 + 0.5) * self.tile_size.x,
                 (self.origin_y as f32 + cy as f32 + 0.5) * self.tile_size.y,
             );
-            (affine.matrix2 * (cell_center + anchor)).y + origin.y
+            cell_center + anchor
         });
-        Some(PainterOrder {
-            layer: self.layer,
-            z: global.z(),
-            sort_key: self.sort_key,
-            sort_y,
-        })
+        resolve_order(
+            PainterOrder {
+                layer: self.layer,
+                sort_key: self.sort_key,
+                ..Default::default()
+            },
+            order,
+            affine,
+            anchor,
+            shift_y,
+        )
     }
 }
 
@@ -350,8 +355,10 @@ mod plugin {
     use std::collections::BTreeMap;
 
     use nara_app::{
-        App, CoreStage::First, FrameIngress, FrameIntent, Plugin, PluginCategory,
-        PluginDeclaration, PluginError, PluginId,
+        App,
+        CoreStage::{Extract, First},
+        FrameIngress, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError,
+        PluginId, RealTime,
     };
     use nara_asset::{AssetServer, Assets, image::ImageAsset};
     use nara_core::Vec2;
@@ -363,8 +370,17 @@ mod plugin {
     };
     use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputSet, InputWindowEvent};
     use nara_render_data::{CanvasGroup2d, ClipMask2d, RenderLayers};
-    use nara_render_frame::{PresentedPoint2d, RenderPresentationStamp, WorldPointer};
-    use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
+    use nara_render_frame::{
+        PresentedPoint2d, RenderPresentationStamp, ViewMapping2d, WorldPointer,
+        view::{AdditionalViews, RenderExtractSet, ViewDimension},
+    };
+    use nara_scene::{
+        WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+        spatial::{
+            ChildOf, Children, GlobalRenderOrder2d, GlobalTransform, InheritedVisibility,
+            OriginRebaseHandlerSet, RenderOrder2d, SpatialExtractSet,
+        },
+    };
     use nara_window::{Window, WindowId};
 
     use nara_render_2d::{
@@ -375,12 +391,13 @@ mod plugin {
 
     use super::{
         Pick2dPolicy, PickLocked2d, PickTileLayer2d, Pickable2d, PointerPick2d, PointerPickEvent2d,
-        PresentedSpritePicks2d, RayPick2d, RayPickHit2d, hit_order_with_policy,
-        mask_contains_point,
+        PresentedSpritePicks2d, RayPick2d, RayPickHit2d, finite_xy_affine, mask_contains_point,
         mesh::{self, MeshPickItem},
+        placed_affine, projected_affine, sprite_contains_point, sprite_order,
     };
     use crate::{
         focus::WindowFocus,
+        origin::{self, CaptureRebase, OriginDomains, OriginHistory, PresentationShift, subtract},
         pointer::{PointerKey, PointerRoutes, geometry_retired},
     };
 
@@ -401,10 +418,29 @@ mod plugin {
         }
 
         fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            origin::install(app)?;
             app.init_resource::<PickWindows2d>()?
                 .init_resource::<PointerRoutes<RayPickHit2d>>()?
                 .init_resource::<PresentedSpritePicks2d>()?
                 .add_message::<PointerPickEvent2d>()?
+                .add_systems(
+                    WorldOriginRebase,
+                    rebase_pointer_routes
+                        .after(CaptureRebase)
+                        .in_set(OriginRebaseHandlerSet::Picking)
+                        .in_set(crate::PickRebase2d),
+                )?
+                .configure_sets(
+                    Extract,
+                    RenderExtractSet::Views.in_set(SpatialExtractSet::MergeViews),
+                )?
+                .add_systems(
+                    Extract,
+                    publish_pick_origin
+                        .after(SpatialExtractSet::Camera2d)
+                        .before(SpatialExtractSet::MergeViews)
+                        .in_set(RenderExtractSet::AdditionalViews),
+                )?
                 .add_systems(
                     First,
                     (
@@ -429,6 +465,80 @@ mod plugin {
     struct PickWindows2d {
         focus: WindowFocus,
         stale: BTreeMap<WindowId, RenderPresentationStamp>,
+        captured: BTreeMap<u64, PickOrigin>,
+        retained: BTreeMap<WindowId, (RenderPresentationStamp, PickOrigin)>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct PickOrigin {
+        offset: [f64; 3],
+        cursor: usize,
+    }
+
+    fn publish_pick_origin(
+        views: Option<ResMut<AdditionalViews>>,
+        origin: Option<Res<WorldOriginOffset3d>>,
+        history: Res<OriginHistory>,
+        now: Res<RealTime>,
+        mut state: ResMut<PickWindows2d>,
+    ) {
+        if let (Some(mut views), Some(origin)) = (views, origin)
+            && views
+                .views(ViewDimension::TwoD)
+                .is_some_and(|views| !views.is_empty())
+        {
+            views.set_world_origin_offset(origin.accumulated_offset);
+            let sample = PickOrigin {
+                offset: origin.accumulated_offset,
+                cursor: history.cursor(),
+            };
+            // Store one entry per origin epoch. A packet may be presented after a rebase
+            // that ran before the host had published any views for that window.
+            if state
+                .captured
+                .last_key_value()
+                .is_none_or(|(_, previous)| *previous != sample)
+            {
+                state.captured.insert(now.frame, sample);
+            }
+        }
+    }
+
+    fn rebase_pointer_routes(
+        event: Res<WorldOriginRebaseEvent>,
+        poses: Res<WorldOriginRebasePoses3d>,
+        pointer: WorldPointer,
+        windows: Query<&Window>,
+        mut state: ResMut<PickWindows2d>,
+        mut routes: ResMut<PointerRoutes<RayPickHit2d>>,
+        history: Res<OriginHistory>,
+    ) {
+        routes.for_each_pick_mut(|pick| {
+            pick.hit.world_position = poses
+                .translate_position(
+                    pick.hit.entity,
+                    pick.hit.world_position.extend(0.0),
+                    -event.delta,
+                )
+                .truncate();
+        });
+        state
+            .retained
+            .retain(|window, (stamp, _)| pointer.presentation_stamp(*window) == Some(*stamp));
+        for window in &windows {
+            if let Some(stamp) = pointer.presentation_stamp(window.id) {
+                state.retained.entry(window.id).or_insert((
+                    stamp,
+                    PickOrigin {
+                        offset: subtract(
+                            event.accumulated_offset,
+                            event.delta.as_dvec3().to_array(),
+                        ),
+                        cursor: history.cursor() - 1,
+                    },
+                ));
+            }
+        }
     }
 
     fn capture_window_focus(
@@ -449,7 +559,7 @@ mod plugin {
         (
             Entity,
             &'static Sprite,
-            &'static GlobalTransform2d,
+            &'static GlobalTransform,
             Option<&'static InheritedVisibility>,
             Option<&'static RenderLayers>,
             Has<PickLocked2d>,
@@ -463,7 +573,7 @@ mod plugin {
         (
             Entity,
             &'static PickTileLayer2d,
-            &'static GlobalTransform2d,
+            &'static GlobalTransform,
             Option<&'static InheritedVisibility>,
             Option<&'static RenderLayers>,
             Has<PickLocked2d>,
@@ -477,8 +587,7 @@ mod plugin {
         (
             Option<&'static ClipMask2d>,
             Option<&'static CanvasGroup2d>,
-            Option<&'static GlobalTransform2d>,
-            Option<&'static Sprite>,
+            Option<&'static GlobalTransform>,
         ),
         Allow<Disabled>,
     >;
@@ -496,6 +605,33 @@ mod plugin {
         parents: Query<'w, 's, &'static ChildOf, Allow<Disabled>>,
         children: Query<'w, 's, &'static Children, Allow<Disabled>>,
         ancestors: AncestorStateQuery<'w, 's>,
+        orders: Query<'w, 's, &'static GlobalRenderOrder2d, (With<RenderOrder2d>, Allow<Disabled>)>,
+    }
+
+    impl PickHierarchy<'_, '_> {
+        fn scene_order(&self, entity: Entity, max_depth: usize) -> GlobalRenderOrder2d {
+            if self.orders.is_empty() {
+                return GlobalRenderOrder2d::default();
+            }
+            let mut current = entity;
+            for _ in 0..max_depth {
+                if let Ok(&order) = self.orders.get(current) {
+                    return if current == entity {
+                        order
+                    } else {
+                        GlobalRenderOrder2d {
+                            sub_order: order.sub_order,
+                            ..Default::default()
+                        }
+                    };
+                }
+                let Ok(parent) = self.parents.get(current) else {
+                    break;
+                };
+                current = parent.parent();
+            }
+            Default::default()
+        }
     }
 
     #[derive(SystemParam)]
@@ -504,6 +640,7 @@ mod plugin {
         cameras: Query<'w, 's, &'static RayPick2d>,
         render_layers: Query<'w, 's, &'static RenderLayers>,
         sprites: PickableSpriteQuery<'w, 's>,
+        sprite_parents: Query<'w, 's, (&'static Sprite, &'static GlobalTransform)>,
         locked: Query<'w, 's, (), (With<PickLocked2d>, Allow<Disabled>)>,
         tile_layers: PickableTileLayerQuery<'w, 's>,
         meshes: Query<'w, 's, (MeshPickItem<'static>, Has<PickLocked2d>), With<Pickable2d>>,
@@ -513,6 +650,9 @@ mod plugin {
         entities: &'w Entities,
         parallax: ParallaxScene<'w, 's>,
         presented: Option<Res<'w, PresentedSpritePicks2d>>,
+        origins: OriginDomains<'w, 's>,
+        history: Res<'w, OriginHistory>,
+        world_origin: Option<Res<'w, WorldOriginOffset3d>>,
     }
 
     fn dispatch_2d_picks(
@@ -577,6 +717,27 @@ mod plugin {
             return None;
         }
         let projected = pointer.topmost_point_2d(window, logical_position)?;
+        let captured = state
+            .captured
+            .range(..=projected.frame_index)
+            .next_back()
+            .map(|(_, sample)| *sample);
+        let retained = state
+            .retained
+            .get(&window)
+            .filter(|(stamp, _)| *stamp == projected.presentation)
+            .map(|(_, origin)| *origin);
+        let shift = captured
+            .or(retained)
+            .map_or_else(PresentationShift::default, |origin| {
+                let current = sources
+                    .world_origin
+                    .as_ref()
+                    .map_or([0.0; 3], |offset| offset.accumulated_offset);
+                sources
+                    .history
+                    .since(origin.cursor, subtract(origin.offset, current))
+            });
         Some(PointerPick2d {
             window,
             camera: projected.camera,
@@ -584,13 +745,7 @@ mod plugin {
             seat,
             pointer: source,
             logical_position,
-            hit: RayPickHit2d {
-                entity: sources.pick(projected)?,
-                camera: projected.camera,
-                view: projected.view,
-                screen_position: projected.screen_position,
-                world_position: projected.world_position,
-            },
+            hit: sources.pick(projected, shift)?,
         })
     }
 
@@ -598,22 +753,26 @@ mod plugin {
         fn masks_allow(
             &self,
             entity: Entity,
-            world_position: Vec2,
-            projected: PresentedPoint2d,
+            projection_for: &impl Fn(Entity) -> Option<PresentedPoint2d>,
             has_parallax: bool,
             max_depth: usize,
         ) -> bool {
             let mut cursor = Some(entity);
             let mut depth = 0;
             while let Some(current) = cursor {
-                if let Ok((clip_mask, canvas_group, Some(global), _)) =
+                if let Ok((clip_mask, canvas_group, Some(global))) =
                     self.hierarchy.ancestors.get(current)
+                    && (clip_mask.is_some()
+                        || canvas_group.is_some_and(|group| group.clip_rect.is_some()))
                 {
+                    let Some(projected) = projection_for(current) else {
+                        return false;
+                    };
                     let pose = has_parallax
                         .then(|| self.parallax.placement(current, projected.mapping))
                         .flatten();
                     if let Some(clip) = clip_mask
-                        && !mask_contains_point(*clip, global, world_position, pose)
+                        && !mask_contains_point(*clip, global, projected.world_position, pose)
                     {
                         return false;
                     }
@@ -623,7 +782,7 @@ mod plugin {
                             corner_radius: 0.0,
                             inverted: false,
                         };
-                        if !mask_contains_point(clip, global, world_position, pose) {
+                        if !mask_contains_point(clip, global, projected.world_position, pose) {
                             return false;
                         }
                     }
@@ -642,21 +801,30 @@ mod plugin {
             true
         }
 
-        fn pick(&self, projected: PresentedPoint2d) -> Option<Entity> {
+        fn pick(
+            &self,
+            projected: PresentedPoint2d,
+            shift: PresentationShift,
+        ) -> Option<RayPickHit2d> {
             let policy = self.assets.policy.as_deref().copied().unwrap_or_default();
+            let displacement = |entity| shift.for_entity(entity, &self.origins);
+            let shift_point = |point: Vec2, shift: [f64; 3]| {
+                Vec2::new(
+                    (f64::from(point.x) + shift[0]) as f32,
+                    (f64::from(point.y) + shift[1]) as f32,
+                )
+            };
             if projected.presentation.submission_id.is_some() {
-                return self
-                    .presented
-                    .as_deref()?
-                    .pick_filtered(
-                        projected.target,
-                        projected.presentation,
-                        projected.view,
-                        nara_render_frame::SpritePickPosition2d::Raster(projected.screen_position),
-                        self.entities,
-                        |entity| !policy.skip_locked || !self.locked.contains(entity),
-                    )
-                    .map(|hit| hit.entity);
+                let mut hit = self.presented.as_deref()?.pick_filtered(
+                    projected.target,
+                    projected.presentation,
+                    projected.view,
+                    nara_render_frame::SpritePickPosition2d::Raster(projected.screen_position),
+                    self.entities,
+                    |entity| !policy.skip_locked || !self.locked.contains(entity),
+                )?;
+                hit.world_position = shift_point(hit.world_position, displacement(hit.entity));
+                return hit.world_position.is_finite().then_some(hit);
             }
             let layers = CameraLayers2d::for_view_id(
                 self.camera_layers.as_deref(),
@@ -668,6 +836,19 @@ mod plugin {
                 return None;
             }
             let has_parallax = !self.parallax.is_empty();
+            let projection_for = |entity| {
+                let shift = displacement(entity);
+                if shift[0] == 0.0 && shift[1] == 0.0 {
+                    return Some(projected);
+                }
+                let mut matrix = projected.mapping.clip_to_world_matrix();
+                matrix.z_axis = shift_point(matrix.z_axis.truncate(), shift).extend(1.0);
+                Some(PresentedPoint2d {
+                    world_position: shift_point(projected.world_position, shift),
+                    mapping: ViewMapping2d::from_orthographic_half_extents(matrix, Vec2::ONE)?,
+                    ..projected
+                })
+            };
             let max_depth = self.entities.len() as usize;
             let hierarchy = |entity| {
                 hierarchy_order_queries(
@@ -681,63 +862,65 @@ mod plugin {
             let server = self.assets.server.as_deref();
             let sprite_hits = self.sprites.iter().filter_map(
                 |(entity, sprite, global, visibility, sprite_layers, locked)| {
+                    let projected = projection_for(entity)?;
                     if (policy.skip_locked && locked)
                         || visibility.is_some_and(|visibility| !visibility.get())
                         || !layers.intersects(sprite_layers.copied().unwrap_or_default())
                         || (policy.respect_masks
-                            && !self.masks_allow(
-                                entity,
-                                projected.world_position,
-                                projected,
-                                has_parallax,
-                                max_depth,
-                            ))
+                            && !self.masks_allow(entity, &projection_for, has_parallax, max_depth))
                     {
                         return None;
                     }
                     let pose = has_parallax
                         .then(|| self.parallax.placement(entity, projected.mapping))
                         .flatten();
-                    let inherited_parent = (sprite.inherit_sort && sprite.y_sort_anchor.is_none())
-                        .then(|| {
-                            let parent = self.hierarchy.parents.get(entity).ok()?.parent();
-                            let (_, _, Some(parent_global), Some(parent_sprite)) =
-                                self.hierarchy.ancestors.get(parent).ok()?
-                            else {
-                                return None;
-                            };
-                            let parent_pose = has_parallax
-                                .then(|| self.parallax.placement(parent, projected.mapping))
-                                .flatten();
-                            Some((parent_sprite, parent_global, parent_pose))
-                        })
-                        .flatten();
-                    let order = hit_order_with_policy(
+                    let affine = placed_affine(projected_affine(global)?, pose);
+                    if !sprite_contains_point(
                         sprite,
-                        global,
+                        affine,
                         projected.world_position,
-                        pose,
-                        inherited_parent,
                         images,
                         server,
                         policy,
+                    ) {
+                        return None;
+                    }
+                    let order = sprite_order(
+                        entity,
+                        sprite,
+                        affine,
+                        self.hierarchy.scene_order(entity, max_depth),
+                        max_depth,
+                        |source| -displacement(source)[1],
+                        |child| {
+                            let parent = self.hierarchy.parents.get(child).ok()?.parent();
+                            let (sprite, global) = self.sprite_parents.get(parent).ok()?;
+                            let pose = has_parallax
+                                .then(|| {
+                                    self.parallax
+                                        .placement(parent, projection_for(parent)?.mapping)
+                                })
+                                .flatten();
+                            let affine = placed_affine(finite_xy_affine(global)?, pose);
+                            Some((
+                                parent,
+                                sprite,
+                                affine,
+                                self.hierarchy.scene_order(parent, max_depth),
+                            ))
+                        },
                     )?;
                     Some((entity, order))
                 },
             );
             let tile_hits = self.tile_layers.iter().filter_map(
                 |(entity, tile_layer, global, visibility, tile_layers, locked)| {
+                    let projected = projection_for(entity)?;
                     if (policy.skip_locked && locked)
                         || visibility.is_some_and(|visibility| !visibility.get())
                         || !layers.intersects(tile_layers.copied().unwrap_or_default())
                         || (policy.respect_masks
-                            && !self.masks_allow(
-                                entity,
-                                projected.world_position,
-                                projected,
-                                has_parallax,
-                                max_depth,
-                            ))
+                            && !self.masks_allow(entity, &projection_for, has_parallax, max_depth))
                     {
                         return None;
                     }
@@ -749,21 +932,20 @@ mod plugin {
                         projected.world_position,
                         pose,
                         policy.skip_empty_tiles,
+                        (
+                            self.hierarchy.scene_order(entity, max_depth),
+                            -displacement(entity)[1],
+                        ),
                     )?;
                     Some((entity, order))
                 },
             );
             let mesh_hits = self.meshes.iter().filter_map(|(item, locked)| {
                 let entity = item.0;
+                let projected = projection_for(entity)?;
                 if (policy.skip_locked && locked)
                     || (policy.respect_masks
-                        && !self.masks_allow(
-                            entity,
-                            projected.world_position,
-                            projected,
-                            has_parallax,
-                            max_depth,
-                        ))
+                        && !self.masks_allow(entity, &projection_for, has_parallax, max_depth))
                 {
                     return None;
                 }
@@ -772,6 +954,10 @@ mod plugin {
                     item,
                     projected.world_position,
                     layers,
+                    (
+                        self.hierarchy.scene_order(entity, max_depth),
+                        -displacement(entity)[1],
+                    ),
                     |entity| {
                         self.parallax
                             .placement(entity, projected.mapping)
@@ -790,7 +976,15 @@ mod plugin {
                             .then_with(|| left.index_u32().cmp(&right.index_u32()))
                     })
                 })
-                .map(|(entity, _)| entity)
+                .and_then(|(entity, _)| {
+                    Some(RayPickHit2d {
+                        entity,
+                        camera: projected.camera,
+                        view: projected.view,
+                        screen_position: projected.screen_position,
+                        world_position: projection_for(entity)?.world_position,
+                    })
+                })
         }
     }
 
@@ -867,7 +1061,7 @@ pub(crate) fn entity_passes_policy(
     let mut cursor = Some(entity);
     let mut depth = 0;
     while let Some(current) = cursor {
-        if let Some(global) = world.get::<GlobalTransform2d>(current) {
+        if let Some(global) = world.get::<GlobalTransform>(current) {
             let pose = placement(current);
             if let Some(&clip) = world.get::<ClipMask2d>(current)
                 && !mask_contains_point(clip, global, world_position, pose)
@@ -917,11 +1111,12 @@ fn pick_with_translation(
     };
     let images = world.get_resource::<Assets<ImageAsset>>();
     let server = world.get_resource::<AssetServer>();
+    let mut sprite_sources = world.try_query::<(&Sprite, &GlobalTransform)>();
     let sprite = world
         .try_query_filtered::<(
             Entity,
             &Sprite,
-            &GlobalTransform2d,
+            &GlobalTransform,
             Option<&InheritedVisibility>,
         ), With<Pickable2d>>()
         .and_then(|mut sprites| {
@@ -939,23 +1134,32 @@ fn pick_with_translation(
                     {
                         return None;
                     }
-                    let inherited_parent = (sprite.inherit_sort && sprite.y_sort_anchor.is_none())
-                        .then(|| {
-                            let parent = world.get::<ChildOf>(entity)?.parent();
-                            let parent_sprite = world.get::<Sprite>(parent)?;
-                            let parent_global = world.get::<GlobalTransform2d>(parent)?;
-                            Some((parent_sprite, parent_global, placement(parent)))
-                        })
-                        .flatten();
-                    let order = hit_order_with_policy(
+                    let affine = placed_affine(projected_affine(global)?, placement(entity));
+                    if !sprite_contains_point(
                         sprite,
-                        global,
+                        affine,
                         world_position,
-                        placement(entity),
-                        inherited_parent,
                         images,
                         server,
                         policy,
+                    ) {
+                        return None;
+                    }
+                    let order = sprite_order(
+                        entity,
+                        sprite,
+                        affine,
+                        scene_order(world, entity),
+                        world.entities().len() as usize,
+                        |_| 0.0,
+                        |child| {
+                            let parent = world.get::<ChildOf>(child)?.parent();
+                            let (sprite, global) =
+                                sprite_sources.as_mut()?.get(world, parent).ok()?;
+                            let affine =
+                                placed_affine(finite_xy_affine(global)?, placement(parent));
+                            Some((parent, sprite, affine, scene_order(world, parent)))
+                        },
                     )?;
                     Some((entity, order))
                 })
@@ -965,7 +1169,7 @@ fn pick_with_translation(
         .try_query_filtered::<(
             Entity,
             &PickTileLayer2d,
-            &GlobalTransform2d,
+            &GlobalTransform,
             Option<&InheritedVisibility>,
         ), With<Pickable2d>>()
         .and_then(|mut tile_layers| {
@@ -988,6 +1192,7 @@ fn pick_with_translation(
                         world_position,
                         placement(entity),
                         policy.skip_empty_tiles,
+                        (scene_order(world, entity), 0.0),
                     )?;
                     Some((entity, order))
                 })
@@ -1008,66 +1213,130 @@ fn pick_with_translation(
         .map(|(entity, _)| entity)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn hit_order_with_policy(
+fn finite_xy_affine(global: &GlobalTransform) -> Option<Affine2> {
+    let (origin, x, y, _) = global.affine_2d_axes();
+    (origin.is_finite() && x.is_finite() && y.is_finite()).then(|| Affine2::from_cols(x, y, origin))
+}
+
+fn projected_affine(global: &GlobalTransform) -> Option<Affine2> {
+    let affine = finite_xy_affine(global)?;
+    let basis = affine.matrix2.as_dmat2();
+    (basis.determinant() != 0.0).then_some(affine)
+}
+
+fn placed_affine(mut affine: Affine2, placement: Option<parallax::ParallaxPlacement>) -> Affine2 {
+    if let Some(pose) = placement {
+        affine.translation = pose.presented;
+    }
+    affine
+}
+
+fn scene_order(world: &World, entity: Entity) -> GlobalRenderOrder2d {
+    world
+        .get::<RenderOrder2d>(entity)
+        .and_then(|_| world.get::<GlobalRenderOrder2d>(entity))
+        .copied()
+        .unwrap_or_else(|| GlobalRenderOrder2d {
+            sub_order: effective_sub_order_2d(world, entity),
+            ..Default::default()
+        })
+}
+
+fn resolve_order(
+    mut painter: PainterOrder,
+    scene: GlobalRenderOrder2d,
+    affine: Affine2,
+    local_anchor: Option<Vec2>,
+    shift_y: f64,
+) -> Option<PainterOrder> {
+    painter.layer = painter.layer.saturating_add(scene.layer);
+    painter.z = (scene.sub_order + painter.z) + 0.0;
+    painter.sort_key = scene.sort_group.unwrap_or(painter.sort_key);
+    painter.sort_y = scene
+        .y_sort_offset
+        .map(|offset| affine.matrix2.y_axis.y * offset)
+        .or_else(|| local_anchor.map(|anchor| affine.transform_vector2(anchor).y))
+        .map_or(0.0, |offset| {
+            ((f64::from(affine.translation.y) + shift_y) as f32) + offset
+        })
+        + 0.0;
+    (painter.z.is_finite() && painter.sort_y.is_finite()).then_some(painter)
+}
+
+fn sprite_order<'a>(
+    mut entity: Entity,
+    mut sprite: &'a Sprite,
+    affine: Affine2,
+    mut scene: GlobalRenderOrder2d,
+    max_depth: usize,
+    shift_y: impl Fn(Entity) -> f64,
+    mut parent: impl FnMut(Entity) -> Option<(Entity, &'a Sprite, Affine2, GlobalRenderOrder2d)>,
+) -> Option<PainterOrder> {
+    let order = |entity, sprite: &Sprite, affine, scene| {
+        resolve_order(
+            PainterOrder {
+                layer: sprite.layer,
+                sort_key: sprite.sort_key,
+                ..Default::default()
+            },
+            scene,
+            affine,
+            sprite.y_sort_anchor,
+            shift_y(entity),
+        )
+    };
+    let mut painter = order(entity, sprite, affine, scene)?;
+    for _ in 0..max_depth {
+        if !sprite.inherit_sort
+            || sprite.layer != 0
+            || scene.layer != 0
+            || scene.sort_group.is_some()
+            || scene.y_sort_offset.is_some()
+            || sprite.y_sort_anchor.is_some()
+        {
+            break;
+        }
+        let Some((parent_entity, parent_sprite, parent_affine, parent_scene)) = parent(entity)
+        else {
+            break;
+        };
+        let Some(parent_order) = order(parent_entity, parent_sprite, parent_affine, parent_scene)
+        else {
+            break;
+        };
+        if sprite.sort_key != 0 && sprite.sort_key != parent_order.sort_key {
+            break;
+        }
+        painter = PainterOrder {
+            z: painter.z,
+            ..parent_order
+        };
+        (entity, sprite, scene) = (parent_entity, parent_sprite, parent_scene);
+    }
+    Some(painter)
+}
+
+fn sprite_contains_point(
     sprite: &Sprite,
-    global: &GlobalTransform2d,
+    affine: Affine2,
     world_position: Vec2,
-    placement: Option<parallax::ParallaxPlacement>,
-    inherited_parent: Option<(
-        &Sprite,
-        &GlobalTransform2d,
-        Option<parallax::ParallaxPlacement>,
-    )>,
     images: Option<&Assets<ImageAsset>>,
     server: Option<&AssetServer>,
     policy: Pick2dPolicy,
-) -> Option<PainterOrder> {
-    let affine = global.affine();
-    let determinant = affine.matrix2.determinant();
+) -> bool {
     let half_size = sprite.visible_size().abs() * 0.5;
-    if !half_size.is_finite()
-        || half_size.min_element() <= 0.0
-        || !determinant.is_finite()
-        || determinant == 0.0
-        || !global.z().is_finite()
-    {
-        return None;
+    if !half_size.is_finite() || half_size.min_element() <= 0.0 {
+        return false;
     }
-    let origin = placement.map_or(affine.translation, |pose| pose.presented);
     let relative = (affine.matrix2.as_dmat2().inverse()
-        * (world_position.as_dvec2() - origin.as_dvec2()))
+        * (world_position.as_dvec2() - affine.translation.as_dvec2()))
     .as_vec2()
         - sprite.local_center();
     if !relative.is_finite() || !relative.abs().cmple(half_size).all() {
-        return None;
+        return false;
     }
-    if let Some(threshold) = policy.alpha_threshold
-        && !sprite_alpha_passes(sprite, relative, half_size, threshold, images, server)
-    {
-        return None;
-    }
-    if let Some((parent_sprite, parent_global, parent_pose)) = inherited_parent
-        && parent_sprite.sort_key == sprite.sort_key
-    {
-        let parent_affine = parent_global.affine();
-        let parent_origin = parent_pose.map_or(parent_affine.translation, |pose| pose.presented);
-        return Some(PainterOrder {
-            layer: parent_sprite.layer,
-            z: parent_global.z(),
-            sort_key: sprite.sort_key,
-            sort_y: parent_sprite.y_sort_anchor.map_or(0.0, |anchor| {
-                (parent_affine.matrix2 * anchor).y + parent_origin.y
-            }),
-        });
-    }
-    Some(PainterOrder {
-        layer: sprite.layer,
-        z: global.z(),
-        sort_key: sprite.sort_key,
-        sort_y: sprite
-            .y_sort_anchor
-            .map_or(0.0, |anchor| (affine.matrix2 * anchor).y + origin.y),
+    policy.alpha_threshold.is_none_or(|threshold| {
+        sprite_alpha_passes(sprite, relative, half_size, threshold, images, server)
     })
 }
 
@@ -1125,25 +1394,22 @@ fn sprite_alpha_passes(
 
 fn mask_contains_point(
     clip: ClipMask2d,
-    global: &GlobalTransform2d,
+    global: &GlobalTransform,
     world_position: Vec2,
     placement: Option<parallax::ParallaxPlacement>,
 ) -> bool {
-    let affine = global.affine();
+    let Some(affine) = projected_affine(global).map(|affine| placed_affine(affine, placement))
+    else {
+        return false;
+    };
     let half = clip.size.as_dvec2() * 0.5;
     let basis = affine.matrix2.as_dmat2();
-    let determinant = basis.determinant();
-    if !half.is_finite()
-        || half.min_element() <= 0.0
-        || !determinant.is_finite()
-        || determinant == 0.0
-    {
+    if !half.is_finite() || half.min_element() <= 0.0 {
         return clip.inverted;
     }
-    let origin = placement.map_or(affine.translation, |pose| pose.presented);
-    let local = basis.inverse() * (world_position.as_dvec2() - origin.as_dvec2());
+    let local = basis.inverse() * (world_position.as_dvec2() - affine.translation.as_dvec2());
     if !local.is_finite() {
-        return clip.inverted;
+        return false;
     }
     let radius = if clip.corner_radius.is_finite() {
         f64::from(clip.corner_radius).clamp(0.0, half.min_element())

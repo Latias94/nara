@@ -6,7 +6,7 @@ use {
     crate::{CameraBlendState, CameraBlendTransition, CameraTransition},
     nara_ecs::Entity,
     nara_render_2d::camera::{Camera2d, CameraShot2d},
-    nara_scene::spatial::Transform2d,
+    nara_scene::spatial::Transform,
 };
 
 #[cfg(feature = "2d")]
@@ -15,7 +15,11 @@ type TransitionField = CameraTransition;
 type TransitionField = ();
 
 #[cfg(feature = "2d")]
-type BrainState = CameraBlendState<CameraShot2d>;
+#[derive(Debug, Default)]
+pub(super) struct BrainState {
+    pub blend: CameraBlendState<CameraShot2d>,
+    pub fixed_cuts: Vec<crate::effects::CameraCut<'static>>,
+}
 #[cfg(not(feature = "2d"))]
 type BrainState = ();
 
@@ -28,7 +32,7 @@ type BrainState = ();
     default,
     authoring_initial
 )]
-#[cfg_attr(feature = "2d", require(Transform2d))]
+#[cfg_attr(feature = "2d", require(Transform))]
 pub struct VirtualCamera2d {
     pub priority: i32,
     pub enabled: bool,
@@ -104,7 +108,7 @@ impl CameraBrain2d {
             default_blend_duration: 0.25,
             default_blend_easing: Easing::Linear,
             #[cfg(feature = "2d")]
-            state: CameraBlendState::default(),
+            state: BrainState::default(),
             #[cfg(not(feature = "2d"))]
             state: (),
         }
@@ -122,22 +126,23 @@ impl CameraBrain2d {
 impl CameraBrain2d {
     #[must_use]
     pub const fn active(&self) -> Option<Entity> {
-        self.state.active()
+        self.state.blend.active()
     }
 
     #[must_use]
     pub fn blend_progress(&self) -> f32 {
-        self.state.progress()
+        self.state.blend.progress()
     }
 
     #[must_use]
     pub const fn transition(&self) -> Option<CameraBlendTransition<CameraShot2d>> {
-        self.state.transition()
+        self.state.blend.transition()
     }
 
     /// Restores priority selection after a timeline cut. Cuts hold their shot until released,
     /// superseded, or the shot becomes ineligible on this channel.
     pub fn clear_timeline_override(&mut self) {
-        self.state.clear_timeline_override();
+        self.state.blend.clear_timeline_override();
+        self.state.fixed_cuts.clear();
     }
 }

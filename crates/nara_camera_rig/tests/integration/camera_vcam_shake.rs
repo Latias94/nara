@@ -12,10 +12,11 @@ use nara_app::{App, CoreStage, FixedUpdateSet, RuntimeTimeSettings};
 use nara_asset::{AssetPlugin, add_asset};
 use nara_camera_rig::CameraShot3d;
 use nara_camera_rig::{
-    CameraBrain3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState, VirtualCamera3d,
+    CameraBrain3d, CameraPresentationPoses3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState,
+    VirtualCamera3d,
 };
 use nara_core::{Mat4, Quat, Vec2, Vec3};
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, ResMut, Resource, With};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, With};
 use nara_input::InputPlugin;
 use nara_render_3d::Camera3d;
 use nara_render_data::Projection3d;
@@ -24,8 +25,10 @@ use nara_render_frame::{
 };
 use nara_scene::{
     FloatingOrigin3d, Name, WorldOriginOffset3d,
-    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d, Visibility},
+    spatial::{ChildOf, GlobalTransform, SpatialPlugin, SpatialSet, Transform, Visibility},
 };
+
+mod audit_regressions;
 
 const VIEWPORT: ViewportRect = ViewportRect {
     physical_x: 0,
@@ -39,7 +42,7 @@ fn app() -> App {
     app.add_plugins((
         AssetPlugin,
         InputPlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         RenderPlugin::default(),
         CameraRig3dPlugin,
     ))
@@ -74,6 +77,12 @@ fn mapping(app: &App, entity: Entity) -> ViewMapping3d {
 
 fn brain(app: &App, entity: Entity) -> &CameraBrain3d {
     app.world().get::<CameraBrain3d>(entity).unwrap()
+}
+
+fn presentation(app: &App, entity: Entity) -> Option<nara_core::Affine3A> {
+    app.world()
+        .resource::<CameraPresentationPoses3d>()
+        .get(entity)
 }
 
 #[test]
@@ -153,7 +162,7 @@ fn spawn_shot(
                 projection: Some(projection),
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::X * position)
+            Transform::from_translation(Vec3::X * position)
                 .with_rotation(Quat::from_rotation_y(yaw)),
         ))
         .id()
@@ -169,11 +178,11 @@ fn assert_mapping(actual: ViewMapping3d, pose: Mat4, projection: Projection3d) {
 }
 
 #[test]
-fn extraction_and_spatial_consumers_share_the_pose_under_a_scaled_parent() {
+fn directed_views_keep_the_canonical_pose_under_a_scaled_parent() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let parent = world
-        .spawn(Transform3d::IDENTITY.with_scale(Vec3::new(2.0, 1.0, 0.5)))
+        .spawn(Transform::IDENTITY.with_scale(Vec3::new(2.0, 1.0, 0.5)))
         .id();
     let camera = world
         .spawn((camera(), CameraBrain3d::default(), ChildOf(parent)))
@@ -185,14 +194,14 @@ fn extraction_and_spatial_consumers_share_the_pose_under_a_scaled_parent() {
     advance(&mut app, 0);
     advance(&mut app, 100);
     let shot = brain(&app, camera).current_shot().unwrap();
-    let global = app.world().get::<GlobalTransform3d>(camera).unwrap();
+    let global = app.world().get::<GlobalTransform>(camera).unwrap();
     assert!(brain(&app, camera).blend_progress() < 1.0);
-    assert!(
-        global
-            .translation()
-            .abs_diff_eq(shot.pose.translation.into(), 1e-5)
+    assert_eq!(
+        global.affine(),
+        Transform::from_scale(Vec3::new(2.0, 1.0, 0.5)).affine()
     );
-    assert_mapping(mapping(&app, camera), global.matrix(), shot.projection);
+    assert_eq!(presentation(&app, camera), Some(shot.pose));
+    assert_mapping(mapping(&app, camera), shot.pose.into(), shot.projection);
 }
 
 #[test]
@@ -206,12 +215,16 @@ fn directed_children_use_the_published_parent_pose_through_disabled_relays() {
     let offset = world
         .spawn((
             Disabled,
-            Transform3d::from_xyz(100.0, 0.0, 0.0),
+            Transform::from_xyz(100.0, 0.0, 0.0),
             ChildOf(relay),
         ))
         .id();
     let child = world
         .spawn((camera(), CameraBrain3d::new(1), ChildOf(offset)))
+        .id();
+    let inherited = world.spawn((camera(), ChildOf(offset))).id();
+    let visual = world
+        .spawn((Transform::from_xyz(2.0, 0.0, 0.0), ChildOf(child)))
         .id();
     for (channel, x) in [(0, 10.0), (1, 20.0)] {
         world.spawn((
@@ -219,41 +232,200 @@ fn directed_children_use_the_published_parent_pose_through_disabled_relays() {
                 channel,
                 ..Default::default()
             },
-            Transform3d::from_xyz(x, 0.0, 0.0),
+            Transform::from_xyz(x, 0.0, 0.0),
         ));
     }
     advance(&mut app, 16);
-    for (camera, x) in [(parent, 10.0), (child, 20.0)] {
+    for (camera, x) in [(parent, 10.0), (child, 20.0), (inherited, 110.0)] {
         assert_eq!(
             mapping(&app, camera).camera_world_position(),
             Some(Vec3::X * x)
         );
     }
     assert_eq!(
-        app.world().get::<Transform3d>(child).unwrap().translation,
-        Vec3::NEG_X * 90.0
+        app.world().get::<Transform>(child).unwrap().translation,
+        Vec3::ZERO
+    );
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(inherited)
+            .unwrap()
+            .translation(),
+        Vec3::X * 100.0
+    );
+    assert_eq!(
+        Vec3::from(presentation(&app, visual).unwrap().translation),
+        Vec3::X * 22.0
     );
 }
 
 #[test]
-fn removing_a_brain_restores_each_untouched_axis() {
+fn reflected_view_and_high_dpi_pointer_share_the_extracted_child_pose() {
+    use nara_app::RuntimeInstance;
+    use nara_ecs::bevy_ecs::system::RunSystemOnce;
+    use nara_render_frame::{
+        RenderFrameBuilder, RenderImagePacket, RenderViewId, ViewLoadOp, WorldInputMapping2d,
+        WorldPointer,
+        runtime_integration::publish_presented_world_frame,
+        view::{AdditionalViews, RenderExtractSet, ViewDimension},
+    };
+    use nara_window::{PrimaryWindowId, Window, WindowResolution};
+
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    let generation = runtime.generation();
+    runtime.finish().unwrap();
     let mut app = app();
-    let base = Transform3d::from_translation(Vec3::new(1.0, 2.0, 3.0)).with_scale(Vec3::splat(2.0));
+    let window = Window {
+        resolution: WindowResolution::new(200, 120).with_scale_factor(2.0),
+        focused: true,
+        ..Default::default()
+    };
+    app.insert_resource(PrimaryWindowId(window.id)).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn(window.clone());
+    let parent = world.spawn((camera(), CameraBrain3d::default())).id();
+    let child = world
+        .spawn((
+            Camera3d::default(),
+            ChildOf(parent),
+            Transform::from_xyz(2.0, 1.0, 0.0),
+        ))
+        .id();
+    world.spawn((
+        VirtualCamera3d::default(),
+        Transform::from_xyz(10.0, 3.0, 5.0),
+    ));
+    let reflection = world.spawn_empty().id();
+    let reflection_view = RenderViewId::try_acquire().unwrap();
+    let reflection_target = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    app.add_systems(
+        CoreStage::Extract,
+        (move |mut views: ResMut<AdditionalViews>| {
+            let main = views
+                .views(ViewDimension::ThreeD)
+                .unwrap()
+                .iter()
+                .find(|view| view.camera_entity == child)
+                .unwrap();
+            let mapping = main.mapping_3d().unwrap();
+            let eye = mapping.camera_world_position().unwrap();
+            let mirrored = Vec3::new(eye.x, -eye.y, eye.z);
+            let pose = Mat4::from_rotation_translation(Quat::from_rotation_z(PI), mirrored);
+            let mapping =
+                ViewMapping3d::from_camera(pose, mapping.view_to_clip_matrix().unwrap()).unwrap();
+            let view = nara_render_frame::ExtractedView {
+                id: reflection_view,
+                camera_entity: reflection,
+                target: reflection_target,
+                viewport: main.viewport,
+                mapping: mapping.into(),
+                order: 0,
+                load: ViewLoadOp::Clear(nara_core::Color::BLACK),
+            };
+            views.extend(ViewDimension::ThreeD, [view]);
+        })
+        .in_set(RenderExtractSet::AdditionalViews)
+        .in_set(SpatialSet::PlanarReflectionViews),
+    )
+    .unwrap();
+    advance(&mut app, 16);
+
+    let world = app.world_mut().unwrap();
+    let views = world.resource::<ExtractedViews>();
+    let view = |entity| {
+        views
+            .as_slice()
+            .iter()
+            .find(|view| view.camera_entity == entity)
+            .unwrap()
+    };
+    let main = view(child);
+    let reflected = view(reflection);
+    let eye = Vec3::new(12.0, 4.0, 5.0);
+    assert_eq!(
+        main.mapping_3d().unwrap().camera_world_position(),
+        Some(eye)
+    );
+    assert_eq!(
+        reflected.mapping_3d().unwrap().camera_world_position(),
+        Some(Vec3::new(12.0, -4.0, 5.0))
+    );
+    let raster = main
+        .world_to_viewport_3d(eye - Vec3::Z * 2.0)
+        .unwrap()
+        .truncate();
+    assert_eq!(raster, Vec2::new(100.0, 60.0));
+    let main_ray = main.viewport_to_ray(raster).unwrap();
+    let reflected_ray = reflected.viewport_to_ray(raster).unwrap();
+    assert_eq!(
+        reflected_ray.origin(),
+        Vec3::new(
+            main_ray.origin().x,
+            -main_ray.origin().y,
+            main_ray.origin().z
+        )
+    );
+    let main_id = main.id;
+    let mut builder = RenderFrameBuilder::new(generation.into(), 1, views);
+    builder.primary_window(Some(window.id));
+    builder.add_window(&window, false);
+    for view in views.as_slice() {
+        if let RenderTarget::Image(image) = view.target {
+            builder.add_image(RenderImagePacket::new(image, view.viewport.extent()).unwrap());
+        }
+    }
+    let frame = builder.build().unwrap();
+    let reflection_packet = frame
+        .packets()
+        .iter()
+        .find(|packet| packet.target().logical_id() == reflection_target)
+        .unwrap();
+    assert_eq!(
+        reflection_packet.views().first().unwrap().mapping_3d(),
+        reflected.mapping_3d()
+    );
+    let packet = frame
+        .packets()
+        .iter()
+        .find(|packet| packet.target().logical_id() == RenderTarget::Window(window.id))
+        .unwrap();
+    publish_presented_world_frame(world, packet, Some(WorldInputMapping2d::identity()));
+    let pointer = world
+        .run_system_once(move |pointer: WorldPointer| {
+            pointer.topmost_ray_3d(window.id, raster * 0.5).unwrap()
+        })
+        .unwrap();
+    assert_eq!(pointer.camera, child);
+    assert_eq!(pointer.view, main_id);
+    assert_eq!(pointer.raster_position, raster);
+    assert_eq!(pointer.ray, main_ray);
+}
+
+#[test]
+fn removing_the_last_brain_retires_its_presentation_after_edits() {
+    let mut app = app();
+    let base = Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)).with_scale(Vec3::splat(2.0));
     let world = app.world_mut().unwrap();
     let camera = world.spawn((camera(), CameraBrain3d::default(), base)).id();
     world.spawn((
         VirtualCamera3d::default(),
-        Transform3d::from_translation(Vec3::splat(100.0)),
+        Transform::from_translation(Vec3::splat(100.0)),
     ));
     advance(&mut app, 16);
     let world = app.world_mut().unwrap();
-    let mut local = world.get_mut::<Transform3d>(camera).unwrap();
+    let mut local = world.get_mut::<Transform>(camera).unwrap();
     local.translation.y = 4.0;
     local.scale.z = 3.0;
     world.entity_mut(camera).remove::<CameraBrain3d>();
     assert_eq!(
-        world.get::<Transform3d>(camera),
-        Some(&Transform3d::from_xyz(1.0, 4.0, 3.0).with_scale(Vec3::new(2.0, 2.0, 3.0)))
+        world.get::<Transform>(camera),
+        Some(&Transform::from_xyz(1.0, 4.0, 3.0).with_scale(Vec3::new(2.0, 2.0, 3.0)))
+    );
+    advance(&mut app, 0);
+    assert_eq!(presentation(&app, camera), None);
+    assert_eq!(
+        mapping(&app, camera).camera_world_position(),
+        Some(Vec3::new(1.0, 4.0, 3.0))
     );
 }
 
@@ -262,10 +434,8 @@ fn socket_shot_is_sampled_in_the_same_frame_and_drives_rebasing() {
     let mut app = app();
     app.add_plugin(PosePostProcessPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    let camera = world
-        .spawn((camera(), CameraBrain3d::default(), FloatingOrigin3d))
-        .id();
-    let joint = world.spawn(Transform3d::IDENTITY).id();
+    let camera = world.spawn((camera(), CameraBrain3d::default())).id();
+    let joint = world.spawn((Transform::IDENTITY, FloatingOrigin3d)).id();
     let socket = world
         .spawn(BoneSocket::new(BoneSocketTarget::Entity(joint.into())))
         .id();
@@ -273,7 +443,7 @@ fn socket_shot_is_sampled_in_the_same_frame_and_drives_rebasing() {
     advance(&mut app, 16);
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(joint)
+        .get_mut::<Transform>(joint)
         .unwrap()
         .translation
         .x = 4100.0;
@@ -284,7 +454,7 @@ fn socket_shot_is_sampled_in_the_same_frame_and_drives_rebasing() {
     assert_eq!(origin.local_to_world_f64(eye), [4100.0, 0.0, 0.0]);
     assert_eq!(
         app.world()
-            .get::<GlobalTransform3d>(socket)
+            .get::<GlobalTransform>(socket)
             .unwrap()
             .translation(),
         eye
@@ -304,13 +474,11 @@ fn priority_respects_channel_enable_inherited_visibility_and_entity_id() {
                     priority: 5,
                     ..Default::default()
                 },
-                Transform3d::from_translation(Vec3::X * x),
+                Transform::from_translation(Vec3::X * x),
             ))
             .id()
     });
-    let hidden = world
-        .spawn((Transform3d::IDENTITY, Visibility::Hidden))
-        .id();
+    let hidden = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();
     world.spawn((
         VirtualCamera3d {
             priority: i32::MAX,
@@ -340,7 +508,7 @@ fn priority_respects_channel_enable_inherited_visibility_and_entity_id() {
     assert_eq!(brain(&app, second).active(), Some(other));
     assert_eq!(
         mapping(&app, primary).camera_world_position().unwrap(),
-        app.world().get::<Transform3d>(winner).unwrap().translation
+        app.world().get::<Transform>(winner).unwrap().translation
     );
     assert_eq!(app.world().resource::<ExtractedViews>().as_slice().len(), 2);
 }
@@ -433,8 +601,8 @@ fn blend_retargets_from_displayed_pose_and_keeps_valid_reverse_z_lenses() {
         Projection3d::default(),
     );
     assert_eq!(
-        app.world().get::<Transform3d>(camera),
-        Some(&Transform3d::IDENTITY)
+        app.world().get::<Transform>(camera),
+        Some(&Transform::IDENTITY)
     );
     assert_eq!(
         app.world().get::<Camera3d>(camera).unwrap().projection,
@@ -443,7 +611,7 @@ fn blend_retargets_from_displayed_pose_and_keeps_valid_reverse_z_lenses() {
 }
 
 #[test]
-fn directed_pose_drives_the_origin_anchor_and_fixed_pose_consumers() {
+fn fixed_consumers_read_the_rebased_presentation_beside_the_canonical_pose() {
     #[derive(Default, Resource)]
     struct FixedCameraPosition(Vec3);
 
@@ -451,12 +619,15 @@ fn directed_pose_drives_the_origin_anchor_and_fixed_pose_consumers() {
     app.init_resource::<FixedCameraPosition>().unwrap();
     app.add_systems(
         CoreStage::FixedUpdate,
-        (|cameras: Query<&GlobalTransform3d, With<CameraBrain3d>>,
+        (|cameras: Query<Entity, With<CameraBrain3d>>,
+          poses: Res<CameraPresentationPoses3d>,
           mut sample: ResMut<FixedCameraPosition>| {
-            sample.0 = cameras.single().unwrap().translation();
+            if let Some(pose) = poses.get(cameras.single().unwrap()) {
+                sample.0 = pose.translation.into();
+            }
         })
         .in_set(FixedUpdateSet::Finalize)
-        .after(SpatialSet::AfterFixed),
+        .after(SpatialSet::PostRebaseRefresh),
     )
     .unwrap();
     let camera = app
@@ -475,19 +646,23 @@ fn directed_pose_drives_the_origin_anchor_and_fixed_pose_consumers() {
     advance(&mut app, 250);
 
     let origin = app.world().resource::<WorldOriginOffset3d>();
+    assert_eq!(origin.generation, 0);
+    let world = app.world_mut().unwrap();
+    world.entity_mut(camera).remove::<FloatingOrigin3d>();
+    let anchor = world
+        .spawn((Transform::from_xyz(2048.0, 0.0, 0.0), FloatingOrigin3d))
+        .id();
+    advance(&mut app, 0);
+    let origin = app.world().resource::<WorldOriginOffset3d>();
     assert_eq!(origin.generation, 1);
-    let eye = app
-        .world()
-        .get::<GlobalTransform3d>(camera)
-        .unwrap()
-        .translation();
+    let eye = Vec3::from(presentation(&app, camera).unwrap().translation);
     assert_eq!(origin.local_to_world_f64(eye), [2056.0, 0.0, 0.0]);
     assert_eq!(mapping(&app, camera).camera_world_position(), Some(eye));
     assert_eq!(brain(&app, camera).blend_progress(), 0.5);
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(end)
+        .get_mut::<Transform>(end)
         .unwrap()
         .translation
         .x += 8.0;
@@ -498,7 +673,7 @@ fn directed_pose_drives_the_origin_anchor_and_fixed_pose_consumers() {
     );
     assert_eq!(brain(&app, camera).blend_progress(), 0.5);
 
-    for shot in [start, end] {
+    for shot in [start, end, anchor] {
         app.world_mut().unwrap().despawn(shot);
     }
     advance(&mut app, 0);
@@ -506,7 +681,7 @@ fn directed_pose_drives_the_origin_anchor_and_fixed_pose_consumers() {
     advance(&mut app, 250);
     let eye = app
         .world()
-        .get::<GlobalTransform3d>(camera)
+        .get::<GlobalTransform>(camera)
         .unwrap()
         .translation();
     assert_eq!(
@@ -549,12 +724,12 @@ fn virtual_camera_rebase_keeps_blend_progress_pose_and_lens_when_retargeted() {
         .default_blend_easing = Easing::SineIn;
     world.entity_mut(camera).insert(SuspendedCamera);
     let anchor = world
-        .spawn((FloatingOrigin3d, Transform3d::from_xyz(2048.0, 0.0, 0.0)))
+        .spawn((FloatingOrigin3d, Transform::from_xyz(2048.0, 0.0, 0.0)))
         .id();
     app.step_fixed(Duration::from_millis(16)).unwrap();
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(anchor)
+        .get_mut::<Transform>(anchor)
         .unwrap()
         .translation
         .x = 2048.0;
@@ -603,6 +778,74 @@ fn virtual_camera_rebase_keeps_blend_progress_pose_and_lens_when_retargeted() {
 }
 
 #[test]
+fn cross_origin_blend_rebases_only_the_movable_endpoint() {
+    use nara_ecs::Disabled;
+    use nara_scene::spatial::OriginExempt;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let camera = world
+        .spawn((
+            camera(),
+            CameraBrain3d::default().with_default_blend(1.0, Easing::Linear),
+        ))
+        .id();
+    let relay = world.spawn((Disabled, OriginExempt)).id();
+    let start = world
+        .spawn((
+            ChildOf(relay),
+            VirtualCamera3d::default(),
+            Transform::from_xyz(5.0, 0.0, 0.0),
+        ))
+        .id();
+    advance(&mut app, 0);
+    let end = spawn_shot(&mut app, 1, 4107.0, 0.0, Projection3d::default());
+    advance(&mut app, 0);
+    advance(&mut app, 250);
+    advance(&mut app, 250);
+    assert_eq!(brain(&app, camera).blend_progress(), 0.5);
+    app.world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform::from_xyz(4096.0, 0.0, 0.0)));
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(start)
+            .unwrap()
+            .translation(),
+        Vec3::X * 5.0
+    );
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(end)
+            .unwrap()
+            .translation(),
+        Vec3::X * 11.0
+    );
+    assert_eq!(
+        Vec3::from(
+            brain(&app, camera)
+                .transition()
+                .unwrap()
+                .from
+                .pose
+                .translation
+        ),
+        Vec3::X * 5.0
+    );
+    assert_eq!(
+        Vec3::from(presentation(&app, camera).unwrap().translation),
+        Vec3::X * 8.0
+    );
+    assert_eq!(brain(&app, camera).blend_progress(), 0.5);
+    app.update_display_boundary(true).unwrap();
+    assert_eq!(
+        mapping(&app, camera).camera_world_position(),
+        Some(Vec3::X * 8.0)
+    );
+}
+
+#[test]
 fn step_eased_timeline_cut_rebases_at_zero_progress_without_extraction() {
     let mut app = app();
     let camera = app
@@ -637,7 +880,7 @@ fn step_eased_timeline_cut_rebases_at_zero_progress_without_extraction() {
     let anchor = app
         .world_mut()
         .unwrap()
-        .spawn((FloatingOrigin3d, Transform3d::from_xyz(4096.0, 0.0, 0.0)))
+        .spawn((FloatingOrigin3d, Transform::from_xyz(4096.0, 0.0, 0.0)))
         .id();
     app.step_fixed(Duration::from_millis(16)).unwrap();
     let at_cut = brain(&app, camera);
@@ -663,7 +906,7 @@ fn step_eased_timeline_cut_rebases_at_zero_progress_without_extraction() {
     );
     let world = app.world_mut().unwrap();
     world.get_mut::<Camera3d>(camera).unwrap().enabled = false;
-    world.get_mut::<Transform3d>(anchor).unwrap().translation.x = -2048.0;
+    world.get_mut::<Transform>(anchor).unwrap().translation.x = -2048.0;
     app.step_fixed(Duration::from_millis(16)).unwrap();
     let inactive = brain(&app, camera);
     assert_eq!(inactive.active(), Some(target));
@@ -729,7 +972,7 @@ fn replacing_or_manually_advancing_a_disabled_brain_invalidates_its_blend_timing
 
     app.world_mut()
         .unwrap()
-        .spawn((FloatingOrigin3d, Transform3d::from_xyz(4096.0, 0.0, 0.0)));
+        .spawn((FloatingOrigin3d, Transform::from_xyz(4096.0, 0.0, 0.0)));
     app.step_fixed(Duration::from_millis(16)).unwrap();
     for camera in [replaced, edited, tiny] {
         let rebased = brain(&app, camera);
@@ -784,7 +1027,7 @@ fn paused_blend_keeps_its_lens_until_exact_elapsed_time_after_rebase() {
         .resource_mut::<RuntimeTimeSettings>()
         .set_time_scale(0.0)
         .unwrap();
-    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(4096.0, 0.0, 0.0)));
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(4096.0, 0.0, 0.0)));
 
     app.step_fixed(Duration::from_millis(16)).unwrap();
     let shot = brain(&app, camera).current_shot().unwrap();
@@ -896,11 +1139,11 @@ fn cuts_without_a_3d_brain_expire_before_the_next_tick() {
                     priority: 1,
                     ..Default::default()
                 },
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
             ))
             .id();
         let cut = world
-            .spawn((VirtualCamera3d::default(), Transform3d::IDENTITY))
+            .spawn((VirtualCamera3d::default(), Transform::IDENTITY))
             .id();
         super::schedule_cut(world, cut, clock);
         advance(&mut app, 0);
@@ -989,7 +1232,7 @@ fn pausing_after_a_cut_does_not_reapply_the_consumed_event() {
 #[test]
 fn seeded_shake_keeps_authored_and_global_pose_exact_for_ten_thousand_frames() {
     let mut app = app();
-    let authored = Transform3d::from_translation(Vec3::new(12.0, -3.0, 20.0))
+    let authored = Transform::from_translation(Vec3::new(12.0, -3.0, 20.0))
         .with_rotation(Quat::from_rotation_y(0.7));
     let world = app.world_mut().unwrap();
     let (first, same, different) = (23, 23, 24);
@@ -1017,12 +1260,9 @@ fn seeded_shake_keeps_authored_and_global_pose_exact_for_ten_thousand_frames() {
         assert_eq!(mapping(&app, first), mapping(&app, same));
         assert_ne!(mapping(&app, first), mapping(&app, different));
         for camera in cameras {
-            assert_eq!(app.world().get::<Transform3d>(camera), Some(&authored));
+            assert_eq!(app.world().get::<Transform>(camera), Some(&authored));
             assert_eq!(
-                app.world()
-                    .get::<GlobalTransform3d>(camera)
-                    .unwrap()
-                    .matrix(),
+                app.world().get::<GlobalTransform>(camera).unwrap().matrix(),
                 base
             );
         }
@@ -1099,6 +1339,19 @@ fn trauma_is_quadratic_and_uses_virtual_time_for_phase_and_decay() {
     let state = app.world().get::<CameraShake3dState>(full).unwrap();
     assert_eq!(state.trauma(), 0.875);
     assert_eq!(state.elapsed(), 0.125);
+    let shaken = mapping(&app, full);
+    let unshaken = Projection3d::default()
+        .view_mapping(Mat4::IDENTITY, VIEWPORT)
+        .unwrap();
+    assert_ne!(shaken, unshaken);
+    app.update_display_boundary(true).unwrap();
+    let shaken = mapping(&app, full);
+    assert_ne!(shaken, unshaken);
+    app.update_display_boundary(true).unwrap();
+    assert_eq!(mapping(&app, full), shaken);
+    let state = app.world().get::<CameraShake3dState>(full).unwrap();
+    assert_eq!(state.trauma(), 0.875);
+    assert_eq!(state.elapsed(), 0.125);
     let world = app.world_mut().unwrap();
     let mut state = world.get_mut::<CameraShake3dState>(full).unwrap();
     state.impulse(f32::NAN);
@@ -1123,7 +1376,7 @@ fn trauma_is_quadratic_and_uses_virtual_time_for_phase_and_decay() {
 #[test]
 fn reset_before_first_extraction_suppresses_initial_trauma_until_reinserted() {
     let mut app = app();
-    let base_pose = Transform3d::from_translation(Vec3::new(0.0, 2.0, 6.0));
+    let base_pose = Transform::from_translation(Vec3::new(0.0, 2.0, 6.0));
     let unshaken = Projection3d::default()
         .view_mapping(base_pose.affine().into(), VIEWPORT)
         .unwrap();
@@ -1171,7 +1424,7 @@ fn reset_before_first_extraction_suppresses_initial_trauma_until_reinserted() {
 fn virtual_camera_with_non_invertible_near_plane_falls_back_cleanly() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let phys_pose = Transform3d::from_translation(Vec3::new(0.0, 1.0, 5.0));
+    let phys_pose = Transform::from_translation(Vec3::new(0.0, 1.0, 5.0));
     let cam = world
         .spawn((camera(), phys_pose, CameraBrain3d::default()))
         .id();
@@ -1185,11 +1438,11 @@ fn virtual_camera_with_non_invertible_near_plane_falls_back_cleanly() {
             }),
             ..Default::default()
         },
-        Transform3d::default(),
+        Transform::default(),
     ));
     advance(&mut app, 16);
     let expected = Projection3d::default()
-        .view_mapping(Transform3d::default().affine().into(), VIEWPORT)
+        .view_mapping(Transform::default().affine().into(), VIEWPORT)
         .unwrap();
     assert_eq!(mapping(&app, cam), expected);
 }

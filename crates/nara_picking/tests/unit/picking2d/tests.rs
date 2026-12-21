@@ -13,12 +13,15 @@ use nara_render_frame::{
     ViewportRect, WorldInputMapping2d, build_render_frame_packet_with_world_canvas,
     runtime_integration::publish_presented_world_frame,
 };
-use nara_scene::spatial::{SpatialPlugin, Transform2d, Visibility};
+use nara_scene::spatial::{SpatialPlugin, Transform, Visibility};
 use nara_window::{Window, WindowResolution};
 
 use nara_render_2d::sprite::Sprite;
 
 use super::*;
+
+#[path = "tests/audit_regressions.rs"]
+mod audit_regressions;
 
 fn mapping_2d(origin: Vec2, viewport: ViewportRect) -> ViewMapping2d {
     // World origin at viewport center, 1 physical pixel == 1 world unit (+Y up).
@@ -28,6 +31,142 @@ fn mapping_2d(origin: Vec2, viewport: ViewportRect) -> ViewMapping2d {
         viewport,
     )
     .unwrap()
+}
+
+fn triangle_mesh(world: &mut World) -> nara_render_2d::mesh2d::Mesh2d {
+    use nara_asset::Assets;
+    use nara_render_2d::mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dVertex};
+
+    let vertices = [Vec2::ZERO, Vec2::X, Vec2::Y].map(|position| Mesh2dVertex {
+        position,
+        uv: position,
+        color: [1.0; 4],
+    });
+    let geometry = Mesh2dAsset::new(vertices.to_vec(), vec![0, 1, 2]).unwrap();
+    Mesh2d::from_geometry(
+        &mut world.get_resource_or_init::<Assets<Mesh2dAsset>>(),
+        geometry,
+    )
+    .unwrap()
+}
+
+#[test]
+fn sprite_and_mesh_picks_use_the_reflected_sheared_xy_basis() {
+    use nara_core::{Affine3A, Vec3};
+
+    let mut world = World::new();
+    let mesh = triangle_mesh(&mut world);
+    let mesh = world.spawn((mesh.with_layer(-1), Pickable2d)).id();
+    let sprite = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(2.0), Color::WHITE),
+            Pickable2d,
+        ))
+        .id();
+    let layers = RenderLayers::DEFAULT;
+    let affine = Affine3A::from_cols(
+        Vec3::new(-2.0, 1.0, 3.0).into(),
+        Vec3::new(4.0, 2.0, 5.0).into(),
+        Vec3::Z.into(),
+        Vec3::new(20.0, -10.0, 100.0).into(),
+    );
+    let tiny_area = Affine3A::from_scale(Vec3::new(1e-23, 1e-23, 1.0));
+    for pose in [affine, tiny_area] {
+        for entity in [sprite, mesh] {
+            world
+                .entity_mut(entity)
+                .insert(GlobalTransform::from_affine(pose));
+        }
+        let project = |point: Vec2| pose.transform_point3(point.extend(0.0)).truncate();
+        let inner = project(Vec2::splat(0.25));
+        assert_eq!(pick_mesh_2d(&world, inner, layers), Some(mesh));
+        assert_eq!(pick_2d(&world, inner, layers), Some(sprite));
+        let outside_triangle = project(Vec2::splat(0.75));
+        assert_eq!(pick_mesh_2d(&world, outside_triangle, layers), None);
+        assert_eq!(pick_2d(&world, outside_triangle, layers), Some(sprite));
+        assert_eq!(pick_2d(&world, project(Vec2::splat(1.25)), layers), None);
+    }
+
+    let edge_on = Affine3A::from_cols(
+        Vec3::X.into(),
+        Vec3::Z.into(),
+        Vec3::Y.into(),
+        Vec3::ZERO.into(),
+    );
+    let mut non_finite = affine;
+    non_finite.matrix3.x_axis.x = f32::INFINITY;
+    for pose in [edge_on, non_finite] {
+        for entity in [sprite, mesh] {
+            world
+                .entity_mut(entity)
+                .insert(GlobalTransform::from_affine(pose));
+        }
+        assert_eq!(
+            pick_mesh_2d(&world, pose.translation.truncate(), layers),
+            None
+        );
+        assert_eq!(pick_2d(&world, pose.translation.truncate(), layers), None);
+    }
+}
+
+#[test]
+fn inherited_sprite_group_keeps_the_child_painter_depth_against_mesh_bias() {
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let mut mesh = triangle_mesh(world).with_z_order(0.25);
+    mesh.layer = 2;
+    let mesh_entity = world
+        .spawn((
+            mesh,
+            Pickable2d,
+            Transform::from_xyz(0.0, 0.0, 100.0),
+            RenderOrder2d {
+                sub_order: 1.5,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let group = world
+        .spawn(RenderOrder2d {
+            sub_order: 1.25,
+            ..Default::default()
+        })
+        .id();
+    let parent = world
+        .spawn((
+            ChildOf(group),
+            Sprite::from_color(Vec2::ONE, Color::WHITE).with_layer(2),
+        ))
+        .id();
+    let mut sprite = Sprite::from_color(Vec2::ONE, Color::WHITE);
+    sprite.inherit_sort = true;
+    let child = world
+        .spawn((
+            ChildOf(parent),
+            sprite,
+            Pickable2d,
+            RenderOrder2d {
+                sub_order: 0.75,
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let point = Vec2::splat(0.25);
+    assert_eq!(
+        pick_2d(app.world(), point, RenderLayers::DEFAULT),
+        Some(child)
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<nara_render_2d::mesh2d::Mesh2d>(mesh_entity)
+        .unwrap()
+        .z_order = 0.75;
+    assert_eq!(
+        pick_2d(app.world(), point, RenderLayers::DEFAULT),
+        Some(mesh_entity)
+    );
 }
 
 fn consume_blocked_edge(mut input: ResMut<InputFrame>) {
@@ -91,7 +230,7 @@ fn stationary_2d_pointer_enters_when_a_new_camera_mapping_covers_it() {
     let sprite = world
         .spawn((
             Sprite::from_color(Vec2::splat(10.0), Color::WHITE),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Pickable2d,
         ))
         .id();
@@ -167,6 +306,114 @@ fn send(
 }
 
 #[test]
+fn dpi_scaled_pointer_capture_survives_rebase_in_each_origin_domain() {
+    use nara_ecs::Disabled;
+    use nara_render_2d::{Camera2d, Camera2dPlugin};
+    use nara_render_frame::RenderPlugin;
+    use nara_scene::{FloatingOrigin3d, spatial::OriginExempt};
+    use nara_window::PrimaryWindowId;
+
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    let generation = runtime.generation();
+    runtime.finish().unwrap();
+    let window = Window {
+        resolution: WindowResolution::new(100, 100).with_scale_factor(2.0),
+        focused: true,
+        ..Default::default()
+    };
+    let base = 4096.0;
+    for exempt in [false, true] {
+        let mut app = App::new();
+        app.add_plugins((
+            SpatialPlugin,
+            InputPlugin,
+            RenderPlugin::default(),
+            Camera2dPlugin,
+            RayPick2dPlugin,
+        ))
+        .unwrap();
+        app.insert_resource(PrimaryWindowId(window.id)).unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn(window.clone());
+        world.spawn((
+            Camera2d {
+                viewport_height: 100.0,
+                ..Default::default()
+            },
+            Transform::from_xy(base, 0.0),
+        ));
+        let relay = world.spawn(Disabled).id();
+        if exempt {
+            world.entity_mut(relay).insert(OriginExempt);
+        }
+        let sprite = world
+            .spawn((
+                ChildOf(relay),
+                Sprite::from_color(Vec2::splat(8.0), Color::WHITE),
+                Transform::from_xy(base, 0.0),
+                Pickable2d,
+            ))
+            .id();
+        let frame_packet = |app: &App, index| {
+            build_render_frame_packet_with_world_canvas(
+                generation,
+                index,
+                Some(window.id),
+                [&window],
+                app.world().resource::<ExtractedViews>(),
+                None,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        app.update_display_boundary(false).unwrap();
+        let packet = frame_packet(&app, 1);
+        publish_presented_world_frame(
+            app.world_mut().unwrap(),
+            &packet,
+            Some(WorldInputMapping2d::identity()),
+        );
+        let center = Vec2::splat(25.0);
+        let events = send(&mut app, true, [press(center)]);
+        assert_eq!(
+            events.last().unwrap().pick().hit.world_position,
+            Vec2::X * base
+        );
+        app.world_mut()
+            .unwrap()
+            .spawn((FloatingOrigin3d, Transform::from_xy(base, 0.0)));
+        assert!(send(&mut app, true, []).is_empty());
+        let events = send(&mut app, true, [release(center)]);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                PointerPickEvent2d::Up { .. },
+                PointerPickEvent2d::Click { .. }
+            ]
+        ));
+        for event in events {
+            let hit = event.pick().hit;
+            assert_eq!(hit.entity, sprite);
+            assert_eq!(hit.screen_position, Vec2::splat(50.0));
+            assert_eq!(
+                hit.world_position,
+                Vec2::X * if exempt { base } else { 0.0 }
+            );
+        }
+        app.update_display_boundary(true).unwrap();
+        let rebased_packet = frame_packet(&app, 2);
+        assert_eq!(
+            rebased_packet.world_origin_offset(),
+            [f64::from(base), 0.0, 0.0]
+        );
+        assert_eq!(
+            rebased_packet.views()[0].viewport_to_world(Vec2::splat(50.0)),
+            Some(Vec2::ZERO)
+        );
+    }
+}
+
+#[test]
 fn ray_pick_2d_replays_focus_from_the_start_of_the_frame() {
     use nara_window::{PrimaryWindow, WindowEvent, WindowPlugin, push_window_driver_event};
 
@@ -195,7 +442,7 @@ fn ray_pick_2d_replays_focus_from_the_start_of_the_frame() {
         let sprite = world
             .spawn((
                 Sprite::from_color(Vec2::splat(80.0), Color::WHITE),
-                Transform2d::IDENTITY,
+                Transform::IDENTITY,
                 Pickable2d,
             ))
             .id();
@@ -322,21 +569,21 @@ fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() 
     let bottom = world
         .spawn((
             Sprite::from_color(Vec2::splat(200.0), Color::WHITE).with_layer(0),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Pickable2d,
         ))
         .id();
     let top = world
         .spawn((
             Sprite::from_color(Vec2::splat(80.0), Color::WHITE).with_layer(2),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Pickable2d,
         ))
         .id();
     // Hidden sprite above `top` must be ignored.
     world.spawn((
         Sprite::from_color(Vec2::splat(200.0), Color::WHITE).with_layer(9),
-        Transform2d::IDENTITY,
+        Transform::IDENTITY,
         Visibility::Hidden,
         Pickable2d,
     ));
@@ -344,7 +591,7 @@ fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() 
     let overlay_sprite = world
         .spawn((
             Sprite::from_color(Vec2::splat(100.0), Color::WHITE),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             RenderLayers::layer(1),
             Pickable2d,
         ))
@@ -518,21 +765,21 @@ fn unified_2d_picking_orders_sprites_and_tilemaps_and_skips_empty_cells() {
     let lower_tiles = world
         .spawn((
             PickTileLayer2d::new(Vec2::splat(16.0), 2, 2, 0, vec![1, 1, 1, 1]),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Pickable2d,
         ))
         .id();
     let upper_tiles = world
         .spawn((
             PickTileLayer2d::new(Vec2::splat(16.0), 2, 2, 2, vec![1, 0, 1, 1]),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Pickable2d,
         ))
         .id();
     let sprite = world
         .spawn((
             Sprite::from_color(Vec2::splat(32.0), Color::WHITE).with_layer(1),
-            Transform2d::from_xy(16.0, 16.0),
+            Transform::from_xy(16.0, 16.0),
             Pickable2d,
         ))
         .id();
@@ -624,14 +871,14 @@ fn unified_2d_picking_respects_alpha_holes_clip_masks_locks_and_camera_zoom() {
     let back = world
         .spawn((
             Sprite::from_color(Vec2::splat(40.0), Color::WHITE).with_layer(0),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Pickable2d,
         ))
         .id();
     let front_donut = world
         .spawn((
             Sprite::from_image(TextureRef::inline(donut), Vec2::splat(40.0)).with_layer(1),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Pickable2d,
         ))
         .id();
@@ -642,13 +889,13 @@ fn unified_2d_picking_respects_alpha_holes_clip_masks_locks_and_camera_zoom() {
                 corner_radius: 0.0,
                 inverted: false,
             },
-            Transform2d::from_xy(-10.0, 0.0),
+            Transform::from_xy(-10.0, 0.0),
         ))
         .id();
     let clipped_top = world
         .spawn((
             Sprite::from_color(Vec2::splat(40.0), Color::WHITE).with_layer(2),
-            Transform2d::from_xy(10.0, 0.0),
+            Transform::from_xy(10.0, 0.0),
             ChildOf(clip_parent),
             Pickable2d,
         ))
@@ -656,7 +903,7 @@ fn unified_2d_picking_respects_alpha_holes_clip_masks_locks_and_camera_zoom() {
     let locked_overlay = world
         .spawn((
             Sprite::from_color(Vec2::splat(40.0), Color::WHITE).with_layer(3),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Pickable2d,
             PickLocked2d,
         ))
@@ -664,13 +911,13 @@ fn unified_2d_picking_respects_alpha_holes_clip_masks_locks_and_camera_zoom() {
     let group_parent = world
         .spawn((
             CanvasGroup2d::default().with_clip_rect(Vec2::new(8.0, 8.0)),
-            Transform2d::from_xy(15.0, 15.0),
+            Transform::from_xy(15.0, 15.0),
         ))
         .id();
     let group_child = world
         .spawn((
             Sprite::from_color(Vec2::splat(20.0), Color::WHITE).with_layer(4),
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             ChildOf(group_parent),
             Pickable2d,
         ))
@@ -920,7 +1167,7 @@ fn nine_slice_alpha_picks_keep_two_pixel_borders_on_a_stretched_quad() {
     let mut app = App::new();
     app.add_plugins(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    let origin = Transform2d::from_xy(50., 0.);
+    let origin = Transform::from_xy(50., 0.);
     let back = world
         .spawn((
             Sprite::from_color(Vec2::splat(100.), Color::WHITE),
