@@ -280,7 +280,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
     use nara_core::Vec2;
     use nara_nav::{Nav2dPlugin, NavMesh2dAsset, NavMesh2dQuery, NavQueryFilter};
     use nara_render_data::mesh2d::{Mesh2dAsset, Mesh2dLoader, Mesh2dSource};
-    use nara_scene::{authoring::SceneEntity, spatial::Transform2d};
+    use nara_scene::{authoring::SceneEntity, spatial::Transform};
 
     const SCENE_ID: &str = "0193a100-7777-7000-8000-000000000001";
     const MESH2D_ID: &str = "0193a100-7777-7000-8000-000000000002";
@@ -339,7 +339,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
 
     let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
     let mut ribbon = SceneEntity::new(ENTITY_ID.parse().unwrap(), "Ribbon");
-    ribbon.set(&Transform2d::default()).unwrap();
+    ribbon.set(&Transform::default()).unwrap();
     ribbon
         .set(&Mesh2dSource {
             mesh: AssetProductRef::primary(MESH2D_ID.parse().unwrap()),
@@ -549,7 +549,7 @@ fn tilemap_terrain_intent_cooks_validates_and_matches_editor_preview_bit_for_bit
         authoring::SceneEntity,
         components::{TilemapSource, TilemapTerrainIntent},
         cooked::CookedRegistry,
-        spatial::Transform2d,
+        spatial::Transform,
     };
 
     const SCENE_ID: &str = "0193a100-7778-7000-8000-000000000001";
@@ -637,7 +637,7 @@ fn tilemap_terrain_intent_cooks_validates_and_matches_editor_preview_bit_for_bit
     let write_scene = |map: &TilemapSource, intent: &TilemapTerrainIntent| {
         let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
         let mut entity = SceneEntity::new(ENTITY_ID.parse().unwrap(), "Ground");
-        entity.set(&Transform2d::default()).unwrap();
+        entity.set(&Transform::default()).unwrap();
         entity.set(map).unwrap();
         entity.set(intent).unwrap();
         scene.entities.push(entity);

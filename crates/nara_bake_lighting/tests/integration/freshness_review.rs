@@ -36,7 +36,7 @@ fn add_respawn(root: &Path) -> EntityUuid {
     let spawn = entity(223);
     edit_scene(&root.join(SOURCE), |scene| {
         let mut object = SceneEntity::new(spawn, "RespawnPoint");
-        object.set(&Transform3d::from_xyz(3., 1., 0.)).unwrap();
+        object.set(&Transform::from_xyz(3., 1., 0.)).unwrap();
         scene.entities.push(object);
     });
     spawn
@@ -372,7 +372,7 @@ fn recursive_prefab_edits_and_deletions_invalidate_the_bake() {
     select(root, baked, "");
     edit_scene(&root.join(inner_path), |scene| {
         scene.entities[0]
-            .set(&Transform3d::from_xyz(1., 2., 3.))
+            .set(&Transform::from_xyz(1., 2., 3.))
             .unwrap();
     });
     assert_stale(root, baked, inner_path);

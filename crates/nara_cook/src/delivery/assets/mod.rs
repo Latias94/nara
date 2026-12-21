@@ -71,6 +71,10 @@ pub(super) struct DeliveryRoots {
 }
 
 impl Cooker {
+    pub(super) fn catalog_fingerprint(&self) -> nara_reflect::CatalogFingerprint {
+        self.catalog_fingerprint
+    }
+
     pub(super) fn open(
         session: &crate::project::AuthoringSession,
         export: Option<&super::ExportPlan>,

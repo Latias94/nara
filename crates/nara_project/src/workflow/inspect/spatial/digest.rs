@@ -2,13 +2,13 @@ use std::{collections::BTreeMap, path::Path};
 
 use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, DocumentId, EntityUuid, Vec2};
 use nara_reflect::{ComponentTypeId, Schema};
-use nara_render_data::MultiMesh3d;
+use nara_render_data::{Mesh2dSource, MultiMesh2d, MultiMesh3d};
 use nara_scene::{
     authoring::{SceneEntity, SpatialSnapshotEntity, SpatialUnresolvedPrefab},
     components::{
         Camera2dSource, Camera3dSource, Mesh3d, ModelScene3dSource, SpriteSource, TilemapSource,
     },
-    spatial::{Transform2d, Transform3d},
+    spatial::RenderOrder2d,
 };
 use serde::Serialize;
 
@@ -16,8 +16,8 @@ use super::{
     super::{INSPECT_SCHEMA_VERSION, diagnostics_ok},
     Diagnostic, DiagnosticSeverity, InspectError, SpatialScene,
     collision::{
-        MeshSources, World3d, frames_2d, frames_3d, gather_2d, gather_3d, has_2d_geometry,
-        has_3d_geometry, model_frames,
+        MeshSources, SpatialFrame, gather_2d, gather_3d, has_2d_geometry, has_3d_geometry,
+        model_frames, world_frames,
     },
 };
 
@@ -82,11 +82,10 @@ pub(in crate::workflow) fn digest_interruptible(
     let mut scene = SpatialScene::required(&context, scene, stop)?;
     let mut diagnostics = std::mem::take(&mut scene.diagnostics);
     diagnostics.extend(scene.asset_dependency_diagnostics());
-    let frames_2d = frames_2d(&scene);
-    let frames_3d = frames_3d(&scene);
+    let frames = world_frames(&scene);
     let mut meshes = MeshSources::new(scene.index);
-    let mut planar = gather_2d(&scene, &mut diagnostics);
-    let mut solid = gather_3d(&scene, &mut meshes, &mut diagnostics);
+    let mut planar = gather_2d(&scene, &frames, &mut diagnostics);
+    let mut solid = gather_3d(&scene, &frames, &mut meshes, &mut diagnostics);
     let mut bounds_2d = BTreeMap::new();
     let mut bounds_3d = BTreeMap::new();
     let mut has_3d = false;
@@ -95,10 +94,8 @@ pub(in crate::workflow) fn digest_interruptible(
         let projected = scene.snapshot.entity(row.id);
         let mut planar_bounds = None;
         let mut solid_bounds = None;
-        if let Some(frame) = frames_2d.get(&row.id).copied().flatten() {
-            planar_bounds = planar_render_bounds(&scene, row, frame, &mut diagnostics);
-        }
-        if let Some(frame) = frames_3d.get(&row.id).copied().flatten() {
+        if let Some(frame) = frames.get(&row.id).copied().flatten() {
+            planar_bounds = planar_render_bounds(&scene, row, frame.planar(), &mut diagnostics);
             solid_bounds = solid_render_bounds(&scene, row, frame, &mut meshes, &mut diagnostics);
         }
         for collider in planar
@@ -134,9 +131,11 @@ pub(in crate::workflow) fn digest_interruptible(
                 row.component_types.iter().any(|id| {
                     matches!(
                         id.as_str(),
-                        Transform2d::COMPONENT_ID
+                        RenderOrder2d::COMPONENT_ID
                             | Camera2dSource::COMPONENT_ID
                             | SpriteSource::COMPONENT_ID
+                            | Mesh2dSource::COMPONENT_ID
+                            | MultiMesh2d::COMPONENT_ID
                     )
                 })
             });
@@ -145,8 +144,7 @@ pub(in crate::workflow) fn digest_interruptible(
                 row.component_types.iter().any(|id| {
                     matches!(
                         id.as_str(),
-                        Transform3d::COMPONENT_ID
-                            | Camera3dSource::COMPONENT_ID
+                        Camera3dSource::COMPONENT_ID
                             | Mesh3d::COMPONENT_ID
                             | MultiMesh3d::COMPONENT_ID
                     )
@@ -276,7 +274,7 @@ fn include_planar<T: Schema>(
 fn solid_render_bounds(
     scene: &SpatialScene,
     row: &SceneEntity,
-    frame: World3d,
+    frame: SpatialFrame,
     meshes: &mut MeshSources<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<SpatialBoundsHint<[f32; 3]>> {

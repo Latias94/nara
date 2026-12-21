@@ -17,7 +17,7 @@ Scene(
             id: "{camera}",
             name: "Main camera",
             components: {{
-                "nara.Transform2d": (),
+                "nara.Transform": (),
                 "nara.Camera2dSource": (clear_color: (0.04, 0.06, 0.1, 1.0)),
             }},
         ),

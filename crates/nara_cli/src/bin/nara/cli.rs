@@ -126,6 +126,7 @@ Delivery:
     --default-light, --require-gi, --color-conversion, --backend, --compare, --channel-tolerance,
     --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio.
   nara inspect export-profile [project] [--preset <name>] [--target <host|web>] [--json]
+  nara migrate-spatial [project] --out <new directory> [--depth-target <entity UUID>]... [--json]
   nara export [project] [--preset <name>] [--target <host|web>] --out <new directory> --trusted [--force] [--unlocked] [--json]
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
@@ -496,6 +497,36 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                 }
             }
             return Ok(exit_code(failure));
+        }
+        #[cfg(feature = "delivery")]
+        Command::MigrateSpatial {
+            project,
+            output,
+            depth_targets,
+            json,
+        } => {
+            let files = nara_cook::spatial_migration::stage_spatial_migration(
+                &project,
+                &output,
+                &depth_targets,
+            )?;
+            if json {
+                write_json(&serde_json::json!({
+                    "schema_version": DIAGNOSTICS_SCHEMA_VERSION,
+                    "ok": true,
+                    "diagnostics": [],
+                    "files": files,
+                }))?;
+            } else if files.is_empty() {
+                writeln!(io::stdout().lock(), "Spatial sources are up to date.")?;
+            } else {
+                writeln!(
+                    io::stdout().lock(),
+                    "Staged {} spatial source files in {}.",
+                    files.len(),
+                    output.display()
+                )?;
+            }
         }
         #[cfg(feature = "delivery")]
         Command::Cook {

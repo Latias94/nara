@@ -7,9 +7,9 @@ use nara_project::workflow::inspect::{SpatialNavRaycast, SpatialReachability};
 use nara_project::workflow::{
     SCHEMA_CACHE_PATH, builtin_subsystem_schemas,
     inspect::{
-        SpatialQueryResult, SpatialQuerySpec, SpatialUnknownReason, inspect_schema_example,
-        inspect_spatial_digest, inspect_spatial_query, load_spatial_query_spec,
-        verify_static_spatial,
+        SpatialCoordinateSystem, SpatialQueryResult, SpatialQuerySpec, SpatialUnknownReason,
+        inspect_schema_example, inspect_spatial_digest, inspect_spatial_query,
+        load_spatial_query_spec, verify_static_spatial,
     },
 };
 use nara_reflect::{
@@ -22,8 +22,10 @@ use nara_scene::{
         AuthoringSpatialSnapshot, PrefabInstance, SceneAssetRecord, SceneDocument, SceneEntity,
         builtin_component_schemas, prefab::expand_prefabs_for_editor,
     },
-    components::{Collider3dSource, ColliderSource, RigidBody3d, TilemapSource},
-    spatial::{Transform2d, Transform3d},
+    components::{
+        Camera3dSource, Collider3dSource, ColliderSource, RigidBody3d, SpriteSource, TilemapSource,
+    },
+    spatial::{OriginExempt, RenderOrder2d, Transform},
 };
 use serde_json::json;
 
@@ -77,6 +79,42 @@ fn query(root: &Path, spec: serde_json::Value) -> SpatialQueryResult {
 }
 
 #[test]
+fn mesh_only_planar_scenes_use_xy_coordinates() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    project(root);
+    asset(
+        root,
+        "triangle.mesh2d.ron",
+        AUX,
+        "nara.mesh2d",
+        r#"Mesh2d(version: 1,
+        vertices: [
+            (position: (0.0, 0.0), uv: (0.0, 0.0), color: (1.0, 1.0, 1.0, 1.0)),
+            (position: (1.0, 0.0), uv: (1.0, 0.0), color: (1.0, 1.0, 1.0, 1.0)),
+            (position: (0.0, 1.0), uv: (0.0, 1.0), color: (1.0, 1.0, 1.0, 1.0)),
+        ], indices: [0, 1, 2])"#,
+    );
+    let mesh = format!(r#""nara.Mesh2dSource": (mesh: "{AUX}")"#);
+    let id = entity(10, "Planar mesh").id;
+    for draw in [&mesh, r#""nara.MultiMesh2d": ()"#] {
+        let scene = format!(
+            r#"Scene(version: 1, id: "{DOCUMENT}", entities: [
+            (id: "{id}", name: "Planar mesh", components: {{"nara.Transform": (), {draw}}}),
+        ])"#
+        );
+        asset(root, SCENE_FILE, SCENE, "nara.scene", &scene);
+        let digest = inspect_spatial_digest(root, Some(SCENE_FILE)).unwrap();
+        assert!(digest.ok, "{:?}", digest.diagnostics);
+        assert_eq!(
+            digest.coord_system,
+            SpatialCoordinateSystem::RightHandedXy,
+            "{draw}"
+        );
+    }
+}
+
+#[test]
 fn digest_and_query_share_document_revisions_and_prefab_reads() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -84,14 +122,14 @@ fn digest_and_query_share_document_revisions_and_prefab_reads() {
     let schemas = schemas();
     let mut parent = entity(10, "Parent");
     parent
-        .set(&Transform3d::from_translation(Vec3::X * 5.0))
+        .set(&Transform::from_translation(Vec3::X * 5.0))
         .unwrap();
     let mut mount = entity(11, "Mount");
     mount.parent = Some(parent.id);
     mount.prefab = Some(PrefabInstance::new(PREFAB.parse().unwrap()));
     let mut distant = entity(12, "Distant collider");
     distant
-        .set(&Transform3d::from_translation(Vec3::X * 50.0))
+        .set(&Transform::from_translation(Vec3::X * 50.0))
         .unwrap();
     distant.set(&Collider3dSource::default()).unwrap();
     let mut source = SceneDocument::new(DOCUMENT.parse().unwrap());
@@ -107,12 +145,12 @@ fn digest_and_query_share_document_revisions_and_prefab_reads() {
     asset(root, SCENE_FILE, SCENE, "nara.scene", &source_text);
     let mut prefab_root = entity(20, "Prefab root");
     prefab_root
-        .set(&Transform3d::from_translation(Vec3::X))
+        .set(&Transform::from_translation(Vec3::X))
         .unwrap();
     let mut local_child = entity(21, "Prefab collider");
     local_child.parent = Some(prefab_root.id);
     local_child
-        .set(&Transform3d::from_translation(Vec3::X * 2.0))
+        .set(&Transform::from_translation(Vec3::X * 2.0))
         .unwrap();
     local_child.set(&Collider3dSource::default()).unwrap();
     let mut prefab = SceneDocument::new(PREFAB.parse().unwrap());
@@ -153,6 +191,7 @@ fn digest_and_query_share_document_revisions_and_prefab_reads() {
         assert_eq!(&row.spatial, expected);
     }
     let digest = serde_json::to_value(&report).unwrap();
+    assert_eq!(digest["snapshot_version"], 2);
     assert_eq!(digest["coord_system"], "right_handed_y_up");
     assert_eq!(digest["unit_scale_meters"], 1.0);
     let collider = report
@@ -166,7 +205,7 @@ fn digest_and_query_share_document_revisions_and_prefab_reads() {
     );
     assert_eq!(collider.spatial.prefab_asset.unwrap().to_string(), PREFAB);
     assert_eq!(
-        collider.spatial.world_transform_3d.unwrap().translation,
+        Vec3::from(collider.spatial.world_affine.unwrap().translation),
         Vec3::X * 8.0
     );
     assert_eq!(
@@ -234,8 +273,7 @@ fn planar_inspection_uses_hydrated_local_collider_dimensions() {
     let mut scene = SceneDocument::new(DOCUMENT.parse().unwrap());
     for (id, x, radius) in [(1, 0.0, None), (2, 10.0, Some(1.0))] {
         let mut row = entity(id, "Scaled shape");
-        let mut transform = Transform2d::from_xy(x, 0.0);
-        transform.scale = Vec2::new(2.0, 3.0);
+        let transform = Transform::from_xy(x, 0.0).with_scale(Vec3::new(2.0, 3.0, 1.0));
         row.set(&transform).unwrap();
         row.set(&ColliderSource {
             half_extents: Vec2::ONE,
@@ -251,6 +289,8 @@ fn planar_inspection_uses_hydrated_local_collider_dimensions() {
         "nara.scene",
         &scene.to_ron_with(schemas().components()).unwrap(),
     );
+    let digest = serde_json::to_value(inspect_spatial_digest(root, None).unwrap()).unwrap();
+    assert_eq!(digest["coord_system"], "right_handed_xy");
     for (x, distance) in [(0.0, 3.0), (10.0, 2.0)] {
         let result = query(
             root,
@@ -261,6 +301,94 @@ fn planar_inspection_uses_hydrated_local_collider_dimensions() {
         };
         assert!((hit.distance - distance).abs() < 1e-5, "{hit:?}");
     }
+}
+
+#[test]
+fn planar_inspection_projects_the_composed_spatial_frame_through_a_relay() {
+    use std::f32::consts::FRAC_PI_2;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let mut parent = entity(40, "Spatial parent");
+    parent
+        .set(
+            &Transform::from_rotation_y(FRAC_PI_2)
+                .with_scale(Vec3::new(2.0, 3.0, 4.0))
+                .with_translation(Vec3::X * 10.0),
+        )
+        .unwrap();
+    parent.set(&Camera3dSource::default()).unwrap();
+    parent.set(&OriginExempt).unwrap();
+    parent
+        .set(&RenderOrder2d {
+            sub_order: 1.25,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut relay = entity(41, "Relay");
+    relay.parent = Some(parent.id);
+    let mut sprite = entity(42, "Sprite and collider");
+    sprite.parent = Some(relay.id);
+    sprite
+        .set(
+            &Transform::from_xyz(0.0, 0.0, 2.0)
+                .with_rotation(nara_core::Quat::from_rotation_y(-FRAC_PI_2))
+                .with_scale(Vec3::new(-1.0, 1.0, 1.0)),
+        )
+        .unwrap();
+    sprite
+        .set(&SpriteSource {
+            size: Vec2::splat(2.0),
+            ..Default::default()
+        })
+        .unwrap();
+    sprite
+        .set(&ColliderSource {
+            radius: Some(0.5),
+            ..Default::default()
+        })
+        .unwrap();
+    sprite
+        .set(&RenderOrder2d {
+            sub_order: 0.75,
+            ..Default::default()
+        })
+        .unwrap();
+    let id = sprite.id;
+    let mut scene = SceneDocument::new(DOCUMENT.parse().unwrap());
+    scene.entities = vec![sprite, relay, parent];
+    asset(
+        root,
+        SCENE_FILE,
+        SCENE,
+        "nara.scene",
+        &scene.to_ron_with(schemas().components()).unwrap(),
+    );
+
+    let report = inspect_spatial_digest(root, None).unwrap();
+    assert!(report.ok, "{:?}", report.diagnostics);
+    let row = report
+        .entities
+        .iter()
+        .find(|row| row.spatial.entity == id)
+        .unwrap();
+    assert_eq!(row.spatial.world_render_order_2d.unwrap().sub_order, 2.0);
+    assert!(row.spatial.world_affine.unwrap().matrix3.x_axis.x < 0.0);
+    let bounds = row.bounds_hint_2d.as_ref().unwrap();
+    assert!(Vec2::from_array(bounds.min).abs_diff_eq(Vec2::new(14.0, -3.0), 1e-5));
+    assert!(Vec2::from_array(bounds.max).abs_diff_eq(Vec2::new(22.0, 3.0), 1e-5));
+    let result = query(
+        root,
+        json!({
+            "kind": "raycast_2d", "origin": [15.0, 0.0], "direction": [1.0, 0.0], "max_distance": 5.0,
+        }),
+    );
+    let SpatialQueryResult::Raycast2d { hit: Some(hit) } = result else {
+        panic!("expected a collider hit in the projected world frame");
+    };
+    assert_eq!(hit.entity, id);
+    assert!((hit.distance - 2.5).abs() < 1e-5);
 }
 
 #[test]
@@ -291,7 +419,7 @@ fn placement_distinguishes_real_contacts_from_unavailable_geometry() {
     })
     .unwrap();
     let mut second_floor = entity(31, "Solid floor");
-    second_floor.set(&Transform2d::from_xy(0.5, -0.25)).unwrap();
+    second_floor.set(&Transform::from_xy(0.5, -0.25)).unwrap();
     second_floor
         .set(&ColliderSource {
             half_extents: Vec2::new(0.5, 0.25),
@@ -299,7 +427,7 @@ fn placement_distinguishes_real_contacts_from_unavailable_geometry() {
         })
         .unwrap();
     let mut sensor = entity(32, "Sensor floor");
-    sensor.set(&Transform2d::from_xy(1.5, 1.5)).unwrap();
+    sensor.set(&Transform::from_xy(1.5, 1.5)).unwrap();
     sensor
         .set(&ColliderSource {
             half_extents: Vec2::new(0.25, 0.25),
@@ -312,11 +440,11 @@ fn placement_distinguishes_real_contacts_from_unavailable_geometry() {
         ..Default::default()
     };
     let mut intersecting = entity(33, "Intersecting body");
-    intersecting.set(&Transform2d::from_xy(0.5, 0.24)).unwrap();
+    intersecting.set(&Transform::from_xy(0.5, 0.24)).unwrap();
     intersecting.set(&RigidBody2d::Dynamic).unwrap();
     intersecting.set(&circle).unwrap();
     let mut floating = entity(34, "Floating body");
-    floating.set(&Transform2d::from_xy(1.5, 2.0)).unwrap();
+    floating.set(&Transform::from_xy(1.5, 2.0)).unwrap();
     floating.set(&RigidBody2d::Dynamic).unwrap();
     floating.set(&circle).unwrap();
     let mut source = SceneDocument::new(DOCUMENT.parse().unwrap());
@@ -407,8 +535,7 @@ fn solid_queries_report_surface_clearance_and_penetration_in_meters() {
         .unwrap();
     let body = |id, translation| {
         let mut row = entity(id, "Sphere");
-        row.set(&Transform3d::from_translation(translation))
-            .unwrap();
+        row.set(&Transform::from_translation(translation)).unwrap();
         row.set(&Collider3dSource {
             shape: "sphere".into(),
             ..Default::default()
@@ -678,12 +805,10 @@ fn digest_unions_world_bounds_of_visible_multimesh_instances() {
     asset(root, "floor.obj", AUX, "nara.baozi", FLOOR_OBJ);
 
     let mut parent = entity(60, "Parent");
-    parent
-        .set(&Transform3d::from_xyz(10.0, 20.0, 30.0))
-        .unwrap();
+    parent.set(&Transform::from_xyz(10.0, 20.0, 30.0)).unwrap();
     let mut host = entity(61, "Mesh instances");
     host.parent = Some(parent.id);
-    host.set(&Transform3d::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::new(2.0, 3.0, 4.0)))
+    host.set(&Transform::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::new(2.0, 3.0, 4.0)))
         .unwrap();
     let host_id = host.id;
 
@@ -842,7 +967,7 @@ fn model_scene_wall_participates_in_spatial_nav_bake_and_tracks_model_edits() {
     asset(root, "wall.obj", AUX, "nara.baozi", WALL_OBJ);
 
     let mut deck = entity(70, "Deck");
-    deck.set(&Transform3d::from_xyz(0.0, -0.2, 0.0)).unwrap();
+    deck.set(&Transform::from_xyz(0.0, -0.2, 0.0)).unwrap();
     deck.set(&Collider3dSource {
         shape: "cuboid".into(),
         half_extents: Vec3::new(6.0, 0.2, 5.0),
@@ -850,7 +975,7 @@ fn model_scene_wall_participates_in_spatial_nav_bake_and_tracks_model_edits() {
     })
     .unwrap();
     let mut barrier = entity(71, "Barrier");
-    barrier.set(&Transform3d::IDENTITY).unwrap();
+    barrier.set(&Transform::IDENTITY).unwrap();
     barrier
         .set(&ModelScene3dSource {
             model: AssetProductRef::primary(model_id),

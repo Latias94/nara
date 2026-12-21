@@ -174,11 +174,11 @@ fn cooked_multi_material_cube_loads_as_solid_compounds_through_both_sources() {
         format!(
             r#"Scene(version: 1, id: "{SCENE}", entities: [
                 (id: "{DIRECT_ENTITY}", name: "Hull product", components: {{
-                    "nara.Transform3d": (scale: (2.0, 1.0, 1.0)),
+                    "nara.Transform": (scale: (2.0, 1.0, 1.0)),
                     "nara.Collider3dSource": (shape: "convex_hull_set", mesh: "product:{collision}"),
                 }}),
                 (id: "{MODEL_ENTITY}", name: "Model collider", components: {{
-                    "nara.Transform3d": (translation: (10.0, 0.0, 0.0), scale: (2.0, 1.0, 1.0)),
+                    "nara.Transform": (translation: (10.0, 0.0, 0.0), scale: (2.0, 1.0, 1.0)),
                     "nara.ModelScene3dSource": (model: "{MODEL}", collider: "convex_hull_set"),
                 }}),
             ])"#

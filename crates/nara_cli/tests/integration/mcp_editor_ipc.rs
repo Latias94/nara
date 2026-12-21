@@ -13,7 +13,7 @@ use nara_dev_protocol::editor_ipc::{
     EditorControlEnvelope, EditorControlReply, EditorControlRequest, EditorControlResponse,
     EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcHandshake, EditorIpcHandshakeAck,
     EditorIpcTransport, MAX_EDITOR_IPC_FRAME_BYTES, PlayEpochFence, PlaySamplePhaseWire,
-    ProposalStateWire, SubmitProposalWire,
+    ProposalOpWire, ProposalStateWire, SubmitProposalWire,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -243,16 +243,24 @@ fn loopback_submit_status_and_fenced_snapshot_use_shared_wire_types() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     let (listener, endpoint) = host(root);
+    assert_eq!(endpoint.protocol_version, 2);
+    let target = "00000000-0000-4000-8000-000000000002";
     let peer = thread::spawn(move || {
         let mut stream = accept(&listener);
         authenticate(&mut stream, &endpoint, SERVER_HALF);
         let envelope: EditorControlEnvelope = read_frame(&mut stream);
-        assert_eq!(
-            envelope.request,
-            EditorControlRequest::SubmitProposal {
-                proposal: proposal("fixture")
-            }
-        );
+        let EditorControlRequest::SubmitProposal { proposal: received } = envelope.request else {
+            panic!("expected a transform proposal");
+        };
+        received.validate_bounds().unwrap();
+        let mut expected = proposal("fixture");
+        expected.ops.push(ProposalOpWire::SetTransform {
+            entity: target.parse().unwrap(),
+            translation: nara_core::Vec3::new(2.0, -3.0, 4.0),
+            rotation: nara_core::Quat::from_xyzw(0.0, 0.0, 1.0, 0.0),
+            scale: nara_core::Vec3::new(1.0, 2.0, 0.5),
+        });
+        assert_eq!(received, expected);
         reply(&mut stream, envelope.request_id, status("fixture"));
 
         let mut stream = accept(&listener);
@@ -301,9 +309,45 @@ fn loopback_submit_status_and_fenced_snapshot_use_shared_wire_types() {
         );
     });
     let mut mcp = StdioSession::start(root);
+    let list = mcp.request("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let submit = tools
+        .iter()
+        .find(|tool| tool["name"] == "nara_editor_submit_proposal")
+        .unwrap();
+    let ops = submit
+        .pointer("/inputSchema/properties/proposal/properties/ops/items/oneOf")
+        .and_then(Value::as_array)
+        .unwrap();
+    let transform = ops
+        .iter()
+        .find(|op| op["properties"]["op"]["const"] == "set_transform")
+        .unwrap();
+    assert_eq!(
+        transform["required"],
+        json!(["op", "entity", "translation", "rotation", "scale"])
+    );
+    assert_eq!(transform["properties"]["rotation"]["minItems"], 4);
+    assert_eq!(transform["properties"]["rotation"]["maxItems"], 4);
+    assert_eq!(
+        transform["properties"]["rotation"]["description"],
+        "Unit quaternion in XYZW order"
+    );
+    let mut request = serde_json::to_value(proposal("fixture")).unwrap();
+    request["ops"] = json!([{
+        "op": transform["properties"]["op"]["const"], "entity": target,
+        "translation": [2.0, -3.0, 4.0], "rotation": [0.0, 0.0, 1.0, 0.0], "scale": [1.0, 2.0, 0.5],
+    }]);
+    let mut invalid = request.clone();
+    invalid["ops"][0]["rotation"] = json!([0.0, 0.0, 2.0, 0.0]);
+    let rejected = mcp.call(
+        "nara_editor_submit_proposal",
+        json!({ "proposal": invalid }),
+    );
+    assert_eq!(rejected["ipc_code"], "invalid_request");
     let submitted = mcp.call(
         "nara_editor_submit_proposal",
-        json!({ "proposal": proposal("fixture") }),
+        json!({ "proposal": request }),
     );
     assert_eq!(submitted["state"], "pending");
     assert_eq!(submitted["editor_boot_epoch"], BOOT_EPOCH);

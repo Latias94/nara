@@ -24,6 +24,7 @@ delivery = [
     "dep:nara_ui",
     "private-tempdir",
     "nara_asset/cook",
+    "nara_asset/hot-reload",
     "nara_content/cook",
     "nara_core/journal-fs",
     "nara_render_data/cooked",

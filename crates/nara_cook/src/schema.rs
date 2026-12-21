@@ -14,6 +14,8 @@ use nara_reflect::{
 use thiserror::Error;
 
 use nara_manifest::BitmaskLabelError;
+#[cfg(feature = "schema-2d")]
+pub use nara_physics2d::RigidBody2d;
 
 use crate::{
     cargo::{BuildError, BuildEvent, BuildRequest, build_interruptible},

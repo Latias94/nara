@@ -3,13 +3,14 @@ use std::{collections::BTreeSet, fs, path::Path};
 use nara_asset::{AssetScanMode, AssetSourceKind, AssetSourcePath, ProjectAssetDatabase};
 #[cfg(feature = "delivery")]
 use nara_core::AssetId;
+#[cfg(feature = "delivery")]
 use nara_reflect::ComponentSchemaCatalog;
 
-#[cfg(all(feature = "delivery", feature = "baozi-importer"))]
+#[cfg(feature = "delivery")]
 use nara_cook::process::ProjectTrust;
 use nara_cook::project::read_manifest_config;
 use nara_cook::schema::SCHEMA_BINARY;
-#[cfg(feature = "baozi-importer")]
+#[cfg(feature = "delivery")]
 use nara_cook::schema::SCHEMA_CACHE_PATH;
 use nara_manifest::EditorPlayMode;
 use nara_project::workflow::{self, StarterTemplate, create_project, create_project_with_template};
@@ -165,7 +166,10 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
         #[cfg(feature = "delivery")]
         {
             use nara_reflect::{ComponentSchemaVersion, ComponentTypeId};
-            use nara_scene::authoring::{SceneDocument, SpriteSource};
+            use nara_scene::{
+                authoring::{SceneDocument, SpriteSource},
+                spatial::Transform,
+            };
 
             let scene = SceneDocument::read(project.join("assets/main.scene.ron")).unwrap();
             let prefab = SceneDocument::read(project.join("assets/sprite.prefab.ron")).unwrap();
@@ -190,8 +194,53 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
             assert_eq!(prefab.assets["white"].id, asset_ids[2]);
             let sprite = prefab.entities[0].typed::<SpriteSource>().unwrap().unwrap();
             assert_eq!(sprite.image, Some(asset_ids[2]));
+            for row in [&scene.entities[1], &prefab.entities[0]] {
+                assert_eq!(row.typed::<Transform>().unwrap(), Some(Transform::IDENTITY));
+            }
+            assert_starter_2d_cook(&project, asset_ids[0]);
         }
     }
+}
+
+#[cfg(feature = "delivery")]
+fn assert_starter_2d_cook(project: &Path, scene: AssetId) {
+    use nara_asset::cooked::{NpakArchive, NpakEntryKind};
+    use nara_reflect::Schema;
+    use nara_scene::{
+        cooked::{CookedRegistry, CookedScene},
+        spatial::Transform,
+    };
+
+    #[derive(nara_ecs::Component, Default, Schema)]
+    #[schema(id = "game.Spin", version = 1, default, alias = "Spin")]
+    struct Spin {
+        #[schema(alias = "Radians per second")]
+        radians_per_second: f32,
+    }
+
+    let schemas = ComponentSchemaCatalog::from_components([Spin::type_schema().unwrap()]).unwrap();
+    let cache = project.join(SCHEMA_CACHE_PATH);
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(cache, schemas.to_json_string().unwrap()).unwrap();
+    let report =
+        nara_cook::delivery::cook_project(project, ProjectTrust::Untrusted, || false, |_| {})
+            .unwrap();
+    let archive = NpakArchive::open(report.archive).unwrap();
+    let bytes = archive.read_kind(scene, NpakEntryKind::Scene).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry
+        .register_builtins()
+        .unwrap()
+        .register::<Spin>()
+        .unwrap();
+    let mut world = nara_ecs::World::new();
+    CookedScene::parse(&bytes)
+        .unwrap()
+        .instantiate(&mut world, &registry)
+        .unwrap();
+    let (transform, spin) = world.query::<(&Transform, &Spin)>().single(&world).unwrap();
+    assert_eq!(*transform, Transform::IDENTITY);
+    assert_eq!(spin.radians_per_second, 0.8);
 }
 
 #[test]
@@ -542,8 +591,7 @@ fn assert_starter_3d_cook(
     use nara_scene::{
         Name, RegisterSceneComponent, SceneAssetLoader, SceneManager, ScenePlugin,
         components::{
-            AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, PointLight,
-            Transform3d,
+            AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, PointLight, Transform,
         },
         switch_scene_path_sync,
     };
@@ -602,7 +650,7 @@ fn assert_starter_3d_cook(
         assert_eq!(cameras.next(), None);
         assert_eq!(
             world
-                .get::<Transform3d>(entity("Camera"))
+                .get::<Transform>(entity("Camera"))
                 .unwrap()
                 .translation,
             Vec3::new(5.0, 3.8, 5.8)
@@ -614,10 +662,7 @@ fn assert_starter_3d_cook(
                 .shadows_enabled
         );
         assert_eq!(
-            world
-                .get::<Transform3d>(entity("Skylight"))
-                .unwrap()
-                .rotation,
+            world.get::<Transform>(entity("Skylight")).unwrap().rotation,
             nara_core::Quat::from_xyzw(-0.5, 0.0, 0.0, 0.8660254)
         );
         assert_eq!(
@@ -632,7 +677,7 @@ fn assert_starter_3d_cook(
         assert_eq!(collider.shape, "cuboid");
         assert_eq!(collider.half_extents, Vec3::new(3.0, 0.15, 3.0));
         assert_eq!(
-            world.get::<Transform3d>(floor).unwrap().translation,
+            world.get::<Transform>(floor).unwrap().translation,
             Vec3::new(0.0, -0.15, 0.0)
         );
         let beacon = entity("Spinning beacon");
@@ -645,7 +690,7 @@ fn assert_starter_3d_cook(
             &prefab.entities[0].typed().unwrap().unwrap()
         );
         assert_eq!(
-            world.get::<Transform3d>(beacon).unwrap().translation,
+            world.get::<Transform>(beacon).unwrap().translation,
             Vec3::new(0.85, 0.9, 0.2)
         );
         assert_eq!(

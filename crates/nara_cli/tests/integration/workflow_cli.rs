@@ -51,6 +51,14 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
     let inspect: Value =
         serde_json::from_str(&nara(&project, &target, &["inspect", "--json"])).unwrap();
     assert_eq!(inspect["cargo_package"], "beacon-relay", "{inspect}");
+    let migration: Value = serde_json::from_str(&nara(
+        &project,
+        &target,
+        &["migrate-spatial", "--out", "migration", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(migration["files"], serde_json::json!([]));
+    assert!(!project.join("migration").exists());
     for command in [
         "new",
         "check",

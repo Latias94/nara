@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use nara_asset::model::{
     ModelAsset, ModelLight, ModelLightKind, ModelLocalAxes, ModelNode, ModelPrimitive,
 };
+use nara_cook::schema::RigidBody2d;
 use nara_core::Affine3A;
 use nara_render_data::{AtmosphericSky3d, RenderLayers};
 use nara_scene::components::ModelScene3dSource;
@@ -92,7 +93,7 @@ fn direct_and_ambient_are_opt_in_and_probe_matches_the_surface() {
             .find(|row| row.id == entity(6))
             .unwrap();
         sun.set(
-            &Transform3d::from_translation(Vec3::Y)
+            &Transform::from_translation(Vec3::Y)
                 .try_looking_at(Vec3::ZERO, Vec3::Z)
                 .unwrap(),
         )
@@ -510,6 +511,92 @@ fn static_without_lightmaps_keeps_direct_light_out_of_probe_and_grid() {
 #[test]
 fn static_bakes_only_stripped_lights_into_probes_and_grids() {
     check_static_volume_lighting(true);
+}
+
+#[test]
+fn dynamic_planar_parent_keeps_3d_children_out_of_the_static_bake() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    let path = root.join("assets/box.scene.ron");
+    let mut children = Vec::new();
+    edit_scene(&path, |scene| {
+        children.extend(
+            scene
+                .entities
+                .iter()
+                .filter(|row| [entity(3), entity(8)].contains(&row.id))
+                .cloned(),
+        );
+        scene
+            .entities
+            .retain(|row| [entity(1), entity(6)].contains(&row.id));
+    });
+    let options = || BakeLightingOptions {
+        mode: BakeLightingMode::Static,
+        samples: 1,
+        bounces: 0,
+        atlas_size: 64,
+        ..Default::default()
+    };
+    cook(root);
+    let report = json(run(root, options()));
+    let (static_atlas, _) = decode_components(&read_output(root, &report));
+
+    edit_scene(&path, |scene| {
+        let mut parent = SceneEntity::new(entity(30), "Dynamic body");
+        parent.set(&RigidBody2d::Dynamic).unwrap();
+        parent
+            .set(&nara_scene::components::ColliderSource::default())
+            .unwrap();
+        let mut relay = SceneEntity::new(entity(31), "Attachments");
+        relay.parent = Some(parent.id);
+        for child in &mut children {
+            child.parent = Some(relay.id);
+        }
+        scene.entities.extend([parent, relay]);
+        scene.entities.extend(children);
+    });
+    cook(root);
+    let report = json(run(root, options()));
+    let bytes = read_output(root, &report);
+    let scene = CookedScene::parse(&bytes).unwrap();
+    let mut registry = registry();
+    registry.register::<RigidBody2d>().unwrap();
+    let prepared = scene.prepare(&registry).unwrap();
+    let receiver = prepared
+        .row(entity(1))
+        .unwrap()
+        .get::<Lightmap3dSource>()
+        .unwrap();
+    let atlas = prepared
+        .row(receiver.atlas.unwrap())
+        .unwrap()
+        .get::<LightmapAtlas3d>()
+        .unwrap();
+    assert_eq!(atlas.half_pixels(0), static_atlas.half_pixels(0));
+    let mesh = prepared.row(entity(3)).unwrap();
+    assert!(mesh.get::<Mesh3d>().is_some());
+    assert!(mesh.get::<Lightmap3dSource>().is_none());
+    assert!(
+        prepared
+            .row(entity(8))
+            .unwrap()
+            .get::<PointLight>()
+            .is_some()
+    );
+    assert!(
+        prepared
+            .row(entity(6))
+            .unwrap()
+            .get::<DirectionalLight>()
+            .is_none()
+    );
+    assert_delivered(
+        root,
+        report["scenes"][0]["baked_asset_id"].as_str().unwrap(),
+        &bytes,
+    );
 }
 
 fn check_static_volume_lighting(with_lightmap: bool) {

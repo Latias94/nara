@@ -1,6 +1,8 @@
 //! Project adapters. SpriteAnimatorSource and TilemapSource select the animation
 //! and tileset by source UUID, so these products must remain primary.
 
+use std::borrow::Cow;
+
 use nara_asset::{
     ASEPRITE_EXTENSIONS, ASEPRITE_IMPORTER, AssetImporter, AssetProductRef, AssetSourcePath,
     IMAGE_IMPORTER, ImportContext, ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,
@@ -9,6 +11,7 @@ use nara_asset::{
     image::ImageExtent,
 };
 use nara_core::{AssetId, vfs::VfsPath};
+use nara_reflect::ComponentSchema;
 
 use super::{
     Import2dError, ImportedAsepriteSheet, ImportedLdtkProject, ImportedTiledMap, Invalid,
@@ -16,11 +19,11 @@ use super::{
     import_tiled_json, tile_scene,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Format {
     id: &'static str,
     extensions: &'static [&'static str],
-    version: &'static str,
+    version: Cow<'static, str>,
     parse: fn(&[u8]) -> Result<Source, Import2dError>,
 }
 
@@ -28,7 +31,7 @@ const FORMATS: [Format; 3] = [
     Format {
         id: ASEPRITE_IMPORTER,
         extensions: ASEPRITE_EXTENSIONS,
-        version: "nara.aseprite.nsan-nuia.v2",
+        version: Cow::Borrowed("nara.aseprite.nsan-nuia.v2"),
         parse: |bytes| {
             let (sheet, image) = parse_sheet(bytes)?;
             Ok(Source::Aseprite(
@@ -40,25 +43,43 @@ const FORMATS: [Format; 3] = [
     Format {
         id: TILED_IMPORTER,
         extensions: TILED_EXTENSIONS,
-        version: "nara.tiled.ntls-nscn.v5",
+        version: Cow::Borrowed("nara.tiled.ntls-nscn.v6"),
         parse: |bytes| import_tiled_json(bytes).map(Source::Tiled),
     },
     Format {
         id: LDTK_IMPORTER,
         extensions: LDTK_EXTENSIONS,
-        version: "nara.ldtk.ntls-nscn.v3",
+        version: Cow::Borrowed("nara.ldtk.ntls-nscn.v4"),
         parse: |bytes| import_ldtk_json(bytes).map(Source::Ldtk),
     },
 ];
 
 pub(crate) fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
+    let columns = tile_scene::scene_column_schemas().map_err(ImportError::adapter)?;
+    let fingerprint = scene_column_fingerprint(&columns);
     for format in FORMATS {
-        registry.register(format)?;
+        registry.register(format.with_scene_columns(fingerprint))?;
     }
     Ok(())
 }
 
+fn scene_column_fingerprint(columns: &[ComponentSchema]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"nara.map-scene.columns.v1\0");
+    for column in columns {
+        hash.update(column.postcard_schema_hash().as_bytes());
+    }
+    hash.finalize()
+}
+
 impl Format {
+    fn with_scene_columns(mut self, fingerprint: blake3::Hash) -> Self {
+        if self.id != ASEPRITE_IMPORTER {
+            self.version = format!("{}.{fingerprint}", self.version).into();
+        }
+        self
+    }
+
     pub(crate) fn for_id(id: &str) -> Option<Self> {
         FORMATS.into_iter().find(|format| format.id == id)
     }
@@ -82,7 +103,7 @@ impl AssetImporter for Format {
         self.extensions
     }
     fn version(&self) -> &str {
-        self.version
+        &self.version
     }
     fn source_limit(&self) -> usize {
         MAX_SOURCE_BYTES
@@ -244,4 +265,44 @@ fn animation(
             vec![image],
         )],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_asset::cook::ImportCacheKey;
+    use nara_reflect::{ComponentSchemaVersion, Schema};
+    use nara_scene::spatial::Transform;
+
+    use super::*;
+
+    #[test]
+    fn scene_schema_changes_rekey_tiled_and_ldtk_bundles_only() {
+        let mut registry = ImporterRegistry::default();
+        register(&mut registry).unwrap();
+        let mut columns = tile_scene::scene_column_schemas().unwrap();
+        let current = scene_column_fingerprint(&columns);
+        let transform = columns
+            .iter_mut()
+            .find(|schema| schema.id().as_str() == Transform::COMPONENT_ID)
+            .unwrap();
+        *transform = ComponentSchema::new(
+            transform.id().clone(),
+            "Transform",
+            ComponentSchemaVersion(2),
+        )
+        .with_fields(transform.fields().iter().cloned())
+        .with_postcard_codec();
+        let changed = scene_column_fingerprint(&columns);
+        for format in FORMATS {
+            let importer = registry.get(format.id).unwrap();
+            let original = format.clone().with_scene_columns(current);
+            assert_eq!(importer.version(), original.version());
+            let updated = format.with_scene_columns(changed);
+            let key = |version| ImportCacheKey::new(b"map source", b"map sidecar", version, "host");
+            assert_eq!(
+                key(importer.version()) != key(updated.version()),
+                importer.id() != ASEPRITE_IMPORTER
+            );
+        }
+    }
 }

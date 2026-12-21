@@ -14,7 +14,7 @@ baozi-importer = ["nara_cook/baozi-importer"]
 blake3.workspace = true
 nara_animation = { workspace = true, features = ["skeletal-3d"] }
 nara_asset = { workspace = true, features = ["cook"] }
-nara_cook = { workspace = true, features = ["3d"] }
+nara_cook = { workspace = true, features = ["3d", "schema-2d"] }
 nara_core = { workspace = true, features = ["journal-fs"] }
 nara_reflect.workspace = true
 nara_render_data = { workspace = true, features = ["authoring", "cooked"] }

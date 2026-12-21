@@ -27,8 +27,7 @@ use nara_cook::preview::project_preview_importers;
 use nara_core::{AssetId, Vec3};
 use nara_ecs::{On, Res, ResMut, Resource};
 use nara_scene::{
-    PrefabAsset, PrefabAssetLoader, SceneAsset, SceneAssetLoader,
-    spatial::{Transform2d, Transform3d},
+    PrefabAsset, PrefabAssetLoader, SceneAsset, SceneAssetLoader, spatial::Transform,
 };
 
 const ENTRY: &str = "0193a100-1111-7000-8000-000000000001";
@@ -288,7 +287,7 @@ fn scene_keeps_the_prior_revision_on_invalid_schema_and_missing_products() {
         &path,
         format!(
             r#"Scene(version: 1, id: "{ENTRY}", entities: [(id: "{ENTITY}",
-        components: {{"nara.Transform2d": (translation: "invalid")}})])"#
+        components: {{"nara.Transform": (translation: "invalid")}})])"#
         ),
     )
     .unwrap();
@@ -522,7 +521,7 @@ fn raw_graph_keeps_the_prior_clip_and_recovers_a_first_failed_clip_on_one_save()
     let player = app
         .world_mut()
         .unwrap()
-        .spawn((Transform2d::IDENTITY, AnimationGraphPlayer::new(handle)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(handle)))
         .id();
     app.step_fixed(Duration::from_millis(100)).unwrap();
     assert!(
@@ -602,7 +601,7 @@ fn raw_graph_keeps_the_prior_clip_and_recovers_a_first_failed_clip_on_one_save()
 fn motion_clip(distance: f32) -> String {
     format!(
         r#"(duration_ns: 1000000000, mode: Loop, tracks: [
-      (component: "nara.Transform3d", path: "translation", keyframes: [
+      (component: "nara.Transform", path: "translation", keyframes: [
         (time_ns: 0, value: Vec3((0.0, 0.0, 0.0))),
         (time_ns: 1000000000, value: Vec3(({distance:?}, 0.0, 0.0))),
       ]),
@@ -659,7 +658,7 @@ fn editing_a_dormant_clip_preserves_a_live_crossfade_clock_and_root_motion() {
             .world_mut()
             .unwrap()
             .spawn((
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 AnimationGraphPlayer::new(graph),
                 RootMotion3d::default(),
             ))
@@ -719,7 +718,7 @@ fn editing_a_dormant_clip_preserves_a_live_crossfade_clock_and_root_motion() {
         assert!(delta.rotation.abs_diff_eq(expected_delta.rotation, 1e-5));
         assert!(
             app.world()
-                .get::<Transform3d>(entity)
+                .get::<Transform>(entity)
                 .unwrap()
                 .translation
                 .abs_diff_eq(Vec3::ZERO, 1e-5)

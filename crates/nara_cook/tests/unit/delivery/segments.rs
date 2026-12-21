@@ -661,7 +661,8 @@ fn cook(
     root: &Path,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<(PublishedPacks, u64), DeliveryError> {
-    let receipt = CookReceipt::new("assets", None, Default::default())?;
+    let fingerprint = nara_reflect::ComponentSchemaCatalog::default().fingerprint();
+    let receipt = CookReceipt::new("assets", None, fingerprint, Default::default())?;
     super::cook(pack, scenes, declared, root, receipt, stop)
 }
 
@@ -845,7 +846,8 @@ fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
     .unwrap();
     archive.file().rewind().unwrap();
     let archive_hash = hash(archive.file()).unwrap();
-    let receipt = CookReceipt::new("assets", None, Default::default())
+    let fingerprint = nara_reflect::ComponentSchemaCatalog::default().fingerprint();
+    let receipt = CookReceipt::new("assets", None, fingerprint, Default::default())
         .unwrap()
         .stage(state, archive_len, archive_hash)
         .unwrap();

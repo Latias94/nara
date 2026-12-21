@@ -23,7 +23,7 @@ use nara_core::Vec2;
 use nara_render_data::animation::SpriteAnimationSet;
 use nara_scene::{
     Name, Tags, Visibility,
-    components::{ColliderSource, TilemapSource, Transform2d},
+    components::{ColliderSource, TilemapSource, Transform},
     cooked::{CookedRegistry, CookedScene},
 };
 use serde_json::{Value, json};
@@ -308,15 +308,12 @@ fn explicit_ldtk_root_preserves_existing_id_and_flipped_cells() {
     let mut registry = CookedRegistry::new();
     registry.register_builtins().unwrap();
     let prepared = scene.prepare(&registry).unwrap();
-    let transform = prepared
-        .rows()
-        .next()
-        .unwrap()
-        .get::<Transform2d>()
-        .unwrap();
+    let transform = prepared.rows().next().unwrap().get::<Transform>().unwrap();
     assert_eq!(transform.scale.x, 1.0);
     assert_eq!(transform.translation.x, 16.0);
+    assert_eq!(transform.translation.z, 0.0);
     let row = prepared.rows().next().unwrap();
+    assert!(row.get::<nara_scene::spatial::RenderOrder2d>().is_none());
     let plane = row
         .get::<nara_scene::components::TileOrientations>()
         .unwrap();
@@ -370,12 +367,7 @@ fn audit2d_layer(root: &Path, map: &Value, layer: i32) -> (nara_core::EntityUuid
             row.get::<TilemapSource>()
                 .is_some_and(|grid| grid.layer == layer)
         })
-        .map(|row| {
-            (
-                row.id(),
-                row.get::<Transform2d>().unwrap().translation.to_array(),
-            )
-        })
+        .map(|row| (row.id(), row.get::<Transform>().unwrap().xy().to_array()))
         .collect();
     assert_eq!(
         rows.len(),
@@ -784,7 +776,7 @@ fn tiled_semantic_mapping_visibility_and_strict_unmapped_report() {
         .unwrap();
     assert_eq!(hidden_row.get::<Visibility>(), Some(&Visibility::Hidden));
     assert_eq!(
-        hidden_row.get::<Transform2d>().unwrap().translation,
+        hidden_row.get::<Transform>().unwrap().xy(),
         Vec2::new(4.0, -2.0)
     );
 
@@ -826,7 +818,7 @@ fn tiled_semantic_mapping_visibility_and_strict_unmapped_report() {
         })
         .unwrap();
     assert_eq!(
-        spawn_row.get::<Transform2d>().unwrap().translation,
+        spawn_row.get::<Transform>().unwrap().xy(),
         Vec2::new(8.0, -12.0)
     );
     assert!(spawn_row.get::<ColliderSource>().is_none());
@@ -841,7 +833,7 @@ fn tiled_semantic_mapping_visibility_and_strict_unmapped_report() {
         })
         .unwrap();
     assert_eq!(
-        trigger_row.get::<Transform2d>().unwrap().translation,
+        trigger_row.get::<Transform>().unwrap().xy(),
         Vec2::new(16.0, -19.0)
     );
     assert_eq!(
@@ -866,7 +858,7 @@ fn tiled_semantic_mapping_visibility_and_strict_unmapped_report() {
         })
         .unwrap();
     assert_eq!(
-        blocker_row.get::<Transform2d>().unwrap().translation,
+        blocker_row.get::<Transform>().unwrap().xy(),
         Vec2::new(25.0, -17.0)
     );
     assert_eq!(
@@ -1089,7 +1081,7 @@ fn ldtk_px_offset_intgrid_solid_cells_and_entity_semantics() {
         .find(|row| row.get::<TilemapSource>().is_some())
         .unwrap();
     assert_eq!(
-        floor.get::<Transform2d>().unwrap().translation,
+        floor.get::<Transform>().unwrap().xy(),
         Vec2::new(20.0, -14.0)
     );
 
@@ -1101,7 +1093,7 @@ fn ldtk_px_offset_intgrid_solid_cells_and_entity_semantics() {
         })
         .unwrap();
     assert_eq!(
-        spawn.get::<Transform2d>().unwrap().translation,
+        spawn.get::<Transform>().unwrap().xy(),
         Vec2::new(28.0, -14.0)
     );
     let spawn_tags = spawn.get::<Tags>().unwrap();
@@ -1115,7 +1107,7 @@ fn ldtk_px_offset_intgrid_solid_cells_and_entity_semantics() {
         })
         .unwrap();
     assert_eq!(
-        portal.get::<Transform2d>().unwrap().translation,
+        portal.get::<Transform>().unwrap().xy(),
         Vec2::new(32.0, -20.0)
     );
     assert_eq!(
@@ -1134,7 +1126,7 @@ fn ldtk_px_offset_intgrid_solid_cells_and_entity_semantics() {
         })
         .unwrap();
     assert_eq!(
-        merged_wall.get::<Transform2d>().unwrap().translation,
+        merged_wall.get::<Transform>().unwrap().xy(),
         Vec2::new(26.0, -16.0)
     );
     assert_eq!(
@@ -1373,11 +1365,8 @@ fn tiled_tile_object_alignment_precedes_rotation_and_layer_translation() {
         let scene = CookedScene::parse(&lowered.scene.bytes).unwrap();
         let prepared = scene.prepare(&registry).unwrap();
         let row = prepared.rows().next().unwrap();
-        let transform = row.get::<Transform2d>().unwrap();
-        assert!(
-            transform.translation.distance(expected) < 1e-5,
-            "{alignment}"
-        );
-        assert!((transform.rotation + (rotation as f32).to_radians()).abs() < 1e-5);
+        let transform = row.get::<Transform>().unwrap();
+        assert!(transform.xy().distance(expected) < 1e-5, "{alignment}");
+        assert!((transform.z_angle() + (rotation as f32).to_radians()).abs() < 1e-5);
     }
 }

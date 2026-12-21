@@ -2,8 +2,12 @@ use super::*;
 
 #[test]
 fn cook_and_inspect_resolve_render_layers_in_scenes_and_nested_prefabs_without_schema_cache() {
+    use nara_core::Vec3;
     use nara_render_data::RenderLayers;
-    use nara_scene::cooked::CookedRegistry;
+    use nara_scene::{
+        cooked::CookedRegistry,
+        spatial::{OriginExempt, RenderOrder2d, Transform},
+    };
 
     const INNER: &str = "0193a100-1111-7000-8000-000000000007";
     let temp = tempfile::tempdir().unwrap();
@@ -29,7 +33,8 @@ Scene(version: 1, id: "0513a100-1111-7000-8000-000000000001",
     entities: [
         (id: "0513a100-1111-7000-8000-000000000002", name: "Scene layers",
             components: {{"nara.RenderLayers": 4}}),
-        (id: "0513a100-1111-7000-8000-000000000003", name: "Mount", prefab: "@outer"),
+        (id: "0513a100-1111-7000-8000-000000000003", name: "Mount", prefab: "@outer",
+            overrides: {{"nara.Transform.translation": (2.0, 3.0, 4.0), "nara.RenderOrder2d.sub_order": 2.5}}),
     ])"#
             ),
         ),
@@ -51,7 +56,8 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000004",
             r#"
 Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000006",
     entities: [(id: "0513a100-1111-7000-8000-000000000007", name: "Prefab layers",
-        components: {"nara.RenderLayers": 32})])"#
+        components: {"nara.RenderLayers": 32, "nara.Transform": (),
+            "nara.RenderOrder2d": (sub_order: 1.25), "nara.OriginExempt": ()})])"#
                 .into(),
         ),
     ] {
@@ -87,6 +93,12 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000006",
         .collect();
     masks.sort_unstable();
     assert_eq!(masks, [4, 32]);
+    let (transform, order, _) = world
+        .query::<(&Transform, &RenderOrder2d, &OriginExempt)>()
+        .single(&world)
+        .unwrap();
+    assert_eq!(transform.translation, Vec3::new(2.0, 3.0, 4.0));
+    assert_eq!(order.sub_order, 2.5);
 
     use crate::source::{Inspection, inspection_catalog, load_prefab, read_scene_document};
     let index = Inspection::open(project).unwrap();

@@ -1,10 +1,13 @@
 use std::{collections::BTreeMap, ops::Range};
 
-use nara_core::{EntityUuid, Vec2, Vec3};
+use nara_core::{Affine2, Affine3A, EntityUuid, Quat, Vec2, Vec3};
 use nara_physics::RigidBodyMode;
 use nara_physics2d::stateless::{StaticQueryFilter, StaticRayHit, StaticShapeContacts};
 use nara_reflect::{ComponentTypeId, Schema};
-use nara_scene::authoring::{SceneEntity, SpatialSnapshotEntity, SpatialUnresolvedPrefab};
+use nara_scene::{
+    authoring::{SceneEntity, SpatialUnresolvedPrefab},
+    spatial::{GlobalTransform, Transform},
+};
 
 use super::{
     Diagnostic, DiagnosticSeverity, InspectError, SpatialScene,
@@ -16,8 +19,8 @@ mod planar;
 mod solid;
 
 pub(super) use mesh::MeshSources;
-pub(super) use planar::{frames_2d, gather_2d, has_2d_geometry};
-pub(super) use solid::{World3d, frames_3d, gather_3d, has_3d_geometry, model_frames};
+pub(super) use planar::{gather_2d, has_2d_geometry};
+pub(super) use solid::{gather_3d, has_3d_geometry, model_frames};
 
 pub(super) const SUPPORT_GAP: f32 = 0.05;
 pub(super) const PENETRATION_EPSILON: f32 = 0.001;
@@ -258,28 +261,61 @@ fn has<T: Schema>(row: &SceneEntity) -> bool {
         .contains_key(&ComponentTypeId::new(T::COMPONENT_ID))
 }
 
-// The canonical projection supplies the decoded local poses. Collider construction composes
-// full affine transforms so shape positions remain valid under a scaled ancestor.
-fn world_frames<T: Copy>(
-    scene: &SpatialScene,
-    identity: T,
-    compose: impl Fn(T, &SpatialSnapshotEntity) -> Option<T>,
-) -> BTreeMap<EntityUuid, Option<T>> {
-    let mut frames = BTreeMap::new();
+#[derive(Clone, Copy)]
+pub(super) struct SpatialFrame {
+    pub(super) affine: Affine3A,
+    // Rapier uses the composed orientation even when the geometry affine contains shear.
+    rotation: Quat,
+}
+
+impl SpatialFrame {
+    const IDENTITY: Self = Self {
+        affine: Affine3A::IDENTITY,
+        rotation: Quat::IDENTITY,
+    };
+
+    pub(super) fn planar(self) -> Affine2 {
+        let (translation, x, y, _) = GlobalTransform::from_affine(self.affine).affine_2d_axes();
+        Affine2::from_cols(x, y, translation)
+    }
+}
+
+pub(super) type WorldFrames = BTreeMap<EntityUuid, Option<SpatialFrame>>;
+
+// Use the snapshot's affines, compose the solver orientation, and pass both through relays.
+pub(super) fn world_frames(scene: &SpatialScene) -> WorldFrames {
+    let mut frames = WorldFrames::new();
     let mut chain = Vec::new();
     for row in &scene.snapshot.entities {
         let mut next = Some(row);
-        let mut parent = Some(identity);
+        let mut parent = Some(SpatialFrame::IDENTITY);
         while let Some(row) = next {
             if let Some(&known) = frames.get(&row.entity) {
                 parent = known;
                 break;
             }
+            frames.insert(row.entity, None);
             chain.push(row);
             next = row.parent.and_then(|id| scene.snapshot.entity(id));
+            if row.parent.is_some() && next.is_none() {
+                parent = None;
+            }
         }
         for row in chain.drain(..).rev() {
-            parent = parent.and_then(|parent| compose(parent, row));
+            parent = parent.and_then(|parent| match row.local_transform {
+                Some(local) => Some(SpatialFrame {
+                    affine: row.world_affine?,
+                    rotation: parent.rotation * local.orientation(),
+                }),
+                None if row
+                    .component_types
+                    .iter()
+                    .any(|id| id == Transform::COMPONENT_ID) =>
+                {
+                    None
+                }
+                None => Some(parent),
+            });
             frames.insert(row.entity, parent);
         }
     }
@@ -374,7 +410,7 @@ pub(super) fn raycast_2d(
     max_distance: f32,
     exclude: Option<EntityUuid>,
 ) -> Result<SpatialQueryResult, InspectError> {
-    let geometry = gather_2d(scene, diagnostics);
+    let geometry = gather_2d(scene, &world_frames(scene), diagnostics);
     if let Some(reason) = geometry.query_unavailable() {
         return Ok(unknown(reason));
     }
@@ -403,7 +439,7 @@ pub(super) fn raycast_3d(
     max_distance: f32,
     exclude: Option<EntityUuid>,
 ) -> Result<SpatialQueryResult, InspectError> {
-    let geometry = gather_3d(scene, meshes, diagnostics);
+    let geometry = gather_3d(scene, &world_frames(scene), meshes, diagnostics);
     if let Some(reason) = geometry.query_unavailable() {
         return Ok(unknown(reason));
     }
@@ -429,7 +465,7 @@ pub(super) fn contacts_2d(
     entity: EntityUuid,
     clearance: Option<f32>,
 ) -> Result<SpatialQueryResult, InspectError> {
-    let geometry = gather_2d(scene, diagnostics);
+    let geometry = gather_2d(scene, &world_frames(scene), diagnostics);
     let query = geometry.entity_parts(entity);
     if query.is_empty() {
         return Ok(unknown(SpatialUnknownReason::EntityColliderUnavailable));
@@ -470,7 +506,7 @@ pub(super) fn contacts_3d(
     entity: EntityUuid,
     clearance: Option<f32>,
 ) -> Result<SpatialQueryResult, InspectError> {
-    let geometry = gather_3d(scene, meshes, diagnostics);
+    let geometry = gather_3d(scene, &world_frames(scene), meshes, diagnostics);
     let query = geometry.entity_parts(entity);
     if query.is_empty() {
         return Ok(unknown(SpatialUnknownReason::EntityColliderUnavailable));

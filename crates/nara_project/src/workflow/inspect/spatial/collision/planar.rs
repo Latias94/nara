@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use nara_asset::{
     TILESET_IMPORTER,
     tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset},
@@ -14,28 +12,13 @@ use nara_reflect::Schema;
 use nara_scene::{
     authoring::SceneEntity,
     components::{ColliderGeometrySource, ColliderShapeSource, ColliderSource, TilemapSource},
-    spatial::Transform2d,
+    spatial::Transform,
 };
 
-use super::{Geometry, GeometryProblem, Motion, SpatialScene, has, typed, world_frames};
+use super::{
+    Geometry, GeometryProblem, Motion, SpatialFrame, SpatialScene, WorldFrames, has, typed,
+};
 use crate::workflow::diagnostics::Diagnostic;
-
-pub(in super::super) fn frames_2d(scene: &SpatialScene) -> BTreeMap<EntityUuid, Option<Affine2>> {
-    world_frames(scene, Affine2::IDENTITY, |parent, row| {
-        let affine = match row.local_transform_2d {
-            Some(local) => parent * local.affine(),
-            None if row
-                .component_types
-                .iter()
-                .any(|id| id == Transform2d::COMPONENT_ID) =>
-            {
-                return None;
-            }
-            None => parent,
-        };
-        affine.is_finite().then_some(affine)
-    })
-}
 
 pub(in super::super) fn has_2d_geometry(row: &SceneEntity) -> bool {
     has::<ColliderGeometrySource>(row)
@@ -46,13 +29,13 @@ pub(in super::super) fn has_2d_geometry(row: &SceneEntity) -> bool {
 
 pub(in super::super) fn gather_2d(
     scene: &SpatialScene,
+    frames: &WorldFrames,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Geometry<Collider> {
-    let frames = frames_2d(scene);
     let mut result = Geometry::new(
         scene,
         &[
-            Transform2d::COMPONENT_ID,
+            Transform::COMPONENT_ID,
             ColliderSource::COMPONENT_ID,
             ColliderGeometrySource::COMPONENT_ID,
             TilemapSource::COMPONENT_ID,
@@ -62,7 +45,11 @@ pub(in super::super) fn gather_2d(
         ],
     );
     for row in &scene.document().entities {
-        let frame = frames.get(&row.id).copied().flatten();
+        let frame = frames
+            .get(&row.id)
+            .copied()
+            .flatten()
+            .map(SpatialFrame::planar);
         if has::<TilemapSource>(row) {
             let colliders = typed::<TilemapSource>(row).and_then(|map| {
                 map.map_or_else(|| Ok(Vec::new()), |map| tile_colliders(scene, &map, frame))
@@ -135,14 +122,14 @@ fn build_collider<T: Schema>(
     frame: Option<Affine2>,
 ) -> Result<Collider, GeometryProblem> {
     let invalid_pose =
-        || GeometryProblem::invalid::<Transform2d>("Cannot resolve the collider's world pose.");
+        || GeometryProblem::invalid::<Transform>("Cannot resolve the collider's world pose.");
     let frame = frame.ok_or_else(invalid_pose)?;
     let row = scene.snapshot.entity(entity).ok_or_else(invalid_pose)?;
-    let local = row.local_transform_2d.unwrap_or_default();
+    let local = row.local_transform.unwrap_or_default();
     let rotation = if row.parent.is_none() {
-        local.rotation
+        local.z_angle()
     } else {
-        parented_collider_rotation_2d(frame, local.scale).ok_or_else(invalid_pose)?
+        parented_collider_rotation_2d(frame, local.scale.truncate()).ok_or_else(invalid_pose)?
     };
     let shape = nara_physics2d::resolve_authored_shape(&source, &local)
         .map_err(GeometryProblem::invalid::<T>)?;
@@ -185,7 +172,7 @@ fn tile_colliders(
     map.validate_tile_indices(tiles.tiles.len())
         .map_err(GeometryProblem::invalid::<TilemapSource>)?;
     let frame = frame.ok_or_else(|| {
-        GeometryProblem::invalid::<Transform2d>("Cannot resolve the tilemap's world pose.")
+        GeometryProblem::invalid::<Transform>("Cannot resolve the tilemap's world pose.")
     })?;
     let x = frame.matrix2.x_axis;
     let y = frame.matrix2.y_axis;

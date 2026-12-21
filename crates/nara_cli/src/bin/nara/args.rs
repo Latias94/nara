@@ -103,6 +103,13 @@ pub(super) enum Command {
         json: bool,
     },
     #[cfg(feature = "delivery")]
+    MigrateSpatial {
+        project: PathBuf,
+        output: PathBuf,
+        depth_targets: std::collections::BTreeSet<nara_core::EntityUuid>,
+        json: bool,
+    },
+    #[cfg(feature = "delivery")]
     Export {
         project: PathBuf,
         output: PathBuf,
@@ -139,7 +146,10 @@ fn supports_json(command: &str) -> bool {
         command,
         "new" | "check" | "inspect" | "schema" | "replay" | "verify"
     ) || cfg!(feature = "delivery")
-        && matches!(command, "bake-lighting" | "cook" | "export" | "shot")
+        && matches!(
+            command,
+            "bake-lighting" | "cook" | "export" | "migrate-spatial" | "shot"
+        )
 }
 
 pub(super) fn requests_json(arguments: &[OsString]) -> bool {
@@ -200,6 +210,8 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
         "shot" => shot::parse_shot(arguments),
         #[cfg(feature = "delivery")]
         "cook" => parse_cook(arguments),
+        #[cfg(feature = "delivery")]
+        "migrate-spatial" => parse_migrate_spatial(arguments),
         #[cfg(feature = "delivery")]
         "export" => parse_export(arguments),
         #[cfg(feature = "delivery")]
@@ -441,6 +453,38 @@ fn parse_inspect(mut arguments: Arguments) -> Result<Command, String> {
     Ok(Command::Inspect {
         project: arguments.project(),
         target,
+        json,
+    })
+}
+
+#[cfg(feature = "delivery")]
+fn parse_migrate_spatial(mut arguments: Arguments) -> Result<Command, String> {
+    let mut output = None;
+    let mut depth_targets = std::collections::BTreeSet::new();
+    let mut json = false;
+    while let Some(option) = arguments.next_project_option()? {
+        match option.to_str() {
+            Some("--out") if output.is_none() => {
+                output = Some(value_path(&mut arguments, "--out")?)
+            }
+            Some("--depth-target") => {
+                let target = arguments
+                    .next()
+                    .ok_or("--depth-target requires a source entity UUID")?;
+                let target = target
+                    .to_str()
+                    .and_then(|text| text.parse().ok())
+                    .ok_or("--depth-target requires a source entity UUID")?;
+                depth_targets.insert(target);
+            }
+            Some("--json") => json = true,
+            _ => return Err(format!("unexpected migrate-spatial option {option:?}")),
+        }
+    }
+    Ok(Command::MigrateSpatial {
+        project: arguments.project(),
+        output: output.ok_or("migrate-spatial requires --out <new directory>")?,
+        depth_targets,
         json,
     })
 }

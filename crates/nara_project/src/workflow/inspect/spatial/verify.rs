@@ -8,7 +8,8 @@ use super::{
     super::{INSPECT_SCHEMA_VERSION, diagnostics_ok},
     Diagnostic, DiagnosticSeverity, InspectError, InspectionContext, SpatialScene,
     collision::{
-        Geometry, MeshSources, PENETRATION_EPSILON, SUPPORT_GAP, gather_2d, gather_3d, query_filter,
+        Geometry, MeshSources, PENETRATION_EPSILON, SUPPORT_GAP, gather_2d, gather_3d,
+        query_filter, world_frames,
     },
     navigation, no_scene,
 };
@@ -68,9 +69,10 @@ pub(in crate::workflow) fn verify_static_spatial_with_context(
     };
     let mut diagnostics = std::mem::take(&mut scene.diagnostics);
     diagnostics.extend(scene.asset_dependency_diagnostics());
-    let planar = gather_2d(&scene, &mut diagnostics);
+    let frames = world_frames(&scene);
+    let planar = gather_2d(&scene, &frames, &mut diagnostics);
     let mut meshes = MeshSources::new(scene.index);
-    let solid = gather_3d(&scene, &mut meshes, &mut diagnostics);
+    let solid = gather_3d(&scene, &frames, &mut meshes, &mut diagnostics);
     let planar_world =
         nara_physics2d::stateless::StaticCollisionScene::with_ids(planar.static_parts().inputs());
     let solid_world =

@@ -27,7 +27,7 @@ use nara_core::{Color, Quat, Vec3};
 use nara_reflect::ComponentRegistryPlugin;
 use nara_scene::{
     SceneAssetLoader, SceneDependencyKinds, SceneManager, ScenePlugin,
-    components::{Mesh3d, ModelScene3dSource, PointLight, SceneAssetLinks, Transform3d},
+    components::{Mesh3d, ModelScene3dSource, PointLight, SceneAssetLinks, Transform},
     cooked::CookedScene,
     switch_scene_asset_sync, switch_scene_sync,
 };
@@ -110,7 +110,7 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
         format!(
             r#"Scene(version: 1, id: "{SCENE}", entities: [(
         id: "{ROOT}", name: "Mounted Panel", prefab: "{PREFAB}",
-        overrides: {{"nara.Transform3d.translation": (2.0, 3.0, 4.0)}},
+        overrides: {{"nara.Transform.translation": (2.0, 3.0, 4.0)}},
     )])"#
         ),
     )
@@ -119,7 +119,7 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     let prefab = format!(
         r#"Prefab(version: 1, id: "{PREFAB}", entities: [(
         id: "{CHILD}", name: "Panel", components: {{
-            "nara.Transform3d": (), "nara.ModelScene3dSource": (model: "{glb}"),
+            "nara.Transform": (), "nara.ModelScene3dSource": (model: "{glb}"),
             "nara.PointLight": (intensity: 6.0),
         }},
     )])"#
@@ -178,7 +178,7 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
         .entities(instance)
         .unwrap()[&authored];
     assert_eq!(
-        app.world().get::<Transform3d>(entity).unwrap().translation,
+        app.world().get::<Transform>(entity).unwrap().translation,
         Vec3::new(2.0, 3.0, 4.0)
     );
     assert_eq!(
@@ -584,7 +584,7 @@ fn check_rigged_model(source: &RuntimeAssetSource, id: &str) -> GltfProducts {
         assert_eq!(clip.tracks().len(), 3);
         for track in clip.tracks() {
             assert_eq!(track.target_child, Some(tip.id));
-            assert_eq!(track.component.as_str(), "nara.Transform3d");
+            assert_eq!(track.component.as_str(), "nara.Transform");
         }
         if reference == lift {
             assert_lift(clip, fixture::LIFT_Y);

@@ -8,9 +8,12 @@ use nara_asset::{
 use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
 use nara_cook::{
     baked_scene::SceneFreshness,
-    delivery::{DeliveryError, DeliveryReport, cook_project_with_importers, default_importers},
+    delivery::{
+        DeliveryError, DeliveryReport, cook_project_with_importers, default_importers,
+        verify_delivery_archive_interruptible,
+    },
     process::ProjectTrust,
-    schema::builtin_subsystem_schemas,
+    schema::{SCHEMA_CACHE_PATH, builtin_subsystem_schemas},
     source::{Inspection, inspection_catalog},
 };
 use nara_core::{AssetId, Vec2, Vec3};
@@ -18,7 +21,7 @@ use nara_render_data::{Lightmap3dSource, LightmapUvRect};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
     components::Mesh3d,
-    spatial::Transform3d,
+    spatial::Transform,
 };
 
 const SCENE: &str = "0193a100-1111-7000-8000-000000000901";
@@ -28,6 +31,56 @@ const ENTITY: &str = "0193a100-1111-7000-8000-000000000904";
 const OTHER: &str = "0193a100-1111-7000-8000-000000000905";
 const ARCHIVE: &str = ".nara/game.npak";
 const RECEIPT: &str = ".nara/game.npak.receipt.json";
+
+#[test]
+fn archive_verification_requires_the_current_cook_abi_and_schema_catalog() {
+    use nara_reflect::{
+        ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
+    };
+
+    let project = fixture();
+    let root = project.path();
+    let verify = || verify_delivery_archive_interruptible(root, Path::new("content"), || false);
+    let assert_stale = |expected| {
+        assert!(
+            matches!(verify(), Err(DeliveryError::RecookRequired(error)) if error.to_string().contains(expected))
+        );
+    };
+    cook(root);
+    assert!(verify().unwrap().is_some());
+    let path = root.join(RECEIPT);
+    let bytes = fs::read(&path).unwrap();
+    let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(current["version"], 2);
+    let mut legacy = current.clone();
+    legacy["version"] = 1.into();
+    legacy["cook"]
+        .as_object_mut()
+        .unwrap()
+        .remove("compatibility");
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_stale("unsupported Cook freshness receipt version");
+    let mut old_abi = current;
+    old_abi["cook"]["compatibility"]["abi"] = "nara.cook.previous".into();
+    fs::write(&path, serde_json::to_vec(&old_abi).unwrap()).unwrap();
+    assert_stale("Cook ABI changed");
+    fs::write(&path, bytes).unwrap();
+
+    let added = ComponentSchema::new(
+        ComponentTypeId::new("fixture.AddedSchema"),
+        "Added Schema",
+        ComponentSchemaVersion::ONE,
+    );
+    let changed = ComponentSchemaCatalog::from_components([added]).unwrap();
+    fs::write(
+        root.join(SCHEMA_CACHE_PATH),
+        changed.to_json_string().unwrap(),
+    )
+    .unwrap();
+    assert_stale("Cook Schema catalog changed");
+    cook(root);
+    assert!(verify().unwrap().is_some());
+}
 
 fn sidecar(id: &str, importer: &str, settings: &str) -> String {
     format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: {settings})"#)
@@ -60,7 +113,7 @@ fn fixture() -> tempfile::TempDir {
 
     let mut scene = SceneDocument::new(SCENE.parse().unwrap());
     let mut row = SceneEntity::new(ENTITY.parse().unwrap(), "Receiver");
-    row.set(&Transform3d::default()).unwrap();
+    row.set(&Transform::default()).unwrap();
     row.set(&Mesh3d::product(AssetProductRef::primary(
         MESH.parse().unwrap(),
     )))

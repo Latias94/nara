@@ -1,16 +1,19 @@
 use std::error::Error;
 
 use game_components::{Turntable, register_game_components};
+#[cfg(not(all(
+    feature = "source",
+    any(target_os = "linux", target_os = "macos", windows)
+)))]
+use nara::scene::cooked::boot;
 use nara::{
-    prelude::{
-        App, AssetAppExt, AssetId, DefaultPlugins, Quat, Query, Res, RuntimeAssetSource,
-        Transform3d, Update, VirtualTime,
-    },
     pbr_shader::PsoManifest,
+    prelude::{
+        App, AssetAppExt, AssetId, DefaultPlugins, Query, Res, RuntimeAssetSource, Transform,
+        Update, VirtualTime,
+    },
     render3d::configure_pso_prewarm,
 };
-#[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]
-use nara::scene::cooked::boot;
 
 #[cfg(all(
     feature = "editor-play",
@@ -53,17 +56,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(snapshot) = nara_cook::preview::snapshot_argument(std::env::args_os().skip(1))? {
         return editor_play::run(&snapshot);
     }
-    #[cfg(all(feature = "source", any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(all(
+        feature = "source",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     let (source, entry, manifest) = {
         let project = std::env::current_dir()?;
         let (source, entry) = nara_cook::preview::mount_project_entry_scene(
-            &project, &game_components::game_component_schemas()?,
+            &project,
+            &game_components::game_component_schemas()?,
         )?;
-        (source, entry, nara::render3d::read_pso_manifest(&project.join(".nara"))?)
+        (
+            source,
+            entry,
+            nara::render3d::read_pso_manifest(&project.join(".nara"))?,
+        )
     };
-    #[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]
+    #[cfg(not(all(
+        feature = "source",
+        any(target_os = "linux", target_os = "macos", windows)
+    )))]
     let (source, entry, manifest) = {
-        let (source, manifest) = boot::open_packaged_scene_archive_with(nara::render3d::read_pso_manifest)?;
+        let (source, manifest) =
+            boot::open_packaged_scene_archive_with(nara::render3d::read_pso_manifest)?;
         let entry = boot::entry_scene(&source)?.source_id();
         (source, entry, manifest)
     };
@@ -79,7 +94,10 @@ fn build_app(
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")).with_process_owned_gamepad(true))?;
     app.set_asset_source(source.clone())?;
-    #[cfg(all(feature = "source", any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(all(
+        feature = "source",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     app.add_plugin(nara::asset_watch::ProjectImportWatchPlugin)?
         .add_plugin(nara::scene::SceneHotReloadPlugin::default())?;
     configure_pso_prewarm(app.world_mut()?, manifest, &source)?;
@@ -91,10 +109,9 @@ fn build_app(
     Ok(app)
 }
 
-fn spin(time: Res<VirtualTime>, mut beacons: Query<(&mut Transform3d, &Turntable)>) {
+fn spin(time: Res<VirtualTime>, mut beacons: Query<(&mut Transform, &Turntable)>) {
     for (mut transform, turntable) in &mut beacons {
-        let angle = turntable.radians_per_second * time.delta_seconds();
-        transform.rotation = Quat::from_rotation_y(angle) * transform.orientation();
+        transform.rotate_y(turntable.radians_per_second * time.delta_seconds());
     }
 }
 

@@ -37,7 +37,7 @@ fn static_light_cookies_filter_lightmaps_and_probes() {
                     })
                     .unwrap();
                     row.set(
-                        &Transform3d::from_translation(Vec3::Y * 2.0)
+                        &Transform::from_translation(Vec3::Y * 2.0)
                             .try_looking_at(Vec3::ZERO, Vec3::Z)
                             .unwrap(),
                     )
@@ -55,7 +55,7 @@ fn static_light_cookies_filter_lightmaps_and_probes() {
                     .unwrap();
                 probe.parent = None;
                 probe
-                    .set(&Transform3d::from_translation(Vec3::Y * 0.5))
+                    .set(&Transform::from_translation(Vec3::Y * 0.5))
                     .unwrap();
             });
             cook(root);
@@ -92,7 +92,7 @@ fn static_light_cookies_filter_lightmaps_and_probes() {
             .unwrap();
         sun.set(&Visibility::Visible).unwrap();
         sun.set(
-            &Transform3d::from_translation(-Vec3::Y)
+            &Transform::from_translation(-Vec3::Y)
                 .try_looking_at(Vec3::ZERO, Vec3::Z)
                 .unwrap(),
         )
@@ -149,7 +149,7 @@ fn multimesh_walls_cast_shadows_only_for_visible_instances() {
                 .unwrap();
             wall.components
                 .remove(&ComponentTypeId::new(Mesh3d::COMPONENT_ID));
-            wall.set(&Transform3d::from_translation(Vec3::new(2.0, 1.0, 0.0)))
+            wall.set(&Transform::from_translation(Vec3::new(2.0, 1.0, 0.0)))
                 .unwrap();
             let mut multi = MultiMesh3d::new(primary(3), Default::default());
             multi.material = Some(primary(13).into());
@@ -197,7 +197,7 @@ fn rectangular_lights_bake_direct_and_bounced_light_into_atlases_and_sh() {
         area.components
             .remove(&ComponentTypeId::new(DirectionalLight::COMPONENT_ID));
         area.set(
-            &Transform3d::from_translation(Vec3::Y * 0.25)
+            &Transform::from_translation(Vec3::Y * 0.25)
                 .try_looking_at(Vec3::Y, Vec3::Z)
                 .unwrap(),
         )
@@ -216,7 +216,7 @@ fn rectangular_lights_bake_direct_and_bounced_light_into_atlases_and_sh() {
             .unwrap();
         probe.parent = None;
         probe
-            .set(&Transform3d::from_translation(Vec3::Y * 0.5))
+            .set(&Transform::from_translation(Vec3::Y * 0.5))
             .unwrap();
     });
     cook(root);
@@ -335,7 +335,7 @@ fn bounce_rays_sample_both_textures_and_ignore_a_single_sided_backface() {
             .find(|row| row.id == entity(6))
             .unwrap();
         sun.set(
-            &Transform3d::from_translation(-Vec3::Y)
+            &Transform::from_translation(-Vec3::Y)
                 .try_looking_at(Vec3::ZERO, Vec3::Z)
                 .unwrap(),
         )
@@ -394,7 +394,7 @@ fn shadows_respect_layers_visibility_static_eligibility_and_flags_far_from_origi
     edit_scene(&authored, |scene| {
         let mut parent = SceneEntity::new(entity(20), "Far from origin");
         parent
-            .set(&Transform3d::from_translation(Vec3::X * 1e6))
+            .set(&Transform::from_translation(Vec3::X * 1e6))
             .unwrap();
         scene.entities.push(parent);
         for row in &mut scene.entities {
@@ -499,7 +499,7 @@ fn direct_fixture(root: &Path) {
             .find(|row| row.id == entity(6))
             .unwrap();
         sun.set(
-            &Transform3d::from_translation(Vec3::Y)
+            &Transform::from_translation(Vec3::Y)
                 .try_looking_at(Vec3::ZERO, Vec3::Z)
                 .unwrap(),
         )

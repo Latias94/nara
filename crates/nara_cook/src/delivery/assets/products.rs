@@ -17,6 +17,8 @@ use nara_render_data::{SpriteMaterialData, animation::SpriteAnimationSet};
 use nara_render_frame::shader::PostProcessShaderAsset;
 use nara_scene::cooked::{CookedPrefab, CookedScene, UnknownComponentPolicy};
 
+use crate::spatial_migration::{has_retired_timeline_tracks, is_retired_track};
+
 use super::{
     Cooker, DeliveryError,
     links::ProductLinks,
@@ -199,7 +201,18 @@ impl Cooker {
                 SpriteAnimationSet::from_cooked(&bytes).map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::PropertyAnimation => {
-                PropertyAnimationClip::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                let clip = PropertyAnimationClip::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                if let Some(track) = clip
+                    .tracks()
+                    .iter()
+                    .find(|track| is_retired_track(&track.component, &track.path))
+                {
+                    return Err(asset.error(format!(
+                        "property animation targets retired spatial field {}.{}; migrate the source and recook",
+                        track.component, track.path,
+                    )));
+                }
             }
             NpakEntryKind::AnimationGraph => {
                 let graph = nara_animation::graph::CookedAnimationGraph::from_cooked(&bytes)
@@ -332,6 +345,13 @@ impl Cooker {
             NpakEntryKind::Timeline => {
                 let timeline = nara_animation::timeline::TimelineAsset::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
+                if has_retired_timeline_tracks(timeline.tracks())
+                    .map_err(|error| asset.error(error))?
+                {
+                    return Err(asset.error(
+                        "timeline targets a retired spatial field; migrate the source and recook",
+                    ));
+                }
                 linked.extend(
                     timeline
                         .asset_dependencies()

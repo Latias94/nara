@@ -18,7 +18,7 @@ use nara_scene::{
     authoring::{PrefabInstance, SceneDocument, SceneEntity, builtin_component_schemas},
     components::ModelScene3dSource,
     cooked::{CookedRegistry, CookedScene, UnknownComponentPolicy},
-    spatial::Transform3d,
+    spatial::Transform,
 };
 
 const SCENE: &str = "f2ccaa32-1010-7000-8000-000000000701";
@@ -60,7 +60,7 @@ fn stale_baked_delivery_is_visible_and_rebake_delivers_the_gameplay_edits() {
     ))
     .unwrap();
     prefab.entities[0]
-        .set(&Transform3d::from_xyz(1., 0., 0.))
+        .set(&Transform::from_xyz(1., 0., 0.))
         .unwrap();
     prefab.write(root.join(PREFAB_SOURCE)).unwrap();
     let mut scene = SceneDocument::new(SCENE.parse().unwrap());
@@ -106,13 +106,13 @@ fn stale_baked_delivery_is_visible_and_rebake_delivers_the_gameplay_edits() {
 
     let position = Vec3::new(2., 0.25, 3.);
     prefab.entities[0]
-        .set(&Transform3d::from_translation(position))
+        .set(&Transform::from_translation(position))
         .unwrap();
     prefab.write(root.join(PREFAB_SOURCE)).unwrap();
     assert_stale(root, entry, PREFAB_SOURCE);
 
     let mut marker = SceneEntity::new(SPAWN.parse().unwrap(), "RespawnPoint");
-    marker.set(&Transform3d::from_xyz(3., 1., 0.)).unwrap();
+    marker.set(&Transform::from_xyz(3., 1., 0.)).unwrap();
     scene.entities.push(marker);
     scene.write_with(root.join(SOURCE), &schemas).unwrap();
     assert_stale(root, entry, SOURCE);
@@ -145,7 +145,7 @@ fn stale_baked_delivery_is_visible_and_rebake_delivers_the_gameplay_edits() {
         .unwrap();
     assert!(document.row(SPAWN.parse().unwrap()).is_some());
     let beacon = document.row(MOUNT.parse().unwrap()).unwrap();
-    assert_eq!(beacon.get::<Transform3d>().unwrap().translation, position);
+    assert_eq!(beacon.get::<Transform>().unwrap().translation, position);
 }
 
 fn select(root: &Path, entry: &str) {

@@ -15,7 +15,7 @@ use nara_asset::{
 };
 #[cfg(feature = "baozi-importer")]
 use nara_asset::{ImportedBundle, MODEL_IMPORTER};
-use nara_cook::{baked_scene::BakeDependencies, delivery::BakeArchive};
+use nara_cook::{baked_scene::BakeDependencies, delivery::BakeArchive, schema::RigidBody2d};
 use nara_core::{Affine3A, AssetId, EntityUuid, Vec2, Vec3, Vec4};
 use nara_reflect::Schema;
 use nara_render_data::{
@@ -28,7 +28,7 @@ use nara_scene::{
         AmbientLight, AnimationSource, DirectionalLight, Mesh3d, PointLight, RigidBody3d,
         SpotLight, StandardMaterial,
     },
-    spatial::{MorphWeights3d, Transform3d, Visibility},
+    spatial::{MorphWeights3d, Transform, Visibility},
 };
 
 use super::{
@@ -728,7 +728,7 @@ pub(super) fn frames(document: &SceneDocument) -> Result<Frames, BakeError> {
         for index in path.into_iter().rev() {
             let row = &document.entities[index];
             frame *= row
-                .typed::<Transform3d>()?
+                .typed::<Transform>()?
                 .map_or(Affine3A::IDENTITY, |transform| transform.affine());
             if !frame.is_finite() {
                 return Err(invalid(format!("invalid world transform on {}", row.id)));
@@ -736,6 +736,9 @@ pub(super) fn frames(document: &SceneDocument) -> Result<Frames, BakeError> {
             moving |= row
                 .typed::<RigidBody3d>()?
                 .is_some_and(|body| body != RigidBody3d::Static)
+                || row
+                    .typed::<RigidBody2d>()?
+                    .is_some_and(|body| body != RigidBody2d::Static)
                 || row.typed::<AnimationSource>()?.is_some()
                 || row.typed::<BoneSocket>()?.is_some()
                 || row.typed::<MorphWeights3d>()?.is_some();

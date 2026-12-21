@@ -182,6 +182,11 @@ impl AuthoringSession {
         Self::from_manifest(project, read_manifest_config(project)?)
     }
 
+    #[cfg(feature = "delivery")]
+    pub(crate) fn open_source_only(project: &Path) -> Result<Self, ProjectCheckError> {
+        Self::with_registry(project, read_manifest_config(project)?, Default::default())
+    }
+
     pub fn from_manifest(
         project: &Path,
         manifest: ProjectManifest,
@@ -243,6 +248,17 @@ impl AuthoringSession {
             ))
             .into());
         }
+        let session = Self::with_registry(project, manifest, importers)?;
+        #[cfg(feature = "delivery")]
+        let session = Self { tools, ..session };
+        Ok(session)
+    }
+
+    fn with_registry(
+        project: &Path,
+        manifest: ProjectManifest,
+        importers: nara_asset::ImporterRegistry,
+    ) -> Result<Self, ProjectCheckError> {
         let asset_root = AssetSourcePath::new(manifest.paths.assets.as_str())
             .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
         let directory = DirAssetSource::new(project).map_err(|source| AssetScanError::Io {
@@ -258,7 +274,7 @@ impl AuthoringSession {
             scan_options,
             importers: importers.into(),
             #[cfg(feature = "delivery")]
-            tools,
+            tools: Default::default(),
         })
     }
 

@@ -15,7 +15,7 @@ use nara_scene::{
         Camera3dSource, Collider3dSource, DirectionalLight, Mesh3d, ModelScene3dSource, PointLight,
         Projection3dSource, SpotLight, StandardMaterial,
     },
-    spatial::{MorphWeights3d, Transform3d},
+    spatial::{MorphWeights3d, Transform},
 };
 
 use super::{
@@ -86,7 +86,7 @@ pub(super) fn expand(
             let mut entity = SceneEntity::new(node_id, node.name.clone());
             entity.parent = Some(node.parent.map_or(id, |parent| node_ids[parent as usize]));
             entity.set(
-                &Transform3d::try_from_affine(node.local_transform).ok_or_else(|| {
+                &Transform::try_from_affine(node.local_transform).ok_or_else(|| {
                     invalid(format!("invalid transform on model node {}", node.id))
                 })?,
             )?;
@@ -223,7 +223,7 @@ fn attachment_pose(row: &mut SceneEntity, axes: ModelLocalAxes) -> Result<(), Ba
     let (scale, rotation, translation) = axes
         .try_decompose_trs()
         .ok_or_else(|| invalid(format!("invalid model attachment axes on {}", row.id)))?;
-    row.set(&Transform3d {
+    row.set(&Transform {
         scale,
         rotation,
         translation,

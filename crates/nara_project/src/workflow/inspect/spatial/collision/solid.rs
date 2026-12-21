@@ -1,7 +1,5 @@
-use std::collections::BTreeMap;
-
 use nara_asset::model::{MeshTopology, ModelAsset};
-use nara_core::{Affine3A, EntityUuid, Mat3, Quat};
+use nara_core::{Affine3A, Mat3};
 use nara_physics::RigidBodyMode;
 use nara_physics3d::{
     Collider3d, CompoundCollider3d, GravityScale3d, PhysicsPose3d,
@@ -11,27 +9,17 @@ use nara_reflect::Schema;
 use nara_scene::{
     authoring::SceneEntity,
     components::{Collider3dSource, MeshCollider3d, ModelScene3dSource, RigidBody3d, Sensor3d},
-    spatial::Transform3d,
+    spatial::Transform,
 };
 
 use super::{
-    Geometry, GeometryProblem, MeshSources, Motion, SpatialScene, has, typed, world_frames,
+    Geometry, GeometryProblem, MeshSources, Motion, SpatialFrame, SpatialScene, WorldFrames, has,
+    typed,
 };
 use crate::workflow::diagnostics::Diagnostic;
 
-#[derive(Clone, Copy)]
-pub(in super::super) struct World3d {
-    pub(in super::super) affine: Affine3A,
-    rotation: Quat,
-}
-
-impl World3d {
-    const IDENTITY: Self = Self {
-        affine: Affine3A::IDENTITY,
-        rotation: Quat::IDENTITY,
-    };
-
-    fn compose(self, local: Transform3d) -> Option<Self> {
+impl SpatialFrame {
+    fn compose(self, local: Transform) -> Option<Self> {
         let affine = self.affine * local.affine();
         affine.is_finite().then(|| Self {
             affine,
@@ -47,23 +35,10 @@ impl World3d {
     }
 }
 
-pub(in super::super) fn frames_3d(scene: &SpatialScene) -> BTreeMap<EntityUuid, Option<World3d>> {
-    world_frames(scene, World3d::IDENTITY, |parent, row| {
-        match row.local_transform_3d {
-            Some(local) => parent.compose(local),
-            None if row
-                .component_types
-                .iter()
-                .any(|id| id == Transform3d::COMPONENT_ID) =>
-            {
-                None
-            }
-            None => Some(parent),
-        }
-    })
-}
-
-pub(in super::super) fn model_frames(model: &ModelAsset, frame: World3d) -> Option<Vec<World3d>> {
+pub(in super::super) fn model_frames(
+    model: &ModelAsset,
+    frame: SpatialFrame,
+) -> Option<Vec<SpatialFrame>> {
     let nodes = model.nodes();
     let mut frames = vec![None; nodes.len()];
     let mut chain = Vec::new();
@@ -79,7 +54,7 @@ pub(in super::super) fn model_frames(model: &ModelAsset, frame: World3d) -> Opti
             next = nodes[index].parent.map(|index| index as usize);
         }
         for index in chain.drain(..).rev() {
-            parent = parent.compose(Transform3d::try_from_affine(nodes[index].local_transform)?)?;
+            parent = parent.compose(Transform::try_from_affine(nodes[index].local_transform)?)?;
             frames[index] = Some(parent);
         }
     }
@@ -92,14 +67,14 @@ pub(in super::super) fn has_3d_geometry(row: &SceneEntity) -> bool {
 
 pub(in super::super) fn gather_3d(
     scene: &SpatialScene,
+    frames: &WorldFrames,
     meshes: &mut MeshSources<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Geometry<Collider> {
-    let frames = frames_3d(scene);
     let mut result = Geometry::new(
         scene,
         &[
-            Transform3d::COMPONENT_ID,
+            Transform::COMPONENT_ID,
             Collider3dSource::COMPONENT_ID,
             ModelScene3dSource::COMPONENT_ID,
             RigidBody3d::COMPONENT_ID,
@@ -180,14 +155,14 @@ fn motion(row: &SceneEntity) -> Result<Motion, GeometryProblem> {
 fn build_collider(
     meshes: &mut MeshSources<'_>,
     source: &Collider3dSource,
-    frame: Option<World3d>,
+    frame: Option<SpatialFrame>,
     motion: Motion,
 ) -> Result<Collider, GeometryProblem> {
     source
         .validate()
         .map_err(GeometryProblem::invalid::<Collider3dSource>)?;
     let frame = frame.ok_or_else(|| {
-        GeometryProblem::invalid::<Transform3d>("Cannot resolve the collider's world pose.")
+        GeometryProblem::invalid::<Transform>("Cannot resolve the collider's world pose.")
     })?;
     let pose = PhysicsPose3d::new(frame.affine.translation.into(), frame.rotation);
     if let Some(reference) = source.convex_hull_product() {
@@ -227,7 +202,7 @@ fn build_collider(
 fn model_compound(
     meshes: &mut MeshSources<'_>,
     source: &ModelScene3dSource,
-    frame: Option<World3d>,
+    frame: Option<SpatialFrame>,
 ) -> Result<Collider, GeometryProblem> {
     let frame = frame.ok_or_else(|| {
         GeometryProblem::invalid::<ModelScene3dSource>(
@@ -240,9 +215,9 @@ fn model_compound(
     let pose = PhysicsPose3d::new(frame.affine.translation.into(), frame.rotation);
     let frames = model_frames(
         &model,
-        World3d {
+        SpatialFrame {
             affine: frame.residual(),
-            ..World3d::IDENTITY
+            ..SpatialFrame::IDENTITY
         },
     )
     .ok_or_else(|| {
@@ -275,7 +250,7 @@ fn model_compound(
 fn model_colliders(
     meshes: &mut MeshSources<'_>,
     source: &ModelScene3dSource,
-    frame: Option<World3d>,
+    frame: Option<SpatialFrame>,
 ) -> Result<Vec<Collider>, GeometryProblem> {
     let Some(mode) = source
         .collider_mode()

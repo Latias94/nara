@@ -326,6 +326,8 @@ fn proposal() -> Value {
         }),
         &[],
     );
+    let mut rotation = vector(4);
+    rotation["description"] = json!("Unit quaternion in XYZW order");
     let operations = [
         tagged(
             "op",
@@ -335,8 +337,8 @@ fn proposal() -> Value {
         ),
         tagged(
             "op",
-            "set_transform3d",
-            json!({ "entity": uuid(), "translation": vector(3), "rotation": vector(4), "scale": vector(3) }),
+            "set_transform",
+            json!({ "entity": uuid(), "translation": vector(3), "rotation": rotation, "scale": vector(3) }),
             &["entity", "translation", "rotation", "scale"],
         ),
         tagged(

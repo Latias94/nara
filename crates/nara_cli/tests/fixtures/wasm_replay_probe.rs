@@ -11,7 +11,7 @@ use nara_input::{
 };
 use nara_physics2d::{Collider2d, ExternalImpulse2d, Physics2dPlugin, PhysicsWorld2d, RigidBody2d};
 use nara_physics3d::{Collider3d, ExternalImpulse3d, Physics3dPlugin, PhysicsWorld3d, RigidBody3d};
-use nara_scene::spatial::{Transform2d, Transform3d};
+use nara_scene::spatial::Transform;
 
 fn run(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     let log = serde_json::from_slice(bytes)?;
@@ -22,27 +22,27 @@ fn run(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         .spawn((
             RigidBody2d::Dynamic,
             Collider2d::Circle { radius: 0.5 },
-            Transform2d::from_xy(0.0, 1.0),
+            Transform::from_xy(0.0, 1.0),
         ))
         .id();
     world.spawn((
         Collider2d::Box {
             half_extents: Vec2::new(4.0, 0.5),
         },
-        Transform2d::from_xy(0.0, -0.5),
+        Transform::from_xy(0.0, -0.5),
     ));
     let body_3d = world
         .spawn((
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.5 },
-            Transform3d::from_translation(Vec3::Y),
+            Transform::from_translation(Vec3::Y),
         ))
         .id();
     world.spawn((
         Collider3d::Cuboid {
             half_extents: Vec3::new(4.0, 0.5, 4.0),
         },
-        Transform3d::from_translation(Vec3::NEG_Y * 0.5),
+        Transform::from_translation(Vec3::NEG_Y * 0.5),
     ));
     let mut input = ActionState::default();
     let physics = nara_physics2d::PHYSICS_PROVENANCE;

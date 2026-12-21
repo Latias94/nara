@@ -15,6 +15,7 @@ use nara_core::{
     vfs::{DirAssetSource, to_slash_path},
 };
 use nara_manifest::ProjectDelivery;
+use nara_reflect::CatalogFingerprint;
 use serde::{Deserialize, Serialize};
 
 use super::GAME_ARCHIVE;
@@ -24,7 +25,8 @@ use crate::{
 };
 
 pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
-const RECEIPT_VERSION: u32 = 1;
+const RECEIPT_VERSION: u32 = 2;
+const COOK_ABI: &str = "nara.cook.unified-spatial.v1";
 const MAX_RECEIPT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -371,7 +373,16 @@ pub(super) struct CookReceipt {
     asset_root: AssetSourcePath,
     #[serde(default)]
     delivery: Option<ProjectDelivery>,
+    #[serde(default)]
+    compatibility: Option<CookCompatibility>,
     inputs: CookInputs,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CookCompatibility {
+    abi: String,
+    schema_fingerprint: CatalogFingerprint,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -386,11 +397,16 @@ impl CookReceipt {
     pub(super) fn new(
         asset_root: &str,
         delivery: Option<&ProjectDelivery>,
+        schema_fingerprint: CatalogFingerprint,
         inputs: CookInputs,
     ) -> io::Result<Self> {
         Ok(Self {
             asset_root: AssetSourcePath::new(asset_root).map_err(io::Error::other)?,
             delivery: delivery.cloned(),
+            compatibility: Some(CookCompatibility {
+                abi: COOK_ABI.to_owned(),
+                schema_fingerprint,
+            }),
             inputs,
         })
     }
@@ -473,6 +489,19 @@ pub(super) fn verify(
     let requested_root = relative_asset_root(project, asset_root)?;
     if requested_root != *root {
         return Err(invalid("the asset root changed since Cook"));
+    }
+    let compatibility = receipt
+        .cook
+        .compatibility
+        .as_ref()
+        .ok_or_else(|| invalid("the Cook receipt is missing its ABI and Schema fingerprint"))?;
+    if compatibility.abi != COOK_ABI {
+        return Err(invalid("the Cook ABI changed since Cook"));
+    }
+    let schema_fingerprint =
+        super::active_cook_schema_fingerprint(project).map_err(io::Error::other)?;
+    if compatibility.schema_fingerprint != schema_fingerprint {
+        return Err(invalid("the Cook Schema catalog changed since Cook"));
     }
     if !receipt.archive.matches(&mut archive)? {
         return Err(invalid(

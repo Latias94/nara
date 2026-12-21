@@ -33,12 +33,12 @@ fn nav_recipe_cache_tracks_scene_and_prefab_source_changes() {
                 "station": (id: "{prefab}", hint: "station.prefab.ron"),
             }}, entities: [
                 (id: "0193a100-1111-7000-8000-000000000044", name: "Deck", components: {{
-                    "nara.Transform3d": (translation: (0.0, -0.15, 0.0)),
+                    "nara.Transform": (translation: (0.0, -0.15, 0.0)),
                     "nara.Collider3dSource": (half_extents: (4.0, 0.15, 4.0)),
                 }}),
                 (id: "0193a100-1111-7000-8000-000000000045", name: "Station", prefab: "@station",
                  overrides: {{
-                    "nara.Transform3d.translation": (0.0, 0.70, {offset}),
+                    "nara.Transform.translation": (0.0, 0.70, {offset}),
                     "game.StationTuning.cooldown": 2.0,
                  }}),
             ])"#
@@ -48,10 +48,10 @@ fn nav_recipe_cache_tracks_scene_and_prefab_source_changes() {
         format!(
             r#"Prefab(version: 1, id: "{prefab}", entities: [
                 (id: "0193a100-1111-7000-8000-000000000046", name: "Station", components: {{
-                    "nara.Transform3d": (),
+                    "nara.Transform": (),
                     "nara.Collider3dSource": (half_extents: (0.65, 0.70, {depth})),
                     "game.StationTuning": (cooldown: 1.0),
-                }}, component_versions: {{"nara.Transform3d": {transform_version}}}),
+                }}, component_versions: {{"nara.Transform": {transform_version}}}),
             ])"#
         )
     };
@@ -106,7 +106,7 @@ fn nav_recipe_cache_tracks_scene_and_prefab_source_changes() {
     assert!(
         error
             .to_string()
-            .contains("cannot apply override 'nara.Transform3d.translation'"),
+            .contains("cannot apply override 'nara.Transform.translation'"),
         "{error}"
     );
 }

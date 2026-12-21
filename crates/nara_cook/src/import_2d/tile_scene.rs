@@ -6,13 +6,26 @@ use std::collections::BTreeSet;
 
 use nara_asset::{AssetId, AssetProductRef, ImportError};
 use nara_core::{DocumentId, EntityUuid, Vec2};
-use nara_reflect::ComponentSchemaCatalog;
+use nara_reflect::{ComponentCodecError, ComponentSchema, ComponentSchemaCatalog, Schema};
 use nara_scene::{
-    Tags, Visibility,
+    Name, Tags, Visibility,
     authoring::{ColliderSource, SceneDocument, SceneEntity, TilemapSource},
-    components::{TileOrientations, Transform2d},
+    components::{TileOrientations, Transform},
     cook::{CookedSceneOutput, cook_flattened_scene},
 };
+
+// The column set is shared by both lowerers. The scene encoder supplies Name.
+pub(super) fn scene_column_schemas() -> Result<[ComponentSchema; 7], ComponentCodecError> {
+    Ok([
+        Name::type_schema()?,
+        Transform::type_schema()?,
+        TilemapSource::type_schema()?,
+        TileOrientations::type_schema()?,
+        ColliderSource::type_schema()?,
+        Tags::type_schema()?,
+        Visibility::type_schema()?,
+    ])
+}
 
 use super::{
     HiddenLayerPolicy, Import2dError, ImportedLdtkProject, ImportedTiledMap, LdtkEntity, LdtkLayer,
@@ -476,7 +489,7 @@ impl LdtkLowerer<'_> {
                 let center_x = offset.x + ((col_start + col_end + 1) as f32 * 0.5) * tile_side;
                 let center_y = offset.y - (row_y as f32 + 0.5) * tile_side;
                 let transform =
-                    Transform2d::from_xy(center_x, if center_y == 0.0 { 0.0 } else { center_y });
+                    Transform::from_xy(center_x, if center_y == 0.0 { 0.0 } else { center_y });
                 let collider = ColliderSource {
                     half_extents: Vec2::new(span * tile_side * 0.5, tile_side * 0.5),
                     radius: None,
@@ -753,7 +766,7 @@ fn tiled_object_transform(
     obj: &TiledObject,
     layer_offset: [f64; 2],
     alignment: [f32; 2],
-) -> Transform2d {
+) -> Transform {
     let origin = y_up_offset(layer_offset[0] + obj.x, layer_offset[1] + obj.y);
     let rotation = if obj.rotation == 0.0 {
         0.0
@@ -778,7 +791,7 @@ fn tiled_object_transform(
     } else {
         origin
     };
-    Transform2d::from_translation(Vec2::new(
+    Transform::from_xy(
         if translation.x == 0.0 {
             0.0
         } else {
@@ -789,11 +802,11 @@ fn tiled_object_transform(
         } else {
             translation.y
         },
-    ))
-    .with_rotation(rotation)
+    )
+    .with_rotation_z(rotation)
 }
 
-fn ldtk_entity_transform(entity: &LdtkEntity, layer_offset: Vec2) -> Transform2d {
+fn ldtk_entity_transform(entity: &LdtkEntity, layer_offset: Vec2) -> Transform {
     let [px_x, px_y] = entity.px;
     let [pivot_x, pivot_y] = entity.pivot.unwrap_or([0.5, 0.5]);
     let w = entity.width as f32;
@@ -802,7 +815,7 @@ fn ldtk_entity_transform(entity: &LdtkEntity, layer_offset: Vec2) -> Transform2d
     let local_y = px_y as f32 + (0.5 - pivot_y) * h;
     let world_x = layer_offset.x + local_x;
     let world_y = layer_offset.y - local_y;
-    Transform2d::from_xy(
+    Transform::from_xy(
         if world_x == 0.0 { 0.0 } else { world_x },
         if world_y == 0.0 { 0.0 } else { world_y },
     )
@@ -933,7 +946,7 @@ impl MapScene {
         }
         let (grid, orientations) = layer.into_grid(self.id);
         let mut row = SceneEntity::new(self.derive_uuid(base_key)?, name);
-        row.set(&Transform2d::from_translation(offset))
+        row.set(&Transform::from_xy(offset.x, offset.y))
             .map_err(ImportError::adapter)?;
         row.set(&grid).map_err(ImportError::adapter)?;
         if !orientations.words.0.is_empty() {
@@ -950,7 +963,7 @@ impl MapScene {
         &mut self,
         key: &str,
         name: &str,
-        transform: Transform2d,
+        transform: Transform,
         collider: Option<ColliderSource>,
         tags: Tags,
         visible: bool,

@@ -234,7 +234,7 @@ fn import_quad(bytes: &[u8], context: &ImportContext<'_>) -> Result<ImportedBund
     let translation = |keys| {
         PropertyTrack::new(
             None,
-            ComponentTypeId::new("nara.Transform3d"),
+            ComponentTypeId::new("nara.Transform"),
             ComponentFieldPath::from_fields(["translation"]),
             keys,
         )

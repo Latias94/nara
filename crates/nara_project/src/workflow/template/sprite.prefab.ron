@@ -14,7 +14,7 @@ Prefab(
                     tint: (0.22, 0.72, 0.9, 1.0),
                     image: "@white",
                 ),
-                "nara.Transform2d": (),
+                "nara.Transform": (),
             }},
         ),
     ],

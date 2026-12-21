@@ -815,7 +815,12 @@ fn cook_with_policy(
         &roots.scenes,
         &roots.boot_assets,
         &project,
-        CookReceipt::new(&manifest.paths.assets, Some(profile), inputs)?,
+        CookReceipt::new(
+            &manifest.paths.assets,
+            Some(profile),
+            cooker.catalog_fingerprint(),
+            inputs,
+        )?,
         &mut stop,
     )?;
     let mut report = cooker.report(archive, None, bytes, pack.len());
@@ -1150,17 +1155,37 @@ fn prepare(
     } else {
         (ExportTarget::Host, &profile.features)
     };
-    let project_schemas =
-        if profile.scenes.is_empty() && profile.assets.is_empty() && profile.boot_assets.is_empty()
-        {
-            ComponentSchemaCatalog::default()
-        } else {
-            load_schemas(project, features, target, policy, stop, emit)?
-        };
+    let project_schemas = if profile_uses_project_schemas(profile) {
+        load_schemas(project, features, target, policy, stop, emit)?
+    } else {
+        ComponentSchemaCatalog::default()
+    };
     if !manifest.bitmasks.is_empty() {
         manifest.validate_bitmasks(&scene_schemas(&project_schemas)?)?;
     }
     Cooker::open(session, export, policy, project_schemas)
+}
+
+fn profile_uses_project_schemas(profile: &ProjectDelivery) -> bool {
+    !profile.scenes.is_empty() || !profile.assets.is_empty() || !profile.boot_assets.is_empty()
+}
+
+fn active_cook_schema_fingerprint(
+    project: &Path,
+) -> Result<nara_reflect::CatalogFingerprint, DeliveryError> {
+    let manifest = read_manifest_config(project)?;
+    let mut schemas = ComponentSchemaCatalog::default();
+    if let Some(profile) = manifest.delivery.filter(profile_uses_project_schemas) {
+        schemas = load_schemas(
+            project,
+            &profile.features,
+            ExportTarget::Host,
+            ProjectTrust::Untrusted.into(),
+            &mut || false,
+            &mut |_| {},
+        )?;
+    }
+    Ok(ComponentSchemaCatalog::from_components(scene_schemas(&schemas)?)?.fingerprint())
 }
 
 fn load_schemas(

@@ -98,7 +98,7 @@ fn animation_assets_follow_scene_dependencies_and_revalidate_warm_cooks() {
             "actor.anim.ron",
             tracks,
             "nara.property-animation",
-            r#"(duration_ns: 100000000, tracks: [(component: "nara.Transform2d", path: "rotation", keyframes: [(time_ns: 0, value: F32(0.0)), (time_ns: 100000000, value: F32(1.0))])])"#,
+            r#"(duration_ns: 100000000, tracks: [(component: "nara.Transform", path: "rotation_z", keyframes: [(time_ns: 0, value: F32(0.0)), (time_ns: 100000000, value: F32(1.0))])])"#,
         ),
     ] {
         fs::write(root.join(name), source).unwrap();

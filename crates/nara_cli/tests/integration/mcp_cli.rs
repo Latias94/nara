@@ -421,7 +421,7 @@ fn diagnostic_failures_leave_the_tool_available_in_the_same_session() {
     let fields = structured(&replies[7]);
     assert_eq!(fields["ok"], true);
     let components = fields["components"].as_array().unwrap();
-    assert!(components.contains(&json!("nara.Transform2d")));
+    assert!(components.contains(&json!("nara.Transform")));
     assert!(
         components
             .iter()
@@ -480,7 +480,9 @@ fn scene_digest_query_and_schema_share_headless_workflows() {
         format!(
             r#"
         Scene(version: 1, id: "{document}", entities: [
-            (id: "{entity}", name: "Marker", components: {{"nara.Transform2d": ()}}),
+            (id: "{entity}", name: "Camera", components: {{
+                "nara.Transform": (), "nara.Camera2dSource": (),
+            }}),
         ])"#
         ),
     )
@@ -515,7 +517,7 @@ fn scene_digest_query_and_schema_share_headless_workflows() {
             call(
                 5,
                 "nara_schema_example",
-                json!({ "component_type": "nara.Transform2d" }),
+                json!({ "component_type": "nara.Transform" }),
             ),
         ],
     );
@@ -535,7 +537,7 @@ fn scene_digest_query_and_schema_share_headless_workflows() {
         schema["example_ron"]
             .as_str()
             .unwrap()
-            .contains("nara.Transform2d")
+            .contains("nara.Transform")
     );
     assert!(!root.join(".nara").exists());
 }

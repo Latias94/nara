@@ -29,7 +29,7 @@ use nara_scene::{
         SpotLight, StandardMaterial,
     },
     cooked::{CookedRegistry, CookedScene},
-    spatial::Transform3d,
+    spatial::Transform,
 };
 use serde_json::Value;
 
@@ -296,7 +296,7 @@ fn constant_environment_has_matching_probe_and_atlas_energy() {
             .find(|row| row.id == entity(11))
             .unwrap();
         probe
-            .set(&Transform3d::from_translation(Vec3::new(1.55, 0.65, 0.0)))
+            .set(&Transform::from_translation(Vec3::new(1.55, 0.65, 0.0)))
             .unwrap();
     });
     write_product(root, "image", 21, &image([32, 64, 128, 255]));
@@ -433,7 +433,7 @@ fn model_expansion_preserves_mask4_layers_and_shadow_flags_like_layers_scene() {
 
     let mut scene = SceneDocument::new(SCENE.parse().unwrap());
     let mut barrier = SceneEntity::new(entity(1), "Barrier");
-    barrier.set(&Transform3d::IDENTITY).unwrap();
+    barrier.set(&Transform::IDENTITY).unwrap();
     barrier
         .set(&ModelScene3dSource {
             model: primary(3),
@@ -452,13 +452,13 @@ fn model_expansion_preserves_mask4_layers_and_shadow_flags_like_layers_scene() {
 
     let mut cam1 = SceneEntity::new(entity(2), "Mask1");
     cam1.set(&mask1).unwrap();
-    cam1.set(&Transform3d::from_xyz(5.0, 3.8, 5.8)).unwrap();
+    cam1.set(&Transform::from_xyz(5.0, 3.8, 5.8)).unwrap();
     cam1.set(&Camera3dSource::default()).unwrap();
     scene.entities.push(cam1);
 
     let mut cam4 = SceneEntity::new(entity(3), "Mask4");
     cam4.set(&mask4).unwrap();
-    cam4.set(&Transform3d::from_xyz(5.0, 3.8, 5.8)).unwrap();
+    cam4.set(&Transform::from_xyz(5.0, 3.8, 5.8)).unwrap();
     cam4.set(&Camera3dSource {
         enabled: false,
         order: 1,
@@ -470,7 +470,7 @@ fn model_expansion_preserves_mask4_layers_and_shadow_flags_like_layers_scene() {
     let mut sun = SceneEntity::new(entity(4), "Sun");
     sun.set(&mask5).unwrap();
     sun.set(
-        &Transform3d::from_translation(Vec3::new(0.2, 4.0, 0.2))
+        &Transform::from_translation(Vec3::new(0.2, 4.0, 0.2))
             .try_looking_at(Vec3::ZERO, Vec3::Z)
             .unwrap(),
     )
@@ -736,7 +736,7 @@ fn fixture(root: &Path) {
             &material.encode_cooked().unwrap(),
         );
         let mut row = SceneEntity::new(entity(mesh_key), format!("Mesh {i}"));
-        row.set(&Transform3d::default()).unwrap();
+        row.set(&Transform::default()).unwrap();
         row.set(&Mesh3d::product(primary(mesh_key))).unwrap();
         row.set(&StandardMaterial::product(primary(material_key)))
             .unwrap();
@@ -751,7 +751,7 @@ fn fixture(root: &Path) {
     }
     let mut sun = SceneEntity::new(entity(6), "Sun");
     sun.set(
-        &Transform3d::from_translation(Vec3::new(0.22, 1.0, 0.02))
+        &Transform::from_translation(Vec3::new(0.22, 1.0, 0.02))
             .try_looking_at(Vec3::ZERO, Vec3::Z)
             .unwrap(),
     )
@@ -765,7 +765,7 @@ fn fixture(root: &Path) {
     scene.entities.push(sun);
     let mut spot = SceneEntity::new(entity(7), "Spot");
     spot.set(
-        &Transform3d::from_translation(Vec3::new(-0.1, 2.0, 0.5))
+        &Transform::from_translation(Vec3::new(-0.1, 2.0, 0.5))
             .try_looking_at(Vec3::new(-2.0, 1.0, 0.5), Vec3::Y)
             .unwrap(),
     )
@@ -778,7 +778,7 @@ fn fixture(root: &Path) {
     scene.entities.push(spot);
     let mut point = SceneEntity::new(entity(8), "Point");
     point
-        .set(&Transform3d::from_translation(Vec3::new(1.4, 2.4, 1.0)))
+        .set(&Transform::from_translation(Vec3::new(1.4, 2.4, 1.0)))
         .unwrap();
     point
         .set(&PointLight {
@@ -797,14 +797,14 @@ fn fixture(root: &Path) {
     scene.entities.push(ambient);
     let mut parent = SceneEntity::new(entity(10), "Probe parent");
     parent
-        .set(&Transform3d::from_translation(Vec3::new(0.85, 0.5, 0.0)))
+        .set(&Transform::from_translation(Vec3::new(0.85, 0.5, 0.0)))
         .unwrap();
     let parent_id = parent.id;
     scene.entities.push(parent);
     let mut probe = SceneEntity::new(entity(11), "Probe");
     probe.parent = Some(parent_id);
     probe
-        .set(&Transform3d::from_translation(Vec3::new(0.43, 0.65, 0.0)))
+        .set(&Transform::from_translation(Vec3::new(0.43, 0.65, 0.0)))
         .unwrap();
     probe.set(&IrradianceProbe3d::default()).unwrap();
     scene.entities.push(probe);

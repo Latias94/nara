@@ -92,6 +92,17 @@ private editor tools and requires --trusted.
 Example: nara mcp serve
 ",
         #[cfg(feature = "delivery")]
+        "migrate-spatial" => "Stage Wave 98 scene, prefab, and property animation source updates.
+
+Usage: nara migrate-spatial [project | --project <dir>] --out <new directory> [--depth-target <entity UUID>]... [--json]
+
+Stage outside the scanned asset root or in an ignored directory. Outputs contain changed sources
+at their paths relative to the project. Review the batch before applying it and recooking.
+The command resolves source bindings and validates original clips against animation graphs.
+Use --depth-target for source entities bound to painter depth tracks in game code.
+Migrate legacy timelines separately with TimelineSource::migrate_spatial_tracks.
+",
+        #[cfg(feature = "delivery")]
         "cook" => "Cook runtime assets into .nara/game.npak and publish the segmented asset manifest.
 
 Usage: nara cook [project | --project <dir>] [--trusted] [--json]
