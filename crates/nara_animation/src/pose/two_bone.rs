@@ -1,6 +1,6 @@
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_ecs::{Entity, World, error::BevyError};
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 use super::{
     PoseConstraintStatus, PoseState, hierarchy_path, joint, math, parent_affine, propagate_pose,
@@ -140,42 +140,27 @@ fn solved_rotations(
     if mid_index == 0 || root_index <= mid_index {
         return None;
     }
-    let root = *world.get::<Transform3d>(solver.root)?;
-    let mid = *world.get::<Transform3d>(solver.mid)?;
-    let double_trs = |local: Transform3d| {
-        let mut affine = Affine3A::IDENTITY.as_daffine3();
-        let rotation = local.orientation().as_dquat().normalize();
-        affine.translation = local.translation.as_dvec3();
-        affine.matrix3.x_axis = (rotation * Vec3::X.as_dvec3()) * f64::from(local.scale.x);
-        affine.matrix3.y_axis = (rotation * Vec3::Y.as_dvec3()) * f64::from(local.scale.y);
-        affine.matrix3.z_axis = (rotation * Vec3::Z.as_dvec3()) * f64::from(local.scale.z);
-        affine
-    };
+    let root = *world.get::<Transform>(solver.root)?;
+    let mid = *world.get::<Transform>(solver.mid)?;
+    use socket::double_trs;
     let relative = |path: &[Entity]| {
         path.iter()
             .rev()
-            .filter_map(|&entity| world.get::<Transform3d>(entity))
-            .fold(Affine3A::IDENTITY.as_daffine3(), |parent, &local| {
-                parent * double_trs(local)
+            .filter_map(|&entity| socket::precise_local_affine(world, entity))
+            .fold(Affine3A::IDENTITY.as_daffine3(), |parent, local| {
+                parent * local
             })
     };
-    let world_affine = |entity| {
-        let path = state.socket_poses.world_path(world, entity)?;
-        let composed = path
-            .into_iter()
-            .fold(Affine3A::IDENTITY.as_daffine3(), |parent, local| {
-                parent * double_trs(local)
-            });
-        composed.is_finite().then_some(composed)
-    };
+    let mut scratch = Vec::new();
+    let mut world_affine = |entity| socket::world_affine(world, entity, &mut scratch);
     let root_parent = match path.get(root_index + 1) {
         Some(&parent) => world_affine(parent)?,
         None => Affine3A::IDENTITY.as_daffine3(),
     };
     let origin = root_parent.transform_point3(root.translation.as_dvec3());
     let into_solve = root_parent.matrix3.inverse();
-    let entity_position = |entity, offset: Vec3| {
-        world.get::<GlobalTransform3d>(entity)?;
+    let mut entity_position = |entity, offset: Vec3| {
+        world.get::<GlobalTransform>(entity)?;
         Some(world_affine(entity)?.transform_point3(offset.as_dvec3()))
     };
     let target = match solver.target_entity {
@@ -191,7 +176,7 @@ fn solved_rotations(
     // Work relative to the root origin throughout. World f32 positions can round away even
     // multi-unit links far from the origin. These paths preserve local offsets in f64.
     let relays = relative(&path[mid_index + 1..root_index]);
-    let upper_frame = double_trs(Transform3d {
+    let upper_frame = double_trs(Transform {
         translation: Vec3::ZERO,
         ..root
     }) * relays;
@@ -290,7 +275,7 @@ fn solved_rotations(
         .as_quat();
 
     // Recompose the mid parent with the fully solved root before aiming the lower link.
-    let solved_root = double_trs(Transform3d {
+    let solved_root = double_trs(Transform {
         translation: Vec3::ZERO,
         rotation: root_rotation,
         ..root

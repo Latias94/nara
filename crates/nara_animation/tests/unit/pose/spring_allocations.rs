@@ -5,7 +5,7 @@ use std::{
 };
 
 use nara_ecs::{IntoSystem, bevy_ecs::system::System as _};
-use nara_scene::spatial::{propagate_spatial_3d, register_spatial_3d};
+use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use super::*;
 use crate::pose::{capture_references, restore_procedural_pose};
@@ -40,22 +40,22 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 #[test]
 fn spring_stage_reuses_storage_for_wind_collision_and_pose_writeback() {
     let mut world = World::new();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     world.init_resource::<PoseState>();
     world.insert_resource(VirtualTime {
         delta: Duration::from_millis(16),
         ..Default::default()
     });
-    let root = world.spawn(Transform3d::IDENTITY).id();
+    let root = world.spawn(Transform::IDENTITY).id();
     let tip = world
-        .spawn((Transform3d::from_translation(Vec3::X), ChildOf(root)))
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(root)))
         .id();
     world.spawn((
         SpringCollider3d::Sphere {
             offset: Vec3::ZERO,
             radius: 0.4,
         },
-        Transform3d::from_translation(Vec3::X),
+        Transform::from_translation(Vec3::X),
     ));
     world.spawn(WorldWind3d::default());
     world.spawn(SpringBone3d {
@@ -67,19 +67,19 @@ fn spring_stage_reuses_storage_for_wind_collision_and_pose_writeback() {
     for _ in 0..8 {
         restore_procedural_pose(&mut world);
         capture_references(&mut world);
-        world.run_system_cached(propagate_spatial_3d).unwrap();
+        world.run_system_cached(propagate_spatial).unwrap();
         system
             .run_without_applying_deferred((), &mut world)
             .unwrap();
     }
     assert_ne!(
-        world.get::<Transform3d>(root).unwrap().rotation,
+        world.get::<Transform>(root).unwrap().rotation,
         Quat::IDENTITY
     );
     for _ in 0..16 {
         restore_procedural_pose(&mut world);
         capture_references(&mut world);
-        world.run_system_cached(propagate_spatial_3d).unwrap();
+        world.run_system_cached(propagate_spatial).unwrap();
         ALLOCATIONS.with(|count| {
             count.set(Some(0));
             let result = system.run_without_applying_deferred((), &mut world);
@@ -92,21 +92,21 @@ fn spring_stage_reuses_storage_for_wind_collision_and_pose_writeback() {
 #[test]
 fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
     let mut world = World::new();
-    register_spatial_3d(&mut world);
+    register_spatial(&mut world);
     let host = world
-        .spawn(Transform3d {
+        .spawn(Transform {
             scale: Vec3::new(12., 1., 0.5),
-            ..Transform3d::IDENTITY
+            ..Transform::IDENTITY
         })
         .id();
-    let root = world.spawn((Transform3d::IDENTITY, ChildOf(host))).id();
+    let root = world.spawn((Transform::IDENTITY, ChildOf(host))).id();
     let tip = world
-        .spawn((Transform3d::from_translation(Vec3::X), ChildOf(root)))
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(root)))
         .id();
     // The nearby capsule belongs to another character. Neither distant character
     // should reach the narrow phase even when the animated root is stretched.
     for x in [12., 500., -900.] {
-        let other = world.spawn(Transform3d::from_xyz(x, 0., 0.)).id();
+        let other = world.spawn(Transform::from_xyz(x, 0., 0.)).id();
         world.spawn((
             ChildOf(other),
             SpringCollider3d::Capsule {
@@ -116,16 +116,13 @@ fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
             },
         ));
     }
-    world.run_system_cached(propagate_spatial_3d).unwrap();
-    let sockets = SocketPoses::default();
+    world.run_system_cached(propagate_spatial).unwrap();
     let mut path = Vec::new();
     let mut colliders: Vec<_> = world
-        .query::<(Entity, &SpringCollider3d, &GlobalTransform3d)>()
+        .query::<(Entity, &SpringCollider3d, &GlobalTransform)>()
         .iter(&world)
         .map(|(id, shape, global)| {
-            let origin = sockets
-                .precise_point(&world, id, Vec3::ZERO, &mut path)
-                .unwrap();
+            let origin = socket::precise_point(&world, id, Vec3::ZERO, &mut path).unwrap();
             let collider = Collider::from_world(origin, *shape, global).unwrap();
             (id, collider, Bounds::collider(collider))
         })
@@ -144,7 +141,6 @@ fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
         host,
         &spring,
         frame,
-        &sockets,
         &mut History::default(),
         &mut work,
     )
@@ -158,7 +154,6 @@ fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
         host,
         &spring,
         frame,
-        &sockets,
         &mut History::default(),
         &mut work,
     )

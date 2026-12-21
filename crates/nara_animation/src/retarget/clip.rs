@@ -9,7 +9,7 @@ use crate::{KeyframeValue, PropertyAnimationClip};
 use nara_asset::model::SkeletonAsset;
 use nara_core::{EntityUuid, Quat};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, Schema};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use super::AnimationRetargetError;
 
@@ -20,7 +20,7 @@ use super::AnimationRetargetError;
 pub struct SkeletalAnimationClip {
     clip: PropertyAnimationClip,
     pub(super) skeleton: Arc<SkeletonAsset>,
-    rest: Vec<Transform3d>,
+    rest: Vec<Transform>,
     tracks: BTreeMap<usize, Vec<(usize, JointField)>>,
 }
 
@@ -44,7 +44,7 @@ impl SkeletalAnimationClip {
         }
         let mut tracks: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (index, track) in clip.tracks().iter().enumerate() {
-            if track.component.as_str() != Transform3d::COMPONENT_ID {
+            if track.component.as_str() != Transform::COMPONENT_ID {
                 continue;
             }
             let Some((&joint, field)) = targets
@@ -112,7 +112,7 @@ impl SkeletalAnimationClip {
 
     /// Samples one joint at a clip-relative time in `0..=clip.duration()`.
     #[must_use]
-    pub fn sample_joint(&self, joint: usize, time: Duration) -> Option<Transform3d> {
+    pub fn sample_joint(&self, joint: usize, time: Duration) -> Option<Transform> {
         let mut local = *self.rest.get(joint)?;
         let time = time.min(self.clip.duration());
         if let Some(tracks) = self.tracks.get(&joint) {
@@ -161,7 +161,7 @@ impl JointField {
         }
     }
 
-    fn write(self, local: &mut Transform3d, value: &KeyframeValue) -> bool {
+    fn write(self, local: &mut Transform, value: &KeyframeValue) -> bool {
         match (self, value) {
             (Self::Translation(None), KeyframeValue::Vec3(value)) => local.translation = *value,
             (Self::Translation(Some(axis)), KeyframeValue::F32(value)) => {

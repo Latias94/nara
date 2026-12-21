@@ -1,7 +1,7 @@
 use glam::{DVec3, Vec2};
 use nara_ecs::Component;
 
-use crate::spatial::Transform2d;
+use crate::spatial::Transform;
 
 use super::{CatmullRomKind, SplineError, curve::Curve, impl_sampling};
 
@@ -58,7 +58,7 @@ pub struct ClosestSplinePoint2d {
 
 /// A validated piecewise cubic curve in the plane.
 #[derive(Debug, Clone, Component)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Deserialize),

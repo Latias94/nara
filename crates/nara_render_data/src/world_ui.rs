@@ -2,7 +2,7 @@ use nara_asset::AssetProductRef;
 use nara_core::Vec2;
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use crate::RenderLayers;
 
@@ -51,7 +51,7 @@ pub struct WorldUiResolution {
     authoring_initial,
     validate = Self::validate_schema
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct WorldUi3d {
     pub source: WorldUiSource,
     pub size_meters: Vec2,

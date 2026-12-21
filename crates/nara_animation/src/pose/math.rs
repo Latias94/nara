@@ -1,5 +1,5 @@
 use nara_core::{Affine3A, Mat3, Quat, Vec3, try_decompose_affine_trs};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 pub(super) fn invertible(affine: Affine3A) -> bool {
     affine.is_finite() && affine.as_daffine3().matrix3.determinant() != 0.0
@@ -37,8 +37,8 @@ pub(super) fn rotation(affine: Affine3A) -> Option<Quat> {
 
 /// Preserve translation exactly. The local transform component stores TRS, so a sheared local
 /// socket matrix must be projected onto an orthonormal rotation and signed axis scales.
-pub(super) fn local_transform(affine: Affine3A) -> Option<Transform3d> {
-    if let Some(transform) = Transform3d::try_from_affine(affine) {
+pub(super) fn local_transform(affine: Affine3A) -> Option<Transform> {
+    if let Some(transform) = Transform::try_from_affine(affine) {
         return Some(transform);
     }
     let rotation = rotation(affine)?;
@@ -49,7 +49,7 @@ pub(super) fn local_transform(affine: Affine3A) -> Option<Transform3d> {
         basis.y_axis.dot(matrix.y_axis) as f32,
         basis.z_axis.dot(matrix.z_axis) as f32,
     );
-    let transform = Transform3d {
+    let transform = Transform {
         translation: affine.translation.into(),
         rotation,
         scale,

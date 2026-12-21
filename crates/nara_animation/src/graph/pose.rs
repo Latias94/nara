@@ -12,7 +12,7 @@ use super::{
     root_motion::{mirror_rotation, yaw_free_tilt},
 };
 use crate::{KeyframeValue, PropertyAnimationError, PropertyTrack, player::BlendValue};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 mod bindings;
 mod motion;
@@ -36,6 +36,7 @@ pub(super) struct Sample {
     reference: KeyframeValue,
     authored: Option<EntityUuid>,
     pub(super) uses_rest: bool,
+    pub(super) restore_native: bool,
 }
 
 impl Sample {
@@ -49,7 +50,14 @@ impl Sample {
             reference,
             authored,
             uses_rest: false,
+            restore_native: false,
         }
+    }
+
+    pub(super) fn release(rest: KeyframeValue) -> Self {
+        let mut sample = Self::new(rest.clone(), rest, None);
+        sample.restore_native = true;
+        sample
     }
 
     fn from_rest(upper: &Self, binding: &Field, fields: BindingFields<'_>) -> Option<Self> {
@@ -58,9 +66,9 @@ impl Sample {
             if !rotation.is_finite() {
                 return None;
             }
-            *rotation = Transform3d {
+            *rotation = Transform {
                 rotation: *rotation,
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             }
             .orientation();
             if fields.is_planar_owner_rotation(binding) {
@@ -76,6 +84,7 @@ impl Sample {
             reference: rest,
             authored,
             uses_rest: true,
+            restore_native: false,
         }
     }
 
@@ -95,6 +104,7 @@ impl Sample {
             reference: read(&self.reference)?,
             authored,
             uses_rest: self.uses_rest,
+            restore_native: self.restore_native,
         })
     }
 
@@ -354,6 +364,7 @@ impl PoseScratch {
                     reference: sample.reference.finish().into_owned(),
                     authored: sample.authored,
                     uses_rest: sample.uses_rest,
+                    restore_native: false,
                 },
             )
         }));
@@ -384,16 +395,60 @@ impl Pose {
     }
 
     pub(super) fn covers(&self, key: usize, fields: BindingFields<'_>) -> bool {
-        if self.fields.contains_key(&key) {
+        let held = |index| {
+            self.fields
+                .get(&index)
+                .is_some_and(|sample| !sample.restore_native)
+        };
+        if held(key) {
             return true;
         }
         let binding = fields.field(key);
         let path = binding.path.segments();
-        (0..path.len()).rev().any(|len| {
-            fields
-                .find(binding, &path[..len])
-                .is_some_and(|ancestor| self.fields.contains_key(&ancestor))
-        })
+        if binding.component.as_str() == Transform::COMPONENT_ID
+            && let Some(ComponentFieldPathSegment::Field(rotation)) = path.first()
+            && matches!(
+                rotation.as_str(),
+                "rotation" | "rotation_z" | "rotation_euler"
+            )
+            && self.fields.keys().any(|&key| {
+                let other = fields.field(key);
+                held(key)
+                    && other.target == binding.target
+                    && other.component == binding.component
+                    && other.path.segments().len() == 1
+                    && matches!(
+                        other.path.top_level_field(),
+                        Some("rotation" | "rotation_z" | "rotation_euler")
+                    )
+                    && other.path.top_level_field() != Some(rotation.as_str())
+            })
+        {
+            return true;
+        }
+        (0..path.len())
+            .rev()
+            .any(|len| fields.find(binding, &path[..len]).is_some_and(held))
+    }
+
+    pub(super) fn replaces_whole_rotation_with_axes(
+        &self,
+        field: &Field,
+        fields: BindingFields<'_>,
+    ) -> bool {
+        field.component.as_str() == Transform::COMPONENT_ID
+            && field.path.segments().len() == 1
+            && matches!(
+                field.path.top_level_field(),
+                Some("rotation" | "rotation_z" | "rotation_euler")
+            )
+            && self.fields.iter().any(|(&index, sample)| {
+                let other = fields.field(index);
+                !sample.restore_native
+                    && other.target == field.target
+                    && other.component == field.component
+                    && matches!(other.path.segments(), [ComponentFieldPathSegment::Field(name), ComponentFieldPathSegment::Field(_)] if name == "rotation")
+            })
     }
 
     pub(super) fn layer(
@@ -557,7 +612,7 @@ fn additive(
         let ratio = (f64::from(value) / f64::from(reference)).abs();
         (f64::from(base) * (1.0 - weight + ratio * weight)) as f32
     };
-    let is_scale = field.component.as_str() == Transform3d::COMPONENT_ID
+    let is_scale = field.component.as_str() == Transform::COMPONENT_ID
         && matches!(field.path.segments().first(), Some(ComponentFieldPathSegment::Field(field)) if field == "scale");
     let channels = |base: &Color, value: &Color, reference: &Color| {
         Color::rgba(
@@ -604,12 +659,24 @@ fn mirror_value<'a>(
     use ComponentFieldPathSegment::Field;
     use KeyframeValue as V;
 
-    if track.component.as_str() != Transform3d::COMPONENT_ID {
+    if track.component.as_str() != Transform::COMPONENT_ID {
         return value;
     }
     match (track.path.segments(), value.as_ref()) {
         ([Field(field)], V::Vec3(v)) if field == "translation" => {
             Cow::Owned(V::Vec3(nara_core::Vec3::new(-v.x, v.y, v.z)))
+        }
+        ([Field(field)], V::F32(angle)) if field == "rotation_z" => Cow::Owned(V::F32(-angle)),
+        ([Field(field)], V::Vec3(angles)) if field == "rotation_euler" => Cow::Owned(V::Vec3(
+            nara_core::Vec3::new(angles.x, -angles.y, -angles.z),
+        )),
+        ([Field(field)], V::Vec4(q)) if field == "rotation" => {
+            Cow::Owned(V::Vec4(Vec4::new(q.x, -q.y, -q.z, q.w)))
+        }
+        ([Field(field), Field(axis)], V::F32(value))
+            if field == "rotation" && (axis == "y" || axis == "z") =>
+        {
+            Cow::Owned(V::F32(-value))
         }
         ([Field(field)], V::Quat(q)) if field == "rotation" => {
             Cow::Owned(V::Quat(mirror_rotation(*q)))
@@ -631,12 +698,15 @@ pub(super) fn root_channel(
 ) -> Result<Option<RootChannel>, AnimationGraphError> {
     use ComponentFieldPathSegment::Field;
 
-    if track.component.as_str() != Transform3d::COMPONENT_ID {
+    if track.component.as_str() != Transform::COMPONENT_ID {
         return Ok(None);
     }
     match track.path.segments() {
         [Field(field)] if field == "translation" => Ok(Some(RootChannel::Translation)),
         [Field(field)] if field == "rotation" => Ok(Some(RootChannel::Rotation)),
+        [Field(field), ..] if field == "rotation_z" || field == "rotation_euler" => Err(
+            AnimationGraphError::UnsupportedRootRotationTrack(track.path.clone()),
+        ),
         [Field(field), ..] if field == "translation" || field == "rotation" => {
             Err(AnimationGraphError::PartialRootTrack)
         }

@@ -5,7 +5,7 @@ use nara_reflect::{
 };
 use nara_scene::{
     SceneRegistry,
-    spatial::{MorphWeights3d, Transform3d},
+    spatial::{MorphWeights3d, Transform},
 };
 
 use super::{
@@ -33,7 +33,7 @@ pub(super) fn prepare_schema_property<T>(
     next_slot: usize,
 ) -> Result<Option<CommitProperty>, PropertyAnimationError> {
     let ops = schema_properties(world, sample.component, |component| match component {
-        Transform3d::COMPONENT_ID => Some(SchemaPropertyOps::of::<Transform3d>()),
+        Transform::COMPONENT_ID => Some(SchemaPropertyOps::of::<Transform>()),
         MorphWeights3d::COMPONENT_ID => Some(SchemaPropertyOps::of::<MorphWeights3d>()),
         _ => None,
     })?;

@@ -5,7 +5,7 @@ use nara_ecs::{
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 use nara_reflect::{Schema, SchemaValue};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use crate::gpu_particle_playback::sync_attached_emitters;
 use crate::{
@@ -38,7 +38,7 @@ pub enum GpuParticleSpawnShape2d {
     default,
     authoring_initial
 )]
-#[require(Transform2d, GpuParticlePlayback)]
+#[require(Transform, GpuParticlePlayback)]
 #[component(on_add = sync_attached_emitters, on_remove = detach_playback)]
 pub struct GpuParticleEmitter2d {
     pub max_particles: u32,

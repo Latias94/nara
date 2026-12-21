@@ -275,6 +275,8 @@ pub enum SceneEvent {
 
 #[derive(Debug, Error)]
 pub enum SceneError {
+    #[error("scene root {entity} has a non-finite or sheared transform offset")]
+    InvalidTransformOffset { entity: EntityUuid },
     #[error("invalid prefab root override: {0}")]
     InvalidPrefabOverride(&'static str),
     #[error("install ScenePlugin before loading scenes")]
@@ -803,12 +805,20 @@ fn has_live_identity(world: &World, address: LiveEntityAddress, entity: Entity) 
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SceneSpawnOptions {
+    /// Optional affine-composed offset for top-level scene roots.
+    pub transform: Option<crate::spatial::Transform>,
     pub unknown_components: UnknownComponentPolicy,
     /// Preview hosts may lack loaders for products used only by game systems.
     pub skip_unregistered_dependencies: bool,
 }
 
 impl SceneSpawnOptions {
+    #[must_use]
+    pub const fn with_transform(mut self, transform: crate::spatial::Transform) -> Self {
+        self.transform = Some(transform);
+        self
+    }
+
     #[must_use]
     pub const fn with_unknown_components(mut self, policy: UnknownComponentPolicy) -> Self {
         self.unknown_components = policy;
@@ -827,10 +837,8 @@ impl SceneSpawnOptions {
 pub struct SceneInstantiateOptions {
     /// Optional parent entity attached to every top-level root entity in the instantiated scene.
     pub parent: Option<Entity>,
-    /// Optional 2D root transform composed onto top-level roots.
-    pub transform_2d: Option<crate::spatial::Transform2d>,
-    /// Optional 3D root transform composed onto top-level roots.
-    pub transform_3d: Option<crate::spatial::Transform3d>,
+    /// Optional affine-composed offset for top-level roots.
+    pub transform: Option<crate::spatial::Transform>,
     pub unknown_components: UnknownComponentPolicy,
     pub skip_unregistered_dependencies: bool,
 }
@@ -932,7 +940,18 @@ fn instantiate_pending(
         request.options,
         request.preload_source.as_ref(),
     )?;
-    kind.rebase_prepared(world, &mut prepared, request.authored_world_space);
+    spawn::validate_activation_parent(
+        world,
+        scene_id,
+        request.options.parent,
+        kind.replaces_main(),
+    )?;
+    kind.prepare_origin(
+        world,
+        &mut prepared,
+        request.options.parent,
+        request.authored_world_space,
+    )?;
     let (_, dependencies) = request
         .prepared
         .as_mut()
@@ -1008,18 +1027,25 @@ impl ActivationKind {
         epoch.is_some_and(|epoch| manager.switch_epoch.load(Ordering::Relaxed) != epoch)
     }
 
-    fn rebase_prepared(self, world: &mut World, scene: &mut PreparedScene<'_>, absolute: bool) {
-        if let Some(&origin) = world.get_resource::<crate::WorldOriginOffset3d>()
-            && origin.accumulated_offset != [0.0; 3]
-            && (absolute
-                || self.replaces_main()
-                    && scene
-                        .component_rows::<crate::WorldPartitionGridSource>()
-                        .next()
-                        .is_some())
-        {
-            scene.rebase_3d_roots(world, origin);
-        }
+    fn prepare_origin(
+        self,
+        world: &mut World,
+        scene: &mut PreparedScene<'_>,
+        parent: Option<Entity>,
+        absolute: bool,
+    ) -> Result<(), SceneError> {
+        let absolute = absolute
+            || self.replaces_main()
+                && scene
+                    .component_rows::<crate::WorldPartitionGridSource>()
+                    .next()
+                    .is_some();
+        let origin = world
+            .get_resource::<crate::WorldOriginOffset3d>()
+            .copied()
+            .filter(|origin| absolute && origin.accumulated_offset != [0.0; 3]);
+        scene.prepare_origin(world, parent, origin, None)?;
+        Ok(())
     }
 }
 
@@ -1139,6 +1165,7 @@ fn commit_instance(
         Err(cancelled())
     } else {
         (|| {
+            crate::cooked::validate_live_origin_domains(world, &entry.entities, parent)?;
             if world.resource::<AssetServer>().runtime_source_generation() != source_generation {
                 return Err(SceneError::PreloadStale { scene_id });
             }

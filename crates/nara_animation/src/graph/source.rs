@@ -1,14 +1,18 @@
+use std::collections::BTreeMap;
+
 use nara_asset::AssetProductRef;
 use nara_core::{AssetId, Vec2};
+use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment};
 use serde::Deserialize;
 
 use super::{
-    AnimParameter, AnimationGraphError, AnimationNode,
+    AnimParameter, AnimationGraphError, AnimationNode, LayerMode,
     blend_space::sorted_points,
-    definition::{GraphData, MAX_DEPTH, Node},
+    definition::{GraphData, MAX_DEPTH, Node, Weight},
 };
 #[cfg(feature = "cook")]
 use super::{CookedAnimationGraph, blend_space::BlendSpace2d};
+use crate::PropertyAnimationClip;
 
 pub use nara_asset::MAX_ANIMATION_GRAPH_SOURCE_BYTES;
 
@@ -41,6 +45,27 @@ impl From<ClipReference> for AssetProductRef {
 pub struct AnimationGraphSource {
     pub(super) data: GraphData<AssetProductRef, Vec<Vec2>>,
     dependencies: Vec<AssetProductRef>,
+}
+
+/// A graph migration input that requires a source clip or an explicit scale-curve migration.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SpatialGraphMigrationError {
+    #[error("additive layer node {layer_node}, clip node {clip_node}: missing source {clip:?}")]
+    MissingClip {
+        layer_node: usize,
+        clip_node: usize,
+        clip: AssetProductRef,
+    },
+    #[error(
+        "additive layer node {layer_node}, clip node {clip_node}, track {track} ({path}) of {clip:?} uses legacy planar scale deltas"
+    )]
+    LegacyAdditiveScale {
+        layer_node: usize,
+        clip_node: usize,
+        clip: AssetProductRef,
+        track: usize,
+        path: ComponentFieldPath,
+    },
 }
 
 impl AnimationGraphSource {
@@ -103,6 +128,53 @@ impl AnimationGraphSource {
     #[must_use]
     pub fn clip_dependencies(&self) -> &[AssetProductRef] {
         &self.dependencies
+    }
+
+    /// Checks original, unmigrated clips before rewriting any graph inputs. Affected scale
+    /// curves need an explicit conversion from additive deltas to multiplicative ratios.
+    /// Node indices are in compiled postorder. Track indices address the validated clip.
+    pub fn validate_spatial_migration(
+        &self,
+        clips: &BTreeMap<AssetProductRef, PropertyAnimationClip>,
+    ) -> Result<(), SpatialGraphMigrationError> {
+        use SpatialGraphMigrationError::*;
+
+        for (layer_node, node) in self.data.nodes.iter().enumerate() {
+            let Node::Layer {
+                layer,
+                mask,
+                mode: LayerMode::Additive,
+                weight,
+                ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            if matches!(weight, Weight::Constant(weight) if *weight == 0.0) {
+                continue;
+            }
+            let start = self.data.nodes[*layer].start;
+            for (offset, node) in self.data.nodes[start..=*layer].iter().enumerate() {
+                let Node::Clip(link) = &node.kind else {
+                    continue;
+                };
+                let clip_node = start + offset;
+                let clip = link.clip;
+                let source = clips.get(&clip).ok_or(MissingClip {
+                    layer_node,
+                    clip_node,
+                    clip,
+                })?;
+                if let Some((track, data)) = source.tracks().iter().enumerate().find(|(_, track)| {
+                    track.component.as_str() == "nara.Transform2d"
+                        && matches!(track.path.segments().first(), Some(ComponentFieldPathSegment::Field(field)) if field == "scale")
+                        && mask.as_ref().is_none_or(|mask| mask.weight(track.target_child) > 0.0)
+                }) {
+                    return Err(LegacyAdditiveScale { layer_node, clip_node, clip, track, path: data.path.clone() });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Bakes 2D topology once, preserving sample indices for the runtime.

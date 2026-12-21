@@ -39,7 +39,7 @@ use nara_scene::{
     components::{AnimationSource, Camera2dSource},
     cook::cook_flattened_scene,
     cooked::{CookedRegistry, CookedScene, UnknownComponentPolicy},
-    spatial::{MorphWeights3d, Transform2d, Transform3d, Visibility},
+    spatial::{MorphWeights3d, Transform, Visibility},
     switch_scene_sync,
 };
 use uuid::Uuid;
@@ -111,7 +111,7 @@ fn marked_clip(tracks: Vec<PropertyTrack>) -> PropertyAnimationClip {
 
 fn translation() -> PropertyTrack {
     track(
-        Transform2d::COMPONENT_ID,
+        Transform::COMPONENT_ID,
         "translation.x",
         [
             (Duration::ZERO, KeyframeValue::F32(0.0)),
@@ -154,11 +154,11 @@ fn waiting_typed_tracks_preserve_player_and_tween_samples_until_ready() {
     )
     .unwrap();
     let player = world
-        .spawn((Transform2d::default(), AnimationPlayer::new(clip)))
+        .spawn((Transform::default(), AnimationPlayer::new(clip)))
         .id();
     let tween = world
         .spawn((
-            Transform2d::default(),
+            Transform::default(),
             Tween2d::new(STEP * 2, Easing::Linear)
                 .with_translation(Vec2::ZERO, Vec2::splat(8.0))
                 .with_tint(Color::WHITE, Color::WHITE),
@@ -180,11 +180,7 @@ fn waiting_typed_tracks_preserve_player_and_tween_samples_until_ready() {
         );
         for entity in [player, tween] {
             assert_eq!(
-                app.world()
-                    .get::<Transform2d>(entity)
-                    .unwrap()
-                    .translation
-                    .x,
+                app.world().get::<Transform>(entity).unwrap().translation.x,
                 0.0
             );
         }
@@ -207,11 +203,7 @@ fn waiting_typed_tracks_preserve_player_and_tween_samples_until_ready() {
     assert!(!app.world().get::<Tween2d>(tween).unwrap().is_finished());
     for entity in [player, tween] {
         assert_eq!(
-            app.world()
-                .get::<Transform2d>(entity)
-                .unwrap()
-                .translation
-                .x,
+            app.world().get::<Transform>(entity).unwrap().translation.x,
             4.0
         );
     }
@@ -257,7 +249,7 @@ fn a_failing_schema_track_keeps_earlier_values_ticks_and_recoverable_markers() {
     let clip = add_asset(world, make_clip(256)).unwrap();
     let entity = world
         .spawn((
-            Transform2d::default(),
+            Transform::default(),
             AnimationPlayer::new(clip),
             AnimatedFields::default(),
         ))
@@ -284,7 +276,7 @@ fn a_failing_schema_track_keeps_earlier_values_ticks_and_recoverable_markers() {
     ));
     assert!(!player.is_playing());
     assert_eq!(player.elapsed(), STEP);
-    assert_eq!(world.get::<Transform2d>(entity).unwrap().translation.x, 4.0);
+    assert_eq!(world.get::<Transform>(entity).unwrap().translation.x, 4.0);
     let fields = world.get::<AnimatedFields>(entity).unwrap();
     assert_eq!(fields.position.x, 3.0);
     assert_eq!(fields.u8_value, Some(4));
@@ -390,7 +382,7 @@ fn typed_3d_tracks_compose_in_track_order_and_reuse_morph_storage() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let morph = MorphWeights3d::COMPONENT_ID;
-    let transform = Transform3d::COMPONENT_ID;
+    let transform = Transform::COMPONENT_ID;
     let alias = entity_id(7);
     let mut tracks: Vec<_> = (0..WEIGHTS)
         .map(|i| constant_3d(morph, &format!("weights[{i}]"), KeyframeValue::F32(0.5)))
@@ -415,7 +407,7 @@ fn typed_3d_tracks_compose_in_track_order_and_reuse_morph_storage() {
     let entity = world
         .spawn((
             AnimationPlayer::new(clip),
-            Transform3d::default(),
+            Transform::default(),
             MorphWeights3d { weights },
         ))
         .id();
@@ -436,7 +428,7 @@ fn typed_3d_tracks_compose_in_track_order_and_reuse_morph_storage() {
             .iter()
             .all(|&weight| weight == 0.5)
     );
-    let transform = world.get::<Transform3d>(entity).unwrap();
+    let transform = world.get::<Transform>(entity).unwrap();
     assert_eq!(transform.translation, Vec3::new(2.0, 2.0, 4.0));
     assert_eq!(transform.rotation, Quat::from_xyzw(0.0, 0.75, 0.0, 1.0));
     let tick = world
@@ -468,7 +460,7 @@ fn an_invalid_late_morph_index_rolls_back_the_typed_batch() {
         marked_clip(vec![
             constant_3d(morph, "weights[0]", KeyframeValue::F32(1.0)),
             constant_3d(
-                Transform3d::COMPONENT_ID,
+                Transform::COMPONENT_ID,
                 "scale",
                 KeyframeValue::Vec3(Vec3::splat(2.0)),
             ),
@@ -479,7 +471,7 @@ fn an_invalid_late_morph_index_rolls_back_the_typed_batch() {
     let entity = world
         .spawn((
             AnimationPlayer::new(clip),
-            Transform3d::default(),
+            Transform::default(),
             MorphWeights3d {
                 weights: vec![0.25, 0.5],
             },
@@ -496,10 +488,7 @@ fn an_invalid_late_morph_index_rolls_back_the_typed_batch() {
 
     app.step_fixed(STEP).unwrap();
     let world = app.world();
-    assert_eq!(
-        world.get::<Transform3d>(entity),
-        Some(&Transform3d::IDENTITY)
-    );
+    assert_eq!(world.get::<Transform>(entity), Some(&Transform::IDENTITY));
     assert_eq!(
         world.get::<MorphWeights3d>(entity).unwrap().weights,
         [0.25, 0.5]
@@ -663,13 +652,13 @@ fn waiting_discards_prepared_writes_and_retries_without_advancing() {
     let entity = world
         .spawn((
             AnimationPlayer::new(clip),
-            Transform2d::default(),
+            Transform::default(),
             AnimatedFields::default(),
         ))
         .id();
     let changed = world
         .entity(entity)
-        .get_change_ticks::<Transform2d>()
+        .get_change_ticks::<Transform>()
         .unwrap()
         .changed;
     let mut events = world
@@ -682,12 +671,12 @@ fn waiting_discards_prepared_writes_and_retries_without_advancing() {
         world.get::<AnimationPlayer>(entity).unwrap().elapsed(),
         Duration::ZERO
     );
-    assert_eq!(world.get::<Transform2d>(entity).unwrap().translation.x, 0.0);
+    assert_eq!(world.get::<Transform>(entity).unwrap().translation.x, 0.0);
     assert_eq!(world.get::<AnimatedFields>(entity).unwrap().position.y, 0.0);
     assert_eq!(
         world
             .entity(entity)
-            .get_change_ticks::<Transform2d>()
+            .get_change_ticks::<Transform>()
             .unwrap()
             .changed,
         changed
@@ -704,7 +693,7 @@ fn waiting_discards_prepared_writes_and_retries_without_advancing() {
         world.get::<AnimationPlayer>(entity).unwrap().elapsed(),
         STEP
     );
-    assert_eq!(world.get::<Transform2d>(entity).unwrap().translation.x, 4.0);
+    assert_eq!(world.get::<Transform>(entity).unwrap().translation.x, 4.0);
     assert_eq!(world.get::<AnimatedFields>(entity).unwrap().position.y, 2.0);
     assert_eq!(
         events.read(world.resource()).cloned().collect::<Vec<_>>(),
@@ -805,7 +794,7 @@ fn a_prepared_writer_replacing_a_tween_keeps_the_replacement_and_its_timing() {
     );
     let entity = world
         .spawn((
-            Transform2d::default(),
+            Transform::default(),
             Tween2d::new(STEP, Easing::Linear)
                 .with_delay(STEP * 2)
                 .with_tint(Color::WHITE, Color::WHITE)
@@ -834,18 +823,14 @@ fn a_prepared_writer_replacing_a_tween_keeps_the_replacement_and_its_timing() {
     assert!(!replacement.is_finished());
     assert_eq!(replacement.id(), None);
     assert_eq!(
-        app.world().get::<Transform2d>(entity).unwrap().translation,
+        app.world().get::<Transform>(entity).unwrap().xy(),
         Vec2::ZERO
     );
     app.step_fixed(STEP).unwrap();
     let id = app.world().get::<Tween2d>(entity).unwrap().id().unwrap();
     assert_ne!(id, original);
     assert_eq!(
-        app.world()
-            .get::<Transform2d>(entity)
-            .unwrap()
-            .translation
-            .x,
+        app.world().get::<Transform>(entity).unwrap().translation.x,
         6.0
     );
     assert_eq!(
@@ -999,11 +984,11 @@ fn a_write_only_property_rejects_a_multi_write_sample_before_side_effects() {
     )
     .unwrap();
     let player = world
-        .spawn((AnimationPlayer::new(clip), Transform2d::IDENTITY))
+        .spawn((AnimationPlayer::new(clip), Transform::IDENTITY))
         .id();
     let tween = world
         .spawn((
-            Transform2d::IDENTITY,
+            Transform::IDENTITY,
             Tween2d::new(STEP, Easing::Linear)
                 .with_translation(Vec2::ZERO, Vec2::X)
                 .with_property(
@@ -1027,10 +1012,7 @@ fn a_write_only_property_rejects_a_multi_write_sample_before_side_effects() {
     );
     assert_eq!(world.get::<Tween2d>(tween).unwrap().error(), Some(&error));
     for entity in [player, tween] {
-        assert_eq!(
-            world.get::<Transform2d>(entity).unwrap().translation,
-            Vec2::ZERO
-        );
+        assert_eq!(world.get::<Transform>(entity).unwrap().xy(), Vec2::ZERO);
     }
 }
 
@@ -1183,19 +1165,19 @@ fn source_lifecycle_preserves_manual_playback_and_restarts_a_completed_resident_
     let source = AnimationSource { clip: source };
     let attached = world
         .spawn((
-            Transform2d::default(),
+            Transform::default(),
             source.clone(),
             AnimationPlayer::new(authored),
         ))
         .id();
     let overridden = world
         .spawn((
-            Transform2d::default(),
+            Transform::default(),
             source.clone(),
             AnimationPlayer::new(authored),
         ))
         .id();
-    let generated = world.spawn((Transform2d::default(), source)).id();
+    let generated = world.spawn((Transform::default(), source)).id();
     app.step_fixed(STEP).unwrap();
     app.world_mut()
         .unwrap()
@@ -1223,7 +1205,7 @@ fn source_lifecycle_preserves_manual_playback_and_restarts_a_completed_resident_
         .insert(
             authored,
             marked_clip(vec![track(
-                Transform2d::COMPONENT_ID,
+                Transform::COMPONENT_ID,
                 "translation.y",
                 [(Duration::ZERO, KeyframeValue::F32(3.0))],
             )]),
@@ -1238,7 +1220,7 @@ fn source_lifecycle_preserves_manual_playback_and_restarts_a_completed_resident_
     );
     assert_eq!(
         app.world()
-            .get::<Transform2d>(generated)
+            .get::<Transform>(generated)
             .unwrap()
             .translation
             .y,
@@ -1358,7 +1340,7 @@ fn scene_fixture() -> Vec<u8> {
     let mut owner = SceneEntity::new(entity_id(1), "Player");
     owner.set(&Visibility::Visible).unwrap();
     owner.set(&Camera2dSource::default()).unwrap();
-    owner.set(&Transform3d::default()).unwrap();
+    owner.set(&Transform::default()).unwrap();
     owner
         .set(&MorphWeights3d {
             weights: vec![0.0, 0.25],
@@ -1416,7 +1398,7 @@ fn prepared_validation_checks_native_schema_values_and_rejects_fake_visibility_s
     );
     let typed_clip = |rotation, index: u32| {
         marked_clip(vec![
-            constant_3d(Transform3d::COMPONENT_ID, "rotation", rotation),
+            constant_3d(Transform::COMPONENT_ID, "rotation", rotation),
             constant_3d(
                 MorphWeights3d::COMPONENT_ID,
                 &format!("weights[{index}]"),
@@ -1456,7 +1438,7 @@ fn preview_skips_tracks_only_on_rows_where_their_component_was_skipped() {
         .prepare_with_policy(&registry, UnknownComponentPolicy::Skip)
         .unwrap();
     let known = track(
-        Transform3d::COMPONENT_ID,
+        Transform::COMPONENT_ID,
         "translation.x",
         [
             (Duration::ZERO, KeyframeValue::F32(0.0)),
@@ -1517,7 +1499,7 @@ fn preview_skips_tracks_only_on_rows_where_their_component_was_skipped() {
             .is_none()
     );
     assert_eq!(
-        app.world().get::<Transform3d>(owner).unwrap().translation.x,
+        app.world().get::<Transform>(owner).unwrap().translation.x,
         4.0
     );
 }
@@ -1678,7 +1660,7 @@ fn interrupting_targets(
     let b = world.spawn_empty().id();
     let (first, second) = (a.min(b), a.max(b));
     world.entity_mut(first).insert((
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
         InterruptingField {
             value: 2.0,
             morph: Some(second),
@@ -1696,7 +1678,7 @@ fn interrupting_targets(
     let clip = marked_clip(vec![
         targeted(
             constant_3d(
-                Transform3d::COMPONENT_ID,
+                Transform::COMPONENT_ID,
                 "translation.x",
                 KeyframeValue::F32(9.0),
             ),
@@ -1726,7 +1708,7 @@ fn interrupting_targets(
 fn assert_pose_transaction(app: &App, first: Entity, second: Entity, committed: bool) {
     let world = app.world();
     assert_eq!(
-        world.get::<Transform3d>(first).unwrap().translation.x,
+        world.get::<Transform>(first).unwrap().translation.x,
         if committed { 9.0 } else { 0.0 }
     );
     assert_eq!(

@@ -6,7 +6,7 @@ use nara_asset::model::{SkeletonAsset, SkeletonJoint};
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
-use nara_scene_data::spatial::Transform3d;
+use nara_scene_data::spatial::Transform;
 
 /// A semantic humanoid joint. Each rig supplies its own names for these slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, SchemaValue)]
@@ -396,8 +396,8 @@ impl BoundAnimationRetargetMap {
     /// The target's scale and non-root translations retain their input values.
     pub fn retarget_pose(
         &self,
-        source: &[Transform3d],
-        target: &mut [Transform3d],
+        source: &[Transform],
+        target: &mut [Transform],
     ) -> Result<(), AnimationRetargetError> {
         for (skeleton, expected, actual) in [
             ("source", self.source_len, source.len()),
@@ -502,7 +502,7 @@ impl RetargetFrame {
     };
 
     /// Prepends the next parent transform while climbing the hierarchy toward the palette joint.
-    pub fn with_parent(self, local: Transform3d) -> Option<Self> {
+    pub fn with_parent(self, local: Transform) -> Option<Self> {
         let frame = Self {
             affine: local.affine(),
             axes: JointAxes::from_local(local),
@@ -533,7 +533,7 @@ impl JointAxes {
         reflected: false,
     };
 
-    fn from_local(local: Transform3d) -> Self {
+    fn from_local(local: Transform) -> Self {
         let scale = local.scale;
         Self {
             rotation: local.orientation() * scale_sign_rotation(scale),
@@ -678,7 +678,7 @@ impl<'a> BindSkeleton<'a> {
 pub fn skeleton_bind_pose(
     skeleton: &SkeletonAsset,
     name: &'static str,
-) -> Result<Vec<Transform3d>, AnimationRetargetError> {
+) -> Result<Vec<Transform>, AnimationRetargetError> {
     skeleton
         .joints()
         .iter()
@@ -691,8 +691,8 @@ fn bind_local(
     joint: &SkeletonJoint,
     skeleton: &'static str,
     index: usize,
-) -> Result<Transform3d, AnimationRetargetError> {
-    Transform3d::try_from_affine(joint.local_transform)
+) -> Result<Transform, AnimationRetargetError> {
+    Transform::try_from_affine(joint.local_transform)
         .filter(|local| !local.scale.to_array().contains(&0.0))
         .ok_or(AnimationRetargetError::InvalidBind {
             skeleton,
@@ -739,11 +739,11 @@ impl BoundBone {
     /// Returns `None` if the pose cannot be converted to a finite local transform.
     pub fn retarget_local(
         &self,
-        source: Transform3d,
+        source: Transform,
         source_frame: RetargetFrame,
-        target: Transform3d,
+        target: Transform,
         target_frame: RetargetFrame,
-    ) -> Option<Transform3d> {
+    ) -> Option<Transform> {
         let sample = self.sample(source, source_frame).ok()?;
         let rotation = target_frame
             .axes
@@ -766,7 +766,7 @@ impl BoundBone {
 
     fn sample(
         self,
-        source: Transform3d,
+        source: Transform,
         relay: RetargetFrame,
     ) -> Result<BoneSample, AnimationRetargetError> {
         if !source.rotation.is_finite() || !source.scale.is_finite() {

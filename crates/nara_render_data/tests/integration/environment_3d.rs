@@ -2,7 +2,7 @@ use std::mem::{align_of, offset_of, size_of};
 
 use nara_core::{Vec2, Vec3};
 use nara_render_data::{AtmosphericSky3d, GlobalShaderParams};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
 use nara_scene::{
     EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d, WindPhase3d,
@@ -12,7 +12,7 @@ use nara_scene::{
 #[test]
 fn atmospheric_sun_points_back_along_the_directional_light() {
     let to_sun = Vec3::new(2.0, 3.0, -1.0).normalize();
-    let light = Transform3d::from_looking_to(Vec3::new(4.0, 10.0, 5.0), -to_sun, Vec3::Y)
+    let light = Transform::from_looking_to(Vec3::new(4.0, 10.0, 5.0), -to_sun, Vec3::Y)
         .unwrap()
         .with_scale(Vec3::splat(2.0));
     let sky = AtmosphericSky3d::from_directional_light_transform(&light);

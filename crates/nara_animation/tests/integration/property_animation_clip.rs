@@ -21,9 +21,9 @@ const SOURCE: &str = r#"PropertyAnimationClip(
             ],
         ),
         (
-            component: "nara.Transform2d",
+            component: "nara.Transform",
             path: "translation",
-            keyframes: [(time_ns: 0, value: Vec2((1.0, 2.0)))],
+            keyframes: [(time_ns: 0, value: Vec3((1.0, 2.0, 0.0)))],
         ),
     ],
     markers: [(time_ns: 25, name: "opened")],
@@ -54,6 +54,144 @@ fn track(path: &str, keyframes: Vec<PropertyKeyframe>) -> PropertyTrack {
         keyframes,
     )
     .unwrap()
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn spatial_clip_migration_preserves_scalar_angles_and_splits_vector_tangents() {
+    use KeyframeValue as Value;
+    let planar = |path: &str, keyframes| {
+        PropertyTrack::new(
+            None,
+            ComponentTypeId::new("nara.Transform2d"),
+            path.parse().unwrap(),
+            keyframes,
+        )
+        .unwrap()
+    };
+    let start = key(0, Value::Vec2(Vec2::new(4.0, -5.0)), Easing::Linear).with_tangents(
+        Value::Vec2(Vec2::new(1.0, 2.0)),
+        Value::Vec2(Vec2::new(3.0, 4.0)),
+    );
+    let clip = |key| {
+        PropertyAnimationClip::new(
+            Duration::from_nanos(30),
+            PropertyPlaybackMode::Once,
+            vec![
+                planar("scale", vec![key]),
+                planar("rotation", vec![keyframe_angle()]),
+                planar(
+                    "z",
+                    vec![PropertyKeyframe::new(
+                        Duration::ZERO,
+                        Value::F32(2.0),
+                        Easing::Linear,
+                    )],
+                ),
+            ],
+            vec![marker(10, "keep")],
+        )
+        .unwrap()
+    };
+    fn keyframe_angle() -> PropertyKeyframe {
+        key(
+            0,
+            KeyframeValue::F32(6.0 * std::f32::consts::PI),
+            Easing::Step,
+        )
+    }
+    let original = clip(start.clone());
+    let migrated = original.migrate_spatial_tracks().unwrap();
+    assert_eq!(migrated, migrated.migrate_spatial_tracks().unwrap());
+    assert_eq!(migrated.markers(), original.markers());
+    let track = |path: &str| {
+        migrated
+            .tracks()
+            .iter()
+            .find(|track| track.path == path.parse().unwrap())
+            .unwrap()
+    };
+    assert_eq!(track("rotation_z").keyframes(), &[keyframe_angle()]);
+    assert_eq!(track("sub_order").component.as_str(), "nara.RenderOrder2d");
+    for (path, value, incoming, outgoing) in
+        [("scale.x", 4.0, 1.0, 3.0), ("scale.y", -5.0, 2.0, 4.0)]
+    {
+        assert_eq!(
+            track(path).keyframes(),
+            &[key(0, Value::F32(value), Easing::Linear)
+                .with_tangents(Value::F32(incoming), Value::F32(outgoing))]
+        );
+    }
+    assert!(matches!(
+        clip(key(0, Value::F32(2.0), Easing::Linear)).migrate_spatial_tracks(),
+        Err(PropertyAnimationClipError::SpatialTrackValue(_))
+    ));
+    assert!(
+        original
+            .tracks()
+            .iter()
+            .any(|track| track.keyframes() == std::slice::from_ref(&start))
+    );
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn spatial_clip_migration_keeps_explicit_axes_per_target() {
+    use KeyframeValue as Value;
+
+    let target = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let legacy = |target, path: &str, keys| {
+        PropertyTrack::new(
+            target,
+            ComponentTypeId::new("nara.Transform2d"),
+            path.parse().unwrap(),
+            keys,
+        )
+        .unwrap()
+    };
+    let vector_keys = vec![
+        key(3, Value::Vec2(Vec2::new(4.0, 5.0)), Easing::Linear).with_tangents(
+            Value::Vec2(Vec2::new(1.0, 2.0)),
+            Value::Vec2(Vec2::new(3.0, 4.0)),
+        ),
+        key(20, Value::Vec2(Vec2::new(6.0, 7.0)), Easing::Linear)
+            .with_tangents(Value::Vec2(Vec2::ZERO), Value::Vec2(Vec2::ONE)),
+    ];
+    let axis_keys = vec![key(8, Value::F32(9.0), Easing::Linear)];
+    let input = PropertyAnimationClip::new(
+        Duration::from_nanos(25),
+        PropertyPlaybackMode::Once,
+        vec![
+            legacy(None, "translation.x", axis_keys.clone()),
+            legacy(None, "translation", vector_keys.clone()),
+            legacy(Some(target), "translation", vector_keys),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    let actual = input.migrate_spatial_tracks().unwrap();
+    assert_eq!(actual.tracks().len(), 4);
+    let keys = |target, path: &str| {
+        actual
+            .tracks()
+            .iter()
+            .find(|track| track.target_child == target && track.path == path.parse().unwrap())
+            .unwrap()
+            .keyframes()
+    };
+    assert_eq!(keys(None, "translation.x"), &axis_keys);
+    assert_eq!(
+        keys(None, "translation.y"),
+        &[
+            key(3, Value::F32(5.0), Easing::Linear).with_tangents(Value::F32(2.0), Value::F32(4.0)),
+            key(20, Value::F32(7.0), Easing::Linear)
+                .with_tangents(Value::F32(0.0), Value::F32(1.0)),
+        ]
+    );
+    assert_eq!(
+        keys(Some(target), "translation.x")[0].value,
+        Value::F32(4.0)
+    );
 }
 
 #[test]
@@ -240,7 +378,7 @@ fn cubic_spline_source_and_npan_store_derivatives_in_seconds() {
     let source = r#"(
         duration_ns: 2000000000,
         tracks: [(
-            component: "nara.Transform3d", path: "translation",
+            component: "nara.Transform", path: "translation",
             keyframes: [
                 (time_ns: 0, value: Vec3((0.0, 0.0, 0.0)), tangents: Some((
                     incoming: Vec3((0.0, 0.0, 0.0)), outgoing: Vec3((8.0, 0.0, 0.0)),
@@ -563,10 +701,10 @@ fn source_uses_nanoseconds_defaults_and_canonical_field_paths() {
     assert_eq!(clip.mode(), PropertyPlaybackMode::Once);
     assert_eq!(clip.duration(), Duration::from_nanos(30));
     assert_eq!(clip.markers(), &[marker(25, "opened")]);
-    assert_eq!(clip.tracks()[0].component.as_str(), "nara.Transform2d");
+    assert_eq!(clip.tracks()[0].component.as_str(), "nara.Transform");
     assert_eq!(
         clip.tracks()[0].sample(Duration::ZERO).as_ref(),
-        &KeyframeValue::Vec2(Vec2::new(1.0, 2.0))
+        &KeyframeValue::Vec3(Vec3::new(1.0, 2.0, 0.0))
     );
     let child = &clip.tracks()[1];
     assert_eq!(child.path.to_string(), "lights[2].tint");

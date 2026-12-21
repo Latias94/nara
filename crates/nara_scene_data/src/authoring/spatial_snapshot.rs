@@ -5,7 +5,7 @@ use std::{
     fmt::Write as _,
 };
 
-use nara_core::{Affine2, Affine3A, AssetId, DocumentId, EntityUuid, Mat3, Vec3};
+use nara_core::{Affine3A, AssetId, DocumentId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
 use serde::{Deserialize, Serialize};
 
@@ -13,12 +13,9 @@ use super::{
     SceneComponent, SceneDocument, SceneEntity, compact::Schemas, document_digest,
     prefab::ExpandedScene, preserve_component,
 };
-use crate::{
-    prefab_identity::child_id,
-    spatial::{Transform2d, Transform3d},
-};
+use crate::spatial::{GlobalRenderOrder2d, RenderOrder2d, Transform};
 
-pub const AUTHORING_SPATIAL_SNAPSHOT_VERSION: u32 = 1;
+pub const AUTHORING_SPATIAL_SNAPSHOT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuthoringSpatialSnapshot {
@@ -39,16 +36,15 @@ pub struct SpatialSnapshotEntity {
     pub prefab_root: Option<EntityUuid>,
     /// The original mount's asset when its identity can be recovered.
     pub prefab_asset: Option<AssetId>,
-    #[serde(default, with = "transform_3d")]
-    pub local_transform_3d: Option<Transform3d>,
-    /// The resolved world pose when the entity has a known 3D transform and a finite TRS result.
-    #[serde(default, with = "transform_3d")]
-    pub world_transform_3d: Option<Transform3d>,
-    #[serde(default, with = "transform_2d")]
-    pub local_transform_2d: Option<Transform2d>,
-    /// The resolved planar pose and depth when the entity has a known 2D transform and finite TRS.
-    #[serde(default, with = "transform_2d")]
-    pub world_transform_2d: Option<Transform2d>,
+    #[serde(default, with = "transform_wire")]
+    pub local_transform: Option<Transform>,
+    /// Full resolved world affine in twelve column-major floats on the wire.
+    #[serde(default, with = "affine_wire")]
+    pub world_affine: Option<Affine3A>,
+    #[serde(default, with = "local_order_wire")]
+    pub local_render_order_2d: Option<RenderOrder2d>,
+    #[serde(default, with = "world_order_wire")]
+    pub world_render_order_2d: Option<GlobalRenderOrder2d>,
     pub component_types: Vec<String>,
     pub read_dependencies: Vec<EntityUuid>,
     pub unresolved: Vec<String>,
@@ -87,8 +83,7 @@ impl SpatialUnresolvedPrefab {
 }
 
 impl AuthoringSpatialSnapshot {
-    /// Projects a flattened scene using its public prefab provenance and diagnostics.
-    /// Use [`Self::from_expanded_with_source`] when the original mount IDs are available.
+    /// Projects a flattened scene using its prefab mount index, provenance, and diagnostics.
     #[must_use]
     pub fn from_expanded(
         document_id: DocumentId,
@@ -105,7 +100,7 @@ impl AuthoringSpatialSnapshot {
     }
 
     /// Projects the expansion alongside the scene that produced it. The source supplies the
-    /// exact top-level mount asset IDs and the values of deferred overrides authored in that scene.
+    /// values of deferred overrides authored in that scene.
     #[must_use]
     pub fn from_expanded_with_source(
         document_id: DocumentId,
@@ -194,13 +189,6 @@ impl AuthoringSpatialSnapshot {
             .flat_map(|doc| &doc.entities)
             .filter_map(|row| row.prefab.as_ref().map(|prefab| (row.id, prefab)))
             .collect();
-        let mut mount_assets: BTreeMap<_, _> = source_mounts
-            .iter()
-            .map(|(&instance, mount)| (instance, mount.asset))
-            .collect();
-        if let Some(expanded) = expanded {
-            resolve_mount_assets(expanded, &mut mount_assets);
-        }
         let rows: BTreeMap<_, _> = document
             .entities
             .iter()
@@ -243,21 +231,8 @@ impl AuthoringSpatialSnapshot {
             let prefab_root = origin
                 .map(|origin| origin.instance)
                 .or_else(|| row.prefab.as_ref().map(|_| row.id));
-            let prefab_asset = prefab_root
-                .and_then(|root| mount_assets.get(&root).copied())
-                .or_else(|| row.prefab.as_ref().map(|prefab| prefab.asset));
-            let prefab_mounts = origin.map(|origin| {
-                let mut mount = origin.instance;
-                let mut mounts = Vec::new();
-                for &segment in &origin.child_path {
-                    let Some(child) = child_id(mount, segment) else {
-                        break;
-                    };
-                    mount = child;
-                    mounts.extend(mount_assets.get(&mount).map(|&asset| (mount, asset)));
-                }
-                mounts
-            });
+            let prefab_mounts = row_mount_chain(expanded, row);
+            let prefab_asset = prefab_mounts.first().map(|&(_, asset)| asset);
             let diagnostics = diagnostics_by_entity.remove(&row.id).unwrap_or_default();
             let mut unresolved: Vec<_> = diagnostics
                 .iter()
@@ -267,34 +242,45 @@ impl AuthoringSpatialSnapshot {
             let chain = parent_chain(local, &rows, &mut read_dependencies)
                 .map_err(|reason| unresolved.push(reason))
                 .ok();
-            if let Some(origin) = origin {
-                read_dependencies.insert(origin.instance);
-            }
-            read_dependencies.extend(prefab_mounts.iter().flatten().map(|&(mount, _)| mount));
-            for ancestor in chain.iter().flatten().skip(1) {
-                if let Some(origin) =
-                    expanded.and_then(|scene| scene.provenance.get(&ancestor.row.id))
-                {
-                    read_dependencies.insert(origin.instance);
-                }
-            }
+            read_dependencies.extend(prefab_mounts.iter().map(|&(mount, _)| mount));
             for (diagnostic, _) in &diagnostics {
                 if let SpatialUnresolvedPrefab::DeferredOverride { instance, .. } = diagnostic {
                     read_dependencies.insert(*instance);
                 }
             }
-            read_dependencies.remove(&row.id);
 
-            let (local_transform_3d, world_transform_3d) = poses(
-                &local.transform_3d,
-                || chain.as_deref().map(world_3d),
+            let (local_transform, world_affine) = poses(
+                &local.transform,
+                || chain.as_deref().map(world_affine),
                 &mut unresolved,
             );
-            let (local_transform_2d, world_transform_2d) = poses(
-                &local.transform_2d,
-                || chain.as_deref().map(world_2d),
+            let (local_render_order_2d, world_render_order_2d) = poses(
+                &local.order,
+                || chain.as_deref().map(world_order),
                 &mut unresolved,
             );
+            let ancestor_inputs = chain.as_ref().map(|chain| {
+                chain
+                    .iter()
+                    .skip(1)
+                    .map(|ancestor| {
+                        let row = ancestor.row;
+                        let transform = component_revisions_for::<Transform>(
+                            row,
+                            schemas.as_ref(),
+                            &mut unresolved,
+                        );
+                        let order = component_revisions_for::<RenderOrder2d>(
+                            row,
+                            schemas.as_ref(),
+                            &mut unresolved,
+                        );
+                        let mounts = row_mount_chain(expanded, row);
+                        read_dependencies.extend(mounts.iter().map(|&(mount, _)| mount));
+                        (row.id, row.parent, mounts, transform, order)
+                    })
+                    .collect::<Vec<_>>()
+            });
 
             let components =
                 component_revisions(&row.components, schemas.as_ref(), &mut unresolved);
@@ -325,6 +311,7 @@ impl AuthoringSpatialSnapshot {
                 .collect();
             unresolved.sort_unstable();
             unresolved.dedup();
+            read_dependencies.remove(&row.id);
 
             let mut entry = SpatialSnapshotEntity {
                 entity: row.id,
@@ -332,10 +319,10 @@ impl AuthoringSpatialSnapshot {
                 parent: row.parent,
                 prefab_root,
                 prefab_asset,
-                local_transform_3d,
-                world_transform_3d,
-                local_transform_2d,
-                world_transform_2d,
+                local_transform,
+                world_affine,
+                local_render_order_2d,
+                world_render_order_2d,
                 component_types,
                 read_dependencies: read_dependencies.into_iter().collect(),
                 unresolved,
@@ -345,9 +332,11 @@ impl AuthoringSpatialSnapshot {
                 "nara.authoring-spatial-entity",
                 &(
                     &entry,
-                    origin.map(|origin| (&origin.child_path, prefab_mounts)),
+                    origin.map(|origin| &origin.child_path),
+                    prefab_mounts,
                     components,
                     unexpanded_edits,
+                    ancestor_inputs,
                     diagnostics,
                 ),
             );
@@ -373,36 +362,19 @@ impl AuthoringSpatialSnapshot {
     }
 }
 
-fn resolve_mount_assets(expanded: &ExpandedScene, mounts: &mut BTreeMap<EntityUuid, AssetId>) {
-    // Every nested mount is a projected row. The root's local UUID identifies its outermost
-    // definition even when that definition delegates the expanded root to another prefab.
-    let assets: BTreeSet<_> = expanded
-        .asset_hints
-        .keys()
-        .copied()
-        .chain(mounts.values().copied())
-        .collect();
-    for &instance in expanded.provenance.keys() {
-        if let std::collections::btree_map::Entry::Vacant(slot) = mounts.entry(instance)
-            && let Some(local_root) = expanded.local_entity_reference(instance, instance)
-            && let Some(asset) = unique_mount_asset(expanded, instance, local_root, &assets)
-        {
-            slot.insert(asset);
-        }
+fn row_mount_chain(
+    expanded: Option<&ExpandedScene>,
+    row: &SceneEntity,
+) -> Vec<(EntityUuid, AssetId)> {
+    if let Some(scene) = expanded
+        && let Some(origin) = scene.provenance.get(&row.id)
+    {
+        return scene.mount_chain(origin.instance, &origin.child_path);
     }
-}
-
-fn unique_mount_asset(
-    expanded: &ExpandedScene,
-    instance: EntityUuid,
-    local_root: EntityUuid,
-    assets: &BTreeSet<AssetId>,
-) -> Option<AssetId> {
-    let mut matching = assets.iter().copied().filter(|&asset| {
-        expanded.local_entity_reference_in(instance, asset, instance) == Some(local_root)
-    });
-    let asset = matching.next()?;
-    matching.next().is_none().then_some(asset)
+    row.prefab
+        .iter()
+        .map(|prefab| (row.id, prefab.asset))
+        .collect()
 }
 
 fn prefab_diagnostics(
@@ -438,30 +410,27 @@ fn prefab_diagnostics(
 
 struct LocalRow<'a> {
     row: &'a SceneEntity,
-    transform_3d: Result<Option<Transform3d>, String>,
-    transform_2d: Result<Option<Transform2d>, String>,
+    transform: Result<Option<Transform>, String>,
+    order: Result<Option<RenderOrder2d>, String>,
 }
 
 impl<'a> LocalRow<'a> {
     fn new(row: &'a SceneEntity) -> Self {
         Self {
             row,
-            transform_3d: read_transform(row, |value: &Transform3d| {
-                value.translation.is_finite()
-                    && value.rotation.is_finite()
-                    && value.scale.is_finite()
-            }),
-            transform_2d: read_transform(row, |value: &Transform2d| {
-                value.translation.is_finite()
-                    && value.rotation.is_finite()
-                    && value.scale.is_finite()
-                    && value.z.is_finite()
+            transform: read_component(row, finite_transform),
+            order: read_component(row, |value: &RenderOrder2d| {
+                value.sub_order.is_finite() && value.y_sort_offset.is_none_or(f32::is_finite)
             }),
         }
     }
 }
 
-fn read_transform<T: Schema>(
+fn finite_transform(value: &Transform) -> bool {
+    value.translation.is_finite() && value.rotation.is_finite() && value.scale.is_finite()
+}
+
+fn read_component<T: Schema>(
     row: &SceneEntity,
     finite: impl FnOnce(&T) -> bool,
 ) -> Result<Option<T>, String> {
@@ -500,41 +469,41 @@ fn parent_chain<'a>(
     Ok(chain)
 }
 
-fn world_3d(chain: &[&LocalRow<'_>]) -> Result<Transform3d, String> {
+fn world_affine(chain: &[&LocalRow<'_>]) -> Result<Affine3A, String> {
     let affine = compose_chain(
         chain,
         Affine3A::IDENTITY,
-        |row| &row.transform_3d,
+        |row| &row.transform,
         |parent, local| parent * local.affine(),
     )?;
-    Transform3d::try_from_affine(affine).ok_or_else(|| world_error("3d", affine))
+    affine
+        .is_finite()
+        .then_some(affine)
+        .ok_or_else(|| "non-finite world affine".to_owned())
 }
 
-fn world_2d(chain: &[&LocalRow<'_>]) -> Result<Transform2d, String> {
-    let (affine, z) = compose_chain(
+fn world_order(chain: &[&LocalRow<'_>]) -> Result<GlobalRenderOrder2d, String> {
+    let sub_order = compose_chain(
         chain,
-        (Affine2::IDENTITY, 0.0),
-        |row| &row.transform_2d,
-        |(parent, z), local| (parent * local.affine(), z + local.z),
+        0.0,
+        |row| &row.order,
+        |parent, local| parent + local.sub_order,
     )?;
-    // Embed XY in 3D to use the same finite, signed-scale and shear checks as 3D transforms.
-    let embedded = Affine3A::from_mat3_translation(
-        Mat3::from_cols(
-            affine.matrix2.x_axis.extend(0.0),
-            affine.matrix2.y_axis.extend(0.0),
-            Vec3::Z,
-        ),
-        affine.translation.extend(z),
-    );
-    let transform =
-        Transform3d::try_from_affine(embedded).ok_or_else(|| world_error("2d", embedded))?;
-    let x = transform.rotation * Vec3::X;
-    Ok(Transform2d {
-        translation: affine.translation,
-        rotation: x.y.atan2(x.x),
-        scale: transform.scale.truncate(),
-        z,
-    })
+    let local = chain[0]
+        .order
+        .as_ref()
+        .ok()
+        .and_then(|order| *order)
+        .unwrap_or_default();
+    sub_order
+        .is_finite()
+        .then_some(GlobalRenderOrder2d {
+            layer: local.layer,
+            sub_order,
+            y_sort_offset: local.y_sort_offset,
+            sort_group: local.sort_group,
+        })
+        .ok_or_else(|| "non-finite world painter order".to_owned())
 }
 
 fn compose_chain<T: Copy, A>(
@@ -553,21 +522,11 @@ fn compose_chain<T: Copy, A>(
         })
 }
 
-fn world_error(dimension: &str, affine: Affine3A) -> String {
-    if affine.is_finite() {
-        format!(
-            "world Transform{dimension} cannot be represented as translation, rotation and scale"
-        )
-    } else {
-        format!("non-finite world Transform{dimension}")
-    }
-}
-
-fn poses<T: Copy>(
+fn poses<T: Copy, U>(
     local: &Result<Option<T>, String>,
-    world: impl FnOnce() -> Option<Result<T, String>>,
+    world: impl FnOnce() -> Option<Result<U, String>>,
     unresolved: &mut Vec<String>,
-) -> (Option<T>, Option<T>) {
+) -> (Option<T>, Option<U>) {
     match local {
         Ok(Some(local)) => {
             let world =
@@ -602,34 +561,54 @@ fn component_revisions<'a>(
 ) -> Vec<ComponentRevisionEntry<'a>> {
     components
         .iter()
-        .map(|(id, record)| {
-            let version = record.version();
-            let value = match record {
-                SceneComponent::Known { value, .. } => {
-                    // Use stable asset IDs and the same defaults and set ordering as source RON.
-                    if let Some(canonical) = schemas
-                        .and_then(|schemas| schemas.matching(id, version))
-                        .and_then(|schema| preserve_component(value, schema, &BTreeMap::new()).ok())
-                    {
-                        ComponentRevision::Canonical(canonical.as_ron().to_owned())
-                    } else if let Ok(encoded) = ron::Options::default()
-                        .with_recursion_limit(256)
-                        .to_string(value)
-                    {
-                        ComponentRevision::Unbound(encoded)
-                    } else {
-                        unresolved.push(format!("component {id} exceeds revision encoding limits"));
-                        ComponentRevision::Unencodable
-                    }
-                }
-                SceneComponent::Unknown(opaque) => ComponentRevision::Opaque {
-                    type_id: &opaque.type_id,
-                    raw: opaque.raw.as_ron(),
-                },
-            };
-            (id, version.get(), value)
-        })
+        .map(|(id, record)| component_revision(id, record, schemas, unresolved))
         .collect()
+}
+
+fn component_revisions_for<'a, T: Schema>(
+    row: &'a SceneEntity,
+    schemas: Option<&Schemas<'_>>,
+    unresolved: &mut Vec<String>,
+) -> Vec<ComponentRevisionEntry<'a>> {
+    row.components
+        .iter()
+        .chain(row.prefab.iter().flat_map(|mount| &mount.added_components))
+        .filter(|(id, _)| id.as_str() == T::COMPONENT_ID)
+        .map(|(id, record)| component_revision(id, record, schemas, unresolved))
+        .collect()
+}
+
+fn component_revision<'a>(
+    id: &'a ComponentTypeId,
+    record: &'a SceneComponent,
+    schemas: Option<&Schemas<'_>>,
+    unresolved: &mut Vec<String>,
+) -> ComponentRevisionEntry<'a> {
+    let version = record.version();
+    let value = match record {
+        SceneComponent::Known { value, .. } => {
+            // Use stable asset IDs and the same defaults and set ordering as source RON.
+            if let Some(canonical) = schemas
+                .and_then(|schemas| schemas.matching(id, version))
+                .and_then(|schema| preserve_component(value, schema, &BTreeMap::new()).ok())
+            {
+                ComponentRevision::Canonical(canonical.as_ron().to_owned())
+            } else if let Ok(encoded) = ron::Options::default()
+                .with_recursion_limit(256)
+                .to_string(value)
+            {
+                ComponentRevision::Unbound(encoded)
+            } else {
+                unresolved.push(format!("component {id} exceeds revision encoding limits"));
+                ComponentRevision::Unencodable
+            }
+        }
+        SceneComponent::Unknown(opaque) => ComponentRevision::Opaque {
+            type_id: &opaque.type_id,
+            raw: opaque.raw.as_ron(),
+        },
+    };
+    (id, version.get(), value)
 }
 
 fn revision(domain: &str, value: &impl Serialize) -> String {
@@ -643,14 +622,14 @@ fn revision(domain: &str, value: &impl Serialize) -> String {
     hex
 }
 
-mod transform_3d {
+mod transform_wire {
     use nara_core::{Quat, Vec3};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::Transform3d;
+    use super::Transform;
 
     #[derive(Serialize, Deserialize)]
-    #[serde(remote = "Transform3d")]
+    #[serde(remote = "Transform")]
     struct Fields {
         translation: Vec3,
         rotation: Quat,
@@ -659,10 +638,10 @@ mod transform_3d {
 
     #[derive(Serialize, Deserialize)]
     #[serde(transparent)]
-    struct Wire(#[serde(with = "Fields")] Transform3d);
+    struct Wire(#[serde(with = "Fields")] Transform);
 
     pub(super) fn serialize<S: Serializer>(
-        value: &Option<Transform3d>,
+        value: &Option<Transform>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         value.map(Wire).serialize(serializer)
@@ -670,40 +649,91 @@ mod transform_3d {
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<Transform3d>, D::Error> {
-        Ok(Option::<Wire>::deserialize(deserializer)?.map(|wire| wire.0))
+    ) -> Result<Option<Transform>, D::Error> {
+        Option::<Wire>::deserialize(deserializer)?
+            .map(|wire| {
+                super::finite_transform(&wire.0)
+                    .then_some(wire.0)
+                    .ok_or_else(|| serde::de::Error::custom("non-finite local transform"))
+            })
+            .transpose()
     }
 }
 
-mod transform_2d {
-    use nara_core::Vec2;
+mod affine_wire {
+    use nara_core::Affine3A;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::Transform2d;
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(remote = "Transform2d")]
-    struct Fields {
-        translation: Vec2,
-        rotation: f32,
-        scale: Vec2,
-        z: f32,
-    }
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(transparent)]
-    struct Wire(#[serde(with = "Fields")] Transform2d);
-
     pub(super) fn serialize<S: Serializer>(
-        value: &Option<Transform2d>,
+        value: &Option<Affine3A>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        value.map(Wire).serialize(serializer)
+        value
+            .as_ref()
+            .map(Affine3A::to_cols_array)
+            .serialize(serializer)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<Transform2d>, D::Error> {
-        Ok(Option::<Wire>::deserialize(deserializer)?.map(|wire| wire.0))
+    ) -> Result<Option<Affine3A>, D::Error> {
+        Option::<[f32; 12]>::deserialize(deserializer)?
+            .map(|cols| {
+                let affine = Affine3A::from_cols_array(&cols);
+                affine
+                    .is_finite()
+                    .then_some(affine)
+                    .ok_or_else(|| serde::de::Error::custom("non-finite world affine"))
+            })
+            .transpose()
     }
 }
+
+macro_rules! order_wire {
+    ($module:ident, $order:ident, $remote:literal) => {
+        mod $module {
+            use super::$order;
+            use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+            #[derive(Serialize, Deserialize)]
+            #[serde(remote = $remote)]
+            struct Fields {
+                layer: i32,
+                sub_order: f32,
+                y_sort_offset: Option<f32>,
+                sort_group: Option<i32>,
+            }
+
+            #[derive(Serialize, Deserialize)]
+            #[serde(transparent)]
+            struct Wire(#[serde(with = "Fields")] $order);
+
+            pub(super) fn serialize<S: Serializer>(
+                value: &Option<$order>,
+                serializer: S,
+            ) -> Result<S::Ok, S::Error> {
+                value.map(Wire).serialize(serializer)
+            }
+
+            pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Option<$order>, D::Error> {
+                Option::<Wire>::deserialize(deserializer)?
+                    .map(|wire| {
+                        let order = wire.0;
+                        if order.sub_order.is_finite()
+                            && order.y_sort_offset.is_none_or(f32::is_finite)
+                        {
+                            Ok(order)
+                        } else {
+                            Err(serde::de::Error::custom("non-finite painter order"))
+                        }
+                    })
+                    .transpose()
+            }
+        }
+    };
+}
+
+order_wire!(local_order_wire, RenderOrder2d, "RenderOrder2d");
+order_wire!(world_order_wire, GlobalRenderOrder2d, "GlobalRenderOrder2d");

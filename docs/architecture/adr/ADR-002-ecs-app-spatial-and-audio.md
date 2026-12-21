@@ -39,9 +39,15 @@ replaceable without changing game systems.
 
 ### Spatial state, input, and replay
 
-- `nara_scene` owns 2D and 3D local and global transforms. A local transform requires its global
-  component. Both dimensions propagate only changed branches over `ChildOf` and inherited
-  visibility. The root `scene-3d` feature installs the 3D spatial pass.
+- `nara_scene_data` owns `Transform`, `GlobalTransform`, and optional `RenderOrder2d`.
+  One `SpatialPlugin` publishes changed affine, painter-order, and visibility branches over
+  `ChildOf`. Fixed simulation reads the publication after preparation and writes local poses in
+  `SpatialFixedSet::TransformWriters` before `SpatialFixedSet::Propagate`. Presentation and
+  Extract follow [ADR-010](ADR-010-unified-spatial-and-hd2d-architecture.md).
+- `OriginExempt` marks independent coordinate domains. The spatial plugin validates the hierarchy
+  before rebasing movable roots. The nested schedule refreshes attachments before capturing
+  per-entity displacement. Rebase handlers receive committed globals, captured displacement,
+  and the new generation as resources. The message follows the handler transaction.
 - `nara_input` owns W3C physical key codes, text, mouse, wheel, touch, and `ActionMap`. Games
   install bindings in Rust and consume typed actions in systems. Future authored bindings can
   use the same API. This is the path for features previously handled by `nara_gameplay` queues.

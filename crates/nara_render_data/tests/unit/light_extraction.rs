@@ -1,7 +1,7 @@
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_3, FRAC_PI_6};
 
 use nara_asset::image::{ImageColorSpace, ImageExtent};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use super::*;
 use crate::local_shadows::{LocalShadows, MAX_TILES, POINT_FACE_COUNT};
@@ -143,7 +143,7 @@ fn shadow_atlas_admits_the_most_important_lights_within_the_tile_budget() {
     let mut world = World::new();
     for x in 0..70 {
         let transform =
-            GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::X * x as f32));
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::X * x as f32));
         world.spawn((
             SpotLight {
                 shadows_enabled: true,
@@ -240,8 +240,7 @@ fn spot_cluster_bounds_enclose_the_spherical_sector_tightly() {
 fn offscreen_lights_cannot_displace_visible_shadow_tiles() {
     let mut world = World::new();
     for x in [10., 0.] {
-        let transform =
-            GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::X * x));
+        let transform = GlobalTransform::from_transform(Transform::from_translation(Vec3::X * x));
         world.spawn((
             PointLight {
                 range: 1.,

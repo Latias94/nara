@@ -16,7 +16,7 @@ use nara_ecs::{DetectChanges, Entity, World};
 use nara_scene::{
     Name,
     components::{DirectionalLight, MeshCollider3d, MeshColliderMode, PointLight, SpotLight},
-    spatial::{ChildOf, MorphWeights3d, Transform3d},
+    spatial::{ChildOf, MorphWeights3d, Transform},
 };
 
 use nara_animation::{MeshSkin3d, ModelInstance3d};
@@ -42,7 +42,7 @@ struct Node {
     id: EntityUuid,
     name: String,
     parent: Option<usize>,
-    pose: Transform3d,
+    pose: Transform,
     primitives: Vec<Primitive>,
     skin: Option<(Arc<SkeletonAsset>, Vec<u32>)>,
     weights: Option<MorphWeights3d>,
@@ -88,7 +88,7 @@ impl PreparedModel {
         let mut skeletons = HashMap::<_, Arc<SkeletonAsset>>::new();
         let mut nodes = Vec::with_capacity(source.nodes().len());
         for row in source.nodes() {
-            let pose = Transform3d::try_from_affine(row.local_transform)
+            let pose = Transform::try_from_affine(row.local_transform)
                 .ok_or(ModelSceneError::LocalTransform(row.id))?;
             let skin = if let Some(skin) = &row.skin {
                 let skeleton = resident_link(world, &mut skeletons, skin.skeleton)?;
@@ -366,7 +366,7 @@ impl PreparedModel {
                     },
                     Mesh3d::from_mesh(mesh),
                     StandardMaterial::from_asset(material),
-                    Transform3d::IDENTITY,
+                    Transform::IDENTITY,
                     ChildOf(entity),
                 ));
                 let saved_lod = if let Some(manual) = &root_properties.lod {
@@ -471,7 +471,7 @@ enum Attachment {
 
 struct LocalAttachment {
     name: Option<String>,
-    pose: Transform3d,
+    pose: Transform,
     attachment: Attachment,
 }
 
@@ -588,11 +588,11 @@ impl LocalAttachment {
     }
 }
 
-fn attachment_pose(node: EntityUuid, axes: ModelLocalAxes) -> Result<Transform3d, ModelSceneError> {
+fn attachment_pose(node: EntityUuid, axes: ModelLocalAxes) -> Result<Transform, ModelSceneError> {
     let (scale, rotation, translation) = axes
         .try_decompose_trs()
         .ok_or(ModelSceneError::LocalTransform(node))?;
-    Ok(Transform3d {
+    Ok(Transform {
         scale,
         rotation,
         translation,

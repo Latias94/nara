@@ -6,11 +6,13 @@ use nara_reflect::{
     ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaPropertyOps, SchemaValue,
 };
 
-use nara_scene::spatial::{MorphWeights3d, Transform2d, Transform3d, Visibility};
+use nara_scene::spatial::{MorphWeights3d, RenderOrder2d, Transform, Visibility};
 
 use super::{
     KeyframeValue, PropertyAnimationError, PropertyApplier, PropertyAppliers,
-    property3d::{TransformField3d, check_finite, morph_weight_index, read_morph_weight},
+    property3d::{
+        OrderField, TransformField3d, check_finite, morph_weight_index, read_morph_weight,
+    },
     schema::schema_properties,
 };
 
@@ -26,11 +28,22 @@ pub(crate) fn read_rest_property(
         return Ok(value);
     }
     let value = match component.as_str() {
-        Transform3d::COMPONENT_ID => {
-            let transform = world.get::<Transform3d>(target).ok_or(
-                PropertyAnimationError::MissingComponent(Transform3d::COMPONENT_ID),
-            )?;
+        Transform::COMPONENT_ID => {
+            let transform =
+                world
+                    .get::<Transform>(target)
+                    .ok_or(PropertyAnimationError::MissingComponent(
+                        Transform::COMPONENT_ID,
+                    ))?;
             return read_transform3d_rest(transform, path, authored);
+        }
+        RenderOrder2d::COMPONENT_ID if let Some(field) = OrderField::parse(path) => {
+            let order = world.get::<RenderOrder2d>(target).ok_or(
+                PropertyAnimationError::MissingComponent(RenderOrder2d::COMPONENT_ID),
+            )?;
+            let value = field.read(order);
+            check_finite(&value)?;
+            value
         }
         MorphWeights3d::COMPONENT_ID if let Some(index) = morph_weight_index(path) => {
             let morph = world.get::<MorphWeights3d>(target).ok_or(
@@ -42,7 +55,7 @@ pub(crate) fn read_rest_property(
         }
         _ => {
             let ops = schema_properties(world, component, |component| match component {
-                Transform2d::COMPONENT_ID => Some(SchemaPropertyOps::of::<Transform2d>()),
+                Transform::COMPONENT_ID => Some(SchemaPropertyOps::of::<Transform>()),
                 Visibility::COMPONENT_ID => Some(SchemaPropertyOps::of::<Visibility>()),
                 MorphWeights3d::COMPONENT_ID => Some(SchemaPropertyOps::of::<MorphWeights3d>()),
                 _ => None,
@@ -81,7 +94,7 @@ pub(crate) fn read_registered_rest(
 /// Reads a saved transform in the authored kind. Quaternion tracks blend its spatial orientation.
 /// Vector and axis tracks retain the stored rotation channels.
 pub(crate) fn read_transform3d_rest(
-    transform: &Transform3d,
+    transform: &Transform,
     path: &ComponentFieldPath,
     authored: &KeyframeValue,
 ) -> Result<KeyframeValue, PropertyAnimationError> {
@@ -107,14 +120,6 @@ fn match_authored_kind(
     (discriminant(&value) == discriminant(authored))
         .then_some(value)
         .ok_or_else(|| PropertyAnimationError::WrongValue(path.clone()))
-}
-
-pub(crate) fn read_component_field<T: Schema>(
-    component: &T,
-    path: &ComponentFieldPath,
-    authored: &KeyframeValue,
-) -> Result<KeyframeValue, PropertyAnimationError> {
-    decode_rest_field(component.get_field(path)?, path, authored)
 }
 
 fn decode_rest_field(

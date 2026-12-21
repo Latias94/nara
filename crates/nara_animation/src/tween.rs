@@ -1,3 +1,4 @@
+use nara_scene::spatial::{OriginRebaseHandlerSet, SpatialFixedSet};
 use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use nara_app::{
@@ -10,10 +11,7 @@ use nara_ecs::{
 };
 use nara_reflect::{ComponentFieldPath, ComponentTypeId, Schema};
 
-use nara_scene::{
-    SpatialRoots3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
-    spatial::Transform3d,
-};
+use nara_scene::{SpatialRoots, WorldOriginRebase, WorldOriginRebaseEvent, spatial::Transform};
 
 use super::{
     AnimationSet, ClockDeltas, Easing, KeyframeValue, PropertyAnimationError, PropertyAppliers,
@@ -84,7 +82,7 @@ struct TweenTrack {
 
 impl TweenTrack {
     fn translation_field(&self) -> Option<TransformField3d> {
-        if self.component.as_str() == Transform3d::COMPONENT_ID
+        if self.component.as_str() == Transform::COMPONENT_ID
             && let Some(field @ TransformField3d::Translation(_)) =
                 TransformField3d::parse(&self.path)
         {
@@ -364,7 +362,7 @@ pub struct Tween2d {
     pub clock: SimClock,
 }
 
-/// A 3D or generic property tween on this entity. Interpolates [`Transform3d`](nara_scene::spatial::Transform3d) translation,
+/// A 3D or generic property tween on this entity. Interpolates [`Transform`](nara_scene::spatial::Transform) translation,
 /// unit-quaternion rotation (shortest-arc slerp), scale, or any registered property path.
 #[derive(Component)]
 #[component(on_discard = discard_single::<Tween3d>)]
@@ -447,7 +445,9 @@ impl Plugin for TweenPlugin {
             .init_resource::<DiscardedTweens>()?
             .add_systems(
                 WorldOriginRebase,
-                rebase_tweens.in_set(WorldOriginRebaseSet),
+                rebase_tweens
+                    .in_set(OriginRebaseHandlerSet::Animation)
+                    .after(crate::pose::rebase_ik),
             )?
             .configure_sets(
                 CoreStage::FixedUpdate,
@@ -464,7 +464,8 @@ impl Plugin for TweenPlugin {
                 )
                     .chain()
                     .in_set(AnimationSet::Fixed)
-                    .after(super::player::advance_fixed),
+                    .in_set(SpatialFixedSet::Tweens)
+                    .after(super::graph::advance_fixed),
             )?
             .add_systems(
                 CoreStage::Update,
@@ -477,7 +478,7 @@ impl Plugin for TweenPlugin {
                 )
                     .chain()
                     .in_set(AnimationSet::Frame)
-                    .after(super::player::advance_frame),
+                    .after(super::graph::advance_frame),
             )?;
         Ok(())
     }
@@ -513,7 +514,7 @@ type OriginTweens<'w, 's> = Query<
 
 fn rebase_tweens(
     event: Res<WorldOriginRebaseEvent>,
-    mut roots: SpatialRoots3d,
+    mut roots: SpatialRoots,
     mut tweens: OriginTweens,
 ) {
     for (entity, tween2d, tween3d, concurrent, sequence) in &mut tweens {

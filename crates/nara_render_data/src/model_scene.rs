@@ -16,7 +16,7 @@ use nara_ecs::{
     bevy_ecs::query::{Or, With, Without},
     bevy_ecs::world::EntityWorldMut,
 };
-use nara_scene::{SceneUpdateSet, components::MeshColliderMode, spatial::Transform3d};
+use nara_scene::{SceneUpdateSet, components::MeshColliderMode, spatial::Transform};
 
 use crate::{LodGroup3d, LodSettings3d, NotShadowCaster, NotShadowReceiver, RenderLayers};
 
@@ -52,7 +52,7 @@ pub struct Render3dPrepStats {
 /// The renderer plugin requests the linked products through the asset server and waits for their
 /// publication before replacing the live instance.
 #[derive(Clone, Debug, PartialEq, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct ModelScene3d {
     pub model: Handle<ModelAsset>,
     pub overrides: ModelSceneOverrides,
@@ -347,7 +347,7 @@ impl Plugin for ModelScene3dPlugin {
             PluginDeclaration::new(MODEL_SCENE_3D_PLUGIN_ID, PluginCategory::Runtime)
                 .with_rollback_compatibility(RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[
-                    nara_scene::spatial::SPATIAL_3D_PLUGIN_ID,
+                    nara_scene::spatial::SPATIAL_PLUGIN_ID,
                     nara_asset::ASSET_PLUGIN_ID,
                 ]);
         &DECLARATION
@@ -384,7 +384,11 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
             .after(AssetLoadSet::Publish)
             .after(SceneUpdateSet),
     )?;
-    app.add_systems(CoreStage::PostUpdate, sync_render_properties)?;
+    app.add_systems(
+        CoreStage::PostUpdate,
+        sync_render_properties
+            .in_set(nara_scene::spatial::SpatialConsumerSet::SyncRenderProperties),
+    )?;
     Ok(())
 }
 

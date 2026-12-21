@@ -13,11 +13,7 @@ mod two_bone;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{AnimationHydrationSet, AnimationSet};
-use nara_app::{
-    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
-};
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::{Affine3A, Quat};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Resource, SystemSet, World,
@@ -27,10 +23,10 @@ use nara_ecs::{
 };
 use nara_scene::spatial::hierarchy_into;
 use nara_scene::spatial::{
-    GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, Spatial3dPass, SpatialSet, Transform3d,
-    propagate_spatial, propagate_spatial_3d,
+    GlobalTransform, OriginRebaseHandlerSet, OriginRebaseRefreshAttachments, SPATIAL_PLUGIN_ID,
+    SpatialFixedSet, SpatialRestoreSet, SpatialSet, Transform, propagate_spatial,
 };
-use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet};
+use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent};
 
 use crate::{BoneSocket, IkPole3d, LookAtIk3d, TwoBoneIk3d};
 use crate::{FabrikIk3d, SpringBone3d, SpringCollider3d};
@@ -48,8 +44,6 @@ pub enum PosePostProcessSet {
     SolveIk,
     /// Layer secondary motion over the completed animated and IK pose.
     SecondaryMotion,
-    /// Publish completed skeleton transforms, including writes by other pose systems.
-    Propagate,
     /// Publish exact socket world affines and attached hierarchies.
     SyncSockets,
 }
@@ -73,7 +67,7 @@ pub enum PoseConstraintStatus {
 pub const POSE_POST_PROCESS_PLUGIN_ID: PluginId = PluginId::new("nara.render.pose-3d");
 
 /// Installs the 3D pose pipeline without requiring assets, a window, or a GPU. Automatically
-/// installed by the facade’s `DefaultPlugins` when 3D rendering is enabled. Requires `Spatial3dPlugin`.
+/// installed by the facade’s `DefaultPlugins` when 3D rendering is enabled. Requires `SpatialPlugin`.
 #[derive(Debug, Default)]
 pub struct PosePostProcessPlugin;
 
@@ -82,7 +76,7 @@ impl Plugin for PosePostProcessPlugin {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(POSE_POST_PROCESS_PLUGIN_ID, PluginCategory::Runtime)
                 .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
-                .requires_plugins(&[SPATIAL_3D_PLUGIN_ID]);
+                .requires_plugins(&[SPATIAL_PLUGIN_ID]);
         &DECLARATION
     }
 
@@ -126,17 +120,23 @@ fn install(app: &mut App) -> Result<(), PluginError> {
             )
                 .chain(),
         )?
-        .add_systems(WorldOriginRebase, rebase_ik.in_set(WorldOriginRebaseSet))?
+        .add_systems(
+            WorldOriginRebase,
+            (
+                refresh_rebased_sockets.in_set(OriginRebaseRefreshAttachments),
+                rebase_ik.in_set(OriginRebaseHandlerSet::Animation),
+            ),
+        )?
         .add_systems(
             CoreStage::FixedUpdate,
             (
-                restore_procedural_pose.in_set(PosePostProcessSet::Restore),
-                capture_references.in_set(PosePostProcessSet::CaptureRest),
-            )
-                .chain()
-                .in_set(FixedUpdateSet::Prepare)
-                .before(AnimationHydrationSet)
-                .before(AnimationSet::Fixed),
+                restore_procedural_pose
+                    .in_set(SpatialFixedSet::RestoreProceduralPose)
+                    .in_set(PosePostProcessSet::Restore),
+                capture_references
+                    .in_set(SpatialFixedSet::CaptureReferences)
+                    .in_set(PosePostProcessSet::CaptureRest),
+            ),
         )?
         .configure_sets(
             CoreStage::PostUpdate,
@@ -144,39 +144,37 @@ fn install(app: &mut App) -> Result<(), PluginError> {
                 PosePostProcessSet::Prepare,
                 PosePostProcessSet::SolveIk,
                 PosePostProcessSet::SecondaryMotion,
-                PosePostProcessSet::Propagate,
-                PosePostProcessSet::SyncSockets,
             )
                 .chain()
-                .in_set(SpatialSet::PostUpdate)
-                .after(Spatial3dPass(SpatialSet::PostUpdate))
-                .before(WorldOriginRebaseSet),
+                .in_set(SpatialSet::PosePostProcess),
+        )?
+        .configure_sets(
+            CoreStage::PostUpdate,
+            PosePostProcessSet::SyncSockets.in_set(SpatialSet::PublishSockets),
         )?
         .add_systems(
             CoreStage::PostUpdate,
             (
                 restore_procedural_pose
                     .in_set(PosePostProcessSet::Restore)
-                    .in_set(SpatialSet::PostUpdate)
-                    .after(propagate_spatial)
-                    .before(Spatial3dPass(SpatialSet::PostUpdate)),
+                    .in_set(SpatialRestoreSet::ProceduralPose),
                 prepare.in_set(PosePostProcessSet::Prepare),
                 solve_ik.in_set(PosePostProcessSet::SolveIk),
                 spring::solve.in_set(PosePostProcessSet::SecondaryMotion),
-                propagate_spatial_3d.in_set(PosePostProcessSet::Propagate),
                 publish_sockets.in_set(PosePostProcessSet::SyncSockets),
-                refresh_rebased_sockets
-                    .in_set(SpatialSet::PostUpdate)
-                    .after(WorldOriginRebaseSet),
             ),
+        )?
+        .add_systems(
+            CoreStage::Extract,
+            clear_invalid_sockets
+                .after(nara_scene::spatial::SpatialExtractSet::PrepareCamera)
+                .before(SpatialSet::ExtractPropagate),
         )?;
     Ok(())
 }
 
-fn rebase_ik(world: &mut World) {
+pub(crate) fn rebase_ik(world: &mut World) {
     let delta = world.resource::<WorldOriginRebaseEvent>().delta;
-    let mut state = world.resource_mut::<PoseState>();
-    state.sockets_rebased = !state.sockets.is_empty();
     let rebase_pole = |pole| match pole {
         Some(IkPole3d::WorldPosition(position)) => Some(IkPole3d::WorldPosition(position - delta)),
         _ => None,
@@ -214,12 +212,10 @@ struct PoseState {
     topology_statuses: order::Statuses,
     evaluated_statuses: EntityHashMap<PoseConstraintStatus>,
     early_sockets: BTreeSet<Entity>,
-    sockets: Vec<(usize, bool)>,
     fabrik: fabrik::FabrikScratch,
     #[cfg(test)]
     topology_builds: usize,
     springs_changed: bool,
-    sockets_rebased: bool,
     socket_poses: socket::SocketPoses,
     hidden_sockets: BTreeMap<Entity, socket::HiddenSocket>,
 }
@@ -252,7 +248,7 @@ impl PoseState {
     fn restore_rotations(&mut self, world: &mut World) -> bool {
         let mut changed = false;
         for (entity, saved) in self.rotations.drain() {
-            if let Some(mut local) = world.get_mut::<Transform3d>(entity)
+            if let Some(mut local) = world.get_mut::<Transform>(entity)
                 && local.rotation == saved.output
             {
                 local.rotation = saved.base;
@@ -300,37 +296,40 @@ fn prepare(world: &mut World) -> Result<(), BevyError> {
                 .get::<TwoBoneIk3d>(entity)
                 .is_some_and(|solver| solver.enabled && solver.weight > 0.0)
         });
-        if world.run_system_cached(topology::changed)? {
-            #[cfg(test)]
+        refresh_topology(world, &mut state)
+    })
+}
+
+fn refresh_topology(world: &mut World, state: &mut PoseState) -> Result<(), BevyError> {
+    if world.run_system_cached(topology::changed)? {
+        #[cfg(test)]
+        {
+            state.topology_builds += 1;
+        }
+        let (operations, statuses) = order::prepare(world);
+        for &entity in state.topology_statuses.keys() {
+            if !statuses.contains_key(&entity)
+                && let Ok(mut owner) = world.get_entity_mut(entity)
             {
-                state.topology_builds += 1;
-            }
-            let (operations, statuses) = order::prepare(world);
-            for &entity in state.topology_statuses.keys() {
-                if !statuses.contains_key(&entity)
-                    && let Ok(mut owner) = world.get_entity_mut(entity)
-                {
-                    owner.remove::<PoseConstraintStatus>();
-                }
-            }
-            state.topology_statuses = statuses;
-            state.operations = operations;
-            let active_look_at: BTreeSet<_> = state
-                .operations
-                .iter()
-                .filter_map(|prepared| {
-                    matches!(prepared.operation, order::Operation::LookAt(_))
-                        .then_some(prepared.entity)
-                })
-                .collect();
-            for (entity, reference) in &mut state.look_at {
-                if !active_look_at.contains(entity) {
-                    reference.reset_damping();
-                }
+                owner.remove::<PoseConstraintStatus>();
             }
         }
-        Ok(())
-    })
+        state.topology_statuses = statuses;
+        state.operations = operations;
+        let active_look_at: BTreeSet<_> = state
+            .operations
+            .iter()
+            .filter_map(|prepared| {
+                matches!(prepared.operation, order::Operation::LookAt(_)).then_some(prepared.entity)
+            })
+            .collect();
+        for (entity, reference) in &mut state.look_at {
+            if !active_look_at.contains(entity) {
+                reference.reset_damping();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn solve_ik(world: &mut World) -> Result<(), BevyError> {
@@ -358,16 +357,13 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                 early_sockets.extend(prepared.socket_dependencies.iter().copied());
             }
         }
-        state.sockets.clear();
         state.evaluated_statuses.clear();
         let result = (|| {
-            for (index, prepared) in operations.iter().enumerate() {
+            for prepared in &operations {
                 let entity = prepared.entity;
                 if matches!(prepared.operation, Operation::Socket(_))
                     && !early_sockets.contains(&entity)
                 {
-                    // Its producers may also be waiting for the final socket pass.
-                    state.sockets.push((index, false));
                     continue;
                 }
                 let ready = prepared.ready(&state.socket_poses);
@@ -379,9 +375,9 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                 match &prepared.operation {
                     Operation::LookAt(solver) if ready => {
                         if solver.target_entity.is_some_and(|target| {
-                            target.resolve(world, entity).is_none_or(|target| {
-                                world.get::<GlobalTransform3d>(target).is_none()
-                            })
+                            target
+                                .resolve(world, entity)
+                                .is_none_or(|target| world.get::<GlobalTransform>(target).is_none())
                         }) {
                             state
                                 .evaluated_statuses
@@ -397,7 +393,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                     Operation::TwoBone(solver) if ready => {
                         if solver
                             .target_entity
-                            .is_some_and(|target| world.get::<GlobalTransform3d>(target).is_none())
+                            .is_some_and(|target| world.get::<GlobalTransform>(target).is_none())
                         {
                             state
                                 .evaluated_statuses
@@ -409,7 +405,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                     Operation::Fabrik(solver) if ready => {
                         if solver
                             .target_entity
-                            .is_some_and(|target| world.get::<GlobalTransform3d>(target).is_none())
+                            .is_some_and(|target| world.get::<GlobalTransform>(target).is_none())
                         {
                             state
                                 .evaluated_statuses
@@ -420,7 +416,6 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                     Operation::Fabrik(_) => {}
                     Operation::Socket(joint) => {
                         socket::sync_socket(world, &mut state, entity, joint.filter(|_| ready))?;
-                        state.sockets.push((index, true));
                     }
                 }
             }
@@ -462,31 +457,24 @@ fn publish_sockets(world: &mut World) -> Result<(), BevyError> {
 }
 
 fn refresh_rebased_sockets(world: &mut World) -> Result<(), BevyError> {
-    if world.resource::<PoseState>().sockets_rebased {
-        sync_sockets(world, true)?;
-    }
-    Ok(())
+    sync_sockets(world, true)
 }
 
 fn sync_sockets(world: &mut World, rebased: bool) -> Result<(), BevyError> {
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
-        state.sockets_rebased = false;
         if rebased {
-            // The origin barrier recomposes the local TRS hierarchy. Resolve exact socket
-            // affines again in the committed basis before the completed pose is consumed.
+            refresh_topology(world, &mut state)?;
             if state.socket_poses.reset(world) {
                 propagate(world)?;
             }
-        } else {
-            state.socket_poses.publish(world, None)?;
         }
-        let mut sockets = std::mem::take(&mut state.sockets);
-        for (index, early) in sockets.drain(..) {
-            let prepared = &state.operations[index];
-            if early && !rebased && !state.springs_changed {
-                continue;
-            }
-            if let order::Operation::Socket(joint) = prepared.operation {
+        let operations = std::mem::take(&mut state.operations);
+        let result = operations.iter().try_for_each(|prepared| {
+            if let order::Operation::Socket(joint) = prepared.operation
+                && (rebased
+                    || state.springs_changed
+                    || !state.early_sockets.contains(&prepared.entity))
+            {
                 let joint = joint.filter(|_| prepared.ready(&state.socket_poses));
                 let entity = prepared.entity;
                 socket::sync_socket(world, &mut state, entity, joint)?;
@@ -494,8 +482,50 @@ fn sync_sockets(world: &mut World, rebased: bool) -> Result<(), BevyError> {
                     publish_status(world, entity, state.socket_status(entity));
                 }
             }
+            Ok(())
+        });
+        state.operations = operations;
+        result
+    })
+}
+
+fn clear_invalid_sockets(world: &mut World) -> Result<(), BevyError> {
+    world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
+        if state.socket_poses.entities().next().is_none() && state.hidden_sockets.is_empty() {
+            return Ok(());
         }
-        state.sockets = sockets;
+        refresh_topology(world, &mut state)?;
+        let mut valid = BTreeSet::new();
+        for prepared in &state.operations {
+            if let order::Operation::Socket(joint) = prepared.operation
+                && state.socket_poses.resolved(prepared.entity)
+                && !prepared.cyclic
+                && prepared
+                    .socket_dependencies
+                    .iter()
+                    .all(|entity| valid.contains(entity))
+                && joint.is_some_and(|joint| socket::valid_inputs(world, prepared.entity, joint))
+            {
+                valid.insert(prepared.entity);
+            }
+        }
+        let stale: Vec<_> = state
+            .socket_poses
+            .entities()
+            .filter(|entity| !valid.contains(entity))
+            .collect();
+        for entity in stale {
+            state.socket_poses.clear(world, entity);
+        }
+        let removed: Vec<_> = state
+            .hidden_sockets
+            .keys()
+            .copied()
+            .filter(|&entity| !socket::owns_pose(world, entity))
+            .collect();
+        for entity in removed {
+            socket::update_visibility(world, &mut state.hidden_sockets, entity, false);
+        }
         Ok(())
     })
 }
@@ -505,8 +535,8 @@ fn propagate_pose(
     state: &mut PoseState,
     changed: Entity,
 ) -> Result<(), BevyError> {
-    nara_scene::spatial::propagate_dirty_entities_3d(world, &[changed])?;
-    state.socket_poses.republish_ancestor(world, changed)
+    let _ = state;
+    nara_scene::spatial::propagate_dirty_entities(world, &[changed])
 }
 
 /// The entity and its ancestors, including transformless hierarchy relays. A broken or cyclic
@@ -516,19 +546,19 @@ fn hierarchy_path(world: &World, entity: Entity) -> Option<Vec<Entity>> {
     hierarchy_into(world, entity, &mut path).then_some(path)
 }
 
-fn joint(world: &World, entity: Entity) -> Option<(Transform3d, Affine3A)> {
-    let local = *world.get::<Transform3d>(entity)?;
-    let global = world.get::<GlobalTransform3d>(entity)?.affine();
+fn joint(world: &World, entity: Entity) -> Option<(Transform, Affine3A)> {
+    let local = *world.get::<Transform>(entity)?;
+    let global = world.get::<GlobalTransform>(entity)?.affine();
     (local.rotation.is_finite() && local.affine().is_finite() && global.is_finite())
         .then_some((local, global))
 }
 
 fn parent_affine(world: &World, entity: Entity) -> Option<Affine3A> {
     for parent in hierarchy_path(world, entity)?.into_iter().skip(1) {
-        if let Some(global) = world.get::<GlobalTransform3d>(parent) {
+        if let Some(global) = world.get::<GlobalTransform>(parent) {
             return Some(global.affine());
         }
-        if world.get::<Transform3d>(parent).is_some() {
+        if world.get::<Transform>(parent).is_some() {
             return None;
         }
     }
@@ -536,7 +566,7 @@ fn parent_affine(world: &World, entity: Entity) -> Option<Affine3A> {
 }
 
 fn set_rotation(world: &mut World, entity: Entity, rotation: Quat) {
-    if let Some(mut local) = world.get_mut::<Transform3d>(entity)
+    if let Some(mut local) = world.get_mut::<Transform>(entity)
         && local.rotation != rotation
     {
         local.rotation = rotation;
@@ -546,7 +576,7 @@ fn set_rotation(world: &mut World, entity: Entity, rotation: Quat) {
 fn propagate(world: &mut World) -> Result<(), BevyError> {
     // Use the scene's dirty-branch propagation, including its shared change cursor, exact
     // affine composition, visibility inheritance and cycle handling.
-    world.run_system_cached(propagate_spatial_3d)?;
+    world.run_system_cached(propagate_spatial)?;
     Ok(())
 }
 
@@ -556,7 +586,7 @@ mod topology_tests {
 
     use nara_core::Vec3;
     use nara_ecs::DetectChanges;
-    use nara_scene::spatial::Spatial3dPlugin;
+    use nara_scene::spatial::SpatialPlugin;
 
     use super::*;
 
@@ -568,14 +598,14 @@ mod topology_tests {
             nara_reflect::ComponentRegistryPlugin,
             nara_asset::AssetPlugin,
             ScenePlugin,
-            Spatial3dPlugin,
+            SpatialPlugin,
             PosePostProcessPlugin,
         ))
         .unwrap();
         let owner = app
             .world_mut()
             .unwrap()
-            .spawn((Transform3d::IDENTITY, LookAtIk3d::new(Vec3::X)))
+            .spawn((Transform::IDENTITY, LookAtIk3d::new(Vec3::X)))
             .id();
         let step = |app: &mut App| {
             app.update_with_delta(Duration::from_millis(16)).unwrap();
@@ -605,10 +635,10 @@ mod topology_tests {
     fn regular_chained_sockets_report_the_published_pose() {
         use crate::BoneSocketTarget;
         let mut app = App::new();
-        app.add_plugins((Spatial3dPlugin, PosePostProcessPlugin))
+        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
             .unwrap();
         let world = app.world_mut().unwrap();
-        let bone = world.spawn(Transform3d::from_xyz(2.0, 1.0, 0.0)).id();
+        let bone = world.spawn(Transform::from_xyz(2.0, 1.0, 0.0)).id();
         let socket = |target: Entity| BoneSocket::new(BoneSocketTarget::Entity(target.into()));
         let first = world.spawn(socket(bone)).id();
         let second = world.spawn(socket(first)).id();
@@ -641,11 +671,11 @@ mod topology_tests {
     #[test]
     fn ik_topology_is_reused_and_diagnostics_change_only_when_the_problem_changes() {
         let mut app = App::new();
-        app.add_plugins((Spatial3dPlugin, PosePostProcessPlugin))
+        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
             .unwrap();
         let world = app.world_mut().unwrap();
-        let root = world.spawn(Transform3d::IDENTITY).id();
-        let target = world.spawn(Transform3d::from_xyz(1.0, 2.0, 0.0)).id();
+        let root = world.spawn(Transform::IDENTITY).id();
+        let target = world.spawn(Transform::from_xyz(1.0, 2.0, 0.0)).id();
         let mut solver = LookAtIk3d::new(Vec3::ZERO);
         solver.target_entity = Some(target.into());
         world.entity_mut(root).insert(solver);
@@ -665,7 +695,7 @@ mod topology_tests {
         let initial_change = changed(&app);
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(target)
+            .get_mut::<Transform>(target)
             .unwrap()
             .translation = Vec3::X * 2.0;
         step(&mut app);

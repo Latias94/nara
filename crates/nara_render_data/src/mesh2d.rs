@@ -6,7 +6,7 @@ use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_reflect::Schema;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use crate::AlphaMode;
 pub use crate::SkinWeight2d;
@@ -186,7 +186,7 @@ impl Mesh2dAsset {
 
 /// A scene's durable mesh and optional texture references.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[schema(id = "nara.Mesh2dSource", version = 1)]
 pub struct Mesh2dSource {
     pub mesh: AssetProductRef,

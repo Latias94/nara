@@ -5,7 +5,7 @@ use nara_asset::{
     image::{ImageAsset, SamplerDescriptor},
 };
 use nara_core::{Color, Vec2};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 use std::collections::BTreeMap;
 
 /// Pixel metrics at the atlas's nominal font size. Bearing points from the pen to the top left.
@@ -67,7 +67,7 @@ pub enum Text2dDirection {
 
 /// Layer and sort key follow sprite ordering. World Z comes from the entity's transform.
 #[derive(Debug, Clone, PartialEq, nara_ecs::Component)]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct Text2d {
     pub text: String,
     pub font: Option<Handle<FontAtlas2d>>,

@@ -36,18 +36,18 @@ type EntityIds = BTreeMap<EntityUuid, EntityUuid>;
 #[derive(Debug, Clone, Default, PartialEq)]
 struct InstanceEntityIds {
     by_prefab: BTreeMap<(EntityUuid, AssetId), EntityIds>,
-    outermost: BTreeMap<EntityUuid, AssetId>,
+    completed: BTreeMap<EntityUuid, Vec<AssetId>>,
 }
 
 impl InstanceEntityIds {
     fn record_completed(&mut self, instance: EntityUuid, prefab: AssetId, ids: EntityIds) {
         self.by_prefab.insert((instance, prefab), ids);
-        self.outermost.insert(instance, prefab);
+        self.completed.entry(instance).or_default().push(prefab);
     }
 
     fn outermost(&self, instance: EntityUuid) -> Option<&EntityIds> {
         self.by_prefab
-            .get(&(instance, *self.outermost.get(&instance)?))
+            .get(&(instance, *self.completed.get(&instance)?.last()?))
     }
 }
 
@@ -69,6 +69,27 @@ pub struct ExpandedScene {
 }
 
 impl ExpandedScene {
+    pub(crate) fn mount_chain(
+        &self,
+        instance: EntityUuid,
+        child_path: &[EntityUuid],
+    ) -> Vec<(EntityUuid, AssetId)> {
+        let mut chain = Vec::new();
+        let mut mount = instance;
+        for segment in std::iter::once(None).chain(child_path.iter().copied().map(Some)) {
+            if let Some(segment) = segment {
+                let Some(child) = child_id(mount, segment) else {
+                    break;
+                };
+                mount = child;
+            }
+            if let Some(assets) = self.instance_ids.completed.get(&mount) {
+                chain.extend(assets.iter().rev().map(|&asset| (mount, asset)));
+            }
+        }
+        chain
+    }
+
     /// Resolve an address relative to an instance in the original scene, including its root at
     /// the empty path.
     #[must_use]

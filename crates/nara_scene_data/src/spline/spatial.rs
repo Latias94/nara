@@ -3,7 +3,7 @@ use nara_ecs::Component;
 
 use nara_core::Aabb3d;
 
-use crate::spatial::Transform3d;
+use crate::spatial::Transform;
 
 use super::{CatmullRomKind, SplineError, curve::Curve, frames::TransportFrames, impl_sampling};
 
@@ -64,7 +64,7 @@ pub struct ClosestSplinePoint3d {
 
 /// A validated piecewise cubic curve and its parallel-transport frames.
 #[derive(Debug, Clone, Component)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Deserialize),

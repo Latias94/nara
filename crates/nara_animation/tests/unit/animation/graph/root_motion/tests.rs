@@ -16,7 +16,7 @@ fn track(
 ) -> PropertyTrack {
     PropertyTrack::new(
         None,
-        ComponentTypeId::new("nara.Transform3d"),
+        ComponentTypeId::new("nara.Transform"),
         field.parse().unwrap(),
         vec![
             PropertyKeyframe::new(Duration::ZERO, start, Easing::Linear),
@@ -113,10 +113,10 @@ fn take_delta_resets_the_latest_tick_without_changing_the_root() {
 
 fn armature() -> (World, Entity, Entity) {
     let mut world = World::new();
-    let scene = world.spawn(Transform3d::from_translation(Vec3::X)).id();
+    let scene = world.spawn(Transform::from_translation(Vec3::X)).id();
     let owner = world
         .spawn((
-            Transform3d {
+            Transform {
                 translation: Vec3::splat(20.0),
                 rotation: Quat::from_rotation_x(0.4),
                 scale: Vec3::splat(8.0),
@@ -126,7 +126,7 @@ fn armature() -> (World, Entity, Entity) {
         .id();
     let armature = world
         .spawn((
-            Transform3d {
+            Transform {
                 translation: Vec3::new(1.0, 2.0, 3.0),
                 rotation: QUARTER_TURN,
                 scale: Vec3::new(5.0, 6.0, 7.0),
@@ -137,7 +137,7 @@ fn armature() -> (World, Entity, Entity) {
     let group = world.spawn(ChildOf(armature)).id();
     let parent = world
         .spawn((
-            Transform3d {
+            Transform {
                 translation: Vec3::new(-3.0, 4.0, 5.0),
                 rotation: Quat::from_xyzw(FRAC_1_SQRT_2, 0.0, 0.0, FRAC_1_SQRT_2),
                 scale: Vec3::new(2.0, 3.0, 4.0),
@@ -145,7 +145,7 @@ fn armature() -> (World, Entity, Entity) {
             ChildOf(group),
         ))
         .id();
-    let root = world.spawn((Transform3d::IDENTITY, ChildOf(parent))).id();
+    let root = world.spawn((Transform::IDENTITY, ChildOf(parent))).id();
     (world, owner, root)
 }
 
@@ -203,7 +203,7 @@ fn full_motion_transports_through_a_multilevel_armature_before_composing() {
 #[test]
 fn planar_motion_extracts_horizontal_walk_and_yaw_while_retaining_bob_and_tilt() {
     let mut world = World::new();
-    let owner = world.spawn(Transform3d::IDENTITY).id();
+    let owner = world.spawn(Transform::IDENTITY).id();
     let context =
         RootMotionContext::new(&world, owner, owner, RootMotionMode::PlanarXZAndYaw).unwrap();
     let settings = RootMotion3d::default().with_mode(RootMotionMode::PlanarXZAndYaw);
@@ -307,9 +307,9 @@ fn planar_motion_extracts_horizontal_walk_and_yaw_while_retaining_bob_and_tilt()
 fn planar_rotation_samples_drop_clip_yaw_only_for_the_owner() {
     let mut world = World::new();
     let live_yaw = Quat::from_rotation_y(0.9);
-    let owner_pose = Transform3d {
+    let owner_pose = Transform {
         rotation: live_yaw,
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     };
     let owner = world.spawn(owner_pose).id();
     let child = world.spawn(ChildOf(owner)).id();
@@ -443,10 +443,10 @@ fn separate_mapped_rigs_keep_exact_full_clip_local_motion() {
     let mut world = World::new();
     let owner = world.spawn_empty().id();
     let armature = world
-        .spawn(Transform3d {
+        .spawn(Transform {
             rotation: QUARTER_TURN,
             scale: Vec3::splat(3.0),
-            ..Transform3d::IDENTITY
+            ..Transform::IDENTITY
         })
         .id();
     let external_bone = world.spawn(ChildOf(armature)).id();
@@ -481,9 +481,9 @@ fn signed_scale_transports_an_axial_rotation_and_degenerate_chains_stay_fallible
     let group = world
         .spawn((
             ChildOf(owner),
-            Transform3d {
+            Transform {
                 scale: Vec3::new(-2.0, 1.0, 1.0),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
         ))
         .id();
@@ -523,14 +523,14 @@ fn signed_scale_transports_an_axial_rotation_and_degenerate_chains_stay_fallible
         },
     );
 
-    world.get_mut::<Transform3d>(group).unwrap().scale.x = 0.0;
+    world.get_mut::<Transform>(group).unwrap().scale.x = 0.0;
     let collapsed = sample(&world, RootMotionMode::Full3d, tracks).unwrap();
     assert_eq!(collapsed.delta.translation, Vec3::Y);
     let planar = RootMotionMode::PlanarXZAndYaw;
     assert!(sample(&world, planar, tracks).is_none());
     assert!(sample(&world, planar, (None, Some(&rotation))).is_some());
 
-    world.get_mut::<Transform3d>(group).unwrap().rotation.x = f32::NAN;
+    world.get_mut::<Transform>(group).unwrap().rotation.x = f32::NAN;
     assert!(RootMotionContext::new(&world, owner, root, RootMotionMode::Full3d).is_none());
 
     world.entity_mut(group).insert(ChildOf(root));

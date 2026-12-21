@@ -4,7 +4,7 @@ use nara_asset::{AssetProductRef, AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, PackedU32, Schema, SchemaValue};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 /// One material in a terrain palette.
 ///
@@ -227,7 +227,7 @@ fn validate_materials(
     authoring_initial,
     validate = Self::validate
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct Terrain3dSource {
     pub heightfield: Option<AssetProductRef>,
     #[schema(default)]
@@ -315,7 +315,7 @@ impl Default for TerrainSettings3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct FoliageField3dSource {
     pub heightfield: Option<AssetProductRef>,
     #[schema(default)]

@@ -5,7 +5,7 @@ use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 const YEAR_DAYS: f32 = 365.2422;
 const SOLSTICE_DAY: f32 = 172.0;
@@ -71,7 +71,7 @@ impl CloudWeatherMap3d {
     authoring_initial,
     validate = Self::validate
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct HeroCloudVolume3d {
     pub enabled: bool,
     pub radii: Vec3,
@@ -299,7 +299,7 @@ impl AtmosphericSky3d {
     /// Creates the default sky with its sun direction along the light's local `+Z` axis.
     /// Pass a world-space pose for a parented directional light.
     #[must_use]
-    pub fn from_directional_light_transform(transform: &Transform3d) -> Self {
+    pub fn from_directional_light_transform(transform: &Transform) -> Self {
         Self {
             sun_direction: transform.back(),
             ..Self::default()

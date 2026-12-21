@@ -1,14 +1,55 @@
 use super::*;
 
 #[test]
+fn root_motion_rejects_partial_tracks_and_angle_aliases_before_writing_pose() {
+    for (path, value) in [
+        ("translation.z", Value::F32(5.0)),
+        ("rotation.x", Value::F32(0.5)),
+        ("rotation_z", Value::F32(0.5)),
+        ("rotation_euler", Value::Vec3(Vec3::ONE)),
+    ] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let clip = once(world, 100, [track::<Transform>(None, path, [(0, value)])]);
+        let handle = graph(world, clip, []);
+        let rest = Transform::from_xyz(5.0, 6.0, 7.0).with_rotation(Quat::from_rotation_y(0.3));
+        let entity = world
+            .spawn((
+                rest,
+                AnimationGraphPlayer::new(handle),
+                RootMotion3d::default(),
+            ))
+            .id();
+        app.step_fixed(ms(25)).unwrap();
+        let error = player(&app, entity).error();
+        if path.contains('.') {
+            assert!(
+                matches!(error, Some(AnimationGraphError::PartialRootTrack)),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, Some(AnimationGraphError::UnsupportedRootRotationTrack(field)) if field == &path.parse().unwrap()),
+                "{error:?}"
+            );
+        }
+        assert_eq!(pose(&app, entity), rest);
+        assert_eq!(
+            app.world().get::<RootMotion3d>(entity).unwrap().delta(),
+            RootMotionDelta::IDENTITY
+        );
+    }
+}
+
+#[test]
 fn designated_root_extracts_looped_translation_and_rotation_while_scale_animates() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let root_id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
-    let locked_pose = Transform3d {
+    let locked_pose = Transform {
         translation: Vec3::splat(20.0),
         rotation: Quat::from_rotation_z(0.4),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     };
     let root = world.spawn(locked_pose).id();
     let start = Vec3::new(3.0, 1.0, -5.0);
@@ -18,14 +59,14 @@ fn designated_root_extracts_looped_translation_and_rotation_while_scale_animates
             Some(root_id),
             [(0, Quat::IDENTITY), (100, Quat::from_rotation_y(FRAC_PI_2))],
         ),
-        track::<Transform3d>(Some(root_id), "scale", [(0, Value::Vec3(Vec3::splat(1.5)))]),
+        track::<Transform>(Some(root_id), "scale", [(0, Value::Vec3(Vec3::splat(1.5)))]),
         translation(None, [(0, Vec3::Y)]),
     ];
     let clip = add_asset(world, clip(100, Loop, tracks, &[])).unwrap();
     let graph = graph(world, ClipNode::new(clip).into(), []);
     let owner = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             AnimationTargetEntities::new([(root_id, root)].into()),
             AnimationGraphPlayer::new(graph),
             RootMotion3d::new(Some(root_id)),
@@ -48,7 +89,7 @@ fn designated_root_extracts_looped_translation_and_rotation_while_scale_animates
         assert_rotation(travelled.rotation, Quat::from_rotation_y(heading));
         assert_eq!(
             pose(&app, root),
-            Transform3d {
+            Transform {
                 scale: Vec3::splat(1.5),
                 ..locked_pose
             }
@@ -76,7 +117,7 @@ fn a_planar_root_publishes_motion_and_keeps_unextracted_visual_channels() {
     let graph = graph(world, clip, []);
     let owner = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             AnimationGraphPlayer::new(graph),
             RootMotion3d::default().with_mode(RootMotionMode::PlanarXZAndYaw),
         ))
@@ -113,7 +154,7 @@ fn a_controller_can_accumulate_planar_delta_on_the_graph_owner() {
     );
     let owner = world
         .spawn((
-            Transform3d::from_translation(Vec3::Z * 5.0),
+            Transform::from_translation(Vec3::Z * 5.0),
             AnimationGraphPlayer::new(graph),
             RootMotion3d::default().with_mode(RootMotionMode::PlanarXZAndYaw),
         ))
@@ -122,7 +163,7 @@ fn a_controller_can_accumulate_planar_delta_on_the_graph_owner() {
         app.step_fixed(ms(50)).unwrap();
         let world = app.world_mut().unwrap();
         let motion = world.get_mut::<RootMotion3d>(owner).unwrap().take_delta();
-        world.get_mut::<Transform3d>(owner).unwrap().translation += motion.translation;
+        world.get_mut::<Transform>(owner).unwrap().translation += motion.translation;
     }
     assert_eq!(
         pose(&app, owner).translation,
@@ -149,9 +190,9 @@ fn a_planar_owner_layers_yaw_free_clip_and_rest_tilt() {
     let graph = graph(world, root, []);
     let owner = world
         .spawn((
-            Transform3d {
+            Transform {
                 rotation: yaw,
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
             RootMotion3d::default().with_mode(RootMotionMode::PlanarXZAndYaw),
             AnimationGraphPlayer::new(graph),
@@ -196,9 +237,9 @@ fn owner_planar_root_crossfades_tilt_independently_of_authored_yaw() {
     );
     let owner = world
         .spawn((
-            Transform3d {
+            Transform {
                 rotation: yaw,
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
             AnimationGraphPlayer::new(graph),
             RootMotion3d::default().with_mode(RootMotionMode::PlanarXZAndYaw),
@@ -242,7 +283,7 @@ fn a_root_track_uses_the_mask_weight_of_its_authored_alias() {
     let graph = graph(world, root, []);
     let owner = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             RootMotion3d::default(),
             AnimationGraphPlayer::new(graph),
         ))
@@ -254,7 +295,7 @@ fn a_root_track_uses_the_mask_weight_of_its_authored_alias() {
     app.step_fixed(ms(100)).unwrap();
     let root_motion = app.world().get::<RootMotion3d>(owner).unwrap();
     assert_eq!(root_motion.delta().translation, 0.25 * Vec3::X);
-    assert_eq!(pose(&app, owner), Transform3d::IDENTITY);
+    assert_eq!(pose(&app, owner), Transform::IDENTITY);
 }
 
 #[test]
@@ -304,7 +345,7 @@ fn a_masked_root_motion_blend_weights_each_authored_alias() {
         );
         let owner = world
             .spawn((
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 RootMotion3d::default(),
                 AnimationGraphPlayer::new(graph),
             ))
@@ -360,7 +401,7 @@ fn an_enclosing_root_mask_scales_the_result_of_a_nested_override() {
         let graph = graph(world, outer, []);
         let owner = world
             .spawn((
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 RootMotion3d::default(),
                 AnimationGraphPlayer::new(graph),
             ))
@@ -413,10 +454,10 @@ fn an_empty_layer_with_a_masked_root_keeps_the_enclosing_base_motion() {
         weight: LayerWeight::Constant(1.0),
     });
     let graph = graph(world, outer, []);
-    let joint = world.spawn(Transform3d::IDENTITY).id();
+    let joint = world.spawn(Transform::IDENTITY).id();
     let owner = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             RootMotion3d::default(),
             AnimationGraphPlayer::new(graph),
             AnimationTargetEntities::new([(arm, joint)].into()),
@@ -528,7 +569,7 @@ fn a_full_owner_mask_preserves_the_blend_of_idle_and_root_motion() {
         );
         let owner = world
             .spawn((
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 RootMotion3d::default(),
                 AnimationGraphPlayer::new(graph),
             ))
@@ -576,7 +617,7 @@ fn an_enclosing_mask_that_rejects_the_top_root_does_not_revive_the_lower_root() 
     let graph = graph(world, outer, []);
     let owner = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             RootMotion3d::default(),
             AnimationGraphPlayer::new(graph),
         ))
@@ -632,7 +673,7 @@ fn root_motion_crossfade_blends_simultaneous_turning_displacement_in_one_frame()
     );
     let owner = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             AnimationGraphPlayer::new(graph),
             RootMotion3d::new(None),
         ))
@@ -684,7 +725,7 @@ fn root_motion_crossfade_applies_the_destination_for_the_rest_of_the_tick() {
     );
     let owner = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             AnimationGraphPlayer::new(graph),
             RootMotion3d::default(),
         ))
@@ -696,5 +737,5 @@ fn root_motion_crossfade_applies_the_destination_for_the_rest_of_the_tick() {
     // half a unit at full influence.
     let motion = app.world().get::<RootMotion3d>(owner).unwrap().delta();
     assert!(motion.translation.abs_diff_eq(Vec3::X, EPSILON));
-    assert_eq!(pose(&app, owner), Transform3d::IDENTITY);
+    assert_eq!(pose(&app, owner), Transform::IDENTITY);
 }

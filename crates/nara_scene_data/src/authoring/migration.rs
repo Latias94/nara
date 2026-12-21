@@ -1,6 +1,10 @@
 //! Preview and atomically apply source schema migrations before prefab expansion.
 
 mod registry;
+mod spatial;
+pub use spatial::{
+    SpatialSourceMigrationError, migrate_spatial_sources, spatial_track_destinations,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 

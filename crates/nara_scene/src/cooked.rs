@@ -172,7 +172,30 @@ impl<'a> CookedScene<'a> {
         world: &mut World,
         registry: &CookedRegistry,
     ) -> Result<BTreeMap<EntityUuid, Entity>, CookedSceneError> {
-        Ok(self.prepare(registry)?.spawn(world, |_| ()))
+        let mut prepared = self.prepare(registry)?;
+        prepared.prepare_origin(world, None, None, None)?;
+        let entities = prepared.spawn(world, |_| ());
+        world.flush();
+        if let Err(error) = validate_live_origin_domains(world, &entities, None) {
+            let spawned: std::collections::HashSet<_> = entities.values().copied().collect();
+            for &entity in entities.values() {
+                let external: Vec<_> = world
+                    .get::<crate::spatial::Children>(entity)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|child| !spawned.contains(child))
+                    .collect();
+                for child in external {
+                    world.entity_mut(child).remove::<ChildOf>();
+                }
+            }
+            for &entity in entities.values() {
+                world.despawn(entity);
+            }
+            return Err(error);
+        }
+        Ok(entities)
     }
 
     /// Decodes native columns and validates stored references for inspection before insertion.
@@ -245,7 +268,6 @@ impl<'a> CookedRows<'a> {
             entities: Cow::Borrowed(&self.entities),
             by_id: None,
             animation_targets: Arc::clone(&self.animation_targets),
-            #[cfg(feature = "runtime")]
             implicit_origin_roots: None,
         };
         if !self.animation_targets.validate(|owner| {
@@ -281,7 +303,6 @@ pub struct PreparedScene<'a> {
     entities: Cow<'a, [EntityRow]>,
     by_id: Option<BTreeMap<EntityUuid, usize>>,
     animation_targets: Arc<AnimationTargetBindings>,
-    #[cfg(feature = "runtime")]
     implicit_origin_roots: Option<(crate::WorldOriginOffset3d, Vec<usize>)>,
 }
 
@@ -368,6 +389,24 @@ impl PreparedScene<'_> {
     }
 
     #[cfg(feature = "runtime")]
+    pub(crate) fn set_transform_rows(&mut self, updates: Vec<(usize, crate::spatial::Transform)>) {
+        if updates.is_empty() {
+            return;
+        }
+        if self
+            .columns
+            .iter()
+            .any(|column| column.typed_rows::<crate::spatial::Transform>().is_some())
+        {
+            for (slot, transform) in updates {
+                let _ = self.override_component(slot, transform);
+            }
+        } else {
+            self.columns.push(Box::new(registry::TypedColumn(updates)));
+        }
+    }
+
+    #[cfg(feature = "runtime")]
     pub(crate) fn map_root_components<T: nara_ecs::Component + nara_reflect::Schema>(
         &mut self,
         mut map: impl FnMut(Option<T>) -> T,
@@ -392,59 +431,109 @@ impl PreparedScene<'_> {
         }
     }
 
-    #[cfg(feature = "runtime")]
-    pub(crate) fn rebase_3d_roots(
+    pub(crate) fn prepare_origin(
         &mut self,
         world: &mut World,
-        origin: crate::WorldOriginOffset3d,
-    ) {
-        use crate::spatial::Transform3d;
+        parent: Option<Entity>,
+        origin: Option<crate::WorldOriginOffset3d>,
+        extra: Option<(usize, &[nara_ecs::bevy_ecs::component::ComponentId])>,
+    ) -> Result<(), CookedSceneError> {
+        use crate::spatial::{OriginExempt, Transform, hierarchy_into};
 
-        let transform_id = world.register_component::<Transform3d>();
-        let mut spatial = vec![false; self.entities.len()];
-        for column in &self.columns {
-            let component = column.register_component(world);
-            if component == transform_id
-                || world
-                    .get_required_components_by_id(component)
-                    .is_some_and(|required| required.iter_ids().any(|id| id == transform_id))
-            {
-                column.visit_components(&mut |slot, _| spatial[slot] = true);
-            }
-        }
-        let mut explicit = self
+        let transform_id = world.register_component::<Transform>();
+        let exempt_id = world.register_component::<OriginExempt>();
+        let mut flags = vec![(false, false); self.entities.len()];
+        // Columns register their requirements before analysis. Conserve the scene's sparse rows.
+        let ids: Vec<_> = self
             .columns
-            .iter_mut()
-            .find_map(|column| column.typed_rows_mut::<Transform3d>())
-            .into_iter()
-            .flatten()
-            .peekable();
-        let mut inherits_spatial: Vec<_> = spatial.iter().map(|has| has.then_some(true)).collect();
-        let mut path = Vec::new();
-        let mut implicit = Vec::new();
-        for (slot, _) in spatial.into_iter().enumerate().filter(|(_, has)| *has) {
-            let transform = explicit.next_if(|(index, _)| *index == slot);
-            let mut parent = self.entities[slot].parent;
-            let has_spatial_parent = loop {
-                let Some(index) = parent else { break false };
-                if let Some(inherits) = inherits_spatial[index] {
-                    break inherits;
-                }
-                path.push(index);
-                parent = self.entities[index].parent;
+            .iter()
+            .map(|column| column.register_component(world))
+            .collect();
+        let mut mark = |slot: usize, id| {
+            let required = world.get_required_components_by_id(id);
+            let has = |wanted| {
+                id == wanted || required.is_some_and(|set| set.iter_ids().any(|id| id == wanted))
             };
-            for ancestor in path.drain(..) {
-                inherits_spatial[ancestor] = Some(has_spatial_parent);
-            }
-            if !has_spatial_parent {
-                if let Some((_, transform)) = transform {
-                    rebase_translation(transform, origin);
-                } else {
-                    implicit.push(slot);
-                }
+            flags[slot].0 |= has(transform_id);
+            flags[slot].1 |= has(exempt_id);
+        };
+        for (column, id) in self.columns.iter().zip(ids) {
+            column.visit_components(&mut |slot, _| mark(slot, id));
+        }
+        if let Some((slot, components)) = extra {
+            for &id in components {
+                mark(slot, id);
             }
         }
-        self.implicit_origin_roots = (!implicit.is_empty()).then_some((origin, implicit));
+        if parent.is_none() && origin.is_none() && !flags.iter().any(|&(_, exempt)| exempt) {
+            return Ok(());
+        }
+
+        let mut outside = (false, false);
+        if let Some(parent) = parent {
+            let mut ancestry = Vec::new();
+            if !hierarchy_into(world, parent, &mut ancestry) {
+                return Err(CookedSceneError::Format(
+                    "invalid scene attachment hierarchy",
+                ));
+            }
+            for entity in ancestry.into_iter().rev() {
+                let marked = world.get::<OriginExempt>(entity).is_some();
+                if marked && outside.0 && !outside.1 {
+                    return Err(CookedSceneError::Format("invalid parent origin domain"));
+                }
+                outside.1 |= marked;
+                outside.0 |= world.get::<Transform>(entity).is_some();
+            }
+        }
+        let mut published = vec![None; self.entities.len()];
+        let mut path = Vec::new();
+        let mut roots = Vec::new();
+        for slot in 0..self.entities.len() {
+            let mut cursor = Some(slot);
+            let mut inherited = loop {
+                let Some(ancestor) = cursor else {
+                    break outside;
+                };
+                if let Some(state) = published[ancestor] {
+                    break state;
+                }
+                path.push(ancestor);
+                cursor = self.entities[ancestor].parent;
+            };
+            for ancestor in path.drain(..).rev() {
+                let (spatial, exempt) = flags[ancestor];
+                if exempt && inherited.0 && !inherited.1 {
+                    return Err(CookedSceneError::OriginDomainConflict(
+                        self.entities[ancestor].id,
+                    ));
+                }
+                inherited.1 |= exempt;
+                if spatial && !inherited.0 && !inherited.1 {
+                    roots.push(ancestor);
+                }
+                inherited.0 |= spatial;
+                published[ancestor] = Some(inherited);
+            }
+        }
+        if let Some(origin) = origin {
+            roots.sort_unstable();
+            if let Some(rows) = self
+                .columns
+                .iter_mut()
+                .find_map(|column| column.typed_rows_mut::<Transform>())
+            {
+                roots.retain(|slot| match rows.binary_search_by_key(slot, |row| row.0) {
+                    Ok(index) => {
+                        rebase_translation(&mut rows[index].1, origin);
+                        false
+                    }
+                    Err(_) => true,
+                });
+            }
+            self.implicit_origin_roots = Some((origin, roots));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "runtime")]
@@ -512,11 +601,10 @@ impl PreparedScene<'_> {
         for column in self.columns {
             column.insert(world, &spawned);
         }
-        #[cfg(feature = "runtime")]
         if let Some((origin, roots)) = self.implicit_origin_roots {
             for slot in roots {
                 if let Some(mut transform) =
-                    world.get_mut::<crate::spatial::Transform3d>(spawned[slot])
+                    world.get_mut::<crate::spatial::Transform>(spawned[slot])
                 {
                     rebase_translation(&mut transform, origin);
                 }
@@ -530,9 +618,26 @@ impl PreparedScene<'_> {
     }
 }
 
-#[cfg(feature = "runtime")]
+pub(crate) fn validate_live_origin_domains(
+    world: &World,
+    entities: &BTreeMap<EntityUuid, Entity>,
+    parent: Option<Entity>,
+) -> Result<(), CookedSceneError> {
+    use crate::spatial::{OriginExempt, has_valid_origin_domain};
+
+    if parent.is_some_and(|parent| !has_valid_origin_domain(world, parent)) {
+        return Err(CookedSceneError::Format("invalid parent origin domain"));
+    }
+    for (&uuid, &entity) in entities {
+        if world.get::<OriginExempt>(entity).is_some() && !has_valid_origin_domain(world, entity) {
+            return Err(CookedSceneError::OriginDomainConflict(uuid));
+        }
+    }
+    Ok(())
+}
+
 fn rebase_translation(
-    transform: &mut crate::spatial::Transform3d,
+    transform: &mut crate::spatial::Transform,
     origin: crate::WorldOriginOffset3d,
 ) {
     transform.translation =
@@ -610,6 +715,10 @@ impl<'a> PreparedSceneRow<'a> {
 
 #[derive(Debug, Error)]
 pub enum CookedSceneError {
+    #[error("cooked component '{component}' was retired and must be recooked")]
+    RetiredComponent { component: &'static str },
+    #[error("cooked entity {0} would put an origin-exempt domain below a movable transform")]
+    OriginDomainConflict(EntityUuid),
     #[error("truncated cooked scene or prefab")]
     Truncated,
     #[error("unsupported cooked scene or prefab version {0}")]
@@ -704,7 +813,7 @@ fn cooked_cameras_use_builtin_native_registration_and_require_a_transform() {
 
     use crate::{
         authoring::SceneDocument, components::Camera2dSource, cook::cook_flattened_scene,
-        spatial::Transform2d,
+        spatial::Transform,
     };
 
     use camera_fixture::SCENE;
@@ -723,10 +832,7 @@ fn cooked_cameras_use_builtin_native_registration_and_require_a_transform() {
             world.get::<Camera2dSource>(entity).copied(),
             row.typed().unwrap()
         );
-        assert_eq!(
-            world.get::<Transform2d>(entity),
-            Some(&Transform2d::IDENTITY)
-        );
+        assert_eq!(world.get::<Transform>(entity), Some(&Transform::IDENTITY));
     }
 }
 #[cfg(any(

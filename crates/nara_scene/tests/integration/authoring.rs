@@ -11,7 +11,7 @@ use nara_scene::{
         SceneComponentError, SceneDocument, SceneDocumentError, SceneEntity, SpriteSource,
         builtin_component_schemas,
     },
-    spatial::{Transform2d, Visibility},
+    spatial::{Transform, Visibility},
 };
 
 const DOCUMENT: &str = "01234567-89ab-cdef-0123-456789abcdef";
@@ -301,7 +301,7 @@ fn merges_schema_defaults_and_writes_field_declaration_order_and_sparse_versions
     entity.set(&health).unwrap();
     entity.set(&Visibility::Inherited).unwrap();
     entity.set(&ColliderSource::default()).unwrap();
-    entity.set(&Transform2d::from_xy(13.0, -2.0)).unwrap();
+    entity.set(&Transform::from_xy(13.0, -2.0)).unwrap();
 
     let mut document = SceneDocument::new(document_id());
     document.entities.push(entity);
@@ -312,7 +312,7 @@ fn merges_schema_defaults_and_writes_field_declaration_order_and_sparse_versions
     let saved = document.to_ron_with(schemas.components()).unwrap();
     assert!(saved.contains(r#""game.Health": (title: "Boss", hit_points: 65535, armor: None)"#));
     assert!(saved.contains(r#""nara.ColliderSource": ()"#));
-    assert!(saved.contains(r#""nara.Transform2d": (translation: (13.0, -2.0))"#));
+    assert!(saved.contains(r#""nara.Transform": (translation: (13.0, -2.0, 0.0))"#));
     assert!(saved.contains(r#""nara.Visibility": ()"#));
     assert!(saved.contains("component_versions:"));
     assert!(saved.contains(r#""game.Health": 2"#));
@@ -415,7 +415,7 @@ fn asset_aliases_decode_to_stable_ids_and_prefab_edits_are_flat() {
         }}, entities: [
             (id: "{ROOT}", name: "Lamp", prefab: "@lamp", components: {{
                 "nara.SpriteSource": (image: "@z_texture", tint: (0.3, 0.2, 0.1, 1.0)),
-            }}, overrides: {{"nara.Transform2d.translation": (6.0, 8.0)}},
+            }}, overrides: {{"nara.Transform.translation": (6.0, 8.0, 0.0)}},
                 added_components: {{"nara.Visibility": (mode: "hidden")}},
                 removed_components: ["game.Z", "game.A"]),
         ])"#,
@@ -435,8 +435,8 @@ fn asset_aliases_decode_to_stable_ids_and_prefab_edits_are_flat() {
     let prefab = entity.prefab.as_ref().unwrap();
     assert_eq!(prefab.asset, PREFAB.parse().unwrap());
     assert_eq!(
-        prefab.overrides["nara.Transform2d.translation"].as_ron(),
-        "(6.0, 8.0)"
+        prefab.overrides["nara.Transform.translation"].as_ron(),
+        "(6.0, 8.0, 0.0)"
     );
     assert_eq!(
         prefab.added_components[&ComponentTypeId::new(Visibility::COMPONENT_ID)]

@@ -16,7 +16,7 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             && self.bindings == saved.bindings
             && self.snapshot == saved.snapshot
             && self.dead_blend == saved.dead_blend
-            && self.layer_only == saved.layer_only
+            && self.held_fields == saved.held_fields
             && self.error.as_ref().map(ToString::to_string)
                 == saved.error.as_ref().map(ToString::to_string)
             && self
@@ -159,8 +159,8 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         self.bindings.encode(out);
         self.snapshot.encode(out);
         out.option(self.dead_blend.as_ref(), |out, d| d.encode(out));
-        out.len_prefix(self.layer_only.len());
-        for &i in &self.layer_only {
+        out.len_prefix(self.held_fields.len());
+        for &i in &self.held_fields {
             out.len_prefix(i);
         }
         out.option(self.runtime.as_ref(), |out, r| {

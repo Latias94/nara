@@ -5,7 +5,7 @@ use nara_reflect::{ComponentFieldPath, Schema};
 
 use super::{Tween2d, Tween3d, TweenCore, TweenId, TweenRepeat};
 use crate::{Easing, KeyframeValue, PropertyAnimationError, SPRITE_COMPONENT_ID, SimClock};
-use nara_scene::spatial::{Transform2d, Transform3d};
+use nara_scene::spatial::{RenderOrder2d, Transform};
 
 impl Tween2d {
     #[must_use]
@@ -43,29 +43,43 @@ impl Tween2d {
 
     #[must_use]
     pub fn with_translation(self, from: Vec2, to: Vec2) -> Self {
-        self.with_property(
-            Transform2d::COMPONENT_ID,
-            "translation",
-            KeyframeValue::Vec2(from),
-            KeyframeValue::Vec2(to),
-        )
+        self.with_xy_fields("translation", from, to)
     }
 
     #[must_use]
     pub fn with_scale(self, from: Vec2, to: Vec2) -> Self {
-        self.with_property(
-            Transform2d::COMPONENT_ID,
-            "scale",
-            KeyframeValue::Vec2(from),
-            KeyframeValue::Vec2(to),
+        self.with_xy_fields("scale", from, to)
+    }
+
+    fn with_xy_fields(self, field: &'static str, from: Vec2, to: Vec2) -> Self {
+        [("x", from.x, to.x), ("y", from.y, to.y)].into_iter().fold(
+            self,
+            |tween, (axis, from, to)| {
+                tween.with_field_path(
+                    Transform::COMPONENT_ID,
+                    ComponentFieldPath::from_fields([field, axis]),
+                    KeyframeValue::F32(from),
+                    KeyframeValue::F32(to),
+                )
+            },
         )
     }
 
     #[must_use]
     pub fn with_rotation(self, from: f32, to: f32) -> Self {
         self.with_property(
-            Transform2d::COMPONENT_ID,
-            "rotation",
+            Transform::COMPONENT_ID,
+            "rotation_z",
+            KeyframeValue::F32(from),
+            KeyframeValue::F32(to),
+        )
+    }
+
+    #[must_use]
+    pub fn with_sub_order(self, from: f32, to: f32) -> Self {
+        self.with_property(
+            RenderOrder2d::COMPONENT_ID,
+            "sub_order",
             KeyframeValue::F32(from),
             KeyframeValue::F32(to),
         )
@@ -242,7 +256,7 @@ impl Tween3d {
     #[must_use]
     pub fn with_translation(self, from: Vec3, to: Vec3) -> Self {
         self.with_property(
-            Transform3d::COMPONENT_ID,
+            Transform::COMPONENT_ID,
             "translation",
             KeyframeValue::Vec3(from),
             KeyframeValue::Vec3(to),
@@ -309,7 +323,7 @@ impl Tween3d {
             }
         };
         self.with_property(
-            Transform3d::COMPONENT_ID,
+            Transform::COMPONENT_ID,
             "rotation",
             KeyframeValue::Quat(norm(from)),
             KeyframeValue::Quat(norm(to)),
@@ -319,7 +333,7 @@ impl Tween3d {
     #[must_use]
     pub fn with_scale(self, from: Vec3, to: Vec3) -> Self {
         self.with_property(
-            Transform3d::COMPONENT_ID,
+            Transform::COMPONENT_ID,
             "scale",
             KeyframeValue::Vec3(from),
             KeyframeValue::Vec3(to),

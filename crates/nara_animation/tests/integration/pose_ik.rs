@@ -13,14 +13,15 @@ use nara_asset::{
 };
 use nara_core::{Affine3A, Mat4, Quat, Vec3};
 use nara_ecs::{
-    Component, Disabled, Entity, Query, World,
+    Component, Disabled, Entity, IntoScheduleConfigs, Query, Res, World,
     bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
 };
 use nara_scene::{
     FloatingOrigin3d, WorldOriginOffset3d,
     spatial::{
-        ChildOf, GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin,
-        Transform3d, Visibility,
+        ChildOf, DAffine3, GlobalTransform, InheritedVisibility, OriginExempt,
+        OriginRebaseHandlerSet, SpatialAffineOverride, SpatialPlugin, SpatialSet, Transform,
+        Visibility, WorldOriginRebasePoses3d,
     },
 };
 
@@ -29,7 +30,7 @@ const EPSILON: f32 = 1e-3;
 
 fn app() -> App {
     let mut app = App::new();
-    app.add_plugins((SpatialPlugin, Spatial3dPlugin, PosePostProcessPlugin))
+    app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
         .unwrap();
     app.set_schedule_build_settings(
         CoreStage::PostUpdate,
@@ -46,7 +47,7 @@ fn tick(app: &mut App) {
     app.update_with_delta(STEP).unwrap();
 }
 
-fn spawn(world: &mut World, transform: Transform3d, parent: Option<Entity>) -> Entity {
+fn spawn(world: &mut World, transform: Transform, parent: Option<Entity>) -> Entity {
     let mut entity = world.spawn(transform);
     if let Some(parent) = parent {
         entity.insert(ChildOf(parent));
@@ -54,7 +55,7 @@ fn spawn(world: &mut World, transform: Transform3d, parent: Option<Entity>) -> E
     entity.id()
 }
 
-fn chain(world: &mut World, parent: Option<Entity>, transforms: [Transform3d; 3]) -> [Entity; 3] {
+fn chain(world: &mut World, parent: Option<Entity>, transforms: [Transform; 3]) -> [Entity; 3] {
     let root = spawn(world, transforms[0], parent);
     let mid = spawn(world, transforms[1], Some(root));
     let tip = spawn(world, transforms[2], Some(mid));
@@ -66,19 +67,19 @@ fn unit_chain(world: &mut World) -> [Entity; 3] {
         world,
         None,
         [
-            Transform3d::IDENTITY,
-            Transform3d::from_translation(Vec3::X),
-            Transform3d::from_translation(Vec3::X),
+            Transform::IDENTITY,
+            Transform::from_translation(Vec3::X),
+            Transform::from_translation(Vec3::X),
         ],
     )
 }
 
-fn local(world: &World, entity: Entity) -> Transform3d {
-    *world.get::<Transform3d>(entity).unwrap()
+fn local(world: &World, entity: Entity) -> Transform {
+    *world.get::<Transform>(entity).unwrap()
 }
 
-fn global(world: &World, entity: Entity) -> GlobalTransform3d {
-    *world.get::<GlobalTransform3d>(entity).unwrap()
+fn global(world: &World, entity: Entity) -> GlobalTransform {
+    *world.get::<GlobalTransform>(entity).unwrap()
 }
 
 fn position(world: &World, entity: Entity) -> Vec3 {
@@ -112,7 +113,7 @@ fn two_bone_and_look_at_keep_their_world_aim_and_bend_across_rebase() {
     let shift = Vec3::new(4096.0, 0.0, -2048.0);
     let world = app.world_mut().unwrap();
     let [root, mid, tip] = unit_chain(world);
-    world.get_mut::<Transform3d>(root).unwrap().translation = shift;
+    world.get_mut::<Transform>(root).unwrap().translation = shift;
     let target = Vec3::new(1.5, 0.0, 0.0);
     let mut solver = TwoBoneIk3d::new(root, mid, tip, shift + target);
     solver.pole = Some(IkPole3d::WorldPosition(shift + Vec3::Z * 4.0));
@@ -120,7 +121,7 @@ fn two_bone_and_look_at_keep_their_world_aim_and_bend_across_rebase() {
     let aim = Vec3::new(1.0, 0.5, -2.0);
     let eye = world
         .spawn((
-            Transform3d::from_translation(shift),
+            Transform::from_translation(shift),
             LookAtIk3d::new(shift + aim),
         ))
         .id();
@@ -132,7 +133,7 @@ fn two_bone_and_look_at_keep_their_world_aim_and_bend_across_rebase() {
 
     app.world_mut()
         .unwrap()
-        .spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+        .spawn((FloatingOrigin3d, Transform::from_translation(shift)));
     tick(&mut app);
     assert_eq!(
         app.world().resource::<WorldOriginOffset3d>().last_delta,
@@ -155,10 +156,7 @@ fn disabled_ik_constraints_shift_world_points_and_leave_entity_and_local_inputs_
     let offset = Vec3::new(0.5, 2.0, -1.0);
     let world = app.world_mut().unwrap();
     world.register_disabling_component::<SuspendedIk>();
-    let target = world
-        .spawn(Transform3d::from_translation(shift))
-        .id()
-        .into();
+    let target = world.spawn(Transform::from_translation(shift)).id().into();
     let world_pole = Some(IkPole3d::WorldPosition(pole_point));
     let disabled = world
         .spawn((
@@ -202,7 +200,7 @@ fn disabled_ik_constraints_shift_world_points_and_leave_entity_and_local_inputs_
             relative_look_at,
         ))
         .id();
-    world.spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+    world.spawn((FloatingOrigin3d, Transform::from_translation(shift)));
     app.step_fixed(STEP).unwrap();
     let world = app.world();
     let two_bone = world.get::<TwoBoneIk3d>(disabled).unwrap();
@@ -226,23 +224,23 @@ fn analytical_ik_reaches_in_rotated_uniform_and_nonuniform_parent_spaces() {
     for scale in [Vec3::ONE, Vec3::splat(1.7), Vec3::new(0.65, 2.0, 1.35)] {
         let mut app = app();
         let world = app.world_mut().unwrap();
-        let ancestor_pose = Transform3d::from_xyz(2.0, -3.0, 1.0)
+        let ancestor_pose = Transform::from_xyz(2.0, -3.0, 1.0)
             .with_rotation(Quat::from_rotation_z(0.7))
             .with_scale(scale);
         let ancestor = spawn(world, ancestor_pose, None);
         let parent_pose =
-            Transform3d::from_xyz(-0.4, 1.2, 0.8).with_rotation(Quat::from_rotation_y(1.1));
+            Transform::from_xyz(-0.4, 1.2, 0.8).with_rotation(Quat::from_rotation_y(1.1));
         let parent = spawn(world, parent_pose, Some(ancestor));
         let parent_space = ancestor_pose.affine() * parent_pose.affine();
-        let root_pose = Transform3d::from_xyz(0.3, 0.2, -0.5)
+        let root_pose = Transform::from_xyz(0.3, 0.2, -0.5)
             .with_rotation(Quat::from_rotation_x(0.8) * Quat::from_rotation_y(-0.4));
         let [root, mid, tip] = chain(
             world,
             Some(parent),
             [
                 root_pose,
-                Transform3d::from_xyz(0.4, 0.75, -0.35).with_rotation(Quat::from_rotation_z(0.55)),
-                Transform3d::from_xyz(0.3, -0.5, 0.8),
+                Transform::from_xyz(0.4, 0.75, -0.35).with_rotation(Quat::from_rotation_z(0.55)),
+                Transform::from_xyz(0.3, -0.5, 0.8),
             ],
         );
         let direction = Vec3::new(-0.7, 0.4, 0.9).normalize();
@@ -265,11 +263,11 @@ fn analytical_ik_reaches_in_rotated_uniform_and_nonuniform_parent_spaces() {
         let expected = pole_vector - direction * pole_vector.dot(direction);
         assert!(bend.normalize().dot(expected.normalize()) > 0.9999);
         // The same target through a moving entity and local offset uses the current frame pose.
-        let target_pose = Transform3d::from_translation(target - Vec3::Y * 0.1)
+        let target_pose = Transform::from_translation(target - Vec3::Y * 0.1)
             .with_rotation(Quat::from_rotation_z(FRAC_PI_2));
         let world = app.world_mut().unwrap();
         let target_entity = spawn(world, target_pose, None);
-        let pole_entity = spawn(world, Transform3d::from_translation(pole), None);
+        let pole_entity = spawn(world, Transform::from_translation(pole), None);
         let mut constraint = world.get_mut::<TwoBoneIk3d>(solver).unwrap();
         constraint.target_entity = Some(target_entity.into());
         constraint.target_offset = Vec3::X * 0.1;
@@ -278,7 +276,7 @@ fn analytical_ik_reaches_in_rotated_uniform_and_nonuniform_parent_spaces() {
         assert_position(position(app.world(), tip), target);
         let world = app.world_mut().unwrap();
         world
-            .get_mut::<Transform3d>(target_entity)
+            .get_mut::<Transform>(target_entity)
             .unwrap()
             .translation += parent_space.transform_vector3(Vec3::Y * 0.15);
         tick(&mut app);
@@ -293,23 +291,19 @@ fn analytical_ik_reaches_in_rotated_uniform_and_nonuniform_parent_spaces() {
 fn ik_handles_fixed_offset_relays_and_nonuniform_scale_inside_the_chain() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let root = spawn(
-        world,
-        Transform3d::from_scale(Vec3::new(1.5, 0.8, 1.2)),
-        None,
-    );
+    let root = spawn(world, Transform::from_scale(Vec3::new(1.5, 0.8, 1.2)), None);
     let relay = spawn(
         world,
-        Transform3d::from_xyz(0.4, 0.0, 0.0).with_rotation(Quat::from_rotation_x(0.5)),
+        Transform::from_xyz(0.4, 0.0, 0.0).with_rotation(Quat::from_rotation_x(0.5)),
         Some(root),
     );
     let mid = spawn(
         world,
-        Transform3d::from_xyz(0.6, 0.0, 0.0).with_scale(Vec3::new(0.8, 1.2, 0.9)),
+        Transform::from_xyz(0.6, 0.0, 0.0).with_scale(Vec3::new(0.8, 1.2, 0.9)),
         Some(relay),
     );
     let relay2 = world.spawn(ChildOf(mid)).id();
-    let tip = spawn(world, Transform3d::from_translation(Vec3::X), Some(relay2));
+    let tip = spawn(world, Transform::from_translation(Vec3::X), Some(relay2));
     let target = Vec3::new(0.7, 0.5, -0.6);
     world.spawn(TwoBoneIk3d {
         pole: Some(IkPole3d::LocalHint(Vec3::Y)),
@@ -403,7 +397,7 @@ fn two_bone_extreme_reach_and_collinear_poles_remain_finite_and_stable() {
     // An unequal chain cannot contract below the difference of the two lengths.
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(mid)
+        .get_mut::<Transform>(mid)
         .unwrap()
         .translation = 2.0 * Vec3::X;
     tick(&mut app);
@@ -411,7 +405,7 @@ fn two_bone_extreme_reach_and_collinear_poles_remain_finite_and_stable() {
     assert_finite(app.world(), bones);
 }
 
-fn assert_raw_pose(world: &World, bones: [Entity; 3], expected: [Transform3d; 3]) {
+fn assert_raw_pose(world: &World, bones: [Entity; 3], expected: [Transform; 3]) {
     for (bone, expected) in bones.into_iter().zip(expected) {
         let actual = local(world, bone);
         assert_eq!(actual, expected);
@@ -430,10 +424,10 @@ fn two_bone_zero_length_segment_keeps_the_raw_pose_with_a_finite_target() {
         let world = app.world_mut().unwrap();
         let bones @ [root, mid, tip] = unit_chain(world);
         world
-            .get_mut::<Transform3d>(bones[collapsed_link])
+            .get_mut::<Transform>(bones[collapsed_link])
             .unwrap()
             .translation = Vec3::ZERO;
-        world.get_mut::<Transform3d>(root).unwrap().rotation = Quat::from_rotation_x(0.4);
+        world.get_mut::<Transform>(root).unwrap().rotation = Quat::from_rotation_x(0.4);
         world.spawn(TwoBoneIk3d::new(root, mid, tip, Vec3::Y));
         let original = bones.map(|bone| local(world, bone));
         tick(&mut app);
@@ -446,7 +440,7 @@ fn two_bone_nan_and_infinite_targets_keep_the_raw_pose_of_a_valid_chain() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let bones @ [root, mid, tip] = unit_chain(world);
-    world.get_mut::<Transform3d>(mid).unwrap().rotation = Quat::from_rotation_z(0.45);
+    world.get_mut::<Transform>(mid).unwrap().rotation = Quat::from_rotation_z(0.45);
     let solver = world
         .spawn(TwoBoneIk3d::new(root, mid, tip, Vec3::ZERO))
         .id();
@@ -467,7 +461,7 @@ fn invalid_missing_and_cyclic_ik_chains_leave_transforms_untouched() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let bones @ [root, mid, tip] = unit_chain(world);
-    let stranger = spawn(world, Transform3d::from_xyz(1.0, 0.0, 0.0), None);
+    let stranger = spawn(world, Transform::from_xyz(1.0, 0.0, 0.0), None);
     let solver = world
         .spawn(TwoBoneIk3d::new(root, stranger, tip, Vec3::Y))
         .id();
@@ -485,7 +479,7 @@ fn invalid_missing_and_cyclic_ik_chains_leave_transforms_untouched() {
     assert_eq!(bones.map(|entity| local(app.world(), entity)), original);
     let world = app.world_mut().unwrap();
     world.entity_mut(root).remove::<ChildOf>();
-    world.entity_mut(tip).remove::<GlobalTransform3d>();
+    world.entity_mut(tip).remove::<GlobalTransform>();
     tick(&mut app);
     assert_eq!(bones.map(|entity| local(app.world(), entity)), original);
     app.world_mut().unwrap().despawn(tip);
@@ -500,18 +494,17 @@ fn look_at_exact_aim_with_custom_axes_and_a_nonuniform_parent() {
     let world = app.world_mut().unwrap();
     let parent = spawn(
         world,
-        Transform3d::from_xyz(-1.0, 2.0, 0.3)
+        Transform::from_xyz(-1.0, 2.0, 0.3)
             .with_rotation(Quat::from_rotation_z(0.9))
             .with_scale(Vec3::new(1.5, 0.6, 2.0)),
         None,
     );
     let bone = spawn(
         world,
-        Transform3d::from_xyz(0.4, 0.6, -0.2).with_rotation(Quat::from_rotation_y(0.4)),
+        Transform::from_xyz(0.4, 0.6, -0.2).with_rotation(Quat::from_rotation_y(0.4)),
         Some(parent),
     );
-    let target_pose =
-        Transform3d::from_xyz(2.0, -0.5, 4.0).with_rotation(Quat::from_rotation_y(0.6));
+    let target_pose = Transform::from_xyz(2.0, -0.5, 4.0).with_rotation(Quat::from_rotation_y(0.6));
     let target = spawn(world, target_pose, None);
     let axis = Vec3::new(1.0, 0.0, -0.5).normalize();
     let offset = Vec3::new(0.1, 0.2, -0.3);
@@ -535,9 +528,9 @@ fn look_at_preserves_a_target_direction_below_a_world_position_ulp() {
     for origin in [0.0, 16_777_216.0] {
         let mut app = app();
         let world = app.world_mut().unwrap();
-        let parent = spawn(world, Transform3d::from_xyz(origin, 0.0, 0.0), None);
-        let bone = spawn(world, Transform3d::IDENTITY, Some(parent));
-        let target = spawn(world, Transform3d::from_xyz(0.25, 0.0, 0.0), Some(parent));
+        let parent = spawn(world, Transform::from_xyz(origin, 0.0, 0.0), None);
+        let bone = spawn(world, Transform::IDENTITY, Some(parent));
+        let target = spawn(world, Transform::from_xyz(0.25, 0.0, 0.0), Some(parent));
         world.entity_mut(bone).insert(LookAtIk3d {
             target_entity: Some(target.into()),
             target_offset: Vec3::X * 0.25,
@@ -555,7 +548,7 @@ fn look_at_clamps_are_symmetric_relative_to_reference_and_never_drift() {
     let reference = Quat::from_rotation_z(0.5) * Quat::from_rotation_y(0.4);
     let bone = world
         .spawn((
-            Transform3d::from_rotation(reference),
+            Transform::from_rotation(reference),
             LookAtIk3d {
                 max_yaw_rad: 0.4,
                 max_pitch_rad: 0.25,
@@ -613,13 +606,13 @@ fn look_at_zenith_nadir_invalid_axes_and_coincident_target_are_safe() {
         .unwrap()
         .target = Vec3::ZERO;
     tick(&mut app);
-    assert_eq!(local(app.world(), bone), Transform3d::IDENTITY);
+    assert_eq!(local(app.world(), bone), Transform::IDENTITY);
     let world = app.world_mut().unwrap();
     let mut solver = world.get_mut::<LookAtIk3d>(bone).unwrap();
     solver.target = Vec3::X;
     solver.up_axis = Vec3::NEG_Z;
     tick(&mut app);
-    assert_eq!(local(app.world(), bone), Transform3d::IDENTITY);
+    assert_eq!(local(app.world(), bone), Transform::IDENTITY);
 }
 
 #[test]
@@ -658,14 +651,11 @@ fn parent_look_at_propagates_before_child_look_at_independent_of_spawn_order() {
     let world = app.world_mut().unwrap();
     let target = Vec3::new(3.0, 2.0, -1.0);
     let head = world
-        .spawn((
-            Transform3d::from_xyz(0.0, 0.8, 0.2),
-            LookAtIk3d::new(target),
-        ))
+        .spawn((Transform::from_xyz(0.0, 0.8, 0.2), LookAtIk3d::new(target)))
         .id();
     let neck = world
         .spawn((
-            Transform3d::from_xyz(0.0, 0.7, 0.0),
+            Transform::from_xyz(0.0, 0.7, 0.0),
             LookAtIk3d {
                 weight: 0.5,
                 ..LookAtIk3d::new(target)
@@ -697,7 +687,6 @@ fn animated_base_rotations_and_paused_animation_do_not_accumulate_ik() {
         app.add_plugins((
             AssetPlugin,
             SpatialPlugin,
-            Spatial3dPlugin,
             AnimationPlugin,
             TweenPlugin,
             PosePostProcessPlugin,
@@ -708,7 +697,7 @@ fn animated_base_rotations_and_paused_animation_do_not_accumulate_ik() {
             .world_mut()
             .unwrap()
             .spawn((
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 Tween3d::new(Duration::from_secs(10), Easing::Linear)
                     .with_clock(clock)
                     .with_rotation(animation, animation),
@@ -746,7 +735,7 @@ fn sockets_follow_post_ik_affines_and_propagate_parented_grandchildren_before_ex
     let world = app.world_mut().unwrap();
     let bone = world
         .spawn((
-            Transform3d::from_xyz(1.0, 2.0, 0.5).with_scale(Vec3::new(2.0, 3.0, 4.0)),
+            Transform::from_xyz(1.0, 2.0, 0.5).with_scale(Vec3::new(2.0, 3.0, 4.0)),
             LookAtIk3d::new(Vec3::new(5.0, 2.0, 0.5)),
         ))
         .id();
@@ -758,12 +747,12 @@ fn sockets_follow_post_ik_affines_and_propagate_parented_grandchildren_before_ex
         .id();
     let parent = world
         .spawn(
-            Transform3d::from_xyz(-3.0, 0.5, 1.2)
+            Transform::from_xyz(-3.0, 0.5, 1.2)
                 .with_scale(Vec3::splat(2.0))
                 .with_rotation(Quat::from_rotation_z(0.7)),
         )
         .id();
-    let offset = Transform3d::from_xyz(0.3, 0.4, -0.5).with_rotation(Quat::from_rotation_y(0.8));
+    let offset = Transform::from_xyz(0.3, 0.4, -0.5).with_rotation(Quat::from_rotation_y(0.8));
     let socket = world
         .spawn((
             BoneSocket {
@@ -773,8 +762,8 @@ fn sockets_follow_post_ik_affines_and_propagate_parented_grandchildren_before_ex
             ChildOf(parent),
         ))
         .id();
-    let child = spawn(world, Transform3d::from_xyz(0.0, 0.0, 0.4), Some(socket));
-    let grandchild = spawn(world, Transform3d::from_xyz(0.1, 0.3, 0.0), Some(child));
+    let child = spawn(world, Transform::from_xyz(0.0, 0.0, 0.4), Some(socket));
+    let grandchild = spawn(world, Transform::from_xyz(0.1, 0.3, 0.0), Some(child));
     let socket_expected = Affine3A::from_rotation_translation(
         Quat::from_rotation_y(-FRAC_PI_2),
         Vec3::new(1.0, 2.0, 0.5),
@@ -783,7 +772,7 @@ fn sockets_follow_post_ik_affines_and_propagate_parented_grandchildren_before_ex
         socket_expected * local(world, child).affine() * local(world, grandchild).affine();
     app.add_systems(
         CoreStage::Extract,
-        move |globals: Query<&GlobalTransform3d>| {
+        move |globals: Query<&GlobalTransform>| {
             assert!(
                 globals
                     .get(grandchild)
@@ -817,7 +806,7 @@ fn sockets_follow_post_ik_affines_and_propagate_parented_grandchildren_before_ex
 fn sockets_restore_visibility_and_rebind_names_and_reject_singular_parents() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let skeleton = world.spawn(Transform3d::IDENTITY).id();
+    let skeleton = world.spawn(Transform::IDENTITY).id();
     let socket = world
         .spawn((
             Visibility::Visible,
@@ -827,7 +816,7 @@ fn sockets_restore_visibility_and_rebind_names_and_reject_singular_parents() {
             }),
         ))
         .id();
-    let child = spawn(world, Transform3d::from_translation(Vec3::Y), Some(socket));
+    let child = spawn(world, Transform::from_translation(Vec3::Y), Some(socket));
     tick(&mut app);
     assert!(
         !app.world()
@@ -846,7 +835,7 @@ fn sockets_restore_visibility_and_rebind_names_and_reject_singular_parents() {
         .unwrap(),
     );
     let world = app.world_mut().unwrap();
-    let hand = spawn(world, Transform3d::from_xyz(1.0, 3.0, 2.0), Some(skeleton));
+    let hand = spawn(world, Transform::from_xyz(1.0, 3.0, 2.0), Some(skeleton));
     world
         .entity_mut(skeleton)
         .insert(MeshSkin3d::new(Arc::clone(&rig), vec![hand]).unwrap());
@@ -862,7 +851,7 @@ fn sockets_restore_visibility_and_rebind_names_and_reject_singular_parents() {
     );
     let world = app.world_mut().unwrap();
     world.despawn(hand);
-    let replacement = spawn(world, Transform3d::from_xyz(-2.0, 1.0, 0.5), Some(skeleton));
+    let replacement = spawn(world, Transform::from_xyz(-2.0, 1.0, 0.5), Some(skeleton));
     world
         .entity_mut(skeleton)
         .insert(MeshSkin3d::new(rig, vec![replacement]).unwrap());
@@ -872,11 +861,7 @@ fn sockets_restore_visibility_and_rebind_names_and_reject_singular_parents() {
         position(app.world(), replacement),
     );
     let world = app.world_mut().unwrap();
-    let parent = spawn(
-        world,
-        Transform3d::from_scale(Vec3::new(1.0, 0.0, 1.0)),
-        None,
-    );
+    let parent = spawn(world, Transform::from_scale(Vec3::new(1.0, 0.0, 1.0)), None);
     world.entity_mut(socket).insert(ChildOf(parent));
     let before = local(world, socket);
     tick(&mut app);
@@ -901,14 +886,14 @@ fn socket_dependencies_are_solved_target_and_parent_first() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let end = world.spawn_empty().id();
-    let bone = spawn(world, Transform3d::from_xyz(1.0, 2.0, 3.0), None);
+    let bone = spawn(world, Transform::from_xyz(1.0, 2.0, 3.0), None);
     let socket = world
         .spawn(BoneSocket {
-            local_offset: Transform3d::from_translation(Vec3::X),
+            local_offset: Transform::from_translation(Vec3::X),
             ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
         })
         .id();
-    let relay = spawn(world, Transform3d::from_translation(Vec3::Z), Some(socket));
+    let relay = spawn(world, Transform::from_translation(Vec3::Z), Some(socket));
     world.entity_mut(end).insert((
         BoneSocket::new(BoneSocketTarget::Entity(relay.into())),
         ChildOf(socket),
@@ -933,7 +918,7 @@ fn anisotropic_two_bone_reach_extends_beyond_the_collinear_endpoint() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let [root, mid, tip] = unit_chain(world);
-    world.get_mut::<Transform3d>(root).unwrap().scale = Vec3::new(1.0, 4.0, 1.0);
+    world.get_mut::<Transform>(root).unwrap().scale = Vec3::new(1.0, 4.0, 1.0);
     let target = 3.0 * Vec3::X;
     let solver = world
         .spawn(TwoBoneIk3d {
@@ -963,7 +948,7 @@ fn two_bone_hinge_stays_continuous_when_the_authored_chain_straightens() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let [root, mid, tip] = unit_chain(world);
-    world.get_mut::<Transform3d>(tip).unwrap().translation.y = 2e-3;
+    world.get_mut::<Transform>(tip).unwrap().translation.y = 2e-3;
     let target = Vec3::new(0.8, 0.5, 0.9);
     world.spawn(TwoBoneIk3d {
         pole: Some(IkPole3d::WorldPosition(Vec3::Y)),
@@ -974,7 +959,7 @@ fn two_bone_hinge_stays_continuous_when_the_authored_chain_straightens() {
     for bend in [2e-6, 0.9e-6, -0.9e-6, -2e-6] {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(tip)
+            .get_mut::<Transform>(tip)
             .unwrap()
             .translation
             .y = bend;
@@ -999,7 +984,7 @@ fn tip_alignment_compensates_for_negative_local_scale_axes() {
     ]
     .map(|scale| {
         let [root, mid, tip] = unit_chain(world);
-        world.get_mut::<Transform3d>(tip).unwrap().scale = scale;
+        world.get_mut::<Transform>(tip).unwrap().scale = scale;
         world.spawn(TwoBoneIk3d {
             align_tip_rotation: Some(desired),
             ..TwoBoneIk3d::new(root, mid, tip, target)
@@ -1021,8 +1006,8 @@ fn two_bone_preserves_sub_ulp_link_lengths_and_target_offsets_far_from_origin() 
     let origin = Vec3::X * 1e8;
     let target_offset = Vec3::new(0.6, 1.0, 0.2);
     let [root, mid, tip] = unit_chain(world);
-    world.get_mut::<Transform3d>(root).unwrap().translation = origin;
-    let target_entity = spawn(world, Transform3d::from_translation(origin), None);
+    world.get_mut::<Transform>(root).unwrap().translation = origin;
+    let target_entity = spawn(world, Transform::from_translation(origin), None);
     world.spawn(TwoBoneIk3d {
         target_entity: Some(target_entity.into()),
         target_offset,
@@ -1049,7 +1034,7 @@ fn shallower_two_bone_chain_retains_exclusive_control_of_shared_joints() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let [root, mid, tip] = unit_chain(world);
-    let end = spawn(world, Transform3d::from_translation(Vec3::X), Some(tip));
+    let end = spawn(world, Transform::from_translation(Vec3::X), Some(tip));
     world.spawn(TwoBoneIk3d::new(mid, tip, end, Vec3::new(1.0, -0.8, -0.2)));
     let target = Vec3::new(0.8, 0.9, 0.4);
     world.spawn(TwoBoneIk3d::new(root, mid, tip, target));
@@ -1080,7 +1065,7 @@ fn look_at_half_weight_uses_the_in_range_path_between_opposite_yaw_limits() {
             .id();
         tick(&mut app);
         let world = app.world_mut().unwrap();
-        world.get_mut::<Transform3d>(bone).unwrap().rotation = Quat::from_rotation_y(-starting_yaw);
+        world.get_mut::<Transform>(bone).unwrap().rotation = Quat::from_rotation_y(-starting_yaw);
         world.get_mut::<LookAtIk3d>(bone).unwrap().weight = 0.5;
         tick(&mut app);
         assert_rotation(local(app.world(), bone).rotation, Quat::IDENTITY);
@@ -1174,7 +1159,7 @@ fn look_at_remove_and_readd_recaptures_the_reference_and_discards_damping() {
     let mut entity = world.entity_mut(bone);
     entity.remove::<LookAtIk3d>();
     entity.insert((
-        Transform3d::from_rotation(new_reference),
+        Transform::from_rotation(new_reference),
         LookAtIk3d {
             max_yaw_rad: 0.0,
             max_pitch_rad: 0.0,
@@ -1190,8 +1175,8 @@ fn look_at_remove_and_readd_recaptures_the_reference_and_discards_damping() {
 fn look_at_samples_the_post_solve_offset_of_a_deeper_target_branch() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let shallow = spawn(world, Transform3d::IDENTITY, None);
-    let branch = spawn(world, Transform3d::from_translation(2.0 * Vec3::Z), None);
+    let shallow = spawn(world, Transform::IDENTITY, None);
+    let branch = spawn(world, Transform::from_translation(2.0 * Vec3::Z), None);
     let deep = world
         .spawn((ChildOf(branch), LookAtIk3d::new(Vec3::new(1.0, 0.0, 2.0))))
         .id();
@@ -1212,11 +1197,11 @@ fn two_bone_reads_the_solved_socket_target_and_pole_ancestor_in_the_same_frame()
     let mut app = app();
     let world = app.world_mut().unwrap();
     let [root, mid, tip] = unit_chain(world);
-    let prop = spawn(world, Transform3d::IDENTITY, None);
+    let prop = spawn(world, Transform::IDENTITY, None);
     let driver = world
         .spawn((
             ChildOf(prop),
-            Transform3d::from_xyz(1.0, 0.0, 0.0),
+            Transform::from_xyz(1.0, 0.0, 0.0),
             LookAtIk3d::new(Vec3::new(1.0, 1.0, 0.0)),
         ))
         .id();
@@ -1225,7 +1210,7 @@ fn two_bone_reads_the_solved_socket_target_and_pole_ancestor_in_the_same_frame()
         .id();
     let pole = spawn(
         world,
-        Transform3d::from_translation(Vec3::NEG_Z),
+        Transform::from_translation(Vec3::NEG_Z),
         Some(socket),
     );
     let target_offset = 0.5 * Vec3::Y;
@@ -1248,22 +1233,14 @@ fn two_bone_reads_the_solved_socket_target_and_pole_ancestor_in_the_same_frame()
 fn sockets_publish_full_world_matrices_under_a_parent_that_would_shear_local_trs() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let parent = spawn(
-        world,
-        Transform3d::from_scale(Vec3::new(2.0, 1.0, 1.0)),
-        None,
-    );
-    let scaled_rig = spawn(
-        world,
-        Transform3d::from_scale(Vec3::new(3.0, 1.0, 1.0)),
-        None,
-    );
-    let bone_pose = Transform3d::from_xyz(1.0, 2.0, 3.0)
+    let parent = spawn(world, Transform::from_scale(Vec3::new(2.0, 1.0, 1.0)), None);
+    let scaled_rig = spawn(world, Transform::from_scale(Vec3::new(3.0, 1.0, 1.0)), None);
+    let bone_pose = Transform::from_xyz(1.0, 2.0, 3.0)
         .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4));
     let mut expected = Vec::new();
     for (inherit_scale, bone_parent) in [(false, None), (true, Some(scaled_rig))] {
         let bone = spawn(world, bone_pose, bone_parent);
-        let offset = Transform3d::from_xyz(0.1, 0.2, 0.3).with_rotation(Quat::from_rotation_y(0.2));
+        let offset = Transform::from_xyz(0.1, 0.2, 0.3).with_rotation(Quat::from_rotation_y(0.2));
         let socket = world
             .spawn((
                 ChildOf(parent),
@@ -1274,17 +1251,17 @@ fn sockets_publish_full_world_matrices_under_a_parent_that_would_shear_local_trs
                 },
             ))
             .id();
-        let child_pose = Transform3d::from_xyz(0.5, 0.0, -0.25);
+        let child_pose = Transform::from_xyz(0.5, 0.0, -0.25);
         let child = spawn(world, child_pose, Some(socket));
         let relay = world.spawn(ChildOf(child)).id();
         let tip_pose =
-            Transform3d::from_xyz(0.25, 0.5, 1.0).with_rotation(Quat::from_rotation_x(0.3));
+            Transform::from_xyz(0.25, 0.5, 1.0).with_rotation(Quat::from_rotation_x(0.3));
         let grandchild = spawn(world, tip_pose, Some(relay));
         let world_pose = bone_parent.map_or(Affine3A::IDENTITY, |rig| local(world, rig).affine())
             * bone_pose.affine()
             * offset.affine();
         let local_pose = local(world, parent).affine().inverse() * world_pose;
-        assert!(Transform3d::try_from_affine(local_pose).is_none());
+        assert!(Transform::try_from_affine(local_pose).is_none());
         expected.push((socket, Mat4::from(world_pose)));
         expected.push((
             grandchild,
@@ -1293,7 +1270,7 @@ fn sockets_publish_full_world_matrices_under_a_parent_that_would_shear_local_trs
     }
     app.add_systems(
         CoreStage::Extract,
-        move |globals: Query<&GlobalTransform3d>| {
+        move |globals: Query<&GlobalTransform>| {
             for &(entity, matrix) in &expected {
                 let actual = globals.get(entity).unwrap().matrix();
                 assert!(
@@ -1309,17 +1286,231 @@ fn sockets_publish_full_world_matrices_under_a_parent_that_would_shear_local_trs
 }
 
 #[test]
+fn reflected_socket_affines_survive_dirty_publication_and_the_origin_barrier() {
+    use nara_scene::spatial::propagate_dirty_entities;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let rig_pose = Transform::from_xyz(32.0, 0.0, 0.0).with_scale(Vec3::new(-2.0, 3.0, 1.0));
+    let rig = spawn(world, rig_pose, None);
+    let bone_pose = Transform::from_xyz(2.0, 4.0, 1.0).with_rotation_z(0.6);
+    let bone = spawn(world, bone_pose, Some(rig));
+    let parent_pose = Transform::from_xyz(64.0, 0.0, 0.0).with_scale(Vec3::new(2.0, 0.5, 1.0));
+    let parent = spawn(world, parent_pose, None);
+    let offset = Transform::from_xy(0.25, 0.5).with_rotation_z(0.2);
+    let socket = world
+        .spawn((
+            ChildOf(parent),
+            BoneSocket {
+                local_offset: offset,
+                inherit_scale: true,
+                ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
+            },
+        ))
+        .id();
+    let child_pose = Transform::from_xyz(1.0, 0.5, 0.25);
+    let child = spawn(world, child_pose, Some(socket));
+    let expected = rig_pose.affine() * bone_pose.affine() * offset.affine();
+    assert!(expected.matrix3.determinant() < 0.0);
+    assert!(Transform::try_from_affine(parent_pose.affine().inverse() * expected).is_none());
+
+    let check = |world: &World, pose: Affine3A| {
+        assert!(global(world, socket).affine().abs_diff_eq(pose, 1e-4));
+        assert!(
+            global(world, child)
+                .affine()
+                .abs_diff_eq(pose * child_pose.affine(), 1e-4)
+        );
+    };
+    tick(&mut app);
+    check(app.world(), expected);
+    let world = app.world_mut().unwrap();
+    propagate_dirty_entities(world, &[parent, child]).unwrap();
+    check(world, expected);
+    let delta = Vec3::X * 2048.0;
+    world.spawn((FloatingOrigin3d, Transform::from_translation(delta)));
+    tick(&mut app);
+    assert_eq!(app.world().resource::<WorldOriginOffset3d>().generation, 1);
+    check(app.world(), Affine3A::from_translation(-delta) * expected);
+}
+
+#[test]
+fn cross_domain_socket_dependencies_refresh_before_each_rebase_captures_positions() {
+    use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent};
+
+    for fixed in [false, true] {
+        let mut app = app();
+        app.set_schedule_build_settings(
+            WorldOriginRebase,
+            ScheduleBuildSettings {
+                ambiguity_detection: LogLevel::Error,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        let bone = world
+            .spawn((OriginExempt, Transform::from_xyz(3.0, 4.0, 5.0)))
+            .id();
+        let parent = spawn(world, Transform::from_xyz(64.0, 0.0, 0.0), None);
+        let downstream = world.spawn((BoneSocket::default(), ChildOf(parent))).id();
+        let upstream = world
+            .spawn((
+                BoneSocket::new(BoneSocketTarget::Entity(bone.into())),
+                ChildOf(parent),
+            ))
+            .id();
+        let attachment = spawn(world, Transform::from_translation(Vec3::Y), Some(upstream));
+        world.get_mut::<BoneSocket>(downstream).unwrap().target =
+            BoneSocketTarget::Entity(attachment.into());
+        let expected = [
+            (upstream, Vec3::new(3.0, 4.0, 5.0)),
+            (downstream, Vec3::new(3.0, 5.0, 5.0)),
+        ];
+        let shift = Vec3::X * 8192.0;
+        app.add_systems(
+            WorldOriginRebase,
+            (move |poses: Res<WorldOriginRebasePoses3d>,
+                   event: Res<WorldOriginRebaseEvent>,
+                   globals: Query<&GlobalTransform>| {
+                assert_eq!(event.delta, shift);
+                assert_eq!(
+                    globals.get(parent).unwrap().translation(),
+                    Vec3::X * 64.0 - shift
+                );
+                for (socket, position) in expected {
+                    assert_position(globals.get(socket).unwrap().translation(), position);
+                    assert_position(
+                        poses.translate_position(socket, position + Vec3::Z, -shift),
+                        position + Vec3::Z,
+                    );
+                }
+            })
+            .in_set(OriginRebaseHandlerSet::Observers),
+        )
+        .unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        for (socket, expected) in expected {
+            assert_position(position(app.world(), socket), expected);
+        }
+        app.world_mut()
+            .unwrap()
+            .spawn((FloatingOrigin3d, Transform::from_translation(shift)));
+        if fixed {
+            app.step_fixed(STEP).unwrap();
+        } else {
+            app.update_with_delta(Duration::ZERO).unwrap();
+        }
+        assert_eq!(app.world().resource::<WorldOriginOffset3d>().generation, 1);
+        for (socket, expected) in expected {
+            assert_position(position(app.world(), socket), expected);
+        }
+    }
+}
+
+#[test]
+fn sockets_keep_sub_ulp_world_offsets_under_large_parents() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let root = spawn(world, Transform::from_xyz(1e8, 0.0, 0.0), None);
+    let parent = spawn(world, Transform::from_translation(Vec3::X), Some(root));
+    let bone = spawn(world, Transform::from_xyz(1.0, 0.0, 0.0), None);
+    let socket = world
+        .spawn((
+            ChildOf(parent),
+            BoneSocket::new(BoneSocketTarget::Entity(bone.into())),
+        ))
+        .id();
+    let child = spawn(world, Transform::from_translation(Vec3::X), Some(socket));
+    let downstream = world
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(child.into())))
+        .id();
+    tick(&mut app);
+    assert_eq!(position(app.world(), socket), Vec3::X);
+    assert_eq!(position(app.world(), child), Vec3::X * 2.0);
+    assert_eq!(position(app.world(), downstream), Vec3::X * 2.0);
+    let world = app.world_mut().unwrap();
+    nara_scene::spatial::propagate_dirty_entities(world, &[root]).unwrap();
+    assert_eq!(position(world, socket), Vec3::X);
+    assert_eq!(position(world, child), Vec3::X * 2.0);
+}
+
+#[test]
+fn paused_extract_discards_removed_and_invalid_socket_overrides() {
+    for remove in [false, true] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let bone = spawn(world, Transform::from_xyz(9.0, 0.0, 0.0), None);
+        let socket = world
+            .spawn(BoneSocket::new(BoneSocketTarget::Entity(bone.into())))
+            .id();
+        let child = spawn(world, Transform::from_translation(Vec3::Y), Some(socket));
+        tick(&mut app);
+        assert_eq!(position(app.world(), socket).x, 9.0);
+        let world = app.world_mut().unwrap();
+        assert!(world.get::<SpatialAffineOverride>(socket).is_some());
+        if remove {
+            world.entity_mut(socket).remove::<BoneSocket>();
+        } else {
+            world.despawn(bone);
+        }
+        world.get_mut::<Transform>(socket).unwrap().translation = Vec3::X;
+        app.update_display_boundary(true).unwrap();
+        assert!(app.world().get::<SpatialAffineOverride>(socket).is_none());
+        assert_eq!(position(app.world(), socket), Vec3::X);
+        assert_eq!(position(app.world(), child), Vec3::X + Vec3::Y);
+    }
+}
+
+#[test]
+fn pose_consumers_observe_ik_using_authoritative_affines() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let parent = world
+        .spawn((
+            Transform::IDENTITY,
+            SpatialAffineOverride(DAffine3::from_translation((5.0 * Vec3::X).as_dvec3())),
+        ))
+        .id();
+    let target = spawn(world, Transform::from_translation(Vec3::Y), Some(parent));
+    let eye = world
+        .spawn((
+            Transform::IDENTITY,
+            LookAtIk3d {
+                target_entity: Some(target.into()),
+                ..LookAtIk3d::new(Vec3::ZERO)
+            },
+        ))
+        .id();
+    let socket = world
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(target.into())))
+        .id();
+    let expected = 5.0 * Vec3::X + Vec3::Y;
+    app.add_systems(
+        CoreStage::PostUpdate,
+        (move |globals: Query<&GlobalTransform>| {
+            assert_position(globals.get(eye).unwrap().forward(), expected.normalize());
+        })
+        .after(SpatialSet::SpatialPropagatePose)
+        .before(SpatialSet::PublishSockets),
+    )
+    .unwrap();
+    tick(&mut app);
+    assert_eq!(position(app.world(), socket), expected);
+}
+
+#[test]
 fn unresolved_sockets_invalidate_chained_targets_even_when_the_upstream_socket_is_visible() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let bone = spawn(world, Transform3d::from_xyz(3.0, 1.0, 2.0), None);
+    let bone = spawn(world, Transform::from_xyz(3.0, 1.0, 2.0), None);
     let a = world
         .spawn(BoneSocket {
             hide_when_unresolved: false,
             ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
         })
         .id();
-    let a_child = spawn(world, Transform3d::from_translation(Vec3::Y), Some(a));
+    let a_child = spawn(world, Transform::from_translation(Vec3::Y), Some(a));
     let b = world
         .spawn(BoneSocket::new(BoneSocketTarget::Entity(a_child.into())))
         .id();
@@ -1339,7 +1530,7 @@ fn unresolved_sockets_invalidate_chained_targets_even_when_the_upstream_socket_i
         assert_eq!(local(app.world(), socket), previous);
     }
     let world = app.world_mut().unwrap();
-    let replacement = spawn(world, Transform3d::from_xyz(1.0, 2.0, 3.0), None);
+    let replacement = spawn(world, Transform::from_xyz(1.0, 2.0, 3.0), None);
     world.get_mut::<BoneSocket>(a).unwrap().target = BoneSocketTarget::Entity(replacement.into());
     tick(&mut app);
     assert!(visible(app.world(), b));
@@ -1364,7 +1555,7 @@ fn resolving_or_removing_a_socket_preserves_a_gameplay_hidden_write() {
         if remove {
             world.entity_mut(socket).remove::<BoneSocket>();
         } else {
-            let bone = spawn(world, Transform3d::from_xyz(1.0, 2.0, 3.0), None);
+            let bone = spawn(world, Transform::from_xyz(1.0, 2.0, 3.0), None);
             world.get_mut::<BoneSocket>(socket).unwrap().target =
                 BoneSocketTarget::Entity(bone.into());
         }
@@ -1386,18 +1577,18 @@ fn resolving_or_removing_a_socket_preserves_a_gameplay_hidden_write() {
 fn mixed_socket_ik_dependency_cycles_leave_independent_constraints_runnable() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let aimed = spawn(world, Transform3d::IDENTITY, None);
+    let aimed = spawn(world, Transform::IDENTITY, None);
     let socket = world
         .spawn(BoneSocket::new(BoneSocketTarget::Entity(aimed.into())))
         .id();
-    let descendant = spawn(world, Transform3d::from_xyz(1.0, 1.0, 0.0), Some(socket));
+    let descendant = spawn(world, Transform::from_xyz(1.0, 1.0, 0.0), Some(socket));
     world.entity_mut(aimed).insert(LookAtIk3d {
         target_entity: Some(descendant.into()),
         ..Default::default()
     });
     let independent = world.spawn(LookAtIk3d::new(Vec3::X)).id();
     tick(&mut app);
-    assert_eq!(local(app.world(), aimed), Transform3d::IDENTITY);
+    assert_eq!(local(app.world(), aimed), Transform::IDENTITY);
     assert!(
         !app.world()
             .get::<InheritedVisibility>(socket)

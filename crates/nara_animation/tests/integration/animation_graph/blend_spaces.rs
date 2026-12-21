@@ -28,7 +28,7 @@ fn blend_1d_clamps_and_interpolates_over_uneven_samples_on_the_shortest_arc() {
         [AnimParameter::new("speed", AnimParam::Float(0.0))],
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
 
     for (speed, x, angle) in [
@@ -92,7 +92,7 @@ fn blend_2d_projects_to_the_hull_and_renormalizes_each_cooked_morph_field() {
     player.clock = SimClock::Virtual;
     let entity = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             MorphWeights3d {
                 weights: vec![0.125, 0.125, -0.5],
             },
@@ -101,7 +101,7 @@ fn blend_2d_projects_to_the_hull_and_renormalizes_each_cooked_morph_field() {
         .id();
 
     app.step_fixed(ms(50)).unwrap();
-    assert_eq!(pose(&app, entity), Transform3d::IDENTITY);
+    assert_eq!(pose(&app, entity), Transform::IDENTITY);
     assert_eq!(weights(&app, entity), [0.125, 0.125, -0.5]);
 
     // Interior weights are (1/2, 1/4, 1/4). Only the origin and top author weights[1].
@@ -157,7 +157,7 @@ fn blend_spaces_align_reactivated_clips_and_use_the_weighted_cycle() {
             ],
         );
         let entity = world
-            .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+            .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
             .id();
         let mut cursor = messages(&app).get_cursor_current();
 
@@ -274,7 +274,7 @@ fn resuming_a_phase_blend_preserves_clip_phase_and_restarts_its_exit_clock() {
         ],
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
 
     app.step_fixed(ms(1050)).unwrap();
@@ -345,7 +345,7 @@ fn phase_sync_leaves_clips_with_unrepresentable_periods_on_their_own_clocks() {
                 clip(
                     1000,
                     Once,
-                    [track::<Transform3d>(
+                    [track::<Transform>(
                         None,
                         path,
                         [(0, Value::F32(0.0)), (1000, Value::F32(1.0))],
@@ -371,7 +371,7 @@ fn phase_sync_leaves_clips_with_unrepresentable_periods_on_their_own_clocks() {
             [AnimParameter::new("weight", AnimParam::Float(0.5))],
         );
         let entity = world
-            .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+            .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
             .id();
         app.step_fixed(ms(250)).unwrap();
         assert!(player(&app, entity).error().is_none());

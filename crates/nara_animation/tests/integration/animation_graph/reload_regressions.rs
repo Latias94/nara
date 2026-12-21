@@ -13,6 +13,73 @@ fn reload(app: &mut App, handle: Handle<AnimationGraph>, graph: AnimationGraph) 
 }
 
 #[test]
+fn released_angle_and_optional_order_restore_native_values_after_reload() {
+    use nara_scene::spatial::RenderOrder2d;
+
+    for blend in [0, 100] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let angle = 5.0 * PI;
+        let old = once(
+            world,
+            1000,
+            [
+                track::<Transform>(None, "rotation_z", [(0, Value::F32(angle))]),
+                track::<Transform>(None, "translation.y", [(0, Value::F32(30.0))]),
+                track::<RenderOrder2d>(None, "sort_group", [(0, Value::I64(7))]),
+                track::<RenderOrder2d>(None, "y_sort_offset", [(0, Value::F32(13.0))]),
+            ],
+        );
+        let new = once(
+            world,
+            1000,
+            [track::<Transform>(
+                None,
+                "translation.x",
+                [(0, Value::F32(20.0))],
+            )],
+        );
+        let handle = graph(world, old, []);
+        let replacement = AnimationGraph::new(new, []).unwrap();
+        let mut graph_player = AnimationGraphPlayer::new(handle);
+        graph_player.set_hot_reload_blend_duration(ms(blend));
+        let rest = Transform::from_xyz(2.0, 3.0, 4.0)
+            .with_rotation(Quat::from_xyzw(0.25, -0.5, 0.125, -1.0));
+        let order = RenderOrder2d {
+            layer: -4,
+            sub_order: 1.5,
+            ..Default::default()
+        };
+        let entity = world.spawn((rest, order, graph_player)).id();
+        app.step_fixed(ms(10)).unwrap();
+        assert_eq!(pose(&app, entity).rotation, Quat::from_rotation_z(angle));
+        assert_eq!(
+            app.world().get::<RenderOrder2d>(entity).unwrap().sort_group,
+            Some(7)
+        );
+        reload(&mut app, handle, replacement);
+        app.step_fixed(ms(10)).unwrap();
+        if blend > 0 {
+            assert_eq!(pose(&app, entity).rotation, Quat::from_rotation_z(angle));
+            app.step_fixed(ms(blend)).unwrap();
+        }
+        assert!(
+            player(&app, entity).error().is_none(),
+            "{:?}",
+            player(&app, entity).error()
+        );
+        assert_eq!(
+            pose(&app, entity),
+            Transform {
+                translation: Vec3::new(20.0, 3.0, 4.0),
+                ..rest
+            }
+        );
+        assert_eq!(app.world().get::<RenderOrder2d>(entity), Some(&order));
+    }
+}
+
+#[test]
 fn retired_antipodal_quaternion_preserves_the_rest_orientation_throughout_the_blend() {
     let mut app = app();
     let world = app.world_mut().unwrap();
@@ -25,9 +92,9 @@ fn retired_antipodal_quaternion_preserves_the_rest_orientation_throughout_the_bl
     player.set_hot_reload_blend_duration(ms(100));
     let entity = world
         .spawn((
-            Transform3d {
+            Transform {
                 rotation: rest,
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
             player,
         ))
@@ -46,13 +113,58 @@ fn retired_antipodal_quaternion_preserves_the_rest_orientation_throughout_the_bl
 }
 
 #[test]
+fn new_raw_axis_track_keeps_its_channel_when_the_old_angle_binding_releases() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let rest = Quat::from_xyzw(0.25, -0.5, 0.125, -1.0);
+    let old = once(
+        world,
+        1000,
+        [track::<Transform>(
+            None,
+            "rotation_euler",
+            [(0, Value::Vec3(Vec3::ONE))],
+        )],
+    );
+    let new = once(
+        world,
+        1000,
+        [track::<Transform>(
+            None,
+            "rotation.x",
+            [(0, Value::F32(0.75))],
+        )],
+    );
+    let handle = graph(world, old, []);
+    let mut graph_player = AnimationGraphPlayer::new(handle);
+    graph_player.set_hot_reload_blend_duration(ms(100));
+    let entity = world
+        .spawn((Transform::from_rotation(rest), graph_player))
+        .id();
+    app.step_fixed(ms(10)).unwrap();
+    reload(&mut app, handle, AnimationGraph::new(new, []).unwrap());
+    for delta in [10, 100] {
+        app.step_fixed(ms(delta)).unwrap();
+        assert!(
+            player(&app, entity).error().is_none(),
+            "{:?}",
+            player(&app, entity).error()
+        );
+        let [_, y, z, w] = rest.to_array();
+        let rotation = pose(&app, entity).rotation;
+        assert_eq!([rotation.y, rotation.z, rotation.w], [y, z, w]);
+    }
+    assert_eq!(pose(&app, entity).rotation.x, 0.75);
+}
+
+#[test]
 fn active_dead_blend_follows_whole_and_axis_layout_changes_in_both_directions() {
     for axis_first in [false, true] {
         let mut app = app();
         let world = app.world_mut().unwrap();
         let movement = |axis, x| {
             if axis {
-                track::<Transform3d>(None, "translation.x", [(0, Value::F32(x))])
+                track::<Transform>(None, "translation.x", [(0, Value::F32(x))])
             } else {
                 translation(None, [(0, x * Vec3::X)])
             }
@@ -74,7 +186,7 @@ fn active_dead_blend_follows_whole_and_axis_layout_changes_in_both_directions() 
         let handle = graph(world, previous, []);
         let mut graph_player = AnimationGraphPlayer::new(handle);
         graph_player.set_hot_reload_blend_duration(ms(100));
-        let entity = world.spawn((Transform3d::IDENTITY, graph_player)).id();
+        let entity = world.spawn((Transform::IDENTITY, graph_player)).id();
         app.step_fixed(ms(10)).unwrap();
         reload(&mut app, handle, replacement);
         app.step_fixed(ms(10)).unwrap();
@@ -101,7 +213,7 @@ fn moving_reload_destination_with_matching_velocity_never_overshoots() {
     let handle = graph(world, old, []);
     let mut player = AnimationGraphPlayer::new(handle);
     player.set_hot_reload_blend_duration(ms(100));
-    let entity = world.spawn((Transform3d::IDENTITY, player)).id();
+    let entity = world.spawn((Transform::IDENTITY, player)).id();
     app.step_fixed(ms(10)).unwrap();
     app.step_fixed(ms(10)).unwrap();
     reload(&mut app, handle, AnimationGraph::new(new, []).unwrap());
@@ -134,7 +246,7 @@ fn moving_rotation_remains_continuous_crossing_a_half_turn_during_reload() {
     let handle = graph(world, old, []);
     let mut graph_player = AnimationGraphPlayer::new(handle);
     graph_player.set_hot_reload_blend_duration(ms(100));
-    let entity = world.spawn((Transform3d::IDENTITY, graph_player)).id();
+    let entity = world.spawn((Transform::IDENTITY, graph_player)).id();
     app.step_fixed(ms(10)).unwrap();
     reload(&mut app, handle, AnimationGraph::new(new, []).unwrap());
 
@@ -159,7 +271,7 @@ fn switching_from_a_root_axis_track_to_full_root_motion_preserves_controller_tra
     let old = once(
         world,
         1000,
-        [track::<Transform3d>(
+        [track::<Transform>(
             None,
             "translation.x",
             [(0, Value::F32(0.0)), (1000, Value::F32(100.0))],
@@ -168,12 +280,12 @@ fn switching_from_a_root_axis_track_to_full_root_motion_preserves_controller_tra
     let new = once(world, 1000, [moving]);
     let handle = graph(world, old, []);
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(handle)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(handle)))
         .id();
     app.step_fixed(ms(10)).unwrap();
     let world = app.world_mut().unwrap();
     world.entity_mut(entity).insert(RootMotion3d::new(None));
-    world.get_mut::<Transform3d>(entity).unwrap().translation.x = 21.0;
+    world.get_mut::<Transform>(entity).unwrap().translation.x = 21.0;
     reload(&mut app, handle, AnimationGraph::new(new, []).unwrap());
     for tick in 0..=16 {
         app.step_fixed(ms(10)).unwrap();
@@ -181,7 +293,7 @@ fn switching_from_a_root_axis_track_to_full_root_motion_preserves_controller_tra
         let world = app.world_mut().unwrap();
         let delta = world.get_mut::<RootMotion3d>(entity).unwrap().take_delta();
         assert!(delta.translation.abs_diff_eq(Vec3::X, EPSILON));
-        world.get_mut::<Transform3d>(entity).unwrap().translation += delta.translation;
+        world.get_mut::<Transform>(entity).unwrap().translation += delta.translation;
     }
 }
 
@@ -385,7 +497,7 @@ fn explicitly_removing_the_graph_pauses_the_committed_pose_and_clock_until_reins
     let handle = graph(world, machine([("run", old)], vec![]), []);
     let mut graph_player = AnimationGraphPlayer::new(handle);
     graph_player.set_hot_reload_blend_duration(Duration::ZERO);
-    let entity = world.spawn((Transform3d::IDENTITY, graph_player)).id();
+    let entity = world.spawn((Transform::IDENTITY, graph_player)).id();
     app.step_fixed(ms(20)).unwrap();
     let removed = app
         .world_mut()

@@ -5,12 +5,15 @@ use nara_reflect::{
     ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaPropertyOps,
 };
 
-use nara_scene::spatial::{MorphWeights3d, Transform3d};
+use nara_scene::spatial::{MorphWeights3d, RenderOrder2d, Transform};
 
 use super::{
     PrepareProperty, PreparedPropertyWrite, PropertyAnimationError, PropertyApplier,
     PropertySample,
-    property3d::{TransformField3d, TransformWrite3d, morph_weight_index, prepare_morph_weight},
+    property3d::{
+        OrderField, OrderWrite, RotationFamily, TransformField3d, TransformWrite3d,
+        morph_weight_index, prepare_morph_weight,
+    },
     read_rest_property,
     schema::prepare_schema_property,
 };
@@ -27,13 +30,15 @@ pub(crate) struct CommitProperty {
 
 enum CommitWrite {
     Callback(CheckedCallback),
-    Transform3d(Entity, TransformWrite3d),
+    Transform(Entity, TransformWrite3d),
+    RenderOrder(Entity, OrderWrite),
     MorphWeights3d(Entity, BTreeMap<u32, f32>),
 }
 
 enum RestoreComponent {
     Schema(CommitCallback),
-    Transform3d(Entity, Transform3d),
+    Transform(Entity, Transform),
+    RenderOrder(Entity, RenderOrder2d),
     MorphWeights3d(Entity, MorphWeights3d),
 }
 
@@ -41,9 +46,31 @@ impl RestoreComponent {
     fn restore(self, world: &mut World) {
         match self {
             Self::Schema(restore) => restore(world),
-            Self::Transform3d(entity, before) => restore_component(world, entity, before),
+            Self::Transform(entity, before) => restore_component(world, entity, before),
+            Self::RenderOrder(entity, before) => restore_component(world, entity, before),
             Self::MorphWeights3d(entity, before) => restore_component(world, entity, before),
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum NativeRest {
+    Rotation(nara_core::Quat),
+    Order(OrderWrite),
+}
+
+impl NativeRest {
+    pub(crate) fn stage(self, world: &World, entity: Entity) -> Option<CommitProperty> {
+        Some(match self {
+            Self::Rotation(rotation) => CommitProperty::new(
+                CommitWrite::Transform(entity, TransformWrite3d::Rotation(rotation)),
+                RestoreComponent::Transform(entity, *world.get::<Transform>(entity)?),
+            ),
+            Self::Order(write) => CommitProperty::new(
+                CommitWrite::RenderOrder(entity, write),
+                RestoreComponent::RenderOrder(entity, *world.get::<RenderOrder2d>(entity)?),
+            ),
+        })
     }
 }
 
@@ -91,11 +118,17 @@ impl CommitProperty {
     fn commit(&mut self, world: &mut World) -> bool {
         match self.write.take().expect("each prepared write commits once") {
             CommitWrite::Callback(write) => return write(world),
-            CommitWrite::Transform3d(entity, write) => {
-                let Some(transform) = world.get_mut::<Transform3d>(entity) else {
+            CommitWrite::Transform(entity, write) => {
+                let Some(transform) = world.get_mut::<Transform>(entity) else {
                     return false;
                 };
                 write.commit(transform);
+            }
+            CommitWrite::RenderOrder(entity, write) => {
+                let Some(order) = world.get_mut::<RenderOrder2d>(entity) else {
+                    return false;
+                };
+                write.commit(order);
             }
             CommitWrite::MorphWeights3d(entity, writes) => {
                 let Some(mut morph) = world.get_mut::<MorphWeights3d>(entity) else {
@@ -203,6 +236,7 @@ pub(super) struct PropertyBatch<'a> {
     schema: BTreeMap<(Entity, &'a ComponentTypeId), SchemaStage>,
     writes: Vec<CommitProperty>,
     morph_slots: BTreeMap<Entity, usize>,
+    rotation_families: BTreeMap<Entity, RotationFamily>,
 }
 
 impl<'a> PropertyBatch<'a> {
@@ -214,6 +248,16 @@ impl<'a> PropertyBatch<'a> {
         applier: Option<PropertyApplier>,
     ) -> Result<bool, PropertyAnimationError> {
         let (component, path, value) = (sample.component, sample.path, sample.value.as_ref());
+        if component.as_str() == Transform::COMPONENT_ID
+            && let Some(family) =
+                TransformField3d::parse(path).and_then(TransformField3d::rotation_family)
+            && self
+                .rotation_families
+                .insert(entity, family)
+                .is_some_and(|earlier| earlier != family)
+        {
+            return Err(PropertyAnimationError::CompetingRotationTracks { entity });
+        }
         if let Some(applier) = applier {
             match (applier.prepare)(world, entity, path, value)? {
                 PreparedPropertyWrite::Ready(_) => {
@@ -230,14 +274,23 @@ impl<'a> PropertyBatch<'a> {
             }
         }
         match component.as_str() {
-            Transform3d::COMPONENT_ID if let Some(field) = TransformField3d::parse(path) => {
-                let transform = world.get::<Transform3d>(entity).ok_or(
-                    PropertyAnimationError::MissingComponent(Transform3d::COMPONENT_ID),
+            Transform::COMPONENT_ID if let Some(field) = TransformField3d::parse(path) => {
+                let transform = world.get::<Transform>(entity).ok_or(
+                    PropertyAnimationError::MissingComponent(Transform::COMPONENT_ID),
                 )?;
                 let write = field.prepare(transform, path, value)?;
                 self.writes.push(CommitProperty::new(
-                    CommitWrite::Transform3d(entity, write),
-                    RestoreComponent::Transform3d(entity, *transform),
+                    CommitWrite::Transform(entity, write),
+                    RestoreComponent::Transform(entity, *transform),
+                ));
+            }
+            RenderOrder2d::COMPONENT_ID if let Some(field) = OrderField::parse(path) => {
+                let order = world.get::<RenderOrder2d>(entity).ok_or(
+                    PropertyAnimationError::MissingComponent(RenderOrder2d::COMPONENT_ID),
+                )?;
+                self.writes.push(CommitProperty::new(
+                    CommitWrite::RenderOrder(entity, field.prepare(path, value)?),
+                    RestoreComponent::RenderOrder(entity, *order),
                 ));
             }
             MorphWeights3d::COMPONENT_ID if let Some(index) = morph_weight_index(path) => {

@@ -4,7 +4,7 @@ use nara_render_data::{
     DdgiVolume3d, GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d,
     RenderLayers,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 fn round_trip<T: Schema + PartialEq + std::fmt::Debug>(value: &T) {
     let schema = T::type_schema().unwrap();
@@ -39,8 +39,8 @@ fn ddgi_influences_round_trip_v1_and_require_transforms() {
     round_trip(&GiDirtyRegion3d::default());
     round_trip(&GiEmissiveProxy3d::default());
     let mut world = nara_ecs::World::new();
-    assert!(world.spawn(dirty).contains::<Transform3d>());
-    assert!(world.spawn(proxy).contains::<Transform3d>());
+    assert!(world.spawn(dirty).contains::<Transform>());
+    assert!(world.spawn(proxy).contains::<Transform>());
 }
 
 #[test]

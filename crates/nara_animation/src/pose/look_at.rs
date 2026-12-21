@@ -6,11 +6,9 @@ use std::{
 use nara_app::VirtualTime;
 use nara_core::{Quat, Vec3};
 use nara_ecs::{Entity, World, error::BevyError};
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform, Transform};
 
-use super::{
-    PoseState, joint, math, parent_affine, propagate_pose, set_rotation, socket::SocketPoses,
-};
+use super::{PoseState, joint, math, parent_affine, propagate_pose, set_rotation, socket};
 
 use crate::LookAtIk3d;
 
@@ -40,10 +38,10 @@ pub(super) fn capture_references(world: &mut World, state: &mut PoseState) {
         }
     }
     state.look_at.retain(|&entity, _| {
-        world.get::<LookAtIk3d>(entity).is_some() && world.get::<Transform3d>(entity).is_some()
+        world.get::<LookAtIk3d>(entity).is_some() && world.get::<Transform>(entity).is_some()
     });
     for (entity, _, local, parent) in world
-        .query::<(Entity, &LookAtIk3d, &Transform3d, Option<&ChildOf>)>()
+        .query::<(Entity, &LookAtIk3d, &Transform, Option<&ChildOf>)>()
         .iter(world)
     {
         let parent = parent.map(ChildOf::parent);
@@ -161,9 +159,7 @@ pub(super) fn solve(
     let Some(reference) = state.look_at.get_mut(&entity) else {
         return Ok(());
     };
-    let Some((base, rotation, heading)) =
-        orientation(world, entity, solver, reference, &state.socket_poses)
-    else {
+    let Some((base, rotation, heading)) = orientation(world, entity, solver, reference) else {
         reference.reset_damping();
         return Ok(());
     };
@@ -182,7 +178,6 @@ fn orientation(
     entity: Entity,
     solver: &LookAtIk3d,
     reference: &ReferencePose,
-    sockets: &SocketPoses,
 ) -> Option<(Quat, Quat, f64)> {
     let (local, _) = joint(world, entity)?;
     let parent = parent_affine(world, entity)?;
@@ -193,12 +188,12 @@ fn orientation(
         return None;
     }
     let mut path = Vec::new();
-    let origin = sockets.precise_point(world, entity, Vec3::ZERO, &mut path)?;
+    let origin = socket::precise_point(world, entity, Vec3::ZERO, &mut path)?;
     let target = match solver.target_entity {
         Some(target) => {
             let target = target.resolve(world, entity)?;
-            world.get::<GlobalTransform3d>(target)?;
-            sockets.precise_point(world, target, solver.target_offset, &mut path)?
+            world.get::<GlobalTransform>(target)?;
+            socket::precise_point(world, target, solver.target_offset, &mut path)?
         }
         None => solver.target.as_dvec3().to_array(),
     };

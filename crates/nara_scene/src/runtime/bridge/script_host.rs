@@ -1,11 +1,12 @@
 //! Optional guest adapters own their VM, compilation and CPU/fuel policy. This host only
 //! lends a value client for the duration of one exclusive, metered world step.
+use crate::spatial::Transform;
 use std::{cmp::Reverse, collections::btree_map::Entry, fmt, time::Duration};
 
 use super::*;
 use nara_app::{App, CoreStage, FixedSimSet, FixedTime, PluginError, VirtualTime};
 use nara_ecs::IntoScheduleConfigs;
-use nara_reflect::RuntimeComponentPermissions;
+use nara_reflect::{RuntimeComponentPermissions, Schema};
 use transforms::PackedTransform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,14 +82,12 @@ impl ScriptGrantRequirements {
         Ok(())
     }
 
-    fn packed<T: PackedTransform>(&self, write: bool) -> bool {
+    fn packed(&self, layout: PackedTransform, write: bool) -> bool {
         self.components
-            .get(&ComponentTypeId::new(T::COMPONENT_ID))
+            .get(&ComponentTypeId::new(Transform::COMPONENT_ID))
             .is_some_and(|grant| {
                 let scope = if write { &grant.write } else { &grant.read };
-                T::FIELDS
-                    .iter()
-                    .all(|field| permits(scope, &ComponentFieldPath::from_fields([*field])))
+                layout.fields().iter().all(|field| permits(scope, field))
             })
     }
 
@@ -128,10 +127,10 @@ impl ScriptGrantRequirements {
                 self.components.get(component).is_some_and(|p| p.remove)
             }
             RuntimeOp::InvokeAction { action, .. } => self.actions.contains(action),
-            RuntimeOp::ReadTransforms2d { .. } => self.packed::<Transform2d>(false),
-            RuntimeOp::WriteTransforms2d { .. } => self.packed::<Transform2d>(true),
-            RuntimeOp::ReadTransforms3d { .. } => self.packed::<Transform3d>(false),
-            RuntimeOp::WriteTransforms3d { .. } => self.packed::<Transform3d>(true),
+            RuntimeOp::ReadTransformsXy { .. } => self.packed(PackedTransform::Xy, false),
+            RuntimeOp::WriteTransformsXy { .. } => self.packed(PackedTransform::Xy, true),
+            RuntimeOp::ReadTransforms { .. } => self.packed(PackedTransform::Trs, false),
+            RuntimeOp::WriteTransforms { .. } => self.packed(PackedTransform::Trs, true),
         }
     }
 }

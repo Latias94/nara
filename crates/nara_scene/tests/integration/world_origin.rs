@@ -7,13 +7,102 @@ use nara_ecs::{Component, Disabled, Messages, Query, Res};
 use nara_scene::{
     EntityIdentity, FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
     WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
-    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
+    spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform},
 };
+
+#[test]
+fn exempt_relay_domains_include_disabled_descendants_and_never_shift() {
+    use nara_scene::spatial::{OriginExempt, SpatialRoots, WorldOriginRebasePoses3d};
+
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(8000.0, 0.0, 0.0)));
+    let relay = world.spawn(OriginExempt).id();
+    let child = world
+        .spawn((
+            ChildOf(relay),
+            Transform::from_xyz(7.0, 9.0, 11.0),
+            Disabled,
+        ))
+        .id();
+    let bare = world.spawn((ChildOf(child), Disabled)).id();
+    let movable_relay = world.spawn(Disabled).id();
+    let movable = world
+        .spawn((ChildOf(movable_relay), Transform::IDENTITY))
+        .id();
+    let enabled = world.spawn((ChildOf(bare), Transform::IDENTITY)).id();
+    app.add_systems(
+        nara_app::CoreStage::PostUpdate,
+        (move |mut roots: SpatialRoots| {
+            assert!(roots.is_exempt(enabled));
+            assert!(!roots.contains(enabled));
+            assert!(roots.contains(movable));
+            assert!(!roots.is_exempt(movable));
+        })
+        .in_set(nara_scene::spatial::SpatialSet::PostRebaseRefresh),
+    )
+    .unwrap();
+    app.add_systems(
+        WorldOriginRebase,
+        (move |mut roots: SpatialRoots, poses: nara_ecs::Res<WorldOriginRebasePoses3d>| {
+            assert!(roots.is_exempt(child));
+            assert!(roots.is_exempt(bare));
+            assert!(!roots.contains(child));
+            assert_eq!(
+                poses.translate_position(bare, Vec3::ONE, -Vec3::X * 8000.0),
+                Vec3::ONE
+            );
+        })
+        .in_set(WorldOriginRebaseSet),
+    )
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<WorldOriginOffset3d>().generation, 1);
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(child)
+            .unwrap()
+            .translation(),
+        Vec3::new(7.0, 9.0, 11.0)
+    );
+}
+
+#[test]
+fn an_exempt_marker_beneath_a_movable_transform_rejects_the_whole_rebase() {
+    use nara_scene::spatial::OriginExempt;
+
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let anchor = world
+        .spawn((FloatingOrigin3d, Transform::from_xyz(8000.0, 0.0, 0.0)))
+        .id();
+    let singular = world.spawn(Transform::from_scale(Vec3::ZERO)).id();
+    let relay = world.spawn((ChildOf(singular), Disabled)).id();
+    world.spawn((ChildOf(relay), OriginExempt, Disabled));
+    let before = *world.resource::<WorldOriginOffset3d>();
+    let mut cursor = world
+        .resource::<Messages<WorldOriginRebaseEvent>>()
+        .get_cursor_current();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(*app.world().resource::<WorldOriginOffset3d>(), before);
+    assert_eq!(
+        app.world().get::<Transform>(anchor).unwrap().translation.x,
+        8000.0
+    );
+    assert!(
+        cursor
+            .read(app.world().resource::<Messages<WorldOriginRebaseEvent>>())
+            .next()
+            .is_none()
+    );
+}
 
 #[test]
 fn repeated_rebases_propagate_roots_and_keep_absolute_child_positions() {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
     world.insert_resource(FloatingOriginSettings3d {
         grid_snap: 100.0,
@@ -21,16 +110,16 @@ fn repeated_rebases_propagate_roots_and_keep_absolute_child_positions() {
         ..Default::default()
     });
     let anchor = world.spawn(FloatingOrigin3d).id();
-    let root = world.spawn(Transform3d::from_xyz(50_016.0, 2.0, -8.0)).id();
+    let root = world.spawn(Transform::from_xyz(50_016.0, 2.0, -8.0)).id();
     let intermediate = world.spawn(ChildOf(root)).id();
     let child = world
-        .spawn((ChildOf(intermediate), Transform3d::from_xyz(1.0, 4.0, 2.0)))
+        .spawn((ChildOf(intermediate), Transform::from_xyz(1.0, 4.0, 2.0)))
         .id();
     let orphan_root = world.spawn_empty().id();
     let branch = world
         .spawn((
             ChildOf(orphan_root),
-            Transform3d::from_xyz(50_001.0, 0.0, 0.0),
+            Transform::from_xyz(50_001.0, 0.0, 0.0),
         ))
         .id();
     let mut events = app
@@ -41,7 +130,7 @@ fn repeated_rebases_propagate_roots_and_keep_absolute_child_positions() {
     for (index, delta) in [10_000.0, 15_000.0, 25_000.0].into_iter().enumerate() {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(anchor)
+            .get_mut::<Transform>(anchor)
             .unwrap()
             .translation = Vec3::new(delta + 4.0, 2800.0, 0.0);
         if index % 2 == 0 {
@@ -54,17 +143,14 @@ fn repeated_rebases_propagate_roots_and_keep_absolute_child_positions() {
         assert_eq!(origin.generation, index as u64 + 1);
         assert_eq!(origin.last_delta, Vec3::X * delta);
         assert_eq!(
-            world
-                .get::<GlobalTransform3d>(anchor)
-                .unwrap()
-                .translation(),
+            world.get::<GlobalTransform>(anchor).unwrap().translation(),
             Vec3::new(4.0, 2800.0, 0.0)
         );
         assert_eq!(
-            world.get::<Transform3d>(child).unwrap().translation,
+            world.get::<Transform>(child).unwrap().translation,
             Vec3::new(1.0, 4.0, 2.0)
         );
-        let child_local = world.get::<GlobalTransform3d>(child).unwrap().translation();
+        let child_local = world.get::<GlobalTransform>(child).unwrap().translation();
         assert_eq!(
             origin.local_to_world_f64(child_local),
             [50_017.0, 6.0, -6.0]
@@ -73,10 +159,7 @@ fn repeated_rebases_propagate_roots_and_keep_absolute_child_positions() {
             origin.world_f64_to_local([50_017.0, 6.0, -6.0]),
             child_local
         );
-        let branch_local = world
-            .get::<GlobalTransform3d>(branch)
-            .unwrap()
-            .translation();
+        let branch_local = world.get::<GlobalTransform>(branch).unwrap().translation();
         assert_eq!(
             origin.local_to_world_f64(branch_local),
             [50_001.0, 0.0, 0.0]
@@ -107,18 +190,18 @@ fn origin_anchor_follows_uuid_across_spawn_orders() {
     let high = EntityIdentity("0193a100-1111-7000-8000-000000000002".parse().unwrap());
     for (reverse, extra) in [(false, false), (true, false), (true, true)] {
         let mut app = App::new();
-        app.add_plugin(Spatial3dPlugin).unwrap();
+        app.add_plugin(SpatialPlugin).unwrap();
         let world = app.world_mut().unwrap();
-        world.spawn((FloatingOrigin3d, Transform3d::from_xyz(-12_000.0, 0.0, 0.0)));
+        world.spawn((FloatingOrigin3d, Transform::from_xyz(-12_000.0, 0.0, 0.0)));
         let mut anchors = [(low, 4000.0), (high, 8000.0)];
         if reverse {
             anchors.reverse();
         }
         for (id, x) in anchors {
             if extra {
-                world.spawn(Transform3d::from_xyz(16_000.0, 0.0, 0.0));
+                world.spawn(Transform::from_xyz(16_000.0, 0.0, 0.0));
             }
-            world.spawn((id, FloatingOrigin3d, Transform3d::from_xyz(x, 0.0, 0.0)));
+            world.spawn((id, FloatingOrigin3d, Transform::from_xyz(x, 0.0, 0.0)));
         }
         app.step_fixed(Duration::from_millis(10)).unwrap();
         app.update_with_delta(Duration::ZERO).unwrap();
@@ -131,7 +214,7 @@ fn origin_anchor_follows_uuid_across_spawn_orders() {
 #[test]
 fn a_stale_anchor_below_a_cycle_yields_to_the_next_valid_anchor() {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
     let mut anchors = [
@@ -140,16 +223,16 @@ fn a_stale_anchor_below_a_cycle_yields_to_the_next_valid_anchor() {
     ];
     anchors.sort_by_key(|entity| entity.to_bits());
     let [invalid, valid] = anchors;
-    let parent = world.spawn(Transform3d::from_xyz(4000.0, 0.0, 0.0)).id();
+    let parent = world.spawn(Transform::from_xyz(4000.0, 0.0, 0.0)).id();
     let middle = world.spawn(ChildOf(parent)).id();
     world.entity_mut(invalid).insert(ChildOf(middle));
     world
         .entity_mut(valid)
-        .insert(Transform3d::from_xyz(8000.0, 0.0, 0.0));
+        .insert(Transform::from_xyz(8000.0, 0.0, 0.0));
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_eq!(
         app.world()
-            .get::<GlobalTransform3d>(invalid)
+            .get::<GlobalTransform>(invalid)
             .unwrap()
             .translation()
             .x,
@@ -166,7 +249,7 @@ fn a_stale_anchor_below_a_cycle_yields_to_the_next_valid_anchor() {
     assert_eq!(origin.generation, 1);
     assert_eq!(
         app.world()
-            .get::<GlobalTransform3d>(valid)
+            .get::<GlobalTransform>(valid)
             .unwrap()
             .translation(),
         Vec3::ZERO
@@ -225,10 +308,10 @@ fn finish_registered_rebase_systems_include_disabled_entities() {
     }
 
     let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, RetainedEffectPlugin))
+    app.add_plugins((SpatialPlugin, RetainedEffectPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
-    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(50_000.0, 0.0, 0.0)));
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(50_000.0, 0.0, 0.0)));
     let effect = world
         .spawn((Disabled, RetainedEffectPoint(Vec3::new(50_002.0, 3.0, 0.0))))
         .id();
@@ -242,23 +325,23 @@ fn finish_registered_rebase_systems_include_disabled_entities() {
 #[test]
 fn rebase_updates_disabled_hierarchy_and_handlers_without_enabling_normal_queries() {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
     world.register_disabling_component::<HiddenRoot>();
     world.register_disabling_component::<HiddenBranch>();
     let root = world
-        .spawn((HiddenRoot, Transform3d::from_xyz(50_000.0, 0.0, 0.0)))
+        .spawn((HiddenRoot, Transform::from_xyz(50_000.0, 0.0, 0.0)))
         .id();
     let middle = world.spawn((ChildOf(root), HiddenBranch)).id();
     let child = world
         .spawn((
             ChildOf(middle),
             HiddenBranch,
-            Transform3d::from_xyz(0.0018, 3.0, 0.0),
+            Transform::from_xyz(0.0018, 3.0, 0.0),
             RetainedEffectPoint(Vec3::new(50_002.0, 3.0, 0.0)),
         ))
         .id();
-    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(50_000.0, 0.0, 0.0)));
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(50_000.0, 0.0, 0.0)));
     app.add_systems(
         WorldOriginRebase,
         (|event: Res<WorldOriginRebaseEvent>, mut points: Query<&mut RetainedEffectPoint>| {
@@ -273,15 +356,15 @@ fn rebase_updates_disabled_hierarchy_and_handlers_without_enabling_normal_querie
     app.update_with_delta(Duration::ZERO).unwrap();
     let world = app.world_mut().unwrap();
     assert_eq!(
-        world.get::<Transform3d>(root).unwrap().translation,
+        world.get::<Transform>(root).unwrap().translation,
         Vec3::ZERO
     );
     assert_eq!(
-        world.get::<Transform3d>(child).unwrap().translation,
+        world.get::<Transform>(child).unwrap().translation,
         Vec3::new(0.0018, 3.0, 0.0)
     );
     assert_eq!(
-        world.get::<GlobalTransform3d>(child).unwrap().translation(),
+        world.get::<GlobalTransform>(child).unwrap().translation(),
         Vec3::new(0.0018, 3.0, 0.0)
     );
     assert_eq!(
@@ -297,7 +380,7 @@ fn rebase_updates_disabled_hierarchy_and_handlers_without_enabling_normal_querie
 #[test]
 fn rebase_initializes_handlers_added_to_the_world_after_startup() {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     app.update_with_delta(Duration::ZERO).unwrap();
 
     let world = app.world_mut().unwrap();
@@ -306,7 +389,7 @@ fn rebase_initializes_handlers_added_to_the_world_after_startup() {
     let entity = world
         .spawn((HiddenRoot, RetainedEffectPoint(delta + Vec3::Y)))
         .id();
-    world.spawn((FloatingOrigin3d, Transform3d::from_translation(delta)));
+    world.spawn((FloatingOrigin3d, Transform::from_translation(delta)));
     world
         .resource_mut::<nara_ecs::bevy_ecs::schedule::Schedules>()
         .add_systems(
@@ -332,7 +415,7 @@ fn world_partition_requires_the_shared_spatial_plugin() {
     use nara_app::{AddPluginsError, Plugin, PluginPlanError};
     use nara_asset::AssetPlugin;
     use nara_reflect::ComponentRegistryPlugin;
-    use nara_scene::{ScenePlugin, WorldPartitionPlugin, spatial::SPATIAL_3D_PLUGIN_ID};
+    use nara_scene::{ScenePlugin, WorldPartitionPlugin, spatial::SPATIAL_PLUGIN_ID};
 
     let mut app = App::new();
     app.add_plugins((AssetPlugin, ComponentRegistryPlugin, ScenePlugin))
@@ -341,14 +424,14 @@ fn world_partition_requires_the_shared_spatial_plugin() {
     assert!(matches!(
         result,
         Err(AddPluginsError::Plan(PluginPlanError::MissingPlugin { plugin, required }))
-            if plugin == WorldPartitionPlugin::declaration().id && required == SPATIAL_3D_PLUGIN_ID
+            if plugin == WorldPartitionPlugin::declaration().id && required == SPATIAL_PLUGIN_ID
     ));
-    assert_eq!(Spatial3dPlugin::declaration().id, SPATIAL_3D_PLUGIN_ID);
+    assert_eq!(SpatialPlugin::declaration().id, SPATIAL_PLUGIN_ID);
     app.add_plugins((
-        nara_scene_data::spatial::Spatial3dPlugin,
+        nara_scene_data::spatial::SpatialPlugin,
         WorldPartitionPlugin,
     ))
     .unwrap();
     app.update_with_delta(Duration::ZERO).unwrap();
-    assert!(app.has_plugin(SPATIAL_3D_PLUGIN_ID));
+    assert!(app.has_plugin(SPATIAL_PLUGIN_ID));
 }

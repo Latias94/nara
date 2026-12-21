@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
-use nara_core::{AssetId, Color, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
+use nara_core::{AssetId, Color, DocumentId, EntityUuid, Quat, Vec2, Vec3, vfs::VfsPath};
 use nara_ecs::{ChildOf, Component, World};
 use nara_reflect::{
     ComponentCodecError, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
@@ -13,10 +13,12 @@ use nara_scene::{
         PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
         builtin_component_schemas, prefab::expand_prefabs,
     },
-    components::{ColliderSource, SpriteSource, TilemapSource, Transform2d, Visibility},
-    cook::{CookSceneError, cook_flattened_scene, cook_scene},
-    cooked::{CookedRegistry, CookedScene, CookedSceneError},
-    spatial::{GlobalTransform2d, InheritedVisibility, MorphWeights3d},
+    components::{
+        Camera2dSource, ColliderSource, SpriteSource, TilemapSource, Transform, Visibility,
+    },
+    cook::{CookSceneError, cook_flattened_scene, cook_prefab, cook_scene},
+    cooked::{CookedPrefab, CookedRegistry, CookedScene, CookedSceneError, UnknownComponentPolicy},
+    spatial::{GlobalTransform, InheritedVisibility, MorphWeights3d, OriginExempt},
 };
 use uuid::Uuid;
 
@@ -81,6 +83,128 @@ fn grid(target: EntityUuid) -> Grid {
         masks: BTreeMap::from([("mask".to_owned(), vec![Some(asset(500)), None])]),
         tile_cells: vec![7, 42, u16::MAX].into(),
     }
+}
+
+#[test]
+fn retired_spatial_columns_fail_scene_and_prefab_loading_even_with_skip() {
+    #[derive(Schema)]
+    #[schema(crate = "nara_reflect", id = "nara.Transform2d", version = 1)]
+    struct RetiredPlanar {
+        translation: Vec2,
+        rotation: f32,
+        scale: Vec2,
+        z: f32,
+    }
+
+    #[derive(Schema)]
+    #[schema(crate = "nara_reflect", id = "nara.Transform3d", version = 1)]
+    struct RetiredVolume {
+        translation: Vec3,
+        rotation: Quat,
+        scale: Vec3,
+    }
+
+    fn rejects<T: Schema>(value: T) {
+        let mut root = SceneEntity::new(id(10), "Retired");
+        root.set(&value).unwrap();
+        let doc = document(30, vec![root]);
+        let schemas = ComponentSchemaCatalog::from_components([T::type_schema().unwrap()]).unwrap();
+        let scene = cook_flattened_scene(&doc, &schemas).unwrap();
+        let prefab = cook_prefab(asset(80), &doc, &schemas, |_| Err("unexpected prefab")).unwrap();
+        let registry = registry();
+        let skip = UnknownComponentPolicy::Skip;
+        let scene = CookedScene::parse(&scene.bytes)
+            .and_then(|scene| scene.prepare_with_policy(&registry, skip).map(|_| ()));
+        let prefab = CookedPrefab::parse(&prefab.bytes).and_then(|prefab| {
+            prefab
+                .prepare_with_policy(&registry, id(11), skip)
+                .map(|_| ())
+        });
+        for result in [scene, prefab] {
+            assert!(
+                matches!(result, Err(CookedSceneError::RetiredComponent { component })
+                if component == T::COMPONENT_ID),
+                "{result:?}"
+            );
+        }
+    }
+
+    rejects(RetiredPlanar {
+        translation: Vec2::ONE,
+        rotation: 0.3,
+        scale: Vec2::ONE,
+        z: 2.0,
+    });
+    rejects(RetiredVolume {
+        translation: Vec3::ONE,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    });
+}
+
+#[test]
+fn cooked_instantiation_preflights_origin_domains_including_required_transforms() {
+    let mut root = SceneEntity::new(id(10), "Implicit pose");
+    root.set(&Camera2dSource::default()).unwrap();
+    let mut child = SceneEntity::new(id(11), "Exempt relay");
+    child.parent = Some(root.id);
+    child.set(&OriginExempt).unwrap();
+    let bytes = cook_flattened_scene(&document(30, vec![root, child]), &catalog())
+        .unwrap()
+        .bytes;
+    let mut world = World::new();
+    let existing = world.spawn(Transform::from_xy(8.0, 9.0)).id();
+    assert!(matches!(
+        CookedScene::parse(&bytes).unwrap().instantiate(&mut world, &registry()),
+        Err(CookedSceneError::OriginDomainConflict(entity)) if entity == id(11)
+    ));
+    assert_eq!(
+        world
+            .query::<&nara_scene::EntityIdentity>()
+            .iter(&world)
+            .count(),
+        0
+    );
+    assert_eq!(
+        world.get::<Transform>(existing),
+        Some(&Transform::from_xy(8.0, 9.0))
+    );
+}
+
+#[test]
+fn direct_cooked_instantiation_rolls_back_origin_conflicts_introduced_by_hooks() {
+    let mut root = SceneEntity::new(id(10), "Relay");
+    root.set(&grid(id(11))).unwrap();
+    let mut child = SceneEntity::new(id(11), "Exempt");
+    child.parent = Some(root.id);
+    child.set(&OriginExempt).unwrap();
+    let bytes = cook_flattened_scene(&document(30, vec![root, child]), &catalog())
+        .unwrap()
+        .bytes;
+    let mut world = World::new();
+    world
+        .register_component_hooks::<Grid>()
+        .on_add(|mut world, context| {
+            world
+                .commands()
+                .entity(context.entity)
+                .insert(Transform::IDENTITY);
+        });
+    let survivor = world.spawn_empty().id();
+    let count = world.entity_count();
+    assert!(
+        matches!(CookedScene::parse(&bytes).unwrap().instantiate(&mut world, &registry()),
+        Err(CookedSceneError::OriginDomainConflict(entity)) if entity == id(11))
+    );
+    assert_eq!(
+        world
+            .query::<&nara_scene::EntityIdentity>()
+            .iter(&world)
+            .count(),
+        0
+    );
+    assert_eq!(world.entity_count(), count);
+    assert!(world.get_entity(survivor).is_ok());
 }
 
 #[test]
@@ -184,7 +308,7 @@ fn authored_morph_weights_cook_and_load_with_builtin_schemas() {
 #[test]
 fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
     let mut parent = SceneEntity::new(id(11), "Prefab Root");
-    parent.set(&Transform2d::from_xy(1.0, 3.0)).unwrap();
+    parent.set(&Transform::from_xy(1.0, 3.0)).unwrap();
     parent.set(&grid(id(12))).unwrap();
     parent.set(&Visibility::Hidden).unwrap();
     parent
@@ -234,8 +358,8 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
     mount.parent = Some(id(2));
     let mut instance = PrefabInstance::new(asset(220));
     instance.overrides.insert(
-        "nara.Transform2d.translation".into(),
-        RawRon::from_ron("(5.0, -2.0)").unwrap(),
+        "nara.Transform.translation".into(),
+        RawRon::from_ron("(5.0, -2.0, 0.0)").unwrap(),
     );
     mount.prefab = Some(instance);
     let mut source = document(200, vec![SceneEntity::new(id(2), "Scene root"), mount]);
@@ -278,8 +402,8 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
         let entity = world.entity(spawned[&row.id]);
         assert_eq!(entity.get::<Name>().unwrap().as_str(), row.name);
         assert_eq!(
-            entity.get::<Transform2d>().cloned(),
-            row.typed::<Transform2d>().unwrap()
+            entity.get::<Transform>().cloned(),
+            row.typed::<Transform>().unwrap()
         );
         assert_eq!(
             entity.get::<Visibility>().cloned(),
@@ -301,10 +425,10 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
     }
     let room = world.entity(spawned[&id(1)]);
     assert_eq!(
-        room.get::<Transform2d>().unwrap().translation,
-        Vec2::new(5.0, -2.0)
+        room.get::<Transform>().unwrap().translation,
+        Vec3::new(5.0, -2.0, 0.0)
     );
-    assert!(room.contains::<GlobalTransform2d>() && room.contains::<InheritedVisibility>());
+    assert!(room.contains::<GlobalTransform>() && room.contains::<InheritedVisibility>());
     let grid = room.get::<Grid>().unwrap();
     assert_eq!(
         world.get::<Name>(spawned[&grid.target]).unwrap().as_str(),

@@ -6,11 +6,11 @@ use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema};
 
 use super::physics3d::MeshColliderMode;
-use crate::spatial::{InheritedVisibility, Transform3d};
+use crate::spatial::{InheritedVisibility, Transform};
 
 /// A camera targeting the primary window. Add `Projection3dSource` to change its lens.
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.Camera3dSource",
@@ -110,7 +110,7 @@ impl Projection3dSource {
 
 /// Light emitted along the entity's world-transformed local `-Z` axis.
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.DirectionalLight",
@@ -138,7 +138,7 @@ impl Default for DirectionalLight {
 
 /// Omnidirectional light at the entity's world position.
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.PointLight",
@@ -169,7 +169,7 @@ impl Default for PointLight {
 
 /// A light cone emitted along the entity's world-transformed local `-Z` axis.
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.SpotLight",
@@ -317,7 +317,7 @@ impl Default for Fog3dSource {
 
 /// Local box projection of an equirectangular environment image.
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.ReflectionProbe3dSource",
@@ -337,7 +337,7 @@ pub struct ReflectionProbe3dSource {
 
 /// Instantiates a model and its linked products beneath this entity.
 #[derive(Component, Schema, Debug, Clone, PartialEq, Eq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.ModelScene3dSource",

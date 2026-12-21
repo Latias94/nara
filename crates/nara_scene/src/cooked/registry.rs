@@ -308,10 +308,8 @@ pub(crate) struct Entry {
 pub(super) trait ReadyColumn: Any {
     fn insert(self: Box<Self>, world: &mut World, spawned: &[Entity]);
 
-    #[cfg(feature = "runtime")]
     fn register_component(&self, world: &mut World) -> nara_ecs::bevy_ecs::component::ComponentId;
 
-    #[cfg(feature = "runtime")]
     fn visit_components(&self, visit: &mut dyn FnMut(usize, std::any::TypeId));
 
     #[cfg(feature = "runtime")]
@@ -331,7 +329,6 @@ impl dyn ReadyColumn {
             .map(|column| column.0.as_slice())
     }
 
-    #[cfg(feature = "runtime")]
     pub(super) fn typed_rows_mut<T: Component>(&mut self) -> Option<&mut Vec<(usize, T)>> {
         (self as &mut dyn Any)
             .downcast_mut::<TypedColumn<T>>()
@@ -350,12 +347,10 @@ impl<T: Component + Schema> ReadyColumn for TypedColumn<T> {
         );
     }
 
-    #[cfg(feature = "runtime")]
     fn register_component(&self, world: &mut World) -> nara_ecs::bevy_ecs::component::ComponentId {
         world.register_component::<T>()
     }
 
-    #[cfg(feature = "runtime")]
     fn visit_components(&self, visit: &mut dyn FnMut(usize, std::any::TypeId)) {
         for &(index, _) in &self.0 {
             visit(index, std::any::TypeId::of::<T>());

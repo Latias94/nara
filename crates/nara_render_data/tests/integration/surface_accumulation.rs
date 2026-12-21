@@ -49,12 +49,12 @@ fn surface_accumulation_components_round_trip_and_require_volume_transforms() {
     assert!(
         world
             .spawn(shelter)
-            .contains::<nara_scene::spatial::Transform3d>()
+            .contains::<nara_scene::spatial::Transform>()
     );
     assert!(
         world
             .spawn(source)
-            .contains::<nara_scene::spatial::Transform3d>()
+            .contains::<nara_scene::spatial::Transform>()
     );
     for spans in [[0.0; 3], [32.0, 0.0, 128.0], [48.0, 32.0, 0.0]] {
         assert!(

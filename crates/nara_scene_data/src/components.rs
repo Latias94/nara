@@ -16,8 +16,8 @@ use thiserror::Error;
 pub use crate::render_assets::{Mesh3d, StandardMaterial};
 use crate::spatial::MorphWeights3d;
 pub use crate::spatial::{
-    AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d, Transform2d, Transform3d,
-    Visibility,
+    AudioListener3d, AudioReverbZone3d, AudioVelocity3d, OriginExempt, RenderOrder2d,
+    SpatialAudio3d, Transform, Visibility,
 };
 mod asset_links;
 mod camera;
@@ -348,7 +348,7 @@ impl TilemapTerrainIntent {
 /// An authored tile grid in row-major order, with rows increasing in local +Y.
 /// Cell zero is empty. A nonzero cell selects tile `cell - 1` from the tileset.
 #[derive(Component, Schema, Debug, Clone, PartialEq)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.TilemapSource",
@@ -521,7 +521,7 @@ impl Default for ColliderSource {
 
 /// Explicit geometry takes precedence over the compact box/circle on the same entity.
 #[derive(Component, Schema, Debug, Default, Clone, PartialEq)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.ColliderGeometrySource",
@@ -819,8 +819,9 @@ macro_rules! builtin_components {
             crate::Tags => native,
             Spline2d => native,
             Spline3d => native,
-            Transform2d => initial,
-            Transform3d => initial,
+            Transform => native,
+            RenderOrder2d => native,
+            OriginExempt => native,
             crate::spatial::FloatingOrigin3d => initial,
             crate::spatial::StreamingSource3d => initial,
             crate::spatial::StreamingVolume3d => initial,

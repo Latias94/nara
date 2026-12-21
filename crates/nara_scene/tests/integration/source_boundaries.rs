@@ -24,7 +24,7 @@ fn scene_asset_and_spatial_plugin_each_have_one_definition() -> io::Result<()> {
                         .next();
                     match name {
                         Some("SceneAsset") => assets.push(path.clone()),
-                        Some("Spatial3dPlugin") => plugins.push(path.clone()),
+                        Some("SpatialPlugin") => plugins.push(path.clone()),
                         _ => {}
                     }
                 }
@@ -41,7 +41,7 @@ fn scene_asset_and_spatial_plugin_each_have_one_definition() -> io::Result<()> {
 
 #[test]
 fn spatial_and_identity_reexports_use_the_same_types() {
-    let _: nara_scene_data::spatial::Spatial3dPlugin = nara_scene::spatial::Spatial3dPlugin;
+    let _: nara_scene_data::spatial::SpatialPlugin = nara_scene::spatial::SpatialPlugin;
     let _: nara_scene_data::Name = nara_scene::Name::new("Scene");
     let _: nara_scene_data::SpatialDiscontinuity = nara_scene::SpatialDiscontinuity::default();
 }

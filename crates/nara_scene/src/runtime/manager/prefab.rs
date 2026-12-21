@@ -13,7 +13,7 @@ use crate::{
         PrefabAsset,
         dependency_validation::{optional_products, validate_resident_dependencies},
     },
-    spatial::{Transform2d, Transform3d},
+    spatial::Transform,
 };
 
 use super::{
@@ -40,10 +40,10 @@ pub enum PrefabParentUnloadPolicy {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PrefabInstantiateOptions {
     pub parent: Option<Entity>,
+    /// Treat movable roots as absolute authored coordinates before instantiation.
+    pub authored_world_space: bool,
     /// Composed onto the existing root transform, or used directly if none is authored.
-    pub transform_2d: Option<Transform2d>,
-    /// Composed onto the existing root transform, or used directly if none is authored.
-    pub transform_3d: Option<Transform3d>,
+    pub transform: Option<Transform>,
     /// Defaults to the next deterministic ID from [`SceneManager`]. A supplied ID skips the generator.
     pub instance_uuid: Option<EntityUuid>,
     pub parent_unload_policy: PrefabParentUnloadPolicy,
@@ -59,14 +59,8 @@ impl PrefabInstantiateOptions {
     }
 
     #[must_use]
-    pub const fn with_transform_2d(mut self, transform: Transform2d) -> Self {
-        self.transform_2d = Some(transform);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_transform_3d(mut self, transform: Transform3d) -> Self {
-        self.transform_3d = Some(transform);
+    pub const fn with_transform(mut self, transform: Transform) -> Self {
+        self.transform = Some(transform);
         self
     }
 
@@ -195,17 +189,29 @@ fn instantiate_prefab_asset(
     let (mut prepared, prefab_targets) = prefab
         .prepare_with_policy(&registry, root_uuid, options.unknown_components)?
         .into_parts();
-    offset_roots(&mut prepared, options.transform_2d, options.transform_3d);
+    offset_roots(&mut prepared, options.transform)?;
     let inserts = overrides.prepare(&mut prepared, prefab.root_slot() as usize)?;
+    validate_parent(world, prefab_id, options.parent)?;
+    let registered: Vec<_> = overrides
+        .register
+        .iter()
+        .map(|register| register(world))
+        .collect();
+    let origin = world
+        .get_resource::<crate::WorldOriginOffset3d>()
+        .copied()
+        .filter(|origin| options.authored_world_space && origin.accumulated_offset != [0.0; 3]);
+    prepared.prepare_origin(
+        world,
+        options.parent,
+        origin,
+        Some((prefab.root_slot() as usize, &registered)),
+    )?;
     let row = prepared.row(root_uuid).expect("prepared prefab root");
-    if (overrides.transform_2d
+    if overrides.transform
         && row
-            .get::<Transform2d>()
-            .is_none_or(|t| !t.affine().is_finite() || !t.z.is_finite()))
-        || (overrides.transform_3d
-            && row
-                .get::<Transform3d>()
-                .is_none_or(|t| !t.rotation.is_normalized() || !t.affine().is_finite()))
+            .get::<Transform>()
+            .is_none_or(|t| !t.rotation.is_normalized() || !t.affine().is_finite())
     {
         return Err(SceneError::InvalidPrefabOverride("invalid transform"));
     }
@@ -244,7 +250,6 @@ fn instantiate_prefab_asset(
     dependencies.validate_ready(world)?;
     let skipped_dependencies = dependencies.skipped();
     validate_resident_dependencies(world, prefab_id, &prepared)?;
-    validate_parent(world, prefab_id, options.parent)?;
     let manager = world.resource::<SceneManager>();
     for row in prepared.rows() {
         if manager.uuid_in_use(world, row.id(), None) {
@@ -253,8 +258,7 @@ fn instantiate_prefab_asset(
     }
 
     let root_row = prepared.row(root_uuid).expect("prepared prefab root");
-    let expected_transform_2d = root_row.get::<Transform2d>().copied();
-    let expected_transform_3d = root_row.get::<Transform3d>().copied();
+    let expected_transform = root_row.get::<Transform>().copied();
     let skipped_components = prepared.skipped_components().to_vec();
     let instance = {
         let mut manager = world.resource_mut::<SceneManager>();
@@ -346,10 +350,8 @@ fn instantiate_prefab_asset(
                         .get_id(ty)
                         .is_some_and(|id| world.entity(root).contains_id(id))
                 })
-                && ((!overrides.transform_2d && options.transform_2d.is_none())
-                    || world.get::<Transform2d>(root) == expected_transform_2d.as_ref())
-                && ((!overrides.transform_3d && options.transform_3d.is_none())
-                    || world.get::<Transform3d>(root) == expected_transform_3d.as_ref())
+                && ((!overrides.transform && options.transform.is_none())
+                    || world.get::<Transform>(root) == expected_transform.as_ref())
                 && members.iter().all(|(uuid, member)| {
                     let entity = entities[uuid];
                     world.get::<PrefabMember>(entity) == Some(member)

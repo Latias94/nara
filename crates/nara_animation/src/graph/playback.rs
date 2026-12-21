@@ -28,7 +28,7 @@ use crate::{
         stage_properties,
     },
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 mod assets;
 mod checkpoint;
@@ -69,7 +69,7 @@ pub struct AnimationGraphPlayer {
     dead_blend: Option<DeadBlend>,
     hot_reload_blend_duration: Duration,
     bindings: Bindings,
-    layer_only: Vec<usize>,
+    held_fields: Vec<usize>,
     error: Option<AnimationGraphError>,
 }
 
@@ -267,8 +267,8 @@ pub(crate) struct TickScratch {
     pending_bindings: Bindings,
     despawned_targets: Vec<Entity>,
     binding_remap: Vec<Option<usize>>,
-    layer_only: Vec<usize>,
-    restoring: Vec<usize>,
+    held_fields: Vec<usize>,
+    unavailable_restores: Vec<usize>,
     field_order: Vec<usize>,
     poses: PoseScratch,
     motions: MotionScratch,

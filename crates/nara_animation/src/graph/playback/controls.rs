@@ -27,7 +27,7 @@ impl AnimationGraphPlayer {
             dead_blend: None,
             hot_reload_blend_duration: Duration::from_millis(150),
             bindings: Bindings::new(),
-            layer_only: Vec::new(),
+            held_fields: Vec::new(),
             error: None,
         }
     }

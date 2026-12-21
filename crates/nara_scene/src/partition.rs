@@ -8,7 +8,7 @@ use nara_asset::{
     AssetProductRef, AssetResidencyPolicy, AssetResidencyTracker, AssetServer, AssetSlotRevision,
     AssetStates, Assets,
 };
-use nara_core::{AssetId, Mat3};
+use nara_core::{AssetId, Mat3, Vec3};
 use nara_ecs::{
     DetectChanges, Entity, IntoScheduleConfigs, Query, Ref, Res, ResMut, Resource,
     bevy_ecs::{change_detection::Tick, world::WorldId},
@@ -16,12 +16,12 @@ use nara_ecs::{
 
 use crate::{
     SCENE_PLUGIN_ID, SceneAsset, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
-    ScenePreloadId, SceneUpdateSet, WorldOriginRebaseSet,
+    ScenePreloadId, SceneUpdateSet,
     runtime::SceneRetryStamp,
     spatial::{
-        GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, StreamingSource3d, StreamingVolume3d,
-        StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionGrid, WorldPartitionGridSource,
-        propagate_spatial_3d,
+        GlobalTransform, SPATIAL_PLUGIN_ID, SpatialConsumerSet, SpatialRoots, StreamingSource3d,
+        StreamingVolume3d, StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionGrid,
+        WorldPartitionGridSource, propagate_spatial,
     },
 };
 
@@ -49,7 +49,7 @@ impl Plugin for WorldPartitionPlugin {
         .with_rollback_compatibility(RollbackCompatibility::Incompatible {
             reason: "Partition streaming depends on asynchronous scene loads and asset residency",
         })
-        .requires_plugins(&[SCENE_PLUGIN_ID, SPATIAL_3D_PLUGIN_ID]);
+        .requires_plugins(&[SCENE_PLUGIN_ID, SPATIAL_PLUGIN_ID]);
         &DECLARATION
     }
 
@@ -58,13 +58,14 @@ impl Plugin for WorldPartitionPlugin {
             .init_resource::<WorldPartitionState>()?
             .add_systems(
                 CoreStage::PostUpdate,
-                (stream_chunks, maintain_residency)
-                    .chain()
-                    .after(WorldOriginRebaseSet),
+                (
+                    stream_chunks.in_set(SpatialConsumerSet::StreamChunks),
+                    maintain_residency.in_set(SpatialConsumerSet::MaintainResidency),
+                ),
             )?
             .add_systems(
                 CoreStage::TaskUpdate,
-                (propagate_spatial_3d, stream_chunks, maintain_residency)
+                (propagate_spatial, stream_chunks, maintain_residency)
                     .chain()
                     .after(SceneUpdateSet)
                     .run_if(|time: Res<FixedTime>| time.is_exact_frame()),
@@ -250,13 +251,14 @@ type Volumes<'w, 's> = Query<
     (
         Entity,
         Ref<'static, StreamingVolume3d>,
-        Ref<'static, GlobalTransform3d>,
+        Ref<'static, GlobalTransform>,
     ),
 >;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Source {
     entity: Entity,
+    exempt: bool,
     position: [f64; 3],
     radius: f64,
 }
@@ -264,9 +266,10 @@ struct Source {
 #[derive(Default)]
 struct CachedDemand {
     sources: Vec<Source>,
+    source_scratch: Vec<Source>,
     origin: WorldOriginOffset3d,
     radii: [u32; 2],
-    volumes: Vec<Entity>,
+    volumes: Vec<(Entity, bool)>,
     pinned_volumes: BTreeSet<Entity>,
     desired: BTreeMap<AssetId, Demand>,
     ordered: Vec<(AssetId, Demand)>,
@@ -282,6 +285,7 @@ impl CachedDemand {
         index: &PartitionIndex,
         chunks: &BTreeMap<AssetId, Chunk>,
         volumes: &Volumes<'_, '_>,
+        roots: &mut SpatialRoots,
     ) {
         self.desired.clear();
         #[cfg(test)]
@@ -321,14 +325,16 @@ impl CachedDemand {
         let mut pinned_volumes = BTreeSet::new();
         self.volumes.clear();
         for (entity, volume, pose) in volumes {
-            self.volumes.push(entity);
+            let exempt = roots.is_exempt(entity);
+            self.volumes.push((entity, exempt));
             let margin = if self.pinned_volumes.contains(&entity) && volume.exit_margin.is_finite()
             {
                 f64::from(volume.exit_margin.max(0.0))
             } else {
                 0.0
             };
-            if overlaps_volume(&self.sources, &volume, &pose, self.origin, margin) {
+            let center = streaming_position(self.origin, pose.translation(), exempt);
+            if overlaps_volume(&self.sources, &volume, &pose, center, margin) {
                 pinned_volumes.insert(entity);
                 for &scene in &volume.scenes {
                     self.desired.insert(
@@ -353,8 +359,8 @@ impl CachedDemand {
 
 fn stream_chunks(
     (world_id, grid, authored, budget, residency): GridInputs,
-    origin: Res<WorldOriginOffset3d>,
-    sources: Query<(Entity, &StreamingSource3d, &GlobalTransform3d)>,
+    (origin, mut roots): (Res<WorldOriginOffset3d>, SpatialRoots),
+    sources: Query<(Entity, &StreamingSource3d, &GlobalTransform)>,
     volumes: Volumes,
     mut manager: ResMut<SceneManager>,
     mut state: ResMut<WorldPartitionState>,
@@ -423,24 +429,29 @@ fn stream_chunks(
         state.index_build_count += 1;
     }
 
-    let source_inputs = || {
-        sources.iter().filter_map(|(entity, source, pose)| {
-            let position = origin.local_to_world_f64(pose.translation());
+    demand.source_scratch.clear();
+    demand
+        .source_scratch
+        .extend(sources.iter().filter_map(|(entity, source, pose)| {
+            let exempt = roots.is_exempt(entity);
+            let position = streaming_position(*origin, pose.translation(), exempt);
             let radius = source
                 .radius_override
                 .filter(|radius| radius.is_finite() && *radius >= 0.0)
                 .unwrap_or(grid.load_radius.max(0.0));
             position.into_iter().all(f64::is_finite).then_some(Source {
                 entity,
+                exempt,
                 position,
                 radius: f64::from(radius),
             })
-        })
-    };
-    let volumes_unchanged = || {
+        }));
+    let volumes_unchanged = {
         let mut cached = demand.volumes.iter().copied();
         volumes.iter().all(|(entity, volume, pose)| {
-            cached.next() == Some(entity) && !volume.is_changed() && !pose.is_changed()
+            cached.next() == Some((entity, roots.is_exempt(entity)))
+                && !volume.is_changed()
+                && !pose.is_changed()
         }) && cached.next().is_none()
     };
     let radii = [grid.load_radius, grid.unload_radius].map(f32::to_bits);
@@ -448,14 +459,13 @@ fn stream_chunks(
         || demand.residency_changed
         || demand.origin != *origin
         || demand.radii != radii
-        || !volumes_unchanged()
-        || !demand.sources.iter().copied().eq(source_inputs())
+        || !volumes_unchanged
+        || demand.sources != demand.source_scratch
     {
         demand.origin = *origin;
         demand.radii = radii;
-        demand.sources.clear();
-        demand.sources.extend(source_inputs());
-        demand.evaluate(grid, index, chunks, &volumes);
+        std::mem::swap(&mut demand.sources, &mut demand.source_scratch);
+        demand.evaluate(grid, index, chunks, &volumes, &mut roots);
     }
 
     // Scene progress and retry inputs can change while the streaming inputs are stationary.
@@ -631,18 +641,25 @@ fn maintain_residency(
     result
 }
 
+fn streaming_position(origin: WorldOriginOffset3d, local: Vec3, exempt: bool) -> [f64; 3] {
+    if exempt {
+        local.as_dvec3().to_array()
+    } else {
+        origin.local_to_world_f64(local)
+    }
+}
+
 fn overlaps_volume(
     sources: &[Source],
     volume: &StreamingVolume3d,
-    pose: &GlobalTransform3d,
-    origin: WorldOriginOffset3d,
+    pose: &GlobalTransform,
+    center: [f64; 3],
     margin: f64,
 ) -> bool {
     if !pose.affine().is_finite() {
         return false;
     }
     let inverse = Mat3::from(pose.affine().matrix3).as_dmat3().inverse();
-    let center = origin.local_to_world_f64(pose.translation());
     inverse.is_finite()
         && sources.iter().any(|source| {
             let position = source.position;

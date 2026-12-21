@@ -119,10 +119,10 @@ enum OperationTag {
     InsertComponent,
     RemoveComponent,
     InvokeAction,
-    ReadTransforms2d,
-    WriteTransforms2d,
-    ReadTransforms3d,
-    WriteTransforms3d,
+    ReadTransformsXy,
+    WriteTransformsXy,
+    ReadTransforms,
+    WriteTransforms,
 }
 
 impl<'de> DeserializeSeed<'de> for OperationSeed {
@@ -143,9 +143,11 @@ impl<'de> Visitor<'de> for OperationSeed {
     fn visit_enum<A: EnumAccess<'de>>(self, input: A) -> Result<Self::Value, A::Error> {
         let (tag, variant) = input.variant::<OperationTag>()?;
         let stride = match tag {
-            OperationTag::ReadTransforms2d | OperationTag::ReadTransforms3d => None,
-            OperationTag::WriteTransforms2d => Some(5),
-            OperationTag::WriteTransforms3d => Some(10),
+            OperationTag::ReadTransformsXy | OperationTag::ReadTransforms => None,
+            OperationTag::WriteTransformsXy => {
+                Some(super::transforms::PackedTransform::Xy.stride())
+            }
+            OperationTag::WriteTransforms => Some(super::transforms::PackedTransform::Trs.stride()),
             _ => {
                 return RuntimeOp::deserialize(value::EnumAccessDeserializer::new(TaggedVariant {
                     tag: tag as u32,
@@ -200,10 +202,10 @@ enum TransformField {
 impl TransformInput {
     fn op(self, targets: Vec<LiveEntityAddress>, values: Vec<f32>) -> RuntimeOp {
         match self.tag {
-            OperationTag::ReadTransforms2d => RuntimeOp::ReadTransforms2d { targets },
-            OperationTag::ReadTransforms3d => RuntimeOp::ReadTransforms3d { targets },
-            OperationTag::WriteTransforms2d => RuntimeOp::WriteTransforms2d { targets, values },
-            _ => RuntimeOp::WriteTransforms3d { targets, values },
+            OperationTag::ReadTransformsXy => RuntimeOp::ReadTransformsXy { targets },
+            OperationTag::ReadTransforms => RuntimeOp::ReadTransforms { targets },
+            OperationTag::WriteTransformsXy => RuntimeOp::WriteTransformsXy { targets, values },
+            _ => RuntimeOp::WriteTransforms { targets, values },
         }
     }
 }

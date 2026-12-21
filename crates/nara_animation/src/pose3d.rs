@@ -5,7 +5,7 @@ use nara_reflect::{
     __macro_support::PreparedValueWrite, ComponentCodecError, ComponentFieldPathSegment,
     ComponentValue, ComponentValueRef, ComponentValueShape, Schema, SchemaValue,
 };
-use nara_scene_data::spatial::Transform3d;
+use nara_scene_data::spatial::Transform;
 use std::f32::consts::{FRAC_PI_2, PI};
 #[cfg(feature = "runtime")]
 use {
@@ -347,7 +347,7 @@ impl Default for FabrikIk3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct LookAtIk3d {
     /// Target in world space when `target_entity` is absent.
     pub target: Vec3,
@@ -414,10 +414,10 @@ pub enum BoneSocketTarget {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct BoneSocket {
     pub target: BoneSocketTarget,
-    pub local_offset: Transform3d,
+    pub local_offset: Transform,
     /// Include the bone's affine scale and shear. When false, use an orthonormal bone basis.
     pub inherit_scale: bool,
     /// Temporarily override local visibility while the binding is invalid. The previous policy
@@ -430,7 +430,7 @@ impl BoneSocket {
     pub fn new(target: BoneSocketTarget) -> Self {
         Self {
             target,
-            local_offset: Transform3d::IDENTITY,
+            local_offset: Transform::IDENTITY,
             inherit_scale: false,
             hide_when_unresolved: true,
         }
@@ -504,7 +504,7 @@ impl Default for SpringBone3d {
 /// radius conservatively. Colliders are sampled from the animated pose before springs run.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
 #[schema(id = "nara.SpringCollider3d", version = 1, group = "Gameplay")]
-#[require(Transform3d)]
+#[require(Transform)]
 pub enum SpringCollider3d {
     #[schema(discriminant = 0)]
     Sphere { offset: Vec3, radius: f32 },

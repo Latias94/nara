@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nara_ecs::{Disabled as DisabledEntity, Entity, World, query_including_disabled};
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 use super::{
     BoneSocket, FabrikIk3d, IkPole3d, LookAtIk3d, PoseConstraintStatus, TwoBoneIk3d, fabrik,
@@ -87,7 +87,10 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
     }
     let mut candidates = Vec::new();
     let mut socket_entities = BTreeSet::new();
-    for (entity, socket) in world.query::<(Entity, &BoneSocket)>().iter(world) {
+    for (entity, socket) in world
+        .query_filtered::<(Entity, &BoneSocket), nara_ecs::Without<DisabledEntity>>()
+        .iter(world)
+    {
         let path = hierarchy_path(world, entity);
         let joint = path
             .as_ref()
@@ -123,8 +126,8 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
             if !solver.enabled || solver.weight <= 0.0 {
                 return Err(Disabled);
             }
-            if world.get::<Transform3d>(entity).is_none()
-                || world.get::<GlobalTransform3d>(entity).is_none()
+            if world.get::<Transform>(entity).is_none()
+                || world.get::<GlobalTransform>(entity).is_none()
             {
                 return Err(MissingJoint);
             }
@@ -158,8 +161,8 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
             if [solver.root, solver.mid, solver.tip]
                 .into_iter()
                 .any(|joint| {
-                    world.get::<Transform3d>(joint).is_none()
-                        || world.get::<GlobalTransform3d>(joint).is_none()
+                    world.get::<Transform>(joint).is_none()
+                        || world.get::<GlobalTransform>(joint).is_none()
                 })
             {
                 return Err(MissingJoint);

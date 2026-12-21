@@ -3,11 +3,7 @@ use nara_asset::{
     source::{MemoryAssetSource, asset_id_path},
 };
 use nara_core::{Quat, Vec3};
-use nara_scene::{
-    SceneLoadState,
-    bridge::MAX_BULK_TRANSFORMS,
-    spatial::{Transform2d, Transform3d},
-};
+use nara_scene::{SceneLoadState, bridge::MAX_BULK_TRANSFORMS, spatial::Transform};
 
 use super::*;
 
@@ -130,52 +126,39 @@ fn cursor_pages_are_stable_across_activations_and_despawns() {
     exercise_cursor_pages(execute_runtime_batch);
 }
 
-const PLANAR: [f32; 10] = [1.5, -2.0, 0.125, 2.0, -1.0, 3.0, 4.0, -0.25, 0.0, 5.0];
+const PLANAR: [f32; 4] = [1.5, -2.0, 3.0, 4.0];
 const SPATIAL: [f32; 20] = [
     1.0, -2.0, 3.0, 0.0, 0.0, 2.0, 0.0, 2.0, 3.0, -4.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 1.0, 0.0,
     1.0, 5.0,
 ];
 
 fn grant_transforms(fixture: &mut Fixture) {
+    let fields = [
+        "translation",
+        "translation.x",
+        "translation.y",
+        "rotation",
+        "scale",
+    ]
+    .map(path);
     fixture
         .app
-        .register_runtime_access::<Transform2d>(RuntimeComponentPermissions {
-            read: RuntimeComponentPermissions::read_fields([
-                path("translation"),
-                path("rotation"),
-                path("scale"),
-            ])
-            .read,
-            ..RuntimeComponentPermissions::read_write()
-        })
-        .unwrap();
-    fixture
-        .app
-        .register_runtime_access::<Transform3d>(RuntimeComponentPermissions {
-            write: RuntimeComponentPermissions::write_fields([
-                path("translation"),
-                path("rotation"),
-                path("scale"),
-            ])
-            .write,
-            ..RuntimeComponentPermissions::read_only()
+        .register_runtime_access::<Transform>(RuntimeComponentPermissions {
+            read: RuntimeComponentPermissions::read_fields(fields.clone()).read,
+            write: RuntimeComponentPermissions::write_fields(fields).write,
+            ..RuntimeComponentPermissions::default()
         })
         .unwrap();
 }
 
 #[derive(Default, Resource)]
-struct TransformChanges {
-    planar: Vec<Entity>,
-    spatial: Vec<Entity>,
-}
+struct TransformChanges(Vec<Entity>);
 
 fn capture_transform_changes(
-    planar: Query<Entity, Changed<Transform2d>>,
-    spatial: Query<Entity, Changed<Transform3d>>,
+    transforms: Query<Entity, Changed<Transform>>,
     mut changes: ResMut<TransformChanges>,
 ) {
-    changes.planar = planar.iter().collect();
-    changes.spatial = spatial.iter().collect();
+    changes.0 = transforms.iter().collect();
 }
 
 pub(super) fn exercise_transforms(execute: ExecuteBatch) {
@@ -191,14 +174,11 @@ pub(super) fn exercise_transforms(execute: ExecuteBatch) {
         ..
     } = fixture;
     let world = fixture.world();
+    let initial = Transform::from_xyz(0.0, 0.0, 7.0)
+        .with_rotation_z(0.125)
+        .with_scale(Vec3::new(2.0, -1.0, 3.0));
     for entity in [first_entity, second_entity] {
-        world.entity_mut(entity).insert((
-            Transform2d {
-                z: 7.0,
-                ..Transform2d::IDENTITY
-            },
-            Transform3d::IDENTITY,
-        ));
+        world.entity_mut(entity).insert(initial);
     }
     world.init_resource::<TransformChanges>();
     let mut schedule = Schedule::default();
@@ -206,22 +186,49 @@ pub(super) fn exercise_transforms(execute: ExecuteBatch) {
     schedule.run(world);
 
     let targets = vec![second, first];
+    let xy = execute(
+        world,
+        request(
+            session,
+            Some(revision),
+            vec![
+                RuntimeOp::WriteTransformsXy {
+                    targets: targets.clone(),
+                    values: PLANAR.to_vec(),
+                },
+                RuntimeOp::ReadTransformsXy {
+                    targets: targets.clone(),
+                },
+            ],
+        ),
+    );
+    assert_eq!(
+        xy.results,
+        [
+            RuntimeOpResult::Written,
+            RuntimeOpResult::TransformsXy {
+                values: PLANAR.to_vec()
+            }
+        ]
+    );
+    assert_eq!(
+        world.get::<Transform>(second_entity),
+        Some(&initial.with_xy(1.5, -2.0))
+    );
+    assert_eq!(
+        world.get::<Transform>(first_entity),
+        Some(&initial.with_xy(3.0, 4.0))
+    );
+
     let batch = request(
         session,
         Some(revision),
         vec![
-            RuntimeOp::WriteTransforms2d {
-                targets: targets.clone(),
-                values: PLANAR.to_vec(),
-            },
-            RuntimeOp::WriteTransforms3d {
+            RuntimeOp::WriteTransforms {
                 targets: targets.clone(),
                 values: SPATIAL.to_vec(),
             },
-            RuntimeOp::ReadTransforms2d {
-                targets: targets.clone(),
-            },
-            RuntimeOp::ReadTransforms3d { targets },
+            RuntimeOp::ReadTransforms { targets },
         ],
     );
     let mut normalized = SPATIAL.to_vec();
@@ -231,41 +238,24 @@ pub(super) fn exercise_transforms(execute: ExecuteBatch) {
         response.results,
         [
             RuntimeOpResult::Written,
-            RuntimeOpResult::Written,
-            RuntimeOpResult::Transforms2d {
-                values: PLANAR.to_vec()
-            },
-            RuntimeOpResult::Transforms3d { values: normalized },
+            RuntimeOpResult::Transforms { values: normalized }
         ]
     );
     assert_eq!(
-        world.get::<Transform2d>(second_entity),
-        Some(&Transform2d {
-            translation: Vec2::new(1.5, -2.0),
-            rotation: 0.125,
-            scale: Vec2::new(2.0, -1.0),
-            z: 7.0,
-        })
-    );
-    assert_eq!(
-        world.get::<Transform3d>(second_entity),
-        Some(&Transform3d {
+        world.get::<Transform>(second_entity),
+        Some(&Transform {
             translation: Vec3::new(1.0, -2.0, 3.0),
             rotation: Quat::from_xyzw(0.0, 0.0, 1.0, 0.0),
             scale: Vec3::new(2.0, 3.0, -4.0),
         })
     );
     schedule.run(world);
-    let changes = world.resource::<TransformChanges>();
-    for changed in [&changes.planar, &changes.spatial] {
-        assert_eq!(changed.len(), 2);
-        assert!(changed.contains(&first_entity) && changed.contains(&second_entity));
-    }
+    let changed = &world.resource::<TransformChanges>().0;
+    assert_eq!(changed.len(), 2);
+    assert!(changed.contains(&first_entity) && changed.contains(&second_entity));
     assert_eq!(execute(world, batch), response);
     schedule.run(world);
-    let changes = world.resource::<TransformChanges>();
-    assert!(changes.planar.is_empty());
-    assert!(changes.spatial.is_empty());
+    assert!(world.resource::<TransformChanges>().0.is_empty());
 }
 
 #[test]
@@ -292,66 +282,71 @@ pub(super) fn exercise_transform_permissions(execute: ExecuteBatch) {
         ..
     } = fixture;
     let world = fixture.world();
-    world
-        .entity_mut(first_entity)
-        .insert((Transform2d::IDENTITY, Transform3d::IDENTITY));
-    world
-        .register_runtime_access::<Transform2d>(RuntimeComponentPermissions::read_only())
-        .unwrap();
-    world
-        .register_runtime_access::<Transform3d>(RuntimeComponentPermissions {
-            read: RuntimeComponentPermissions::read_fields([path("translation.x")]).read,
-            write: RuntimeComponentPermissions::write_fields([
-                path("translation"),
-                path("rotation"),
-            ])
-            .write,
-            ..RuntimeComponentPermissions::default()
-        })
-        .unwrap();
-    let targets = vec![first];
-    let response = execute(
-        world,
-        request(
-            session,
-            None,
-            vec![
-                RuntimeOp::ReadTransforms2d {
-                    targets: targets.clone(),
-                },
-                RuntimeOp::ReadTransforms3d {
-                    targets: targets.clone(),
-                },
-                RuntimeOp::WriteTransforms2d {
-                    targets: targets.clone(),
-                    values: PLANAR[..5].to_vec(),
-                },
-                RuntimeOp::WriteTransforms3d {
-                    targets,
-                    values: SPATIAL[..10].to_vec(),
-                },
-            ],
-        ),
-    );
-    assert_eq!(
-        response.results,
-        [
-            RuntimeOpResult::Transforms2d {
-                values: vec![0.0, 0.0, 0.0, 1.0, 1.0]
+    let initial = Transform::from_xyz(0.0, 0.0, 7.0)
+        .with_rotation_z(0.5)
+        .with_scale(Vec3::new(-2.0, 3.0, 4.0));
+    world.entity_mut(first_entity).insert(initial);
+    let batch = request(
+        session,
+        None,
+        vec![
+            RuntimeOp::ReadTransformsXy {
+                targets: vec![first],
             },
-            denied(component::<Transform3d>(), Read),
-            denied(component::<Transform2d>(), Write),
-            denied(component::<Transform3d>(), Write),
-        ]
+            RuntimeOp::WriteTransformsXy {
+                targets: vec![first],
+                values: PLANAR[..2].to_vec(),
+            },
+            RuntimeOp::ReadTransforms {
+                targets: vec![first],
+            },
+            RuntimeOp::WriteTransforms {
+                targets: vec![first],
+                values: SPATIAL[..10].to_vec(),
+            },
+        ],
     );
-    assert_eq!(
-        world.get::<Transform2d>(first_entity),
-        Some(&Transform2d::IDENTITY)
-    );
-    assert_eq!(
-        world.get::<Transform3d>(first_entity),
-        Some(&Transform3d::IDENTITY)
-    );
+    for paths in [
+        vec![path("translation.x")],
+        vec![path("translation.x"), path("translation.y")],
+    ] {
+        let mut capabilities = RuntimeCapabilities::default();
+        capabilities
+            .register::<Transform>(RuntimeComponentPermissions {
+                read: RuntimeComponentPermissions::read_fields(paths.clone()).read,
+                write: RuntimeComponentPermissions::write_fields(paths.clone()).write,
+                ..RuntimeComponentPermissions::default()
+            })
+            .unwrap();
+        world.insert_resource(capabilities);
+        let response = execute(world, batch.clone());
+        let expected = if paths.len() == 1 {
+            assert_eq!(world.get::<Transform>(first_entity), Some(&initial));
+            [
+                denied(component::<Transform>(), Read),
+                denied(component::<Transform>(), Write),
+            ]
+        } else {
+            assert_eq!(
+                world.get::<Transform>(first_entity),
+                Some(&initial.with_xy(1.5, -2.0))
+            );
+            [
+                RuntimeOpResult::TransformsXy {
+                    values: vec![0.0, 0.0],
+                },
+                RuntimeOpResult::Written,
+            ]
+        };
+        assert_eq!(response.results[..2], expected);
+        assert_eq!(
+            response.results[2..],
+            [
+                denied(component::<Transform>(), Read),
+                denied(component::<Transform>(), Write)
+            ]
+        );
+    }
 }
 
 #[test]
@@ -360,7 +355,7 @@ fn packed_transforms_require_separate_read_and_write_grants() {
 }
 
 #[derive(Component, Schema)]
-#[schema(id = "nara.Transform3d", version = 1)]
+#[schema(id = "nara.Transform", version = 1)]
 struct UnrelatedTransform {
     dummy: u32,
 }
@@ -369,7 +364,7 @@ pub(super) fn exercise_transform_type_identity(execute: ExecuteBatch) {
     let mut fixture = Fixture::new();
     let (session, target, entity) = (fixture.session, fixture.first, fixture.first_entity);
     let world = fixture.world();
-    world.entity_mut(entity).insert(Transform3d::IDENTITY);
+    world.entity_mut(entity).insert(Transform::IDENTITY);
     world
         .register_runtime_access::<UnrelatedTransform>(RuntimeComponentPermissions::read_write())
         .unwrap();
@@ -379,10 +374,10 @@ pub(super) fn exercise_transform_type_identity(execute: ExecuteBatch) {
             session,
             None,
             vec![
-                RuntimeOp::ReadTransforms3d {
+                RuntimeOp::ReadTransforms {
                     targets: vec![target],
                 },
-                RuntimeOp::WriteTransforms3d {
+                RuntimeOp::WriteTransforms {
                     targets: vec![target],
                     values: SPATIAL[..10].to_vec(),
                 },
@@ -392,14 +387,11 @@ pub(super) fn exercise_transform_type_identity(execute: ExecuteBatch) {
     assert_eq!(
         response.results,
         [
-            denied(component::<Transform3d>(), RuntimeAccessOperation::Read),
-            denied(component::<Transform3d>(), RuntimeAccessOperation::Write),
+            denied(component::<Transform>(), RuntimeAccessOperation::Read),
+            denied(component::<Transform>(), RuntimeAccessOperation::Write),
         ]
     );
-    assert_eq!(
-        world.get::<Transform3d>(entity),
-        Some(&Transform3d::IDENTITY)
-    );
+    assert_eq!(world.get::<Transform>(entity), Some(&Transform::IDENTITY));
 }
 
 #[test]
@@ -417,43 +409,43 @@ pub(super) fn exercise_quaternion_roundtrip(execute: ExecuteBatch) {
     grant_transforms(&mut fixture);
     let (session, target, entity) = (fixture.session, fixture.first, fixture.first_entity);
     let world = fixture.world();
-    world.entity_mut(entity).insert(Transform3d {
+    world.entity_mut(entity).insert(Transform {
         rotation: Quat::from_xyzw(1e-8, 0.0, 0.0, 0.0),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     });
     let result = execute(
         world,
         request(
             session,
             None,
-            vec![RuntimeOp::ReadTransforms3d {
+            vec![RuntimeOp::ReadTransforms {
                 targets: vec![target],
             }],
         ),
     );
-    let [RuntimeOpResult::Transforms3d { values }] = result.results.as_slice() else {
+    let [RuntimeOpResult::Transforms { values }] = result.results.as_slice() else {
         panic!("unexpected transform result: {result:?}");
     };
-    let expected = world.get::<Transform3d>(entity).unwrap().orientation();
+    let expected = world.get::<Transform>(entity).unwrap().orientation();
     assert_eq!(expected.to_array(), [1.0, 0.0, 0.0, 0.0]);
     assert_eq!(&values[3..7], &expected.to_array());
     let mut small = values.clone();
     small[3] = 1e-8;
     for values in [values.clone(), small] {
-        world.entity_mut(entity).insert(Transform3d::IDENTITY);
+        world.entity_mut(entity).insert(Transform::IDENTITY);
         let result = execute(
             world,
             request(
                 session,
                 None,
-                vec![RuntimeOp::WriteTransforms3d {
+                vec![RuntimeOp::WriteTransforms {
                     targets: vec![target],
                     values,
                 }],
             ),
         );
         assert_eq!(result.results, [RuntimeOpResult::Written]);
-        assert_eq!(world.get::<Transform3d>(entity).unwrap().rotation, expected);
+        assert_eq!(world.get::<Transform>(entity).unwrap().rotation, expected);
     }
 }
 
@@ -476,9 +468,7 @@ pub(super) fn exercise_invalid_transform_writes(execute: ExecuteBatch) {
         ..
     } = fixture;
     let world = fixture.world();
-    world
-        .entity_mut(first_entity)
-        .insert((Transform2d::IDENTITY, Transform3d::IDENTITY));
+    world.entity_mut(first_entity).insert(Transform::IDENTITY);
     let stale = LiveEntityAddress {
         instance: SceneInstanceId::from_raw(0),
         ..second
@@ -489,22 +479,22 @@ pub(super) fn exercise_invalid_transform_writes(execute: ExecuteBatch) {
             session,
             None,
             vec![
-                RuntimeOp::WriteTransforms2d {
+                RuntimeOp::WriteTransformsXy {
                     targets: vec![first, first],
-                    values: PLANAR[..9].to_vec(),
+                    values: PLANAR[..3].to_vec(),
                 },
-                RuntimeOp::WriteTransforms2d {
+                RuntimeOp::WriteTransformsXy {
                     targets: vec![first, stale],
                     values: PLANAR.to_vec(),
                 },
-                RuntimeOp::WriteTransforms3d {
+                RuntimeOp::WriteTransforms {
                     targets: vec![first, second],
                     values: SPATIAL.to_vec(),
                 },
             ],
         ),
     );
-    assert_validation(&response.results[0], "expected 10");
+    assert_validation(&response.results[0], "expected 4");
     assert_eq!(
         response.results[1],
         RuntimeOpResult::Error(RuntimeBridgeError::EntityNotLive(stale))
@@ -512,12 +502,10 @@ pub(super) fn exercise_invalid_transform_writes(execute: ExecuteBatch) {
     assert_eq!(
         response.results[2],
         RuntimeOpResult::Error(RuntimeBridgeError::Access(
-            RuntimeAccessError::MissingComponent(component::<Transform3d>())
+            RuntimeAccessError::MissingComponent(component::<Transform>())
         ))
     );
-    world
-        .entity_mut(second_entity)
-        .insert(Transform3d::IDENTITY);
+    world.entity_mut(second_entity).insert(Transform::IDENTITY);
     let mut values = SPATIAL.to_vec();
     values[13..17].fill(0.0);
     let response = execute(
@@ -525,7 +513,7 @@ pub(super) fn exercise_invalid_transform_writes(execute: ExecuteBatch) {
         request(
             session,
             None,
-            vec![RuntimeOp::WriteTransforms3d {
+            vec![RuntimeOp::WriteTransforms {
                 targets: vec![first, second],
                 values,
             }],
@@ -533,14 +521,11 @@ pub(super) fn exercise_invalid_transform_writes(execute: ExecuteBatch) {
     );
     assert_validation(&response.results[0], "nonzero length");
     for entity in [first_entity, second_entity] {
-        assert_eq!(
-            world.get::<Transform3d>(entity),
-            Some(&Transform3d::IDENTITY)
-        );
+        assert_eq!(world.get::<Transform>(entity), Some(&Transform::IDENTITY));
     }
     assert_eq!(
-        world.get::<Transform2d>(first_entity),
-        Some(&Transform2d::IDENTITY)
+        world.get::<Transform>(first_entity),
+        Some(&Transform::IDENTITY)
     );
 }
 
@@ -559,34 +544,48 @@ pub(super) fn exercise_non_finite_transform_reads(execute: ExecuteBatch) {
         ..
     } = fixture;
     let world = fixture.world();
-    world.entity_mut(first_entity).insert((
-        Transform2d {
-            rotation: f32::NAN,
-            ..Transform2d::IDENTITY
-        },
-        Transform3d {
-            rotation: Quat::from_array([0.0, 0.0, f32::INFINITY, 0.0]),
-            ..Transform3d::IDENTITY
-        },
-    ));
+    world.entity_mut(first_entity).insert(Transform {
+        rotation: Quat::from_array([0.0, 0.0, f32::INFINITY, 0.0]),
+        ..Transform::IDENTITY
+    });
     let response = execute(
         world,
         request(
             session,
             None,
             vec![
-                RuntimeOp::ReadTransforms2d {
+                RuntimeOp::ReadTransformsXy {
                     targets: vec![first],
                 },
-                RuntimeOp::ReadTransforms3d {
+                RuntimeOp::ReadTransforms {
                     targets: vec![first],
                 },
             ],
         ),
     );
-    for result in &response.results {
-        assert_validation(result, "finite");
-    }
+    assert_eq!(
+        response.results[0],
+        RuntimeOpResult::TransformsXy {
+            values: vec![0.0, 0.0]
+        }
+    );
+    assert_validation(&response.results[1], "finite");
+    world
+        .get_mut::<Transform>(first_entity)
+        .unwrap()
+        .translation
+        .x = f32::NAN;
+    let response = execute(
+        world,
+        request(
+            session,
+            None,
+            vec![RuntimeOp::ReadTransformsXy {
+                targets: vec![first],
+            }],
+        ),
+    );
+    assert_validation(&response.results[0], "finite");
 }
 
 pub(super) fn exercise_non_finite_transform_writes(execute: ExecuteBatch) {
@@ -602,12 +601,10 @@ pub(super) fn exercise_non_finite_transform_writes(execute: ExecuteBatch) {
     } = fixture;
     let world = fixture.world();
     for entity in [first_entity, second_entity] {
-        world
-            .entity_mut(entity)
-            .insert((Transform2d::IDENTITY, Transform3d::IDENTITY));
+        world.entity_mut(entity).insert(Transform::IDENTITY);
     }
     let mut planar = PLANAR.to_vec();
-    planar[8] = f32::NAN;
+    planar[3] = f32::NAN;
     let mut spatial = SPATIAL.to_vec();
     spatial[13] = f32::NEG_INFINITY;
     let response = execute(
@@ -616,11 +613,11 @@ pub(super) fn exercise_non_finite_transform_writes(execute: ExecuteBatch) {
             session,
             None,
             vec![
-                RuntimeOp::WriteTransforms2d {
+                RuntimeOp::WriteTransformsXy {
                     targets: vec![first, second],
                     values: planar,
                 },
-                RuntimeOp::WriteTransforms3d {
+                RuntimeOp::WriteTransforms {
                     targets: vec![first, second],
                     values: spatial,
                 },
@@ -631,14 +628,8 @@ pub(super) fn exercise_non_finite_transform_writes(execute: ExecuteBatch) {
         assert_validation(result, "finite");
     }
     for entity in [first_entity, second_entity] {
-        assert_eq!(
-            world.get::<Transform2d>(entity),
-            Some(&Transform2d::IDENTITY)
-        );
-        assert_eq!(
-            world.get::<Transform3d>(entity),
-            Some(&Transform3d::IDENTITY)
-        );
+        assert_eq!(world.get::<Transform>(entity), Some(&Transform::IDENTITY));
+        assert_eq!(world.get::<Transform>(entity), Some(&Transform::IDENTITY));
     }
 }
 
@@ -654,7 +645,7 @@ pub(super) fn exercise_bulk_limit(execute: ExecuteBatch) {
     let target = fixture.first;
     let entity = fixture.first_entity;
     let world = fixture.world();
-    world.entity_mut(entity).insert(Transform2d::IDENTITY);
+    world.entity_mut(entity).insert(Transform::IDENTITY);
     let session = RuntimeBridgeSession::open(
         world,
         RuntimeBridgeLimits {
@@ -670,13 +661,13 @@ pub(super) fn exercise_bulk_limit(execute: ExecuteBatch) {
             session,
             None,
             vec![
-                RuntimeOp::ReadTransforms2d {
+                RuntimeOp::ReadTransformsXy {
                     targets: vec![target],
                 },
-                RuntimeOp::ReadTransforms2d {
+                RuntimeOp::ReadTransformsXy {
                     targets: vec![target; 2],
                 },
-                RuntimeOp::WriteTransforms2d {
+                RuntimeOp::WriteTransformsXy {
                     targets: vec![target; 2],
                     values: PLANAR.to_vec(),
                 },
@@ -688,17 +679,14 @@ pub(super) fn exercise_bulk_limit(execute: ExecuteBatch) {
     assert_eq!(
         response.results,
         [
-            RuntimeOpResult::Transforms2d {
-                values: vec![0.0, 0.0, 0.0, 1.0, 1.0]
+            RuntimeOpResult::TransformsXy {
+                values: vec![0.0, 0.0]
             },
             too_many.clone(),
             too_many
         ]
     );
-    assert_eq!(
-        world.get::<Transform2d>(entity),
-        Some(&Transform2d::IDENTITY)
-    );
+    assert_eq!(world.get::<Transform>(entity), Some(&Transform::IDENTITY));
 }
 
 #[test]
@@ -720,7 +708,7 @@ fn packed_transform_limits_apply_per_session_and_have_a_hard_ceiling() {
         request(
             session,
             None,
-            vec![RuntimeOp::ReadTransforms2d {
+            vec![RuntimeOp::ReadTransformsXy {
                 targets: vec![target; MAX_BULK_TRANSFORMS as usize + 1],
             }],
         ),
@@ -750,14 +738,14 @@ fn json_pages_and_transforms_use_the_canonical_request_and_response_fields() {
         ..
     } = fixture;
     let world = fixture.world();
-    world.entity_mut(first_entity).insert(Transform2d::IDENTITY);
+    world.entity_mut(first_entity).insert(Transform::IDENTITY);
     let mut request = json!({
         "protocol_version": RUNTIME_BRIDGE_PROTOCOL_VERSION,
         "session": session,
         "operations": [
             {"list_entities": { "required_components": [], "limit": 1 }},
-            {"write_transforms2d": { "targets": [first], "values": PLANAR[..5] }},
-            {"read_transforms2d": { "targets": [first] }}
+            {"write_transforms_xy": { "targets": [first], "values": PLANAR[..2] }},
+            {"read_transforms_xy": { "targets": [first] }}
         ]
     });
     let run = |world: &mut World, request: &Value| {
@@ -770,8 +758,8 @@ fn json_pages_and_transforms_use_the_canonical_request_and_response_fields() {
     );
     assert_eq!(output["results"][1], "written");
     assert_eq!(
-        output["results"][2]["transforms2d"]["values"],
-        json!(PLANAR[..5])
+        output["results"][2]["transforms_xy"]["values"],
+        json!(PLANAR[..2])
     );
 
     request["operations"][0]["list_entities"]["offset"] = json!(1);
@@ -783,14 +771,14 @@ fn json_pages_and_transforms_use_the_canonical_request_and_response_fields() {
         .as_object_mut()
         .unwrap()
         .remove("offset");
-    request["operations"][1]["write_transforms2d"]["values"][0] = Value::Null;
+    request["operations"][1]["write_transforms_xy"]["values"][0] = Value::Null;
     assert!(matches!(
         run(world, &request),
         Err(RuntimeBridgeCodecError::Decode(_))
     ));
     assert_eq!(
-        world.get::<Transform2d>(first_entity).unwrap().translation,
-        Vec2::new(1.5, -2.0)
+        world.get::<Transform>(first_entity).unwrap().translation,
+        Vec3::new(1.5, -2.0, 0.0)
     );
 }
 
@@ -806,7 +794,7 @@ fn postcard_uses_one_contiguous_little_endian_transform_array() {
     expected.extend(FIRST.as_bytes());
     expected.push(10);
     expected.extend(SPATIAL[..10].iter().flat_map(|value| value.to_le_bytes()));
-    let operation = RuntimeOp::WriteTransforms3d {
+    let operation = RuntimeOp::WriteTransforms {
         targets: vec![target],
         values: SPATIAL[..10].to_vec(),
     };

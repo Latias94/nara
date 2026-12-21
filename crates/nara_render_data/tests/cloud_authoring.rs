@@ -6,7 +6,7 @@ use nara_render_data::{
     AtmosphericSky3d, CloudWeatherMap3d, HeroCloudVolume3d, RenderLayers,
     builtin_render_data_schemas,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 #[test]
 fn cloud_weather_map_and_hero_cloud_use_v1_schemas() {
@@ -39,7 +39,7 @@ fn cloud_weather_map_and_hero_cloud_use_v1_schemas() {
     };
     round_trip(cloud);
     let mut world = World::new();
-    assert!(world.spawn(cloud).contains::<Transform3d>());
+    assert!(world.spawn(cloud).contains::<Transform>());
     let mut sky = AtmosphericSky3d::noon();
     let clear = sky.encode_component().unwrap();
     sky.cloud_ibl.hero_lobes[0] = cloud.ibl_lobe(Vec3::new(-10.0, 650.0, 1500.0));

@@ -8,7 +8,7 @@ use crate::{
     KeyframeValue, PropertyPlaybackMode, PropertyTrack,
     player::{TransformField3d, sample_time},
 };
-use nara_scene::spatial::{ChildOf, Transform3d};
+use nara_scene::spatial::{ChildOf, Transform};
 
 /// Selects the degrees of freedom extracted from whole root translation and rotation tracks.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -192,7 +192,7 @@ impl RootMotionContext {
     ) -> bool {
         self.mode == RootMotionMode::Full3d
             && target == self.root
-            && component.as_str() == Transform3d::COMPONENT_ID
+            && component.as_str() == Transform::COMPONENT_ID
             && matches!(
                 TransformField3d::parse(path),
                 Some(TransformField3d::Translation(_) | TransformField3d::Rotation(_))
@@ -258,7 +258,7 @@ impl RootMotionContext {
 }
 
 pub(super) fn preserve_owner_plane(
-    owner: &Transform3d,
+    owner: &Transform,
     path: &ComponentFieldPath,
     sample: &mut KeyframeValue,
 ) {
@@ -276,9 +276,9 @@ pub(super) fn preserve_owner_plane(
             *rotation = keep_yaw(*rotation);
         }
         ([Field(field)], Value::Vec4(rotation)) if field == "rotation" => {
-            let sampled = Transform3d {
+            let sampled = Transform {
                 rotation: Quat::from_array(rotation.to_array()),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             };
             *rotation = Vec4::from(keep_yaw(sampled.orientation()));
         }
@@ -330,7 +330,7 @@ impl ParentFrame {
             }
             let ancestor = world.get_entity(parent).ok()?;
             cursor = ancestor.get::<ChildOf>().map(ChildOf::parent);
-            let Some(local) = ancestor.get::<Transform3d>() else {
+            let Some(local) = ancestor.get::<Transform>() else {
                 continue;
             };
             finite &= local.translation.is_finite()

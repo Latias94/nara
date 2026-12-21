@@ -34,7 +34,7 @@ fn named_travel_and_cross_fade_commit_only_after_the_pose_can_be_written() {
         [AnimParameter::new("stop", AnimParam::Trigger)],
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     app.step_fixed(ms(10)).unwrap();
     assert_eq!(
@@ -48,7 +48,7 @@ fn named_travel_and_cross_fade_commit_only_after_the_pose_can_be_written() {
     assert_eq!(state_events(&mut app).len(), 1);
 
     let world = app.world_mut().unwrap();
-    world.entity_mut(entity).remove::<Transform3d>();
+    world.entity_mut(entity).remove::<Transform>();
     world
         .get_mut::<AnimationGraphPlayer>(entity)
         .unwrap()
@@ -61,7 +61,7 @@ fn named_travel_and_cross_fade_commit_only_after_the_pose_can_be_written() {
     app.world_mut()
         .unwrap()
         .entity_mut(entity)
-        .insert(Transform3d::IDENTITY);
+        .insert(Transform::IDENTITY);
     app.step_fixed(ms(10)).unwrap();
     assert_state(&app, entity, "run", 10);
     assert!(
@@ -112,7 +112,7 @@ fn inactive_nested_machine_travel_survives_rollback_until_the_machine_is_entered
     let root = machine([("idle", idle), ("combat", combat)], Vec::new());
     let graph = graph(world, root, []);
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     app.step_fixed_simulation(ms(10)).unwrap();
     app.world_mut()
@@ -224,7 +224,7 @@ fn alias_cuts_timed_chains_and_self_transitions_emit_only_on_commit() {
     app.world_mut()
         .unwrap()
         .entity_mut(entity)
-        .insert(Transform3d::IDENTITY);
+        .insert(Transform::IDENTITY);
     app.step_fixed(ms(20)).unwrap();
     assert_state(&app, entity, "run", 10);
     let events = state_events(&mut app);
@@ -294,7 +294,7 @@ fn state_machine_uses_earliest_exit_then_declaration_order_and_advances_the_fade
     );
     let graph = graph(world, root, []);
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
 
     app.step_fixed(ms(60)).unwrap();
@@ -340,7 +340,7 @@ fn a_tick_crosses_successive_timed_exits_and_keeps_the_final_state_age() {
         [],
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
 
     app.step_fixed(ms(125)).unwrap();
@@ -418,7 +418,7 @@ fn interrupted_fade_preserves_current_weights_clip_progress_and_markers() {
         [AnimParameter::new("moving", AnimParam::Bool(false))],
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     let mut cursor = messages(&app).get_cursor_current();
     app.step_fixed(ms(30)).unwrap();
@@ -475,7 +475,7 @@ fn an_interrupted_rotation_fade_is_continuous_when_a_third_clip_enters() {
         [AnimParameter::new("target", AnimParam::Int(0))],
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     app.step_fixed(ms(1)).unwrap();
     set_parameter(&mut app, entity, "target", AnimParam::Int(1));
@@ -594,7 +594,7 @@ fn one_trigger_is_visible_to_parallel_machines_until_the_tick_commits() {
     });
     let graph = graph(world, root, [AnimParameter::new("go", AnimParam::Trigger)]);
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     app.step_fixed(ms(10)).unwrap();
     set_parameter(&mut app, entity, "go", AnimParam::Trigger);
@@ -633,7 +633,7 @@ fn an_explicit_self_transition_restarts_the_clip_once_per_trigger() {
         [AnimParameter::new("repeat", AnimParam::Trigger)],
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     app.step_fixed(ms(60)).unwrap();
     assert_state(&app, entity, "jump", 60);
@@ -668,7 +668,7 @@ fn parent_exit_time_uses_pending_child_travel_before_first_sample() {
     );
     let mut instance = AnimationGraphPlayer::new(graph(world, root, []));
     instance.travel_state("child", "long").unwrap();
-    let entity = world.spawn((Transform3d::IDENTITY, instance)).id();
+    let entity = world.spawn((Transform::IDENTITY, instance)).id();
     app.step_fixed(ms(20)).unwrap();
     assert_state(&app, entity, "child", 20);
     let child = player(&app, entity).machine("child").unwrap();
@@ -697,7 +697,7 @@ fn literal_machine_segments_survive_reload_and_distinguish_nested_paths() {
     let literal = &["Combat/Melee"];
     instance.travel_state_segments(literal, "attack").unwrap();
     instance.travel_state("root/Combat/Melee", "idle").unwrap();
-    let entity = world.spawn((Transform3d::IDENTITY, instance)).id();
+    let entity = world.spawn((Transform::IDENTITY, instance)).id();
     app.step_fixed(ms(10)).unwrap();
     let instance = player(&app, entity);
     assert_eq!(

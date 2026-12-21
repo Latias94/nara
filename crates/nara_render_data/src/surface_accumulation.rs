@@ -3,10 +3,10 @@
 use nara_core::{LinearRgb, Vec3, Vec4};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, ComponentValue, ComponentValueRef, Schema, TypeSchema};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 /// The first enabled configuration controls the submission's world field. An optional
-/// Transform3d on that entity anchors the field; otherwise it follows the first 3D camera.
+/// Transform on that entity anchors the field; otherwise it follows the first 3D camera.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 pub struct SurfaceAccumulation3d {
     /// Full XZ spans in metres, strictly increasing. Trailing zeros disable outer cascades.
@@ -184,7 +184,7 @@ impl Schema for SurfaceAccumulation3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct SurfaceAccumulationShelter3d {
     pub half_extents: Vec3,
     pub feather: f32,
@@ -212,7 +212,7 @@ impl Default for SurfaceAccumulationShelter3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct SurfaceAccumulationWarmSource3d {
     pub radius: f32,
     pub melt_strength: f32,

@@ -318,7 +318,7 @@ impl BoneMask {
 #[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
 pub enum LayerMode {
     /// Adds the layer's change relative to its time-zero sample.
-    /// `Transform3d` scale multiplies by the blended change in magnitude.
+    /// `Transform` scale multiplies by the blended change in magnitude.
     Additive,
     Override,
 }

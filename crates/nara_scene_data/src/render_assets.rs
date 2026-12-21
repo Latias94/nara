@@ -4,14 +4,14 @@ use nara_asset::{AssetProductRef, AssetSlot, Handle, model::MeshAsset};
 use nara_ecs::Component;
 use nara_reflect::Schema;
 
-use crate::spatial::Transform3d;
+use crate::spatial::Transform;
 
 mod standard_material;
 pub use standard_material::StandardMaterial;
 
 /// Geometry for a mesh entity. The scene format stores an exact mesh product reference.
 #[derive(Debug, Clone, PartialEq, Eq, Component, Schema)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(id = "nara.Mesh3d", version = 1, alias = "Mesh 3D", transparent)]
 pub struct Mesh3d(pub AssetSlot<MeshAsset>);
 

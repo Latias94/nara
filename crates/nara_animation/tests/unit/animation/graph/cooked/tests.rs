@@ -77,7 +77,7 @@ fn npak_graph_requests_exact_clips_and_keeps_playing_on_reload_failure() {
             fixtures::{app, ms, player, pose, translation},
         },
     };
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::Transform;
 
     let graph_ref = AssetProductRef::primary(AssetId::try_from_uuid(Uuid::from_u128(100)).unwrap());
     let clip = AssetProductRef::named(CLIP.source_id(), "Run").unwrap();
@@ -136,7 +136,7 @@ fn npak_graph_requests_exact_clips_and_keeps_playing_on_reload_failure() {
             .is_none()
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     app.step_fixed(ms(10)).unwrap();
     let handle = app

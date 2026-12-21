@@ -331,7 +331,7 @@ fn orthographic_near_rectangle_can_see_disconnected_rooms() {
 #[test]
 fn active_portals_and_software_depth_reuse_capture_and_traversal_storage() {
     use nara_ecs::World;
-    use nara_scene::spatial::{Frustum, GlobalTransform3d, Transform3d};
+    use nara_scene::spatial::{Frustum, GlobalTransform, Transform};
     let mut world = World::new();
     world.insert_resource(PortalVisibilityConfig);
     world.insert_resource(SoftwareOccluderConfig::default());
@@ -342,7 +342,7 @@ fn active_portals_and_software_depth_reuse_capture_and_traversal_storage() {
     world.spawn((
         SoftwareOccluder3d::quad_occluder(Vec2::ONE),
         PortalRoomId(1),
-        GlobalTransform3d::from_transform(Transform3d::from_xyz(0., 0., -3.)),
+        GlobalTransform::from_transform(Transform::from_xyz(0., 0., -3.)),
     ));
     let hidden = world.spawn(PortalRoomId(2)).id();
     let behind = world.spawn(PortalRoomId(1)).id();

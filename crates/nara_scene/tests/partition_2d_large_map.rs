@@ -214,7 +214,7 @@ mod streaming_2d {
         WorldPartitionState,
         authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
         cook::cook_flattened_scene,
-        spatial::{Spatial3dPlugin, Transform3d},
+        spatial::{SpatialPlugin, Transform},
     };
 
     use super::{asset_id, entity_uuid};
@@ -252,7 +252,7 @@ mod streaming_2d {
                 ] {
                     let mut entity = SceneEntity::new(uuid, name);
                     entity
-                        .set(&Transform3d::from_xyz(
+                        .set(&Transform::from_xyz(
                             min_x as f32 + dx,
                             min_y as f32 + 8.0,
                             0.0,
@@ -281,7 +281,7 @@ mod streaming_2d {
             ComponentRegistryPlugin,
             AssetPlugin,
             ScenePlugin,
-            Spatial3dPlugin,
+            SpatialPlugin,
             WorldPartitionPlugin,
         ))
         .unwrap();
@@ -307,7 +307,7 @@ mod streaming_2d {
         let player = world
             .spawn((
                 StreamingSource3d::default(),
-                Transform3d::from_xyz(-24.0, -8.0, 0.0),
+                Transform::from_xyz(-24.0, -8.0, 0.0),
             ))
             .id();
         (app, player)
@@ -336,7 +336,7 @@ mod streaming_2d {
         let mut transform = app
             .world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(player)
+            .get_mut::<Transform>(player)
             .unwrap();
         transform.translation.x = x;
         transform.translation.y = y;

@@ -19,7 +19,7 @@ use nara_scene::{
     WorldPartitionGridSource, WorldPartitionPlugin, WorldPartitionState,
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
     cook::cook_flattened_scene,
-    spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
+    spatial::{GlobalTransform, SpatialPlugin, Transform},
     switch_scene_sync,
 };
 
@@ -74,11 +74,10 @@ fn partition_schema_cooks_cell_and_volume_scenes_as_deferred_dependencies() {
 fn partition_app<const N: usize>(scenes: [AssetId; N]) -> App {
     let documents = scenes.map(|scene| {
         let mut root = SceneEntity::new(id(20).parse().unwrap(), "Chunk root");
-        root.set(&Transform3d::from_xyz(50_000.5, 1.0, 0.0))
-            .unwrap();
+        root.set(&Transform::from_xyz(50_000.5, 1.0, 0.0)).unwrap();
         let mut child = SceneEntity::new(id(21).parse().unwrap(), "Chunk child");
         child.parent = Some(root.id);
-        child.set(&Transform3d::from_xyz(1.0, 2.0, 3.0)).unwrap();
+        child.set(&Transform::from_xyz(1.0, 2.0, 3.0)).unwrap();
         let mut document = SceneDocument::new(scene.to_string().parse().unwrap());
         document.entities.extend([root, child]);
         (scene, document)
@@ -109,7 +108,7 @@ fn app_with_source(source: RuntimeAssetSource) -> App {
         ComponentRegistryPlugin,
         AssetPlugin,
         ScenePlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         WorldPartitionPlugin,
     ))
     .unwrap();
@@ -166,7 +165,7 @@ fn exact_steps_commit_main_and_partition_scenes_without_update_or_extract() {
             }],
             ..Default::default()
         });
-        world.spawn((StreamingSource3d::default(), Transform3d::IDENTITY));
+        world.spawn((StreamingSource3d::default(), Transform::IDENTITY));
         app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
         assert_eq!(
             app.world().resource::<SceneManager>().main_instance(),
@@ -216,7 +215,7 @@ fn idle_partition_100k_cells_four_sources() {
     for x in [0.5, 1.5, 2.5, 3.5] {
         world.spawn((
             StreamingSource3d::default(),
-            Transform3d::from_xyz(x, 0.5, 0.5),
+            Transform::from_xyz(x, 0.5, 0.5),
         ));
     }
     until(&mut app, |app| {
@@ -264,7 +263,7 @@ fn sub_cell_motion_enters_load_radius_and_retains_the_chunk_until_unload_radius(
     let source = world
         .spawn((
             StreamingSource3d::default(),
-            Transform3d::from_xyz(9.25, 0.5, 0.5),
+            Transform::from_xyz(9.25, 0.5, 0.5),
         ))
         .id();
     for _ in 0..3 {
@@ -285,14 +284,14 @@ fn sub_cell_motion_enters_load_radius_and_retains_the_chunk_until_unload_radius(
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(source)
+        .get_mut::<Transform>(source)
         .unwrap()
         .translation
         .x = 9.5;
     let resident = until(&mut app, |app| chunk_instance(app, scene));
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(source)
+        .get_mut::<Transform>(source)
         .unwrap()
         .translation
         .x = 9.25;
@@ -300,7 +299,7 @@ fn sub_cell_motion_enters_load_radius_and_retains_the_chunk_until_unload_radius(
     assert_eq!(chunk_instance(&app, scene), Some(resident));
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(source)
+        .get_mut::<Transform>(source)
         .unwrap()
         .translation
         .x = 8.75;
@@ -353,7 +352,7 @@ fn explicit_bounds_query_uses_absolute_boxes_and_rebuilds_after_grid_edits() {
     });
     world.spawn((
         StreamingSource3d::default(),
-        Transform3d::from_xyz(0.5, 0.5, 0.5),
+        Transform::from_xyz(0.5, 0.5, 0.5),
     ));
     let (regular_instance, explicit_instance) = until(&mut app, |app| {
         Some((
@@ -406,7 +405,7 @@ fn origin_offset_invalidates_stationary_sources_and_rebase_preserves_residency()
     let source = world
         .spawn((
             StreamingSource3d::default(),
-            Transform3d::from_xyz(0.5, 0.5, 0.5),
+            Transform::from_xyz(0.5, 0.5, 0.5),
         ))
         .id();
     until(&mut app, |app| chunk_instance(app, near));
@@ -419,14 +418,11 @@ fn origin_offset_invalidates_stationary_sources_and_rebase_preserves_residency()
 
     app.world_mut()
         .unwrap()
-        .spawn((FloatingOrigin3d, Transform3d::from_xyz(4_096.0, 0.0, 0.0)));
+        .spawn((FloatingOrigin3d, Transform::from_xyz(4_096.0, 0.0, 0.0)));
     app.update_with_delta(Duration::ZERO).unwrap();
     let world = app.world();
     let offset = *world.resource::<WorldOriginOffset3d>();
-    let position = world
-        .get::<GlobalTransform3d>(source)
-        .unwrap()
-        .translation();
+    let position = world.get::<GlobalTransform>(source).unwrap().translation();
     assert_eq!(offset.accumulated_offset[0], f64::from(base) + 4_096.0);
     assert_eq!(
         offset.local_to_world_f64(position),
@@ -436,18 +432,91 @@ fn origin_offset_invalidates_stationary_sources_and_rebase_preserves_residency()
 }
 
 #[test]
+fn streaming_sources_and_volumes_respect_exempt_domains_and_domain_changes() {
+    use nara_scene::spatial::{ChildOf, OriginExempt};
+
+    for volume_case in [false, true] {
+        let [near, shifted] = [1, 2].map(|index| id(index).parse().unwrap());
+        let mut app = partition_app([near, shifted]);
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<WorldOriginOffset3d>()
+            .accumulated_offset[0] = 4096.0;
+        world.insert_resource(WorldPartitionGrid {
+            cell_size: 1.0,
+            load_radius: 0.0,
+            unload_radius: 0.25,
+            cells: if volume_case {
+                vec![]
+            } else {
+                [(0, near), (4096, shifted)]
+                    .map(|(x, scene)| WorldPartitionCell {
+                        coord: [x, 0, 0],
+                        scene,
+                        bounds: None,
+                        priority: 0,
+                    })
+                    .to_vec()
+            },
+            ..Default::default()
+        });
+        let domain = world.spawn(OriginExempt).id();
+        let source = world
+            .spawn((
+                StreamingSource3d::default(),
+                Transform::from_xyz(0.5, 0.5, 0.5),
+                ChildOf(domain),
+            ))
+            .id();
+        let changing = if volume_case {
+            world
+                .spawn((
+                    StreamingVolume3d {
+                        scenes: vec![near],
+                        ..Default::default()
+                    },
+                    Transform::from_xyz(0.5, 0.5, 0.5),
+                    ChildOf(domain),
+                ))
+                .id()
+        } else {
+            source
+        };
+        until(&mut app, |app| chunk_instance(app, near));
+        assert_eq!(chunk_instance(&app, shifted), None);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(changing)
+            .remove::<ChildOf>();
+        if volume_case {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert_eq!(chunk_instance(&app, near), None);
+        } else {
+            until(&mut app, |app| chunk_instance(app, shifted));
+            assert_eq!(chunk_instance(&app, near), None);
+        }
+        app.world_mut()
+            .unwrap()
+            .entity_mut(changing)
+            .insert(ChildOf(domain));
+        until(&mut app, |app| chunk_instance(app, near));
+        assert_eq!(chunk_instance(&app, shifted), None);
+    }
+}
+
+#[test]
 fn volume_edits_and_removal_invalidate_demand_with_a_stationary_source() {
     let [first, second] = [1, 2].map(|index| id(index).parse().unwrap());
     let mut app = partition_app([first, second]);
     let world = app.world_mut().unwrap();
-    world.spawn((StreamingSource3d::default(), Transform3d::default()));
+    world.spawn((StreamingSource3d::default(), Transform::default()));
     let volume = world
         .spawn((
             StreamingVolume3d {
                 scenes: vec![first],
                 ..Default::default()
             },
-            Transform3d::default(),
+            Transform::default(),
         ))
         .id();
     until(&mut app, |app| chunk_instance(app, first));
@@ -526,7 +595,7 @@ fn reentering_an_absolute_main_preserves_the_anchor_and_resident_chunk() {
     player.set(&FloatingOrigin3d).unwrap();
     player.set(&StreamingSource3d::default()).unwrap();
     player
-        .set(&Transform3d::from_xyz(50_000.5, 0.0, 0.0))
+        .set(&Transform::from_xyz(50_000.5, 0.0, 0.0))
         .unwrap();
     let player_id = player.id;
     entry.entities.extend([config, player]);
@@ -610,10 +679,7 @@ fn reentering_an_absolute_main_preserves_the_anchor_and_resident_chunk() {
         assert_eq!(*world.resource::<WorldOriginOffset3d>(), offset);
         let player = manager.entities(reentry).unwrap()[&player_id];
         assert_eq!(
-            world
-                .get::<GlobalTransform3d>(player)
-                .unwrap()
-                .translation(),
+            world.get::<GlobalTransform>(player).unwrap().translation(),
             Vec3::ZERO
         );
         assert_eq!(chunk_instance(&app, chunk), Some(resident));
@@ -632,7 +698,7 @@ fn absolute_main_offsets_implicit_roots_and_keeps_descendants_local() {
     player.set(&StreamingSource3d::default()).unwrap();
     let mut child = SceneEntity::new(id(4).parse().unwrap(), "Local child");
     child.parent = Some(player.id);
-    child.set(&Transform3d::from_xyz(0.25, 0.0, 0.0)).unwrap();
+    child.set(&Transform::from_xyz(0.25, 0.0, 0.0)).unwrap();
     let ids = [group.id, player.id, child.id];
     document.entities.extend([group, player, child]);
 
@@ -646,18 +712,14 @@ fn absolute_main_offsets_implicit_roots_and_keeps_descendants_local() {
     let world = app.world();
     let scene = world.resource::<SceneManager>().entities(active).unwrap();
     let [group, player, child] = ids.map(|id| scene[&id]);
-    assert!(world.get::<Transform3d>(group).is_none());
+    assert!(world.get::<Transform>(group).is_none());
     assert_eq!(
-        world.get::<Transform3d>(player).unwrap().translation.x,
+        world.get::<Transform>(player).unwrap().translation.x,
         -500.0
     );
-    assert_eq!(world.get::<Transform3d>(child).unwrap().translation.x, 0.25);
+    assert_eq!(world.get::<Transform>(child).unwrap().translation.x, 0.25);
     assert_eq!(
-        world
-            .get::<GlobalTransform3d>(child)
-            .unwrap()
-            .translation()
-            .x,
+        world.get::<GlobalTransform>(child).unwrap().translation().x,
         -499.75
     );
 }
@@ -711,7 +773,7 @@ fn cooked_explicit_bounds_preserve_meter_scale_streaming_at_large_offsets() {
     let source = world
         .spawn((
             StreamingSource3d::default(),
-            Transform3d::from_xyz(0.5, 0.0, 0.0),
+            Transform::from_xyz(0.5, 0.0, 0.0),
         ))
         .id();
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -725,7 +787,7 @@ fn cooked_explicit_bounds_preserve_meter_scale_streaming_at_large_offsets() {
     let move_source = |app: &mut App, x| {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(source)
+            .get_mut::<Transform>(source)
             .unwrap()
             .translation
             .x = x;
@@ -753,17 +815,17 @@ fn chunk_conversion_offsets_the_first_transform_under_grouping_nodes_only() {
     let mut first = SceneEntity::new(id(20).parse().unwrap(), "First spatial root");
     first.parent = Some(group.id);
     first
-        .set(&Transform3d::from_xyz(16_777_218.0, 0.0, 0.0))
+        .set(&Transform::from_xyz(16_777_218.0, 0.0, 0.0))
         .unwrap();
     let mut nested_group = SceneEntity::new(id(40).parse().unwrap(), "Nested group");
     nested_group.parent = Some(first.id);
     let mut child = SceneEntity::new(id(10).parse().unwrap(), "Local child");
     child.parent = Some(nested_group.id);
-    child.set(&Transform3d::from_xyz(0.25, 0.0, 0.0)).unwrap();
+    child.set(&Transform::from_xyz(0.25, 0.0, 0.0)).unwrap();
     let mut second = SceneEntity::new(id(31).parse().unwrap(), "Second spatial root");
     second.parent = Some(group.id);
     second
-        .set(&Transform3d::from_xyz(16_777_216.0, 0.0, 0.0))
+        .set(&Transform::from_xyz(16_777_216.0, 0.0, 0.0))
         .unwrap();
     let ids = [group.id, nested_group.id, first.id, child.id, second.id];
     document
@@ -789,16 +851,13 @@ fn chunk_conversion_offsets_the_first_transform_under_grouping_nodes_only() {
     let world = app.world();
     let entities = world.resource::<SceneManager>().entities(instance).unwrap();
     let [group, nested_group, first, child, second] = ids.map(|id| entities[&id]);
-    assert!(world.get::<Transform3d>(group).is_none());
-    assert!(world.get::<Transform3d>(nested_group).is_none());
+    assert!(world.get::<Transform>(group).is_none());
+    assert!(world.get::<Transform>(nested_group).is_none());
     for (entity, local, global) in [(first, 1.0, 1.0), (child, 0.25, 1.25), (second, -1.0, -1.0)] {
-        assert_eq!(
-            world.get::<Transform3d>(entity).unwrap().translation.x,
-            local
-        );
+        assert_eq!(world.get::<Transform>(entity).unwrap().translation.x, local);
         assert_eq!(
             world
-                .get::<GlobalTransform3d>(entity)
+                .get::<GlobalTransform>(entity)
                 .unwrap()
                 .translation()
                 .x,
@@ -828,12 +887,12 @@ fn spatial_partition_preloads_limits_activation_and_unloads_with_hysteresis() {
             .to_vec(),
     });
     let anchor = world
-        .spawn((FloatingOrigin3d, Transform3d::from_xyz(25_000.0, 0.0, 0.0)))
+        .spawn((FloatingOrigin3d, Transform::from_xyz(25_000.0, 0.0, 0.0)))
         .id();
     let source = world
         .spawn((
             StreamingSource3d::default(),
-            Transform3d::from_xyz(50_001.0, 0.0, 0.0),
+            Transform::from_xyz(50_001.0, 0.0, 0.0),
         ))
         .id();
     world.spawn((
@@ -842,7 +901,7 @@ fn spatial_partition_preloads_limits_activation_and_unloads_with_hysteresis() {
             exit_margin: 2.0,
             scenes: vec![scenes[2]],
         },
-        Transform3d::from_xyz(50_000.0, 0.0, 0.0),
+        Transform::from_xyz(50_000.0, 0.0, 0.0),
     ));
     let ready = |app: &App, scene| {
         let world = app.world();
@@ -867,7 +926,7 @@ fn spatial_partition_preloads_limits_activation_and_unloads_with_hysteresis() {
     assert!(scenes.iter().all(|&scene| ready(&app, scene).is_none()));
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(anchor)
+        .get_mut::<Transform>(anchor)
         .unwrap()
         .translation
         .x = 25_000.0;
@@ -905,21 +964,15 @@ fn spatial_partition_preloads_limits_activation_and_unloads_with_hysteresis() {
         .flat_map(|instance| manager.entities(*instance).unwrap().values().copied())
         .collect();
     for pair in entities.as_chunks::<2>().0.iter() {
-        let root = world
-            .get::<GlobalTransform3d>(pair[0])
-            .unwrap()
-            .translation();
-        let child = world
-            .get::<GlobalTransform3d>(pair[1])
-            .unwrap()
-            .translation();
+        let root = world.get::<GlobalTransform>(pair[0]).unwrap().translation();
+        let child = world.get::<GlobalTransform>(pair[1]).unwrap().translation();
         assert_eq!(root, Vec3::new(0.5, 1.0, 0.0));
         assert_eq!(child, Vec3::new(1.5, 3.0, 3.0));
     }
     for x in [3.9, 4.1, 3.95, 5.9, -1.9, -2.1, -1.95, -3.9] {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(source)
+            .get_mut::<Transform>(source)
             .unwrap()
             .translation
             .x = x;
@@ -928,7 +981,7 @@ fn spatial_partition_preloads_limits_activation_and_unloads_with_hysteresis() {
     }
     app.world_mut()
         .unwrap()
-        .get_mut::<Transform3d>(source)
+        .get_mut::<Transform>(source)
         .unwrap()
         .translation
         .x = -6.25;
@@ -970,7 +1023,7 @@ fn partition_rolls_back_a_chunk_invalidated_during_commit_and_can_retry() {
                 world
                     .commands()
                     .entity(context.entity)
-                    .remove::<Transform3d>();
+                    .remove::<Transform>();
             }
         });
     world.spawn(WorldPartitionGridSource {
@@ -985,10 +1038,10 @@ fn partition_rolls_back_a_chunk_invalidated_during_commit_and_can_retry() {
         unload_radius: 4.0,
         ..Default::default()
     });
-    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(50_000.0, 0.0, 0.0)));
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(50_000.0, 0.0, 0.0)));
     world.spawn((
         StreamingSource3d::default(),
-        Transform3d::from_xyz(50_001.0, 0.0, 0.0),
+        Transform::from_xyz(50_001.0, 0.0, 0.0),
     ));
     let mut events = world
         .resource::<Messages<SceneEvent>>()
@@ -1104,7 +1157,7 @@ fn overlapping_partition_scenes_keep_separate_live_and_saved_entities() {
         ..Default::default()
     });
     let source = world
-        .spawn((StreamingSource3d::default(), Transform3d::IDENTITY))
+        .spawn((StreamingSource3d::default(), Transform::IDENTITY))
         .id();
     let ready = |app: &App| {
         scenes
@@ -1191,7 +1244,7 @@ fn backoff_releases_budget_for_the_next_eligible_scene() {
     let world = app.world_mut().unwrap();
     world.spawn((
         StreamingSource3d::default(),
-        Transform3d::from_xyz(9., 1., 1.),
+        Transform::from_xyz(9., 1., 1.),
     ));
     world.insert_resource(WorldPartitionGrid {
         cell_size: 10.,

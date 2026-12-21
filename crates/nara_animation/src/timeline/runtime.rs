@@ -20,7 +20,8 @@ use nara_ecs::{
 };
 
 use crate::{AnimationHydrationSet, AnimationPlugin, AnimationSet, AnimationTargetScope};
-use nara_scene::{LiveEntityAddress, SceneManager, SceneMember, SpatialSet};
+use nara_scene::{LiveEntityAddress, SceneManager, SceneMember};
+use nara_scene_data::spatial::{SpatialFixedSet, SpatialRestoreSet};
 
 use super::{
     AudioCueMarker, CameraCutMarker, SignalMarker, TimelineAsset, TimelineError, TimelineTarget,
@@ -352,10 +353,12 @@ impl Plugin for TimelinePlugin {
                 CoreStage::FixedUpdate,
                 (
                     TimelineUpdateSet::Prepare
+                        .in_set(SpatialFixedSet::TimelinePrepare)
                         .in_set(FixedSimSet::AnimationSample)
                         .after(AnimationHydrationSet)
                         .before(AnimationSet::Fixed),
                     TimelineUpdateSet::Commit
+                        .in_set(SpatialFixedSet::TimelineCommit)
                         .in_set(FixedSimSet::AnimationSample)
                         .after(AnimationSet::Fixed),
                 ),
@@ -373,8 +376,8 @@ impl Plugin for TimelinePlugin {
                     prepare_fixed.in_set(TimelineUpdateSet::Prepare),
                     commit.in_set(TimelineUpdateSet::Commit),
                     clean_up
-                        .in_set(FixedUpdateSet::Finalize)
-                        .before(SpatialSet::AfterFixed),
+                        .in_set(SpatialFixedSet::TimelineCleanup)
+                        .in_set(FixedUpdateSet::Finalize),
                 ),
             )?
             .add_systems(
@@ -386,7 +389,7 @@ impl Plugin for TimelinePlugin {
             )?
             .add_systems(
                 CoreStage::PostUpdate,
-                clean_up.before(SpatialSet::PostUpdate),
+                clean_up.in_set(SpatialRestoreSet::TimelineCleanup),
             )?;
         Ok(())
     }

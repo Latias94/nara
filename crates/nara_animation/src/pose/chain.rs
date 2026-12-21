@@ -1,6 +1,6 @@
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_ecs::{Disabled, Entity, World};
-use nara_scene::spatial::{ChildOf, Transform3d};
+use nara_scene::spatial::{ChildOf, Transform};
 
 use super::{math, socket};
 
@@ -8,7 +8,7 @@ use super::{math, socket};
 pub(super) struct BoneLink {
     pub entity: Entity,
     pub child: Entity,
-    pub local: Transform3d,
+    pub local: Transform,
     child_translation: Vec3,
     relay: Affine3A,
 }
@@ -23,8 +23,8 @@ impl BoneLink {
         {
             return None;
         }
-        let local = *world.get::<Transform3d>(entity)?;
-        let child_translation = world.get::<Transform3d>(child)?.translation;
+        let local = *world.get::<Transform>(entity)?;
+        let child_translation = world.get::<Transform>(child)?.translation;
         if !local.rotation.is_finite()
             || !local.affine().is_finite()
             || !child_translation.is_finite()
@@ -46,7 +46,7 @@ impl BoneLink {
             if socket::owns_pose(world, node) {
                 return None;
             }
-            if let Some(local) = world.get::<Transform3d>(node) {
+            if let Some(local) = world.get::<Transform>(node) {
                 relay = local.affine() * relay;
             }
             node = world.get::<ChildOf>(node)?.parent();
@@ -92,7 +92,7 @@ impl BoneLink {
 
     /// Advances to the child's parent frame and returns the child's actual tip position.
     pub(super) fn advance(self, parent: Affine3A, rotation: Quat) -> (Affine3A, Vec3) {
-        let local = Transform3d {
+        let local = Transform {
             rotation,
             ..self.local
         };

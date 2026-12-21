@@ -16,7 +16,7 @@ use nara_asset::{AssetPlugin, Handle, add_asset};
 use nara_core::{EntityUuid, Quat, Vec3};
 use nara_ecs::{Entity, World};
 use nara_reflect::{ComponentTypeId, Schema};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 pub(crate) fn app() -> App {
     let mut app = App::new();
@@ -48,7 +48,7 @@ pub(crate) fn translation(
     target: Option<EntityUuid>,
     keys: impl IntoIterator<Item = (u64, Vec3)>,
 ) -> PropertyTrack {
-    track::<Transform3d>(
+    track::<Transform>(
         target,
         "translation",
         keys.into_iter()
@@ -60,7 +60,7 @@ pub(crate) fn rotation(
     target: Option<EntityUuid>,
     keys: impl IntoIterator<Item = (u64, Quat)>,
 ) -> PropertyTrack {
-    track::<Transform3d>(
+    track::<Transform>(
         target,
         "rotation",
         keys.into_iter()
@@ -119,6 +119,6 @@ pub(crate) fn set_parameter(app: &mut App, entity: Entity, name: &str, value: An
         .unwrap();
 }
 
-pub(crate) fn pose(app: &App, entity: Entity) -> Transform3d {
-    *app.world().get::<Transform3d>(entity).unwrap()
+pub(crate) fn pose(app: &App, entity: Entity) -> Transform {
+    *app.world().get::<Transform>(entity).unwrap()
 }

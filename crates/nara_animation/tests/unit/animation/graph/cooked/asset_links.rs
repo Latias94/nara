@@ -26,7 +26,7 @@ use crate::{
         fixtures::{app, ms, player, pose, translation},
     },
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 fn wait_for(app: &mut App, ready: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -67,7 +67,7 @@ fn project_directory_loads_animgraph_sidecar_through_the_first_pose_and_bounds_s
     fs::write(
         assets.join("walk.anim.ron"),
         r#"PropertyAnimationClip(duration_ns: 200000000,
-        tracks: [(component: "nara.Transform3d", path: "translation",
+        tracks: [(component: "nara.Transform", path: "translation",
             keyframes: [(time_ns: 0, value: Vec3((4.0, 2.0, 1.0)))])])"#,
     )
     .unwrap();
@@ -106,7 +106,7 @@ fn project_directory_loads_animgraph_sidecar_through_the_first_pose_and_bounds_s
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(handle)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(handle)))
         .id();
     app.step_fixed(ms(10)).unwrap();
     let clip = app
@@ -231,7 +231,7 @@ fn unindexed_memory_source_loads_a_cooked_graph_and_samples_its_clip() {
     let world = app.world_mut().unwrap();
     let graph = load_asset_product_sync::<AnimationGraph>(world, graph_ref).unwrap();
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     app.step_fixed(ms(10)).unwrap();
     let clip = app
@@ -263,7 +263,7 @@ fn evicted_exact_clip_link_retries_once_and_reuses_its_handle_across_mounts() {
     )
     .unwrap();
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     app.step_fixed(ms(10)).unwrap();
     let handle = app
@@ -329,7 +329,7 @@ fn both_players_recover_cold_products_on_the_same_mount_and_clock() {
     use crate::AnimationPlayer;
     use nara_app::SimClock;
     use nara_asset::{AssetPlugin, LoadState};
-    use nara_scene::{components::AnimationSource, spatial::Spatial3dPlugin};
+    use nara_scene::{components::AnimationSource, spatial::SpatialPlugin};
 
     let dependency = AssetProductRef::named(CLIP.source_id(), "clip-data").unwrap();
     struct ColdClip {
@@ -414,7 +414,7 @@ fn both_players_recover_cold_products_on_the_same_mount_and_clock() {
         let cold = Arc::new(AtomicUsize::new(1));
         let reads = Arc::new(AtomicUsize::new(0));
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, Spatial3dPlugin))
+        app.add_plugins((AssetPlugin, SpatialPlugin))
             .unwrap()
             .register_asset_loader(ClipLoader(dependency))
             .unwrap()
@@ -439,12 +439,12 @@ fn both_players_recover_cold_products_on_the_same_mount_and_clock() {
         .unwrap();
         let mut graph_player = AnimationGraphPlayer::new(graph);
         graph_player.clock = clock;
-        let graph_entity = world.spawn((Transform3d::IDENTITY, graph_player)).id();
+        let graph_entity = world.spawn((Transform::IDENTITY, graph_player)).id();
         let mut player = AnimationPlayer::new(handle);
         player.clock = clock;
         let clip_entity = world
             .spawn((
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 AnimationSource {
                     clip: CLIP.source_id(),
                 },
@@ -624,7 +624,7 @@ fn an_evicted_inactive_clip_missing_from_the_new_mount_does_not_pause_playback()
     );
     let graph = add_asset(world, graph).unwrap();
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     app.step_fixed(ms(10)).unwrap();
     assert_eq!(pose(&app, entity).translation.x, 2.0);

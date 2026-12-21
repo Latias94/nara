@@ -5,7 +5,7 @@ use nara_asset::{
 use nara_core::{Color, Vec4};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 /// Four application-defined values available to this mesh instance's material vertex hook.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Component, Schema)]
@@ -229,7 +229,7 @@ pub enum ShadowLodPolicy {
     authoring_initial,
     validate = Self::validate_schema
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct LodGroup3d {
     /// Uses the nearest applicable cutoff. Equal cutoffs prefer the first entry.
     pub levels: Vec<LodLevel3d>,

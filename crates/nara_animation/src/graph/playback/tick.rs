@@ -85,7 +85,7 @@ fn advance(
 
 impl AnimationGraphPlayer {
     fn remap_bindings(&mut self, remap: &[Option<usize>]) {
-        self.layer_only.retain_mut(|index| {
+        self.held_fields.retain_mut(|index| {
             let Some(retained) = remap[*index] else {
                 return false;
             };
@@ -134,11 +134,8 @@ fn commit(
         return RootMotionDelta::IDENTITY;
     };
     let active = scratch
-        .field_order
+        .held_fields
         .iter()
-        .filter(|index| {
-            !scratch.restoring.contains(index) || scratch.deferred_restores.contains(index)
-        })
         .filter_map(|&index| {
             let field = player.bindings.field(&scratch.pending_bindings, index);
             (field.component.as_str() == crate::MATERIAL_ANIMATION_COMPONENT_ID)
@@ -176,7 +173,7 @@ fn commit(
         });
     }
     player.bindings.commit(&mut scratch.pending_bindings);
-    std::mem::swap(&mut player.layer_only, &mut scratch.layer_only);
+    std::mem::swap(&mut player.held_fields, &mut scratch.held_fields);
     if tick.installing {
         player.candidate = None;
     }
@@ -378,27 +375,36 @@ fn prepare(
         .motion
         .map_or_else(RootMotionDelta::default, Motion::delta);
     let fields = player.bindings.with_pending(&scratch.pending_bindings);
-    scratch.restoring.clear();
-    for &index in &player.layer_only {
+    scratch.unavailable_restores.clear();
+    for &index in &player.held_fields {
         let field = fields.field(index);
         if pose.covers(index, fields)
-            || (swapping && player.snapshot.contains(index))
             || root.is_some_and(|root| {
                 root.extracts_full_pose(field.target, &field.component, &field.path)
             })
         {
             continue;
         }
-        let rest = field.rest()?;
-        if read_rest_property(world, field.target, &field.component, &field.path, rest).is_ok() {
-            pose.fields
-                .insert(index, Sample::new(rest.clone(), rest.clone(), None));
-            scratch.restoring.push(index);
+        if let Ok(rest) = field.rest() {
+            if read_rest_property(world, field.target, &field.component, &field.path, rest).is_ok()
+            {
+                if !(swapping && player.snapshot.contains(index)
+                    || !swapping
+                        && player
+                            .dead_blend
+                            .as_ref()
+                            .is_some_and(|blend| blend.owns(index)))
+                {
+                    pose.fields.insert(index, Sample::release(rest.clone()));
+                }
+            } else {
+                scratch.unavailable_restores.push(index);
+            }
         }
     }
     let planar_owner = root
         .filter(|root| root.keeps_owner_plane())
-        .and_then(|_| world.get::<Transform3d>(entity));
+        .and_then(|_| world.get::<Transform>(entity));
     preserve_planar_pose(&mut pose, fields, entity, planar_owner);
     let prepared = (|| {
         let blend = if swapping {
@@ -452,12 +458,12 @@ fn preserve_planar_pose(
     pose: &mut Pose,
     fields: super::super::pose::BindingFields<'_>,
     entity: Entity,
-    owner: Option<&Transform3d>,
+    owner: Option<&Transform>,
 ) {
     if let Some(owner) = owner {
         for (&index, sample) in &mut pose.fields {
             let field = fields.field(index);
-            if field.target == entity && field.component.as_str() == Transform3d::COMPONENT_ID {
+            if field.target == entity && field.component.as_str() == Transform::COMPONENT_ID {
                 preserve_owner_plane(owner, &field.path, &mut sample.value);
             }
         }
@@ -471,45 +477,56 @@ fn stage_pose(
     pose: &Pose,
 ) -> Result<Vec<CommitProperty>, EvalError> {
     let fields = player.bindings.with_pending(&scratch.pending_bindings);
-    scratch.layer_only.clear();
+    scratch.held_fields.clear();
     scratch.deferred_restores.clear();
     scratch.field_order.clear();
     scratch.field_order.extend(pose.fields.keys().copied());
     scratch
         .field_order
         .sort_unstable_by(|&a, &b| fields.field(a).key().cmp(&fields.field(b).key()));
-    let samples = scratch.field_order.iter().map(|&index| {
-        let field = fields.field(index);
-        PropertySample {
-            target: index,
-            component: &field.component,
-            path: &field.path,
-            value: Cow::Borrowed(&pose.fields[&index].value),
-        }
-    });
-    scratch.layer_only.extend(
-        scratch
-            .field_order
-            .iter()
-            .copied()
-            .filter(|index| pose.fields[index].uses_rest),
-    );
-    let writes = stage_properties(
+    let field_order = &scratch.field_order;
+    let samples = |restoring: bool| {
+        field_order.iter().copied().filter_map(move |index| {
+            let sample = &pose.fields[&index];
+            let field = fields.field(index);
+            (sample.restore_native == restoring && (!restoring || field.native_rest.is_none()))
+                .then_some(PropertySample {
+                    target: index,
+                    component: &field.component,
+                    path: &field.path,
+                    value: Cow::Borrowed(&sample.value),
+                })
+        })
+    };
+    let mut restores = stage_properties(
         world,
-        samples,
+        samples(true),
         |_, index| Ok(Some(fields.field(index).target)),
         |index| {
-            if scratch.restoring.contains(&index) {
-                // An inactive layer can restore after hydration while the base keeps playing.
-                scratch.layer_only.push(index);
-                scratch.deferred_restores.push(index);
-                true
-            } else {
-                false
-            }
+            scratch.deferred_restores.push(index);
+            true
         },
     )?
     .ok_or(EvalError::Pending)?;
+    let writes = stage_properties(
+        world,
+        samples(false),
+        |_, index| Ok(Some(fields.field(index).target)),
+        |_| false,
+    )?
+    .ok_or(EvalError::Pending)?;
+    for &index in &scratch.field_order {
+        let field = fields.field(index);
+        if pose.fields[&index].restore_native
+            && let Some(rest) = field.native_rest
+        {
+            if let Some(write) = rest.stage(world, field.target) {
+                restores.push(write);
+            } else {
+                scratch.deferred_restores.push(index);
+            }
+        }
+    }
     scratch.samples.clear();
     scratch.samples.extend(
         scratch
@@ -517,10 +534,21 @@ fn stage_pose(
             .iter()
             .filter(|&&index| {
                 let field = fields.field(index);
-                !scratch.deferred_restores.contains(&index)
+                !pose.fields[&index].restore_native
+                    && !scratch.deferred_restores.contains(&index)
                     && !nara_scene::cooked::skipped_component(world, field.target, &field.component)
             })
             .map(|&index| (index, pose.fields[&index].value.clone())),
     );
-    Ok(writes)
+    scratch
+        .held_fields
+        .extend(scratch.samples.iter().map(|(index, _)| *index));
+    scratch
+        .held_fields
+        .extend(scratch.deferred_restores.iter().copied());
+    scratch
+        .held_fields
+        .extend(scratch.unavailable_restores.iter().copied());
+    restores.extend(writes);
+    Ok(restores)
 }

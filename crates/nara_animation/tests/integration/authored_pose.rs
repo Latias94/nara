@@ -18,7 +18,7 @@ use nara_scene::{
     authoring::{SceneComponentError, SceneDocument, SceneEntity},
     cook::cook_prefab,
     instantiate_prefab_asset_sync,
-    spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility},
+    spatial::{GlobalTransform, SpatialPlugin, Transform, Visibility},
 };
 
 fn id(index: u32) -> EntityUuid {
@@ -30,8 +30,7 @@ fn id(index: u32) -> EntityUuid {
 fn row(index: u32, parent: Option<u32>, name: &str, translation: Vec3) -> SceneEntity {
     let mut row = SceneEntity::new(id(index), name);
     row.parent = parent.map(id);
-    row.set(&Transform3d::from_translation(translation))
-        .unwrap();
+    row.set(&Transform::from_translation(translation)).unwrap();
     row
 }
 
@@ -87,10 +86,7 @@ fn named(world: &World, instance: &PrefabSpawnOutcome, name: &str) -> Entity {
 }
 
 fn position(world: &World, entity: Entity) -> Vec3 {
-    world
-        .get::<GlobalTransform3d>(entity)
-        .unwrap()
-        .translation()
+    world.get::<GlobalTransform>(entity).unwrap().translation()
 }
 
 #[test]
@@ -100,7 +96,7 @@ fn cooked_pose_references_resolve_inside_each_prefab_instance() {
         ComponentRegistryPlugin,
         AssetPlugin,
         ScenePlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         PosePostProcessPlugin,
     ))
     .unwrap();
@@ -112,8 +108,7 @@ fn cooked_pose_references_resolve_inside_each_prefab_instance() {
             app.world_mut().unwrap(),
             asset,
             &prefab,
-            PrefabInstantiateOptions::default()
-                .with_transform_3d(Transform3d::from_translation(offset)),
+            PrefabInstantiateOptions::default().with_transform(Transform::from_translation(offset)),
         )
         .unwrap()
     });
@@ -133,7 +128,7 @@ fn cooked_pose_references_resolve_inside_each_prefab_instance() {
         assert_eq!(solver.tip.resolve(world, instance.root), Some(tip));
         assert!(position(world, tip).abs_diff_eq(expected, 1e-4));
         assert!(position(world, socket).abs_diff_eq(expected, 1e-4));
-        let forward = world.get::<GlobalTransform3d>(look).unwrap().rotation() * Vec3::NEG_Z;
+        let forward = world.get::<GlobalTransform>(look).unwrap().rotation() * Vec3::NEG_Z;
         assert!(forward.abs_diff_eq((expected - offset).normalize(), 1e-4));
     }
     let first = &instances[0];

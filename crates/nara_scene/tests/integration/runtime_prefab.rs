@@ -9,7 +9,7 @@ use nara_asset::{
     RuntimeAssetMode, RuntimeAssetSource, load_asset_sync,
     source::{MemoryAssetSource, asset_id_path},
 };
-use nara_core::{AssetId, EntityUuid, Vec2, Vec3};
+use nara_core::{AssetId, EntityUuid, Vec3};
 use nara_ecs::{
     ChildOf, Children, Component, Entity, EntityRef, Messages, On, Query, Res, ResMut, Resource,
     Without, World, bevy_ecs::resource::IsResource,
@@ -28,7 +28,7 @@ use nara_scene::{
     cooked::{CookedPrefab, CookedRegistry, CookedSceneError},
     instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
     register_scene_dependency_validator,
-    spatial::{Transform2d, Transform3d, Visibility},
+    spatial::{OriginExempt, Transform, Visibility},
     switch_scene_asset_sync,
 };
 use uuid::Uuid;
@@ -161,15 +161,108 @@ fn registry() -> CookedRegistry {
     registry
 }
 
+#[test]
+fn prefab_preflights_an_exempt_root_against_the_attachment_domain() {
+    let mut root = row(ROOT, "Exempt root", None);
+    root.set(&OriginExempt).unwrap();
+    root.set(&Transform::from_xy(1.0, 2.0)).unwrap();
+    let output = cook_single(document(700, vec![root]), &catalog());
+    let prefab = PrefabAsset::from_cooked(output.bytes).unwrap();
+    let mut app = app(cooked_source([]));
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn(Transform::from_xy(4.0, 5.0)).id();
+    let relay = world.spawn(ChildOf(parent)).id();
+    let before = world.entity_count();
+    let instance = entity(701);
+    let options = PrefabInstantiateOptions::default()
+        .with_instance_uuid(instance)
+        .with_parent(relay);
+    assert!(matches!(
+        instantiate_prefab_asset_sync(world, asset(PREFAB), &prefab, options),
+        Err(SceneError::Cooked(CookedSceneError::OriginDomainConflict(root))) if root == instance
+    ));
+    assert_eq!(world.entity_count(), before);
+    assert!(world.get::<Children>(relay).is_none());
+
+    let domain = world
+        .spawn((OriginExempt, Transform::from_xy(4.0, 5.0)))
+        .id();
+    let options = PrefabInstantiateOptions::default()
+        .with_instance_uuid(instance)
+        .with_parent(domain);
+    let spawned = instantiate_prefab_asset_sync(world, asset(PREFAB), &prefab, options).unwrap();
+    assert_eq!(world.get::<ChildOf>(spawned.root).unwrap().parent(), domain);
+}
+
+#[test]
+fn prefab_hooks_cannot_create_an_invalid_external_origin_domain_before_ready() {
+    #[derive(Resource)]
+    struct Relay(Entity);
+
+    let mut root = row(ROOT, "Exempt root", None);
+    root.set(&OriginExempt).unwrap();
+    root.set(&Transform::IDENTITY).unwrap();
+    let prefab =
+        PrefabAsset::from_cooked(cook_single(document(700, vec![root]), &catalog()).bytes).unwrap();
+    let mut app = app(cooked_source([]));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<ReadyEvents>();
+    world.add_observer(|ready: On<PrefabReady>, mut events: ResMut<ReadyEvents>| {
+        events.0.push(*ready.event());
+    });
+    let relay = world.spawn_empty().id();
+    world.insert_resource(Relay(relay));
+    world
+        .register_component_hooks::<PrefabOrigin>()
+        .on_add(|mut world, _| {
+            let relay = world.resource::<Relay>().0;
+            world.commands().entity(relay).insert(Transform::IDENTITY);
+        });
+    let count = world.entity_count();
+    let revision = world.resource::<SceneManager>().revision();
+    let instance = entity(701);
+    assert!(
+        matches!(instantiate_prefab_asset_sync(world, asset(PREFAB), &prefab,
+        PrefabInstantiateOptions::default().with_parent(relay).with_instance_uuid(instance)),
+        Err(SceneError::Cooked(CookedSceneError::OriginDomainConflict(root))) if root == instance)
+    );
+    assert!(world.get::<Transform>(relay).is_some());
+    assert_eq!(world.entity_count(), count);
+    assert!(world.get::<Children>(relay).is_none());
+    assert!(world.resource::<ReadyEvents>().0.is_empty());
+    assert_eq!(world.resource::<SceneManager>().revision(), revision);
+    assert_eq!(
+        world.resource::<SceneManager>().ready_instances().count(),
+        0
+    );
+}
+
+#[test]
+fn additive_scene_missing_parent_keeps_its_typed_error_before_origin_preflight() {
+    let mut app = app(cooked_source([]));
+    let scene = SceneAsset::from_cooked(
+        cook_flattened_scene(&document(700, vec![row(10, "Root", None)]), &catalog())
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn_empty().id();
+    world.despawn(parent);
+    assert!(
+        matches!(instantiate_scene_asset_sync(world, asset(700), &scene, SceneInstantiateOptions { parent: Some(parent), ..Default::default() }),
+        Err(SceneError::MissingParent { parent: missing, .. }) if missing == parent)
+    );
+}
+
 fn nested_prefabs() -> BTreeMap<AssetId, SceneDocument> {
     let mut outer = mount(ROOT, None, DELEGATE);
-    outer
-        .set(&Transform3d::from_translation(Vec3::new(1.0, 2.0, 3.0)))
-        .unwrap();
+    outer.prefab.as_mut().unwrap().overrides.insert(
+        "nara.Transform::translation.z".into(),
+        RawRon::from_ron("3.0").unwrap(),
+    );
     let mut delegated_root = row(10, "Delegated root", None);
-    delegated_root
-        .set(&Transform2d::from_translation(Vec2::new(2.0, 3.0)))
-        .unwrap();
+    delegated_root.set(&Transform::from_xy(2.0, 3.0)).unwrap();
     let mut nested_mount = mount(MOUNT, Some(10), INNER);
     nested_mount
         .set(&Links::new(entity(TARGET), entity(ATTACHMENT)))
@@ -182,7 +275,7 @@ fn nested_prefabs() -> BTreeMap<AssetId, SceneDocument> {
         .removed_components
         .insert(ComponentTypeId::new(Visibility::COMPONENT_ID));
     placement.overrides.insert(
-        format!("child:{}/nara.Transform2d::translation.y", entity(TARGET)),
+        format!("child:{}/nara.Transform::translation.y", entity(TARGET)),
         RawRon::from_ron("5.0").unwrap(),
     );
     placement.overrides.insert(
@@ -197,9 +290,7 @@ fn nested_prefabs() -> BTreeMap<AssetId, SceneDocument> {
     let mut inner_root = row(30, "Inner root", None);
     inner_root.set(&Visibility::default()).unwrap();
     let mut target = row(TARGET, "Target", Some(30));
-    target
-        .set(&Transform2d::from_translation(Vec2::new(3.0, 4.0)))
-        .unwrap();
+    target.set(&Transform::from_xy(3.0, 4.0)).unwrap();
     target.set(&Links::new(entity(PLAYER), entity(30))).unwrap();
     let mut player = row(PLAYER, "Player", Some(TARGET));
     player.set(&AnimationSource { clip: asset(CLIP) }).unwrap();
@@ -346,7 +437,7 @@ fn chained_variants_cook_and_instantiate_like_the_concrete_document() {
         PrefabVariant, expand_prefabs, resolve_prefab_variant_chain,
     };
     let mut root = row(ROOT, "Base", None);
-    root.set(&Transform2d::default()).unwrap();
+    root.set(&Transform::default()).unwrap();
     let base = document(
         INNER,
         vec![
@@ -358,26 +449,26 @@ fn chained_variants_cook_and_instantiate_like_the_concrete_document() {
     let mut first = document(DELEGATE, vec![]);
     let a = first.variant.insert(PrefabVariant::new(asset(INNER)));
     a.overrides.insert(
-        "nara.Transform2d::translation.x".into(),
+        "nara.Transform::translation.x".into(),
         RawRon::from_ron("3.0").unwrap(),
     );
     a.overrides.insert(
-        "nara.Transform2d::translation.y".into(),
+        "nara.Transform::translation.y".into(),
         RawRon::from_ron("4.0").unwrap(),
     );
     let mut added = row(4, "Added", Some(ROOT));
-    added.set(&Transform2d::default()).unwrap();
+    added.set(&Transform::default()).unwrap();
     a.added_children.push(added);
     let mut leaf = document(PREFAB, vec![]);
     let b = leaf.variant.insert(PrefabVariant::new(asset(DELEGATE)));
     b.removed_children.insert(entity(1));
     b.added_children.push(row(3, "New", Some(4)));
     b.overrides.insert(
-        "nara.Transform2d::translation.x".into(),
+        "nara.Transform::translation.x".into(),
         RawRon::from_ron("9.0").unwrap(),
     );
     b.overrides.insert(
-        format!("child:{}/nara.Transform2d::translation.y", entity(4)),
+        format!("child:{}/nara.Transform::translation.y", entity(4)),
         RawRon::from_ron("7.0").unwrap(),
     );
     let docs = BTreeMap::from([
@@ -438,11 +529,11 @@ fn chained_variants_cook_and_instantiate_like_the_concrete_document() {
         let spawn = instantiate_prefab_sync(world, asset(PREFAB), Default::default()).unwrap();
         assert_eq!(spawn.entities.len(), 3);
         assert_eq!(
-            world.get::<Transform2d>(spawn.root).unwrap().translation,
-            Vec2::new(9.0, 4.0)
+            world.get::<Transform>(spawn.root).unwrap().translation,
+            Vec3::new(9.0, 4.0, 0.0)
         );
         let added = spawn.entities[&child(spawn.root_uuid, 4)];
-        assert_eq!(world.get::<Transform2d>(added).unwrap().translation.y, 7.0);
+        assert_eq!(world.get::<Transform>(added).unwrap().translation.y, 7.0);
         let new = spawn.entities[&child(spawn.root_uuid, 3)];
         assert_eq!(world.get::<ChildOf>(new).unwrap().parent(), added);
     }
@@ -663,12 +754,8 @@ fn commands_trigger_prefab_ready_only_after_the_whole_instance_is_live() {
         assert!(root.get::<PrefabMember>().is_none());
         assert_eq!(root.get::<ChildOf>().unwrap().parent(), parent);
         assert_eq!(
-            root.get::<Transform2d>().unwrap().translation,
-            Vec2::new(12.0, 23.0)
-        );
-        assert_eq!(
-            root.get::<Transform3d>().unwrap().translation,
-            Vec3::new(5.0, 7.0, 9.0)
+            root.get::<Transform>().unwrap().translation,
+            Vec3::new(12.0, 23.0, 9.0)
         );
         let mapping = manager.entities(event.instance).unwrap();
         assert_eq!(mapping[&root_uuid], event.entity);
@@ -724,8 +811,7 @@ fn commands_trigger_prefab_ready_only_after_the_whole_instance_is_live() {
     let options = PrefabInstantiateOptions::default()
         .with_instance_uuid(root_uuid)
         .with_parent(parent)
-        .with_transform_2d(Transform2d::from_translation(Vec2::new(10.0, 20.0)))
-        .with_transform_3d(Transform3d::from_translation(Vec3::new(4.0, 5.0, 6.0)));
+        .with_transform(Transform::from_xyz(10.0, 20.0, 6.0));
     world.commands().instantiate_prefab(asset(PREFAB), options);
     assert!(world.resource::<ReadyEvents>().0.is_empty());
     world.flush();
@@ -833,8 +919,8 @@ fn hooks_that_change_the_prepared_prefab_roll_back_before_ready() {
         Origin,
         Member,
         Parent,
-        Transform2d,
-        Transform3d,
+        RemoveTransform,
+        ReplaceTransform,
         Component,
     }
 
@@ -842,8 +928,8 @@ fn hooks_that_change_the_prepared_prefab_roll_back_before_ready() {
         Strip::Origin,
         Strip::Member,
         Strip::Parent,
-        Strip::Transform2d,
-        Strip::Transform3d,
+        Strip::RemoveTransform,
+        Strip::ReplaceTransform,
         Strip::Component,
     ] {
         let mut app = app(nested_source(cook_nested(&nested_prefabs())));
@@ -871,11 +957,11 @@ fn hooks_that_change_the_prepared_prefab_roll_back_before_ready() {
                         Strip::Parent => {
                             world.entity_mut(root).remove::<ChildOf>();
                         }
-                        Strip::Transform2d => {
-                            world.entity_mut(root).remove::<Transform2d>();
+                        Strip::RemoveTransform => {
+                            world.entity_mut(root).remove::<Transform>();
                         }
-                        Strip::Transform3d => {
-                            world.entity_mut(root).insert(Transform3d::IDENTITY);
+                        Strip::ReplaceTransform => {
+                            world.entity_mut(root).insert(Transform::IDENTITY);
                         }
                         Strip::Component => {
                             let member = world.get::<Children>(root).unwrap()[0];
@@ -894,8 +980,7 @@ fn hooks_that_change_the_prepared_prefab_roll_back_before_ready() {
             .get_cursor_current();
         let options = PrefabInstantiateOptions::default()
             .with_parent(parent)
-            .with_transform_2d(Transform2d::from_xy(3.0, 4.0))
-            .with_transform_3d(Transform3d::from_xyz(5.0, 6.0, 7.0))
+            .with_transform(Transform::from_xyz(5.0, 6.0, 7.0))
             .with_instance_uuid(entity(200));
         assert!(matches!(
             instantiate_prefab_sync(world, asset(PREFAB), options),
@@ -1780,26 +1865,22 @@ fn builder_publishes_final_root_overrides_before_ready() {
     world.init_resource::<Seen>();
     world.add_observer(
         move |event: On<PrefabReady>,
-              roots: Query<(&Name, &ChildOf, &Transform2d, &Transform3d, &Score)>,
+              roots: Query<(&Name, &ChildOf, &Transform, &Score)>,
               mut seen: ResMut<Seen>| {
-            let (name, child, t2, t3, score) = roots.get(event.entity).unwrap();
+            let (name, child, transform, score) = roots.get(event.entity).unwrap();
             assert_eq!(child.parent(), parent);
             assert_eq!(name.as_str(), "Overridden");
             assert_eq!(score.0, 42);
-            assert_eq!(t2.translation, Vec2::new(5., 6.));
-            assert_eq!(t2.rotation, 0.3);
-            assert_eq!(t3.translation, Vec3::Y);
-            assert_eq!(t3.rotation, Quat::from_rotation_x(0.2));
-            assert_eq!(t3.scale, Vec3::splat(3.));
+            assert_eq!(transform.translation, Vec3::Y);
+            assert_eq!(transform.rotation, Quat::from_rotation_x(0.2));
+            assert_eq!(transform.scale, Vec3::splat(3.));
             seen.0 = true;
         },
     );
     let outcome = PrefabSpawnBuilder::new(asset(PREFAB))
         .with_parent(parent)
         .with_name("Overridden")
-        .with_transform_2d(Transform2d::from_xy(5., 6.))
-        .with_rotation_2d(0.3)
-        .with_transform_3d(Transform3d::IDENTITY)
+        .with_transform(Transform::from_xy(5., 6.))
         .with_translation(Vec3::Y)
         .with_rotation(Quat::from_rotation_x(0.2))
         .with_scale(Vec3::splat(3.))
@@ -1856,7 +1937,7 @@ fn builder_rejects_invalid_overrides_and_missing_parent_before_publication() {
 fn builder_replaces_authored_components_in_a_supplied_snapshot() {
     let mut root = row(1, "Original", None);
     root.set(&Target(entity(2))).unwrap();
-    root.set(&Transform2d::from_xy(1., 2.)).unwrap();
+    root.set(&Transform::from_xy(1., 2.)).unwrap();
     let cooked = cook_single(
         document(3, vec![root, row(2, "Child", Some(1))]),
         &catalog(),
@@ -1866,12 +1947,11 @@ fn builder_replaces_authored_components_in_a_supplied_snapshot() {
     let world = app.world_mut().unwrap();
     let spawned = nara_scene::PrefabSpawnBuilder::from_asset(asset(PREFAB), &prefab)
         .with_component(Target(entity(55)))
-        .with_scale_2d(Vec2::new(2., 3.))
+        .with_scale(Vec3::new(2., 3., 1.))
         .spawn(world)
         .unwrap();
     assert_eq!(world.get::<Target>(spawned.root), Some(&Target(entity(55))));
-    let pose = world.get::<Transform2d>(spawned.root).unwrap();
-    assert_eq!(pose.translation, Vec2::new(1., 2.));
-    assert_eq!(pose.scale, Vec2::new(2., 3.));
-    assert!(!world.entity(spawned.root).contains::<Transform3d>());
+    let pose = world.get::<Transform>(spawned.root).unwrap();
+    assert_eq!(pose.translation, Vec3::new(1., 2., 0.));
+    assert_eq!(pose.scale, Vec3::new(2., 3., 1.));
 }

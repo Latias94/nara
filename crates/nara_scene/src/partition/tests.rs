@@ -13,7 +13,7 @@ use nara_reflect::ComponentRegistryPlugin;
 
 use super::*;
 use crate::cooked::wire;
-use crate::spatial::{Spatial3dPlugin, Transform3d};
+use crate::spatial::{SpatialPlugin, Transform};
 use crate::{
     SceneAsset, ScenePlugin, WorldPartitionBounds3d, WorldPartitionCell, WorldPartitionCellSource,
 };
@@ -24,7 +24,7 @@ fn app() -> App {
         ComponentRegistryPlugin,
         AssetPlugin,
         ScenePlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
         WorldPartitionPlugin,
     ))
     .unwrap();
@@ -174,7 +174,7 @@ fn moving_state_rebuilds_the_index_when_grid_ticks_match() {
     second.insert_resource(grid).unwrap();
     second.world_mut().unwrap().spawn((
         StreamingSource3d::default(),
-        Transform3d::from_xyz(1.0, 0.0, 0.0),
+        Transform::from_xyz(1.0, 0.0, 0.0),
     ));
 
     first.update_with_delta(Duration::ZERO).unwrap();
@@ -319,7 +319,7 @@ fn moving_sources_test_only_nearby_cells_of_a_shared_resident_scene() {
             world
                 .spawn((
                     StreamingSource3d::default(),
-                    Transform3d::from_xyz(x, 0.5, 0.5),
+                    Transform::from_xyz(x, 0.5, 0.5),
                 ))
                 .id()
         });
@@ -345,7 +345,7 @@ fn moving_sources_test_only_nearby_cells_of_a_shared_resident_scene() {
         for (position, expected_resident) in [(1.75, true), (2.25, false)] {
             let world = app.world_mut().unwrap();
             for (source, x) in sources.into_iter().zip([position, position + 100.0]) {
-                world.get_mut::<Transform3d>(source).unwrap().translation.x = x;
+                world.get_mut::<Transform>(source).unwrap().translation.x = x;
             }
             app.update_with_delta(Duration::ZERO).unwrap();
             let state = app.world().resource::<WorldPartitionState>();
@@ -522,10 +522,7 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
         .len();
     let [a, b] = [1., 500.].map(|x| {
         world
-            .spawn((
-                StreamingSource3d::default(),
-                Transform3d::from_xyz(x, 1., 1.),
-            ))
+            .spawn((StreamingSource3d::default(), Transform::from_xyz(x, 1., 1.)))
             .id()
     });
     let advance = |app: &mut App, n| {
@@ -536,7 +533,7 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
     let teleport = |app: &mut App, e, x| {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(e)
+            .get_mut::<Transform>(e)
             .unwrap()
             .translation
             .x = x
@@ -688,13 +685,13 @@ fn shared_texture_survives_twenty_boundary_crossings_and_a_teleport() {
     let source = world
         .spawn((
             StreamingSource3d::default(),
-            Transform3d::from_xyz(5., 5., 5.),
+            Transform::from_xyz(5., 5., 5.),
         ))
         .id();
     let mut sample = |x: f32, expected: &[AssetId]| {
         app.world_mut()
             .unwrap()
-            .get_mut::<Transform3d>(source)
+            .get_mut::<Transform>(source)
             .unwrap()
             .translation
             .x = x;
@@ -758,7 +755,7 @@ fn disk_cpu_and_page_pressure_throttle_speculation_without_rebuilding_demand() {
     let world = app.world_mut().unwrap();
     world.spawn((
         StreamingSource3d::default(),
-        Transform3d::from_xyz(9., 1., 1.),
+        Transform::from_xyz(9., 1., 1.),
     ));
     world.insert_resource(WorldPartitionGrid {
         cell_size: 10.,

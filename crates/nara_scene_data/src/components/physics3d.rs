@@ -6,12 +6,12 @@ use nara_ecs::Component;
 use nara_physics::RigidBodyMode;
 use nara_reflect::{ComponentCodecError, PackedF32, PackedU32, Schema};
 
-use crate::spatial::Transform3d;
+use crate::spatial::Transform;
 
 /// The motion authority of a 3D body. Use the same component in scenes and ECS.
 #[derive(Component, Schema, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[component(summary_tick)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     id = "nara.RigidBody3d",
     version = 1,
@@ -50,7 +50,7 @@ pub struct Sensor3d;
 
 /// A physics shape at the entity origin or a rest-pose shape generated from an imported mesh.
 #[derive(Component, Schema, Debug, Clone, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.Collider3dSource",
@@ -193,7 +193,7 @@ pub enum MeshColliderMode {
 /// A request for physics to derive static collision from a shared mesh and its world scale.
 #[derive(Component, Clone, Debug)]
 #[component(summary_tick)]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct MeshCollider3d {
     pub mesh: Arc<MeshAsset>,
     pub mode: MeshColliderMode,

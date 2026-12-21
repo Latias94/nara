@@ -1,5 +1,112 @@
 use nara_animation::timeline::*;
 
+#[cfg(feature = "authoring")]
+#[test]
+fn spatial_timeline_migration_preserves_target_and_hermite_interpolation() {
+    use nara_animation::{KeyframeValue as Value, PropertyTangents};
+    use nara_core::Vec2;
+
+    let target = TimelineTarget::Named("sprite".into());
+    let keyframes = vec![TimelineKeyframe {
+        time_secs: 0.5,
+        value: Value::Vec2(Vec2::new(1.0, 2.0)),
+        interpolation: TimelineInterpolation::Hermite(Box::new(PropertyTangents {
+            incoming: Value::Vec2(Vec2::new(3.0, 4.0)),
+            outgoing: Value::Vec2(Vec2::new(5.0, 6.0)),
+        })),
+    }];
+    let source = TimelineSource {
+        version: 1,
+        duration: 1.0,
+        tracks: vec![TimelineTrack::Property {
+            target: target.clone(),
+            component_type: "nara.Transform2d".into(),
+            field_path: "translation".into(),
+            keyframes,
+        }],
+    };
+    let migrated = source.migrate_spatial_tracks().unwrap();
+    let expected = [
+        ("translation.x", 1.0, 3.0, 5.0),
+        ("translation.y", 2.0, 4.0, 6.0),
+    ]
+    .map(
+        |(path, value, incoming, outgoing)| TimelineTrack::Property {
+            target: target.clone(),
+            component_type: "nara.Transform".into(),
+            field_path: path.into(),
+            keyframes: vec![TimelineKeyframe {
+                time_secs: 0.5,
+                value: Value::F32(value),
+                interpolation: TimelineInterpolation::Hermite(Box::new(PropertyTangents {
+                    incoming: Value::F32(incoming),
+                    outgoing: Value::F32(outgoing),
+                })),
+            }],
+        },
+    );
+    assert_eq!(migrated.tracks, expected);
+    assert_eq!(migrated.migrate_spatial_tracks().unwrap().tracks, expected);
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn spatial_timeline_migration_compiles_overlapping_scale_tracks() {
+    use nara_animation::{KeyframeValue as Value, PropertyTangents};
+    use nara_core::Vec2;
+
+    let target = TimelineTarget::Named("sprite".into());
+    let input = |path: &str, key| TimelineTrack::Property {
+        target: target.clone(),
+        component_type: "nara.Transform2d".into(),
+        field_path: path.into(),
+        keyframes: vec![key],
+    };
+    let explicit = TimelineKeyframe {
+        time_secs: 0.25,
+        value: Value::F32(9.0),
+        interpolation: TimelineInterpolation::Step,
+    };
+    let whole = TimelineKeyframe {
+        time_secs: 0.5,
+        value: Value::Vec2(Vec2::new(1.0, 2.0)),
+        interpolation: TimelineInterpolation::Hermite(Box::new(PropertyTangents {
+            incoming: Value::Vec2(Vec2::new(3.0, 4.0)),
+            outgoing: Value::Vec2(Vec2::new(5.0, 6.0)),
+        })),
+    };
+    let source = TimelineSource {
+        version: 1,
+        duration: 1.0,
+        tracks: vec![input("scale.y", explicit.clone()), input("scale", whole)],
+    };
+    assert!(source.clone().compile().is_ok());
+    let migrated = source.migrate_spatial_tracks().unwrap();
+    let track = |path: &str, key| TimelineTrack::Property {
+        target: target.clone(),
+        component_type: "nara.Transform".into(),
+        field_path: path.into(),
+        keyframes: vec![key],
+    };
+    assert_eq!(
+        migrated.tracks,
+        [
+            track("scale.y", explicit),
+            track(
+                "scale.x",
+                TimelineKeyframe {
+                    time_secs: 0.5,
+                    value: Value::F32(1.0),
+                    interpolation: TimelineInterpolation::Hermite(Box::new(PropertyTangents {
+                        incoming: Value::F32(3.0),
+                        outgoing: Value::F32(5.0),
+                    })),
+                }
+            )
+        ]
+    );
+}
+
 #[cfg(any(feature = "cook", feature = "runtime"))]
 const CLIP: &str = "4c561f2c-c183-4fb3-9bb3-adc00d426e8a";
 
@@ -7,7 +114,7 @@ const CLIP: &str = "4c561f2c-c183-4fb3-9bb3-adc00d426e8a";
 #[test]
 fn ron_rejects_unknown_fields_and_checks_the_version_and_order() {
     let valid = r#"(version: 1, duration: 1.0, tracks: [
-        Property(target: SelfEntity, component_type: "nara.Transform2d", field_path: "z",
+        Property(target: SelfEntity, component_type: "nara.RenderOrder2d", field_path: "sub_order",
                  keyframes: [(time_secs: 0.0, value: F32(1.0))]),
         Signal(name: "track", markers: [(time_secs: 0.0, name: "start")]),
     ])"#;
@@ -78,8 +185,8 @@ fn cooked_v1_round_trips_tracks_and_rejects_malformed_records() {
             target: TimelineTarget::EntityUuid(
                 "87ff874b-ee5c-4757-929b-fd069e1c62bf".parse().unwrap(),
             ),
-            component_type: "nara.Transform2d".into(),
-            field_path: "z".into(),
+            component_type: "nara.RenderOrder2d".into(),
+            field_path: "sub_order".into(),
             keyframes: vec![
                 TimelineKeyframe {
                     time_secs: 0.0,
@@ -226,7 +333,7 @@ mod playback {
     use nara_reflect::{ComponentRegistryPlugin, Schema};
     use nara_scene::{
         RegisterSceneComponent, ScenePlugin, SpatialPlugin,
-        spatial::{GlobalTransform2d, Transform2d},
+        spatial::{GlobalRenderOrder2d, RenderOrder2d},
     };
 
     use super::*;
@@ -550,8 +657,8 @@ mod playback {
     fn depth(target: TimelineTarget, value: f32) -> TimelineTrack {
         property(
             target,
-            "nara.Transform2d",
-            "z",
+            "nara.RenderOrder2d",
+            "sub_order",
             vec![key(0.0, value, TimelineInterpolation::Step)],
         )
     }
@@ -580,7 +687,7 @@ mod playback {
         let entity = app
             .world_mut()
             .unwrap()
-            .spawn((player, Transform2d::IDENTITY))
+            .spawn((player, RenderOrder2d::default()))
             .id();
         app.step_fixed(Duration::from_secs(2048)).unwrap();
         assert!(matches!(
@@ -588,11 +695,17 @@ mod playback {
             Some(TimelinePlaybackError::MessageByteLimit)
         ));
         assert_eq!(read(&app, entity).position_secs(), 0.0);
-        assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 0.0);
+        assert_eq!(
+            app.world().get::<RenderOrder2d>(entity).unwrap().sub_order,
+            0.0
+        );
         assert!(messages::<TimelineSignalEvent>(&mut app).is_empty());
         app.step_fixed(Duration::from_millis(500)).unwrap();
         assert!(read(&app, entity).error().is_none());
-        assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 7.0);
+        assert_eq!(
+            app.world().get::<RenderOrder2d>(entity).unwrap().sub_order,
+            7.0
+        );
         assert_eq!(
             messages::<TimelineSignalEvent>(&mut app)[0]
                 .marker
@@ -625,8 +738,8 @@ mod playback {
                 vec![
                     property(
                         TimelineTarget::SelfEntity,
-                        "nara.Transform2d",
-                        "z",
+                        "nara.RenderOrder2d",
+                        "sub_order",
                         vec![
                             key(0.0, 0.0, TimelineInterpolation::Linear),
                             key(1.0, 8.0, TimelineInterpolation::Linear),
@@ -647,19 +760,19 @@ mod playback {
             let entity = app
                 .world_mut()
                 .unwrap()
-                .spawn((player, Transform2d::IDENTITY))
+                .spawn((player, RenderOrder2d::default()))
                 .id();
             app.add_systems(
                 CoreStage::FixedUpdate,
                 (move |time: Res<FixedTime>,
-                       poses: Query<(&TimelinePlayer, &Transform2d)>,
+                       poses: Query<(&TimelinePlayer, &RenderOrder2d)>,
                        mut events: MessageReader<FixedMessage<TimelineSignalEvent>>,
                        mut samples: ResMut<Samples>| {
                     let (player, pose) = poses.get(entity).unwrap();
                     samples.0.push(Sample {
                         tick: time.tick(),
                         position: player.position_secs(),
-                        depth: pose.z,
+                        depth: pose.sub_order,
                         error: player.error().map(ToString::to_string),
                         events: events
                             .read()
@@ -792,7 +905,9 @@ mod playback {
                 ],
             );
             let world = app.world_mut().unwrap();
-            let actor = world.spawn((Registered(5.0), Transform2d::IDENTITY)).id();
+            let actor = world
+                .spawn((Registered(5.0), RenderOrder2d::default()))
+                .id();
             let owner = world.spawn((fixed(handle), actor_binding(actor))).id();
             world.insert_resource(InvalidateDuringCommit(InvalidatePlayer { owner, action }));
             app.step_fixed(Duration::from_millis(500)).unwrap();
@@ -805,7 +920,10 @@ mod playback {
                 Invalidation::Seek => assert_eq!(read(&app, owner).position_secs(), 0.0),
             }
             assert_eq!(app.world().get::<Registered>(actor).unwrap().0, 5.0);
-            assert_eq!(app.world().get::<Transform2d>(actor).unwrap().z, 0.0);
+            assert_eq!(
+                app.world().get::<RenderOrder2d>(actor).unwrap().sub_order,
+                0.0
+            );
             assert!(app.world().get::<Disabled>(actor).is_none());
             assert!(messages::<TimelineSignalEvent>(&mut app).is_empty());
             assert!(messages::<TimelineActivationEvent>(&mut app).is_empty());
@@ -827,7 +945,11 @@ mod playback {
             let world = app.world_mut().unwrap();
             let actor = world.spawn_empty().id();
             let owner = world
-                .spawn((fixed(handle), actor_binding(actor), Transform2d::IDENTITY))
+                .spawn((
+                    fixed(handle),
+                    actor_binding(actor),
+                    RenderOrder2d::default(),
+                ))
                 .id();
             let step = Duration::from_millis(250);
             app.step_fixed(step).unwrap();
@@ -972,7 +1094,7 @@ mod playback {
     fn hermite_zero_norm_matches_the_property_track_limiting_rotation() {
         use nara_animation::{Easing, PropertyKeyframe, PropertyTrack};
         use nara_core::{Quat, Vec4};
-        use nara_scene::spatial::Transform3d;
+        use nara_scene::spatial::Transform;
 
         let mut app = app();
         let value = KeyframeValue::Quat(Quat::IDENTITY);
@@ -988,7 +1110,7 @@ mod playback {
         });
         let track = PropertyTrack::new(
             None,
-            nara_reflect::ComponentTypeId::new(Transform3d::COMPONENT_ID),
+            nara_reflect::ComponentTypeId::new(Transform::COMPONENT_ID),
             "rotation".parse().unwrap(),
             keys.iter()
                 .map(|key| {
@@ -1007,7 +1129,7 @@ mod playback {
             1.0,
             vec![property(
                 TimelineTarget::SelfEntity,
-                Transform3d::COMPONENT_ID,
+                Transform::COMPONENT_ID,
                 "rotation",
                 keys.into(),
             )],
@@ -1015,7 +1137,7 @@ mod playback {
         let entity = app
             .world_mut()
             .unwrap()
-            .spawn((fixed(handle), Transform3d::default()))
+            .spawn((fixed(handle), Transform::default()))
             .id();
         let midpoint = Duration::from_millis(500);
         app.step_fixed(midpoint).unwrap();
@@ -1024,7 +1146,7 @@ mod playback {
         };
         assert_eq!(expected.x.abs(), 1.0);
         assert_eq!(
-            app.world().get::<Transform3d>(entity).unwrap().rotation,
+            app.world().get::<Transform>(entity).unwrap().rotation,
             expected
         );
     }
@@ -1074,8 +1196,8 @@ mod playback {
                 signals(&[(0.0, "start"), (0.5, "sampled")]),
                 property(
                     TimelineTarget::SelfEntity,
-                    "nara.Transform2d",
-                    "z",
+                    "nara.RenderOrder2d",
+                    "sub_order",
                     vec![
                         key(0.0, 0.0, tangent(100.0, 4.0)),
                         key(1.0, 1.0, tangent(2.0, 0.0)),
@@ -1100,7 +1222,7 @@ mod playback {
         let entity = world
             .spawn((
                 fixed(handle),
-                Transform2d::IDENTITY,
+                RenderOrder2d::default(),
                 Registered(5.0),
                 TimelineBindings {
                     named: [("actor".into(), target)].into(),
@@ -1117,7 +1239,10 @@ mod playback {
         assert_eq!(read(&app, entity).position_secs(), 0.0);
         assert!(signal_names(&mut app).is_empty());
         assert_eq!(app.world().get::<Registered>(entity).unwrap().0, 5.0);
-        assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 0.0);
+        assert_eq!(
+            app.world().get::<RenderOrder2d>(entity).unwrap().sub_order,
+            0.0
+        );
         assert_eq!(app.world().get::<Reflected>(target).unwrap().value, 3.0);
         app.world_mut().unwrap().resource_mut::<RejectWrite>().0 = false;
         app.step_fixed(step).unwrap();
@@ -1126,7 +1251,10 @@ mod playback {
         assert_eq!(app.world().get::<Registered>(entity).unwrap().0, 11.0);
         assert_eq!(app.world().get::<Reflected>(target).unwrap().value, 13.0);
         assert_eq!(
-            app.world().get::<GlobalTransform2d>(entity).unwrap().z(),
+            app.world()
+                .get::<GlobalRenderOrder2d>(entity)
+                .unwrap()
+                .sub_order,
             0.75
         );
         assert!(messages::<PropertyAnimationEvent>(&mut app).is_empty());

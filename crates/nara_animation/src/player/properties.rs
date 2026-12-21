@@ -1,17 +1,17 @@
 use std::{borrow::Cow, collections::HashMap, fmt, time::Duration};
 
-use nara_core::{EntityUuid, Vec2};
+use nara_core::EntityUuid;
 use nara_ecs::{DetectChangesMut, Entity, Resource, World};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 use nara_scene::{
     components::{Camera2dSource, TilemapSource},
     cooked::{PreparedScene, PreparedSceneRow, skipped_component},
-    spatial::{MorphWeights3d, Transform2d, Transform3d, Visibility},
+    spatial::{MorphWeights3d, RenderOrder2d, Transform, Visibility},
 };
 
 use super::{
     KeyframeValue, PropertyAnimationClip, PropertyAnimationError,
-    property3d::{TransformField3d, morph_weight_index, prepare_morph_weight},
+    property3d::{OrderField, TransformField3d, morph_weight_index, prepare_morph_weight},
     scene_target,
     schema::validate_schema_property,
     staging::{
@@ -94,19 +94,29 @@ impl Default for PropertyAppliers {
     fn default() -> Self {
         let mut writers = Self(HashMap::new());
         writers.0.insert(
-            Transform2d::COMPONENT_ID,
+            Transform::COMPONENT_ID,
             PropertyApplier {
-                prepare: transform_property,
+                prepare: |_, _, _, _| Ok(PreparedPropertyWrite::Unhandled),
                 validate: |row, path, value| {
-                    validate_typed_property::<Transform2d>(
-                        transform_field(path, value)?.is_some(),
+                    validate_typed_property::<Transform>(
+                        TransformField3d::parse(path).is_some(),
                         || {
                             // Both source types require a transform when inserted by Bevy.
-                            row.get::<Transform2d>().is_some()
+                            row.get::<Transform>().is_some()
                                 || row.get::<Camera2dSource>().is_some()
                                 || row.get::<TilemapSource>().is_some()
                         },
-                    )
+                    )?;
+                    if let Some(field) = TransformField3d::parse(path) {
+                        field.prepare(
+                            row.get::<Transform>().unwrap_or(&Transform::IDENTITY),
+                            path,
+                            value,
+                        )?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
                 },
                 read_rest: None,
                 native_transform: true,
@@ -229,11 +239,17 @@ fn validate_property3d(
     value: &KeyframeValue,
 ) -> Result<bool, PropertyAnimationError> {
     match component.as_str() {
-        Transform3d::COMPONENT_ID if let Some(field) = TransformField3d::parse(path) => {
+        RenderOrder2d::COMPONENT_ID if let Some(field) = OrderField::parse(path) => {
+            validate_typed_property::<RenderOrder2d>(true, || {
+                row.get::<RenderOrder2d>().is_some()
+            })?;
+            field.prepare(path, value)?;
+        }
+        Transform::COMPONENT_ID if let Some(field) = TransformField3d::parse(path) => {
             let transform =
-                row.get::<Transform3d>()
+                row.get::<Transform>()
                     .ok_or(PropertyAnimationError::MissingComponent(
-                        Transform3d::COMPONENT_ID,
+                        Transform::COMPONENT_ID,
                     ))?;
             field.prepare(transform, path, value)?;
         }
@@ -269,7 +285,7 @@ pub(crate) fn apply_sample<'a>(
     let first = samples.next();
     let second = samples.next();
     if let (Some(sample), None) = (&first, &second)
-        && sample.component.as_str() == Transform2d::COMPONENT_ID
+        && sample.component.as_str() == Transform::COMPONENT_ID
         && world
             .get_resource::<PropertyAppliers>()
             .and_then(|writers| writers.get(sample.component))
@@ -279,18 +295,22 @@ pub(crate) fn apply_sample<'a>(
             return Ok(false);
         };
         if !skipped_component(world, entity, sample.component)
-            && let Some(field) = transform_field(sample.path, &sample.value)?
+            && let Some(field) = TransformField3d::parse(sample.path)
         {
-            let before = *world.get::<Transform2d>(entity).ok_or(
-                PropertyAnimationError::MissingComponent(Transform2d::COMPONENT_ID),
-            )?;
+            let before =
+                *world
+                    .get::<Transform>(entity)
+                    .ok_or(PropertyAnimationError::MissingComponent(
+                        Transform::COMPONENT_ID,
+                    ))?;
+            let write = field.prepare(&before, sample.path, &sample.value)?;
             world.flush();
             if !is_current(world) {
                 return Ok(false);
             }
             let applied = world
-                .get_mut::<Transform2d>(entity)
-                .map(|t| field.write(t))
+                .get_mut::<Transform>(entity)
+                .map(|t| write.commit(t))
                 .is_some();
             world.flush();
             if is_current(world) && applied {
@@ -393,111 +413,18 @@ fn validate_typed_property<T: Schema>(
     Ok(handled)
 }
 
-enum TransformField {
-    Translation(Vec2),
-    TranslationX(f32),
-    TranslationY(f32),
-    Rotation(f32),
-    Scale(Vec2),
-    ScaleX(f32),
-    ScaleY(f32),
-    Z(f32),
-}
-
 pub(crate) fn is_native_transform_track(
     world: &World,
     component: &ComponentTypeId,
     path: &ComponentFieldPath,
-    from: &KeyframeValue,
-    to: &KeyframeValue,
+    _from: &KeyframeValue,
+    _to: &KeyframeValue,
 ) -> bool {
-    let applier = world
-        .get_resource::<PropertyAppliers>()
-        .and_then(|appliers| appliers.get(component));
-    match component.as_str() {
-        Transform2d::COMPONENT_ID => {
-            applier.is_some_and(|applier| applier.native_transform)
-                && [from, to]
-                    .into_iter()
-                    .all(|value| transform_field(path, value).is_ok_and(|field| field.is_some()))
-        }
-        Transform3d::COMPONENT_ID => applier.is_none() && TransformField3d::parse(path).is_some(),
-        _ => false,
-    }
-}
-
-fn transform_field(
-    path: &ComponentFieldPath,
-    value: &KeyframeValue,
-) -> Result<Option<TransformField>, PropertyAnimationError> {
-    use ComponentFieldPathSegment::Field;
-    let [Field(field), rest @ ..] = path.segments() else {
-        return Ok(None);
-    };
-    let property = match (field.as_str(), rest, value) {
-        ("translation", [], KeyframeValue::Vec2(value)) => TransformField::Translation(*value),
-        ("rotation", [], KeyframeValue::F32(value)) => TransformField::Rotation(*value),
-        ("scale", [], KeyframeValue::Vec2(value)) => TransformField::Scale(*value),
-        ("z", [], KeyframeValue::F32(value)) => TransformField::Z(*value),
-        (field @ ("translation" | "scale"), [Field(axis)], KeyframeValue::F32(value)) => {
-            match (field, axis.as_str()) {
-                ("translation", "x") => TransformField::TranslationX(*value),
-                ("translation", "y") => TransformField::TranslationY(*value),
-                ("scale", "x") => TransformField::ScaleX(*value),
-                ("scale", "y") => TransformField::ScaleY(*value),
-                _ => return Err(PropertyAnimationError::WrongValue(path.clone())),
-            }
-        }
-        ("translation" | "rotation" | "scale" | "z", _, _) => {
-            return Err(PropertyAnimationError::WrongValue(path.clone()));
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(property))
-}
-
-impl TransformField {
-    fn write(self, mut transform: nara_ecs::Mut<Transform2d>) {
-        let mut next = *transform;
-        match self {
-            TransformField::Translation(value) => next.translation = value,
-            TransformField::TranslationX(value) => next.translation.x = value,
-            TransformField::TranslationY(value) => next.translation.y = value,
-            TransformField::Rotation(value) => next.rotation = value,
-            TransformField::Scale(value) => next.scale = value,
-            TransformField::ScaleX(value) => next.scale.x = value,
-            TransformField::ScaleY(value) => next.scale.y = value,
-            TransformField::Z(value) => next.z = value,
-        }
-        transform.set_if_neq(next);
-    }
-}
-
-fn transform_property(
-    world: &World,
-    entity: Entity,
-    path: &ComponentFieldPath,
-    value: &KeyframeValue,
-) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
-    let Some(field) = transform_field(path, value)? else {
-        return Ok(PreparedPropertyWrite::Unhandled);
-    };
-    let before =
-        *world
-            .get::<Transform2d>(entity)
-            .ok_or(PropertyAnimationError::MissingComponent(
-                Transform2d::COMPONENT_ID,
-            ))?;
-    Ok(PreparedPropertyWrite::reversible(
-        move |world| {
-            let Some(transform) = world.get_mut::<Transform2d>(entity) else {
-                return false;
-            };
-            field.write(transform);
-            true
-        },
-        move |world| restore_component(world, entity, before),
-    ))
+    component.as_str() == Transform::COMPONENT_ID
+        && TransformField3d::parse(path).is_some()
+        && world
+            .get_resource::<PropertyAppliers>()
+            .is_none_or(|appliers| !appliers.has_transform_override(component))
 }
 
 fn visibility_field(

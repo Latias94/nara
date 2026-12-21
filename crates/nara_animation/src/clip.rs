@@ -534,6 +534,9 @@ pub enum PropertyAnimationClipError {
     #[error("property animation source exceeds {MAX_PROPERTY_ANIMATION_SOURCE_BYTES} bytes")]
     SourceTooLarge,
     #[cfg(feature = "authoring")]
+    #[error("retired planar track '{0}' requires Vec2 keys and tangents")]
+    SpatialTrackValue(ComponentFieldPath),
+    #[cfg(feature = "authoring")]
     #[error(transparent)]
     Ron(#[from] ron::error::SpannedError),
     #[cfg(feature = "authoring")]
@@ -545,6 +548,14 @@ pub enum PropertyAnimationClipError {
     #[cfg(feature = "cooked")]
     #[error("unsupported NPAN property animation version {0}")]
     UnsupportedVersion(u16),
+}
+
+#[cfg(feature = "authoring")]
+pub(crate) fn planar_key_channel(value: &KeyframeValue, axis: usize) -> Option<KeyframeValue> {
+    let KeyframeValue::Vec2(value) = value else {
+        return None;
+    };
+    Some(KeyframeValue::F32(value[axis]))
 }
 
 fn check_limit(

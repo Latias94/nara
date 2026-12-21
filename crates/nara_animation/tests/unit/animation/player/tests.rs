@@ -16,7 +16,7 @@ use super::{
 };
 use nara_scene::{
     RegisterSceneComponent, ScenePlugin,
-    spatial::{MorphWeights3d, Transform3d},
+    spatial::{MorphWeights3d, Transform},
 };
 
 #[test]
@@ -109,10 +109,10 @@ fn rest_reads_use_authored_kinds_for_native_and_registered_properties() {
     .unwrap();
     app.register_scene_component::<RestFields>().unwrap();
     let rotation = Quat::from_rotation_z(1.0);
-    let transform = Transform3d {
+    let transform = Transform {
         translation: Vec3::new(3.0, 4.0, 5.0),
         rotation,
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     };
     let channels = Vec4::from(rotation);
     let entity = app
@@ -138,7 +138,7 @@ fn rest_reads_use_authored_kinds_for_native_and_registered_properties() {
     };
     assert_eq!(
         read(
-            Transform3d::COMPONENT_ID,
+            Transform::COMPONENT_ID,
             "rotation",
             KeyframeValue::Vec4(Vec4::ZERO)
         ),
@@ -155,7 +155,7 @@ fn rest_reads_use_authored_kinds_for_native_and_registered_properties() {
     );
     assert_eq!(
         read_transform3d_rest(
-            &Transform3d {
+            &Transform {
                 rotation: Quat::from_array([0.0; 4]),
                 ..transform
             },

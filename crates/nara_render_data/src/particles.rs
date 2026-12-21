@@ -4,7 +4,7 @@ use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use crate::{AlphaMode, TextureRegion};
 
@@ -259,7 +259,7 @@ impl<T: RampLerp> LifetimeRamp<T> {
     authoring_initial,
     validate = Self::validate_schema
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct ParticleEmitter2d {
     pub config: ParticleEmitterConfig,
 }

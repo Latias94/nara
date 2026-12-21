@@ -5,13 +5,13 @@ use std::{
     time::Duration,
 };
 
-use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError, RealTime, VirtualTime};
+use nara_app::{App, CoreStage, FixedTime, PluginError, RealTime, VirtualTime};
 use nara_core::{Timer, TimerMode};
 use nara_ecs::{
     Commands, Component, Entity, IntoScheduleConfigs, Query, Res, Resource, SystemParam,
 };
 
-use crate::spatial::SpatialSet;
+use crate::spatial::{SpatialFixedSet, SpatialRestoreSet};
 
 /// Rollback drivers install this policy to preserve entity identities across restores.
 /// Fixed timers still advance and publish completion. Recycle expired entities only once
@@ -127,13 +127,11 @@ pub(crate) fn install_despawn_systems(app: &mut App) -> Result<(), PluginError> 
         .add_systems(CoreStage::First, despawn_real)?
         .add_systems(
             CoreStage::FixedUpdate,
-            despawn_fixed
-                .in_set(FixedUpdateSet::Finalize)
-                .before(SpatialSet::AfterFixed),
+            despawn_fixed.in_set(SpatialFixedSet::Despawn),
         )?
         .add_systems(
             CoreStage::PostUpdate,
-            despawn_virtual.before(SpatialSet::PostUpdate),
+            despawn_virtual.in_set(SpatialRestoreSet::Despawn),
         )?
         .init_resource::<DespawnSystems>()?;
     Ok(())
@@ -297,7 +295,7 @@ mod tests {
     };
 
     use super::{DespawnAfter, Tags};
-    use crate::{SpatialPlugin, spatial::Spatial3dPlugin};
+    use crate::SpatialPlugin;
 
     #[test]
     fn tags_iterate_and_display_in_deduplicated_order() {
@@ -407,56 +405,33 @@ mod tests {
     }
 
     #[test]
-    fn spatial_3d_alone_installs_lifetime_systems() {
+    fn spatial_plugin_ticks_each_lifetime_once() {
         let mut app = App::new();
-        app.add_plugin(Spatial3dPlugin).unwrap();
-        let delta = Duration::from_millis(30);
-        let entity = app
-            .world_mut()
-            .unwrap()
-            .spawn(DespawnAfter::new(delta))
-            .id();
+        app.add_plugin(SpatialPlugin).unwrap();
+        let step = Duration::from_millis(20);
+        app.insert_resource(nara_app::FixedTime::new(step).unwrap())
+            .unwrap();
+        let lifetime = DespawnAfter::new(step * 2);
+        let entities = [
+            lifetime.clone(),
+            lifetime.clone().with_fixed_time(true),
+            lifetime.with_real_time(true),
+        ]
+        .map(|lifetime| app.world_mut().unwrap().spawn(lifetime).id());
 
-        app.update_with_delta(delta).unwrap();
-        assert!(app.world().get_entity(entity).is_err());
-    }
-
-    #[test]
-    fn both_spatial_plugins_tick_each_lifetime_once() {
-        for spatial_3d_first in [false, true] {
-            let mut app = App::new();
-            if spatial_3d_first {
-                app.add_plugin(Spatial3dPlugin).unwrap();
-                app.add_plugin(SpatialPlugin).unwrap();
-            } else {
-                app.add_plugin(SpatialPlugin).unwrap();
-                app.add_plugin(Spatial3dPlugin).unwrap();
-            }
-            let step = Duration::from_millis(20);
-            app.insert_resource(nara_app::FixedTime::new(step).unwrap())
-                .unwrap();
-            let lifetime = DespawnAfter::new(step * 2);
-            let entities = [
-                lifetime.clone(),
-                lifetime.clone().with_fixed_time(true),
-                lifetime.with_real_time(true),
-            ]
-            .map(|lifetime| app.world_mut().unwrap().spawn(lifetime).id());
-
-            app.update_with_delta(step).unwrap();
-            for entity in entities {
-                assert_eq!(
-                    app.world().get::<DespawnAfter>(entity).unwrap().remaining(),
-                    step
-                );
-            }
-            app.update_with_delta(step).unwrap();
-            assert!(
-                entities
-                    .iter()
-                    .all(|&entity| app.world().get_entity(entity).is_err())
+        app.update_with_delta(step).unwrap();
+        for entity in entities {
+            assert_eq!(
+                app.world().get::<DespawnAfter>(entity).unwrap().remaining(),
+                step
             );
         }
+        app.update_with_delta(step).unwrap();
+        assert!(
+            entities
+                .iter()
+                .all(|&entity| app.world().get_entity(entity).is_err())
+        );
     }
 
     #[cfg(feature = "serde")]

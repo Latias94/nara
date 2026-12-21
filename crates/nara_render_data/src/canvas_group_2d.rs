@@ -1,7 +1,7 @@
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 /// How a flattened canvas group joins its parent's premultiplied color.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, SchemaValue)]
@@ -18,7 +18,7 @@ pub enum CanvasBlendMode2d {
 /// Composites the entity and its descendants as one painter-ordered layer.
 /// The first eligible descendant in painter order anchors the layer before viewport culling.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[schema(
     id = "nara.CanvasGroup2d",
     version = 1,
@@ -78,7 +78,7 @@ impl CanvasGroup2d {
 
 /// Clips the entity and its descendants to a rectangle in the entity's 2D transform.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[schema(
     id = "nara.ClipMask2d",
     version = 1,

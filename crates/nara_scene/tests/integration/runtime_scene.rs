@@ -150,14 +150,14 @@ fn headless_scene_uses_registered_dependency_validation() {
 fn scene_and_3d_spatial_apps_leave_tilemaps_unresolved() {
     use nara_core::Vec2;
     use nara_reflect::PackedU16;
-    use nara_scene::{TilemapAsset, components::TilemapSource, spatial::Spatial3dPlugin};
+    use nara_scene::{TilemapAsset, components::TilemapSource, spatial::SpatialPlugin};
 
     for spatial_3d in [false, true] {
         let mut app = App::new();
         app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
             .unwrap();
         if spatial_3d {
-            app.add_plugin(Spatial3dPlugin).unwrap();
+            app.add_plugin(SpatialPlugin).unwrap();
         }
         let entity = app
             .world_mut()
@@ -1429,6 +1429,61 @@ fn application_validation_can_reject_a_ready_candidate() {
 }
 
 #[test]
+fn pending_scene_rejects_origin_conflicts_introduced_by_component_hooks() {
+    use nara_scene::spatial::{OriginExempt, Transform};
+
+    let scene_id = FIRST.parse().unwrap();
+    let mut document = document(1, None);
+    document.entities[1].set(&OriginExempt).unwrap();
+    let child = document.entities[1].id;
+    let bytes = cook_flattened_scene(&document, &schemas()).unwrap().bytes;
+    let bytes = encode_npak(&[NpakInput::new(
+        scene_id,
+        NpakEntryKind::Scene,
+        &bytes,
+        NpakCompression::None,
+    )])
+    .unwrap();
+    let mut app = app(RuntimeAssetSource::from_npak_bytes(bytes).unwrap());
+    let world = app.world_mut().unwrap();
+    world
+        .register_component_hooks::<Sector>()
+        .on_add(|mut world, context| {
+            world
+                .commands()
+                .entity(context.entity)
+                .insert(Transform::IDENTITY);
+        });
+    let instance = world.resource_mut::<SceneManager>().load_scene(scene_id);
+    let mut events = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
+    let error = CookedSceneError::OriginDomainConflict(child).to_string();
+    assert_eq!(
+        settle(&mut app, instance),
+        SceneLoadState::Failed(error.clone())
+    );
+    let world = app.world();
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .entities(instance)
+            .is_none()
+    );
+    assert_eq!(
+        events
+            .read(world.resource::<Messages<SceneEvent>>())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [SceneEvent::Failed {
+            instance,
+            scene_id,
+            message: error
+        }]
+    );
+}
+
+#[test]
 fn a_hook_can_cancel_a_pending_switch_in_the_same_tick() {
     #[derive(Resource)]
     struct CancelSwitch(SceneInstanceId);
@@ -2044,7 +2099,7 @@ mod hot_reload {
     use nara_asset::{AssetReloaded, watch::ProjectImportWatchPlugin};
     use nara_scene::{
         SceneHotReloadEvent, SceneHotReloadPlugin, SceneTransition, SceneTransitionKind,
-        SceneTransitionRequest, instantiate_scene_sync, spatial::Transform2d,
+        SceneTransitionRequest, instantiate_scene_sync, spatial::Transform,
     };
 
     use super::*;
@@ -2393,13 +2448,10 @@ mod hot_reload {
 
             let world = app.world_mut().unwrap();
             let parent = world.spawn_empty().id();
-            let offset = Transform2d::from_xy(32.0, 48.0);
+            let offset = Transform::from_xy(32.0, 48.0);
             let mut request =
                 SceneTransitionRequest::new(FIRST.parse().unwrap(), SceneTransitionKind::Immediate);
-            request.options = request
-                .options
-                .with_parent(parent)
-                .with_transform_2d(offset);
+            request.options = request.options.with_parent(parent).with_transform(offset);
             world
                 .resource_mut::<SceneTransition>()
                 .begin_transition(request)
@@ -2480,7 +2532,7 @@ mod hot_reload {
                 let world = app.world();
                 let (_, root, _) = main_sector(world);
                 assert_eq!(world.get::<ChildOf>(root).unwrap().parent(), parent);
-                assert_eq!(world.get::<Transform2d>(root), Some(&offset));
+                assert_eq!(world.get::<Transform>(root), Some(&offset));
                 assert_ne!(
                     world
                         .resource::<Assets<SceneAsset>>()

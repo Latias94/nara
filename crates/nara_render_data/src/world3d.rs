@@ -6,8 +6,8 @@ use nara_ecs::{Component, Entity, Resource};
 use nara_reflect::{Schema, SchemaValue};
 use nara_scene::WorldWind3d;
 use nara_scene::{
-    WorldOriginOffset3d,
-    spatial::{GlobalTransform3d, Transform3d},
+    WorldOriginOffset3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+    spatial::{GlobalTransform, Transform},
 };
 use std::{
     collections::HashMap,
@@ -254,7 +254,7 @@ impl VolumetricGodrays3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct WaterFloater3d {
     pub sample_points: Vec<Vec3>,
     /// Total buoyancy at the maximum draft, per unit fluid density.
@@ -323,7 +323,7 @@ pub enum InteractorShape3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct WorldInteractor3d {
     pub shape: InteractorShape3d,
     /// Extra influence distance in world units.
@@ -371,6 +371,7 @@ pub struct WorldInteractorState3d {
     rows: Vec<GpuWorldInteractor3d>,
     generation: u64,
     origin: [f64; 3],
+    origin_generation: u64,
     layers: Option<HashMap<Entity, RenderLayers>>,
 }
 
@@ -390,7 +391,7 @@ impl WorldInteractorState3d {
         &mut self,
         dt: f32,
         origin: WorldOriginOffset3d,
-        interactors: impl Iterator<Item = (Entity, &'a WorldInteractor3d, &'a GlobalTransform3d)>,
+        interactors: impl Iterator<Item = (Entity, &'a WorldInteractor3d, &'a GlobalTransform)>,
     ) {
         self.layers = None;
         self.sample(
@@ -409,7 +410,7 @@ impl WorldInteractorState3d {
             Item = (
                 Entity,
                 &'a WorldInteractor3d,
-                &'a GlobalTransform3d,
+                &'a GlobalTransform,
                 Option<&'a RenderLayers>,
             ),
         >,
@@ -431,23 +432,32 @@ impl WorldInteractorState3d {
     }
 
     /// Shifts the current snapshot and the finite-difference baseline into the new origin basis.
-    pub fn rebase(&mut self, origin: [f64; 3]) {
-        if self.origin == origin {
+    pub fn rebase(&mut self, event: &WorldOriginRebaseEvent, poses: &WorldOriginRebasePoses3d) {
+        if self.origin == event.accumulated_offset && self.origin_generation == event.generation {
             return;
         }
-        let shift: [f64; 3] = std::array::from_fn(|axis| origin[axis] - self.origin[axis]);
-        let translate = |position: &mut [f32]| {
-            for axis in 0..3 {
-                position[axis] = (f64::from(position[axis]) - shift[axis]) as f32;
+        if self.origin_generation.wrapping_add(1) == event.generation {
+            for (&entity, row) in self.entities.iter().zip(&mut self.rows) {
+                let position = Vec3::from_slice(&row.position_radius);
+                row.position_radius[..3].copy_from_slice(
+                    &poses
+                        .translate_position(entity, position, -event.delta)
+                        .to_array(),
+                );
             }
-        };
-        for row in &mut self.rows {
-            translate(&mut row.position_radius);
+            for (&entity, (position, _)) in &mut self.previous {
+                *position = poses.translate_position(entity, *position, -event.delta);
+            }
+        } else {
+            self.entities.clear();
+            self.rows.clear();
+            self.previous.clear();
+            if let Some(layers) = &mut self.layers {
+                layers.clear();
+            }
         }
-        for (position, _) in self.previous.values_mut() {
-            translate(position.as_mut());
-        }
-        self.origin = origin;
+        self.origin = event.accumulated_offset;
+        self.origin_generation = event.generation;
     }
 
     fn sample<'a>(
@@ -458,12 +468,16 @@ impl WorldInteractorState3d {
             Item = (
                 Entity,
                 &'a WorldInteractor3d,
-                &'a GlobalTransform3d,
+                &'a GlobalTransform,
                 Option<&'a RenderLayers>,
             ),
         >,
     ) {
-        self.rebase(origin.accumulated_offset);
+        if self.origin != origin.accumulated_offset || self.origin_generation != origin.generation {
+            self.previous.clear();
+            self.origin = origin.accumulated_offset;
+            self.origin_generation = origin.generation;
+        }
         self.generation = self.generation.wrapping_add(1);
         self.entities.clear();
         self.rows.clear();
@@ -495,7 +509,7 @@ impl WorldInteractorState3d {
 
 fn pack(
     interactor: &WorldInteractor3d,
-    transform: &GlobalTransform3d,
+    transform: &GlobalTransform,
     velocity: Vec3,
 ) -> GpuWorldInteractor3d {
     let (radius, segment) = match interactor.shape {
@@ -672,7 +686,7 @@ pub enum WaterExclusionShape3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d, nara_scene::spatial::Visibility)]
+#[require(Transform, nara_scene::spatial::Visibility)]
 pub struct WaterExclusion3d {
     pub shape: WaterExclusionShape3d,
     pub enabled: bool,
@@ -736,7 +750,7 @@ impl WaterExclusion3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct Water3d {
     /// Undisplaced size of the finite surface.
     pub size: Vec2,
@@ -1126,7 +1140,7 @@ impl Water3d {
             ..Default::default()
         };
         self.sync_spray_emitter(
-            &GlobalTransform3d::IDENTITY,
+            &GlobalTransform::IDENTITY,
             &WorldWind3d::default(),
             &WorldInteractorState3d::default(),
             &mut emitter,
@@ -1140,7 +1154,7 @@ impl Water3d {
     /// Call once per simulation update to queue bursts from the current hull velocities.
     pub fn sync_spray_emitter(
         &self,
-        transform: &GlobalTransform3d,
+        transform: &GlobalTransform,
         wind: &WorldWind3d,
         interactors: &WorldInteractorState3d,
         emitter: &mut GpuParticleEmitter3d,
@@ -1370,7 +1384,7 @@ mod tests {
         state.extract(
             1.0,
             Default::default(),
-            [(entity, &interactor, &GlobalTransform3d::IDENTITY)].into_iter(),
+            [(entity, &interactor, &GlobalTransform::IDENTITY)].into_iter(),
         );
         assert_eq!(state.rows()[0].axis_half_height, [0., 1., 0., 0.]);
         interactor.shape = InteractorShape3d::Capsule {
@@ -1378,7 +1392,7 @@ mod tests {
             radius: 0.5,
             axis: Vec3::X,
         };
-        let transform = GlobalTransform3d::from_transform(Transform3d {
+        let transform = GlobalTransform::from_transform(Transform {
             translation: Vec3::X,
             scale: Vec3::splat(2.0),
             ..Default::default()
@@ -1392,7 +1406,7 @@ mod tests {
         assert_eq!(row.position_radius, [1., 0., 0., 1.]);
         assert_eq!(row.axis_half_height, [1., 0., 0., 4.]);
         assert_eq!(row.velocity_strength, [2., 0., 0., 1.]);
-        let teleported = GlobalTransform3d::from_transform(Transform3d::from_xyz(100.0, 0.0, 0.0));
+        let teleported = GlobalTransform::from_transform(Transform::from_xyz(100.0, 0.0, 0.0));
         interactor.reset_velocity = true;
         state.extract(
             0.5,
@@ -1410,6 +1424,76 @@ mod tests {
         assert_eq!(state.rows()[0].velocity_strength, [0., 1., 0., 1.]);
     }
 
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn rebase_uses_per_entity_displacement_and_never_compensates_twice() {
+        use nara_app::App;
+        use nara_ecs::{ChildOf, Messages};
+        use nara_scene::spatial::{FloatingOrigin3d, OriginExempt, SpatialPlugin};
+
+        let mut app = App::new();
+        app.add_plugin(SpatialPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn((FloatingOrigin3d, Transform::from_xyz(8192.0, 0.0, 0.0)));
+        let exempt_root = world.spawn(OriginExempt).id();
+        let exempt = world
+            .spawn((
+                ChildOf(exempt_root),
+                WorldInteractor3d::default(),
+                Transform::from_xyz(3.0, 0.0, 0.0),
+            ))
+            .id();
+        let movable = world
+            .spawn((
+                WorldInteractor3d::default(),
+                Transform::from_xyz(8195.0, 0.0, 0.0),
+            ))
+            .id();
+        world
+            .run_system_cached(nara_scene::spatial::propagate_spatial)
+            .unwrap();
+        let mut state = WorldInteractorState3d::default();
+        state.extract(
+            1.0,
+            Default::default(),
+            [exempt, movable].into_iter().map(|entity| {
+                (
+                    entity,
+                    world.get::<WorldInteractor3d>(entity).unwrap(),
+                    world.get::<GlobalTransform>(entity).unwrap(),
+                )
+            }),
+        );
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+        let world = app.world();
+        let events = world.resource::<Messages<WorldOriginRebaseEvent>>();
+        let event = *events.get_cursor().read(events).next().unwrap();
+        let poses = world.resource::<WorldOriginRebasePoses3d>();
+        state.rebase(&event, poses);
+        assert!(state.rows().iter().all(|row| row.position_radius[0] == 3.0));
+        state.rebase(&event, poses);
+        assert!(state.rows().iter().all(|row| row.position_radius[0] == 3.0));
+        state.extract(
+            0.5,
+            *world.resource::<WorldOriginOffset3d>(),
+            [exempt, movable].into_iter().map(|entity| {
+                (
+                    entity,
+                    world.get::<WorldInteractor3d>(entity).unwrap(),
+                    world.get::<GlobalTransform>(entity).unwrap(),
+                )
+            }),
+        );
+        assert!(
+            state
+                .rows()
+                .iter()
+                .all(|row| row.velocity_strength[..3] == [0.0; 3])
+        );
+        state.rebase(&event, poses);
+        assert!(state.rows().iter().all(|row| row.position_radius[0] == 3.0));
+    }
+
     #[test]
     fn retains_all_samples_and_expires_velocity_history() {
         let mut state = WorldInteractorState3d::default();
@@ -1419,7 +1503,7 @@ mod tests {
                 (
                     world.spawn_empty().id(),
                     WorldInteractor3d::default(),
-                    GlobalTransform3d::from_transform(Transform3d::from_xyz(index as f32, 0., 0.)),
+                    GlobalTransform::from_transform(Transform::from_xyz(index as f32, 0., 0.)),
                 )
             })
             .collect();

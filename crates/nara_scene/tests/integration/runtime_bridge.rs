@@ -499,7 +499,7 @@ fn exercise_foreign_host(execute: ExecuteBatch) {
     assert_eq!(batch.error, None);
     assert_eq!(
         (batch.protocol_version, batch.session, batch.revision),
-        (1, session, revision)
+        (2, session, revision)
     );
     let [
         RuntimeOpResult::Capabilities {
@@ -1105,7 +1105,7 @@ fn bad_envelopes_reject_all_mutations_and_pages_are_bounded() {
         (
             bad_version,
             RuntimeBridgeError::UnsupportedProtocol {
-                expected: 1,
+                expected: 2,
                 received: 99,
             },
         ),
@@ -1550,10 +1550,10 @@ mod byte_bridge_validation {
         let target = fixture.first;
         let maximum = MAX_BULK_TRANSFORMS as usize;
         for operation in [
-            RuntimeOp::ReadTransforms2d {
+            RuntimeOp::ReadTransformsXy {
                 targets: vec![target; maximum + 1],
             },
-            RuntimeOp::WriteTransforms3d {
+            RuntimeOp::WriteTransforms {
                 targets: vec![target],
                 values: vec![1.0; maximum * 10 + 1],
             },
@@ -1608,10 +1608,10 @@ mod byte_bridge_validation {
         )
         .unwrap();
         for operation in [
-            RuntimeOp::ReadTransforms2d {
+            RuntimeOp::ReadTransformsXy {
                 targets: vec![target; 2],
             },
-            RuntimeOp::WriteTransforms3d {
+            RuntimeOp::WriteTransforms {
                 targets: vec![target],
                 values: vec![1.0; 11],
             },

@@ -1,37 +1,37 @@
-use nara_core::{Affine3A, Mat3, Mat4, Quat, Vec3, Vec4, try_decompose_affine_trs};
+use nara_core::{Affine3A, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, try_decompose_affine_trs};
 use nara_ecs::Component;
 
 use super::InheritedVisibility;
 
 #[cfg(feature = "schema")]
-#[path = "transform3d_value.rs"]
+#[path = "transform_value.rs"]
 mod schema_value;
 
-/// A local 3D transform relative to its parent, or to world space on a root.
+/// A local transform relative to its parent, or to world space on a root.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(
     feature = "schema",
     derive(nara_reflect::Schema),
     schema(
         crate = "nara_reflect",
-        id = "nara.Transform3d",
+        id = "nara.Transform",
         version = 1,
         default,
-        alias = "Transform 3D",
+        authoring_initial,
         component_capabilities(scene, inspect, edit),
         field_capabilities(scene, inspect, edit)
     )
 )]
 #[component(summary_tick)]
-#[require(GlobalTransform3d, InheritedVisibility)]
-pub struct Transform3d {
+#[require(GlobalTransform, InheritedVisibility)]
+pub struct Transform {
     pub translation: Vec3,
     /// An orientation normalized when composing the transform. Zero represents identity.
     pub rotation: Quat,
     pub scale: Vec3,
 }
 
-impl Transform3d {
+impl Transform {
     pub const IDENTITY: Self = Self {
         translation: Vec3::ZERO,
         rotation: Quat::IDENTITY,
@@ -44,6 +44,11 @@ impl Transform3d {
             translation,
             ..Self::IDENTITY
         }
+    }
+
+    #[must_use]
+    pub const fn from_xy(x: f32, y: f32) -> Self {
+        Self::from_xyz(x, y, 0.0)
     }
 
     #[must_use]
@@ -60,8 +65,18 @@ impl Transform3d {
     }
 
     #[must_use]
+    pub fn from_rotation_x(radians: f32) -> Self {
+        Self::from_rotation(Quat::from_rotation_x(radians))
+    }
+
+    #[must_use]
     pub fn from_rotation_y(radians: f32) -> Self {
         Self::from_rotation(Quat::from_rotation_y(radians))
+    }
+
+    #[must_use]
+    pub fn from_rotation_z(radians: f32) -> Self {
+        Self::from_rotation(Quat::from_rotation_z(radians))
     }
 
     #[must_use]
@@ -81,6 +96,40 @@ impl Transform3d {
     pub const fn with_translation(mut self, translation: Vec3) -> Self {
         self.translation = translation;
         self
+    }
+
+    #[must_use]
+    pub const fn xy(&self) -> Vec2 {
+        Vec2::new(self.translation.x, self.translation.y)
+    }
+
+    pub const fn set_xy(&mut self, xy: Vec2) {
+        self.translation.x = xy.x;
+        self.translation.y = xy.y;
+    }
+
+    #[must_use]
+    pub const fn with_xy(mut self, x: f32, y: f32) -> Self {
+        self.set_xy(Vec2::new(x, y));
+        self
+    }
+
+    /// Replaces the full orientation with a rotation about Z.
+    #[must_use]
+    pub fn with_rotation_z(self, radians: f32) -> Self {
+        self.with_rotation(Quat::from_rotation_z(radians))
+    }
+
+    /// Returns the principal angle of the oriented X axis projected onto XY.
+    /// This projection has no round-trip guarantee. It discards tilt and complete turns.
+    #[must_use]
+    pub fn z_angle(&self) -> f32 {
+        let axis = self.local_x().truncate();
+        if axis.length_squared() <= f32::EPSILON.powi(2) {
+            0.0
+        } else {
+            axis.y.atan2(axis.x)
+        }
     }
 
     #[must_use]
@@ -271,6 +320,7 @@ impl Transform3d {
         self.translation + self.orientation() * (self.scale * point)
     }
 
+    /// Combines local TRS values. Compose their affines to preserve any resulting shear.
     #[must_use]
     pub fn mul_transform(&self, rhs: Self) -> Self {
         let translation = self.transform_point(rhs.translation);
@@ -322,26 +372,39 @@ impl Transform3d {
     }
 }
 
-impl Default for Transform3d {
+impl Default for Transform {
     fn default() -> Self {
         Self::IDENTITY
     }
 }
 
-/// A world-space affine transform maintained by the 3D spatial propagation pass.
+/// A world-space affine transform maintained by spatial propagation.
 /// The affine matrix retains shear introduced by scaled and rotated ancestors.
 /// Direction methods follow the affine axes, including reflections, with canonical unit axes
 /// as fallbacks for collapsed or invalid directions.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[component(summary_tick)]
-pub struct GlobalTransform3d(pub(super) Affine3A);
+pub struct GlobalTransform(pub(super) Affine3A);
 
-impl GlobalTransform3d {
+impl GlobalTransform {
     pub const IDENTITY: Self = Self(Affine3A::IDENTITY);
 
     #[must_use]
-    pub fn from_transform(transform: Transform3d) -> Self {
+    pub fn from_transform(transform: Transform) -> Self {
         Self(transform.affine())
+    }
+
+    #[must_use]
+    pub const fn from_affine(affine: Affine3A) -> Self {
+        Self(affine)
+    }
+
+    /// Returns the XY origin, projected basis columns, and their signed determinant.
+    #[must_use]
+    pub fn affine_2d_axes(&self) -> (Vec2, Vec2, Vec2, f32) {
+        let x = Vec3::from(self.0.matrix3.x_axis).truncate();
+        let y = Vec3::from(self.0.matrix3.y_axis).truncate();
+        (self.translation().truncate(), x, y, x.perp_dot(y))
     }
 
     #[must_use]
@@ -365,8 +428,8 @@ impl GlobalTransform3d {
     }
 
     #[must_use]
-    pub fn to_transform(&self) -> Option<Transform3d> {
-        Transform3d::try_from_affine(self.0)
+    pub fn to_transform(&self) -> Option<Transform> {
+        Transform::try_from_affine(self.0)
     }
 
     /// World-space orientation, or [`Quat::IDENTITY`] if the affine matrix is sheared or singular.
@@ -438,26 +501,26 @@ fn axis_direction(axis: Vec3, fallback: Vec3) -> Vec3 {
     }
 }
 
-impl Default for GlobalTransform3d {
+impl Default for GlobalTransform {
     fn default() -> Self {
         Self::IDENTITY
     }
 }
 
-impl From<Transform3d> for GlobalTransform3d {
-    fn from(transform: Transform3d) -> Self {
+impl From<Transform> for GlobalTransform {
+    fn from(transform: Transform) -> Self {
         Self::from_transform(transform)
     }
 }
 
-impl From<GlobalTransform3d> for Affine3A {
-    fn from(transform: GlobalTransform3d) -> Self {
+impl From<GlobalTransform> for Affine3A {
+    fn from(transform: GlobalTransform) -> Self {
         transform.0
     }
 }
 
-impl From<&GlobalTransform3d> for Affine3A {
-    fn from(transform: &GlobalTransform3d) -> Self {
+impl From<&GlobalTransform> for Affine3A {
+    fn from(transform: &GlobalTransform) -> Self {
         transform.0
     }
 }
@@ -468,7 +531,7 @@ mod tests {
 
     #[test]
     fn global_directions_follow_rotated_and_reflected_axes() {
-        let local = Transform3d::from_rotation_y(0.7).with_translation(Vec3::ONE);
+        let local = Transform::from_rotation_y(0.7).with_translation(Vec3::ONE);
         for scale in [
             Vec3::ONE,
             Vec3::new(2.0, 0.5, 3.0),
@@ -476,7 +539,7 @@ mod tests {
             Vec3::new(2.0, -0.5, -3.0),
             Vec3::new(1e30, 1e-30, 1.0),
         ] {
-            let global = GlobalTransform3d::from(local.with_scale(scale));
+            let global = GlobalTransform::from(local.with_scale(scale));
             assert!(
                 global
                     .right()
@@ -496,14 +559,14 @@ mod tests {
 
     #[test]
     fn global_axis_with_subnormal_squared_length_is_normalized() {
-        let global = GlobalTransform3d::from(Transform3d::from_scale(Vec3::new(3e-23, 1.0, 1.0)));
+        let global = GlobalTransform::from(Transform::from_scale(Vec3::new(3e-23, 1.0, 1.0)));
         assert!((global.right().length() - 1.0).abs() < 1e-5);
     }
 
     #[test]
     fn global_directions_fall_back_for_collapsed_axes() {
-        let local = Transform3d::from_rotation_y(0.7);
-        let global = GlobalTransform3d::from(local.with_uniform_scale(0.0));
+        let local = Transform::from_rotation_y(0.7);
+        let global = GlobalTransform::from(local.with_uniform_scale(0.0));
         assert_eq!(global.right(), Vec3::X);
         assert_eq!(global.left(), Vec3::NEG_X);
         assert_eq!(global.up(), Vec3::Y);
@@ -511,7 +574,7 @@ mod tests {
         assert_eq!(global.back(), Vec3::Z);
         assert_eq!(global.forward(), Vec3::NEG_Z);
 
-        let global = GlobalTransform3d::from(local.with_scale(Vec3::new(0.0, 2.0, 3.0)));
+        let global = GlobalTransform::from(local.with_scale(Vec3::new(0.0, 2.0, 3.0)));
         assert_eq!(global.right(), Vec3::X);
         assert!(global.forward().abs_diff_eq(local.forward(), 1e-6));
     }
@@ -519,21 +582,21 @@ mod tests {
     #[test]
     fn from_looking_to_matches_fluent_rotation_and_preserves_position() {
         let position = Vec3::new(1.0, 2.0, 3.0);
-        let local = Transform3d::from_looking_to(position, Vec3::X, Vec3::Y).unwrap();
+        let local = Transform::from_looking_to(position, Vec3::X, Vec3::Y).unwrap();
         assert_eq!(
-            Transform3d::from_translation(position).try_looking_to(Vec3::X, Vec3::Y),
+            Transform::from_translation(position).try_looking_to(Vec3::X, Vec3::Y),
             Some(local)
         );
         assert!(local.forward().abs_diff_eq(Vec3::X, 1e-6));
         assert_eq!(
-            Transform3d::from_scale_splat(2.0),
-            Transform3d::IDENTITY.with_uniform_scale(2.0)
+            Transform::from_scale_splat(2.0),
+            Transform::IDENTITY.with_uniform_scale(2.0)
         );
     }
 
     #[test]
     fn fluent_look_preserves_translation_and_scale() {
-        let original = Transform3d::from_xyz(2.0, 1.0, 3.0).with_scale(Vec3::new(2.0, 0.5, -3.0));
+        let original = Transform::from_xyz(2.0, 1.0, 3.0).with_scale(Vec3::new(2.0, 0.5, -3.0));
         let target = original.translation + Vec3::X;
         let oriented = original.try_looking_at(target, Vec3::Y).unwrap();
         assert_eq!(oriented.translation, original.translation);
@@ -547,7 +610,7 @@ mod tests {
     #[test]
     fn fluent_look_preserves_the_previous_pose_for_invalid_inputs() {
         let original =
-            Transform3d::from_rotation(Quat::from_rotation_z(0.5)).with_translation(Vec3::X);
+            Transform::from_rotation(Quat::from_rotation_z(0.5)).with_translation(Vec3::X);
         for target in [original.translation, Vec3::NAN] {
             assert_eq!(original.try_looking_at(target, Vec3::Y), None);
             assert_eq!(original.looking_at(target, Vec3::Y), original);

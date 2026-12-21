@@ -7,10 +7,10 @@ use nara_animation::{
 };
 use nara_app::App;
 use nara_asset::{AssetPlugin, Assets, add_asset, allocate_anonymous_handle};
-use nara_core::{Quat, Vec2};
+use nara_core::{Quat, Vec3};
 use nara_ecs::Messages;
 use nara_reflect::{ComponentTypeId, Schema};
-use nara_scene::spatial::{Transform2d, Transform3d, Visibility};
+use nara_scene::spatial::{RenderOrder2d, Transform, Visibility};
 
 const STEP: Duration = Duration::from_millis(10);
 const CLIP_LENGTH: Duration = Duration::from_millis(80);
@@ -45,7 +45,7 @@ fn clip(tracks: Vec<PropertyTrack>) -> PropertyAnimationClip {
 
 fn translation_clip(start: f32) -> PropertyAnimationClip {
     clip(vec![track(
-        Transform2d::COMPONENT_ID,
+        Transform::COMPONENT_ID,
         "translation.x",
         vec![
             PropertyKeyframe::new(Duration::ZERO, KeyframeValue::F32(start), Easing::Linear),
@@ -61,13 +61,13 @@ fn weighted_clips_normalize_per_path_and_blend_rotations_on_the_shortest_arc() {
     let pose = |x, rotation, visibility: &str| {
         clip(vec![
             constant(
-                Transform2d::COMPONENT_ID,
+                Transform::COMPONENT_ID,
                 "translation",
-                KeyframeValue::Vec2(Vec2::splat(x)),
+                KeyframeValue::Vec3(Vec3::new(x, x, 0.0)),
             ),
-            constant(Transform2d::COMPONENT_ID, "scale.x", KeyframeValue::F32(x)),
+            constant(Transform::COMPONENT_ID, "scale.x", KeyframeValue::F32(x)),
             constant(
-                Transform3d::COMPONENT_ID,
+                Transform::COMPONENT_ID,
                 "rotation",
                 KeyframeValue::Quat(rotation),
             ),
@@ -84,16 +84,16 @@ fn weighted_clips_normalize_per_path_and_blend_rotations_on_the_shortest_arc() {
         world,
         clip(vec![
             constant(
-                Transform2d::COMPONENT_ID,
+                Transform::COMPONENT_ID,
                 "translation.x",
                 KeyframeValue::F32(9.0),
             ),
+            constant(Transform::COMPONENT_ID, "scale.x", KeyframeValue::F32(8.0)),
             constant(
-                Transform2d::COMPONENT_ID,
-                "scale.x",
-                KeyframeValue::F32(8.0),
+                RenderOrder2d::COMPONENT_ID,
+                "sub_order",
+                KeyframeValue::F32(7.0),
             ),
-            constant(Transform2d::COMPONENT_ID, "z", KeyframeValue::F32(7.0)),
         ]),
     )
     .unwrap();
@@ -104,8 +104,8 @@ fn weighted_clips_normalize_per_path_and_blend_rotations_on_the_shortest_arc() {
         .unwrap();
     let entity = world
         .spawn((
-            Transform2d::default(),
-            Transform3d::default(),
+            Transform::default(),
+            RenderOrder2d::default(),
             Visibility::Inherited,
             player,
         ))
@@ -113,11 +113,11 @@ fn weighted_clips_normalize_per_path_and_blend_rotations_on_the_shortest_arc() {
 
     app.step_fixed(STEP).unwrap();
     let world = app.world();
-    let transform = world.get::<Transform2d>(entity).unwrap();
-    assert_eq!(transform.translation, Vec2::new(9.0, 4.0));
-    assert_eq!(transform.scale, Vec2::new(6.0, 1.0));
-    assert_eq!(transform.z, 7.0);
-    let rotation = world.get::<Transform3d>(entity).unwrap().rotation;
+    let transform = world.get::<Transform>(entity).unwrap();
+    assert_eq!(transform.translation, Vec3::new(9.0, 4.0, 0.0));
+    assert_eq!(transform.scale, Vec3::new(6.0, 1.0, 1.0));
+    assert_eq!(world.get::<RenderOrder2d>(entity).unwrap().sub_order, 7.0);
+    let rotation = world.get::<Transform>(entity).unwrap().rotation;
     assert!(rotation.dot(Quat::from_rotation_y(1.0)).abs() > 0.999_999);
     assert_eq!(world.get::<Visibility>(entity), Some(&Visibility::Visible));
 
@@ -130,11 +130,11 @@ fn weighted_clips_normalize_per_path_and_blend_rotations_on_the_shortest_arc() {
     app.step_fixed(STEP).unwrap();
     let world = app.world();
     assert_eq!(
-        world.get::<Transform2d>(entity).unwrap().translation,
-        Vec2::splat(6.0)
+        world.get::<Transform>(entity).unwrap().translation,
+        Vec3::new(6.0, 6.0, 0.0)
     );
     assert_eq!(world.get::<Visibility>(entity), Some(&Visibility::Hidden));
-    let rotation = world.get::<Transform3d>(entity).unwrap().rotation;
+    let rotation = world.get::<Transform>(entity).unwrap().rotation;
     assert!(rotation.dot(Quat::from_rotation_y(2.0)).abs() > 0.999_999);
 }
 
@@ -145,15 +145,9 @@ fn cross_fade_waits_for_assets_and_uses_the_reloaded_destination_at_its_current_
     let a = add_asset(world, translation_clip(0.0)).unwrap();
     let b = allocate_anonymous_handle().unwrap();
     let entity = world
-        .spawn((Transform2d::default(), AnimationPlayer::new(a)))
+        .spawn((Transform::default(), AnimationPlayer::new(a)))
         .id();
-    let x = |app: &App| {
-        app.world()
-            .get::<Transform2d>(entity)
-            .unwrap()
-            .translation
-            .x
-    };
+    let x = |app: &App| app.world().get::<Transform>(entity).unwrap().translation.x;
     let elapsed = |app: &App| {
         app.world()
             .get::<AnimationPlayer>(entity)
@@ -211,7 +205,7 @@ fn cross_fade_markers_use_the_weight_at_each_crossing() {
             STEP * 20,
             PropertyPlaybackMode::Once,
             vec![constant(
-                Transform2d::COMPONENT_ID,
+                Transform::COMPONENT_ID,
                 "translation.y",
                 KeyframeValue::F32(1.0),
             )],
@@ -227,7 +221,7 @@ fn cross_fade_markers_use_the_weight_at_each_crossing() {
         let b = add_asset(world, translation_clip(10.0)).unwrap();
         let mut player = AnimationPlayer::new(a);
         player.cross_fade_to(b, STEP * 10);
-        world.spawn((Transform2d::default(), player));
+        world.spawn((Transform::default(), player));
         let mut events = world
             .resource::<Messages<PropertyAnimationEvent>>()
             .get_cursor_current();
@@ -255,7 +249,7 @@ fn redirecting_a_fade_keeps_applied_weights_and_active_clip_times() {
     let a = add_asset(world, translation_clip(0.0)).unwrap();
     let b = add_asset(world, translation_clip(10.0)).unwrap();
     let entity = world
-        .spawn((Transform2d::default(), AnimationPlayer::new(a)))
+        .spawn((Transform::default(), AnimationPlayer::new(a)))
         .id();
     app.step_fixed(STEP).unwrap();
 
@@ -271,7 +265,7 @@ fn redirecting_a_fade_keeps_applied_weights_and_active_clip_times() {
             .cross_fade_to(clip, duration);
         for &x in expected {
             app.step_fixed(STEP).unwrap();
-            let transform = app.world().get::<Transform2d>(entity).unwrap();
+            let transform = app.world().get::<Transform>(entity).unwrap();
             assert_eq!(transform.translation.x, x);
         }
     }
@@ -289,7 +283,7 @@ fn a_failed_blended_sample_preserves_fields_time_and_events() {
             PropertyPlaybackMode::Once,
             vec![
                 constant(
-                    Transform2d::COMPONENT_ID,
+                    Transform::COMPONENT_ID,
                     "translation.x",
                     KeyframeValue::F32(10.0),
                 ),
@@ -310,11 +304,11 @@ fn a_failed_blended_sample_preserves_fields_time_and_events() {
     let mut player = AnimationPlayer::new(a);
     player.play_weighted([(a, 1.0), (b, 1.0)]).unwrap();
     let entity = world
-        .spawn((Transform2d::default(), Visibility::Inherited, player))
+        .spawn((Transform::default(), Visibility::Inherited, player))
         .id();
     let ticks = world
         .entity(entity)
-        .get_change_ticks::<Transform2d>()
+        .get_change_ticks::<Transform>()
         .unwrap()
         .changed;
     let mut events = world
@@ -329,11 +323,11 @@ fn a_failed_blended_sample_preserves_fields_time_and_events() {
     );
     assert!(!player.is_playing());
     assert_eq!(player.elapsed(), Duration::ZERO);
-    assert_eq!(world.get::<Transform2d>(entity).unwrap().translation.x, 0.0);
+    assert_eq!(world.get::<Transform>(entity).unwrap().translation.x, 0.0);
     assert_eq!(
         world
             .entity(entity)
-            .get_change_ticks::<Transform2d>()
+            .get_change_ticks::<Transform>()
             .unwrap()
             .changed,
         ticks

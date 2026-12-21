@@ -6,7 +6,7 @@ use nara_reflect::{
     runtime_wire::{decode_json, encode_json},
 };
 
-use crate::{SceneAsset, ScenePlugin, spatial::Transform2d, switch_scene_asset_sync};
+use crate::{SceneAsset, ScenePlugin, spatial::Transform, switch_scene_asset_sync};
 
 use super::*;
 
@@ -41,12 +41,10 @@ impl Fixture {
         let instance = switch_scene_asset_sync(world, asset, &cooked).unwrap();
         let target = LiveEntityAddress { instance, entity };
         let live = resolve(world, target).unwrap();
-        world
-            .entity_mut(live)
-            .insert(Transform2d::from_xy(1.0, 20.0));
+        world.entity_mut(live).insert(Transform::from_xy(1.0, 20.0));
         RuntimeBridgeSession::open_live(world, 72, RuntimeBridgeLimits::default(), receipt_limits)
             .unwrap();
-        app.register_runtime_access::<Transform2d>(RuntimeComponentPermissions::read_write())
+        app.register_runtime_access::<Transform>(RuntimeComponentPermissions::read_write())
             .unwrap();
         let action = ActionDescriptor {
             id: RuntimeActionId::new("game.reset").unwrap(),
@@ -79,7 +77,7 @@ impl Fixture {
         FencedWrite {
             operation: RuntimeOp::WriteField {
                 target: self.target,
-                component: ComponentTypeId::new(Transform2d::COMPONENT_ID),
+                component: ComponentTypeId::new(Transform::COMPONENT_ID),
                 path: "translation.x".parse().unwrap(),
                 value: ComponentValue::f64(value).unwrap(),
             },
@@ -92,7 +90,7 @@ impl Fixture {
         let response = self.send(LiveBridgeRequest::ReadField {
             session_epoch: self.stamp.session_epoch,
             target: self.target,
-            component: ComponentTypeId::new(Transform2d::COMPONENT_ID),
+            component: ComponentTypeId::new(Transform::COMPONENT_ID),
             path: path.parse().unwrap(),
         });
         let LiveBridgeResponse::Field {
@@ -150,7 +148,7 @@ impl Fixture {
     fn position(&mut self) -> f32 {
         let world = self.app.world_mut().unwrap();
         world
-            .get::<Transform2d>(resolve(world, self.target).unwrap())
+            .get::<Transform>(resolve(world, self.target).unwrap())
             .unwrap()
             .translation
             .x
@@ -160,16 +158,19 @@ impl Fixture {
 #[test]
 fn discovers_grants_actions_caps_and_the_current_stamp_on_json() {
     let mut fixture = Fixture::new(LiveReceiptLimits::default());
-    fixture.app.register_runtime_access::<super::super::Transform3d>(
-        RuntimeComponentPermissions::default(),
-    ).unwrap();
+    fixture
+        .app
+        .register_runtime_access::<crate::spatial::RenderOrder2d>(
+            RuntimeComponentPermissions::default(),
+        )
+        .unwrap();
     let bytes = encode_json(&LiveBridgeRequest::DescribeCapabilities).unwrap();
     let reply =
         execute_live_bridge_json(fixture.app.world_mut().unwrap(), fixture.stamp, &bytes).unwrap();
     let LiveBridgeResponse::Capabilities(capabilities) = decode_json(&reply).unwrap() else {
         panic!("expected capabilities");
     };
-    assert_eq!(LIVE_BRIDGE_PROTOCOL_VERSION, 2);
+    assert_eq!(LIVE_BRIDGE_PROTOCOL_VERSION, 3);
     assert_eq!(capabilities.protocol_version, LIVE_BRIDGE_PROTOCOL_VERSION);
     assert!(capabilities.supports_field_versions);
     assert!(capabilities.supports_atomic_multi_field_write);
@@ -180,7 +181,7 @@ fn discovers_grants_actions_caps_and_the_current_stamp_on_json() {
     );
     assert_eq!(
         capabilities.components[0].component.as_str(),
-        Transform2d::COMPONENT_ID
+        Transform::COMPONENT_ID
     );
     assert_eq!(capabilities.components.len(), 1);
     assert_eq!(
@@ -292,7 +293,7 @@ fn atomic_second_field_rejection_preserves_the_first_value_version_and_change_ti
     let change_tick = |world: &World| {
         world
             .entity(resolve(world, target).unwrap())
-            .get_change_ticks::<Transform2d>()
+            .get_change_ticks::<Transform>()
             .unwrap()
             .changed
     };
@@ -370,24 +371,28 @@ fn atomic_nested_fields_commit_together_and_replay_once() {
 
 #[test]
 fn atomic_preflight_requires_each_write_grant_and_live_component() {
-    use crate::spatial::Transform3d;
+    use crate::spatial::RenderOrder2d;
 
     let mut fixture = Fixture::new(LiveReceiptLimits::default());
     let mut caps = RuntimeCapabilities::default();
-    caps.register::<Transform2d>(
+    caps.register::<Transform>(
         RuntimeComponentPermissions::write_fields(["translation.x".parse().unwrap()])
             .with_read(nara_reflect::FieldScope::All),
     )
     .unwrap();
-    caps.register::<Transform3d>(RuntimeComponentPermissions::read_write())
+    caps.register::<RenderOrder2d>(RuntimeComponentPermissions::read_write())
         .unwrap();
     fixture.app.world_mut().unwrap().insert_resource(caps);
     let denied = fixture.write_y(3.0);
     let mut absent = fixture.write(4.0, None);
-    let RuntimeOp::WriteField { component, .. } = &mut absent.operation else {
+    let RuntimeOp::WriteField {
+        component, path, ..
+    } = &mut absent.operation
+    else {
         unreachable!()
     };
-    *component = ComponentTypeId::new(Transform3d::COMPONENT_ID);
+    *component = ComponentTypeId::new(RenderOrder2d::COMPONENT_ID);
+    *path = "sub_order".parse().unwrap();
     for (id, second, error) in [
         (1, denied, LiveWriteError::Unauthorized),
         (2, absent, LiveWriteError::MissingComponent),
@@ -407,9 +412,9 @@ fn atomic_preflight_requires_each_write_grant_and_live_component() {
 fn packed_writes_invalidate_nested_guards_and_no_op_writes_advance_versions() {
     let mut fixture = Fixture::new(LiveReceiptLimits::default());
     let packed = FencedWrite {
-        operation: RuntimeOp::WriteTransforms2d {
+        operation: RuntimeOp::WriteTransformsXy {
             targets: vec![fixture.target],
-            values: vec![2.0, 20.0, 0.0, 1.0, 1.0],
+            values: vec![2.0, 20.0],
         },
         expected_value: None,
         expected_field_version: None,
@@ -444,7 +449,116 @@ fn packed_writes_invalidate_nested_guards_and_no_op_writes_advance_versions() {
     assert!(!changed);
     assert_eq!(fixture.field("translation.x").1, 2);
     assert_eq!(fixture.field("translation.y").1, 1);
-    assert_eq!(fixture.field("translation").1, 2);
+    assert_eq!(fixture.field("translation.z").1, 0);
+    assert_eq!(fixture.field("rotation").1, 0);
+    assert_eq!(fixture.field("scale").1, 0);
+    assert_eq!(fixture.field("translation").1, 3);
+}
+
+#[cfg(feature = "postcard")]
+#[test]
+fn packed_writes_preflight_encoded_confirmations_without_mutating_versions() {
+    use crate::bridge::{
+        MAX_RUNTIME_BRIDGE_RESPONSE_BYTES, RUNTIME_BRIDGE_PROTOCOL_VERSION, ResponseBudget,
+        RuntimeBatchRequest, RuntimeBridgeCodecError,
+    };
+
+    for postcard in [false, true] {
+        for xy in [false, true] {
+            let mut fixture = Fixture::new(LiveReceiptLimits::default());
+            let target = fixture.target;
+            let operation = if xy {
+                RuntimeOp::WriteTransformsXy {
+                    targets: vec![target],
+                    values: vec![4.0, 5.0],
+                }
+            } else {
+                RuntimeOp::WriteTransforms {
+                    targets: vec![target],
+                    values: vec![4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+                }
+            };
+            let world = fixture.app.world_mut().unwrap();
+            let session =
+                RuntimeBridgeSession::open(world, RuntimeBridgeLimits::default()).unwrap();
+            let request = RuntimeBatchRequest {
+                protocol_version: RUNTIME_BRIDGE_PROTOCOL_VERSION,
+                session,
+                expected_revision: None,
+                operations: vec![operation],
+            };
+            let before = *world
+                .get::<Transform>(resolve(world, target).unwrap())
+                .unwrap();
+            let written = RuntimeOpResult::Written;
+            let (input, confirmation_size) = if postcard {
+                (
+                    nara_reflect::runtime_wire::encode_postcard(&request).unwrap(),
+                    nara_reflect::runtime_wire::encode_postcard(&written)
+                        .unwrap()
+                        .len(),
+                )
+            } else {
+                (
+                    encode_json(&request).unwrap(),
+                    encode_json(&written).unwrap().len(),
+                )
+            };
+            let execute = |world: &mut World, maximum| {
+                let mut memory = ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
+                if postcard {
+                    super::super::execute_postcard_metered(
+                        world,
+                        &input,
+                        &mut memory,
+                        None,
+                        maximum,
+                    )
+                } else {
+                    super::super::execute_json_metered(world, &input, &mut memory, None, maximum)
+                }
+            };
+            for maximum in [512, 512 + confirmation_size] {
+                assert!(matches!(
+                    execute(world, maximum),
+                    Err(RuntimeBridgeCodecError::ResponseTooLarge)
+                ));
+                assert_eq!(
+                    world.get::<Transform>(resolve(world, target).unwrap()),
+                    Some(&before)
+                );
+            }
+            for field in [
+                "translation",
+                "translation.x",
+                "translation.y",
+                "translation.z",
+                "rotation",
+                "scale",
+            ] {
+                assert_eq!(fixture.field(field).1, 0, "{field}");
+            }
+            let bytes = execute(
+                fixture.app.world_mut().unwrap(),
+                512 + confirmation_size + 1,
+            )
+            .unwrap();
+            let response: super::super::RuntimeBatchResponse = if postcard {
+                nara_reflect::runtime_wire::decode_postcard_prefix(&bytes)
+                    .unwrap()
+                    .0
+            } else {
+                decode_json(&bytes).unwrap()
+            };
+            assert_eq!(response.results, [RuntimeOpResult::Written]);
+            assert_eq!(fixture.position(), 4.0);
+            assert_eq!(fixture.field("translation.x").1, 1);
+            assert_eq!(fixture.field("translation.y").1, 1);
+            assert_eq!(fixture.field("translation.z").1, u64::from(!xy));
+            assert_eq!(fixture.field("rotation").1, u64::from(!xy));
+            assert_eq!(fixture.field("scale").1, u64::from(!xy));
+        }
+    }
 }
 
 #[test]
@@ -702,7 +816,7 @@ fn signed_zero_guards_are_bit_exact_in_both_directions() {
     for (index, actual) in [-0.0_f32, 0.0].into_iter().enumerate() {
         let world = fixture.app.world_mut().unwrap();
         let entity = resolve(world, fixture.target).unwrap();
-        world.get_mut::<Transform2d>(entity).unwrap().translation.x = actual;
+        world.get_mut::<Transform>(entity).unwrap().translation.x = actual;
         let batch = fixture.batch(
             index as u64 + 1,
             fixture.stamp.into(),
@@ -726,9 +840,9 @@ fn postcard_bulk_digest_can_expand_past_the_json_transport_budget() {
     use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
     let mut fixture = Fixture::new(LiveReceiptLimits::default());
     let write = FencedWrite {
-        operation: RuntimeOp::WriteTransforms2d {
+        operation: RuntimeOp::WriteTransforms {
             targets: vec![fixture.target; MAX_BULK_TRANSFORMS as usize],
-            values: vec![1.234_567_8e-30; 5 * MAX_BULK_TRANSFORMS as usize],
+            values: vec![1.234_567_8e-30; 10 * MAX_BULK_TRANSFORMS as usize],
         },
         expected_value: None,
         expected_field_version: None,
@@ -736,7 +850,7 @@ fn postcard_bulk_digest_can_expand_past_the_json_transport_budget() {
     let request = LiveBridgeRequest::ReliableWrite(fixture.batch(
         1,
         fixture.stamp.into(),
-        vec![write.clone(); 3],
+        vec![write.clone(); 2],
     ));
     let bytes = encode_postcard(&request).unwrap();
     assert!(bytes.len() < MAX_RUNTIME_BRIDGE_REQUEST_BYTES);
@@ -748,7 +862,7 @@ fn postcard_bulk_digest_can_expand_past_the_json_transport_budget() {
         decode_postcard_prefix::<LiveBridgeResponse>(&reply).unwrap(),
         (
             LiveBridgeResponse::Receipt(ReliableWriteReceipt {
-                committed_prefix: 3,
+                committed_prefix: 2,
                 ..
             }),
             []
@@ -850,12 +964,12 @@ fn json_and_postcard_share_the_same_reliable_digest_and_receipt() {
 fn removing_and_reinserting_a_component_invalidates_child_guards() {
     let mut fixture = Fixture::new(LiveReceiptLimits::default());
     let mut caps = RuntimeCapabilities::default();
-    caps.register::<Transform2d>(RuntimeComponentPermissions::full())
+    caps.register::<Transform>(RuntimeComponentPermissions::full())
         .unwrap();
     fixture.app.world_mut().unwrap().insert_resource(caps);
     let (_, version) = fixture.field("translation.x");
     let target = fixture.target;
-    let component = ComponentTypeId::new(Transform2d::COMPONENT_ID);
+    let component = ComponentTypeId::new(Transform::COMPONENT_ID);
     let write = |operation| FencedWrite {
         operation,
         expected_value: None,
@@ -868,7 +982,7 @@ fn removing_and_reinserting_a_component_invalidates_child_guards() {
     let insert = write(RuntimeOp::InsertComponent {
         target,
         component,
-        value: Transform2d::from_xy(1.0, 20.0).encode_component().unwrap(),
+        value: Transform::from_xy(1.0, 20.0).encode_component().unwrap(),
     });
     let batch = fixture.batch(1, fixture.stamp.into(), vec![remove, insert]);
     assert_eq!(fixture.receipt(batch).committed_prefix, 2);
@@ -933,7 +1047,7 @@ fn retiring_an_instance_discards_only_its_field_versions() {
         .instance;
     fixture.target.instance = additive;
     let entity = resolve(world, fixture.target).unwrap();
-    world.entity_mut(entity).insert(Transform2d::IDENTITY);
+    world.entity_mut(entity).insert(Transform::IDENTITY);
     let second = fixture.atomic(2, vec![fixture.write(3.0, None)]);
     assert_eq!(fixture.receipt(second).committed_prefix, 1);
     let world = fixture.app.world_mut().unwrap();

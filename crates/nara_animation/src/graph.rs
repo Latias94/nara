@@ -54,7 +54,9 @@ pub use playback::{AnimationGraphPlayer, AnimationMachine};
 #[cfg(feature = "runtime")]
 pub use root_motion::{AnimationRootMotionSet, RootMotion3d, RootMotionDelta, RootMotionMode};
 #[cfg(feature = "authoring")]
-pub use source::{AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
+pub use source::{
+    AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES, SpatialGraphMigrationError,
+};
 pub use state_machine::StateMachineBuilder;
 
 #[cfg(feature = "runtime")]
@@ -172,6 +174,8 @@ pub enum AnimationGraphError {
     },
     #[error("root motion requires whole translation and rotation tracks")]
     PartialRootTrack,
+    #[error("root motion cannot extract rotation track {0}")]
+    UnsupportedRootRotationTrack(nara_reflect::ComponentFieldPath),
     #[error("the root motion hierarchy has an invalid local transform or parent link")]
     InvalidRootMotionBasis,
     #[cfg(feature = "runtime")]

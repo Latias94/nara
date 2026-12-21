@@ -3,13 +3,12 @@ use std::f32::consts::PI;
 use crate::FabrikIk3d;
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{Entity, World, error::BevyError};
-use nara_scene::spatial::{ChildOf, GlobalTransform3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform};
 
 use super::{
     IkPole3d, PoseConstraintStatus, PoseState,
     chain::{BoneLink, perpendicular},
-    hierarchy_path, math, propagate_pose, reach, set_rotation,
-    socket::SocketPoses,
+    hierarchy_path, math, propagate_pose, reach, set_rotation, socket,
 };
 
 const MAX_ITERATIONS: u32 = 128;
@@ -57,7 +56,7 @@ impl ResolvedFabrik {
                     .resolve(world, owner)
                     .filter(|&entity| {
                         world
-                            .get::<nara_scene::spatial::Transform3d>(entity)
+                            .get::<nara_scene::spatial::Transform>(entity)
                             .is_some()
                     })
                     .ok_or(MissingJoint)
@@ -110,7 +109,7 @@ pub(super) fn solve(
     resolved: &ResolvedFabrik,
 ) -> Result<(), BevyError> {
     let mut scratch = std::mem::take(&mut state.fabrik);
-    let Some(weight) = solution(world, owner, resolved, &state.socket_poses, &mut scratch) else {
+    let Some(weight) = solution(world, owner, resolved, &mut scratch) else {
         state.fabrik = scratch;
         return Ok(());
     };
@@ -135,7 +134,6 @@ fn solution(
     world: &World,
     owner: Entity,
     resolved: &ResolvedFabrik,
-    sockets: &SocketPoses,
     scratch: &mut FabrikScratch,
 ) -> Option<f32> {
     let settings = world.get::<FabrikIk3d>(owner)?;
@@ -157,15 +155,7 @@ fn solution(
         links.push(BoneLink::between(world, pair[0], pair[1])?);
     }
     let mut root = links[0];
-    let mut world_affine = |entity| {
-        sockets.fold_world_path(
-            world,
-            entity,
-            hierarchy,
-            Affine3A::IDENTITY.as_daffine3(),
-            |parent, local| parent * local.affine().as_daffine3(),
-        )
-    };
+    let mut world_affine = |entity| socket::world_affine(world, entity, hierarchy);
     let parent = match world.get::<ChildOf>(root.entity) {
         Some(parent) => world_affine(parent.parent())?,
         None => Affine3A::IDENTITY.as_daffine3(),
@@ -176,7 +166,7 @@ fn solution(
     let origin = parent.transform_point3(root.local.translation.as_dvec3());
     let inverse = parent.matrix3.inverse();
     let mut entity_point = |entity, offset: Vec3| {
-        world.get::<GlobalTransform3d>(entity)?;
+        world.get::<GlobalTransform>(entity)?;
         Some(world_affine(entity)?.transform_point3(offset.as_dvec3()))
     };
     let target = match resolved.target_entity {

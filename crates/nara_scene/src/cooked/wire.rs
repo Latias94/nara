@@ -231,8 +231,12 @@ impl<'a> Reader<'a> {
         }
         self.expect_minimum(count, COLUMN_HEADER_LEN)?;
         let mut columns = reserved::<Column<'a>>(count)?;
+        let retired = ["nara.Transform2d", "nara.Transform3d"].map(|id| (type_hash(id), id));
         for _ in 0..count {
             let type_hash = u64::from_le_bytes(self.read_array()?);
+            if let Some(&(_, component)) = retired.iter().find(|(hash, _)| *hash == type_hash) {
+                return Err(CookedSceneError::RetiredComponent { component });
+            }
             if columns
                 .last()
                 .is_some_and(|previous| previous.type_hash >= type_hash)

@@ -6,7 +6,7 @@ use super::super::{
     fixtures::{app, graph, ms, once, player, pose, set_parameter, translation},
 };
 use crate::{AnimationTargetEntities, PropertyAnimationError};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 #[test]
 fn despawned_bindings_are_compacted_without_recapturing_live_rest() {
@@ -15,8 +15,8 @@ fn despawned_bindings_are_compacted_without_recapturing_live_rest() {
     let transient_id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
     let stable_id = "00000000-0000-4000-8000-000000000002".parse().unwrap();
     let stable_rest = 8.0 * Vec3::Y;
-    let stable = world.spawn(Transform3d::from_translation(stable_rest)).id();
-    let mut transient = world.spawn(Transform3d::IDENTITY).id();
+    let stable = world.spawn(Transform::from_translation(stable_rest)).id();
+    let mut transient = world.spawn(Transform::IDENTITY).id();
     let targets = |transient| {
         AnimationTargetEntities::new([(transient_id, transient), (stable_id, stable)].into())
     };
@@ -55,7 +55,7 @@ fn despawned_bindings_are_compacted_without_recapturing_live_rest() {
         assert!(
             matches!(state.error(), Some(AnimationGraphError::Property(PropertyAnimationError::MissingTarget(id))) if *id == transient_id)
         );
-        assert_eq!(state.layer_only, [0]);
+        assert_eq!(state.held_fields, [0]);
 
         set_parameter(&mut app, owner, "overlay", AnimParam::Float(0.0));
         app.step_fixed(ms(10)).unwrap();
@@ -64,16 +64,16 @@ fn despawned_bindings_are_compacted_without_recapturing_live_rest() {
 
         let world = app.world_mut().unwrap();
         transient = world
-            .spawn(Transform3d::from_translation(height * Vec3::Y))
+            .spawn(Transform::from_translation(height * Vec3::Y))
             .id();
         world.entity_mut(owner).insert(targets(transient));
         set_parameter(&mut app, owner, "overlay", AnimParam::Float(0.5));
         app.step_fixed(ms(10)).unwrap();
         let state = player(&app, owner);
         assert!(state.error().is_none());
-        let mut layer_only = state.layer_only.clone();
-        layer_only.sort_unstable();
-        assert_eq!(layer_only, [0, 1]);
+        let mut held_fields = state.held_fields.clone();
+        held_fields.sort_unstable();
+        assert_eq!(held_fields, [0, 1]);
         assert_eq!(
             pose(&app, transient).translation,
             Vec3::new(5.0, height * 0.5, 0.0)
@@ -88,7 +88,7 @@ fn despawned_bindings_are_compacted_without_recapturing_live_rest() {
         .pause();
     assert!(world.despawn(transient));
     app.step_fixed(ms(10)).unwrap();
-    assert_eq!(player(&app, owner).layer_only, [0]);
+    assert_eq!(player(&app, owner).held_fields, [0]);
     assert_eq!(pose(&app, stable).translation, stable_overlay);
 }
 

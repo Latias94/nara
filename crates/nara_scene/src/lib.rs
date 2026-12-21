@@ -31,36 +31,13 @@ pub use spline::{Spline2d, Spline3d};
 pub mod spatial {
     pub use crate::reparent::*;
     pub use nara_scene_data::spatial::*;
-
-    use nara_ecs::{Entity, World};
-
-    /// Writes the leaf-to-root entity path, including transformless parents.
-    /// Returns false for a missing entity or a hierarchy cycle.
-    pub fn hierarchy_into(world: &World, entity: Entity, path: &mut Vec<Entity>) -> bool {
-        path.clear();
-        let parent = |entity| world.get::<ChildOf>(entity).map(ChildOf::parent);
-        let mut cursor = Some(entity);
-        let mut ahead = cursor;
-        while let Some(entity) = cursor {
-            if world.get_entity(entity).is_err() {
-                return false;
-            }
-            path.push(entity);
-            cursor = parent(entity);
-            ahead = ahead.and_then(parent).and_then(parent);
-            if cursor.is_some() && cursor == ahead {
-                return false;
-            }
-        }
-        true
-    }
 }
 pub use spatial::{
     EnvironmentFrame3d, EnvironmentHistory3d, FloatingOrigin3d, FloatingOriginSettings3d,
     SurfaceAccumulationTargets3d, WindPhase3d, WorldOriginOffset3d, WorldWind3d,
 };
 pub use spatial::{
-    SpatialRoots3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+    SpatialRoots, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
     WorldOriginRebaseSet,
 };
 #[cfg(feature = "runtime")]
@@ -117,8 +94,7 @@ pub mod prelude {
     pub use crate::pool::{EntityPool, EntityPoolConfig, PoolKey, PoolStats};
     pub use crate::reparent::*;
     pub use crate::spatial::{
-        GlobalTransform2d, GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform2d,
-        Transform3d,
+        GlobalRenderOrder2d, GlobalTransform, OriginExempt, RenderOrder2d, SpatialPlugin, Transform,
     };
     pub use crate::{DespawnAfter, EntityIdentity, Name, SpatialDiscontinuity, Tags, Visibility};
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]

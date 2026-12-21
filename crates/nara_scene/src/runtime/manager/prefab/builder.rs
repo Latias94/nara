@@ -1,9 +1,5 @@
 use super::*;
-use crate::{
-    EntityIdentity, Name, SceneMember,
-    cooked::PreparedScene,
-    spatial::{GlobalTransform2d, GlobalTransform3d},
-};
+use crate::{EntityIdentity, Name, SceneMember, cooked::PreparedScene, spatial::GlobalTransform};
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::{ChildOf, Children};
 use std::any::TypeId;
@@ -25,8 +21,8 @@ pub struct PrefabSpawnBuilder<'a> {
 pub(super) struct Overrides {
     edits: Vec<Edit>,
     pub(super) components: Vec<TypeId>,
-    pub(super) transform_2d: bool,
-    pub(super) transform_3d: bool,
+    pub(super) register: Vec<fn(&mut World) -> nara_ecs::bevy_ecs::component::ComponentId>,
+    pub(super) transform: bool,
 }
 impl Overrides {
     pub(super) fn prepare(
@@ -43,8 +39,9 @@ impl Overrides {
                 TypeId::of::<PrefabParentUnloadPolicy>(),
                 TypeId::of::<ChildOf>(),
                 TypeId::of::<Children>(),
-                TypeId::of::<GlobalTransform2d>(),
-                TypeId::of::<GlobalTransform3d>(),
+                TypeId::of::<GlobalTransform>(),
+                TypeId::of::<crate::spatial::GlobalRenderOrder2d>(),
+                TypeId::of::<crate::spatial::SpatialAffineOverride>(),
             ]
             .contains(ty)
         }) {
@@ -86,46 +83,28 @@ impl<'a> PrefabSpawnBuilder<'a> {
     pub fn with_name(self, name: impl Into<String>) -> Self {
         self.with_component(Name::new(name))
     }
-    pub fn with_transform_2d(self, value: Transform2d) -> Self {
-        self.edit_2d(move |t| *t = value)
-    }
-    pub fn with_transform_3d(self, value: Transform3d) -> Self {
-        self.edit_3d(move |t| *t = value)
+    pub fn with_transform(self, value: Transform) -> Self {
+        self.edit_transform(move |t| *t = value)
     }
     pub fn with_translation(self, value: Vec3) -> Self {
-        self.edit_3d(move |t| t.translation = value)
+        self.edit_transform(move |t| t.translation = value)
     }
     pub fn with_rotation(self, value: Quat) -> Self {
-        self.edit_3d(move |t| t.rotation = value)
+        self.edit_transform(move |t| t.rotation = value)
     }
     pub fn with_scale(self, value: Vec3) -> Self {
-        self.edit_3d(move |t| t.scale = value)
+        self.edit_transform(move |t| t.scale = value)
     }
-    pub fn with_translation_2d(self, value: Vec2) -> Self {
-        self.edit_2d(move |t| t.translation = value)
+    pub fn with_xy(self, value: Vec2) -> Self {
+        self.edit_transform(move |t| t.set_xy(value))
     }
-    pub fn with_rotation_2d(self, value: f32) -> Self {
-        self.edit_2d(move |t| t.rotation = value)
+    pub fn with_rotation_z(self, value: f32) -> Self {
+        self.edit_transform(move |t| t.rotation = Quat::from_rotation_z(value))
     }
-    pub fn with_scale_2d(self, value: Vec2) -> Self {
-        self.edit_2d(move |t| t.scale = value)
-    }
-    fn edit_2d(mut self, edit: impl Fn(&mut Transform2d) + Send + Sync + 'static) -> Self {
-        self.overrides.transform_2d = true;
+    fn edit_transform(mut self, edit: impl Fn(&mut Transform) + Send + Sync + 'static) -> Self {
+        self.overrides.transform = true;
         self.overrides.edits.push(Box::new(move |scene, _| {
-            scene.map_root_components::<Transform2d>(|value| {
-                let mut t = value.unwrap_or_default();
-                edit(&mut t);
-                t
-            });
-            None
-        }));
-        self
-    }
-    fn edit_3d(mut self, edit: impl Fn(&mut Transform3d) + Send + Sync + 'static) -> Self {
-        self.overrides.transform_3d = true;
-        self.overrides.edits.push(Box::new(move |scene, _| {
-            scene.map_root_components::<Transform3d>(|value| {
+            scene.map_root_components::<Transform>(|value| {
                 let mut t = value.unwrap_or_default();
                 edit(&mut t);
                 t
@@ -138,13 +117,18 @@ impl<'a> PrefabSpawnBuilder<'a> {
     pub fn with_component<T: Component>(mut self, component: T) -> Self {
         let ty = TypeId::of::<T>();
         let any = &component as &dyn std::any::Any;
-        if let Some(t) = any.downcast_ref::<Transform2d>() {
-            return self.with_transform_2d(*t);
+        if let Some(t) = any.downcast_ref::<Transform>() {
+            return self.with_transform(*t);
         }
-        if let Some(t) = any.downcast_ref::<Transform3d>() {
-            return self.with_transform_3d(*t);
+        if let Some(&marker) = any.downcast_ref::<crate::spatial::OriginExempt>() {
+            self.overrides.edits.push(Box::new(move |scene, _| {
+                scene.map_root_components(|_| marker);
+                None
+            }));
+            return self;
         }
         self.overrides.components.push(ty);
+        self.overrides.register.push(World::register_component::<T>);
         self.overrides.edits.push(Box::new(move |scene, slot| {
             let component = scene.override_component(slot, component).err()?;
             Some(Box::new(move |world, entity| {

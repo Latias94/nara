@@ -1,6 +1,59 @@
 #[cfg(all(feature = "cook", feature = "runtime"))]
 use super::fixtures::{app, ms};
 
+#[cfg(feature = "authoring")]
+#[test]
+fn graph_spatial_migration_locates_legacy_additive_scale_curves() {
+    use nara_animation::{
+        PropertyAnimationClip,
+        graph::{AnimationGraphSource, SpatialGraphMigrationError},
+    };
+
+    let doc = r#"AnimationGraph(root: AddLayer((
+        base: Clip((clip: Asset("00000000-0000-0000-0000-000000000001"))),
+        layer: Clip((clip: Asset("00000000-0000-0000-0000-000000000002"))),
+        mode: Additive, weight: Constant(1.0),
+    )))"#;
+    let graph = AnimationGraphSource::from_ron(doc).unwrap();
+    let legacy = PropertyAnimationClip::from_ron(
+        r#"PropertyAnimationClip(duration_ns: 30, tracks: [
+        (component: "nara.Transform2d", path: "scale.x", keyframes: [
+            (time_ns: 0, value: F32(2.0)), (time_ns: 30, value: F32(3.0)),
+        ]),
+    ])"#,
+    )
+    .unwrap();
+    let layer = graph.clip_dependencies()[1];
+    let clips = [(layer, legacy.clone())].into();
+    assert_eq!(
+        graph.validate_spatial_migration(&clips),
+        Err(SpatialGraphMigrationError::LegacyAdditiveScale {
+            layer_node: 2,
+            clip_node: 1,
+            clip: layer,
+            track: 0,
+            path: "scale.x".parse().unwrap(),
+        })
+    );
+    let graph_override =
+        AnimationGraphSource::from_ron(&doc.replace("Additive", "Override")).unwrap();
+    assert_eq!(graph_override.validate_spatial_migration(&clips), Ok(()));
+    assert_eq!(
+        graph.validate_spatial_migration(
+            &[(layer, legacy.migrate_spatial_tracks().unwrap())].into()
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        graph.validate_spatial_migration(&Default::default()),
+        Err(SpatialGraphMigrationError::MissingClip {
+            layer_node: 2,
+            clip_node: 1,
+            clip: layer,
+        })
+    );
+}
+
 #[cfg(all(feature = "cook", feature = "runtime"))]
 #[test]
 fn source_loader_bakes_a_graph_and_requests_its_clip() {

@@ -9,7 +9,7 @@ use nara_ecs::{
 };
 use nara_scene::{
     EntityIdentity, SceneManager, SceneMember,
-    spatial::{ChildOf, GlobalTransform3d, Transform3d},
+    spatial::{ChildOf, GlobalTransform, Transform},
 };
 
 use crate::{BoneSocket, FabrikIk3d, LookAtIk3d, MeshSkin3d, ModelInstance3d, TwoBoneIk3d};
@@ -21,8 +21,8 @@ pub(super) fn observe(world: &mut World) {
     world.insert_resource(StructureChanged(true));
     let mut components = vec![
         world.register_component::<ChildOf>(),
-        world.register_component::<Transform3d>(),
-        world.register_component::<GlobalTransform3d>(),
+        world.register_component::<Transform>(),
+        world.register_component::<GlobalTransform>(),
         world.register_component::<BoneSocket>(),
         world.register_component::<LookAtIk3d>(),
         world.register_component::<TwoBoneIk3d>(),
@@ -66,13 +66,9 @@ type ChangedInputs = (
 );
 
 type LocalPoses<'w, 's> =
-    Query<'w, 's, (Entity, &'static Transform3d), (Changed<Transform3d>, Allow<Disabled>)>;
-type GlobalPoses<'w, 's> = Query<
-    'w,
-    's,
-    (Entity, &'static GlobalTransform3d),
-    (Changed<GlobalTransform3d>, Allow<Disabled>),
->;
+    Query<'w, 's, (Entity, &'static Transform), (Changed<Transform>, Allow<Disabled>)>;
+type GlobalPoses<'w, 's> =
+    Query<'w, 's, (Entity, &'static GlobalTransform), (Changed<GlobalTransform>, Allow<Disabled>)>;
 
 pub(super) fn changed(
     mut structure: ResMut<StructureChanged>,
@@ -81,8 +77,8 @@ pub(super) fn changed(
     mut last_revision: Local<Option<u64>>,
     (local, global): (LocalPoses, GlobalPoses),
     (mut removed_local, mut removed_global): (
-        RemovedComponents<Transform3d>,
-        RemovedComponents<GlobalTransform3d>,
+        RemovedComponents<Transform>,
+        RemovedComponents<GlobalTransform>,
     ),
     mut invalid: Local<(EntityHashSet, EntityHashSet)>,
 ) -> bool {

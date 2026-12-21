@@ -11,7 +11,7 @@ pub const MAX_TIMELINE_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 ///     version: 1,
 ///     duration: 1.0,
 ///     tracks: [
-///         Property(target: SelfEntity, component_type: "nara.Transform2d", field_path: "z",
+///         Property(target: SelfEntity, component_type: "nara.RenderOrder2d", field_path: "sub_order",
 ///                  keyframes: [(time_secs: 0.0, value: F32(0.0)),
 ///                              (time_secs: 1.0, value: F32(2.0))]),
 ///         Signal(name: "sequence", markers: [(time_secs: 1.0, name: "done")]),
@@ -45,6 +45,90 @@ impl TimelineSource {
     pub fn compile(self) -> Result<TimelineAsset, TimelineSourceError> {
         self.check_version()?;
         Ok(TimelineAsset::new(self.duration, self.tracks)?)
+    }
+
+    /// Builds a migrated source document and validates it before returning it to the caller.
+    pub fn migrate_spatial_tracks(self) -> Result<Self, TimelineSourceError> {
+        use nara_reflect::{ComponentFieldPath, ComponentTypeId};
+        use nara_scene_data::authoring::spatial_track_destinations;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use super::TimelineInterpolation;
+        use crate::clip::planar_key_channel;
+
+        self.check_version()?;
+        let mut authored = BTreeMap::<_, BTreeSet<_>>::new();
+        for (index, track) in self.tracks.iter().enumerate() {
+            if let TimelineTrack::Property {
+                target,
+                component_type,
+                field_path,
+                ..
+            } = track
+            {
+                let component = ComponentTypeId::try_new(component_type.as_str())
+                    .map_err(TimelineError::from)?;
+                let path: ComponentFieldPath = field_path.parse().map_err(TimelineError::from)?;
+                if !authored
+                    .entry((target.clone(), component))
+                    .or_default()
+                    .insert(path)
+                {
+                    return Err(
+                        TimelineError::InvalidTrack(index, "duplicate property target").into(),
+                    );
+                }
+            }
+        }
+        let mut tracks = Vec::new();
+        for (index, track) in self.tracks.into_iter().enumerate() {
+            let TimelineTrack::Property {
+                target,
+                component_type,
+                field_path,
+                keyframes,
+            } = track
+            else {
+                tracks.push(track);
+                continue;
+            };
+            let component =
+                ComponentTypeId::try_new(component_type).map_err(TimelineError::from)?;
+            let path: ComponentFieldPath = field_path.parse().map_err(TimelineError::from)?;
+            let destinations = spatial_track_destinations(&component, &path);
+            let split = destinations.len() == 2;
+            let authored_paths = &authored[&(target.clone(), component)];
+            for (axis, (component, path)) in destinations.into_iter().enumerate() {
+                if split && authored_paths.contains(&path) {
+                    continue;
+                }
+                let mut keyframes = keyframes.clone();
+                if split {
+                    let channel = |value: &crate::KeyframeValue| {
+                        planar_key_channel(value, axis).ok_or(TimelineError::InvalidTrack(
+                            index,
+                            "retired planar track requires Vec2 keys and tangents",
+                        ))
+                    };
+                    for key in &mut keyframes {
+                        key.value = channel(&key.value)?;
+                        if let TimelineInterpolation::Hermite(tangents) = &mut key.interpolation {
+                            tangents.incoming = channel(&tangents.incoming)?;
+                            tangents.outgoing = channel(&tangents.outgoing)?;
+                        }
+                    }
+                }
+                tracks.push(TimelineTrack::Property {
+                    target: target.clone(),
+                    component_type: component.to_string(),
+                    field_path: path.to_string(),
+                    keyframes,
+                });
+            }
+        }
+        let source = Self { tracks, ..self };
+        source.clone().compile()?;
+        Ok(source)
     }
 
     fn check_version(&self) -> Result<(), TimelineSourceError> {

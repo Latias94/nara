@@ -10,10 +10,12 @@ use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeI
 use crate::{
     KeyframeValue, PropertyAppliers, PropertyTrack,
     player::{
-        read_component_field, read_registered_rest, read_rest_property, read_transform3d_rest,
+        property3d::{OrderField, OrderWrite},
+        read_registered_rest, read_rest_property, read_transform3d_rest,
+        staging::NativeRest,
     },
 };
-use nara_scene::spatial::{Transform2d, Transform3d};
+use nara_scene::spatial::{RenderOrder2d, Transform};
 
 use super::AnimationGraphError;
 
@@ -24,8 +26,8 @@ type Components = BTreeMap<ComponentTypeId, Paths>;
 pub(in crate::graph) struct Bindings {
     keys: BTreeMap<Entity, Components>,
     fields: Vec<Field>,
-    transforms_2d: BTreeMap<Entity, Transform2d>,
-    transforms_3d: BTreeMap<Entity, Transform3d>,
+    transforms: BTreeMap<Entity, Transform>,
+    orders: BTreeMap<Entity, RenderOrder2d>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -34,6 +36,7 @@ pub(in crate::graph) struct Field {
     pub component: ComponentTypeId,
     pub path: ComponentFieldPath,
     rest: Option<KeyframeValue>,
+    pub(crate) native_rest: Option<NativeRest>,
 }
 
 impl Field {
@@ -66,7 +69,7 @@ impl Field {
     }
 
     pub(super) fn is_whole_rotation(&self) -> bool {
-        self.component.as_str() == Transform3d::COMPONENT_ID
+        self.component.as_str() == Transform::COMPONENT_ID
             && self.path.top_level_field() == Some("rotation")
     }
 
@@ -77,9 +80,8 @@ impl Field {
             return None;
         };
         let width = match (self.component.as_str(), field.as_str()) {
-            (Transform2d::COMPONENT_ID, "translation" | "scale") => 2,
-            (Transform3d::COMPONENT_ID, "translation" | "scale") => 3,
-            (Transform3d::COMPONENT_ID, "rotation") => 4,
+            (Transform::COMPONENT_ID, "translation" | "scale") => 3,
+            (Transform::COMPONENT_ID, "rotation") => 4,
             _ => return None,
         };
         match suffix {
@@ -178,8 +180,8 @@ impl Bindings {
         Self {
             keys: BTreeMap::new(),
             fields: Vec::new(),
-            transforms_2d: BTreeMap::new(),
-            transforms_3d: BTreeMap::new(),
+            transforms: BTreeMap::new(),
+            orders: BTreeMap::new(),
         }
     }
 
@@ -231,37 +233,54 @@ impl Bindings {
                         .ok()
                 };
                 // Capture the whole native transform before a write so later axes see the same rest.
+                let mut native_rest = None;
                 let rest = match track.component.as_str() {
-                    Transform2d::COMPONENT_ID => {
-                        let transform = self.transforms_2d.get(&target).or_else(|| {
-                            let transform = world.get::<Transform2d>(target)?;
-                            Some(&*pending.transforms_2d.entry(target).or_insert(*transform))
+                    Transform::COMPONENT_ID => {
+                        let transform = self.transforms.get(&target).or_else(|| {
+                            let transform = world.get::<Transform>(target)?;
+                            Some(&*pending.transforms.entry(target).or_insert(*transform))
                         });
                         registered_rest().and_then(|rest| {
                             rest.or_else(|| {
-                                read_component_field(transform?, &track.path, authored).ok()
-                            })
-                        })
-                    }
-                    Transform3d::COMPONENT_ID => {
-                        let transform = self.transforms_3d.get(&target).or_else(|| {
-                            let transform = world.get::<Transform3d>(target)?;
-                            Some(&*pending.transforms_3d.entry(target).or_insert(*transform))
-                        });
-                        registered_rest().and_then(|rest| {
-                            rest.or_else(|| {
-                                // Restoration writes the original channels, including nonunit rotations.
-                                let authored = if matches!(track.path.segments(), [ComponentFieldPathSegment::Field(field)] if field == "rotation") {
-                                    &KeyframeValue::Vec4(Vec4::ZERO)
-                                } else {
-                                    authored
+                                let transform = transform?;
+                                let authored = match path.top_level_field() {
+                                    Some("rotation") if path.segments().len() == 1 => {
+                                        &KeyframeValue::Vec4(Vec4::ZERO)
+                                    }
+                                    Some("rotation_z" | "rotation_euler") => {
+                                        native_rest =
+                                            Some(NativeRest::Rotation(transform.rotation));
+                                        authored
+                                    }
+                                    _ => authored,
                                 };
-                                read_transform3d_rest(transform?, &track.path, authored).ok()
+                                read_transform3d_rest(transform, path, authored).ok()
                             })
                         })
                     }
-                    _ => read_rest_property(world, target, &track.component, path, authored)
-                        .ok(),
+                    RenderOrder2d::COMPONENT_ID => {
+                        let order = self.orders.get(&target).or_else(|| {
+                            let order = world.get::<RenderOrder2d>(target)?;
+                            Some(&*pending.orders.entry(target).or_insert(*order))
+                        });
+                        registered_rest().and_then(|rest| {
+                            rest.or_else(|| {
+                                let order = order?;
+                                let field = OrderField::parse(path)?;
+                                native_rest = match field {
+                                    OrderField::YSortOffset => Some(NativeRest::Order(
+                                        OrderWrite::YSortOffset(order.y_sort_offset),
+                                    )),
+                                    OrderField::SortGroup => Some(NativeRest::Order(
+                                        OrderWrite::SortGroup(order.sort_group),
+                                    )),
+                                    _ => None,
+                                };
+                                Some(field.read(order))
+                            })
+                        })
+                    }
+                    _ => read_rest_property(world, target, &track.component, path, authored).ok(),
                 };
                 pending.push(Field {
                     target,
@@ -269,6 +288,7 @@ impl Bindings {
                     path: path.clone(),
                     // Write-only custom properties still work when a layer never needs their rest value.
                     rest,
+                    native_rest,
                 })
             });
         self.fields.len() + index
@@ -305,8 +325,8 @@ impl Bindings {
     pub fn remove_despawned(&mut self, targets: &[Entity], remap: &mut Vec<Option<usize>>) {
         for target in targets {
             self.keys.remove(target);
-            self.transforms_2d.remove(target);
-            self.transforms_3d.remove(target);
+            self.transforms.remove(target);
+            self.orders.remove(target);
         }
 
         self.compact(remap);
@@ -359,8 +379,8 @@ impl Bindings {
     pub fn clear(&mut self) {
         self.keys.clear();
         self.fields.clear();
-        self.transforms_2d.clear();
-        self.transforms_3d.clear();
+        self.transforms.clear();
+        self.orders.clear();
     }
 
     pub fn commit(&mut self, pending: &mut Self) {
@@ -371,8 +391,8 @@ impl Bindings {
                 self.push(field);
             }
             pending.keys.clear();
-            self.transforms_2d.append(&mut pending.transforms_2d);
-            self.transforms_3d.append(&mut pending.transforms_3d);
+            self.transforms.append(&mut pending.transforms);
+            self.orders.append(&mut pending.orders);
         }
     }
 }
@@ -382,16 +402,19 @@ impl Bindings {
         self.fields.iter().map(|field| field.target)
     }
     pub(in crate::graph) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
-        let mut two: Vec<_> = self.transforms_2d.iter().collect();
-        two.sort_by_key(|(e, _)| out.order(**e));
-        out.len_prefix(two.len());
-        for (&e, t) in two {
-            out.entity(e);
-            out.floats(t.translation.to_array());
-            out.f32(t.rotation);
-            out.floats(t.scale.to_array());
+        let mut orders: Vec<_> = self.orders.iter().collect();
+        orders.sort_by_key(|(entity, _)| out.order(**entity));
+        out.len_prefix(orders.len());
+        for (&entity, order) in orders {
+            out.entity(entity);
+            out.u64(order.layer as i64 as u64);
+            out.f32(order.sub_order);
+            out.option(order.y_sort_offset.as_ref(), |out, value| out.f32(*value));
+            out.option(order.sort_group.as_ref(), |out, value| {
+                out.u64(*value as i64 as u64)
+            });
         }
-        let mut three: Vec<_> = self.transforms_3d.iter().collect();
+        let mut three: Vec<_> = self.transforms.iter().collect();
         three.sort_by_key(|(e, _)| out.order(**e));
         out.len_prefix(three.len());
         for (&e, t) in three {

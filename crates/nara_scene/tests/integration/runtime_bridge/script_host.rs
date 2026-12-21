@@ -1,5 +1,5 @@
 use super::*;
-use nara_scene::{bridge::script_host::*, spatial::Transform3d};
+use nara_scene::{bridge::script_host::*, spatial::Transform};
 
 struct Gameplay {
     targets: Vec<LiveEntityAddress>,
@@ -42,14 +42,14 @@ impl GuestScriptModule for Gameplay {
                 target: first,
                 component: component::<Tuning>(),
             },
-            RuntimeOp::ReadTransforms3d {
+            RuntimeOp::ReadTransforms {
                 targets: self.targets.clone(),
             },
         ])?;
         let [
             RuntimeOpResult::Value(ComponentValue::U64(speed)),
             RuntimeOpResult::Value(ComponentValue::Map(fields)),
-            RuntimeOpResult::Transforms3d { values },
+            RuntimeOpResult::Transforms { values },
         ] = read.results.as_slice()
         else {
             panic!("{read:?}")
@@ -69,7 +69,7 @@ impl GuestScriptModule for Gameplay {
         let count = u64::MAX - self.calls;
         let response = bridge.batch(vec![
             write(first, component::<Tuning>(), "speed", speed + 1),
-            RuntimeOp::WriteTransforms3d {
+            RuntimeOp::WriteTransforms {
                 targets: self.targets.clone(),
                 values,
             },
@@ -505,10 +505,10 @@ fn setup() -> (Fixture, Gameplay) {
 fn setup_gameplay(mut f: Fixture) -> (Fixture, Gameplay) {
     let action = register_record_action(&mut f.app).id;
     f.app
-        .register_runtime_access::<Transform3d>(RuntimeComponentPermissions::read_write())
+        .register_runtime_access::<Transform>(RuntimeComponentPermissions::read_write())
         .unwrap();
     for entity in [f.first_entity, f.second_entity] {
-        f.world().entity_mut(entity).insert(Transform3d::default());
+        f.world().entity_mut(entity).insert(Transform::default());
     }
     let speed = RuntimeComponentPermissions::read_fields([path("speed")])
         .with_write(RuntimeComponentPermissions::write_fields([path("speed")]).write);
@@ -518,7 +518,7 @@ fn setup_gameplay(mut f: Fixture) -> (Fixture, Gameplay) {
             components: BTreeMap::from([
                 (component::<Tuning>(), speed),
                 (
-                    component::<Transform3d>(),
+                    component::<Transform>(),
                     RuntimeComponentPermissions::read_write(),
                 ),
             ]),
@@ -606,7 +606,7 @@ fn exercise(transport: ScriptTransport) -> Vec<RuntimeOpResult> {
     fixed(&mut host, f.world(), &ctx).unwrap();
     for entity in [f.first_entity, f.second_entity] {
         assert_eq!(
-            f.world().get::<Transform3d>(entity).unwrap().translation.x,
+            f.world().get::<Transform>(entity).unwrap().translation.x,
             6.0
         );
     }
@@ -618,7 +618,7 @@ fn exercise(transport: ScriptTransport) -> Vec<RuntimeOpResult> {
         f.session,
         None,
         vec![
-            RuntimeOp::ReadTransforms3d {
+            RuntimeOp::ReadTransforms {
                 targets: vec![f.first, f.second],
             },
             RuntimeOp::ReadField {
@@ -708,7 +708,7 @@ fn rejects_ungranted_actions_and_mutations_before_initialization() {
         let grant = candidate
             .grants
             .components
-            .get_mut(&component::<Transform3d>())
+            .get_mut(&component::<Transform>())
             .unwrap();
         match change {
             0 => grant.insert = true,
@@ -757,11 +757,11 @@ fn declared_fields_and_bulk_grants_are_upper_bounds() {
         module
             .grants
             .components
-            .get_mut(&component::<Transform3d>())
+            .get_mut(&component::<Transform>())
             .unwrap()
             .write = nara_reflect::FieldScope::None;
         module.probe = Some(if bulk {
-            RuntimeOp::WriteTransforms3d {
+            RuntimeOp::WriteTransforms {
                 targets: module.targets.clone(),
                 values: vec![0.; 20],
             }

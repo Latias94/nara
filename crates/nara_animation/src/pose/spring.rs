@@ -11,13 +11,12 @@ use nara_ecs::{
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader},
 };
 use nara_scene::WorldWind3d;
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform};
 
 use super::{
     PoseState,
     chain::{BoneLink, cone_direction, perpendicular},
-    hierarchy_into, math, set_rotation,
-    socket::{self, SocketPoses},
+    hierarchy_into, math, set_rotation, socket,
 };
 
 #[derive(Clone, Copy)]
@@ -32,7 +31,7 @@ impl Collider<[f64; 3]> {
     fn from_world(
         origin: [f64; 3],
         shape: SpringCollider3d,
-        global: &GlobalTransform3d,
+        global: &GlobalTransform,
     ) -> Option<Self> {
         let (start, end, radius) = match shape {
             SpringCollider3d::Sphere { offset, radius } => (offset, offset, radius),
@@ -330,11 +329,7 @@ impl SpringWind {
 }
 
 type SpringOwners = QueryState<(Entity, &'static SpringBone3d)>;
-type SpringColliders = QueryState<(
-    Entity,
-    &'static SpringCollider3d,
-    &'static GlobalTransform3d,
-)>;
+type SpringColliders = QueryState<(Entity, &'static SpringCollider3d, &'static GlobalTransform)>;
 type SceneWind = QueryState<(Entity, &'static WorldWind3d)>;
 
 pub(super) fn collect_socket_dependencies(world: &mut World, sockets: &mut BTreeSet<Entity>) {
@@ -417,10 +412,9 @@ pub(super) fn solve(
     }
     work.owners.sort_unstable();
     work.colliders.clear();
-    let sockets = &world.resource::<PoseState>().socket_poses;
     work.colliders
         .extend(colliders.iter(world).filter_map(|(entity, shape, pose)| {
-            let origin = sockets.precise_point(world, entity, Vec3::ZERO, &mut work.chain.path)?;
+            let origin = socket::precise_point(world, entity, Vec3::ZERO, &mut work.chain.path)?;
             let collider = Collider::from_world(origin, *shape, pose)?;
             Some((entity, collider, Bounds::collider(collider)))
         }));
@@ -446,7 +440,6 @@ pub(super) fn solve(
             owner,
             spring,
             frame,
-            &world.resource::<PoseState>().socket_poses,
             work.history.entry(owner).or_default(),
             &mut work.chain,
         )
@@ -475,7 +468,6 @@ fn simulate(
     owner: Entity,
     spring: &SpringBone3d,
     frame: Frame<'_>,
-    sockets: &SocketPoses,
     history: &mut History,
     work: &mut ChainWork,
 ) -> Option<()> {
@@ -503,19 +495,12 @@ fn simulate(
     }
     // Read earlier spring writes from the live locals. The shared pose pass publishes globals
     // after every chain has finished. Resolved socket branches keep their exact post-IK basis.
-    let mut parent = Affine3A::IDENTITY.as_daffine3();
-    for &ancestor in work.path.iter().skip(1).rev() {
-        if let Some(path) = sockets.override_path(ancestor) {
-            parent = path
-                .iter()
-                .fold(Affine3A::IDENTITY.as_daffine3(), |parent, local| {
-                    parent * local.affine().as_daffine3()
-                });
-        } else if let Some(local) = world.get::<Transform3d>(ancestor) {
-            parent *= local.affine().as_daffine3();
-        }
+    let mut parent = socket::affine_in_path(world, &work.path[1..]);
+    let position = socket::affine_in_path(world, &work.path).translation;
+    if !position.is_finite() {
+        return None;
     }
-    let position = sockets.precise_point_in_path(world, &work.path, Vec3::ZERO)?;
+    let position = position.to_array();
     let origin_offset = world
         .get_resource::<nara_scene::WorldOriginOffset3d>()
         .copied()

@@ -15,9 +15,9 @@ use crate::{
         },
         root_motion::RootMotionContext,
     },
-    player::read_rest_property,
+    player::{read_rest_property, staging::NativeRest},
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 pub(super) fn migrate_states(
     previous: &Playback,
@@ -167,8 +167,12 @@ impl Snapshot {
             samples
                 .iter()
                 .map(|(index, sample)| {
-                    let value = read(world, fields.field(*index), sample)
-                        .unwrap_or_else(|_| sample.clone());
+                    let field = fields.field(*index);
+                    let value = if matches!(field.native_rest, Some(NativeRest::Rotation(_))) {
+                        sample.clone()
+                    } else {
+                        read(world, field, sample).unwrap_or_else(|_| sample.clone())
+                    };
                     let velocity = self
                         .previous(fields, *index, &value, || Some(value.clone()))
                         .and_then(|previous| {
@@ -324,6 +328,10 @@ impl Offset {
 }
 
 impl DeadBlend {
+    pub(super) fn owns(&self, index: usize) -> bool {
+        self.offsets.contains_key(&index)
+    }
+
     pub(super) fn start(
         world: &World,
         pose: &mut Pose,
@@ -351,21 +359,31 @@ impl DeadBlend {
                 && matches!(old.value, Value::Quat(_))
                 && let Value::Vec4(channels) = rest
             {
-                let transform = Transform3d {
+                let transform = Transform {
                     rotation: Quat::from_array(channels.to_array()),
-                    ..Transform3d::IDENTITY
+                    ..Transform::IDENTITY
                 };
                 value = Value::Quat(transform.orientation());
                 settle.insert(index, rest.clone());
             }
-            pose.fields
-                .insert(index, Sample::new(value.clone(), value, None));
+            let sample = if duration.is_zero()
+                || difference(&value, &old.value).is_none()
+                || pose.replaces_whole_rotation_with_axes(field, fields)
+            {
+                Sample::release(value)
+            } else {
+                Sample::new(value.clone(), value, None)
+            };
+            pose.fields.insert(index, sample);
         }
         if duration.is_zero() {
             return Ok(None);
         }
         let mut offsets = BTreeMap::new();
         for (&index, sample) in &mut pose.fields {
+            if sample.restore_native {
+                continue;
+            }
             let field = fields.field(index);
             let live = || read(world, field, &sample.value).ok();
             if !root_owns(root, field)
@@ -422,18 +440,24 @@ impl DeadBlend {
 
         let mut missing = Vec::new();
         for (&index, offset) in &mut self.offsets {
+            let field = fields.field(index);
             offset.follow_destination(pose, fields, index);
             if !pose.covers(index, fields)
-                && target_available(world, fields.field(index), &offset.destination, false)?
+                && target_available(world, field, &offset.destination, false)?
             {
-                let destination = if finished {
+                let release = finished || pose.replaces_whole_rotation_with_axes(field, fields);
+                let destination = if release {
                     offset.settle.as_ref().unwrap_or(&offset.destination)
                 } else {
                     &offset.destination
                 };
                 missing.push((
                     index,
-                    Sample::new(destination.clone(), destination.clone(), None),
+                    if release {
+                        Sample::release(destination.clone())
+                    } else {
+                        Sample::new(destination.clone(), destination.clone(), None)
+                    },
                 ));
             }
         }
@@ -441,8 +465,17 @@ impl DeadBlend {
         if finished {
             return Ok(None);
         }
+        self.offsets.retain(|index, _| {
+            !pose
+                .fields
+                .get(index)
+                .is_some_and(|sample| sample.restore_native)
+        });
 
         for (&index, sample) in &mut pose.fields {
+            if sample.restore_native {
+                continue;
+            }
             let field = fields.field(index);
             let offset = self.offsets.get_mut(&index);
             let has_offset = offset.is_some();

@@ -4,7 +4,7 @@ use nara_reflect::{
     ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, Schema,
     SchemaValue,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 const MAX_FROXELS: u32 = 1_048_576;
 const MAX_GRID_DIMENSIONS: [u32; 3] = [256, 256, 128];
@@ -125,7 +125,7 @@ pub enum FogVolumeBlend3d {
 
 /// Local participating medium, transformed by the entity's complete world affine.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     id = "nara.FogVolume3d",
     version = 1,

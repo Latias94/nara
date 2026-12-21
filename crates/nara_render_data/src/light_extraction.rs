@@ -15,7 +15,7 @@ use nara_core::{Color, Diagnostic, DiagnosticSeverity, Vec3, Vec4};
 use nara_ecs::{Entity, EntityRef, Resource, World, bevy_ecs::entity::EntityHashSet};
 use nara_scene::{
     EntityIdentity, SceneMember,
-    spatial::{GlobalTransform3d, InheritedVisibility},
+    spatial::{GlobalTransform, InheritedVisibility},
 };
 
 use crate::{ShadowBias3d, ShadowConfig3d};
@@ -192,7 +192,7 @@ impl CapturedLight {
     fn with_cookie(
         mut self,
         entity: &EntityRef<'_>,
-        transform: &GlobalTransform3d,
+        transform: &GlobalTransform,
         world: &World,
         warnings: Option<&CookieWarnings>,
         report: &impl Fn(&Diagnostic),
@@ -242,7 +242,7 @@ impl CapturedLight {
     }
 }
 
-type LightQuery<L> = (EntityRef<'static>, &'static L, &'static GlobalTransform3d);
+type LightQuery<L> = (EntityRef<'static>, &'static L, &'static GlobalTransform);
 
 impl SceneLights {
     pub fn capture(
@@ -273,21 +273,19 @@ impl SceneLights {
                 self.ambient.push((layers(&entity), radiance));
             }
         }
-        let capture = |entity: &EntityRef<'_>,
-                       transform: &GlobalTransform3d,
-                       shadows,
-                       mut data: LightData| {
-            data.shadowmask_key = light_shadowmask_key(entity);
-            data.shadow_filter = shadow_filter(entity, config);
-            CapturedLight {
-                entity: entity.id(),
-                layers: layers(entity),
-                shadows,
-                data,
-                cookie: None,
-            }
-            .with_cookie(entity, transform, world, warned, &report)
-        };
+        let capture =
+            |entity: &EntityRef<'_>, transform: &GlobalTransform, shadows, mut data: LightData| {
+                data.shadowmask_key = light_shadowmask_key(entity);
+                data.shadow_filter = shadow_filter(entity, config);
+                CapturedLight {
+                    entity: entity.id(),
+                    layers: layers(entity),
+                    shadows,
+                    data,
+                    cookie: None,
+                }
+                .with_cookie(entity, transform, world, warned, &report)
+            };
         for (entity, light, transform) in self.directional_query.iter(world) {
             if visible(&entity)
                 && let Some(radiance) = radiance(light.color, light.intensity)
@@ -527,7 +525,7 @@ fn shadow_filter(entity: &EntityRef<'_>, config: ShadowConfig3d) -> [f32; 4] {
         .filter(config)
 }
 
-fn direction(transform: &GlobalTransform3d) -> Option<Vec3> {
+fn direction(transform: &GlobalTransform) -> Option<Vec3> {
     transform
         .affine()
         .transform_vector3(Vec3::NEG_Z)

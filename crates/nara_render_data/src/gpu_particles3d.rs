@@ -8,7 +8,7 @@ use nara_ecs::{
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 #[cfg(feature = "runtime")]
 use {
     nara_app::VirtualTime,
@@ -165,7 +165,7 @@ fn nonnegative_field(field: &'static str, value: f32) -> Result<(), ComponentCod
     authoring_initial,
     validate = Self::validate
 )]
-#[require(Transform3d, GpuParticleSpawnClock, GpuParticlePlayback)]
+#[require(Transform, GpuParticleSpawnClock, GpuParticlePlayback)]
 #[component(on_add = sync_attached_emitters, on_remove = detach_playback)]
 pub struct GpuParticleEmitter3d {
     pub max_particles: u32,

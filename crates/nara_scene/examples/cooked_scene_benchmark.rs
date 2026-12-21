@@ -5,7 +5,7 @@ use nara_ecs::{Component, World};
 use nara_reflect::{ComponentSchemaCatalog, PackedU16, Schema};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
-    components::{SpriteSource, Transform2d},
+    components::{SpriteSource, Transform},
     cook::cook_flattened_scene,
     cooked::{CookedRegistry, CookedScene},
 };
@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if index > 10 {
             row.parent = Some(entity_id(index % 10 + 1)?);
         }
-        row.set(&Transform2d::from_xy(
+        row.set(&Transform::from_xy(
             f32::from(index % 80),
             f32::from(index / 80),
         ))?;

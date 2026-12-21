@@ -17,12 +17,12 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct PreviewBone {
     pub parent: Option<EntityUuid>,
-    pub rest: Transform3d,
+    pub rest: Transform,
 }
 #[derive(Clone, Debug)]
 pub struct PreviewSocket {
     pub bone: EntityUuid,
-    pub offset: Transform3d,
+    pub offset: Transform,
 }
 /// A deterministic, side-effect-free controller. Arguments are step start, duration,
 /// current world position and requested world displacement. Return applied displacement.
@@ -32,6 +32,9 @@ pub struct PreviewRig {
     pub clips: BTreeMap<AssetProductRef, PropertyAnimationClip>,
     /// Unlisted clip targets get identity rest transforms under the owner.
     pub bones: BTreeMap<EntityUuid, PreviewBone>,
+    /// Optional painter-order rest for each target UUID. The preview owner uses its own rest.
+    pub render_order_rest: BTreeMap<EntityUuid, RenderOrder2d>,
+    pub owner_render_order_rest: Option<RenderOrder2d>,
     pub sockets: BTreeMap<String, PreviewSocket>,
     pub root: Option<EntityUuid>,
     pub mode: RootMotionMode,
@@ -43,6 +46,8 @@ impl Default for PreviewRig {
         Self {
             clips: BTreeMap::new(),
             bones: BTreeMap::new(),
+            render_order_rest: BTreeMap::new(),
+            owner_render_order_rest: None,
             sockets: BTreeMap::new(),
             root: None,
             mode: RootMotionMode::default(),
@@ -55,7 +60,7 @@ impl Default for PreviewRig {
 // A fractional display tick must never change the integration grid of the next frame.
 struct Checkpoint {
     player: AnimationGraphPlayer,
-    poses: Vec<(Entity, Transform3d)>,
+    poses: Vec<(Entity, Transform, Option<RenderOrder2d>)>,
     counters: AnimationIds,
     time: Duration,
     markers: usize,
@@ -89,7 +94,13 @@ impl Checkpoint {
                 .values()
                 .copied()
                 .chain([owner])
-                .map(|e| (e, *world.get::<Transform3d>(e).unwrap()))
+                .map(|e| {
+                    (
+                        e,
+                        *world.get::<Transform>(e).unwrap(),
+                        world.get::<RenderOrder2d>(e).copied(),
+                    )
+                })
                 .collect(),
             counters: world.resource::<AnimationIds>().clone(),
             time: out.playhead,
@@ -107,8 +118,14 @@ impl Checkpoint {
         let world = app.world_mut().map_err(failed)?;
         *world.get_mut::<AnimationGraphPlayer>(owner).unwrap() = self.player.clone();
         *world.resource_mut::<AnimationIds>() = self.counters.clone();
-        for &(e, pose) in &self.poses {
-            *world.get_mut::<Transform3d>(e).unwrap() = pose;
+        for &(e, pose, order) in &self.poses {
+            let mut entity = world.entity_mut(e);
+            *entity.get_mut::<Transform>().unwrap() = pose;
+            if let Some(order) = order {
+                entity.insert(order);
+            } else {
+                entity.remove::<RenderOrder2d>();
+            }
         }
         out.playhead = self.time;
         out.markers.truncate(self.markers);
@@ -152,7 +169,7 @@ impl AnimationGraphPreviewSession {
             for bone in clip.tracks().iter().filter_map(|t| t.target_child) {
                 rig.bones.entry(bone).or_insert(PreviewBone {
                     parent: None,
-                    rest: Transform3d::IDENTITY,
+                    rest: Transform::IDENTITY,
                 });
             }
             clips.insert(*id, add_asset(world, clip.clone()).map_err(failed)?);
@@ -167,11 +184,20 @@ impl AnimationGraphPreviewSession {
             add_asset(world, AnimationGraph(Arc::new(data), Arc::new([]))).map_err(failed)?;
         let owner = world
             .spawn((
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 AnimationGraphPlayer::new(handle),
                 RootMotion3d::new(rig.root).with_mode(rig.mode),
             ))
             .id();
+        if let Some(order) = rig.owner_render_order_rest {
+            world.entity_mut(owner).insert(order);
+        }
+        for &id in rig.render_order_rest.keys() {
+            rig.bones.entry(id).or_insert(PreviewBone {
+                parent: None,
+                rest: Transform::IDENTITY,
+            });
+        }
         let mut bones = BTreeMap::new();
         for (&id, bone) in &rig.bones {
             let mut ancestor = Some(id);
@@ -186,7 +212,11 @@ impl AnimationGraphPreviewSession {
             if ancestor.is_some() || !bone.rest.affine().is_finite() {
                 return Err(InvalidGraph("invalid preview hierarchy"));
             }
-            bones.insert(id, world.spawn(bone.rest).id());
+            let mut entity = world.spawn(bone.rest);
+            if let Some(&order) = rig.render_order_rest.get(&id) {
+                entity.insert(order);
+            }
+            bones.insert(id, entity.id());
         }
         if rig.root.is_some_and(|id| !bones.contains_key(&id))
             || rig
@@ -349,9 +379,9 @@ impl AnimationGraphPreviewSession {
     }
     fn read_pose(&mut self) {
         let world = self.app.world();
-        let local = |e| *world.get::<Transform3d>(e).unwrap();
+        let local = |e| *world.get::<Transform>(e).unwrap();
         let motion = self.out.motion;
-        let owner = Transform3d::from_translation(motion.cumulative_applied)
+        let owner = Transform::from_translation(motion.cumulative_applied)
             .with_rotation(motion.orientation)
             .affine()
             * local(self.owner).affine();
@@ -366,6 +396,7 @@ impl AnimationGraphPreviewSession {
             PreviewPose {
                 local: bone,
                 world: owner * transform,
+                local_render_order_2d: world.get::<RenderOrder2d>(self.bones[&id]).copied(),
             }
         };
         self.out.bone_pose = self.out.selected_bone.map(pose);
@@ -375,6 +406,7 @@ impl AnimationGraphPreviewSession {
                 PreviewPose {
                     local: s.offset,
                     world: pose(s.bone).world * s.offset.affine(),
+                    local_render_order_2d: None,
                 },
             );
         }

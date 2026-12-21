@@ -6,7 +6,7 @@ use nara_animation::{
 use nara_app::{App, FixedBytes};
 use nara_core::{EntityUuid, Vec3};
 use nara_ecs::Entity;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 fn snapshot(app: &App, pairs: &[(Entity, Entity)]) -> Vec<u8> {
     let mut entities = Vec::new();
@@ -42,7 +42,7 @@ fn recycled_targets_rebind_and_replay_250_state_machines() {
         let world = app.world_mut().unwrap();
         let mut pairs: Vec<_> = (0..250)
             .map(|_| {
-                let target = world.spawn(Transform3d::IDENTITY).id();
+                let target = world.spawn(Transform::IDENTITY).id();
                 let owner = world
                     .spawn((AnimationGraphPlayer::new(handle), bind(target)))
                     .id();
@@ -54,7 +54,7 @@ fn recycled_targets_rebind_and_replay_250_state_machines() {
             assert_eq!(pose(&app, *target).translation, Vec3::X);
             let world = app.world_mut().unwrap();
             assert!(world.despawn(*target));
-            *target = world.spawn(Transform3d::IDENTITY).id();
+            *target = world.spawn(Transform::IDENTITY).id();
         }
 
         // Leave a stale binding for one tick. Its replacement must receive no writes.
@@ -95,7 +95,7 @@ fn recycled_targets_rebind_and_replay_250_state_machines() {
             app.world_mut()
                 .unwrap()
                 .entity_mut(target)
-                .insert(Transform3d::from_translation(Vec3::Y));
+                .insert(Transform::from_translation(Vec3::Y));
         }
         app.step_fixed_simulation(ms(25)).unwrap();
         assert_eq!(snapshot(&app, &pairs), after);

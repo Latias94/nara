@@ -2,11 +2,11 @@ use nara_core::Color;
 use nara_ecs::Component;
 use nara_reflect::Schema;
 
-use crate::spatial::Transform2d;
+use crate::spatial::Transform;
 
 /// A scene camera projected into the primary window by the renderer.
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.Camera2dSource",

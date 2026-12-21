@@ -1,3 +1,4 @@
+use nara_scene::spatial::SpatialFixedSet;
 use std::time::Duration;
 
 use nara_app::{
@@ -33,10 +34,10 @@ mod blend;
 mod markers;
 mod playback;
 mod properties;
-mod property3d;
+pub(crate) mod property3d;
 mod rest;
 mod schema;
-mod staging;
+pub(crate) mod staging;
 #[cfg(test)]
 #[path = "../tests/unit/animation/player/tests.rs"]
 mod tests;
@@ -55,9 +56,7 @@ pub(super) use properties::{
     PropertySample, apply_sample, is_native_transform_track, stage_properties,
 };
 pub(super) use property3d::TransformField3d;
-pub(super) use rest::{
-    read_component_field, read_registered_rest, read_rest_property, read_transform3d_rest,
-};
+pub(super) use rest::{read_registered_rest, read_rest_property, read_transform3d_rest};
 pub use schema::validate_schema_keyframe;
 pub(super) use staging::{CommitProperty, commit_properties};
 
@@ -277,6 +276,8 @@ impl AnimationPlayer {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PropertyAnimationError {
+    #[error("competing rotation representation families on {entity}")]
+    CompetingRotationTracks { entity: Entity },
     #[error("animation speed must be finite and nonnegative")]
     InvalidSpeed,
     #[error("animation blend weights must be finite and nonnegative")]
@@ -346,9 +347,12 @@ impl Plugin for AnimationPlugin {
                 (
                     AnimationSet::Fixed.in_set(FixedSimSet::AnimationSample),
                     AnimationHydrationSet
+                        .in_set(SpatialFixedSet::AnimationHydration)
                         .in_set(FixedUpdateSet::Prepare)
                         .before(AnimationSet::Fixed),
-                    graph::AnimationRootMotionSet.in_set(FixedSimSet::RootMotion),
+                    graph::AnimationRootMotionSet
+                        .in_set(SpatialFixedSet::AnimationRootMotion)
+                        .in_set(FixedSimSet::RootMotion),
                 ),
             )?
             .add_systems(
@@ -357,7 +361,10 @@ impl Plugin for AnimationPlugin {
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
-                (advance_fixed, graph::advance_fixed)
+                (
+                    advance_fixed.in_set(SpatialFixedSet::AnimationPlayer),
+                    graph::advance_fixed.in_set(SpatialFixedSet::AnimationGraph),
+                )
                     .chain()
                     .in_set(AnimationSet::Fixed),
             )?

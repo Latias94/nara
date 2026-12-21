@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nara_asset::model::SkeletonAsset;
 use nara_core::Mat4;
 use nara_ecs::{Component, Entity, World};
-use nara_scene_data::spatial::GlobalTransform3d;
+use nara_scene_data::spatial::GlobalTransform;
 
 /// Connects a mesh to the joint entities corresponding to its skeleton's palette order.
 /// The renderer captures the joint globals in the host entity's completed local space.
@@ -63,7 +63,7 @@ impl MeshSkin3d {
         }
         matrices.reserve(self.joints.len());
         for (&entity, joint) in self.joints.iter().zip(self.skeleton.joints()) {
-            let Some(pose) = world.get::<GlobalTransform3d>(entity) else {
+            let Some(pose) = world.get::<GlobalTransform>(entity) else {
                 matrices.clear();
                 return;
             };

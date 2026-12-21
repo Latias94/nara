@@ -16,7 +16,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(transform: Transform3d) -> Self {
+    fn new(transform: Transform) -> Self {
         let mut world = World::new();
         let entity = world.spawn(transform).id();
         Self {
@@ -32,7 +32,7 @@ impl Fixture {
         let keys = tracks.map(|(path, value, reference)| {
             let track = PropertyTrack::new(
                 None,
-                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                ComponentTypeId::new(Transform::COMPONENT_ID),
                 path.parse().unwrap(),
                 vec![PropertyKeyframe::new(
                     Duration::ZERO,
@@ -65,7 +65,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn commit(&mut self, pose: &Pose) -> Transform3d {
+    fn commit(&mut self, pose: &Pose) -> Transform {
         let fields = self.fields();
         let mut order: Vec<_> = pose.fields.keys().copied().collect();
         order.sort_unstable_by_key(|&key| fields.field(key).key());
@@ -87,7 +87,7 @@ impl Fixture {
         .unwrap()
         .unwrap();
         assert!(commit_properties(&mut self.world, writes, false, |_| true).unwrap());
-        *self.world.get::<Transform3d>(self.entity).unwrap()
+        *self.world.get::<Transform>(self.entity).unwrap()
     }
 }
 
@@ -98,7 +98,7 @@ fn vector(x: f32, y: f32, z: f32) -> Value {
 #[test]
 fn axis_layer_uses_the_lower_vector_value_and_reference() {
     for (whole, axis) in [("translation", "translation.x"), ("scale", "scale.x")] {
-        let mut fixture = Fixture::new(Transform3d::IDENTITY);
+        let mut fixture = Fixture::new(Transform::IDENTITY);
         let (mut lower, [whole]) =
             fixture.pose([(whole, vector(10., 20., 30.), vector(6., 12., 18.))]);
         fixture.bound.commit(&mut fixture.pending);
@@ -116,9 +116,9 @@ fn axis_layer_uses_the_lower_vector_value_and_reference() {
 
 #[test]
 fn whole_layer_blends_lower_axes_and_covers_their_old_writes() {
-    let mut fixture = Fixture::new(Transform3d {
+    let mut fixture = Fixture::new(Transform {
         translation: Vec3::new(1., 2., 3.),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     });
     let (mut lower, [x]) = fixture.pose([("translation.x", Value::F32(10.), Value::F32(6.))]);
     fixture.bound.commit(&mut fixture.pending);
@@ -143,7 +143,7 @@ fn whole_layer_blends_lower_axes_and_covers_their_old_writes() {
 #[test]
 fn same_layer_axes_override_the_vector_using_pre_layer_channels() {
     for reverse in [false, true] {
-        let mut fixture = Fixture::new(Transform3d::IDENTITY);
+        let mut fixture = Fixture::new(Transform::IDENTITY);
         let (mut lower, _) = fixture.pose([
             ("scale", vector(4., 6., 8.), vector(2., 3., 4.)),
             ("scale.x", Value::F32(10.), Value::F32(9.)),
@@ -167,7 +167,7 @@ fn same_layer_axes_override_the_vector_using_pre_layer_channels() {
 #[test]
 fn blends_combine_whole_vectors_and_axes_with_per_channel_coverage() {
     for crossfade in [false, true] {
-        let mut fixture = Fixture::new(Transform3d::IDENTITY);
+        let mut fixture = Fixture::new(Transform::IDENTITY);
         let (left, [whole, x]) = fixture.pose([
             ("translation", vector(0., 9., 21.), vector(0., 9., 21.)),
             ("translation.x", Value::F32(12.), Value::F32(4.)),
@@ -192,7 +192,7 @@ fn blends_combine_whole_vectors_and_axes_with_per_channel_coverage() {
 
 #[test]
 fn layered_rotation_axes_preserve_raw_channels_when_blended_with_a_whole_quaternion() {
-    let mut fixture = Fixture::new(Transform3d::IDENTITY);
+    let mut fixture = Fixture::new(Transform::IDENTITY);
     let identity = Value::Quat(Quat::IDENTITY);
     let (mut left, [whole]) = fixture.pose([("rotation", identity.clone(), identity.clone())]);
     let (upper, [x, w]) = fixture.pose([
@@ -220,9 +220,9 @@ fn layered_rotation_axes_preserve_raw_channels_when_blended_with_a_whole_quatern
 
 #[test]
 fn an_overlapping_rotation_axis_uses_raw_rest_channels() {
-    let mut fixture = Fixture::new(Transform3d {
+    let mut fixture = Fixture::new(Transform {
         rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 2.0),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     });
     let identity = Value::Quat(Quat::IDENTITY);
     let (upper, [whole, _]) = fixture.pose([
@@ -239,9 +239,9 @@ fn an_overlapping_rotation_axis_uses_raw_rest_channels() {
 
 #[test]
 fn a_whole_rotation_layer_blends_from_unmodified_rest_channels_beside_a_base_axis() {
-    let mut fixture = Fixture::new(Transform3d {
+    let mut fixture = Fixture::new(Transform {
         rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 2.0),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     });
     let (mut lower, _) = fixture.pose([("rotation.x", Value::F32(0.25), Value::F32(0.125))]);
     let before = fixture.commit(&lower).rotation;
@@ -274,9 +274,9 @@ fn a_whole_rotation_layer_blends_from_unmodified_rest_channels_beside_a_base_axi
 
 #[test]
 fn an_inactive_rotation_axis_does_not_require_rest_for_a_full_override() {
-    let mut fixture = Fixture::new(Transform3d {
+    let mut fixture = Fixture::new(Transform {
         rotation: Quat::from_xyzw(0.0, 0.0, 0.0, f32::NAN),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     });
     let _ = fixture.pose([("rotation.x", Value::F32(0.0), Value::F32(0.0))]);
     fixture.bound.commit(&mut fixture.pending);
@@ -286,7 +286,7 @@ fn an_inactive_rotation_axis_does_not_require_rest_for_a_full_override() {
     assert!(fixture.fields().field(whole).rest().is_err());
     fixture
         .world
-        .get_mut::<Transform3d>(fixture.entity)
+        .get_mut::<Transform>(fixture.entity)
         .unwrap()
         .rotation = Quat::from_rotation_y(0.25);
     let mut lower = PoseScratch::default().take();
@@ -300,7 +300,7 @@ fn an_inactive_rotation_axis_does_not_require_rest_for_a_full_override() {
 
 #[test]
 fn an_axis_mixes_with_each_whole_rotation_channel() {
-    let mut fixture = Fixture::new(Transform3d::IDENTITY);
+    let mut fixture = Fixture::new(Transform::IDENTITY);
     let a = Value::Quat(Quat::IDENTITY);
     let b = Value::Quat(Quat::from_xyzw(1.0, 0.0, 0.0, 0.0));
     let (first, [whole]) = fixture.pose([("rotation", a.clone(), a)]);
@@ -318,7 +318,7 @@ fn an_axis_mixes_with_each_whole_rotation_channel() {
 #[test]
 fn write_only_prepared_property_accepts_full_override_without_restoration() {
     const COMPONENT: &str = "test.WriteOnly";
-    let mut fixture = Fixture::new(Transform3d::IDENTITY);
+    let mut fixture = Fixture::new(Transform::IDENTITY);
     let mut appliers = PropertyAppliers::default();
     appliers.register_prepared(
         COMPONENT,
@@ -327,7 +327,7 @@ fn write_only_prepared_property_accepts_full_override_without_restoration() {
                 return Err(PropertyAnimationError::WrongValue(path.clone()));
             };
             Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
-                world.get_mut::<Transform3d>(target).unwrap().translation.x = x;
+                world.get_mut::<Transform>(target).unwrap().translation.x = x;
             })))
         },
         |_, _, _| Ok(true),
@@ -372,10 +372,10 @@ fn write_only_prepared_property_accepts_full_override_without_restoration() {
 
 #[test]
 fn a_registered_3d_reader_supplies_the_rest_for_a_whole_rotation_layer() {
-    let mut fixture = Fixture::new(Transform3d::IDENTITY);
+    let mut fixture = Fixture::new(Transform::IDENTITY);
     let mut appliers = PropertyAppliers::default();
     appliers.register_prepared_with_rest(
-        Transform3d::COMPONENT_ID,
+        Transform::COMPONENT_ID,
         |_, _, _, _| Ok(PreparedPropertyWrite::Unhandled),
         |_, _, _| Ok(true),
         |_, _, _, _| Ok(Some(Value::Quat(Quat::from_rotation_y(0.8)))),
@@ -402,9 +402,9 @@ fn rotation_rest_projects_the_original_transform_for_either_authored_kind() {
     let end = Quat::from_rotation_x(1.0);
     for (raw, orientation) in raw_values {
         for quat_first in [false, true] {
-            let mut fixture = Fixture::new(Transform3d {
+            let mut fixture = Fixture::new(Transform {
                 rotation: Quat::from_array(raw.to_array()),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             });
             let mut authored = [Value::Vec4(Vec4::from(end)), Value::Quat(end)];
             if quat_first {
@@ -417,7 +417,7 @@ fn rotation_rest_projects_the_original_transform_for_either_authored_kind() {
             fixture.bound.commit(&mut fixture.pending);
             fixture
                 .world
-                .get_mut::<Transform3d>(fixture.entity)
+                .get_mut::<Transform>(fixture.entity)
                 .unwrap()
                 .rotation = end;
 
@@ -452,7 +452,7 @@ fn rotation_rest_projects_the_original_transform_for_either_authored_kind() {
 
 #[test]
 fn crossfade_orders_rotation_values_and_references_while_blend_stays_weighted() {
-    let mut fixture = Fixture::new(Transform3d::IDENTITY);
+    let mut fixture = Fixture::new(Transform::IDENTITY);
     let rotations = [
         Quat::IDENTITY,
         Quat::from_rotation_x(2.0),

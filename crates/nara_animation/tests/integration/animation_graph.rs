@@ -22,7 +22,7 @@ use nara_animation::{
     PropertyPlaybackMode::{Loop, Once},
     PropertyTrack, SimClock,
 };
-use nara_scene::spatial::{MorphWeights3d, Transform2d, Transform3d};
+use nara_scene::spatial::{MorphWeights3d, Transform};
 
 mod blend_spaces;
 #[path = "../support/animation_graph.rs"]
@@ -38,6 +38,46 @@ mod state_machine;
 use fixtures::*;
 
 const EPSILON: f32 = 1e-5;
+
+#[test]
+fn graph_mixes_multiturn_scalar_angles_before_converting_to_quaternion() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let samples = [0.0, 6.0 * PI]
+        .into_iter()
+        .enumerate()
+        .map(|(i, angle)| {
+            (
+                i as f32,
+                once(
+                    world,
+                    100,
+                    [track::<Transform>(
+                        None,
+                        "rotation_z",
+                        [(0, Value::F32(angle))],
+                    )],
+                ),
+            )
+        })
+        .collect();
+    let root = AnimationNode::Blend1D(Blend1DNode {
+        parameter: "blend".into(),
+        samples,
+        time_sync: BlendTimeSync::Independent,
+    });
+    let handle = graph(
+        world,
+        root,
+        [AnimParameter::new("blend", AnimParam::Float(0.5))],
+    );
+    let entity = world
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(handle)))
+        .id();
+    app.step_fixed(ms(25)).unwrap();
+    assert!(player(&app, entity).error().is_none());
+    assert_rotation(pose(&app, entity).rotation, Quat::from_rotation_z(3.0 * PI));
+}
 
 fn machine<const N: usize>(
     states: [(&str, AnimationNode); N],

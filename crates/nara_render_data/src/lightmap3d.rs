@@ -9,7 +9,7 @@ use nara_reflect::{
     ComponentValueRef, ComponentValueShape, PackedF32, PackedU16, Schema, SchemaValue,
     validate_component_value,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -711,7 +711,7 @@ fn irradiance_basis(d: Vec3) -> [f32; 9] {
     authoring_initial,
     validate = Self::validate_schema
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct IrradianceProbe3d {
     /// Distances from the center to the faces in the entity's local coordinates.
     pub half_extents: Vec3,

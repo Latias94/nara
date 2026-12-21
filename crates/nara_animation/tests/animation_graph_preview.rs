@@ -7,7 +7,7 @@ use nara_animation::{
     graph::{preview::*, *},
 };
 use nara_core::{EntityUuid, Vec3};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::{RenderOrder2d, Transform};
 use std::{sync::Arc, time::Duration};
 
 fn pilot() -> (EditableAnimationGraph, PreviewRig, EntityUuid) {
@@ -37,15 +37,88 @@ fn pilot() -> (EditableAnimationGraph, PreviewRig, EntityUuid) {
         "weapon".into(),
         PreviewSocket {
             bone,
-            offset: Transform3d::from_translation(Vec3::Z),
+            offset: Transform::from_translation(Vec3::Z),
         },
     );
     (graph, rig, bone)
 }
+
+#[test]
+fn preview_samples_and_rewinds_optional_render_order_for_bound_targets() {
+    use nara_animation::KeyframeValue as Value;
+
+    let graph = EditableAnimationGraph::from_ron(r#"AnimationGraph(
+        parameters: [(name: "show", default: Bool(false))],
+        root: StateMachine((initial: 0, states: [
+            (name: "idle", node: Clip((clip: Asset("00000000-0000-0000-0000-000000000001")))),
+            (name: "show", node: Clip((clip: Asset("00000000-0000-0000-0000-000000000002")))),
+        ], transitions: [(from: State(0), to: 1, conditions: [Bool(parameter: "show", value: true)])])),
+    )"#).unwrap();
+    let bone = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+    let rest = RenderOrder2d {
+        sub_order: 7.0,
+        ..Default::default()
+    };
+    let assets = graph.to_source().unwrap().clip_dependencies().to_vec();
+    let rig = PreviewRig {
+        clips: [
+            (assets[0], clip(100, PropertyPlaybackMode::Once, [], &[])),
+            (
+                assets[1],
+                clip(
+                    100,
+                    PropertyPlaybackMode::Once,
+                    [
+                        track::<RenderOrder2d>(None, "layer", [(0, Value::I64(3))]),
+                        track::<RenderOrder2d>(
+                            Some(bone),
+                            "sub_order",
+                            [(0, Value::F32(2.0)), (100, Value::F32(12.0))],
+                        ),
+                        track::<RenderOrder2d>(Some(bone), "sort_group", [(0, Value::I64(9))]),
+                    ],
+                    &[],
+                ),
+            ),
+        ]
+        .into(),
+        render_order_rest: [(bone, rest)].into(),
+        owner_render_order_rest: Some(RenderOrder2d::default()),
+        ..Default::default()
+    };
+    let mut session = AnimationGraphPreviewSession::new(&graph, rig).unwrap();
+    session.select_bone(Some(bone)).unwrap();
+    assert_eq!(
+        session.snapshot().bone_pose.unwrap().local_render_order_2d,
+        Some(rest)
+    );
+    session.scrub(ms(10)).unwrap();
+    session
+        .set_parameter("show", AnimParam::Bool(true))
+        .unwrap();
+    session.scrub(ms(15)).unwrap();
+    let sampled = session
+        .snapshot()
+        .bone_pose
+        .unwrap()
+        .local_render_order_2d
+        .unwrap();
+    assert_eq!(sampled.sort_group, Some(9));
+    assert!((2.0..3.0).contains(&sampled.sub_order));
+    session.scrub(ms(28)).unwrap();
+    let forward = session.snapshot().clone();
+    session.scrub(Duration::ZERO).unwrap();
+    assert_eq!(
+        session.snapshot().bone_pose.unwrap().local_render_order_2d,
+        Some(rest)
+    );
+    session.scrub(ms(28)).unwrap();
+    assert_eq!(session.snapshot(), &forward);
+}
 #[test]
 fn animation_graph_preview_rewinds_fractional_ticks_parameters_and_side_effects() {
     let mut game = app();
-    let entity = game.world_mut().unwrap().spawn(Transform3d::IDENTITY).id();
+    let entity = game.world_mut().unwrap().spawn(Transform::IDENTITY).id();
     let (graph, rig, bone) = pilot();
     let mut session = AnimationGraphPreviewSession::new(&graph, rig).unwrap();
     session.select_bone(Some(bone)).unwrap();
@@ -105,7 +178,7 @@ fn animation_graph_preview_rewinds_fractional_ticks_parameters_and_side_effects(
     assert_eq!(session.snapshot(), &before);
     session.scrub(ms(420)).unwrap();
     assert_eq!(session.snapshot(), &after);
-    assert_eq!(pose(&game, entity), Transform3d::IDENTITY);
+    assert_eq!(pose(&game, entity), Transform::IDENTITY);
     assert!(
         game.world()
             .resource::<nara_ecs::Messages<AnimationEvent>>()

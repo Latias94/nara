@@ -1,13 +1,26 @@
 use crate::RenderLayers;
-use nara_asset::{AssetSlot, NpakEntryKind, image::ImageAsset};
+#[cfg(any(
+    feature = "authoring",
+    feature = "cooked",
+    feature = "runtime",
+    feature = "serde"
+))]
+use nara_asset::NpakEntryKind;
+use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_reflect::{
     ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, Schema,
     SchemaValue,
 };
+#[cfg(any(
+    feature = "authoring",
+    feature = "cooked",
+    feature = "runtime",
+    feature = "serde"
+))]
 use nara_scene::components::{SceneAssetLinkVisitor, SceneAssetLinks};
-use nara_scene::spatial::{GlobalTransform2d, Transform2d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 /// Keeps an entity's draw colors independent of 2D illumination.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component, Schema)]
@@ -28,7 +41,7 @@ pub struct Unlit2d;
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct PointLight2d {
     pub color: Color,
     pub intensity: f32,
@@ -74,7 +87,7 @@ impl PointLight2d {
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct SpotLight2d {
     pub color: Color,
     pub intensity: f32,
@@ -140,7 +153,7 @@ impl SpotLight2d {
     }
 
     #[must_use]
-    pub fn world_direction(self, transform: &GlobalTransform2d) -> Option<Vec2> {
+    pub fn world_direction(self, transform: &GlobalTransform) -> Option<Vec2> {
         if !self.enabled
             || !(0.0..=std::f32::consts::PI).contains(&self.outer_angle)
             || self.outer_angle == 0.0
@@ -148,19 +161,17 @@ impl SpotLight2d {
         {
             return None;
         }
-        let direction = transform
-            .affine()
-            .transform_vector2(self.direction)
-            .as_dvec2();
+        let (_, x, y, _) = transform.affine_2d_axes();
+        let direction = (x * self.direction.x + y * self.direction.y).as_dvec2();
         Some(direction.try_normalize()?.as_vec2())
     }
 
     /// Emits world-space segments for the cone's sides, outer arc, and inner angle.
-    pub fn outline(self, transform: &GlobalTransform2d, mut line: impl FnMut(Vec2, Vec2)) {
+    pub fn outline(self, transform: &GlobalTransform, mut line: impl FnMut(Vec2, Vec2)) {
         let Some(direction) = self.world_direction(transform) else {
             return;
         };
-        let (origin, radius) = (transform.translation(), self.radius);
+        let (origin, radius) = (transform.translation().truncate(), self.radius);
         if !origin.is_finite() || !radius.is_finite() || radius <= 0.0 {
             return;
         }
@@ -195,7 +206,7 @@ impl SpotLight2d {
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct DirectionalLight2d {
     pub color: Color,
     pub intensity: f32,
@@ -241,7 +252,7 @@ impl DirectionalLight2d {
 
     /// Returns the normalized ray direction for a valid, enabled light.
     #[must_use]
-    pub fn world_direction(self, transform: &GlobalTransform2d) -> Option<Vec2> {
+    pub fn world_direction(self, transform: &GlobalTransform) -> Option<Vec2> {
         use std::f32::consts::FRAC_PI_2;
         if ![
             self.color.r,
@@ -260,9 +271,8 @@ impl DirectionalLight2d {
         {
             return None;
         }
-        transform
-            .affine()
-            .transform_vector2(self.direction)
+        let (_, x, y, _) = transform.affine_2d_axes();
+        (x * self.direction.x + y * self.direction.y)
             .as_dvec2()
             .try_normalize()
             .map(|v| v.as_vec2())
@@ -278,7 +288,7 @@ impl DirectionalLight2d {
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct LightOccluder2d {
     pub half_extents: Vec2,
 }
@@ -734,6 +744,12 @@ impl Default for LightSurface2d {
     }
 }
 
+#[cfg(any(
+    feature = "authoring",
+    feature = "cooked",
+    feature = "runtime",
+    feature = "serde"
+))]
 fn visit_lighting_images<'a>(
     slots: impl IntoIterator<Item = (&'static str, &'a Option<AssetSlot<ImageAsset>>)>,
     visit: &mut SceneAssetLinkVisitor<'_>,
@@ -745,12 +761,24 @@ fn visit_lighting_images<'a>(
     }
 }
 
+#[cfg(any(
+    feature = "authoring",
+    feature = "cooked",
+    feature = "runtime",
+    feature = "serde"
+))]
 impl SceneAssetLinks for LocalLightOptics2d {
     fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
         visit_lighting_images([("cookie", &self.cookie)], visit);
     }
 }
 
+#[cfg(any(
+    feature = "authoring",
+    feature = "cooked",
+    feature = "runtime",
+    feature = "serde"
+))]
 impl SceneAssetLinks for LightSurface2d {
     fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
         visit_lighting_images(

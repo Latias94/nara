@@ -5,7 +5,7 @@ use nara_asset::{
 use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema};
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 use crate::{RenderLayers, lightmap3d::positive_half};
 
@@ -122,7 +122,7 @@ impl LightCookie3d {
 
     /// Returns an orthonormal projection frame with the light's roll and local `-Z` forward.
     #[must_use]
-    pub fn projector_axes(transform: &GlobalTransform3d) -> Option<[Vec3; 3]> {
+    pub fn projector_axes(transform: &GlobalTransform) -> Option<[Vec3; 3]> {
         let affine = transform.affine();
         let forward = affine.transform_vector3(Vec3::NEG_Z).try_normalize()?;
         let right = affine.transform_vector3(Vec3::X).try_normalize()?;
@@ -142,7 +142,7 @@ impl LightCookie3d {
     authoring_initial,
     validate = Self::validate_schema
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct AreaLight3d {
     #[schema(default = Color::WHITE)]
     pub color: Color,
@@ -206,7 +206,7 @@ impl AreaLight3d {
 
     /// Resolves the emitter geometry and a conservative enclosing sphere for clustered lighting.
     #[must_use]
-    pub fn world_rect(self, transform: &GlobalTransform3d) -> Option<AreaLightRect3d> {
+    pub fn world_rect(self, transform: &GlobalTransform) -> Option<AreaLightRect3d> {
         let center = transform.translation();
         let half_extents = Vec2::new(self.width, self.height) * 0.5;
         if !(center.is_finite()

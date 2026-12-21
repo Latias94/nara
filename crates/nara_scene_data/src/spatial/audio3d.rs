@@ -1,7 +1,7 @@
 use nara_core::Vec3;
 use nara_ecs::{Component, Resource};
 
-use super::Transform3d;
+use super::Transform;
 
 /// Marks a 3D listener. Audio uses the lowest entity ID with a valid world pose.
 /// The listener's transformed local `+X` axis defines the right channel.
@@ -16,7 +16,7 @@ use super::Transform3d;
         alias = "Audio Listener 3D"
     )
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct AudioListener3d;
 
 /// Spatial attenuation for an audio player. Sound is silent without valid world poses and
@@ -34,7 +34,7 @@ pub struct AudioListener3d;
         alias = "Spatial Audio 3D"
     )
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct SpatialAudio3d {
     #[cfg_attr(feature = "schema", schema(range(min_inclusive = 0.0)))]
     pub min_distance: f32,
@@ -77,7 +77,7 @@ impl Default for SpatialAudio3d {
         validate = Self::validate_schema
     )
 )]
-#[require(Transform3d)]
+#[require(Transform)]
 pub struct AudioReverbZone3d {
     /// Name of a configured mixer reverb return. An empty or unconfigured name is silent.
     pub send_track: String,
@@ -173,10 +173,7 @@ mod tests {
         let listener = world.spawn(AudioListener3d).id();
         let emitter = world.spawn(SpatialAudio3d::default()).id();
         for entity in [listener, emitter] {
-            assert_eq!(
-                world.get::<Transform3d>(entity),
-                Some(&Transform3d::default())
-            );
+            assert_eq!(world.get::<Transform>(entity), Some(&Transform::default()));
         }
     }
 }

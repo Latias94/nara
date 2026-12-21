@@ -26,9 +26,7 @@ mod request_decode;
 pub mod script_host;
 mod transforms;
 
-use crate::spatial::{Transform2d, Transform3d};
-
-pub const RUNTIME_BRIDGE_PROTOCOL_VERSION: u32 = 1;
+pub const RUNTIME_BRIDGE_PROTOCOL_VERSION: u32 = 2;
 pub const MAX_BULK_TRANSFORMS: u32 = 4_096;
 const MAX_REQUIRED_COMPONENTS: u32 = 64;
 
@@ -196,14 +194,14 @@ pub enum RuntimeOp {
         #[cfg_attr(any(feature = "serde", feature = "postcard"), serde(default))]
         operation_id: Option<u64>,
     },
-    ReadTransforms2d {
+    ReadTransformsXy {
         #[cfg_attr(
             any(feature = "serde", feature = "postcard"),
             serde(deserialize_with = "wire::deserialize_transform_targets")
         )]
         targets: Vec<LiveEntityAddress>,
     },
-    WriteTransforms2d {
+    WriteTransformsXy {
         #[cfg_attr(
             any(feature = "serde", feature = "postcard"),
             serde(deserialize_with = "wire::deserialize_transform_targets")
@@ -211,18 +209,18 @@ pub enum RuntimeOp {
         targets: Vec<LiveEntityAddress>,
         #[cfg_attr(
             any(feature = "serde", feature = "postcard"),
-            serde(deserialize_with = "wire::deserialize_transform_values::<5, _>")
+            serde(deserialize_with = "wire::deserialize_transform_values::<2, _>")
         )]
         values: Vec<f32>,
     },
-    ReadTransforms3d {
+    ReadTransforms {
         #[cfg_attr(
             any(feature = "serde", feature = "postcard"),
             serde(deserialize_with = "wire::deserialize_transform_targets")
         )]
         targets: Vec<LiveEntityAddress>,
     },
-    WriteTransforms3d {
+    WriteTransforms {
         #[cfg_attr(
             any(feature = "serde", feature = "postcard"),
             serde(deserialize_with = "wire::deserialize_transform_targets")
@@ -275,10 +273,10 @@ pub enum RuntimeOpResult {
     Inserted,
     Removed(bool),
     Error(RuntimeBridgeError),
-    Transforms2d {
+    TransformsXy {
         values: Vec<f32>,
     },
-    Transforms3d {
+    Transforms {
         values: Vec<f32>,
     },
     /// The action committed. Never repeat its side effects to recover a truncated value.
@@ -368,7 +366,12 @@ fn execute_metered(
     let mut results = Vec::new();
     if error.is_none() {
         for operation in request.operations {
-            let action = matches!(&operation, RuntimeOp::InvokeAction { .. });
+            let premeasured = matches!(
+                &operation,
+                RuntimeOp::InvokeAction { .. }
+                    | RuntimeOp::WriteTransforms { .. }
+                    | RuntimeOp::WriteTransformsXy { .. }
+            );
             // The inline result slot includes the fixed confirmation even with zero heap budget.
             let measured = budget.reserve::<RuntimeOpResult>(1).and_then(|()| {
                 let limits = check_stamp(world, request.session, request.expected_revision)?;
@@ -386,8 +389,7 @@ fn execute_metered(
                     }
                     RuntimeOpResult::Error(other)
                 }
-                Ok(result) if action => {
-                    // The action measured either its full result or its reserved receipt.
+                Ok(result) if premeasured => {
                     results.push(result);
                     continue;
                 }
@@ -684,8 +686,9 @@ fn execute_operation(
             args,
             operation_id,
         } => actions::invoke(world, action, args, operation_id, budget, measure)?,
-        RuntimeOp::ReadTransforms2d { targets } => RuntimeOpResult::Transforms2d {
-            values: transforms::read::<Transform2d>(
+        RuntimeOp::ReadTransformsXy { targets } => RuntimeOpResult::TransformsXy {
+            values: transforms::read(
+                transforms::PackedTransform::Xy,
                 world,
                 &capabilities,
                 limits,
@@ -693,12 +696,21 @@ fn execute_operation(
                 budget,
             )?,
         },
-        RuntimeOp::WriteTransforms2d { targets, values } => {
-            transforms::write::<Transform2d>(world, &capabilities, limits, &targets, &values)?;
+        RuntimeOp::WriteTransformsXy { targets, values } => {
+            transforms::write(
+                transforms::PackedTransform::Xy,
+                world,
+                &capabilities,
+                limits,
+                &targets,
+                &values,
+                || measure_written(measure),
+            )?;
             RuntimeOpResult::Written
         }
-        RuntimeOp::ReadTransforms3d { targets } => RuntimeOpResult::Transforms3d {
-            values: transforms::read::<Transform3d>(
+        RuntimeOp::ReadTransforms { targets } => RuntimeOpResult::Transforms {
+            values: transforms::read(
+                transforms::PackedTransform::Trs,
                 world,
                 &capabilities,
                 limits,
@@ -706,12 +718,28 @@ fn execute_operation(
                 budget,
             )?,
         },
-        RuntimeOp::WriteTransforms3d { targets, values } => {
-            transforms::write::<Transform3d>(world, &capabilities, limits, &targets, &values)?;
+        RuntimeOp::WriteTransforms { targets, values } => {
+            transforms::write(
+                transforms::PackedTransform::Trs,
+                world,
+                &capabilities,
+                limits,
+                &targets,
+                &values,
+                || measure_written(measure),
+            )?;
             RuntimeOpResult::Written
         }
     };
     Ok(result)
+}
+
+fn measure_written(
+    measure: &mut impl FnMut(Option<&RuntimeOpResult>) -> bool,
+) -> Result<(), RuntimeBridgeError> {
+    measure(Some(&RuntimeOpResult::Written))
+        .then_some(())
+        .ok_or(RuntimeBridgeError::ResponseBudgetExceeded)
 }
 
 fn scene_manager(world: &World) -> Result<&SceneManager, RuntimeBridgeError> {

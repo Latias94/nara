@@ -13,7 +13,7 @@ use nara_reflect::{
     ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, Schema,
     SchemaValue,
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use crate::dirty_revision::{DirtyRevisionHistory, apply_edits, plan_edits};
 use crate::{AlphaMode, TextureRef, TextureRegion};
@@ -98,6 +98,8 @@ impl PartialEq for MultiMesh2dInstances {
 pub enum MultiMesh2dInstancesError {
     #[error("2D mesh instance {0} has a non-finite value or an invalid UV region")]
     InvalidInstance(usize),
+    #[error("2D mesh instance {0} has no finite planar TRS representation")]
+    UnrepresentablePlanarTransform(usize),
     #[error("2D mesh instance edit is out of range")]
     OutOfRange,
     #[error("2D mesh instance revisions are exhausted")]
@@ -155,8 +157,7 @@ impl MultiMesh2dInstances {
         &mut self,
         edit: impl FnOnce(&mut crate::MultiMesh2dBatch<'_>),
     ) -> Result<(), MultiMesh2dInstancesError> {
-        let staged = crate::MultiMeshBatch::stage(self.as_slice(), edit)
-            .ok_or(MultiMesh2dInstancesError::OutOfRange)?;
+        let staged = crate::MultiMeshBatch::stage(self.as_slice(), edit)?;
         staged.commit(|ranges| self.set_ranges(ranges))
     }
 
@@ -367,7 +368,7 @@ nara_reflect::__schema_postcard_methods! {
 
 /// A single painter-ordered draw of many quads sharing a texture and lighting state.
 #[derive(Debug, Clone, PartialEq, Component, Schema)]
-#[require(Transform2d)]
+#[require(Transform)]
 #[schema(
     id = "nara.MultiMesh2d",
     version = 1,

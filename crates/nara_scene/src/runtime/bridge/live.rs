@@ -28,7 +28,7 @@ use super::{
     resolve, revision, wire,
 };
 
-pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 2;
+pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 3;
 const MAX_CALLERS: usize = 64;
 // Postcard stores numbers in binary and strings without JSON escaping.
 const MAX_CANONICAL_BYTES: usize = 16 * MAX_RUNTIME_BRIDGE_REQUEST_BYTES;
@@ -518,14 +518,13 @@ pub(super) fn record_transform_writes(
     world: &mut World,
     targets: &[LiveEntityAddress],
     component: &ComponentTypeId,
-    fields: [&str; 3],
+    paths: &[ComponentFieldPath],
 ) {
     if !world.contains_resource::<FieldVersions>() {
         return;
     }
-    let paths = fields.map(|field| ComponentFieldPath::from_fields([field]));
     for &target in targets {
-        for path in &paths {
+        for path in paths {
             record_field_write(world, target, component.clone(), path.clone());
         }
     }
@@ -920,8 +919,8 @@ fn apply_write(
         }
         RuntimeOp::InsertComponent { .. }
         | RuntimeOp::RemoveComponent { .. }
-        | RuntimeOp::WriteTransforms2d { .. }
-        | RuntimeOp::WriteTransforms3d { .. } => {
+        | RuntimeOp::WriteTransformsXy { .. }
+        | RuntimeOp::WriteTransforms { .. } => {
             if write.expected_value.is_some() || write.expected_field_version.is_some() {
                 return Err(LiveWriteError::InvalidPrecondition);
             }
@@ -933,22 +932,26 @@ fn apply_write(
         .cloned()
         .unwrap_or_default();
     match write.operation {
-        RuntimeOp::WriteTransforms2d { targets, values } => {
-            return Ok(super::transforms::write::<super::Transform2d>(
+        RuntimeOp::WriteTransformsXy { targets, values } => {
+            return Ok(super::transforms::write(
+                super::transforms::PackedTransform::Xy,
                 world,
                 &capabilities,
                 limits,
                 &targets,
                 &values,
+                || Ok(()),
             )?);
         }
-        RuntimeOp::WriteTransforms3d { targets, values } => {
-            return Ok(super::transforms::write::<super::Transform3d>(
+        RuntimeOp::WriteTransforms { targets, values } => {
+            return Ok(super::transforms::write(
+                super::transforms::PackedTransform::Trs,
                 world,
                 &capabilities,
                 limits,
                 &targets,
                 &values,
+                || Ok(()),
             )?);
         }
         _ => {}

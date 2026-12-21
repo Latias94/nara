@@ -1,7 +1,7 @@
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_reflect::Schema;
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use crate::AlphaMode;
 
@@ -45,7 +45,7 @@ pub enum Pickable3d {
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct ParallaxLayer2d {
     pub factor: Vec2,
     /// Anchor in parent space, or in world space for a root.
@@ -61,7 +61,7 @@ pub struct ParallaxLayer2d {
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct Trail2d {
     pub lifetime: f32,
     pub min_vertex_distance: f32,

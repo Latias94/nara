@@ -4,7 +4,7 @@ use nara_ecs::Messages;
 
 use super::*;
 use crate::{Easing, Tween2d, Tween3d, TweenPlugin};
-use nara_scene::spatial::{Transform2d, Transform3d};
+use nara_scene::spatial::Transform;
 
 #[test]
 fn short_updates_do_not_scan_the_steps_of_a_looping_sequence() {
@@ -22,7 +22,7 @@ fn short_updates_do_not_scan_the_steps_of_a_looping_sequence() {
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn((Transform2d::IDENTITY, sequence))
+        .spawn((Transform::IDENTITY, sequence))
         .id();
     PERIOD_DETECTIONS.with(|count| count.set(0));
     for _ in 0..4 {
@@ -68,7 +68,7 @@ fn nanosecond_sequences_reduce_cycles_and_finish_at_the_correct_endpoint() {
             app.world_mut()
                 .unwrap()
                 .spawn((
-                    Transform2d::IDENTITY,
+                    Transform::IDENTITY,
                     TweenSequence::new().with_repeat(repeat).then_2d(
                         Tween2d::new(Duration::from_nanos(1), Easing::Linear)
                             .with_translation(Vec2::ZERO, Vec2::X),
@@ -86,7 +86,7 @@ fn nanosecond_sequences_reduce_cycles_and_finish_at_the_correct_endpoint() {
         assert_eq!(sequence.current_step(), 0);
         assert_eq!(sequence.pending_delta, Duration::ZERO);
         assert_eq!(
-            app.world().get::<Transform2d>(entity).unwrap().translation,
+            app.world().get::<Transform>(entity).unwrap().xy(),
             translation
         );
     }
@@ -109,10 +109,10 @@ fn nanosecond_sequences_reduce_cycles_and_finish_at_the_correct_endpoint() {
     assert!(sequence.reverse);
     assert_eq!(
         app.world()
-            .get::<Transform2d>(entities[1])
+            .get::<Transform>(entities[1])
             .unwrap()
             .translation,
-        Vec2::X
+        Vec3::X
     );
 }
 
@@ -184,7 +184,7 @@ fn bounded_repeats_finish_and_carry_unused_time_to_the_next_step() {
             app.world_mut()
                 .unwrap()
                 .spawn((
-                    Transform2d::IDENTITY,
+                    Transform::IDENTITY,
                     TweenSequence::new()
                         .then_2d(
                             Tween2d::new(Duration::from_millis(100), Easing::Linear)
@@ -212,19 +212,15 @@ fn bounded_repeats_finish_and_carry_unused_time_to_the_next_step() {
             0
         );
         assert_eq!(
-            app.world()
-                .get::<Transform2d>(entity)
-                .unwrap()
-                .translation
-                .x,
+            app.world().get::<Transform>(entity).unwrap().translation.x,
             x
         );
     }
     app.step_fixed(Duration::from_millis(100)).unwrap();
     for (entity, x) in [(entities[0], 4.0), (entities[1], 0.0)] {
-        let transform = app.world().get::<Transform2d>(entity).unwrap();
+        let transform = app.world().get::<Transform>(entity).unwrap();
         assert_eq!(transform.translation.x, x);
-        assert_eq!(transform.scale, Vec2::splat(2.0));
+        assert_eq!(transform.scale, Vec3::new(2.0, 2.0, 1.0));
         assert_eq!(
             app.world()
                 .get::<TweenSequence>(entity)
@@ -252,8 +248,7 @@ fn infinite_steps_play_once_and_the_sequence_continues() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::IDENTITY,
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             TweenSequence::new()
                 .then_2d(
                     Tween2d::new(duration, Easing::Linear)
@@ -277,8 +272,8 @@ fn infinite_steps_play_once_and_the_sequence_continues() {
         1
     );
     assert_eq!(
-        app.world().get::<Transform2d>(entity).unwrap().translation,
-        Vec2::X
+        app.world().get::<Transform>(entity).unwrap().translation,
+        Vec3::X
     );
     app.step_fixed(duration).unwrap();
     assert!(
@@ -288,7 +283,7 @@ fn infinite_steps_play_once_and_the_sequence_continues() {
             .is_finished()
     );
     assert_eq!(
-        app.world().get::<Transform3d>(entity).unwrap().translation,
+        app.world().get::<Transform>(entity).unwrap().translation,
         Vec3::Y
     );
 }

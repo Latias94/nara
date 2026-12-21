@@ -8,7 +8,7 @@ use nara_render_data::{
     AreaLight3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion, CookiePixels,
     GtaoSettings, LightCookie3d, RenderLayers, builtin_render_data_schemas,
 };
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 
 fn image(extent: ImageExtent, color_space: ImageColorSpace, texel: [u8; 4]) -> ImageAsset {
     ImageAsset::new(
@@ -162,9 +162,9 @@ fn invalid_authored_parameters_and_degenerate_emitters_are_rejected() {
         },
     ] {
         assert!(area.encode_component().is_err());
-        assert!(area.world_rect(&GlobalTransform3d::IDENTITY).is_none());
+        assert!(area.world_rect(&GlobalTransform::IDENTITY).is_none());
     }
-    let degenerate = GlobalTransform3d::from_transform(Transform3d {
+    let degenerate = GlobalTransform::from_transform(Transform {
         scale: Vec3::new(0.0, 1.0, 1.0),
         ..Default::default()
     });
@@ -175,7 +175,7 @@ fn invalid_authored_parameters_and_degenerate_emitters_are_rejected() {
 #[test]
 fn rectangle_bounds_enclose_world_space_corners_with_range() {
     let rotation = Quat::from_rotation_y(0.7);
-    let transform = GlobalTransform3d::from_transform(Transform3d {
+    let transform = GlobalTransform::from_transform(Transform {
         translation: Vec3::new(2.0, 3.0, 4.0),
         rotation,
         scale: Vec3::new(-2.0, 0.5, 1.0),

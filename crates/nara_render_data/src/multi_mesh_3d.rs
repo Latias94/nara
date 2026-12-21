@@ -16,7 +16,7 @@ use nara_reflect::{
     ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, Schema,
     SchemaValue,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use crate::dirty_revision::{DirtyRevisionHistory, apply_edits, plan_edits};
 
@@ -135,7 +135,7 @@ impl MultiMesh3dInstances {
         edit: impl FnOnce(&mut crate::MultiMesh3dBatch<'_>),
     ) -> Result<(), MultiMesh3dInstancesError> {
         let staged = crate::MultiMeshBatch::stage(self.as_slice(), edit)
-            .ok_or(MultiMesh3dInstancesError::OutOfRange)?;
+            .map_err(|_| MultiMesh3dInstancesError::OutOfRange)?;
         staged.commit(|ranges| self.set_ranges(ranges))
     }
 
@@ -512,7 +512,7 @@ impl MultiMeshLod3d {
 /// Dense instances sharing materials and a deformation pose in the entity's local space.
 /// Attach a `StandardMaterial` or custom `Material3d` to use the renderer's usual material interface.
 #[derive(Clone, Debug, PartialEq, Component, Schema)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(id = "nara.MultiMesh3d", version = 1, group = "Rendering", validate = Self::validate)]
 pub struct MultiMesh3d {
     pub mesh: AssetSlot<MeshAsset>,

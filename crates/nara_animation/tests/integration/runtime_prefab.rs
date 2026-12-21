@@ -10,7 +10,7 @@ use nara_asset::{
     add_asset, load_asset_sync,
     source::{MemoryAssetSource, asset_id_path},
 };
-use nara_core::{AssetId, EntityUuid, Vec2, Vec3};
+use nara_core::{AssetId, EntityUuid, Vec3};
 use nara_ecs::{ChildOf, Component, Entity, On, Res, Resource, World};
 use nara_reflect::{
     ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, ComponentValue, Schema,
@@ -24,7 +24,7 @@ use nara_scene::{
     cook::{CookedPrefabOutput, cook_flattened_scene, cook_prefab},
     cooked::{CookedPrefab, CookedRegistry, CookedScene},
     instantiate_prefab_sync,
-    spatial::{Transform2d, Transform3d, Visibility},
+    spatial::{Transform, Visibility},
     switch_scene_asset_sync,
 };
 use uuid::Uuid;
@@ -154,13 +154,12 @@ fn registry() -> CookedRegistry {
 
 fn nested_prefabs() -> BTreeMap<AssetId, SceneDocument> {
     let mut outer = mount(ROOT, None, DELEGATE);
-    outer
-        .set(&Transform3d::from_translation(Vec3::new(1.0, 2.0, 3.0)))
-        .unwrap();
+    outer.prefab.as_mut().unwrap().overrides.insert(
+        "nara.Transform::translation.z".into(),
+        RawRon::from_ron("3.0").unwrap(),
+    );
     let mut delegated_root = row(10, "Delegated root", None);
-    delegated_root
-        .set(&Transform2d::from_translation(Vec2::new(2.0, 3.0)))
-        .unwrap();
+    delegated_root.set(&Transform::from_xy(2.0, 3.0)).unwrap();
     let mut nested_mount = mount(MOUNT, Some(10), INNER);
     nested_mount
         .set(&Links::new(entity(TARGET), entity(ATTACHMENT)))
@@ -173,7 +172,7 @@ fn nested_prefabs() -> BTreeMap<AssetId, SceneDocument> {
         .removed_components
         .insert(ComponentTypeId::new(Visibility::COMPONENT_ID));
     placement.overrides.insert(
-        format!("child:{}/nara.Transform2d::translation.y", entity(TARGET)),
+        format!("child:{}/nara.Transform::translation.y", entity(TARGET)),
         RawRon::from_ron("5.0").unwrap(),
     );
     placement.overrides.insert(
@@ -188,9 +187,7 @@ fn nested_prefabs() -> BTreeMap<AssetId, SceneDocument> {
     let mut inner_root = row(30, "Inner root", None);
     inner_root.set(&Visibility::default()).unwrap();
     let mut target = row(TARGET, "Target", Some(30));
-    target
-        .set(&Transform2d::from_translation(Vec2::new(3.0, 4.0)))
-        .unwrap();
+    target.set(&Transform::from_xy(3.0, 4.0)).unwrap();
     target.set(&Links::new(entity(PLAYER), entity(30))).unwrap();
     let mut player = row(PLAYER, "Player", Some(TARGET));
     player.set(&AnimationSource { clip: asset(CLIP) }).unwrap();
@@ -230,7 +227,7 @@ fn animation(value: f32) -> PropertyAnimationClip {
     PropertyAnimationClip::from_ron(&format!(
         r#"PropertyAnimationClip(
         duration_ns: 20_000_000,
-        tracks: [(target_child: Some("{}"), component: "nara.Transform2d", path: "translation.x",
+        tracks: [(target_child: Some("{}"), component: "nara.Transform", path: "translation.x",
             keyframes: [(time_ns: 0, value: F32({value:?}))])],
     )"#,
         entity(TARGET)
@@ -401,8 +398,8 @@ fn cooked_prefab_is_isomorphic_to_static_expansion_with_a_delegated_root() {
             assert_component::<Links>(expected, actual);
             assert_component::<TargetSet>(expected, actual);
             assert_component::<AnimationSource>(expected, actual);
-            assert_component::<Transform2d>(expected, actual);
-            assert_component::<Transform3d>(expected, actual);
+            assert_component::<Transform>(expected, actual);
+            assert_component::<Transform>(expected, actual);
             assert_component::<Visibility>(expected, actual);
             let parent_uuid = |world: &World, entity| {
                 world.get::<ChildOf>(entity).map(|parent| {
@@ -442,14 +439,14 @@ fn cooked_prefab_is_isomorphic_to_static_expansion_with_a_delegated_root() {
         let target_x = if fallback == target { 7.0 } else { 3.0 };
         assert_eq!(
             prefab_world
-                .get::<Transform2d>(runtime.entities[&target])
+                .get::<Transform>(runtime.entities[&target])
                 .unwrap()
                 .translation,
-            Vec2::new(target_x, 5.0)
+            Vec3::new(target_x, 5.0, 0.0)
         );
         assert_eq!(
             prefab_world
-                .get::<Transform2d>(runtime.entities[&fallback])
+                .get::<Transform>(runtime.entities[&fallback])
                 .unwrap()
                 .translation
                 .x,
@@ -489,7 +486,7 @@ fn active_prefabs_have_independent_references_animation_and_unload() {
     let world = app.world();
     assert_eq!(
         world
-            .get::<Transform2d>(left.entities[&left_target])
+            .get::<Transform>(left.entities[&left_target])
             .unwrap()
             .translation
             .x,
@@ -497,7 +494,7 @@ fn active_prefabs_have_independent_references_animation_and_unload() {
     );
     assert_eq!(
         world
-            .get::<Transform2d>(right.entities[&right_target])
+            .get::<Transform>(right.entities[&right_target])
             .unwrap()
             .translation
             .x,
@@ -551,13 +548,9 @@ fn animation_graph_attached_on_prefab_ready_targets_each_instances_own_children(
 
     const CHILD: u128 = 911;
     let mut root_row = row(ROOT, "Rig Root", None);
-    root_row
-        .set(&Transform2d::from_translation(Vec2::ZERO))
-        .unwrap();
+    root_row.set(&Transform::IDENTITY).unwrap();
     let mut child_row = row(CHILD, "Rig Child", Some(ROOT));
-    child_row
-        .set(&Transform2d::from_translation(Vec2::new(1.0, 0.0)))
-        .unwrap();
+    child_row.set(&Transform::from_xy(1.0, 0.0)).unwrap();
     let cooked_prefab = cook_single(document(910, vec![root_row, child_row]), &catalog()).bytes;
 
     let clip = PropertyAnimationClip::new(
@@ -566,7 +559,7 @@ fn animation_graph_attached_on_prefab_ready_targets_each_instances_own_children(
         vec![
             PropertyTrack::new(
                 Some(entity(CHILD)),
-                ComponentTypeId::new(Transform2d::COMPONENT_ID),
+                ComponentTypeId::new(Transform::COMPONENT_ID),
                 "translation.x".parse().unwrap(),
                 vec![
                     PropertyKeyframe::new(Duration::ZERO, KeyframeValue::F32(1.0), Easing::Linear),
@@ -644,17 +637,8 @@ fn animation_graph_attached_on_prefab_ready_targets_each_instances_own_children(
             .error()
             .is_none()
     );
-    assert!((world.get::<Transform2d>(first_child).unwrap().translation.x - 6.0).abs() < 1e-3);
-    assert!(
-        (world
-            .get::<Transform2d>(second_child)
-            .unwrap()
-            .translation
-            .x
-            - 6.0)
-            .abs()
-            < 1e-3
-    );
+    assert!((world.get::<Transform>(first_child).unwrap().translation.x - 6.0).abs() < 1e-3);
+    assert!((world.get::<Transform>(second_child).unwrap().translation.x - 6.0).abs() < 1e-3);
 }
 
 #[test]
@@ -671,9 +655,7 @@ fn prefab_commands_hydrate_valid_clips_and_fail_on_truncated_clips() {
     let broken_clip = asset(923);
     let build_prefab = |prefab_id: AssetId, clip_id: AssetId| {
         let mut target = row(TARGET, "Animated", None);
-        target
-            .set(&Transform2d::from_translation(Vec2::ZERO))
-            .unwrap();
+        target.set(&Transform::IDENTITY).unwrap();
         target.set(&AnimationSource { clip: clip_id }).unwrap();
         let doc = document(prefab_id.as_uuid().as_u128(), vec![target]);
         cook_prefab(prefab_id, &doc, &catalog(), |_| Err("unexpected prefab")).unwrap()
@@ -729,7 +711,7 @@ fn prefab_commands_hydrate_valid_clips_and_fail_on_truncated_clips() {
     let ready_root = app.world().resource::<ReadyEvents>().0[0].entity;
     assert_eq!(
         app.world()
-            .get::<Transform2d>(ready_root)
+            .get::<Transform>(ready_root)
             .unwrap()
             .translation
             .x,

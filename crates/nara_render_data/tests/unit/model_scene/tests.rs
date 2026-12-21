@@ -25,7 +25,7 @@ use nara_ecs::{
 use nara_scene::{
     Name,
     components::{MeshCollider3d, ModelScene3dSource, PointLight},
-    spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin},
+    spatial::{MorphWeights3d, SpatialPlugin},
 };
 
 use crate::{Mesh3d, StandardMaterial};
@@ -214,7 +214,6 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
     app.add_plugins((
         AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         ModelSceneTestPlugin,
         AnimationPlugin,
     ))
@@ -341,13 +340,8 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
 fn invalid_replacement_preserves_the_live_hierarchy_and_unmount_reclaims_owned_children() {
     let (reference, source) = test_model();
     let mut app = App::new();
-    app.add_plugins((
-        AssetPlugin,
-        SpatialPlugin,
-        Spatial3dPlugin,
-        ModelSceneTestPlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin, ModelSceneTestPlugin))
+        .unwrap();
     app.set_asset_source(source).unwrap();
     let world = app.world_mut().unwrap();
     let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
@@ -531,13 +525,8 @@ fn republishing_and_detaching_models_ignore_replaced_query_tables() {
 
 fn model_app(source: RuntimeAssetSource) -> App {
     let mut app = App::new();
-    app.add_plugins((
-        AssetPlugin,
-        SpatialPlugin,
-        Spatial3dPlugin,
-        ModelSceneTestPlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, SpatialPlugin, ModelSceneTestPlugin))
+        .unwrap();
     app.set_asset_source(source).unwrap();
     app
 }
@@ -836,7 +825,7 @@ fn replacing_a_resident_material_image_preserves_model_nodes_and_live_components
     let nodes = instance.nodes().to_vec();
     let wing = instance.node(DRAW.parse().unwrap()).unwrap();
     world.entity_mut(wing).insert(Health(7));
-    world.get_mut::<Transform3d>(wing).unwrap().translation = Vec3::Y;
+    world.get_mut::<Transform>(wing).unwrap().translation = Vec3::Y;
     world.get_mut::<MorphWeights3d>(wing).unwrap().weights[0] = 0.25;
     world
         .resource_mut::<Assets<ImageAsset>>()
@@ -853,7 +842,7 @@ fn replacing_a_resident_material_image_preserves_model_nodes_and_live_components
     assert!(world.get::<ModelSceneFailure>(root).is_none());
     assert_eq!(world.get::<ModelInstance3d>(root).unwrap().nodes(), nodes);
     assert_eq!(world.get::<Health>(wing), Some(&Health(7)));
-    assert_eq!(world.get::<Transform3d>(wing).unwrap().translation, Vec3::Y);
+    assert_eq!(world.get::<Transform>(wing).unwrap().translation, Vec3::Y);
     assert_eq!(world.get::<MorphWeights3d>(wing).unwrap().weights, [0.25]);
 }
 
@@ -1095,7 +1084,7 @@ fn root_render_layers_and_shadow_flags_propagate_with_explicit_override_preceden
         .world_mut()
         .unwrap()
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             mask4,
             NotShadowCaster,
             NotShadowReceiver,
@@ -1104,7 +1093,7 @@ fn root_render_layers_and_shadow_flags_propagate_with_explicit_override_preceden
     let unrelated_child = app
         .world_mut()
         .unwrap()
-        .spawn((Transform3d::IDENTITY, ChildOf(unrelated_parent)))
+        .spawn((Transform::IDENTITY, ChildOf(unrelated_parent)))
         .id();
 
     let deadline = Instant::now() + Duration::from_secs(5);

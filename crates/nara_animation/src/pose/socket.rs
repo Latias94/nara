@@ -6,13 +6,13 @@ use nara_ecs::{
     error::BevyError,
 };
 use nara_scene::spatial::{
-    ChildOf, Children, GlobalTransform3d, Transform3d, Visibility, propagate_spatial_3d,
-    register_spatial_3d,
+    ChildOf, Children, DAffine3, GlobalTransform, SpatialAffineOverride, Transform, Visibility,
+    propagate_dirty_entities,
 };
 
 use crate::{MeshSkin3d, ModelInstance3d};
 
-use super::{PoseState, hierarchy_into, hierarchy_path, math, parent_affine, propagate};
+use super::{PoseState, hierarchy_into, hierarchy_path, math, parent_affine};
 
 use crate::{BoneSocket, BoneSocketTarget};
 
@@ -33,7 +33,7 @@ pub(super) fn resolve_target(world: &World, owner: Entity, socket: &BoneSocket) 
 
 fn valid_joint(world: &World, joint: Entity) -> bool {
     world
-        .get::<GlobalTransform3d>(joint)
+        .get::<GlobalTransform>(joint)
         .is_some_and(|global| global.affine().is_finite())
         && hierarchy_path(world, joint).is_some()
 }
@@ -95,205 +95,128 @@ fn unique_match(mut matches: impl Iterator<Item = Entity>) -> Option<Entity> {
 
 #[derive(Default)]
 pub(super) struct SocketPoses {
-    paths: BTreeMap<Entity, Vec<Transform3d>>,
-    spatial: Option<World>,
+    owned: BTreeMap<Entity, SpatialAffineOverride>,
 }
 
 impl SocketPoses {
     pub(super) fn resolved(&self, entity: Entity) -> bool {
-        self.paths.contains_key(&entity)
+        self.owned.contains_key(&entity)
     }
 
-    pub(super) fn override_path(&self, entity: Entity) -> Option<&[Transform3d]> {
-        self.paths.get(&entity).map(Vec::as_slice)
+    pub(super) fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.owned.keys().copied()
     }
 
     pub(super) fn reset(&mut self, world: &mut World) -> bool {
         let mut changed = false;
-        for (entity, _) in std::mem::take(&mut self.paths) {
-            if let Some(mut local) = world.get_mut::<Transform3d>(entity) {
-                local.set_changed();
-                changed = true;
-            }
+        for (entity, exact) in std::mem::take(&mut self.owned) {
+            changed |= remove_owned_override(world, entity, exact);
         }
         changed
     }
 
-    pub(super) fn world_path(&self, world: &World, entity: Entity) -> Option<Vec<Transform3d>> {
-        self.fold_world_path(
-            world,
-            entity,
-            &mut Vec::new(),
-            Vec::new(),
-            |mut path, local| {
-                path.push(local);
-                path
-            },
-        )
+    pub(super) fn clear(&mut self, world: &mut World, entity: Entity) -> bool {
+        self.owned
+            .remove(&entity)
+            .is_some_and(|exact| remove_owned_override(world, entity, exact))
     }
+}
 
-    pub(super) fn fold_world_path<T>(
-        &self,
-        world: &World,
-        entity: Entity,
-        hierarchy: &mut Vec<Entity>,
-        init: T,
-        mut fold: impl FnMut(T, Transform3d) -> T,
-    ) -> Option<T> {
-        if !hierarchy_into(world, entity, hierarchy) {
-            return None;
-        }
-        let (prefix, suffix) = hierarchy
-            .iter()
-            .enumerate()
-            .find_map(|(index, entity)| {
-                self.paths
-                    .get(entity)
-                    .map(|path| (path.as_slice(), &hierarchy[..index]))
-            })
-            .unwrap_or((&[], hierarchy.as_slice()));
-        let mut locals = prefix
-            .iter()
-            .copied()
-            .chain(
-                suffix
+fn remove_owned_override(
+    world: &mut World,
+    entity: Entity,
+    mut owned: SpatialAffineOverride,
+) -> bool {
+    let Some(current) = world.get::<SpatialAffineOverride>(entity) else {
+        return false;
+    };
+    if current != &owned
+        && let Some(event) = world.get_resource::<nara_scene::WorldOriginRebaseEvent>()
+    {
+        owned.0.translation -= event.delta.as_dvec3();
+    }
+    current == &owned
+        && world
+            .entity_mut(entity)
+            .take::<SpatialAffineOverride>()
+            .is_some()
+}
+
+pub(super) fn double_trs(local: Transform) -> DAffine3 {
+    DAffine3::from_scale_rotation_translation(
+        local.scale.as_dvec3(),
+        local.orientation().as_dquat().normalize(),
+        local.translation.as_dvec3(),
+    )
+}
+
+pub(super) fn precise_local_affine(world: &World, entity: Entity) -> Option<DAffine3> {
+    let local = *world.get::<Transform>(entity)?;
+    Some(
+        world
+            .get::<SpatialAffineOverride>(entity)
+            .map_or_else(|| double_trs(local), |exact| exact.0),
+    )
+}
+
+pub(super) fn affine_in_path(world: &World, path: &[Entity]) -> DAffine3 {
+    let mut pose = None;
+    for (index, &node) in path.iter().enumerate().rev() {
+        let Some(local) = world.get::<Transform>(node) else {
+            continue;
+        };
+        let parent = pose.unwrap_or(DAffine3::IDENTITY);
+        pose = Some(
+            if let Some(exact) = world.get::<SpatialAffineOverride>(node) {
+                let published_parent = path[index + 1..]
                     .iter()
-                    .rev()
-                    .filter_map(|&node| world.get::<Transform3d>(node).copied()),
-            )
-            .peekable();
-        if locals.peek().is_none()
-            && let Some(global) = world.get::<GlobalTransform3d>(entity)
-        {
-            return Some(fold(init, global.to_transform()?));
-        }
-        Some(locals.fold(init, fold))
+                    .find_map(|&entity| world.get::<GlobalTransform>(entity));
+                published_parent.map_or(parent, |parent| parent.affine().as_daffine3()) * exact.0
+            } else {
+                parent * double_trs(*local)
+            },
+        );
     }
+    pose.unwrap_or_else(|| {
+        path.first()
+            .and_then(|&node| world.get::<GlobalTransform>(node))
+            .map_or(DAffine3::IDENTITY, |pose| pose.affine().as_daffine3())
+    })
+}
 
-    pub(super) fn precise_point(
-        &self,
-        world: &World,
-        entity: Entity,
-        local_point: Vec3,
-        scratch: &mut Vec<Entity>,
-    ) -> Option<[f64; 3]> {
-        if !hierarchy_into(world, entity, scratch) {
-            return None;
-        }
-        self.precise_point_in_path(world, scratch, local_point)
+pub(super) fn world_affine(
+    world: &World,
+    entity: Entity,
+    scratch: &mut Vec<Entity>,
+) -> Option<DAffine3> {
+    if !hierarchy_into(world, entity, scratch) {
+        return None;
     }
+    let affine = affine_in_path(world, scratch);
+    affine.is_finite().then_some(affine)
+}
 
-    pub(super) fn precise_point_in_path(
-        &self,
-        world: &World,
-        path: &[Entity],
-        local_point: Vec3,
-    ) -> Option<[f64; 3]> {
-        let mut point = local_point.as_dvec3();
-        let mut transform = |local: &Transform3d| {
-            point = local.orientation().as_dquat().normalize() * (local.scale.as_dvec3() * point)
-                + local.translation.as_dvec3();
-        };
-        let mut composed = false;
-        for &entity in path {
-            if let Some(override_path) = self.override_path(entity) {
-                for local in override_path.iter().rev() {
-                    transform(local);
-                }
-                composed = true;
-                break;
-            }
-            if let Some(local) = world.get::<Transform3d>(entity) {
-                transform(local);
-                composed = true;
-            }
-        }
-        if !composed && let Some(global) = world.get::<GlobalTransform3d>(*path.first()?) {
-            point = global.affine().as_daffine3().transform_point3(point);
-        }
-        point.is_finite().then_some(point.to_array())
-    }
+pub(super) fn precise_point(
+    world: &World,
+    entity: Entity,
+    local_point: Vec3,
+    scratch: &mut Vec<Entity>,
+) -> Option<[f64; 3]> {
+    let point = world_affine(world, entity, scratch)?.transform_point3(local_point.as_dvec3());
+    point.is_finite().then_some(point.to_array())
+}
 
-    pub(super) fn republish_ancestor(
-        &mut self,
-        world: &mut World,
-        changed: Entity,
-    ) -> Result<(), BevyError> {
-        if !self.paths.is_empty()
-            && let Some(path) = hierarchy_path(world, changed)
-            && let Some(socket) = path
-                .into_iter()
-                .find(|entity| self.paths.contains_key(entity))
-        {
-            self.publish(world, Some(socket))?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn publish(
-        &mut self,
-        world: &mut World,
-        only: Option<Entity>,
-    ) -> Result<(), BevyError> {
-        if self.paths.is_empty() {
-            return Ok(());
-        }
-        // GlobalTransform3d owns affine construction in nara_scene. Compose the bone's TRS
-        // path and attachment branches with that same spatial pass in a private, reusable world.
-        // This keeps shear without reparenting live entities or narrowing the path to one TRS.
-        let spatial = self.spatial.get_or_insert_with(|| {
-            let mut world = World::new();
-            register_spatial_3d(&mut world);
-            world
-        });
-        let mut roots = Vec::new();
-        let mut outputs = Vec::new();
-        let mut pending = Vec::new();
-        let paths = match only {
-            Some(entity) => self.paths.range(entity..=entity),
-            None => self.paths.range(..),
-        };
-        for (&socket, path) in paths {
-            let root = spatial.spawn(Transform3d::IDENTITY).id();
-            roots.push(root);
-            let end = path.iter().fold(root, |parent, &local| {
-                spatial.spawn((local, ChildOf(parent))).id()
-            });
-            outputs.push((socket, end));
-            if let Some(children) = world.get::<Children>(socket) {
-                pending.extend(children.iter().map(|&child| (child, end)));
-            }
-        }
-        while let Some((entity, parent)) = pending.pop() {
-            // An independently resolved descendant has its own world-space path above.
-            if self.paths.contains_key(&entity) {
-                continue;
-            }
-            let current = world.get::<Transform3d>(entity).map_or(parent, |&local| {
-                spatial.spawn((local, ChildOf(parent))).id()
-            });
-            outputs.push((entity, current));
-            if let Some(children) = world.get::<Children>(entity) {
-                pending.extend(children.iter().map(|&child| (child, current)));
-            }
-        }
-        let result = spatial.run_system_cached(propagate_spatial_3d);
-        if result.is_ok() {
-            for (entity, composed) in outputs {
-                if let Some(&exact) = spatial.get::<GlobalTransform3d>(composed)
-                    && let Some(mut global) = world.get_mut::<GlobalTransform3d>(entity)
-                {
-                    global.set_if_neq(exact);
-                }
-            }
-        }
-        for root in roots {
-            spatial.despawn(root);
-        }
-        spatial.clear_trackers();
-        result?;
-        Ok(())
-    }
+pub(super) fn valid_inputs(world: &World, entity: Entity, joint: Entity) -> bool {
+    let mut path = Vec::new();
+    valid_joint(world, joint)
+        && world_affine(world, joint, &mut path).is_some()
+        && world.get::<ChildOf>(entity).is_none_or(|parent| {
+            world_affine(world, parent.parent(), &mut path)
+                .is_some_and(|pose| pose.matrix3.determinant() != 0.0)
+        })
+        && world.get::<BoneSocket>(entity).is_some_and(|socket| {
+            socket.local_offset.rotation.is_finite() && socket.local_offset.affine().is_finite()
+        })
 }
 
 pub(super) fn sync_socket(
@@ -304,49 +227,43 @@ pub(super) fn sync_socket(
 ) -> Result<(), BevyError> {
     let solved = world.get::<BoneSocket>(entity).and_then(|socket| {
         let joint = joint?;
-        let mut bone = world.get::<GlobalTransform3d>(joint)?.affine();
+        let published = world.get::<GlobalTransform>(joint)?.affine();
+        let mut bone = world_affine(world, joint, &mut Vec::new())?;
         let parent = parent_affine(world, entity)?;
-        if !bone.is_finite()
-            || !math::invertible(parent)
-            || !socket.local_offset.rotation.is_finite()
-        {
+        if !math::invertible(parent) || !socket.local_offset.rotation.is_finite() {
             return None;
         }
-        let mut path = if socket.inherit_scale {
-            state.socket_poses.world_path(world, joint)?
-        } else {
-            let rotation = math::rotation(bone)?;
-            let pose =
-                Transform3d::from_translation(bone.translation.into()).with_rotation(rotation);
-            bone = pose.affine();
-            vec![pose]
-        };
-        let desired_world = bone.as_daffine3() * socket.local_offset.affine().as_daffine3();
-        let local =
-            math::local_transform((parent.as_daffine3().inverse() * desired_world).as_affine3a())?;
-        path.push(socket.local_offset);
-        Some((local, path))
+        if !socket.inherit_scale {
+            let rotation = math::rotation(published)?.as_dquat().normalize();
+            bone = DAffine3::from_rotation_translation(rotation, bone.translation);
+        }
+        let desired_world = bone * double_trs(socket.local_offset);
+        let exact = parent.as_daffine3().inverse() * desired_world;
+        let local = math::local_transform(exact.as_affine3a())?;
+        Some((local, SpatialAffineOverride(exact)))
     });
     let hide = solved.is_none()
         && world
             .get::<BoneSocket>(entity)
             .is_some_and(|socket| socket.hide_when_unresolved);
     let mut changed = update_visibility(world, &mut state.hidden_sockets, entity, hide);
-    if let Some((local, path)) = solved
-        && let Some(mut transform) = world.get_mut::<Transform3d>(entity)
-    {
-        changed |= transform.set_if_neq(local);
-        state.socket_poses.paths.insert(entity, path);
-    } else if state.socket_poses.paths.remove(&entity).is_some()
-        && let Some(mut local) = world.get_mut::<Transform3d>(entity)
-    {
-        local.set_changed();
-        changed = true;
+    if let Some((local, exact)) = solved {
+        if let Some(mut transform) = world.get_mut::<Transform>(entity) {
+            changed |= transform.set_if_neq(local);
+        }
+        if world.get::<SpatialAffineOverride>(entity) != Some(&exact) {
+            world.entity_mut(entity).insert(exact);
+            changed = true;
+        }
+        state.socket_poses.owned.insert(entity, exact);
+    } else {
+        changed |= state.socket_poses.clear(world, entity);
     }
     if changed {
-        propagate(world)?;
+        // Other sockets and IK constraints can depend on this socket in the same solve.
+        propagate_dirty_entities(world, &[entity])?;
     }
-    state.socket_poses.republish_ancestor(world, entity)
+    Ok(())
 }
 
 pub(super) struct HiddenSocket {

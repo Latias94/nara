@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Headless 2D and 3D transforms, spatial propagation, and scene data schemas for Nara."
+description = "Headless transforms, spatial propagation, and scene data schemas for Nara."
 
 [dependencies]
 glam.workspace = true

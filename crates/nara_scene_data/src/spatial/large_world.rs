@@ -1,13 +1,13 @@
 use nara_core::{Aabb3d, AssetId, Vec3};
 use nara_ecs::{Component, Resource};
 
-use super::Transform3d;
+use super::Transform;
 
 /// Tracks this entity's propagated translation when choosing the local world origin.
 /// If several anchors exist, the lowest entity UUID takes precedence. Anchors without a UUID
 /// follow in entity order.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[cfg_attr(
     feature = "schema",
     derive(nara_reflect::Schema),
@@ -165,7 +165,7 @@ impl WorldPartitionGrid {
 
 /// A loader of nearby cells and trigger for streaming volumes.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[cfg_attr(
     feature = "schema",
     derive(nara_reflect::Schema),
@@ -193,7 +193,7 @@ pub enum StreamingVolumeShape3d {
 
 /// Pins scenes while a streaming source occupies the shape in this entity's local frame.
 #[derive(Component, Clone, Debug, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[cfg_attr(
     feature = "schema",
     derive(nara_reflect::Schema),

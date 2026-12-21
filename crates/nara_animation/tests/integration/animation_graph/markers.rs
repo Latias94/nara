@@ -37,7 +37,7 @@ fn a_full_override_mutes_base_markers_while_its_clock_advances() {
         [AnimParameter::new("weight", AnimParam::Float(1.0))],
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     let mut cursor = messages(&app).get_cursor_current();
     app.step_fixed(ms(10)).unwrap();

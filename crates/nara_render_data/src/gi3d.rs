@@ -1,7 +1,7 @@
 use nara_core::{Color, UVec3, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, PackedU32, Schema, SchemaValue};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use crate::RenderLayers;
 
@@ -228,7 +228,7 @@ pub enum GiDirtyRegionShape3d {
 
 /// Refreshes matching diffuse probes every frame while enabled. Bounds follow the world transform.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(id = "nara.GiDirtyRegion3d", version = 1, group = "Lighting", default, authoring_initial, validate = Self::validate)]
 pub struct GiDirtyRegion3d {
     pub enabled: bool,
@@ -280,7 +280,7 @@ pub enum GiEmissiveProxyShape3d {
 
 /// Analytic emissive geometry for diffuse probes, independent of direct lights and raster meshes.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(id = "nara.GiEmissiveProxy3d", version = 1, group = "Lighting", default, authoring_initial, validate = Self::validate)]
 pub struct GiEmissiveProxy3d {
     pub enabled: bool,

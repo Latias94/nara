@@ -9,7 +9,7 @@ use nara_scene::{
         AmbientLight, AudioListener3d, Camera3dSource, Collider3dSource, Decal3dSource,
         DirectionalLight, EnvironmentMapSource, Fog3dSource, Mesh3d, ModelScene3dSource,
         PointLight, Projection3dSource, ReflectionProbe3dSource, RigidBody3d, Sensor3d,
-        SkyboxSource, SpatialAudio3d, SpotLight, StandardMaterial, Transform3d,
+        SkyboxSource, SpatialAudio3d, SpotLight, StandardMaterial, Transform,
     },
     cook::{CookSceneError, cook_scene},
     cooked::{CookedRegistry, CookedScene},
@@ -23,7 +23,7 @@ const PREFAB: &str = r#"Prefab(
         id: "0193f990-1111-7000-8000-000000000003",
         name: "Robot",
         components: {
-            "nara.Transform3d": (),
+            "nara.Transform": (),
             "nara.ModelScene3dSource": (model: "@robot", collider: "bounds"),
             "nara.PointLight": (range: 9.0),
         },
@@ -41,7 +41,7 @@ const SCENE: &str = r#"Scene(
     entities: [
         (
             id: "0193f990-1111-7000-8000-000000000010", name: "Mounted Robot", prefab: "@prefab",
-            overrides: {"nara.Transform3d.translation": (2.0, 3.0, 4.0), "nara.ModelScene3dSource.enable_shadows": true},
+            overrides: {"nara.Transform.translation": (2.0, 3.0, 4.0), "nara.ModelScene3dSource.enable_shadows": true},
         ),
         (
             id: "0193f990-1111-7000-8000-000000000011", name: "Camera",
@@ -145,7 +145,7 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
         Some(&EntityIdentity(entity(10)))
     );
     assert_eq!(
-        robot.get::<Transform3d>().unwrap().translation,
+        robot.get::<Transform>().unwrap().translation,
         Vec3::new(2.0, 3.0, 4.0)
     );
     assert!(robot.get::<ModelScene3dSource>().unwrap().enable_shadows);

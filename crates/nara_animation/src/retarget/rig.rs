@@ -7,7 +7,7 @@ use nara_ecs::{
     ChildOf, Entity, World,
     bevy_ecs::entity::{EntityHashMap, EntityHashSet},
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 #[derive(Default)]
 pub(super) struct ModelRigs {
@@ -219,7 +219,7 @@ impl<'a> Rig<'a> {
                 return None;
             }
             reads.push(cursor);
-            if let Some(local) = world.get::<Transform3d>(cursor) {
+            if let Some(local) = world.get::<Transform>(cursor) {
                 frame = frame.with_parent(*local)?;
             }
             cursor = world.get::<ChildOf>(cursor)?.parent();

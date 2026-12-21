@@ -1,4 +1,4 @@
-use std::{fmt, marker::PhantomData, time::Duration};
+use std::{collections::BTreeSet, fmt, marker::PhantomData, time::Duration};
 
 use nara_core::Color;
 use nara_reflect::ComponentTypeId;
@@ -11,7 +11,7 @@ use super::{
     Easing, KeyframeValue, MAX_MARKERS, MAX_PATH_BYTES, MAX_PROPERTY_ANIMATION_KEYFRAMES,
     MAX_PROPERTY_ANIMATION_SOURCE_BYTES, MAX_PROPERTY_ANIMATION_TRACKS, PropertyAnimationClip,
     PropertyAnimationClipError, PropertyKeyframe, PropertyMarker, PropertyPlaybackMode,
-    PropertyTangents, PropertyTrack, check_limit,
+    PropertyTangents, PropertyTrack, check_limit, planar_key_channel,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -141,8 +141,8 @@ impl PropertyAnimationClip {
     /// PropertyAnimationClip(
     ///     duration_ns: 1_000_000_000,
     ///     tracks: [(
-    ///         component: "nara.Transform2d",
-    ///         path: "z",
+    ///         component: "nara.RenderOrder2d",
+    ///         path: "sub_order",
     ///         keyframes: [(time_ns: 0, value: F32(0.0))],
     ///     )],
     ///     markers: [(time_ns: 1_000_000_000, name: "finished")],
@@ -186,6 +186,52 @@ impl PropertyAnimationClip {
             source.mode,
             tracks,
             markers,
+        )
+    }
+
+    /// Builds the replacement for a legacy spatial clip before serialization or cooking.
+    /// The scene migration supplies order components at the bound legacy depth targets.
+    pub fn migrate_spatial_tracks(&self) -> Result<Self, PropertyAnimationClipError> {
+        use nara_scene_data::authoring::spatial_track_destinations;
+
+        let authored: BTreeSet<_> = self.tracks().iter().map(PropertyTrack::target).collect();
+        let mut tracks = Vec::new();
+        for track in self.tracks() {
+            let destinations = spatial_track_destinations(&track.component, &track.path);
+            let split = destinations.len() == 2;
+            for (axis, (component, path)) in destinations.into_iter().enumerate() {
+                if split && authored.contains(&(track.target_child, &track.component, &path)) {
+                    continue;
+                }
+                check_limit("tracks", tracks.len() + 1, MAX_PROPERTY_ANIMATION_TRACKS)?;
+                let mut keys = track.keyframes().to_vec();
+                if split {
+                    let channel = |value: &KeyframeValue| {
+                        planar_key_channel(value, axis).ok_or_else(|| {
+                            PropertyAnimationClipError::SpatialTrackValue(track.path.clone())
+                        })
+                    };
+                    for key in &mut keys {
+                        key.value = channel(&key.value)?;
+                        if let Some(tangents) = &mut key.tangents {
+                            tangents.incoming = channel(&tangents.incoming)?;
+                            tangents.outgoing = channel(&tangents.outgoing)?;
+                        }
+                    }
+                }
+                tracks.push(PropertyTrack::new(
+                    track.target_child,
+                    component,
+                    path,
+                    keys,
+                )?);
+            }
+        }
+        Self::new(
+            self.duration(),
+            self.mode(),
+            tracks,
+            self.markers().to_vec(),
         )
     }
 }

@@ -3,10 +3,10 @@ use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::Schema;
 
-use crate::spatial::Transform3d;
+use crate::spatial::Transform;
 
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.Billboard3dSource",
@@ -35,7 +35,7 @@ impl Default for Billboard3dSource {
 }
 
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.Decal3dSource",
@@ -65,7 +65,7 @@ impl Default for Decal3dSource {
 }
 
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.ParticleEmitter3dSource",
@@ -117,7 +117,7 @@ impl Default for ParticleEmitter3dSource {
 }
 
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform3d)]
+#[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.Trail3dSource",

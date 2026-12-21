@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nara_core::{AssetId, DocumentId, EntityUuid, Vec3};
-use nara_core::{Quat, Vec2, vfs::VfsPath};
+use nara_core::{Quat, vfs::VfsPath};
 use nara_reflect::{
     ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchema,
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
@@ -15,7 +15,7 @@ use nara_scene::{
     authoring::{
         SceneComponent, SceneDocument, SceneEntity, prefab::ExpandedScene, spatial_snapshot::*,
     },
-    spatial::{Transform2d, Transform3d},
+    spatial::{RenderOrder2d, Transform},
 };
 use uuid::Uuid;
 
@@ -36,8 +36,7 @@ fn document(value: u128, rows: impl IntoIterator<Item = SceneEntity>) -> SceneDo
 fn row_3d(id: u128, parent: Option<u128>, translation: Vec3) -> SceneEntity {
     let mut row = SceneEntity::new(entity(id), "");
     row.parent = parent.map(entity);
-    row.set(&Transform3d::from_translation(translation))
-        .unwrap();
+    row.set(&Transform::from_translation(translation)).unwrap();
     row
 }
 
@@ -68,7 +67,7 @@ fn nested_prefabs() -> (SceneDocument, BTreeMap<AssetId, SceneDocument>) {
     mounted.parent = Some(entity(8));
     let mut instance = PrefabInstance::new(asset(OUTER_ASSET));
     instance.overrides.insert(
-        child_override("nara.Transform3d::translation"),
+        child_override("nara.Transform::translation"),
         raw("(4.0, 0.0, 0.0)"),
     );
     instance
@@ -148,14 +147,14 @@ fn moving_a_parent_invalidates_the_child_and_its_spatial_reads() {
     let before =
         AuthoringSpatialSnapshot::from_document_without_prefabs(document.id, &document, &schemas);
     document.entities[1]
-        .set(&Transform3d::from_xyz(20.0, 0.0, 0.0))
+        .set(&Transform::from_xyz(20.0, 0.0, 0.0))
         .unwrap();
     let after =
         AuthoringSpatialSnapshot::from_document_without_prefabs(document.id, &document, &schemas);
 
     assert_eq!(
-        after.entity(child).unwrap().world_transform_3d,
-        Some(Transform3d::from_xyz(22.0, 3.0, 4.0))
+        after.entity(child).unwrap().world_affine,
+        Some(Transform::from_xyz(22.0, 3.0, 4.0).affine())
     );
     assert_ne!(before.entity_rev(child), after.entity_rev(child));
     assert_ne!(before.base_scene_rev, after.base_scene_rev);
@@ -210,10 +209,10 @@ fn nested_disk_and_memory_snapshots_match_after_reordering_entities() {
     assert_eq!(entry.name.as_deref(), Some("nested fixture"));
     assert_eq!(entry.prefab_root, Some(entity(MOUNT)));
     assert_eq!(entry.prefab_asset, Some(asset(OUTER_ASSET)));
-    assert_eq!(entry.component_types, ["game.Opaque", "nara.Transform3d"]);
-    assert_eq!(entry.local_transform_3d.unwrap().translation, Vec3::X * 4.0);
+    assert_eq!(entry.component_types, ["game.Opaque", "nara.Transform"]);
+    assert_eq!(entry.local_transform.unwrap().translation, Vec3::X * 4.0);
     assert_eq!(
-        entry.world_transform_3d.unwrap().translation,
+        Vec3::from(entry.world_affine.unwrap().translation),
         Vec3::X * 17.0
     );
     assert_eq!(
@@ -301,18 +300,20 @@ fn prefab_edits_and_deferred_status_change_revisions() {
 
     let edits = &mut scene.entities[1].prefab.as_mut().unwrap().overrides;
     edits.insert(
-        child_override("nara.Transform3d::translation"),
+        child_override("nara.Transform::translation"),
         raw("(9.0, 0.0, 0.0)"),
     );
     let expanded = expand(&scene, &prefabs, &schemas);
     let moved = AuthoringSpatialSnapshot::from_expanded(scene.id, &expanded, &schemas);
     assert_eq!(
-        moved
-            .entity(child)
-            .unwrap()
-            .world_transform_3d
-            .unwrap()
-            .translation,
+        Vec3::from(
+            moved
+                .entity(child)
+                .unwrap()
+                .world_affine
+                .unwrap()
+                .translation
+        ),
         Vec3::X * 22.0
     );
     assert_ne!(original.entity_rev(child), moved.entity_rev(child));
@@ -323,8 +324,8 @@ fn prefab_edits_and_deferred_status_change_revisions() {
     let expanded = expand(&scene, &prefabs, &schemas);
     let cleared = AuthoringSpatialSnapshot::from_expanded(scene.id, &expanded, &schemas);
     assert_eq!(
-        cleared.entity(child).unwrap().world_transform_3d,
-        moved.entity(child).unwrap().world_transform_3d
+        cleared.entity(child).unwrap().world_affine,
+        moved.entity(child).unwrap().world_affine
     );
     assert!(cleared.unresolved_prefabs.is_empty());
     assert!(cleared.entity(child).unwrap().unresolved.is_empty());
@@ -363,7 +364,9 @@ fn original_source_tracks_changes_to_deferred_override_values() {
 fn swapping_a_nested_asset_with_identical_rows_changes_provenance_revisions() {
     let (scene, mut prefabs) = nested_prefabs();
     let schemas = schemas();
+    prefabs.get_mut(&asset(OUTER_ASSET)).unwrap().assets.clear();
     let expanded = expand(&scene, &prefabs, &schemas);
+    assert!(!expanded.asset_hints.contains_key(&asset(INNER_ASSET)));
     let child = nested_child(&expanded);
     let original = AuthoringSpatialSnapshot::from_expanded(scene.id, &expanded, &schemas);
     let replacement = asset(203);
@@ -371,7 +374,6 @@ fn swapping_a_nested_asset_with_identical_rows_changes_provenance_revisions() {
     prefabs.insert(replacement, inner);
     let outer = prefabs.get_mut(&asset(OUTER_ASSET)).unwrap();
     outer.entities[0].prefab.as_mut().unwrap().asset = replacement;
-    outer.assets.get_mut("inner").unwrap().id = replacement;
     let edited = expand(&scene, &prefabs, &schemas);
     assert_eq!(expanded.document, edited.document);
     assert_eq!(expanded.provenance, edited.provenance);
@@ -381,7 +383,83 @@ fn swapping_a_nested_asset_with_identical_rows_changes_provenance_revisions() {
         Some(asset(OUTER_ASSET))
     );
     assert_ne!(original.entity_rev(child), edited.entity_rev(child));
+    assert_ne!(
+        original.spatial_read_revs([child]),
+        edited.spatial_read_revs([child])
+    );
     assert_ne!(original.base_scene_rev, edited.base_scene_rev);
+}
+
+#[test]
+fn delegated_root_asset_revisions_propagate_to_externally_authored_children() {
+    let schemas = schemas();
+    let mut mount = SceneEntity::new(entity(1), "Scene mount");
+    mount.prefab = Some(PrefabInstance::new(asset(10)));
+    let scene = document(
+        1,
+        [mount, row_3d(2, Some(1), Vec3::Y), row_3d(3, None, Vec3::Z)],
+    );
+    let mut delegated = SceneEntity::new(entity(11), "Delegating root");
+    delegated.prefab = Some(PrefabInstance::new(asset(20)));
+    let mut prefabs = BTreeMap::from([
+        (asset(10), document(10, [delegated])),
+        (asset(20), document(20, [row_3d(21, None, Vec3::X)])),
+    ]);
+    let expanded = expand(&scene, &prefabs, &schemas);
+    assert!(expanded.asset_hints.is_empty());
+    let before = AuthoringSpatialSnapshot::from_expanded(scene.id, &expanded, &schemas);
+    prefabs.get_mut(&asset(10)).unwrap().entities[0]
+        .prefab
+        .as_mut()
+        .unwrap()
+        .asset = asset(30);
+    let leaf = prefabs.remove(&asset(20)).unwrap();
+    prefabs.insert(asset(30), leaf);
+    let edited = expand(&scene, &prefabs, &schemas);
+    assert_eq!(expanded.document, edited.document);
+    assert_eq!(expanded.provenance, edited.provenance);
+    let after = AuthoringSpatialSnapshot::from_expanded(scene.id, &edited, &schemas);
+    assert_eq!(
+        after.entity(entity(1)).unwrap().prefab_asset,
+        Some(asset(10))
+    );
+    assert_eq!(
+        after.entity(entity(2)).unwrap().world_affine,
+        before.entity(entity(2)).unwrap().world_affine
+    );
+    assert_ne!(after.entity_rev(entity(1)), before.entity_rev(entity(1)));
+    assert_ne!(after.entity_rev(entity(2)), before.entity_rev(entity(2)));
+    assert_eq!(after.entity_rev(entity(3)), before.entity_rev(entity(3)));
+    assert_ne!(
+        after.spatial_read_revs([entity(2)]),
+        before.spatial_read_revs([entity(2)])
+    );
+    assert_ne!(after.base_scene_rev, before.base_scene_rev);
+}
+
+#[test]
+fn snapshot_wire_rejects_nonfinite_translation_rotation_and_scale() {
+    let doc = document(7, [row_3d(1, None, Vec3::ONE)]);
+    let snapshot =
+        AuthoringSpatialSnapshot::from_document_without_prefabs(doc.id, &doc, &schemas());
+    let wire = |snapshot: &AuthoringSpatialSnapshot| ron::to_string(snapshot).unwrap();
+    assert_eq!(
+        ron::from_str::<AuthoringSpatialSnapshot>(&wire(&snapshot)).unwrap(),
+        snapshot
+    );
+    for transform in [
+        Transform::from_xyz(f32::NAN, 0.0, 0.0),
+        Transform::from_rotation(Quat::from_xyzw(0.0, f32::INFINITY, 0.0, 1.0)),
+        Transform::from_scale_splat(f32::NEG_INFINITY),
+    ] {
+        let mut invalid = snapshot.clone();
+        invalid.entities[0].local_transform = Some(transform);
+        let error = ron::from_str::<AuthoringSpatialSnapshot>(&wire(&invalid)).unwrap_err();
+        assert!(
+            error.to_string().contains("non-finite local transform"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -438,12 +516,12 @@ fn malformed_parent_chains_are_deterministic() {
     for id in [2, 3, 5] {
         let row = second.entity(entity(id)).unwrap();
         assert!(row.unresolved[0].starts_with("parent cycle at "));
-        assert!(row.world_transform_3d.is_none());
-        assert!(row.local_transform_3d.is_some());
+        assert!(row.world_affine.is_none());
+        assert!(row.local_transform.is_some());
     }
     let row = second.entity(entity(4)).unwrap();
     assert_eq!(row.unresolved, [format!("missing parent {}", entity(9))]);
-    assert!(row.world_transform_3d.is_none());
+    assert!(row.world_affine.is_none());
     assert_eq!(
         second.spatial_read_revs([entity(5)]),
         second.expected_entity_revs([entity(2), entity(3), entity(5)])
@@ -456,11 +534,15 @@ fn planar_pose_composes_rotation_scale_and_depth_through_transformless_parent() 
 
     let mut root = SceneEntity::new(entity(7), "root");
     root.set(
-        &Transform2d::from_xy(10.0, 20.0)
-            .with_rotation(FRAC_PI_2)
-            .with_scale(Vec2::splat(2.0))
-            .with_z(4.0),
+        &Transform::from_xy(10.0, 20.0)
+            .with_rotation_z(FRAC_PI_2)
+            .with_scale(Vec3::new(2.0, 2.0, 1.0)),
     )
+    .unwrap();
+    root.set(&RenderOrder2d {
+        sub_order: 4.0,
+        ..Default::default()
+    })
     .unwrap();
     let mut group = SceneEntity::new(entity(6), "group");
     group.parent = Some(root.id);
@@ -468,44 +550,47 @@ fn planar_pose_composes_rotation_scale_and_depth_through_transformless_parent() 
     child.parent = Some(group.id);
     child
         .set(
-            &Transform2d::from_xy(3.0, -4.0)
-                .with_rotation(-FRAC_PI_2)
-                .with_scale(Vec2::new(0.5, 1.5))
-                .with_z(-1.5),
+            &Transform::from_xy(3.0, -4.0)
+                .with_rotation_z(-FRAC_PI_2)
+                .with_scale(Vec3::new(0.5, 1.5, 1.0)),
         )
+        .unwrap();
+    child
+        .set(&RenderOrder2d {
+            sub_order: -1.5,
+            ..Default::default()
+        })
         .unwrap();
     let document = document(1, [child, group, root]);
     let snapshot =
         AuthoringSpatialSnapshot::from_document_without_prefabs(document.id, &document, &schemas());
     let row = snapshot.entity(entity(5)).unwrap();
-    let world = row.world_transform_2d.unwrap();
-    assert!(world.translation.abs_diff_eq(Vec2::new(18.0, 26.0), 1e-5));
-    assert!(world.rotation.abs() < 1e-5);
-    assert!(world.scale.abs_diff_eq(Vec2::new(1.0, 3.0), 1e-5));
-    assert_eq!(world.z, 2.5);
-    assert_eq!(row.read_dependencies, [entity(6), entity(7)]);
+    let world = Transform::try_from_affine(row.world_affine.unwrap()).unwrap();
     assert!(
-        snapshot
-            .entity(entity(6))
-            .unwrap()
-            .world_transform_2d
-            .is_none()
+        world
+            .translation
+            .abs_diff_eq(Vec3::new(18.0, 26.0, 0.0), 1e-5)
     );
+    assert!(world.z_angle().abs() < 1e-5);
+    assert!(world.scale.abs_diff_eq(Vec3::new(1.0, 3.0, 1.0), 1e-5));
+    assert_eq!(row.world_render_order_2d.unwrap().sub_order, 2.5);
+    assert_eq!(row.read_dependencies, [entity(6), entity(7)]);
+    assert!(snapshot.entity(entity(6)).unwrap().world_affine.is_none());
 }
 
 #[test]
-fn non_finite_or_sheared_world_poses_have_diagnostics() {
+fn snapshot_retains_shear_and_reports_non_finite_poses() {
     let mut root = row_3d(2, None, Vec3::ZERO);
-    root.set(&Transform3d::from_scale(Vec3::new(2.0, 1.0, 1.0)))
+    root.set(&Transform::from_scale(Vec3::new(2.0, 1.0, 1.0)))
         .unwrap();
     let mut child = row_3d(3, Some(2), Vec3::ZERO);
     child
-        .set(&Transform3d::from_rotation(Quat::from_rotation_z(0.5)))
+        .set(&Transform::from_rotation(Quat::from_rotation_z(0.5)))
         .unwrap();
     let mut invalid = row_3d(4, None, Vec3::ZERO);
     invalid
         .components
-        .get_mut(&ComponentTypeId::new(Transform3d::COMPONENT_ID))
+        .get_mut(&ComponentTypeId::new(Transform::COMPONENT_ID))
         .unwrap()
         .value_mut()
         .unwrap()
@@ -528,18 +613,18 @@ fn non_finite_or_sheared_world_poses_have_diagnostics() {
     let snapshot =
         AuthoringSpatialSnapshot::from_document_without_prefabs(document.id, &document, &schemas());
     let sheared = snapshot.entity(entity(3)).unwrap();
-    assert!(sheared.local_transform_3d.is_some());
-    assert!(sheared.world_transform_3d.is_none());
-    assert!(sheared.unresolved[0].contains("cannot be represented"));
+    assert!(sheared.local_transform.is_some());
+    assert!(Transform::try_from_affine(sheared.world_affine.unwrap()).is_none());
+    assert!(sheared.unresolved.is_empty());
     let invalid = snapshot.entity(entity(4)).unwrap();
-    assert!(invalid.local_transform_3d.is_none());
-    assert!(invalid.world_transform_3d.is_none());
+    assert!(invalid.local_transform.is_none());
+    assert!(invalid.world_affine.is_none());
     assert!(invalid.unresolved[0].contains("translation"));
     let descendant = snapshot.entity(entity(5)).unwrap();
-    assert!(descendant.world_transform_3d.is_none());
+    assert!(descendant.world_affine.is_none());
     assert!(descendant.unresolved[0].starts_with("ancestor "));
     let overflow = snapshot.entity(entity(7)).unwrap();
-    assert!(overflow.local_transform_3d.is_some());
-    assert!(overflow.world_transform_3d.is_none());
-    assert_eq!(overflow.unresolved, ["non-finite world Transform3d"]);
+    assert!(overflow.local_transform.is_some());
+    assert!(overflow.world_affine.is_none());
+    assert_eq!(overflow.unresolved, ["non-finite world affine"]);
 }

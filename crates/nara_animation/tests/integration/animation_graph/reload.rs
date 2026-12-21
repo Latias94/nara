@@ -65,7 +65,7 @@ fn reload_dead_blends_the_committed_transform_and_morph_with_outgoing_velocity()
         .unwrap();
     let entity = world
         .spawn((
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             MorphWeights3d { weights: vec![0.0] },
             graph_player,
         ))
@@ -126,7 +126,7 @@ fn reload_preserves_velocity_across_vector_and_axis_tracks_as_a_state_stops_writ
     let arm = once(
         world,
         1000,
-        [track::<Transform3d>(
+        [track::<Transform>(
             None,
             "translation.x",
             [(0, Value::F32(30.0))],
@@ -147,7 +147,7 @@ fn reload_preserves_velocity_across_vector_and_axis_tracks_as_a_state_stops_writ
     let handle = graph(world, old, []);
     let mut graph_player = AnimationGraphPlayer::new(handle);
     graph_player.set_hot_reload_blend_duration(ms(100));
-    let entity = world.spawn((Transform3d::IDENTITY, graph_player)).id();
+    let entity = world.spawn((Transform::IDENTITY, graph_player)).id();
     app.step_fixed(ms(10)).unwrap();
     app.step_fixed(ms(10)).unwrap();
     let outgoing = pose(&app, entity).translation;
@@ -182,7 +182,7 @@ fn rejecting_a_revision_keeps_the_old_playback_and_discards_candidate_state_even
     let invalid = once(
         world,
         1000,
-        [track::<Transform3d>(
+        [track::<Transform>(
             None,
             "translation",
             [(0, Value::F32(1.0))],
@@ -201,7 +201,7 @@ fn rejecting_a_revision_keeps_the_old_playback_and_discards_candidate_state_even
     let bad = AnimationGraph::new(make_graph(event_state("invalid", invalid)), []).unwrap();
     let corrected = AnimationGraph::new(make_graph(event_state("new", new)), []).unwrap();
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(handle)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(handle)))
         .id();
     app.step_fixed(ms(10)).unwrap();
     assert_eq!(state_events(&mut app)[0].name, "old-enter");

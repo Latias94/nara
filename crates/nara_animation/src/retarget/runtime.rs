@@ -12,7 +12,7 @@ use nara_ecs::{
     QueryState, Resource, SystemSet, World,
     bevy_ecs::{change_detection::Tick, entity::EntityHashMap},
 };
-use nara_scene::spatial::{SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d};
+use nara_scene::spatial::{SPATIAL_PLUGIN_ID, SpatialFixedSet, SpatialRestoreSet, Transform};
 
 use crate::pose::PosePostProcessSet;
 
@@ -119,7 +119,7 @@ impl Plugin for AnimationRetargetPlugin {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(ANIMATION_RETARGET_PLUGIN_ID, PluginCategory::Runtime)
                 .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
-                .requires_plugins(&[SPATIAL_3D_PLUGIN_ID]);
+                .requires_plugins(&[SPATIAL_PLUGIN_ID]);
         &DECLARATION
     }
 
@@ -133,6 +133,7 @@ impl Plugin for AnimationRetargetPlugin {
             .configure_sets(
                 CoreStage::FixedUpdate,
                 AnimationRetargetSet
+                    .in_set(SpatialFixedSet::AnimationRetarget)
                     .in_set(FixedSimSet::AnimationSample)
                     .after(AnimationSet::Fixed),
             )?
@@ -143,7 +144,7 @@ impl Plugin for AnimationRetargetPlugin {
             .configure_sets(
                 CoreStage::PostUpdate,
                 AnimationRetargetSet
-                    .before(SpatialSet::PostUpdate)
+                    .in_set(SpatialRestoreSet::Retarget)
                     .before(PosePostProcessSet::Prepare),
             )?
             .add_systems(
@@ -210,7 +211,7 @@ impl RetainedSkeleton {
 #[derive(Default)]
 struct StagedJob {
     reads: Vec<Entity>,
-    writes: Vec<(Entity, Transform3d)>,
+    writes: Vec<(Entity, Transform)>,
 }
 
 fn apply_fixed_retarget(world: &mut World, drivers: &mut Drivers, clips: &mut ClipDrivers) {
@@ -298,7 +299,7 @@ fn apply_jobs(world: &mut World, drivers: &mut Drivers, frame: &mut FrameJobs, c
             continue;
         }
         for &(entity, pose) in &job.writes {
-            if let Some(mut local) = world.get_mut::<Transform3d>(entity) {
+            if let Some(mut local) = world.get_mut::<Transform>(entity) {
                 local.set_if_neq(pose);
             }
         }
@@ -445,7 +446,7 @@ impl<'a> JobInput<'a> {
                     .sample(world, bone.source_joint(), &mut job.reads)?;
             let target = bone.target_joint();
             let entity = self.target.skin.joints()[target];
-            let base = *world.get::<Transform3d>(entity)?;
+            let base = *world.get::<Transform>(entity)?;
             let target_frame = self.target.relay_frame(world, target, &mut job.reads)?;
             let local = bone.retarget_local(animated, source_frame, base, target_frame)?;
             job.writes.push((entity, local));
@@ -546,12 +547,12 @@ impl SourcePose<'_> {
         world: &World,
         index: usize,
         reads: &mut Vec<Entity>,
-    ) -> Option<(Transform3d, RetargetFrame)> {
+    ) -> Option<(Transform, RetargetFrame)> {
         match self {
             Self::Live(_, rig) => {
                 let entity = rig.skin.joints()[index];
                 reads.push(entity);
-                let local = *world.get::<Transform3d>(entity)?;
+                let local = *world.get::<Transform>(entity)?;
                 let relay = rig.relay_frame(world, index, reads)?;
                 Some((local, relay))
             }

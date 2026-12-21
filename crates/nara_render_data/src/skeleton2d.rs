@@ -2,7 +2,7 @@ use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Affine2, EntityUuid, Vec2};
 use nara_ecs::{Component, Entity};
 use nara_reflect::{Schema, SchemaValue};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 /// An authored scene-local UUID or a live entity binding supplied by game code.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SchemaValue)]
@@ -43,7 +43,7 @@ impl From<Entity> for SkeletonEntity2d {
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct Skeleton2d {
     #[schema(default)]
     #[cfg_attr(feature = "serde", serde(default))]
@@ -51,7 +51,7 @@ pub struct Skeleton2d {
 }
 
 /// A joint's inverse bind transform from mesh-local bind space to joint space.
-/// Animate the joint's ordinary [`Transform2d`] to pose the rig.
+/// Animate the joint's ordinary [`Transform`] to pose the rig.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
 #[cfg_attr(
     any(feature = "authoring", feature = "serde"),
@@ -64,7 +64,7 @@ pub struct Skeleton2d {
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct Bone2d {
     #[schema(default = Vec2::X)]
     pub inverse_bind_x: Vec2,
@@ -107,7 +107,7 @@ impl Default for Bone2d {
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform)]
 pub struct MeshSkin2d {
     pub skeleton: Option<SkeletonEntity2d>,
     pub normal_map: Option<AssetSlot<ImageAsset>>,

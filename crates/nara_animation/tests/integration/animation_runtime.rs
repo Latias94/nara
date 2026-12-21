@@ -23,9 +23,7 @@ use nara_scene::{
     components::AnimationSource,
     cook::{cook_flattened_scene, cook_scene},
     cooked::{CookedScene, CookedSceneError},
-    spatial::{
-        GlobalTransform3d, MorphWeights3d, Spatial3dPlugin, Transform2d, Transform3d, Visibility,
-    },
+    spatial::{GlobalTransform, MorphWeights3d, SpatialPlugin, Transform, Visibility},
     switch_scene_sync,
 };
 use uuid::Uuid;
@@ -63,7 +61,7 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
     let target = |number, parent| {
         let mut row = SceneEntity::new(entity_id(number), "Target");
         row.parent = parent;
-        row.set(&Transform2d::default()).unwrap();
+        row.set(&Transform::default()).unwrap();
         row
     };
     let mount = |number, parent, asset| {
@@ -153,7 +151,7 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
         duration_ns: 20_000_000,
         tracks: [(
             target_child: Some("{}"),
-            component: "nara.Transform2d",
+            component: "nara.Transform",
             path: "translation.x",
             keyframes: [(time_ns: 0, value: F32({value:?}))],
         )],
@@ -214,13 +212,7 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
         app.step_fixed(STEP).unwrap();
         let world = app.world();
         let entities = world.resource::<SceneManager>().entities(instance).unwrap();
-        let x = |id| {
-            world
-                .get::<Transform2d>(entities[&id])
-                .unwrap()
-                .translation
-                .x
-        };
+        let x = |id| world.get::<Transform>(entities[&id]).unwrap().translation.x;
         let target_path = |instance, path: &[EntityUuid]| {
             expanded
                 .resolve_target(entity_id(instance), path)
@@ -272,7 +264,7 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
         app.step_fixed(STEP).unwrap();
         assert_eq!(
             app.world()
-                .get::<Transform2d>(new_target)
+                .get::<Transform>(new_target)
                 .unwrap()
                 .translation
                 .x,
@@ -292,7 +284,7 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
         world.get_mut::<AnimationSource>(other_owner).unwrap().clip = override_clip;
         app.step_fixed(STEP).unwrap();
         let world = app.world();
-        let x = |entity| world.get::<Transform2d>(entity).unwrap().translation.x;
+        let x = |entity| world.get::<Transform>(entity).unwrap().translation.x;
         assert_eq!(x(scoped_target), 12.0);
         assert_eq!(x(scene_target), 9.0);
         assert_eq!(
@@ -311,18 +303,14 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
         assert_eq!(player.clip(), manual);
         assert_eq!(player.elapsed(), STEP * 2);
         assert_eq!(
-            world
-                .get::<Transform2d>(scene_target)
-                .unwrap()
-                .translation
-                .x,
+            world.get::<Transform>(scene_target).unwrap().translation.x,
             9.0
         );
 
         let world = app.world_mut().unwrap();
         let direct_track = PropertyTrack::new(
             Some(scoped_id),
-            ComponentTypeId::new(Transform2d::COMPONENT_ID),
+            ComponentTypeId::new(Transform::COMPONENT_ID),
             "translation.x".parse().unwrap(),
             vec![PropertyKeyframe::new(
                 Duration::ZERO,
@@ -349,7 +337,7 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
             .unwrap();
         app.step_fixed(STEP).unwrap();
         let world = app.world();
-        let x = |entity| world.get::<Transform2d>(entity).unwrap().translation.x;
+        let x = |entity| world.get::<Transform>(entity).unwrap().translation.x;
         assert_eq!(x(scoped_target), 16.0);
         assert_eq!(x(scene_target), 9.0);
     }
@@ -370,8 +358,7 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
     );
     child.parent = Some(root.id);
     root.set(&AnimationSource { clip: asset }).unwrap();
-    root.set(&Transform2d::default()).unwrap();
-    root.set(&Transform3d::default()).unwrap();
+    root.set(&Transform::default()).unwrap();
     root.set(&Visibility::Visible).unwrap();
     child
         .set(&AnimationTarget {
@@ -406,16 +393,6 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
             .unwrap(),
             PropertyTrack::new(
                 None,
-                ComponentTypeId::new(Transform2d::COMPONENT_ID),
-                "translation".parse().unwrap(),
-                keys(
-                    KeyframeValue::Vec2(Vec2::ZERO),
-                    KeyframeValue::Vec2(Vec2::splat(8.0)),
-                ),
-            )
-            .unwrap(),
-            PropertyTrack::new(
-                None,
                 ComponentTypeId::new(Visibility::COMPONENT_ID),
                 "mode".parse().unwrap(),
                 keys(
@@ -426,17 +403,17 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
             .unwrap(),
             PropertyTrack::new(
                 None,
-                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                ComponentTypeId::new(Transform::COMPONENT_ID),
                 "translation".parse().unwrap(),
                 keys(
                     KeyframeValue::Vec3(Vec3::ZERO),
-                    KeyframeValue::Vec3(Vec3::Z * 6.0),
+                    KeyframeValue::Vec3(Vec3::new(8.0, 8.0, 6.0)),
                 ),
             )
             .unwrap(),
             PropertyTrack::new(
                 None,
-                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                ComponentTypeId::new(Transform::COMPONENT_ID),
                 "rotation".parse().unwrap(),
                 keys(
                     KeyframeValue::Quat(Quat::IDENTITY),
@@ -463,7 +440,7 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
         AssetPlugin,
         ScenePlugin,
         AnimationPlugin,
-        Spatial3dPlugin,
+        SpatialPlugin,
     ))
     .unwrap();
     app.register_scene_component::<AnimationTarget>().unwrap();
@@ -489,11 +466,11 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
         .get_cursor_current();
     app.step_fixed(STEP).unwrap();
     assert_eq!(
-        app.world().get::<Transform2d>(root).unwrap().translation,
-        Vec2::splat(4.0)
+        app.world().get::<Transform>(root).unwrap().translation,
+        Vec3::new(4.0, 4.0, 3.0)
     );
-    let global = app.world().get::<GlobalTransform3d>(root).unwrap();
-    assert_eq!(global.translation(), Vec3::Z * 3.0);
+    let global = app.world().get::<GlobalTransform>(root).unwrap();
+    assert_eq!(global.translation(), Vec3::new(4.0, 4.0, 3.0));
     assert!(global.affine().transform_vector3(Vec3::X).abs_diff_eq(
         Vec3::new(
             std::f32::consts::FRAC_1_SQRT_2,
@@ -537,9 +514,9 @@ fn an_authored_clip_runs_on_fixed_time_and_addresses_a_custom_child_field() {
 }
 
 #[test]
-fn code_first_animation_drives_transform3d_without_scene_loading() {
+fn code_first_animation_drives_transform_without_scene_loading() {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, AnimationPlugin, Spatial3dPlugin))
+    app.add_plugins((AssetPlugin, AnimationPlugin, SpatialPlugin))
         .unwrap();
     let clip = PropertyAnimationClip::new(
         STEP * 2,
@@ -547,11 +524,11 @@ fn code_first_animation_drives_transform3d_without_scene_loading() {
         vec![
             PropertyTrack::new(
                 None,
-                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                ComponentTypeId::new(Transform::COMPONENT_ID),
                 "translation".parse().unwrap(),
                 keys(
                     KeyframeValue::Vec3(Vec3::ZERO),
-                    KeyframeValue::Vec3(Vec3::Z * 6.0),
+                    KeyframeValue::Vec3(Vec3::new(8.0, 8.0, 6.0)),
                 ),
             )
             .unwrap(),
@@ -562,15 +539,15 @@ fn code_first_animation_drives_transform3d_without_scene_loading() {
     let world = app.world_mut().unwrap();
     let handle = add_asset(world, clip).unwrap();
     let entity = world
-        .spawn((Transform3d::default(), AnimationPlayer::new(handle)))
+        .spawn((Transform::default(), AnimationPlayer::new(handle)))
         .id();
     app.step_fixed(STEP).unwrap();
     assert_eq!(
         app.world()
-            .get::<GlobalTransform3d>(entity)
+            .get::<GlobalTransform>(entity)
             .unwrap()
             .translation(),
-        Vec3::Z * 3.0
+        Vec3::new(4.0, 4.0, 3.0)
     );
 }
 
@@ -628,7 +605,7 @@ fn delayed_tween_completes_once_and_can_restart() {
         .world_mut()
         .unwrap()
         .spawn((
-            Transform2d::default(),
+            Transform::default(),
             Tween2d::new(STEP * 2, Easing::QuadIn)
                 .with_delay(STEP * 2)
                 .with_translation(Vec2::ZERO, Vec2::splat(8.0)),
@@ -641,8 +618,8 @@ fn delayed_tween_completes_once_and_can_restart() {
     for expected in [0.0, 0.0, 2.0, 8.0] {
         app.step_fixed(STEP).unwrap();
         assert_eq!(
-            app.world().get::<Transform2d>(entity).unwrap().translation,
-            Vec2::splat(expected)
+            app.world().get::<Transform>(entity).unwrap().translation,
+            Vec3::new(expected, expected, 0.0)
         );
     }
     let id = app.world().get::<Tween2d>(entity).unwrap().id().unwrap();
@@ -677,8 +654,8 @@ fn delayed_tween_completes_once_and_can_restart() {
     );
     app.step_fixed(STEP).unwrap();
     assert_eq!(
-        app.world().get::<Transform2d>(entity).unwrap().translation,
-        Vec2::ZERO
+        app.world().get::<Transform>(entity).unwrap().translation,
+        Vec3::ZERO
     );
 }
 
@@ -691,7 +668,7 @@ fn benchmark_500_animated_transforms() {
         vec![
             PropertyTrack::new(
                 None,
-                ComponentTypeId::new(Transform2d::COMPONENT_ID),
+                ComponentTypeId::new(Transform::COMPONENT_ID),
                 "translation.x".parse().unwrap(),
                 keys(KeyframeValue::F32(0.0), KeyframeValue::F32(10.0)),
             )
@@ -705,7 +682,7 @@ fn benchmark_500_animated_transforms() {
     let world = app.world_mut().unwrap();
     let clip = add_asset(world, clip).unwrap();
     world
-        .spawn_batch((0..500).map(|_| (Transform2d::default(), AnimationPlayer::new(clip))))
+        .spawn_batch((0..500).map(|_| (Transform::default(), AnimationPlayer::new(clip))))
         .for_each(drop);
     app.step_fixed(STEP).unwrap();
     let start = Instant::now();

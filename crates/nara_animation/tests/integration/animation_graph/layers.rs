@@ -1,4 +1,141 @@
 use super::*;
+use nara_scene::spatial::RenderOrder2d;
+
+#[test]
+fn a_state_cut_restores_native_rotation_and_order_before_writing_held_axes() {
+    for keep_x in [false, true] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let rest = -Quat::from_rotation_x(0.6);
+        let rest_order = RenderOrder2d {
+            sub_order: 2.0,
+            ..Default::default()
+        };
+        let animated = once(
+            world,
+            100,
+            [
+                track::<Transform>(None, "rotation_z", [(0, Value::F32(2.0))]),
+                track::<RenderOrder2d>(None, "sort_group", [(0, Value::I64(5))]),
+                track::<RenderOrder2d>(None, "y_sort_offset", [(0, Value::F32(3.0))]),
+            ],
+        );
+        let mut tracks = vec![translation(None, [(0, Vec3::Y)])];
+        if keep_x {
+            tracks.push(track::<Transform>(
+                None,
+                "rotation.x",
+                [(0, Value::F32(0.25))],
+            ));
+        }
+        let released = once(world, 100, tracks);
+        let handle = graph(
+            world,
+            machine([("animated", animated), ("released", released)], vec![]),
+            [],
+        );
+        let owner = world
+            .spawn((
+                Transform::from_rotation(rest),
+                rest_order,
+                AnimationGraphPlayer::new(handle),
+            ))
+            .id();
+        app.step_fixed(ms(20)).unwrap();
+        assert_eq!(pose(&app, owner).rotation, Quat::from_rotation_z(2.0));
+        assert_eq!(
+            app.world().get::<RenderOrder2d>(owner).unwrap().sort_group,
+            Some(5)
+        );
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AnimationGraphPlayer>(owner)
+            .unwrap()
+            .travel_state("root", "released")
+            .unwrap();
+        app.step_fixed(ms(20)).unwrap();
+        assert_state(&app, owner, "released", 20);
+        let mut expected = rest.to_array();
+        if keep_x {
+            expected[0] = 0.25;
+        }
+        assert_eq!(
+            pose(&app, owner),
+            Transform::from_translation(Vec3::Y).with_rotation(Quat::from_array(expected))
+        );
+        assert_eq!(app.world().get::<RenderOrder2d>(owner), Some(&rest_order));
+    }
+}
+
+#[test]
+fn play_restart_and_rebinding_keep_previous_ownership_until_restoration() {
+    for action in ["play", "restart", "rebind"] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let idle = once(world, 100, [translation(None, [(0, Vec3::X)])]);
+        let replacement = graph(world, idle.clone(), []);
+        let animated = once(
+            world,
+            100,
+            [
+                track::<Transform>(Some(id), "rotation_euler", [(0, Value::Vec3(Vec3::Y))]),
+                track::<RenderOrder2d>(Some(id), "sort_group", [(0, Value::I64(6))]),
+            ],
+        );
+        let handle = graph(
+            world,
+            machine([("idle", idle), ("animated", animated)], vec![]),
+            [],
+        );
+        let rest = Transform::from_rotation(Quat::from_rotation_x(0.4));
+        let rest_order = RenderOrder2d::default();
+        let a = world.spawn((rest, rest_order)).id();
+        let b = world.spawn((Transform::IDENTITY, rest_order)).id();
+        let mut player_state = AnimationGraphPlayer::new(handle);
+        player_state.travel_state("root", "animated").unwrap();
+        let owner = world
+            .spawn((
+                Transform::IDENTITY,
+                AnimationTargetEntities::new([(id, a)].into()),
+                player_state,
+            ))
+            .id();
+        app.step_fixed(ms(20)).unwrap();
+        assert_eq!(pose(&app, a).rotation, Quat::from_rotation_y(1.0));
+        assert_eq!(
+            app.world().get::<RenderOrder2d>(a).unwrap().sort_group,
+            Some(6)
+        );
+        let mut entity = app.world_mut().unwrap().entity_mut(owner);
+        match action {
+            "play" => entity
+                .get_mut::<AnimationGraphPlayer>()
+                .unwrap()
+                .play(replacement),
+            "restart" => entity.get_mut::<AnimationGraphPlayer>().unwrap().restart(),
+            "rebind" => {
+                entity.insert(AnimationTargetEntities::new([(id, b)].into()));
+            }
+            _ => unreachable!(),
+        }
+        app.step_fixed(ms(20)).unwrap();
+        assert!(player(&app, owner).error().is_none(), "{action}");
+        assert_eq!(pose(&app, a), rest, "{action}");
+        assert_eq!(
+            app.world().get::<RenderOrder2d>(a),
+            Some(&rest_order),
+            "{action}"
+        );
+        if action == "rebind" {
+            assert_rotation(pose(&app, b).rotation, Quat::from_rotation_y(1.0));
+            assert_eq!(
+                app.world().get::<RenderOrder2d>(b).unwrap().sort_group,
+                Some(6)
+            );
+        }
+    }
+}
 
 #[test]
 fn overlay_markers_follow_layer_activations_without_editing_the_cooked_clip() {
@@ -111,8 +248,8 @@ fn additive_layer_offsets_mapped_upper_body_from_the_authored_start_and_excludes
     let world = app.world_mut().unwrap();
     let chest_id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
     let legs_id = "00000000-0000-4000-8000-000000000002".parse().unwrap();
-    let chest = world.spawn(Transform3d::IDENTITY).id();
-    let legs = world.spawn(Transform3d::IDENTITY).id();
+    let chest = world.spawn(Transform::IDENTITY).id();
+    let legs = world.spawn(Transform::IDENTITY).id();
     let base_turn = Quat::from_rotation_y(0.4);
     let aim_start = Quat::from_rotation_y(-1.0);
     let base = once(
@@ -206,7 +343,7 @@ fn subtree_mask_applies_fractional_joint_weights_to_the_pose() {
     ));
     let mask = mask.with_joint_weight(spine, 0.25).unwrap();
     let targets =
-        [spine, head, leg].map(|id| (id, world.spawn(Transform3d::from_translation(Vec3::Y)).id()));
+        [spine, head, leg].map(|id| (id, world.spawn(Transform::from_translation(Vec3::Y)).id()));
     let base = once(world, 100, []);
     let overlay = once(
         world,
@@ -263,7 +400,7 @@ fn override_layers_use_parameter_weights_and_replace_the_final_pose() {
         [AnimParameter::new("override", AnimParam::Float(0.25))],
     );
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
 
     app.step_fixed(ms(50)).unwrap();
@@ -280,10 +417,10 @@ fn layers_use_the_bound_pose_for_channels_omitted_by_the_base() {
         let mut app = app();
         let world = app.world_mut().unwrap();
         let head_id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
-        let rest = Transform3d {
+        let rest = Transform {
             translation: 2.0 * Vec3::Y,
             rotation: Quat::from_rotation_y(0.4),
-            ..Transform3d::IDENTITY
+            ..Transform::IDENTITY
         };
         let head = world.spawn(rest).id();
         let base = once(world, 100, [translation(None, [(0, Vec3::X)])]);
@@ -308,7 +445,7 @@ fn layers_use_the_bound_pose_for_channels_omitted_by_the_base() {
         );
         let owner = world
             .spawn((
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 AnimationTargetEntities::new([(head_id, head)].into()),
                 AnimationGraphPlayer::new(graph),
             ))
@@ -341,10 +478,10 @@ fn a_late_2d_axis_uses_the_rest_captured_before_a_whole_transform_write() {
     let whole = once(
         world,
         100,
-        [track::<Transform2d>(
+        [track::<Transform>(
             None,
             "translation",
-            [(0, Value::Vec2(Vec2::new(10.0, 20.0)))],
+            [(0, Value::Vec3(Vec3::new(10.0, 20.0, 0.0)))],
         )],
     );
     let empty = once(world, 100, []);
@@ -356,7 +493,7 @@ fn a_late_2d_axis_uses_the_rest_captured_before_a_whole_transform_write() {
     let layer = once(
         world,
         100,
-        [track::<Transform2d>(
+        [track::<Transform>(
             None,
             "translation.x",
             [(0, Value::F32(14.0))],
@@ -379,7 +516,7 @@ fn a_late_2d_axis_uses_the_rest_captured_before_a_whole_transform_write() {
     );
     let entity = world
         .spawn((
-            Transform2d::from_xy(2.0, 3.0),
+            Transform::from_xy(2.0, 3.0),
             AnimationGraphPlayer::new(graph),
         ))
         .id();
@@ -393,8 +530,11 @@ fn a_late_2d_axis_uses_the_rest_captured_before_a_whole_transform_write() {
         set_parameter(&mut app, entity, "layer", AnimParam::Float(layer));
         app.step_fixed(ms(10)).unwrap();
         assert!(player(&app, entity).error().is_none());
-        let actual = app.world().get::<Transform2d>(entity).unwrap().translation;
-        assert_eq!(actual, Vec2::new(x, 20.0));
+        let actual = app.world().get::<Transform>(entity).unwrap().translation;
+        assert_eq!(
+            actual,
+            Vec3::new(x, if base == 0.0 { 20.0 } else { 3.0 }, 0.0)
+        );
     }
 }
 
@@ -407,13 +547,13 @@ fn a_custom_2d_property_can_supply_its_own_rest_pose() {
     world
         .resource_mut::<PropertyAppliers>()
         .register_prepared_with_rest(
-            Transform2d::COMPONENT_ID,
+            Transform::COMPONENT_ID,
             |_, entity, path, value| {
                 let Value::F32(value) = *value else {
                     return Err(PropertyAnimationError::WrongValue(path.clone()));
                 };
                 Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
-                    world.get_mut::<Transform2d>(entity).unwrap().translation.x = value;
+                    world.get_mut::<Transform>(entity).unwrap().translation.x = value;
                 })))
             },
             |_, _, _| Ok(true),
@@ -424,7 +564,7 @@ fn a_custom_2d_property_can_supply_its_own_rest_pose() {
         layer: Box::new(once(
             world,
             100,
-            [track::<Transform2d>(
+            [track::<Transform>(
                 None,
                 "virtual_x",
                 [(0, Value::F32(10.0))],
@@ -436,17 +576,13 @@ fn a_custom_2d_property_can_supply_its_own_rest_pose() {
     });
     let graph = graph(world, root, []);
     let entity = world
-        .spawn((Transform2d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
 
     app.step_fixed(ms(100)).unwrap();
     assert!(player(&app, entity).error().is_none());
     assert_eq!(
-        app.world()
-            .get::<Transform2d>(entity)
-            .unwrap()
-            .translation
-            .x,
+        app.world().get::<Transform>(entity).unwrap().translation.x,
         6.0
     );
 }
@@ -528,7 +664,7 @@ fn folding_does_not_bypass_a_custom_axes_validator() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     world.resource_mut::<PropertyAppliers>().register_prepared(
-        Transform3d::COMPONENT_ID,
+        Transform::COMPONENT_ID,
         |_, _, path, _| {
             if path.top_level_field() == Some("translation") {
                 Ok(PreparedPropertyWrite::Unhandled)
@@ -543,7 +679,7 @@ fn folding_does_not_bypass_a_custom_axes_validator() {
         layer: Box::new(once(
             world,
             100,
-            [track::<Transform3d>(
+            [track::<Transform>(
                 None,
                 "translation.x",
                 [(0, Value::F32(5.0))],
@@ -555,14 +691,14 @@ fn folding_does_not_bypass_a_custom_axes_validator() {
     });
     let graph = graph(world, root, []);
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
 
     app.step_fixed(ms(100)).unwrap();
     assert!(
         matches!(player(&app, entity).error(), Some(AnimationGraphError::Property(PropertyAnimationError::WrongValue(path))) if path.to_string() == "translation.x")
     );
-    assert_eq!(pose(&app, entity), Transform3d::IDENTITY);
+    assert_eq!(pose(&app, entity), Transform::IDENTITY);
 }
 
 #[test]
@@ -580,7 +716,7 @@ fn an_enclosing_mask_applies_each_authored_axis_weight() {
         layer: Box::new(once(
             world,
             100,
-            [track::<Transform3d>(
+            [track::<Transform>(
                 Some(axis),
                 "translation.x",
                 [(0, Value::F32(12.0))],
@@ -604,7 +740,7 @@ fn an_enclosing_mask_applies_each_authored_axis_weight() {
     });
     let graph = graph(world, outer, []);
     let entity = world
-        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(graph)))
         .id();
     world
         .entity_mut(entity)
@@ -625,7 +761,7 @@ fn additive_scale_blends_magnitudes_without_flipping_the_base() {
     let overlay = once(
         world,
         100,
-        [track::<Transform3d>(
+        [track::<Transform>(
             None,
             "scale",
             [
@@ -644,9 +780,9 @@ fn additive_scale_blends_magnitudes_without_flipping_the_base() {
     let graph = graph(world, root, []);
     let entity = world
         .spawn((
-            Transform3d {
+            Transform {
                 scale: Vec3::new(2.0, -3.0, 1.0),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
             AnimationGraphPlayer::new(graph),
         ))
@@ -692,7 +828,7 @@ fn disabling_a_layer_discards_morph_slots_that_no_longer_exist() {
         );
         let entity = world
             .spawn((
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 MorphWeights3d {
                     weights: vec![0.25, 0.0],
                 },

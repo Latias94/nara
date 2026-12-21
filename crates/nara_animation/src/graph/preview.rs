@@ -2,7 +2,7 @@
 //! without pulling the ECS runtime or an application shell into the dependency graph.
 use super::{AnimParam, AnimationGraphError, EditableAnimationGraph, StateEditId};
 use nara_core::{Affine3A, EntityUuid, Quat, Vec3};
-use nara_scene_data::spatial::Transform3d;
+use nara_scene_data::spatial::{RenderOrder2d, Transform};
 use std::{collections::BTreeMap, time::Duration};
 
 #[cfg(feature = "runtime")]
@@ -44,8 +44,9 @@ pub struct PreviewMarker {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreviewPose {
-    pub local: Transform3d,
+    pub local: Transform,
     pub world: Affine3A,
+    pub local_render_order_2d: Option<RenderOrder2d>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MotionSample {

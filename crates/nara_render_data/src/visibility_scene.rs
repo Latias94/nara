@@ -9,7 +9,7 @@ use crate::{
 use nara_asset::model::MeshAsset;
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_ecs::{CachedQuery, Entity, World};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, WorldOriginOffset3d};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, WorldOriginOffset3d};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -96,7 +96,7 @@ impl VisibilityScene3d {
             for (id, wall) in self.walls.iter(world) {
                 if wall.enabled && active(id) {
                     let model = world
-                        .get::<GlobalTransform3d>(id)
+                        .get::<GlobalTransform>(id)
                         .map_or(Mat4::IDENTITY, |t| Mat4::from(t.affine()));
                     let layers = world.get::<RenderLayers>(id).copied().unwrap_or_default();
                     self.occluders.push((id, layers, model, wall.clone()));

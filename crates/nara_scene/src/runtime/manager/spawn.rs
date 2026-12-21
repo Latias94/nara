@@ -15,7 +15,7 @@ use super::{
     SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome, ancestor_chain, commit_scene,
     preload::resident_scene,
 };
-use crate::spatial::{Transform2d, Transform3d};
+use crate::spatial::Transform;
 
 /// Immediately loads and activates an entry scene during app setup. A validation or loading error
 /// preserves the main scene and any pending switch.
@@ -61,14 +61,8 @@ impl SceneInstantiateOptions {
     }
 
     #[must_use]
-    pub const fn with_transform_2d(mut self, transform: crate::spatial::Transform2d) -> Self {
-        self.transform_2d = Some(transform);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_transform_3d(mut self, transform: crate::spatial::Transform3d) -> Self {
-        self.transform_3d = Some(transform);
+    pub const fn with_transform(mut self, transform: crate::spatial::Transform) -> Self {
+        self.transform = Some(transform);
         self
     }
 
@@ -132,19 +126,26 @@ pub fn instantiate_scene_asset_sync(
 
 pub(super) fn offset_roots(
     prepared: &mut PreparedScene<'_>,
-    transform_2d: Option<Transform2d>,
-    transform_3d: Option<Transform3d>,
-) {
-    if let Some(offset) = transform_2d {
-        prepared.map_root_components::<Transform2d>(|original| {
-            original.map_or(offset, |transform| offset.mul_transform(transform))
-        });
+    transform: Option<Transform>,
+) -> Result<(), SceneError> {
+    if let Some(offset) = transform {
+        let updates = prepared
+            .rows()
+            .enumerate()
+            .filter(|(_, row)| row.parent().is_none())
+            .map(|(slot, row)| {
+                let local = row.get::<Transform>().copied().unwrap_or_default();
+                if !offset.rotation.is_finite() || !local.rotation.is_finite() {
+                    return Err(SceneError::InvalidTransformOffset { entity: row.id() });
+                }
+                let transform = Transform::try_from_affine(offset.affine() * local.affine())
+                    .ok_or(SceneError::InvalidTransformOffset { entity: row.id() })?;
+                Ok((slot, transform))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        prepared.set_transform_rows(updates);
     }
-    if let Some(offset) = transform_3d {
-        prepared.map_root_components::<Transform3d>(|original| {
-            original.map_or(offset, |transform| offset.mul_transform(transform))
-        });
-    }
+    Ok(())
 }
 
 pub(super) fn validate_parent(
@@ -193,6 +194,7 @@ pub fn switch_scene_asset_sync_with_options(
         scene_id,
         asset,
         SceneInstantiateOptions {
+            transform: options.transform,
             unknown_components: options.unknown_components,
             skip_unregistered_dependencies: options.skip_unregistered_dependencies,
             ..SceneInstantiateOptions::default()
@@ -284,10 +286,13 @@ pub(in crate::runtime) fn prepare_reload_scene(
                 .reload_scene(previous)
                 .is_some_and(|live| live.asset.bytes() != reload.asset.bytes()));
     let replace = mode != ReloadMode::ValidateProducts && kind.replaces_main();
-    if replace {
-        kind.rebase_prepared(world, &mut prepared, false);
-    }
+    let origin_kind = if replace {
+        kind
+    } else {
+        ActivationKind::Additive
+    };
     validate_activation_parent(world, scene_id, reload.options.parent, replace)?;
+    origin_kind.prepare_origin(world, &mut prepared, reload.options.parent, false)?;
     let optional = optional_products(world, &prepared);
     let dependencies = SceneDependencies::stage_reload(
         world,
@@ -327,7 +332,8 @@ fn activate_sync(
 ) -> Result<SceneSpawnOutcome, SceneError> {
     let scene = CookedScene::parse(asset.bytes())?;
     let mut prepared = prepare_scene(world, scene_id, &scene, options, None)?;
-    kind.rebase_prepared(world, &mut prepared, false);
+    validate_activation_parent(world, scene_id, options.parent, kind.replaces_main())?;
+    kind.prepare_origin(world, &mut prepared, options.parent, false)?;
     let root = AssetProductRef::primary(scene_id);
     let include_published_root =
         is_published_snapshot(world, root, asset.bytes(), SceneAsset::bytes);
@@ -410,7 +416,7 @@ pub(super) fn prepare_scene<'a>(
         preload_source,
         options.unknown_components,
     )?;
-    offset_roots(&mut prepared, options.transform_2d, options.transform_3d);
+    offset_roots(&mut prepared, options.transform)?;
     Ok(prepared)
 }
 
