@@ -328,7 +328,7 @@ fn relevant_change(
         if let Some(project) = project
             && path
                 .file_name()
-                .is_some_and(|name| name == crate::source::ASSET_IGNORE_FILENAME)
+                .is_some_and(|name| name == crate::ASSET_IGNORE_FILENAME)
             && path
                 .parent()
                 .is_some_and(|parent| parent == project || parent == root)

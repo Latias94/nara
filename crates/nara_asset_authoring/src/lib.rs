@@ -1,6 +1,9 @@
 //! Native asset authoring, project indexing, imports and change observation.
 #![cfg(any(unix, windows))]
 
+#[cfg(any(feature = "authoring", feature = "hot-reload"))]
+pub(crate) const ASSET_IGNORE_FILENAME: &str = ".naraignore";
+
 #[cfg(feature = "authoring")]
 use nara_asset_core::*;
 #[cfg(feature = "authoring")]

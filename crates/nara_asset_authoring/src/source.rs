@@ -1,5 +1,5 @@
+pub(crate) use crate::ASSET_IGNORE_FILENAME;
 pub use nara_asset_core::source::read_asset;
-pub(crate) const ASSET_IGNORE_FILENAME: &str = ".naraignore";
 mod project;
 #[cfg(feature = "hot-reload")]
 pub use project::update_known_sources;
