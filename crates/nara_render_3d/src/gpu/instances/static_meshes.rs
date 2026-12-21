@@ -114,6 +114,7 @@ pub(super) struct StaticMeshes {
     lightmaps: bool,
     material: Column<StandardMaterial>,
     surface: Column<crate::StandardMaterial3d>,
+    overrides: Column<nara_render_data::MaterialParameterOverrides>,
     detail: Column<crate::DetailLayer3d>,
     detail_images: Option<AssetSlotRevision>,
     shader: Column<Material3d>,
@@ -207,6 +208,7 @@ impl StaticMeshes {
                 && self.origin == origin
                 && collect_changes(&mut self.material, world, since, now, cache)
                 && collect_changes(&mut self.surface, world, since, now, cache)
+                && collect_changes(&mut self.overrides, world, since, now, cache)
                 && collect_changes(&mut self.detail, world, since, now, cache)
                 && Self::collect_values(&mut self.instance, cache, world, |_, value, order| {
                     value.0.to_array().map(f32::to_bits) != table.appearances[table.order[order]].custom

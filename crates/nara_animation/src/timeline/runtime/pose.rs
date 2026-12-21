@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use nara_asset::{Assets, Handle, allocate_anonymous_handle};
 use nara_core::EntityUuid;
@@ -17,6 +20,7 @@ const POSE_CLIP_DURATION: Duration = Duration::from_secs(1);
 
 pub(super) struct PoseDriver {
     entity: Entity,
+    materials: BTreeSet<(Entity, String)>,
     handle: Handle<PropertyAnimationClip>,
 }
 
@@ -24,6 +28,7 @@ impl PoseDriver {
     pub(super) fn new(world: &mut World) -> Result<Self, TimelinePlaybackError> {
         let handle = allocate_anonymous_handle()?;
         Ok(Self {
+            materials: BTreeSet::new(),
             entity: world.spawn_empty().id(),
             handle,
         })
@@ -36,6 +41,7 @@ impl PoseDriver {
         asset: &TimelineAsset,
         time: f64,
     ) -> Result<(), TimelinePlaybackError> {
+        self.materials.clear();
         let mut bindings = BTreeMap::new();
         let mut tracks = Vec::with_capacity(asset.properties.len());
         for property in &*asset.properties {
@@ -51,6 +57,10 @@ impl PoseDriver {
             let key = EntityUuid::try_from_uuid(Uuid::from_u128(u128::from(entity.to_bits()) + 1))
                 .map_err(|_| TimelinePlaybackError::PoseRejected)?;
             bindings.insert(key, entity);
+            if property.component.as_str() == crate::MATERIAL_ANIMATION_COMPONENT_ID {
+                self.materials
+                    .insert((entity, crate::material::field_key(&property.path)));
+            }
             let keyframe = PropertyKeyframe::new(
                 Duration::ZERO,
                 sample_keyframes(keyframes, time).into_owned(),
@@ -82,6 +92,7 @@ impl PoseDriver {
     pub(super) fn commit(
         &self,
         world: &mut World,
+        owner: Entity,
         is_current: impl Fn(&World) -> bool,
     ) -> Result<(), TimelinePlaybackError> {
         let clip = world
@@ -90,7 +101,11 @@ impl PoseDriver {
             .cloned()
             .ok_or(TimelinePlaybackError::PoseRejected)?;
         match clip.commit_pose(world, self.entity, is_current) {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                crate::MaterialAnimationSource::Timeline(owner)
+                    .retain_fields(world, &self.materials);
+                Ok(())
+            }
             Ok(false) => Err(TimelinePlaybackError::PoseRejected),
             Err(error) => Err(TimelinePlaybackError::PropertyWrite(error.to_string())),
         }

@@ -247,6 +247,7 @@ impl Pipelines {
     pub(in crate::gpu) fn select_groups(
         &mut self,
         requests: &MaterialRequests,
+        scene: &crate::gpu::scene::Scene,
         context: &mut RenderPassContext<'_>,
         images: &mut ImageBindings,
         frame: u64,
@@ -297,6 +298,13 @@ impl Pipelines {
                             && active.material.material_gen() == selected.material.material_gen()
                         {
                             active.pipelines = Arc::clone(&selected.pipelines);
+                        }
+                        // Promotion retains the validated base. Replay this draw's current
+                        // parameters even when a candidate was rejected or is still pending.
+                        let draw = &scene.instances.draws[request.index];
+                        let material = scene.instances.materials.get(draw.material);
+                        if let Some(animated) = material.apply_parameters(&selected.material) {
+                            selected.material = animated;
                         }
                         self.material_selection.insert(entity, selected);
                     }

@@ -215,9 +215,16 @@ impl TweenCore {
         from: KeyframeValue,
         to: KeyframeValue,
     ) {
-        if !from.is_finite() || !to.is_finite() {
+        let path = crate::material::canonical_alias(component, &path).unwrap_or(path);
+        let mismatched = component == crate::MATERIAL_ANIMATION_COMPONENT_ID
+            && std::mem::discriminant(&from) != std::mem::discriminant(&to);
+        if mismatched || !from.is_finite() || !to.is_finite() {
             self.valid = false;
-            self.error = Some(PropertyAnimationError::InvalidTweenEndpoints);
+            self.error = Some(if component == crate::MATERIAL_ANIMATION_COMPONENT_ID {
+                PropertyAnimationError::WrongValue(path)
+            } else {
+                PropertyAnimationError::InvalidTweenEndpoints
+            });
             return;
         }
         let tracks = self.tracks.fields.get_or_insert_with(Arc::default);

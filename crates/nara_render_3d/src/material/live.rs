@@ -85,6 +85,73 @@ impl Material3d {
         &self.shader
     }
 
+    // Rebuild from the authored values on every layout change. A removed field can
+    // return in a later revision. Missing or incompatible inputs keep the ordinary
+    // validation failure, so the pipeline retains its last admitted material.
+    fn rebind_parameters(&mut self, authored: &Self) {
+        let Ok(original) = authored.uniform() else {
+            return;
+        };
+        self.uniform = authored.uniform.clone();
+        let Some(layout) = self.shader.parameter_layout() else {
+            self.uniform = None;
+            return;
+        };
+        if self.shader.generated_parameters() != authored.shader.generated_parameters() {
+            // The same string can identify unrelated reflected and semantic fields.
+            self.uniform = None;
+            return;
+        }
+        if matching_parameters(&self.shader, layout, &original.layout) {
+            return;
+        }
+        // Reflected IDs are positional within one layout. Keep the IDs of the
+        // authored generation, matching each new member by its WGSL name and type.
+        let remapped;
+        let layout = if self.shader.generated_parameters() {
+            layout
+        } else {
+            let fields = layout
+                .fields()
+                .iter()
+                .map(|field| {
+                    let source = original
+                        .layout
+                        .fields()
+                        .iter()
+                        .find(|old| old.name() == field.name() && old.kind() == field.kind())?;
+                    super::MaterialUniformField::new(
+                        source.id(),
+                        field.name(),
+                        field.kind(),
+                        field.offset(),
+                    )
+                    .ok()
+                })
+                .collect::<Option<Vec<_>>>();
+            let Some(fields) = fields else { return };
+            let Ok(mapped) = super::MaterialParameterLayout::new(fields, layout.byte_size()) else {
+                return;
+            };
+            remapped = mapped;
+            &remapped
+        };
+        let mut values = MaterialParameterValues::new();
+        for field in layout.fields() {
+            let Some(value) = original
+                .values
+                .get(field.id())
+                .filter(|v| v.kind() == field.kind())
+            else {
+                return;
+            };
+            values.insert(field.id().to_owned(), *value);
+        }
+        if let Ok(uniform) = super::MaterialUniform::new(Arc::new(layout.clone()), values) {
+            self.uniform = Some(super::UniformParameters::Typed(Arc::new(uniform)));
+        }
+    }
+
     pub(crate) fn validate_live_parameters(&self) -> Result<(), MaterialBindingError> {
         if self.live_shader.is_some()
             && let Ok(uniform) = self.uniform()
@@ -196,8 +263,9 @@ impl LiveMaterialSnapshots {
             {
                 resolved.material_gen = next_material_gen();
                 resolved.shader = Arc::clone(shader);
+                resolved.rebind_parameters(material);
             }
-            source.revision = *revision;
+            resolved.live_shader.as_mut()?.revision = *revision;
         }
         Some(resolved)
     }

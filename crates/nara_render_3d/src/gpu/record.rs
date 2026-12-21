@@ -182,8 +182,13 @@ impl Gpu3dPass {
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let mut requests = self.target_captures.requests().borrow_mut();
             requests.finish(&self.scene);
-            gpu.pipelines
-                .select_groups(&requests, context, &mut gpu.images, self.frame);
+            gpu.pipelines.select_groups(
+                &requests,
+                &self.scene,
+                context,
+                &mut gpu.images,
+                self.frame,
+            );
             self.draws
                 .select_materials(&self.scene, |entity, material| {
                     gpu.pipelines.frame_material(entity, material)

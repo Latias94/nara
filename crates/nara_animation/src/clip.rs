@@ -195,6 +195,18 @@ impl PropertyTrack {
         path: ComponentFieldPath,
         keyframes: Vec<PropertyKeyframe>,
     ) -> Result<Self, PropertyAnimationClipError> {
+        let path = crate::material::canonical_alias(component.as_str(), &path).unwrap_or(path);
+        Self::from_parts(target_child, component, path, keyframes)
+    }
+
+    // Cooked data checks ordering in the original wire representation first.
+    // PropertyAnimationClip::new then canonicalizes aliases before duplicate checks.
+    fn from_parts(
+        target_child: Option<EntityUuid>,
+        component: ComponentTypeId,
+        path: ComponentFieldPath,
+        keyframes: Vec<PropertyKeyframe>,
+    ) -> Result<Self, PropertyAnimationClipError> {
         check_limit(
             "track keyframes",
             keyframes.len(),
@@ -378,7 +390,12 @@ impl PropertyAnimationClip {
             string_bytes,
             MAX_TOTAL_STRING_BYTES,
         )?;
-        for track in &tracks {
+        for track in &mut tracks {
+            if let Some(path) =
+                crate::material::canonical_alias(track.component.as_str(), &track.path)
+            {
+                track.path = path;
+            }
             track.validate_target()?;
             if track
                 .keyframes

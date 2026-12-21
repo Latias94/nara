@@ -52,6 +52,7 @@ const STATE_EVENTS_PER_TICK: usize = 1024;
 /// Advances an independent instance of a shared animation graph.
 /// On the same entity, this player owns sampling while a property player is suspended.
 #[derive(Component, Clone)]
+#[component(on_discard = crate::material::discard_graph)]
 pub struct AnimationGraphPlayer {
     graph: Handle<AnimationGraph>,
     pub clock: SimClock,

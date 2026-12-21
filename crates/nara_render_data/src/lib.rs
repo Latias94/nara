@@ -60,6 +60,12 @@ mod lighting2d;
 mod lighting3d;
 mod lightmap3d;
 mod material;
+pub mod material_animation;
+#[cfg(feature = "runtime")]
+pub mod render_assets3d;
+pub use material_animation::{
+    MaterialAnimationTarget, MaterialParameterOverrides, MaterialParameterValue,
+};
 pub mod mesh2d;
 mod mesh3d;
 pub mod meshlet;
@@ -237,6 +243,7 @@ macro_rules! render_components {
             LightCookie3d,
             ReflectionCapture3d,
             MaterialInstanceData3d,
+            MaterialParameterOverrides,
             DetailLayer3d,
             NotShadowCaster,
             NotShadowReceiver,

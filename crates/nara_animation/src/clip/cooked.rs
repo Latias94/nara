@@ -322,7 +322,7 @@ fn read_track(
         }
         keyframes.push(key);
     }
-    PropertyTrack::new(target_child, component, path, keyframes)
+    PropertyTrack::from_parts(target_child, component, path, keyframes)
 }
 
 fn map_wire_limit(error: WireError) -> PropertyAnimationClipError {

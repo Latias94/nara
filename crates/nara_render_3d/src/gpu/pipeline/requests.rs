@@ -43,6 +43,7 @@ pub(in crate::gpu) struct MaterialRequests {
 }
 
 pub(super) struct MaterialRequest {
+    pub(super) index: usize,
     pub(super) uses_tier2: bool,
     pub(super) material: Material3d,
     pub(super) recorded: HashSet<PassPipeline>,
@@ -243,6 +244,7 @@ impl MaterialRequests {
                 let draw = &scene.instances.draws[input.index];
                 let material = scene.instances.materials.get(draw.material);
                 MaterialRequest {
+                    index: input.index,
                     uses_tier2: input.uses_tier2,
                     material: material
                         .custom

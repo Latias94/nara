@@ -1,12 +1,31 @@
 //! Reverse product index shared by authored requests and LOD hydration.
 use nara_asset::{
     Asset, AssetEvents, AssetHandleId, AssetProductRef, AssetResolver, AssetServer, AssetSlot,
-    AssetSlotRevision, Assets,
+    AssetSlotRevision, Assets, TextureRef,
     image::ImageAsset,
     model::{Material3dAsset, MeshAsset},
 };
 use nara_ecs::{Entity, World};
 use std::collections::{HashMap, HashSet};
+
+pub fn image_slot(texture: &TextureRef) -> Option<AssetSlot<ImageAsset>> {
+    match texture {
+        TextureRef::Image(slot) => Some(slot.clone()),
+        TextureRef::RenderTarget(_) => None,
+    }
+}
+
+/// Reads the resident descriptor for inline, handle and product bindings.
+pub fn material_descriptor<'a>(
+    world: &'a World,
+    slot: &'a AssetSlot<Material3dAsset>,
+) -> Option<&'a nara_asset::model::Material3dDescriptor> {
+    Some(
+        AssetResolver::resolve(world, Some(slot))
+            .value?
+            .descriptor(),
+    )
+}
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 enum Key {
@@ -146,7 +165,7 @@ impl<T: Asset> Links<T> {
 }
 
 #[derive(Default)]
-pub(crate) struct Prep {
+pub struct RenderAssetRequests3d {
     mount: Option<u64>,
     events: Option<u64>,
     meshes: Links<MeshAsset>,
@@ -158,7 +177,7 @@ pub(crate) struct Prep {
     textures: HashMap<Key, Vec<AssetSlot<ImageAsset>>>,
 }
 
-impl Prep {
+impl RenderAssetRequests3d {
     pub fn begin(&mut self, world: &mut World) {
         let mount = world
             .get_resource::<AssetServer>()
@@ -216,14 +235,13 @@ impl Prep {
     ) {
         self.materials.bind(world, entity, slot, &mut self.requests);
         let images = self.textures.entry(key(slot)).or_insert_with(|| {
-            let Some(asset) = AssetResolver::resolve(world, Some(slot)).value else {
+            let Some(descriptor) = material_descriptor(world, slot) else {
                 return Vec::new();
             };
-            asset
-                .descriptor()
+            descriptor
                 .texture_slots()
                 .into_iter()
-                .filter_map(|(_, binding)| crate::authored::image_slot(&binding?.texture))
+                .filter_map(|(_, binding)| image_slot(&binding?.texture))
                 .collect()
         });
         for image in images {

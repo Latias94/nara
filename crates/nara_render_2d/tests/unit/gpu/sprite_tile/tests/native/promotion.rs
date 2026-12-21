@@ -98,7 +98,7 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
             ))
             .id();
 
-        let render = |harness: &mut NativeSceneTest, app: &mut App, frame_index| {
+        let render = |harness: &mut NativeSceneTest, app: &mut App, frame_index, expected| {
             app.update_with_delta(Duration::ZERO).unwrap();
             let world = app.world();
             let views = world.resource::<ExtractedViews>();
@@ -140,11 +140,11 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
             });
             assert_eq!(
                 harness.read_pixels(texture)[2][4],
-                RED,
+                expected,
                 "{target:?} frame {frame_index} lost its material"
             );
         };
-        render(&mut harness, &mut app, 1);
+        render(&mut harness, &mut app, 1, RED);
 
         let replacement =
             publish_material(&mut library, id, "sampled * material_parameters.rgba.brga");
@@ -164,7 +164,7 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
             .pipelines
             .next_custom_shader =
             Some("@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }");
-        render(&mut harness, &mut app, 2);
+        render(&mut harness, &mut app, 2, RED);
         let diagnostics = app
             .world()
             .resource::<crate::gpu::MaterialDrawDiagnostics2d>()
@@ -187,9 +187,29 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
                 "{target:?} shader rejection did not complete"
             );
             thread::sleep(Duration::from_millis(2));
-            render(&mut harness, &mut app, frame_index);
+            render(&mut harness, &mut app, frame_index, RED);
             frame_index += 1;
         }
+        use nara_render_data::{
+            MaterialAnimationTarget, MaterialParameterOverrides, MaterialParameterValue,
+        };
+        for (channels, expected) in [([0.0, 1.0, 0.0, 1.0], GREEN), ([0.0, 0.0, 1.0, 1.0], BLUE)] {
+            let mut fields = MaterialParameterOverrides::default();
+            fields
+                .set(
+                    MaterialAnimationTarget::ShaderParameter("color".into()),
+                    MaterialParameterValue::Vec4(channels.into()),
+                )
+                .unwrap();
+            app.world_mut().unwrap().entity_mut(entity).insert(fields);
+            render(&mut harness, &mut app, frame_index, expected);
+            frame_index += 1;
+        }
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .remove::<MaterialParameterOverrides>();
+        render(&mut harness, &mut app, frame_index, RED);
     }
 }
 

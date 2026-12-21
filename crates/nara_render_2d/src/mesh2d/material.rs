@@ -42,7 +42,7 @@ pub enum Mesh2dMaterialError {
 /// additional textures. Static and skinned meshes accept the same binding.
 #[derive(Clone, Debug, PartialEq, Component)]
 pub struct Mesh2dMaterial {
-    binding: Material2dBinding,
+    pub(super) binding: Material2dBinding,
     extension: Mesh2dMaterialExtension,
     fallback: WebGpuFallbackPolicy,
 }

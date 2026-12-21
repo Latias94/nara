@@ -216,12 +216,14 @@ impl Bindings {
         target: Entity,
         track: &PropertyTrack,
     ) -> usize {
-        let path = track.path.segments();
-        if let Some(index) = self.find(target, &track.component, path) {
+        let canonical = crate::material::canonical_alias(track.component.as_str(), &track.path);
+        let path = canonical.as_ref().unwrap_or(&track.path);
+        let segments = path.segments();
+        if let Some(index) = self.find(target, &track.component, segments) {
             return index;
         }
         let index = pending
-            .find(target, &track.component, path)
+            .find(target, &track.component, segments)
             .unwrap_or_else(|| {
                 let authored = &track.keyframes()[0].value;
                 let registered_rest = || {
@@ -258,13 +260,13 @@ impl Bindings {
                             })
                         })
                     }
-                    _ => read_rest_property(world, target, &track.component, &track.path, authored)
+                    _ => read_rest_property(world, target, &track.component, path, authored)
                         .ok(),
                 };
                 pending.push(Field {
                     target,
                     component: track.component.clone(),
-                    path: track.path.clone(),
+                    path: path.clone(),
                     // Write-only custom properties still work when a layer never needs their rest value.
                     rest,
                 })
@@ -307,6 +309,35 @@ impl Bindings {
             self.transforms_3d.remove(target);
         }
 
+        self.compact(remap);
+    }
+
+    /// Forget released material rests so the next activation samples its current binding.
+    pub fn release_inactive_materials(
+        &mut self,
+        active: &std::collections::BTreeSet<(Entity, String)>,
+        remap: &mut Vec<Option<usize>>,
+    ) -> bool {
+        let mut changed = false;
+        for field in &self.fields {
+            if field.component.as_str() == crate::MATERIAL_ANIMATION_COMPONENT_ID
+                && !active.contains(&(field.target, crate::material::field_key(&field.path)))
+                && let Some(paths) = self
+                    .keys
+                    .get_mut(&field.target)
+                    .and_then(|components| components.get_mut(&field.component))
+            {
+                paths.remove(field.path.segments());
+                changed = true;
+            }
+        }
+        if changed {
+            self.compact(remap);
+        }
+        changed
+    }
+
+    fn compact(&mut self, remap: &mut Vec<Option<usize>>) {
         remap.clear();
         let mut next = 0;
         self.fields.retain(|field| {

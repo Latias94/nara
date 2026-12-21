@@ -385,3 +385,39 @@ fn sprite_staging_reclaims_spikes_even_with_no_targets() {
     geometry.finish_frame();
     assert!(geometry.material_offsets.capacity() < 32768);
 }
+
+#[test]
+fn material_fallback_reapplies_current_overrides_to_the_validated_sprite_layout() {
+    use crate::material::combat_fx::{FlashWhite, Outline, flash_white, outline};
+    use nara_render_data::{
+        MaterialAnimationTarget, MaterialParameterOverrides, MaterialParameterValue,
+    };
+    let base = flash_white(FlashWhite {
+        flash_color: Color::WHITE,
+        flash_amount: 0.125,
+    })
+    .unwrap();
+    let mut overrides = MaterialParameterOverrides::default();
+    let field = MaterialAnimationTarget::ShaderParameter("flash_amount".into());
+    overrides
+        .set(field.clone(), MaterialParameterValue::F32(0.5))
+        .unwrap();
+    let validated = base.capture_overrides(&overrides);
+    let incompatible = outline(Outline {
+        outline_color: Color::WHITE,
+        thickness_uv: Vec2::ONE,
+    })
+    .unwrap();
+    overrides
+        .set(field, MaterialParameterValue::F32(0.875))
+        .unwrap();
+    let candidate = incompatible.capture_overrides(&overrides);
+    let updated = validated.fallback_binding(&candidate).unwrap();
+    assert_eq!(
+        updated.uniform_bytes(),
+        base.with_overrides(&overrides).uniform_bytes()
+    );
+    assert_ne!(updated.uniform_bytes(), validated.uniform_bytes());
+    let restored = validated.fallback_binding(&incompatible).unwrap();
+    assert_eq!(restored.uniform_bytes(), base.uniform_bytes());
+}

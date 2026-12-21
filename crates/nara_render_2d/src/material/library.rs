@@ -8,8 +8,8 @@ use nara_ecs::Component;
 use nara_render_core::shader::{LoweredWesl, WeslSource, lower_wesl};
 
 use crate::material::{
-    Material2dDeclaration, MaterialBindingError, MaterialBindings, MaterialParameterValues,
-    MaterialParameters, MaterialShaderArtifact,
+    Material2dDeclaration, MaterialBindingError, MaterialBindings, MaterialParameterValue,
+    MaterialParameterValues, MaterialParameters, MaterialShaderArtifact,
 };
 
 #[cfg(feature = "shader-reflect")]
@@ -246,6 +246,7 @@ impl Material2dGeneration {
         let uniform = declaration.parameters().encode(&parameters)?;
         Ok(Material2dBinding {
             generation: self.clone(),
+            animation: None,
             values: Arc::new(BindingValues {
                 parameters,
                 uniform: uniform.into_boxed_slice(),
@@ -265,6 +266,13 @@ impl Material2dGeneration {
 pub struct Material2dBinding {
     generation: Material2dGeneration,
     values: Arc<BindingValues>,
+    animation: Option<Arc<AnimationBinding>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct AnimationBinding {
+    base: Arc<BindingValues>,
+    overrides: nara_render_data::material_animation::ShaderOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -274,7 +282,86 @@ struct BindingValues {
     textures: BTreeMap<String, TextureRef>,
 }
 
+use nara_render_data::{MaterialParameterOverrides, MaterialParameterValue as Value};
+
+pub(crate) fn semantic(value: &MaterialParameterValue) -> Value {
+    match *value {
+        MaterialParameterValue::F32(v) => Value::F32(v),
+        MaterialParameterValue::I32(v) => Value::I32(v),
+        MaterialParameterValue::U32(v) => Value::U32(v),
+        MaterialParameterValue::Vec2(v) => Value::Vec2(v.into()),
+        MaterialParameterValue::Vec3(v) => Value::Vec3(v.into()),
+        MaterialParameterValue::Vec4(v) => Value::Vec4(v.into()),
+    }
+}
+
+fn compatible(value: Value, old: &MaterialParameterValue) -> Option<MaterialParameterValue> {
+    let new = match value {
+        Value::F32(v) => MaterialParameterValue::F32(v),
+        Value::I32(v) => MaterialParameterValue::I32(v),
+        Value::U32(v) => MaterialParameterValue::U32(v),
+        Value::Vec2(v) => MaterialParameterValue::Vec2(v.to_array()),
+        Value::Vec3(v) => MaterialParameterValue::Vec3(v.to_array()),
+        Value::Vec4(v) => MaterialParameterValue::Vec4(v.to_array()),
+        Value::Color(c) => MaterialParameterValue::Vec4([c.r, c.g, c.b, c.a]),
+    };
+    (new.kind() == old.kind()).then_some(new)
+}
+
 impl Material2dBinding {
+    /// Rebinds matching IDs against this generation, preserving textures and the source binding.
+    pub fn with_overrides(&self, overrides: &MaterialParameterOverrides) -> Self {
+        self.apply_parameters(&overrides.shader_overrides())
+    }
+
+    fn apply_parameters(
+        &self,
+        overrides: &nara_render_data::material_animation::ShaderOverrides,
+    ) -> Self {
+        overrides
+            .shader_values(self.parameters(), semantic, compatible)
+            .and_then(|values| {
+                self.generation
+                    .bind_values(values, self.textures().clone())
+                    .ok()
+            })
+            .unwrap_or_else(|| self.clone())
+    }
+
+    #[cfg(feature = "sprite-render")]
+    pub(crate) fn capture_overrides(&self, overrides: &MaterialParameterOverrides) -> Self {
+        let overrides = overrides.shader_overrides();
+        if overrides.is_empty() {
+            return self.clone();
+        }
+        let mut binding = self.apply_parameters(&overrides);
+        binding.animation = Some(Arc::new(AnimationBinding {
+            base: self.values.clone(),
+            overrides,
+        }));
+        binding
+    }
+
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    pub(crate) fn fallback_binding(&self, candidate: &Self) -> Option<Self> {
+        if self.animation.is_none() && candidate.animation.is_none() {
+            return None;
+        }
+        let base = Self {
+            generation: self.generation.clone(),
+            values: self
+                .animation
+                .as_ref()
+                .map_or(&self.values, |a| &a.base)
+                .clone(),
+            animation: None,
+        };
+        Some(match &candidate.animation {
+            Some(animation) => base.apply_parameters(&animation.overrides),
+            None => base,
+        })
+    }
+
     #[must_use]
     pub fn generation(&self) -> &Material2dGeneration {
         &self.generation

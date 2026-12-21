@@ -38,8 +38,6 @@ mod motion;
 #[cfg(feature = "wgpu")]
 mod plugin;
 #[cfg(feature = "wgpu")]
-mod prep;
-#[cfg(feature = "wgpu")]
 mod presented_meshes;
 #[cfg(feature = "wgpu")]
 mod reflection_probe;
@@ -125,9 +123,10 @@ pub use lightmap::*;
 pub use lod::{LodGroup3d, LodLevel3d, LodSettings3d, LodState, ShadowLodPolicy};
 #[cfg(feature = "wgpu")]
 pub use material::{
-    MATERIAL_3D_HOOK_ABI_VERSION, Material3d, Material3dOptions, Material3dResourceLayout,
-    Material3dShaderAsset, MaterialBindingError, MaterialBindings, MaterialBuildError,
-    MaterialExtension, MaterialLayoutTier, ShaderCompileError, StandardMaterial3d,
+    MATERIAL_3D_HOOK_ABI_VERSION, Material3d, Material3dOptions, Material3dPropertyAnimationPlugin,
+    Material3dResourceLayout, Material3dShaderAsset, MaterialBindingError, MaterialBindings,
+    MaterialBuildError, MaterialExtension, MaterialLayoutTier, ShaderCompileError,
+    StandardMaterial3d,
 };
 #[cfg(feature = "wgpu")]
 pub use model_scene::{

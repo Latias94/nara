@@ -10,6 +10,11 @@ use crate::{AnimationIds, ClockDeltas, PropertyAnimationError};
 pub struct TweenId(pub(super) SimClock, pub(super) u64);
 
 impl TweenId {
+    pub(crate) fn encode(self, out: &mut nara_app::FixedBytes<'_>) {
+        out.tag(self.0 as u8);
+        out.u64(self.1);
+    }
+
     pub(super) fn allocate(ids: &mut AnimationIds, clock: SimClock) -> Self {
         let last = &mut ids.tween[clock as usize];
         *last = last.checked_add(1).expect("tween IDs exhausted");
@@ -119,6 +124,7 @@ pub(super) fn publish_cancellations(
     cancellations: Vec<Cancellation>,
 ) {
     for (id, clock) in cancellations {
+        crate::MaterialAnimationSource::Tween(entity, id).release(world);
         crate::events::emit(world, clock, TweenEvent::Cancelled { id, entity, clock });
     }
 }
@@ -131,6 +137,7 @@ pub(super) fn publish_discarded(world: &mut World, deltas: ClockDeltas) {
         .collect();
     ready.sort_by_key(|&(entity, _)| entity);
     for (entity, (id, clock)) in ready {
+        crate::MaterialAnimationSource::Tween(entity, id).release(world);
         crate::events::emit(world, clock, TweenEvent::Cancelled { id, entity, clock });
     }
 }

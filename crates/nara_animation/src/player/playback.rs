@@ -444,6 +444,7 @@ impl nara_app::FixedCheckpoint for super::AnimationPlayer {
         self.clock == saved.clock
             && (self.speed + 0.0).to_bits() == (saved.speed + 0.0).to_bits()
             && self.playing == saved.playing
+            && self.release_materials == saved.release_materials
             && self.sampling == saved.sampling
             && self.generated_by_source == saved.generated_by_source
             && self.following_source == saved.following_source
@@ -478,6 +479,7 @@ impl nara_app::FixedCheckpoint for super::AnimationPlayer {
         out.f32(self.speed);
         for b in [
             self.playing,
+            self.release_materials,
             self.sampling,
             self.generated_by_source,
             self.following_source,

@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
 use nara_app::{App, PluginError};
-use nara_asset::{Asset, AssetResolver, AssetServer, AssetSlot, TextureRef, image::ImageAsset};
+use nara_asset::{Asset, AssetResolver, AssetServer, AssetSlot, image::ImageAsset};
 use nara_ecs::{
     Changed, Component, Entity, Local, Query, RemovedComponents, World,
     bevy_ecs::query::{Or, With},
     bevy_ecs::system::SystemState,
 };
+use nara_render_data::render_assets3d::image_slot;
 use nara_scene::{
     components::{
         Camera3dSource, EnvironmentMapSource, ModelScene3dSource, Projection3dSource,
@@ -112,7 +113,7 @@ type AuthoredChanges = SystemState<(
 pub(super) fn request_mesh_products(
     world: &mut World,
     changes: &mut AuthoredChanges,
-    mut prep: Local<crate::prep::Prep>,
+    mut prep: Local<nara_render_data::render_assets3d::RenderAssetRequests3d>,
 ) {
     prep.begin(world);
     let (changed, mut meshes, mut materials, mut details, mut batches, mut shaders) =
@@ -178,13 +179,6 @@ pub(super) fn request_mesh_products(
     let mut stats = world.get_resource_or_init::<crate::Render3dPrepStats>();
     stats.authored_entities_visited = visited;
     stats.authored_unique_products_requested = prep.finish();
-}
-
-pub(crate) fn image_slot(texture: &TextureRef) -> Option<AssetSlot<ImageAsset>> {
-    match texture {
-        TextureRef::Image(slot) => Some(slot.clone()),
-        TextureRef::RenderTarget(_) => None,
-    }
 }
 
 fn request_slots<T: Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {

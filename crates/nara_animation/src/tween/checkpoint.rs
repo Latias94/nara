@@ -14,14 +14,12 @@ fn repeat(out: &mut FixedBytes<'_>, repeat: TweenRepeat) {
     }
 }
 fn cancellation(out: &mut FixedBytes<'_>, (id, clock): Cancellation) {
-    out.tag(id.0 as u8);
-    out.u64(id.1);
+    id.encode(out);
     out.tag(clock as u8);
 }
 fn life(out: &mut FixedBytes<'_>, life: &TweenLife) {
     out.option(life.id, |out, id| {
-        out.tag(id.0 as u8);
-        out.u64(id.1);
+        id.encode(out);
     });
     out.flag(life.ended);
     out.len_prefix(life.cancellations.len());

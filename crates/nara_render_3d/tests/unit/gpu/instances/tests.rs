@@ -17,6 +17,10 @@ use super::*;
 #[path = "caster_summary.rs"]
 mod caster_summary;
 
+#[cfg(feature = "shader-reflect")]
+#[path = "material_animation.rs"]
+mod material_animation;
+
 impl InstanceTable {
     fn authored_slot(&self, entity: Entity) -> Option<usize> {
         self.slots
