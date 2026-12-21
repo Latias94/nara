@@ -54,17 +54,7 @@ fn advance(
             cached
                 .bindings
                 .remove_despawned(&scratch.despawned_targets, &mut scratch.binding_remap);
-            cached.layer_only.retain_mut(|index| {
-                let Some(retained) = scratch.binding_remap[*index] else {
-                    return false;
-                };
-                *index = retained;
-                true
-            });
-            cached.snapshot.remap(&scratch.binding_remap);
-            if let Some(blend) = &mut cached.dead_blend {
-                blend.remap(&scratch.binding_remap);
-            }
+            cached.remap_bindings(&scratch.binding_remap);
         }
 
         let mut motion = RootMotionDelta::IDENTITY;
@@ -93,6 +83,22 @@ fn advance(
     }
 }
 
+impl AnimationGraphPlayer {
+    fn remap_bindings(&mut self, remap: &[Option<usize>]) {
+        self.layer_only.retain_mut(|index| {
+            let Some(retained) = remap[*index] else {
+                return false;
+            };
+            *index = retained;
+            true
+        });
+        self.snapshot.remap(remap);
+        if let Some(blend) = &mut self.dead_blend {
+            blend.remap(remap);
+        }
+    }
+}
+
 fn commit(
     world: &mut World,
     entity: Entity,
@@ -105,10 +111,12 @@ fn commit(
     player.bypass_change_detection().sampling = true;
     let clock = player.clock;
     // A component hook can restart, replace, or remove the player during a prepared write.
-    let result = commit_properties(world, tick.writes, false, |world| {
-        world
-            .get::<AnimationGraphPlayer>(entity)
-            .is_some_and(|player| player.sampling && player.clock == clock && player.playing)
+    let result = crate::MaterialAnimationSource::Graph(entity).during(world, clock, |world| {
+        commit_properties(world, tick.writes, false, |world| {
+            world
+                .get::<AnimationGraphPlayer>(entity)
+                .is_some_and(|player| player.sampling && player.clock == clock && player.playing)
+        })
     });
     if !matches!(result, Ok(true)) {
         if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity)
@@ -125,6 +133,18 @@ fn commit(
     let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
         return RootMotionDelta::IDENTITY;
     };
+    let active = scratch
+        .field_order
+        .iter()
+        .filter(|index| {
+            !scratch.restoring.contains(index) || scratch.deferred_restores.contains(index)
+        })
+        .filter_map(|&index| {
+            let field = player.bindings.field(&scratch.pending_bindings, index);
+            (field.component.as_str() == crate::MATERIAL_ANIMATION_COMPONENT_ID)
+                .then(|| (field.target, crate::material::field_key(&field.path)))
+        })
+        .collect();
     let snapshot = player.snapshot.capture(
         world,
         player.bindings.with_pending(&scratch.pending_bindings),
@@ -168,6 +188,13 @@ fn commit(
     });
     runtime.asset = tick.asset;
     std::mem::swap(&mut runtime.nodes, &mut scratch.nodes);
+    if player
+        .bindings
+        .release_inactive_materials(&active, &mut scratch.binding_remap)
+    {
+        player.remap_bindings(&scratch.binding_remap);
+        crate::MaterialAnimationSource::Graph(entity).retain_fields(world, &active);
+    }
     world.resource_mut::<AnimationIds>().graph[clock as usize] = scratch.last_play_id;
     while let Some(queued) = scratch.events.pop() {
         scratch.ordered_events.push(queued.event);

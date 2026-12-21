@@ -474,6 +474,13 @@ impl SelectionMask3dPass {
                 .as_deref()
                 .and_then(|base| Cutout::capture(world, &mut self.images, base, surface, transform))
             {
+                let mut mask = mask;
+                if let Some(color) = world
+                    .get::<nara_render_data::MaterialParameterOverrides>(entity)
+                    .and_then(|o| o.base_color())
+                {
+                    mask.parameters.factors[0] = color.a.clamp(0.0, 1.0);
+                }
                 snapshot.cutouts.push(mask);
                 snapshot.cutouts.len() as u32
             } else {

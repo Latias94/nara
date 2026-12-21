@@ -30,6 +30,11 @@ impl Plugin for SpritePropertyAnimationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::material_animation::register_material_animation(
+            app,
+            "2d",
+            read_material,
+        )?;
         app.init_resource::<PropertyAppliers>()?;
         app.world_mut()?
             .resource_mut::<PropertyAppliers>()
@@ -60,6 +65,51 @@ impl Plugin for SpritePropertyAnimationPlugin {
             );
         Ok(())
     }
+}
+
+use crate::material::Material2dBinding;
+use crate::mesh2d::{Mesh2d, Mesh2dMaterial, Mesh2dSource};
+use nara_render_data::{
+    MaterialAnimationTarget as Target, MaterialParameterValue as Value,
+    material_animation::MaterialBinding,
+};
+
+fn read_material(world: &World, entity: Entity, target: &Target) -> MaterialBinding {
+    let sprite = world.get::<Sprite>(entity);
+    let mesh = world.get::<Mesh2d>(entity);
+    let source = world.get::<SpriteSource>(entity);
+    match target {
+        Target::BaseColor => {
+            let tint = sprite
+                .map(|s| s.material.tint)
+                .or_else(|| mesh.map(|m| m.tint))
+                .or_else(|| source.map(|s| s.tint))
+                .or_else(|| world.get::<Mesh2dSource>(entity).map(|m| m.tint));
+            if let Some(tint) = tint {
+                return MaterialBinding::Bound(Value::Color(tint));
+            }
+        }
+        Target::ShaderParameter(id) => {
+            let binding = world.get::<Material2dBinding>(entity).or_else(|| {
+                world
+                    .get::<Mesh2dMaterial>(entity)
+                    .map(Mesh2dMaterial::binding)
+            });
+            if let Some(binding) = binding {
+                return binding
+                    .parameters()
+                    .get(id)
+                    .map_or(MaterialBinding::Invalid, |v| {
+                        MaterialBinding::Bound(crate::material::semantic(v))
+                    });
+            }
+            if source.is_some_and(|s| s.material.is_some()) {
+                return MaterialBinding::Waiting;
+            }
+        }
+        _ => return MaterialBinding::Unhandled,
+    }
+    MaterialBinding::Unhandled
 }
 
 enum SpriteField {

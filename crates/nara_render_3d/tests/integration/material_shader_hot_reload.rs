@@ -61,7 +61,10 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     let reference =
         AssetProductRef::primary("0193a100-1111-7000-8000-000000000064".parse().unwrap());
     let source = |displacement: f32, lighting: &str| {
-        let parameters = if lighting.contains("material_parameters") {
+        let parameters = if lighting.contains("material_parameters.replacement") {
+            "struct MaterialParameters { replacement: vec4f };
+             @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;"
+        } else if lighting.contains("material_parameters") {
             "struct MaterialParameters { color: vec4f };
              @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;"
         } else {
@@ -85,7 +88,12 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
             )
     };
     let mut app = App::new();
-    app.add_plugin(AssetPlugin).unwrap();
+    app.add_plugins((
+        AssetPlugin,
+        nara_animation::TweenPlugin,
+        nara_render_3d::Material3dPropertyAnimationPlugin,
+    ))
+    .unwrap();
     app.register_asset_loader(HookSourceLoader).unwrap();
     app.set_asset_source(source(0.0, "return material_parameters.color.xyz;"))
         .unwrap();
@@ -194,6 +202,49 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         pixels[index..index + 4].try_into().unwrap()
     };
 
+    // Reject a candidate that reuses field.0 for an unrelated WGSL member.
+    // Each frame must still upload the latest overrides on the validated shader.
+    use nara_render_data::{
+        MaterialAnimationTarget, MaterialParameterOverrides, MaterialParameterValue,
+    };
+    let raw = world.get::<Material3d>(mesh).unwrap().clone();
+    let typed = Material3d::from_live_asset_with_values(
+        handle,
+        world.resource::<Assets<Material3dShaderAsset>>(),
+        [(
+            "field.0".into(),
+            nara_render_3d::material::MaterialParameterValue::Vec4([1.0, 0.0, 0.0, 1.0]),
+        )]
+        .into(),
+    )
+    .unwrap();
+    world.entity_mut(mesh).insert(typed);
+    let mut fields = MaterialParameterOverrides::default();
+    let id = MaterialAnimationTarget::ShaderParameter("field.0".into());
+    fields
+        .set(
+            id.clone(),
+            MaterialParameterValue::Vec4([0.0, 1.0, 0.0, 1.0].into()),
+        )
+        .unwrap();
+    world.entity_mut(mesh).insert(fields);
+    assert_eq!(pixel(&draw(&mut renderer, world), 8), [0, 255, 0, 255]);
+    reload(world, 1.0, "return material_parameters.replacement.xyz;").unwrap();
+    world
+        .get_mut::<MaterialParameterOverrides>(mesh)
+        .unwrap()
+        .set(
+            id,
+            MaterialParameterValue::Vec4([0.0, 0.0, 1.0, 1.0].into()),
+        )
+        .unwrap();
+    assert_eq!(pixel(&draw(&mut renderer, world), 8), [0, 0, 255, 255]);
+    world
+        .entity_mut(mesh)
+        .remove::<MaterialParameterOverrides>();
+    assert_eq!(pixel(&draw(&mut renderer, world), 8), [255, 0, 0, 255]);
+    reload(world, 0.0, "return material_parameters.color.xyz;").unwrap();
+    world.entity_mut(mesh).insert(raw);
     let red = draw(&mut renderer, world);
     assert_eq!(pixel(&red, 8), [255, 0, 0, 255]);
     assert_eq!(pixel(&red, 24), [0, 0, 0, 255]);
@@ -294,11 +345,43 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     let stock = draw(&mut renderer, world);
     assert_eq!(pixel(&stock, 8), [255; 4]);
     assert_eq!(pixel(&stock, 24), [0, 0, 0, 255]);
+    // With the custom slot evicted, both draws use the same stock asset.
+    let geometry = world.get::<Mesh3d>(mesh).unwrap().clone();
+    let shared = world.get::<StandardMaterial>(mesh).unwrap().clone();
+    world.spawn((
+        geometry,
+        shared,
+        Transform3d::from_translation(Vec3::new(0.5, 0.0, -3.0)),
+    ));
+    spatial.run(world);
+    let step = Duration::from_millis(25);
+    let cyan = Color::rgba(0.0, 1.0, 1.0, 1.0);
+    world.entity_mut(mesh).insert(
+        nara_animation::Tween3d::new(step * 2, nara_animation::Easing::Linear)
+            .with_material_base_color(Color::WHITE, cyan),
+    );
+    app.step_fixed(step).unwrap();
+    let animated = draw(&mut renderer, app.world());
+    let [r, g, b, a] = pixel(&animated, 8);
+    assert!(r > 0 && r < 255);
+    assert_eq!([g, b, a], [255; 3]);
+    assert_eq!(pixel(&animated, 24), [255; 4]);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<nara_animation::Tween3d>(mesh)
+        .unwrap()
+        .cancel();
+    app.step_fixed(step).unwrap();
+    let restored = draw(&mut renderer, app.world());
+    assert_eq!(pixel(&restored, 8), [255; 4]);
+    assert_eq!(pixel(&restored, 24), [255; 4]);
     if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
         let directory = PathBuf::from(directory);
         for (name, pixels) in [
             ("material-reload-last-good.png", updated),
             ("material-reload-fixed.png", blue),
+            ("material-animated.png", animated),
+            ("material-restored.png", restored),
         ] {
             write_rgba8_png(directory.join(name), extent.width, extent.height, &pixels).unwrap();
         }

@@ -77,6 +77,13 @@ impl TweenSample {
     }
 }
 
+fn publish_event(world: &mut World, clock: SimClock, event: TweenEvent) {
+    if let TweenEvent::Failed { entity, id, .. } = event {
+        crate::MaterialAnimationSource::Tween(entity, id).release(world);
+    }
+    emit(world, clock, event);
+}
+
 fn advance_slot(
     world: &mut World,
     entity: Entity,
@@ -105,25 +112,28 @@ fn advance_slot(
         Ok(Some(sample)) => sample,
         Ok(None) => return,
         Err(event) => {
-            emit(world, clock, event);
+            publish_event(world, clock, event);
             return;
         }
     };
-    let applied = sample
-        .tracks
-        .apply(world, entity, sample.progress, |world| {
-            get(world).is_some_and(|(core, current_clock)| {
-                core.life.id == Some(sample.id)
-                    && current_clock == clock
-                    && !core.life.ended
-                    && !core.paused
-            })
+    let applied =
+        crate::MaterialAnimationSource::Tween(entity, sample.id).during(world, clock, |world| {
+            sample
+                .tracks
+                .apply(world, entity, sample.progress, |world| {
+                    get(world).is_some_and(|(core, current_clock)| {
+                        core.life.id == Some(sample.id)
+                            && current_clock == clock
+                            && !core.life.ended
+                            && !core.paused
+                    })
+                })
         });
     if let Some((core, current_clock)) = get(world)
         && current_clock == clock
         && let Some(event) = sample.commit(core, entity, clock, applied)
     {
-        emit(world, clock, event);
+        publish_event(world, clock, event);
     }
 }
 
@@ -349,7 +359,7 @@ pub(super) fn advance_tween_sequences(
                 if seq.steps.is_empty() || zero_limit {
                     seq.finished = true;
                     let event = seq.life.finish(entity, clock);
-                    emit(world, clock, event);
+                    publish_event(world, clock, event);
                     break;
                 }
                 let step_index = seq.current;
@@ -357,13 +367,13 @@ pub(super) fn advance_tween_sequences(
                 let Some(step) = seq.steps.get_mut(step_index) else {
                     seq.finished = true;
                     let event = seq.life.finish(entity, clock);
-                    emit(world, clock, event);
+                    publish_event(world, clock, event);
                     break;
                 };
                 if let Some(error) = step.error.clone() {
                     seq.error = Some(error.clone());
                     let event = seq.life.fail(entity, clock, error);
-                    emit(world, clock, event);
+                    publish_event(world, clock, event);
                     break;
                 }
                 let scaled = step.scaled_delta(remaining);
@@ -421,7 +431,10 @@ pub(super) fn advance_tween_sequences(
                         && seq.current == step_index
                 })
             };
-            let applied = tracks.apply(world, entity, progress, is_current);
+            let applied =
+                crate::MaterialAnimationSource::Tween(entity, id).during(world, clock, |world| {
+                    tracks.apply(world, entity, progress, is_current)
+                });
             if matches!(applied, Ok(true))
                 && step_finished
                 && remaining > consumed
@@ -449,7 +462,7 @@ pub(super) fn advance_tween_sequences(
                 Err(error) => {
                     seq.error = Some(error.clone());
                     let event = seq.life.fail(entity, clock, error);
-                    emit(world, clock, event);
+                    publish_event(world, clock, event);
                     break;
                 }
             }
@@ -502,7 +515,7 @@ pub(super) fn advance_tween_sequences(
                 } else {
                     seq.finished = true;
                     let event = seq.life.finish(entity, clock);
-                    emit(world, clock, event);
+                    publish_event(world, clock, event);
                     break;
                 }
             }

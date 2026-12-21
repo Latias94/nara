@@ -82,6 +82,38 @@ impl Tween2d {
         )
     }
 
+    /// Animates a semantic shader field using the renderer's registered property writer.
+    #[must_use]
+    pub fn with_material_parameter(
+        self,
+        name: impl Into<String>,
+        from: impl Into<KeyframeValue>,
+        to: impl Into<KeyframeValue>,
+    ) -> Self {
+        self.with_material_target(crate::material_parameter_path(name), from, to)
+    }
+
+    /// Accepts a material target or its canonical component field path.
+    #[must_use]
+    pub fn with_material_target(
+        self,
+        target: impl Into<ComponentFieldPath>,
+        from: impl Into<KeyframeValue>,
+        to: impl Into<KeyframeValue>,
+    ) -> Self {
+        self.with_field_path(
+            crate::MATERIAL_ANIMATION_COMPONENT_ID,
+            target.into(),
+            from.into(),
+            to.into(),
+        )
+    }
+
+    #[must_use]
+    pub fn with_material_base_color(self, from: Color, to: Color) -> Self {
+        self.with_material_target(crate::material_base_color_path(), from, to)
+    }
+
     /// Interpolates any registered component field path supported by [`PropertyAppliers`](crate::PropertyAppliers) or
     /// `SceneRegistry`.
     #[must_use]
@@ -215,6 +247,53 @@ impl Tween3d {
             KeyframeValue::Vec3(from),
             KeyframeValue::Vec3(to),
         )
+    }
+
+    /// Animates a semantic shader field using the renderer's registered property writer.
+    #[must_use]
+    pub fn with_material_parameter(
+        self,
+        name: impl Into<String>,
+        from: impl Into<KeyframeValue>,
+        to: impl Into<KeyframeValue>,
+    ) -> Self {
+        self.with_material_target(crate::material_parameter_path(name), from, to)
+    }
+
+    /// Accepts a material target or its canonical component field path.
+    #[must_use]
+    pub fn with_material_target(
+        self,
+        target: impl Into<ComponentFieldPath>,
+        from: impl Into<KeyframeValue>,
+        to: impl Into<KeyframeValue>,
+    ) -> Self {
+        self.with_field_path(
+            crate::MATERIAL_ANIMATION_COMPONENT_ID,
+            target.into(),
+            from.into(),
+            to.into(),
+        )
+    }
+
+    #[must_use]
+    pub fn with_material_base_color(self, from: Color, to: Color) -> Self {
+        self.with_material_target(crate::material_base_color_path(), from, to)
+    }
+
+    #[must_use]
+    pub fn with_material_emissive(self, from: Color, to: Color) -> Self {
+        self.with_material_target(crate::material_emissive_path(), from, to)
+    }
+
+    #[must_use]
+    pub fn with_material_metallic(self, from: f32, to: f32) -> Self {
+        self.with_material_target(crate::material_metallic_path(), from, to)
+    }
+
+    #[must_use]
+    pub fn with_material_roughness(self, from: f32, to: f32) -> Self {
+        self.with_material_target(crate::material_roughness_path(), from, to)
     }
 
     /// Interpolates 3D orientation using shortest-arc spherical linear interpolation.

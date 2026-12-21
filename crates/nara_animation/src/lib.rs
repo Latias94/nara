@@ -7,6 +7,8 @@
 extern crate self as nara_animation;
 
 mod clip;
+mod material;
+pub use material::*;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod graph;
 #[cfg(feature = "skeletal-3d")]

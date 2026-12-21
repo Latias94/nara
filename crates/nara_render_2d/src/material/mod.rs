@@ -25,6 +25,8 @@ mod sprite_value;
 
 #[cfg(feature = "material")]
 pub use declaration::{Material2dDeclaration, MaterialTextureDeclaration};
+#[cfg(feature = "sprite-source-hydration")]
+pub(crate) use library::semantic;
 #[cfg(feature = "material")]
 pub use library::{Material2dBinding, Material2dGeneration, MaterialShaderInput};
 #[cfg(feature = "shader-reflect")]

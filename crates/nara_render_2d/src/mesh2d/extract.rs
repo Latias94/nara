@@ -71,6 +71,7 @@ type MeshInstances<'w, 's> = Query<
         Has<Pickable2d>,
         Option<&'static MeshSkin2d>,
         Option<&'static Mesh2dMaterial>,
+        Option<&'static nara_render_data::MaterialParameterOverrides>,
     ),
 >;
 
@@ -85,7 +86,7 @@ fn extract(
     extracted.0.clear();
     warnings.0.retain(|entity, _| entities.contains(*entity));
     extracted.0.extend(entities.iter().filter_map(
-        |(entity, mesh, global, visible, layers, unlit, pickable, skin, material)| {
+        |(entity, mesh, global, visible, layers, unlit, pickable, skin, material, overrides)| {
             if visible.is_some_and(|value| !value.get()) || !mesh.tint_is_finite() {
                 return None;
             }
@@ -107,19 +108,28 @@ fn extract(
                     (images.normal(skin.normal_map.as_ref()), skin.normal_scale)
                 });
             let mut instance = mesh.clone();
-            if let Some(material) = material {
+            let mut material = material.cloned();
+            if let Some(overrides) = overrides {
+                if let Some(color) = overrides.base_color() {
+                    instance.tint = color;
+                }
+                if let Some(material) = &mut material {
+                    material.binding = material.binding.with_overrides(overrides);
+                }
+            }
+            if let Some(material) = &material {
                 instance.alpha_mode = material.binding().generation().declaration().alpha_mode();
             }
             Some(ExtractedMesh2d {
                 entity,
                 instance,
-                material: material.cloned(),
-                capture: material.and_then(|material| {
+                capture: material.as_ref().and_then(|material| {
                     capture_material(material.binding().clone(), |texture| {
                         images.texture(Some(texture)).flatten()
                     })
                     .ok()
                 }),
+                material,
                 geometry,
                 revision: meshes.slot_revision(mesh.mesh),
                 image,

@@ -77,7 +77,7 @@ type LodChanges = SystemState<(
 fn hydrate_lod_products(
     world: &mut World,
     changes: &mut LodChanges,
-    mut prep: Local<crate::prep::Prep>,
+    mut prep: Local<nara_render_data::render_assets3d::RenderAssetRequests3d>,
     mut snapshots: Local<LodSnapshots>,
 ) {
     prep.begin(world);

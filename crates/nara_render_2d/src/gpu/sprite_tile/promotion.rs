@@ -549,7 +549,15 @@ fn fallback_batch(
     let start = range.start;
     let mut batch = SpriteBatch {
         instances: batch.instances.slice(range),
-        material_extension: active.as_ref().map(|active| Arc::clone(&active.capture)),
+        material_extension: active.as_ref().map(|active| {
+            let mut capture = Arc::clone(&active.capture);
+            if let Some(candidate) = &batch.material_extension
+                && let Some(binding) = capture.binding.fallback_binding(&candidate.binding)
+            {
+                Arc::make_mut(&mut capture).binding = binding;
+            }
+            capture
+        }),
         view_index: batch.view_index,
         view_order: batch.view_order,
         target: batch.target,

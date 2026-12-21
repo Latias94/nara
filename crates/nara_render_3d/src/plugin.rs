@@ -78,6 +78,7 @@ impl Plugin for Render3dCorePlugin {
                 message: error.to_string(),
             }
         })?;
+        crate::Material3dPropertyAnimationPlugin.build(app)?;
         authored::register_dependency_kinds(app)?;
         model_scene::install_model_scenes(app)?;
         app.insert_resource(model_scene::ModelCameraInstantiator3d(|entity, camera| {

@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 bytemuck.workspace = true
-nara_animation = { workspace = true, features = ["runtime", "skeletal-3d"], optional = true }
+nara_animation = { workspace = true, features = ["runtime"], optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, features = ["reflect"] }
 nara_core.workspace = true
@@ -27,7 +27,8 @@ default = []
 authoring = ["dep:ron", "dep:serde", "nara_scene/authoring", "nara_asset/authoring"]
 cooked = ["nara_scene/cooked", "nara_reflect/postcard"]
 runtime = ["dep:nara_app", "nara_reflect/runtime", "nara_scene/runtime"]
-model-scene = ["runtime", "dep:nara_animation", "nara_asset/cooked"]
+material-animation = ["runtime", "dep:nara_animation"]
+model-scene = ["runtime", "nara_animation/skeletal-3d", "nara_asset/cooked"]
 serde = [
     "dep:serde",
     "nara_core/serde",

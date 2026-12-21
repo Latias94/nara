@@ -714,13 +714,22 @@ fn commit(world: &mut World) {
             // Finish the pose and publish the clock in one exclusive operation. Each property
             // setter can invalidate the live TimelinePlayer before the batch commits.
             let pose = if sample.asset.properties.is_empty() {
+                crate::MaterialAnimationSource::Timeline(sample.entity).release(world);
                 Ok(())
             } else {
                 entry
                     .pose
                     .as_ref()
                     .ok_or(TimelinePlaybackError::PoseRejected)
-                    .and_then(|pose| pose.commit(world, |world| sample.is_current(world)))
+                    .and_then(|pose| {
+                        crate::MaterialAnimationSource::Timeline(sample.entity).during(
+                            world,
+                            sample.controls.clock,
+                            |world| {
+                                pose.commit(world, sample.entity, |world| sample.is_current(world))
+                            },
+                        )
+                    })
             };
             if !sample.is_current(world) {
                 continue;
@@ -781,6 +790,7 @@ fn clean_up(world: &mut World) {
                 // A paused player needs to sample again when its asset or entity becomes available.
                 player.revision = None;
             }
+            crate::MaterialAnimationSource::Timeline(entity).release(world);
             if let Some(driver) = entry.pose.take() {
                 driver.remove(world);
             }

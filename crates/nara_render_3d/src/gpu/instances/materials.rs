@@ -7,7 +7,11 @@ use std::{
 use crate::DetailLayer3d;
 use nara_asset::{AssetSlotRevision, image::ImageAsset, model::Material3dAsset};
 use nara_ecs::World;
-use nara_render_data::surface_packing::DetailSnapshot;
+use nara_render_data::{
+    MaterialParameterOverrides,
+    material_animation::{ShaderOverrides, SurfaceOverrides},
+    surface_packing::DetailSnapshot,
+};
 
 use crate::{
     Material3d, Material3dOptions, MaterialLayoutTier,
@@ -50,6 +54,7 @@ impl MaterialRoute {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct MaterialKey {
+    overrides: SurfaceOverrides,
     surface: [u32; 6],
     pub(super) detail: Option<Arc<DetailSnapshot>>,
     base: Option<usize>,
@@ -60,11 +65,13 @@ pub(super) struct MaterialKey {
 struct ShaderKey {
     generation: u64,
     digest: [u8; 32],
-    uniforms: Option<Arc<[u8]>>,
+    parameters: ShaderOverrides,
     resources: [u8; 32],
 }
 
 pub(super) struct MaterialInputs<'a> {
+    overrides: SurfaceOverrides,
+    parameters: ShaderOverrides,
     surface: [u32; 6],
     detail: Option<Arc<DetailSnapshot>>,
     base: Option<&'a Arc<Material3dAsset>>,
@@ -79,6 +86,8 @@ impl<'a> MaterialInputs<'a> {
         Self {
             base,
             shader,
+            overrides: SurfaceOverrides::default(),
+            parameters: ShaderOverrides::default(),
             surface: [0; 6],
             detail: None,
         }
@@ -91,6 +100,10 @@ impl<'a> MaterialInputs<'a> {
         shader: Option<&'a Material3d>,
     ) -> Self {
         let mut inputs = Self::new(base, shader);
+        if let Some(overrides) = entity.get::<MaterialParameterOverrides>() {
+            inputs.overrides = overrides.surface();
+            inputs.parameters = overrides.shader_overrides();
+        }
         inputs.surface = entity
             .get::<crate::StandardMaterial3d>()
             .copied()
@@ -111,12 +124,13 @@ impl<'a> MaterialInputs<'a> {
     pub(super) fn key(&self) -> MaterialKey {
         MaterialKey {
             base: self.base_key(),
+            overrides: self.overrides,
             surface: self.surface,
             detail: self.detail.clone(),
             shader: self.shader.map(|shader| ShaderKey {
                 generation: shader.material_gen(),
                 digest: shader.digest(),
-                uniforms: shader.uniform_data().cloned(),
+                parameters: self.parameters.clone(),
                 resources: shader.resource_digest(),
             }),
         }
@@ -147,6 +161,10 @@ pub(in crate::gpu) struct MaterialTable {
 }
 
 impl Material {
+    pub(in crate::gpu) fn apply_parameters(&self, validated: &Material3d) -> Option<Material3d> {
+        validated.animated(&self.key.shader.as_ref()?.parameters)
+    }
+
     // Capturing resident textures can advance the generation of the stored copy.
     pub(super) fn authored_generation(&self) -> Option<u64> {
         self.key.shader.as_ref().map(|shader| shader.generation)
@@ -217,7 +235,9 @@ impl MaterialTable {
             return Ok(slot);
         }
         let source = inputs.base.cloned();
-        let descriptor = source.as_deref().unwrap_or(&self.default).descriptor();
+        let descriptor = &key
+            .overrides
+            .apply(source.as_deref().unwrap_or(&self.default).descriptor());
         let mut images = MaterialImages::capture(world, descriptor, inputs.shader.is_some());
         if let Some(detail) = &key.detail {
             images.set_detail(Some(detail));
@@ -317,7 +337,7 @@ impl MaterialTable {
             let Some(asset) = material.source.as_ref() else {
                 continue;
             };
-            let desc = asset.descriptor();
+            let desc = &material.key.overrides.apply(asset.descriptor());
             material.image_delta = material
                 .images
                 .refresh(world, desc, material.custom.is_some());

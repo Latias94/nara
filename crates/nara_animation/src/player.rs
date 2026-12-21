@@ -95,11 +95,13 @@ pub enum PropertyAnimationEvent {
 
 /// Plays a property animation on this entity and other rows in its scene instance.
 #[derive(Component, Clone)]
+#[component(on_discard = crate::material::discard_clip)]
 pub struct AnimationPlayer {
     playback: Playback,
     pub clock: SimClock,
     speed: f32,
     playing: bool,
+    release_materials: bool,
     error: Option<PropertyAnimationError>,
     generated_by_source: bool,
     following_source: bool,
@@ -116,6 +118,7 @@ impl AnimationPlayer {
             clock: SimClock::Fixed,
             speed: 1.0,
             playing: true,
+            release_materials: false,
             error: None,
             generated_by_source: false,
             following_source: false,
@@ -127,6 +130,7 @@ impl AnimationPlayer {
     /// Starts the selected clip from zero and gives playback ownership to the caller.
     /// Track UUIDs still resolve through the entity's authored scope when present.
     pub fn play(&mut self, clip: Handle<PropertyAnimationClip>) {
+        self.release_materials = true;
         self.playback = Playback::new(clip);
         self.start_manual_playback();
     }
@@ -147,6 +151,7 @@ impl AnimationPlayer {
         clips: impl IntoIterator<Item = (Handle<PropertyAnimationClip>, f32)>,
     ) -> Result<(), PropertyAnimationError> {
         self.playback = Playback::weighted(clips)?;
+        self.release_materials = true;
         self.start_manual_playback();
         Ok(())
     }
@@ -173,6 +178,7 @@ impl AnimationPlayer {
 
     /// Resets each configured clip and any active fade to its start.
     pub fn restart(&mut self) {
+        self.release_materials = true;
         self.playback.restart();
         self.start_playback();
     }
@@ -195,6 +201,12 @@ impl AnimationPlayer {
         self.following_source = false;
         self.asset_revision = None;
         self.start_playback();
+    }
+
+    /// Rewinds playback and restores transient material bindings on the next clock tick.
+    pub fn stop(&mut self) {
+        self.restart();
+        self.pause();
     }
 
     pub fn pause(&mut self) {
@@ -243,6 +255,7 @@ impl AnimationPlayer {
     fn apply_source(&mut self, clip: Handle<PropertyAnimationClip>) {
         let changed_clip = !self.playback.is_single_clip(clip);
         if changed_clip {
+            self.release_materials = true;
             self.playback = Playback::new(clip);
             self.start_playback();
         }
@@ -460,10 +473,24 @@ fn hydrate_players(
 
 type ActivePlayers = QueryState<Entity, (With<AnimationPlayer>, Without<AnimationGraphPlayer>)>;
 
+pub(super) struct PlayerScratch {
+    pending: QueryState<(Entity, &'static AnimationPlayer)>,
+    entities: Vec<Entity>,
+}
+
+impl nara_ecs::FromWorld for PlayerScratch {
+    fn from_world(world: &mut World) -> Self {
+        Self {
+            pending: nara_ecs::query_including_disabled(world),
+            entities: Vec::new(),
+        }
+    }
+}
+
 pub(super) fn advance_fixed(
     world: &mut World,
     query: &mut ActivePlayers,
-    scratch: Local<Vec<Entity>>,
+    scratch: Local<PlayerScratch>,
 ) {
     let deltas = ClockDeltas::fixed(world);
     advance_players(world, query, scratch, deltas);
@@ -472,7 +499,7 @@ pub(super) fn advance_fixed(
 pub(super) fn advance_frame(
     world: &mut World,
     query: &mut ActivePlayers,
-    scratch: Local<Vec<Entity>>,
+    scratch: Local<PlayerScratch>,
 ) {
     let deltas = ClockDeltas::frame(world);
     advance_players(world, query, scratch, deltas);
@@ -481,13 +508,26 @@ pub(super) fn advance_frame(
 fn advance_players(
     world: &mut World,
     query: &mut ActivePlayers,
-    mut scratch: Local<Vec<Entity>>,
+    mut scratch: Local<PlayerScratch>,
     deltas: ClockDeltas,
 ) {
-    scratch.clear();
-    scratch.extend(query.iter(world));
-    scratch.sort_unstable();
-    for &entity in scratch.iter() {
+    // A graph or a disabling component can suspend sampling after stop was requested.
+    let PlayerScratch { pending, entities } = &mut *scratch;
+    entities.clear();
+    entities.extend(pending.iter(world).filter_map(|(entity, player)| {
+        (player.release_materials && deltas.get(player.clock).is_some()).then_some(entity)
+    }));
+    entities.sort_unstable();
+    for entity in entities.drain(..) {
+        if let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) {
+            player.release_materials = false;
+        }
+        crate::MaterialAnimationSource::Clip(entity).release(world);
+    }
+
+    entities.extend(query.iter(world));
+    entities.sort_unstable();
+    for &entity in entities.iter() {
         let Some(player) = world.get::<AnimationPlayer>(entity) else {
             continue;
         };
@@ -506,11 +546,13 @@ fn advance_players(
             continue;
         };
         player.bypass_change_detection().sampling = true;
-        let applied = step.apply(world, entity, |world| {
-            world.get::<AnimationGraphPlayer>(entity).is_none()
-                && world
-                    .get::<AnimationPlayer>(entity)
-                    .is_some_and(|player| player.sampling && player.clock == clock)
+        let applied = crate::MaterialAnimationSource::Clip(entity).during(world, clock, |world| {
+            step.apply(world, entity, |world| {
+                world.get::<AnimationGraphPlayer>(entity).is_none()
+                    && world
+                        .get::<AnimationPlayer>(entity)
+                        .is_some_and(|player| player.sampling && player.clock == clock)
+            })
         });
         let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) else {
             continue;
@@ -525,12 +567,14 @@ fn advance_players(
             Err(error) => {
                 player.error = Some(error);
                 player.playing = false;
+                player.release_materials = true;
                 continue;
             }
         }
         step.commit(&mut player.playback);
         if player.playback.completed() {
             player.playing = false;
+            player.release_materials = true;
         }
         step.write_events(world, entity, clock);
     }

@@ -207,7 +207,7 @@ pub(super) struct PropertyBinding {
 
 impl TimelineAsset {
     /// Validates tracks in authored order. Simultaneous markers keep their authored order.
-    pub fn new(duration: f32, tracks: Vec<TimelineTrack>) -> Result<Self, TimelineError> {
+    pub fn new(duration: f32, mut tracks: Vec<TimelineTrack>) -> Result<Self, TimelineError> {
         if !nonnegative(duration) {
             return Err(TimelineError::InvalidDuration);
         }
@@ -217,7 +217,7 @@ impl TimelineAsset {
         let mut fields = BTreeSet::new();
         #[cfg(feature = "runtime")]
         let mut properties = Vec::new();
-        for (index, track) in tracks.iter().enumerate() {
+        for (index, track) in tracks.iter_mut().enumerate() {
             check_limit(
                 "keys in one track",
                 track.len(),
@@ -236,7 +236,12 @@ impl TimelineAsset {
                     check_limit("field path bytes", field_path.len(), 1_024)?;
                     let path: ComponentFieldPath = field_path.parse()?;
                     check_limit("field path segments", path.segments().len(), 32)?;
-                    if !fields.insert((target, component.clone(), path.clone())) {
+                    let path =
+                        crate::material::canonical_alias(component.as_str(), &path).unwrap_or(path);
+                    if component.as_str() == crate::MATERIAL_ANIMATION_COMPONENT_ID {
+                        *field_path = path.to_string();
+                    }
+                    if !fields.insert((&*target, component.clone(), path.clone())) {
                         return Err(TimelineError::InvalidTrack(
                             index,
                             "duplicate property target",

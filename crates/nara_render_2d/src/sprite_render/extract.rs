@@ -124,6 +124,7 @@ pub(crate) struct SpriteSource {
     trail: Option<(&'static Trail2d, &'static Trail2dState)>,
     ramps: Option<&'static Trail2dRamps>,
     binding: Option<&'static Material2dBinding>,
+    overrides: Option<&'static nara_render_data::MaterialParameterOverrides>,
     global: Option<&'static GlobalTransform2d>,
     visibility: Option<&'static InheritedVisibility>,
     layers: Option<&'static RenderLayers>,
@@ -327,6 +328,7 @@ pub(crate) fn extract_sprites(
             ramps,
             emitter,
             binding,
+            overrides,
             global: Some(global),
             visibility,
             layers,
@@ -400,7 +402,9 @@ pub(crate) fn extract_sprites(
         }
         let mut material = None;
         if let Some(binding) = binding.filter(|_| sprite.is_some() || tilemap.is_some()) {
-            let Ok(captured) = capture_material(binding.clone(), |handle| {
+            let binding =
+                overrides.map_or_else(|| binding.clone(), |o| binding.capture_overrides(o));
+            let Ok(captured) = capture_material(binding, |handle| {
                 scratch
                     .sprites
                     .pin_texture(handle, assets.server.as_deref(), capture_image)
@@ -421,6 +425,9 @@ pub(crate) fn extract_sprites(
                 style,
                 source_order,
             );
+            if let Some(tint) = overrides.and_then(|o| o.base_color()) {
+                extracted.color = tint;
+            }
             // Hierarchy traversal emits the parent first. Share its painter keys so
             // the weapon cannot cross another actor independently.
             if sprite.inherit_sort
