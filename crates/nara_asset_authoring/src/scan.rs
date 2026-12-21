@@ -1,0 +1,754 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use std::io::Write as _;
+
+use nara_core::{
+    identity::try_uuid_v7,
+    vfs::{DirAssetSource, VfsPath},
+};
+
+use crate::{
+    AssetDatabaseError, AssetId, AssetMeta, AssetMetaError, AssetRecord, AssetSourcePath,
+    ImporterRegistry, ProjectAssetDatabase, RAW_IMPORTER, SuffixClassification,
+    source::{ReadMetaError, SourceDirectory, read_meta},
+};
+
+mod ignore;
+pub use ignore::IgnoreRules;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AssetScanMode {
+    /// Reports missing sidecars without changing the project.
+    #[default]
+    ReadOnly,
+    /// Creates missing sidecars in a trusted project.
+    Discover,
+}
+
+/// Additional settings shared by discovery and read-only scans.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetScanOptions {
+    /// Extra ignore rules with the same syntax as a project-root `.naraignore`.
+    pub ignore_patterns: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AssetScanError {
+    #[error("could not {operation} '{}': {source}", path.display())]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("invalid asset entry '{}': {reason}", path.display())]
+    InvalidEntry { path: PathBuf, reason: &'static str },
+    #[error("invalid asset scan ignore pattern '{pattern}': {source}")]
+    InvalidIgnorePattern {
+        pattern: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "asset '{path}' is missing its '.meta' sidecar. Run 'nara check --fix-sidecars' or add the pattern to .naraignore"
+    )]
+    MissingSidecar { path: AssetSourcePath },
+    #[error(
+        "asset '{path}' has an ambiguous '.{suffix}' suffix: {reason}. Declare an importer in its '.meta' sidecar or register a matching suffix"
+    )]
+    AmbiguousImporter {
+        path: AssetSourcePath,
+        suffix: &'static str,
+        reason: &'static str,
+    },
+    #[error(
+        "asset '{path}' has no automatic importer for '.{suffix}'. Convert it to a supported format (such as .png, .glb, or .opus), exclude it with .naraignore or [paths].ignore, or explicitly use importer: \"nara.raw\" in its .meta to keep the original bytes"
+    )]
+    UnsupportedDiscovery {
+        path: AssetSourcePath,
+        suffix: &'static str,
+    },
+    #[error("asset sidecar '{path}' has no matching regular source file with the same spelling")]
+    OrphanSidecar { path: AssetSourcePath },
+    #[error("invalid asset sidecar '{path}': {source}")]
+    InvalidSidecar {
+        path: VfsPath,
+        #[source]
+        source: AssetMetaError,
+    },
+    #[error(transparent)]
+    Database(#[from] AssetDatabaseError),
+}
+
+/// An inventory of admitted assets and the entries that could not be admitted.
+#[derive(Debug, Default)]
+pub struct AssetScanReport {
+    pub database: ProjectAssetDatabase,
+    pub errors: Vec<AssetScanError>,
+    byte_sizes: BTreeMap<AssetSourcePath, u64>,
+    #[cfg(feature = "hot-reload")]
+    pub ignore_rules: IgnoreRules,
+}
+
+impl AssetScanReport {
+    pub fn byte_size(&self, path: &AssetSourcePath) -> Option<u64> {
+        self.byte_sizes.get(path).copied()
+    }
+}
+
+impl ProjectAssetDatabase {
+    /// Recursively indexes the selected project-relative source directories.
+    ///
+    /// Paths use their exact UTF-8 spelling relative to `project_root`. Missing directories are
+    /// empty. Dot-prefixed entries are ignored during traversal and cannot be named as a root.
+    /// Optional `.naraignore` files at the project root and each selected asset root exclude
+    /// matching sources, their sidecars, and matching directory trees.
+    ///
+    /// Ignore files are UTF-8. Each trimmed line is a rule, a blank line, or a comment starting
+    /// with `#`. Bare filenames and directory names such as `Thumbs.db` and `raw/` match at any
+    /// depth below the rule's origin. Rules with an interior `/` are relative to that origin.
+    /// `*` and `?` match within one path segment; `**/` can span zero or more directories.
+    /// The last matching rule wins. A leading `!` re-includes matching paths. Names match
+    /// exact case except for simple extension globs such as `*.blend`, which ignore ASCII case.
+    /// Included links and special files are rejected.
+    ///
+    /// Returns the first error without a partial database. Discovery checks the inventory and
+    /// all existing sidecars before writing. Each creation publishes a complete file without
+    /// replacing an existing entry. A concurrent creator's sidecar is read and validated.
+    /// Unambiguous sidecars are created even when other files require explicit metadata.
+    /// Earlier successful creations remain on disk if a later write fails. The project should
+    /// keep its source directory structure stable during the scan.
+    pub fn scan(
+        project_root: impl AsRef<Path>,
+        roots: &[AssetSourcePath],
+        mode: AssetScanMode,
+    ) -> Result<Self, AssetScanError> {
+        Self::scan_with_importers(project_root, roots, mode, &ImporterRegistry::default())
+    }
+
+    /// Scans with additional ignore patterns. See [`Self::scan`] for the rule syntax.
+    pub fn scan_with_options(
+        project_root: impl AsRef<Path>,
+        roots: &[AssetSourcePath],
+        mode: AssetScanMode,
+        options: &AssetScanOptions,
+    ) -> Result<Self, AssetScanError> {
+        Self::scan_with_options_and_importers(
+            project_root,
+            roots,
+            mode,
+            options,
+            &ImporterRegistry::default(),
+        )
+    }
+
+    /// Scans a project using the most specific registered or built-in suffix for new sidecars.
+    /// Registrations win ties. Existing sidecars keep their declared importer.
+    pub fn scan_with_importers(
+        project_root: impl AsRef<Path>,
+        roots: &[AssetSourcePath],
+        mode: AssetScanMode,
+        importers: &ImporterRegistry,
+    ) -> Result<Self, AssetScanError> {
+        Self::scan_with_options_and_importers(
+            project_root,
+            roots,
+            mode,
+            &AssetScanOptions::default(),
+            importers,
+        )
+    }
+
+    /// Scans with additional ignore patterns and custom importer registrations.
+    pub fn scan_with_options_and_importers(
+        project_root: impl AsRef<Path>,
+        roots: &[AssetSourcePath],
+        mode: AssetScanMode,
+        options: &AssetScanOptions,
+        importers: &ImporterRegistry,
+    ) -> Result<Self, AssetScanError> {
+        let report = Self::scan_checked(project_root.as_ref(), roots, mode, options, importers)?;
+        match report.errors.into_iter().next() {
+            Some(error) => Err(error),
+            None => Ok(report.database),
+        }
+    }
+
+    /// Creates sidecars for unambiguous sources and reports the files that need author input.
+    /// Invalid existing sidecars, path/ID collisions, and I/O errors remain hard errors.
+    pub fn discover_sidecars(
+        project_root: impl AsRef<Path>,
+        roots: &[AssetSourcePath],
+        options: &AssetScanOptions,
+        importers: &ImporterRegistry,
+    ) -> Result<AssetScanReport, AssetScanError> {
+        Self::scan_checked(
+            project_root.as_ref(),
+            roots,
+            AssetScanMode::Discover,
+            options,
+            importers,
+        )
+    }
+
+    fn scan_checked(
+        project_root: &Path,
+        roots: &[AssetSourcePath],
+        mode: AssetScanMode,
+        options: &AssetScanOptions,
+        importers: &ImporterRegistry,
+    ) -> Result<AssetScanReport, AssetScanError> {
+        let source = DirAssetSource::new(project_root)
+            .map_err(|error| io_error("open project directory", project_root, error))?;
+        let mut project = SourceDirectory::open_root(source.root())
+            .map_err(|error| io_error("open project directory", project_root, error))?;
+        let (inventory, _ignore_rules) = inventory(&source, &project, roots, options, Err)?;
+        let files = inventory.files;
+        let mut report = AssetScanReport {
+            #[cfg(feature = "hot-reload")]
+            ignore_rules: _ignore_rules,
+            ..Default::default()
+        };
+        let mut missing = Vec::new();
+
+        report_orphans(&files, Err)?;
+        for (path, &size) in files.iter().filter(|(path, _)| !is_sidecar(path.as_str())) {
+            let sidecar = sidecar_path(path)?;
+            if files.contains_key(sidecar.as_str()) {
+                let meta = read_sidecar(&source, &sidecar)?;
+                report
+                    .database
+                    .insert(AssetRecord::from_meta(path.clone(), meta))?;
+                report.byte_sizes.insert(path.clone(), size);
+            } else {
+                missing.push((path, sidecar, size));
+            }
+        }
+
+        for (path, sidecar, size) in missing {
+            let classification = importers.classify_for_discovery(path);
+            if mode == AssetScanMode::ReadOnly {
+                report.errors.push(missing_sidecar(path, classification));
+                continue;
+            }
+            if let Some(issue) = missing_policy_issue(path, classification) {
+                report.errors.push(issue);
+                continue;
+            }
+            let importer = match classification {
+                Some(SuffixClassification::Importer { importer, .. }) => importer,
+                _ => RAW_IMPORTER,
+            };
+            discover_sidecar(
+                &source,
+                &mut project,
+                &mut report.database,
+                path.clone(),
+                &sidecar,
+                importer,
+            )?;
+            report.byte_sizes.insert(path.clone(), size);
+        }
+        Ok(report)
+    }
+
+    /// Uses the same admission rules as [`Self::scan`] and collects rejected entries without
+    /// creating sidecars. Neither member of a path or identity collision is indexed.
+    pub fn scan_read_only(
+        source: &DirAssetSource,
+        roots: &[AssetSourcePath],
+    ) -> Result<AssetScanReport, AssetScanError> {
+        Self::scan_read_only_with_options(source, roots, &AssetScanOptions::default())
+    }
+
+    /// Collects rejected entries without writing, with additional ignore patterns.
+    pub fn scan_read_only_with_options(
+        source: &DirAssetSource,
+        roots: &[AssetSourcePath],
+        options: &AssetScanOptions,
+    ) -> Result<AssetScanReport, AssetScanError> {
+        let project = SourceDirectory::open_root(source.root())
+            .map_err(|error| io_error("open project directory", source.root(), error))?;
+        let mut result = AssetScanReport::default();
+        let mut report = |error| {
+            result.errors.push(error);
+            Ok(())
+        };
+        let (inventory, _ignore_rules) = inventory(source, &project, roots, options, &mut report)?;
+        report_orphans(&inventory.files, &mut report)?;
+
+        let mut ids = BTreeMap::new();
+        let mut duplicates = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for (path, &byte_size) in &inventory.files {
+            if is_sidecar(path.as_str()) {
+                continue;
+            }
+            let read = || {
+                let sidecar = sidecar_path(path)?;
+                if !inventory.files.contains_key(sidecar.as_str()) {
+                    return Err(missing_sidecar(
+                        path,
+                        crate::classify_authoring_suffix(path),
+                    ));
+                }
+                Ok((read_sidecar(source, &sidecar)?, sidecar))
+            };
+            let (meta, sidecar) = match read() {
+                Ok(pair) => pair,
+                Err(error) => {
+                    report(error)?;
+                    continue;
+                }
+            };
+            match ids.entry(meta.id()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(path);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    duplicates.insert(meta.id());
+                    report(
+                        AssetDatabaseError::DuplicateStableId {
+                            stable_id: meta.id(),
+                            existing_path: (*entry.get()).clone(),
+                            new_path: path.clone(),
+                        }
+                        .into(),
+                    )?;
+                }
+            }
+            if !inventory.is_colliding(path.as_str()) && !inventory.is_colliding(sidecar.as_str()) {
+                candidates.push((AssetRecord::from_meta(path.clone(), meta), byte_size));
+            }
+        }
+
+        for (record, byte_size) in candidates {
+            if !duplicates.contains(&record.stable_id()) {
+                result.byte_sizes.insert(record.path().clone(), byte_size);
+                result.database.insert(record)?;
+            }
+        }
+        #[cfg(feature = "hot-reload")]
+        {
+            result.ignore_rules = _ignore_rules;
+        }
+        Ok(result)
+    }
+}
+
+fn missing_sidecar(
+    path: &AssetSourcePath,
+    rule: Option<SuffixClassification<'_>>,
+) -> AssetScanError {
+    missing_policy_issue(path, rule)
+        .unwrap_or_else(|| AssetScanError::MissingSidecar { path: path.clone() })
+}
+
+fn missing_policy_issue(
+    path: &AssetSourcePath,
+    rule: Option<SuffixClassification<'_>>,
+) -> Option<AssetScanError> {
+    match rule? {
+        SuffixClassification::RequiresExplicitMeta { suffix, reason } => {
+            Some(AssetScanError::AmbiguousImporter {
+                path: path.clone(),
+                suffix,
+                reason,
+            })
+        }
+        SuffixClassification::UnsupportedDiscovery { suffix } => {
+            Some(AssetScanError::UnsupportedDiscovery {
+                path: path.clone(),
+                suffix,
+            })
+        }
+        SuffixClassification::Importer { .. } => None,
+    }
+}
+
+#[derive(Default)]
+struct Inventory {
+    files: BTreeMap<AssetSourcePath, u64>,
+    collisions: BTreeSet<AssetSourcePath>,
+}
+
+impl Inventory {
+    fn is_colliding(&self, mut path: &str) -> bool {
+        loop {
+            if self.collisions.contains(path) {
+                return true;
+            }
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                return false;
+            };
+            path = parent;
+        }
+    }
+}
+
+fn report_orphans(
+    files: &BTreeMap<AssetSourcePath, u64>,
+    mut report: impl FnMut(AssetScanError) -> Result<(), AssetScanError>,
+) -> Result<(), AssetScanError> {
+    for path in files.keys().filter(|path| is_sidecar(path.as_str())) {
+        if let Some(base) = path.as_str().strip_suffix(".meta")
+            && !is_sidecar(base)
+            && files.contains_key(base)
+        {
+            continue;
+        }
+        report(AssetScanError::OrphanSidecar { path: path.clone() })?;
+    }
+    Ok(())
+}
+
+fn inventory(
+    source: &DirAssetSource,
+    project: &SourceDirectory,
+    roots: &[AssetSourcePath],
+    options: &AssetScanOptions,
+    mut report: impl FnMut(AssetScanError) -> Result<(), AssetScanError>,
+) -> Result<(Inventory, IgnoreRules), AssetScanError> {
+    let mut ignores = IgnoreRules::new(options)?;
+    ignores.read_file(project, source.root(), None)?;
+    let mut pending = BTreeSet::new();
+    for root in roots.iter().collect::<BTreeSet<_>>() {
+        match scan_root(source, project, root, &ignores) {
+            Ok(Some(directory)) => {
+                ignores.read_file(&directory, &native_path(source, root.as_str()), Some(root))?;
+                pending.insert(root.clone());
+            }
+            Ok(None) => {}
+            Err(error) => report(error)?,
+        }
+    }
+
+    let mut directories = BTreeSet::new();
+    let mut inventory = Inventory::default();
+    while let Some(relative) = pending.pop_first() {
+        if !directories.insert(relative.clone()) {
+            continue;
+        }
+        let directory = native_path(source, relative.as_str());
+        let entries = || {
+            read_dir(&directory)?
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(|error| io_error("list directory", &directory, error))
+        };
+        let mut entries = match entries() {
+            Ok(entries) => entries,
+            Err(error) => {
+                report(error)?;
+                continue;
+            }
+        };
+        entries.sort_by_cached_key(fs::DirEntry::file_name);
+        let mut case_folded = BTreeMap::<String, AssetSourcePath>::new();
+        for entry in entries {
+            let name = entry.file_name();
+            if name.as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            let Some(name) = name.to_str() else {
+                report(invalid_entry(entry.path(), "expected a UTF-8 filename"))?;
+                continue;
+            };
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    report(io_error("inspect asset entry", entry.path(), error))?;
+                    continue;
+                }
+            };
+            let directory = metadata.is_dir() && !is_link(&metadata);
+            let sidecar = is_sidecar(name);
+            let path = format!("{relative}/{name}");
+            let source_path = if sidecar && !directory {
+                &path[..path.len() - ".meta".len()]
+            } else {
+                path.as_str()
+            };
+            if ignores.matches(source_path, directory)
+                && !(directory && !sidecar && ignores.has_exceptions())
+            {
+                continue;
+            }
+            let path = match logical_path(path) {
+                Ok(path) => path,
+                Err(error) => {
+                    report(error)?;
+                    continue;
+                }
+            };
+            let folded = name.to_lowercase();
+            if let Some(existing_path) = case_folded.get(&folded) {
+                report(
+                    AssetDatabaseError::CaseInsensitivePathCollision {
+                        existing_path: existing_path.clone(),
+                        new_path: path.clone(),
+                    }
+                    .into(),
+                )?;
+                inventory
+                    .collisions
+                    .extend([existing_path.clone(), path.clone()]);
+            } else {
+                case_folded.insert(folded, path.clone());
+            }
+            if sidecar {
+                if !name.ends_with(".meta") || !is_regular_file(&metadata) {
+                    report(invalid_entry(
+                        path.as_str(),
+                        "expected a regular file with the exact suffix '.meta'",
+                    ))?;
+                } else {
+                    inventory.files.insert(path, metadata.len());
+                }
+            } else if is_regular_file(&metadata) {
+                inventory.files.insert(path, metadata.len());
+            } else if directory {
+                pending.insert(path);
+            } else {
+                report(invalid_entry(
+                    path.as_str(),
+                    "expected a regular file or directory without links",
+                ))?;
+            }
+        }
+    }
+    Ok((inventory, ignores))
+}
+
+fn scan_root(
+    source: &DirAssetSource,
+    project: &SourceDirectory,
+    root: &AssetSourcePath,
+    ignores: &IgnoreRules,
+) -> Result<Option<SourceDirectory>, AssetScanError> {
+    validate_portable_path(root.as_str())?;
+    if root.as_str().split('/').any(|part| part.starts_with('.')) {
+        return Err(invalid_entry(
+            root.as_str(),
+            "asset roots must not name hidden directories",
+        ));
+    }
+    if ignores.matches(root.as_str(), true) && !ignores.has_exceptions() {
+        return Ok(None);
+    }
+    let mut parent = source.root().to_path_buf();
+    let mut directory = None;
+    for name in root.as_str().split('/') {
+        let Some(entry) = find_exact_entry(&parent, OsStr::new(name))? else {
+            return Ok(None);
+        };
+        parent = entry.path();
+        let metadata = entry
+            .metadata()
+            .map_err(|error| io_error("inspect source directory", &parent, error))?;
+        if !metadata.is_dir() || is_link(&metadata) || is_sidecar(name) {
+            return Err(invalid_entry(
+                parent,
+                "expected a source directory without links or the reserved '.meta' suffix",
+            ));
+        }
+        directory = Some(
+            directory
+                .as_ref()
+                .unwrap_or(project)
+                .open_dir(name)
+                .map_err(|error| io_error("open source directory", &parent, error))?,
+        );
+    }
+    Ok(directory)
+}
+
+fn discover_sidecar(
+    source: &DirAssetSource,
+    repair_root: &mut SourceDirectory,
+    database: &mut ProjectAssetDatabase,
+    path: AssetSourcePath,
+    sidecar: &VfsPath,
+    importer: &str,
+) -> Result<(), AssetScanError> {
+    let asset = native_path(source, path.as_str());
+    let (directory, name) = path
+        .as_str()
+        .rsplit_once('/')
+        .unwrap_or(("", path.as_str()));
+    let sidecar_name = sidecar.as_str().rsplit('/').next().unwrap_or_default();
+    let verify_error = |error| io_error("inspect asset before creating its sidecar", &asset, error);
+    let mut parent = None;
+    for component in directory.split_terminator('/') {
+        parent = Some(
+            parent
+                .as_ref()
+                .unwrap_or(&*repair_root)
+                .open_dir(component)
+                .map_err(verify_error)?,
+        );
+    }
+    let parent = parent.as_mut().unwrap_or(repair_root);
+    parent.open_file(name).map_err(verify_error)?;
+
+    let target = native_path(source, sidecar.as_str());
+    let id = try_uuid_v7()
+        .and_then(|id| AssetId::try_from_uuid(id).map_err(io::Error::other))
+        .map_err(|error| io_error("generate asset UUID", &target, error))?;
+    let meta = AssetMeta::generated(id, importer)
+        .map_err(|error| io_error("encode asset sidecar", &target, io::Error::other(error)))?;
+    let proposed = AssetRecord::from_meta(path.clone(), meta.clone());
+    database.validate_insert(&proposed)?;
+    match publish_sidecar(parent, sidecar_name, meta.as_ron().as_bytes()) {
+        Ok(()) => database.insert(proposed)?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let winner = open_concurrent_sidecar(parent, sidecar_name)
+                .map_err(|error| io_error("open concurrent sidecar", &target, error))?
+                .ok_or_else(|| {
+                    invalid_entry(
+                        &target,
+                        "concurrent sidecar did not have the exact expected spelling",
+                    )
+                })?;
+            database.insert(AssetRecord::from_meta(
+                path,
+                read_sidecar_file(winner, sidecar, &target)?,
+            ))?;
+        }
+        Err(error) => return Err(io_error("create asset sidecar", target, error)),
+    }
+    Ok(())
+}
+
+fn publish_sidecar(parent: &SourceDirectory, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut staged = parent.stage_file(false)?;
+    staged.file().write_all(bytes)?;
+    staged.file().sync_all()?;
+    staged.publish(name, false)?;
+    parent.sync_entries()
+}
+
+fn open_concurrent_sidecar(
+    parent: &mut SourceDirectory,
+    name: &str,
+) -> io::Result<Option<fs::File>> {
+    parent
+        .read_dir()?
+        .iter()
+        .any(|entry| entry.name == name)
+        .then(|| parent.open_file(name))
+        .transpose()
+}
+
+fn read_sidecar(source: &DirAssetSource, path: &VfsPath) -> Result<AssetMeta, AssetScanError> {
+    let native = native_path(source, path.as_str());
+    let io = |error| io_error("read asset sidecar", &native, error);
+    let metadata = fs::symlink_metadata(&native).map_err(io)?;
+    if !is_regular_file(&metadata) {
+        return Err(invalid_entry(native, "expected a regular asset sidecar"));
+    }
+    read_sidecar_file(source.open(path).map_err(io)?, path, &native)
+}
+
+fn read_sidecar_file(
+    file: fs::File,
+    path: &VfsPath,
+    native: &Path,
+) -> Result<AssetMeta, AssetScanError> {
+    let io = |error| io_error("read asset sidecar", native, error);
+    let error = match read_meta(file) {
+        Ok(meta) => return Ok(meta),
+        Err(ReadMetaError::Read(error)) if error.kind() == io::ErrorKind::FileTooLarge => {
+            AssetMetaError::TooLarge
+        }
+        Err(ReadMetaError::Read(error)) => return Err(io(error)),
+        Err(ReadMetaError::Utf8(error)) => AssetMetaError::Utf8(error.utf8_error()),
+        Err(ReadMetaError::Parse(error)) => error,
+    };
+    Err(AssetScanError::InvalidSidecar {
+        path: path.clone(),
+        source: error,
+    })
+}
+
+fn is_sidecar(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("meta"))
+}
+
+fn sidecar_path(path: &AssetSourcePath) -> Result<VfsPath, AssetScanError> {
+    let sidecar = path.meta_path();
+    VfsPath::new(sidecar.as_str())
+        .map_err(|_| invalid_entry(sidecar, "expected a portable project-relative sidecar path"))
+}
+
+fn logical_path(path: String) -> Result<AssetSourcePath, AssetScanError> {
+    validate_portable_path(&path)?;
+    AssetSourcePath::new(path.as_str())
+        .map_err(|_| invalid_entry(path, "expected a portable project-relative asset path"))
+}
+
+fn validate_portable_path(path: &str) -> Result<(), AssetScanError> {
+    VfsPath::new(path)
+        .map(|_| ())
+        .map_err(|_| invalid_entry(path, "expected a portable project-relative asset path"))
+}
+
+fn native_path(source: &DirAssetSource, relative: &str) -> PathBuf {
+    let mut path = source.root().to_path_buf();
+    path.extend(relative.split('/'));
+    path
+}
+
+fn read_dir(path: &Path) -> Result<fs::ReadDir, AssetScanError> {
+    fs::read_dir(path).map_err(|error| io_error("list directory", path, error))
+}
+
+fn find_exact_entry(
+    directory: &Path,
+    name: &OsStr,
+) -> Result<Option<fs::DirEntry>, AssetScanError> {
+    for entry in read_dir(directory)? {
+        let entry = entry.map_err(|error| io_error("list directory", directory, error))?;
+        if entry.file_name() == name {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
+}
+
+fn io_error(
+    operation: &'static str,
+    path: impl Into<PathBuf>,
+    source: io::Error,
+) -> AssetScanError {
+    AssetScanError::Io {
+        operation,
+        path: path.into(),
+        source,
+    }
+}
+
+fn invalid_entry(path: impl Into<PathBuf>, reason: &'static str) -> AssetScanError {
+    AssetScanError::InvalidEntry {
+        path: path.into(),
+        reason,
+    }
+}
+
+fn is_regular_file(metadata: &fs::Metadata) -> bool {
+    metadata.is_file() && !is_link(metadata)
+}
+
+pub fn is_link(metadata: &fs::Metadata) -> bool {
+    nara_core::fs::is_link(metadata)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/scan_publication.rs"]
+mod tests;

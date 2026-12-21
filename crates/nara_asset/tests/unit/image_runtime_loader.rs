@@ -1,9 +1,8 @@
 use std::fs;
 
-use ::image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use nara_app::App;
 
-use crate::image::{ImageAsset, ImageColorSpace, ImagePlugin};
+use crate::image::{ImageAsset, ImageColorSpace, ImagePlugin, encode_rgba8_png};
 use crate::{AssetAppExt, AssetPlugin, AssetServer, Assets, RuntimeAssetSource, load_asset_sync};
 
 #[test]
@@ -13,10 +12,7 @@ fn project_png_uses_the_sidecar_color_space() {
     let assets = project.path().join("assets");
     fs::create_dir(&assets).unwrap();
     let pixels = [12, 78, 134, 255];
-    let mut png = Vec::new();
-    PngEncoder::new(&mut png)
-        .write_image(&pixels, 1, 1, ExtendedColorType::Rgba8)
-        .unwrap();
+    let png = encode_rgba8_png(1, 1, &pixels).unwrap();
     fs::write(assets.join("pixel.png"), png).unwrap();
     fs::write(
         assets.join("pixel.png.meta"),

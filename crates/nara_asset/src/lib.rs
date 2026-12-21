@@ -1,55 +1,84 @@
-//! Typed asset handles and stores, code-first loading, and authored asset references.
+//! Typed asset stores, runtime loading and the unified asset API.
+//!
+//! Standalone tools can use `nara_asset_core` and `nara_asset_npak` directly to avoid payload codecs.
+#[cfg(all(feature = "heightfield-import", any(unix, windows)))]
+pub use nara_asset_authoring::cook;
+#[cfg(all(feature = "authoring", feature = "runtime", any(unix, windows)))]
+use nara_asset_authoring::importer;
+#[cfg(all(feature = "authoring", feature = "cooked-portable", any(unix, windows)))]
+pub use nara_asset_authoring::register_raw_importer;
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+pub use nara_asset_authoring::{AssetReferenceResolver, ProjectAssetDatabase};
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+pub use nara_asset_authoring::{
+    AssetScanError, AssetScanMode, AssetScanOptions, AssetScanReport, ImportDependencyIo,
+};
+#[cfg(feature = "authoring")]
+pub use nara_asset_formats::authoring::{
+    AssetImporter, AssetMeta, AssetMetaError, AssetRecord, ImportContext, ImportError,
+    ImportedBundle, ImportedProduct, ImporterRegistry, authoring_refs, import_settings_serde,
+    parse_authoring_ron,
+};
+#[cfg(all(feature = "authoring", not(any(unix, windows))))]
+pub use nara_asset_formats::authoring::{AssetReferenceResolver, ProjectAssetDatabase};
 
-mod alpha;
+pub use nara_asset_core::{
+    AlphaMode, Asset, AssetDatabaseError, AssetDependencyEdge, AssetDependencyGraph,
+    AssetDependencyKind, AssetError, AssetEvent, AssetEventKind, AssetEvents, AssetHandleId,
+    AssetId, AssetLease, AssetLeaseRegistry, AssetPath, AssetPathError, AssetPathScope,
+    AssetProductIdentityError, AssetProductRef, AssetRef, AssetRefError, AssetRefExportPolicy,
+    AssetReferenceDemand, AssetResidencyEntry, AssetResidencyPolicy, AssetResidencyStats,
+    AssetSlotRevision, AssetSourceKind, AssetSourcePath, AssetState, AssetStateError, AssetVersion,
+    Assets, BlendMode, CUSTOM_TAG_BIT, CustomEntryKindError, Handle, ImportedProductId, LoadState,
+    NpakEntryKind, ProductCompression, allocate_anonymous_handle, classification::*, dependency,
+};
+#[cfg(feature = "runtime")]
+pub use nara_asset_core::{
+    AssetDependencyImportance, AssetSetAttempt, AssetSetBlockingPath, AssetSetBlockingReason,
+    AssetSetDependencyFilter, AssetSetRequest, AssetSetStatus,
+};
+#[cfg(not(feature = "authoring"))]
+pub use nara_asset_core::{
+    AssetRecord, AssetReferenceResolver, ProjectAssetDatabase, authoring_refs,
+};
+pub use nara_asset_formats::{
+    AssetResolution, AssetResolutionState, AssetSlot, RenderImage2d, TextureRef,
+};
+#[cfg(feature = "cooked-portable")]
+pub use nara_asset_npak::cooked;
 #[cfg(feature = "runtime")]
 mod asset_set;
+#[cfg(feature = "runtime")]
+pub use asset_set::{AssetSetLease, AssetSetTracker};
+#[cfg(feature = "runtime")]
 mod asset_slot;
-mod assets;
-pub mod authoring_refs;
-mod classification;
+#[cfg(feature = "runtime")]
+pub use asset_slot::{AssetResolver, AssetSnapshots};
+mod reference;
+pub use reference::AssetRefExt;
+mod server;
+pub use server::AssetServer;
+#[cfg(feature = "runtime")]
+pub type AssetStates = nara_asset_core::AssetStateTable<AssetLoadError>;
+#[cfg(not(feature = "runtime"))]
+pub use nara_asset_core::AssetStates;
+mod residency;
+pub use residency::AssetResidencyTracker;
 pub mod convex_hull;
-#[cfg(any(feature = "cook", feature = "heightfield-import"))]
-pub mod cook;
-#[cfg(feature = "cooked-portable")]
-pub mod cooked;
-mod database;
-pub mod dependency;
 pub mod fret;
 pub mod heightfield;
-mod identity;
 pub mod image;
-#[cfg(feature = "authoring")]
-mod importer;
-mod kind;
-mod load_state;
-#[cfg(feature = "authoring")]
-mod meta;
-/// Decodes RON used by project authoring tools and importer settings.
-#[cfg(feature = "authoring")]
-pub use ron::from_str as parse_authoring_ron;
 pub mod model;
+pub mod tilemap;
 pub use model::{export_mesh_to_glb, export_scene_to_glb};
 #[cfg(feature = "runtime")]
 mod plugin;
-mod reference;
-mod residency;
-mod revision;
-pub use residency::{
-    AssetResidencyEntry, AssetResidencyPolicy, AssetResidencyStats, AssetResidencyTracker,
-};
 #[cfg(feature = "runtime")]
 mod runtime;
-#[cfg(all(feature = "authoring", any(unix, windows)))]
-mod scan;
-mod server;
 pub mod source;
 #[cfg(any(unix, windows))]
 pub use source::fetcher::DiskAssetFetcher;
 pub use source::fetcher::{AssetFetchError, AssetFetcher, MemoryAssetFetcher};
-mod texture_ref;
-pub mod tilemap;
-#[cfg(feature = "cooked-portable")]
-mod zstd_frame;
 /// Browser binding tools used by segmented game entry points.
 #[cfg(all(
     feature = "cooked-portable",
@@ -63,60 +92,22 @@ pub mod web {
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 pub mod watch;
 
-pub use alpha::{AlphaMode, BlendMode};
-#[cfg(feature = "runtime")]
-pub use asset_set::{
-    AssetDependencyImportance, AssetSetAttempt, AssetSetBlockingPath, AssetSetBlockingReason,
-    AssetSetDependencyFilter, AssetSetLease, AssetSetRequest, AssetSetStatus, AssetSetTracker,
-};
-pub use asset_slot::{AssetResolution, AssetResolutionState, AssetSlot};
-#[cfg(feature = "runtime")]
-pub use asset_slot::{AssetResolver, AssetSnapshots};
-pub use assets::{Asset, AssetSlotRevision, Assets, Handle, allocate_anonymous_handle};
 #[cfg(feature = "authoring")]
 pub use authoring_refs::extract_structured_ron_refs;
 pub use authoring_refs::{
     AuthoringDocKey, AuthoringDocRecord, AuthoringRefEdge, AuthoringRefKind, AuthoringRefTarget,
     AuthoringReferenceGraph, MoveImpactReport,
 };
-pub use classification::*;
-pub use database::{
-    AssetDatabaseError, AssetRecord, AssetReferenceResolver, AssetSourceKind, ProjectAssetDatabase,
-};
-pub use dependency::{
-    AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind, AssetLease, AssetLeaseRegistry,
-};
 pub use heightfield::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 #[cfg(feature = "authoring")]
 pub use heightfield::{
     HeightfieldSource, HeightfieldSourceData, HeightfieldSourceError, MAX_HEIGHTFIELD_SOURCE_BYTES,
-};
-pub use identity::AssetHandleId;
-#[cfg(all(feature = "authoring", any(unix, windows)))]
-pub use importer::ImportDependencyIo;
-#[cfg(all(feature = "authoring", feature = "cooked-portable", any(unix, windows)))]
-pub use importer::register_raw_importer;
-#[cfg(feature = "authoring")]
-pub use importer::{
-    AssetImporter, ImportContext, ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,
-};
-pub use kind::{CUSTOM_TAG_BIT, CustomEntryKindError, NpakEntryKind, ProductCompression};
-pub use load_state::{
-    AssetEvent, AssetEventKind, AssetEvents, AssetState, AssetStateError, AssetStates,
-    AssetVersion, LoadState,
-};
-#[cfg(feature = "authoring")]
-pub use meta::{AssetMeta, AssetMetaError};
-pub use nara_core::source::{
-    AssetId, AssetPath, AssetPathError, AssetPathScope, AssetProductIdentityError, AssetProductRef,
-    AssetRef, AssetReferenceDemand, AssetSourcePath, ImportedProductId,
 };
 #[cfg(feature = "runtime")]
 pub use plugin::{
     ASSET_PLUGIN_DECLARATION, ASSET_PLUGIN_ID, AddAssetError, AssetBatch, AssetPlugin, AssetStore,
     add_asset,
 };
-pub use reference::{AssetRefError, AssetRefExportPolicy, AssetRefExt};
 #[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 pub use runtime::AssetPrefetches;
 #[cfg(feature = "runtime")]
@@ -133,12 +124,6 @@ pub use runtime::{
     AssetReloaded, ProjectReloadBatch, ProjectReloadCommit, ProjectReloadConsumer,
     ProjectReloadValidation,
 };
-#[cfg(all(feature = "authoring", any(unix, windows)))]
-pub use scan::{AssetScanError, AssetScanMode, AssetScanOptions, AssetScanReport};
-/// Serde derives and visitors for types read by [`ImportContext::settings`].
-#[cfg(feature = "authoring")]
-pub use serde as import_settings_serde;
-pub use server::{AssetError, AssetServer};
 #[cfg(feature = "runtime")]
 pub use source::{
     AssetResidency, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
@@ -150,8 +135,6 @@ pub use source::{
     SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,
     SegmentedAssetBackend,
 };
-pub use texture_ref::{RenderImage2d, TextureRef};
-
 /// Immutable runtime view over a base release and prioritized distribution patches.
 #[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 pub struct OverlayAssetBackend {
@@ -191,7 +174,3 @@ pub mod prelude {
     #[cfg(all(feature = "authoring", any(unix, windows)))]
     pub use crate::{AssetScanError, AssetScanMode, AssetScanOptions, AssetScanReport};
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/asset_core.rs"]
-mod tests;

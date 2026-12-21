@@ -1,3 +1,4 @@
+use crate::AssetStateError;
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -18,12 +19,6 @@ use super::{
     AssetLoadError, AssetLoaderRegistry, PreparedAsset, ProjectImport, ProjectImportInputs,
     PublishedProjectImports, RegisteredLoader, publication_states,
 };
-
-impl ProjectImportInputs {
-    fn matches(&self, current: &Self) -> bool {
-        current.dependencies.is_some() && (std::ptr::eq(self, current) || self == current)
-    }
-}
 
 /// A watched project product was replaced in its existing runtime slot.
 /// Observers see the new value, dependency edges, and usable version.
@@ -283,73 +278,81 @@ pub(super) enum StagedProjectReload {
 pub(super) trait ReloadAsset {
     fn prepared_edges(&self) -> &[AssetDependencyEdge];
     fn inputs(&self) -> Option<&ProjectLoad>;
+    fn version(&self) -> AssetVersion;
+    fn validate_commit(&self, states: &AssetStates) -> Result<(), AssetStateError>;
     fn preview(&mut self, world: &mut World);
     fn end_preview(&mut self, world: &mut World);
-    fn publish(self: Box<Self>, world: &mut World, event: AssetReloaded) -> Option<Box<dyn Asset>>;
+    fn publish(
+        self: Box<Self>,
+        world: &mut World,
+        event: AssetReloaded,
+    ) -> Result<Option<Box<dyn Asset>>, AssetLoadError>;
 }
 
 pub(super) struct ReloadValue<T: Asset> {
-    handle: Handle<T>,
-    prepared: Option<PreparedAsset<T>>,
+    ticket: nara_asset_core::AssetCommit<T>,
+    prepared: PreparedAsset<Option<T>>,
 }
 
 impl<T: Asset> ReloadValue<T> {
-    pub(super) fn new(handle: AssetHandleId, prepared: PreparedAsset<T>) -> Box<Self> {
-        Box::new(Self {
-            handle: Handle::new(handle),
-            prepared: Some(prepared),
-        })
+    pub(super) fn new(
+        handle: Handle<T>,
+        prepared: PreparedAsset<T>,
+        states: &AssetStates,
+    ) -> Result<Box<Self>, AssetStateError> {
+        Ok(Box::new(Self {
+            ticket: states.prepare_commit(handle)?,
+            prepared: prepared.map(Some),
+        }))
     }
 }
 
 impl<T: Asset> ReloadAsset for ReloadValue<T> {
     fn prepared_edges(&self) -> &[AssetDependencyEdge] {
-        self.prepared.as_ref().unwrap().dependency_edges()
+        self.prepared.dependency_edges()
     }
 
     fn inputs(&self) -> Option<&ProjectLoad> {
-        self.prepared.as_ref().unwrap().project.as_ref()
+        self.prepared.project.as_ref()
+    }
+
+    fn version(&self) -> AssetVersion {
+        self.ticket.version()
+    }
+
+    fn validate_commit(&self, states: &AssetStates) -> Result<(), AssetStateError> {
+        states.validate_commit(&self.ticket)
     }
 
     fn preview(&mut self, world: &mut World) {
         world
             .resource_mut::<Assets<T>>()
-            .reload_preview
-            .insert(self.handle.id(), self.prepared.take().unwrap());
+            .preview(self.ticket.handle(), self.prepared.value.take().unwrap());
     }
 
     fn end_preview(&mut self, world: &mut World) {
-        self.prepared = world
+        self.prepared.value = world
             .resource_mut::<Assets<T>>()
-            .reload_preview
-            .remove(&self.handle.id());
+            .end_preview(self.ticket.handle());
     }
 
-    fn publish(self: Box<Self>, world: &mut World, event: AssetReloaded) -> Option<Box<dyn Asset>> {
-        let prepared = self.prepared.unwrap();
+    fn publish(
+        self: Box<Self>,
+        world: &mut World,
+        event: AssetReloaded,
+    ) -> Result<Option<Box<dyn Asset>>, AssetLoadError> {
+        let prepared = self.prepared.map(Option::unwrap);
         // Keep this commit free of resource hooks and observer callbacks. All values in the batch
         // must be in place before the watcher notifies consumers.
-        let (previous, slot) = {
-            let mut assets = world.resource_mut::<Assets<T>>();
-            let previous = assets.insert(self.handle, prepared.value);
-            (previous, assets.slot_revision(self.handle))
-        };
-        let mut states = world.resource_mut::<AssetStates>();
-        states.set_loaded(event.handle, event.version, slot);
-        states.set_dependencies(event.handle, prepared.dependencies);
+        let previous = crate::plugin::commit_resident_asset(world, self.ticket, prepared.value)?;
+        world
+            .resource_mut::<AssetStates>()
+            .set_dependencies(event.handle, prepared.dependencies);
         world
             .resource_mut::<AssetServer>()
             .set_dependencies(event.reference, prepared.dependency_edges);
-        let kind = if previous.is_some() {
-            crate::AssetEventKind::Modified
-        } else {
-            crate::AssetEventKind::Added
-        };
-        world
-            .resource_mut::<AssetEvents>()
-            .push(event.handle, event.version, kind);
         record_project_import_observations(world, event.handle, prepared.project, false);
-        previous.map(|value| Box::new(value) as Box<dyn Asset>)
+        Ok(previous.map(|value| Box::new(value) as Box<dyn Asset>))
     }
 }
 
@@ -448,14 +451,14 @@ impl ProjectReloadBatch {
         if !is_runtime_asset_resident(world, handle) {
             let value = loader
                 .0
-                .prepare_reload_dependency(reference, handle, &source, &registry)?;
+                .prepare_reload_dependency(reference, handle, world, &source, &registry)?;
             if value
                 .inputs()
                 .is_some_and(|inputs| inputs.is_pending(world))
             {
                 return Err(AssetLoadError::ProjectInputsChanged { reference });
             }
-            let version = world.resource::<AssetStates>().next_version(handle)?;
+            let version = value.version();
             self.values.insert(
                 reference,
                 (
@@ -496,14 +499,17 @@ impl ProjectReloadBatch {
                     });
                 }
             }
-            if world.resource::<AssetStates>().next_version(event.handle)? != event.version {
+            if asset
+                .validate_commit(world.resource::<AssetStates>())
+                .is_err()
+            {
                 return Err(AssetLoadError::ProjectInputsChanged {
                     reference: event.reference,
                 });
             }
         }
         for (event, asset) in std::mem::take(&mut self.values).into_values() {
-            self.retired.extend(asset.publish(world, event));
+            self.retired.extend(asset.publish(world, event)?);
             self.reloaded.push(event);
         }
         for (reference, handle) in std::mem::take(&mut self.removed) {
@@ -771,9 +777,9 @@ impl ReloadCandidates {
         }
         for (handle, project, _candidate) in &retained {
             record_project_import_observations(world, *handle, project.clone(), false);
-            if let Some(state) = world.resource_mut::<AssetStates>().state_mut(*handle) {
-                state.set_load_state(LoadState::Loaded);
-            }
+            world
+                .resource_mut::<AssetStates>()
+                .finish_unchanged_reload(*handle);
         }
         for event in batch.reloaded {
             let current = world.get_resource::<AssetStates>().is_some_and(|states| {

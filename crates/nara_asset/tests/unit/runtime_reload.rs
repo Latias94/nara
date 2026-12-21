@@ -3,8 +3,8 @@ use std::fs;
 use super::*;
 use crate as asset_api;
 use crate::{
-    AssetEvent, AssetEventKind, AssetImporter, AssetPlugin, ImportContext, ImportError,
-    ImportedBundle, ImporterRegistry, LoadState,
+    AssetEvent, AssetEventKind, AssetImporter, AssetPlugin, AssetVersion, ImportContext,
+    ImportError, ImportedBundle, ImporterRegistry, LoadState,
 };
 
 #[path = "../support/runtime_project_imports.rs"]
@@ -874,53 +874,34 @@ fn removing_a_subproduct_keeps_its_last_value_and_refreshes_present_products() {
 }
 
 #[test]
-fn compound_reload_does_not_publish_when_a_later_version_is_exhausted() {
+fn compound_reload_discards_the_batch_when_one_ticket_is_superseded() {
+    #[derive(nara_ecs::Resource)]
+    struct Replace(Handle<Vec<u8>>);
+
     let (_directory, entry, source) = project(compound_registry(), b"main-v1|aux-v1");
     let mut app = manual_reload_app(&source, BytesLoader);
     let world = app.world_mut().unwrap();
     let [primary, auxiliary] = load_pair(world, &source);
-    let aux_slot = world.resource::<Assets<Vec<u8>>>().slot_revision(auxiliary);
-    world.resource_mut::<AssetStates>().set_loaded(
-        auxiliary.id(),
-        AssetVersion::from_raw(u64::MAX),
-        aux_slot,
-    );
+    world.insert_resource(Replace(auxiliary));
+    world.insert_resource(crate::ProjectReloadValidation::new(
+        |_| Vec::new(),
+        |world, _batch| {
+            let handle = world.resource::<Replace>().0;
+            PreparedAsset::from_value(b"aux-newer".to_vec()).publish(world, handle)?;
+            Ok(None)
+        },
+    ));
     world.resource_mut::<AssetEvents>().drain();
 
     fs::write(&entry, b"main-v2|aux-v2").unwrap();
-    let error = refresh_project_import(world, &source, ENTRY.parse().unwrap()).unwrap_err();
-    assert!(
-        matches!(&error, AssetLoadError::Publish(AssetStateError::VersionExhausted { id, .. }) if *id == auxiliary.id())
-    );
-    let message = error.to_string();
+    refresh_project_import(world, &source, ENTRY.parse().unwrap()).unwrap();
     let assets = world.resource::<Assets<Vec<u8>>>();
     assert_eq!(assets.get(primary).unwrap(), b"main-v1");
-    assert_eq!(assets.get(auxiliary).unwrap(), b"aux-v1");
-    let states = world.resource::<AssetStates>();
-    for (handle, version) in [(primary, 1), (auxiliary, u64::MAX)] {
-        let state = states.state(handle.id()).unwrap();
-        assert_eq!(
-            state.usable_version(),
-            Some(AssetVersion::from_raw(version))
-        );
-        assert_eq!(
-            state.load_state(),
-            &LoadState::Failed {
-                message: message.clone()
-            }
-        );
-        assert_eq!(
-            states.published_slot_revision(handle.id()),
-            Some(&assets.slot_revision(handle))
-        );
-    }
+    assert_eq!(assets.get(auxiliary).unwrap(), b"aux-newer");
     let events = world.resource_mut::<AssetEvents>().drain();
-    assert_eq!(events.len(), 2);
-    assert!(
-        events
-            .iter()
-            .all(|event| event.kind() == AssetEventKind::ReloadFailed)
-    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id(), auxiliary.id());
+    assert_eq!(events[0].kind(), AssetEventKind::Modified);
 }
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]

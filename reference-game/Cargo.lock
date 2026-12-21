@@ -2311,21 +2311,80 @@ name = "nara_asset"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "block_compression",
- "image",
  "js-sys",
- "lz4_flex",
  "nara_app",
+ "nara_asset_authoring",
+ "nara_asset_core",
+ "nara_asset_formats",
+ "nara_asset_npak",
  "nara_core",
  "nara_ecs",
- "nara_reflect",
+ "ron",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "nara_asset_authoring"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "image",
+ "nara_asset_core",
+ "nara_asset_formats",
+ "nara_asset_npak",
+ "nara_core",
+ "nara_ecs",
  "notify",
  "ron",
- "ruzstd",
  "serde",
  "thiserror 2.0.21",
  "uuid",
- "wasm-bindgen",
+]
+
+[[package]]
+name = "nara_asset_core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_core",
+ "nara_ecs",
+ "nara_reflect",
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "nara_asset_formats"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "block_compression",
+ "image",
+ "lz4_flex",
+ "nara_asset_core",
+ "nara_asset_npak",
+ "nara_core",
+ "nara_ecs",
+ "nara_reflect",
+ "ron",
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "nara_asset_npak"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "lz4_flex",
+ "nara_asset_core",
+ "nara_core",
+ "ruzstd",
+ "thiserror 2.0.21",
+ "uuid",
  "zstd",
 ]
 

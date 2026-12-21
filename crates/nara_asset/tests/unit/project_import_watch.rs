@@ -280,11 +280,11 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
             .watcher
             .as_ref()
             .unwrap();
-        watcher.changes.lock().unwrap().record(
+        watcher.record_change(
             Instant::now() - age,
             AssetChange {
                 kind: ChangeKind::Content,
-                paths: BTreeSet::from([watcher.root.join("noise.bin")]),
+                paths: BTreeSet::from([watcher.root().join("noise.bin")]),
             },
         );
     };

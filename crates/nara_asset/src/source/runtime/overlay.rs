@@ -281,7 +281,7 @@ impl RuntimeAssetBackend for ProductOverlay {
         self.primary.backend().supports_path_lookup()
     }
 
-    #[cfg(feature = "authoring")]
+    #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
     fn meta(&self, id: AssetId) -> Option<crate::AssetMeta> {
         self.primary.backend().meta(id)
     }

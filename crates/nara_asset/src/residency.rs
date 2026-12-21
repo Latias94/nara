@@ -1,183 +1,54 @@
-//! Deterministic, caller-clocked residency for typed products and source segments.
-use std::collections::BTreeMap;
+use crate::{AssetResidencyEntry, AssetResidencyPolicy, AssetResidencyStats};
 
-/// Exceeding either high watermark starts a sweep down to both low watermarks.
-/// Omitted limits are unlimited. A low watermark above its high is clamped.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AssetResidencyPolicy {
-    /// (high, low) in bytes.
-    pub bytes: Option<(usize, usize)>,
-    /// (high, low) in entries.
-    pub count: Option<(usize, usize)>,
-    /// Protect the touch frame and this many following frames.
-    pub grace_frames: u64,
-}
+pub struct AssetResidencyTracker<K>(nara_asset_core::AssetResidencyTracker<K>);
 
-impl AssetResidencyPolicy {
-    fn over(self, bytes: u128, count: usize, draining: bool) -> bool {
-        let limit = |(high, low): (usize, usize)| if draining { low.min(high) } else { high };
-        self.bytes.is_some_and(|pair| bytes > limit(pair) as u128)
-            || self.count.is_some_and(|pair| count > limit(pair))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AssetResidencyStats {
-    pub resident_count: usize,
-    pub resident_bytes: usize,
-    pub peak_resident_bytes: usize,
-    pub pinned_count: usize,
-    pub evicted_count: u64,
-    pub evicted_bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AssetResidencyEntry {
-    pub last_touched: u64,
-    pub bytes: usize,
-    pub pinned: bool,
-}
-
-/// Tracks costs without owning handles or leases. Use monotonic frame numbers.
-pub struct AssetResidencyTracker<K> {
-    entries: BTreeMap<K, AssetResidencyEntry>,
-    bytes: u128,
-    stats: AssetResidencyStats,
-    draining: Option<AssetResidencyPolicy>,
-}
 impl<K> Default for AssetResidencyTracker<K> {
     fn default() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            bytes: 0,
-            stats: Default::default(),
-            draining: None,
-        }
+        Self(Default::default())
     }
 }
 
 impl<K: Ord + Copy> AssetResidencyTracker<K> {
     pub fn stats(&self) -> AssetResidencyStats {
-        self.stats
+        self.0.stats()
     }
+
     pub fn get(&self, key: K) -> Option<AssetResidencyEntry> {
-        self.entries.get(&key).copied()
+        self.0.get(key)
     }
+
     pub fn keys(&self) -> impl Iterator<Item = K> + '_ {
-        self.entries.keys().copied()
+        self.0.keys()
     }
+
     /// Record a load or access. Replacing an entry updates its cost and pin atomically.
     pub fn touch(&mut self, key: K, frame: u64, bytes: usize, pinned: bool) {
-        let entry = AssetResidencyEntry {
-            last_touched: frame,
-            bytes,
-            pinned,
-        };
-        if let Some(old) = self.entries.insert(key, entry) {
-            self.subtract(old);
-        }
-        self.bytes += bytes as u128;
-        self.stats.pinned_count += usize::from(pinned);
-        self.update_totals();
+        self.0.touch(key, frame, bytes, pinned)
     }
+
     pub fn set_pinned(&mut self, key: K, pinned: bool) {
-        if let Some(entry) = self.entries.get_mut(&key)
-            && entry.pinned != pinned
-        {
-            if pinned {
-                self.stats.pinned_count += 1;
-            } else {
-                self.stats.pinned_count -= 1;
-            }
-            entry.pinned = pinned;
-        }
+        self.0.set_pinned(key, pinned)
     }
-    fn update_totals(&mut self) {
-        self.stats.resident_count = self.entries.len();
-        self.stats.resident_bytes = usize::try_from(self.bytes).unwrap_or(usize::MAX);
-        self.stats.peak_resident_bytes = self
-            .stats
-            .peak_resident_bytes
-            .max(self.stats.resident_bytes);
-        if self
-            .draining
-            .is_some_and(|policy| !policy.over(self.bytes, self.entries.len(), true))
-        {
-            self.draining = None;
-        }
-    }
-    fn subtract(&mut self, old: AssetResidencyEntry) {
-        self.bytes -= old.bytes as u128;
-        self.stats.pinned_count -= usize::from(old.pinned);
-    }
+
     /// Forget externally removed storage without charging a policy eviction.
     pub fn remove(&mut self, key: K) {
-        if let Some(old) = self.entries.remove(&key) {
-            self.subtract(old);
-            self.update_totals();
-        }
+        self.0.remove(key)
     }
-    fn eligible(&self, frame: u64, policy: AssetResidencyPolicy) -> Vec<(u64, K)> {
-        let mut entries: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| {
-                !e.pinned && frame.saturating_sub(e.last_touched) > policy.grace_frames
-            })
-            .map(|(&k, e)| (e.last_touched, k))
-            .collect();
-        entries.sort_unstable();
-        entries
-    }
-    fn pressured(&self, policy: AssetResidencyPolicy) -> bool {
-        policy.over(
-            self.bytes,
-            self.entries.len(),
-            self.draining == Some(policy),
-        )
-    }
+
     /// Preview the shortest LRU prefix, breaking ties by key. No storage is changed.
     pub fn collect_eviction_candidates(&self, frame: u64, policy: AssetResidencyPolicy) -> Vec<K> {
-        if !self.pressured(policy) {
-            return Vec::new();
-        }
-        let mut bytes = self.bytes;
-        let mut result = Vec::new();
-        for (_, key) in self.eligible(frame, policy) {
-            result.push(key);
-            bytes -= self.entries[&key].bytes as u128;
-            if !policy.over(bytes, self.entries.len() - result.len(), true) {
-                break;
-            }
-        }
-        result
+        self.0.collect_eviction_candidates(frame, policy)
     }
+
     /// Recheck leases at removal. A refused eviction leaves accounting intact and
     /// tries the next candidate. Pressure persists across grace or lease delays.
     pub fn evict_with<E>(
         &mut self,
         frame: u64,
         policy: AssetResidencyPolicy,
-        mut remove: impl FnMut(K) -> Result<bool, E>,
+        remove: impl FnMut(K) -> Result<bool, E>,
     ) -> Result<(), E> {
-        self.draining = self.pressured(policy).then_some(policy);
-        if self.draining.is_none() {
-            return Ok(());
-        }
-        for (_, key) in self.eligible(frame, policy) {
-            if remove(key)? {
-                self.stats.evicted_count = self.stats.evicted_count.saturating_add(1);
-                self.stats.evicted_bytes = self
-                    .stats
-                    .evicted_bytes
-                    .saturating_add(self.entries[&key].bytes as u64);
-                self.remove(key);
-                if self.draining.is_none() {
-                    break;
-                }
-            }
-        }
-        Ok(())
+        self.0.evict_with(frame, policy, remove)
     }
 }
 
@@ -195,7 +66,3 @@ impl AssetResidencyTracker<crate::AssetProductRef> {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/residency.rs"]
-mod tests;

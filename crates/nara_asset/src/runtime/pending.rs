@@ -326,17 +326,19 @@ impl AssetServer {
     }
 }
 
-pub(super) fn load_sync(
+pub(super) fn load_sync<T>(
     world: &mut World,
     refresh: bool,
-    request_load: impl FnOnce(&mut AssetServer) -> Result<AssetHandleId, AssetError>,
-) -> Result<AssetHandleId, AssetLoadError> {
+    request_load: impl FnOnce(&mut AssetServer) -> Result<T, AssetError>,
+    handle_id: impl FnOnce(&T) -> AssetHandleId,
+) -> Result<T, AssetLoadError> {
     publication_states(world)?;
-    let (handle, request, source, loader, registry) = {
+    let (result, request, source, loader, registry) = {
         let mut server = world
             .get_resource_mut::<AssetServer>()
             .ok_or(AssetLoadError::MissingPlugin)?;
-        let handle = request_load(&mut server)?;
+        let result = request_load(&mut server)?;
+        let handle = handle_id(&result);
         let runtime = &mut server.runtime;
         let request = runtime
             .requests
@@ -352,10 +354,11 @@ pub(super) fn load_sync(
             .get(&request.asset_type)
             .ok_or(AssetLoadError::MissingPlugin)?
             .clone();
-        (handle, request, source, loader, registry)
+        (result, request, source, loader, registry)
     };
+    let handle = request.handle;
     if !refresh && already_settled(world, request, &loader)? {
-        return Ok(handle);
+        return Ok(result);
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     let task = take_current(world, handle).filter(|_| !refresh);
@@ -377,7 +380,7 @@ pub(super) fn load_sync(
     #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
     let outcome = loader.0.read(request, &source, &registry);
     finish(world, handle, outcome)?;
-    Ok(handle)
+    Ok(result)
 }
 
 pub(super) fn already_settled(

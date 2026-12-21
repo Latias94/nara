@@ -24,7 +24,7 @@ impl AssetLoader for TileSetLoader {
             RuntimeAssetMode::Cooked => TileSetAsset::from_cooked(bytes)?,
             #[cfg(feature = "authoring")]
             RuntimeAssetMode::Source => {
-                super::source::validate_source_len(bytes.len())?;
+                super::validate_source_len(bytes.len())?;
                 let source = std::str::from_utf8(bytes).map_err(TileSetLoaderError::SourceUtf8)?;
                 TileSetAsset::from_ron(source)?
             }

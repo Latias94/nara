@@ -323,15 +323,9 @@ impl ProjectImportWatch {
             .as_ref()
             .is_some_and(|scan| matches(scan.paths.as_ref()))
             || self.watcher.as_ref().is_some_and(|watcher| {
-                watcher
-                    .changes
-                    .lock()
-                    .unwrap()
-                    .batch
-                    .as_ref()
-                    .is_some_and(|batch| {
-                        matches(source.project_changed_paths(&batch.change.paths).as_ref())
-                    })
+                watcher.pending_matches(|change| {
+                    matches(source.project_changed_paths(&change.paths).as_ref())
+                })
             })
     }
 }
@@ -350,7 +344,9 @@ fn retryable(error: &AssetLoadError) -> bool {
     }) || is_transient_reload_error(error)
 }
 
-fn watch_mount(source: &RuntimeAssetSource) -> notify::Result<Option<AssetWatcher>> {
+fn watch_mount(
+    source: &RuntimeAssetSource,
+) -> std::result::Result<Option<AssetWatcher>, super::WatchError> {
     source
         .project_import_watch_root()
         .map(|(project, root)| {

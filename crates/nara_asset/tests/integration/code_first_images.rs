@@ -1,14 +1,9 @@
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use nara_app::App;
-use nara_asset::image::{ImageAsset, ImageColorSpace, ImageDecodeError, ImageExtent, ImagePlugin};
+use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImagePlugin, encode_rgba8_png};
 use nara_asset::{AssetEvents, AssetPlugin, AssetStates, Assets, add_asset};
 
 fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    PngEncoder::new(&mut bytes)
-        .write_image(pixels, width, height, ExtendedColorType::Rgba8)
-        .unwrap();
-    bytes
+    encode_rgba8_png(width, height, pixels).unwrap()
 }
 
 #[test]
@@ -50,19 +45,6 @@ fn embedded_png_is_ready_immediately_and_shared_pixels_survive_replacement() {
     assets.insert(handle, replacement);
     assert_ne!(assets.slot_revision(handle), first_slot);
     assert_eq!(pixels.as_slice(), original);
-}
-
-#[test]
-fn png_decoder_limits_wire_size_and_dimensions() {
-    assert!(matches!(
-        ImageAsset::from_png(&vec![0; 16 * 1024 * 1024 + 1], ImageColorSpace::Srgb),
-        Err(ImageDecodeError::EncodedTooLarge { .. })
-    ));
-    let too_wide = png(16_385, 1, &vec![0; 16_385 * 4]);
-    assert!(matches!(
-        ImageAsset::from_png(&too_wide, ImageColorSpace::Srgb),
-        Err(ImageDecodeError::Decode(image::ImageError::Limits(_)))
-    ));
 }
 
 #[cfg(any(unix, windows))]

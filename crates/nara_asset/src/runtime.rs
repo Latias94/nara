@@ -15,10 +15,9 @@ use nara_ecs::{
 };
 
 use crate::{
-    ASSET_PLUGIN_ID, Asset, AssetDependencyEdge, AssetError, AssetEventKind, AssetEvents,
-    AssetHandleId, AssetPathError, AssetProductRef, AssetServer, AssetSlotRevision,
-    AssetStateError, AssetStates, AssetVersion, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
-    RuntimeAssetSource,
+    ASSET_PLUGIN_ID, Asset, AssetDependencyEdge, AssetError, AssetEvents, AssetHandleId,
+    AssetPathError, AssetProductRef, AssetServer, AssetSlotRevision, AssetStateError, AssetStates,
+    Assets, Handle, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
 };
 
 mod loader;
@@ -86,7 +85,7 @@ pub enum AssetLoadError {
     #[cfg(feature = "cooked-portable")]
     #[error(transparent)]
     Segment(#[from] crate::SegmentError),
-    #[cfg(feature = "authoring")]
+    #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
     #[error("could not import asset product '{reference}': {source}")]
     ImportProduct {
         reference: AssetProductRef,
@@ -200,6 +199,16 @@ pub struct PreparedAsset<T> {
 }
 
 impl<T: Asset> PreparedAsset<T> {
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    fn map<U>(self, map: impl FnOnce(T) -> U) -> PreparedAsset<U> {
+        PreparedAsset {
+            value: map(self.value),
+            dependencies: self.dependencies,
+            dependency_edges: self.dependency_edges,
+            project: self.project,
+        }
+    }
+
     /// Wraps an already prepared value without any external byte dependencies.
     pub fn from_value(value: T) -> Self {
         Self {
@@ -232,49 +241,31 @@ impl<T: Asset> PreparedAsset<T> {
         if let Some(project) = &self.project {
             project.check_current()?;
         }
-        let version = publication_states(world)?.next_version(handle.id())?;
-        self.publish_version(world, handle, version);
-        Ok(())
+        self.publish_current(world, handle)
     }
 
-    fn publish_version(
-        self,
-        world: &mut World,
-        handle: Handle<T>,
-        version: AssetVersion,
-    ) -> Option<T> {
+    fn publish_current(self, world: &mut World, handle: Handle<T>) -> Result<(), AssetLoadError> {
+        let ticket = publication_states(world)?.prepare_commit(handle)?;
         world.init_resource::<Assets<T>>();
-        // Process queued changes before the store is scoped out. Reinsertion hooks can still
-        // publish another value, so capture this insertion's identity inside the scope.
+        // Reinsertion can run a newer publication. Keep this insertion's slot identity.
         world.flush();
-        let id = handle.id();
-        let (previous, slot) =
-            world.resource_scope(|world, mut assets: nara_ecs::Mut<Assets<T>>| {
-                if world
-                    .resource::<AssetStates>()
-                    .version(id)
-                    .is_some_and(|current| current >= version)
-                {
-                    return None;
-                }
-                let previous = assets.insert(handle, self.value);
-                let slot = assets.slot_revision(handle);
-                let kind = if previous.is_some() {
-                    AssetEventKind::Modified
-                } else {
-                    AssetEventKind::Added
-                };
-                world
-                    .resource_mut::<AssetStates>()
-                    .set_loaded(id, version, slot);
-                world.resource_mut::<AssetEvents>().push(id, version, kind);
-                Some((previous, slot))
-            })?;
+        let committed = world.resource_scope(|world, mut assets: nara_ecs::Mut<Assets<T>>| {
+            let (mut states, mut events) = crate::plugin::publication_resources(world);
+            assets
+                .commit_prepared(ticket, self.value, &mut states, &mut events)
+                .map(|previous| (previous, assets.slot_revision(handle)))
+        });
+        let (previous, slot) = match committed {
+            Ok(committed) => committed,
+            // A lifecycle hook already published a newer value.
+            Err(AssetStateError::StaleCommit { .. }) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
         if world
             .get_resource::<Assets<T>>()
             .is_none_or(|assets| assets.slot_revision(handle) != slot)
         {
-            return previous;
+            return Ok(());
         }
         world
             .resource_mut::<AssetStates>()
@@ -286,13 +277,17 @@ impl<T: Asset> PreparedAsset<T> {
         }
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         record_project_import_observations(world, handle.id(), self.project, false);
-        previous
+        drop(previous);
+        Ok(())
     }
 
-    fn into_publication(self, handle: AssetHandleId) -> DecodedAsset {
-        Box::new(move |world, version| {
-            self.publish_version(world, Handle::new(handle), version)
-                .map(|previous| Box::new(previous) as Box<dyn Asset>)
+    fn into_publication(self, id: AssetHandleId) -> DecodedAsset {
+        Box::new(move |world| {
+            let handle = world
+                .get_resource::<AssetServer>()
+                .and_then(|server| server.get_handle::<T>(id))
+                .ok_or(AssetError::UnknownAssetHandleId(id))?;
+            self.publish_current(world, handle)
         })
     }
 }
@@ -343,8 +338,7 @@ impl AssetLoaderRegistry {
     }
 }
 
-type DecodedAsset =
-    Box<dyn FnOnce(&mut World, AssetVersion) -> Option<Box<dyn Asset>> + Send + Sync>;
+type DecodedAsset = Box<dyn FnOnce(&mut World) -> Result<(), AssetLoadError> + Send + Sync>;
 
 // Coalesced requests keep the strongest mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -522,10 +516,12 @@ pub fn load_asset_product_sync<T: Asset>(
     world: &mut World,
     reference: AssetProductRef,
 ) -> Result<Handle<T>, AssetLoadError> {
-    load_sync(world, false, |server| {
-        server.load_product::<T>(reference).map(Handle::id)
-    })
-    .map(Handle::new)
+    load_sync(
+        world,
+        false,
+        |server| server.load_product::<T>(reference),
+        |handle| handle.id(),
+    )
 }
 
 /// Refreshes a product from the current source while retaining its last usable value on error.
@@ -533,10 +529,12 @@ pub fn reload_asset_product_sync<T: Asset>(
     world: &mut World,
     reference: AssetProductRef,
 ) -> Result<Handle<T>, AssetLoadError> {
-    load_sync(world, true, |server| {
-        server.load_product::<T>(reference).map(Handle::id)
-    })
-    .map(Handle::new)
+    load_sync(
+        world,
+        true,
+        |server| server.load_product::<T>(reference),
+        |handle| handle.id(),
+    )
 }
 
 /// Publishes a dependency immediately using the unique loader for its source kind.
@@ -551,9 +549,12 @@ pub fn load_product_dependency_sync(
     world: &mut World,
     reference: AssetProductRef,
 ) -> Result<AssetHandleId, AssetLoadError> {
-    load_sync(world, false, |server| {
-        server.load_product_dependency(reference)
-    })
+    load_sync(
+        world,
+        false,
+        |server| server.load_product_dependency(reference),
+        |id| *id,
+    )
 }
 
 /// Evicts an unleased product from typed storage. The lease check and removal share one
@@ -570,10 +571,9 @@ pub fn evict_runtime_asset<T: Asset>(
     let Some(handle) = server.get_product_handle::<T>(reference) else {
         return Ok(None);
     };
-    let id = handle.id();
     if !world
         .get_resource::<Assets<T>>()
-        .is_some_and(|assets| assets.contains_id(id))
+        .is_some_and(|assets| assets.contains_id(handle.id()))
     {
         return Ok(None);
     }
@@ -582,13 +582,10 @@ pub fn evict_runtime_asset<T: Asset>(
     // are locked. The removed value is returned to the caller and drops outside the lock.
     leases
         .if_unleased(reference, || {
-            let mut states = world.resource_mut::<AssetStates>();
-            let version = states.next_version(id)?;
-            states.set_removed(id, version)?;
+            let (mut states, mut events) = crate::plugin::publication_resources(world);
+            let ticket = states.prepare_commit(handle)?;
+            states.commit_removal(ticket, AssetStates::reserve_removal_epoch()?, &mut events)?;
             let removed = world.resource_mut::<Assets<T>>().remove(handle);
-            world
-                .resource_mut::<AssetEvents>()
-                .push(id, version, AssetEventKind::Removed);
             world
                 .resource_mut::<AssetServer>()
                 .dependency_graph_mut()
@@ -712,8 +709,7 @@ fn finish_async(world: &mut World, handle: AssetHandleId, outcome: LoadOutcome<D
     {
         world
             .resource_mut::<AssetStates>()
-            .failures
-            .insert(handle, Arc::new(error.into_inner_load()));
+            .record_load_error(handle, error.into_inner_load());
     }
 }
 
@@ -729,11 +725,7 @@ fn finish(
     };
     #[cfg(not(all(feature = "authoring", feature = "hot-reload", any(unix, windows))))]
     let result = outcome.result;
-    let result = result.and_then(|publish| {
-        let version = publication_states(world)?.next_version(handle)?;
-        publish(world, version);
-        Ok(())
-    });
+    let result = result.and_then(|publish| publish(world));
     if let Err(AssetLoadError::NotResident { reference }) = &result
         && publication_states(world).is_ok()
     {

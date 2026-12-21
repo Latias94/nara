@@ -30,7 +30,7 @@ impl AssetLoader for ImageAssetLoader {
             (RuntimeAssetMode::Cooked, _) => Err(ImageAssetLoaderError::CookedDisabled),
             #[cfg(feature = "image-import")]
             (RuntimeAssetMode::Source, bytes) => {
-                #[cfg(feature = "authoring")]
+                #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
                 if let Some(meta) = context.meta() {
                     return Ok(super::decode_png_source(bytes, &meta)?);
                 }
@@ -57,7 +57,11 @@ pub enum ImageAssetLoaderError {
     #[cfg(feature = "image-import")]
     #[error(transparent)]
     Png(#[from] super::ImageDecodeError),
-    #[cfg(all(feature = "image-import", feature = "authoring"))]
+    #[cfg(all(
+        feature = "image-import",
+        feature = "authoring",
+        not(target_family = "wasm")
+    ))]
     #[error(transparent)]
     Import(#[from] super::ImageImportError),
 }

@@ -22,6 +22,10 @@ members = [
     "crates/nara_animation",
     "crates/nara_app",
     "crates/nara_asset",
+    "crates/nara_asset_authoring",
+    "crates/nara_asset_core",
+    "crates/nara_asset_formats",
+    "crates/nara_asset_npak",
     "crates/nara_audio",
     "crates/nara_bake_lighting",
     "crates/nara_camera_rig",
@@ -86,6 +90,10 @@ repository = "https://github.com/Latias94/nara"
 nara_animation = { version = "0.1.0", path = "crates/nara_animation" }
 nara_app = { version = "0.1.0", path = "crates/nara_app" }
 nara_asset = { version = "0.1.0", path = "crates/nara_asset" }
+nara_asset_authoring = { version = "0.1.0", path = "crates/nara_asset_authoring" }
+nara_asset_core = { version = "0.1.0", path = "crates/nara_asset_core" }
+nara_asset_formats = { version = "0.1.0", path = "crates/nara_asset_formats" }
+nara_asset_npak = { version = "0.1.0", path = "crates/nara_asset_npak" }
 nara_audio = { version = "0.1.0", path = "crates/nara_audio" }
 nara_bake_lighting = { version = "0.1.0", path = "crates/nara_bake_lighting", default-features = false }
 nara_content = { version = "0.1.0", path = "crates/nara_content" }

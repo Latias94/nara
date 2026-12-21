@@ -1,0 +1,41 @@
+[package]
+name = "nara_asset_formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CPU payloads and codecs for Nara images, models, terrain, tile sets and UI."
+
+[dependencies]
+blake3.workspace = true
+nara_core.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v5"] }
+nara_asset_core.workspace = true
+nara_asset_npak = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, optional = true }
+serde = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+block_compression = { version = "=0.11.0", default-features = false, features = ["bc15", "bc7"], optional = true }
+ron = { workspace = true, optional = true }
+
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] , optional = true }
+
+[dev-dependencies]
+postcard = { workspace = true, features = ["use-std"] }
+serde_json.workspace = true
+
+[features]
+default = []
+runtime = ["dep:nara_ecs", "nara_asset_core/runtime", "nara_reflect?/runtime"]
+reflect = ["dep:nara_reflect", "nara_asset_core/reflect"]
+serde = ["dep:serde", "nara_asset_core/serde"]
+authoring = ["serde", "dep:ron"]
+project-import = ["authoring"]
+cooked-portable = ["dep:lz4_flex","nara_asset_npak/cooked-portable"]
+cooked = ["cooked-portable", "nara_asset_npak/cooked"]
+heightfield-import = ["authoring", "dep:image"]
+image-import = ["dep:image"]
+mip-bake = ["dep:block_compression"]

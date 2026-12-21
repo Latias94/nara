@@ -532,6 +532,17 @@ class WorkspaceDagTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "pure-data dependency: nara_asset -> wgpu"):
             check_boundaries.check_workspace_dag_health(self.root)
 
+    def test_suffix_table_has_one_owner(self):
+        canonical = self.root / "crates/nara_asset_core/src/classification.rs"
+        canonical.parent.mkdir(parents=True)
+        canonical.touch()
+        check_boundaries.check_asset_classification(self.root)
+        duplicate = self.root / "crates/nara_asset/src/classification.rs"
+        duplicate.parent.mkdir(parents=True)
+        duplicate.touch()
+        with self.assertRaisesRegex(SystemExit, "nara_asset_core/src/classification.rs"):
+            check_boundaries.check_asset_classification(self.root)
+
     def test_pure_data_rejects_required_host_and_editor(self):
         for dep in ("winit", "nara_render_host", "nara_editor_core"):
             with self.subTest(dep=dep):
@@ -555,6 +566,24 @@ class CoreDependencyTests(unittest.TestCase):
         "bake-2d": {"nara_nav": {"2d", "bake-2d"}, "spade": set()},
         "bake-3d": {"nara_nav": {"3d", "bake-3d"}, "rerecast": set()},
     }
+
+    def test_asset_authoring_is_native_and_optional(self):
+        cases = [
+            ("nara_asset", ("--all-features", "--target", "wasm32-unknown-unknown"), "nara_asset_authoring"),
+            ("nara_asset_authoring", ("--no-default-features", "--features", "authoring", "--target", "all"), "image"),
+            ("nara_asset_formats", ("--target", "all"), "block_compression"),
+        ]
+        for profile in check_boundaries.SHIPPING_PROFILES:
+            options = ("--no-default-features", "--features", profile, "--target", "all")
+            cases.append(("nara", options, "nara_asset_authoring"))
+        for owner, options, forbidden in cases:
+            def graph(*args, edges):
+                return {owner, forbidden} if args == ("-p", owner, *options) else set()
+
+            with self.subTest(owner=owner, options=options), patch.object(check_boundaries, "packages", side_effect=graph):
+                with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {forbidden}"):
+                    check_boundaries.check_core_dependency_boundaries()
+        self.assertTrue(check_boundaries.SHIPPING_ASSET_BANS.match("nara_asset_authoring"))
 
     def test_data_only_graphs_reject_app(self):
         for owner in ("nara_reflect", "nara_asset", "nara_manifest", "nara_render_settings", "nara_dev_protocol"):
@@ -740,7 +769,10 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_rejects_inverted_edges_with_all_features_on_all_targets(self):
         for owner, forbidden in (
-            ("nara_reflect", "nara_asset"),
+            *(("nara_reflect", package) for package in check_boundaries.ASSET_CRATES),
+            *((package, host) for package in check_boundaries.ASSET_CRATES for host in ("wgpu", "winit")),
+            *(("nara_asset_core", dep) for dep in ("lz4_flex", "ruzstd", "zstd", "ron", "image", "notify")),
+            *(("nara_asset_npak", dep) for dep in ("image", "block_compression", "nara_asset_formats")),
             ("nara_scene", "nara_content"),
             ("nara_scene", "nara_save"),
             ("nara_physics", "rapier3d"),
@@ -916,6 +948,42 @@ class ShippingProfileSelectionTests(unittest.TestCase):
                 check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_ASSET_BANS)
 
 
+class AssetWatchTests(unittest.TestCase):
+    def test_standalone_watch_uses_only_image_import_and_notifications(self):
+        graph = {
+            "nara_asset_authoring": {"hot-reload", "image-import", "runtime"},
+            "nara_asset_formats": {"image-import", "runtime"},
+            "image": set(),
+            "notify": set(),
+        }
+        with patch.object(check_boundaries, "resolved_features", return_value=graph) as resolve:
+            check_boundaries.check_asset_watch_boundaries()
+        self.assertEqual(
+            resolve.call_args_list,
+            [
+                call("-p", "nara_asset", "--no-default-features", "--features", "hot-reload", edges="normal"),
+                call("-p", "nara", "--no-default-features", "--features", "asset-watch", edges="normal"),
+            ],
+        )
+
+    def test_either_watcher_selection_rejects_project_authoring(self):
+        baseline = {"image": set(), "notify": set()}
+        for package in ("nara_asset", "nara"):
+            for owner, features, reason in (
+                ("ron", set(), r"forbidden packages: ron"),
+                ("nara_asset_formats", {"authoring"}, r"project authoring in nara_asset_formats"),
+                ("nara_asset_authoring", {"authoring"}, r"project authoring in nara_asset_authoring"),
+            ):
+                def graph(*args, edges):
+                    return baseline | ({owner: features} if args[1] == package else {})
+
+                with self.subTest(package=package, owner=owner), patch.object(
+                    check_boundaries, "resolved_features", side_effect=graph,
+                ):
+                    with self.assertRaisesRegex(SystemExit, reason):
+                        check_boundaries.check_asset_watch_boundaries()
+
+
 class ShippingFretTests(unittest.TestCase):
     packages = {f"fret-{name}" for name in ("base", "core", "data", "render", "wgpu")}
 
@@ -933,6 +1001,17 @@ class ShippingFretTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, reason):
                         check_boundaries.check_reference_game_defaults(game)
                     resolve.assert_called_once_with("--manifest-path", f"{game}/Cargo.toml")
+
+    def test_default_reference_games_exclude_asset_authoring_on_host_and_wasm(self):
+        for game in ("reference-game", "reference-game-3d"):
+            for target in ((), ("--target", "wasm32-unknown-unknown")):
+                graph = {f"nara-{game}": {"default"}, "nara_asset_authoring": set()}
+                with self.subTest(game=game, target=target), patch.object(
+                    check_boundaries, "resolved_features", return_value=graph,
+                ) as resolve:
+                    with self.assertRaisesRegex(SystemExit, r"forbidden packages: nara_asset_authoring$"):
+                        check_boundaries.check_reference_game_defaults(game, *target)
+                    resolve.assert_called_once_with("--manifest-path", f"{game}/Cargo.toml", *target)
 
     def test_reference_games_accept_a_compiler_free_ui(self):
         for game in ("reference-game", "reference-game-3d"):

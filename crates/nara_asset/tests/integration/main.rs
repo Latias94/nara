@@ -9,9 +9,6 @@ mod convex_hull;
 #[cfg(all(feature = "cooked-portable", not(target_family = "wasm")))]
 mod cooked_assets;
 mod dependency_lease;
-mod heightfield;
-#[cfg(feature = "cooked-portable")]
-mod image_cooked;
 #[cfg(all(feature = "cook", any(unix, windows)))]
 mod import_cache;
 #[cfg(all(feature = "cook", any(unix, windows)))]
@@ -32,8 +29,6 @@ mod runtime_loading;
     any(unix, windows)
 ))]
 mod runtime_project_imports;
-#[cfg(feature = "serde")]
-mod sampler_postcard;
 #[cfg(all(
     feature = "runtime",
     feature = "cooked-portable",

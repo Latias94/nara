@@ -1,0 +1,38 @@
+[package]
+name = "nara_asset_authoring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native project scanning, metadata, importers, cache and file watching for Nara."
+
+[dependencies]
+blake3.workspace = true
+nara_core.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v5"] }
+nara_asset_core.workspace = true
+nara_asset_npak = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+nara_asset_formats.workspace = true
+ron = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+notify = { workspace = true, optional = true }
+
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+tempfile.workspace = true
+
+[features]
+default = []
+authoring = ["dep:ron", "dep:serde", "nara_core/native-fs", "nara_asset_formats/project-import"]
+runtime = ["dep:nara_ecs", "nara_asset_core/runtime"]
+cooked-portable = ["nara_asset_npak/cooked-portable"]
+cook = ["cooked-portable", "nara_asset_npak/cook", "nara_asset_formats/cooked", "heightfield-import", "image-import", "mip-bake"]
+heightfield-import = ["authoring", "dep:image", "nara_asset_formats/heightfield-import"]
+image-import = ["nara_asset_formats/image-import"]
+mip-bake = ["nara_asset_formats/mip-bake"]
+hot-reload = ["runtime", "dep:notify"]

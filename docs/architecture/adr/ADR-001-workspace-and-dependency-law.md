@@ -5,9 +5,8 @@
 
 ## Context & Decision Drivers
 
-Night Relay, Relay Vault, and real editor workflows drive engine changes. Standalone desktop and
-WebGPU games need lean runtime graphs. Authoring, model import, and native editing need distinct
-dependencies. Shared textures require Cargo to resolve the same WGPU package identity in each host.
+Night Relay, Relay Vault and editor workflows require lean desktop and WebGPU runtime graphs,
+separate authoring dependencies and a single WGPU identity per host for shared textures.
 
 ## Decision Outcome
 
@@ -35,17 +34,19 @@ The 3D renderer's production graph excludes input, Rapier, camera rigs, and pick
 
 `nara_core::source` owns `AssetId`, source paths, and product references. `nara_reflect` uses
 those values directly and owns native Schema field access independently of `nara_asset`.
-`nara_asset` re-exports the canonical asset values and adds runtime handles, catalogs, and loading.
+`nara_asset_core` owns handles, catalogues, stores and `classification.rs`. `nara_asset_npak` owns
+archive reads, segment verification and optional writes. `nara_asset_formats` owns payload codecs
+and portable sidecar parsing. `nara_asset` orchestrates loading. Keep `nara_asset_authoring` outside
+shipping and Wasm. Standalone watching uses image import and notifications. All five exclude WGPU and Winit.
 `nara_scene` owns scene loading and `nara_scene_data` owns shared prefab target bindings.
 `nara_animation` uses those seams for clips, graphs, tweens, and timelines. Only its `cook`
 feature selects Spade for blend-space baking.
 
-The root facade exposes `DefaultPlugins` and `prelude` and is the sole Cargo default member.
-`nara_editor` is a regular workspace member built on `fret-host`, `dockspace`, and `fret-ui-assets`
-with zero sibling checkouts. `nara_manifest` owns project configuration. `nara_cook` owns Schema discovery,
-Cook, preview, and Export. `nara_bake_lighting` owns CPU lighting bake. `nara_project` coordinates
-project workflows. `nara_cli` builds `nara` and dispatches capture to the version-matched `nara-shot`
-executable from the `nara_shot` workspace member. See [the workspace map](../overview.md).
+The root facade (`DefaultPlugins`, `prelude`) is the sole default member. `nara_editor` uses
+`fret-host`, `dockspace` and `fret-ui-assets` without sibling checkouts. `nara_manifest` owns project
+configuration. `nara_cook` owns Schema discovery, Cook, preview and Export. `nara_bake_lighting`
+owns CPU lighting bake. `nara_project` coordinates workflows. `nara_cli` builds `nara` and dispatches
+capture to the version-matched `nara-shot` executable. See [the workspace map](../overview.md).
 
 ### Runtime profiles and package identity
 
@@ -114,12 +115,11 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   `winit` across all targets. `nara_animation`, `nara_render_data`, `nara_project`, and
   `nara_import_baozi` stay GPU- and window-free. `nara_animation/runtime` excludes Spade and RON,
   and all features of `nara_scene` exclude Spade. Rapier 2D uses Spade through Parry in 2D profiles.
-  Across all targets, `nara_reflect` excludes `nara_asset`, `nara_scene` excludes `nara_save` and
+  Across all targets, `nara_reflect` excludes all asset crates, `nara_scene` excludes `nara_save` and
   `nara_content`, and all five shipping profiles exclude `tempfile` and `nara_dev_protocol`.
   `headless,physics-2d` excludes `nara_input`, `nara_window`, `nara_render_2d`, `wgpu`, and `winit`.
   `headless,physics-3d` and `headless,ragdoll,world-3d-sim` preserve the same isolation.
-  Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across all
-  features and targets. `nara_render_shaders`, `nara_render_frame`, and `nara_render_data` stay
+  Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across all features and targets. `nara_render_shaders`, `nara_render_frame`, and `nara_render_data` stay
   GPU- and window-free; `nara_render_core` excludes `winit`, `nara_render_host`, and
   `nara_post_process` (and `nara_animation` excludes `nara_render_data`). `nara_editor_core` and
   `nara_editor_animation` exclude WGPU, Winit, Fret, Dockspace and native UI frameworks on all targets.

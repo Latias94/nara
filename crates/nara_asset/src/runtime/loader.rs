@@ -1,4 +1,6 @@
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+use crate::source::ImportPayload;
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 use std::collections::BTreeMap;
 use std::{error::Error, fmt, sync::Arc};
 
@@ -61,7 +63,7 @@ impl AssetLoadError {
                     | Self::DependencyDecodeDepth { reference, .. }
                     | Self::LoaderPanicked { reference, .. }
                     | Self::PreviouslyFailed { reference, .. } => Some(*reference),
-                    #[cfg(feature = "authoring")]
+                    #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
                     Self::ImportProduct { reference, .. } => Some(*reference),
                     _ => product,
                 };
@@ -137,13 +139,13 @@ impl AssetLoadContext<'_> {
         self.mode
     }
 
-    #[cfg(feature = "authoring")]
+    #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
     #[must_use]
     pub fn meta(&mut self) -> Option<crate::AssetMeta> {
         self.meta_for(self.id())
     }
 
-    #[cfg(feature = "authoring")]
+    #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
     #[must_use]
     pub fn meta_for(&mut self, id: AssetId) -> Option<crate::AssetMeta> {
         #[cfg(all(feature = "hot-reload", any(unix, windows)))]
@@ -692,6 +694,7 @@ pub(super) trait ErasedLoader: Send + Sync {
         &self,
         reference: AssetProductRef,
         handle: AssetHandleId,
+        world: &World,
         source: &RuntimeAssetSource,
         registry: &AssetLoaderRegistry,
     ) -> Result<Box<dyn ReloadAsset>, AssetLoadError>;
@@ -763,15 +766,17 @@ impl<L: AssetLoader> ErasedLoader for L {
                 .map(|edge| edge.target.source_id())
                 .collect();
             let stage = Box::new(move |world: &World| {
+                let typed = world
+                    .resource::<AssetServer>()
+                    .get_handle::<L::Asset>(handle)
+                    .ok_or(AssetError::UnknownAssetHandleId(handle))?;
                 if let Some(project) = &prepared.project
                     && world
                         .resource::<AssetServer>()
                         .dependency_graph()
                         .dependencies_of(reference)
                         == prepared.dependency_edges()
-                    && let Some(value) = world
-                        .resource::<Assets<L::Asset>>()
-                        .get(Handle::new(handle))
+                    && let Some(value) = world.resource::<Assets<L::Asset>>().get(typed)
                     && (self.cooked_kind() == Some(NpakEntryKind::AnimationGraph)
                         && previous.root.is_some()
                         && previous.root == project.inputs.root
@@ -789,13 +794,14 @@ impl<L: AssetLoader> ErasedLoader for L {
                         candidate: Box::new(prepared.value),
                     });
                 }
+                let value = ReloadValue::new(typed, prepared, world.resource::<AssetStates>())?;
                 Ok(StagedProjectReload::Publish(
                     AssetReloaded {
                         reference,
                         handle,
-                        version: world.resource::<AssetStates>().next_version(handle)?,
+                        version: value.version(),
                     },
-                    ReloadValue::new(handle, prepared),
+                    value,
                 ))
             });
             ProjectReloadCandidate {
@@ -821,12 +827,21 @@ impl<L: AssetLoader> ErasedLoader for L {
         &self,
         reference: AssetProductRef,
         handle: AssetHandleId,
+        world: &World,
         source: &RuntimeAssetSource,
         registry: &AssetLoaderRegistry,
     ) -> Result<Box<dyn ReloadAsset>, AssetLoadError> {
         let prepared =
             prepare_asset_product_inner(source, reference, self, Some(registry), None).result?;
-        Ok(ReloadValue::new(handle, prepared))
+        let handle = world
+            .resource::<AssetServer>()
+            .get_handle::<L::Asset>(handle)
+            .ok_or(AssetError::UnknownAssetHandleId(handle))?;
+        Ok(ReloadValue::new(
+            handle,
+            prepared,
+            world.resource::<AssetStates>(),
+        )?)
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -845,9 +860,12 @@ impl<L: AssetLoader> ErasedLoader for L {
         world: &World,
         handle: AssetHandleId,
     ) -> Option<crate::AssetSlotRevision> {
+        let handle = world
+            .get_resource::<AssetServer>()?
+            .get_handle::<L::Asset>(handle)?;
         let assets = world.get_resource::<Assets<L::Asset>>()?;
         assets
-            .contains_id(handle)
-            .then(|| assets.slot_revision(Handle::new(handle)))
+            .contains(handle)
+            .then(|| assets.slot_revision(handle))
     }
 }

@@ -111,6 +111,173 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
 }
 
 #[test]
+fn scan_registry_and_cook_agree_on_suffixes_and_explicit_sidecars() {
+    use nara_asset::{
+        AssetScanError, AssetSourcePath, MATERIAL_IMPORTER, ProjectAssetDatabase,
+        SPRITE_ANIMATION_IMPORTER, WESL_SHADER_IMPORTER,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path();
+    let assets = project.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = 'fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    let automatic = [
+        (
+            "Hook.2D.WeSL",
+            "2d.wesl",
+            WESL_SHADER_IMPORTER,
+            NpakEntryKind::Shader,
+            VALID_SHADER,
+        ),
+        (
+            "Actor.Flipbook.RON",
+            "flipbook.ron",
+            SPRITE_ANIMATION_IMPORTER,
+            NpakEntryKind::SpriteAnimation,
+            r#"(clips: [(name: "idle", mode: once, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_nanos: 100000000)])])"#,
+        ),
+        (
+            "Paint.Mat2D.RoN",
+            "mat2d.ron",
+            MATERIAL_IMPORTER,
+            NpakEntryKind::Material,
+            "",
+        ),
+    ];
+    let explicit = [
+        (
+            "Items.CsV",
+            "csv",
+            "nara.csv-table",
+            NpakEntryKind::DataTable,
+            PNG,
+            r#"(table_id: "items", primary_key: "id")"#,
+            "id,cost\n1,35\n",
+        ),
+        (
+            "Menu.PO",
+            "po",
+            "nara.po-loc",
+            NpakEntryKind::LocalizationCatalog,
+            UNUSED,
+            r#"(locale: "es")"#,
+            "msgid \"open\"\nmsgstr \"Abrir\"\n",
+        ),
+    ];
+    let paths: Vec<_> = automatic
+        .iter()
+        .map(|row| row.0)
+        .chain(explicit.iter().map(|row| row.0))
+        .collect();
+    fs::write(
+        project.join("nara.toml"),
+        format!("[project]\nname = 'Suffix fixture'\nversion = '0.1.0'\n[delivery]\nassets = {paths:?}\n"),
+    )
+    .unwrap();
+
+    let registry = default_importers().unwrap();
+    let path = |name| AssetSourcePath::new(format!("assets/{name}")).unwrap();
+    for (name, suffix, importer, _, source) in automatic {
+        fs::write(assets.join(name), source).unwrap();
+        assert_eq!(
+            registry.match_importer_for_path(&path(name)),
+            Some((suffix, importer))
+        );
+    }
+    for (name, _, _, _, _, _, source) in explicit {
+        fs::write(assets.join(name), source).unwrap();
+        assert_eq!(registry.match_importer_for_path(&path(name)), None);
+    }
+    let roots = [AssetSourcePath::new("assets").unwrap()];
+    let scan =
+        ProjectAssetDatabase::discover_sidecars(project, &roots, &Default::default(), &registry)
+            .unwrap();
+    assert_eq!(scan.errors.len(), explicit.len());
+    for (name, _, importer, _, _) in automatic {
+        let source = path(name);
+        let meta = scan
+            .database
+            .record_for_path(&source)
+            .unwrap()
+            .meta()
+            .unwrap();
+        assert_eq!(meta.importer(), importer, "{source}");
+    }
+    let shader = scan
+        .database
+        .record_for_path(&path(automatic[0].0))
+        .unwrap()
+        .stable_id();
+    fs::write(
+        assets.join(automatic[2].0),
+        format!(r#"SpriteMaterial(shader: "{shader}")"#),
+    )
+    .unwrap();
+
+    let cook = || {
+        cook_project_with_importers(
+            project,
+            ProjectTrust::Untrusted,
+            registry.clone(),
+            || false,
+            |_| {},
+        )
+    };
+    for (name, suffix, importer, _, id, settings, _) in explicit {
+        assert!(matches!(
+            cook(),
+            Err(DeliveryError::Project(crate::project::ProjectCheckError::UnknownDeliveryAsset { reference, .. }))
+                if reference.to_string() == name
+        ));
+        let source = path(name);
+        assert!(scan.database.record_for_path(&source).is_none());
+        assert!(scan.errors.iter().any(|error| matches!(error,
+            AssetScanError::AmbiguousImporter { path, suffix: actual, .. } if path == &source && *actual == suffix
+        )));
+        fs::write(
+            assets.join(format!("{name}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: {settings})"#),
+        )
+        .unwrap();
+    }
+
+    let database = ProjectAssetDatabase::scan_with_importers(
+        project,
+        &roots,
+        nara_asset::AssetScanMode::ReadOnly,
+        &registry,
+    )
+    .unwrap();
+    let archive = NpakArchive::open(cook().unwrap().archive).unwrap();
+    for (name, importer, kind) in automatic
+        .into_iter()
+        .map(|(name, _, importer, kind, _)| (name, importer, kind))
+        .chain(
+            explicit
+                .into_iter()
+                .map(|(name, _, importer, kind, ..)| (name, importer, kind)),
+        )
+    {
+        let source = path(name);
+        let record = database.record_for_path(&source).unwrap();
+        assert_eq!(
+            registry.resolve(record.meta().unwrap()).unwrap().id(),
+            importer,
+            "{source}"
+        );
+        assert!(
+            archive.read_kind(record.stable_id(), kind).is_ok(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn cook_validates_and_caches_referenced_audio_and_font() {
     use nara_reflect::{
         AssetReferenceDemand, ComponentFieldId, ComponentFieldPath, ComponentFieldSchema,

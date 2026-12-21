@@ -1,0 +1,27 @@
+[package]
+name = "nara_asset_core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Asset identities, typed stores, dependency graphs and catalogues for Nara."
+
+[dependencies]
+blake3.workspace = true
+nara_core.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v5"] }
+nara_ecs = { workspace = true, optional = true }
+nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, optional = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[features]
+default = []
+runtime = ["dep:nara_ecs", "nara_reflect?/runtime"]
+reflect = ["dep:nara_reflect"]
+serde = ["dep:serde", "nara_core/serde"]
+hot-reload = ["runtime"]

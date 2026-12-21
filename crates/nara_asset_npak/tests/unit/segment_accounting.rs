@@ -1,0 +1,342 @@
+use super::*;
+use crate::cooked::{NpakCompression, NpakInput, encode_npak};
+use std::task::Poll;
+
+#[path = "../support/segmented_assets.rs"]
+mod fixtures;
+
+use fixtures::{
+    BOOT_BYTES, LATER, LATER_BYTES, Manual, descriptor, feed, key, manifest, pack, poll, product,
+};
+
+fn output_bytes(bytes: &[u8]) -> usize {
+    bytes.len() + size_of::<ResidentProduct>()
+}
+
+#[test]
+fn failed_verification_never_publishes_and_can_be_retried() {
+    let boot = pack(key(1), BOOT_BYTES);
+    let later = pack(key(2), LATER_BYTES);
+    let mut corrupt = later.clone();
+    corrupt[26] ^= 1;
+    let mut bad_toc = later.clone();
+    bad_toc[10] ^= 1;
+    let wrong_index = pack(key(3), LATER_BYTES);
+    let wrong_kind = encode_npak(&[NpakInput::for_product(
+        key(2),
+        NpakEntryKind::Image,
+        LATER_BYTES,
+        NpakCompression::None,
+    )])
+    .unwrap();
+    let len = later.len() as u64;
+    let mut oversized = later.clone();
+    oversized.push(0);
+    for (signed, delivered, error) in [
+        (
+            later.as_slice(),
+            &later[..later.len() - 1],
+            SegmentError::Length {
+                expected: len,
+                actual: len - 1,
+            },
+        ),
+        (
+            &later,
+            &oversized,
+            SegmentError::Length {
+                expected: len,
+                actual: len + 1,
+            },
+        ),
+        (&later, &corrupt, SegmentError::Digest),
+        (&bad_toc, &bad_toc, SegmentError::Archive("".into())),
+        (&wrong_index, &wrong_index, SegmentError::ProductIndex),
+        (&wrong_kind, &wrong_kind, SegmentError::ProductIndex),
+    ] {
+        let manual = Manual::default();
+        let backend = SegmentedArchive::new(
+            manifest(&boot, signed),
+            manual.clone(),
+            SegmentBudgetConfig::default(),
+        );
+        let cancel = SegmentCancellation::default();
+        let mut preload = std::pin::pin!(backend.request_segment(SegmentId::BOOT, &cancel));
+        assert!(poll(preload.as_mut()).is_pending());
+        feed(&manual, &boot, SegmentHttpResponse::Full);
+        assert_eq!(poll(preload.as_mut()), Poll::Ready(Ok(())));
+        let bad_build = blake3::hash(b"other build");
+        assert_eq!(
+            poll(std::pin::pin!(backend.request_build_segment(bad_build, LATER, &cancel)).as_mut()),
+            Poll::Ready(Err(SegmentError::BuildMismatch))
+        );
+        let mut request = std::pin::pin!(backend.request_segment(LATER, &cancel));
+        assert!(poll(request.as_mut()).is_pending());
+        let (_, sink) = manual.latest();
+        sink.response(SegmentHttpResponse::Full).unwrap();
+        for chunk in delivered.chunks(8) {
+            if sink.push(chunk).is_err() {
+                break;
+            }
+        }
+        sink.complete(Ok(()));
+        let Poll::Ready(Err(actual)) = poll(request.as_mut()) else {
+            panic!("fault was not rejected")
+        };
+        if matches!(error, SegmentError::Archive(_)) {
+            assert!(matches!(actual, SegmentError::Archive(_)));
+        } else {
+            assert_eq!(actual, error);
+        }
+        assert_eq!(backend.read_product(key(2), None).unwrap(), None);
+        assert_eq!(
+            backend.read_product(key(1), None).unwrap().as_deref(),
+            Some(BOOT_BYTES)
+        );
+        assert_eq!(
+            backend.budget_used(SegmentMemory::ResidentOutput),
+            output_bytes(BOOT_BYTES)
+        );
+        assert_eq!(backend.budget_used(SegmentMemory::InputDecode), 0);
+        if signed == later {
+            let mut retry = std::pin::pin!(backend.request_segment(LATER, &cancel));
+            assert!(poll(retry.as_mut()).is_pending());
+            feed(&manual, &later, SegmentHttpResponse::Full);
+            assert_eq!(poll(retry.as_mut()), Poll::Ready(Ok(())));
+        }
+    }
+}
+
+#[test]
+fn all_four_budgets_are_enforced_and_boot_cannot_be_evicted() {
+    let boot = pack(key(1), BOOT_BYTES);
+    let later = pack(key(2), LATER_BYTES);
+    let cancel = SegmentCancellation::default();
+    let build = manifest(&boot, &later);
+    for (memory, config) in [
+        (
+            SegmentMemory::Transfer,
+            SegmentBudgetConfig {
+                transfer_bytes: 0,
+                ..Default::default()
+            },
+        ),
+        (
+            SegmentMemory::InputDecode,
+            SegmentBudgetConfig {
+                input_decode_bytes: later.len(),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let manual = Manual::default();
+        let backend = SegmentedArchive::new(build.clone(), manual.clone(), config);
+        let result = poll(std::pin::pin!(backend.request_segment(LATER, &cancel)).as_mut());
+        assert!(
+            matches!(result, Poll::Ready(Err(SegmentError::Budget { memory: actual, .. })) if actual == memory)
+        );
+        assert!(manual.gets.lock().unwrap().is_empty());
+        assert_eq!(backend.budget_used(SegmentMemory::Transfer), 0);
+    }
+    let manual = Manual::default();
+    let backend = SegmentedArchive::new(
+        build,
+        manual.clone(),
+        SegmentBudgetConfig {
+            transfer_bytes: 16,
+            resident_output_bytes: output_bytes(LATER_BYTES),
+            gpu_staging_bytes: 12,
+            ..Default::default()
+        },
+    );
+    let mut load = std::pin::pin!(backend.request_segment(SegmentId::BOOT, &cancel));
+    assert!(poll(load.as_mut()).is_pending());
+    assert_eq!(backend.budget_used(SegmentMemory::Transfer), 16);
+    let blocked = poll(std::pin::pin!(backend.request_segment(LATER, &cancel)).as_mut());
+    assert!(matches!(
+        blocked,
+        Poll::Ready(Err(SegmentError::Budget {
+            memory: SegmentMemory::Transfer,
+            ..
+        }))
+    ));
+    feed(&manual, &boot, SegmentHttpResponse::Full);
+    assert_eq!(poll(load.as_mut()), Poll::Ready(Ok(())));
+    assert!(!backend.evict_segment(SegmentId::BOOT));
+    let mut load = std::pin::pin!(backend.request_segment(LATER, &cancel));
+    assert!(poll(load.as_mut()).is_pending());
+    feed(&manual, &later, SegmentHttpResponse::Full);
+    assert!(matches!(
+        poll(load.as_mut()),
+        Poll::Ready(Err(SegmentError::Budget {
+            memory: SegmentMemory::ResidentOutput,
+            ..
+        }))
+    ));
+    let lease = backend.reserve_gpu_staging(12).unwrap();
+    assert_eq!(backend.budget_used(SegmentMemory::GpuStaging), 12);
+    assert!(matches!(
+        backend.reserve_gpu_staging(1),
+        Err(SegmentError::Budget {
+            memory: SegmentMemory::GpuStaging,
+            ..
+        })
+    ));
+    drop(lease);
+    assert_eq!(backend.budget_used(SegmentMemory::GpuStaging), 0);
+    assert_eq!(
+        backend.budget_used(SegmentMemory::ResidentOutput),
+        output_bytes(BOOT_BYTES)
+    );
+}
+
+#[test]
+fn tiny_segments_charge_exact_catalog_sizes() {
+    let boot = pack(key(1), b"");
+    let later: Vec<_> = (2..8).map(|id| pack(key(id), b"!")).collect();
+    let manifest = AssetBuildManifest::new(
+        descriptor(&boot),
+        later.iter().map(|bytes| descriptor(bytes)).collect(),
+        (1..8)
+            .map(|id| (key(id), product(SegmentId(id as u32 - 1))))
+            .collect(),
+    )
+    .unwrap();
+    let manual = Manual::default();
+    let cancel = SegmentCancellation::default();
+    let limit = output_bytes(b"") + output_bytes(b"!") * 5;
+    let backend = SegmentedArchive::new(
+        manifest,
+        manual.clone(),
+        SegmentBudgetConfig {
+            resident_output_bytes: limit,
+            ..Default::default()
+        },
+    );
+    for (id, bytes) in std::iter::once(&boot).chain(&later).enumerate() {
+        let mut request = std::pin::pin!(backend.request_segment(SegmentId(id as u32), &cancel));
+        assert!(poll(request.as_mut()).is_pending());
+        feed(&manual, bytes, SegmentHttpResponse::Full);
+        if id == 6 {
+            assert!(matches!(
+                poll(request.as_mut()),
+                Poll::Ready(Err(SegmentError::Budget {
+                    memory: SegmentMemory::ResidentOutput,
+                    ..
+                }))
+            ));
+        } else {
+            assert_eq!(poll(request.as_mut()), Poll::Ready(Ok(())));
+            assert_eq!(
+                backend.budget_used(SegmentMemory::ResidentOutput),
+                output_bytes(b"") + output_bytes(b"!") * id
+            );
+        }
+    }
+    assert!(!backend.evict_segment(SegmentId::BOOT));
+    assert!(backend.evict_segment(LATER));
+    assert_eq!(
+        backend.budget_used(SegmentMemory::ResidentOutput),
+        limit - output_bytes(b"!")
+    );
+    let policy = AssetResidencyPolicy {
+        count: Some((4, 2)),
+        ..Default::default()
+    };
+    assert_eq!(backend.maintain_residency(policy).resident_count, 5);
+    let mut touch = std::pin::pin!(backend.request_segment(SegmentId(2), &cancel));
+    assert_eq!(poll(touch.as_mut()), Poll::Ready(Ok(())));
+    let stats = backend.maintain_residency(policy);
+    assert_eq!(
+        (
+            stats.resident_count,
+            stats.evicted_count,
+            stats.pinned_count
+        ),
+        (2, 3, 1)
+    );
+    assert_eq!(
+        backend.budget_used(SegmentMemory::ResidentOutput),
+        output_bytes(b"") + output_bytes(b"!")
+    );
+    assert!(backend.evict_segment(SegmentId(2)));
+}
+
+#[test]
+fn compressed_segments_reserve_inspected_workspace_and_release_it_on_errors() {
+    let boot = pack(key(1), BOOT_BYTES);
+    let decoded = vec![0x42; 64 * 1024];
+    let compressed = encode_npak(&[NpakInput::for_product(
+        key(2),
+        NpakEntryKind::Raw,
+        &decoded,
+        NpakCompression::Zstd,
+    )])
+    .unwrap();
+    let mut workspace = 0;
+    let mut entry = None;
+    SegmentBudgetConfig::inspect_staged_pack(
+        &mut std::io::Cursor::new(&compressed),
+        compressed.len() as u64,
+        1,
+        |item, bytes| {
+            entry = Some(*item);
+            workspace = bytes;
+        },
+    )
+    .unwrap();
+    let entry = entry.unwrap();
+    assert_eq!(entry.compression, NpakCompression::Zstd);
+    let base = compressed.len() + std::mem::size_of::<NpakEntry>() + 8192;
+    let mut oversized_frame = compressed.clone();
+    // A non-single-segment header with a 256 MiB window and the same 64 KiB content size.
+    oversized_frame[26..34].copy_from_slice(b"\x28\xb5\x2f\xfd\x80\x90\x00\x00");
+    oversized_frame[34..36].copy_from_slice(b"\x01\x00");
+    let mut broken_block = compressed.clone();
+    let payload_end = (entry.offset + entry.stored_len) as usize;
+    broken_block[payload_end - 1] ^= 0xff;
+    for (pack, budget, expected) in [
+        (&compressed, base + workspace - 1, "budget"),
+        (&oversized_frame, base + workspace, "window"),
+        (&broken_block, base + workspace, "decode"),
+        (&compressed, base + workspace, "ok"),
+    ] {
+        let manual = Manual::default();
+        let backend = SegmentedArchive::new(
+            manifest(&boot, pack),
+            manual.clone(),
+            SegmentBudgetConfig {
+                input_decode_bytes: budget,
+                ..Default::default()
+            },
+        );
+        let cancel = SegmentCancellation::default();
+        let mut request = std::pin::pin!(backend.request_segment(LATER, &cancel));
+        assert!(poll(request.as_mut()).is_pending());
+        feed(&manual, pack, SegmentHttpResponse::Full);
+        let result = poll(request.as_mut());
+        match expected {
+            "budget" => assert!(matches!(
+                result,
+                Poll::Ready(Err(SegmentError::Budget {
+                    memory: SegmentMemory::InputDecode,
+                    ..
+                }))
+            )),
+            "window" => assert!(
+                matches!(result, Poll::Ready(Err(SegmentError::Archive(message))) if message.contains("window exceeds"))
+            ),
+            "decode" => assert!(matches!(result, Poll::Ready(Err(SegmentError::Archive(_))))),
+            _ => assert_eq!(result, Poll::Ready(Ok(()))),
+        }
+        assert_eq!(backend.budget_used(SegmentMemory::InputDecode), 0);
+        assert_eq!(
+            backend.budget_used(SegmentMemory::ResidentOutput),
+            if expected == "ok" {
+                output_bytes(&decoded)
+            } else {
+                0
+            }
+        );
+    }
+}

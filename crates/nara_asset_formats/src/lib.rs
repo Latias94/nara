@@ -1,0 +1,23 @@
+//! CPU asset values and their domain codecs.
+use nara_asset_core::*;
+pub use nara_asset_core::{AlphaMode, MODEL_EXTENSIONS};
+#[cfg(feature = "cooked-portable")]
+use nara_asset_npak::{cooked, zstd_frame};
+mod asset_slot;
+#[cfg(feature = "authoring")]
+pub mod authoring;
+#[cfg(all(feature = "project-import", any(unix, windows)))]
+use authoring::AssetRecord;
+#[cfg(feature = "authoring")]
+use authoring::{AssetMeta, parse_authoring_ron};
+pub mod convex_hull;
+pub mod fret;
+pub mod heightfield;
+pub mod image;
+pub mod model;
+mod texture_ref;
+pub mod tilemap;
+#[cfg(feature = "runtime")]
+pub use asset_slot::resolve_slot;
+pub use asset_slot::{AssetResolution, AssetResolutionState, AssetSlot};
+pub use texture_ref::{RenderImage2d, TextureRef};

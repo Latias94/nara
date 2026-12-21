@@ -16,7 +16,7 @@ the last usable scene when an edit is incomplete or invalid.
 - Identify persistent assets with `nara_core::AssetId(Uuid)`. First discovery generates a UUIDv7
   and records it in `id` alongside the importer ID and settings in a RON `<asset>.meta`
   sidecar. Move the source and sidecar together. One canonical table
-  (`crates/nara_asset/src/classification.rs`) governs discovery, `ImporterRegistry` lookups,
+  (`crates/nara_asset_core/src/classification.rs`) governs discovery, `ImporterRegistry` lookups,
   direct-source kinds, and Cook raw-authoring guards: longest dot-delimited suffix wins (ignoring
   ASCII case), explicit registrations win ties, unclaimed `.po` and `.csv` report diagnostics without
   blocking sidecar generation for other resolvable assets, and bare `.wesl`/`.wgsl` resolve as
@@ -57,7 +57,7 @@ the last usable scene when an edit is incomplete or invalid.
   dependency manifest and complete bundle payload. The manifest stores file fingerprints in
   path order, then stem resolutions ordered by scoped stem and extension set. Compute the checksum
   over the domain `nara.import-cache.bundle.v1\0` (including the trailing NUL), the 32-byte cache key,
-  and the manifest plus bundle payload bytes (`crates/nara_asset/src/cook/cache.rs`). Verify the
+  and the manifest plus bundle payload bytes (`crates/nara_asset_authoring/src/cook/cache.rs`). Verify the
   checksum before decoding or consulting companions. Bump `nara.import-cache.codec.v1` in keys
   for cache codec changes and `nara.cooked-products.v1` for incompatible cooked product changes.
   Explicit keys account for every input and store an empty manifest.
@@ -84,7 +84,7 @@ the last usable scene when an edit is incomplete or invalid.
   index before revalidation. Prepare all products from a changed source before
   publishing the batch. Keep handles and last usable values on failure. Release observations when
   slots are removed or replaced or the project mount closes.
-- `nara_asset` owns CPU image import, Cook, cache, and reload. `nara_render_core` owns prepared
+- `nara_asset_authoring` owns image import and caching. `nara_asset` coordinates reload. `nara_render_core` owns prepared
   image views, upload, and GPU residency. Source-backed preview uses the cooked runtime loaders.
 - `EditorDocument` computes `baseline_hash` from the same raw bytes it reads for decoding.
   `EditorSession` checks the current raw-byte digest before replacing a saved document and advances

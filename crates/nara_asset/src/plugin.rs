@@ -1,11 +1,11 @@
 use nara_app::{
     App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
 };
+use nara_asset_core::{AssetCommit, AssetRemovalEpoch};
 use nara_ecs::{Mut, ResMut, SystemParam, World};
 
 use crate::{
-    Asset, AssetError, AssetEvents, AssetServer, AssetStateError, AssetStates, AssetVersion,
-    Assets, Handle,
+    Asset, AssetError, AssetEvents, AssetServer, AssetStateError, AssetStates, Assets, Handle,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -76,14 +76,10 @@ impl<T: Asset> AssetStore<'_, T> {
     /// Publishes a new value at an existing handle and returns the previous value, if any.
     pub fn insert(&mut self, handle: Handle<T>, value: T) -> Result<Option<T>, AddAssetError> {
         self.server.claim::<T>(handle.id())?;
-        let version = self.states.next_version(handle.id())?;
-        let previous = self.assets.commit_loaded_version(
-            handle,
-            value,
-            version,
-            &mut self.states,
-            &mut self.events,
-        );
+        let ticket = self.states.prepare_commit(handle)?;
+        let previous =
+            self.assets
+                .commit_prepared(ticket, value, &mut self.states, &mut self.events)?;
         if let Some(owner) = self.server.product(handle.id()) {
             self.server.set_dependencies(owner, Vec::new());
         }
@@ -131,11 +127,17 @@ pub struct AssetBatch {
     edits: std::collections::BTreeMap<crate::AssetHandleId, BatchEdit>,
 }
 
-type ApplyEdit = Box<dyn FnOnce(&mut World, AssetVersion, u64)>;
+type ApplyEdit = Box<
+    dyn FnOnce(
+        &mut World,
+        Option<AssetRemovalEpoch>,
+    ) -> Result<Option<Box<dyn Asset>>, AssetStateError>,
+>;
+type PrepareEdit = Box<dyn FnOnce(&AssetStates) -> Result<ApplyEdit, AssetStateError>>;
 
 struct BatchEdit {
-    remove: bool,
-    apply: ApplyEdit,
+    initialize: Option<fn(&mut World)>,
+    prepare: PrepareEdit,
 }
 
 impl AssetBatch {
@@ -144,49 +146,68 @@ impl AssetBatch {
         self.edits.insert(
             handle.id(),
             BatchEdit {
-                remove: value.is_none(),
-                apply: Box::new(move |world, version, epoch| {
-                    if let Some(value) = value {
-                        publish_asset_version(world, handle, value, version);
-                    } else {
-                        world.resource_mut::<AssetStates>().commit_removal(
-                            handle.id(),
-                            version,
-                            epoch,
-                        );
-                        if let Some(mut assets) = world.get_resource_mut::<Assets<T>>() {
-                            assets.remove(handle);
+                initialize: value
+                    .as_ref()
+                    .map(|_| init_asset_store::<T> as fn(&mut World)),
+                prepare: Box::new(move |states| {
+                    let ticket = states.prepare_commit(handle)?;
+                    Ok(Box::new(move |world, epoch| match value {
+                        Some(value) => {
+                            commit_resident_asset(world, ticket, value).map(|previous| {
+                                previous.map(|value| Box::new(value) as Box<dyn Asset>)
+                            })
                         }
-                        world.resource_mut::<AssetEvents>().push(
-                            handle.id(),
-                            version,
-                            crate::AssetEventKind::Removed,
-                        );
-                    }
+                        None => {
+                            let (mut states, mut events) = publication_resources(world);
+                            states.commit_removal(
+                                ticket,
+                                epoch.expect("batch has a removal"),
+                                &mut events,
+                            )?;
+                            Ok(world
+                                .get_resource_mut::<Assets<T>>()
+                                .and_then(|mut assets| assets.remove(handle))
+                                .map(|value| Box::new(value) as Box<dyn Asset>))
+                        }
+                    }))
                 }),
             },
         );
     }
 
-    /// Requires the resources installed by `AssetPlugin`.
+    /// Requires the resources installed by AssetPlugin.
     pub fn commit(self, world: &mut World) -> Result<(), AssetStateError> {
-        let states = world.resource::<AssetStates>();
-        let versions = self
+        for &id in self.edits.keys() {
+            world.resource::<AssetStates>().next_version(id)?;
+        }
+        let epoch = self
             .edits
-            .keys()
-            .map(|&id| states.next_version(id))
+            .values()
+            .any(|edit| edit.initialize.is_none())
+            .then(AssetStates::reserve_removal_epoch)
+            .transpose()?;
+        // Store initialization can run lifecycle hooks. Complete it before taking tickets.
+        for edit in self.edits.values() {
+            if let Some(initialize) = edit.initialize {
+                initialize(world);
+            }
+        }
+        let states = world.resource::<AssetStates>();
+        let edits = self
+            .edits
+            .into_values()
+            .map(|edit| (edit.prepare)(states))
             .collect::<Result<Vec<_>, _>>()?;
-        let epoch = if self.edits.values().any(|edit| edit.remove) {
-            // A batch has one publication boundary. All removals share its epoch.
-            AssetStates::reserve_removal_epoch()?
-        } else {
-            0
-        };
-        for (edit, version) in self.edits.into_values().zip(versions) {
-            (edit.apply)(world, version, epoch);
+        let mut retired = Vec::new();
+        for edit in edits {
+            retired.extend(edit(world, epoch)?);
         }
         Ok(())
     }
+}
+
+fn init_asset_store<T: Asset>(world: &mut World) {
+    world.init_resource::<Assets<T>>();
 }
 
 /// Makes a procedural asset ready for immediate use by the game and renderer.
@@ -214,29 +235,44 @@ pub(crate) fn publish_asset<T: Asset>(
     handle: Handle<T>,
     value: T,
 ) -> Result<(), AssetStateError> {
-    let version = world.resource::<AssetStates>().next_version(handle.id())?;
-    publish_asset_version(world, handle, value, version);
-    Ok(())
+    let ticket = world.resource::<AssetStates>().prepare_commit(handle)?;
+    world.init_resource::<Assets<T>>();
+    match commit_resident_asset(world, ticket, value) {
+        Ok(_) | Err(AssetStateError::StaleCommit { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
-pub(crate) fn publish_asset_version<T: Asset>(
+/// Borrows publication resources in place, without flushing commands or running lifecycle hooks.
+pub(crate) fn publication_resources(
     world: &mut World,
-    handle: Handle<T>,
+) -> (Mut<'_, AssetStates>, Mut<'_, AssetEvents>) {
+    let entities = [
+        world.resource_entity::<AssetStates>().unwrap(),
+        world.resource_entity::<AssetEvents>().unwrap(),
+    ];
+    let [states, events] = world.get_entity_mut(entities).unwrap();
+    (
+        states.into_mut::<AssetStates>().unwrap(),
+        events.into_mut::<AssetEvents>().unwrap(),
+    )
+}
+
+pub(crate) fn commit_resident_asset<T: Asset>(
+    world: &mut World,
+    ticket: AssetCommit<T>,
     value: T,
-    version: AssetVersion,
-) -> Option<T> {
-    world.init_resource::<Assets<T>>();
-    world.resource_scope(|world, mut assets: Mut<Assets<T>>| {
-        world.resource_scope(|world, mut states: Mut<AssetStates>| {
-            assets.commit_loaded_version(
-                handle,
-                value,
-                version,
-                &mut states,
-                &mut world.resource_mut::<AssetEvents>(),
-            )
-        })
-    })
+) -> Result<Option<T>, AssetStateError> {
+    let entities = [
+        world.resource_entity::<Assets<T>>().unwrap(),
+        world.resource_entity::<AssetStates>().unwrap(),
+        world.resource_entity::<AssetEvents>().unwrap(),
+    ];
+    let [assets, states, events] = world.get_entity_mut(entities).unwrap();
+    let mut assets = assets.into_mut::<Assets<T>>().unwrap();
+    let mut states = states.into_mut::<AssetStates>().unwrap();
+    let mut events = events.into_mut::<AssetEvents>().unwrap();
+    assets.commit_prepared(ticket, value, &mut states, &mut events)
 }
 
 #[cfg(test)]

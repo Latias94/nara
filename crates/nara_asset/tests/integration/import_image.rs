@@ -1,9 +1,8 @@
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use nara_asset::{
     AssetMeta,
     image::{
         ImageColorSpace, ImageImportError, ImageImportFilter, ImageImportSettings,
-        decode_png_source,
+        decode_png_source, encode_rgba8_png,
     },
 };
 
@@ -17,10 +16,7 @@ fn sidecar(importer: &str, settings: &str) -> AssetMeta {
 #[test]
 fn png_import_obeys_source_color_profile_in_development_and_cook() {
     let pixels = [51, 99, 131, 189];
-    let mut encoded = Vec::new();
-    PngEncoder::new(&mut encoded)
-        .write_image(&pixels, 1, 1, ExtendedColorType::Rgba8)
-        .unwrap();
+    let encoded = encode_rgba8_png(1, 1, &pixels).unwrap();
     let default = sidecar("nara.image", "()");
     let linear = sidecar("nara.image", "(srgb: false, filter: Linear)");
     assert_eq!(
@@ -59,10 +55,7 @@ fn png_import_accepts_mipmapped_assets_without_changing_base_pixels() {
     let pixels = [
         0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
     ];
-    let mut encoded = Vec::new();
-    PngEncoder::new(&mut encoded)
-        .write_image(&pixels, 2, 2, ExtendedColorType::Rgba8)
-        .unwrap();
+    let encoded = encode_rgba8_png(2, 2, &pixels).unwrap();
     let meta = sidecar("nara.image", "(mipmaps: true)");
     let image = decode_png_source(&encoded, &meta).unwrap();
     assert_eq!(image.pixels(), pixels);

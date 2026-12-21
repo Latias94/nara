@@ -5,36 +5,30 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Asset handles, streaming stores, cooked bundles, and hot-reload classification for Nara."
+description = "Runtime asset loading, streaming, publication and unified asset APIs for Nara."
 
 [dependencies]
-blake3.workspace = true
-block_compression = { version = "=0.11.0", default-features = false, features = ["bc15", "bc7"], optional = true }
-image = { workspace = true, optional = true }
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"], optional = true }
+nara_asset_core.workspace = true
+nara_asset_npak = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+nara_asset_formats.workspace = true
 nara_app = { workspace = true, optional = true }
 nara_core.workspace = true
-nara_ecs = { workspace = true, optional = true }
-nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, optional = true }
-ron = { workspace = true, optional = true }
-ruzstd = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
+blake3.workspace = true
 thiserror.workspace = true
-uuid = { workspace = true, features = ["v5"] }
+ron = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-zstd = { version = "0.14", default-features = false, optional = true }
+nara_asset_authoring = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 
-[target.'cfg(any(unix, windows))'.dependencies]
-notify = { workspace = true, optional = true }
-
 [dev-dependencies]
-postcard = { workspace = true, features = ["use-std"] }
-ron.workspace = true
+uuid.workspace = true
+serde.workspace = true
+
 serde_json.workspace = true
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
@@ -48,15 +42,15 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [features]
 default = []
-authoring = ["serde", "dep:ron", "nara_core/native-fs"]
-cook = ["cooked", "heightfield-import", "mip-bake"]
-cooked = ["cooked-portable", "dep:zstd"]
-cooked-portable = ["dep:js-sys", "dep:lz4_flex", "dep:ruzstd", "dep:wasm-bindgen"]
-heightfield-import = ["authoring", "dep:image"]
-hot-reload = ["image-import", "dep:notify"]
-image-import = ["runtime", "dep:image"]
-mip-bake = ["dep:block_compression"]
-runtime = ["dep:nara_app", "dep:nara_ecs", "nara_reflect?/runtime"]
-reflect = ["dep:nara_reflect"]
-serde = ["dep:serde", "nara_core/serde"]
+authoring = ["serde", "dep:ron", "nara_asset_authoring/authoring", "nara_asset_formats/authoring"]
+cook = ["cooked", "heightfield-import", "mip-bake", "nara_asset_authoring/cook"]
+cooked = ["cooked-portable", "nara_asset_npak/cooked", "nara_asset_formats/cooked"]
+cooked-portable = ["dep:js-sys", "dep:wasm-bindgen", "nara_asset_npak/write", "nara_asset_formats/cooked-portable", "nara_asset_authoring?/cooked-portable"]
+heightfield-import = ["authoring", "nara_asset_formats/heightfield-import", "nara_asset_authoring/heightfield-import"]
+hot-reload = ["image-import", "nara_asset_authoring/hot-reload", "nara_asset_core/hot-reload"]
+image-import = ["runtime", "nara_asset_formats/image-import", "nara_asset_authoring?/image-import"]
+mip-bake = ["nara_asset_formats/mip-bake", "nara_asset_authoring?/mip-bake"]
+runtime = ["dep:nara_app", "dep:nara_ecs", "nara_asset_core/runtime", "nara_asset_formats/runtime", "nara_asset_npak?/runtime", "nara_asset_authoring?/runtime"]
+reflect = ["nara_asset_core/reflect", "nara_asset_formats/reflect"]
+serde = ["nara_asset_core/serde", "nara_asset_formats/serde"]
 tasks = ["runtime", "nara_app/tasks"]

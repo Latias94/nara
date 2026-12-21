@@ -36,8 +36,10 @@ DEPENDENCY_BANS = re.compile(
 )
 FRET_SOURCE_BANS = r"^fret[-_](?:compiler|syntax)$"
 SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{FRET_SOURCE_BANS}")
+ASSET_CRATES = ("nara_asset", "nara_asset_core", "nara_asset_npak", "nara_asset_formats", "nara_asset_authoring")
+ASSET_CLASSIFICATION = Path("crates/nara_asset_core/src/classification.rs")
 SHIPPING_ASSET_BANS = re.compile(
-    rf"{SHIPPING_BANS.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$"
+    rf"{SHIPPING_BANS.pattern}|^(?:nara_asset_authoring|notify|png|ron|image|block_compression|serde_json|rerecast)$"
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
 STOCK_WASM_SHADER_COMPILERS = re.compile(rf"^(?:naga|nara_shader_build)$|{RUNTIME_WESL.pattern}")
@@ -95,8 +97,27 @@ def check_core_dependency_boundaries():
     )
     all_configurations = ("--all-features", "--target", "all")
     check_dependencies(
-        "nara_reflect", re.compile(r"^nara_asset$"), *all_configurations,
+        "nara_reflect", re.compile(r"^nara_asset(?:_|$)"), *all_configurations,
         edges="normal,build,dev",
+    )
+    for package in ASSET_CRATES:
+        check_dependencies(package, re.compile(r"^(?:wgpu|winit)$"), *all_configurations)
+    media = r"image|block_compression|notify"
+    check_dependencies(
+        "nara_asset_core", re.compile(rf"^(?:{media}|ron|lz4_flex|ruzstd|zstd|zstd-sys|nara_asset.*)$"),
+        *all_configurations,
+    )
+    check_dependencies(
+        "nara_asset_npak", re.compile(rf"^(?:{media}|ron|nara_asset(?:_formats|_authoring)?)$"),
+        *all_configurations,
+    )
+    check_dependencies(
+        "nara_asset_authoring", re.compile(rf"^(?:{media})$"),
+        "--no-default-features", "--features", "authoring", "--target", "all",
+    )
+    check_dependencies("nara_asset_formats", re.compile(rf"^(?:{media}|ron)$"), "--target", "all")
+    check_dependencies(
+        "nara_asset", re.compile(r"^nara_asset_authoring$"), "--all-features", "--target", "wasm32-unknown-unknown",
     )
     check_dependencies("nara_scene", re.compile(r"^nara_(?:content|save)$"), *all_configurations)
     check_dependencies(
@@ -108,7 +129,7 @@ def check_core_dependency_boundaries():
     for profile in SHIPPING_PROFILES:
         extra_opposite = "|nara_gpu_driven_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d" if profile in ("2d", "full-2d") else ""
         check_dependencies(
-            "nara", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|^(?:tempfile|nara_dev_protocol{extra_opposite})$"),
+            "nara", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|^(?:tempfile|nara_asset_authoring|nara_dev_protocol{extra_opposite})$"),
             "--no-default-features", "--features", profile, "--target", "all",
         )
 
@@ -519,13 +540,31 @@ def check_play_features(*arguments, development=False):
     check_play_graph(resolved_features(*arguments), arguments, development=development)
 
 
+def check_asset_watch_boundaries():
+    for package, feature in (("nara_asset", "hot-reload"), ("nara", "asset-watch")):
+        options = ("--no-default-features", "--features", feature)
+        graph = resolved_features("-p", package, *options, edges="normal")
+        check_dependency_bans(package, graph, re.compile(r"^ron$"), options)
+        for owner, forbidden in (
+            ("nara_asset_formats", {"authoring", "project-import"}),
+            ("nara_asset_authoring", {"authoring", "cook", "heightfield-import"}),
+        ):
+            leaked = graph.get(owner, set()) & forbidden
+            if leaked:
+                raise SystemExit(f"{package}/{feature} enables project authoring in {owner}: {sorted(leaked)}")
+        missing = sorted({"notify", "image"} - graph.keys())
+        if missing:
+            raise SystemExit(f"{package}/{feature} is missing required packages: {', '.join(missing)}")
+
+
 def check_reference_game_defaults(game, *target):
     package = f"nara-{game}"
     options = ("--manifest-path", f"{game}/Cargo.toml", *target)
     graph = resolved_features(*options)
     if "editor-play" in graph.get(package, set()):
         raise SystemExit(f"{game} enables editor-play by default")
-    check_dependency_bans(package, graph, SHIPPING_BANS, options)
+    forbidden = re.compile(rf"{SHIPPING_BANS.pattern}|^nara_asset_authoring$")
+    check_dependency_bans(package, graph, forbidden, options)
     check_play_graph(graph, options)
 
 
@@ -645,7 +684,8 @@ def check_workspace_manifests(root=Path(".")):
 
 
 DATA_CRATES = {
-    "nara_core", "nara_ecs", "nara_reflect", "nara_asset", "nara_scene_data", "nara_render_data",
+    *ASSET_CRATES,
+    "nara_core", "nara_ecs", "nara_reflect", "nara_scene_data", "nara_render_data",
     "nara_render_settings", "nara_manifest", "nara_dev_protocol", "nara_import_baozi", "nara_project",
 }
 HEAVY_DEPENDENCIES = {
@@ -1287,6 +1327,8 @@ def check_source_size(root=Path(".")):
                              f"above the {PROJECT_SOURCE_LIMIT:,}-line limit")
         if package.name in TOOLING_PACKAGES:
             print(f"{source.as_posix()}: {total:,} Rust lines")
+        if package.name in ASSET_CRATES:
+            print(f"{source.as_posix()}: {total - rust_test_lines(sources):,} production Rust lines")
         if total <= limit:
             continue
         unit_tests = rust_test_lines(sources)
@@ -1340,6 +1382,12 @@ def check_release_files():
             raise SystemExit(f"{starter} overrides the registry WGPU release")
 
 
+def check_asset_classification(root=Path(".")):
+    classifiers = set(root.glob("crates/nara_asset*/src/classification.rs"))
+    if classifiers != {root / ASSET_CLASSIFICATION}:
+        raise SystemExit(f"Asset suffix rules belong in {ASSET_CLASSIFICATION.as_posix()}")
+
+
 def check_linux_audio():
     target = ("--target", "x86_64-unknown-linux-gnu", "--no-default-features")
     for profile in ("audio-device", "full-2d", "full-3d"):
@@ -1358,11 +1406,13 @@ def main(argv=None):
     parser.add_argument("--skip-webgpu-tests", action="store_true",
                         help="Skip the WebGPU shader unit-test build and run")
     args = parser.parse_args(argv)
+    check_asset_classification()
     check_workspace_manifests()
     check_workspace_dag_health()
     check_packaging_escapes()
     check_nextest_gpu_coverage()
     check_core_dependency_boundaries()
+    check_asset_watch_boundaries()
     check_network_boundaries()
     check_tooling_boundaries()
     check_navigation_boundaries()

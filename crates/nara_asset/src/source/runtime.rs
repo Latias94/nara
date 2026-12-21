@@ -28,7 +28,7 @@ use project::ProjectBackend;
 ))]
 pub(crate) use project::ProjectCatalogueUpdate;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-pub(crate) use project::ProjectImport;
+pub(crate) use project::{ImportPayload, ProjectImport};
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use project::{ProjectImportInputs, ProjectInput};
 #[cfg(feature = "cooked-portable")]
@@ -278,7 +278,7 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         validate_product_kind(reference, expected, actual)
     }
 
-    #[cfg(feature = "authoring")]
+    #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
     fn meta(&self, _id: AssetId) -> Option<crate::AssetMeta> {
         None
     }

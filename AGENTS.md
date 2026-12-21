@@ -39,10 +39,15 @@ Check the active milestone's exit gates and record observed results and platform
   `nara_project/workflow` and `nara_asset/hot-reload` independent of the native `nara_editor`
   shell. Keep `nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and
   `winit`.
-- Route all authoring filename suffix rules through `crates/nara_asset/src/classification.rs`
+- Route all authoring filename suffix rules through `crates/nara_asset_core/src/classification.rs`
   (explicit `.2d`/`.3d`/`.post`/`.ui` shader roles, bare `.wesl`/`.wgsl` library modules via
   `nara.shader-lib`, `.flipbook.ron`, `.mat2d.ron`, and explicit `.meta` required for unclaimed
   `.po`/`.csv`).
+- Keep all five asset crates GPU- and window-free. Put identity and storage in `nara_asset_core`,
+  NPAK read/write in `nara_asset_npak`, and payload codecs and portable sidecar parsing in
+  `nara_asset_formats`. Keep native scans, watches, and caches in `nara_asset_authoring`, which
+  stays outside shipping and Wasm graphs. Standalone asset watching uses only image import and file
+  notifications.
 - Consult `repo-ref/` as read-only reference material and keep it out of commits. Retain `vendor/winit`
   until a compatible upstream release passes the native checks in ADR-007.
 
