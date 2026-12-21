@@ -131,10 +131,13 @@ fn diagonal_misses_leave_room_for_a_blocker_later_in_entity_order() {
     let snapshot = capture_lighting_2d(&world).unwrap();
     assert_eq!(
         snapshot.occluders(),
-        &[ExtractedLightOccluder2d::rect(
-            Vec2::new(1.5, -0.5),
-            Vec2::new(2.5, 0.5)
-        )]
+        &[
+            ExtractedLightOccluder2d::rect(Vec2::new(1.5, -0.5), Vec2::new(2.5, 0.5))
+                .with_metadata(CasterMetadata2d {
+                    owner: Some(last),
+                    ..Default::default()
+                })
+        ]
     );
 }
 
@@ -166,6 +169,33 @@ fn neutral_ambient_hidden_lights_and_invalid_inputs_skip_lighting() {
     assert_eq!(ambient_only.ambient(), Vec3::new(0.0, 0.25, 2.0));
     assert!(ambient_only.point_lights().is_empty());
     assert!(ambient_only.occluders().is_empty());
+}
+
+#[test]
+fn black_mix_remains_an_active_light_for_all_light_kinds() {
+    let mut world = World::new();
+    let mix = LightInfluence2d {
+        blend_mode: LightBlendMode2d::Mix,
+        ..Default::default()
+    };
+    world.spawn((PointLight2d::default().with_color(Color::BLACK), mix));
+    world.spawn((SpotLight2d::default().with_color(Color::BLACK), mix));
+    world.spawn((DirectionalLight2d::default().with_color(Color::BLACK), mix));
+    world.spawn((PointLight2d::default().with_intensity(0.0), mix));
+    world.spawn((SpotLight2d::default().with_intensity(0.0), mix));
+    world.spawn((DirectionalLight2d::default().with_intensity(0.0), mix));
+    spatial_schedule(&mut world).run(&mut world);
+
+    let snapshot = capture_lighting_2d(&world).unwrap();
+    let selected = snapshot.selected_lights(2, 1);
+    assert_eq!(selected.locals.len(), 2);
+    assert_eq!(selected.directionals.len(), 1);
+    assert_eq!(snapshot.point_lights()[0].radiance, Vec3::ZERO);
+    assert_eq!(snapshot.spot_lights()[0].light.radiance, Vec3::ZERO);
+    assert_eq!(snapshot.directional_lights()[0].radiance, Vec3::ZERO);
+    assert_eq!(snapshot.stats().point_lights.submitted, 1);
+    assert_eq!(snapshot.stats().spot_lights.submitted, 1);
+    assert_eq!(snapshot.stats().directional_lights.submitted, 1);
 }
 
 #[test]
@@ -783,9 +813,10 @@ fn directional_sweep_excludes_unrelated_overscan_before_local_blocker_budget() {
     let capture = |world: &World| {
         LightingSources::capture(world)
             .select(
-                Some(mapping),
+                Some((mapping, viewport.extent())),
                 RenderLayers::DEFAULT,
                 Vec3::ONE,
+                LightingRaster2d::default(),
                 |_, position| position,
             )
             .unwrap()
@@ -810,4 +841,360 @@ fn directional_sweep_excludes_unrelated_overscan_before_local_blocker_budget() {
     let soft = capture(&world);
     assert_eq!(soft.stats().occluders.submitted, 3);
     assert!(soft.occluders().iter().any(|blocker| blocker.min.y > 2.0));
+}
+
+#[test]
+fn snapshots_freeze_cookie_images_and_oriented_light_metadata() {
+    use nara_asset::AssetSlot;
+    use nara_render_core::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+
+    let image = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![91, 72, 51, 128],
+    )
+    .unwrap();
+    let mut world = World::new();
+    let high = world
+        .spawn((
+            PointLight2d::default(),
+            SpotLight2d::default().with_direction(Vec2::Y),
+            Transform2d::from_rotation(std::f32::consts::FRAC_PI_2).with_scale(Vec2::new(2.0, 3.0)),
+            LightInfluence2d {
+                order: 8,
+                light_mask: 2,
+                z_range: Some(LightZRange2d {
+                    min: -2.0,
+                    max: 3.0,
+                }),
+                ..Default::default()
+            },
+            LocalLightOptics2d {
+                cookie: Some(AssetSlot::inline(image.clone())),
+                height: Some(3.0),
+                ..Default::default()
+            },
+        ))
+        .id();
+    spatial_schedule(&mut world).run(&mut world);
+    let snapshot = capture_lighting_2d(&world).unwrap();
+    world.entity_mut(high).remove::<LocalLightOptics2d>();
+    let selected = snapshot.selected_lights(1, 0);
+    assert!(selected.directionals.is_empty());
+    assert_eq!(selected.locals.len(), 1);
+    assert!(matches!(selected.locals[0].light, LocalLight::Point(_)));
+    let [point, spot] = snapshot.selected_lights(2, 0).locals else {
+        panic!("point and spot")
+    };
+    assert_eq!(point.metadata.entity, high);
+    assert_eq!(point.metadata.influence.order, 8);
+    assert_eq!(point.metadata.influence.light_mask, 2);
+    assert_eq!(
+        point.metadata.influence.z_range,
+        Some(LightZRange2d {
+            min: -2.0,
+            max: 3.0
+        })
+    );
+    assert_eq!(point.optics.height, Some(3.0));
+    assert_eq!(point.cookie.as_ref(), Some(&image));
+    assert!(point.cookie_basis.abs_diff_eq(Vec2::Y, 1e-5));
+    assert!(spot.cookie_basis.abs_diff_eq(Vec2::NEG_X, 1e-5));
+    assert!(snapshot.requires_forward());
+}
+
+#[test]
+fn fallback_casters_follow_the_ranked_light_prefix() {
+    use nara_render_core::ViewportRect;
+
+    let mut world = World::new();
+    for _ in 0..MAX_RASTER_LIGHTS_2D {
+        world.spawn((
+            PointLight2d::default().with_radius(8.0),
+            LightShadow2d {
+                casts_shadows: false,
+                ..Default::default()
+            },
+        ));
+    }
+    world.spawn(PointLight2d::default().with_radius(2.0));
+    world.spawn(LightOccluder2d::rect(Vec2::splat(0.25)));
+    spatial_schedule(&mut world).run(&mut world);
+    let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
+    let mapping = ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap();
+    let snapshot = LightingSources::capture(&world)
+        .select(
+            Some((mapping, viewport.extent())),
+            RenderLayers::DEFAULT,
+            Vec3::ONE,
+            LightingRaster2d::default(),
+            |_, p| p,
+        )
+        .unwrap();
+    assert_eq!(snapshot.selected_occluders(false).len(), 1);
+    assert!(snapshot.selected_occluders(true).is_empty());
+    assert_eq!(
+        snapshot.selected_stats(true).point_lights.applied,
+        MAX_RASTER_LIGHTS_2D
+    );
+}
+
+#[test]
+fn exact_shadows_keep_casters_outside_the_distance_field_and_into_snapped_cells() {
+    use nara_render_core::ViewportRect;
+
+    let mut world = World::new();
+    world.spawn(
+        DirectionalLight2d::default()
+            .with_direction(Vec2::X)
+            .with_shadow_distance(6.0),
+    );
+    let distant = world
+        .spawn((
+            LightOccluder2d::rect(Vec2::splat(0.1)),
+            Transform2d::from_xy(-5.0, 0.0),
+        ))
+        .id();
+    let snapped = world
+        .spawn((
+            LightOccluder2d::rect(Vec2::splat(0.1)),
+            Transform2d::from_xy(-3.0, 3.0),
+        ))
+        .id();
+    spatial_schedule(&mut world).run(&mut world);
+    let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
+    let mapping = ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap();
+    let sources = LightingSources::capture(&world);
+    let capture = |snap| {
+        sources
+            .select(
+                Some((mapping, viewport.extent())),
+                RenderLayers::DEFAULT,
+                Vec3::ONE,
+                LightingRaster2d {
+                    snap,
+                    msaa: Msaa2d::Off,
+                },
+                |_, p| p,
+            )
+            .unwrap()
+    };
+    let continuous = capture(LightingSnap2d::Continuous);
+    assert!(continuous.occluders().is_empty());
+    assert_eq!(continuous.selected_occluders(false).len(), 1);
+    assert_eq!(
+        continuous.selected_occluders(false)[0].metadata.owner,
+        Some(distant)
+    );
+    let raster = LightingSnap2d::WorldTexel {
+        size: 2.0,
+        origin: Vec2::new(0.0, 0.1),
+    };
+    let snapped_view = capture(raster);
+    assert_eq!(snapped_view.raster().snap, raster);
+    for downlevel in [false, true] {
+        assert!(
+            snapped_view
+                .selected_occluders(downlevel)
+                .iter()
+                .any(|caster| caster.metadata.owner == Some(snapped))
+        );
+    }
+}
+
+#[test]
+fn trimmed_caster_preserves_owner_options_and_optical_properties() {
+    let mut world = World::new();
+    world.spawn((
+        PointLight2d::default(),
+        LightInfluence2d {
+            shadow_cull_mask: 4,
+            ..Default::default()
+        },
+    ));
+    let options = LightOccluderOptions2d {
+        trim_scale: 0.5,
+        occluder_mask: 4,
+        top: Some(2.0),
+        self_shadow: SelfShadow2d::ExcludeOwner,
+    };
+    let wall = world
+        .spawn((
+            LightOccluder2d::default(),
+            LightOccluderShape2d::polygon(vec![
+                Vec2::ZERO,
+                Vec2::new(4.0, 0.0),
+                Vec2::new(4.0, 2.0),
+                Vec2::new(0.0, 2.0),
+            ])
+            .unwrap(),
+            Transform2d::from_xy(1.0, 2.0),
+            options,
+            LightTransmittance2d {
+                opacity: 0.5,
+                tint: Color::rgb(0.8, 0.1, 0.0),
+                reference_thickness: 2.0,
+            },
+        ))
+        .id();
+    world.spawn(LightOccluder2d::default());
+    spatial_schedule(&mut world).run(&mut world);
+    let snapshot = capture_lighting_2d(&world).unwrap();
+    let [caster] = snapshot.selected_occluders(false) else {
+        panic!("only the matching caster")
+    };
+    assert_eq!(caster.min, Vec2::new(2.0, 2.5));
+    assert_eq!(caster.max, Vec2::new(4.0, 3.5));
+    assert_eq!(caster.metadata.options, options);
+    assert_eq!(caster.metadata.owner, Some(wall));
+    assert!(
+        caster
+            .metadata
+            .transmission()
+            .abs_diff_eq(Vec3::new(0.9, 0.55, 0.5), 1e-6)
+    );
+    assert!(!snapshot.uses_shadow_field());
+
+    let mut changed = caster.clone();
+    changed.metadata.owner = None;
+    assert_ne!(caster, &changed);
+    let mut changed = caster.clone();
+    changed.metadata.options.top = None;
+    assert_ne!(caster, &changed);
+    let mut changed = caster.clone();
+    changed.metadata.transmittance.reference_thickness = 1.0;
+    assert_ne!(caster, &changed);
+}
+
+#[test]
+fn unrelated_advanced_caster_only_routes_its_own_light_to_the_bvh() {
+    let mut world = World::new();
+    for x in [-2.0, 2.0] {
+        world.spawn((
+            PointLight2d::default().with_radius(1.0),
+            Transform2d::from_xy(x, 0.0),
+        ));
+    }
+    let ordinary = world
+        .spawn((
+            LightOccluder2d::rect(Vec2::splat(0.3)),
+            Transform2d::from_xy(-2.0, 0.0),
+        ))
+        .id();
+    world.spawn((
+        LightOccluder2d::rect(Vec2::splat(0.3)),
+        Transform2d::from_xy(2.0, 0.0),
+        LightOccluderOptions2d {
+            top: Some(1.0),
+            ..Default::default()
+        },
+    ));
+    spatial_schedule(&mut world).run(&mut world);
+    let viewport = nara_render_core::ViewportRect::new(0, 0, 160, 160).unwrap();
+    let mapping = ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 8.0, viewport).unwrap();
+    let capture = |world: &World| {
+        LightingSources::capture(world)
+            .select(
+                Some((mapping, viewport.extent())),
+                RenderLayers::DEFAULT,
+                Vec3::ONE,
+                LightingRaster2d::default(),
+                |_, p| p,
+            )
+            .unwrap()
+    };
+    let mixed = capture(&world);
+    assert!(mixed.uses_shadow_field());
+    for light in mixed.selected_lights(2, 0).locals {
+        assert_eq!(
+            light.uses_shadow_field,
+            light.light.influence().position.x < 0.0
+        );
+    }
+    assert!(world.despawn(ordinary));
+    let only_geometry = capture(&world);
+    assert!(!only_geometry.uses_shadow_field());
+    assert_eq!(only_geometry.selected_occluders(false).len(), 1);
+}
+
+#[test]
+fn trimmed_rect_and_polygon_collapse_before_occupying_caster_slots() {
+    let mut world = World::new();
+    world.spawn(PointLight2d::default().with_radius(24.0));
+    let polygon =
+        LightOccluderShape2d::polygon(vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]).unwrap();
+    for shape in [LightOccluderShape2d::Rect, polygon] {
+        world.spawn((
+            LightOccluder2d::default(),
+            shape,
+            Transform2d::from_xy(8.0, 8.0).with_rotation(std::f32::consts::FRAC_PI_4),
+            LightOccluderOptions2d {
+                trim_scale: f32::EPSILON * 0.001,
+                ..Default::default()
+            },
+        ));
+    }
+    spatial_schedule(&mut world).run(&mut world);
+    let capture = capture_lighting_2d(&world).unwrap();
+    assert!(capture.occluders().is_empty());
+    assert!(capture.selected_occluders(false).is_empty());
+    assert!(capture.selected_occluders(true).is_empty());
+}
+
+#[cfg(feature = "tilemap-source-hydration")]
+#[test]
+fn tilemap_source_hydrates_and_retires_only_generated_caches() {
+    use crate::tilemap::{TileCell, TileCoord, TileDefinition, TileIndex, Tilemap};
+
+    let mut world = World::new();
+    let authored = world.spawn(TilemapOccluderSource2d).id();
+    let code_owned = world
+        .spawn((
+            Tilemap::new(Vec2::ONE),
+            TilemapOccluder2d::default(),
+            TilemapOccluderSource2d,
+        ))
+        .id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(hydrate_tilemap_occluders);
+    schedule.run(&mut world);
+    assert!(world.get::<TilemapOccluder2d>(authored).is_none());
+    let mut map = Tilemap::new(Vec2::ONE);
+    map.set_tile_definitions(&[TileDefinition {
+        solid: true,
+        ..Default::default()
+    }]);
+    for x in 0..2 {
+        map.set_cell(TileCoord::new(x, 0), TileCell::new(TileIndex::new(0)));
+    }
+    world.entity_mut(authored).insert((
+        map,
+        LightOccluderOptions2d {
+            self_shadow: SelfShadow2d::ExcludeOwner,
+            trim_scale: 0.5,
+            ..Default::default()
+        },
+    ));
+    world.spawn(PointLight2d::default());
+    schedule.run(&mut world);
+    assert!(world.get::<TilemapOccluder2d>(authored).is_some());
+    spatial_schedule(&mut world).run(&mut world);
+    let snapshot = capture_lighting_2d(&world).unwrap();
+    let [first, second] = snapshot.selected_occluders(false) else {
+        panic!("two collision runs")
+    };
+    assert_eq!(first.metadata.owner, Some(authored));
+    assert_eq!(second.metadata.owner, Some(authored));
+    assert_eq!(first.metadata.options.trim_scale, 1.0);
+    assert_eq!(first.max.x, second.min.x);
+    world
+        .entity_mut(authored)
+        .remove::<TilemapOccluderSource2d>();
+    world
+        .entity_mut(code_owned)
+        .remove::<TilemapOccluderSource2d>();
+    schedule.run(&mut world);
+    assert!(world.get::<TilemapOccluder2d>(authored).is_none());
+    assert!(world.get::<TilemapOccluder2d>(code_owned).is_some());
 }

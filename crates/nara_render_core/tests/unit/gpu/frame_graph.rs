@@ -134,6 +134,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
     let mut chain = PostChain {
         graph: &mut graph,
         extent,
+        format: color.format,
         view: None,
         color: scene,
         last: Some(last),

@@ -1,10 +1,10 @@
 import package::core::global_shader_params::GlobalShaderParams;
 import package::render2d::vertex_output::VertexOutput;
 @if(DISPLACED) import package::render2d::mesh_vertex::{MeshInput, project_mesh};
-@if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::illumination::nara_2d_illumination;
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::illumination::{lighting_draw, nara_2d_surface_illumination, nara_mask_channel};
 @if(NORMAL_LIGHTING) import package::core::color::linear_to_srgb;
-@if(NORMAL_LIGHTING) import package::render2d::atlas::atlas_texel_centers;
-@if(NORMAL_LIGHTING && SKINNED) import package::render2d::normal_basis::{axis_scale, tangent_frame};
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::atlas::atlas_texel_centers;
+@if(NORMAL_LIGHTING && (SKINNED || DISPLACED)) import package::render2d::normal_basis::{axis_scale, tangent_frame};
 
 @group(0) @binding(0)
 var sprite_texture: texture_2d<f32>;
@@ -13,9 +13,12 @@ var sprite_texture: texture_2d<f32>;
 var sprite_sampler: sampler;
 
 @if(NORMAL_LIGHTING) @group(3) @binding(6) var nara_normal_map: texture_2d<f32>;
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(9) var nara_specular_roughness_map: texture_2d<f32>;
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(12) var nara_light_mask_map: texture_2d<f32>;
 
 override nara_alpha_cutoff: f32 = -1.0;
 @if(STOCK_TEXTURE_ALPHA) override nara_premultiplied_texture: bool = false;
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) override nara_surface_premultiplied: bool = false;
 
 const NARA_TIME_PERIOD_SECONDS: f32 = 3600.0;
 
@@ -140,7 +143,7 @@ fn nara_sample_normal(input: VertexOutput) -> vec3<f32> {
     return encoded * 2.0 - 1.0;
 }
 
-@if(NORMAL_LIGHTING && SKINNED)
+@if(NORMAL_LIGHTING && (SKINNED || DISPLACED))
 fn nara_deformed_normal_basis(input: VertexOutput) -> vec3f {
     let dp_x = dpdx(input.tangent_position);
     let dp_y = dpdy(input.tangent_position);
@@ -170,7 +173,7 @@ fn nara_deformed_normal_basis(input: VertexOutput) -> vec3f {
 }
 
 @if(NORMAL_LIGHTING)
-fn nara_normal_lit_color(input: VertexOutput, opaque: bool) -> vec4<f32> {
+fn nara_surface_normal(input: VertexOutput) -> vec3f {
     var mapped = nara_sample_normal(input);
     // Treat the neutral texel's quantized tangent components as exactly zero.
     mapped = vec3(select(mapped.xy, vec2(0.0), abs(mapped.xy) <= vec2(0.00393)), mapped.z);
@@ -178,39 +181,62 @@ fn nara_normal_lit_color(input: VertexOutput, opaque: bool) -> vec4<f32> {
         // BC5 stores only the two tangent components of an upper-hemisphere normal.
         mapped.z = sqrt(max(0.0, 1.0 - dot(mapped.xy, mapped.xy)));
     }
-    let scaled = vec3(mapped.xy * input.normal_basis.w, mapped.z);
+    let scale = min(input.normal_basis.w * lighting_draw.surface.z, 3.402823466e38);
+    let scaled = vec3(mapped.xy * scale, mapped.z);
     let magnitude = max(max(abs(scaled.x), abs(scaled.y)), abs(scaled.z));
     var tangent_normal = vec3(0.0, 0.0, 1.0);
     if magnitude > 0.0 {
         tangent_normal = normalize(scaled / magnitude);
     }
     var basis = input.normal_basis.xyz;
-    @if(SKINNED) { basis = nara_deformed_normal_basis(input); }
+    @if(SKINNED || DISPLACED) { basis = nara_deformed_normal_basis(input); }
     let bitangent = vec2(-basis.y, basis.x) * basis.z;
-    let world_normal = vec3(basis.xy * tangent_normal.x + bitangent * tangent_normal.y, tangent_normal.z);
-    let color = nara_material_color(input, opaque || nara_alpha_cutoff >= 0.0);
-    let lit = color.rgb * nara_2d_illumination(input.position.xy, world_normal);
-    return vec4(clamp(lit, vec3(-65504.0), vec3(65504.0)), select(color.a, 1.0, opaque));
+    return vec3(basis.xy * tangent_normal.x + bitangent * tangent_normal.y, tangent_normal.z);
+}
+
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING)
+fn nara_sample_surface_map(map: texture_2d<f32>, input: VertexOutput) -> vec4f {
+    let dx = dpdx(input.uv);
+    let dy = dpdy(input.uv);
+    let bounds = input.surface_atlas_bounds;
+    if all(bounds.zw > bounds.xy) {
+        let extent = vec2f(textureDimensions(map));
+        let centers = atlas_texel_centers(bounds, extent);
+        let position = clamp(input.uv * extent - 0.5, centers.xy, centers.zw);
+        return textureSampleLevel(map, sprite_sampler, (position + 0.5) / extent, 0.0);
+    }
+    return textureSampleGrad(map, sprite_sampler, input.uv, dx, dy);
+}
+
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING)
+fn nara_surface_lit_color(input: VertexOutput, replace_coverage: bool) -> vec4f {
+    let color = nara_material_color(input, replace_coverage);
+    let specular_map = nara_sample_surface_map(nara_specular_roughness_map, input);
+    let mask = nara_sample_surface_map(nara_light_mask_map, input);
+    // Straight and additive blend states apply source alpha. Premultiplied blending
+    // expects the shader to include that coverage on newly added radiance.
+    let coverage = select(1.0, color.a, nara_surface_premultiplied && !replace_coverage);
+    let specular = lighting_draw.specular.rgb * specular_map.rgb * coverage;
+    let roughness = clamp(lighting_draw.surface.w * specular_map.a, 0.05, 1.0);
+    let emission = lighting_draw.emission.rgb * nara_mask_channel(mask, u32(lighting_draw.emission.w)) * coverage;
+    @if(NORMAL_LIGHTING) let normal = nara_surface_normal(input);
+    @else let normal = vec3f(0.0, 0.0, 1.0);
+    @if(NORMAL_LIGHTING) let has_normal = true;
+    @else let has_normal = false;
+    let lit = nara_2d_surface_illumination(input.position.xy, color.rgb, normal, has_normal, specular, roughness, mask);
+    return vec4(clamp(lit + emission, vec3f(-65504.0), vec3f(65504.0)), color.a);
 }
 
 @fragment
 fn fs_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
-    @if(NORMAL_LIGHTING) return nara_normal_lit_color(input, true);
-    @if(!NORMAL_LIGHTING) {
-        let color = nara_material_color(input, true);
-        @if(FORWARD_LIGHTING) return vec4(clamp(color.rgb * nara_2d_illumination(input.position.xy), vec3(-65504.0), vec3(65504.0)), 1.0);
-        @else return vec4(color.rgb, 1.0);
-    }
+    @if(NORMAL_LIGHTING || FORWARD_LIGHTING) return vec4(nara_surface_lit_color(input, true).rgb, 1.0);
+    @else return vec4(nara_material_color(input, true).rgb, 1.0);
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    @if(NORMAL_LIGHTING) return nara_apply_coverage(nara_normal_lit_color(input, false));
-    @if(!NORMAL_LIGHTING) {
-        let color = nara_material_color(input, nara_alpha_cutoff >= 0.0);
-        @if(FORWARD_LIGHTING) return nara_apply_coverage(vec4(clamp(color.rgb * nara_2d_illumination(input.position.xy), vec3(-65504.0), vec3(65504.0)), color.a));
-        @else return nara_apply_coverage(color);
-    }
+    @if(NORMAL_LIGHTING || FORWARD_LIGHTING) return nara_apply_coverage(nara_surface_lit_color(input, nara_alpha_cutoff >= 0.0));
+    @else return nara_apply_coverage(nara_material_color(input, nara_alpha_cutoff >= 0.0));
 }
 
 fn nara_apply_coverage(color: vec4<f32>) -> vec4<f32> {

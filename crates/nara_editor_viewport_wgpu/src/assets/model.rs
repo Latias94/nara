@@ -579,6 +579,7 @@ pub(crate) struct Surfaces {
     pub materials: HashMap<AssetProductRef, Material3dAsset>,
     pub images: HashMap<AssetProductRef, ImageAsset>,
     hashes: HashMap<AssetProductRef, [u8; 32]>,
+    image_sources: HashMap<AssetId, AssetSourcePath>,
 }
 
 impl Surfaces {
@@ -600,6 +601,10 @@ struct SurfaceSources<'a> {
     models: &'a HashMap<AssetProductRef, Arc<PreparedModel>>,
     bundles: HashMap<AssetId, nara_asset::ImportedBundle>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("the source no longer produces this image")]
+struct RemovedImageProduct;
 
 impl SurfaceSources<'_> {
     fn read(&self, id: AssetId, limit: usize) -> Result<Vec<u8>> {
@@ -636,9 +641,11 @@ impl SurfaceSources<'_> {
             let bundle = registry.import(&data, &context)?;
             self.bundles.insert(id, bundle);
         }
-        let product = self.bundles[&id]
-            .get(key)
-            .context("missing override subproduct")?;
+        let product = self.bundles[&id].get(key);
+        if expected == NpakEntryKind::Image && product.is_none_or(|p| p.kind != expected) {
+            return Err(RemovedImageProduct.into());
+        }
+        let product = product.context("missing override subproduct")?;
         ensure!(product.kind == expected, "wrong override product type");
         Ok(&product.bytes)
     }
@@ -663,12 +670,19 @@ impl SurfaceSources<'_> {
     }
 
     fn image(&mut self, key: AssetProductRef) -> Result<ImageAsset> {
+        if self
+            .database
+            .record_for_stable_id(key.source_id())
+            .is_none()
+        {
+            anyhow::bail!("image source is missing from the index");
+        }
         if let Some(model) = self.models.get(&AssetProductRef::primary(key.source_id())) {
             return model
                 .images
                 .get(&key)
                 .cloned()
-                .context("missing image product");
+                .ok_or_else(|| RemovedImageProduct.into());
         }
         if key.is_primary() {
             let meta = self.meta(key, nara_asset::IMAGE_IMPORTER)?;
@@ -697,7 +711,7 @@ impl PreviewAssets {
         scope: &AssetPathScope,
         previous: Option<&Self>,
         overrides: Vec<AssetProductRef>,
-        sky_products: Vec<AssetProductRef>,
+        image_products: Vec<AssetProductRef>,
     ) {
         let mut sources = SurfaceSources {
             project: ProjectAssetSource::new(directory, database),
@@ -713,7 +727,7 @@ impl PreviewAssets {
             .filter_map(|(key, kind)| (kind == NpakEntryKind::Material3d).then_some(key))
             .chain(overrides)
             .collect::<std::collections::BTreeSet<_>>();
-        let mut images = sky_products
+        let mut images = image_products
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
         for key in materials {
@@ -745,13 +759,32 @@ impl PreviewAssets {
             self.surfaces.materials.insert(key, value);
         }
         for key in images {
+            let id = key.source_id();
+            let path = database
+                .record_for_stable_id(id)
+                .map(AssetRecord::path)
+                .or_else(|| previous.and_then(|old| old.surfaces.image_sources.get(&id)));
             let existing = self
                 .images
-                .get(&key.source_id())
-                .filter(|_| key.is_primary());
+                .get(&id)
+                .filter(|_| key.is_primary() && !self.errors.contains_key(&key));
             let image = match existing.cloned().map_or_else(|| sources.image(key), Ok) {
                 Ok(image) => image,
                 Err(source) => {
+                    // A partial sidecar or import can temporarily lose its index entry. Check
+                    // the last known source path before withdrawing the published image.
+                    let removed = source.is::<RemovedImageProduct>()
+                        || path.is_some_and(|path| {
+                            let replaced = database.record_for_path(path).is_some_and(|record| {
+                                record.meta().is_some() && record.stable_id() != id
+                            });
+                            replaced
+                                || VfsPath::new(path.as_str()).is_ok_and(|path| {
+                                    directory
+                                        .open(&path)
+                                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                                })
+                        });
                     self.errors.insert(
                         key,
                         Arc::new(PreviewError::Model {
@@ -759,12 +792,18 @@ impl PreviewAssets {
                             source: source.context("texture override"),
                         }),
                     );
+                    if removed {
+                        continue;
+                    }
                     let Some(old) = previous.and_then(|old| old.surfaces.images.get(&key)) else {
                         continue;
                     };
                     old.clone()
                 }
             };
+            if let Some(path) = path {
+                self.surfaces.image_sources.insert(id, path.clone());
+            }
             self.surfaces
                 .hashes
                 .insert(key, image.content_hash().as_bytes());

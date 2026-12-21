@@ -8,10 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use nara_core::EntityUuid;
 use nara_reflect::Schema as _;
 use nara_render_data::{
-    BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
-    LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, Mesh2dSource, MeshSkin2d,
-    MultiMesh2d, ParallaxLayer2d, ParticleEmitter2d, Pickable2d, PointLight2d, RenderLayers,
-    Skeleton2d, SpotLight2d, SpriteMask2d, SpriteMaskReceiver2d, Trail2d, Unlit2d,
+    BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasGroup2d, ClipMask2d, DirectionalLight2d,
+    Emissive2d, GpuParticleEmitter2d, LightInfluence2d, LightOccluder2d, LightOccluderOptions2d,
+    LightOccluderShape2d, LightReceiver2d, LightShadow2d, LightSurface2d, LightTransmittance2d,
+    Lighting2d, LightingRaster2d, LocalLightOptics2d, Mesh2dSource, MeshSkin2d, MultiMesh2d,
+    ParallaxLayer2d, ParticleEmitter2d, Pickable2d, PointLight2d, RenderLayers, Skeleton2d,
+    SpotLight2d, SpriteMask2d, SpriteMaskReceiver2d, TilemapOccluderSource2d, Trail2d, Unlit2d,
 };
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SpriteSource},
@@ -76,9 +78,19 @@ const PREVIEW_2D_CAPABILITIES: &[Preview2dCapability] = preview_2d_table! {
         TilemapSource::COMPONENT_ID => "Hydrated to preview Tilemap across native .tileset.ron, Tiled, and LDtk tileset products",
         PointLight2d::COMPONENT_ID => "Installed as a live 2D point light in the preview lighting pass",
         SpotLight2d::COMPONENT_ID => "Installed as a live 2D spot light in the preview lighting pass",
+        DirectionalLight2d::COMPONENT_ID => "Installed as a live 2D directional light in the preview lighting pass",
         LightOccluder2d::COMPONENT_ID => "Installed as a live 2D shadow occluder in the preview lighting pass",
         LightOccluderShape2d::COMPONENT_ID => "Installed as a live 2D rectangle or polygon shadow occluder shape",
         LightShadow2d::COMPONENT_ID => "Installed as live 2D light shadow settings",
+        LightInfluence2d::COMPONENT_ID => "Synced as live 2D light masks, Z range, blend mode, and order",
+        LightReceiver2d::COMPONENT_ID => "Synced as live 2D receiver masks, shadow reception, and height",
+        LightOccluderOptions2d::COMPONENT_ID => "Synced as live 2D caster masks, owner exclusion, contour trim, and height",
+        LocalLightOptics2d::COMPONENT_ID => "Synced as live 2D light height, falloff, and product-backed cookie texture",
+        LightSurface2d::COMPONENT_ID => "Synced as live 2D normal, specular/roughness, and mask surface inputs",
+        Emissive2d::COMPONENT_ID => "Synced as live HDR 2D emission independently of unlit base color",
+        LightTransmittance2d::COMPONENT_ID => "Synced as live 2D caster opacity and colored light transmission",
+        LightingRaster2d::COMPONENT_ID => "Applies snap and MSAA from the first visible active scene camera, ordered by camera order and UUID",
+        TilemapOccluderSource2d::COMPONENT_ID => "Hydrated to cached runtime TilemapOccluder2d contours from solid tileset collision definitions",
         Unlit2d::COMPONENT_ID => "Installed as a live unlit marker exempting the entity from 2D illumination",
         Lighting2d::COMPONENT_ID => "Synced as ambient 2D illumination onto the 2D preview camera",
     ],
@@ -241,8 +253,10 @@ mod tests {
     use nara_core::EntityUuid;
     use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, ComponentValue, Schema as _};
     use nara_render_data::{
-        LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, ParticleEmitter2d,
-        PointLight2d, SpotLight2d, Unlit2d,
+        DirectionalLight2d, Emissive2d, LightInfluence2d, LightOccluder2d, LightOccluderOptions2d,
+        LightOccluderShape2d, LightReceiver2d, LightShadow2d, LightSurface2d, LightTransmittance2d,
+        Lighting2d, LightingRaster2d, LocalLightOptics2d, ParticleEmitter2d, PointLight2d,
+        SpotLight2d, TilemapOccluderSource2d, Unlit2d,
     };
     use nara_scene::{
         authoring::{ColliderSource, SceneComponent, SceneDocument, SceneEntity, SpriteSource},
@@ -282,9 +296,19 @@ mod tests {
             TilemapSource::COMPONENT_ID,
             PointLight2d::COMPONENT_ID,
             SpotLight2d::COMPONENT_ID,
+            DirectionalLight2d::COMPONENT_ID,
             LightOccluder2d::COMPONENT_ID,
             LightOccluderShape2d::COMPONENT_ID,
             LightShadow2d::COMPONENT_ID,
+            LightInfluence2d::COMPONENT_ID,
+            LightReceiver2d::COMPONENT_ID,
+            LightOccluderOptions2d::COMPONENT_ID,
+            LocalLightOptics2d::COMPONENT_ID,
+            LightSurface2d::COMPONENT_ID,
+            Emissive2d::COMPONENT_ID,
+            LightTransmittance2d::COMPONENT_ID,
+            LightingRaster2d::COMPONENT_ID,
+            TilemapOccluderSource2d::COMPONENT_ID,
             Unlit2d::COMPONENT_ID,
             Lighting2d::COMPONENT_ID,
         ] {
@@ -304,9 +328,19 @@ mod tests {
         lamp.set(&SpriteSource::default()).unwrap();
         lamp.set(&PointLight2d::default()).unwrap();
         lamp.set(&SpotLight2d::default()).unwrap();
+        lamp.set(&DirectionalLight2d::default()).unwrap();
         lamp.set(&LightOccluder2d::default()).unwrap();
         lamp.set(&LightOccluderShape2d::Rect).unwrap();
         lamp.set(&LightShadow2d::default()).unwrap();
+        lamp.set(&LightInfluence2d::default()).unwrap();
+        lamp.set(&LightReceiver2d::default()).unwrap();
+        lamp.set(&LightOccluderOptions2d::default()).unwrap();
+        lamp.set(&LocalLightOptics2d::default()).unwrap();
+        lamp.set(&LightSurface2d::default()).unwrap();
+        lamp.set(&Emissive2d::default()).unwrap();
+        lamp.set(&LightTransmittance2d::default()).unwrap();
+        lamp.set(&LightingRaster2d::default()).unwrap();
+        lamp.set(&TilemapOccluderSource2d).unwrap();
         lamp.set(&Unlit2d).unwrap();
         lamp.set(&Lighting2d::default()).unwrap();
         lamp.set(&ColliderSource::default()).unwrap();

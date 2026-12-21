@@ -3,12 +3,14 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use nara_app::VirtualTime;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget,
+    RenderViewId,
     gpu::{GpuEpoch, RenderPassRegistry, WgpuRenderError},
 };
+use nara_render_data::{LightInfluence2d, LightingSnap2d, LocalLightOptics2d};
 
 use crate::{
     gpu::LightPass2d,
-    lighting::LightingSnapshot2d,
+    lighting::{LightingSnapshot2d, MAX_DIRECTIONAL_LIGHTS_2D, MAX_LIGHTS_2D},
     sprite_render::{
         batching::{NormalMapState, SpriteBatch, SpriteBatchKind, SpriteBatches},
         presentation::{DrawPosition, PickLiveness, PresentedTarget2d},
@@ -16,7 +18,7 @@ use crate::{
     },
 };
 
-use super::lighting::{SOURCE_FORMAT, ShadowGrid};
+use super::lighting::{LightingTier, SOURCE_FORMAT, ShadowGrid};
 use canvas::CanvasViews;
 pub use canvas::MAX_CANVAS_GROUP_DEPTH;
 use draw::{Draw, DrawGeometry, DrawSource};
@@ -30,6 +32,8 @@ use promotion::DrawOwners;
 pub use promotion::{
     MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d, MeshMaterialFailure2d,
 };
+pub use view_msaa::{MsaaDowngrade2d, ViewRasterDiagnostics2d};
+use view_msaa::{ViewMsaa, ViewMsaaPipelines};
 use view_uniform::WgpuTileView;
 
 #[cfg(test)]
@@ -52,6 +56,7 @@ mod prepare;
 mod promotion;
 mod skin;
 mod textures;
+mod view_msaa;
 mod view_pass;
 mod view_uniform;
 
@@ -62,6 +67,8 @@ pub(crate) const TILE_VIEW_BYTES: u32 = std::mem::size_of::<WgpuTileView>() as u
 pub struct SpriteTilePass {
     native: RefCell<Option<NativeScene>>,
     lighting: LightPass2d,
+    msaa_pipelines: ViewMsaaPipelines,
+    view_diagnostics: HashMap<(RenderTarget, RenderViewId), ViewRasterDiagnostics2d>,
     frame: u64,
     capture_target: Option<RenderTarget>,
     image_producers: std::collections::HashSet<RenderTarget>,
@@ -126,6 +133,15 @@ impl SpriteTilePass {
         registry.register_view_pass(nara_render_core::ViewPipelineId::RENDER_2D, Self::default())
     }
 
+    /// Effective settings for a view recorded in the latest submission.
+    pub fn view_raster_diagnostics(
+        &self,
+        target: RenderTarget,
+        view: RenderViewId,
+    ) -> Option<ViewRasterDiagnostics2d> {
+        self.view_diagnostics.get(&(target, view)).copied()
+    }
+
     fn clear_capture(&mut self) {
         self.clear_prepared();
         self.capture_target = None;
@@ -136,6 +152,7 @@ impl SpriteTilePass {
         self.custom_batches.clear();
         self.draw_owners = DrawOwners::default();
         self.view_lighting.clear();
+        self.view_diagnostics.clear();
         self.recorded_picks.clear();
     }
 
@@ -157,8 +174,8 @@ impl SpriteTilePass {
             view.canvas_commands.clear();
             view.view_binding = None;
             view.canvas_uniforms = None;
+            view.lighting_uniforms = None;
             view.immediates = None;
-            view.lighting = None;
         }
     }
 }
@@ -173,53 +190,97 @@ struct ViewLighting {
     has_unlit: bool,
     has_additive: bool,
     has_normal_maps: bool,
+    has_receiver_surfaces: bool,
+    has_advanced_lighting: bool,
     snapshot: Option<LightingSnapshot2d>,
     canvas: bool,
     stencil: bool,
+    tier: LightingTier,
+    hdr: bool,
+    msaa: ViewMsaa,
 }
 
 impl ViewLighting {
+    fn composited(&self) -> bool {
+        self.snapshot.is_some() && !self.forward()
+    }
+
     fn is_mixed(&self) -> bool {
-        self.snapshot.is_some() && (self.has_unlit || self.has_additive || self.has_normal_maps)
+        self.composited() && (self.has_unlit || self.has_additive)
     }
 
     fn normal_mapped(&self, batch: &SpriteBatch) -> bool {
-        self.snapshot.is_some() && batch.normal_candidate()
+        self.forward() && batch.normal_candidate()
     }
 
     fn normal_mapped_multi(&self, mesh: &ExtractedMultiMesh2d) -> bool {
-        self.snapshot.is_some() && !matches!(mesh.normal, NormalMapState::Absent)
+        self.forward() && !mesh.unlit && !matches!(mesh.normal, NormalMapState::Absent)
     }
 
     fn forward(&self) -> bool {
-        self.canvas && self.snapshot.is_some()
+        self.snapshot.is_some()
+            && (self.canvas
+                || self.has_normal_maps
+                || self.needs_neutral_snapshot()
+                || self.has_advanced_lighting
+                || self.lighting_tier() != LightingTier::Tiled
+                || !self.hdr)
+    }
+
+    fn needs_neutral_snapshot(&self) -> bool {
+        self.has_receiver_surfaces || matches!(self.msaa, ViewMsaa::X4)
+    }
+
+    fn lighting_tier(&self) -> LightingTier {
+        self.tier
+    }
+
+    fn set_snapshot(&mut self, snapshot: Option<LightingSnapshot2d>) {
+        self.has_advanced_lighting = snapshot.as_ref().is_some_and(|snapshot| {
+            if snapshot.requires_forward()
+                || !matches!(snapshot.raster().snap, LightingSnap2d::Continuous)
+            {
+                return true;
+            }
+            let lights = snapshot.selected_lights(MAX_LIGHTS_2D, MAX_DIRECTIONAL_LIGHTS_2D);
+            let influence = LightInfluence2d::default();
+            let optics = LocalLightOptics2d::default();
+            lights
+                .locals
+                .iter()
+                .any(|light| light.metadata.influence != influence || light.optics != optics)
+                || lights
+                    .directionals
+                    .iter()
+                    .any(|light| light.metadata.influence != influence)
+        });
+        self.snapshot = snapshot;
+    }
+
+    fn sample_count(&self, scene_format: wgpu::TextureFormat) -> u32 {
+        self.msaa.for_format(scene_format).sample_count()
     }
 
     fn shadow_grid(&self, view: &ExtractedView) -> Option<ShadowGrid> {
+        if self.lighting_tier() != LightingTier::Tiled {
+            return None;
+        }
         ShadowGrid::for_view(view, self.snapshot.as_ref()?)
     }
 
     fn draw_target(&self, scene_format: wgpu::TextureFormat) -> (wgpu::TextureFormat, bool, bool) {
-        if self.canvas {
-            return (scene_format, false, false);
+        if self.composited() {
+            (SOURCE_FORMAT, self.is_mixed(), self.has_additive)
+        } else {
+            (scene_format, false, false)
         }
-        (
-            if self.snapshot.is_some() {
-                SOURCE_FORMAT
-            } else {
-                scene_format
-            },
-            self.is_mixed(),
-            self.snapshot.is_some() && self.has_additive,
-        )
     }
 }
 
 impl SpriteBatch {
     fn normal_candidate(&self) -> bool {
         !self.unlit
-            && self.kind == SpriteBatchKind::Sprite
-            && self.tile_chunk.is_none()
+            && self.kind != SpriteBatchKind::Trail
             && !matches!(self.normal_map, NormalMapState::Absent)
     }
 }

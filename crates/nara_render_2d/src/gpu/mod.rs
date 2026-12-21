@@ -13,7 +13,8 @@ pub use lighting::LightPass2d;
 #[cfg(feature = "sprite-render")]
 pub use sprite_tile::{
     GpuParticlePlayback, MAX_CANVAS_GROUP_DEPTH, MaterialDrawDiagnostic2d,
-    MaterialDrawDiagnostics2d, MaterialDrawStage2d, MeshMaterialFailure2d, SpriteTilePass,
+    MaterialDrawDiagnostics2d, MaterialDrawStage2d, MeshMaterialFailure2d, MsaaDowngrade2d,
+    SpriteTilePass, ViewRasterDiagnostics2d,
 };
 #[cfg(feature = "sprite-render")]
 pub(crate) use sprite_tile::{TILE_VIEW_BYTES, install_gpu_particles};

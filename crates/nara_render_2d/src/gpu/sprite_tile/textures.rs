@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use super::super::frame_cache::FrameCache;
 use crate::material::SamplerDescriptor;
 use crate::sprite_render::batching::{NormalMapState, PreparedTexture2d};
+use crate::sprite_render::surface::CapturedSurface2d;
 use nara_render_core::gpu::{
     RenderPassContext, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
@@ -82,6 +83,35 @@ impl SpriteTextureCache {
             }
             result => result,
         }
+    }
+
+    pub(super) fn surface_views(
+        &self,
+        ctx: &mut RenderPassContext<'_>,
+        normal: &NormalMapState,
+        surface: &CapturedSurface2d,
+    ) -> Result<[wgpu::TextureView; 3], WgpuRenderError> {
+        let normal = self.normal_view(ctx, normal)?;
+        let mut map = |image: Option<&PreparedImageResource>| {
+            if let Some(image) = image {
+                match ctx.sampled_prepared_image(image) {
+                    Ok(view) => return Ok(view),
+                    Err(WgpuRenderError::TargetsBusy) => {
+                        if let Some(waker) = ctx.gpu_context().callbacks().redraw_waker() {
+                            waker.wake_by_ref();
+                        }
+                    }
+                    Err(WgpuRenderError::Capacity(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            ctx.white_image()
+        };
+        Ok([
+            normal,
+            map(surface.specular_map.as_ref())?,
+            map(surface.mask_map.as_ref())?,
+        ])
     }
 
     pub(super) fn bind(
@@ -197,7 +227,10 @@ fn create_flat_normal(
         wgpu::TexelCopyBufferLayout::default(),
         size,
     );
-    texture.create_view(&Default::default())
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("nara_2d_flat_normal_view"),
+        ..Default::default()
+    })
 }
 
 pub(super) fn sprite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {

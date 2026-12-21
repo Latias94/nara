@@ -62,11 +62,12 @@ fn project_mesh(input: MeshInput) -> VertexOutput {
     output.uv = input.uv;
     @if(NORMAL_LIGHTING) {
         let world = mat2x2f(input.world_axes.xy, input.world_axes.zw);
-        let fallback = tangent_frame(
+        @if(SKINNED) let fallback = tangent_frame(
             world * vec2f(row_x.x, row_y.x),
             world * vec2f(row_x.y, row_y.y),
             vec3f(1.0, 0.0, 1.0),
         );
+        @else let fallback = tangent_frame(world[0], world[1], vec3f(1.0, 0.0, 1.0));
         output.tangent_position = world * local;
         output.normal_basis = vec4f(fallback, input.normal_scale);
         output.normal_encoding = input.normal_encoding;

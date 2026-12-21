@@ -89,7 +89,10 @@ pub(super) fn plan_effects(
     if packet.post_process_mode() != PostProcessMode::Inherit {
         return Vec::new();
     }
-    let output = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+    let Some(format) = gpu.linear_scene_format() else {
+        return Vec::new();
+    };
+    let output = PooledTextureDescriptor::target(extent, format);
     let mut effects = Vec::new();
     for (index, id, stage, pipeline, pass) in passes.post_processes() {
         let scope = pass.view_scope(world, packet);
@@ -173,7 +176,7 @@ impl PostChain<'_> {
         let target = output.unwrap_or_else(|| {
             self.graph.transient(
                 id,
-                PooledTextureDescriptor::target(self.extent, SceneComposite::FORMAT),
+                PooledTextureDescriptor::target(self.extent, self.format),
             )
         });
         let reads = [self.color, extra.unwrap_or(self.color)];

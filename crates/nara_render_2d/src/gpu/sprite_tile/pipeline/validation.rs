@@ -2,6 +2,7 @@ use crate::{material::Material2dDeclaration, sprite_render::batching::PreparedMa
 use nara_render_core::gpu::WgpuRenderError;
 
 use super::super::view_uniform::VIEW_UNIFORM_BYTES;
+use super::LightingTier;
 
 pub(in super::super) fn validate_capture(
     material: &PreparedMaterial2d,
@@ -40,7 +41,11 @@ pub(super) fn validate_device(
     limits: &wgpu::Limits,
     draw: super::DrawPipelineKey,
 ) -> Result<(), WgpuRenderError> {
-    let normal_mapped = draw.normal_mapped || draw.flat_lit;
+    let (lighting_textures, lighting_storage): (u64, u64) = match draw.lighting_tier {
+        LightingTier::Tiled => (5, 3),
+        LightingTier::Raster => (6, 0),
+        LightingTier::Unlit => (0, 0),
+    };
     let skinned = u64::from(draw.projection == super::Projection::SkinnedMesh);
     let mesh = u64::from(draw.projection == super::Projection::Mesh) + skinned;
     let uniform = u64::from(declaration.parameters().byte_size()).max(VIEW_UNIFORM_BYTES);
@@ -50,8 +55,8 @@ pub(super) fn validate_device(
         .map(|texture| texture.binding())
         .max()
         .unwrap_or(0)
-        .max(if normal_mapped { 6 } else { 1 });
-    let extra = u64::from(normal_mapped);
+        .max(if lighting_textures > 0 { 12 } else { 1 });
+    let extra = u64::from(lighting_textures > 0);
     for (limit, required, available) in [
         (
             "max_uniform_buffer_binding_size",
@@ -61,7 +66,7 @@ pub(super) fn validate_device(
         ("max_buffer_size", uniform, limits.max_buffer_size),
         (
             "max_sampled_textures_per_shader_stage",
-            declaration.textures().len() as u64 + 1 + 2 * extra,
+            declaration.textures().len() as u64 + 1 + lighting_textures,
             u64::from(limits.max_sampled_textures_per_shader_stage),
         ),
         (
@@ -86,8 +91,13 @@ pub(super) fn validate_device(
         ),
         (
             "max_uniform_buffers_per_shader_stage",
-            2 + extra,
+            2 + 2 * extra,
             u64::from(limits.max_uniform_buffers_per_shader_stage),
+        ),
+        (
+            "max_dynamic_uniform_buffers_per_pipeline_layout",
+            extra,
+            u64::from(limits.max_dynamic_uniform_buffers_per_pipeline_layout),
         ),
         (
             "max_samplers_per_shader_stage",
@@ -96,7 +106,7 @@ pub(super) fn validate_device(
         ),
         (
             "max_storage_buffers_per_shader_stage",
-            (2 * extra).max(skinned),
+            lighting_storage.max(skinned),
             u64::from(limits.max_storage_buffers_per_shader_stage),
         ),
     ] {

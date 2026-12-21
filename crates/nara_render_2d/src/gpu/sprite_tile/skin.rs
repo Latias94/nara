@@ -32,10 +32,7 @@ pub(super) const VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] 
     Some(wgpu::VertexBufferLayout {
         array_stride: size_of::<MeshInstance>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &wgpu::vertex_attr_array![
-            3 => Float32x2, 4 => Float32x2, 5 => Float32x2, 6 => Float32x4,
-            10 => Float32x4, 11 => Float32, 12 => Uint32
-        ],
+        attributes: &MeshInstance::VERTEX_ATTRIBUTES,
     }),
 ];
 

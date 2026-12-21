@@ -200,8 +200,11 @@ pub use components3d::{
 };
 pub use layers::RenderLayers;
 pub use lighting2d::{
-    DirectionalLight2d, InvalidOccluderPolygon, LightOccluder2d, LightOccluderShape2d,
-    LightShadow2d, Lighting2d, OccluderPolygon2d, PointLight2d, SpotLight2d, Unlit2d,
+    DirectionalLight2d, Emissive2d, InvalidOccluderPolygon, LightBlendMode2d, LightInfluence2d,
+    LightMaskChannel2d, LightOccluder2d, LightOccluderOptions2d, LightOccluderShape2d,
+    LightReceiver2d, LightShadow2d, LightSurface2d, LightTransmittance2d, LightZRange2d,
+    Lighting2d, LightingRaster2d, LightingSnap2d, LocalLightOptics2d, Msaa2d, OccluderPolygon2d,
+    PointLight2d, SelfShadow2d, SpotLight2d, TilemapOccluderSource2d, Unlit2d,
 };
 pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion,
@@ -255,6 +258,15 @@ macro_rules! render_components {
             SpotLight2d,
             Lighting2d,
             LightOccluder2d,
+            LightInfluence2d,
+            LightReceiver2d,
+            LightOccluderOptions2d,
+            LocalLightOptics2d,
+            LightSurface2d,
+            Emissive2d,
+            LightingRaster2d,
+            LightTransmittance2d,
+            TilemapOccluderSource2d,
             ParallaxLayer2d,
             Trail2d,
             ParticleEmitter2d,

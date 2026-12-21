@@ -22,6 +22,7 @@ use nara_render_core::shader::MAX_SHADER_SOURCE_BYTES;
 
 static STOCK_BASE: LazyLock<[u8; 32]> =
     LazyLock::new(|| stock_base_fingerprint(stock_material_bases()));
+
 const SPRITE_INTERFACE: &[u8; 32] =
     include_bytes!(concat!(env!("OUT_DIR"), "/sprite_shader_fixture.blake3"));
 

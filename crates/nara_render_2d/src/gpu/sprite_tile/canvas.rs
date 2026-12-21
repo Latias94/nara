@@ -791,7 +791,7 @@ impl CanvasViews {
                                         commands.writers.push(MaskDraw {
                                             channel: writer.mask.channel,
                                             offset: writer.offset,
-                                            normal: prepared.lighting.is_some()
+                                            normal: part.lighting.is_some()
                                                 && batch.normal_candidate(),
                                             draw: part.clone(),
                                         });

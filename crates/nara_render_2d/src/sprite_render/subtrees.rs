@@ -8,8 +8,8 @@ use nara_ecs::{
     bevy_ecs::{entity_disabling::Disabled, query::Allow},
 };
 use nara_render_data::{
-    BackBufferCopy2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d, MeshSkin2d, MultiMesh2d,
-    RenderLayers, SpriteMask2d, Unlit2d,
+    BackBufferCopy2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d, LightSurface2d, MeshSkin2d,
+    MultiMesh2d, RenderLayers, SpriteMask2d, Unlit2d,
 };
 use nara_scene::{
     SceneUpdateSet,
@@ -35,8 +35,11 @@ pub(super) fn install(app: &mut nara_app::App) -> Result<(), nara_app::PluginErr
     Ok(())
 }
 
+type MeshDrawFilter = Or<(With<Mesh2d>, With<MultiMesh2d>)>;
+
 #[derive(SystemParam)]
 struct DrawImageSources<'w, 's> {
+    surfaces: Query<'w, 's, &'static LightSurface2d, MeshDrawFilter>,
     meshes: Query<'w, 's, &'static Mesh2d>,
     materials: Query<'w, 's, &'static Mesh2dMaterial, With<Mesh2d>>,
     multi_meshes: Query<'w, 's, &'static MultiMesh2d>,
@@ -80,11 +83,16 @@ fn request_draw_images(
         .emitters
         .iter()
         .filter_map(|emitter| emitter.texture.as_ref());
+    let surface_textures = sources
+        .surfaces
+        .iter()
+        .flat_map(super::surface::image_slots);
     for slot in mesh_textures
         .chain(material_textures)
         .chain(multi_mesh_textures)
         .chain(skin_normals)
         .chain(particle_textures)
+        .chain(surface_textures)
     {
         if let Some(product) = AssetResolver::product_reference(slot, &server)
             && requested.insert(product)
@@ -111,6 +119,7 @@ pub(crate) struct ExtractedMultiMesh2d {
     pub unlit: bool,
     pub texture: Option<PreparedTexture2d>,
     pub normal: NormalMapState,
+    pub surface: super::surface::CapturedSurface2d,
 }
 
 #[derive(Default, Resource)]
@@ -131,6 +140,9 @@ type MultiMeshes<'w, 's> = Query<
         Option<&'static InheritedVisibility>,
         Option<&'static RenderLayers>,
         Has<Unlit2d>,
+        Option<&'static nara_render_data::LightReceiver2d>,
+        Option<&'static nara_render_data::LightSurface2d>,
+        Option<&'static nara_render_data::Emissive2d>,
     ),
 >;
 type SubtreeEffects<'w, 's> = Query<
@@ -241,7 +253,7 @@ pub(super) fn extract_subtrees(
     extracted.has_effects = !effects.is_empty() || !extracted.copies.is_empty();
     extracted.has_groups = effects.iter().any(|group| group);
     extracted.multi_meshes.clear();
-    for (entity, mesh, global, visibility, layers, unlit) in &meshes {
+    for (entity, mesh, global, visibility, layers, unlit, receiver, surface, emissive) in &meshes {
         if visibility.is_some_and(|visibility| !visibility.get())
             || mesh.visible_instances().is_empty()
             || !mesh.size.is_finite()
@@ -259,6 +271,11 @@ pub(super) fn extract_subtrees(
         } else {
             assets.normal(mesh.normal_map.as_ref())
         };
+        let surface =
+            super::surface::CapturedSurface2d::capture(receiver, surface, emissive, |slot| {
+                assets.normal(Some(slot))
+            });
+        let normal = surface.normal_state(normal);
         extracted.multi_meshes.push(ExtractedMultiMesh2d {
             entity,
             mesh: mesh.clone(),
@@ -267,6 +284,7 @@ pub(super) fn extract_subtrees(
             unlit,
             texture,
             normal,
+            surface,
         });
     }
 }

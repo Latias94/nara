@@ -49,7 +49,7 @@ pub(in super::super) const VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'sta
     Some(wgpu::VertexBufferLayout {
         array_stride: size_of::<MeshInstance>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &wgpu::vertex_attr_array![3 => Float32x2, 4 => Float32x2, 5 => Float32x2, 6 => Float32x4],
+        attributes: &MeshInstance::VERTEX_ATTRIBUTES,
     }),
 ];
 
@@ -166,8 +166,9 @@ impl ExtractedMesh2d {
     ) -> Result<DrawPipelineKey, WgpuRenderError> {
         let mesh = self;
         let projection = skinning.projection(mesh.palette.as_deref())?;
-        let normal_mapped =
-            lighting.snapshot.is_some() && !matches!(mesh.normal, NormalMapState::Absent);
+        let normal_mapped = lighting.snapshot.is_some()
+            && !mesh.unlit
+            && !matches!(mesh.normal, NormalMapState::Absent);
         let mut key = DrawPipelineKey::new(
             lighting.draw_target(format),
             mesh.instance.alpha_mode,
@@ -176,7 +177,8 @@ impl ExtractedMesh2d {
         )
         .with_texture(mesh.image.as_ref());
         key.normal_mapped = normal_mapped;
-        key.flat_lit = lighting.forward() && !mesh.unlit && !key.normal_mapped;
+        key.flat_lit = lighting.forward() && !key.normal_mapped;
+        key.use_view_lighting(lighting);
         key.stencil = lighting.stencil;
         key.mesh_displacement = mesh.material.as_ref().is_some_and(|material| {
             matches!(
@@ -322,7 +324,7 @@ impl NativeScene {
             Option<u64>,
         ),
         instance_index: u32,
-        mesh_index: usize,
+        (mesh_index, lighting_offset): (usize, Option<u32>),
         lighting: &ViewLighting,
     ) -> Result<Draw, WgpuRenderError> {
         let key = mesh.pipeline_key(ctx.target.format, lighting, self.skinning)?;
@@ -364,9 +366,8 @@ impl NativeScene {
                     )
                 })
                 .transpose()?;
-        let normal_map = (key.normal_mapped || key.flat_lit)
-            .then(|| self.textures.normal_view(ctx, &mesh.normal))
-            .transpose()?;
+        let draw_lighting =
+            self.prepare_surface(ctx, key, &mesh.normal, &mesh.surface, lighting_offset)?;
         Ok(Draw {
             source: DrawSource::Aux(mesh_index),
             pipeline: color,
@@ -384,8 +385,7 @@ impl NativeScene {
             },
             texture,
             material,
-            normal_map,
-            normal_binding: None,
+            lighting: draw_lighting,
             view_binding,
             view_uniform_offset: None,
             immediates: None,

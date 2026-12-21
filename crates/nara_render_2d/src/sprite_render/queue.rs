@@ -128,6 +128,7 @@ fn queue_for_views(
     mut placement: impl FnMut(RenderViewId, Entity, ViewMapping2d) -> Option<ParallaxPlacement>,
 ) {
     queued.clear();
+    queued.surfaces = extracted.surfaces.clone();
     #[cfg(feature = "wgpu")]
     queued.canvas_order.first.clear();
     stats.invalid_texture_regions = 0;
@@ -147,7 +148,7 @@ fn queue_for_views(
             }
             continue;
         }
-        let Some(material) = resolve_sprite_material(
+        let Some(mut material) = resolve_sprite_material(
             extracted,
             &sprite.material,
             sprite.normal_map,
@@ -157,6 +158,9 @@ fn queue_for_views(
         ) else {
             continue;
         };
+        if let Some(surface) = extracted.surfaces.get(&sprite.entity) {
+            material.normal_map = surface.normal_state(material.normal_map);
+        }
         for view in views
             .iter()
             .filter(|view| view.layers.intersects(sprite.layers))
@@ -189,7 +193,7 @@ fn queue_for_views(
         if valid == 0 {
             continue;
         }
-        let Some(material) = resolve_sprite_material(
+        let Some(mut material) = resolve_sprite_material(
             extracted,
             &map.material,
             None,
@@ -199,6 +203,9 @@ fn queue_for_views(
         ) else {
             continue;
         };
+        if let Some(surface) = extracted.surfaces.get(&map.entity) {
+            material.normal_map = surface.normal_state(material.normal_map);
+        }
         for view in views
             .iter()
             .filter(|view| view.layers.intersects(map.layers))
@@ -432,6 +439,16 @@ pub(super) fn finish_batches(
     usage.canvas.trim_map(&mut queued.canvas_order.first);
     queued.sort();
     let items = queued.as_slice();
+    batches.surfaces = queued.surfaces.clone();
+    if let Some(depths) = Arc::get_mut(&mut batches.lighting_depths)
+        && depths.len() == items.len()
+    {
+        for (depth, item) in depths.iter_mut().zip(items) {
+            *depth = item.world_z;
+        }
+    } else {
+        batches.lighting_depths = items.iter().map(|item| item.world_z).collect();
+    }
     if Arc::get_mut(&mut batches.batches).is_none() {
         batches.batches = Arc::new(Vec::with_capacity(batches.len()));
     }

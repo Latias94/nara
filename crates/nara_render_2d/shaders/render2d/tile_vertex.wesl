@@ -35,6 +35,9 @@ fn vs_tile(
     @location(3) color: vec4<f32>,
     @location(4) uv_min: vec2<f32>,
     @location(5) uv_size: vec2<f32>,
+    @if(NORMAL_LIGHTING) @location(6) normal_basis: vec4f,
+    @if(NORMAL_LIGHTING) @location(7) normal_encoding: u32,
+    @if(NORMAL_LIGHTING) @location(8) normal_uv_bounds: vec4f,
 ) -> VertexOutput {
     let corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
@@ -55,5 +58,10 @@ fn vs_tile(
     output.position = vec4<f32>(clip_center + clip_x * corner.x + clip_y * corner.y, 0.0, 1.0);
     output.color = color;
     output.uv = uv_min + vec2<f32>((corner.x + 1.0) * 0.5, (1.0 - corner.y) * 0.5) * uv_size;
+    let uv_max = uv_min + uv_size;
+    output.surface_atlas_bounds = vec4f(min(uv_min, uv_max), max(uv_min, uv_max));
+    @if(NORMAL_LIGHTING) output.normal_basis = normal_basis;
+    @if(NORMAL_LIGHTING) output.normal_encoding = normal_encoding;
+    @if(NORMAL_LIGHTING) output.normal_uv_bounds = normal_uv_bounds;
     return output;
 }

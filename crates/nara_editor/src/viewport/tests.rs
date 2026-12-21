@@ -4,6 +4,63 @@ use nara_core::{AssetId, vfs::DirAssetSource};
 use nara_scene::spatial::Transform2d;
 
 #[test]
+fn workspace_preview_updates_lighting_on_create_hide_and_undo() {
+    use nara_editor_core::EditorCommand;
+    use nara_reflect::Schema as _;
+    use nara_render_2d::lighting::capture_lighting_2d;
+    use nara_render_data::{DirectionalLight2d, LightInfluence2d};
+    use nara_scene::authoring::SceneEntity;
+
+    let (_copy, mut ws) = crate::workspace::fixture();
+    open_spatial_tab(&mut ws);
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_workspace(&ws);
+    assert!(viewport.last_error.is_none(), "{:?}", viewport.last_error);
+    let id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+    let mut sun = SceneEntity::new(id, "Preview sun");
+    let radiance = Vec3::new(4.0, 2.0, 1.0);
+    let light = DirectionalLight2d::default()
+        .with_color(nara_core::Color::rgb(1.0, 0.5, 0.25))
+        .with_intensity(4.0);
+    sun.set(&Transform2d::IDENTITY).unwrap();
+    sun.set(&light).unwrap();
+    sun.set(&LightInfluence2d {
+        order: -5,
+        ..Default::default()
+    })
+    .unwrap();
+    let has_sun = |viewport: &EditorViewport| {
+        capture_lighting_2d(viewport.scene.world()).is_some_and(|capture| {
+            capture
+                .directional_lights()
+                .iter()
+                .any(|light| light.radiance == radiance)
+        })
+    };
+
+    assert!(ws.apply(EditorCommand::Create(sun)));
+    viewport.sync_workspace(&ws);
+    assert!(viewport.last_error.is_none(), "{:?}", viewport.last_error);
+    assert!(has_sun(&viewport));
+    assert!(
+        viewport
+            .preview_2d_support()
+            .supported_components
+            .iter()
+            .any(|id| { id == LightInfluence2d::COMPONENT_ID })
+    );
+    ws.active_selection_mut().unwrap().toggle_visibility(id);
+    viewport.sync_workspace(&ws);
+    assert!(!has_sun(&viewport));
+    ws.active_selection_mut().unwrap().toggle_visibility(id);
+    viewport.sync_workspace(&ws);
+    assert!(has_sun(&viewport));
+    assert!(ws.undo());
+    viewport.sync_workspace(&ws);
+    assert!(!has_sun(&viewport));
+}
+
+#[test]
 fn orientation_axis_snap_preserves_focus_distance_and_flips_on_repeat() {
     let mut viewport = EditorViewport::new().unwrap();
     viewport.mode = ViewportMode::ThreeD;

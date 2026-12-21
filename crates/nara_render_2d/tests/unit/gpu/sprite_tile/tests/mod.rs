@@ -125,6 +125,85 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
 }
 
 #[test]
+fn forward_msaa_and_raster_keep_default_receivers_batched() {
+    use crate::lighting::LightingSources;
+    use crate::sprite_render::surface::CapturedSurface2d;
+
+    let view = view(RenderTarget::PrimaryWindow, 0, 0, ViewLoadOp::Load);
+    let mut world = World::new();
+    let owners: Arc<[nara_ecs::Entity]> = (0..256).map(|_| world.spawn_empty().id()).collect();
+    let snapshot = LightingSources::capture(&world).for_view_or_neutral(&world, &view);
+    let mut batch = batch(&view, 0, Color::WHITE, None);
+    batch.instances = vec![batch.instances[0]; owners.len()].into();
+    let mut sprites = SpriteBatches::default();
+    sprites.replace(vec![batch]);
+    sprites.lighting_depths = (0..owners.len()).map(|i| i as f32).collect();
+    sprites.owners = Some(owners.clone());
+    let canvas = CanvasViews::default();
+    for (tier, msaa) in [
+        (LightingTier::Tiled, ViewMsaa::X4),
+        (LightingTier::Raster, ViewMsaa::Off),
+    ] {
+        let lighting = ViewLighting {
+            snapshot: snapshot.clone(),
+            tier,
+            msaa,
+            hdr: true,
+            ..Default::default()
+        };
+        assert!(lighting.forward());
+        let collect = |sprites: &SpriteBatches| {
+            FrameGeometry::collect(
+                Default::default(),
+                &[view],
+                [(0, DrawPosition(0, 0), &sprites.as_slice()[0])],
+                std::slice::from_ref(&lighting),
+                (&canvas, sprites),
+            )
+            .unwrap()
+        };
+        let geometry = collect(&sprites);
+        let prepared = &geometry.views[0];
+        assert_eq!(prepared.batches.len(), 1);
+        assert_eq!(prepared.batches[0].instances, 0..256);
+        let default = CapturedSurface2d::default();
+        let (record, _) =
+            prepared
+                .receiver_query
+                .sprite_record(&sprites, DrawPosition(0, 255), &default, false);
+        assert_eq!(record.receiver[..2], [0, 0]);
+        assert_eq!(record.surface[0], 0.0);
+
+        let mut authored = sprites.clone();
+        let surfaces = Arc::make_mut(&mut authored.surfaces);
+        surfaces.insert(
+            owners[0],
+            CapturedSurface2d {
+                authored: true,
+                ..default.clone()
+            },
+        );
+        for &owner in &owners[2..4] {
+            surfaces.insert(
+                owner,
+                CapturedSurface2d {
+                    authored: true,
+                    emission: [0.3, 0.0, 0.0, 0.0],
+                    ..default.clone()
+                },
+            );
+        }
+        let geometry = collect(&authored);
+        let ranges: Vec<_> = geometry.views[0]
+            .batches
+            .iter()
+            .map(|draw| draw.instances.clone())
+            .collect();
+        assert_eq!(ranges, [0..2, 2..4, 4..256]);
+    }
+}
+
+#[test]
 fn recording_reuses_each_targets_planned_lighting() {
     use crate::lighting::{Lighting2d, LightingDefaults2d};
     use nara_render_core::{

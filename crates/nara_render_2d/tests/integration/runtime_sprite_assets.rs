@@ -169,6 +169,52 @@ mod loader {
         }
     }
 
+    #[test]
+    fn authored_point_and_spot_cookies_request_and_publish_their_image_products() {
+        use nara_asset::{AssetProductRef, AssetResolver, AssetServer, AssetSlot};
+        use nara_render_2d::sprite_render::ExtractSpritesWithoutViews;
+        use nara_render_data::{LocalLightOptics2d, PointLight2d, SpotLight2d};
+        use std::time::{Duration, Instant};
+
+        let mut app = render_app(archive(NpakEntryKind::Shader, COOKED_SHADER));
+        app.add_plugins(nara_render_core::image::ImagePlugin)
+            .unwrap();
+        app.insert_resource(ExtractSpritesWithoutViews).unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let products = [id(1), id(2)].map(AssetProductRef::primary);
+        let cookies = products.map(AssetSlot::<ImageAsset>::product);
+        let requested = |app: &App, product| {
+            app.world()
+                .resource::<AssetServer>()
+                .get_product_handle::<ImageAsset>(product)
+                .is_some()
+        };
+        assert!(products.iter().all(|&product| !requested(&app, product)));
+
+        let world = app.world_mut().unwrap();
+        let optics = |index: usize| LocalLightOptics2d {
+            cookie: Some(cookies[index].clone()),
+            ..Default::default()
+        };
+        world.spawn((PointLight2d::default(), optics(0)));
+        world.spawn((SpotLight2d::default(), optics(1)));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(products.iter().all(|&product| requested(&app, product)));
+
+        let expected = [image(17), image(42)];
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !cookies.iter().zip(&expected).all(|(slot, expected)| {
+            AssetResolver::resolve(app.world(), Some(slot)).value == Some(expected)
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "light cookies were never published"
+            );
+            app.update_with_delta(Duration::ZERO).unwrap();
+            std::thread::yield_now();
+        }
+    }
+
     #[cfg(feature = "wgpu")]
     #[test]
     fn dynamically_spawned_multimeshes_load_and_reload_exact_image_products() {

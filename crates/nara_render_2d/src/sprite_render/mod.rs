@@ -14,6 +14,7 @@ pub(crate) mod presentation;
 mod queue;
 #[cfg(feature = "wgpu")]
 pub(crate) mod subtrees;
+pub(crate) mod surface;
 mod tile_chunks;
 mod types;
 

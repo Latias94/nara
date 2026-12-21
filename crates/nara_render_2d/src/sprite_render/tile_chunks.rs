@@ -48,6 +48,7 @@ impl TileChunkCache {
         map: &Tilemap,
         affine: Affine2,
         tileset: Option<&TileSet>,
+        has_normal_map: bool,
     ) -> Arc<TilemapChunks> {
         let default = SpriteMaterial::default();
         let material = tileset.map_or(&default, TileSet::material);
@@ -68,6 +69,7 @@ impl TileChunkCache {
             ]
             .map(f32::to_bits),
             textured: material.texture.is_some(),
+            has_normal_map,
             atlas: atlas.clone(),
         };
         let previous = self.maps.get(&entity);
@@ -101,6 +103,7 @@ impl TileChunkCache {
                             affine,
                             material,
                             atlas.as_ref(),
+                            has_normal_map,
                             prior.map(|entry| &entry.data.geometry),
                         );
                         scanned += data.cells.len() + data.invalid_tile_regions;
@@ -153,6 +156,7 @@ struct ChunkGeometryKey {
     y_sort_anchor: Option<[u32; 2]>,
     tint: [u32; 4],
     textured: bool,
+    has_normal_map: bool,
     atlas: Option<TileAtlasLayout>,
 }
 
@@ -326,6 +330,7 @@ impl TileChunkGeometry {
         affine: Affine2,
         material: &SpriteMaterial,
         atlas: Option<&TileAtlasLayout>,
+        has_normal_map: bool,
         old_geometry: Option<&Arc<[SpriteInstance]>>,
     ) -> Self {
         let [local_x, local_y] = [
@@ -397,7 +402,11 @@ impl TileChunkGeometry {
                     y_axis,
                     color: multiply_color(material.tint, cell.color),
                     uv,
-                    normal: SpriteInstance::DEFAULT_NORMAL,
+                    normal: if has_normal_map {
+                        super::surface::normal_basis(x_axis, y_axis, uv)
+                    } else {
+                        SpriteInstance::DEFAULT_NORMAL
+                    },
                     trail_end: None,
                     slice_uv: None,
                 },

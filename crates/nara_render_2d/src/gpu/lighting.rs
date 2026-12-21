@@ -7,8 +7,8 @@ use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp};
 use nara_window::WindowId;
 
 use crate::lighting::{
-    LightingSnapshot2d, MAX_DIRECTIONAL_LIGHTS_2D, MAX_LIGHT_OCCLUDERS, MAX_LIGHTS_2D,
-    ViewLightingStats2d,
+    LightingBudgetCount2d, LightingSnapshot2d, MAX_DIRECTIONAL_LIGHTS_2D, MAX_LIGHT_OCCLUDERS,
+    MAX_LIGHTS_2D, MAX_RASTER_DIRECTIONAL_LIGHTS_2D, MAX_RASTER_LIGHTS_2D, ViewLightingStats2d,
 };
 
 use super::{RenderPassContext, RenderTargetView, WgpuRenderError};
@@ -20,20 +20,130 @@ pub(super) use resources::ShadowGrid;
 use resources::ShadowViews;
 use resources::{GpuView, ViewData};
 
+mod cookies;
 mod pipelines;
 mod resources;
 mod seed_raster;
+mod shadow_geometry;
 
 pub(super) const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LABEL: &str = "nara.2d.lighting";
 const RETAIN_VIEW_FRAMES: u64 = 2;
 type ViewKey = (RenderTarget, RenderViewId);
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::gpu) enum LightingTier {
+    #[default]
+    Tiled,
+    Raster,
+    Unlit,
+}
+
+impl LightingTier {
+    pub(in crate::gpu) fn for_gpu(gpu: &nara_render_core::gpu::GpuContext) -> Self {
+        use wgpu::{TextureFormat, TextureUsages};
+        let caps = gpu.capabilities();
+        let limits = gpu.device().limits();
+        if !Self::supports_forward(&limits) || cookies::atlas_format(gpu).is_none() {
+            return Self::Unlit;
+        }
+        let format = |format: TextureFormat| gpu.adapter().get_texture_format_features(format);
+        if caps.compute_shaders
+            && caps.storage_textures
+            && limits.max_storage_buffers_per_shader_stage >= 3
+            && limits.max_storage_buffer_binding_size >= 128
+            && limits.max_storage_textures_per_shader_stage >= 1
+            && resources::supports_workgroups(&limits)
+            && limits.max_sampled_textures_per_shader_stage >= 14
+            && [TextureFormat::R32Float, TextureFormat::Rgba32Float]
+                .into_iter()
+                .all(|ty| {
+                    format(ty)
+                        .allowed_usages
+                        .contains(TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING)
+                })
+        {
+            Self::Tiled
+        } else if Self::supports_raster(gpu, &limits) {
+            Self::Raster
+        } else {
+            Self::Unlit
+        }
+    }
+
+    fn supports_forward(limits: &wgpu::Limits) -> bool {
+        let uniform = u64::from(crate::material::__STOCK_VIEW_UNIFORM_BYTES);
+        limits.max_bind_groups >= 4
+            && limits.max_bindings_per_bind_group >= 13
+            && limits.max_dynamic_uniform_buffers_per_pipeline_layout >= 2
+            && limits.max_uniform_buffers_per_shader_stage >= 4
+            && limits.max_samplers_per_shader_stage >= 1
+            && limits
+                .max_uniform_buffer_binding_size
+                .min(limits.max_buffer_size)
+                >= uniform
+    }
+
+    fn supports_raster(gpu: &nara_render_core::gpu::GpuContext, limits: &wgpu::Limits) -> bool {
+        limits.max_sampled_textures_per_shader_stage >= 15
+            && limits.max_texture_dimension_2d >= resources::GEOMETRY_RECORD_WIDTH
+            && gpu
+                .adapter()
+                .get_texture_format_features(wgpu::TextureFormat::Rgba32Uint)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST)
+    }
+
+    pub(in crate::gpu) fn for_view(
+        gpu: &nara_render_core::gpu::GpuContext,
+        view: &ExtractedView,
+        lighting: &LightingSnapshot2d,
+    ) -> Self {
+        let limits = gpu.device().limits();
+        Self::for_gpu(gpu).with_view_limits(&limits, view, lighting, || {
+            Self::supports_raster(gpu, &limits)
+        })
+    }
+
+    fn with_view_limits(
+        self,
+        limits: &wgpu::Limits,
+        view: &ExtractedView,
+        lighting: &LightingSnapshot2d,
+        raster_supported: impl FnOnce() -> bool,
+    ) -> Self {
+        if self == Self::Unlit {
+            return Self::Unlit;
+        }
+        if self == Self::Tiled {
+            let lights = lighting.selected_lights(MAX_LIGHTS_2D, MAX_DIRECTIONAL_LIGHTS_2D);
+            if resources::tiled_view_fits(
+                limits,
+                view.viewport,
+                ShadowGrid::for_view(view, lighting),
+                lights.locals.len(),
+                lights.directionals.len(),
+                lighting.selected_occluders(false),
+            ) {
+                return Self::Tiled;
+            }
+        }
+        if raster_supported()
+            && resources::raster_view_fits(limits, lighting.selected_occluders(true))
+        {
+            Self::Raster
+        } else {
+            Self::Unlit
+        }
+    }
+}
+
 /// Lights a premultiplied 2D layer in the view before HDR output.
 #[derive(Default)]
 pub struct LightPass2d {
-    pipelines: Option<Pipelines>,
+    pipelines: HashMap<LightingTier, Pipelines>,
     unlit: Option<pipelines::UnlitComposite>,
+    cookies: Option<cookies::CookiePipelines>,
     views: HashMap<ViewKey, Vec<GpuView>>,
     frame: u64,
     diagnostics_frame: Option<Arc<()>>,
@@ -44,6 +154,8 @@ struct LightingOverflow {
     frame: u64,
     lights: bool,
     occluders: bool,
+    bvh_occluders: bool,
+    cookies: bool,
 }
 
 pub(super) struct LightingLayers<'a> {
@@ -58,6 +170,13 @@ pub(super) struct PreparedLighting {
     key: ViewKey,
     slot: usize,
     distance: Option<wgpu::TextureView>,
+    tier: LightingTier,
+}
+
+impl PreparedLighting {
+    pub(super) fn tier(&self) -> LightingTier {
+        self.tier
+    }
 }
 
 impl LightPass2d {
@@ -65,7 +184,7 @@ impl LightPass2d {
     pub fn begin_frame(&mut self) {
         self.diagnostics_frame = None;
         self.frame = self.frame.saturating_add(1);
-        if let Some(pipelines) = &mut self.pipelines {
+        for pipelines in self.pipelines.values_mut() {
             pipelines.begin_frame();
         }
         self.views.retain(|_, views| {
@@ -103,6 +222,7 @@ impl LightPass2d {
                 for view in views {
                     if view.last_used == self.frame {
                         view.shadow_valid = false;
+                        view.cookies.invalidate();
                     }
                 }
             }
@@ -114,6 +234,7 @@ impl LightPass2d {
         for view in self.views.values_mut().flatten() {
             if view.last_used == self.frame {
                 view.shadow_valid = false;
+                view.cookies.invalidate();
             }
         }
     }
@@ -123,9 +244,9 @@ impl LightPass2d {
         *self = Self::default();
     }
 
-    /// Without compute, composites the input unchanged using a raster pass.
+    /// Uses a bounded analytical raster pass on devices without compute.
     /// Clears or loads `context.target` and blends the lit layer within `view.viewport`.
-    /// `source` must be a separate, single-sampled `Rgba16Float` layer at the scene extent.
+    /// The source must be a separate, single-sampled premultiplied layer at the scene extent.
     pub fn execute(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -154,10 +275,9 @@ impl LightPass2d {
         mut layers: LightingLayers<'_>,
         lighting: &LightingSnapshot2d,
     ) -> Result<(), WgpuRenderError> {
-        validate_layers(context.target, view, &layers)?;
-        // Standalone callers already rendered their sprites into a separate layer.
-        // Preserve it without creating any storage-backed lighting layouts.
-        if !context.gpu_context().capabilities().compute_shaders {
+        let tier = LightingTier::for_view(context.gpu_context(), view, lighting);
+        validate_layers(context.target, view, &layers, tier)?;
+        if tier == LightingTier::Unlit {
             if self
                 .unlit
                 .as_ref()
@@ -183,12 +303,26 @@ impl LightPass2d {
         shadow_views: Option<[GraphTexture<'_>; 2]>,
     ) -> Result<PreparedLighting, WgpuRenderError> {
         let rect = view.viewport;
-        let grid = ShadowGrid::for_view(view, lighting);
-        let data = ViewData::capture(view, lighting, grid)?;
+        let tier = LightingTier::for_view(context.gpu_context(), view, lighting);
+        if tier == LightingTier::Unlit {
+            return Err(WgpuRenderError::InvalidTarget(
+                "lighting was planned on an unsupported tier",
+            ));
+        }
+        let grid = (tier == LightingTier::Tiled)
+            .then(|| ShadowGrid::for_view(view, lighting))
+            .flatten();
+        let data = ViewData::capture(
+            view,
+            lighting,
+            grid,
+            tier,
+            context.device.limits().max_texture_dimension_2d,
+        )?;
         if self
             .pipelines
-            .as_ref()
-            .is_some_and(|pipelines| &pipelines.device != context.device)
+            .values()
+            .any(|pipelines| &pipelines.device != context.device)
         {
             self.clear_caches();
         }
@@ -210,46 +344,52 @@ impl LightPass2d {
             captures.len() - 1
         });
         let capture = &mut captures[slot];
-        capture.update(context, self.frame, data)?;
+        let cookie_budget = data.cookies.budget();
+        capture.update(context, self.frame, data, &mut self.cookies)?;
         let shadow = grid.map(|grid| (grid, capture.shadow(context, grid, shadow_views)));
         let pipelines = self
             .pipelines
-            .get_or_insert_with(|| Pipelines::new(context.device));
-        pipelines.bin(context, capture, rect)?;
+            .entry(tier)
+            .or_insert_with(|| Pipelines::new(context.device, tier));
+        if tier == LightingTier::Tiled {
+            pipelines.bin(context, capture, rect)?;
+        }
         if let Some((grid, shadow)) = &shadow
             && !capture.shadow_valid
         {
             pipelines.shadow(context, capture, *grid, shadow)?;
             capture.shadow_valid = true;
         }
-        self.record_budget(view.id, target_id, lighting);
+        self.record_budget(view.id, target_id, lighting, tier, cookie_budget);
         Ok(PreparedLighting {
             key,
             slot,
             distance: shadow.map(|(_, shadow)| shadow.distance),
+            tier,
         })
     }
 
-    pub(super) fn bind_normal(
+    pub(super) fn bind_surface(
         &mut self,
         context: &RenderPassContext<'_>,
         prepared: &PreparedLighting,
         layout: &wgpu::BindGroupLayout,
-        normal_map: &wgpu::TextureView,
-        flat_normal: &wgpu::TextureView,
+        draw: wgpu::BufferBinding<'_>,
+        maps: [&wgpu::TextureView; 3],
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let capture = &self.views[&prepared.key][prepared.slot];
         self.pipelines
-            .as_mut()
+            .get_mut(&prepared.tier)
             .ok_or(WgpuRenderError::InvalidTarget(
                 "2D lighting was not prepared",
             ))?
-            .bind_normal(
+            .bind_surface(
                 context.device,
                 layout,
                 capture,
-                prepared.distance.as_ref().unwrap_or(flat_normal),
-                normal_map,
+                prepared.distance.as_ref(),
+                draw,
+                maps,
             )
     }
 
@@ -261,12 +401,12 @@ impl LightPass2d {
         prepared: &PreparedLighting,
     ) -> Result<(), WgpuRenderError> {
         let capture = &self.views[&prepared.key][prepared.slot];
-        let pipelines = self
-            .pipelines
-            .as_mut()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "2D lighting was not prepared",
-            ))?;
+        let pipelines =
+            self.pipelines
+                .get_mut(&prepared.tier)
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "2D lighting was not prepared",
+                ))?;
         let load = match view.load {
             ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             ViewLoadOp::Load | ViewLoadOp::ClearViewport(_) => wgpu::LoadOp::Load,
@@ -286,8 +426,14 @@ impl LightPass2d {
         view: RenderViewId,
         target: RenderTarget,
         lighting: &LightingSnapshot2d,
+        tier: LightingTier,
+        cookie_budget: LightingBudgetCount2d,
     ) {
-        let counts = lighting.stats();
+        let raster = tier == LightingTier::Raster;
+        let counts = crate::lighting::LightingStats2d {
+            cookie_images: cookie_budget,
+            ..lighting.selected_stats(raster)
+        };
         let stats = ViewLightingStats2d {
             view,
             target,
@@ -297,12 +443,19 @@ impl LightPass2d {
             diagnostics.record(self.diagnostics_frame.get_or_insert_default(), stats);
         }
         if self.should_warn(stats) {
+            let (local_limit, directional_limit) = if raster {
+                (MAX_RASTER_LIGHTS_2D, MAX_RASTER_DIRECTIONAL_LIGHTS_2D)
+            } else {
+                (MAX_LIGHTS_2D, MAX_DIRECTIONAL_LIGHTS_2D)
+            };
             let message = format!(
                 "warning[nara.2d.lighting.overflow] 2D lighting budget exceeded for view \
                  {view:?} on {target:?}. Applied {} of {} point lights ({} dropped), {} of {} \
                  spot lights ({} dropped), {} of {} directional lights ({} dropped), and {} of {} \
-                 occluders ({} dropped). Limits are {MAX_LIGHTS_2D} local lights, \
-                 {MAX_DIRECTIONAL_LIGHTS_2D} directional lights and {MAX_LIGHT_OCCLUDERS} occluders.",
+                 occluders ({} dropped). The Tiled BVH applied {} of {} occluders ({} dropped). \
+                 The cookie atlas fit {} of {} images ({} dropped). \
+                 Limits are {local_limit} local lights, \
+                 {directional_limit} directional lights and {MAX_LIGHT_OCCLUDERS} occluders.",
                 counts.point_lights.applied,
                 counts.point_lights.submitted,
                 counts.point_lights.dropped(),
@@ -315,6 +468,12 @@ impl LightPass2d {
                 counts.occluders.applied,
                 counts.occluders.submitted,
                 counts.occluders.dropped(),
+                counts.bvh_occluders.applied,
+                counts.bvh_occluders.submitted,
+                counts.bvh_occluders.dropped(),
+                counts.cookie_images.applied,
+                counts.cookie_images.submitted,
+                counts.cookie_images.dropped(),
             );
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             {
@@ -342,7 +501,9 @@ impl LightPass2d {
             || stats.counts.point_lights.dropped() != 0
             || stats.counts.spot_lights.dropped() != 0;
         let occluders = stats.counts.occluders.dropped() != 0;
-        if !lights && !occluders {
+        let bvh_occluders = stats.counts.bvh_occluders.dropped() != 0;
+        let cookies = stats.counts.cookie_images.dropped() != 0;
+        if !stats.counts.has_overflow() {
             self.overflowing_views.remove(&key);
             return false;
         }
@@ -353,10 +514,15 @@ impl LightPass2d {
                     frame: self.frame,
                     lights,
                     occluders,
+                    bvh_occluders,
+                    cookies,
                 },
             )
             .is_none_or(|previous| {
-                (lights && !previous.lights) || (occluders && !previous.occluders)
+                (lights && !previous.lights)
+                    || (occluders && !previous.occluders)
+                    || (bvh_occluders && !previous.bvh_occluders)
+                    || (cookies && !previous.cookies)
             })
     }
 }
@@ -365,16 +531,24 @@ fn validate_layers(
     target: RenderTargetView<'_>,
     view: &ExtractedView,
     layers: &LightingLayers<'_>,
+    tier: LightingTier,
 ) -> Result<(), WgpuRenderError> {
     let mut textures = [Some(target.view.texture()), None];
     for layer in [Some(layers.lit), layers.unlit].into_iter().flatten() {
-        if layer.format != SOURCE_FORMAT
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
+        let usable = layer.format == SOURCE_FORMAT
+            || (tier != LightingTier::Tiled
+                && matches!(
+                    layer.format,
+                    Rgba8Unorm | Rgba8UnormSrgb | Bgra8Unorm | Bgra8UnormSrgb
+                ));
+        if !usable
             || layer.extent != target.extent
             || layer.view.texture().sample_count() != 1
             || textures.contains(&Some(layer.view.texture()))
         {
             return Err(WgpuRenderError::InvalidTarget(
-                "2D lighting requires distinct single-sampled HDR layers at the scene extent",
+                "2D lighting requires distinct single-sampled color layers at the scene extent",
             ));
         }
         textures[1] = Some(layer.view.texture());

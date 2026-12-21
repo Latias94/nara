@@ -107,6 +107,19 @@ fn cook_encoder_matches_the_stock_only_fixture() {
 }
 
 #[cfg(feature = "shader-reflect")]
+#[test]
+fn rejects_a_mismatched_stock_base_with_lf_and_crlf_hooks() {
+    let lf = HOOK.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    for source in [&lf, &crlf] {
+        let mut bytes = encode_cooked_sprite_shader(source).unwrap();
+        assert_eq!(decode(&bytes).unwrap().user_source(), source.as_str());
+        bytes[12] ^= 1;
+        assert_eq!(decode(&bytes), Err(CookedSpriteShaderError::StockBase));
+    }
+}
+
+#[cfg(feature = "shader-reflect")]
 fn with_matching_digests(source: &str) -> CookedSpriteShaderError {
     let declaration = sprite_material_declaration().unwrap();
     let programs = AssembledMaterialShaders::new(&declaration, source).unwrap();

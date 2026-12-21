@@ -73,6 +73,42 @@ fn disk_collider(path: &Path, id: EntityUuid, complete: bool) -> Collider3dSourc
 }
 
 #[test]
+fn lighting_image_slots_reject_non_image_assets() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        ui.inspect("Maintenance station");
+        for id in ["nara.LocalLightOptics2d", "nara.LightSurface2d"] {
+            assert!(
+                ui.app
+                    .inspector_panel
+                    .add_component(id, ui.app.workspace.as_mut().unwrap())
+            );
+            ui.inspector_frame();
+        }
+        let wrong = VfsPath::new("relay-robot.glb").unwrap();
+        let before = ui.document().clone();
+        for field in [
+            "nara.LocalLightOptics2d::cookie",
+            "nara.LightSurface2d::normal_map",
+            "nara.LightSurface2d::specular_roughness_map",
+            "nara.LightSurface2d::mask_map",
+        ] {
+            assert!(ui.has_row(field));
+            ui.workspace().console.clear();
+            assert!(!ui.app.inspector_panel.assign_asset(
+                field,
+                Some(&wrong),
+                ui.app.workspace.as_mut().unwrap()
+            ));
+            assert!(ui.feedback().contains("Incompatible asset"), "{field}");
+            assert_eq!(ui.document().entities, before.entities);
+        }
+    })
+    .unwrap();
+}
+
+#[test]
 fn mounted_collider_switches_save_and_cook_with_one_step_undo() {
     with_workbench_stack(|| {
         let project = copy_vault_project();

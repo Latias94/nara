@@ -10,13 +10,13 @@ fn sampler_and_alpha_changes_keep_geometry_but_hidden_stale_maps_are_evicted() {
     let coord = TileCoord::new(0, 0);
     map.set_cell(coord, crate::tilemap::TileCell::new(TileIndex::new(0)));
     let mut cache = TileChunkCache::default();
-    let geometry = cache.capture(entity, &map, Affine2::IDENTITY, Some(&tileset));
+    let geometry = cache.capture(entity, &map, Affine2::IDENTITY, Some(&tileset), false);
     let updated = tileset
         .with_sampler(crate::material::SamplerDescriptor::LINEAR_CLAMP)
         .with_alpha_mode(crate::material::AlphaMode::Blend(
             nara_asset::BlendMode::Additive,
         ));
-    let same = cache.capture(entity, &map, Affine2::IDENTITY, Some(&updated));
+    let same = cache.capture(entity, &map, Affine2::IDENTITY, Some(&updated), false);
     assert!(Arc::ptr_eq(&geometry, &same));
 
     let retain = |cache: &mut TileChunkCache, map: &Tilemap| {
@@ -30,9 +30,38 @@ fn sampler_and_alpha_changes_keep_geometry_but_hidden_stale_maps_are_evicted() {
     retain(&mut cache, &map);
     assert!(cache.maps.is_empty());
     map.set_cell(coord, crate::tilemap::TileCell::new(TileIndex::new(0)));
-    cache.capture(entity, &map, Affine2::IDENTITY, Some(&updated));
+    cache.capture(entity, &map, Affine2::IDENTITY, Some(&updated), false);
     retain(&mut cache, &map.clone());
     assert!(cache.maps.is_empty());
+}
+
+#[test]
+fn normal_map_presence_updates_a_resident_tile_basis() {
+    let mut map = Tilemap::new(Vec2::ONE);
+    let coord = TileCoord::new(0, 0);
+    map.set_cell(
+        coord,
+        crate::tilemap::TileCell::new(TileIndex::new(0))
+            .with_flip(true, false)
+            .with_rotation(TileRotation::Ccw90),
+    );
+    let mut cache = TileChunkCache::default();
+    let mut capture = |has_normal_map| {
+        cache.capture(
+            Entity::PLACEHOLDER,
+            &map,
+            Affine2::IDENTITY,
+            None,
+            has_normal_map,
+        )
+    };
+    let normal = |chunks: &TilemapChunks| chunks.entries[&coord.chunk()].data.geometry[0].normal;
+    let without_map = capture(false);
+    let with_map = capture(true);
+    assert_eq!(normal(&without_map), SpriteInstance::DEFAULT_NORMAL);
+    assert_eq!(normal(&with_map), [0.0, -1.0, -1.0, 1.0]);
+    assert!(Arc::ptr_eq(&with_map, &capture(true)));
+    assert_eq!(normal(&capture(false)), SpriteInstance::DEFAULT_NORMAL);
 }
 
 #[test]
@@ -72,7 +101,7 @@ fn breaking_a_wall_preserves_distant_geometry_and_opens_the_shadow_contour() {
     ));
     let mut cache = TileChunkCache::default();
     let capture = |cache: &mut TileChunkCache, map: &Tilemap| {
-        cache.capture(Entity::PLACEHOLDER, map, Affine2::IDENTITY, None)
+        cache.capture(Entity::PLACEHOLDER, map, Affine2::IDENTITY, None, false)
     };
     let blocked = |world: &World| {
         capture_lighting_2d(world)

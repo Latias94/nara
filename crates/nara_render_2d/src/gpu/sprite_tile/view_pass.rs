@@ -9,10 +9,11 @@ use nara_render_core::{
     gpu::{
         GpuContext, GraphResourceKey, PooledTextureDescriptor, RenderPassContext,
         RenderPresentationHook, RenderViewPass, ViewGraph, ViewPassResources, ViewStepId,
-        WgpuRenderError,
+        WgpuRenderError, multisampled_color_descriptor,
     },
     graph::PassId,
 };
+use nara_render_data::LightingRaster2d;
 use nara_window::WindowId;
 
 use crate::{
@@ -26,11 +27,12 @@ use crate::{
 
 use super::super::lighting::{LightingLayers, SOURCE_FORMAT, ShadowGrid};
 use super::{
-    Draw, DrawOwners, DrawPosition, DrawSource, GeometryQueue, MaterialDrawDiagnostics2d,
-    NativeScene, ParticleDevice, SpriteTilePass, ViewLighting,
+    Draw, DrawOwners, DrawPosition, DrawSource, GeometryQueue, LightingTier,
+    MaterialDrawDiagnostics2d, NativeScene, ParticleDevice, SpriteTilePass, ViewLighting,
     canvas::{CanvasComposite, MAX_CANVAS_GROUP_DEPTH, STENCIL_FORMAT},
     draw::{RasterClip, draw_list},
     pick_key,
+    view_msaa::{self, MSAA_SAMPLES, ViewMsaa},
 };
 
 const SPRITES: ViewStepId = ViewStepId::new("sprites");
@@ -39,6 +41,8 @@ const LIGHTING: ViewStepId = ViewStepId::new("lighting");
 const UNLIT_LAYER: ViewStepId = ViewStepId::new("unlit_layer");
 const CLEAR_VIEWPORT: ViewStepId = ViewStepId::new("clear_viewport");
 const CANVAS: ViewStepId = ViewStepId::new("canvas");
+const MSAA_PREFILL: ViewStepId = ViewStepId::new("msaa_prefill");
+const MSAA_RESOLVE: ViewStepId = ViewStepId::new("msaa_resolve");
 
 pub(super) mod texture {
     use super::GraphResourceKey;
@@ -54,6 +58,8 @@ pub(super) mod texture {
         GraphResourceKey::new("nara.2d", "nara.2d.back_buffer");
     pub(in crate::gpu::sprite_tile) const STENCIL: GraphResourceKey =
         GraphResourceKey::new("nara.2d", "2d.clip_stencil");
+    pub(super) const MSAA_COLOR: GraphResourceKey =
+        GraphResourceKey::new("nara.2d", "2d.msaa_color");
     pub(in crate::gpu::sprite_tile) const SHADOWS: [GraphResourceKey; 2] = [
         GraphResourceKey::new("nara.2d", "2d.shadow_seed_a"),
         GraphResourceKey::new("nara.2d", "2d.shadow_seed_b"),
@@ -105,9 +111,11 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        let target = pick_key(frame).0;
+        self.view_diagnostics.retain(|(id, _), _| *id != target);
         if !submitted {
             self.particle_simulation.discard_target(frame);
-            self.lighting.discard_target(pick_key(frame).0);
+            self.lighting.discard_target(target);
         }
     }
 
@@ -197,12 +205,33 @@ impl RenderViewPass for SpriteTilePass {
         self.view_lighting.clear();
         self.view_lighting
             .resize_with(frame.views().len(), ViewLighting::default);
-        for (index, lighting) in self.view_lighting.iter_mut().enumerate() {
+        let gpu = self.native.get_mut().as_ref().map(|native| &native.gpu);
+        let tier = gpu.map_or(LightingTier::Tiled, LightingTier::for_gpu);
+        let (hdr, msaa_supported) = gpu.map_or((true, false), view_msaa::hdr_support);
+        for ((index, lighting), view) in
+            self.view_lighting.iter_mut().enumerate().zip(frame.views())
+        {
             let canvas = self.canvas.get(index);
             lighting.canvas = canvas.is_some();
             lighting.stencil = canvas.is_some_and(|canvas| canvas.stencil);
+            lighting.tier = tier;
+            lighting.hdr = hdr;
+            lighting.msaa = ViewMsaa::select(
+                world
+                    .get::<LightingRaster2d>(view.camera_entity)
+                    .copied()
+                    .unwrap_or_default()
+                    .msaa,
+                canvas,
+                lighting.lighting_tier(),
+                msaa_supported,
+            );
         }
+        let has_surfaces = !self.sprites.surfaces.is_empty();
+        let mut owner_offset = 0;
         for (index, batch) in self.sprites.as_slice().iter().enumerate() {
+            let owner_range = owner_offset..owner_offset + batch.instances.len();
+            owner_offset = owner_range.end;
             if let Some(view) = frame.local_view_index(batch.view_index)
                 && self
                     .canvas
@@ -215,28 +244,40 @@ impl RenderViewPass for SpriteTilePass {
                     .next()
                     .is_some()
             {
-                {
-                    let lighting = &mut self.view_lighting[view];
-                    lighting.has_lit |= !batch.unlit;
-                    lighting.has_unlit |= batch.unlit;
-                    lighting.has_normal_maps |= batch.normal_candidate();
-                    lighting.has_additive |= batch.material.alpha_mode
-                        == AlphaMode::Blend(nara_asset::BlendMode::Additive);
+                let lighting = &mut self.view_lighting[view];
+                lighting.has_lit |= !batch.unlit;
+                lighting.has_unlit |= batch.unlit;
+                lighting.has_normal_maps |= batch.normal_candidate();
+                lighting.has_additive |=
+                    batch.material.alpha_mode == AlphaMode::Blend(nara_asset::BlendMode::Additive);
+                if has_surfaces && !lighting.has_receiver_surfaces {
+                    lighting.has_receiver_surfaces = self
+                        .sprites
+                        .owners
+                        .as_deref()
+                        .and_then(|owners| owners.get(owner_range))
+                        .is_some_and(|owners| {
+                            owners.iter().any(|owner| {
+                                self.sprites
+                                    .surfaces
+                                    .get(owner)
+                                    .is_some_and(|surface| surface.authored)
+                            })
+                        });
                 }
                 if batch.material_extension.is_some() {
                     self.custom_batches[view].push(index);
                 }
             }
         }
-        {
-            for (index, lighting) in self.view_lighting.iter_mut().enumerate() {
-                for mesh in self.auxiliary.for_view(index) {
-                    lighting.has_lit |= !mesh.unlit;
-                    lighting.has_unlit |= mesh.unlit;
-                    lighting.has_additive |=
-                        mesh.alpha_mode == AlphaMode::Blend(nara_asset::BlendMode::Additive);
-                    lighting.has_normal_maps |= mesh.normal_candidate;
-                }
+        for (index, lighting) in self.view_lighting.iter_mut().enumerate() {
+            for mesh in self.auxiliary.for_view(index) {
+                lighting.has_lit |= !mesh.unlit;
+                lighting.has_unlit |= mesh.unlit;
+                lighting.has_additive |=
+                    mesh.alpha_mode == AlphaMode::Blend(nara_asset::BlendMode::Additive);
+                lighting.has_normal_maps |= mesh.normal_candidate;
+                lighting.has_receiver_surfaces |= mesh.surface_candidate;
             }
         }
         if self
@@ -246,19 +287,42 @@ impl RenderViewPass for SpriteTilePass {
         {
             self.draw_owners = DrawOwners::capture(&self.sprites, frame);
         }
-        // Without a snapshot both the layer and canvas paths use raster-only pipelines.
-        if self
-            .native
-            .get_mut()
-            .as_ref()
-            .is_none_or(|native| native.gpu.capabilities().compute_shaders)
-            && self.view_lighting.iter().any(|lighting| lighting.has_lit)
+        if tier != LightingTier::Unlit
+            && self
+                .view_lighting
+                .iter()
+                .any(|lighting| lighting.has_lit || lighting.needs_neutral_snapshot())
         {
             let sources = LightingSources::capture(world);
-            for (view, lighting) in frame.views().iter().zip(&mut self.view_lighting) {
-                if lighting.has_lit {
-                    lighting.snapshot = sources.for_view(world, view);
+            for (index, (view, lighting)) in frame
+                .views()
+                .iter()
+                .zip(&mut self.view_lighting)
+                .enumerate()
+            {
+                let snapshot = if lighting.needs_neutral_snapshot() {
+                    sources.for_view_or_neutral(world, view)
+                } else if lighting.has_lit {
+                    sources.for_view(world, view)
+                } else {
+                    None
+                };
+                if let (Some(gpu), Some(snapshot)) = (gpu, snapshot.as_ref()) {
+                    lighting.tier = LightingTier::for_view(gpu, view, snapshot);
                 }
+                if lighting.tier != tier {
+                    lighting.msaa = ViewMsaa::select(
+                        world
+                            .get::<LightingRaster2d>(view.camera_entity)
+                            .copied()
+                            .unwrap_or_default()
+                            .msaa,
+                        self.canvas.get(index),
+                        lighting.tier,
+                        msaa_supported,
+                    );
+                }
+                lighting.set_snapshot(snapshot.filter(|_| lighting.tier != LightingTier::Unlit));
             }
         }
         self.shadow_extent = frame
@@ -276,7 +340,7 @@ impl RenderViewPass for SpriteTilePass {
     fn needs_hdr(&self) -> bool {
         self.view_lighting
             .iter()
-            .any(|lighting| lighting.snapshot.is_some())
+            .any(|lighting| lighting.hdr && lighting.snapshot.is_some())
     }
 
     fn requires_linear_scene(&self) -> bool {
@@ -347,6 +411,27 @@ impl RenderViewPass for SpriteTilePass {
         let color = graph.next_version(base_color);
         let lighting = &self.view_lighting[graph.pipeline_view_index()];
         self.stage_custom_pipelines(graph, view, lighting)?;
+        let samples = lighting.sample_count(graph.format());
+        let (draw_color, prior) = if samples == MSAA_SAMPLES {
+            let scratch = graph.transient(
+                texture::MSAA_COLOR,
+                multisampled_color_descriptor(graph.extent(), SOURCE_FORMAT, samples),
+            );
+            let (target, prior) = if load {
+                graph.add_pass(
+                    PassId("nara.2d.msaa_prefill"),
+                    MSAA_PREFILL,
+                    &[base_color],
+                    &[scratch],
+                );
+                (graph.next_version(scratch), Some(scratch))
+            } else {
+                (scratch, None)
+            };
+            (target.with_key(texture::SCENE), prior)
+        } else {
+            (color, load.then_some(base_color))
+        };
         let mut shadows = Vec::new();
         if lighting.shadow_grid(view).is_some()
             && let Some(extent) = self.shadow_extent
@@ -374,7 +459,7 @@ impl RenderViewPass for SpriteTilePass {
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 ..PooledTextureDescriptor::target(graph.extent(), graph.format())
             };
-            let mut writes = vec![color];
+            let mut writes = vec![draw_color];
             writes
                 .extend((0..canvas.depth).map(|layer| {
                     graph.transient(texture::CANVAS_GROUP.indexed(layer), descriptor)
@@ -396,48 +481,40 @@ impl RenderViewPass for SpriteTilePass {
                 writes.push(graph.transient(texture::STENCIL, stencil));
             }
             writes.extend(shadows);
-            let prior = load.then_some(base_color);
             graph.add_pass(PassId("nara.2d.canvas"), CANVAS, prior.as_slice(), &writes);
-        } else if lighting.snapshot.is_some() {
+        } else if lighting.composited() {
             let descriptor = PooledTextureDescriptor {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 ..PooledTextureDescriptor::target(graph.extent(), SOURCE_FORMAT)
             };
             let layer = graph.transient(texture::LIT, descriptor);
-            let mut sprite_writes = vec![layer];
             let mut writes = vec![color];
-            // With normal maps the first sprite step builds the lighting field, and the
-            // pre-lit color replay and final composite both consume the same distance texture.
-            if lighting.has_normal_maps {
-                sprite_writes.extend(shadows);
-            } else {
-                writes.extend(shadows);
-            }
-            graph.add_pass(PassId("nara.2d.sprites"), SPRITE_LAYER, &[], &sprite_writes);
+            writes.extend(shadows);
+            graph.add_pass(PassId("nara.2d.sprites"), SPRITE_LAYER, &[], &[layer]);
             let mut reads = vec![layer];
             if lighting.is_mixed() {
                 let unlit = graph.transient(texture::UNLIT, descriptor);
-                // Order normal-mapped replay after field preparation without keeping JFA seeds live.
-                let after_lit = lighting.has_normal_maps.then_some(layer);
-                graph.add_pass(
-                    PassId("nara.2d.unlit"),
-                    UNLIT_LAYER,
-                    after_lit.as_slice(),
-                    &[unlit],
-                );
+                graph.add_pass(PassId("nara.2d.unlit"), UNLIT_LAYER, &[], &[unlit]);
                 reads.push(unlit);
             }
-            if load {
-                reads.push(base_color);
-            }
+            reads.extend(prior);
             graph.add_pass(PassId("nara.2d.lighting"), LIGHTING, &reads, &writes);
         } else {
-            let prior = load.then_some(base_color);
+            let mut writes = vec![draw_color];
+            writes.extend(shadows);
             graph.add_pass(
                 PassId("nara.2d.sprites"),
                 SPRITES,
                 prior.as_slice(),
+                &writes,
+            );
+        }
+        if samples == MSAA_SAMPLES {
+            graph.add_pass(
+                PassId("nara.2d.msaa_resolve"),
+                MSAA_RESOLVE,
+                &[draw_color.with_key(texture::MSAA_COLOR)],
                 &[color],
             );
         }
@@ -457,6 +534,22 @@ impl RenderViewPass for SpriteTilePass {
                 "2D views require a single-sampled scene attachment",
             ));
         }
+        if step == MSAA_PREFILL {
+            return self.msaa_pipelines.prefill(
+                ctx,
+                pass.read(texture::SCENE)?.target,
+                pass.write(texture::MSAA_COLOR)?.target,
+                self.frame,
+            );
+        }
+        if step == MSAA_RESOLVE {
+            view_msaa::resolve(
+                ctx.encoder,
+                pass.read(texture::MSAA_COLOR)?.target,
+                pass.write(texture::SCENE)?.target,
+            );
+            return Ok(());
+        }
         let index = ctx
             .frame
             .views()
@@ -465,6 +558,15 @@ impl RenderViewPass for SpriteTilePass {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "2D view does not belong to this frame",
             ))?;
+        if matches!(step, SPRITES | CANVAS | LIGHTING) {
+            let lighting = &self.view_lighting[index];
+            let diagnostic = lighting
+                .msaa
+                .for_format(ctx.target.format)
+                .diagnostic(lighting.lighting_tier());
+            self.view_diagnostics
+                .insert((ctx.frame.target().logical_id(), view.id), diagnostic);
+        }
         if step == CLEAR_VIEWPORT {
             let ViewLoadOp::ClearViewport(clear_color) = view.load else {
                 return Err(WgpuRenderError::InvalidTarget(
@@ -483,7 +585,7 @@ impl RenderViewPass for SpriteTilePass {
                 ));
             }
             let target = pass.write(texture::SCENE)?.target;
-            let preserve_outside = index > 0;
+            let preserve_outside = pass.has_read(texture::SCENE);
             let mut scene = self.native.borrow_mut();
             let native = NativeScene::get(&mut scene, ctx.gpu_context(), self.frame);
             return native.clear_viewport_color(
@@ -514,14 +616,6 @@ impl RenderViewPass for SpriteTilePass {
                 separate_alpha: lighting.has_additive,
                 shadow: None,
             };
-            if lighting.has_normal_maps {
-                let prepared = self.prepared[index].lighting.as_ref().ok_or(
-                    WgpuRenderError::InvalidTarget("2D normal lighting was not prepared"),
-                )?;
-                return self
-                    .lighting
-                    .composite_prepared(ctx, view, &layers, prepared);
-            }
             layers.shadow = shadow_views(lighting, view, pass)?;
             return self.lighting.execute_layers(ctx, view, layers, snapshot);
         }
@@ -552,16 +646,13 @@ impl RenderViewPass for SpriteTilePass {
             self.prepare_draws(ctx)?;
             self.prepared_ready = true;
         }
-        let canvas = self.canvas.get(index).filter(|_| step == CANVAS);
-        if (step == SPRITE_LAYER && self.view_lighting[index].has_normal_maps)
-            || (step == CANVAS && self.view_lighting[index].forward())
-        {
+        if matches!(step, SPRITES | CANVAS) && self.view_lighting[index].forward() {
             let lighting = &self.view_lighting[index];
             let snapshot = lighting
                 .snapshot
                 .as_ref()
                 .ok_or(WgpuRenderError::InvalidTarget(
-                    "2D normal lighting was not captured",
+                    "2D forward lighting was not captured",
                 ))?;
             let prepared = self.lighting.prepare_view(
                 ctx,
@@ -569,24 +660,9 @@ impl RenderViewPass for SpriteTilePass {
                 snapshot,
                 shadow_views(lighting, view, pass)?,
             )?;
-            let view_draws = &mut self.prepared[index];
-            if let Some(native) = self.native.get_mut().as_ref()
-                && let Some(layout) = native.pipelines.normal_layout.as_ref()
-            {
-                let flat = native
-                    .textures
-                    .flat_normal(nara_render_core::image::ImageColorSpace::Linear);
-                for draw in &mut view_draws.draws {
-                    if let Some(map) = &draw.normal_map {
-                        draw.normal_binding = Some(
-                            self.lighting
-                                .bind_normal(ctx, &prepared, layout, map, flat)?,
-                        );
-                    }
-                }
-            }
-            view_draws.lighting = Some(prepared);
+            self.bind_draw_lighting(ctx, index, &prepared)?;
         }
+        let canvas = self.canvas.get(index).filter(|_| step == CANVAS);
         let view_draws = self
             .prepared
             .get_mut(index)
@@ -734,6 +810,7 @@ impl RenderViewPass for SpriteTilePass {
         self.pick_epoch = None;
         self.pending_picks.clear();
         *self.native.get_mut() = None;
+        self.msaa_pipelines = Default::default();
         self.lighting.clear_caches();
     }
 }
@@ -785,6 +862,9 @@ impl RenderPresentationHook for SpriteTilePass {
     ) {
         let target = RenderTarget::Image(image);
         self.lighting.retire_target(target);
+        if stamp.is_none() {
+            self.view_diagnostics.retain(|(id, _), _| *id != target);
+        }
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
             presented.invalidate(target, stamp);
         }
@@ -793,6 +873,7 @@ impl RenderPresentationHook for SpriteTilePass {
     fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
         let target = RenderTarget::Window(window);
         self.lighting.retire_windows(Some(window));
+        self.view_diagnostics.retain(|(id, _), _| *id != target);
         self.pending_picks
             .retain(|(pending, _), _| *pending != target);
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {

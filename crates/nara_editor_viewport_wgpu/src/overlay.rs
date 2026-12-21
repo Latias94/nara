@@ -267,6 +267,7 @@ impl PreviewScene {
         }
         let selection_stroke = OverlayStroke::new(Color::rgba(0.32, 0.74, 1.0, 0.95), 2.0);
         for &entity in selection {
+            self.append_light_occluder(entity, &mut frame);
             if let Some(quad) = self.selection_quad(entity) {
                 let corners = quad.world_corners().map(|pt| pt.0);
                 frame.primitives.push(OverlayPrimitive::Rect {

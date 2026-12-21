@@ -23,6 +23,7 @@ use crate::{
         painter_order,
         presentation::PickMesh2d,
         subtrees::{ExtractedMultiMesh2d, ExtractedSubtrees},
+        surface::LightingDraw2d,
     },
     tilemap::Tilemap,
 };
@@ -32,7 +33,7 @@ use nara_render_data::{AlphaMode, RenderLayers};
 use super::{
     Draw, DrawPosition, NativeScene, ViewLighting, append_uniform,
     canvas::CanvasViews,
-    geometry::normal_encoding,
+    geometry::{ReceiverQuery, normal_encoding},
     multi_mesh::MultiMeshUniform,
     particles::{ExtractedEmitter, ParticleViewUniform},
 };
@@ -63,8 +64,10 @@ pub(super) struct QueuedGeometry {
     pub(super) unlit: bool,
     pub(super) alpha_mode: AlphaMode,
     pub(super) normal_candidate: bool,
+    pub(super) surface_candidate: bool,
     pub(super) before: DrawPosition,
     uniform_offset: Option<u32>,
+    lighting_offset: Option<u32>,
 }
 
 #[derive(Default)]
@@ -246,9 +249,11 @@ impl GeometryQueue {
                     order,
                     unlit: mesh.unlit,
                     alpha_mode: mesh.instance.alpha_mode,
-                    normal_candidate: !matches!(mesh.normal, NormalMapState::Absent),
+                    normal_candidate: !mesh.unlit && !matches!(mesh.normal, NormalMapState::Absent),
+                    surface_candidate: mesh.surface.authored,
                     before: DrawPosition(usize::MAX, 0),
                     uniform_offset: None,
+                    lighting_offset: None,
                 });
             }
             for mesh in multi_meshes
@@ -261,6 +266,9 @@ impl GeometryQueue {
                     sort_key: 0,
                     sort_y: 0.0,
                 };
+                if !order.z.is_finite() {
+                    continue;
+                }
                 if canvas
                     .as_mut()
                     .is_some_and(|canvas| !canvas.candidate(mesh.entity, order))
@@ -286,9 +294,11 @@ impl GeometryQueue {
                     order,
                     unlit: mesh.unlit,
                     alpha_mode: mesh.mesh.alpha_mode,
-                    normal_candidate: !matches!(mesh.normal, NormalMapState::Absent),
+                    normal_candidate: !mesh.unlit && !matches!(mesh.normal, NormalMapState::Absent),
+                    surface_candidate: mesh.surface.authored,
                     before: DrawPosition(usize::MAX, 0),
                     uniform_offset: None,
+                    lighting_offset: None,
                 });
             }
             for (source, emitter) in particles
@@ -331,8 +341,10 @@ impl GeometryQueue {
                     unlit: true,
                     alpha_mode: emitter.settings.alpha_mode,
                     normal_candidate: false,
+                    surface_candidate: false,
                     before: DrawPosition(usize::MAX, 0),
                     uniform_offset: None,
+                    lighting_offset: None,
                 });
             }
             queued.draws.sort_by(|left, right| {
@@ -468,6 +480,31 @@ impl GeometryQueue {
             .transpose()
     }
 
+    pub(super) fn pack_lighting(
+        &mut self,
+        index: usize,
+        lighting: &ViewLighting,
+        query: &ReceiverQuery,
+        mut pack: impl FnMut(LightingDraw2d) -> Result<u32, WgpuRenderError>,
+    ) -> Result<(), WgpuRenderError> {
+        let Some(view) = self.views.get_mut(index) else {
+            return Ok(());
+        };
+        for draw in &mut view.draws {
+            if !lighting.forward() && !(lighting.snapshot.is_some() && draw.normal_candidate) {
+                continue;
+            }
+            let surface = match draw.geometry {
+                Geometry::Mesh { source, .. } => &self.mesh_sources[source].surface,
+                Geometry::MultiMesh { source, .. } => &self.multi_mesh_sources[source].surface,
+                Geometry::Particles { .. } => continue,
+            };
+            let record = query.record(surface, Some(draw.entity), draw.order.z, draw.unlit);
+            draw.lighting_offset = Some(pack(record)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_draw(
         &self,
         native: &mut NativeScene,
@@ -490,7 +527,7 @@ impl GeometryQueue {
                     &self.mesh_sources[source],
                     (transforms, uniforms.zip(draw.uniform_offset), view_offset),
                     *mesh_instance,
-                    index,
+                    (index, draw.lighting_offset),
                     lighting,
                 )?;
                 *mesh_instance += 1;
@@ -509,6 +546,7 @@ impl GeometryQueue {
                     lighting,
                     uniform,
                     index,
+                    draw.lighting_offset,
                 )
             }
             Geometry::Particles { source, .. } => {
@@ -623,6 +661,11 @@ pub(super) struct MeshInstance {
 }
 
 impl MeshInstance {
+    pub(super) const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+        3 => Float32x2, 4 => Float32x2, 5 => Float32x2, 6 => Float32x4,
+        10 => Float32x4, 11 => Float32, 12 => Uint32
+    ];
+
     fn project(mapping: ViewMapping2d, affine: Affine2, mesh: &ExtractedMesh2d) -> Option<Self> {
         let x = mapping.world_vector_to_clip(affine.matrix2.x_axis);
         let y = mapping.world_vector_to_clip(affine.matrix2.y_axis);
@@ -740,6 +783,7 @@ fn skinned_bounds_include_f32_cancellation_before_projection() {
         palette: Some(vec![pose].into()),
         normal: NormalMapState::Absent,
         normal_scale: 1.0,
+        surface: Default::default(),
     };
     assert!(MeshInstance::project(mapping, mesh.affine, &mesh).is_some());
     assert!(

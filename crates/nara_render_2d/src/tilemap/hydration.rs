@@ -50,6 +50,13 @@ impl Plugin for TilemapSourceHydrationPlugin {
                 .in_set(TilemapSourceHydrationSet)
                 .after(ResolveTilemapAssets),
         )?;
+        #[cfg(feature = "sprite-render")]
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            crate::lighting::hydrate_tilemap_occluders
+                .in_set(TilemapSourceHydrationSet)
+                .after(hydrate_tilemaps),
+        )?;
         Ok(())
     }
 }

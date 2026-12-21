@@ -47,11 +47,17 @@ pub(super) struct Draw {
     pub(super) instances: Range<u32>,
     pub(super) texture: wgpu::BindGroup,
     pub(super) material: Option<wgpu::BindGroup>,
-    pub(super) normal_map: Option<wgpu::TextureView>,
-    pub(super) normal_binding: Option<wgpu::BindGroup>,
+    pub(super) lighting: Option<DrawLighting>,
     pub(super) view_binding: Option<wgpu::BindGroup>,
     pub(super) view_uniform_offset: Option<u32>,
     pub(super) immediates: Option<WgpuTileView>,
+}
+
+#[derive(Clone)]
+pub(super) struct DrawLighting {
+    pub(super) maps: [wgpu::TextureView; 3],
+    pub(super) offset: u32,
+    pub(super) binding: Option<wgpu::BindGroup>,
 }
 
 #[derive(Clone, Copy)]
@@ -167,8 +173,8 @@ fn draw_run(
         if pipeline != Some(selected) {
             pass.set_pipeline(selected);
             // A change in lower slots can invalidate Vulkan's higher descriptor sets even
-            // when the next draw uses the same normal group. Force WGPU to bind it again.
-            if draw.normal_binding.is_some() {
+            // when the next draw uses the same lighting group. Force WGPU to bind it again.
+            if draw.lighting.is_some() {
                 pass.set_bind_group(3, None, &[]);
             }
             pipeline = Some(selected);
@@ -198,8 +204,10 @@ fn draw_run(
         {
             pass.set_bind_group(2, view, draw.view_uniform_offset.as_slice());
         }
-        if let Some(normal) = &draw.normal_binding {
-            pass.set_bind_group(3, normal, &[]);
+        if let Some(lighting) = &draw.lighting
+            && let Some(binding) = &lighting.binding
+        {
+            pass.set_bind_group(3, binding, &[lighting.offset]);
         }
         match &draw.geometry {
             DrawGeometry::MultiMesh(buffer) => {

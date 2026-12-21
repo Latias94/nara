@@ -177,6 +177,7 @@ impl ExtractedSprites {
 #[derive(Debug, Default, Clone)]
 pub(super) struct SpriteSnapshot {
     sprites: Vec<ExtractedSprite>,
+    pub(super) surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
     needs_texture_checks: bool,
     tilemaps: Vec<ExtractedTilemap>,
     tile_cells: usize,
@@ -188,6 +189,7 @@ pub(super) struct SpriteSnapshot {
 impl PartialEq for SpriteSnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.sprites == other.sprites
+            && self.surfaces == other.surfaces
             && self.tilemaps == other.tilemaps
             && self.images == other.images
             && self.products == other.products
@@ -213,6 +215,11 @@ impl SpriteSnapshot {
     pub(super) fn clear(&mut self) {
         self.needs_texture_checks = false;
         self.sprites.clear();
+        if let Some(surfaces) = Arc::get_mut(&mut self.surfaces) {
+            surfaces.clear();
+        } else if !self.surfaces.is_empty() {
+            self.surfaces = Arc::default();
+        }
         self.tilemaps.clear();
         self.tile_cells = 0;
         self.images.clear();
@@ -358,7 +365,7 @@ impl SpriteInstance {
         self.slice_uv.map_or(self.uv, |slice| slice.uv)
     }
 
-    pub(super) fn vertex_bits(self) -> [u32; 14] {
+    pub(super) fn vertex_bits(self) -> [u32; 18] {
         [
             self.center.x,
             self.center.y,
@@ -374,6 +381,10 @@ impl SpriteInstance {
             self.uv.min.y,
             self.uv.size.x,
             self.uv.size.y,
+            self.normal[0],
+            self.normal[1],
+            self.normal[2],
+            self.normal[3],
         ]
         .map(f32::to_bits)
     }
@@ -539,6 +550,7 @@ impl SpriteMaterialKey {
 #[derive(Debug, Default, Clone, PartialEq, Resource)]
 pub struct QueuedSpriteItems {
     items: Vec<QueuedSpriteItem>,
+    pub(super) surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
     #[cfg(feature = "wgpu")]
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
     #[cfg(feature = "wgpu")]
@@ -698,6 +710,8 @@ impl SpriteBatch {
 #[derive(Debug, Default, Clone, PartialEq, Resource)]
 pub struct SpriteBatches {
     pub(super) batches: Arc<Vec<SpriteBatch>>,
+    pub(crate) surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
+    pub(crate) lighting_depths: Arc<[f32]>,
     #[cfg(feature = "wgpu")]
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
     #[cfg(feature = "wgpu")]
@@ -718,6 +732,8 @@ impl SpriteBatches {
     #[cfg(all(test, feature = "wgpu"))]
     pub(crate) fn replace(&mut self, batches: Vec<SpriteBatch>) {
         self.batches = batches.into();
+        self.surfaces = Arc::default();
+        self.lighting_depths = Arc::default();
         #[cfg(feature = "wgpu")]
         {
             self.views = None;

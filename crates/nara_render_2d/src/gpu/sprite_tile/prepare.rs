@@ -8,13 +8,15 @@ use nara_render_core::{
 };
 
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind};
+use crate::sprite_render::surface::{CapturedSurface2d, LightingDraw2d};
 
 use super::super::lighting::PreparedLighting;
 use super::{
     Draw, DrawGeometry, DrawPipelineKey, DrawPipelines, DrawPosition, DrawSource,
     MaterialDrawDiagnostics2d, Projection, SpriteTilePass, ViewLighting,
     canvas::{CanvasCommands, CanvasComposite},
-    geometry::{BatchGeometry, FrameGeometry, TileBuffers},
+    draw::DrawLighting,
+    geometry::{BatchGeometry, FrameGeometry, TileBuffers, normal_encoding},
     meshes::MeshBuffers2d,
     multi_mesh::MultiMeshBuffers,
     pipeline::{Pipelines, UniformBindings},
@@ -31,8 +33,8 @@ pub(super) struct PreparedView {
     pub(super) canvas_commands: CanvasCommands,
     pub(super) view_binding: Option<wgpu::BindGroup>,
     pub(super) canvas_uniforms: Option<wgpu::Buffer>,
+    pub(super) lighting_uniforms: Option<wgpu::Buffer>,
     pub(super) immediates: Option<WgpuTileView>,
-    pub(super) lighting: Option<PreparedLighting>,
 }
 
 pub(super) struct NativeScene {
@@ -234,6 +236,51 @@ impl SpriteTilePass {
         }
         self.auxiliary
             .pack_uniforms(uniform_bytes, alignment as usize)?;
+        let lighting_offsets = &mut geometry.lighting_offsets;
+        lighting_offsets.clear();
+        let default_surface = CapturedSurface2d::default();
+        let mut pack_lighting = |record: LightingDraw2d| {
+            use std::collections::hash_map::Entry;
+            let offset = match lighting_offsets.entry(bytemuck::cast(record)) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let offset = append_uniform(
+                        uniform_bytes,
+                        alignment as usize,
+                        bytemuck::bytes_of(&record),
+                    )?;
+                    *entry.insert(u32::try_from(offset).map_err(|_| {
+                        WgpuRenderError::Capacity("2D lighting uniform offset exceeds WGPU limits")
+                    })?)
+                }
+            };
+            Ok(offset)
+        };
+        for (index, (view, lighting)) in geometry
+            .views
+            .iter_mut()
+            .zip(&self.view_lighting)
+            .enumerate()
+        {
+            for draw in &mut view.batches {
+                let batch = batch_for(draw);
+                if lighting.forward() || lighting.normal_mapped(batch) {
+                    let (record, _) = view.receiver_query.sprite_record(
+                        &self.sprites,
+                        draw.position,
+                        &default_surface,
+                        batch.unlit,
+                    );
+                    draw.lighting_offset = Some(pack_lighting(record)?);
+                }
+            }
+            self.auxiliary.pack_lighting(
+                index,
+                lighting,
+                &view.receiver_query,
+                &mut pack_lighting,
+            )?;
+        }
         self.canvas
             .pack_uniforms(uniform_bytes, alignment as usize)?;
         self.uniform_usage.observe(uniform_bytes.len());
@@ -295,10 +342,12 @@ impl SpriteTilePass {
                 let batch = batch_for(draw);
                 let normal_mapped = lighting.normal_mapped(batch);
                 let buffer: &wgpu::Buffer = if let Some(chunk) = &batch.tile_chunk {
+                    let encoding = normal_mapped.then(|| normal_encoding(&batch.normal_map));
                     let key = (
                         chunk.entity,
                         chunk.change.coord,
                         chunk.geometry.as_ptr().addr(),
+                        encoding,
                     );
                     match staging.chunks.entry(key) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -308,6 +357,7 @@ impl SpriteTilePass {
                                 packet.source_generation(),
                                 submission,
                                 chunk,
+                                encoding,
                             )?)
                         }
                     }
@@ -324,6 +374,15 @@ impl SpriteTilePass {
                     ))?
                 };
                 let key = native.pipeline_key(batch, target, lighting);
+                let surface = draw
+                    .lighting_offset
+                    .and_then(|_| {
+                        let (owner, _) = self
+                            .sprites
+                            .lighting_identity(draw.position.0, draw.position.1);
+                        owner.and_then(|owner| self.sprites.surfaces.get(&owner))
+                    })
+                    .unwrap_or(&default_surface);
                 let mut sprite = native.prepare_draw(
                     ctx,
                     draw,
@@ -335,6 +394,7 @@ impl SpriteTilePass {
                         selected
                             .get(draw.source_index)
                             .and_then(|source| source.material.as_deref()),
+                        surface,
                     ),
                 )?;
                 sprite.view_binding = uniforms
@@ -405,11 +465,53 @@ impl SpriteTilePass {
             if lighting.canvas {
                 prepared.canvas_uniforms = uniforms.clone();
             }
+            prepared.lighting_uniforms = prepared
+                .draws
+                .iter()
+                .any(|draw| draw.lighting.is_some())
+                .then(|| uniforms.clone())
+                .flatten();
             prepared.draw_usage.observe(prepared.draws.len());
             prepared.immediates = immediates;
         }
         staging.finish_target();
         native.staging = geometry;
+        Ok(())
+    }
+
+    pub(super) fn bind_draw_lighting(
+        &mut self,
+        ctx: &RenderPassContext<'_>,
+        index: usize,
+        prepared: &PreparedLighting,
+    ) -> Result<(), WgpuRenderError> {
+        let view = &mut self.prepared[index];
+        let Some(buffer) = &view.lighting_uniforms else {
+            return Ok(());
+        };
+        let layout = self
+            .native
+            .get_mut()
+            .as_mut()
+            .and_then(|native| native.pipelines.surface_layout(ctx.device, prepared.tier()))
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "2D surface layout is missing",
+            ))?;
+        for draw in &mut view.draws {
+            if let Some(lighting) = &mut draw.lighting {
+                lighting.binding = Some(self.lighting.bind_surface(
+                    ctx,
+                    prepared,
+                    &layout,
+                    wgpu::BufferBinding {
+                        buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(64),
+                    },
+                    lighting.maps.each_ref(),
+                )?);
+            }
+        }
         Ok(())
     }
 }
@@ -491,7 +593,8 @@ impl NativeScene {
         )
         .with_texture(batch.image.as_ref());
         key.normal_mapped = normal_mapped;
-        key.flat_lit = lighting.forward() && !batch.unlit && !normal_mapped;
+        key.flat_lit = lighting.forward() && !normal_mapped;
+        key.use_view_lighting(lighting);
         key.stencil = lighting.stencil;
         key
     }
@@ -503,7 +606,7 @@ impl NativeScene {
         batch: &SpriteBatch,
         buffer: &wgpu::Buffer,
         uniform: Option<(&wgpu::Buffer, u64)>,
-        (key, active): (DrawPipelineKey, Option<&BoundMaterial>),
+        (key, active, surface): (DrawPipelineKey, Option<&BoundMaterial>, &CapturedSurface2d),
     ) -> Result<Draw, WgpuRenderError> {
         let (pipelines, texture, material) = if let Some(active) = active {
             let (buffer, offset) = uniform.ok_or_else(|| {
@@ -541,9 +644,13 @@ impl NativeScene {
             (pipelines, texture, None)
         };
         let DrawPipelines { color, coverage } = pipelines;
-        let normal_map = (key.normal_mapped || key.flat_lit)
-            .then(|| self.textures.normal_view(ctx, &batch.normal_map))
-            .transpose()?;
+        let draw_lighting = self.prepare_surface(
+            ctx,
+            key,
+            &batch.normal_map,
+            surface,
+            geometry.lighting_offset,
+        )?;
         Ok(Draw {
             source: DrawSource::Sprite(geometry.position),
             pipeline: color,
@@ -556,12 +663,37 @@ impl NativeScene {
             instances: geometry.instances.clone(),
             texture,
             material,
-            normal_map,
-            normal_binding: None,
+            lighting: draw_lighting,
             view_binding: None,
             view_uniform_offset: None,
             immediates: None,
         })
+    }
+
+    pub(super) fn prepare_surface(
+        &self,
+        ctx: &mut RenderPassContext<'_>,
+        key: DrawPipelineKey,
+        normal: &crate::sprite_render::NormalMapState,
+        surface: &CapturedSurface2d,
+        offset: Option<u32>,
+    ) -> Result<Option<DrawLighting>, WgpuRenderError> {
+        if !key.normal_mapped && !key.flat_lit {
+            return Ok(None);
+        }
+        let offset = offset.ok_or(WgpuRenderError::InvalidTarget(
+            "2D surface draw data is missing",
+        ))?;
+        let normal = if key.normal_mapped {
+            normal
+        } else {
+            &crate::sprite_render::NormalMapState::Absent
+        };
+        Ok(Some(DrawLighting {
+            maps: self.textures.surface_views(ctx, normal, surface)?,
+            offset,
+            binding: None,
+        }))
     }
 }
 

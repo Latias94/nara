@@ -10,7 +10,7 @@ use nara_asset::{
     cooked::{AssetBuildManifest, AssetSegmentDescriptor, encode_npak},
 };
 use nara_core::{Color, Vec2, Vec3};
-use nara_ecs::{Mut, World};
+use nara_ecs::{Entity, Mut, World};
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
     gpu::SpriteTilePass,
@@ -31,11 +31,16 @@ use nara_render_2d::{
 use nara_render_core::{
     Extent2d, ExtractedViews, PostProcessMode, RenderImage2d, RenderImagePacket,
     RenderImageTargets, RenderPlugin, RenderTarget, build_image_render_frame_packet,
-    gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
+    gpu::{
+        GpuContext, GpuDeviceRequirements, GpuFeatureTier, RenderInput, Renderer, WgpuImageOutput,
+        WgpuNativeWorkStats, readback_rgba8,
+    },
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin},
 };
 use nara_render_host::write_rgba8_png;
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
+
+mod tier1;
 
 const WIDTH: u32 = 192;
 const HEIGHT: u32 = 160;
@@ -442,7 +447,21 @@ fn spotlight_penumbra_and_flat_sprites_survive_normal_lighting() {
         .iter()
         .zip(shadowed.as_chunks::<{ WIDTH as usize * 4 }>().0)
     {
-        assert_eq!(flat_row[..80 * 4], mixed_row[..80 * 4]);
+        // Composited lighting stores base RGB in an FP16 layer before lighting it.
+        // Forward lighting can quantize the final RGB one sRGB code value differently.
+        for (flat, mixed) in flat_row.as_chunks::<4>().0[..80]
+            .iter()
+            .zip(&mixed_row.as_chunks::<4>().0[..80])
+        {
+            assert_eq!(flat[3], mixed[3]);
+            assert!(
+                flat[..3]
+                    .iter()
+                    .zip(&mixed[..3])
+                    .all(|(a, b)| a.abs_diff(*b) <= 1),
+                "flat composited pixel {flat:?} differs from forward pixel {mixed:?}"
+            );
+        }
     }
     for _ in 0..3 {
         let (warm, work) = probe.frame();
@@ -482,7 +501,7 @@ fn spotlight_penumbra_and_flat_sprites_survive_normal_lighting() {
     });
     assert_eq!(probe.frame().0, baseline);
     eprintln!(
-        "spotlight red probes umbra={blocked} open={unblocked} outside_cone={outside} penumbra_pixels={partial}; flat pixels identical; 3 flat and 3 normal/JFA warm frames each allocated 0 GPU buffers and 0 textures"
+        "spotlight red probes umbra={blocked} open={unblocked} outside_cone={outside} penumbra_pixels={partial}; flat RGB delta <= 1; 3 flat and 3 normal/JFA warm frames each allocated 0 GPU buffers and 0 textures"
     );
     probe.runtime.finish().unwrap();
 }
@@ -688,6 +707,11 @@ fn fixture() -> (App, RenderImagePacket) {
     )
     .unwrap()
     .with_post_process_mode(PostProcessMode::Disabled);
+    let (app, _) = fixture_for(packet, VIEW_HEIGHT);
+    (app, packet)
+}
+
+fn fixture_for(packet: RenderImagePacket, view_height: f32) -> (App, Entity) {
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
@@ -703,13 +727,15 @@ fn fixture() -> (App, RenderImagePacket) {
     world.insert_resource(LightingDefaults2d(Lighting2d {
         ambient: Color::rgb(0.035, 0.035, 0.035),
     }));
-    world.spawn(
-        Camera2d::default()
-            .with_target(RenderTarget::Image(packet.image()))
-            .with_viewport_height(VIEW_HEIGHT)
-            .with_clear_color(Some(Color::rgb(0.009, 0.013, 0.021))),
-    );
-    (app, packet)
+    let camera = world
+        .spawn(
+            Camera2d::default()
+                .with_target(RenderTarget::Image(packet.image()))
+                .with_viewport_height(view_height)
+                .with_clear_color(Some(Color::rgb(0.009, 0.013, 0.021))),
+        )
+        .id();
+    (app, camera)
 }
 
 fn image_asset(
@@ -783,9 +809,24 @@ struct Probe {
 
 impl Probe {
     fn new(app: App, image: RenderImagePacket) -> Self {
+        Self::with_tier(app, image, None)
+    }
+
+    fn with_tier(app: App, image: RenderImagePacket, tier: Option<GpuFeatureTier>) -> Self {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         descriptor.backends = wgpu::Backends::VULKAN;
-        let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+        let gpu = GpuContext::request_with_requirements(
+            wgpu::Instance::new(descriptor),
+            None,
+            GpuDeviceRequirements {
+                max_feature_tier: tier,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if let Some(tier) = tier {
+            assert_eq!(gpu.feature_tier(), tier);
+        }
         let adapter = gpu.adapter().get_info();
         assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
         let limits = gpu.device().limits();
@@ -806,12 +847,21 @@ impl Probe {
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut World)) {
-        self.runtime
+        let outcome = self
+            .runtime
             .with_driver_scope(|scope| scope.with_world_mut(edit))
             .unwrap();
+        assert!(outcome.post_operation_fault.is_none());
     }
 
     fn frame(&mut self) -> (Vec<u8>, WgpuNativeWorkStats) {
+        let (output, work) = self.render();
+        let pixels =
+            readback_rgba8(self.renderer.context(), output.native_texture().unwrap()).unwrap();
+        (pixels, work)
+    }
+
+    fn render(&mut self) -> (WgpuImageOutput, WgpuNativeWorkStats) {
         self.frame += 1;
         self.runtime.drive(Duration::from_millis(17)).unwrap();
         let world = self.runtime.world();
@@ -827,9 +877,7 @@ impl Probe {
             .renderer
             .render_to_image(world, &RenderInput::capture(world, packet))
             .unwrap();
-        let pixels =
-            readback_rgba8(self.renderer.context(), output.native_texture().unwrap()).unwrap();
-        (pixels, report.work)
+        (output, report.work)
     }
 }
 

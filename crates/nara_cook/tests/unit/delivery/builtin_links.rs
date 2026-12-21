@@ -11,8 +11,8 @@ fn cook_validates_builtin_render_ui_particle_and_stream_audio_links_for_scenes_a
     use nara_audio::AudioStreamPlayer;
     use nara_core::{Affine3A, DocumentId, EntityUuid, Vec2, Vec3};
     use nara_render_data::{
-        LodGroup3d, LodLevel3d, ParticleEmitter2d, ParticleEmitterConfig, WorldUi3d,
-        WorldUiResolution,
+        LightSurface2d, LocalLightOptics2d, LodGroup3d, LodLevel3d, ParticleEmitter2d,
+        ParticleEmitterConfig, WorldUi3d, WorldUiResolution,
     };
     use nara_scene::authoring::{SceneDocument, SceneEntity};
     use nara_scene::cooked::{CookedPrefab, CookedScene};
@@ -343,6 +343,40 @@ export component Hud() {
                 actual: NpakEntryKind::Material,
             }) if actual_owner == owner && reference == material2d_ref
         ));
+
+        for field in ["cookie", "normal_map", "specular_roughness_map", "mask_map"] {
+            let mut row = SceneEntity::new(entity_id, "Bad Lighting Image");
+            let wrong = Some(material2d_ref.into());
+            if field == "cookie" {
+                row.set(&LocalLightOptics2d {
+                    cookie: wrong,
+                    ..Default::default()
+                })
+                .unwrap();
+            } else {
+                let mut surface = LightSurface2d::default();
+                *match field {
+                    "normal_map" => &mut surface.normal_map,
+                    "specular_roughness_map" => &mut surface.specular_roughness_map,
+                    "mask_map" => &mut surface.mask_map,
+                    _ => unreachable!(),
+                } = wrong;
+                row.set(&surface).unwrap();
+            }
+            write_doc(row);
+            assert!(
+                matches!(
+                    cook(),
+                    Err(DeliveryError::WrongProductKind {
+                        owner: actual_owner,
+                        reference,
+                        expected: NpakEntryKind::Image,
+                        actual: NpakEntryKind::Material,
+                    }) if actual_owner == owner && reference == material2d_ref
+                ),
+                "{field}"
+            );
+        }
 
         // Negative 5: AudioStreamPlayer clip -> Image rejected.
         let mut row = SceneEntity::new(entity_id, "Bad Stream Kind");

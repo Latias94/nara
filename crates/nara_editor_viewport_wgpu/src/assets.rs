@@ -18,9 +18,10 @@ use nara_core::{
     vfs::{DirAssetSource, VfsPath},
 };
 use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
+use nara_render_data::{LightSurface2d, LocalLightOptics2d};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
-use nara_scene::components::TilemapSource;
 use nara_scene::components::{Mesh3d, ModelScene3dSource, SkyboxSource, StandardMaterial};
+use nara_scene::components::{SceneAssetLinks, TilemapSource};
 
 use super::{
     PreviewError, ViewportImageDecodeError, ViewportKtx2DecodeError, ViewportMaterialError,
@@ -156,6 +157,13 @@ impl PreviewAssets {
         let mut overrides = Vec::new();
         let mut image_products = Vec::new();
         for row in &document.entities {
+            let mut image_link = |_, product, _| image_products.push(product);
+            if let Some(optics) = typed::<LocalLightOptics2d>(row)? {
+                optics.visit_asset_links(&mut image_link);
+            }
+            if let Some(surface) = typed::<LightSurface2d>(row)? {
+                surface.visit_asset_links(&mut image_link);
+            }
             if let Some(model) = typed::<ModelScene3dSource>(row)? {
                 let key = model.model;
                 overrides.extend(model.material);

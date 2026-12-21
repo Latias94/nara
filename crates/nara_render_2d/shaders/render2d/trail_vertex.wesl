@@ -2,6 +2,7 @@ struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
     @location(1) uv: vec2<f32>,
+    @location(6) @interpolate(flat) surface_atlas_bounds: vec4f,
 };
 
 @vertex
@@ -19,5 +20,5 @@ fn vs_main(
     let center = select(start_center, end_center, at_end);
     let offset = select(start_offset, end_offset, at_end);
     return VertexOutput(vec4(center + offset * side, 0.0, 1.0),
-                        select(start_color, end_color, at_end), vec2(0.5));
+                        select(start_color, end_color, at_end), vec2(0.5), vec4f(0.0));
 }

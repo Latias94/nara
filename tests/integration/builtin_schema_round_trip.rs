@@ -29,15 +29,18 @@ use nara::{
     render_core::RenderViewId,
     render_data::{
         AmbientCubeGrid3d, BackBufferCopy2d, BackBufferSprite2d, BloomSettings, CloudWeatherMap3d,
-        ColorGradingSettings, DdgiVolume3d, DetailLayer3d, DirectionalLight2d, FogVolume3d,
-        FoliageField3dSource, FxaaSettings, GiDirtyRegion3d, GiEmissiveProxy3d, HdrSettings,
-        HeroCloudVolume3d, InkCreaseSettings3d, Lightmap3dSource, MaterialParameterOverrides,
-        MotionVectors3d, OutlineSettings3d, PainterlySettings3d, River3d, ScreenFadeSettings,
-        SharpenSettings, SpriteMask2d, SpriteMaskReceiver2d, SscsSettings, SsilSettings,
-        SurfaceAccumulation3d, SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
-        SurfaceAccumulationWarmSource3d, TemporalJitter3d, Terrain3dSource, VignetteSettings,
-        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d,
-        WorldInteractor3d,
+        ColorGradingSettings, DdgiVolume3d, DetailLayer3d, DirectionalLight2d, Emissive2d,
+        FogVolume3d, FoliageField3dSource, FxaaSettings, GiDirtyRegion3d, GiEmissiveProxy3d,
+        HdrSettings, HeroCloudVolume3d, InkCreaseSettings3d, LightBlendMode2d, LightInfluence2d,
+        LightMaskChannel2d, LightOccluderOptions2d, LightReceiver2d, LightSurface2d,
+        LightTransmittance2d, LightZRange2d, LightingRaster2d, LightingSnap2d, Lightmap3dSource,
+        LocalLightOptics2d, MaterialParameterOverrides, MotionVectors3d, Msaa2d, OutlineSettings3d,
+        PainterlySettings3d, River3d, ScreenFadeSettings, SelfShadow2d, SharpenSettings,
+        SpriteMask2d, SpriteMaskReceiver2d, SscsSettings, SsilSettings, SurfaceAccumulation3d,
+        SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
+        SurfaceAccumulationWarmSource3d, TemporalJitter3d, Terrain3dSource,
+        TilemapOccluderSource2d, VignetteSettings, VolumetricClouds3d, VolumetricFog3d,
+        VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
     },
     render2d::sprite_render::SpriteRenderPlugin,
     render3d::{LodSettings3d, ShadowLodPolicy},
@@ -196,6 +199,15 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         SpotLight2d,
         Lighting2d,
         LightOccluder2d,
+        LightInfluence2d,
+        LightReceiver2d,
+        LightOccluderOptions2d,
+        LocalLightOptics2d,
+        LightSurface2d,
+        Emissive2d,
+        LightingRaster2d,
+        LightTransmittance2d,
+        TilemapOccluderSource2d,
         ParallaxLayer2d,
         Trail2d,
         CameraBounds2d,
@@ -306,7 +318,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 138);
+    assert_eq!(ids.len(), 147);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {
@@ -382,6 +394,280 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
             spatial: true,
         },
     );
+}
+
+#[test]
+fn wave98a_companions_round_trip_ron_postcard_prefab_overrides_and_cook_references() {
+    use nara::{
+        reflect::SchemaValue,
+        scene::{
+            SceneAsset,
+            authoring::{
+                PrefabInstance,
+                prefab::{PrefabOverridePath, encode_override_value},
+            },
+            cook::cook_prefab,
+            cooked::{CookedPrefab, CookedScene},
+        },
+    };
+
+    let image_source = MESH.parse().unwrap();
+    let image = |name| AssetProductRef::named(image_source, name).unwrap();
+    let [cookie, normal, specular, mask, replacement] =
+        ["cookie", "normal", "specular", "mask", "replacement"].map(image);
+    let mut row = SceneEntity::new(RIGHT.parse().unwrap(), "Lighting companions");
+    row.set(&LightInfluence2d {
+        light_mask: 0x8000_0001,
+        shadow_cull_mask: 0x4000_0002,
+        z_range: Some(LightZRange2d {
+            min: -4.0,
+            max: 9.0,
+        }),
+        blend_mode: LightBlendMode2d::Subtract,
+        mix_weight: 0.75,
+        order: -3,
+        mask_channel: LightMaskChannel2d::G,
+    })
+    .unwrap();
+    row.set(&LightReceiver2d {
+        light_mask: 0x8000_0001,
+        receives_shadows: false,
+        height: 3.0,
+    })
+    .unwrap();
+    row.set(&LightOccluderOptions2d {
+        occluder_mask: 0x4000_0002,
+        self_shadow: SelfShadow2d::Cast,
+        trim_scale: 0.875,
+        top: Some(8.0),
+    })
+    .unwrap();
+    row.set(&LocalLightOptics2d {
+        height: Some(12.0),
+        falloff_exponent: 3.5,
+        cookie: Some(cookie.into()),
+        cookie_uv_scale: Vec2::new(-2.0, 0.5),
+        cookie_uv_offset: Vec2::new(0.25, -0.125),
+    })
+    .unwrap();
+    row.set(&LightSurface2d {
+        normal_map: Some(normal.into()),
+        normal_scale: 0.625,
+        specular: Color::rgb(1.5, 0.5, 0.25),
+        roughness: 0.125,
+        specular_roughness_map: Some(specular.into()),
+        mask_map: Some(mask.into()),
+    })
+    .unwrap();
+    row.set(&Emissive2d {
+        color: Color::rgba(0.25, 2.0, 4.0, 0.5),
+        intensity: 5.0,
+        mask_channel: LightMaskChannel2d::A,
+        gi_strength: 0.5,
+    })
+    .unwrap();
+    row.set(&LightingRaster2d {
+        snap: LightingSnap2d::WorldTexel {
+            size: 2.0,
+            origin: Vec2::new(-8.0, 16.0),
+        },
+        msaa: Msaa2d::X4,
+    })
+    .unwrap();
+    row.set(&LightTransmittance2d {
+        opacity: 0.625,
+        tint: Color::rgb(0.125, 0.5, 0.875),
+        reference_thickness: 3.0,
+    })
+    .unwrap();
+
+    fn check_postcard<T: Schema>(row: &SceneEntity) {
+        let native = row.typed::<T>().unwrap().unwrap();
+        let schema = T::type_schema().unwrap();
+        assert_eq!(
+            &schema
+                .with_defaults(ComponentValue::Map(Default::default()))
+                .unwrap(),
+            schema.authoring_initial_value().unwrap()
+        );
+        let value = native.encode_component().unwrap();
+        let bytes = native.encode_postcard().unwrap();
+        let mut native_references = Vec::new();
+        native
+            .visit_postcard_references(&mut |reference| native_references.push(reference))
+            .unwrap();
+        let mut dynamic_references = Vec::new();
+        assert_eq!(
+            schema
+                .encode_postcard_value_with_references(&value, |reference| {
+                    dynamic_references.push(reference);
+                })
+                .unwrap(),
+            bytes,
+            "{}",
+            T::COMPONENT_ID
+        );
+        assert_eq!(dynamic_references, native_references);
+        assert_eq!(
+            T::decode_postcard(&bytes)
+                .unwrap()
+                .encode_component()
+                .unwrap(),
+            value
+        );
+    }
+
+    let catalog = ComponentSchemaCatalog::from_components(new_schemas()).unwrap();
+    let prefab_id = PANEL.parse().unwrap();
+    let mut prefab = SceneDocument::new(PANEL.parse().unwrap());
+    prefab.entities.push(row.clone());
+    let ron = prefab
+        .to_ron_for_path(Path::new("lighting.prefab.ron"), catalog.components())
+        .unwrap();
+    let prefab = SceneDocument::parse_with(&ron, catalog.components()).unwrap();
+    assert_eq!(prefab.entities.as_slice(), std::slice::from_ref(&row));
+    let original = cook_prefab(prefab_id, &prefab, &catalog, |_| {
+        Err::<SceneDocument, _>("unexpected nested prefab")
+    })
+    .unwrap();
+    let original_dependencies = BTreeSet::from([cookie, normal, specular, mask]);
+    assert_eq!(
+        original
+            .asset_dependencies
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        original_dependencies
+    );
+    assert_eq!(
+        CookedPrefab::parse(&original.bytes)
+            .unwrap()
+            .asset_dependencies(),
+        original.asset_dependencies
+    );
+
+    let mut scene = SceneDocument::new(SCENE.parse().unwrap());
+    let mut instance = PrefabInstance::new(prefab_id);
+    for (component, field, value) in [
+        (
+            LightInfluence2d::COMPONENT_ID,
+            "z_range.min",
+            (-2.0_f32).encode().unwrap(),
+        ),
+        (
+            LightInfluence2d::COMPONENT_ID,
+            "blend_mode",
+            LightBlendMode2d::Mix.encode().unwrap(),
+        ),
+        (
+            LightReceiver2d::COMPONENT_ID,
+            "height",
+            4.0_f32.encode().unwrap(),
+        ),
+        (
+            LightOccluderOptions2d::COMPONENT_ID,
+            "self_shadow",
+            SelfShadow2d::ExcludeOwner.encode().unwrap(),
+        ),
+        (
+            LocalLightOptics2d::COMPONENT_ID,
+            "cookie",
+            replacement.encode().unwrap(),
+        ),
+        (
+            LightSurface2d::COMPONENT_ID,
+            "mask_map",
+            replacement.encode().unwrap(),
+        ),
+        (
+            Emissive2d::COMPONENT_ID,
+            "gi_strength",
+            2.0_f32.encode().unwrap(),
+        ),
+        (
+            LightingRaster2d::COMPONENT_ID,
+            "snap#WorldTexel.size",
+            4.0_f32.encode().unwrap(),
+        ),
+        (
+            LightTransmittance2d::COMPONENT_ID,
+            "opacity",
+            0.5_f32.encode().unwrap(),
+        ),
+    ] {
+        let component = ComponentTypeId::new(component);
+        let field: ComponentFieldPath = field.parse().unwrap();
+        let path = PrefabOverridePath::new(Vec::new(), component.clone(), field.clone()).unwrap();
+        let raw = encode_override_value(&path, &value, &catalog, &scene.assets).unwrap();
+        instance.overrides.insert(path.canonical_key(&catalog), raw);
+        let SceneComponent::Known { value: current, .. } =
+            row.components.get_mut(&component).unwrap()
+        else {
+            panic!("expected known companion");
+        };
+        *current.get_path_mut(&field).unwrap() = value;
+    }
+    row.set(&TilemapOccluderSource2d).unwrap();
+    let marker = ComponentTypeId::new(TilemapOccluderSource2d::COMPONENT_ID);
+    instance
+        .added_components
+        .insert(marker.clone(), row.components[&marker].clone());
+    let mut mount = SceneEntity::new(LEFT.parse().unwrap(), "Companion overrides");
+    mount.prefab = Some(instance);
+    scene.entities.push(mount);
+    let ron = scene.to_ron_with(catalog.components()).unwrap();
+    let parsed = SceneDocument::parse_with(&ron, catalog.components()).unwrap();
+    assert_eq!(parsed, scene);
+    let output = cook_scene(&parsed, &catalog, |id| {
+        assert_eq!(id, prefab_id);
+        Ok::<_, &str>(prefab.clone())
+    })
+    .unwrap();
+    assert_eq!(output.prefab_dependencies, [prefab_id]);
+    assert!(output.deferred_asset_dependencies.is_empty());
+    assert_eq!(
+        output
+            .asset_dependencies
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([normal, specular, replacement])
+    );
+    let cooked = CookedScene::parse(&output.bytes).unwrap();
+    cooked.validate_component_schemas(&catalog).unwrap();
+    assert_eq!(cooked.asset_dependencies(), output.asset_dependencies);
+    let source = RuntimeAssetSource::from_memory_products(
+        RuntimeAssetMode::Cooked,
+        MemoryAssetSource::new(),
+        output
+            .asset_dependencies
+            .into_iter()
+            .map(|product| (product, NpakEntryKind::Image)),
+    );
+    let asset = SceneAsset::from_cooked(output.bytes).unwrap();
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).unwrap();
+    register_render_data_schemas(&mut app).unwrap();
+    app.world()
+        .resource::<SceneRegistry>()
+        .validate_asset(SCENE.parse().unwrap(), &asset, &source, |prepared| {
+            assert_eq!(prepared.rows().len(), 1);
+            let decoded = prepared.rows().next().unwrap();
+            assert_eq!(decoded.id(), LEFT.parse().unwrap());
+            macro_rules! check_companions {
+                ($($component:ty),+ $(,)?) => {$(
+                    check_postcard::<$component>(&row);
+                    assert_eq!(decoded.get::<$component>(), row.typed::<$component>().unwrap().as_ref());
+                )+};
+            }
+            check_companions!(
+                LightInfluence2d, LightReceiver2d, LightOccluderOptions2d, LocalLightOptics2d,
+                LightSurface2d, Emissive2d, LightingRaster2d, LightTransmittance2d,
+                TilemapOccluderSource2d,
+            );
+            Ok(())
+        })
+        .unwrap();
 }
 
 fn project(root: &Path) -> std::path::PathBuf {
@@ -921,6 +1207,80 @@ fn inspector_cook_and_native_decoders_reject_invalid_particle_configs() {
             expected
         );
         reject_authored_value(&registry, schema, "config", config_value, &expected);
+    }
+}
+
+#[test]
+fn wave98a_validators_reject_invalid_lighting_authoring() {
+    use nara::reflect::SchemaValue;
+
+    let registry = registry();
+    let scalars = [
+        (LightInfluence2d::COMPONENT_ID, "mix_weight", 1.25_f32),
+        (LightOccluderOptions2d::COMPONENT_ID, "trim_scale", 0.0),
+        (LightOccluderOptions2d::COMPONENT_ID, "top", -1.0),
+        (LocalLightOptics2d::COMPONENT_ID, "height", -1.0),
+        (LocalLightOptics2d::COMPONENT_ID, "falloff_exponent", 16.25),
+        (LightSurface2d::COMPONENT_ID, "normal_scale", -1.0),
+        (LightSurface2d::COMPONENT_ID, "roughness", 1.25),
+        (Emissive2d::COMPONENT_ID, "intensity", -1.0),
+        (Emissive2d::COMPONENT_ID, "gi_strength", -1.0),
+        (LightTransmittance2d::COMPONENT_ID, "opacity", 1.25),
+        (
+            LightTransmittance2d::COMPONENT_ID,
+            "reference_thickness",
+            0.0,
+        ),
+    ];
+    let structured = [
+        (
+            LightInfluence2d::COMPONENT_ID,
+            "z_range",
+            LightZRange2d { min: 2.0, max: 1.0 }.encode().unwrap(),
+        ),
+        (
+            LocalLightOptics2d::COMPONENT_ID,
+            "cookie_uv_scale",
+            Vec2::Y.encode().unwrap(),
+        ),
+        (
+            LightingRaster2d::COMPONENT_ID,
+            "snap",
+            ComponentValue::map([(
+                "WorldTexel",
+                ComponentValue::map([
+                    ("size", 0.0_f32.encode().unwrap()),
+                    ("origin", Vec2::ZERO.encode().unwrap()),
+                ]),
+            )]),
+        ),
+    ];
+    for (component, field, value) in scalars
+        .into_iter()
+        .map(|(component, field, number)| (component, field, number.encode().unwrap()))
+        .chain(structured)
+    {
+        let schema = registry.schema(&ComponentTypeId::new(component)).unwrap();
+        reject_authored_value(&registry, schema, field, value, field);
+    }
+}
+
+#[test]
+fn wave98a_native_postcard_rejects_invalid_world_texel_sizes() {
+    let raster = LightingRaster2d {
+        snap: LightingSnap2d::WorldTexel {
+            size: 2.0,
+            origin: Vec2::ZERO,
+        },
+        msaa: Msaa2d::X4,
+    };
+    let mut bytes = raster.encode_postcard().unwrap();
+    assert_eq!(bytes[0], 1, "WorldTexel discriminant");
+    assert_eq!(bytes.last(), Some(&1), "X4 discriminant");
+    assert_eq!(bytes[1..5], 2.0_f32.to_le_bytes());
+    for invalid in [0.0_f32, -1.0, f32::INFINITY, f32::NAN] {
+        bytes[1..5].copy_from_slice(&invalid.to_le_bytes());
+        assert!(LightingRaster2d::decode_postcard(&bytes).is_err());
     }
 }
 

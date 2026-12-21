@@ -1,4 +1,5 @@
 use super::super::frame_cache::FrameCache;
+use super::super::lighting::LightingTier;
 use std::{
     collections::HashMap,
     task::{Poll, Waker},
@@ -6,7 +7,7 @@ use std::{
 
 use crate::material::{AlphaMode, Material2dDeclaration, Material2dGeneration};
 use crate::shader::builtin::{
-    GPU_PARTICLES_2D, MESH_VERTEX_2D, MULTI_MESH_NORMAL_VERTEX, MULTI_MESH_VERTEX,
+    self as builtin, GPU_PARTICLES_2D, MESH_VERTEX_2D, MULTI_MESH_NORMAL_VERTEX, MULTI_MESH_VERTEX,
     SKIN_NORMAL_VERTEX_2D, SKIN_VERTEX_2D, SPRITE_QUAD, SPRITE_QUAD_FORWARD, SPRITE_QUAD_NORMAL,
     SPRITE_QUAD_SKIN_NORMAL, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
 };
@@ -20,7 +21,7 @@ use nara_render_core::gpu::{
 };
 
 use super::{
-    TILE_VIEW_BYTES,
+    TILE_VIEW_BYTES, ViewLighting,
     geometry::{normal_vertex_layout, trail_vertex_layout, vertex_layout},
     multi_mesh::{MULTI_MESH_UNIFORM_BYTES, MULTI_MESH_VERTEX_BUFFERS},
     particles::ParticleViewUniform,
@@ -48,6 +49,10 @@ pub(super) enum Projection {
 }
 
 impl Projection {
+    fn is_mesh(self) -> bool {
+        matches!(self, Self::Mesh | Self::SkinnedMesh)
+    }
+
     pub(super) fn for_tiles(device: &wgpu::Device) -> Self {
         if device.features().contains(wgpu::Features::IMMEDIATES)
             && device.limits().max_immediate_size >= TILE_VIEW_BYTES
@@ -98,6 +103,8 @@ pub(super) struct DrawPipelineKey {
     pub(super) flat_lit: bool,
     pub(super) stencil: bool,
     pub(super) premultiplied_texture: bool,
+    pub(super) lighting_tier: LightingTier,
+    pub(super) sample_count: u32,
 }
 
 impl DrawPipelineKey {
@@ -121,12 +128,21 @@ impl DrawPipelineKey {
             flat_lit: false,
             stencil: false,
             premultiplied_texture: false,
+            lighting_tier: LightingTier::Unlit,
+            sample_count: 1,
         }
     }
 
     pub(super) fn with_texture(mut self, texture: Option<&PreparedTexture2d>) -> Self {
         self.premultiplied_texture = matches!(texture, Some(PreparedTexture2d::RenderTarget(_)));
         self
+    }
+
+    pub(super) fn use_view_lighting(&mut self, view: &ViewLighting) {
+        if self.normal_mapped || self.flat_lit {
+            self.lighting_tier = view.lighting_tier();
+        }
+        self.sample_count = view.sample_count(self.format);
     }
 
     fn targets(self) -> (DrawTarget, Option<DrawTarget>) {
@@ -178,6 +194,8 @@ struct PipelineKey {
     normal_mapped: bool,
     stencil: bool,
     premultiplied_texture: bool,
+    lighting_tier: LightingTier,
+    sample_count: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -253,20 +271,20 @@ impl<K: Eq + std::hash::Hash, V> PipelineTable<K, V> {
 pub(super) struct Pipelines {
     pub(super) view_layout: Option<wgpu::BindGroupLayout>,
     pub(super) multi_mesh_layout: Option<wgpu::BindGroupLayout>,
-    pub(super) normal_layout: Option<wgpu::BindGroupLayout>,
+    normal_layout: [Option<wgpu::BindGroupLayout>; 2],
     pub(super) particle_view_layout: Option<wgpu::BindGroupLayout>,
     particle_draw_layout: Option<wgpu::BindGroupLayout>,
     skin_layout: [Option<wgpu::BindGroupLayout>; 2],
-    tile_vertex: Option<wgpu::ShaderModule>,
+    tile_vertex: [Option<wgpu::ShaderModule>; 2],
     trail_vertex: Option<wgpu::ShaderModule>,
-    mesh_vertex: Option<wgpu::ShaderModule>,
+    mesh_vertex: [Option<wgpu::ShaderModule>; 2],
     skin_vertex: [Option<wgpu::ShaderModule>; 2],
     particle_shader: Option<wgpu::ShaderModule>,
     multi_mesh_vertex: [Option<wgpu::ShaderModule>; 2],
     stock_shader: Option<wgpu::ShaderModule>,
-    normal_shader: Option<wgpu::ShaderModule>,
-    skin_normal_shader: Option<wgpu::ShaderModule>,
-    forward_shader: Option<wgpu::ShaderModule>,
+    normal_shader: [Option<wgpu::ShaderModule>; 2],
+    mesh_normal_shader: [Option<wgpu::ShaderModule>; 2],
+    forward_shader: [Option<wgpu::ShaderModule>; 2],
     stock: PipelineTable<(PipelineKey, bool), wgpu::RenderPipeline>,
     custom: PipelineTable<CustomPipelineKey, CustomPipelineEntry>,
     // Keep a small working set above the residency ceiling for this GPU epoch.
@@ -336,7 +354,7 @@ impl Pipelines {
                     return;
                 }
             };
-            let normal = self.normal_layout(device, draw.normal_mapped || draw.flat_lit);
+            let normal = self.surface_layout(device, draw.lighting_tier);
             let (view, vertex) = self.stock_inputs(device, draw, true);
             let (view, vertex) = (view.cloned(), vertex.cloned());
             let texture = texture_layout.clone();
@@ -374,6 +392,8 @@ impl Pipelines {
                             normal_mapped: draw.normal_mapped,
                             stencil: draw.stencil,
                             premultiplied_texture: false,
+                            lighting_tier: draw.lighting_tier,
+                            sample_count: draw.sample_count,
                         },
                         &pipeline_layout,
                         &shader,
@@ -492,30 +512,47 @@ impl Pipelines {
         frame: u64,
     ) -> Result<DrawPipelines, WgpuRenderError> {
         let (color, coverage) = draw.targets();
+        let raster = draw.lighting_tier == LightingTier::Raster;
+        let tier = usize::from(raster);
         let shader = if draw.projection == Projection::Particles {
             self.particle_shader.get_or_insert_with(|| {
                 create_shader(device, "nara_gpu_particles_2d_draw", GPU_PARTICLES_2D())
             })
         } else if draw.normal_mapped {
-            if draw.projection == Projection::SkinnedMesh {
-                self.skin_normal_shader.get_or_insert_with(|| {
-                    create_shader(device, "nara_skin_2d_normal", SPRITE_QUAD_SKIN_NORMAL())
+            if draw.projection.is_mesh() {
+                self.mesh_normal_shader[tier].get_or_insert_with(|| {
+                    let source = if raster {
+                        builtin::SPRITE_QUAD_SKIN_NORMAL_RASTER()
+                    } else {
+                        SPRITE_QUAD_SKIN_NORMAL()
+                    };
+                    create_shader(device, "nara_mesh_2d_normal", source)
                 })
             } else {
-                self.normal_shader.get_or_insert_with(|| {
-                    create_shader(device, "nara_sprite_normal", SPRITE_QUAD_NORMAL())
+                self.normal_shader[tier].get_or_insert_with(|| {
+                    let source = if raster {
+                        builtin::SPRITE_QUAD_NORMAL_RASTER()
+                    } else {
+                        SPRITE_QUAD_NORMAL()
+                    };
+                    create_shader(device, "nara_sprite_normal", source)
                 })
             }
         } else if draw.flat_lit {
-            self.forward_shader.get_or_insert_with(|| {
-                create_shader(device, "nara_sprite_forward", SPRITE_QUAD_FORWARD())
+            self.forward_shader[tier].get_or_insert_with(|| {
+                let source = if raster {
+                    builtin::SPRITE_QUAD_FORWARD_RASTER()
+                } else {
+                    SPRITE_QUAD_FORWARD()
+                };
+                create_shader(device, "nara_sprite_forward", source)
             })
         } else {
             self.stock_shader
                 .get_or_insert_with(|| create_shader(device, "nara_sprite_tile", SPRITE_QUAD()))
         }
         .clone();
-        let normal = self.normal_layout(device, draw.normal_mapped || draw.flat_lit);
+        let normal = self.surface_layout(device, draw.lighting_tier);
         let particles = (draw.projection == Projection::Particles)
             .then(|| self.particle_draw_layout(device).clone());
         let (view, vertex) = self.stock_inputs(device, draw, false);
@@ -529,6 +566,8 @@ impl Pipelines {
                 normal_mapped: draw.normal_mapped,
                 stencil: draw.stencil,
                 premultiplied_texture: draw.premultiplied_texture,
+                lighting_tier: draw.lighting_tier,
+                sample_count: draw.sample_count,
             };
             let cache_key = (key, draw.flat_lit);
             if let Some(pipeline) = entries.get_mut(&cache_key, frame) {
@@ -552,14 +591,14 @@ impl Pipelines {
         })
     }
 
-    fn normal_layout(
+    pub(super) fn surface_layout(
         &mut self,
         device: &wgpu::Device,
-        enabled: bool,
+        tier: LightingTier,
     ) -> Option<wgpu::BindGroupLayout> {
-        enabled.then(|| {
-            self.normal_layout
-                .get_or_insert_with(|| super::super::lighting::normal_lighting_layout(device))
+        (tier != LightingTier::Unlit).then(|| {
+            self.normal_layout[usize::from(tier == LightingTier::Raster)]
+                .get_or_insert_with(|| super::super::lighting::normal_lighting_layout(device, tier))
                 .clone()
         })
     }
@@ -618,9 +657,16 @@ impl Pipelines {
             Projection::Trail => Some(&*self.trail_vertex.get_or_insert_with(|| {
                 create_shader(device, "nara_trail_vertex", TRAIL_VERTEX_2D())
             })),
-            Projection::Mesh => Some(&*self.mesh_vertex.get_or_insert_with(|| {
-                create_shader(device, "nara_mesh2d_vertex", MESH_VERTEX_2D())
-            })),
+            Projection::Mesh => Some(
+                &*self.mesh_vertex[usize::from(draw.normal_mapped)].get_or_insert_with(|| {
+                    let source = if draw.normal_mapped {
+                        builtin::MESH_NORMAL_VERTEX_2D()
+                    } else {
+                        MESH_VERTEX_2D()
+                    };
+                    create_shader(device, "nara_mesh2d_vertex", source)
+                }),
+            ),
             Projection::SkinnedMesh => Some(
                 &*self.skin_vertex[usize::from(draw.normal_mapped)].get_or_insert_with(|| {
                     let source = if draw.normal_mapped {
@@ -644,9 +690,9 @@ impl Pipelines {
                 ),
             ),
             Projection::TileImmediate | Projection::TileUniform => Some(
-                &*self
-                    .tile_vertex
-                    .get_or_insert_with(|| create_tile_vertex(device, projection)),
+                &*self.tile_vertex[usize::from(draw.normal_mapped)].get_or_insert_with(|| {
+                    create_tile_vertex(device, projection, draw.normal_mapped)
+                }),
             ),
         };
         (view_layout, vertex)
@@ -671,21 +717,34 @@ fn mesh_material_source(
     draw: DrawPipelineKey,
     material: &Material2dGeneration,
 ) -> Result<Option<String>, WgpuRenderError> {
-    use crate::shader::builtin;
     let skinned = draw.projection == Projection::SkinnedMesh;
-    let base = match (
-        draw.mesh_displacement,
-        skinned,
-        draw.normal_mapped,
-        draw.flat_lit,
-    ) {
-        (false, true, true, _) => builtin::SPRITE_QUAD_SKIN_NORMAL_MATERIAL(),
-        (false, ..) => return Ok(None),
-        (true, true, true, _) => builtin::SKIN_DISPLACED_NORMAL_MATERIAL(),
-        (true, true, _, true) => builtin::SKIN_DISPLACED_FORWARD_MATERIAL(),
-        (true, true, ..) => builtin::SKIN_DISPLACED_MATERIAL(),
-        (true, false, _, true) => builtin::MESH_DISPLACED_FORWARD_MATERIAL(),
-        (true, false, ..) => builtin::MESH_DISPLACED_MATERIAL(),
+    let raster = draw.lighting_tier == LightingTier::Raster;
+    let base = if draw.mesh_displacement {
+        match (skinned, draw.normal_mapped, draw.flat_lit, raster) {
+            (true, true, _, true) => builtin::SKIN_DISPLACED_NORMAL_RASTER_MATERIAL(),
+            (true, true, _, false) => builtin::SKIN_DISPLACED_NORMAL_MATERIAL(),
+            (true, _, true, true) => builtin::SKIN_DISPLACED_FORWARD_RASTER_MATERIAL(),
+            (true, _, true, false) => builtin::SKIN_DISPLACED_FORWARD_MATERIAL(),
+            (true, ..) => builtin::SKIN_DISPLACED_MATERIAL(),
+            (false, true, _, true) => builtin::MESH_DISPLACED_NORMAL_RASTER_MATERIAL(),
+            (false, true, _, false) => builtin::MESH_DISPLACED_NORMAL_MATERIAL(),
+            (false, _, true, true) => builtin::MESH_DISPLACED_FORWARD_RASTER_MATERIAL(),
+            (false, _, true, false) => builtin::MESH_DISPLACED_FORWARD_MATERIAL(),
+            (false, ..) => builtin::MESH_DISPLACED_MATERIAL(),
+        }
+    } else {
+        match (
+            draw.projection.is_mesh(),
+            draw.normal_mapped,
+            draw.flat_lit,
+            raster,
+        ) {
+            (true, true, _, true) => builtin::SPRITE_QUAD_SKIN_NORMAL_RASTER_MATERIAL(),
+            (true, true, _, false) => builtin::SPRITE_QUAD_SKIN_NORMAL_MATERIAL(),
+            (false, true, _, true) => builtin::SPRITE_QUAD_NORMAL_RASTER_MATERIAL(),
+            (_, _, true, true) => builtin::SPRITE_QUAD_FORWARD_RASTER_MATERIAL(),
+            _ => return Ok(None),
+        }
     };
     material
         .shader()
@@ -744,12 +803,21 @@ fn create_pipeline(
         AlphaMode::Mask { cutoff } => Some(("nara_alpha_cutoff", f64::from(cutoff))),
         _ => None,
     };
-    let mut constants = [("", 0.0); 2];
+    let surface_premultiplied = key.lighting_tier != LightingTier::Unlit
+        && (key.premultiplied_texture
+            || key.alpha == AlphaMode::Blend(nara_asset::BlendMode::Premultiplied))
+        && key.alpha.is_blended();
+    let mut constants = [("", 0.0); 3];
     let mut constant_count = 0;
-    for constant in mask.into_iter().chain(
+    for constant in [
+        mask,
         key.premultiplied_texture
             .then_some(("nara_premultiplied_texture", 1.0)),
-    ) {
+        surface_premultiplied.then_some(("nara_surface_premultiplied", 1.0)),
+    ]
+    .into_iter()
+    .flatten()
+    {
         constants[constant_count] = constant;
         constant_count += 1;
     }
@@ -785,7 +853,10 @@ fn create_pipeline(
             },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: key.stencil.then(|| super::canvas::stencil_state(false)),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: key.sample_count,
+                ..Default::default()
+            },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
                 entry_point: Some(
@@ -836,11 +907,16 @@ fn blend_state(
     (target.coverage_only || alpha.is_blended()).then_some(blend)
 }
 
-fn create_tile_vertex(device: &wgpu::Device, projection: Projection) -> wgpu::ShaderModule {
-    let source = if projection == Projection::TileImmediate {
-        TILE_VERTEX_IMMEDIATE()
-    } else {
-        TILE_VERTEX_UNIFORM()
+fn create_tile_vertex(
+    device: &wgpu::Device,
+    projection: Projection,
+    normal: bool,
+) -> wgpu::ShaderModule {
+    let source = match (projection == Projection::TileImmediate, normal) {
+        (true, true) => builtin::TILE_NORMAL_VERTEX_IMMEDIATE(),
+        (false, true) => builtin::TILE_NORMAL_VERTEX_UNIFORM(),
+        (true, false) => TILE_VERTEX_IMMEDIATE(),
+        (false, false) => TILE_VERTEX_UNIFORM(),
     };
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_tile_vertex"),
@@ -981,10 +1057,12 @@ impl UniformBindings {
 
 #[test]
 fn webgpu_core_sprite_tile_mesh_skin_back_buffer_and_particle_layouts() {
-    use crate::gpu::{binding_budget::check_layout, lighting::normal_entries};
+    use crate::gpu::{
+        binding_budget::{check_layout, check_lighting_layout},
+        lighting::normal_entries,
+    };
     use wgpu::ShaderStages as Stages;
     let main = super::textures::sprite_entries();
-    let normal = normal_entries();
     let view = [uniform_layout_entry(
         VIEW_UNIFORM_BYTES,
         Stages::VERTEX_FRAGMENT,
@@ -1000,12 +1078,21 @@ fn webgpu_core_sprite_tile_mesh_skin_back_buffer_and_particle_layouts() {
         Stages::VERTEX,
         true,
     )];
-    check_layout("sprite / tile / back buffer", &[&main, &[], &view, &normal]);
-    check_layout(
-        "mesh / skin",
-        &[&main, &[], &super::skin::skin_entries(false), &normal],
-    );
-    check_layout("multi mesh", &[&main, &[], &multi, &normal]);
+    for tier in [LightingTier::Tiled, LightingTier::Raster] {
+        let normal = normal_entries(tier);
+        check_lighting_layout(
+            "sprite / tile / back buffer",
+            &[&main, &[], &view, &normal],
+            tier,
+        );
+        check_lighting_layout("mesh", &[&main, &[], &[], &normal], tier);
+        check_lighting_layout(
+            "skinned mesh",
+            &[&main, &[], &super::skin::skin_entries(false), &normal],
+            tier,
+        );
+        check_lighting_layout("multi mesh", &[&main, &[], &multi, &normal], tier);
+    }
     check_layout(
         "particle draw",
         &[&main, &super::particles::draw_entries(), &particles],
@@ -1014,13 +1101,12 @@ fn webgpu_core_sprite_tile_mesh_skin_back_buffer_and_particle_layouts() {
 
 #[test]
 fn webgpu_core_mesh_material_alpha_and_device_limits() {
-    use crate::gpu::{binding_budget::check_layout, lighting::normal_entries};
+    use crate::gpu::{binding_budget::check_lighting_layout, lighting::normal_entries};
     use crate::material::{
         BlendMode, MaterialParameterKind, MaterialParameterLayout, MaterialTextureDeclaration,
         MaterialUniformField,
     };
     let main = super::textures::sprite_entries();
-    let normal = normal_entries();
     let limits = wgpu::Limits::default();
     for alpha in [
         AlphaMode::Opaque,
@@ -1064,30 +1150,33 @@ fn webgpu_core_mesh_material_alpha_and_device_limits() {
                 validate_device(&declaration, &constrained, draw).is_err(),
                 skinned
             );
-            draw.normal_mapped = skinned;
-            draw.flat_lit = !skinned;
-            for displaced in [false, true] {
-                draw.mesh_displacement = displaced;
-                validate_device(&declaration, &limits, draw).unwrap();
-                let material = material_entries(&declaration, displaced);
-                let view = if skinned {
-                    super::skin::skin_entries(true)
-                } else {
-                    vec![uniform_layout_entry(
-                        VIEW_UNIFORM_BYTES,
-                        wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        false,
-                    )]
-                };
-                check_layout("mesh custom", &[&main, &material, &view, &normal]);
-                let mut constrained = limits.clone();
-                constrained.max_bind_groups_plus_vertex_buffers = 5;
-                assert!(matches!(validate_device(&declaration, &constrained, draw),
-                    Err(WgpuRenderError::Validation(message)) if message.contains("max_bind_groups_plus_vertex_buffers")));
-                constrained = limits.clone();
-                constrained.max_sampled_textures_per_shader_stage = 10;
-                assert!(matches!(validate_device(&declaration, &constrained, draw),
-                    Err(WgpuRenderError::Validation(message)) if message.contains("max_sampled_textures_per_shader_stage")));
+            draw.normal_mapped = true;
+            for tier in [LightingTier::Tiled, LightingTier::Raster] {
+                let normal = normal_entries(tier);
+                draw.lighting_tier = tier;
+                for displaced in [false, true] {
+                    draw.mesh_displacement = displaced;
+                    validate_device(&declaration, &limits, draw).unwrap();
+                    let material = material_entries(&declaration, displaced);
+                    let view = if skinned {
+                        super::skin::skin_entries(true)
+                    } else {
+                        vec![uniform_layout_entry(
+                            VIEW_UNIFORM_BYTES,
+                            wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            false,
+                        )]
+                    };
+                    check_lighting_layout("mesh custom", &[&main, &material, &view, &normal], tier);
+                    let mut constrained = limits.clone();
+                    constrained.max_bind_groups_plus_vertex_buffers = 5;
+                    assert!(matches!(validate_device(&declaration, &constrained, draw),
+                        Err(WgpuRenderError::Validation(message)) if message.contains("max_bind_groups_plus_vertex_buffers")));
+                    constrained = limits.clone();
+                    constrained.max_sampled_textures_per_shader_stage = 10;
+                    assert!(matches!(validate_device(&declaration, &constrained, draw),
+                        Err(WgpuRenderError::Validation(message)) if message.contains("max_sampled_textures_per_shader_stage")));
+                }
             }
         }
     }

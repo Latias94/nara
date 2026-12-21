@@ -70,7 +70,11 @@ impl MultiMeshUniform {
             clip_axes: [x.x, x.y, y.x, y.y],
             clip_center_and_half_size: [center.x, center.y, size.x * 0.5, size.y * 0.5],
             world_axes: affine.matrix2.to_cols_array(),
-            normal_scale: sanitize_normal_scale(source.mesh.normal_scale),
+            normal_scale: if source.surface.normal.is_some() {
+                1.0
+            } else {
+                sanitize_normal_scale(source.mesh.normal_scale)
+            },
             encoding: normal_encoding(&source.normal),
             padding: [0; 2],
         })
@@ -519,19 +523,22 @@ impl NativeScene {
         lighting: &ViewLighting,
         uniform: (&wgpu::Buffer, u32),
         index: usize,
+        lighting_offset: Option<u32>,
     ) -> Result<Draw, WgpuRenderError> {
         let buffer =
             self.multi_meshes
                 .prepare(ctx, mesh.entity, &mesh.mesh.instances, self.frame)?;
+        let normal_mapped = !mesh.unlit && lighting.normal_mapped_multi(mesh);
         let mut key = DrawPipelineKey::new(
             lighting.draw_target(ctx.target.format),
             mesh.mesh.alpha_mode,
             Projection::MultiMesh,
-            mesh.unlit || lighting.normal_mapped_multi(mesh),
+            mesh.unlit || normal_mapped,
         )
         .with_texture(mesh.texture.as_ref());
-        key.normal_mapped = lighting.normal_mapped_multi(mesh);
-        key.flat_lit = lighting.forward() && !mesh.unlit && !key.normal_mapped;
+        key.normal_mapped = normal_mapped;
+        key.flat_lit = lighting.forward() && !key.normal_mapped;
+        key.use_view_lighting(lighting);
         key.stencil = lighting.stencil;
         let DrawPipelines { color, coverage } =
             self.pipelines
@@ -542,9 +549,8 @@ impl NativeScene {
             SamplerDescriptor::LINEAR_CLAMP,
             self.frame,
         )?;
-        let normal_map = (key.normal_mapped || key.flat_lit)
-            .then(|| self.textures.normal_view(ctx, &mesh.normal))
-            .transpose()?;
+        let draw_lighting =
+            self.prepare_surface(ctx, key, &mesh.normal, &mesh.surface, lighting_offset)?;
         let layout = self.pipelines.multi_mesh_layout.as_ref().ok_or_else(|| {
             WgpuRenderError::Validation("the MultiMesh2d view layout is missing".into())
         })?;
@@ -570,8 +576,7 @@ impl NativeScene {
             instances: 0..mesh.mesh.visible_instances().len() as u32,
             texture,
             material: None,
-            normal_map,
-            normal_binding: None,
+            lighting: draw_lighting,
             view_binding: Some(binding),
             view_uniform_offset: Some(uniform.1),
             immediates: None,

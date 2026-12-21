@@ -168,7 +168,7 @@ impl FrameDeclaration {
             declare_views(
                 world,
                 frame,
-                gpu.device(),
+                gpu,
                 target_format,
                 linear,
                 passes,
@@ -325,6 +325,7 @@ pub(super) struct EffectCandidate {
 struct PostChain<'a> {
     graph: &'a mut FrameGraph,
     extent: Extent2d,
+    format: wgpu::TextureFormat,
     view: Option<usize>,
     color: ResourceId,
     last: Option<PassIndex>,

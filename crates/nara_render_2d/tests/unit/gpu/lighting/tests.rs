@@ -1,4 +1,6 @@
-use crate::shader::builtin::{LIGHTING_2D, SHADOW_FIELD_2D, TILED_LIGHTS_2D, TRAIL_VERTEX_2D};
+use crate::shader::builtin::{
+    LIGHTING_2D, LIGHTING_2D_RASTER, SHADOW_FIELD_2D, TILED_LIGHTS_2D, TRAIL_VERTEX_2D,
+};
 use nara_core::{Mat3, Vec2};
 use nara_ecs::{Schedule, World};
 use nara_render_core::{ViewMapping2d, ViewportRect};
@@ -74,7 +76,13 @@ fn per_view_budget_counts_match_selection_and_recover() {
                     let lighting = capture_view_lighting_2d(world, &view).unwrap();
                     assert_eq!(lighting.point_lights().len(), points);
                     assert_eq!(lighting.spot_lights().len(), spots);
-                    pass.record_budget(view.id, target, &lighting);
+                    pass.record_budget(
+                        view.id,
+                        target,
+                        &lighting,
+                        LightingTier::Tiled,
+                        Default::default(),
+                    );
                     ViewLightingStats2d {
                         view: view.id,
                         target,
@@ -198,6 +206,8 @@ fn window_retirement_preserves_image_lighting_and_single_window_retirement_prese
                 frame: 1,
                 lights: true,
                 occluders: false,
+                bvh_occluders: false,
+                cookies: false,
             },
         );
     }
@@ -218,6 +228,7 @@ fn window_retirement_preserves_image_lighting_and_single_window_retirement_prese
 fn lighting_kernels_validate_without_extensions() {
     for source in [
         LIGHTING_2D(),
+        LIGHTING_2D_RASTER(),
         TILED_LIGHTS_2D(),
         SHADOW_FIELD_2D(),
         TRAIL_VERTEX_2D(),
@@ -236,7 +247,7 @@ fn lighting_kernels_validate_without_extensions() {
 fn shadow_grid_includes_world_margin_and_halves_to_one() {
     let mut world = World::new();
     let camera = world.spawn_empty().id();
-    world.spawn(PointLight2d::default());
+    world.spawn((PointLight2d::default(), Transform2d::from_xy(6.0, 0.0)));
     world.spawn((
         LightOccluder2d {
             half_extents: Vec2::splat(0.5),
@@ -260,6 +271,23 @@ fn shadow_grid_includes_world_margin_and_halves_to_one() {
     let capture = capture_view_lighting_2d(&world, &view).unwrap();
     assert_eq!(capture.occluders().len(), 1);
     let grid = ShadowGrid::for_view(&view, &capture).unwrap();
+    let limits = wgpu::Limits::default();
+    let select = |limits: &wgpu::Limits, raster_available| {
+        LightingTier::Tiled.with_view_limits(limits, &view, &capture, || raster_available)
+    };
+    assert_eq!(select(&limits, true), LightingTier::Tiled);
+    // The light records, masks and BVH fit. The actual JFA seed array does not.
+    let storage_limited = wgpu::Limits {
+        max_storage_buffer_binding_size: 64 * 1024,
+        ..limits.clone()
+    };
+    assert_eq!(select(&storage_limited, true), LightingTier::Raster);
+    assert_eq!(select(&storage_limited, false), LightingTier::Unlit);
+    let buffer_limited = wgpu::Limits {
+        max_buffer_size: 64 * 1024,
+        ..limits.clone()
+    };
+    assert_eq!(select(&buffer_limited, true), LightingTier::Raster);
     let moved = |x| {
         let mapping =
             ViewMapping2d::orthographic(Mat3::from_translation(Vec2::new(x, 0.)), 10., viewport)
@@ -269,7 +297,14 @@ fn shadow_grid_includes_world_margin_and_halves_to_one() {
             ..view
         };
         let grid = ShadowGrid::for_view(&shifted, &capture).unwrap();
-        let data = super::resources::ViewData::capture(&shifted, &capture, Some(grid)).unwrap();
+        let data = super::resources::ViewData::capture(
+            &shifted,
+            &capture,
+            Some(grid),
+            LightingTier::Tiled,
+            8192,
+        )
+        .unwrap();
         (grid, data)
     };
     let (initial, base) = moved(0.);
@@ -299,6 +334,98 @@ fn shadow_grid_includes_world_margin_and_halves_to_one() {
     );
 }
 
+#[test]
+fn lighting_pipeline_preflight_checks_workgroup_axes_and_dynamic_uniforms() {
+    let supported = wgpu::Limits::default();
+    assert!(LightingTier::supports_forward(&supported));
+    assert!(resources::supports_workgroups(&supported));
+    assert!(!LightingTier::supports_forward(&wgpu::Limits {
+        max_dynamic_uniform_buffers_per_pipeline_layout: 1,
+        ..supported.clone()
+    }));
+    assert!(!LightingTier::supports_forward(&wgpu::Limits {
+        max_uniform_buffer_binding_size: 64,
+        ..supported.clone()
+    }));
+    for constrained in [
+        wgpu::Limits {
+            max_compute_workgroup_size_x: 7,
+            ..supported.clone()
+        },
+        wgpu::Limits {
+            max_compute_workgroup_size_y: 7,
+            ..supported.clone()
+        },
+        wgpu::Limits {
+            max_compute_workgroup_size_z: 15,
+            ..supported.clone()
+        },
+        wgpu::Limits {
+            max_compute_invocations_per_workgroup: 63,
+            ..supported.clone()
+        },
+    ] {
+        assert!(!resources::supports_workgroups(&constrained));
+    }
+}
+
+#[test]
+fn tiled_bvh_overflow_is_reported_without_jfa_overflow() {
+    use crate::lighting::LightOccluderOptions2d;
+
+    let mut world = World::new();
+    let diagnostics = LightingDiagnostics2d::default();
+    world.insert_resource(diagnostics.clone());
+    let camera = world.spawn_empty().id();
+    world.spawn(PointLight2d::default());
+    for _ in 0..=MAX_LIGHT_OCCLUDERS {
+        world.spawn((
+            LightOccluder2d::default(),
+            LightOccluderOptions2d {
+                top: Some(1.0),
+                ..Default::default()
+            },
+        ));
+    }
+    register_spatial(&mut world);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(propagate_spatial);
+    schedule.run(&mut world);
+    let viewport = ViewportRect::new(0, 0, 64, 64).unwrap();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        RenderTarget::PrimaryWindow,
+        viewport,
+        ViewMapping2d::orthographic(Mat3::IDENTITY, 8.0, viewport).unwrap(),
+        0,
+        None,
+    );
+    let lighting = capture_view_lighting_2d(&world, &view).unwrap();
+    let mut pass = LightPass2d::default();
+    pass.record_budget(
+        view.id,
+        view.target,
+        &lighting,
+        LightingTier::Tiled,
+        Default::default(),
+    );
+    let stats = diagnostics.views()[0];
+    assert_eq!(stats.counts.occluders, LightingBudgetCount2d::default());
+    assert_eq!(
+        stats.counts.bvh_occluders,
+        LightingBudgetCount2d {
+            submitted: MAX_LIGHT_OCCLUDERS + 1,
+            applied: MAX_LIGHT_OCCLUDERS
+        }
+    );
+    assert!(stats.counts.has_overflow());
+    assert!(
+        !pass.should_warn(stats),
+        "the initial recording already warned for BVH overflow"
+    );
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -309,7 +436,7 @@ fn standalone_lighting_slots_preserve_distinct_captures_in_one_submission() {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
-fn downlevel_standalone_lighting_preserves_input_without_storage() {
+fn downlevel_standalone_lighting_is_analytical_without_storage() {
     check_standalone_lighting(true);
 }
 
@@ -435,11 +562,9 @@ fn check_standalone_lighting(downlevel: bool) {
         if downlevel {
             assert!(!gpu.capabilities().compute_shaders);
             assert!(!gpu.capabilities().storage_buffers);
-            assert!(lighting.pipelines.is_none());
-            assert_eq!(pixels, [[255; 4]; 2]);
-        } else {
-            assert_eq!(pixels, [[0, 64, 0, 255], [0, 191, 0, 255]]);
+            assert_eq!(LightingTier::for_gpu(&gpu), LightingTier::Raster);
         }
+        assert_eq!(pixels, [[0, 64, 0, 255], [0, 191, 0, 255]]);
         if frame == 1 {
             assert_eq!(work.created_buffer_calls, 0);
             assert_eq!(work.created_texture_calls, 0);

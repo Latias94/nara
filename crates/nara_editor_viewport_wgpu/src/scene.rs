@@ -32,7 +32,7 @@ use nara_render_2d::{
     material::{AlphaMode, BlendMode, Material2dBinding},
     sprite::{NineSlice, PainterOrder, Sprite, SpriteScaleMode, painter_hierarchy_root},
     sprite_render::{SpriteRenderPlugin, SpriteRenderStats},
-    tilemap::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, Tilemap},
+    tilemap::{TileCell, TileCoord, TileDefinition, TileIndex, TileLayer, TileSet, Tilemap},
 };
 use nara_render_3d::{
     Camera3d, CameraShading3d, Mesh3d, NotShadowCaster, NotShadowReceiver, Render3dCorePlugin,
@@ -44,10 +44,7 @@ use nara_render_core::{
     gpu::RenderInput,
     image::{ImageAsset, ImagePlugin, ImagePreparePlugin},
 };
-use nara_render_data::{
-    CanvasGroup2d, ClipMask2d, LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d,
-    PointLight2d, SpotLight2d, TextureRegion, Unlit2d,
-};
+use nara_render_data::{CanvasGroup2d, ClipMask2d, TextureRegion};
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SceneEntity, SpriteSource},
     spatial::{
@@ -64,10 +61,13 @@ use nara_scene::{
 
 use crate::{PreviewAssets, PreviewError, PreviewStamp};
 
+mod lighting2d;
 mod shaded;
-use shaded::ShadedScene;
 #[cfg(test)]
 mod tests;
+
+use lighting2d::{Lighting2dRow, PreviewCameraLighting2d};
+use shaded::ShadedScene;
 
 #[derive(Component)]
 struct PreviewEntity {
@@ -94,12 +94,12 @@ pub struct PreviewScene {
     hidden: BTreeSet<EntityUuid>,
     asset_root: Option<PathBuf>,
     entities: HashMap<EntityUuid, Entity>,
-    ambient_2d: BTreeMap<EntityUuid, Lighting2d>,
+    lighting_2d: PreviewCameraLighting2d,
     support_2d: Preview2dSupportReport,
     skipped_3d: Vec<Preview3dSkippedEntry>,
     asset_errors: BTreeMap<AssetProductRef, String>,
     parity_3d: Preview3dParityReport,
-    tilesets: HashMap<AssetId, (Handle<TileSet>, TileSet)>,
+    tilesets: HashMap<AssetId, PreviewTileset>,
     invalid_tilemaps: BTreeSet<EntityUuid>,
     images: HashMap<AssetId, PreviewImage>,
     image_alpha_by_handle: HashMap<Handle<ImageAsset>, AlphaPixels>,
@@ -112,6 +112,13 @@ pub struct PreviewScene {
 struct PreviewImage {
     handle: Handle<ImageAsset>,
     alpha_pixels: Option<AlphaPixels>,
+}
+
+#[derive(PartialEq)]
+struct PreviewTileset {
+    handle: Handle<TileSet>,
+    visual: TileSet,
+    definitions: Arc<[TileDefinition]>,
 }
 
 impl PreviewScene {
@@ -154,7 +161,7 @@ impl PreviewScene {
             hidden: Default::default(),
             asset_root: None,
             entities: HashMap::new(),
-            ambient_2d: BTreeMap::new(),
+            lighting_2d: PreviewCameraLighting2d::default(),
             support_2d: Preview2dSupportReport::default(),
             skipped_3d: Vec::new(),
             asset_errors: BTreeMap::new(),
@@ -359,15 +366,28 @@ impl PreviewScene {
                     let Some(atlas_image) = images.get(&source.image) else {
                         continue;
                     };
-                    let set = TileSet::from_image(atlas_image.handle, source.layout.clone())
+                    let visual = TileSet::from_image(atlas_image.handle, source.layout.clone())
                         .with_sampler(source.sampler);
-                    let handle = match self.tilesets.get(&map.tileset) {
-                        Some((handle, _)) => *handle,
+                    let previous = self.tilesets.get(&map.tileset);
+                    let handle = match previous {
+                        Some(previous) => previous.handle,
                         None => allocate_anonymous_handle()?,
                     };
-                    entry.insert((handle, set));
+                    let definitions = previous
+                        .filter(|previous| *previous.definitions == source.tiles[..])
+                        .map_or_else(
+                            || Arc::from(source.tiles.as_slice()),
+                            |previous| Arc::clone(&previous.definitions),
+                        );
+                    entry.insert(PreviewTileset {
+                        handle,
+                        visual,
+                        definitions,
+                    });
                 }
-                row.tileset = tilesets.get(&map.tileset).map(|(handle, _)| *handle);
+                row.tileset = tilesets
+                    .get(&map.tileset)
+                    .map(|set| (set.handle, Arc::clone(&set.definitions)));
             }
         }
         let retired = self
@@ -392,14 +412,18 @@ impl PreviewScene {
             self.shaded
                 .prepare_rows(self.world(), &self.entities, assets, &mut rows)?;
             let mut batch = AssetBatch::default();
-            for (id, (handle, set)) in &tilesets {
-                if self.tilesets.get(id).is_none_or(|(_, old)| old != set) {
-                    batch.stage(*handle, Some(set.clone()));
+            for (id, set) in &tilesets {
+                if self
+                    .tilesets
+                    .get(id)
+                    .is_none_or(|old| old.visual != set.visual)
+                {
+                    batch.stage(set.handle, Some(set.visual.clone()));
                 }
             }
-            for (id, (handle, _)) in &self.tilesets {
+            for (id, set) in &self.tilesets {
                 if !tilesets.contains_key(id) {
-                    batch.stage(*handle, None);
+                    batch.stage(set.handle, None);
                 }
             }
             for (handle, value) in pending {
@@ -426,7 +450,7 @@ impl PreviewScene {
                             .copied()
                             .filter(|id| !live.contains(id))
                             .collect();
-                        sync_ambient_2d(&mut self.ambient_2d, &rows, &removed);
+                        self.lighting_2d.sync_rows(&rows, &removed);
                         apply_rows(
                             world,
                             &mut self.entities,
@@ -504,10 +528,13 @@ impl PreviewScene {
                 row.visibility = Visibility::Hidden;
             }
             if let Some(map) = &row.map {
-                if let Some((handle, _)) = self.tilesets.get(&map.tileset) {
+                if let Some(set) = self.tilesets.get(&map.tileset) {
                     let Some(source) = assets.tilesets.get(&map.tileset) else {
                         return self.install_document(document, Some(assets));
                     };
+                    if *set.definitions != source.tiles[..] {
+                        return self.install_document(document, Some(assets));
+                    }
                     if assets.tilemap_errors.contains_key(&row.id)
                         || map
                             .validate()
@@ -516,7 +543,7 @@ impl PreviewScene {
                     {
                         tilemap_validity_updates.push((row.id, true));
                     } else {
-                        row.tileset = Some(*handle);
+                        row.tileset = Some((set.handle, Arc::clone(&set.definitions)));
                         tilemap_validity_updates.push((row.id, false));
                     }
                 } else if assets.tilesets.contains_key(&map.tileset)
@@ -562,7 +589,7 @@ impl PreviewScene {
                 .prepare_rows(self.world(), &self.entities, Some(assets), &mut rows)?;
             self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
-                    sync_ambient_2d(&mut self.ambient_2d, &rows, &changes.removed);
+                    self.lighting_2d.sync_rows(&rows, &changes.removed);
                     apply_rows(
                         world,
                         &mut self.entities,
@@ -668,11 +695,7 @@ impl PreviewScene {
         self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 for (id, entity, transform, spatial, sprite, lighting_2d) in updates {
-                    if let Some(ambient) = lighting_2d.ambient {
-                        self.ambient_2d.insert(id, ambient);
-                    } else {
-                        self.ambient_2d.remove(&id);
-                    }
+                    self.lighting_2d.sync(id, &lighting_2d);
                     let mut row = world.entity_mut(entity);
                     row.insert((transform, spatial));
                     set_optional(&mut row, sprite);
@@ -690,16 +713,7 @@ impl PreviewScene {
         self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 self.shaded.update_studio(world, &self.entities);
-                let active_ambient = self.ambient_2d.iter().find_map(|(id, lighting)| {
-                    let entity = *self.entities.get(id)?;
-                    world
-                        .get::<InheritedVisibility>(entity)
-                        .copied()
-                        .is_some_and(InheritedVisibility::get)
-                        .then_some(*lighting)
-                });
-                let mut camera = world.entity_mut(self.camera);
-                set_optional(&mut camera, active_ambient);
+                self.lighting_2d.apply(world, &self.entities, self.camera);
             })
         })?;
         self.refresh_parity_3d();
@@ -1122,6 +1136,34 @@ impl PreviewScene {
             }
         }
     }
+
+    pub(crate) fn append_light_occluder(&self, id: EntityUuid, frame: &mut OverlayFrame) {
+        use nara_render_2d::lighting::ExtractedLightOccluder2d;
+        use nara_render_data::LightOccluderOptions2d;
+
+        let world = self.world();
+        let Some(&entity) = self.entities.get(&id) else {
+            return;
+        };
+        if world.get::<LightOccluderOptions2d>(entity).is_none() {
+            return;
+        }
+        let Some(contour) = ExtractedLightOccluder2d::for_entity(world, entity) else {
+            return;
+        };
+        let mut vertices = contour.vertices();
+        let first = vertices
+            .next()
+            .expect("captured shadow contour is nonempty");
+        let mut from = first;
+        let stroke = OverlayStroke::new(Color::rgba(0.9, 0.5, 0.95, 0.85), 1.5);
+        for to in vertices.chain(std::iter::once(first)) {
+            frame
+                .primitives
+                .push(OverlayPrimitive::Line { from, to, stroke });
+            from = to;
+        }
+    }
 }
 
 pub fn is_3d(entity: &SceneEntity) -> bool {
@@ -1302,48 +1344,6 @@ impl SpatialMarker {
     }
 }
 
-#[derive(Clone, Default)]
-struct Lighting2dRow {
-    point: Option<PointLight2d>,
-    spot: Option<SpotLight2d>,
-    occluder: Option<LightOccluder2d>,
-    occluder_shape: Option<LightOccluderShape2d>,
-    shadow: Option<LightShadow2d>,
-    unlit: Option<Unlit2d>,
-    ambient: Option<Lighting2d>,
-}
-
-impl Lighting2dRow {
-    fn read(entity: &SceneEntity) -> Result<Self, PreviewError> {
-        Ok(Self {
-            point: typed(entity)?,
-            spot: typed(entity)?,
-            occluder: typed(entity)?,
-            occluder_shape: typed(entity)?,
-            shadow: typed(entity)?,
-            unlit: typed(entity)?,
-            ambient: typed(entity)?,
-        })
-    }
-
-    fn apply(self, entity: &mut EntityWorldMut<'_>) {
-        set_optional(entity, self.point);
-        set_optional(entity, self.spot);
-        set_optional(entity, self.shadow);
-        set_optional(entity, self.unlit);
-        set_optional(entity, self.ambient);
-        if self.occluder_shape.is_some() {
-            set_optional(entity, self.occluder_shape);
-            if let Some(occluder) = self.occluder {
-                set_optional(entity, Some(occluder));
-            }
-        } else {
-            set_optional(entity, self.occluder_shape);
-            set_optional(entity, self.occluder);
-        }
-    }
-}
-
 struct SceneRow {
     id: EntityUuid,
     name: String,
@@ -1370,7 +1370,7 @@ struct SceneRow {
     visibility: Visibility,
     map: Option<TilemapSource>,
     orientations: Option<nara_scene::components::TileOrientations>,
-    tileset: Option<Handle<TileSet>>,
+    tileset: Option<(Handle<TileSet>, Arc<[TileDefinition]>)>,
     sprite: Option<SpriteSource>,
     collider: Option<ColliderSource>,
     geometry: Option<nara_scene::components::ColliderGeometrySource>,
@@ -1463,23 +1463,6 @@ impl SceneRow {
     }
 }
 
-fn sync_ambient_2d(
-    ambient_2d: &mut BTreeMap<EntityUuid, Lighting2d>,
-    rows: &[SceneRow],
-    removed: &[EntityUuid],
-) {
-    for id in removed {
-        ambient_2d.remove(id);
-    }
-    for row in rows {
-        if let Some(ambient) = row.lighting_2d.ambient {
-            ambient_2d.insert(row.id, ambient);
-        } else {
-            ambient_2d.remove(&row.id);
-        }
-    }
-}
-
 pub(crate) fn typed<T: Schema>(entity: &SceneEntity) -> Result<Option<T>, PreviewError> {
     entity
         .typed::<T>()
@@ -1562,9 +1545,14 @@ fn apply_rows(
         set_optional(&mut entity, row.geometry);
         set_optional(&mut entity, row.clip_mask);
         set_optional(&mut entity, row.canvas_group);
-        row.lighting_2d.apply(&mut entity);
-        if let (Some(source), Some(handle)) = (&row.map, row.tileset) {
-            sync_tiles(&mut entity, source, row.orientations.as_ref(), handle);
+        if let (Some(source), Some((handle, definitions))) = (&row.map, row.tileset) {
+            sync_tiles(
+                &mut entity,
+                source,
+                row.orientations.as_ref(),
+                handle,
+                &definitions,
+            );
             let reuse_cells = entity.contains::<CachedTileCells>()
                 && entity
                     .get::<TilemapSource>()
@@ -1577,6 +1565,7 @@ fn apply_rows(
             entity.remove::<CachedTileCells>();
         }
         set_optional(&mut entity, row.map);
+        row.lighting_2d.apply(&mut entity);
         if entity.get::<ChildOf>().is_none()
             && let Some(parent) = row.parent.and_then(|id| entities.get(&id).copied())
         {
@@ -1590,6 +1579,7 @@ fn sync_tiles(
     source: &TilemapSource,
     orientations: Option<&nara_scene::components::TileOrientations>,
     handle: Handle<TileSet>,
+    definitions: &[TileDefinition],
 ) {
     if !entity.contains::<Tilemap>() {
         entity.insert(Tilemap::new(source.tile_size).with_tileset(handle));
@@ -1613,6 +1603,7 @@ fn sync_tiles(
         }
     }
     map.layer = TileLayer::new(source.layer);
+    map.set_tile_definitions(definitions);
     let grid = source.grid(orientations);
     for (index, &value) in grid.ids().iter().enumerate() {
         let Some((x, y)) = source.cell_coordinates(index) else {

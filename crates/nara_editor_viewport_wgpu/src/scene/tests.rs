@@ -4,9 +4,15 @@ use nara_asset::{AssetScanMode, AssetSourcePath, image::ImageImportError};
 use nara_core::vfs::VfsPath;
 use nara_editor_viewport::viewport::{PanelPoint, PanelSize, WorldPoint};
 use nara_render_2d::material::SpriteMaterialAssetError;
+use nara_render_data::{
+    LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d,
+    Unlit2d,
+};
 use nara_scene::authoring::SceneAssetRecord;
 
 use super::*;
+
+mod lighting_tier1;
 
 const PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,

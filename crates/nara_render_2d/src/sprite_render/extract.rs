@@ -21,7 +21,10 @@ use nara_ecs::{
     },
 };
 use nara_render_core::image::{ImageAsset, ImageExtent, PreparedImageSnapshot};
-use nara_render_data::{FontAtlas2d, Pickable2d, RenderLayers, Text2d, TextLayout2d};
+use nara_render_data::{
+    FontAtlas2d, LightSurface2d, LocalLightOptics2d, Pickable2d, PointLight2d, RenderLayers,
+    SpotLight2d, Text2d, TextLayout2d,
+};
 use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
 
 use super::tile_chunks::{ExtractedTilemap, TileChunkCache};
@@ -129,6 +132,9 @@ pub(crate) struct SpriteSource {
     visibility: Option<&'static InheritedVisibility>,
     layers: Option<&'static RenderLayers>,
     unlit: Has<Unlit2d>,
+    receiver: Option<&'static nara_render_data::LightReceiver2d>,
+    surface: Option<&'static nara_render_data::LightSurface2d>,
+    emissive: Option<&'static nara_render_data::Emissive2d>,
     pickable: Has<Pickable2d>,
 }
 
@@ -138,6 +144,18 @@ type SpriteFilter = Or<(
     With<Tilemap>,
     With<ParticleEmitter2d>,
     With<Trail2d>,
+)>;
+
+type LightingImageSources = (
+    Option<&'static LightSurface2d>,
+    Option<&'static LocalLightOptics2d>,
+);
+type LightingImageFilter = Or<(
+    (With<LightSurface2d>, SpriteFilter),
+    (
+        With<LocalLightOptics2d>,
+        Or<(With<PointLight2d>, With<SpotLight2d>)>,
+    ),
 )>;
 
 #[derive(Clone, Copy)]
@@ -174,6 +192,7 @@ pub(super) fn request_textures(
     sprites: &mut nara_ecs::QueryState<&Sprite>,
     bindings: &mut nara_ecs::QueryState<&Material2dBinding>,
     tilemaps: &mut nara_ecs::QueryState<&Tilemap>,
+    lighting_images: &mut nara_ecs::QueryState<LightingImageSources, LightingImageFilter>,
 ) -> Result<(), BevyError> {
     if !needs_sprites(
         world.get_resource(),
@@ -208,6 +227,15 @@ pub(super) fn request_textures(
             .and_then(|tileset| tileset.material().texture.as_ref())
             .into_iter()
             .for_each(&mut note);
+    }
+    for (surface, optics) in lighting_images.iter(world) {
+        pending.extend(
+            surface
+                .into_iter()
+                .flat_map(super::surface::image_slots)
+                .chain(optics.and_then(|optics| optics.cookie.as_ref()))
+                .filter_map(nara_asset::AssetSlot::product_ref),
+        );
     }
     pending.sort_unstable();
     pending.dedup();
@@ -333,6 +361,9 @@ pub(crate) fn extract_sprites(
             visibility,
             layers,
             unlit,
+            receiver,
+            surface,
+            emissive,
             pickable,
             ..
         }) = sources.get(entity)
@@ -346,6 +377,27 @@ pub(crate) fn extract_sprites(
             layers: layers.copied().unwrap_or_default(),
             unlit,
         };
+        if receiver.is_some() || surface.is_some() || emissive.is_some() {
+            let captured =
+                super::surface::CapturedSurface2d::capture(receiver, surface, emissive, |slot| {
+                    scratch
+                        .sprites
+                        .pin_texture(
+                            &TextureRef::Image(slot.clone()),
+                            assets.server.as_deref(),
+                            capture_image,
+                        )
+                        .map_or(super::NormalMapState::Pending, |texture| match texture {
+                            PreparedTexture2d::Image(image)
+                            | PreparedTexture2d::Product(_, image) => {
+                                super::NormalMapState::Ready(image.resource().clone())
+                            }
+                            PreparedTexture2d::Inline(image) => super::NormalMapState::Ready(image),
+                            PreparedTexture2d::RenderTarget(_) => super::NormalMapState::Absent,
+                        })
+                });
+            Arc::make_mut(&mut scratch.sprites.surfaces).insert(entity, captured);
+        }
         if let Some((emitter, state)) = emitter {
             extract_particles(
                 scratch,
@@ -415,6 +467,7 @@ pub(crate) fn extract_sprites(
             };
             material = Some(captured);
         }
+        let has_normal_map = surface.is_some_and(|surface| surface.normal_map.is_some());
         if let Some(sprite) = sprite {
             let source_order = scratch.sprites.len() as u64;
             let mut extracted = extract_sprite(
@@ -425,6 +478,13 @@ pub(crate) fn extract_sprites(
                 style,
                 source_order,
             );
+            if has_normal_map {
+                extracted.normal = super::surface::normal_basis(
+                    extracted.world_x_axis,
+                    extracted.world_y_axis,
+                    extracted.texture_region,
+                );
+            }
             if let Some(tint) = overrides.and_then(|o| o.base_color()) {
                 extracted.color = tint;
             }
@@ -492,9 +552,10 @@ pub(crate) fn extract_sprites(
             scratch.stats.missing_tilesets = scratch.stats.missing_tilesets.saturating_add(1);
             continue;
         }
-        let chunks = scratch
-            .tile_chunks
-            .capture(entity, tilemap, global.affine(), tileset);
+        let chunks =
+            scratch
+                .tile_chunks
+                .capture(entity, tilemap, global.affine(), tileset, has_normal_map);
         let value = tileset.map_or_else(SpriteMaterial::default, |tileset| {
             tileset.material().clone()
         });

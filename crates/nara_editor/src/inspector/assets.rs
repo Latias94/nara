@@ -28,7 +28,16 @@ impl BoundField {
             ("nara.SpriteSource", "material") => Kind::Material,
             ("nara.ModelScene3dSource", "material") => Kind::Material3d,
             (_, "material") => return matches!(kind, Some(Kind::Material | Kind::Material3d)),
-            (_, "texture" | "image" | "normal_map" | "sprite") => Kind::Image,
+            (
+                _,
+                "texture"
+                | "image"
+                | "normal_map"
+                | "sprite"
+                | "cookie"
+                | "specular_roughness_map"
+                | "mask_map",
+            ) => Kind::Image,
             (_, "model" | "mesh") => Kind::Model,
             (_, "prefab") => Kind::Prefab,
             (_, "scene") => Kind::Scene,

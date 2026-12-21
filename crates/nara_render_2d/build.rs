@@ -16,32 +16,41 @@ use sprite_shader_format::{
 };
 
 const SPRITE_HOOKS: &[&str] = &["material_fragment"];
-const FLAT: &[(&str, bool); 3] = &[
+type Features = [(&'static str, bool); 7];
+const FLAT: &Features = &[
     ("NORMAL_LIGHTING", false),
     ("FORWARD_LIGHTING", false),
     ("SKINNED", false),
+    ("RASTER_LIGHTING", false),
+    ("STOCK_TEXTURE_ALPHA", false),
+    ("DISPLACED", false),
+    ("MESH_NORMALS", false),
 ];
-const NORMAL: &[(&str, bool); 3] = &[
-    ("NORMAL_LIGHTING", true),
-    ("FORWARD_LIGHTING", false),
-    ("SKINNED", false),
-];
-const FORWARD: &[(&str, bool); 3] = &[
-    ("NORMAL_LIGHTING", false),
-    ("FORWARD_LIGHTING", true),
-    ("SKINNED", false),
-];
-const SKIN: &[(&str, bool); 3] = &[
-    ("NORMAL_LIGHTING", false),
-    ("FORWARD_LIGHTING", false),
-    ("SKINNED", true),
-];
-const SKIN_FORWARD: &[(&str, bool); 3] = &[FORWARD[0], FORWARD[1], SKIN[2]];
-const SKIN_NORMAL: &[(&str, bool); 3] = &[
-    ("NORMAL_LIGHTING", true),
-    ("FORWARD_LIGHTING", false),
-    ("SKINNED", true),
-];
+#[derive(Clone, Copy)]
+enum ShaderFlag {
+    Normal,
+    Forward,
+    Skinned,
+    Raster,
+    TextureAlpha,
+    Displaced,
+    MeshNormals,
+}
+
+const fn enable(mut features: Features, flag: ShaderFlag) -> Features {
+    features[flag as usize].1 = true;
+    features
+}
+const NORMAL: &Features = &enable(*FLAT, ShaderFlag::Normal);
+const FORWARD: &Features = &enable(*FLAT, ShaderFlag::Forward);
+const SKIN: &Features = &enable(*FLAT, ShaderFlag::Skinned);
+const SKIN_FORWARD: &Features = &enable(*FORWARD, ShaderFlag::Skinned);
+const SKIN_NORMAL: &Features = &enable(*NORMAL, ShaderFlag::Skinned);
+const RASTER: &Features = &enable(*FLAT, ShaderFlag::Raster);
+const RASTER_FORWARD: &Features = &enable(*FORWARD, ShaderFlag::Raster);
+const RASTER_NORMAL: &Features = &enable(*NORMAL, ShaderFlag::Raster);
+const RASTER_SKIN_FORWARD: &Features = &enable(*SKIN_FORWARD, ShaderFlag::Raster);
+const RASTER_SKIN_NORMAL: &Features = &enable(*SKIN_NORMAL, ShaderFlag::Raster);
 
 const fn stock(name: &'static str, entry: &'static str) -> BuiltinShader {
     BuiltinShader {
@@ -50,20 +59,12 @@ const fn stock(name: &'static str, entry: &'static str) -> BuiltinShader {
     }
 }
 
-const fn quad_features(base: &[(&'static str, bool); 3], stock: bool) -> [(&'static str, bool); 5] {
-    [
-        base[0],
-        base[1],
-        base[2],
-        ("STOCK_TEXTURE_ALPHA", stock),
-        ("DISPLACED", false),
-    ]
-}
-
-const fn displaced(base: &[(&'static str, bool); 3]) -> [(&'static str, bool); 5] {
-    let mut features = quad_features(base, false);
-    features[4].1 = true;
-    features
+const fn quad_features(base: &Features, stock: bool) -> Features {
+    if stock {
+        enable(*base, ShaderFlag::TextureAlpha)
+    } else {
+        *base
+    }
 }
 
 const fn displaced_base(
@@ -101,6 +102,11 @@ const fn material_base(
 
 const SHADERS: &[BuiltinShader] = &[
     stock("LIGHTING_2D", "render2d::lighting"),
+    BuiltinShader {
+        features: RASTER,
+        ..BuiltinShader::stock("LIGHTING_2D_RASTER", "render2d::lighting")
+    },
+    stock("LIGHT_COOKIE_2D", "render2d::light_cookie"),
     stock("TILED_LIGHTS_2D", "render2d::tiled_lights"),
     stock("SHADOW_FIELD_2D", "render2d::shadow_field"),
     stock("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
@@ -117,16 +123,75 @@ const SHADERS: &[BuiltinShader] = &[
         ..BuiltinShader::stock("SPRITE_QUAD_FORWARD", "render2d::quad")
     },
     FORWARD_MATERIAL,
+    BuiltinShader {
+        features: &quad_features(RASTER_FORWARD, true),
+        ..BuiltinShader::stock("SPRITE_QUAD_FORWARD_RASTER", "render2d::quad")
+    },
+    BuiltinShader {
+        features: &quad_features(RASTER_NORMAL, true),
+        ..BuiltinShader::stock("SPRITE_QUAD_NORMAL_RASTER", "render2d::quad")
+    },
+    BuiltinShader {
+        features: &quad_features(RASTER_SKIN_NORMAL, true),
+        ..BuiltinShader::stock("SPRITE_QUAD_SKIN_NORMAL_RASTER", "render2d::quad")
+    },
+    material_base(
+        "SPRITE_QUAD_FORWARD_RASTER_MATERIAL",
+        &quad_features(RASTER_FORWARD, false),
+    ),
+    material_base(
+        "SPRITE_QUAD_NORMAL_RASTER_MATERIAL",
+        &quad_features(RASTER_NORMAL, false),
+    ),
+    material_base(
+        "SPRITE_QUAD_SKIN_NORMAL_RASTER_MATERIAL",
+        &quad_features(RASTER_SKIN_NORMAL, false),
+    ),
     stock("MULTI_MESH_VERTEX", "render2d::multi_mesh_vertex"),
     material_base(
         "SPRITE_QUAD_SKIN_NORMAL_MATERIAL",
         &quad_features(SKIN_NORMAL, false),
     ),
-    displaced_base("MESH_DISPLACED_MATERIAL", &displaced(FLAT)),
-    displaced_base("MESH_DISPLACED_FORWARD_MATERIAL", &displaced(FORWARD)),
-    displaced_base("SKIN_DISPLACED_MATERIAL", &displaced(SKIN)),
-    displaced_base("SKIN_DISPLACED_FORWARD_MATERIAL", &displaced(SKIN_FORWARD)),
-    displaced_base("SKIN_DISPLACED_NORMAL_MATERIAL", &displaced(SKIN_NORMAL)),
+    displaced_base(
+        "MESH_DISPLACED_MATERIAL",
+        &const { enable(*FLAT, ShaderFlag::Displaced) },
+    ),
+    displaced_base(
+        "MESH_DISPLACED_FORWARD_MATERIAL",
+        &const { enable(*FORWARD, ShaderFlag::Displaced) },
+    ),
+    displaced_base(
+        "MESH_DISPLACED_NORMAL_MATERIAL",
+        &const { enable(*NORMAL, ShaderFlag::Displaced) },
+    ),
+    displaced_base(
+        "MESH_DISPLACED_FORWARD_RASTER_MATERIAL",
+        &const { enable(*RASTER_FORWARD, ShaderFlag::Displaced) },
+    ),
+    displaced_base(
+        "MESH_DISPLACED_NORMAL_RASTER_MATERIAL",
+        &const { enable(*RASTER_NORMAL, ShaderFlag::Displaced) },
+    ),
+    displaced_base(
+        "SKIN_DISPLACED_MATERIAL",
+        &const { enable(*SKIN, ShaderFlag::Displaced) },
+    ),
+    displaced_base(
+        "SKIN_DISPLACED_FORWARD_MATERIAL",
+        &const { enable(*SKIN_FORWARD, ShaderFlag::Displaced) },
+    ),
+    displaced_base(
+        "SKIN_DISPLACED_NORMAL_MATERIAL",
+        &const { enable(*SKIN_NORMAL, ShaderFlag::Displaced) },
+    ),
+    displaced_base(
+        "SKIN_DISPLACED_FORWARD_RASTER_MATERIAL",
+        &const { enable(*RASTER_SKIN_FORWARD, ShaderFlag::Displaced) },
+    ),
+    displaced_base(
+        "SKIN_DISPLACED_NORMAL_RASTER_MATERIAL",
+        &const { enable(*RASTER_SKIN_NORMAL, ShaderFlag::Displaced) },
+    ),
     BuiltinShader {
         features: &quad_features(FLAT, true),
         ..BuiltinShader::stock("MESH_VERTEX_2D", "render2d::mesh_vertex")
@@ -138,6 +203,10 @@ const SHADERS: &[BuiltinShader] = &[
     BuiltinShader {
         features: &quad_features(SKIN_NORMAL, true),
         ..BuiltinShader::stock("SKIN_NORMAL_VERTEX_2D", "render2d::mesh_vertex")
+    },
+    BuiltinShader {
+        features: &enable(*NORMAL, ShaderFlag::MeshNormals),
+        ..BuiltinShader::stock("MESH_NORMAL_VERTEX_2D", "render2d::mesh_vertex")
     },
     BuiltinShader {
         features: &quad_features(SKIN_NORMAL, true),
@@ -153,31 +222,45 @@ const SHADERS: &[BuiltinShader] = &[
         ..BuiltinShader::stock("SPRITE_QUAD_NORMAL", "render2d::quad")
     },
     NORMAL_MATERIAL,
-    BuiltinShader {
-        name: "TILE_VERTEX_UNIFORM",
-        entry: "render2d::tile_vertex",
-        hooks: &[],
-        hook_metadata: HookMetadata::None,
-        features: &[
-            ("TILE_IMMEDIATE", false),
-            ("NORMAL_LIGHTING", false),
-            ("SKINNED", false),
-        ],
-        capabilities: BuiltinCapabilities::Empty,
-    },
-    BuiltinShader {
-        name: "TILE_VERTEX_IMMEDIATE",
-        entry: "render2d::tile_vertex",
-        hooks: &[],
-        hook_metadata: HookMetadata::None,
-        features: &[
-            ("TILE_IMMEDIATE", true),
-            ("NORMAL_LIGHTING", false),
-            ("SKINNED", false),
-        ],
-        capabilities: BuiltinCapabilities::Immediates,
-    },
+    tile_vertex("TILE_VERTEX_UNIFORM", false, &tile_features(false, false)),
+    tile_vertex("TILE_VERTEX_IMMEDIATE", true, &tile_features(true, false)),
+    tile_vertex(
+        "TILE_NORMAL_VERTEX_UNIFORM",
+        false,
+        &tile_features(false, true),
+    ),
+    tile_vertex(
+        "TILE_NORMAL_VERTEX_IMMEDIATE",
+        true,
+        &tile_features(true, true),
+    ),
 ];
+
+const fn tile_features(immediate: bool, normal: bool) -> [(&'static str, bool); 5] {
+    [
+        ("TILE_IMMEDIATE", immediate),
+        ("NORMAL_LIGHTING", normal),
+        ("SKINNED", false),
+        ("DISPLACED", false),
+        ("MESH_NORMALS", false),
+    ]
+}
+
+const fn tile_vertex(
+    name: &'static str,
+    immediate: bool,
+    features: &'static [(&'static str, bool)],
+) -> BuiltinShader {
+    BuiltinShader {
+        features,
+        capabilities: if immediate {
+            BuiltinCapabilities::Immediates
+        } else {
+            BuiltinCapabilities::Empty
+        },
+        ..BuiltinShader::stock(name, "render2d::tile_vertex")
+    }
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let shaders =

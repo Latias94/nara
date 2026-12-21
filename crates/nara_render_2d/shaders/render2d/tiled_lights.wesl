@@ -19,7 +19,7 @@ fn bin_lights(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let light = lights[i];
         let clip = (view * vec3(light.position, 1.0)).xy;
         let center = clip * to_pixels + 0.5 * viewport_size;
-        let radius = light.radius * scale * abs(to_pixels) + 0.5;
+        let radius = (light.radius + lighting.snap.z * 0.7071068) * scale * abs(to_pixels) + 0.5;
         if all(center + radius >= lower) && all(center - radius <= upper) {
             mask |= 1u << (i - first);
         }

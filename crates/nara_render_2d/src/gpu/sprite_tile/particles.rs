@@ -563,6 +563,7 @@ impl NativeScene {
             true,
         );
         key.stencil = lighting.stencil;
+        key.sample_count = lighting.sample_count(ctx.target.format);
         let pipelines = self
             .pipelines
             .stock(ctx.device, &self.textures.layout, key, self.frame)?;
@@ -604,8 +605,7 @@ impl NativeScene {
             instances: 0..0,
             texture,
             material: None,
-            normal_map: None,
-            normal_binding: None,
+            lighting: None,
             view_binding: Some(view_binding),
             view_uniform_offset: Some(offset),
             immediates: None,

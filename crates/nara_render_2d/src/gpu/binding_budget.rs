@@ -3,8 +3,36 @@
 use crate::shader::builtin;
 use naga::{AddressSpace, ImageClass, ShaderStage, TypeInner, valid};
 
+const WEBGPU_CORE: [u32; 5] = [16, 16, 8, 4, 12];
+const TILED_FRAGMENT: [u32; 5] = [14, 1, 3, 0, 4];
+const RASTER_FRAGMENT: [u32; 5] = [15, 1, 0, 0, 4];
+
 // Explicit layouts also charge unused entries to every visible stage.
 pub(super) fn check_layout(name: &str, groups: &[&[wgpu::BindGroupLayoutEntry]]) {
+    check_layout_with_limit(name, groups, WEBGPU_CORE);
+}
+
+pub(super) fn check_lighting_layout(
+    name: &str,
+    groups: &[&[wgpu::BindGroupLayoutEntry]],
+    tier: super::lighting::LightingTier,
+) {
+    check_layout_with_limit(name, groups, fragment_limit(tier));
+}
+
+fn fragment_limit(tier: super::lighting::LightingTier) -> [u32; 5] {
+    if tier == super::lighting::LightingTier::Raster {
+        RASTER_FRAGMENT
+    } else {
+        TILED_FRAGMENT
+    }
+}
+
+fn check_layout_with_limit(
+    name: &str,
+    groups: &[&[wgpu::BindGroupLayoutEntry]],
+    fragment: [u32; 5],
+) {
     use wgpu::{BindingType, BufferBindingType, ShaderStages};
     assert!(groups.len() <= 4, "{name} exceeds four bind groups");
     for group in groups {
@@ -49,22 +77,27 @@ pub(super) fn check_layout(name: &str, groups: &[&[wgpu::BindGroupLayoutEntry]])
             };
             counts[category] += entry.count.map_or(1, |n| n.get());
         }
-        check_stage(&format!("{name}/{stage:?}"), counts);
+        if stage == ShaderStages::FRAGMENT {
+            check_limit(&format!("{name}/{stage:?}"), counts, fragment);
+        } else {
+            check_stage(&format!("{name}/{stage:?}"), counts);
+        }
     }
 }
 
 fn check_stage(label: &str, counts: [u32; 5]) {
+    check_limit(label, counts, WEBGPU_CORE);
+}
+
+fn check_limit(label: &str, counts: [u32; 5], limit: [u32; 5]) {
     // Sampled textures, samplers, storage buffers, storage textures, uniform buffers.
     assert!(
-        counts
-            .into_iter()
-            .zip([16, 16, 8, 4, 12])
-            .all(|(used, max)| used <= max),
-        "{label} stage counts {counts:?}"
+        counts.into_iter().zip(limit).all(|(used, max)| used <= max),
+        "{label} stage counts {counts:?} exceed {limit:?}"
     );
 }
 
-fn check(name: &str, source: &str) -> (usize, usize) {
+fn check(name: &str, source: &str, fragment: [u32; 5]) -> (usize, usize) {
     let module = naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|e| panic!("{name} {}", e.emit_to_string(source)));
     let validated =
@@ -119,7 +152,11 @@ fn check(name: &str, source: &str) -> (usize, usize) {
             groups.iter().all(|&n| n <= 16),
             "{label} bindings per group {groups:?}"
         );
-        check_stage(&label, counts);
+        if entry.stage == ShaderStage::Fragment {
+            check_limit(&label, counts, fragment);
+        } else {
+            check_stage(&label, counts);
+        }
         if entry.stage == ShaderStage::Compute {
             compute += 1;
             let [x, y, z] = entry.workgroup_size;
@@ -144,7 +181,11 @@ fn webgpu_core_sprite_tile_mesh_skin_canvas_mask_and_back_buffer() {
     for (name, source) in builtin::all_builtins() {
         if matches!(
             name,
-            "GPU_PARTICLES_2D" | "SHADOW_FIELD_2D" | "TILED_LIGHTS_2D" | "LIGHTING_2D"
+            "GPU_PARTICLES_2D"
+                | "SHADOW_FIELD_2D"
+                | "TILED_LIGHTS_2D"
+                | "LIGHTING_2D"
+                | "LIGHTING_2D_RASTER"
         ) {
             continue;
         }
@@ -184,20 +225,51 @@ fn webgpu_core_sprite_tile_mesh_skin_canvas_mask_and_back_buffer() {
         } else {
             source
         };
-        assert!(check(name, source).1 > 0, "{name}");
+        let fragment = if name.contains("NORMAL") || name.contains("FORWARD") {
+            if name.contains("RASTER") {
+                RASTER_FRAGMENT
+            } else {
+                TILED_FRAGMENT
+            }
+        } else {
+            WEBGPU_CORE
+        };
+        assert!(check(name, source, fragment).1 > 0, "{name}");
     }
 }
 
 #[test]
 fn webgpu_core_tiled_lighting_and_shadow_field() {
-    assert_eq!(check("tiled lights", builtin::TILED_LIGHTS_2D()).0, 1);
-    assert_eq!(check("JFA", builtin::SHADOW_FIELD_2D()).0, 3);
-    assert!(check("lighting", builtin::LIGHTING_2D()).1 > 0);
+    assert_eq!(
+        check("tiled lights", builtin::TILED_LIGHTS_2D(), WEBGPU_CORE).0,
+        1
+    );
+    assert_eq!(check("JFA", builtin::SHADOW_FIELD_2D(), WEBGPU_CORE).0, 3);
+}
+
+#[test]
+fn webgpu_core_tiled_composite_rgb_and_alpha() {
+    assert_eq!(
+        check("Tiled composite", builtin::LIGHTING_2D(), TILED_FRAGMENT),
+        (0, 4)
+    );
+}
+
+#[test]
+fn webgpu_core_raster_composite_rgb_and_alpha() {
+    assert_eq!(
+        check(
+            "Raster composite",
+            builtin::LIGHTING_2D_RASTER(),
+            RASTER_FRAGMENT
+        ),
+        (0, 4)
+    );
 }
 
 #[test]
 fn webgpu_core_gpu_particle_compute_and_draw() {
-    let (compute, draw) = check("particles", builtin::GPU_PARTICLES_2D());
+    let (compute, draw) = check("particles", builtin::GPU_PARTICLES_2D(), WEBGPU_CORE);
     assert_eq!(compute, 3);
     assert!(draw >= 3);
 }
@@ -207,12 +279,13 @@ fn webgpu_core_combat_material_variants() {
     for binding in crate::material::combat_fx::samples() {
         let generation = binding.generation();
         let shader = generation.shader();
-        for source in [
-            shader.source(),
-            shader.normal_shader_source(),
-            shader.forward_shader_source(),
+        for (name, source, fragment) in [
+            ("flat", shader.source(), WEBGPU_CORE),
+            ("NORMAL", shader.normal_shader_source(), TILED_FRAGMENT),
+            ("FORWARD", shader.forward_shader_source(), TILED_FRAGMENT),
         ] {
-            assert!(check(generation.declaration().id(), source).1 > 0);
+            let label = format!("{} {name}", generation.declaration().id());
+            assert!(check(&label, source, fragment).1 > 0);
         }
     }
 }

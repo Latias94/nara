@@ -6,13 +6,19 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use nara_ecs::Entity;
+use nara_ecs::{Entity, bevy_ecs::entity::EntityHashSet};
 
 use super::super::frame_cache::FrameCache;
+use super::super::lighting::LightingTier;
 use super::{DrawPosition, ViewLighting, canvas::CanvasViews};
+use crate::lighting::{
+    MAX_DIRECTIONAL_LIGHTS_2D, MAX_LIGHTS_2D, MAX_RASTER_DIRECTIONAL_LIGHTS_2D,
+    MAX_RASTER_LIGHTS_2D,
+};
 use crate::sprite_render::batching::{
     NormalMapState, SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance,
 };
+use crate::sprite_render::surface::{CapturedSurface2d, LightingDraw2d};
 use crate::sprite_render::{SpriteTileChunk, capacity::Usage};
 use crate::tilemap::TileChunkCoord;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
@@ -75,14 +81,14 @@ pub(super) struct NormalQuadInstance {
 }
 
 impl NormalQuadInstance {
-    fn capture(instance: &SpriteInstance, map: &NormalMapState) -> Self {
+    fn capture(instance: &SpriteInstance, encoding: u32) -> Self {
         let region = instance.normal_region();
         let min = region.min.min(region.min + region.size);
         let max = region.max();
         Self {
             quad: QuadInstance::from(instance),
             normal: instance.normal,
-            encoding: normal_encoding(map),
+            encoding,
             normal_uv_bounds: [min.x, min.y, max.x, max.y],
         }
     }
@@ -157,10 +163,12 @@ pub(super) struct FrameGeometry {
     material_usage: Usage,
     pub(super) shifted_usage: Usage,
     chunk_usage: Usage,
+    lighting_usage: Usage,
     pub(super) views: Vec<ViewGeometry>,
     pub(super) material_offsets: HashMap<usize, u64>,
+    pub(super) lighting_offsets: HashMap<[u32; 16], u32>,
     pub(super) shifted_views: HashMap<[u32; 2], u64>,
-    pub(super) chunks: HashMap<(Entity, TileChunkCoord, usize), wgpu::Buffer>,
+    pub(super) chunks: HashMap<(Entity, TileChunkCoord, usize, Option<u32>), wgpu::Buffer>,
     pub(super) dynamic: Vec<QuadInstance>,
     pub(super) normals: Vec<NormalQuadInstance>,
     pub(super) trails: Vec<TrailInstance>,
@@ -171,6 +179,89 @@ pub(super) struct ViewGeometry {
     batch_usage: Usage,
     pub(super) batches: Vec<BatchGeometry>,
     pub(super) uniform_offset: Option<u64>,
+    pub(super) receiver_query: ReceiverQuery,
+}
+
+#[derive(Default)]
+pub(super) struct ReceiverQuery {
+    painter_z: bool,
+    exclusion_owners: EntityHashSet,
+}
+
+impl ReceiverQuery {
+    fn capture(&mut self, view: Option<&ViewLighting>) {
+        self.painter_z = false;
+        self.exclusion_owners.clear();
+        let Some(view) = view.filter(|view| view.forward()) else {
+            return;
+        };
+        let Some(snapshot) = &view.snapshot else {
+            return;
+        };
+        let raster = view.lighting_tier() == LightingTier::Raster;
+        let (locals, directionals) = if raster {
+            (MAX_RASTER_LIGHTS_2D, MAX_RASTER_DIRECTIONAL_LIGHTS_2D)
+        } else {
+            (MAX_LIGHTS_2D, MAX_DIRECTIONAL_LIGHTS_2D)
+        };
+        let lights = snapshot.selected_lights(locals, directionals);
+        self.painter_z = lights
+            .locals
+            .iter()
+            .map(|light| light.metadata.influence)
+            .chain(
+                lights
+                    .directionals
+                    .iter()
+                    .map(|light| light.metadata.influence),
+            )
+            .any(|influence| influence.z_range.is_some());
+        self.exclusion_owners
+            .extend(
+                snapshot
+                    .selected_occluders(raster)
+                    .iter()
+                    .filter_map(|caster| {
+                        caster
+                            .metadata
+                            .owner
+                            .filter(|_| caster.metadata.requires_owner())
+                    }),
+            );
+    }
+
+    pub(super) fn record(
+        &self,
+        surface: &CapturedSurface2d,
+        owner: Option<Entity>,
+        z: f32,
+        unlit: bool,
+    ) -> LightingDraw2d {
+        let owner = owner.filter(|owner| {
+            !unlit && surface.receiver.receives_shadows && self.exclusion_owners.contains(owner)
+        });
+        let z = if self.painter_z && !unlit { z } else { 0.0 };
+        surface.draw(owner, z, unlit)
+    }
+
+    pub(super) fn sprite_record<'a>(
+        &self,
+        sprites: &'a SpriteBatches,
+        position: DrawPosition,
+        default: &'a CapturedSurface2d,
+        unlit: bool,
+    ) -> (LightingDraw2d, &'a CapturedSurface2d) {
+        let (owner, z) = sprites.lighting_identity(position.0, position.1);
+        let surface = owner
+            .and_then(|owner| sprites.surfaces.get(&owner))
+            .unwrap_or(default);
+        (self.record(surface, owner, z, unlit), surface)
+    }
+
+    fn needs_splits(&self, sprites: &SpriteBatches, unlit: bool) -> bool {
+        !sprites.surfaces.is_empty()
+            || (!unlit && (self.painter_z || !self.exclusion_owners.is_empty()))
+    }
 }
 
 pub(super) struct BatchGeometry {
@@ -180,6 +271,7 @@ pub(super) struct BatchGeometry {
     pub(super) instances: Range<u32>,
     pub(super) uniform_offset: Option<u64>,
     pub(super) shifted_view_offset: Option<u64>,
+    pub(super) lighting_offset: Option<u32>,
 }
 
 impl FrameGeometry {
@@ -188,6 +280,7 @@ impl FrameGeometry {
         self.normal_usage.observe(self.normals.len());
         self.trail_usage.observe(self.trails.len());
         self.material_usage.observe(self.material_offsets.len());
+        self.lighting_usage.observe(self.lighting_offsets.len());
         self.chunk_usage.observe(self.chunks.len());
         self.chunks.clear();
         for view in &mut self.views {
@@ -201,11 +294,13 @@ impl FrameGeometry {
         self.normals.clear();
         self.trails.clear();
         self.material_offsets.clear();
+        self.lighting_offsets.clear();
         self.shifted_views.clear();
         self.dynamic_usage.trim_vec(&mut self.dynamic);
         self.normal_usage.trim_vec(&mut self.normals);
         self.trail_usage.trim_vec(&mut self.trails);
         self.material_usage.trim_map(&mut self.material_offsets);
+        self.lighting_usage.trim_map(&mut self.lighting_offsets);
         self.shifted_usage.trim_map(&mut self.shifted_views);
         self.chunk_usage.trim_map(&mut self.chunks);
         for view in &mut self.views {
@@ -233,10 +328,12 @@ impl FrameGeometry {
                 .views
                 .resize_with(views.len(), ViewGeometry::default);
         }
-        for view in &mut staging.views[..views.len()] {
+        for (index, view) in staging.views[..views.len()].iter_mut().enumerate() {
             view.batches.clear();
             view.uniform_offset = None;
+            view.receiver_query.capture(lighting.get(index));
         }
+        let default_surface = CapturedSurface2d::default();
         for (source_index, (view_index, position, batch)) in batches.into_iter().enumerate() {
             let trail = batch.kind == SpriteBatchKind::Trail;
             let valid = views.get(view_index).is_some_and(|view| {
@@ -256,10 +353,33 @@ impl FrameGeometry {
             if batch.instances.is_empty() {
                 continue;
             }
-            let normal_mapped = lighting
-                .get(view_index)
-                .is_some_and(|view| view.normal_mapped(batch));
-            for range in canvas.sprite_runs(view_index, sprites, position, batch.instances.len()) {
+            let view_lighting = lighting.get(view_index);
+            let normal_mapped = view_lighting.is_some_and(|view| view.normal_mapped(batch));
+            let view_geometry = &mut staging.views[view_index];
+            let query = &view_geometry.receiver_query;
+            let split = view_lighting.is_some_and(ViewLighting::forward)
+                && query.needs_splits(sprites, batch.unlit);
+            let ranges = canvas
+                .sprite_runs(view_index, sprites, position, batch.instances.len())
+                .flat_map(|range| {
+                    lighting_runs(
+                        range,
+                        split.then_some(|index| {
+                            let (record, surface) = query.sprite_record(
+                                sprites,
+                                DrawPosition(position.0, position.1 + index),
+                                &default_surface,
+                                batch.unlit,
+                            );
+                            (
+                                record,
+                                surface.specular_map.as_ref(),
+                                surface.mask_map.as_ref(),
+                            )
+                        }),
+                    )
+                });
+            for range in ranges {
                 let instances = &batch.instances[range.clone()];
                 let capacity = || WgpuRenderError::Capacity("scene instances are too large");
                 let start = u32::try_from(match &batch.tile_chunk {
@@ -290,10 +410,11 @@ impl FrameGeometry {
                         .normals
                         .try_reserve(instances.len())
                         .map_err(|_| capacity())?;
+                    let encoding = normal_encoding(&batch.normal_map);
                     staging.normals.extend(
-                        instances.iter().map(|instance| {
-                            NormalQuadInstance::capture(instance, &batch.normal_map)
-                        }),
+                        instances
+                            .iter()
+                            .map(|instance| NormalQuadInstance::capture(instance, encoding)),
                     );
                 } else {
                     staging
@@ -304,12 +425,13 @@ impl FrameGeometry {
                         .dynamic
                         .extend(instances.iter().map(QuadInstance::from));
                 }
-                staging.views[view_index].batches.push(BatchGeometry {
+                view_geometry.batches.push(BatchGeometry {
                     source_index,
                     position: DrawPosition(position.0, position.1 + range.start),
                     instances: start..end,
                     uniform_offset: None,
                     shifted_view_offset: None,
+                    lighting_offset: None,
                 });
             }
         }
@@ -317,11 +439,35 @@ impl FrameGeometry {
     }
 }
 
+fn lighting_runs<K: PartialEq>(
+    mut range: Range<usize>,
+    key: Option<impl Fn(usize) -> K>,
+) -> impl Iterator<Item = Range<usize>> {
+    std::iter::from_fn(move || {
+        if range.is_empty() {
+            return None;
+        }
+        let start = range.start;
+        let end = if let Some(key) = &key {
+            let first = key(start);
+            (start + 1..range.end)
+                .find(|&index| key(index) != first)
+                .unwrap_or(range.end)
+        } else {
+            range.end
+        };
+        range.start = end;
+        Some(start..end)
+    })
+}
+
 #[derive(Default)]
 pub(super) struct TileBuffers {
     resident: FrameCache<TileBufferKey, TileBuffer, RETAIN_CHUNKS, MAX_CACHED_CHUNKS>,
     staging: Vec<QuadInstance>,
+    normals: Vec<NormalQuadInstance>,
     staging_usage: Usage,
+    normal_usage: Usage,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -329,6 +475,7 @@ struct TileBufferKey {
     source: RenderFrameSourceGeneration,
     entity: Entity,
     coord: TileChunkCoord,
+    normal_encoding: Option<u32>,
 }
 
 struct TileBuffer {
@@ -362,6 +509,8 @@ impl TileBuffers {
     pub(super) fn finish_frame(&mut self) {
         self.staging.clear();
         self.staging_usage.trim_vec(&mut self.staging);
+        self.normals.clear();
+        self.normal_usage.trim_vec(&mut self.normals);
     }
 
     pub(super) fn prune(&mut self, frame: u64) {
@@ -383,11 +532,13 @@ impl TileBuffers {
         source: RenderFrameSourceGeneration,
         frame: u64,
         chunk: &SpriteTileChunk,
+        normal_encoding: Option<u32>,
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
         let key = TileBufferKey {
             source,
             entity: chunk.entity,
             coord: chunk.change.coord,
+            normal_encoding,
         };
         let mut current = self.resident.peek_mut(&key);
         if let Some((entry, used)) = current.as_deref_mut()
@@ -397,11 +548,23 @@ impl TileBuffers {
             return Ok(entry.buffer.clone());
         }
 
-        self.staging.clear();
-        self.staging
-            .extend(chunk.geometry.iter().map(QuadInstance::from));
-        self.staging_usage.observe(self.staging.len());
-        let bytes = bytemuck::cast_slice(&self.staging);
+        let bytes = if let Some(encoding) = normal_encoding {
+            self.normals.clear();
+            self.normals.extend(
+                chunk
+                    .geometry
+                    .iter()
+                    .map(|instance| NormalQuadInstance::capture(instance, encoding)),
+            );
+            self.normal_usage.observe(self.normals.len());
+            bytemuck::cast_slice(&self.normals)
+        } else {
+            self.staging.clear();
+            self.staging
+                .extend(chunk.geometry.iter().map(QuadInstance::from));
+            self.staging_usage.observe(self.staging.len());
+            bytemuck::cast_slice(&self.staging)
+        };
         let size = bytes.len() as u64;
         let max_buffer_size = ctx.device.limits().max_buffer_size;
         if size > max_buffer_size {

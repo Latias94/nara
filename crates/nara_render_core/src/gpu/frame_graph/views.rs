@@ -1,10 +1,37 @@
 use super::*;
 
+impl GpuContext {
+    /// Selects a sampled, blendable linear color attachment for scene intermediates.
+    pub fn linear_scene_format(&self) -> Option<wgpu::TextureFormat> {
+        select_linear_scene_format(|format| self.adapter().get_texture_format_features(format))
+    }
+}
+
+fn select_linear_scene_format(
+    features: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatures,
+) -> Option<wgpu::TextureFormat> {
+    use wgpu::{TextureFormat, TextureFormatFeatureFlags as Flags, TextureUsages as Usage};
+    [
+        SceneComposite::FORMAT,
+        TextureFormat::Rgba8Unorm,
+        TextureFormat::Bgra8Unorm,
+    ]
+    .into_iter()
+    .find(|&format| {
+        let supported = features(format);
+        supported.allowed_usages.contains(
+            Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING | Usage::COPY_SRC | Usage::COPY_DST,
+        ) && supported
+            .flags
+            .contains(Flags::BLENDABLE | Flags::FILTERABLE)
+    })
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(super) fn declare_views(
     world: &World,
     frame: &RenderInput,
-    device: &wgpu::Device,
+    gpu: &GpuContext,
     target_format: wgpu::TextureFormat,
     linear: bool,
     passes: &RenderPassRegistry,
@@ -16,7 +43,10 @@ pub(super) fn declare_views(
     let canvas = packet.world_canvas();
     let extent = canvas.map_or(packet.target().extent(), |canvas| canvas.extent());
     let scene_format = if linear {
-        SceneComposite::FORMAT
+        gpu.linear_scene_format()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "no supported linear scene attachment format",
+            ))?
     } else if canvas.is_some() {
         WgpuImageOutput::FORMAT
     } else {
@@ -57,10 +87,18 @@ pub(super) fn declare_views(
     let mut pipeline_view_counts = HashMap::new();
     let mut has_scoped_effect = false;
     for (index, view) in packet.views().iter().enumerate() {
-        let settings = frame.camera_post_process(index);
+        let mut settings = frame.camera_post_process(index);
+        if scene_format != SceneComposite::FORMAT {
+            settings.bloom = None;
+        }
         let scoped = effects.iter().filter(|effect| effect.view == Some(index));
         let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
-        let isolated = enabled && linear;
+        let isolated = enabled
+            && linear
+            && (!matches!(view.load, ViewLoadOp::Load)
+                || view.dimension() == crate::ViewDimension::ThreeD
+                || settings.is_active()
+                || scoped.clone().next().is_some());
         let previous = color;
         let viewport = view.viewport;
         let replaces_raster = !matches!(view.load, ViewLoadOp::Load)
@@ -93,8 +131,8 @@ pub(super) fn declare_views(
                 last.as_slice(),
             ));
         }
-        // Plan against an independent layer. Load still means source-over when the layer
-        // rejoins the display raster, including when camera viewports overlap.
+        // Views with camera-local processing rejoin the scene as layers. A shared Load
+        // view draws against the previous color so its blend modes use that destination.
         let view_graph = declare_one_view(
             &mut graph,
             &mut shared_transients,
@@ -103,7 +141,7 @@ pub(super) fn declare_views(
             ViewDescription {
                 world,
                 packet,
-                device,
+                device: gpu.device(),
                 extent,
                 scene_format,
                 passes,
@@ -124,6 +162,7 @@ pub(super) fn declare_views(
             let mut chain = PostChain {
                 graph: &mut graph,
                 extent,
+                format: scene_format,
                 view: Some(index),
                 color: view_graph.0,
                 last: view_graph.1,
@@ -305,4 +344,54 @@ fn declare_one_view(
         ));
     }
     Ok((view_graph.color, view_graph.last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_scene_requires_a_sampled_copyable_blend_target() {
+        use wgpu::{
+            TextureFormat as Format, TextureFormatFeatureFlags as Flags, TextureUsages as Usage,
+        };
+        let supported = wgpu::TextureFormatFeatures {
+            allowed_usages: Usage::RENDER_ATTACHMENT
+                | Usage::TEXTURE_BINDING
+                | Usage::COPY_SRC
+                | Usage::COPY_DST,
+            flags: Flags::BLENDABLE | Flags::FILTERABLE,
+        };
+        assert_eq!(
+            select_linear_scene_format(|_| supported),
+            Some(Format::Rgba16Float)
+        );
+        for missing in [
+            Usage::RENDER_ATTACHMENT,
+            Usage::TEXTURE_BINDING,
+            Usage::COPY_SRC,
+            Usage::COPY_DST,
+        ] {
+            assert_eq!(
+                select_linear_scene_format(|format| {
+                    if format == Format::Rgba16Float {
+                        wgpu::TextureFormatFeatures {
+                            allowed_usages: supported.allowed_usages - missing,
+                            ..supported
+                        }
+                    } else {
+                        supported
+                    }
+                }),
+                Some(Format::Rgba8Unorm)
+            );
+        }
+        assert_eq!(
+            select_linear_scene_format(|_| wgpu::TextureFormatFeatures {
+                flags: Flags::FILTERABLE,
+                ..supported
+            }),
+            None
+        );
+    }
 }

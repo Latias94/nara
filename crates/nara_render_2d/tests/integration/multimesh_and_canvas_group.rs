@@ -1589,7 +1589,7 @@ fn multi_mesh_shrinks_and_reuploads_only_on_low_frame_64() {
 
 #[test]
 #[ignore = "requires a native Vulkan GPU"]
-fn downlevel_keeps_raster_sprites_and_skips_lights_shadows_and_gpu_particles() {
+fn downlevel_keeps_analytical_lights_and_shadows_without_gpu_particles() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
     world.spawn((
@@ -1610,15 +1610,22 @@ fn downlevel_keeps_raster_sprites_and_skips_lights_shadows_and_gpu_particles() {
     world.spawn(LightOccluder2d {
         half_extents: Vec2::ONE,
     });
-    world.spawn(nara_render_2d::GpuParticleEmitter2d {
-        initial_burst: 32,
-        ..Default::default()
-    });
+    world.spawn((
+        nara_render_2d::GpuParticleEmitter2d {
+            initial_burst: 32,
+            ..Default::default()
+        },
+        Transform2d::from_xy(5.0, 0.0),
+    ));
     let mut runner = start_tier(app, packet, Some(GpuFeatureTier::DownlevelNoCompute));
     let frame = runner.step_frames(7, STEP).unwrap();
     capture(&runner, &frame, "downlevel.png");
     let pixels = runner.readback_primary(&frame).unwrap();
-    rgba_eq(at(&pixels, 0., 0.), [0, 255, 0, 255], 1);
+    let half_pixel = 0.5 * VIEW_HEIGHT / HEIGHT as f32;
+    let distance = Vec2::new(1.0 + half_pixel, -half_pixel).length();
+    let green = srgb((1.0 - distance / 10.0).powi(2));
+    rgba_eq(at(&pixels, -2., 0.), [0, green, 0, 255], 1);
+    rgba_eq(at(&pixels, 2., 0.), [0, 0, 0, 255], 1);
     rgba_eq(at(&pixels, 5., 0.), [0, 0, 0, 255], 1);
     runner.renderer_mut().check_errors().unwrap();
     runner.finish().unwrap();

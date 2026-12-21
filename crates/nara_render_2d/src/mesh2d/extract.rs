@@ -40,6 +40,7 @@ pub(crate) struct ExtractedMesh2d {
     pub(crate) palette: Option<SkinPalette>,
     pub(crate) normal: NormalMapState,
     pub(crate) normal_scale: f32,
+    pub(crate) surface: crate::sprite_render::surface::CapturedSurface2d,
 }
 
 impl ExtractedMesh2d {
@@ -72,6 +73,9 @@ type MeshInstances<'w, 's> = Query<
         Option<&'static MeshSkin2d>,
         Option<&'static Mesh2dMaterial>,
         Option<&'static nara_render_data::MaterialParameterOverrides>,
+        Option<&'static nara_render_data::LightReceiver2d>,
+        Option<&'static nara_render_data::LightSurface2d>,
+        Option<&'static nara_render_data::Emissive2d>,
     ),
 >;
 
@@ -86,7 +90,21 @@ fn extract(
     extracted.0.clear();
     warnings.0.retain(|entity, _| entities.contains(*entity));
     extracted.0.extend(entities.iter().filter_map(
-        |(entity, mesh, global, visible, layers, unlit, pickable, skin, material, overrides)| {
+        |(
+            entity,
+            mesh,
+            global,
+            visible,
+            layers,
+            unlit,
+            pickable,
+            skin,
+            material,
+            overrides,
+            receiver,
+            surface,
+            emissive,
+        )| {
             if visible.is_some_and(|value| !value.get()) || !mesh.tint_is_finite() {
                 return None;
             }
@@ -107,6 +125,18 @@ fn extract(
                 .map_or((NormalMapState::Absent, 1.0), |skin| {
                     (images.normal(skin.normal_map.as_ref()), skin.normal_scale)
                 });
+            let surface = crate::sprite_render::surface::CapturedSurface2d::capture(
+                receiver,
+                surface,
+                emissive,
+                |slot| images.normal(Some(slot)),
+            );
+            let normal = surface.normal_state(normal);
+            let normal_scale = if surface.normal.is_some() {
+                1.0
+            } else {
+                normal_scale
+            };
             let mut instance = mesh.clone();
             let mut material = material.cloned();
             if let Some(overrides) = overrides {
@@ -141,6 +171,7 @@ fn extract(
                 palette,
                 normal,
                 normal_scale,
+                surface,
             })
         },
     ));

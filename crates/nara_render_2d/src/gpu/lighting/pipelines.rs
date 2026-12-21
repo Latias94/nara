@@ -1,7 +1,7 @@
 use super::super::frame_cache::FrameCache;
 
 use crate::shader::builtin::{
-    LIGHTING_2D, SHADOW_FIELD_2D, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE,
+    LIGHTING_2D, LIGHTING_2D_RASTER, SHADOW_FIELD_2D, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE,
     SHADOW_FIELD_2D_FLOOD_WORKGROUP_SIZE, SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE, TILED_LIGHTS_2D,
     TILED_LIGHTS_2D_BIN_LIGHTS_WORKGROUP_SIZE,
     dispatch::{dispatch_workgroups_2d, dispatch_workgroups_3d},
@@ -12,7 +12,10 @@ use nara_render_core::{
 };
 
 use super::resources::{DISTANCE_FORMAT, GpuView, JUMP_COUNT, SEED_FORMAT, TILE_WORDS, tile_grid};
-use super::{LABEL, LightingLayers, RenderPassContext, ShadowGrid, ShadowViews, WgpuRenderError};
+use super::{
+    LABEL, LightingLayers, LightingTier, RenderPassContext, ShadowGrid, ShadowViews,
+    WgpuRenderError,
+};
 
 const _: () = {
     // Binning writes one invocation per tile word without padding the domain.
@@ -85,16 +88,18 @@ pub(super) struct Pipelines {
     shadows: Option<ShadowKernels>,
     composite: CompositePipelines,
     normal_groups: BindGroups,
+    pub(super) tier: LightingTier,
 }
 
 impl Pipelines {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, tier: LightingTier) -> Self {
         Self {
             device: device.clone(),
             binning: None,
             shadows: None,
-            composite: CompositePipelines::new(device),
+            composite: CompositePipelines::new(device, tier),
             normal_groups: BindGroups::default(),
+            tier,
         }
     }
 
@@ -212,18 +217,17 @@ impl Pipelines {
             CompositeMode::Lit
         };
         let pipeline = self.composite.get(ctx.target.format, mode)?;
+        let fallback = layers.lit.view;
+        let mut entries = vec![
+            texture(0, layers.lit.view),
+            texture(2, layers.unlit.unwrap_or(layers.lit).view),
+        ];
+        self.light_entries(view, distance.unwrap_or(fallback), fallback, &mut entries)?;
         let group = self.composite.rgb_groups.get(
             ctx.device,
             &self.composite.rgb_layout,
             layers.residency,
-            &[
-                texture(0, layers.lit.view),
-                view.uniform.binding(1)?,
-                texture(2, layers.unlit.unwrap_or(layers.lit).view),
-                view.lights.binding(3)?,
-                view.tiles.binding(4)?,
-                texture(5, distance.unwrap_or(layers.lit.view)),
-            ],
+            &entries,
         );
         composite_pass(ctx, viewport, load, &pipeline, &group);
         if layers.separate_alpha {
@@ -244,33 +248,58 @@ impl Pipelines {
         Ok(())
     }
 
-    pub(super) fn bind_normal(
+    pub(super) fn bind_surface(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         view: &GpuView,
-        distance: &wgpu::TextureView,
-        normal_map: &wgpu::TextureView,
+        distance: Option<&wgpu::TextureView>,
+        draw: wgpu::BufferBinding<'_>,
+        [normal, specular, mask]: [&wgpu::TextureView; 3],
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        Ok(self.normal_groups.get(
-            device,
-            layout,
-            [None; 2],
-            &[
-                view.uniform.binding(1)?,
-                view.lights.binding(3)?,
-                view.tiles.binding(4)?,
-                texture(5, distance),
-                texture(6, normal_map),
-            ],
-        ))
+        let mut entries = Vec::with_capacity(10);
+        entries.extend([
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(draw),
+            },
+            texture(6, normal),
+            texture(9, specular),
+            texture(12, mask),
+        ]);
+        self.light_entries(view, distance.unwrap_or(normal), mask, &mut entries)?;
+        Ok(self.normal_groups.get(device, layout, [None; 2], &entries))
+    }
+
+    fn light_entries<'a>(
+        &self,
+        view: &'a GpuView,
+        distance: &'a wgpu::TextureView,
+        fallback_cookie: &'a wgpu::TextureView,
+        entries: &mut Vec<wgpu::BindGroupEntry<'a>>,
+    ) -> Result<(), WgpuRenderError> {
+        entries.push(view.uniform.binding(1)?);
+        if self.tier == LightingTier::Raster {
+            entries.push(view.light_records.binding(3)?);
+            entries.push(view.geometry_records.binding(7)?);
+        } else {
+            entries.push(view.lights.binding(3)?);
+            entries.push(view.tiles.binding(4)?);
+            entries.push(texture(5, distance));
+            entries.push(view.geometry.binding(7)?);
+        }
+        entries.push(texture(8, view.cookies.view().unwrap_or(fallback_cookie)));
+        Ok(())
     }
 }
 
-pub(in crate::gpu) fn normal_lighting_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+pub(in crate::gpu) fn normal_lighting_layout(
+    device: &wgpu::Device,
+    tier: LightingTier,
+) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("nara_2d_normal_lighting"),
-        entries: &normal_entries(),
+        entries: &normal_entries(tier),
     })
 }
 
@@ -397,16 +426,20 @@ struct CompositePipelines {
 }
 
 impl CompositePipelines {
-    fn new(device: &wgpu::Device) -> Self {
-        let shader = shader(device, LABEL, LIGHTING_2D());
-        let stage = wgpu::ShaderStages::FRAGMENT;
+    fn new(device: &wgpu::Device, tier: LightingTier) -> Self {
+        let source = if tier == LightingTier::Raster {
+            LIGHTING_2D_RASTER()
+        } else {
+            LIGHTING_2D()
+        };
+        let shader = shader(device, LABEL, source);
         let rgb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
-            entries: &composite_entries(),
+            entries: &composite_entries(tier),
         });
         let alpha_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
-            entries: &[texture_layout(6, stage)],
+            entries: &composite_alpha_entries(),
         });
         Self {
             shader,
@@ -529,7 +562,7 @@ enum BindingKey {
 
 // Each cache serves one layout. Bound the lifetime so cached views cannot retain evicted
 // graph textures indefinitely.
-type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, BindingKey)>; 6]);
+type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, BindingKey)>; 10]);
 type Residency = [Option<super::GpuAllocationId>; 2];
 
 #[derive(Default)]
@@ -553,7 +586,7 @@ impl BindGroups {
         residency: Residency,
         entries: &[wgpu::BindGroupEntry<'_>],
     ) -> wgpu::BindGroup {
-        // The largest layout is the six-entry composite. Keep cache hits heap-free.
+        // Keep cache hits heap-free, including the full surface layout.
         let mut bindings = std::array::from_fn(|_| None);
         if entries.len() > bindings.len() || !residency.iter().flatten().all(|id| id.is_live()) {
             return bind(device, layout, entries);
@@ -658,27 +691,59 @@ fn buffer_layout(
     }
 }
 
-pub(in crate::gpu) fn normal_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+pub(in crate::gpu) fn normal_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
     let stage = wgpu::ShaderStages::FRAGMENT;
-    [
-        buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
-        storage_layout(3, stage, true),
-        storage_layout(4, stage, true),
-        texture_layout(5, stage),
+    let mut draw = buffer_layout(0, stage, wgpu::BufferBindingType::Uniform);
+    draw.ty = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: true,
+        min_binding_size: wgpu::BufferSize::new(64),
+    };
+    let mut entries = lighting_entries(tier);
+    entries.extend([
+        draw,
         texture_layout_entry(6),
-    ]
+        texture_layout_entry(9),
+        texture_layout_entry(12),
+    ]);
+    entries
 }
 
-fn composite_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+fn composite_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
     let stage = wgpu::ShaderStages::FRAGMENT;
-    [
-        texture_layout(0, stage),
+    let mut entries = lighting_entries(tier);
+    entries.extend([texture_layout(0, stage), texture_layout(2, stage)]);
+    entries
+}
+
+fn composite_alpha_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [texture_layout(6, wgpu::ShaderStages::FRAGMENT)]
+}
+
+fn lighting_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let stage = wgpu::ShaderStages::FRAGMENT;
+    let mut entries = vec![
         buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
-        texture_layout(2, stage),
-        storage_layout(3, stage, true),
-        storage_layout(4, stage, true),
-        texture_layout(5, stage),
-    ]
+        texture_layout(8, stage),
+    ];
+    if tier == LightingTier::Raster {
+        entries.extend([3, 7].map(|binding| wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            ..texture_layout(binding, stage)
+        }));
+    } else {
+        entries.extend([
+            storage_layout(3, stage, true),
+            storage_layout(4, stage, true),
+            texture_layout(5, stage),
+            storage_layout(7, stage, true),
+        ]);
+    }
+    entries
 }
 
 fn bin_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
@@ -713,10 +778,21 @@ fn shadow_entries() -> (
 
 #[test]
 fn webgpu_core_lighting_and_jfa_layouts() {
-    use crate::gpu::binding_budget::check_layout;
+    use crate::gpu::binding_budget::{check_layout, check_lighting_layout};
     let (seed, flood, evaluate) = shadow_entries();
     check_layout("light binning", &[&bin_entries()]);
-    check_layout("lighting composite", &[&composite_entries()]);
+    for tier in [LightingTier::Tiled, LightingTier::Raster] {
+        check_lighting_layout(
+            &format!("{tier:?} composite RGB"),
+            &[&composite_entries(tier)],
+            tier,
+        );
+        check_lighting_layout(
+            &format!("{tier:?} composite alpha"),
+            &[&composite_alpha_entries()],
+            tier,
+        );
+    }
     check_layout("JFA seed", &[&seed]);
     check_layout("JFA flood", &[&flood]);
     check_layout("JFA evaluate", &[&evaluate]);

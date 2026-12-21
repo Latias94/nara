@@ -7,9 +7,9 @@ use nara_asset::{
 use nara_audio::{AudioClipSource, AudioStreamPlayer};
 use nara_render_data::{
     CloudWeatherMap3d, ColorGradingSettings, DetailLayer3d, FoliageField3dSource,
-    GpuParticleEmitter2d, GpuParticleEmitter3d, IrradianceProbe3d, LightCookie3d, LightmapAtlas3d,
-    LodGroup3d, Mesh2dSource, MeshSkin2d, MultiMesh2d, MultiMesh3d, ParticleEmitter2d,
-    Terrain3dSource, WorldUi3d, WorldUiSource,
+    GpuParticleEmitter2d, GpuParticleEmitter3d, IrradianceProbe3d, LightCookie3d, LightSurface2d,
+    LightmapAtlas3d, LocalLightOptics2d, LodGroup3d, Mesh2dSource, MeshSkin2d, MultiMesh2d,
+    MultiMesh3d, ParticleEmitter2d, Terrain3dSource, WorldUi3d, WorldUiSource,
 };
 use nara_scene::{
     StreamingVolume3d, WorldPartitionGridSource,
@@ -49,6 +49,8 @@ pub(crate) fn registry() -> Result<&'static CookedRegistry, CookedSceneError> {
         .register::<MultiMesh2d>()?
         .register::<MultiMesh3d>()?
         .register::<LightCookie3d>()?
+        .register::<LocalLightOptics2d>()?
+        .register::<LightSurface2d>()?
         .register::<WorldUi3d>()?
         .register::<ParticleEmitter2d>()?
         .register::<Terrain3dSource>()?
@@ -103,6 +105,12 @@ pub(crate) fn visit_component_links(
     }
     if let Some(emitter) = row.get::<GpuParticleEmitter3d>() {
         emitter.visit_asset_links(&mut immediate);
+    }
+    if let Some(optics) = row.get::<LocalLightOptics2d>() {
+        optics.visit_asset_links(&mut immediate);
+    }
+    if let Some(surface) = row.get::<LightSurface2d>() {
+        surface.visit_asset_links(&mut immediate);
     }
     for image in [
         row.get::<CloudWeatherMap3d>()
