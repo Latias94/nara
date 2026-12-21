@@ -20,10 +20,7 @@ use nara_scene::authoring::{
 };
 use thiserror::Error;
 
-use crate::{
-    EditorRegistry, InspectorPatch, SelectionState,
-    viewport_common::{GizmoLease, GizmoLeaseInfo},
-};
+use crate::{EditorRegistry, InspectorPatch, SelectionState};
 
 #[cfg(any(unix, windows))]
 mod autosave;
@@ -42,6 +39,8 @@ pub use journal::{SaveRecoveryReport, recover_pending_save_journals};
 mod duplicate;
 mod edits;
 mod gesture;
+mod gizmo_lease;
+pub use gizmo_lease::{GizmoLease, GizmoLeaseInfo};
 mod history;
 mod paired;
 mod prefab_stage;
@@ -56,8 +55,7 @@ use disk::ReadLockedDocument;
 pub(crate) use disk::SceneDocumentLock;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use disk::stage_new_file;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) use edits::compact_assets;
+pub use edits::contains_compact_assets;
 use edits::{RowSlot, row_index, row_mut};
 use gesture::ActiveGesture;
 use history::{CommandHistory, ScenePatch};
@@ -66,15 +64,15 @@ pub(crate) use nara_editor_animation::DocumentLock;
 #[cfg(any(unix, windows))]
 pub use paired::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
 pub use paired::{
-    DocumentWorkspace, PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan,
-    UndoActionStatus,
+    DocumentWorkspace, DocumentWorkspaceChange, DocumentWorkspaceEdit, DocumentWorkspaceObserver,
+    PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, UndoActionStatus,
 };
 pub use prefab_stage::{
     MAX_PREFAB_STAGE_DEPTH, PrefabStageBreadcrumb, PrefabStageError, PrefabStageStack,
     PrefabVariantSummary,
 };
 pub use prefabs::PrefabFieldOverride;
-pub(crate) use prefabs::check_editable_field;
+pub use prefabs::check_editable_field;
 pub(crate) use prefabs::prefab_references;
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -238,10 +236,12 @@ pub enum EditorError {
     GizmoLeaseScope,
     #[error("this gesture is no longer active")]
     StaleGesture,
+    #[error("a tile cell index is outside the map")]
+    TileCellOutOfBounds,
     #[error("the final gizmo pose conflicts with the scene: {0}")]
     GizmoSpatialConflict(String),
     #[error("the edit would leave dangling entity references in document {document}: {entities:?}")]
-    ProposalConsumerReferences {
+    DanglingConsumerReferences {
         document: DocumentId,
         entities: Vec<EntityUuid>,
     },
@@ -486,7 +486,8 @@ impl EditorSession {
         self.revision
     }
 
-    pub(crate) fn expanded_scene(&self) -> Option<&ExpandedScene> {
+    /// Returns the expanded preview when the document's prefab sources have been resolved.
+    pub fn expanded_scene(&self) -> Option<&ExpandedScene> {
         self.projection.expanded().map(Arc::as_ref)
     }
 
@@ -591,7 +592,8 @@ impl EditorSession {
         }
     }
 
-    pub(crate) fn preview_proposal<R>(
+    /// Reviews the prospective projection and its spatial snapshot without publishing an edit.
+    pub fn preview_edit<R>(
         &self,
         command: EditorCommand,
         review: impl FnOnce(&SceneDocument, AuthoringSpatialSnapshot) -> R,
@@ -709,10 +711,7 @@ impl EditorSession {
     /// Publishes a review capture whose targets were checked against the source document.
     /// Authored rows can still be edited while unrelated mounts await prefab sources.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn apply_live_review(
-        &mut self,
-        command: EditorCommand,
-    ) -> Result<bool, EditorError> {
+    pub fn apply_live_review(&mut self, command: EditorCommand) -> Result<bool, EditorError> {
         self.require_idle_for_edit()?;
         self.apply_edit(command, true)
     }
@@ -805,16 +804,15 @@ impl EditorSession {
         &mut self,
         entities: impl IntoIterator<Item = EntityUuid>,
     ) -> Result<GizmoLease, EditorError> {
-        self.begin_gizmo_gesture_for(entities, None)
+        self.begin_gizmo_gesture_for(entities.into_iter().collect(), None)
     }
 
     fn begin_gizmo_gesture_for(
         &mut self,
-        entities: impl IntoIterator<Item = EntityUuid>,
+        entities: BTreeSet<EntityUuid>,
         proposal_id: Option<String>,
     ) -> Result<GizmoLease, EditorError> {
         self.require_idle_for_edit()?;
-        let entities: BTreeSet<_> = entities.into_iter().collect();
         if entities.is_empty() {
             return Err(EditorError::EmptyGizmoLease);
         }

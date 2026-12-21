@@ -437,7 +437,8 @@ pub(super) fn known<'a>(
         .ok_or_else(|| EditorError::ReadOnlyComponent(component.clone()))
 }
 
-pub(crate) fn check_editable_field(
+/// Checks the schema access policy for an authoring field path.
+pub fn check_editable_field(
     schema: &ComponentSchema,
     path: &ComponentFieldPath,
 ) -> Result<(), EditorError> {
@@ -1062,7 +1063,7 @@ fn active_variant_asset_sets_and_omitted_defaults_are_checked_and_visited() {
         )])
     };
     let authored = value(ComponentValue::AssetReference(selected_id));
-    assert!(super::edits::compact_assets(&shape, &authored));
+    assert!(super::edits::contains_compact_assets(&shape, &authored));
     let mut assets = BTreeSet::new();
     visit_assets(&authored, Some(&shape), &mut |id| {
         assets.insert(id);
@@ -1070,5 +1071,5 @@ fn active_variant_asset_sets_and_omitted_defaults_are_checked_and_visited() {
     assert_eq!(assets, BTreeSet::from([default_id, selected_id]));
     let path = AssetRef::path("unresolved.png").unwrap();
     let authored = value(encode_asset_reference_value(&path).unwrap());
-    assert!(!super::edits::compact_assets(&shape, &authored));
+    assert!(!super::edits::contains_compact_assets(&shape, &authored));
 }

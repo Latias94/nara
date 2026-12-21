@@ -170,7 +170,7 @@ impl EditorApp {
             if let Some(issue) = ws.preview_assets().diagnostics().next() {
                 status.push_str(&format!(" · {issue}"));
             }
-            let proposals = ws.documents.queued_proposals().len();
+            let proposals = ws.documents.queued_proposal_count();
             if proposals != 0 {
                 use std::fmt::Write as _;
                 let _ = write!(status, " · {proposals} AI proposal(s) to review");

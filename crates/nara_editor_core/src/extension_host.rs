@@ -5,7 +5,7 @@ use nara_core::{DocumentId, EntityUuid, vfs::VfsPath};
 use nara_reflect::{ComponentFieldPath, ComponentTypeId};
 
 use crate::{
-    DocumentStamp, DocumentWorkspace, EditorCommand, EditorError, EditorExtensionBundle,
+    DocumentStamp, DocumentWorkspaceEdit, EditorCommand, EditorError, EditorExtensionBundle,
     EditorExtensionError, EditorExtensionId, EditorSession, ExtensionCatalog,
 };
 
@@ -286,12 +286,13 @@ impl ExtensionHost {
         })
     }
 
-    pub fn commit(
+    pub fn commit<'a>(
         &self,
-        workspace: &mut DocumentWorkspace,
+        workspace: impl Into<DocumentWorkspaceEdit<'a>>,
         active: DocumentId,
         proposal: ExtensionProposal,
     ) -> Result<bool, ExtensionHostError> {
+        let mut workspace = workspace.into();
         let session = workspace.session(active)?;
         if !self.live(&proposal.lease)
             || proposal.stamp != session.stamp()

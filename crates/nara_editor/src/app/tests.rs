@@ -6,7 +6,9 @@ use std::{
 
 use fret_core::{KeyStroke, PointerButton, PointerId, layout::ViewportMetrics};
 use nara_core::{EntityUuid, Vec2, vfs::VfsPath};
-use nara_editor_core::{EditorDocument, spatial_ai::ProposalStateWire, viewport::TileBrushMode};
+use nara_editor_core::EditorDocument;
+use nara_editor_ipc::spatial_ai::ProposalStateWire;
+use nara_editor_viewport::viewport::{TileBrushMode, selected_tilemap};
 use nara_project::workflow::mcp::{McpOptions, serve_io};
 use nara_scene::spatial::Transform2d;
 
@@ -740,7 +742,7 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
         assert_eq!(ws.active_tab().id, tab);
         assert_eq!(rotation(ws.session().preview_scene(), entity), 1.25);
         assert_eq!(ws.documents.proposal_status("proposal-00").unwrap().state, ProposalStateWire::Accepted);
-        assert_eq!(ws.documents.queued_proposals().len(), 63);
+        assert_eq!(ws.documents.queued_proposal_count(), 63);
         assert!(ws.console.entries().back().unwrap().message.contains("Accepted AI proposal"));
         let accepted = ws.session().stamp();
 
@@ -750,14 +752,14 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
         let ws = editor.workspace();
         assert_eq!(ws.session().stamp(), accepted);
         assert_eq!(ws.documents.proposal_status("proposal-01").unwrap().state, ProposalStateWire::Rejected);
-        assert_eq!(ws.documents.queued_proposals().len(), 62);
+        assert_eq!(ws.documents.queued_proposal_count(), 62);
         assert_eq!(rotation(ws.session().preview_scene(), other), 0.0);
         assert!(ws.console.entries().back().unwrap().message.contains("Rejected AI proposal"));
         assert!(ws.undo());
         assert_eq!(rotation(ws.session().preview_scene(), entity), 0.0);
         let replies = submit(ws, 64..66);
         assert_eq!(replies.matches(r#""state":"pending""#).count(), 2, "{replies}");
-        assert_eq!(ws.documents.queued_proposals().len(), 64);
+        assert_eq!(ws.documents.queued_proposal_count(), 64);
     }).unwrap();
 }
 
@@ -858,7 +860,7 @@ fn game_camera_toolbar_toggle_and_command_palette_round_trip() {
         let mut editor = Workbench::new(project.path());
         assert_eq!(
             editor.app.viewport.view_mode_3d(),
-            nara_editor_core::viewport::Preview3dViewMode::Studio
+            nara_editor_viewport::viewport::Preview3dViewMode::Studio
         );
         assert_eq!(
             get_str(&editor.scene.store, "nara.scene.view_mode"),
@@ -888,7 +890,7 @@ fn game_camera_toolbar_toggle_and_command_palette_round_trip() {
         editor.click("game-camera-toggle");
         assert_eq!(
             editor.app.viewport.view_mode_3d(),
-            nara_editor_core::viewport::Preview3dViewMode::GameCamera
+            nara_editor_viewport::viewport::Preview3dViewMode::GameCamera
         );
         assert_eq!(
             get_str(&editor.scene.store, "nara.scene.view_mode"),
@@ -900,7 +902,7 @@ fn game_camera_toolbar_toggle_and_command_palette_round_trip() {
         editor.command(CMD_GAME_CAMERA);
         assert_eq!(
             editor.app.viewport.view_mode_3d(),
-            nara_editor_core::viewport::Preview3dViewMode::Studio
+            nara_editor_viewport::viewport::Preview3dViewMode::Studio
         );
         assert_eq!(
             get_str(&editor.scene.store, "nara.scene.view_mode"),
@@ -1825,7 +1827,8 @@ fn capture_tile_brush(
     app.prepare_tile_capture("sector-2.scene.ron").unwrap();
     let ws = app.workspace.as_mut().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while ws.preview_assets().tilesets.is_empty() {
+    let tileset = selected_tilemap(ws.session()).unwrap().1.tileset;
+    while ws.preview_assets().tileset(tileset).is_none() {
         ws.poll_background(false);
         assert!(Instant::now() < deadline, "{:?}", ws.console.entries());
         thread::yield_now();
@@ -1844,7 +1847,7 @@ fn capture_tile_brush(
     let ws = app.workspace.as_mut().unwrap();
     let document = ws.active_tab().id;
     app.viewport.brush.mode = TileBrushMode::Paint;
-    let mut stroke = nara_editor_core::viewport::TileStroke::begin(
+    let mut stroke = nara_editor_viewport::viewport::TileStroke::begin(
         &mut ws.documents,
         document,
         app.viewport.brush,

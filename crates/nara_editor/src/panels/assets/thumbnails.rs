@@ -72,7 +72,7 @@ impl Thumbnails {
             if let Ok(Some(animator)) = row.typed::<SpriteAnimatorSource>()
                 && let Ok(Some(sprite)) = row.typed::<SpriteSource>()
                 && let Some(path) = sprite.image.and_then(|id| ws.project.asset_hint(id))
-                && crate::viewport::assets::supports_image(path.as_str())
+                && nara_editor_viewport_wgpu::assets::supports_image(path.as_str())
             {
                 atlases.entry(animator.set).or_insert(path);
             }
@@ -114,7 +114,7 @@ impl Thumbnails {
                     .get_or_insert_with(|| Arc::new(ws.project.clone()));
                 Preview::Model(Arc::clone(project), id, ws.thumbnail_revision)
             }
-            _ if crate::viewport::assets::supports_image(path) => Preview::Image,
+            _ if nara_editor_viewport_wgpu::assets::supports_image(path) => Preview::Image,
             _ => return String::new(),
         };
         let request = self.cache.request(path);

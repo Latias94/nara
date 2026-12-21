@@ -3,10 +3,8 @@ use std::fs;
 use super::*;
 use crate::panels::get_bool;
 use nara_asset::image::ImageExtent;
-use nara_editor_core::{
-    AssetThumbnail,
-    viewport::{PanelSize, ViewportCamera2D, WorldPoint, selected_tilemap},
-};
+use nara_editor_core::AssetThumbnail;
+use nara_editor_viewport::viewport::{PanelSize, ViewportCamera2D, WorldPoint};
 
 fn deck(ui: &Workbench) -> Vec<u16> {
     selected_tilemap(ui.app.workspace.as_ref().unwrap().session())
@@ -20,7 +18,11 @@ fn deck_workbench(root: &std::path::Path) -> Workbench {
     let mut ui = Workbench::new(root);
     ui.app.prepare_tile_capture("sector-2.scene.ron").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while ui.workspace().preview_assets().tilesets.is_empty() {
+    let tileset = selected_tilemap(ui.workspace().session())
+        .unwrap()
+        .1
+        .tileset;
+    while ui.workspace().preview_assets().tileset(tileset).is_none() {
         ui.workspace().poll_background(false);
         assert!(Instant::now() < deadline);
         thread::yield_now();

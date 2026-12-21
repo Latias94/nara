@@ -1,0 +1,28 @@
+[package]
+name = "nara_editor_play"
+description = "Supervised Play and Live Edit for the Nara editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_core = { workspace = true, features = ["native-fs"] }
+nara_dev_protocol.workspace = true
+nara_editor_core = { workspace = true, optional = true }
+nara_project = { workspace = true, features = ["workflow"] }
+nara_reflect.workspace = true
+nara_scene = { workspace = true, features = ["authoring", "runtime"] }
+ron.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_project = { workspace = true, features = ["replay"] }
+
+[features]
+default = ["authoring"]
+authoring = ["dep:nara_editor_core"]

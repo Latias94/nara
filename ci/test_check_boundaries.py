@@ -317,6 +317,61 @@ class FretLockfileTests(unittest.TestCase):
                 self.assert_rejects_source("Cargo.lock", source)
 
 
+class EditorDependencyTests(unittest.TestCase):
+    def test_headless_layers_check_all_edges_and_feature_configurations(self):
+        dependencies = {
+            "nara_editor_animation": {"nara_animation", "nara_render_data", "dopesheet"},
+            "nara_editor_core": {"nara_editor_animation"},
+            "nara_editor_viewport": {"nara_editor_animation", "nara_editor_core"},
+            "nara_editor_play": {"nara_editor_animation", "nara_editor_core"},
+            "nara_editor_ipc": {
+                "nara_editor_animation", "nara_editor_core", "nara_editor_play", "nara_editor_viewport",
+            },
+        }
+
+        def graph(selector, package, *features, edges):
+            self.assertEqual(selector, "-p")
+            self.assertIn("--target", features)
+            self.assertIn("all", features)
+            if "--no-default-features" in features:
+                return {package}
+            self.assertEqual(edges, "normal,build,dev")
+            self.assertIn("--all-features", features)
+            return dependencies[package] | {package}
+
+        with patch.object(check_boundaries, "packages", side_effect=graph):
+            check_boundaries.check_headless_editor_boundaries()
+            for package in dependencies.keys() - {"nara_editor_animation"}:
+                for forbidden in ("wgpu", "winit", "fret-base", "egui", "nara_editor_viewport_wgpu"):
+                    with self.subTest(package=package, forbidden=forbidden):
+                        dependencies[package].add(forbidden)
+                        try:
+                            with self.assertRaisesRegex(SystemExit, f"{package} .* includes forbidden packages: {forbidden}"):
+                                check_boundaries.check_headless_editor_boundaries()
+                        finally:
+                            dependencies[package].remove(forbidden)
+
+    def test_gpu_viewport_rejects_native_shell_and_ui_dependencies(self):
+        graph = {"nara_editor_core", "nara_editor_viewport", "nara_editor_gizmo", "nara_editor_animation", "wgpu"}
+        for forbidden in ("nara_editor", "fret-wgpu", "winit", "dockspace"):
+            with self.subTest(forbidden=forbidden), patch.object(check_boundaries, "packages", return_value=graph | {forbidden}):
+                with self.assertRaisesRegex(SystemExit, f"nara_editor_viewport_wgpu .* includes forbidden packages: {forbidden}"):
+                    check_boundaries.check_editor_viewport_wgpu_boundaries()
+
+    def test_reference_game_lockfiles_reject_even_dev_only_editor_packages(self):
+        load = check_boundaries.tomllib.load
+        for path in check_boundaries.LOCKFILES[1:]:
+            def load_with_editor(stream):
+                lock = load(stream)
+                if Path(stream.name) == Path(path):
+                    lock["package"].append({"name": "nara_editor_viewport", "version": "0.1.0"})
+                return lock
+
+            with self.subTest(path=path), patch.object(check_boundaries.tomllib, "load", side_effect=load_with_editor):
+                with self.assertRaisesRegex(SystemExit, rf"{re.escape(path)} resolves editor package nara_editor_viewport"):
+                    check_boundaries.check_locked_versions()
+
+
 class BoundaryCliTests(unittest.TestCase):
     def test_skip_webgpu_tests_preserves_every_other_boundary_call(self):
         with ExitStack() as stack:
@@ -544,7 +599,7 @@ class WorkspaceDagTests(unittest.TestCase):
             check_boundaries.check_asset_classification(self.root)
 
     def test_pure_data_rejects_required_host_and_editor(self):
-        for dep in ("winit", "nara_render_host", "nara_editor_core"):
+        for dep in ("winit", "nara_render_host", *check_boundaries.EDITOR_CRATES):
             with self.subTest(dep=dep):
                 self.crate("nara_project", f'[dependencies]\n{dep} = "1"')
                 with self.assertRaisesRegex(SystemExit, f"nara_project -> {dep}"):
@@ -924,7 +979,7 @@ class ShippingProfileSelectionTests(unittest.TestCase):
                     check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_BANS)
 
     def test_rejects_leaks_even_if_both_selections_agree(self):
-        for package in ("nara_cli", "nara_project", "nara_editor_ipc", "image", "ron", "fret-compiler", "fret-syntax"):
+        for package in ("nara_cli", "nara_project", *check_boundaries.EDITOR_CRATES, "image", "ron", "fret-compiler", "fret-syntax"):
             with self.subTest(package=package), patch.object(
                 check_boundaries, "resolved_features", return_value=self.graph | {package: set()},
             ):

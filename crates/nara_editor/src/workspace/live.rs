@@ -1,13 +1,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use nara_editor_core::{
-    editor_ipc::{EDITOR_IPC_DIR_ENV, EditorControlServer, default_host_runtime_dir},
-    play::{
-        BatchCaptureError, BatchCapturePolicy, LIVE_SAMPLE_CACHE_CAPACITY,
-        LIVE_SAMPLE_CACHE_MAX_BYTES, LiveCapabilities, LiveFieldAddress, LiveFieldSample,
-        LiveReply, LiveWriteState, PendingLiveChange, PlayBaselineSnapshot, PostPlayReview,
-    },
+use nara_editor_ipc::editor_ipc::{
+    EDITOR_IPC_DIR_ENV, EditorControlServer, default_host_runtime_dir,
+};
+use nara_editor_play::play::{
+    BatchCaptureError, BatchCapturePolicy, LIVE_SAMPLE_CACHE_CAPACITY, LIVE_SAMPLE_CACHE_MAX_BYTES,
+    LiveCapabilities, LiveFieldAddress, LiveFieldSample, LiveReply, LiveWriteState,
+    PendingLiveChange, PlayBaselineSnapshot, PostPlayReview,
 };
 use nara_reflect::{ComponentFieldSchema, FieldScope};
 use std::collections::VecDeque;

@@ -38,16 +38,16 @@ the games need to stay usable independently of the editor shell.
 - `nara_editor_core` owns synchronous typed editing through `EditorSession`, multi-selection,
   orthogonal property state (`PersistentSource`, `EffectiveValue`, `Aggregate`, `Access`),
   precise `value_draft` parsing, `EditorRegistry`, Multi-Lens Outliner queries (spatial tree,
-  prefab source, live query), spatial AI annotations/typed proposals (with Wave 4 IPC wire DTOs
-  defined in `nara_dev_protocol::editor_ipc`), and gesture-merged Undo.
+  prefab source, live query), and gesture-merged Undo. `nara_editor_ipc` owns spatial annotations
+  and typed proposals over the wire DTOs in `nara_dev_protocol::editor_ipc`.
   Multi-tab Prefab Apply registers only the source prefab `P` and initiating document `A` as a
   paired reversible `TransactionId` (pre-checking open documents and reachable Undo/Redo history)
   while sibling scenes re-expand projections without losing their overrides or local history. I/O,
   imports, builds, and Play run as jobs. The core preserves the BLAKE3 byte baseline and reports
   external edit conflicts. See [ADR-005](ADR-005-asset-identity-and-hot-reload.md).
-- `nara_editor_gizmo` provides world-space 2D and 3D overlays (including per-`RenderViewId`
+- `nara_editor_viewport` owns CPU picking and gesture controllers. `nara_editor_gizmo` provides world-space 2D and 3D overlays (including per-`RenderViewId`
   Reverse-Z spatial diff primitives). `EditorOverlayPass` draws grid, colliders, selection
-  outlines, and gizmos. Nara owns CPU picking and interaction state. The shell owns screen-space
+  outlines, and gizmos. `nara_editor_viewport_wgpu` prepares the scene and renders offscreen. The shell owns screen-space
   controls, focus, keyboard contexts, and OS pointer capture.
 - Give text editing priority within its context and scope viewport shortcuts to viewport focus.
   Commit one Undo action per drag and cancel it on Escape or focus loss. Drag asset and entity
@@ -60,7 +60,7 @@ the games need to stay usable independently of the editor shell.
 - `nara_editor` is a workspace member using `fret-host` for native windows, `fret-ui-assets`
   (`@fret_ui/studio`) for editor controls, and direct `dockspace` `0.9.0` integration for splits,
   tabs, drag previews, drop targets, tear-off floating windows, close confirmation, and atomic JSON
-  layout persistence at `.nara/editor-layout.json`. Open-GPUI and `nara_editor_viewport` are retired.
+  layout persistence at `.nara/editor-layout.json`. This workbench retired the Open-GPUI host.
 - Nara owns cross-platform GPU epoch creation, callback arbitration (`NaraDeviceErrors` bridging
   `DeviceErrorState` to `GpuDeviceErrors`), and device recovery; `fret-host` negotiates shared
   adapter/device limits, delivers window/DPI/occlusion/focus/capture events, and atomically

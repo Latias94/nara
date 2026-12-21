@@ -3,29 +3,18 @@ use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::Context as _;
 use fret_host::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
 use fret_render::{AlphaMode, ColorTransfer, TextureId};
-use fret_wgpu::{ExternalTextureDesc, TextureSamplerDesc, WgpuUiRenderer};
-use nara_ecs::World;
-use nara_editor_gizmo::{
-    EditorOverlay3dPass, EditorOverlayPass, OverlayFrame, OverlayState, OverlayState3d,
-};
-use nara_render_2d::{gpu::SpriteTilePass, sprite_render::SpriteRenderStats};
-use nara_render_core::gpu::{
-    GpuContext, GpuDeviceErrors, GpuResidencySnapshot, RenderInput, RenderReport, Renderer,
-    SharedGpuErrorObserver, TextureCacheStats, WgpuImageOutput, WgpuRenderError, readback_rgba8,
-    request_native_device_raw,
-};
-use nara_render_host::encode_rgba8_png;
-
-use super::ViewportError;
+use fret_wgpu::{ExternalTextureDesc, ExternalTextureHandle, TextureSamplerDesc, WgpuUiRenderer};
+use nara_editor_viewport_wgpu::{ViewportDevice, ViewportError, ViewportGpu};
+use nara_render_core::gpu::{GpuContext, GpuDeviceErrors, SharedGpuErrorObserver, WgpuImageOutput};
 
 pub const SCENE_TEXTURE_ID: TextureId = TextureId(1);
 
 /// Bridges `fret_host::DeviceErrorState` to Nara's `GpuDeviceErrors` trait with instant
 /// callback forwarding for both uncaptured errors and device loss.
-pub struct NaraDeviceErrors {
+struct NaraDeviceErrors {
     state: Arc<DeviceErrorState>,
     inner: Mutex<NaraErrorObservers>,
     _wake: Mutex<Option<fret_host::surface::DeviceWakeSubscription>>,
@@ -41,7 +30,7 @@ struct NaraErrorObservers {
 }
 
 impl NaraDeviceErrors {
-    pub fn new(state: Arc<DeviceErrorState>) -> Arc<Self> {
+    fn new(state: Arc<DeviceErrorState>) -> Arc<Self> {
         let adapter = Arc::new(Self {
             state: Arc::clone(&state),
             inner: Mutex::new(NaraErrorObservers::default()),
@@ -123,27 +112,16 @@ impl GpuDeviceErrors for NaraDeviceErrors {
 
 /// Creates a shared WGPU instance, adapter, device, queue, and unified `DeviceErrorState`
 /// satisfying both Nara's renderer and `fret-host`.
-pub fn create_shared_gpu() -> Result<(SharedGpuConfig, wgpu::Instance)> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let (adapter, device, queue, required_features, required_limits) = request_native_device_raw(
-        &instance,
-        true,
-        "Nara Editor Shared Device",
-        |adapter| {
-            let mut required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
-            if adapter.get_info().backend == wgpu::Backend::Dx12 {
-                required_limits.max_non_sampler_bindings =
-                    required_limits.max_non_sampler_bindings.min(65_536);
-            }
-            // Both passes target WebGPU core. Wireframe is shader-based, including on software adapters.
-            let timestamps =
-                wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-            (adapter.features() & timestamps, required_limits)
-        },
-        wgpu::MemoryHints::Performance,
-    )
-    .context("Could not create shared WGPU device for Nara Editor")?;
+pub fn create_shared_gpu() -> anyhow::Result<(SharedGpuConfig, wgpu::Instance)> {
+    let ViewportDevice {
+        instance,
+        adapter,
+        device,
+        queue,
+        required_features,
+        required_limits,
+    } = nara_editor_viewport_wgpu::request_viewport_device()
+        .context("Could not create shared WGPU device for Nara Editor")?;
 
     let errors = Arc::new(DeviceErrorState::default());
     {
@@ -162,61 +140,21 @@ pub fn create_shared_gpu() -> Result<(SharedGpuConfig, wgpu::Instance)> {
     Ok((config, instance))
 }
 
-pub struct RenderedFrame {
-    pub output: WgpuImageOutput,
-    pub report: RenderReport,
-    pub texture_cache: TextureCacheStats,
-    pub extraction: SpriteRenderStats,
-    pub residency: Option<GpuResidencySnapshot>,
+pub(super) struct HostedViewportGpu {
+    published: Option<PublishedTexture>,
+    pub(super) renderer: ViewportGpu,
 }
 
-// The standalone graph omits timestamp-support. Feature-unified builds supply the
-// inherent renderer method, which takes precedence over this empty observation.
-#[allow(dead_code)]
-trait OptionalPassTrace {
-    fn latest_gpu_trace_spans(
-        &self,
-        _: &nara_app::profiling::ChromeTraceRecorder,
-    ) -> Vec<nara_app::profiling::GpuTraceSpan> {
-        Vec::new()
-    }
-}
-impl OptionalPassTrace for Renderer {}
-
-// The inner import resolves the renderer's config when compiled in. Otherwise
-// this private type has no registered resource and the lookup is a no-op.
-#[allow(dead_code)]
-#[derive(nara_ecs::Resource)]
-struct GpuProfilerConfig {
-    pass_profiling: bool,
-}
-pub(super) fn enable_pass_profiling(app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
-    use nara_render_core::gpu::*;
-    init_telemetry_resources(app)?;
-    if let Some(mut config) = app.world_mut()?.get_resource_mut::<GpuProfilerConfig>() {
-        config.pass_profiling = true;
-    }
-    Ok(())
+struct PublishedTexture {
+    handle: ExternalTextureHandle,
+    output: Arc<WgpuImageOutput>,
 }
 
-/// Owns the device-bound Nara `Renderer` attached to `fret-host`'s `SharedGpuContext`.
-/// Dropped cleanly on `purge_gpu_resources` and rebuilt on `on_gpu_recovered`.
-pub struct ViewportGpu {
-    gpu: GpuContext,
-    renderer: Renderer,
-    timestamps: bool,
-    trace: nara_app::profiling::ChromeTraceRecorder,
-    // Match delayed timestamp readbacks to their original submission tickets.
-    reports: std::collections::VecDeque<(u64, RenderReport)>,
-    overlay: OverlayState,
-    overlay_3d: OverlayState3d,
-    pub(super) spatial_overlay_active: bool,
-    registered_texture: Option<fret_wgpu::ExternalTextureHandle>,
-    last_output: Option<Arc<WgpuImageOutput>>,
-}
-
-impl ViewportGpu {
-    pub fn new(instance: wgpu::Instance, shared: &SharedGpuContext) -> Result<Self, ViewportError> {
+impl HostedViewportGpu {
+    pub(super) fn new(
+        instance: wgpu::Instance,
+        shared: &SharedGpuContext,
+    ) -> Result<Self, ViewportError> {
         let errors = NaraDeviceErrors::new(Arc::clone(&shared.errors));
         let gpu = GpuContext::from_shared(
             instance,
@@ -225,189 +163,69 @@ impl ViewportGpu {
             shared.queue.clone(),
             errors,
         );
-        let mut renderer = Renderer::new(gpu.clone());
-        nara_post_process::register_stock_post_process(renderer.passes_mut());
-        SpriteTilePass::register(renderer.passes_mut())?;
-        let (pass, overlay) = EditorOverlayPass::new();
-        pass.register(renderer.passes_mut())
-            .map_err(WgpuRenderError::from)?;
-        nara_render_3d::Gpu3dPass::default().register(renderer.passes_mut())?;
-        let (pass, overlay_3d) = EditorOverlay3dPass::new();
-        pass.register(renderer.passes_mut())
-            .map_err(WgpuRenderError::from)?;
         Ok(Self {
-            overlay_3d,
-            spatial_overlay_active: false,
-            gpu,
-            renderer,
-            timestamps: false,
-            trace: nara_app::profiling::ChromeTraceRecorder::new(0),
-            reports: Default::default(),
-            overlay,
-            registered_texture: None,
-            last_output: None,
+            published: None,
+            renderer: ViewportGpu::new(gpu)?,
         })
     }
 
-    pub(super) fn timestamps_supported(&self) -> bool {
-        self.timestamps
-    }
-
-    pub(super) fn retain_report(&mut self, frame_index: u64, report: RenderReport) {
-        if self.timestamps {
-            // Limit retention even if a driver stops delivering readbacks.
-            if self.reports.len() >= 8 {
-                self.reports.pop_front();
-            }
-            self.reports.push_back((frame_index, report));
-        }
-    }
-
-    pub(super) fn sample_gpu(&mut self, sample: &mut nara_editor_core::ProfilerFrameSample) {
-        sample.gpu_timestamps_supported = self.timestamps;
-        if !self.timestamps {
-            return;
-        }
-        let spans = self.renderer.latest_gpu_trace_spans(&self.trace);
-        let Some(frame) = spans.first().map(|s| s.frame_index) else {
-            return;
-        };
-        let Some(index) = self.reports.iter().position(|(id, _)| *id == frame) else {
-            return;
-        };
-        let mut budget = nara_app::profiling::RuntimeBudgetSnapshot {
-            frame_index: frame,
-            ..Default::default()
-        };
-        if !matches!(
-            self.renderer
-                .populate_gpu_budget(&mut budget, &self.reports[index].1),
-            nara_render_core::gpu::GpuTimingState::Collected
-        ) {
-            return;
-        }
-        self.reports.drain(..=index);
-        sample.gpu_ms = budget.gpu_frame_ms.map(|ms| ms as f32);
-        sample.gpu_passes = spans
-            .into_iter()
-            .map(|span| nara_editor_core::GpuPassTimingSample {
-                label: span.label,
-                gpu_ms: span.duration_us as f32 / 1000.,
+    /// Publish a same-device texture and keep its lease attached to Fret's queued GPU use.
+    pub(super) fn publish(
+        &mut self,
+        renderer: &mut WgpuUiRenderer,
+        output: &Arc<WgpuImageOutput>,
+    ) -> anyhow::Result<bool> {
+        let texture = output
+            .native_texture()
+            .filter(|texture| {
+                texture.format() == WgpuImageOutput::FORMAT
+                    && texture.usage().contains(
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                    )
             })
-            .collect();
-    }
-    pub(super) fn update_spatial_overlay(
-        &mut self,
-        frame: Option<nara_editor_gizmo::OverlayFrame3d>,
-    ) {
-        if frame.is_some() || self.spatial_overlay_active {
-            self.spatial_overlay_active = frame.is_some();
-            self.overlay_3d.update(frame.unwrap_or_default());
-        }
-    }
-
-    pub fn render_and_publish(
-        &mut self,
-        world: &World,
-        input: &RenderInput,
-        overlay: OverlayFrame,
-        extraction: SpriteRenderStats,
-        ui_renderer: &mut WgpuUiRenderer,
-    ) -> Result<(RenderedFrame, bool), ViewportError> {
-        self.overlay.update(overlay);
-        let (output, report) = self
-            .renderer
-            .render_to_image(world, input)
-            .map_err(|error| match error {
-                WgpuRenderError::TargetsBusy => ViewportError::TargetsBusy,
-                other => other.into(),
-            })?;
-
-        use nara_render_core::gpu::GpuTimingState;
-        self.timestamps = matches!(
-            self.renderer
-                .populate_gpu_budget(&mut Default::default(), &report),
-            GpuTimingState::Pending | GpuTimingState::Collected
-        );
-        let owner = Arc::new(output.clone());
-        let texture = owner.native_texture().ok_or(ViewportError::InvalidOutput)?;
-        if texture.format() != WgpuImageOutput::FORMAT
-            || !texture.usage().contains(
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            )
-        {
-            return Err(ViewportError::InvalidOutput);
-        }
-        let owner_any: Arc<dyn std::any::Any + Send + Sync> = owner.clone();
-        // `WgpuImageOutput::FORMAT` is `Rgba8UnormSrgb`, whose hardware texture
-        // sampling already linearizes samples, so Fret requires `ColorTransfer::Linear`.
+            .context("the renderer did not export a usable sRGB viewport texture")?;
+        let owner: Arc<dyn std::any::Any + Send + Sync> = output.clone();
+        // Sampling the sRGB texture already linearizes it in hardware.
         let desc = ExternalTextureDesc::from_texture(
             texture.clone(),
             ColorTransfer::Linear,
             AlphaMode::Premultiplied,
             TextureSamplerDesc::LINEAR,
         )
-        .with_owner(owner_any);
+        .with_owner(owner);
 
-        let imported = self.registered_texture.is_none();
-        if let Some(handle) = &self.registered_texture {
-            handle
-                .update(ui_renderer, desc)
-                .map_err(|error| ViewportError::FretTexture(error.to_string()))?;
+        let context = "Fret could not register or update the external viewport texture";
+        if let Some(published) = &mut self.published {
+            published.handle.update(renderer, desc).context(context)?;
+            published.handle.mark_updated(renderer);
+            published.output = output.clone();
+            Ok(false)
         } else {
-            self.registered_texture = Some(
-                ui_renderer
-                    .register_external_texture_handle(SCENE_TEXTURE_ID, desc)
-                    .map_err(|error| ViewportError::FretTexture(error.to_string()))?,
-            );
+            let handle = renderer
+                .register_external_texture_handle(SCENE_TEXTURE_ID, desc)
+                .context(context)?;
+            handle.mark_updated(renderer);
+            self.published = Some(PublishedTexture {
+                handle,
+                output: output.clone(),
+            });
+            Ok(true)
         }
-        if let Some(handle) = &self.registered_texture {
-            handle.mark_updated(ui_renderer);
-        }
-        self.last_output = Some(owner);
-
-        Ok((
-            RenderedFrame {
-                output,
-                report,
-                texture_cache: self.renderer.texture_cache_stats(),
-                extraction,
-                residency: self.renderer.residency_snapshot(),
-            },
-            imported,
-        ))
     }
 
-    pub fn save_last_viewport_png(&self, path: &Path) -> Result<()> {
-        let output = self
-            .last_output
+    pub(super) fn save_last_viewport_png(&self, path: &Path) -> anyhow::Result<()> {
+        let published = self
+            .published
             .as_ref()
             .context("No viewport image has been rendered yet")?;
-        let texture = output
-            .native_texture()
-            .context("Viewport output has no native WGPU texture")?;
-        let extent = output.extent();
-        let rgba = readback_rgba8(&self.gpu, texture)?;
-        let png = encode_rgba8_png(extent.width, extent.height, &rgba)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, png)?;
-        Ok(())
+        self.renderer.save_viewport_png(&published.output, path)
     }
 
-    pub fn gpu_context(&self) -> &GpuContext {
-        &self.gpu
-    }
-}
-
-#[cfg(test)]
-impl ViewportGpu {
+    #[cfg(test)]
     pub(super) fn read_pixels(&mut self) -> Vec<u8> {
-        let texture = self.last_output.as_ref().unwrap().native_texture().unwrap();
-        let bytes = readback_rgba8(&self.gpu, texture).unwrap();
-        self.renderer.check_errors().unwrap();
-        bytes
+        let published = self.published.as_ref().unwrap();
+        self.renderer.read_pixels(&published.output).unwrap()
     }
 }
 

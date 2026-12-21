@@ -25,6 +25,11 @@ SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
 EDITOR_PACKAGE_PATTERN = (
     r"(?:open[-_]gpui|gpui)(?:[-_]|$)|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
 )
+EDITOR_CRATES = (
+    "nara_editor", "nara_editor_core", "nara_editor_viewport", "nara_editor_play",
+    "nara_editor_ipc", "nara_editor_viewport_wgpu",
+)
+UI_PACKAGE_PATTERN = r"^(?:dockspace|fret|egui|iced|slint|gtk4?|imgui)(?:[-_]|$)"
 TOOLING_PACKAGES = (
     "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot",
 )
@@ -136,7 +141,7 @@ def check_core_dependency_boundaries():
 
 def check_headless_editor_boundaries():
     headless = re.compile(
-        rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit|dockspace|fret|egui|iced|slint|gtk4?|imgui)(?:[-_]|$)"
+        rf"{EDITOR_PACKAGE_PATTERN}|{UI_PACKAGE_PATTERN}|^(?:wgpu|winit)(?:[-_]|$)"
     )
     all_configurations = ("--all-features", "--target", "all")
     check_dependencies(
@@ -147,10 +152,32 @@ def check_headless_editor_boundaries():
         "nara_editor_animation", re.compile(r"^nara_render_data$"),
         "--no-default-features", "--target", "all",
     )
-    # Only the animation authoring crate may cross the editor package ban in core.
+    core = ("nara_editor_core", "nara_editor_animation")
+    for package, dependencies in (
+        ("nara_editor_core", ("nara_editor_animation",)),
+        ("nara_editor_viewport", core),
+        ("nara_editor_play", core),
+        ("nara_editor_ipc", (*core, "nara_editor_play", "nara_editor_viewport")),
+    ):
+        check_dependencies(
+            package, headless, *all_configurations, edges="normal,build,dev",
+            required=dependencies, allowed=dependencies,
+        )
+        if package != "nara_editor_core":
+            check_dependencies(package, headless, "--no-default-features", "--target", "all")
+
+
+def check_editor_viewport_wgpu_boundaries():
+    host_bans = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|{UI_PACKAGE_PATTERN}|^winit(?:[-_]|$)")
+    preview_dependencies = ("nara_editor_core", "nara_editor_viewport", "nara_editor_gizmo")
     check_dependencies(
-        "nara_editor_core", headless, *all_configurations,
-        required=("nara_editor_animation",), allowed=("nara_editor_animation",),
+        "nara_editor_viewport_wgpu", host_bans, "--all-features", "--target", "all",
+        edges="normal,build,dev", required=(*preview_dependencies, "wgpu"),
+        allowed=(*preview_dependencies, "nara_editor_animation"),
+    )
+    check_dependencies(
+        "nara_editor_viewport_wgpu", host_bans, "--no-default-features", "--target", "all",
+        required=("wgpu",),
     )
 
 
@@ -690,7 +717,7 @@ DATA_CRATES = {
 }
 HEAVY_DEPENDENCIES = {
     "wgpu", "winit", "nara_render_core", "nara_render_host", "nara_render_2d", "nara_render_3d",
-    "nara_window", "nara_editor", "nara_editor_animation", "nara_editor_core",
+    "nara_window",
 }
 CRATES_2D = {"nara_render_2d", "nara_physics2d"}
 CRATES_3D = {
@@ -735,7 +762,7 @@ def check_workspace_dag_health(root=Path(".")):
     required = {name: set() for name in manifests}
     for name, manifest in manifests.items():
         for dep, optional in manifest_dependencies(manifest, inherited):
-            if name in DATA_CRATES and dep in HEAVY_DEPENDENCIES:
+            if name in DATA_CRATES and (dep in HEAVY_DEPENDENCIES or re.match(EDITOR_PACKAGE_PATTERN, dep)):
                 raise SystemExit(f"Forbidden pure-data dependency: {name} -> {dep}")
             if (name in CRATES_2D and dep in CRATES_3D) or (name in CRATES_3D and dep in CRATES_2D):
                 raise SystemExit(f"Forbidden cross-dimension dependency: {name} -> {dep}")
@@ -830,6 +857,8 @@ def check_locked_versions():
                 raise SystemExit(
                     f"{path} resolves retired UI toolkit package {entry['name']}"
                 )
+            if path != "Cargo.lock" and re.match(r"^nara[-_]editor(?:[-_]|$)", entry["name"]):
+                raise SystemExit(f"{path} resolves editor package {entry['name']}")
             if entry["name"].startswith("fret-") and entry.get("source") != FRET_SOURCE:
                 raise SystemExit(
                     f"{path} resolves {entry['name']} from {entry.get('source')!r}, expected {FRET_SOURCE}"
@@ -843,6 +872,10 @@ def check_locked_versions():
         found = wgpu[0]["version"], wgpu[0].get("source")
         if found != expected:
             raise SystemExit(f"{path} resolves an unexpected wgpu package: {found}")
+        if path == "Cargo.lock":
+            dopesheet = [entry["version"] for entry in entries if entry["name"] == "dopesheet"]
+            if dopesheet != ["0.4.0"]:
+                raise SystemExit(f"{path} must resolve one dopesheet 0.4.0 package, found {dopesheet}")
 
 
 _RUST_TOKEN = re.compile(
@@ -1327,12 +1360,13 @@ def check_source_size(root=Path(".")):
                              f"above the {PROJECT_SOURCE_LIMIT:,}-line limit")
         if package.name in TOOLING_PACKAGES:
             print(f"{source.as_posix()}: {total:,} Rust lines")
-        if package.name in ASSET_CRATES:
-            print(f"{source.as_posix()}: {total - rust_test_lines(sources):,} production Rust lines")
-        if total <= limit:
+        report_production = package.name in (*ASSET_CRATES, *EDITOR_CRATES)
+        if total <= limit and not report_production:
             continue
         unit_tests = rust_test_lines(sources)
         production = total - unit_tests
+        if report_production:
+            print(f"{source.as_posix()}: {production:,} production Rust lines")
         if production <= limit:
             continue
         integration_tests = sum(
@@ -1538,6 +1572,7 @@ def main(argv=None):
     check_renderer_boundaries()
     check_render_core_host_isolation()
     check_headless_editor_boundaries()
+    check_editor_viewport_wgpu_boundaries()
     check_dependencies(
         "nara_editor_gizmo",
         re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:winit|dockspace|fret[-_]host|fret[-_]ui[-_]assets)(?:[-_]|$)"),

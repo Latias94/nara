@@ -1,44 +1,12 @@
 use super::*;
-use nara_core::{Aabb3d, Mat4, Quat, Ray3d};
-use nara_editor_core::spatial_ai::{
+use nara_core::Ray3d;
+use nara_editor_gizmo::{CharacterClearanceOverlay3d, ClearanceBlockKind3d, OverlayFrame3d};
+use nara_editor_ipc::spatial_ai::{
     CapsuleClearanceReport3d, CapsuleProbe3d, ClearanceBlockKind, LocalRaycastHit3d,
     LocalSceneSpatialQuery,
 };
-use nara_editor_core::viewport::Preview3dViewMode;
-use nara_editor_core::viewport3d::{
-    Gizmo3d, GizmoDrag3d, GizmoGeometry3d, GizmoMode3d, GizmoSpace, PickCandidate3D,
-    PlacementPreview3D, PlacementSurface3D, pick_box_3d,
-};
-use nara_editor_gizmo::{
-    CharacterClearanceOverlay3d, ClearanceBlockKind3d, DepthMode3d, DoorwayCalloutOverlay3d,
-    GizmoVisual3d, JointOverlay3d, OverlayFrame3d, OverlayGrid3d, OverlayPrimitive3d,
-    character_clearance_3d_primitives, collider_3d_primitives, doorway_callout_3d_primitives,
-    gizmo_3d_primitives, joint_3d_primitives, light_3d_primitives, orientation_triad_layout,
-};
-
-/// Optional 3D debug overlays (joints, character capsule clearance probes, doorway callouts).
-/// Empty by default so standard Studio captures are unaffected until explicitly populated.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct DebugOverlays3d {
-    pub joints: Vec<JointOverlay3d>,
-    pub clearance_probes: Vec<CharacterClearanceOverlay3d>,
-    pub doorway_callouts: Vec<DoorwayCalloutOverlay3d>,
-}
-
-impl DebugOverlays3d {
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.joints.is_empty()
-            && self.clearance_probes.is_empty()
-            && self.doorway_callouts.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.joints.clear();
-        self.clearance_probes.clear();
-        self.doorway_callouts.clear();
-    }
-}
+use nara_editor_viewport::viewport3d::{GizmoDrag3d, GizmoSpace};
+use nara_editor_viewport_wgpu::{OverlaySettings3d, ViewportSnapshotRequest};
 
 /// Converts a pure-CPU [`CapsuleClearanceReport3d`] into a renderable 3D debug overlay probe.
 #[must_use]
@@ -62,143 +30,42 @@ pub fn clearance_overlay_from_report(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Layout {
-    pub origin: Vec2,
-    pub size: PanelSize,
-    pub scale: f32,
-}
-impl Layout {
-    pub fn read(tree: &UiTree, node: NodeId, scale: f32) -> Option<Self> {
-        let b = tree.bounds(node)?;
-        Some(Self {
-            origin: Vec2::new(b.x, b.y),
-            size: PanelSize::new(b.width, b.height)?,
-            scale,
-        })
-    }
-    pub fn local(self, point: [f32; 2]) -> PanelPoint {
-        PanelPoint(Vec2::from_array(point) - self.origin)
-    }
-}
-
-/// Only promoted by the host after the scene surface actually reached the screen.
-pub(super) struct Snapshot {
-    pub stamp: PreviewStamp,
-    pub camera: ViewportCamera3D,
-    pub mode: ViewportMode,
-    pub view_mode_3d: Preview3dViewMode,
-    pub layout: Layout,
-    pub selection: Vec<EntityUuid>,
-    pub tool: ToolMode,
-    pub candidates: Vec<PickCandidate3D>,
-    pub gizmo: Option<(Gizmo3d, GizmoGeometry3d)>,
-}
-
-impl Snapshot {
-    pub(super) const fn is_interactive_3d(&self) -> bool {
-        matches!(self.mode, ViewportMode::ThreeD) && !self.view_mode_3d.is_game_camera()
-    }
-
-    pub(super) fn placement(
-        &self,
-        cursor: PanelPoint,
-        grid: Option<GridSnap>,
-    ) -> Option<PlacementPreview3D> {
-        if !self.is_interactive_3d() {
-            return None;
-        }
-        let surface = self
-            .camera
-            .pick(cursor, &self.candidates)
-            .map(|hit| PlacementSurface3D {
-                point: hit.position,
-                normal: hit.normal,
-            });
-        PlacementPreview3D::project(self.camera, cursor, surface, grid)
-    }
-
-    pub fn select(&self, start: PanelPoint, end: PanelPoint, additive: bool) -> Vec<EntityUuid> {
-        if !self.is_interactive_3d() {
-            return self.selection.clone();
-        }
-        let hits = if start.0.distance_squared(end.0) < 9. {
-            self.camera
-                .pick(end, &self.candidates)
-                .map(|hit| hit.entity)
-                .into_iter()
-                .collect()
-        } else {
-            pick_box_3d(self.camera, start, end, &self.candidates)
-        };
-        if !additive {
-            return hits;
-        }
-        let mut selection = self.selection.clone();
-        for hit in hits {
-            if let Some(index) = selection.iter().position(|id| *id == hit) {
-                selection.remove(index);
-            } else {
-                selection.push(hit);
-            }
-        }
-        selection
-    }
-}
-
-pub(super) fn orientation_axis_at(snapshot: &Snapshot, point: [f32; 2]) -> Option<usize> {
-    if !snapshot.is_interactive_3d() {
-        return None;
-    }
-    let local = snapshot.layout.local(point).0 * snapshot.layout.scale;
-    let layout = orientation_triad_layout(
-        snapshot.layout.size.as_vec2() * snapshot.layout.scale,
-        snapshot.layout.scale,
-        snapshot.camera.right(),
-        snapshot.camera.up(),
-    )?;
-    layout.hit_test(local)
+pub(super) fn read_layout(tree: &UiTree, node: NodeId, scale: f32) -> Option<ViewportLayout> {
+    let bounds = tree.bounds(node)?;
+    Some(ViewportLayout {
+        origin: Vec2::new(bounds.x, bounds.y),
+        size: PanelSize::new(bounds.width, bounds.height)?,
+        scale,
+    })
 }
 
 impl EditorViewport {
-    pub(super) fn snapshot(&self, session: &EditorSession, layout: Layout) -> Option<Snapshot> {
-        let spatial = self.mode == ViewportMode::ThreeD;
-        let view_mode_3d = self.view_mode_3d();
-        let interactive_spatial = spatial && !view_mode_3d.is_game_camera();
-        let active = match self.drag.as_ref().map(|d| &d.action) {
+    pub(super) fn snapshot(
+        &self,
+        session: &EditorSession,
+        layout: ViewportLayout,
+    ) -> Option<ViewportSnapshot> {
+        let active_handle = match self.drag.as_ref().map(|d| &d.action) {
             Some(DragAction::Spatial(drag)) => Some(drag.drag.handle()),
             _ => None,
         };
-        let gizmo = interactive_spatial
-            .then(|| self.gizmo_3d(session))
-            .flatten()
-            .and_then(|g| Some((g, g.geometry(&self.camera_3d, None, active)?)));
-        let candidates = if interactive_spatial {
-            self.scene
-                .visible_3d()
-                .filter(|(id, _, _)| session.selection().selectable(*id))
-                .filter_map(|(id, marker, world)| self.scene.pick_candidate(id, marker, world))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Some(Snapshot {
+        Some(self.scene.snapshot(ViewportSnapshotRequest {
+            document: session.preview_scene(),
+            selection: session.selection(),
             stamp: self.last_revision?,
             camera: self.camera_3d,
-            mode: self.mode,
-            view_mode_3d,
             layout,
-            selection: session.selection().entities().to_vec(),
+            mode: self.mode,
             tool: self.tool,
-            candidates,
-            gizmo,
-        })
+            space: self.space(),
+            active_handle,
+        }))
     }
 
     #[cfg(test)]
     pub(crate) fn present_for_test(&mut self, ws: &Workspace, tree: &UiTree, node: NodeId) {
         self.sync_workspace(ws);
-        let layout = Layout::read(tree, node, 1.0).expect("viewport bounds");
+        let layout = read_layout(tree, node, 1.0).expect("viewport bounds");
         self.pending_frame = false;
         self.apply_layout(layout);
         self.pending_snapshot = self.snapshot(ws.session(), layout).map(Rc::new);
@@ -208,7 +75,7 @@ impl EditorViewport {
 
     #[cfg(test)]
     pub(crate) fn update_drop_preview_for_test(&mut self, tree: &UiTree, node: NodeId) {
-        if let Some(layout) = Layout::read(tree, node, 1.0) {
+        if let Some(layout) = read_layout(tree, node, 1.0) {
             self.update_drop_preview(tree, node, layout);
         }
     }
@@ -419,7 +286,12 @@ impl EditorViewport {
         }
     }
 
-    pub(super) fn update_drop_preview(&mut self, tree: &UiTree, node: NodeId, layout: Layout) {
+    pub(super) fn update_drop_preview(
+        &mut self,
+        tree: &UiTree,
+        node: NodeId,
+        layout: ViewportLayout,
+    ) {
         let next = if self.mode != ViewportMode::ThreeD || self.view_mode_3d().is_game_camera() {
             None
         } else {
@@ -513,20 +385,14 @@ impl EditorViewport {
         if self.mode == ViewportMode::TwoD
             && let Some(gpu) = &mut self.gpu
         {
-            gpu.update_spatial_overlay(None);
+            gpu.renderer.update_spatial_overlay(None);
         }
         self.manual_mode = true;
         self.dirty = true;
     }
 
     pub(super) fn frame_3d(&mut self, selection: &[EntityUuid]) {
-        let points = self
-            .scene
-            .visible_3d()
-            .filter(|(id, _, _)| selection.is_empty() || selection.contains(id))
-            .filter_map(|(_, marker, world)| marker.bounds.transformed(world))
-            .flat_map(|bounds| [bounds.min(), bounds.max()]);
-        if let Some(bounds) = Aabb3d::from_points(points)
+        if let Some(bounds) = self.scene.bounds_3d(selection)
             && self.camera_3d.frame_bounds(bounds).is_some()
         {
             self.dirty = true;
@@ -597,193 +463,38 @@ impl EditorViewport {
         LocalSceneSpatialQuery::default().raycast(document, ray, max_distance, None)
     }
 
-    pub(super) fn gizmo_3d(&self, session: &EditorSession) -> Option<Gizmo3d> {
-        let mode = match self.tool {
-            ToolMode::Move => GizmoMode3d::Translate,
-            ToolMode::Rotate => GizmoMode3d::Rotate,
-            ToolMode::Scale => GizmoMode3d::Scale,
-            _ => return None,
-        };
-        let active = session.selection().active()?;
-        self.scene.marker(active)?;
-        let world = self.scene.visible_pose(active)?;
-        let space = self.space();
-        let rotation = if space == GizmoSpace::Local {
-            let rows = &session.preview_scene().entities;
-            let row = &rows[rows.binary_search_by_key(&active, |row| row.id).ok()?];
-            let local = row
-                .typed::<nara_scene::spatial::Transform3d>()
-                .ok()?
-                .unwrap_or_default();
-            let parent = match row.parent {
-                Some(p) => self.scene.world_3d(p)?,
-                None => nara_core::Affine3A::IDENTITY,
-            };
-            if mode == GizmoMode3d::Scale {
-                return Gizmo3d::local_scale(world.translation.into(), parent, local.orientation());
-            }
-            nara_scene::spatial::Transform3d::try_from_affine(parent)?.orientation()
-                * local.orientation()
-        } else {
-            Quat::IDENTITY
-        };
-        Gizmo3d::new(world.translation.into(), rotation, space, mode)
+    #[cfg(test)]
+    pub(super) fn gizmo_3d(
+        &self,
+        session: &EditorSession,
+    ) -> Option<nara_editor_viewport::viewport3d::Gizmo3d> {
+        self.scene.gizmo_3d(
+            session.preview_scene(),
+            session.selection().active(),
+            self.tool,
+            self.space(),
+        )
     }
 
-    pub(super) fn overlay_3d(&mut self, snapshot: &Snapshot) -> OverlayFrame3d {
-        let mut frame = OverlayFrame3d {
-            grid: self.show_grid.then(OverlayGrid3d::default),
-            ..Default::default()
-        };
-        self.visible_spatial_count = 0;
-        for (id, marker, world) in self.scene.visible_3d() {
-            self.visible_spatial_count += 1;
-            let bounds = marker.bounds;
-            let is_selected = self.scene.selected_3d(id);
-            let selected_stroke = OverlayStroke::new(Color::rgb(1.0, 0.58, 0.12), 1.25);
-            if marker.camera {
-                let stroke = if is_selected {
-                    selected_stroke
-                } else {
-                    OverlayStroke::new(Color::rgb(0.12, 0.79, 1.), 1.5)
-                };
-                camera_wireframe(&mut frame, Mat4::from(world), stroke);
-            }
-            if let Some(light) = marker.light(world, is_selected) {
-                frame
-                    .primitives
-                    .extend(light_3d_primitives(light, DepthMode3d::DepthTested));
-            }
-            if self.show_colliders
-                && let Some(collider) = marker.collider
-            {
-                let stroke = if is_selected {
-                    selected_stroke
-                } else {
-                    OverlayStroke::new(Color::rgb(0.22, 0.84, 0.53), 1.75)
-                };
-                frame.primitives.extend(collider_3d_primitives(
-                    world,
-                    collider,
-                    stroke,
-                    DepthMode3d::DepthTested,
-                ));
-                continue;
-            }
-            if !is_selected || !marker.empty || marker.camera {
-                continue;
-            }
-            frame.primitives.push(OverlayPrimitive3d::BoxWire {
-                min: bounds.min(),
-                max: bounds.max(),
-                transform: Mat4::from(world),
-                stroke: selected_stroke,
-                depth: DepthMode3d::DepthTested,
-            });
-        }
-        if let Some(preview) = self.drop_preview {
-            let scale = snapshot
-                .camera
-                .world_units_per_pixel(preview.position())
-                .unwrap_or(0.01);
-            let stroke = OverlayStroke::new(Color::rgb(0.22, 0.84, 0.53), 2.);
-            let depth = DepthMode3d::DepthTested;
-            frame.primitives.push(OverlayPrimitive3d::BoxWire {
-                min: Vec3::new(-16., 0., -16.) * scale,
-                max: Vec3::new(16., 3., 16.) * scale,
-                transform: Mat4::from_rotation_translation(
-                    preview.transform().rotation,
-                    preview.position(),
-                ),
-                stroke,
-                depth,
-            });
-            frame.primitives.push(OverlayPrimitive3d::Line {
-                from: preview.position(),
-                to: preview.position() + preview.normal() * (32. * scale),
-                stroke,
-                depth,
-            });
-        }
-        if !self.debug_overlays_3d.is_empty() {
-            let debug_depth = DepthMode3d::DepthDimmed {
-                occluded_alpha_scale: 0.35,
-            };
-            for &joint in &self.debug_overlays_3d.joints {
-                frame
-                    .primitives
-                    .extend(joint_3d_primitives(joint, debug_depth));
-            }
-            for &probe in &self.debug_overlays_3d.clearance_probes {
-                frame
-                    .primitives
-                    .extend(character_clearance_3d_primitives(probe, debug_depth));
-            }
-            for &doorway in &self.debug_overlays_3d.doorway_callouts {
-                frame
-                    .primitives
-                    .extend(doorway_callout_3d_primitives(doorway, debug_depth));
-            }
-        }
-        if let Some((_, geometry)) = &snapshot.gizmo {
-            frame.primitives.extend(gizmo_3d_primitives(
-                geometry
-                    .handles
-                    .iter()
-                    .copied()
-                    .map(GizmoVisual3d::axis_colored),
-                0.30,
-            ));
-        }
-        frame.primitives.push(OverlayPrimitive3d::Orientation {
-            right: snapshot.camera.right(),
-            up: snapshot.camera.up(),
-            forward: snapshot.camera.forward(),
-            scale: snapshot.layout.scale,
-        });
+    pub(super) fn overlay_3d(&mut self, snapshot: &ViewportSnapshot) -> OverlayFrame3d {
+        let (frame, visible_count) = self.scene.overlay_3d(
+            snapshot,
+            OverlaySettings3d {
+                show_grid: self.show_grid,
+                show_colliders: self.show_colliders,
+                drop_preview: self.drop_preview,
+                debug: &self.debug_overlays_3d,
+            },
+        );
+        self.visible_spatial_count = visible_count;
         frame
     }
 }
 
-pub(super) fn camera_wireframe(frame: &mut OverlayFrame3d, transform: Mat4, stroke: OverlayStroke) {
-    let depth = DepthMode3d::DepthTested;
-    frame.primitives.push(OverlayPrimitive3d::BoxWire {
-        min: Vec3::new(-0.21, -0.14, 0.),
-        max: Vec3::new(0.21, 0.14, 0.24),
-        transform,
-        stroke,
-        depth,
-    });
-    let mut edge = |from, to| {
-        frame.primitives.push(OverlayPrimitive3d::Line {
-            from: transform.transform_point3(from),
-            to: transform.transform_point3(to),
-            stroke,
-            depth,
-        })
-    };
-    let corners = [
-        Vec3::new(-0.47, -0.29, -0.74),
-        Vec3::new(0.47, -0.29, -0.74),
-        Vec3::new(0.47, 0.29, -0.74),
-        Vec3::new(-0.47, 0.29, -0.74),
-    ];
-    for (index, corner) in corners.into_iter().enumerate() {
-        edge(Vec3::ZERO, corner);
-        edge(corner, corners[(index + 1) % 4]);
-    }
-    let left = Vec3::new(-0.14, 0.33, -0.74);
-    let right = Vec3::new(0.14, 0.33, -0.74);
-    let tip = Vec3::new(0., 0.48, -0.74);
-    edge(left, right);
-    edge(right, tip);
-    edge(tip, left);
-}
-
 pub(super) struct SpatialDrag {
-    pub(super) layout: Layout,
-    pub(super) drag: nara_editor_core::viewport3d::GizmoDrag3d,
-    pub(super) selection: nara_editor_core::viewport3d::GizmoSelection3d,
+    pub(super) layout: ViewportLayout,
+    pub(super) drag: GizmoDrag3d,
+    pub(super) selection: GizmoSelection3d,
 }
 
 impl SpatialDrag {

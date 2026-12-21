@@ -58,9 +58,9 @@ capture to the version-matched `nara-shot` executable. See [the workspace map](.
 | `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, cooked content, scene loading, cooked 2D navigation, and `save`. |
 | `full-3d` | 3D plus the same presentation, delivery, and save services, `world-3d` (`nara_world_3d`), and cooked 3D navigation. |
 
-Keep editor, project tooling, `dockspace`, `fret-host`, `fret-ui-assets`, `bevy_reflect`, model parsers,
-authoring codecs and watchers, `nara_dev_protocol`, and `tempfile` outside all five shipping profiles.
-Open-GPUI, `gpui`, `dear-imgui`, and `nara_editor_viewport` are retired and banned across all active lockfiles.
+Keep every `nara_editor*` crate, project tooling, `dockspace`, `fret-host`, `fret-ui-assets`, `bevy_reflect`, model
+parsers, authoring codecs and watchers, `nara_dev_protocol`, and `tempfile` outside all shipping profiles.
+Reference-game lockfiles exclude editor crates. Open-GPUI, `gpui`, and `dear-imgui` are retired.
 Fret's runtime PNG decoder is limited to bitmap font rasterization through `fret-render`.
 `full-2d`, `full-3d`, `nara_ui/runtime`, and both reference-game shipping `desktop` profiles
 mount `.fretb` and cooked UI with zero `fret-compiler` or `fret-syntax` dependencies.
@@ -121,9 +121,9 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   `headless,physics-3d` and `headless,ragdoll,world-3d-sim` preserve the same isolation.
   Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across all features and targets. `nara_render_shaders`, `nara_render_frame`, and `nara_render_data` stay
   GPU- and window-free; `nara_render_core` excludes `winit`, `nara_render_host`, and
-  `nara_post_process` (and `nara_animation` excludes `nara_render_data`). `nara_editor_core` and
-  `nara_editor_animation` exclude WGPU, Winit, Fret, Dockspace and native UI frameworks on all targets.
-  `nara_editor_gizmo` excludes native UI frameworks and Dockspace. The script rejects retired Rust patterns,
+  `nara_post_process`, and `nara_animation` excludes `nara_render_data`. Core, animation, headless viewport,
+  Play, and IPC editor crates exclude WGPU, Winit, and UI frameworks on all targets. Play and viewport use core
+  for authoring. IPC assembles these layers behind its server feature. The WGPU viewport and gizmo exclude UI frameworks. The script rejects retired Rust patterns,
   raw `.wgsl` files under `crates/`, cross-crate `cargo package` `include_*!`/`#[path]` escapes,
   machine-local paths in release docs, missing MIT or Apache licenses, starter WGPU patches, and
   Linux audio graphs that lose ALSA or the full profiles' PipeWire support. The tooling monolith cap

@@ -38,8 +38,9 @@ impl ThumbJob {
     fn render(self) -> Option<AssetThumbnailEntry> {
         let assets = SafeDir::open_root(&self.root).ok()?;
         let request = self.request;
-        let decode_path =
-            |path: &str, bytes: &[u8]| crate::viewport::assets::decode_thumbnail_image(path, bytes);
+        let decode_path = |path: &str, bytes: &[u8]| {
+            nara_editor_viewport_wgpu::assets::decode_thumbnail_image(path, bytes)
+        };
         match self.preview {
             Preview::Image => {
                 let path = request.path().to_owned();
@@ -62,7 +63,7 @@ impl ThumbJob {
             }
             Preview::Model(project, id, revision) => {
                 request.render_in(&assets, revision, None, |bytes, _| {
-                    crate::viewport::assets::model_thumbnail(&project, id, bytes)
+                    nara_editor_viewport_wgpu::assets::model_thumbnail(&project, id, bytes)
                         .unwrap_or_else(|_| AssetThumbnail::model(&[], 0))
                 })
             }
