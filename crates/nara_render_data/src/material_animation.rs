@@ -182,7 +182,8 @@ type ActiveFields = ();
     version = 1,
     group = "Rendering",
     validate = Self::validate_schema,
-    default
+    default,
+    authoring_initial
 )]
 #[cfg_attr(
     any(feature = "serde", feature = "authoring"),

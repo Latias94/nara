@@ -29,14 +29,15 @@ use nara::{
     render_core::RenderViewId,
     render_data::{
         AmbientCubeGrid3d, BackBufferCopy2d, BackBufferSprite2d, BloomSettings, CloudWeatherMap3d,
-        ColorGradingSettings, DdgiVolume3d, FogVolume3d, FoliageField3dSource, FxaaSettings,
-        GiDirtyRegion3d, GiEmissiveProxy3d, HdrSettings, HeroCloudVolume3d, InkCreaseSettings3d,
-        Lightmap3dSource, MotionVectors3d, OutlineSettings3d, PainterlySettings3d, River3d,
-        ScreenFadeSettings, SharpenSettings, SpriteMask2d, SpriteMaskReceiver2d, SscsSettings,
-        SsilSettings, SurfaceAccumulation3d, SurfaceAccumulationOverrides3d,
-        SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d, TemporalJitter3d,
-        Terrain3dSource, VignetteSettings, VolumetricClouds3d, VolumetricFog3d,
-        VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
+        ColorGradingSettings, DdgiVolume3d, DetailLayer3d, DirectionalLight2d, FogVolume3d,
+        FoliageField3dSource, FxaaSettings, GiDirtyRegion3d, GiEmissiveProxy3d, HdrSettings,
+        HeroCloudVolume3d, InkCreaseSettings3d, Lightmap3dSource, MaterialParameterOverrides,
+        MotionVectors3d, OutlineSettings3d, PainterlySettings3d, River3d, ScreenFadeSettings,
+        SharpenSettings, SpriteMask2d, SpriteMaskReceiver2d, SscsSettings, SsilSettings,
+        SurfaceAccumulation3d, SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
+        SurfaceAccumulationWarmSource3d, TemporalJitter3d, Terrain3dSource, VignetteSettings,
+        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d,
+        WorldInteractor3d,
     },
     render2d::sprite_render::SpriteRenderPlugin,
     render3d::{LodSettings3d, ShadowLodPolicy},
@@ -183,11 +184,14 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         LightCookie3d,
         ReflectionCapture3d,
         MaterialInstanceData3d,
+        MaterialParameterOverrides,
+        DetailLayer3d,
         NotShadowCaster,
         NotShadowReceiver,
         Unlit2d,
         Pickable2d,
         Pickable3d,
+        DirectionalLight2d,
         PointLight2d,
         SpotLight2d,
         Lighting2d,
@@ -302,7 +306,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 135);
+    assert_eq!(ids.len(), 138);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {
