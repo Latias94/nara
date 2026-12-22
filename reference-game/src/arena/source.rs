@@ -141,7 +141,7 @@ fn read_row(source: &SceneEntity) -> Result<SceneRow<'_>, String> {
     Ok(SceneRow {
         name: &source.name,
         is_child: source.parent.is_some(),
-        pose: component::<Transform2d>(source)?,
+        pose: component::<Transform>(source)?,
         visibility: component::<Visibility>(source)?,
         collider: component(source)?,
         pilot: component::<Pilot>(source)?.is_some(),

@@ -27,6 +27,12 @@ struct TickEvents {
 struct EventTrace(Vec<TickEvents>);
 
 #[derive(Resource, Clone, Copy)]
+struct Fixtures {
+    planar: Fixture,
+    volume: Fixture,
+}
+
+#[derive(Clone, Copy)]
 struct Fixture {
     floor: Entity,
     resting: Entity,
@@ -36,85 +42,104 @@ struct Fixture {
     shot: Entity,
 }
 
-fn spawn_fixture(world: &mut World) -> Fixture {
-    let floor = world
-        .spawn((
-            Transform2d::from_xy(0.0, -0.5),
-            Collider2d::Box {
-                half_extents: Vec2::new(2.0, 0.5),
-            },
-            Transform3d::from_xyz(0.0, -0.5, 0.0),
-            Collider3d::Cuboid {
-                half_extents: Vec3::new(2.0, 0.5, 2.0),
-            },
-        ))
-        .id();
-    let balls = |x, y, radius| {
+// Separate transforms prevent either solver from consuming the other's writeback.
+fn spawn_fixture(world: &mut World) -> Fixtures {
+    let ball = |x, y, radius| {
         (
-            Transform2d::from_xy(x, y),
+            Transform::from_xy(x, y),
             RigidBody2d::Dynamic,
             Collider2d::Circle { radius },
-            Transform3d::from_xyz(x, y, 0.0),
+        )
+    };
+    let planar = Fixture {
+        floor: world
+            .spawn((
+                Transform::from_xy(0.0, -0.5),
+                Collider2d::Box {
+                    half_extents: Vec2::new(2.0, 0.5),
+                },
+            ))
+            .id(),
+        resting: world.spawn(ball(0.0, 0.5, 0.5)).id(),
+        area: world
+            .spawn((
+                Transform::from_xy(20.0, 0.0),
+                Collider2d::Circle { radius: 1.0 },
+                Sensor2d,
+                PhysicsArea2d::default(),
+            ))
+            .id(),
+        occupant: world
+            .spawn((ball(20.25, 0.0, 0.25), GravityScale2d(0.0)))
+            .id(),
+        gate: world
+            .spawn((
+                Transform::from_xy(10.0, 0.0),
+                Collider2d::Box {
+                    half_extents: Vec2::new(0.05, 1.0),
+                },
+                Sensor2d,
+            ))
+            .id(),
+        shot: world
+            .spawn((
+                ball(3.0, 0.0, 0.1),
+                Ccd2d,
+                GravityScale2d(0.0),
+                Velocity2d::linear(Vec2::X * 500.0),
+            ))
+            .id(),
+    };
+    let ball = |x, y, radius| {
+        (
+            Transform::from_xy(x, y),
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius },
         )
     };
-    let resting = world.spawn(balls(0.0, 0.5, 0.5)).id();
-    let area = world
-        .spawn((
-            Transform2d::from_xy(20.0, 0.0),
-            Collider2d::Circle { radius: 1.0 },
-            Sensor2d,
-            PhysicsArea2d::default(),
-            Transform3d::from_xyz(20.0, 0.0, 0.0),
-            Collider3d::Sphere { radius: 1.0 },
-            Sensor3d,
-            PhysicsArea3d::default(),
-        ))
-        .id();
-    let occupant = world
-        .spawn((
-            balls(20.25, 0.0, 0.25),
-            GravityScale2d(0.0),
-            GravityScale3d(0.0),
-        ))
-        .id();
-    let gate = world
-        .spawn((
-            Transform2d::from_xy(10.0, 0.0),
-            Collider2d::Box {
-                half_extents: Vec2::new(0.05, 1.0),
-            },
-            Sensor2d,
-            Transform3d::from_xyz(10.0, 0.0, 0.0),
-            Collider3d::Cuboid {
-                half_extents: Vec3::new(0.05, 1.0, 1.0),
-            },
-            Sensor3d,
-        ))
-        .id();
-    let shot = world
-        .spawn((
-            balls(3.0, 0.0, 0.1),
-            Ccd2d,
-            Ccd3d,
-            GravityScale2d(0.0),
-            GravityScale3d(0.0),
-            Velocity2d::linear(Vec2::X * 500.0),
-            Velocity3d {
-                linear: Vec3::X * 500.0,
-                ..Default::default()
-            },
-        ))
-        .id();
-    Fixture {
-        floor,
-        resting,
-        area,
-        occupant,
-        gate,
-        shot,
-    }
+    let volume = Fixture {
+        floor: world
+            .spawn((
+                Transform::from_xy(0.0, -0.5),
+                Collider3d::Cuboid {
+                    half_extents: Vec3::new(2.0, 0.5, 2.0),
+                },
+            ))
+            .id(),
+        resting: world.spawn(ball(0.0, 0.5, 0.5)).id(),
+        area: world
+            .spawn((
+                Transform::from_xy(20.0, 0.0),
+                Collider3d::Sphere { radius: 1.0 },
+                Sensor3d,
+                PhysicsArea3d::default(),
+            ))
+            .id(),
+        occupant: world
+            .spawn((ball(20.25, 0.0, 0.25), GravityScale3d(0.0)))
+            .id(),
+        gate: world
+            .spawn((
+                Transform::from_xy(10.0, 0.0),
+                Collider3d::Cuboid {
+                    half_extents: Vec3::new(0.05, 1.0, 1.0),
+                },
+                Sensor3d,
+            ))
+            .id(),
+        shot: world
+            .spawn((
+                ball(3.0, 0.0, 0.1),
+                Ccd3d,
+                GravityScale3d(0.0),
+                Velocity3d {
+                    linear: Vec3::X * 500.0,
+                    ..Default::default()
+                },
+            ))
+            .id(),
+    };
+    Fixtures { planar, volume }
 }
 
 #[derive(SystemParam)]
@@ -159,7 +184,7 @@ fn assert_retained<M: Message + Copy + Debug + PartialEq>(world: &World, expecte
     );
 }
 
-fn run_batched(ticks_per_frame: u32) -> (Fixture, Vec<TickEvents>) {
+fn run_batched(ticks_per_frame: u32) -> (Fixtures, Vec<TickEvents>) {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::headless()).unwrap();
     let fixture = spawn_fixture(app.world_mut().unwrap());
@@ -170,9 +195,10 @@ fn run_batched(ticks_per_frame: u32) -> (Fixture, Vec<TickEvents>) {
         .add_systems(
             CoreStage::FixedUpdate,
             (
-                (|time: Res<FixedTime>, fixture: Res<Fixture>, mut commands: Commands| {
+                (|time: Res<FixedTime>, fixtures: Res<Fixtures>, mut commands: Commands| {
                     if time.tick() == 3 {
-                        commands.entity(fixture.area).despawn();
+                        commands.entity(fixtures.planar.area).despawn();
+                        commands.entity(fixtures.volume.area).despawn();
                     }
                 })
                 .in_set(FixedUpdateSet::Prepare),
@@ -210,11 +236,13 @@ fn typed_physics_events_are_equivalent_across_fixed_step_batches() {
         panic!("expected four ticks, got {trace:?}");
     };
     let pair = |a: Entity, b: Entity| (a.min(b), a.max(b));
-    let (floor_a, floor_b) = pair(fixture.floor, fixture.resting);
-    let (area_a, area_b) = pair(fixture.area, fixture.occupant);
-    let (gate_a, gate_b) = pair(fixture.gate, fixture.shot);
     macro_rules! check_dimension {
-        ($collisions:ident, $sensors:ident, $contacts:ident, $forces:ident, $areas:ident, $collision:ident, $sensor:ident, $area:ident, $point:ty) => {
+        ($fixture:expr, $collisions:ident, $sensors:ident, $contacts:ident, $forces:ident, $areas:ident, $collision:ident, $sensor:ident, $area:ident, $point:ty) => {
+            let fixture = $fixture;
+            let (floor_a, floor_b) = pair(fixture.floor, fixture.resting);
+            let (area_a, area_b) = pair(fixture.area, fixture.occupant);
+            let (gate_a, gate_b) = pair(fixture.gate, fixture.shot);
+
             assert_eq!(
                 first.$sensors,
                 [$sensor::Entered {
@@ -294,6 +322,7 @@ fn typed_physics_events_are_equivalent_across_fixed_step_batches() {
         };
     }
     check_dimension!(
+        fixture.planar,
         collisions2d,
         sensors2d,
         contacts2d,
@@ -305,6 +334,7 @@ fn typed_physics_events_are_equivalent_across_fixed_step_batches() {
         Vec2
     );
     check_dimension!(
+        fixture.volume,
         collisions3d,
         sensors3d,
         contacts3d,

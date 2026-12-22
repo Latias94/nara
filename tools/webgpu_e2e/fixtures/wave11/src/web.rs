@@ -92,9 +92,9 @@ fn animate(
     mut frame: Local<u32>,
     gallery: Res<Gallery>,
     mut origin: ResMut<FloatingOriginSettings3d>,
-    mut spinners: Query<&mut Transform3d>,
+    mut spinners: Query<&mut Transform, Without<Hinge>>,
     mut materials: Query<&mut StandardMaterial>,
-    mut hinge: Single<&mut Transform2d, With<Hinge>>,
+    mut hinge: Single<&mut Transform, With<Hinge>>,
 ) {
     origin.enabled = rebase_requested() && *frame >= 48;
     if let Ok(mut spinner) = spinners.get_mut(gallery.spinner) {
@@ -110,7 +110,7 @@ fn animate(
             *glass = material.clone();
         }
     }
-    hinge.rotation = (*frame as f32 * 0.083 - 0.6).sin() * 1.1;
+    hinge.rotation = Quat::from_rotation_z((*frame as f32 * 0.083 - 0.6).sin() * 1.1);
     *frame = frame.saturating_add(1);
 }
 
@@ -125,7 +125,7 @@ fn observe_scene(
         .get::<StandardMaterial>(gallery.crystal)
         .ok_or("missing crystal material")?;
     let spinner = world
-        .get::<Transform3d>(gallery.spinner)
+        .get::<Transform>(gallery.spinner)
         .ok_or("missing spinner pose")?;
     report_scene(
         &report

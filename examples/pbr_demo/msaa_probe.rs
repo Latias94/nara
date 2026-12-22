@@ -31,7 +31,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
                 order,
                 ..Default::default()
             },
-            Transform2d::default(),
+            Transform::default(),
         ));
     }
     #[cfg(not(feature = "render-2d"))]
@@ -42,7 +42,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
             order: -1,
             ..Default::default()
         },
-        Transform3d::from_translation(Vec3::Z * -2.0),
+        Transform::from_translation(Vec3::Z * -2.0),
     ));
 
     let viewport = ViewportRect::new(12, 10, 40, 40).unwrap();
@@ -58,7 +58,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
                 },
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::Z * 2.0),
+            Transform::from_translation(Vec3::Z * 2.0),
         ))
         .id();
     let triangle = Arc::new(MeshAsset::new(
@@ -84,7 +84,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
                 Mesh3d::from_mesh(Arc::clone(&triangle)),
                 material.clone(),
                 custom.clone(),
-                Transform3d::from_translation(Vec3::X * offset),
+                Transform::from_translation(Vec3::X * offset),
             ))
             .id()
     });

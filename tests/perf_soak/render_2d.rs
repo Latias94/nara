@@ -174,7 +174,7 @@ fn world_text_2d() {
         Text2d,
         sprite_render::{SpriteRenderStats, batching::ExtractedSprites},
     };
-    use nara_scene::spatial::Transform2d;
+    use nara_scene::spatial::Transform;
 
     benchmark(|bench| {
         let mut app = extraction_app();
@@ -205,7 +205,7 @@ fn world_text_2d() {
                 x += 1.0;
                 app.world_mut()
                     .unwrap()
-                    .get_mut::<Transform2d>(moving)
+                    .get_mut::<Transform>(moving)
                     .unwrap()
                     .translation
                     .x = x;

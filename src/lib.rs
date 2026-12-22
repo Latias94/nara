@@ -361,7 +361,9 @@ pub mod prelude {
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
-    pub use nara_render_data::{AlphaMode, RenderLayers, builtin_render_data_schemas, prelude::*};
+    pub use nara_render_data::{
+        AlphaMode, CameraPresentationPoses3d, RenderLayers, builtin_render_data_schemas, prelude::*,
+    };
     #[cfg(any(
         feature = "runtime-2d",
         feature = "camera-rig-3d",
@@ -400,7 +402,10 @@ pub mod prelude {
     pub use nara_scene::{
         Spline2d,
         prelude::*,
-        spatial::{InheritedVisibility, SpatialSet},
+        spatial::{
+            GlobalRenderOrder2d, GlobalTransform, InheritedVisibility, OriginExempt, RenderOrder2d,
+            SpatialPlugin, SpatialSet, Transform,
+        },
         spline::CatmullRomKind,
     };
     #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]

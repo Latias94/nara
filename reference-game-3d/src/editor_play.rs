@@ -17,7 +17,7 @@ use nara::{
         authoring::{SceneDocument, prefab::expand_prefabs},
         bridge::live::LiveStartupScene,
         cook::cook_flattened_scene,
-        spatial::Transform3d,
+        spatial::Transform,
     },
     winit::supervised::{SupervisedPlayHooks, run_supervised_play},
 };
@@ -33,7 +33,7 @@ pub(super) fn run(mut app: App, document: DocumentId) -> GameResult<()> {
         asset: VAULT_SCENE.parse()?,
     })?;
     app.add_plugin(nara::LiveBridgePlugin)?;
-    app.register_runtime_access::<Transform3d>(RuntimeComponentPermissions::read_write())?;
+    app.register_runtime_access::<Transform>(RuntimeComponentPermissions::read_write())?;
     run_supervised_play(
         app,
         Box::new(DesktopPresentationDriver::default()),

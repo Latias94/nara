@@ -266,7 +266,7 @@ fn survey_camera_clears_the_gate_at_golden_checkpoints() -> GameResult<()> {
         let checkpoint = Vec3::new(x, 0.851, z);
         app.world_mut()?
             .entity_mut(actors.player)
-            .insert((Transform3d::from_translation(checkpoint), Teleport3d));
+            .insert((Transform::from_translation(checkpoint), Teleport3d));
         step(&mut app, 1)?;
 
         let world = app.world();
@@ -332,10 +332,10 @@ fn install_test_patrol(app: &mut App) -> GameResult<Entity> {
     Ok(entity)
 }
 
-fn patrol_state(app: &App, drone: Entity) -> (Transform3d, Vec<Vec3>) {
+fn patrol_state(app: &App, drone: Entity) -> (Transform, Vec<Vec3>) {
     let world = app.world();
     (
-        *world.get::<Transform3d>(drone).unwrap(),
+        *world.get::<Transform>(drone).unwrap(),
         world.get::<NavAgent3d>(drone).unwrap().remaining().to_vec(),
     )
 }
@@ -355,7 +355,7 @@ fn restart_resets_camera_and_patrol_in_the_same_fixed_tick() -> GameResult<()> {
     let against_wall = Vec3::new(0.0, START.y, 5.98);
     app.world_mut()?
         .entity_mut(player)
-        .insert((Transform3d::from_translation(against_wall), Teleport3d));
+        .insert((Transform::from_translation(against_wall), Teleport3d));
     step(&mut app, 150)?;
     let second_leg = patrol_state(&app, drone);
     assert_ne!(second_leg.1, first_step.1);

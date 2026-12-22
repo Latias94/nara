@@ -66,7 +66,10 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
         let (left, emitter) = crate::coast::populate(world)?;
         let shader = add_asset(
             world,
-            PostProcessShaderAsset::from_cooked(include_bytes!(concat!(env!("OUT_DIR"), "/amber.npps")))?,
+            PostProcessShaderAsset::from_cooked(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/amber.npps"
+            )))?,
         )?;
         world
             .entity_mut(left)
@@ -94,7 +97,7 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
 }
 
-pub(super) fn camera_pose(frame: u32, left: bool) -> Transform3d {
+pub(super) fn camera_pose(frame: u32, left: bool) -> Transform {
     let t = frame as f32 * 0.027;
     let eye = if left {
         let offset = if frame >= CAMERA_CUT_FRAME {
@@ -107,14 +110,16 @@ pub(super) fn camera_pose(frame: u32, left: bool) -> Transform3d {
         let phase = t + 1.0;
         Vec3::new(16.5 + 2.2 * phase.sin(), 9.4 + 0.55 * phase.cos(), 31.0)
     };
-    Transform3d::from_translation(eye).try_looking_at(Vec3::new(-3.0, 1.8, -7.0), Vec3::Y).unwrap()
+    Transform::from_translation(eye)
+        .try_looking_at(Vec3::new(-3.0, 1.8, -7.0), Vec3::Y)
+        .unwrap()
 }
 
 fn animate(
     mut frame: Local<u32>,
     time: Res<VirtualTime>,
-    mut cameras: Query<(&mut Camera3d, &mut Transform3d, &mut DayNightCycle3d)>,
-    mut boat: Single<&mut Transform3d, (With<Boat>, Without<Camera3d>)>,
+    mut cameras: Query<(&mut Camera3d, &mut Transform, &mut DayNightCycle3d)>,
+    mut boat: Single<&mut Transform, (With<Boat>, Without<Camera3d>)>,
 ) {
     for (mut camera, mut pose, mut cycle) in &mut cameras {
         let left = camera.order == 0;
@@ -137,7 +142,7 @@ fn animate(
 fn walk(
     time: Res<VirtualTime>,
     terrain: Single<&Terrain3d>,
-    mut walker: Single<&mut Transform3d, With<Walker>>,
+    mut walker: Single<&mut Transform, With<Walker>>,
 ) {
     let t = time.elapsed.as_secs_f32();
     let x = -8.0 + 3.0 * t.sin();

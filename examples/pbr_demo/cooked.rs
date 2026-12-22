@@ -94,7 +94,7 @@ pub(super) fn animate(
         if step == 2 {
             let pose = runtime
                 .world()
-                .get::<Transform3d>(joint)
+                .get::<Transform>(joint)
                 .ok_or("fixture joint pose disappeared")?;
             if !(0.0 < pose.translation.x && pose.translation.x < 1.55) {
                 return Err(format!(
@@ -114,7 +114,7 @@ pub(super) fn animate(
     }
     let moved = runtime
         .world()
-        .get::<Transform3d>(joint)
+        .get::<Transform>(joint)
         .ok_or("fixture joint pose disappeared")?
         .translation;
     if !moved.abs_diff_eq(Vec3::new(1.55, 0.0, 0.0), 1e-4) {

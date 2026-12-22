@@ -9,7 +9,7 @@ Scene(
             id: "0193f300-657f-7000-8000-000000000111",
             name: "Skylight",
             components: {
-                "nara.Transform3d": (rotation: (0.204273125, 0.792867690, 0.366431270, -0.441997106)),
+                "nara.Transform": (rotation: (0.204273125, 0.792867690, 0.366431270, -0.441997106)),
                 "nara.DirectionalLight": (color: (0.80, 0.89, 1.0, 1.0), intensity: 2.0, shadows_enabled: true),
             },
         ),
@@ -23,7 +23,7 @@ Scene(
             name: "Relay work light",
             prefab: "@work_light",
             overrides: {
-                "nara.Transform3d.translation": (2.36, 3.33, -0.29),
+                "nara.Transform.translation": (2.36, 3.33, -0.29),
                 "nara.PointLight.intensity": 26.0,
             },
         ),
@@ -31,7 +31,7 @@ Scene(
             id: "0193f300-657f-7000-8000-000000000114",
             name: "Gate floodlight",
             components: {
-                "nara.Transform3d": (
+                "nara.Transform": (
                     translation: (-1.8, 5.2, -1.45),
                     rotation: (-0.444385731, -0.468960560, -0.296257154, 0.703440839),
                 ),
@@ -45,7 +45,7 @@ Scene(
             id: "0193f300-657f-7000-8000-000000000115",
             name: "Maintenance station",
             components: {
-                "nara.Transform3d": (translation: (1.98, 0.32, 4.35)),
+                "nara.Transform": (translation: (1.98, 0.32, 4.35)),
                 "nara.Collider3dSource": (shape: "cuboid", half_extents: (0.42, 0.32, 0.38)),
             },
         ),
@@ -53,7 +53,7 @@ Scene(
             id: "0193f300-657f-7000-8000-000000000116",
             name: "Amber power cell",
             components: {
-                "nara.Transform3d": (translation: (0.0, 0.85, 0.60)),
+                "nara.Transform": (translation: (0.0, 0.85, 0.60)),
                 "nara.Collider3dSource": (shape: "sphere", radius: 0.30),
                 "nara.Sensor3d": (),
             },

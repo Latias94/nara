@@ -13,7 +13,7 @@ use nara_scene::{
     authoring::{SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity},
     cook::cook_scene,
     cooked::{CookedRegistry, CookedScene},
-    spatial::Transform3d,
+    spatial::Transform,
 };
 
 use super::app;
@@ -494,7 +494,7 @@ schema_test!(
 schema_test!(
     bone_socket,
     BoneSocket {
-        local_offset: Transform3d::from_xyz(1.0, 2.0, 3.0),
+        local_offset: Transform::from_xyz(1.0, 2.0, 3.0),
         inherit_scale: true,
         ..BoneSocket::new(BoneSocketTarget::Named {
             skeleton_entity: entity(3).into(),

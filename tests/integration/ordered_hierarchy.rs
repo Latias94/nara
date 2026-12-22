@@ -562,7 +562,7 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
         render3d::{
             Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, StandardMaterial, geometry,
         },
-        scene::spatial::{GlobalTransform3d, InheritedVisibility},
+        scene::spatial::{GlobalTransform, InheritedVisibility},
         ui::core::{ChangeSource, PointerButton, PointerId, UiAction, input::PointerPhase},
     };
 
@@ -577,7 +577,7 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::new(2.0, 1.0, 0.25)).unwrap()),
         StandardMaterial::from_asset(Arc::new(material)),
-        GlobalTransform3d::IDENTITY,
+        GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
 

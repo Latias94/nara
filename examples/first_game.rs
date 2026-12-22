@@ -52,13 +52,13 @@ pub(crate) fn configure(app: &mut App) -> Result<(), Box<dyn Error>> {
     world.spawn(Camera2d::default().with_viewport_height(300.0));
     world.spawn((
         Player(clip, character, sound),
-        Transform2d::from_xy(-135.0, 0.0),
+        Transform::from_xy(-135.0, 0.0),
         Sprite::from_image(texture, Vec2::splat(32.0)),
     ));
     let size = Vec2::new(28.0, 180.0);
     let collider = Collider2d::rect(size);
     let sprite = Sprite::from_color(size, Color::rgb(0.82, 0.29, 0.20));
-    world.spawn((Transform2d::from_xy(90.0, 0.0), collider, sprite));
+    world.spawn((Transform::from_xy(90.0, 0.0), collider, sprite));
     let mut floor = Tilemap::new(Vec2::splat(24.0)).with_layer(-1);
     let cells = [Color::rgb(0.10, 0.13, 0.17), Color::rgb(0.14, 0.19, 0.24)]
         .map(|color| TileCell::new(TileIndex::new(0)).with_color(color));
@@ -77,13 +77,13 @@ fn play(
     input: Res<FixedActionState>,
     time: Res<FixedTime>,
     physics: Res<PhysicsWorld2d>,
-    mut player: Single<(&Player, &mut Transform2d, &mut Sprite)>,
+    mut player: Single<(&Player, &mut Transform, &mut Sprite)>,
     mut hit: Local<bool>,
     mut hud: ResMut<HudStats>,
 ) -> SystemResult {
     let (player, transform, sprite) = &mut *player;
     let desire = input.axis_2d("move") * 130.0 * time.delta_seconds();
-    let pose = PhysicsPose2d::new(transform.translation, transform.rotation);
+    let pose = PhysicsPose2d::new(transform.xy(), transform.z_angle());
     let motion = physics.move_top_down_character(&player.1, pose, desire, time.delta(), None)?;
     let collided = motion.collision_count > 0;
     if collided && !*hit {
@@ -91,7 +91,7 @@ fn play(
         hud.wall_hits = hud.wall_hits.saturating_add(1);
     }
     *hit = collided;
-    transform.translation += motion.translation;
+    transform.translation += motion.translation.extend(0.0);
     sprite.texture_region = Some(player.0.sample(time.elapsed()).region);
     Ok(())
 }

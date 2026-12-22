@@ -106,8 +106,8 @@ continue to resolve. The gate uses `gate.mat2d.ron` and `gate.2d.wgsl` to demons
 to a sprite material and its shader.
 
 The courier's `idle` and `thrust` clips use `courier.flipbook.ron` and `courier.png`.
-`cell-breathe.anim.ron` animates the shared prefab's `Transform2d.scale`. Sector 2's
-`TilemapSource` and `relay-deck.tileset.ron` describe the floor and outer wall colliders.
+`cell-breathe.anim.ron` animates the shared prefab's `Transform.scale.x` and `Transform.scale.y`.
+Sector 2's `TilemapSource` and `relay-deck.tileset.ron` describe the floor and outer wall colliders.
 Each sector declares its camera through `Camera2dSource`. The desktop game adds the follow rig,
 shield impact shake, courier tail and pickup particles, gate tween, bloom, and sector fade.
 

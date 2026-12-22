@@ -186,9 +186,9 @@ fn make_environment_cubemap(warm: bool) -> Result<EnvironmentMap, Box<dyn Error>
     Ok(EnvironmentMap::try_cubemap(SIDE as u32, faces)?)
 }
 
-fn security_camera_transform(t: f32) -> Transform3d {
+fn security_camera_transform(t: f32) -> Transform {
     let sway = (t * 0.56).sin();
-    Transform3d::from_translation(Vec3::new(6.20 + sway * 0.11, 3.22 + sway * 0.05, 6.18))
+    Transform::from_translation(Vec3::new(6.20 + sway * 0.11, 3.22 + sway * 0.05, 6.18))
         .looking_at(Vec3::new(1.70, 1.37, -0.44), Vec3::Y)
 }
 
@@ -324,7 +324,7 @@ pub fn setup_foundry(
     let world = app.world_mut()?;
 
     // Main camera (framed architectural perspective).
-    let main_cam_transform = Transform3d::from_translation(Vec3::new(0.0, 4.27, 11.35))
+    let main_cam_transform = Transform::from_translation(Vec3::new(0.0, 4.27, 11.35))
         .looking_at(Vec3::new(0.04, 2.11, -0.38), Vec3::Y);
     let mut main_cam = world.spawn((
         Name::new("FoundryMainCamera"),
@@ -413,13 +413,13 @@ pub fn setup_foundry(
         Name::new("FoundryFloor"),
         Mesh3d::from_mesh(floor_mesh),
         floor_mat,
-        Transform3d::from_xyz(0.0, if custom_pipeline { 0.0 } else { -0.045 }, 0.0),
+        Transform::from_xyz(0.0, if custom_pipeline { 0.0 } else { -0.045 }, 0.0),
     ));
     world.spawn((
         Name::new("BackBulkhead"),
         Mesh3d::from_mesh(wall_mesh),
         wall_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.0, 4.5, -7.2)),
+        Transform::from_translation(Vec3::new(0.0, 4.5, -7.2)),
     ));
     let side_wall = geometry::cuboid(Vec3::new(0.45, 8.6, 16.0))?;
     for x in [-7.90, 7.90] {
@@ -427,7 +427,7 @@ pub fn setup_foundry(
             Name::new("SideBulkhead"),
             Mesh3d::from_mesh(side_wall.clone()),
             wall_mat.clone(),
-            Transform3d::from_translation(Vec3::new(x, 4.30, 0.65)),
+            Transform::from_translation(Vec3::new(x, 4.30, 0.65)),
         ));
     }
     for z in [-4.5_f32, 0.0, 4.5] {
@@ -435,14 +435,14 @@ pub fn setup_foundry(
             Name::new("OverheadBeam"),
             Mesh3d::from_mesh(Arc::clone(&beam_mesh)),
             pillar_mat.clone(),
-            Transform3d::from_translation(Vec3::new(0.0, 7.3, z)),
+            Transform::from_translation(Vec3::new(0.0, 7.3, z)),
         ));
         for (side_idx, x) in [-7.2_f32, 7.2].into_iter().enumerate() {
             world.spawn((
                 Name::new("FoundryPillar"),
                 Mesh3d::from_mesh(Arc::clone(&pillar_mesh)),
                 pillar_mat.clone(),
-                Transform3d::from_translation(Vec3::new(x, 3.8, z)),
+                Transform::from_translation(Vec3::new(x, 3.8, z)),
             ));
             let trim_x = x + if side_idx == 0 { 0.45 } else { -0.45 };
             world.spawn((
@@ -453,7 +453,7 @@ pub fn setup_foundry(
                 } else {
                     amber_trim_mat.clone()
                 },
-                Transform3d::from_translation(Vec3::new(trim_x, 3.6, z)),
+                Transform::from_translation(Vec3::new(trim_x, 3.6, z)),
             ));
         }
     }
@@ -491,7 +491,7 @@ pub fn setup_foundry(
                 Name::new(name),
                 Mesh3d::from_mesh(mesh.clone()),
                 material.clone(),
-                Transform3d::from_translation(position),
+                Transform::from_translation(position),
             ));
         }
     }
@@ -506,7 +506,7 @@ pub fn setup_foundry(
                 Name::new("RunwayLight"),
                 Mesh3d::from_mesh(lane_mesh.clone()),
                 lane_mat.clone(),
-                Transform3d::from_translation(Vec3::new(x, 0.012, z)),
+                Transform::from_translation(Vec3::new(x, 0.012, z)),
             ));
         }
     }
@@ -516,20 +516,20 @@ pub fn setup_foundry(
         Name::new("ReactorPedestal"),
         Mesh3d::from_mesh(pedestal_mesh),
         pedestal_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.0, 0.25, 0.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.25, 0.0)),
     ));
     world.spawn((
         Name::new("ReactorSupport"),
         Mesh3d::from_mesh(geometry::cylinder(0.71, 0.62, 10)?),
         pedestal_mat,
-        Transform3d::from_translation(Vec3::new(0.0, 0.80, 0.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.80, 0.0)),
     ));
     world.spawn((
         Name::new("ReactorCradle"),
         ReactorCradle,
         Mesh3d::from_mesh(reactor_torus),
         amber_trim_mat.clone(),
-        Transform3d {
+        Transform {
             translation: REACTOR_CENTER,
             rotation: Quat::from_rotation_x(0.75),
             scale: Vec3::ONE,
@@ -545,7 +545,7 @@ pub fn setup_foundry(
             Name::new("TranslucentContainmentField"),
             Mesh3d::from_mesh(translucent_shield),
             shield_mat,
-            Transform3d::from_translation(Vec3::new(0.0, 0.62, 0.0)),
+            Transform::from_translation(Vec3::new(0.0, 0.62, 0.0)),
         ));
     } else {
         world.spawn((
@@ -555,7 +555,7 @@ pub fn setup_foundry(
                 .metallic(0.78)
                 .roughness(0.18)
                 .emissive(Vec3::new(0.045, 0.19, 0.29)),
-            Transform3d::from_translation(REACTOR_CENTER),
+            Transform::from_translation(REACTOR_CENTER),
         ));
     }
 
@@ -582,13 +582,13 @@ pub fn setup_foundry(
             Name::new("GalleryPedestal"),
             Mesh3d::from_mesh(Arc::clone(&gallery_base)),
             pillar_mat.clone(),
-            Transform3d::from_translation(Vec3::new(pos.x, 0.175, pos.z)),
+            Transform::from_translation(Vec3::new(pos.x, 0.175, pos.z)),
         ));
         world.spawn((
             Name::new("GallerySphere"),
             Mesh3d::from_mesh(Arc::clone(&gallery_sphere)),
             material,
-            Transform3d::from_translation(pos),
+            Transform::from_translation(pos),
         ));
     }
 
@@ -600,7 +600,7 @@ pub fn setup_foundry(
         Mesh3d::from_mesh(screen_bezel),
         bezel_mat.clone(),
         DISPLAY_LAYER,
-        Transform3d {
+        Transform {
             translation: monitor_pos + monitor_rot * Vec3::new(0.0, 0.0, -0.15),
             rotation: monitor_rot,
             scale: Vec3::ONE,
@@ -621,7 +621,7 @@ pub fn setup_foundry(
         Mesh3d::from_mesh(screen_quad),
         monitor_material,
         DISPLAY_LAYER,
-        Transform3d::from_translation(monitor_pos).with_rotation(monitor_rot),
+        Transform::from_translation(monitor_pos).with_rotation(monitor_rot),
     ));
     let status_lamp = geometry::cuboid(Vec3::new(0.075, 0.026, 0.030))?;
     for x in [1.43, 1.58, 1.73] {
@@ -630,7 +630,7 @@ pub fn setup_foundry(
             Mesh3d::from_mesh(status_lamp.clone()),
             cyan_trim_mat.clone(),
             DISPLAY_LAYER,
-            Transform3d::from_translation(monitor_pos + monitor_rot * Vec3::new(x, -1.135, 0.0))
+            Transform::from_translation(monitor_pos + monitor_rot * Vec3::new(x, -1.135, 0.0))
                 .with_rotation(monitor_rot),
         ));
     }
@@ -641,14 +641,14 @@ pub fn setup_foundry(
         ReflectionProbe3d::new(cool_env, Vec3::new(5.0, 4.0, 5.0))
             .with_edge_blend(0.35)
             .with_priority(2),
-        Transform3d::from_translation(Vec3::new(-2.0, 2.5, 1.0)),
+        Transform::from_translation(Vec3::new(-2.0, 2.5, 1.0)),
     ));
     world.spawn((
         Name::new("WarmForgeProbe"),
         ReflectionProbe3d::new(warm_env, Vec3::new(5.5, 4.0, 5.5))
             .with_edge_blend(0.35)
             .with_priority(1),
-        Transform3d::from_translation(Vec3::new(3.0, 2.5, 0.0)),
+        Transform::from_translation(Vec3::new(3.0, 2.5, 0.0)),
     ));
 
     // Base reactor lighting shared by the production and custom renderers.
@@ -666,7 +666,7 @@ pub fn setup_foundry(
             intensity: 1.9,
             shadows_enabled: true,
         },
-        Transform3d::from_translation(Vec3::new(-6.0, 11.0, 8.0)).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_translation(Vec3::new(-6.0, 11.0, 8.0)).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
     let spot_specs = [
@@ -706,7 +706,7 @@ pub fn setup_foundry(
                 outer_angle: 0.56,
                 shadows_enabled: true,
             },
-            Transform3d::from_translation(pos).looking_at(aim, Vec3::Y),
+            Transform::from_translation(pos).looking_at(aim, Vec3::Y),
         ));
     }
 
@@ -719,7 +719,7 @@ pub fn setup_foundry(
             range: 12.0,
             shadows_enabled: true,
         },
-        Transform3d::from_translation(Vec3::new(0.0, 3.4, 0.5)),
+        Transform::from_translation(Vec3::new(0.0, 3.4, 0.5)),
     ));
     world.spawn((
         Name::new("AmberForgePointLight"),
@@ -729,7 +729,7 @@ pub fn setup_foundry(
             range: 11.0,
             shadows_enabled: true,
         },
-        Transform3d::from_translation(Vec3::new(3.2, 2.2, 2.8)),
+        Transform::from_translation(Vec3::new(3.2, 2.2, 2.8)),
     ));
 
     // 122 dynamic Clustered Forward point lights orbiting on 3 tiered rings.
@@ -771,7 +771,7 @@ pub fn setup_foundry(
                 range: 4.8,
                 shadows_enabled: false,
             },
-            Transform3d::from_translation(Vec3::new(c * radius, height, s * radius)),
+            Transform::from_translation(Vec3::new(c * radius, height, s * radius)),
         ));
     }
 
@@ -811,7 +811,7 @@ pub fn setup_foundry(
                 coverage,
                 order: order as i32,
             },
-            Transform3d {
+            Transform {
                 translation: pos,
                 rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
                 scale: Vec3::ONE,
@@ -852,7 +852,7 @@ pub fn setup_foundry(
         world.spawn((
             Name::new("PlasmaSparkEmitter"),
             emitter,
-            Transform3d::from_translation(REACTOR_CENTER + offset - Vec3::Y * 0.72),
+            Transform::from_translation(REACTOR_CENTER + offset - Vec3::Y * 0.72),
         ));
     }
 
@@ -896,7 +896,7 @@ pub fn setup_foundry(
                 soft_depth: 0.25,
                 max_points: 56,
             }),
-            Transform3d::from_translation(Vec3::new(c * radius, height, s * radius)),
+            Transform::from_translation(Vec3::new(c * radius, height, s * radius)),
         ));
     }
 
@@ -922,7 +922,7 @@ pub fn setup_foundry(
         (ui.mount(hud_doc, overlay), ui.mount(world_doc, overlay))
     };
     let terminal_size = Vec2::new(3.46, 1.65);
-    let terminal_mount = Transform3d::from_translation(Vec3::new(-4.20, 3.61, -0.67))
+    let terminal_mount = Transform::from_translation(Vec3::new(-4.20, 3.61, -0.67))
         .with_rotation(Quat::from_rotation_y(0.21));
     let (mut panel, mount) = WorldUiMount::from_ui_id(
         world_ui_id,
@@ -944,7 +944,7 @@ pub fn setup_foundry(
         )?),
         bezel_mat,
         DISPLAY_LAYER,
-        Transform3d {
+        Transform {
             translation: terminal_mount.translation - terminal_mount.rotation * Vec3::Z * 0.13,
             ..terminal_mount
         },
@@ -1024,7 +1024,7 @@ fn spawn_safety_glass(world: &mut World) -> Result<(), Box<dyn Error>> {
             StandardMaterial::unlit(tint)
                 .alpha_mode(AlphaMode::Blend(nara::asset::BlendMode::Straight))
                 .double_sided(true),
-            Transform3d::from_xyz(x, 1.10, 4.05).with_rotation(Quat::from_rotation_y(angle)),
+            Transform::from_xyz(x, 1.10, 4.05).with_rotation(Quat::from_rotation_y(angle)),
         ));
     }
     Ok(())
@@ -1033,7 +1033,7 @@ fn spawn_safety_glass(world: &mut World) -> Result<(), Box<dyn Error>> {
 type CradleQuery<'w, 's> = Query<
     'w,
     's,
-    &'static mut Transform3d,
+    &'static mut Transform,
     (
         With<ReactorCradle>,
         Without<OrbitLight>,
@@ -1046,7 +1046,7 @@ type OrbitLightQuery<'w, 's> = Query<
     's,
     (
         &'static OrbitLight,
-        &'static mut Transform3d,
+        &'static mut Transform,
         &'static mut PointLight,
     ),
     (
@@ -1058,7 +1058,7 @@ type OrbitLightQuery<'w, 's> = Query<
 type DroneQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static EnergyDrone, &'static mut Transform3d),
+    (&'static EnergyDrone, &'static mut Transform),
     (
         Without<ReactorCradle>,
         Without<OrbitLight>,
@@ -1068,7 +1068,7 @@ type DroneQuery<'w, 's> = Query<
 type SecurityCamQuery<'w, 's> = Query<
     'w,
     's,
-    &'static mut Transform3d,
+    &'static mut Transform,
     (
         With<SecurityCamera>,
         Without<ReactorCradle>,
@@ -1124,7 +1124,7 @@ fn animate_foundry(
 
 fn animate_exhibits(
     config: Res<FoundryConfig>,
-    mut reactor: Query<&mut Transform3d, With<ReactorCore>>,
+    mut reactor: Query<&mut Transform, With<ReactorCore>>,
 ) {
     let time = config.time_seconds;
     if let Ok(mut core) = reactor.single_mut() {

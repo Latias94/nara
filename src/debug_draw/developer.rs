@@ -1,6 +1,7 @@
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_ecs::{IntoScheduleConfigs, World};
 use nara_render_core::{DebugDrawDeveloperSet, DeveloperDebugGeometry};
+use nara_scene::spatial::{SpatialExtractSet, SpatialSet};
 
 use super::DebugDrawLayers;
 
@@ -15,12 +16,22 @@ impl Plugin for DeveloperGeometryPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        let extract = extract_geometry.after(nara_scene::spatial::propagate_spatial);
-        #[cfg(feature = "scene-3d")]
-        let extract = extract.after(nara_scene::spatial::propagate_spatial_3d);
+        // Camera3d republishes directed descendants even while paused. Finish before
+        // reflection and planar views so sprite and UI extraction see complete geometry.
+        app.configure_sets(
+            CoreStage::Extract,
+            (
+                DebugDrawDeveloperSet::Clear,
+                DebugDrawDeveloperSet::Populate,
+            )
+                .chain()
+                .after(SpatialExtractSet::Camera3d),
+        )?;
         app.add_systems(
             CoreStage::Extract,
-            extract.in_set(DebugDrawDeveloperSet::Populate),
+            extract_geometry
+                .after(DebugDrawDeveloperSet::Populate)
+                .before(SpatialSet::PlanarReflectionViews),
         )?;
         Ok(())
     }
@@ -43,6 +54,10 @@ fn extract_geometry(world: &mut World) {
         },
     );
 }
+
+#[cfg(all(test, feature = "render-3d", feature = "camera-rig-3d"))]
+#[path = "../../tests/unit/debug_draw/directed.rs"]
+mod directed;
 
 #[cfg(all(test, feature = "nav-3d"))]
 #[path = "../../tests/unit/debug_draw/developer.rs"]

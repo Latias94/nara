@@ -41,7 +41,7 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
 
     #[cfg(feature = "render-3d")]
     {
-        use nara::prelude::{Camera3d, Mesh3d, StandardMaterial, TaaSettings, Transform3d, Vec3};
+        use nara::prelude::{Camera3d, Mesh3d, StandardMaterial, TaaSettings, Transform, Vec3};
 
         #[cfg(feature = "presentation-2d")]
         let primary = {
@@ -63,7 +63,7 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
         ));
         world.spawn((
             Mesh3d::from_mesh(nara::render3d::geometry::cuboid(Vec3::ONE).unwrap()),
-            Transform3d::from_xyz(0.0, 0.0, -3.0),
+            Transform::from_xyz(0.0, 0.0, -3.0),
             StandardMaterial::unlit(Color::WHITE),
         ));
         expected.push((primary, [0, 255, 0, 255], true));

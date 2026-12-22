@@ -17,7 +17,7 @@ pub(super) fn setup(world: &mut World, target: RenderTarget) -> Result<(), Box<d
     studio_camera(
         world,
         target,
-        Transform3d::from_translation(5.0 * Vec3::Z),
+        Transform::from_translation(5.0 * Vec3::Z),
         Projection3d::Orthographic {
             viewport_height: 3.4,
             near: 0.1,
@@ -34,7 +34,7 @@ pub(super) fn setup(world: &mut World, target: RenderTarget) -> Result<(), Box<d
                 StandardMaterial::from_color(Color::rgb(0.85, 0.49, 0.19))
                     .roughness(roughness)
                     .metallic(metallic),
-                Transform3d::from_translation(center),
+                Transform::from_translation(center),
                 Visibility::Inherited,
             ));
             #[cfg(feature = "debug-draw")]
@@ -53,7 +53,7 @@ pub(super) fn setup(world: &mut World, target: RenderTarget) -> Result<(), Box<d
 pub(super) fn studio_camera(
     world: &mut World,
     target: RenderTarget,
-    transform: Transform3d,
+    transform: Transform,
     projection: Projection3d,
 ) -> Result<Entity, Box<dyn Error>> {
     const SIDE: usize = 64;
@@ -158,7 +158,7 @@ pub(super) fn capture(mut app: App, dir: &std::path::Path) -> Result<(), Box<dyn
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 for (pose, mut visibility) in world
-                    .query_filtered::<(&Transform3d, &mut Visibility), With<Mesh3d>>()
+                    .query_filtered::<(&Transform, &mut Visibility), With<Mesh3d>>()
                     .iter_mut(world)
                 {
                     if pose.translation.y == ROWS[0].0 {
@@ -166,7 +166,7 @@ pub(super) fn capture(mut app: App, dir: &std::path::Path) -> Result<(), Box<dyn
                     }
                 }
                 let (mut camera, mut pose) = world
-                    .query::<(&mut Camera3d, &mut Transform3d)>()
+                    .query::<(&mut Camera3d, &mut Transform)>()
                     .single_mut(world)?;
                 camera.projection = Projection3d::Perspective {
                     fov_y: 35.0_f32.to_radians(),

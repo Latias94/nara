@@ -13,7 +13,7 @@ Prefab(
                 "nara.AnimationSource": (clip: "@motion"),
                 "nara.ColliderSource": (radius: 15.0),
                 "nara.SpriteSource": (size: (15.0, 15.0), tint: (0.99, 0.57, 0.1, 1.0), layer: 2, image: "@texture"),
-                "nara.Transform2d": (rotation: 0.7853982),
+                "nara.Transform": (rotation: (0.0, 0.0, 0.38268346, 0.9238795)),
             },
         ),
     ],

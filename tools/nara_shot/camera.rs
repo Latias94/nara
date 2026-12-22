@@ -11,7 +11,7 @@ use nara::{
         components::{
             AmbientLight, Camera2dSource, Camera3dSource, DirectionalLight, PointLight, SpotLight,
         },
-        spatial::{InheritedVisibility, Transform2d, Transform3d},
+        spatial::{InheritedVisibility, Transform},
     },
 };
 use nara_dev_protocol::visual_verification::{
@@ -135,9 +135,9 @@ fn spawn_override(
             fov_deg,
         } => world
             .spawn((
-                Transform3d::from_translation(eye)
+                Transform::from_translation(eye)
                     .try_looking_at(aim, Vec3::Y)
-                    .or_else(|| Transform3d::from_translation(eye).try_looking_at(aim, Vec3::X))
+                    .or_else(|| Transform::from_translation(eye).try_looking_at(aim, Vec3::X))
                     .ok_or("invalid 3D camera pose")?,
                 Camera3d {
                     target,
@@ -152,7 +152,7 @@ fn spawn_override(
             .id(),
         CameraOverride::TwoD { center, zoom } => world
             .spawn((
-                Transform2d::from_translation(center),
+                Transform::from_translation(center.extend(0.0)),
                 Camera2d {
                     target,
                     viewport_height: viewport_height(height, zoom)?,
@@ -242,7 +242,7 @@ pub fn apply_default_light(world: &mut World, bindings: &[CameraBinding]) -> boo
     if !is_3d || has_effective_light(world) {
         return false;
     }
-    let angle = Transform3d::from_translation(Vec3::ZERO)
+    let angle = Transform::from_translation(Vec3::ZERO)
         .try_looking_at(Vec3::new(-0.5, -1.0, -0.4), Vec3::Y)
         .unwrap_or_default();
     world.spawn((
@@ -384,7 +384,7 @@ mod tests {
         core::Mat4,
         ecs::bevy_ecs::schedule::Schedule,
         render_core::{RenderViewId, ViewportRect},
-        scene::spatial::{ChildOf, Visibility, propagate_spatial_3d, register_spatial_3d},
+        scene::spatial::{ChildOf, Visibility, propagate_spatial, register_spatial},
     };
 
     #[test]
@@ -393,12 +393,7 @@ mod tests {
         world.init_resource::<SceneManager>();
         let camera = Camera3d::default();
         let entity = world
-            .spawn((
-                camera,
-                Camera2d::default(),
-                Transform2d::default(),
-                Transform3d::default(),
-            ))
+            .spawn((camera, Camera2d::default(), Transform::default()))
             .id();
         let viewport = ViewportRect::new(0, 0, 1280, 720).unwrap();
         let view = ExtractedView::from_camera(
@@ -422,7 +417,7 @@ mod tests {
     #[test]
     fn only_visible_lights_with_positive_intensity_and_color_suppress_preview_lighting() {
         let mut world = World::new();
-        register_spatial_3d(&mut world);
+        register_spatial(&mut world);
         let parent = world.spawn(Visibility::Hidden).id();
         world.spawn((PointLight::default(), ChildOf(parent)));
         world.spawn(AmbientLight {
@@ -434,7 +429,7 @@ mod tests {
             ..Default::default()
         });
         let mut propagate = Schedule::default();
-        propagate.add_systems(propagate_spatial_3d);
+        propagate.add_systems(propagate_spatial);
         propagate.run(&mut world);
         assert!(!has_effective_light(&mut world));
         world.entity_mut(parent).insert(Visibility::Visible);

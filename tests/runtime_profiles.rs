@@ -17,7 +17,7 @@ mod native {
     #[cfg(all(feature = "headless", feature = "physics-2d"))]
     #[test]
     fn headless_2d_physics_steps_a_dynamic_body() {
-        use nara::prelude::{Collider2d, PhysicsWorld2d, RigidBody2d, Transform2d};
+        use nara::prelude::{Collider2d, PhysicsWorld2d, RigidBody2d, Transform};
 
         let mut app = App::new();
         app.add_plugins(DefaultPlugins::headless()).unwrap();
@@ -25,7 +25,7 @@ mod native {
             .world_mut()
             .unwrap()
             .spawn((
-                Transform2d::default(),
+                Transform::default(),
                 RigidBody2d::Dynamic,
                 Collider2d::circle(0.5),
             ))
@@ -35,10 +35,7 @@ mod native {
         let world = app.world();
         let pose = world.resource::<PhysicsWorld2d>().body_pose(body).unwrap();
         assert!(pose.translation.y < 0.0);
-        assert_eq!(
-            world.get::<Transform2d>(body).unwrap().translation,
-            pose.translation
-        );
+        assert_eq!(world.get::<Transform>(body).unwrap().xy(), pose.translation);
     }
 
     #[cfg(not(feature = "render-wgpu"))]
@@ -447,7 +444,7 @@ mod native {
             use nara::{
                 core::{Vec2, Vec3},
                 physics3d::{Collider3d, RigidBody3d, StepForce3d},
-                scene::spatial::Transform3d,
+                scene::spatial::Transform,
                 world3d::{
                     Heightfield3dAsset, Terrain3d, TerrainCollider3d, Water3d, WaterFloater3d,
                 },
@@ -462,14 +459,14 @@ mod native {
                     TerrainCollider3d,
                 ))
                 .id();
-            world.spawn((Transform3d::IDENTITY, Water3d::default()));
+            world.spawn((Transform::IDENTITY, Water3d::default()));
             let initial = StepForce3d {
                 force: Vec3::X,
                 torque: Vec3::Z,
             };
             let floater = world
                 .spawn((
-                    Transform3d::from_xyz(0.0, -0.5, 0.0),
+                    Transform::from_xyz(0.0, -0.5, 0.0),
                     RigidBody3d::Dynamic,
                     WaterFloater3d::default(),
                     initial,
@@ -538,7 +535,7 @@ mod native {
             app::Plugin,
             physics3d::ragdoll::Ragdoll3dPlugin,
             physics3d::{Collider3d, Physics3dPlugin, RigidBody3d},
-            scene::spatial::Transform3d,
+            scene::spatial::Transform,
             world3d::{Water3d, WaterFloater3d, World3dSimulationPlugin},
         };
 
@@ -551,10 +548,10 @@ mod native {
         assert!(app.has_plugin(Ragdoll3dPlugin::declaration().id));
 
         let world = app.world_mut().unwrap();
-        world.spawn((Transform3d::IDENTITY, Water3d::default()));
+        world.spawn((Transform::IDENTITY, Water3d::default()));
         let buoy = world
             .spawn((
-                Transform3d::from_xyz(0.0, -0.5, 0.0),
+                Transform::from_xyz(0.0, -0.5, 0.0),
                 RigidBody3d::Dynamic,
                 Collider3d::Sphere { radius: 0.5 },
                 WaterFloater3d::default(),
@@ -563,7 +560,7 @@ mod native {
         for _ in 0..10 {
             app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
         }
-        let pos = app.world().get::<Transform3d>(buoy).unwrap().translation;
+        let pos = app.world().get::<Transform>(buoy).unwrap().translation;
         assert!(pos.is_finite());
         assert!(pos.y > -0.5, "buoyancy should lift submerged body: {pos:?}");
     }

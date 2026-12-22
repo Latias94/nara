@@ -196,7 +196,7 @@ fn setup_scene(
             target,
             ..Default::default()
         },
-        Transform3d {
+        Transform {
             translation: Vec3::new(1.45, 1.15, 4.5),
             rotation: Quat::from_rotation_y(0.31) * Quat::from_rotation_x(-0.24),
             ..Default::default()
@@ -215,16 +215,16 @@ fn setup_scene(
         Mesh3d::from_mesh(Arc::clone(&model.mesh)),
         model.material.clone(),
         Material3d::from_wgsl("fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color * vec3f(0.95, 1.1, 1.0); }")?,
-        Transform3d::default(),
+        Transform::default(),
     )).id();
-    let joint = world.spawn((Transform3d::default(), ChildOf(cube))).id();
+    let joint = world.spawn((Transform::default(), ChildOf(cube))).id();
     world
         .entity_mut(cube)
         .insert(MeshSkin3d::new(Arc::clone(&model.skeleton), vec![joint])?);
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::splat(8.0))?),
         StandardMaterial::matte(Color::rgb(0.36, 0.37, 0.34), 0.7),
-        Transform3d::from_translation(-0.65 * Vec3::Y),
+        Transform::from_translation(-0.65 * Vec3::Y),
     ));
     world.spawn((
         DirectionalLight {
@@ -232,7 +232,7 @@ fn setup_scene(
             shadows_enabled: true,
             ..Default::default()
         },
-        Transform3d {
+        Transform {
             rotation: Quat::from_rotation_y(-1.95) * Quat::from_rotation_x(-0.65),
             ..Default::default()
         },
@@ -250,11 +250,11 @@ fn setup_scene(
                 order: 1,
                 ..Default::default()
             },
-            Transform2d::default(),
+            Transform::default(),
         ));
         world.spawn((
             Sprite::from_color(Vec2::new(0.36, 0.22), Color::rgb(0.02, 1.2, 0.04)),
-            Transform2d::from_translation(Vec2::new(1.24, 0.65)),
+            Transform::from_translation(Vec2::new(1.24, 0.65).extend(0.0)),
         ));
     }
     Ok(joint)
@@ -436,7 +436,7 @@ fn move_joint(
     runtime.with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
             world
-                .get_mut::<Transform3d>(joint)
+                .get_mut::<Transform>(joint)
                 .expect("demo joint exists")
                 .translation = moved;
         })
@@ -540,7 +540,7 @@ fn gallery_controls(
             commands.spawn((
                 Mesh3d::from_mesh(backdrop),
                 StandardMaterial::matte(Color::rgb(0.34, 0.36, 0.40), 0.8),
-                Transform3d::from_xyz(0.0, 0.0, -0.85),
+                Transform::from_xyz(0.0, 0.0, -0.85),
                 NotShadowCaster,
             ));
             commands.spawn((
@@ -549,7 +549,7 @@ fn gallery_controls(
                     intensity: 2.0,
                     ..Default::default()
                 },
-                Transform3d::IDENTITY.with_looking_to(Vec3::new(0.26, -0.32, -1.0), Vec3::Y),
+                Transform::IDENTITY.with_looking_to(Vec3::new(0.26, -0.32, -1.0), Vec3::Y),
             ));
             *lighting = true;
         }

@@ -6,7 +6,8 @@ use nara::{asset::add_asset, prelude::*};
 pub(super) struct Hinge;
 
 pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
-    world.spawn(
+    let panel = world.spawn(OriginExempt).id();
+    world.spawn((
         Camera2d::default()
             .with_normalized_viewport(
                 NormalizedViewport::from_edges(0.75, 0.0, 1.0, 1.0)
@@ -16,7 +17,8 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
             .with_viewport_clear(true)
             .with_clear_color(Color::rgb(0.012, 0.024, 0.045))
             .with_order(1),
-    );
+        ChildOf(panel),
+    ));
     for (x, y, width, height, color) in [
         (0.0, 175.0, 278.0, 290.0, [0.021, 0.042, 0.074, 1.0]),
         (0.0, -163.0, 278.0, 320.0, [0.018, 0.029, 0.064, 1.0]),
@@ -27,14 +29,14 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
         (-92.0, 172.0, 23.0, 48.0, [0.16, 0.26, 0.32, 1.0]),
         (0.0, -285.0, 68.0, 10.0, [0.13, 0.40, 0.56, 1.0]),
     ] {
-        plate(world, (x, y), (width, height), color)?;
+        plate(world, panel, (x, y), (width, height), color)?;
     }
     for y in [-260.0, -210.0, -160.0, -110.0, -60.0] {
         for x in [-120.0, 120.0] {
-            plate(world, (x, y), (12.0, 2.0), [0.055, 0.18, 0.28, 1.0])?;
+            plate(world, panel, (x, y), (12.0, 2.0), [0.055, 0.18, 0.28, 1.0])?;
         }
     }
-    ribbon(world)?;
+    ribbon(world, panel)?;
     world.spawn((
         GpuParticleEmitter2d {
             max_particles: 512,
@@ -60,23 +62,36 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
             seed: 837,
             ..Default::default()
         },
-        Transform2d::from_xy(0.0, -274.0),
+        Transform::from_xy(0.0, -274.0),
+        ChildOf(panel),
     ));
     Ok(())
 }
 
 fn plate(
     world: &mut World,
+    panel: Entity,
     (x, y): (f32, f32),
     (width, height): (f32, f32),
     rgba: [f32; 4],
 ) -> Result<(), Box<dyn Error>> {
-    let mesh = add_asset(world, Mesh2dAsset::try_rect(Vec2::new(width, height), rgba)?)?;
-    world.spawn((Mesh2d::new(mesh), Transform2d::from_xy(x, y).with_z(1.0)));
+    let mesh = add_asset(
+        world,
+        Mesh2dAsset::try_rect(Vec2::new(width, height), rgba)?,
+    )?;
+    world.spawn((
+        Mesh2d::new(mesh),
+        Transform::from_xy(x, y),
+        RenderOrder2d {
+            sub_order: 1.0,
+            ..Default::default()
+        },
+        ChildOf(panel),
+    ));
     Ok(())
 }
 
-fn ribbon(world: &mut World) -> Result<(), Box<dyn Error>> {
+fn ribbon(world: &mut World, panel: Entity) -> Result<(), Box<dyn Error>> {
     const PIVOT: f32 = 78.0;
     let mut vertices = Vec::new();
     let mut weights = Vec::new();
@@ -125,15 +140,22 @@ fn ribbon(world: &mut World) -> Result<(), Box<dyn Error>> {
                 ..Mesh2d::new(mesh)
             },
             MeshSkin2d::default(),
-            Transform2d::from_xy(-92.0, 172.0).with_z(2.0),
+            Transform::from_xy(-92.0, 172.0),
+            RenderOrder2d {
+                sub_order: 2.0,
+                ..Default::default()
+            },
+            ChildOf(panel),
         ))
         .id();
     let root = world.spawn((Bone2d::default(), ChildOf(ribbon))).id();
     let elbow = world
         .spawn((
             Hinge,
-            Bone2d::new(Transform2d::from_xy(-PIVOT, 0.0).affine()),
-            Transform2d::from_xy(PIVOT, 0.0),
+            Bone2d::new(nara::core::Affine2::from_translation(Vec2::new(
+                -PIVOT, 0.0,
+            ))),
+            Transform::from_xy(PIVOT, 0.0),
             ChildOf(root),
         ))
         .id();

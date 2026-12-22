@@ -35,13 +35,21 @@ pub(crate) fn stage_project() -> GameResult<tempfile::TempDir> {
 
 pub(crate) fn edit_sectors(root: &Path) -> GameResult<()> {
     for (file, old, new) in [
-        ("night-relay.scene.ron", "(-32.0, 96.0)", "(-30.0, 96.0)"),
-        ("sector-2.scene.ron", "(-96.0, -96.0)", "(-94.0, -96.0)"),
+        (
+            "night-relay.scene.ron",
+            "(-32.0, 96.0, 0.0)",
+            "(-30.0, 96.0, 0.0)",
+        ),
+        (
+            "sector-2.scene.ron",
+            "(-96.0, -96.0, 0.0)",
+            "(-94.0, -96.0, 0.0)",
+        ),
     ] {
         let path = root.join("assets").join(file);
         let mut scene = fs::read_to_string(&path)?;
-        let before_move = format!(r#""nara.Transform2d.translation": {old}"#);
-        let after_move = format!(r#""nara.Transform2d.translation": {new}"#);
+        let before_move = format!(r#""nara.Transform.translation": {old}"#);
+        let after_move = format!(r#""nara.Transform.translation": {new}"#);
         for (before, after) in [
             (r#"name: "Power cell A""#, r#"name: "Relay Node Alpha""#),
             (r#"name: "Extraction gate""#, r#"name: "Airlock Exit""#),
@@ -78,19 +86,16 @@ pub(crate) fn verify_bindings(app: &App, sector: Sector) -> GameResult<()> {
         Sector::Two => ("4f99b201", Vec2::new(-94.0, -96.0)),
     };
     let arena = world.resource::<Arena>();
-    assert_eq!(arena.cells[0].pose.translation, cell);
+    assert_eq!(arena.cells[0].pose.xy(), cell);
     for (suffix, role, name, position) in [
         (2, Actor::Cell(0), "Relay Node Alpha", cell),
-        (8, Actor::Gate, "Airlock Exit", arena.gate.pose.translation),
+        (8, Actor::Gate, "Airlock Exit", arena.gate.pose.xy()),
     ] {
         let uuid: EntityUuid = format!("{prefix}-2a5e-4872-8d3d-{suffix:012}").parse()?;
         let entity = *entities.get(&uuid).ok_or("authored UUID changed")?;
         assert_eq!(world.get::<Name>(entity).unwrap().as_str(), name);
         assert_eq!(world.get::<SceneActor>(entity).unwrap().role, role);
-        assert_eq!(
-            world.get::<Transform2d>(entity).unwrap().translation,
-            position
-        );
+        assert_eq!(world.get::<Transform>(entity).unwrap().xy(), position);
     }
     Ok(())
 }

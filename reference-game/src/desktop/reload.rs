@@ -556,7 +556,7 @@ mod tests {
             path: "move_speed", keyframes: [(time_ns: 0, value: F32(170.0))])])"#;
         for (edited, expected) in [
             (
-                original.replace("path: \"scale\"", "path: \"rotation\""),
+                original.replace("path: \"scale.x\"", "path: \"rotation\""),
                 "rotation",
             ),
             (with_target(missing), missing),
@@ -593,6 +593,16 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let temporary = staged_project()?;
         let scene = temporary.path().join("assets/sector-2.scene.ron");
+        // Collect all cells on the first tick, then reload while the exit is powered.
+        let mut source = fs::read_to_string(&scene)?;
+        for cell in [
+            "(-96.0, -96.0, 0.0)",
+            "(256.0, -64.0, 0.0)",
+            "(160.0, 96.0, 0.0)",
+        ] {
+            source = source.replace(cell, "(-256.0, -96.0, 0.0)");
+        }
+        fs::write(&scene, source)?;
         let mut app = prepare_app(temporary.path(), None, Sector::Two)?;
         app.add_plugins(RenderPlugin::default())?
             .insert_resource(DesktopPresentation::default())?
@@ -603,6 +613,13 @@ mod tests {
                     .after(SpriteSourceHydrationSet),
             )?;
 
+        app.set_schedule_build_settings(
+            FixedUpdate,
+            nara::ecs::bevy_ecs::schedule::ScheduleBuildSettings {
+                ambiguity_detection: nara::ecs::bevy_ecs::schedule::LogLevel::Error,
+                ..Default::default()
+            },
+        )?;
         let mut runtime = RuntimeInstance::start(app)?;
         let step = FixedTime::DEFAULT_TIMESTEP;
         runtime.drive(step)?;
@@ -613,6 +630,7 @@ mod tests {
         assert_eq!(runtime.drive(Duration::ZERO)?.state(), RuntimeState::Paused);
         let instance = runtime.world().resource::<SceneManager>().main_instance();
         let round = runtime.world().resource::<Round>().clone();
+        assert!(round.can_extract());
         let tick = runtime.world().resource::<FixedTime>().tick();
 
         let edited = fs::read_to_string(&scene)?
@@ -646,6 +664,11 @@ mod tests {
         assert_eq!(world.resource::<FixedTime>().tick(), tick);
 
         let effects = world.resource::<ArenaEffects>();
+        let gate = effects.gate.ok_or("missing powered exit")?;
+        assert_eq!(
+            world.get::<Transform>(gate).unwrap().scale,
+            Vec3::new(1.16, 1.16, 1.0)
+        );
         let pilot = effects.pilot.ok_or("missing dressed courier")?;
         let sprite = world
             .get::<Sprite>(pilot)

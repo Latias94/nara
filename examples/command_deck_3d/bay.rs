@@ -21,7 +21,7 @@ impl Kit {
         world.spawn((
             self.cube.clone(),
             mat.clone(),
-            Transform3d::from_translation(p)
+            Transform::from_translation(p)
                 .with_scale(size)
                 .with_rotation(q),
         ));
@@ -228,7 +228,7 @@ fn core(world: &mut World, k: &Kit) -> DemoResult {
         world.spawn((
             Mesh3d::from_mesh(geometry::cylinder(r, h, 64)?),
             mat.clone(),
-            Transform3d::from_xyz(0., y, 0.),
+            Transform::from_xyz(0., y, 0.),
         ));
     }
     for (r, t, mat, heights) in [
@@ -239,7 +239,7 @@ fn core(world: &mut World, k: &Kit) -> DemoResult {
     ] {
         let ring = Mesh3d::from_mesh(geometry::torus(r, t, 64, 10)?);
         for &y in heights {
-            world.spawn((ring.clone(), mat.clone(), Transform3d::from_xyz(0., y, 0.)));
+            world.spawn((ring.clone(), mat.clone(), Transform::from_xyz(0., y, 0.)));
         }
     }
     for i in 0..24 {
@@ -288,7 +288,7 @@ fn monitor(world: &mut World, k: &Kit, feed: RenderImagePacket) -> DemoResult {
             k.cube.clone(),
             mat.clone(),
             DISPLAY,
-            Transform3d::from_translation(p + q * offset)
+            Transform::from_translation(p + q * offset)
                 .with_rotation(q)
                 .with_scale(size),
         ));
@@ -312,7 +312,7 @@ fn monitor(world: &mut World, k: &Kit, feed: RenderImagePacket) -> DemoResult {
         DISPLAY,
         StandardMaterial::unlit(Color::WHITE)
             .base_color_texture(TextureRef::render_target(feed.image())),
-        Transform3d::from_translation(p).with_rotation(q),
+        Transform::from_translation(p).with_rotation(q),
     ));
     Ok(())
 }
@@ -327,7 +327,7 @@ fn lighting(world: &mut World) {
             intensity: 3.1,
             shadows_enabled: true,
         },
-        Transform3d::from_xyz(-6., 12., -7.).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(-6., 12., -7.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     for side in [-1., 1.] {
         for z in [-7., 12.] {
@@ -340,7 +340,7 @@ fn lighting(world: &mut World) {
                     outer_angle: 0.69,
                     shadows_enabled: true,
                 },
-                Transform3d::from_xyz(side * 9., 9.4, z)
+                Transform::from_xyz(side * 9., 9.4, z)
                     .looking_at(Vec3::new(side * 5., 0., z - 3.), Vec3::Y),
             ));
         }
@@ -352,7 +352,7 @@ fn lighting(world: &mut World) {
                 range: 11.,
                 shadows_enabled: false,
             },
-            Transform3d::from_xyz(0., 2.6, side * 2.68),
+            Transform::from_xyz(0., 2.6, side * 2.68),
         ));
     }
 }
@@ -474,7 +474,7 @@ fn starfield(world: &mut World) -> DemoResult {
             .double_sided(true)
             .base_color_texture(TextureRef::Image(nara::asset::AssetSlot::inline(sky))),
         NotShadowCaster,
-        Transform3d::default(),
+        Transform::default(),
     ));
     Ok(())
 }

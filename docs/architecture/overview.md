@@ -122,8 +122,9 @@ for source editing. `ui-authoring` adds the Cook importers and asset links.
 | [ADR-007](adr/ADR-007-unified-ui-and-editor-architecture.md) | Hostless game UI, editor ownership, and direct Fret and Dockspace integration |
 | [ADR-008](adr/ADR-008-agent-tooling-and-verification-contract.md) | Read-only inspection, machine diagnostics, capture, and replay |
 | [ADR-009](adr/ADR-009-modular-plugins-and-runtime-seams.md) | Plugins, editor descriptors, runtime capabilities, and scripting seams |
+| [ADR-010](adr/ADR-010-unified-spatial-and-hd2d-architecture.md) | Unified affine hierarchy, optional planar painter order, origin domains, and spatial handoffs |
 
-These nine ADRs are a one-time pre-`v0.1.0` clean-slate consolidation (previous `ADR-007` and
+The first nine ADRs are a one-time pre-`v0.1.0` clean-slate consolidation (previous `ADR-007` and
 `ADR-008` merged into `ADR-007`; previous `ADR-009` became `ADR-008`; previous `ADR-010` became
 `ADR-009`, with the prior ten-file set preserved in Git history through commit `8908866`). From
 `v0.1.0`, accepted ADR text is immutable; record a changed decision in a new ADR with `Supersedes`
@@ -131,7 +132,12 @@ and update the previous ADR's status to point to it.
 
 ## Extension Seams
 
-- `Transform3d` uses the shared scene hierarchy to supply world poses for rendering and simulation.
+- One `SpatialPlugin` publishes `Transform` into affine `GlobalTransform` values for 2D, 3D, and
+  combined apps. Planar consumers project the XY affine basis, preserving reflection and shear.
+  Optional `RenderOrder2d` controls painter ordering independently of geometric translation Z;
+  only its `sub_order` accumulates over the hierarchy. `OriginExempt` marks an independent
+  coordinate domain. Register scene producers in `SpatialSet::StartupSetup` and readers in
+  `SpatialSet::StartupReady`; use the shared fixed, frame, and Extract handoffs in ADR-010.
   `RenderGraph` schedules declared resource dependencies and reuses transient storage. The renderer
   shares frame capture and accepts overlays through `RenderPassRegistry`.
 - `nara_core::AssetId` identifies persistent source UUIDs. `AssetProductRef` identifies a product

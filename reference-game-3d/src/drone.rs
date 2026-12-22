@@ -26,12 +26,12 @@ pub(crate) const STOPS: [Vec3; 3] = [
 struct Patrol(Vec<NavPath3d>);
 
 impl Patrol {
-    fn start(&self) -> (MaintenanceDrone, NavAgent3d, Transform3d) {
+    fn start(&self) -> (MaintenanceDrone, NavAgent3d, Transform) {
         let first = &self.0[0];
         let point = first.points()[0];
         let mut agent = NavAgent3d::default().with_motion_mode(MotionMode::Manual);
         agent.follow_path(first.clone());
-        let pose = Transform3d {
+        let pose = Transform {
             translation: point + HOVER,
             scale: Vec3::new(1.0, 0.50, 1.12),
             ..Default::default()
@@ -83,10 +83,25 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     Ok(())
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn install_test_patrol(app: &mut App, route: NavPath3d) -> GameResult<Entity> {
+    let patrol = Patrol(vec![route]);
+    let entity = app.world_mut()?.spawn(patrol.start()).id();
+    app.insert_resource(patrol)?;
+    install_patrol(app)?;
+    Ok(entity)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, nara::ecs::SystemSet)]
+pub(crate) struct PatrolStep;
+
 pub(crate) fn install_patrol(app: &mut App) -> GameResult<()> {
     app.add_systems(
         FixedUpdate,
-        patrol.in_set(FixedUpdateSet::Prepare).after(AdvanceRun),
+        patrol
+            .in_set(PatrolStep)
+            .in_set(FixedUpdateSet::Prepare)
+            .after(AdvanceRun),
     )?;
     Ok(())
 }
@@ -96,7 +111,7 @@ fn patrol(
     run: Res<Run>,
     routes: Res<Patrol>,
     mut restarts: MessageReader<RunRestarted>,
-    mut drones: Query<(&mut MaintenanceDrone, &mut NavAgent3d, &mut Transform3d)>,
+    mut drones: Query<(&mut MaintenanceDrone, &mut NavAgent3d, &mut Transform)>,
 ) {
     if !restarts.is_empty() {
         restarts.clear();

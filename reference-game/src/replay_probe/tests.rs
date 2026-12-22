@@ -29,7 +29,7 @@ fn cooked_arena(extra: &[u8]) -> GameResult<(RuntimeAssetSource, ReplayMetadata)
         entity.components.retain(|id, _| {
             matches!(
                 id.as_str(),
-                "nara.Transform2d" | "nara.ColliderSource" | "nara.Visibility"
+                "nara.Transform" | "nara.ColliderSource" | "nara.Visibility"
             ) || id.as_str().starts_with("night-relay.")
         });
     }

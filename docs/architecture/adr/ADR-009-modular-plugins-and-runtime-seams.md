@@ -50,7 +50,7 @@ contracts must be usable on hosts with different execution and transport capabil
   Scope the address to its world or session. Recheck the session, scene revision, and live
   target before mutation. Persist stable UUIDs in saves and source documents.
 
-### Live Batch Protocol v1
+### Runtime batch v2 and live bridge v3
 
 - Open a world-scoped `nara_scene::bridge::RuntimeBridgeSession` and call `execute_runtime_batch`
   at an exclusive world boundary. Results acknowledge operations in request order, with independent
@@ -62,15 +62,17 @@ contracts must be usable on hosts with different execution and transport capabil
   `O(log N + limit)` for live entries. Read-granted component filters can scan additional
   candidates, and `has_more` looks for at most one more match. Dedupe component IDs before
   scanning. Pages without a revision guard can see scenes activated after a prior page.
-- `read_transforms2d`, `write_transforms2d`, `read_transforms3d`, and `write_transforms3d` take
-  ordered live addresses (default cap 4,096 targets) and packed local `f32` rows (bulk writes
-  carry one `values` array). The 2D stride is `[tx, ty, rotation, sx, sy]` and preserves `z`
-  depth. The 3D stride is `[tx, ty, tz, qx, qy, qz, qw, sx, sy, sz]`. Separate read and write
-  grants cover translation, rotation, and scale of the built-in components. Reads map an exact
-  zero quaternion to identity. Writes reject exact zero, NaN and infinity. Any finite nonzero
-  quaternion is accepted. Scale by the maximum absolute component before normalization to avoid
-  overflow and underflow. Validate all rows and targets before mutation. Repeated targets apply
-  in request order and unchanged values preserve ECS change detection.
+- Both protocols address local `nara.Transform` rows in request order (default cap 4,096 targets).
+  Bulk writes pack one flat `values` array of `f32` values. `read_transforms` and `write_transforms`
+  use ten floats per TRS row `[tx, ty, tz, qx, qy, qz, qw, sx, sy, sz]` and require whole-field
+  grants for `translation`, `rotation` and `scale` in the requested direction.
+- `read_transforms_xy` and `write_transforms_xy` use two floats per row `[tx, ty]`. Each requires
+  explicit grants for both `translation.x` and `translation.y`. Live XY writes advance those axis
+  versions and the parent translation version. Z, rotation, scale and sibling versions stay intact.
+- TRS reads map an exact zero quaternion to identity. Writes reject zero quaternions and
+  non-finite inputs. Normalize finite nonzero quaternions after scaling by their largest absolute
+  component to avoid overflow and underflow. Validate all rows and targets before mutation.
+  Repeated targets apply in request order and unchanged values preserve ECS change detection.
 - `nara_scene/serde` enables `execute_runtime_batch_json`. `nara_scene/postcard` enables
   `execute_runtime_batch_postcard`. Both cap requests at 1 MiB and responses at 4 MiB. Decoders
   accept up to 4,096 operations per batch, 64 required component IDs per query, 256 unique

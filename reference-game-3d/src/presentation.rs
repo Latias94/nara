@@ -52,7 +52,7 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
         .actors
         .player;
     let player_transform = world
-        .get::<Transform3d>(player)
+        .get::<Transform>(player)
         .ok_or("Relay Vault player has no transform")?;
     let camera_position = player_transform.translation + CAMERA_PIVOT + CAMERA_OFFSET;
     let mut arm = SpringArm3d::new(CAMERA_OFFSET);
@@ -86,7 +86,7 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
                 msaa: MsaaSamples::X4,
                 ..Default::default()
             },
-            Transform3d {
+            Transform {
                 translation: camera_position,
                 rotation: look_rotation(-CAMERA_OFFSET),
                 ..Default::default()
@@ -135,10 +135,20 @@ fn install_camera_reset(app: &mut App, camera: Entity) -> GameResult<()> {
 #[cfg(test)]
 #[test]
 fn relay_vault_schedules_are_unambiguous() -> GameResult<()> {
+    use nara::ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+
     // Install the same gameplay and presentation systems as the windowed game.
     let mut app = App::new();
     crate::simulation::install_systems(&mut app)?;
     crate::drone::install_patrol(&mut app)?;
+    crate::security_door::install_systems(&mut app)?;
+    app.set_schedule_build_settings(
+        FixedUpdate,
+        ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        },
+    )?;
     crate::pilot::install_animation_tick(&mut app)?;
     let camera = app.world_mut()?.spawn_empty().id();
     install_camera_reset(&mut app, camera)?;
@@ -150,6 +160,7 @@ fn relay_vault_schedules_are_unambiguous() -> GameResult<()> {
     for stage in [FixedUpdate, Update, RenderExtract] {
         let report = app.inspect_schedule(stage)?;
         assert!(!report.systems.is_empty());
+        assert!(report.ambiguities.is_empty(), "{:?}", report.ambiguities);
         assert_eq!(
             report.health,
             nara::app::ScheduleHealth::Clean,

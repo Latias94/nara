@@ -400,7 +400,7 @@ impl RenderViewPass for ToonCustomPipeline {
         for (mesh, transform, material, vis) in world.iter_entities().filter_map(|e| {
             Some((
                 e.get::<Mesh3d>()?.0.inline_asset()?,
-                e.get::<GlobalTransform3d>()?,
+                e.get::<GlobalTransform>()?,
                 e.get::<StandardMaterial>(),
                 e.get::<InheritedVisibility>(),
             ))
@@ -439,7 +439,7 @@ impl RenderViewPass for ToonCustomPipeline {
 
         for e in world.iter_entities() {
             if let (Some(dir_light), Some(tr)) =
-                (e.get::<DirectionalLight>(), e.get::<GlobalTransform3d>())
+                (e.get::<DirectionalLight>(), e.get::<GlobalTransform>())
             {
                 let forward = tr.affine().transform_vector3(Vec3::NEG_Z);
                 if forward.length_squared() > 1e-6 {
@@ -455,7 +455,7 @@ impl RenderViewPass for ToonCustomPipeline {
             if self.local_lights.len() >= MAX_LOCAL_LIGHTS {
                 break;
             }
-            if let (Some(point), Some(tr)) = (e.get::<PointLight>(), e.get::<GlobalTransform3d>()) {
+            if let (Some(point), Some(tr)) = (e.get::<PointLight>(), e.get::<GlobalTransform>()) {
                 let p = tr.translation();
                 self.local_lights.push(ToonLight {
                     pos_range: [p.x, p.y, p.z, point.range],

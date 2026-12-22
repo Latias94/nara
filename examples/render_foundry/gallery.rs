@@ -85,7 +85,7 @@ pub fn spawn(
 
     let lamp = Vec3::new(-5.05, 5.8, 0.70);
     let landing = Vec3::new(-1.45, 0.0, 2.95);
-    let gobo_pose = Transform3d::from_translation(lamp)
+    let gobo_pose = Transform::from_translation(lamp)
         .try_looking_at(landing, Vec3::Y)
         .ok_or("invalid gobo pose")?;
     let shaft = world
@@ -101,8 +101,7 @@ pub fn spawn(
                 ..Default::default()
             },
             atmosphere_layers,
-            Transform3d::from_translation(lamp.lerp(landing, 0.49))
-                .with_rotation(gobo_pose.rotation),
+            Transform::from_translation(lamp.lerp(landing, 0.49)).with_rotation(gobo_pose.rotation),
         ))
         .id();
     let gobo = world
@@ -120,7 +119,7 @@ pub fn spawn(
             gobo_pose,
         ))
         .id();
-    let softbox = Transform3d::from_translation(Vec3::new(3.75, 4.25, 4.7))
+    let softbox = Transform::from_translation(Vec3::new(3.75, 4.25, 4.7))
         .try_looking_at(Vec3::new(2.65, 0.85, 2.65), Vec3::Y)
         .ok_or("invalid studio light pose")?;
     let softbox = world
@@ -193,7 +192,7 @@ fn spawn_crystal(world: &mut World, chassis: &StandardMaterial) -> Result<Entity
             Name::new("Emerald transmission specimen"),
             Mesh3d::from_mesh(crystal_mesh()?),
             emerald,
-            Transform3d::from_translation(center)
+            Transform::from_translation(center)
                 .with_rotation(Quat::from_rotation_y(-0.46))
                 .with_scale(Vec3::new(1.01, 0.95, 0.85)),
         ))
@@ -207,7 +206,7 @@ fn spawn_crystal(world: &mut World, chassis: &StandardMaterial) -> Result<Entity
             Name::new("Crystal plinth"),
             Mesh3d::from_mesh(geometry::cylinder(radius, thickness, 32)?),
             finish,
-            Transform3d::from_xyz(center.x, height, center.z),
+            Transform::from_xyz(center.x, height, center.z),
         ));
     }
 
@@ -227,7 +226,7 @@ fn spawn_crystal(world: &mut World, chassis: &StandardMaterial) -> Result<Entity
             Mesh3d::from_mesh(bar.clone()),
             copper_glow.clone(),
             NotShadowCaster,
-            Transform3d::from_xyz(center.x + offset, 0.48 + height * 0.5, center.z - 0.58)
+            Transform::from_xyz(center.x + offset, 0.48 + height * 0.5, center.z - 0.58)
                 .with_scale(Vec3::new(1.0, height, 1.0)),
         ));
     }

@@ -133,7 +133,7 @@ fn interactive_controls(world: &mut World) {
             *camera_orbit = stage::Orbit::new(view);
         }
         let camera_transform = camera_orbit.move_camera(motion);
-        *world.get_mut::<Transform3d>(arena.camera).unwrap() = camera_transform;
+        *world.get_mut::<Transform>(arena.camera).unwrap() = camera_transform;
     }
 }
 
@@ -187,7 +187,7 @@ fn install_systems(app: &mut App, verify: bool) -> Result<(), PluginError> {
     app.add_systems(Update, characters::orbit_beacon)?;
     app.add_systems(
         PostUpdate,
-        draw_instruments.before(nara::scene::spatial::SpatialSet::PostUpdate),
+        draw_instruments.before(SpatialSet::SpatialPropagateInitial),
     )?;
     if !verify {
         app.add_systems(Update, interactive_controls.after(characters::orbit_beacon))?;

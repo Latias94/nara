@@ -174,7 +174,7 @@ pub fn place_far_from_origin(world: &mut World) {
     let translation = Vec3::X * REBASE_METRES;
     world.resource_mut::<Island>().world_position = translation.as_dvec3().to_array();
     for mut pose in world
-        .query_filtered::<&mut Transform3d, Without<ChildOf>>()
+        .query_filtered::<&mut Transform, Without<ChildOf>>()
         .iter_mut(world)
     {
         pose.translation += translation;
@@ -340,10 +340,10 @@ fn spawn_atmosphere(
     } else {
         Shot::Cove
     };
-    let mut eye = Transform3d::IDENTITY;
+    let mut eye = Transform::IDENTITY;
     for shot in [Shot::Cove, Shot::Lagoon, Shot::Lighthouse, Shot::Stars] {
         let (name, position, subject, fov) = shot.lens();
-        let pose = Transform3d::from_translation(position)
+        let pose = Transform::from_translation(position)
             .try_looking_at(subject, Vec3::Y)
             .ok_or("invalid archipelago camera pose")?;
         if shot == active {
@@ -758,7 +758,7 @@ fn spawn_trees(world: &mut World, field: &Heightfield3dAsset) -> DemoResult {
                 continue;
             }
             occupied.push(p);
-            let pose = Transform3d {
+            let pose = Transform {
                 translation: Vec3::new(p.x, y - 0.14, p.y),
                 rotation: Quat::from_rotation_y(rng.range_f32(0.0, TAU)),
                 scale: Vec3::splat(rng.range_f32(0.80, 1.12)),
@@ -827,9 +827,9 @@ fn part(
             ChildOf(parent),
             Mesh3d::from_mesh(Arc::clone(mesh)),
             material.clone(),
-            Transform3d {
+            Transform {
                 scale: size,
-                ..Transform3d::from_translation(position)
+                ..Transform::from_translation(position)
             },
         ))
         .id()
@@ -849,7 +849,7 @@ fn rod(
         ChildOf(parent),
         Mesh3d::from_mesh(Arc::clone(mesh)),
         material.clone(),
-        Transform3d {
+        Transform {
             translation: (a + b) * 0.5,
             rotation: Quat::from_rotation_arc(Vec3::Y, delta.normalize()),
             scale: Vec3::new(diameter, delta.length(), diameter),
@@ -949,7 +949,7 @@ fn spawn_lighthouse(
     let tower = world
         .spawn((
             Name::new("Crescent Point lighthouse"),
-            Transform3d::from_xyz(LIGHTHOUSE.x, peak - 0.24, LIGHTHOUSE.y),
+            Transform::from_xyz(LIGHTHOUSE.x, peak - 0.24, LIGHTHOUSE.y),
         ))
         .id();
     let ivory = matte([0.91, 0.86, 0.71], 0.67);
@@ -1088,7 +1088,7 @@ fn spawn_coastal_details(world: &mut World, props: &Primitives) {
     let dock = world
         .spawn((
             Name::new("Cove landing"),
-            Transform3d::from_xyz(PIER_X, 0.0, PIER_CENTER_Z),
+            Transform::from_xyz(PIER_X, 0.0, PIER_CENTER_Z),
         ))
         .id();
     let timbers = [
@@ -1287,9 +1287,9 @@ fn spawn_explorer(world: &mut World, field: &Heightfield3dAsset, props: &Primiti
         .spawn((
             Name::new("Coastal ranger"),
             Explorer,
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_y(yaw),
-                ..Transform3d::from_xyz(start.x, y, start.y)
+                ..Transform::from_xyz(start.x, y, start.y)
             },
             WorldInteractor3d {
                 shape: InteractorShape3d::Sphere { radius: 0.54 },
@@ -1349,7 +1349,7 @@ fn spawn_explorer(world: &mut World, field: &Heightfield3dAsset, props: &Primiti
             .spawn((
                 ChildOf(explorer),
                 ExplorerLeg(side),
-                Transform3d::from_xyz(0.13 * side, 0.92, 0.0),
+                Transform::from_xyz(0.13 * side, 0.92, 0.0),
             ))
             .id();
         part(
@@ -1385,8 +1385,8 @@ fn animate_explorer(
     time: Res<VirtualTime>,
     island: Res<Island>,
     origin: Res<WorldOriginOffset3d>,
-    mut explorer: Query<&mut Transform3d, nara::ecs::With<Explorer>>,
-    mut legs: Query<(&ExplorerLeg, &mut Transform3d), nara::ecs::Without<Explorer>>,
+    mut explorer: Query<&mut Transform, nara::ecs::With<Explorer>>,
+    mut legs: Query<(&ExplorerLeg, &mut Transform), nara::ecs::Without<Explorer>>,
 ) {
     let seconds = time.elapsed_seconds() as f32;
     let (p, yaw) = explorer_path(seconds);
@@ -1613,14 +1613,14 @@ fn spawn_boats(
         SprayAnchor,
         emitter,
         ChildOf(sailboat),
-        Transform3d::from_xyz(0.0, 0.20, -3.65),
+        Transform::from_xyz(0.0, 0.20, -3.65),
     ));
     world.spawn((
         Name::new("Skiff mooring line"),
         MooringLine(skiff),
         Mesh3d::from_mesh(Arc::clone(&props.post)),
         matte([0.58, 0.45, 0.26], 0.95),
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
     ));
     Ok((sailboat, skiff))
 }
@@ -1645,9 +1645,9 @@ fn spawn_boat(world: &mut World, water: Water3d, route: Route) -> Entity {
         .spawn((
             Name::new(name),
             Boat { route, mass, size },
-            Transform3d {
+            Transform {
                 rotation: Quat::from_rotation_y(heading.x.atan2(heading.z)),
-                ..Transform3d::from_translation(position)
+                ..Transform::from_translation(position)
             },
             RigidBody3d::Dynamic,
             Collider3d::Cuboid {
@@ -1694,7 +1694,7 @@ fn steer_boats(
     time: Res<FixedTime>,
     island: Res<Island>,
     origin: Res<WorldOriginOffset3d>,
-    mut boats: Query<(&Boat, &Transform3d, &Velocity3d, &mut ExternalForce3d)>,
+    mut boats: Query<(&Boat, &Transform, &Velocity3d, &mut ExternalForce3d)>,
 ) {
     let seconds = time.elapsed().as_secs_f32();
     let center = island.local_center(&origin);
@@ -1722,8 +1722,8 @@ fn follow_boats(
     island: Res<Island>,
     origin: Res<WorldOriginOffset3d>,
     mut hulls: Query<(&Velocity3d, &mut WorldInteractor3d), nara::ecs::With<Boat>>,
-    boat_poses: Query<&Transform3d, nara::ecs::With<Boat>>,
-    mut lines: Query<(&MooringLine, &mut Transform3d), nara::ecs::Without<Boat>>,
+    boat_poses: Query<&Transform, nara::ecs::With<Boat>>,
+    mut lines: Query<(&MooringLine, &mut Transform), nara::ecs::Without<Boat>>,
 ) {
     for (velocity, mut wake) in &mut hulls {
         if wake.velocity_override != Some(velocity.linear) {
@@ -1735,7 +1735,7 @@ fn follow_boats(
         if let Ok(boat) = boat_poses.get(line.0) {
             let cleat = boat.translation + boat.rotation * Vec3::new(-0.57, 0.33, 0.43);
             let delta = cleat - anchor;
-            pose.set_if_neq(Transform3d {
+            pose.set_if_neq(Transform {
                 translation: (anchor + cleat) * 0.5,
                 rotation: Quat::from_rotation_arc(Vec3::Y, delta.normalize_or(Vec3::Y)),
                 scale: Vec3::new(0.047, delta.length().max(0.01), 0.047),
@@ -1748,7 +1748,7 @@ fn update_spray(
     wind: Query<(Entity, &WorldWind3d)>,
     interactors: Res<WorldInteractorState3d>,
     ocean: Query<&Water3d>,
-    mut spray: Query<(&GlobalTransform3d, &mut GpuParticleEmitter3d), nara::ecs::With<SprayAnchor>>,
+    mut spray: Query<(&GlobalTransform, &mut GpuParticleEmitter3d), nara::ecs::With<SprayAnchor>>,
 ) {
     if let (Ok(ocean), Ok((anchor, mut emitter))) = (ocean.single(), spray.single_mut()) {
         let mut next = *emitter;
@@ -1871,7 +1871,7 @@ fn spawn_sails(
         0.20,
     );
     let rig = world
-        .spawn((ChildOf(hull), SailRig, Transform3d::from_translation(mast)))
+        .spawn((ChildOf(hull), SailRig, Transform::from_translation(mast)))
         .id();
     rod(
         world,
@@ -1939,7 +1939,7 @@ fn spawn_sails(
 fn billow_sails(
     time: Res<VirtualTime>,
     wind: Query<(Entity, &WorldWind3d)>,
-    mut rigs: Query<&mut Transform3d, nara::ecs::With<SailRig>>,
+    mut rigs: Query<&mut Transform, nara::ecs::With<SailRig>>,
 ) {
     let seconds = time.elapsed_seconds() as f32;
     let breeze = WorldWind3d::select(wind.iter())

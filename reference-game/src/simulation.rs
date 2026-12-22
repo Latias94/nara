@@ -60,7 +60,7 @@ impl Plugin for GamePlugin {
 }
 
 pub(crate) fn install_systems(app: &mut App) -> Result<(), PluginError> {
-    app.add_systems(Startup, setup_sounds)?
+    app.add_systems(Startup, setup_sounds.in_set(SpatialSet::StartupSetup))?
         .add_systems(CoreStage::TaskUpdate, resolve_switch.after(SceneUpdateSet))?
         .add_systems(
             FixedUpdate,
@@ -68,12 +68,13 @@ pub(crate) fn install_systems(app: &mut App) -> Result<(), PluginError> {
                 .chain()
                 .in_set(FixedUpdateSet::Simulate)
                 .after(Physics2dSet::Step)
+                .before(FixedSimSet::AnimationSample)
                 .run_if(gameplay_active),
         )?;
     #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
     app.add_systems(
         nara::app::FrameCleanup,
-        crate::campaign::checkpoint_progress,
+        crate::campaign::checkpoint_progress.in_set(nara::app::FrameCleanupSet::Prepare),
     )?;
     Ok(())
 }
@@ -170,17 +171,17 @@ pub struct Round {
 }
 
 impl Round {
-    fn new(rules: RunRules, starting_pose: Transform2d) -> Self {
+    fn new(rules: RunRules, starting_pose: Transform) -> Self {
         Self {
             status: RoundStatus::Running,
-            position: starting_pose.translation,
+            position: starting_pose.xy(),
             velocity_limit: rules.move_speed,
             remaining: Duration::from_secs(u64::from(rules.time_limit_seconds)),
             shields: rules.shield_charges,
             wall_contacts: 0,
             elapsed: Duration::ZERO,
             cooldown: Duration::ZERO,
-            heading: starting_pose.rotation,
+            heading: starting_pose.z_angle(),
             moving: false,
             cells: [false; CELL_COUNT],
         }
@@ -412,7 +413,7 @@ pub(crate) fn advance_round(
     }
 
     for (index, (collected, cell)) in round.cells.iter_mut().zip(arena.cells).enumerate() {
-        if !*collected && position.distance_squared(cell.pose.translation) < cell.radius.powi(2) {
+        if !*collected && position.distance_squared(cell.pose.xy()) < cell.radius.powi(2) {
             *collected = true;
             ReplayTrace::event(
                 trace.as_deref_mut(),
@@ -424,7 +425,7 @@ pub(crate) fn advance_round(
         }
     }
     if round.can_extract()
-        && position.distance_squared(arena.gate.pose.translation) < arena.gate.radius.powi(2)
+        && position.distance_squared(arena.gate.pose.xy()) < arena.gate.radius.powi(2)
     {
         round.status = RoundStatus::Escaped;
         ReplayTrace::event(trace.as_deref_mut(), "escaped", Some(8), &[]);
@@ -442,24 +443,25 @@ pub(crate) fn advance_round(
 pub(crate) fn sync_actors(
     round: Res<Round>,
     arena: Res<Arena>,
-    mut actors: Query<(&SceneActor, &mut Transform2d, &mut Visibility)>,
+    mut actors: Query<(&SceneActor, &mut Transform, &mut Visibility)>,
 ) {
     let age = round.elapsed.as_secs_f32();
     for (actor, mut transform, mut visibility) in &mut actors {
         let mut pose = *transform;
         let hidden = match actor.role {
             Actor::Pilot => {
-                pose.translation = round.position();
-                pose.rotation = round.heading;
+                pose.set_xy(round.position());
+                pose.rotation = Quat::from_rotation_z(round.heading);
                 round.status() == RoundStatus::Failed(Failure::ShieldDepleted)
                     || !round.cooldown.is_zero() && ((age * 14.0) as u32).is_multiple_of(2)
             }
             Actor::Cell(index) => {
-                pose.rotation = actor.rotation + 0.15 * (age * 4.0 + index as f32).sin();
+                pose.rotation =
+                    Quat::from_rotation_z(actor.rotation + 0.15 * (age * 4.0 + index as f32).sin());
                 round.cells[index]
             }
             Actor::Drone(index) => {
-                pose.translation = arena.patrols[index].position(age);
+                pose.set_xy(arena.patrols[index].position(age));
                 false
             }
             Actor::Gate => false,

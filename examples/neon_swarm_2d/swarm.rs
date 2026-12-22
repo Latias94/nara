@@ -267,7 +267,7 @@ pub fn combat(
     mut game: ResMut<Game>,
     physics: Res<PhysicsWorld2d>,
     clock: Res<FixedTime>,
-    mut fx: Query<(&mut Blast, &mut Transform2d, &mut ParticleEmitterState2d)>,
+    mut fx: Query<(&mut Blast, &mut Transform, &mut ParticleEmitterState2d)>,
 ) -> SystemResult {
     let count = game.preset.count() - SHARDS - BOLTS;
     let start = swarm.hits;
@@ -276,7 +276,7 @@ pub fn combat(
     for (mut blast, mut pose, mut state) in &mut fx {
         blast.1 = (blast.1 - clock.delta_seconds() * 5.).max(0.);
         if (start..swarm.hits).any(|k| k % BLAST_COUNT == blast.0) {
-            pose.translation = swarm.impacts[blast.0];
+            pose.set_xy(swarm.impacts[blast.0]);
             blast.1 = 1.;
             state.burst(8);
         }

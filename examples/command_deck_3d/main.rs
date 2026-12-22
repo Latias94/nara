@@ -218,7 +218,7 @@ fn views(
     clock: Res<RuntimeTimeSettings>,
     time: Res<VirtualTime>,
     mut hud: ResMut<Hud>,
-    mut cameras: Query<(&View, &mut Camera3d, &mut Transform3d)>,
+    mut cameras: Query<(&View, &mut Camera3d, &mut Transform)>,
 ) {
     let quad = deck.solo.is_none();
     for (&View(i), mut cam, mut pose) in &mut cameras {

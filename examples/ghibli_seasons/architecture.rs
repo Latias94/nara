@@ -850,7 +850,7 @@ fn props(m: &mut Model) -> DemoResult<()> {
 
 pub fn spawn_architecture(world: &mut World, climate: &SeasonClimate) -> DemoResult<()> {
     let waterwheel_entity = world
-        .spawn(Transform3d::from_translation(WATERWHEEL_HUB))
+        .spawn(Transform::from_translation(WATERWHEEL_HUB))
         .id();
     let mut rotor = Model::default();
     wheel(&mut rotor)?;
@@ -868,7 +868,7 @@ pub fn spawn_architecture(world: &mut World, climate: &SeasonClimate) -> DemoRes
         let radius = if i == 7 { 5.5 } else { 2.85 };
         lanterns[i] = world
             .spawn((
-                Transform3d::from_translation(p),
+                Transform::from_translation(p),
                 PointLight {
                     color,
                     range: radius * 1.86,
@@ -924,7 +924,7 @@ pub fn sync_architecture(world: &mut World, ctrl: &SeasonController, climate: &S
         lantern_intensity,
     } = world.resource::<VillageArchitectureRig>();
     let rotation = Quat::from_rotation_x(ctrl.wheel_angle_rad);
-    if let Some(mut transform) = world.get_mut::<Transform3d>(waterwheel_entity)
+    if let Some(mut transform) = world.get_mut::<Transform>(waterwheel_entity)
         && transform.rotation != rotation
     {
         transform.rotation = rotation;

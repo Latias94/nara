@@ -219,7 +219,7 @@ fn offscreen_session(
 
 fn hull_position(world: &World, hull: Entity) -> DemoResult<Vec3> {
     Ok(world
-        .get::<Transform3d>(hull)
+        .get::<Transform>(hull)
         .ok_or("missing hull pose")?
         .translation)
 }
@@ -261,13 +261,13 @@ fn verify_boats(
 }
 
 fn verify_floating(world: &World, scene: &SceneHandles, hull: Entity) -> DemoResult<(f32, f32)> {
-    let pose = world.get::<Transform3d>(hull).ok_or("missing hull pose")?;
+    let pose = world.get::<Transform>(hull).ok_or("missing hull pose")?;
     let floater = world
         .get::<WaterFloater3d>(hull)
         .ok_or("missing hull flotation probes")?;
     let water = world.get::<Water3d>(scene.water).ok_or("missing ocean")?;
     let transform = world
-        .get::<GlobalTransform3d>(scene.water)
+        .get::<GlobalTransform>(scene.water)
         .ok_or("missing ocean pose")?;
     let time = world.resource::<FixedTime>().elapsed().as_secs_f64();
     let wind = WorldWind3d::from_world(world).ok_or("missing world wind")?;

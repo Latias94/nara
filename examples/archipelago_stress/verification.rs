@@ -375,7 +375,7 @@ fn enable_rebase(runner: &mut OffscreenRunner) -> DemoResult {
 
 fn absolute_position(world: &World, entity: Entity) -> DemoResult<[f64; 3]> {
     let global = world
-        .get::<GlobalTransform3d>(entity)
+        .get::<GlobalTransform>(entity)
         .ok_or("missing rebase subject pose")?;
     Ok(world
         .resource::<WorldOriginOffset3d>()

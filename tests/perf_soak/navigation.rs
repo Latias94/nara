@@ -3,7 +3,7 @@ use nara_asset::AssetPlugin;
 use nara_core::Vec3;
 use nara_ecs::Entity;
 use nara_nav::prelude::*;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use std::sync::Arc;
 
 fn point(x: f32, z: f32) -> Vec3 {
@@ -28,7 +28,7 @@ fn churn(app: &mut App, agents: &mut [(Entity, f32)]) {
         .unwrap();
     let obstacle = world
         .spawn((
-            Transform3d::from_xyz(80., 1., 160.),
+            Transform::from_xyz(80., 1., 160.),
             NavObstacle3d::cylinder(1., 2.),
         ))
         .id();
@@ -58,7 +58,7 @@ fn churn(app: &mut App, agents: &mut [(Entity, f32)]) {
         );
         assert_eq!(world.resource::<NavStepMetrics3d>().searches_performed, 0);
         for (id, last) in agents.iter_mut() {
-            let x = world.get::<Transform3d>(*id).unwrap().translation.x;
+            let x = world.get::<Transform>(*id).unwrap().translation.x;
             assert!(x > *last, "{id:?} stalled at {x}");
             *last = x;
         }
@@ -107,7 +107,7 @@ fn workload(bench: &mut Bench) {
                 let x = -180. + 3. * (i / 64) as f32;
                 let id = world
                     .spawn((
-                        Transform3d::from_translation(point(x, z)),
+                        Transform::from_translation(point(x, z)),
                         NavAgent3d::autonomous(point(-10., z)),
                     ))
                     .id();
@@ -118,7 +118,7 @@ fn workload(bench: &mut Bench) {
             step(&mut app);
         }
         for (id, last) in &mut agents {
-            *last = app.world().get::<Transform3d>(*id).unwrap().translation.x;
+            *last = app.world().get::<Transform>(*id).unwrap().translation.x;
         }
         for _ in 0..3 {
             churn(&mut app, &mut agents);

@@ -16,7 +16,7 @@ mod game {
         Ok(())
     }
 
-    fn report_player(player: Single<&Transform2d, nara::ecs::With<Player>>) {
+    fn report_player(player: Single<&Transform, nara::ecs::With<Player>>) {
         super::report_player_x(player.translation.x);
     }
 }

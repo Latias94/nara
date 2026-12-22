@@ -6,7 +6,7 @@ use nara_audio::{
     SpatialAudio3d,
 };
 use nara_physics3d::{Collider3d, Physics3dPlugin};
-use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{SpatialPlugin, Transform};
 use std::{f32::consts::TAU, time::Duration};
 
 fn tone() -> AudioClip {
@@ -41,7 +41,7 @@ fn audio() {
 fn workload(bench: &mut Bench) {
     let mut app = App::new();
     app.add_plugins((
-        Spatial3dPlugin,
+        SpatialPlugin,
         Physics3dPlugin,
         AudioPlugin::mock(),
         AudioOcclusion3dPlugin,
@@ -60,8 +60,8 @@ fn workload(bench: &mut Bench) {
     mixer
         .set_bus_send_level(&AudioBusId::SFX, &room, 0.5, Duration::ZERO)
         .unwrap();
-    world.spawn((AudioListener3d, Transform3d::default()));
-    world.spawn((Collider3d::sphere(1.), Transform3d::from_xyz(2., 0., 0.)));
+    world.spawn((AudioListener3d, Transform::default()));
+    world.spawn((Collider3d::sphere(1.), Transform::from_xyz(2., 0., 0.)));
     let mut burst = |measure: Option<&mut Bench>| {
         let world = app.world_mut().unwrap();
         let ids = (0..64)
@@ -71,7 +71,7 @@ fn workload(bench: &mut Bench) {
                         AudioPlayer::new(clip).with_looping(true),
                         SpatialAudio3d::default(),
                         AudioOcclusion3d::default(),
-                        Transform3d::from_xyz(4., 0., i as f32 / 64.),
+                        Transform::from_xyz(4., 0., i as f32 / 64.),
                     ))
                     .id()
             })

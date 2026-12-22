@@ -121,7 +121,7 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
             let scope = runner.runtime_mut().with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
                     if let Some(view) = view {
-                        *world.get_mut::<Transform3d>(arena.camera).unwrap() = view.transform();
+                        *world.get_mut::<Transform>(arena.camera).unwrap() = view.transform();
                     }
                     match frame {
                         DROP => {
@@ -225,10 +225,7 @@ fn set_drive(world: &mut World, buggy: vehicle::Buggy, throttle: f32, steering: 
 }
 
 fn position(world: &World, entity: Entity) -> Vec3 {
-    world
-        .get::<GlobalTransform3d>(entity)
-        .unwrap()
-        .translation()
+    world.get::<GlobalTransform>(entity).unwrap().translation()
 }
 
 #[derive(Default)]
@@ -614,8 +611,8 @@ impl RagdollProof {
                     .body_pose(body)
                     .ok_or("missing previous ragdoll proxy pose on reset")?;
                 let (_, rotation, point) = world
-                    .get::<GlobalTransform3d>(bone)
-                    .and_then(GlobalTransform3d::to_scale_rotation_translation)
+                    .get::<GlobalTransform>(bone)
+                    .and_then(GlobalTransform::to_scale_rotation_translation)
                     .ok_or("invalid visual ragdoll transform on reset")?;
                 let velocity = world
                     .get::<Velocity3d>(body)
@@ -727,7 +724,7 @@ impl RagdollProof {
 }
 
 struct VehicleProof {
-    start: Transform3d,
+    start: Transform,
     steer_heading: Vec3,
     forward: f32,
     yaw: f32,
@@ -747,7 +744,7 @@ struct VehicleProof {
 impl VehicleProof {
     fn new(world: &World, buggy: vehicle::Buggy) -> Self {
         Self {
-            start: *world.get::<Transform3d>(buggy.chassis).unwrap(),
+            start: *world.get::<Transform>(buggy.chassis).unwrap(),
             steer_heading: Vec3::ZERO,
             forward: 0.0,
             yaw: 0.0,
@@ -769,7 +766,7 @@ impl VehicleProof {
         if !(DROP..=BRAKE + 22).contains(&frame) {
             return;
         }
-        let pose = *world.get::<Transform3d>(buggy.chassis).unwrap();
+        let pose = *world.get::<Transform>(buggy.chassis).unwrap();
         let initial = self.start.orientation() * Vec3::NEG_Z;
         let heading = pose.orientation() * Vec3::NEG_Z;
         self.forward = self

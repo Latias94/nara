@@ -188,7 +188,7 @@ pub fn spawn_terrain_and_river(
     let pond = (!quality.skip_water).then(|| {
         let mut pond_entity = world.spawn((
             water,
-            Transform3d::from_xyz(river_center_x(5.0), BASIN_WATER_Y, 5.0)
+            Transform::from_xyz(river_center_x(5.0), BASIN_WATER_Y, 5.0)
                 .with_rotation(Quat::from_rotation_y(-0.054)),
         ));
         if let Some(binding) = binding {
@@ -205,7 +205,7 @@ pub fn spawn_terrain_and_river(
         ..Default::default()
     };
     field.validate()?;
-    world.spawn((field, Transform3d::IDENTITY));
+    world.spawn((field, Transform::IDENTITY));
     for (p, y, half) in [
         (MILL_XZ, 6.9, Vec3::new(6.2, 0.3, 5.3)),
         (BRIDGE_XZ, 1.74, Vec3::new(5.3, 0.24, 1.56)),
@@ -218,7 +218,7 @@ pub fn spawn_terrain_and_river(
                 wind_drift_bleed: 0.045,
                 ..Default::default()
             },
-            Transform3d::from_xyz(p.x, y, p.y),
+            Transform::from_xyz(p.x, y, p.y),
         ));
     }
     world.insert_resource(ValleyHydrologyRig { terrain, pond });

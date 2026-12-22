@@ -175,7 +175,7 @@ fn terrain(world: &mut World) -> Result<(), Box<dyn Error>> {
     let position = Vec3::new(-4.0, field.sample_height(-4.0, 6.0).unwrap(), 6.0);
     world.spawn((
         Walker,
-        Transform3d::from_translation(position),
+        Transform::from_translation(position),
         WorldInteractor3d {
             shape: InteractorShape3d::Sphere { radius: 1.8 },
             radius_falloff: 1.0,
@@ -192,14 +192,14 @@ fn material(
     roughness: f32,
     emissive: Vec3,
 ) -> Result<StandardMaterial, Box<dyn Error>> {
-    Ok(StandardMaterial::from_asset(Arc::new(Material3dAsset::new(
-        Material3dDescriptor {
+    Ok(StandardMaterial::from_asset(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
             base_color: color,
             roughness,
             emissive: emissive.into(),
             ..Default::default()
-        },
-    )?)))
+        })?,
+    )))
 }
 
 fn prop(
@@ -212,9 +212,9 @@ fn prop(
     world.spawn((
         Mesh3d::from_mesh(Arc::clone(shape)),
         material.clone(),
-        Transform3d {
+        Transform {
             scale,
-            ..Transform3d::from_translation(p)
+            ..Transform::from_translation(p)
         },
     ));
 }
@@ -278,7 +278,7 @@ fn props(world: &mut World, camera: Entity) -> Result<Entity, Box<dyn Error>> {
             range: 16.0,
             shadows_enabled: true,
         },
-        Transform3d::from_xyz(8.0, 2.6, 4.0),
+        Transform::from_xyz(8.0, 2.6, 4.0),
     ));
     world.spawn((
         SpotLight {
@@ -288,16 +288,18 @@ fn props(world: &mut World, camera: Entity) -> Result<Entity, Box<dyn Error>> {
             shadows_enabled: true,
             ..Default::default()
         },
-        Transform3d::from_translation(base + Vec3::Y * 6.2).try_looking_at(Vec3::new(7.0, 0.0, 5.0), Vec3::Y).unwrap(),
+        Transform::from_translation(base + Vec3::Y * 6.2)
+            .try_looking_at(Vec3::new(7.0, 0.0, 5.0), Vec3::Y)
+            .unwrap(),
     ));
 
     world.spawn((
         Boat,
         Mesh3d::from_mesh(Arc::clone(&sphere)),
         lacquer,
-        Transform3d {
+        Transform {
             scale: Vec3::new(3.9, 1.18, 1.45),
-            ..Transform3d::from_xyz(9.0, 0.34, 3.5)
+            ..Transform::from_xyz(9.0, 0.34, 3.5)
         },
         WorldInteractor3d {
             shape: InteractorShape3d::Sphere { radius: 1.35 },
@@ -327,7 +329,7 @@ fn props(world: &mut World, camera: Entity) -> Result<Entity, Box<dyn Error>> {
                 wind_influence: 0.12,
                 ..Default::default()
             },
-            Transform3d::from_xyz(1.2, 0.34, 9.0),
+            Transform::from_xyz(1.2, 0.34, 9.0),
         ))
         .id();
     Ok(emitter)

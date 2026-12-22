@@ -206,7 +206,7 @@ pub(super) fn observe(
         PostProcessProbeQuery<'_, '_>,
     ),
     (animations, tweens, shakes): (
-        Query<(&AnimationPlayer, &Transform2d)>,
+        Query<(&AnimationPlayer, &Transform)>,
         Query<&Tween2d>,
         Query<&CameraShake2dState>,
     ),

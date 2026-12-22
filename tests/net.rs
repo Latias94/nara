@@ -175,7 +175,7 @@ fn headless_facade_installs_2d_navigation_checkpoints() {
         app::App,
         asset::AssetPlugin,
         nav::{Nav2dPlugin, NavAgent2d, NavMesh2dAsset, NavMesh2dQuery},
-        scene::spatial::Transform2d,
+        scene::spatial::Transform,
     };
 
     let mut app = App::new();
@@ -188,7 +188,7 @@ fn headless_facade_installs_2d_navigation_checkpoints() {
     app.insert_resource(NavMesh2dQuery::new(Arc::new(mesh)).unwrap())
         .unwrap();
     app.world_mut().unwrap().spawn((
-        Transform2d::from_xy(1., 1.),
+        Transform::from_xy(1., 1.),
         NavAgent2d::autonomous(Vec2::new(4., 1.)).with_acceleration(3.),
     ));
     verify_navigation_rollback(app);
@@ -202,7 +202,7 @@ fn headless_facade_installs_3d_navigation_checkpoints() {
         asset::AssetPlugin,
         core::Vec3,
         nav::{Nav3dPlugin, NavAgent3d, NavMesh3dAsset, NavMesh3dQuery},
-        scene::spatial::Transform3d,
+        scene::spatial::Transform,
     };
 
     let mut app = App::new();
@@ -215,7 +215,7 @@ fn headless_facade_installs_3d_navigation_checkpoints() {
     app.insert_resource(NavMesh3dQuery::new(Arc::new(mesh)).unwrap())
         .unwrap();
     app.world_mut().unwrap().spawn((
-        Transform3d::from_xyz(1., 0., 1.),
+        Transform::from_xyz(1., 0., 1.),
         NavAgent3d::autonomous(Vec3::new(4., 0., 1.)).with_acceleration(3.),
     ));
     verify_navigation_rollback(app);

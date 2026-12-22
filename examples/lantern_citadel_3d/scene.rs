@@ -51,7 +51,7 @@ fn backdrop(world: &mut World) -> DemoResult {
         Mesh3d::from_mesh(geometry::quad(Vec2::new(160., 40.))?),
         StandardMaterial::unlit(Color::WHITE)
             .base_color_texture(TextureRef::Image(AssetSlot::inline(sky))),
-        Transform3d::from_xyz(0., 19., -58.),
+        Transform::from_xyz(0., 19., -58.),
         NotShadowCaster,
     ));
     Ok(())
@@ -68,8 +68,8 @@ struct Shrine {
     pearl: StandardMaterial,
 }
 
-fn pose(p: Vec3, size: Vec3) -> Transform3d {
-    Transform3d::from_translation(p).with_scale(size)
+fn pose(p: Vec3, size: Vec3) -> Transform {
+    Transform::from_translation(p).with_scale(size)
 }
 
 impl Shrine {
@@ -328,7 +328,7 @@ pub struct Lantern {
 
 pub fn drift(
     director: Res<Director>,
-    mut parts: Query<(&Lantern, &mut Transform3d, Option<&mut PointLight>)>,
+    mut parts: Query<(&Lantern, &mut Transform, Option<&mut PointLight>)>,
 ) {
     for (part, mut pose, light) in &mut parts {
         let t = director.time;
@@ -428,7 +428,7 @@ fn lanterns(world: &mut World, kit: &Shrine) -> DemoResult {
 #[derive(Component)]
 pub struct Wisp(usize);
 
-pub fn ribbons(director: Res<Director>, mut motes: Query<(&Wisp, &mut Transform3d)>) {
+pub fn ribbons(director: Res<Director>, mut motes: Query<(&Wisp, &mut Transform)>) {
     for (wisp, mut pose) in &mut motes {
         let i = wisp.0;
         let t = director.time;
@@ -462,7 +462,7 @@ pub fn build(world: &mut World) -> DemoResult {
             intensity: 2.3,
             shadows_enabled: true,
         },
-        Transform3d::from_xyz(-7., 12., 5.).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(-7., 12., 5.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     let mut rig = WaterPlanarReflectionRig3d::create(
         world,
@@ -488,7 +488,7 @@ pub fn build(world: &mut World) -> DemoResult {
         ..Default::default()
     };
     let binding = rig.bind_water(&mut pond);
-    world.spawn((pond, binding, Transform3d::default()));
+    world.spawn((pond, binding, Transform::default()));
     world.spawn(rig);
     kit.block(
         world,
@@ -526,7 +526,7 @@ pub fn build(world: &mut World) -> DemoResult {
             kit.cube.clone(),
             mat.clone(),
             NotShadowCaster,
-            Transform3d::default(),
+            Transform::default(),
         ));
     }
     let moon = Mesh3d::from_mesh(geometry::sphere(1., 48, 24)?);

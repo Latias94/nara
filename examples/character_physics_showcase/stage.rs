@@ -84,7 +84,7 @@ impl Kit {
         parent: Option<Entity>,
         shape: Shape,
         finish: Finish,
-        transform: Transform3d,
+        transform: Transform,
     ) -> Entity {
         let mut entity = world.spawn((
             Mesh3d::from_mesh(self.0[shape as usize].clone()),
@@ -133,15 +133,15 @@ impl Kit {
     }
 }
 
-pub(crate) fn pose(translation: Vec3, scale: Vec3, rotation: Quat) -> Transform3d {
-    Transform3d {
+pub(crate) fn pose(translation: Vec3, scale: Vec3, rotation: Quat) -> Transform {
+    Transform {
         translation,
         rotation,
         scale,
     }
 }
 
-pub(crate) fn beam(a: Vec3, b: Vec3, width: f32) -> Transform3d {
+pub(crate) fn beam(a: Vec3, b: Vec3, width: f32) -> Transform {
     let segment = b - a;
     let direction = segment.try_normalize().unwrap_or(Vec3::Y);
     pose(
@@ -183,7 +183,7 @@ impl View {
         }
     }
 
-    pub(crate) fn transform(self) -> Transform3d {
+    pub(crate) fn transform(self) -> Transform {
         Orbit::new(self).move_camera(Vec3::ZERO)
     }
 }
@@ -215,14 +215,14 @@ impl Orbit {
         self.dirty
     }
 
-    pub(crate) fn move_camera(&mut self, motion: Vec3) -> Transform3d {
+    pub(crate) fn move_camera(&mut self, motion: Vec3) -> Transform {
         self.dirty = false;
         self.yaw += motion.x * 0.95;
         self.pitch = (self.pitch + motion.y * 0.78).clamp(0.10, 1.44);
         self.radius = (self.radius * (motion.z * 1.25).exp()).clamp(3.1, 67.0);
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         let (height, horizontal) = self.pitch.sin_cos();
-        let mut transform = Transform3d::from_translation(
+        let mut transform = Transform::from_translation(
             self.focus
                 + Vec3::new(sin_yaw * horizontal, height, cos_yaw * horizontal) * self.radius,
         );
@@ -277,7 +277,7 @@ pub(crate) fn build(world: &mut World, kit: &Kit, target: RenderTarget) -> DemoR
             View::Overview.transform(),
         ))
         .id();
-    let mut light = Transform3d::from_translation(sun * 20.0);
+    let mut light = Transform::from_translation(sun * 20.0);
     light.look_at(Vec3::ZERO, Vec3::Y);
     world.spawn((
         DirectionalLight {
@@ -451,7 +451,7 @@ pub(crate) fn build(world: &mut World, kit: &Kit, target: RenderTarget) -> DemoR
         world.spawn((
             Mesh3d::from_mesh(mesa(spread, height)?),
             material,
-            Transform3d::from_translation(location),
+            Transform::from_translation(location),
             NotShadowCaster,
         ));
     }
@@ -510,7 +510,7 @@ fn desert_floor(world: &mut World) -> DemoResult {
     world.spawn((
         Mesh3d::from_mesh(Arc::new(mesh)),
         material,
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
         NotShadowCaster,
     ));
     Ok(())

@@ -318,6 +318,7 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
         barrier: barrier.clone(),
     }))
     .unwrap();
+    crate::spatial_schedules::assert_strict_schedule(&mut app, CoreStage::FixedUpdate);
     let world = app.world_mut().unwrap();
     let tileset = load_asset_sync::<TileSetAsset>(world, tileset_id).unwrap();
     let image = load_asset_sync::<ImageAsset>(world, image_id).unwrap();
@@ -443,7 +444,7 @@ fn switching_scenes_retires_dynamic_bodies_and_keeps_new_roots_physical() {
         let text = format!(
             r#"Scene(version: 1, id: "681a78dc-b6ab-4f3a-8eb6-4742d2ced237",
             entities: [(id: "4f99b200-2a5e-4872-8d3d-000000000001", name: "Falling orb",
-                components: {{"nara.Transform2d": (translation: ({x:?}, 10.0))}})])"#,
+                components: {{"nara.Transform": (translation: ({x:?}, 10.0, 0.0))}})])"#,
         );
         source
             .insert(&asset_id_path(scene), text.as_bytes())
@@ -529,5 +530,5 @@ fn assert_physics(app: &App, body: Entity) {
             .collect::<Vec<_>>(),
         [body]
     );
-    assert!(world.get::<Transform2d>(body).unwrap().translation.y < 10.0);
+    assert!(world.get::<Transform>(body).unwrap().translation.y < 10.0);
 }

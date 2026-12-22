@@ -8,7 +8,7 @@ use nara::{
     },
     prelude::*,
     render3d::geometry,
-    scene::spatial::propagate_spatial_3d,
+    scene::spatial::propagate_spatial,
 };
 
 use crate::{
@@ -59,14 +59,12 @@ pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
         exit,
         ..
     } = world.resource::<Run>().actors;
-    world
-        .run_system_once(propagate_spatial_3d)
-        .map_err(|error| {
-            format!("could not propagate the vault's authored transforms: {error:?}")
-        })?;
+    world.run_system_once(propagate_spatial).map_err(|error| {
+        format!("could not propagate the vault's authored transforms: {error:?}")
+    })?;
     let parts = Parts::new()?;
     let structure = world
-        .spawn((Name::new("Vault structure"), Transform3d::default()))
+        .spawn((Name::new("Vault structure"), Transform::default()))
         .id();
     spawn_structure(world, structure, &parts);
     spawn_station(world, station, &parts)?;
@@ -162,7 +160,7 @@ fn spawn_part(
         .spawn((
             mesh.clone(),
             material.clone(),
-            Transform3d {
+            Transform {
                 translation: center,
                 scale: size,
                 ..Default::default()
@@ -331,7 +329,7 @@ fn spawn_cell(
         return Err("the amber power cell has no sphere collider".into());
     };
     let center = world
-        .get::<GlobalTransform3d>(cell)
+        .get::<GlobalTransform>(cell)
         .ok_or("the amber power cell has no world transform")?
         .translation();
     let Parts {
@@ -517,7 +515,7 @@ fn spawn_effects(world: &mut World) {
             coverage: DecalCoverage3d::Ellipse { feather: 0.24 },
             ..Default::default()
         },
-        Transform3d {
+        Transform {
             translation: Vec3::new(1.72, 0.02, -1.12),
             rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
             ..Default::default()
@@ -553,7 +551,7 @@ fn draw_pulses(
     materials: Res<SignalMaterials>,
     pulses: Query<Entity, Added<Pulse>>,
     mut fired: MessageReader<PulseFired>,
-    mut sparks: Query<(&mut Transform3d, &mut ParticleEmitter3d), With<PulseSparks>>,
+    mut sparks: Query<(&mut Transform, &mut ParticleEmitter3d), With<PulseSparks>>,
 ) {
     if let Ok((mut pose, mut emitter)) = sparks.single_mut() {
         for event in fired.read() {
@@ -565,7 +563,7 @@ fn draw_pulses(
         commands.spawn((
             materials.orb.clone(),
             materials.cyan.clone(),
-            Transform3d {
+            Transform {
                 scale: Vec3::splat(PULSE_RADIUS * 2.0),
                 ..Default::default()
             },

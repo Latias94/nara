@@ -76,7 +76,7 @@ fn capture(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
         (move |mut camera: Single<&mut Camera2d>| {
             camera.target = target;
         })
-        .after(setup),
+        .in_set(SpatialSet::StartupReady),
     )?;
     let mut runner = builder.start()?;
     let step = FixedTime::DEFAULT_TIMESTEP;
@@ -86,7 +86,7 @@ fn capture(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
         if runner.runtime().world().resource::<DemoRun>().jumped {
             let world = runner.runtime().world();
             let mut jumper = world
-                .try_query::<(&Jumper, &Transform2d)>()
+                .try_query::<(&Jumper, &Transform)>()
                 .ok_or("missing jumper")?;
             let takeoff_y = jumper.single(world)?.1.translation.y;
             for _ in 0..23 {
@@ -147,7 +147,7 @@ fn interactive(verify: bool) -> Result<(), Box<dyn Error>> {
 }
 
 fn configure(app: &mut App) -> Result<(), PluginError> {
-    app.add_systems(Startup, setup)?
+    app.add_systems(Startup, setup.in_set(SpatialSet::StartupSetup))?
         .add_systems(Update, exit_on_escape)?
         .add_systems(
             FixedUpdate,
@@ -215,8 +215,8 @@ fn setup(world: &mut World) -> SystemResult {
         }),
     );
     world.spawn((map, colliders));
-    let mut slope = Transform2d::from_xy(-5.5, -1.7);
-    slope.rotation = 0.34;
+    let mut slope = Transform::from_xy(-5.5, -1.7);
+    slope.rotation = Quat::from_rotation_z(0.34);
     let size = Vec2::new(3.3, 0.4);
     world.spawn((
         slope,
@@ -229,7 +229,7 @@ fn setup(world: &mut World) -> SystemResult {
             clear_color: Some(Color::rgb(0.018, 0.024, 0.045)),
             ..Default::default()
         },
-        Transform2d::default(),
+        Transform::default(),
     ));
     let collider = Collider2d::capsule_y(0.22, 0.28);
     let controller = PlatformerCharacter::new(
@@ -246,14 +246,14 @@ fn setup(world: &mut World) -> SystemResult {
             speed: 0.0,
             grounded: false,
         },
-        Transform2d::from_translation(SPAWN),
+        Transform::from_translation(SPAWN.extend(0.0)),
         RigidBody2d::KinematicPosition,
         collider,
         Sprite::from_color(Vec2::new(0.56, 1.0), Color::rgb(0.95, 0.67, 0.26)).with_layer(1),
     ));
     world.spawn((
         Coin,
-        Transform2d::from_xy(-0.85, 0.55),
+        Transform::from_xy(-0.85, 0.55),
         Sensor2d,
         Collider2d::circle(0.23),
         Sprite::from_color(Vec2::splat(0.42), Color::from_hex(0xffdf59)).with_layer(1),
@@ -276,11 +276,11 @@ fn jump(
     physics: Res<PhysicsWorld2d>,
     time: Res<FixedTime>,
     #[cfg(not(target_arch = "wasm32"))] demo: Option<ResMut<DemoRun>>,
-    mut player: Single<(Entity, &mut Jumper, &mut Transform2d)>,
+    mut player: Single<(Entity, &mut Jumper, &mut Transform)>,
 ) -> SystemResult {
     let (entity, player, pose) = &mut *player;
     if pose.translation.y < -6.0 || pose.translation.x.abs() > 12.0 {
-        pose.translation = SPAWN;
+        pose.set_xy(SPAWN);
         player.speed = 0.0;
         player.grounded = false;
         player.timers = jump_timers();
@@ -297,7 +297,7 @@ fn jump(
     }
     let motion = physics.move_platformer(
         &player.controller,
-        PhysicsPose2d::new(pose.translation, 0.0),
+        PhysicsPose2d::new(pose.xy(), 0.0),
         Vec2::new(
             actions.axis("horizontal").clamp(-1.0, 1.0) * 5.6,
             player.speed,
@@ -308,7 +308,7 @@ fn jump(
             ..Default::default()
         },
     )?;
-    pose.translation += motion.translation;
+    pose.translation += motion.translation.extend(0.0);
     player.grounded = motion.grounded && player.speed <= 0.0;
     if player.grounded || motion.hit_ceiling {
         player.speed = 0.0;
@@ -347,7 +347,7 @@ fn demo_input(
     mut edges: MessageWriter<InputEdge>,
     mut demo: ResMut<DemoRun>,
     mut moving: Local<bool>,
-    player: Single<(&Jumper, &Transform2d)>,
+    player: Single<(&Jumper, &Transform)>,
 ) {
     use ButtonTransitionPhase::{Pressed, Released};
 
@@ -373,7 +373,7 @@ fn verify_presentation(
     presentation: Res<DesktopPresentation>,
     time: Res<FrameExecutionStart>,
     mut demo: ResMut<DemoRun>,
-    player: Single<(&Jumper, &Transform2d)>,
+    player: Single<(&Jumper, &Transform)>,
     maps: Query<(&Tilemap, &TilemapColliders2d)>,
     colliders: Query<&CompoundCollider2d>,
     mut exit: ResMut<AppExitRequests>,
@@ -433,7 +433,7 @@ mod tests {
         let demo = world.resource::<DemoRun>();
         assert!(demo.climbed_slope && demo.jumped && demo.picked_up);
         let (player, pose) = world
-            .try_query::<(&Jumper, &Transform2d)>()
+            .try_query::<(&Jumper, &Transform)>()
             .unwrap()
             .single(world)
             .unwrap();

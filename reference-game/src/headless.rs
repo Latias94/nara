@@ -420,8 +420,10 @@ mod tests {
         let spawn = Vec2::new(-256.0, 128.0);
         for entity in &mut scene.entities {
             match entity.name.as_str() {
-                "Courier" | "Power cell A" => entity.set(&Transform2d::from_translation(spawn))?,
-                "West bulkhead" => entity.set(&Transform2d::from_xy(-288.0, 0.0))?,
+                "Courier" | "Power cell A" => {
+                    entity.set(&Transform::from_translation(spawn.extend(0.0)))?
+                }
+                "West bulkhead" => entity.set(&Transform::from_xy(-288.0, 0.0))?,
                 "Round rules" => entity.set(&RunRules {
                     time_limit_seconds: 12,
                     move_speed: 240.0,
@@ -458,9 +460,9 @@ mod tests {
         }
         let mut app = new_app(scene)?;
         let arena = app.world().resource::<arena::Arena>();
-        assert_eq!(arena.pilot.pose.translation, START);
+        assert_eq!(arena.pilot.pose.xy(), START);
         assert_eq!(
-            arena.cells.map(|marker| marker.pose.translation),
+            arena.cells.map(|marker| marker.pose.xy()),
             [at(9, 2), at(17, 2), at(3, 8)],
         );
         assert_eq!(
@@ -504,7 +506,7 @@ mod tests {
                     .keys()
                     .map(String::as_str)
                     .collect::<Vec<_>>(),
-                ["nara.Transform2d.translation"]
+                ["nara.Transform.translation"]
             );
             assert_eq!(
                 instance.added_components[&role].typed::<PowerCell>()?.order,

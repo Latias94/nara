@@ -208,14 +208,14 @@ fn overlay_map<K: Ord + Clone, V: Clone + PartialEq>(
 mod tests {
     use super::*;
     use crate::RunRules;
-    use nara::prelude::Transform2d;
+    use nara::prelude::Transform;
 
     #[test]
     fn snapshot_pins_edited_fields_while_saved_fields_follow_disk() -> Result<(), Box<dyn Error>> {
         let mut baseline = SceneDocument::new("221d4c8e-7992-41da-871b-030db8db544b".parse()?);
         let mut row = SceneEntity::new("0fe50e38-d5e6-4f62-888e-b7be19e091cf".parse()?, "Rules");
         row.set(&RunRules::default())?;
-        row.set(&Transform2d::default())?;
+        row.set(&Transform::default())?;
         baseline.entities.push(row);
         let mut snapshot = baseline.clone();
         snapshot.entities[0].set(&RunRules {
@@ -229,7 +229,7 @@ mod tests {
             move_speed: 210.0,
             ..RunRules::default()
         })?;
-        disk.entities[0].set(&Transform2d::from_xy(17.0, -20.0))?;
+        disk.entities[0].set(&Transform::from_xy(17.0, -20.0))?;
 
         let merged = overlay(&baseline, &snapshot, disk);
         let row = &merged.entities[0];
@@ -238,8 +238,8 @@ mod tests {
         assert_eq!(rules.move_speed, 210.0);
         assert_eq!(row.name, "Renamed");
         assert_eq!(
-            row.typed::<Transform2d>()?,
-            Some(Transform2d::from_xy(17.0, -20.0))
+            row.typed::<Transform>()?,
+            Some(Transform::from_xy(17.0, -20.0))
         );
         Ok(())
     }

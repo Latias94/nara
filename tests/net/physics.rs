@@ -85,7 +85,7 @@ fn verify_rollback<P: std::fmt::Debug + PartialEq>(
 #[cfg(feature = "physics-2d")]
 #[test]
 fn headless_facade_restores_dynamic_rapier_2d() {
-    use nara::{core::Vec2, physics2d::prelude::*, scene::spatial::Transform2d};
+    use nara::{core::Vec2, physics2d::prelude::*, scene::spatial::Transform};
 
     verify_rollback(
         || {
@@ -97,7 +97,7 @@ fn headless_facade_restores_dynamic_rapier_2d() {
                 .spawn((
                     RigidBody2d::Dynamic,
                     Collider2d::Circle { radius: 0.5 },
-                    Transform2d::from_translation(Vec2::Y * 5.0),
+                    Transform::from_translation((Vec2::Y * 5.0).extend(0.0)),
                     Velocity2d::default(),
                 ))
                 .id();
@@ -130,7 +130,7 @@ fn headless_facade_restores_dynamic_rapier_2d() {
 #[cfg(feature = "physics-3d")]
 #[test]
 fn headless_facade_restores_dynamic_rapier_3d() {
-    use nara::{core::Vec3, physics3d::prelude::*, scene::spatial::Transform3d};
+    use nara::{core::Vec3, physics3d::prelude::*, scene::spatial::Transform};
 
     verify_rollback(
         || {
@@ -142,7 +142,7 @@ fn headless_facade_restores_dynamic_rapier_3d() {
                 .spawn((
                     RigidBody3d::Dynamic,
                     Collider3d::Sphere { radius: 0.5 },
-                    Transform3d::from_translation(Vec3::Y * 5.0),
+                    Transform::from_translation(Vec3::Y * 5.0),
                     Velocity3d::default(),
                 ))
                 .id();

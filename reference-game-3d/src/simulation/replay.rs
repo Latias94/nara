@@ -25,7 +25,7 @@ use nara::{
 use super::{
     App, BevyError, CoreStage, Duration, FixedTime, FixedUpdateSet, GameResult,
     IntoScheduleConfigs, Joint3d, Phase, Query, ReplayTrace, Res, Run, RuntimeAssetSource,
-    Transform3d, VAULT_SCENE, Vec3, Velocity3d, World, headless_app, prove_route, require,
+    Transform, VAULT_SCENE, Vec3, Velocity3d, World, headless_app, prove_route, require,
     resolve_sensor_overlaps,
 };
 
@@ -182,7 +182,7 @@ pub(crate) fn verify(source: &RuntimeAssetSource, metadata: &ReplayMetadata) -> 
 fn check_checkpoint(
     time: Res<FixedTime>,
     run: Res<Run>,
-    poses: Query<&Transform3d>,
+    poses: Query<&Transform>,
 ) -> Result<(), BevyError> {
     let checkpoints = [
         (51, Phase::FindCell, Vec3::new(0.0, 0.851, 2.920), Vec3::X),
@@ -279,7 +279,7 @@ fn observe(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
     let trace = world.resource::<ReplayTrace>();
     let pose = |entity| {
         world
-            .get::<Transform3d>(entity)
+            .get::<Transform>(entity)
             .ok_or(ReplaySampleError::MissingState("run actor pose"))
     };
     let gate = pose(actors.gate)?;

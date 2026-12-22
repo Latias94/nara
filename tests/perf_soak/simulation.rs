@@ -6,7 +6,7 @@ use nara_physics2d::{Collider2d, Physics2dPlugin, PhysicsWorld2d, RigidBody2d};
 use nara_physics3d::{
     Collider3d, Physics3dPlugin, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d,
 };
-use nara_scene::spatial::{Transform2d, Transform3d};
+use nara_scene::spatial::Transform;
 
 #[derive(Component)]
 struct Position(u32);
@@ -90,7 +90,7 @@ fn physics2d_workload(bench: &mut Bench) {
                         Collider2d::Box {
                             half_extents: Vec2::new(4., 0.5),
                         },
-                        Transform2d::from_xy(x, -0.5),
+                        Transform::from_xy(x, -0.5),
                     ))
                     .id(),
             );
@@ -103,7 +103,7 @@ fn physics2d_workload(bench: &mut Bench) {
                             angular: -2.,
                         },
                         Collider2d::Circle { radius: 0.5 },
-                        Transform2d::from_xy(x, 0.49),
+                        Transform::from_xy(x, 0.49),
                     ))
                     .id(),
             );
@@ -141,7 +141,7 @@ fn physics2d_workload(bench: &mut Bench) {
                 ..Default::default()
             },
             Collider2d::rect(Vec2::new(2600., 20.)),
-            Transform2d::from_xy(1250., 0.),
+            Transform::from_xy(1250., 0.),
         ))
         .id();
     for &id in ids.iter().skip(1).step_by(2) {
@@ -247,7 +247,7 @@ fn physics3d_workload(bench: &mut Bench) {
                             angular: Vec3::Y,
                         },
                         Collider3d::sphere(0.5),
-                        Transform3d::from_translation(Vec3::X * (i as f32 * 2.)),
+                        Transform::from_translation(Vec3::X * (i as f32 * 2.)),
                     ))
                     .id()
             })

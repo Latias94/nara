@@ -626,7 +626,7 @@ fn occupied_level() -> World {
             area: NavAreaId(0),
         })
         .unwrap();
-    world.get_mut::<Transform3d>(entity).unwrap().translation = pose;
+    world.get_mut::<Transform>(entity).unwrap().translation = pose;
     world
         .resource_mut::<TideportSimulation>()
         .bridge
@@ -655,7 +655,7 @@ fn assert_draining(world: &World) {
         Some(span.on_bridge(sim.bridge.link))
     );
     assert_eq!(
-        world.get::<Transform3d>(entity).unwrap().translation,
+        world.get::<Transform>(entity).unwrap().translation,
         span.start.midpoint(span.end)
     );
 }
@@ -766,7 +766,7 @@ fn bascule_tips_meet_and_rise_symmetrically_beside_the_ferry() {
             .set_progress(progress);
         crate::scene_visuals::sync(&mut world);
         let [west, east] = handles.bridge.map(|entity| {
-            let pose = world.get::<Transform3d>(entity).unwrap();
+            let pose = world.get::<Transform>(entity).unwrap();
             pose.translation + pose.rotation * Vec3::X * -pose.translation.x
         });
         assert_eq!(west.x, -east.x);
@@ -782,7 +782,7 @@ fn bascule_tips_meet_and_rise_symmetrically_beside_the_ferry() {
     }
     let [a, b, c] = handles
         .train
-        .map(|entity| world.get::<Transform3d>(entity).unwrap().translation.x);
+        .map(|entity| world.get::<Transform>(entity).unwrap().translation.x);
     assert!(a - b > 8.9 && b - c > 8.9);
 }
 
@@ -1029,12 +1029,12 @@ fn buoyant_vessels_reflection_rig_and_camera_tour_stay_coherent() {
     assert!((rig.plane_origin.y - crate::world::SEA_LEVEL).abs() < 1e-5);
 
     let calm_boat_y = world
-        .get::<Transform3d>(visuals.moored_boats[1].entity)
+        .get::<Transform>(visuals.moored_boats[1].entity)
         .unwrap()
         .translation
         .y;
     let calm_buoy_y = world
-        .get::<Transform3d>(visuals.channel_buoys[1].entity)
+        .get::<Transform>(visuals.channel_buoys[1].entity)
         .unwrap()
         .translation
         .y;
@@ -1053,10 +1053,10 @@ fn buoyant_vessels_reflection_rig_and_camera_tour_stay_coherent() {
     assert!((rig_after.plane_origin.y - crate::world::water_level(0.75)).abs() < 1e-4);
 
     let surge_boat = world
-        .get::<Transform3d>(visuals.moored_boats[1].entity)
+        .get::<Transform>(visuals.moored_boats[1].entity)
         .unwrap();
     let surge_buoy = world
-        .get::<Transform3d>(visuals.channel_buoys[1].entity)
+        .get::<Transform>(visuals.channel_buoys[1].entity)
         .unwrap();
     assert!(
         surge_boat.translation.y > calm_boat_y + 0.8,
@@ -1077,7 +1077,7 @@ fn buoyant_vessels_reflection_rig_and_camera_tour_stay_coherent() {
         assert!(!title.is_empty() && !subtitle.is_empty());
         world.resource_mut::<TideportSimulation>().camera_preset = preset;
         crate::scene_visuals::update_camera(&mut world);
-        let pose = *world.get::<Transform3d>(handles.camera).unwrap();
+        let pose = *world.get::<Transform>(handles.camera).unwrap();
         assert!(pose.translation.is_finite());
         assert!(pose.translation.y > crate::world::max_water_crest_y());
         positions.push(pose.translation);

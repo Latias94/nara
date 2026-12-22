@@ -30,7 +30,7 @@ pub fn toggle_glass(
                 StandardMaterial::unlit(tint)
                     .alpha_mode(AlphaMode::Blend(nara::asset::BlendMode::Straight))
                     .double_sided(true),
-                Transform3d::from_translation(center).with_rotation(Quat::from_rotation_y(angle)),
+                Transform::from_translation(center).with_rotation(Quat::from_rotation_y(angle)),
             ));
         }
         *deployed = true;

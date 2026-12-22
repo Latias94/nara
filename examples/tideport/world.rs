@@ -125,7 +125,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
     let water = world
         .spawn((
             Name::new("Tideport sea"),
-            Transform3d::from_translation(Vec3::new(0.0, SEA_LEVEL, 0.0)),
+            Transform::from_translation(Vec3::new(0.0, SEA_LEVEL, 0.0)),
             harbor_water,
             water_reflection,
         ))
@@ -142,7 +142,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
             } else {
                 "East island water exclusion"
             }),
-            Transform3d::from_translation(Vec3::new(side * 52.0, 0.0, 0.0)),
+            Transform::from_translation(Vec3::new(side * 52.0, 0.0, 0.0)),
             WaterExclusion3d {
                 shape: WaterExclusionShape3d::Box {
                     half_extents: Vec3::new(33.2, 6.0, 23.2),
@@ -225,7 +225,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
     let root = coast.spawn(world, "Tideport archipelago")?;
     stonework.spawn(world, root)?;
 
-    let camera_pose = Transform3d::from_translation(Vec3::new(0.0, 94.0, 112.0))
+    let camera_pose = Transform::from_translation(Vec3::new(0.0, 94.0, 112.0))
         .try_looking_at(Vec3::new(0.0, 0.0, 0.0), Vec3::Y)
         .ok_or("invalid Tideport camera pose")?;
     let sky = world
@@ -370,7 +370,7 @@ impl Model {
     }
 
     pub fn spawn(self, world: &mut World, name: &str) -> DemoResult<Entity> {
-        let root = world.spawn((Name::new(name), Transform3d::default())).id();
+        let root = world.spawn((Name::new(name), Transform::default())).id();
         let paint = StandardMaterial::matte(Color::WHITE, 0.65);
         if !self.boxes.is_empty() {
             let dry = world.resource::<HarborPaint>().dry.clone();
@@ -1012,7 +1012,7 @@ fn lighthouse(world: &mut World, model: &mut Model) -> DemoResult {
     }
     world.spawn((
         Name::new("Lighthouse lantern"),
-        Transform3d::from_translation(at(17.9)),
+        Transform::from_translation(at(17.9)),
         Mesh3d::from_mesh(geometry::cylinder(1.55, 2.9, 16)?),
         StandardMaterial::from_color(Color::WHITE).emissive(Vec3::new(8.0, 3.8, 0.55)),
         PointLight {
@@ -1086,11 +1086,11 @@ pub fn update_weather(world: &mut World, seconds: f32) {
             };
         }
     }
-    if raining && let Some(mut rain) = world.get_mut::<Transform3d>(handles.rain) {
+    if raining && let Some(mut rain) = world.get_mut::<Transform>(handles.rain) {
         rain.translation = Vec3::new(0.45, -1.0, 0.0) * (seconds * 18.0 % 7.0);
     }
     let level = water_level(phase);
-    if let Some(mut pose) = world.get_mut::<Transform3d>(handles.water) {
+    if let Some(mut pose) = world.get_mut::<Transform>(handles.water) {
         pose.translation.y = level;
     }
     if let Some(mut rig) = world.get_mut::<WaterPlanarReflectionRig3d>(handles.reflection_rig) {

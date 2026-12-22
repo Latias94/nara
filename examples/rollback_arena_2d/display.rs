@@ -392,8 +392,8 @@ impl Canvas {
             self.line(pos + dir * 3., pos - dir * 14., 4., WHITE);
         }
         if let Some(duel) = prediction.filter(|d| d.show_ghosts) {
-            let predicted = project(game.ships[1]);
-            let actual = project(duel.reference().ships[1]);
+            let predicted = project(game.ship_position(1));
+            let actual = project(duel.reference().ship_position(1));
             if predicted.distance(actual) > 8. {
                 self.ghost(actual, predicted, GHOST.with_alpha(0.85));
             }
@@ -414,8 +414,8 @@ impl Canvas {
             }
         }
         for seat in 0..2 {
-            let pos = game.ships[seat];
-            let angle = (game.ships[1 - seat] - pos).to_angle();
+            let pos = game.ship_position(seat);
+            let angle = (game.ship_position(1 - seat) - pos).to_angle();
             let age = game.hit_at[seat].map_or(100., |at| (game.tick - at) as f32);
             self.ship(project(pos), angle, seat, game.tick as f32 / 60., age);
         }
@@ -552,7 +552,11 @@ impl Canvas {
     fn hud(&mut self, duel: &Match, controls: &Controls) {
         let lag = duel.lag_ms;
         let pending = duel.forced_turn.is_some_and(|t| t > duel.confirmed);
-        let diverged = duel.game().ships[1].distance(duel.reference().ships[1]) > 8. / SCALE;
+        let diverged = duel
+            .game()
+            .ship_position(1)
+            .distance(duel.reference().ship_position(1))
+            > 8. / SCALE;
         for x in [-598., -579.] {
             for side in [-1., 1.] {
                 self.line(

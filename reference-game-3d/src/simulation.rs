@@ -26,7 +26,7 @@ use nara::{
     scene::{
         RegisterSceneComponent, SceneManager,
         components::Collider3dSource,
-        spatial::{ChildOf, Transform3d, Visibility},
+        spatial::{ChildOf, Transform, Visibility},
         switch_scene_sync,
     },
 };
@@ -304,7 +304,7 @@ fn validate_room_actor(world: &World, entity: Entity, name: &str, size: &str) ->
     let mut current = Some(entity);
     while let Some(ancestor) = current {
         if world
-            .get::<Transform3d>(ancestor)
+            .get::<Transform>(ancestor)
             .is_some_and(|transform| !transform.scale.abs_diff_eq(Vec3::ONE, 1e-4))
         {
             return Err(format!(
@@ -331,7 +331,7 @@ fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: En
 
     let player = world
         .spawn((
-            Transform3d::from_translation(START),
+            Transform::from_translation(START),
             RigidBody3d::KinematicPosition,
             capsule,
             PLAYER_GROUPS,
@@ -339,7 +339,7 @@ fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: En
         .id();
     let relay = world
         .spawn((
-            Transform3d::from_translation(RELAY_CENTER),
+            Transform::from_translation(RELAY_CENTER),
             cuboid(RELAY_HALF),
             Sensor3d,
             groups(RELAY, SHOT),
@@ -347,7 +347,7 @@ fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: En
         .id();
     let exit = world
         .spawn((
-            Transform3d::from_translation(EXIT_CENTER),
+            Transform::from_translation(EXIT_CENTER),
             cuboid(EXIT_HALF),
             crate::VaultTriggerZone {
                 center: EXIT_CENTER,
@@ -363,12 +363,12 @@ fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: En
     let post = world
         .spawn((
             RigidBody3d::Static,
-            Transform3d::from_translation(GATE_CENTER + pivot),
+            Transform::from_translation(GATE_CENTER + pivot),
         ))
         .id();
     let gate = world
         .spawn((
-            Transform3d::from_translation(GATE_CENTER),
+            Transform::from_translation(GATE_CENTER),
             RigidBody3d::Dynamic,
             cuboid(GATE_HALF),
             SOLID_GROUPS,
@@ -416,7 +416,7 @@ fn advance_run(
         Res<CellRestState>,
     ),
     mut run: ResMut<Run>,
-    mut transforms: Query<&mut Transform3d>,
+    mut transforms: Query<&mut Transform>,
     mut joints: Query<&mut Joint3d>,
     (mut fired, mut restarted): (MessageWriter<PulseFired>, MessageWriter<RunRestarted>),
 ) -> Result<(), BevyError> {
@@ -556,7 +556,7 @@ fn advance_run(
                     radius: PULSE_RADIUS,
                 },
                 groups(SHOT, SOLID | RELAY),
-                Transform3d::from_translation(start),
+                Transform::from_translation(start),
             ))
             .id();
         run.pulse = Some(ActivePulse {
@@ -820,9 +820,9 @@ fn step(app: &mut App, ticks: usize) -> GameResult<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn pose(app: &App, entity: Entity) -> GameResult<Transform3d> {
+fn pose(app: &App, entity: Entity) -> GameResult<Transform> {
     app.world()
-        .get::<Transform3d>(entity)
+        .get::<Transform>(entity)
         .copied()
         .ok_or_else(|| format!("missing pose for {entity:?}").into())
 }

@@ -30,7 +30,7 @@ use nara::{
             StandardMaterial,
         },
         cook::cook_flattened_scene,
-        spatial::Transform3d,
+        spatial::Transform,
     },
 };
 
@@ -269,7 +269,7 @@ fn captures_authored_lightmaps_on_meshes_and_model_ancestors() {
     let scene = cook_authoring(&format!(
         r#"Scene(version: 1, id: "{SCENE_ID}", entities: [
         (id: "{MAIN_CAMERA}", name: "Main", components: {{
-            "nara.Transform3d": (translation: (0.0, 0.0, 4.0)),
+            "nara.Transform": (translation: (0.0, 0.0, 4.0)),
             "nara.Camera3dSource": (),
             "nara.Projection3dSource": (orthographic_height: 2.0),
         }}),
@@ -277,12 +277,12 @@ fn captures_authored_lightmaps_on_meshes_and_model_ancestors() {
             "nara.LightmapAtlas3d": (data: (width: 1, height: 1, pages: [[16384, 0, 0, 15360], [0, 0, 16384, 15360]])),
         }}),
         (id: "{FIRST_QUAD}", name: "Direct", components: {{
-            "nara.Transform3d": (translation: (-1.0, 0.0, 0.0)),
+            "nara.Transform": (translation: (-1.0, 0.0, 0.0)),
             "nara.Mesh3d": "{MESH_ID}",
             "nara.Lightmap3dSource": (atlas: "{ATLAS}", uv_set: {{ "Uv0": () }}),
         }}),
         (id: "{SECOND_QUAD}", name: "Inherited", components: {{
-            "nara.Transform3d": (translation: (1.0, 0.0, 0.0)),
+            "nara.Transform": (translation: (1.0, 0.0, 0.0)),
             "nara.ModelScene3dSource": (model: "{MODEL}"),
             "nara.Lightmap3dSource": (atlas: "{ATLAS}", layer: 1, uv_set: {{ "Uv0": () }}, intensity: 0.75),
         }}),
@@ -384,7 +384,7 @@ fn write_archive(path: &Path) {
         })
         .unwrap();
         row.set(
-            &Transform3d::from_translation(eye)
+            &Transform::from_translation(eye)
                 .try_looking_at(Vec3::ZERO, Vec3::Y)
                 .unwrap(),
         )
@@ -401,8 +401,7 @@ fn write_archive(path: &Path) {
         (MASKED_QUAD, Vec3::new(0.0, -1.5, 0.2)),
     ] {
         let mut row = SceneEntity::new(id.parse().unwrap(), "Quad");
-        row.set(&Transform3d::from_translation(translation))
-            .unwrap();
+        row.set(&Transform::from_translation(translation)).unwrap();
         row.set(&Mesh3d::product(AssetProductRef::primary(mesh_id)))
             .unwrap();
         if id == DETAIL_QUAD {
@@ -673,7 +672,7 @@ fn taa_camera(id: &str, name: &str, msaa_4x: bool, height: f32) -> SceneEntity {
         })
         .unwrap();
     camera
-        .set(&Transform3d::from_translation(5.0 * Vec3::Z))
+        .set(&Transform::from_translation(5.0 * Vec3::Z))
         .unwrap();
     camera.set(&TaaSettings::default()).unwrap();
     camera
@@ -708,7 +707,7 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
     let emissive = EMISSIVE.parse().unwrap();
     let environment = BLACK_ENVIRONMENT.parse().unwrap();
     let mut mirror = SceneEntity::new(FIRST_QUAD.parse().unwrap(), "Chrome receiver");
-    mirror.set(&Transform3d::default()).unwrap();
+    mirror.set(&Transform::default()).unwrap();
     mirror
         .set(&Mesh3d::product(AssetProductRef::primary(mesh)))
         .unwrap();
@@ -719,7 +718,7 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
     let capture_layers = RenderLayers::layer(5);
     let mut emitter = SceneEntity::new(SECOND_QUAD.parse().unwrap(), "Probe-only emitter LOD");
     emitter
-        .set(&Transform3d::from_translation(3.0 * Vec3::Z))
+        .set(&Transform::from_translation(3.0 * Vec3::Z))
         .unwrap();
     emitter.set(&capture_layers).unwrap();
     emitter
@@ -735,7 +734,7 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
 
     let mut probe = SceneEntity::new(DETAIL_QUAD.parse().unwrap(), "Dynamic reflection probe");
     probe
-        .set(&Transform3d::from_translation(0.75 * Vec3::Z))
+        .set(&Transform::from_translation(0.75 * Vec3::Z))
         .unwrap();
     probe
         .set(&ReflectionProbe3dSource {
@@ -904,7 +903,7 @@ fn entity_id_matches_sloped_scene_depth_through_a_halton_cycle() {
         .unwrap();
     let mut plane = SceneEntity::new(FIRST_QUAD.parse().unwrap(), "Sloped plane");
     plane
-        .set(&Transform3d::default().with_rotation(Quat::from_rotation_y(0.7)))
+        .set(&Transform::default().with_rotation(Quat::from_rotation_y(0.7)))
         .unwrap();
     plane
         .set(&Mesh3d::product(AssetProductRef::primary(mesh_id)))

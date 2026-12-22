@@ -80,7 +80,7 @@ fn spawn_lut_warmup(
                 ..Default::default()
             },
             grade,
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             RenderLayers::NONE,
             PlanarReflectionGuard,
         ))
@@ -166,7 +166,7 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
     let quality = *world.resource::<ShowcaseQuality>();
     let image = weather_tile()?;
     let sun = world
-        .spawn((DirectionalLight::default(), Transform3d::IDENTITY))
+        .spawn((DirectionalLight::default(), Transform::IDENTITY))
         .id();
     let ambient = world.spawn(AmbientLight::default()).id();
     let weather = world
@@ -187,7 +187,7 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
         world
             .spawn((
                 tower(climate, i, radii, quality),
-                Transform3d::from_translation(center),
+                Transform::from_translation(center),
             ))
             .id()
     });
@@ -210,7 +210,7 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
                     min_hysteresis: 0.22,
                     ..Default::default()
                 },
-                Transform3d::from_translation(center),
+                Transform::from_translation(center),
             ))
             .id()
     });
@@ -406,7 +406,7 @@ pub fn sync_atmosphere_and_gi(
                 intensity: climate.sun_intensity,
                 shadows_enabled: !quality.skip_shadows,
             },
-            Transform3d::IDENTITY.with_looking_to(climate.sun_direction, Vec3::Y),
+            Transform::IDENTITY.with_looking_to(climate.sun_direction, Vec3::Y),
         ));
         world.entity_mut(rig.ambient).insert(AmbientLight {
             color: rgb(climate.sky_shadow_tint),

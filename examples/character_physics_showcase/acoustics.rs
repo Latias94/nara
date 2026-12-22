@@ -107,7 +107,7 @@ impl Acoustics {
     }
 
     pub(crate) fn toggle_listener(self, world: &mut World) {
-        let mut transform = world.get_mut::<Transform3d>(self.listener).unwrap();
+        let mut transform = world.get_mut::<Transform>(self.listener).unwrap();
         transform.translation = if transform.translation == CLEAR {
             BLOCKED
         } else {
@@ -117,7 +117,7 @@ impl Acoustics {
     }
 
     pub(crate) fn draw_signal(self, world: &mut World) {
-        let from = world.get::<Transform3d>(self.listener).unwrap().translation;
+        let from = world.get::<Transform>(self.listener).unwrap().translation;
         let from_bits = from.to_array().map(f32::to_bits);
         let factor = world
             .get::<AudioOcclusion3d>(self.emitter)
@@ -255,7 +255,7 @@ pub(crate) fn spawn(world: &mut World, kit: &Kit) -> DemoResult<Acoustics> {
     let emitter = world
         .spawn((
             Name::new("Spatial pulse emitter"),
-            Transform3d::from_translation(SOURCE),
+            Transform::from_translation(SOURCE),
             AudioPlayer {
                 looping: true,
                 autoplay: false,
@@ -325,7 +325,7 @@ pub(crate) fn spawn(world: &mut World, kit: &Kit) -> DemoResult<Acoustics> {
         );
     }
 
-    let mut listen_pose = Transform3d::from_translation(CLEAR);
+    let mut listen_pose = Transform::from_translation(CLEAR);
     listen_pose.look_at(SOURCE, Vec3::Y);
     let listener = world
         .spawn((
@@ -429,7 +429,7 @@ fn interactive_audio_starts_silent_and_toggles_with_its_indicator() {
     let mut world = World::new();
     world.init_resource::<Assets<AudioClip>>();
     let kit = Kit::new().unwrap();
-    let camera = world.spawn(Transform3d::IDENTITY).id();
+    let camera = world.spawn(Transform::IDENTITY).id();
     let audio = spawn(&mut world, &kit).unwrap();
     let volume = |world: &World| world.get::<AudioPlayer>(audio.emitter).unwrap().volume;
     assert_eq!(volume(&world), 0.0);

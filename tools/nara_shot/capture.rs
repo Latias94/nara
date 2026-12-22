@@ -65,7 +65,7 @@ use nara::{
         SceneAsset, SceneError, SceneSpawnOptions, SceneSpawnOutcome,
         components::{ModelScene3dSource, ParticleEmitter3dSource, Trail3dSource},
         cooked::{CookedSceneError, UnknownComponentPolicy},
-        spatial::propagate_spatial_3d,
+        spatial::propagate_spatial,
         switch_scene_asset_sync_with_options,
     },
     ui::UiPlugin,
@@ -399,6 +399,7 @@ pub(super) fn prepare_preview(
         scene.source_id(),
         &asset,
         SceneSpawnOptions {
+            transform: None,
             unknown_components: UnknownComponentPolicy::Skip,
             skip_unregistered_dependencies: true,
         },
@@ -686,7 +687,7 @@ fn bind_preview_cameras(
     app.add_systems(
         CoreStage::Extract,
         (move |world: &mut World| camera::route(world, &camera_routes))
-            .after(propagate_spatial_3d)
+            .after(propagate_spatial)
             .before(RenderExtractSet::AdditionalViews),
     )?;
     Ok(bindings)
@@ -753,7 +754,7 @@ mod tests {
         scene::{
             Name,
             components::Camera3dSource,
-            spatial::{GlobalTransform3d, Transform3d},
+            spatial::{GlobalTransform, Transform},
         },
     };
     use nara_dev_protocol::visual_verification::CameraTarget;
@@ -791,12 +792,12 @@ mod tests {
                     ..Default::default()
                 },
                 CameraBrain3d::default(),
-                Transform3d::from_translation(physical_eye),
+                Transform::from_translation(physical_eye),
             ))
             .id();
         let bone = world
             .spawn(
-                Transform3d::from_translation(Vec3::new(3.0, 2.0, 1.0))
+                Transform::from_translation(Vec3::new(3.0, 2.0, 1.0))
                     .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
             )
             .id();
@@ -804,7 +805,7 @@ mod tests {
             .spawn((
                 VirtualCamera3d::default(),
                 BoneSocket {
-                    local_offset: Transform3d::from_translation(2.0 * Vec3::X),
+                    local_offset: Transform::from_translation(2.0 * Vec3::X),
                     ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
                 },
             ))
@@ -815,13 +816,18 @@ mod tests {
 
         let world = app.world();
         let expected_eye = Vec3::new(3.0, 2.0, -1.0);
-        let socket_pose = world.get::<GlobalTransform3d>(shot).unwrap();
+        let socket_pose = world.get::<GlobalTransform>(shot).unwrap();
         assert!(socket_pose.translation().abs_diff_eq(expected_eye, 1e-5));
         assert!(
             world
-                .get::<GlobalTransform3d>(physical_camera)
+                .get::<GlobalTransform>(physical_camera)
                 .unwrap()
                 .translation()
+                .abs_diff_eq(physical_eye, 1e-5)
+        );
+        let presentation = world.resource::<nara::render_data::CameraPresentationPoses3d>();
+        assert!(
+            Vec3::from(presentation.get(physical_camera).unwrap().translation)
                 .abs_diff_eq(expected_eye, 1e-5)
         );
         let view = world

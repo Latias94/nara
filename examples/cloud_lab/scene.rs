@@ -316,7 +316,7 @@ pub fn setup(
             msaa: MsaaSamples::Off,
             ..Default::default()
         },
-        Transform3d::from_translation(studio.eye()).looking_at(studio.focus, Vec3::Y),
+        Transform::from_translation(studio.eye()).looking_at(studio.focus, Vec3::Y),
         HdrSettings::aces(),
         BloomSettings {
             enabled: true,

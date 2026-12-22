@@ -119,7 +119,7 @@ fn towers(world: &mut World) -> DemoResult<[[Entity; 2]; 2]> {
             towers.block(at(11.75), Vec3::new(3.2, 0.22, 2.7), STEEL);
             signals[bank][lane] = world
                 .spawn((
-                    Transform3d::from_translation(at(12.56)),
+                    Transform::from_translation(at(12.56)),
                     Mesh3d::from_mesh(lens.clone()),
                     StandardMaterial::default(),
                 ))
@@ -174,7 +174,7 @@ fn crossing_gates(world: &mut World) -> DemoResult<([Entity; 4], [Entity; 4])> {
             AMBER,
         );
         let gate_entity = arm.spawn(world, "Bridge crossing gate arm")?;
-        if let Some(mut pose) = world.get_mut::<Transform3d>(gate_entity) {
+        if let Some(mut pose) = world.get_mut::<Transform>(gate_entity) {
             pose.translation = base + Vec3::Y * 1.15;
         }
         gates[idx] = gate_entity;
@@ -182,7 +182,7 @@ fn crossing_gates(world: &mut World) -> DemoResult<([Entity; 4], [Entity; 4])> {
         beacons[idx] = world
             .spawn((
                 Name::new("Bridge gate warning beacon"),
-                Transform3d::from_translation(base + Vec3::Y * 2.60),
+                Transform::from_translation(base + Vec3::Y * 2.60),
                 Mesh3d::from_mesh(beacon_mesh.clone()),
                 StandardMaterial::default(),
             ))
@@ -665,7 +665,7 @@ pub fn sync(world: &mut World) {
             .into_iter()
             .zip([CHANNEL_LEFT, CHANNEL_RIGHT])
         {
-            if let Some(mut bridge) = world.get_mut::<Transform3d>(entity) {
+            if let Some(mut bridge) = world.get_mut::<Transform>(entity) {
                 bridge.rotation = Quat::from_rotation_z(-x.signum() * angle);
                 bridge.translation = Vec3::new(x, BRIDGE_Y, 0.0);
             }
@@ -707,7 +707,7 @@ pub fn sync(world: &mut World) {
             } else {
                 1.0_f32
             };
-            if let Some(mut pose) = world.get_mut::<Transform3d>(gate) {
+            if let Some(mut pose) = world.get_mut::<Transform>(gate) {
                 pose.rotation = Quat::from_rotation_x(z_sign * gate_open_angle);
             }
             if let Some(mut mat) = world.get_mut::<StandardMaterial>(beacon)
@@ -717,7 +717,7 @@ pub fn sync(world: &mut World) {
             }
         }
         for (entity, (translation, rotation)) in handles.train.into_iter().zip(train_poses) {
-            if let Some(mut train) = world.get_mut::<Transform3d>(entity) {
+            if let Some(mut train) = world.get_mut::<Transform>(entity) {
                 train.translation = translation;
                 train.rotation = rotation;
             }
@@ -728,7 +728,7 @@ pub fn sync(world: &mut World) {
             .copied()
             .unwrap_or_else(|| WaterPreset3d::CoastalHarbor.water());
         let sampler = harbor_water_sampler(&harbor_water, state.tide_height);
-        if let Some(mut ferry) = world.get_mut::<Transform3d>(handles.ferry) {
+        if let Some(mut ferry) = world.get_mut::<Transform>(handles.ferry) {
             let ferry_fwd = ferry_pose.1 * Vec3::X;
             let ferry_yaw = (-ferry_fwd.z).atan2(ferry_fwd.x);
             let ferry_xz = Vec2::new(ferry_pose.0.x, ferry_pose.0.z);
@@ -760,7 +760,7 @@ pub fn sync(world: &mut World) {
             let sway_phase = state.sim_seconds * 0.85 + boat.phase_seed;
             let surge = current_push + Vec2::new(sway_phase.cos() * 0.14, sway_phase.sin() * 0.18);
             let up = Vec3::Y.lerp(sample.normal, 0.85).normalize_or(Vec3::Y);
-            if let Some(mut pose) = world.get_mut::<Transform3d>(boat.entity) {
+            if let Some(mut pose) = world.get_mut::<Transform>(boat.entity) {
                 pose.translation = Vec3::new(
                     boat.anchor_xz.x + surge.x,
                     sample.height - boat.draft,
@@ -780,7 +780,7 @@ pub fn sync(world: &mut World) {
                 * 0.14;
             let sway = state.sim_seconds * 1.15 + buoy.phase_seed;
             let up = Vec3::Y.lerp(sample.normal, 0.90).normalize_or(Vec3::Y);
-            if let Some(mut pose) = world.get_mut::<Transform3d>(buoy.entity) {
+            if let Some(mut pose) = world.get_mut::<Transform>(buoy.entity) {
                 pose.translation = Vec3::new(
                     buoy.anchor_xz.x + push.x + sway.cos() * 0.06,
                     sample.height - 0.10,
@@ -920,8 +920,8 @@ pub fn update_camera(world: &mut World) {
             (offset + Vec3::Y * 7.0, Vec3::new(0.0, 4.0, -2.0))
         }
     };
-    if let Some(pose) = Transform3d::from_translation(position).try_looking_at(subject, Vec3::Y)
-        && let Some(mut transform) = world.get_mut::<Transform3d>(handles.camera)
+    if let Some(pose) = Transform::from_translation(position).try_looking_at(subject, Vec3::Y)
+        && let Some(mut transform) = world.get_mut::<Transform>(handles.camera)
     {
         *transform = pose;
     }

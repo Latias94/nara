@@ -199,7 +199,7 @@ impl ToonSettings {
     }
 }
 
-/// Per-entity stylized cel material attached alongside `Mesh3d` and `Transform3d`.
+/// Per-entity stylized cel material attached alongside `Mesh3d` and `Transform`.
 #[derive(Debug, Clone, Component)]
 pub struct ToonMaterial {
     pub base_color: Color,
@@ -1442,6 +1442,7 @@ impl ToonShrinePipeline {
                 extent: attachment_extent,
                 viewport,
             },
+            false,
             nara::render_wgpu::ViewTemporalCuts {
                 geometry: self.cuts.get(&view.camera_entity).copied().flatten(),
                 lighting: None,
@@ -1511,7 +1512,7 @@ impl RenderViewPass for ToonShrinePipeline {
         for (mesh, transform, mat, vis) in world.iter_entities().filter_map(|e| {
             Some((
                 e.get::<Mesh3d>()?.0.inline_asset()?,
-                e.get::<GlobalTransform3d>()?,
+                e.get::<GlobalTransform>()?,
                 e.get::<ToonMaterial>()?,
                 e.get::<InheritedVisibility>(),
             ))
@@ -1559,7 +1560,7 @@ impl RenderViewPass for ToonShrinePipeline {
             if self.point_lights.len() >= MAX_POINT_LIGHTS {
                 break;
             }
-            if let (Some(light), Some(tr)) = (e.get::<PointLight>(), e.get::<GlobalTransform3d>()) {
+            if let (Some(light), Some(tr)) = (e.get::<PointLight>(), e.get::<GlobalTransform>()) {
                 let p = tr.translation();
                 self.point_lights.push(GpuPointLight {
                     pos_range: [p.x, p.y, p.z, light.range],

@@ -1,6 +1,7 @@
 //! Compare a fully informed duel with a local rollback simulation of the same inputs.
 mod arena;
 mod display;
+mod net_pose;
 use arena::Match;
 use display::HudAction;
 use nara::prelude::*;
@@ -78,7 +79,7 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
             ..Default::default()
         }
         .with_viewport_height(720.),
-        Transform2d::default(),
+        Transform::default(),
         HdrSettings::linear(),
         BloomSettings {
             threshold: 0.94,
@@ -301,7 +302,11 @@ fn verify(dir: &std::path::Path) -> DemoResult {
                 assert!(game == duel.reference());
             }
             "lag_prediction" => {
-                assert!(game.ships[1].distance(duel.reference().ships[1]) > 1.);
+                assert!(
+                    game.ship_position(1)
+                        .distance(duel.reference().ship_position(1))
+                        > 1.
+                );
                 assert_eq!(game.ships[0], duel.reference().ships[0]);
                 assert_eq!(duel.rewinds, 0);
             }
@@ -390,8 +395,8 @@ fn guided_turn_replays_the_same_tick_and_drains_confirmed_effects() {
     }
     assert_eq!(duel.game().tick, 113);
     assert_eq!(duel.game().ships[0], duel.reference().ships[0]);
-    let before = duel.game().ships[1];
-    let after = duel.reference().ships[1];
+    let before = duel.game().ship_position(1);
+    let after = duel.reference().ship_position(1);
     assert!(before.distance(after) > 1.);
     assert_eq!(duel.in_flight(), 10);
     assert_eq!(duel.rewinds, 0);

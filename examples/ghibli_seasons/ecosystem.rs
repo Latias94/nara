@@ -45,7 +45,7 @@ fn cherry(world: &mut World) -> DemoResult<()> {
     let Vec2 { x, y: z } = HERO_SAKURA_XZ;
     let hero = prepared.spawn(
         world,
-        Transform3d {
+        Transform {
             translation: Vec3::new(x, terrain_height(x, z) - 0.23, z),
             rotation: Quat::from_rotation_z(-0.146) * Quat::from_rotation_y(1.16),
             scale: Vec3::new(1.05, 1.04, 0.97),
@@ -524,7 +524,7 @@ fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 
             ..Default::default()
         };
         emitter.validate()?;
-        let mut entity = world.spawn((emitter, Transform3d::from_translation(origin)));
+        let mut entity = world.spawn((emitter, Transform::from_translation(origin)));
         if mesh {
             entity.insert(GpuParticleMesh3d(AssetSlot::inline(particle_mesh(i)?)));
         } else {

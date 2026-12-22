@@ -129,12 +129,12 @@ pub(crate) fn verify(source: RuntimeAssetSource) -> GameResult<()> {
     let relay = app.world().resource::<Run>().actors.relay;
     let origin = app
         .world()
-        .get::<Transform3d>(relay)
+        .get::<Transform>(relay)
         .ok_or("relay has no pose")?
         .translation;
     let listener = app
         .world_mut()?
-        .spawn(Transform3d::from_translation(origin - 10.0 * Vec3::X))
+        .spawn(Transform::from_translation(origin - 10.0 * Vec3::X))
         .id();
     install(&mut app, listener)?;
 
@@ -173,7 +173,7 @@ pub(crate) fn verify(source: RuntimeAssetSource) -> GameResult<()> {
         (sound.peak_right > 0.01 && sound.peak_right > 1.12 * sound.peak_left).then_some(sound)
     })?;
     app.world_mut()?
-        .get_mut::<Transform3d>(listener)
+        .get_mut::<Transform>(listener)
         .ok_or("listener disappeared")?
         .rotation = Quat::from_rotation_y(std::f32::consts::PI);
     let left = until(&mut app, |mixer| {

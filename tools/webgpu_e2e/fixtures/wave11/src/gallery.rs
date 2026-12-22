@@ -36,7 +36,7 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
         ..Default::default()
     });
     let origin = Vec3::X * ORIGIN_X;
-    let root = world.spawn(Transform3d::from_translation(origin)).id();
+    let root = world.spawn(Transform::from_translation(origin)).id();
     world.spawn((
         Camera3d::default()
             .with_normalized_viewport(
@@ -49,8 +49,9 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
                 near: 0.1,
                 far: None,
             }),
-        Transform3d::from_translation(origin + Vec3::new(0.0, 3.4, 11.5)).try_looking_at(origin + Vec3::new(0.0, 2.25, 0.0), Vec3::Y)
-        .ok_or("invalid gallery camera")?,
+        Transform::from_translation(origin + Vec3::new(0.0, 3.4, 11.5))
+            .try_looking_at(origin + Vec3::new(0.0, 2.25, 0.0), Vec3::Y)
+            .ok_or("invalid gallery camera")?,
         FloatingOrigin3d,
         MotionVectors3d { enabled: true },
         TemporalJitter3d::default(),
@@ -82,7 +83,7 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
         .spawn((
             Mesh3d::from_mesh(crystal_mesh()?),
             refracting.clone(),
-            Transform3d::from_xyz(0.0, 2.55, 0.65).with_rotation(Quat::from_rotation_y(0.21)),
+            Transform::from_xyz(0.0, 2.55, 0.65).with_rotation(Quat::from_rotation_y(0.21)),
             ChildOf(root),
         ))
         .id();
@@ -96,7 +97,9 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
 }
 
 fn material(desc: Material3dDescriptor) -> Result<StandardMaterial, Box<dyn Error>> {
-    Ok(StandardMaterial::from_asset(Arc::new(Material3dAsset::new(desc)?)))
+    Ok(StandardMaterial::from_asset(Arc::new(
+        Material3dAsset::new(desc)?,
+    )))
 }
 
 fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
@@ -115,9 +118,9 @@ fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
         world.spawn((
             Mesh3d::from_mesh(Arc::clone(&block)),
             mat.clone(),
-            Transform3d {
+            Transform {
                 scale,
-                ..Transform3d::from_translation(position)
+                ..Transform::from_translation(position)
             },
             ChildOf(root),
         ));
@@ -166,7 +169,7 @@ fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
         world.spawn((
             Mesh3d::from_mesh(geometry::cylinder(radius, thick, 32)?),
             mat.clone(),
-            Transform3d::from_xyz(0.0, y, 0.65),
+            Transform::from_xyz(0.0, y, 0.65),
             ChildOf(root),
         ));
     }
@@ -187,7 +190,7 @@ fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
         let x = sign * (2.58 + (column % 4) as f32 * 0.71);
         let height = 0.54 + (index % 5) as f32 * 0.22;
         MultiMesh3dInstance {
-            transform: Transform3d {
+            transform: Transform {
                 translation: Vec3::new(x, height * 0.5, 4.0 - 2.8 * row as f32),
                 rotation: Quat::from_rotation_y(index as f32 * 0.23),
                 scale: Vec3::new(1.0, height, 1.0),
@@ -207,14 +210,14 @@ fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
         MultiMesh3dInstances::new(instances.collect::<Vec<_>>())?,
     );
     pillars.material = Some(nara::asset::AssetSlot::handle(instanced_material));
-    world.spawn((pillars, Transform3d::IDENTITY, ChildOf(root)));
+    world.spawn((pillars, Transform::IDENTITY, ChildOf(root)));
     Ok(world
         .spawn((
             Mesh3d::from_mesh(block),
             amber,
-            Transform3d {
+            Transform {
                 scale: Vec3::new(0.10, 0.88, 0.11),
-                ..Transform3d::from_xyz(3.08, 2.0, 0.8)
+                ..Transform::from_xyz(3.08, 2.0, 0.8)
             },
             ChildOf(root),
         ))
@@ -249,7 +252,8 @@ fn lights_and_fog(world: &mut World, root: Entity) -> Result<(), Box<dyn Error>>
             intensity: 0.8,
             ..LightCookie3d::from_image(cookie)
         },
-        Transform3d::from_translation(Vec3::new(-4.0, 7.0, 3.0)).try_looking_at(Vec3::ZERO, Vec3::Y)
+        Transform::from_translation(Vec3::new(-4.0, 7.0, 3.0))
+            .try_looking_at(Vec3::ZERO, Vec3::Y)
             .ok_or("invalid sun pose")?,
         ChildOf(root),
     ));
@@ -264,7 +268,7 @@ fn lights_and_fog(world: &mut World, root: Entity) -> Result<(), Box<dyn Error>>
             range: 11.0,
             shadows_enabled: true,
         },
-        Transform3d::from_xyz(-3.4, 2.2, -2.0),
+        Transform::from_xyz(-3.4, 2.2, -2.0),
         ChildOf(root),
     ));
     world.spawn((
@@ -276,7 +280,8 @@ fn lights_and_fog(world: &mut World, root: Entity) -> Result<(), Box<dyn Error>>
             range: 13.0,
             ..Default::default()
         },
-        Transform3d::from_translation(Vec3::new(4.2, 4.2, 1.0)).try_looking_at(Vec3::new(0.0, 1.0, 0.65), Vec3::Y)
+        Transform::from_translation(Vec3::new(4.2, 4.2, 1.0))
+            .try_looking_at(Vec3::new(0.0, 1.0, 0.65), Vec3::Y)
             .ok_or("invalid area light pose")?,
         ChildOf(root),
     ));
@@ -298,7 +303,7 @@ fn lights_and_fog(world: &mut World, root: Entity) -> Result<(), Box<dyn Error>>
             edge_falloff: 0.78,
             ..Default::default()
         },
-        Transform3d::from_xyz(-2.25, 0.7, -1.1),
+        Transform::from_xyz(-2.25, 0.7, -1.1),
         ChildOf(root),
     ));
     Ok(())

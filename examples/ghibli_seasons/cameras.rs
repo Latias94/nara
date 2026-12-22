@@ -18,7 +18,7 @@ pub struct ShowcaseCameraRig {
 pub fn spawn_cameras(world: &mut World, target: RenderTarget, ctrl: &SeasonController) -> Entity {
     let interactive = target == RenderTarget::PrimaryWindow;
     let focus_anchor = world
-        .spawn(Transform3d::from_translation(
+        .spawn(Transform::from_translation(
             WATERWHEEL_HUB + Vec3::new(-0.23, 0.35, 0.55),
         ))
         .id();
@@ -82,13 +82,13 @@ pub fn spawn_cameras(world: &mut World, target: RenderTarget, ctrl: &SeasonContr
     camera_entity
 }
 
-fn authored_shot(kind: CameraShotKind) -> (Transform3d, CameraShot3d) {
+fn authored_shot(kind: CameraShotKind) -> (Transform, CameraShot3d) {
     let (eye, mut focus, focal_length_mm) = kind.pose();
     if kind == CameraShotKind::CreekWalk {
         // Keep a forward center ray in the reflected camera's oblique frustum.
         focus.y = 2.1;
     }
-    let transform = Transform3d::from_translation(eye).looking_at(focus, Vec3::Y);
+    let transform = Transform::from_translation(eye).looking_at(focus, Vec3::Y);
     let shot = CameraShot3d::new(
         transform.affine(),
         Projection3d::Perspective {

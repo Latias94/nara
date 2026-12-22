@@ -8,7 +8,7 @@ use nara_render_core::{
     Extent2d, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderTarget, ViewDimension,
     view::AdditionalViews,
 };
-use nara_scene::spatial::Spatial3dPlugin;
+use nara_scene::spatial::SpatialPlugin;
 use std::time::Duration;
 
 #[test]
@@ -18,7 +18,7 @@ fn render() {
 
 fn workload(bench: &mut Bench) {
     let mut app = App::new();
-    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.add_plugin(SpatialPlugin).unwrap();
     install_camera3d_extraction(&mut app).unwrap();
     let image = RenderImage2d::allocate_handle().unwrap();
     let mut targets = RenderImageTargets::default();
@@ -45,7 +45,7 @@ fn workload(bench: &mut Bench) {
             MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 1000]).unwrap();
         let mut frame = 0u32;
         let camera2d = nara_render_2d::Camera2d::default();
-        let pose = nara_scene::spatial::GlobalTransform2d::default();
+        let pose = nara_scene::spatial::GlobalTransform::default();
         let mut tick = || {
             app.update_with_delta(Duration::ZERO).unwrap();
             let views = app

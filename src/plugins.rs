@@ -18,10 +18,13 @@ impl PluginGroup for MinimalPlugins {
             .add_default::<nara_app::diagnostics::DiagnosticsPlugin>()
             .add_default::<nara_asset::AssetPlugin>()
             .add_default::<nara_scene::SpatialPlugin>();
-        #[cfg(feature = "scene-3d")]
-        let plugins = plugins.add_default::<nara_scene::spatial::Spatial3dPlugin>();
         #[cfg(feature = "scene-cooked")]
         let plugins = plugins.add_default::<nara_scene::ScenePlugin>();
+        #[cfg(all(
+            feature = "scene-cooked",
+            any(feature = "physics-2d", feature = "runtime-2d")
+        ))]
+        let plugins = plugins.add_default::<TilemapSchedulePlugin>();
         #[cfg(any(
             feature = "runtime-2d",
             feature = "camera-rig-3d",
@@ -36,6 +39,53 @@ impl PluginGroup for MinimalPlugins {
         #[cfg(feature = "replay")]
         let plugins = plugins.add_default::<nara_input::replay::FixedInputReplayPlugin>();
         plugins
+    }
+}
+
+#[cfg(all(
+    feature = "scene-cooked",
+    any(feature = "physics-2d", feature = "runtime-2d")
+))]
+#[derive(Default)]
+struct TilemapSchedulePlugin;
+
+#[cfg(all(
+    test,
+    feature = "scene-cooked",
+    any(feature = "physics-2d", feature = "runtime-2d")
+))]
+#[test]
+fn minimal_plugins_reuse_the_tilemap_schedule() {
+    let mut app = nara_app::App::new();
+    app.add_plugins((MinimalPlugins, MinimalPlugins)).unwrap();
+    assert!(app.has_plugin(TilemapSchedulePlugin::declaration().id));
+}
+
+#[cfg(all(
+    feature = "scene-cooked",
+    any(feature = "physics-2d", feature = "runtime-2d")
+))]
+impl Plugin for TilemapSchedulePlugin {
+    fn declaration() -> &'static nara_app::PluginDeclaration {
+        use nara_app::{PluginCategory, PluginDeclaration, PluginId, RollbackCompatibility};
+
+        const DECLARATION: PluginDeclaration = PluginDeclaration::new(
+            PluginId::new("nara.tilemap.schedule"),
+            PluginCategory::Runtime,
+        )
+        .with_rollback_compatibility(RollbackCompatibility::Deterministic);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        use nara_ecs::IntoScheduleConfigs;
+        use nara_scene::{ResolveTilemapAssets, spatial::SpatialFixedSet};
+
+        app.configure_sets(
+            nara_app::CoreStage::FixedUpdate,
+            ResolveTilemapAssets.in_set(SpatialFixedSet::ResolveTilemapAssets),
+        )?;
+        Ok(())
     }
 }
 

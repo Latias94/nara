@@ -68,13 +68,7 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
         powered: round.can_extract(),
     };
     let sources = world
-        .query::<(
-            Entity,
-            &SceneMember,
-            &SceneActor,
-            &SpriteSource,
-            &Transform2d,
-        )>()
+        .query::<(Entity, &SceneMember, &SceneActor, &SpriteSource, &Transform)>()
         .iter(world)
         .filter(|(_, member, _, _, _)| **member == owner)
         .map(|(entity, _, actor, source, pose)| (entity, actor.role, source.clone(), *pose))
@@ -130,8 +124,8 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
                 ));
                 effects.gate = Some(entity);
                 if effects.powered {
-                    if let Some(mut transform) = world.get_mut::<Transform2d>(entity) {
-                        transform.scale = pose.scale * POWERED_SCALE;
+                    if let Some(mut transform) = world.get_mut::<Transform>(entity) {
+                        transform.scale = pose.scale * Vec3::new(POWERED_SCALE, POWERED_SCALE, 1.0);
                     }
                     if let Some(mut sprite) = world.get_mut::<Sprite>(entity) {
                         sprite.material.tint = GATE_POWERED;
@@ -272,14 +266,14 @@ fn decorate_actor(
     owner: SceneMember,
     entity: Entity,
     source: &SpriteSource,
-    pose: Transform2d,
+    pose: Transform,
     role: Actor,
 ) {
     match role {
         Actor::Pilot => quad(
             world,
             owner,
-            pose.translation,
+            pose.xy(),
             source.size * 0.81,
             Color::rgb(0.035, 0.18, 0.20),
             -6,
@@ -288,7 +282,7 @@ fn decorate_actor(
             quad(
                 world,
                 owner,
-                pose.translation,
+                pose.xy(),
                 source.size * 1.73,
                 Color::rgb(0.16, 0.115, 0.035),
                 -6,
@@ -358,7 +352,7 @@ fn quad(
 ) {
     world.spawn((
         owner,
-        Transform2d::from_translation(position),
+        Transform::from_translation(position.extend(0.0)),
         Visibility::Inherited,
         Sprite::from_color(size, color).with_layer(layer),
     ));
@@ -375,7 +369,7 @@ fn detail(
     world.spawn((
         owner,
         ChildOf(parent),
-        Transform2d::default(),
+        Transform::default(),
         Visibility::Inherited,
         Sprite::from_color(size, color).with_layer(layer),
     ));
@@ -402,7 +396,7 @@ fn spawn_tail(world: &mut World, owner: SceneMember, pilot: Entity) -> SystemRes
         .spawn((
             owner,
             ChildOf(pilot),
-            Transform2d::from_xy(0.0, -13.0),
+            Transform::from_xy(0.0, -13.0),
             emitter,
         ))
         .id())
@@ -411,7 +405,7 @@ fn spawn_tail(world: &mut World, owner: SceneMember, pilot: Entity) -> SystemRes
 fn spawn_cell_sparks(
     world: &mut World,
     owner: SceneMember,
-    pose: Transform2d,
+    pose: Transform,
     index: usize,
 ) -> SystemResult<Entity> {
     let emitter = ParticleEmitter2d::new(ParticleEmitterConfig {
@@ -432,7 +426,7 @@ fn spawn_cell_sparks(
     Ok(world
         .spawn((
             owner,
-            Transform2d::from_translation(pose.translation),
+            Transform::from_translation(pose.translation),
             emitter,
         ))
         .id())
@@ -448,7 +442,7 @@ pub(super) fn update_appearance(
         Query<&mut ParticleEmitterState2d>,
         Query<&mut CameraShake2dState>,
     ),
-    mut gates: Query<(&SpriteSource, &mut Sprite, &mut Transform2d)>,
+    mut gates: Query<(&SpriteSource, &mut Sprite, &mut Transform)>,
     (settings, device): (Option<Res<Settings>>, Option<Res<ActiveInputDevice>>),
     mut rumble: Option<MessageWriter<GamepadRumble>>,
 ) -> SystemResult {
@@ -517,7 +511,7 @@ pub(super) fn update_appearance(
         if powered {
             commands.entity(gate).insert(
                 Tween2d::new(Duration::from_millis(300), Easing::CubicOut)
-                    .with_scale(rest, rest * POWERED_SCALE)
+                    .with_scale(rest.truncate(), rest.truncate() * POWERED_SCALE)
                     .with_tint(source.tint(), GATE_POWERED),
             );
         } else {

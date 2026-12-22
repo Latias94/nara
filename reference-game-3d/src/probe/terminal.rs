@@ -448,7 +448,7 @@ impl TerminalProbe {
                             self.blocker = Some(
                                 commands
                                     .spawn((
-                                        Transform3d::from_translation(target.blocker_center),
+                                        Transform::from_translation(target.blocker_center),
                                         Collider3d::Sphere { radius: 0.32 },
                                     ))
                                     .id(),

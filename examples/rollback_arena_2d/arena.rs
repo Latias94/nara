@@ -1,4 +1,5 @@
 //! Two independent fixed worlds. Only the delayed receiver publishes sound effects.
+use super::net_pose::NetPose2d;
 use super::*;
 use nara_app::{ConfirmedEffectQueue, FixedBytes, FixedCheckpoint};
 use nara_input::RecordedActions;
@@ -37,11 +38,17 @@ pub struct Pulse {
 pub struct Combat {
     pub tick: u64,
     pub changed: u64,
-    pub ships: [Vec2; 2],
+    pub ships: [NetPose2d; 2],
     pub score: [u64; 2],
     pub hit_at: [Option<u64>; 2],
     last_shot: [u64; 2],
     pub pulses: Vec<Pulse>,
+}
+
+impl Combat {
+    pub fn ship_position(&self, seat: usize) -> Vec2 {
+        self.ships[seat].translation
+    }
 }
 
 // Shooter, launch tick and lane identify a shot across corrected trajectories.
@@ -62,7 +69,7 @@ fn steer(input: Res<FixedActionState>, mut pilots: Query<(&Pilot, &mut Velocity2
 
 fn battle(
     input: Res<FixedActionState>,
-    pilots: Query<(&Pilot, &Transform2d)>,
+    pilots: Query<(&Pilot, &Transform)>,
     changed: Query<(), Changed<Pilot>>,
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
@@ -74,13 +81,13 @@ fn battle(
     effects.rollback_from(tick);
     state.changed += changed.iter().count() as u64;
     for (pilot, pose) in &pilots {
-        state.ships[pilot.0.get() as usize] = pose.translation;
+        state.ships[pilot.0.get() as usize] = (*pose).into();
     }
     for (seat, id) in [LOCAL, REMOTE].into_iter().enumerate() {
         if input.for_seat(id).pressed("pulse") && tick - state.last_shot[seat] >= 16 {
             state.last_shot[seat] = tick;
-            let pos = state.ships[seat];
-            let aim = (state.ships[1 - seat] - pos).normalize_or_zero();
+            let pos = state.ship_position(seat);
+            let aim = (state.ship_position(1 - seat) - pos).normalize_or_zero();
             for lane in -1..=1 {
                 state.pulses.push(Pulse {
                     seat,
@@ -101,7 +108,11 @@ fn battle(
             }
         }
         let seat = pulse.seat;
-        if pulse.pos.distance_squared(state.ships[1 - seat]) < 0.88 * 0.88 {
+        if pulse
+            .pos
+            .distance_squared(state.ships[1 - seat].translation)
+            < 0.88 * 0.88
+        {
             state.score[seat] += 1;
             state.hit_at[1 - seat] = Some(tick);
             effects.enqueue(tick, (seat, pulse.born, pulse.lane), seat);
@@ -134,7 +145,7 @@ fn peer() -> DemoResult<RollbackSession> {
             size[axis] = 1.;
             world.spawn((
                 identity((i * 2 + axis) as u8),
-                Transform2d::from_translation(center),
+                Transform::from_translation(center.extend(0.0)),
                 Collider2d::rect(size),
                 PhysicsMaterial2d::new(0., 1.),
             ));
@@ -142,7 +153,7 @@ fn peer() -> DemoResult<RollbackSession> {
         world.spawn((
             identity(4 + i as u8),
             Pilot([LOCAL, REMOTE][i]),
-            Transform2d::from_xy(sign * 6.8, sign * 1.2),
+            Transform::from_xy(sign * 6.8, sign * 1.2),
             RigidBody2d::Dynamic,
             GravityScale2d(0.),
             Velocity2d::default(),
@@ -160,7 +171,8 @@ fn peer() -> DemoResult<RollbackSession> {
             digest.push_u64(game.score[i]);
             digest.push_u64(game.last_shot[i]);
             digest.push_u64(game.hit_at[i].unwrap_or_default());
-            digest.push_vec2(game.ships[i])?;
+            digest.push_vec2(game.ships[i].translation)?;
+            digest.push_f32(game.ships[i].angle)?;
         }
         digest.push_u64(game.pulses.len() as u64);
         for p in &game.pulses {
@@ -282,7 +294,7 @@ impl Match {
     }
     fn opponent(&mut self, tick: u64) -> RecordedActions {
         // Hold each course long enough for last-input prediction to converge after a turn.
-        let pos = self.reference().ships[1];
+        let pos = self.reference().ship_position(1);
         if self.forced_turn == Some(tick) {
             let reverse = -self.remote_drive;
             let near_wall = (pos + reverse * 2.).abs().cmpgt(LIMIT - Vec2::splat(0.8));
@@ -365,7 +377,7 @@ impl Match {
             .transit
             .len()
             .saturating_sub(keep.min(WINDOW as usize - 1));
-        let before = self.game().ships[1];
+        let before = self.game().ship_position(1);
         if count > 0
             && let Some(from) = self.b.submit_inputs(
                 self.transit
@@ -379,7 +391,7 @@ impl Match {
             self.last_replay = Some(replay);
             self.correction = Some(Correction {
                 before,
-                after: self.game().ships[1],
+                after: self.game().ship_position(1),
                 received: tick,
             });
         }
@@ -469,7 +481,12 @@ fn interactive_lag_captures_pre_rewind_snaps_with_full_parity() {
         if duel.correction.is_some_and(|c| c.before != c.after) {
             saw_snap = true;
         }
-        if duel.game().ships[1].distance(duel.reference().ships[1]) > 0.08 {
+        if duel
+            .game()
+            .ship_position(1)
+            .distance(duel.reference().ship_position(1))
+            > 0.08
+        {
             saw_divergence = true;
         }
     }

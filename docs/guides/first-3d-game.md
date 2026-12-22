@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let world = app.world_mut()?;
     world.spawn((
         Camera3d { msaa: MsaaSamples::X4, ..Default::default() },
-        Transform3d::from_translation(Vec3::new(0.0, 0.0, 5.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)),
         EnvironmentMap::try_equirectangular(2, 1, vec![[0.1, 0.12, 0.16]; 2])?,
     ));
     world.spawn(DirectionalLight { shadows_enabled: true, ..Default::default() });
@@ -62,7 +62,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The camera and `DirectionalLight` look along their local `-Z` axes. Set their poses with
-`Transform3d`. Add a `PointLight` for light in all directions or a `SpotLight` for a cone.
+`Transform`. The same component describes model and camera poses in mixed 2D and 3D scenes,
+with `GlobalTransform` publishing the composed affine through the hierarchy.
+Add a `PointLight` for light in all directions or a `SpotLight` for a cone.
 Choose a range and enable their shadows when needed. Supply a linear HDR panorama or six
 cubemap faces to the camera's `EnvironmentMap` to light and reflect the scene.
 The default 3D tone mapper is AgX. See the [shader and rendering guide](shaders-and-rendering.md)

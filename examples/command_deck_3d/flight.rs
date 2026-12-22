@@ -17,7 +17,7 @@ fn turn(t: f32, phase: f32) -> Quat {
     Quat::from_rotation_y(t * 0.85 + phase)
 }
 
-pub fn camera(i: usize, t: f32) -> Transform3d {
+pub fn camera(i: usize, t: f32) -> Transform {
     let (eye, aim) = match i {
         0 => (Vec3::new(21., 31., 35.), Vec3::new(0., 0., 3.)),
         1 => {
@@ -32,7 +32,7 @@ pub fn camera(i: usize, t: f32) -> Transform3d {
         3 => (Vec3::new(3.1, 3.15, 14.1), Vec3::new(1.9, 3.55, 0.)),
         _ => (Vec3::new(-9., 14., -5. + t.sin()), Vec3::new(1., 1., 1.)),
     };
-    Transform3d::from_translation(eye).looking_at(aim, Vec3::Y)
+    Transform::from_translation(eye).looking_at(aim, Vec3::Y)
 }
 
 fn centre(i: usize) -> Vec3 {
@@ -119,7 +119,7 @@ pub fn spawn(world: &mut World) -> DemoResult {
                 mat.clone(),
                 orbit.clone(),
                 MaterialInstanceData3d(p.extend(phase)),
-                Transform3d::default(),
+                Transform::default(),
             ));
             if i == 0 {
                 part.insert(Outline3d::VISIBLE.with_color(Color::rgb(0.04, 1.5, 2.5)));
@@ -137,7 +137,7 @@ pub fn spawn(world: &mut World) -> DemoResult {
             };
             world.spawn((
                 Jet { phase, offset },
-                Transform3d::from_translation(turn(0., phase) * offset),
+                Transform::from_translation(turn(0., phase) * offset),
                 Trail3d::new(TrailSettings3d {
                     lifetime: 0.78,
                     min_distance: 0.025,
@@ -163,7 +163,7 @@ pub fn spawn(world: &mut World) -> DemoResult {
             Color::rgb(0.05, 2.8, 5.)
         };
         world.spawn((
-            Transform3d::from_translation(origin),
+            Transform::from_translation(origin),
             ParticleEmitter3d::new(ParticleSettings3d {
                 shape: ParticleShape3d::VelocityStretched {
                     stretch_seconds: 0.041,
@@ -188,7 +188,7 @@ pub fn spawn(world: &mut World) -> DemoResult {
 
 pub fn animate(
     time: Res<VirtualTime>,
-    mut jets: Query<(&Jet, &mut Transform3d)>,
+    mut jets: Query<(&Jet, &mut Transform)>,
     mut lamps: Query<&mut PointLight, With<Pulse>>,
 ) {
     let t = time.elapsed_seconds() as f32;

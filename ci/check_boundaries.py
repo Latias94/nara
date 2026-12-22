@@ -1209,6 +1209,131 @@ def check_nextest_gpu_coverage(root=Path(".")):
         raise SystemExit("\n".join(sorted(errors)))
 
 
+RETIRED_SPATIAL_SYMBOLS = (
+    "Transform2d", "Transform3d", "GlobalTransform2d", "GlobalTransform3d",
+    "Spatial3dPlugin", "Spatial3dPass", "Spatial2dPass", "SPATIAL_3D_PLUGIN_ID",
+    "SpatialPropagation3d", "SpatialRoots3d", "propagate_spatial_3d", "register_spatial_3d",
+    "propagate_dirty_entities_2d", "propagate_dirty_entities_3d", "has_valid_spatial_ancestry_3d",
+    "ReadTransforms2d", "ReadTransforms3d", "WriteTransforms2d", "WriteTransforms3d",
+    "Transforms2d", "Transforms3d", "SetTransform2d", "SetTransform3d",
+    "read_transforms2d", "read_transforms3d", "write_transforms2d", "write_transforms3d",
+    "transforms2d", "transforms3d", "set_transform2d", "set_transform3d",
+    "PosePostProcessSet::Propagate", "SpatialSet::AfterFixed", "SpatialSet::PostUpdate",
+)
+RETIRED_SPATIAL_TOKENS = re.compile(
+    r"\b(?:nara\.Transform(?:2d|3d)|"
+    + "|".join(re.escape(name).replace("::", r"\s*::\s*") for name in RETIRED_SPATIAL_SYMBOLS)
+    + r")\b"
+)
+
+# Audit the actual input declaration or rejection expression, including its Rust context.
+# Each entry authorizes one occurrence. Matching tokens tolerates rustfmt changes and
+# prevents a string containing source code from impersonating an approved statement.
+_RETIRED_SCHEMAS = (
+    '#[schema(crate = "nara_reflect", id = "nara.Transform2d", version = 1)] struct RetiredPlanar',
+    '#[schema(crate = "nara_reflect", id = "nara.Transform3d", version = 1)] struct RetiredVolume',
+)
+SPATIAL_MIGRATION_INPUTS = {
+    "crates/nara_dev_protocol/src/editor_ipc.rs": (
+        'for retired_tag in ["set_transform2d", "set_transform3d"] { '
+        'value["op"] = json!(retired_tag); '
+        'assert!(serde_json::from_value::<ProposalOpWire>(value.clone()).is_err()); }',
+    ),
+    "crates/nara_scene_data/src/authoring/migration/spatial.rs": (
+        '#[schema(crate = "nara_reflect", id = "nara.Transform2d", version = 1, default)] struct PlanarSource',
+        '#[schema(crate = "nara_reflect", id = "nara.Transform3d", version = 1, default)] struct VolumetricSource',
+    ),
+    "crates/nara_scene/src/cooked/wire.rs": (
+        'let retired = ["nara.Transform2d", "nara.Transform3d"].map(|id| (type_hash(id), id));',
+    ),
+    "crates/nara_scene/tests/integration/cooked.rs": _RETIRED_SCHEMAS,
+    "crates/nara_project/tests/integration/cook_spatial.rs": _RETIRED_SCHEMAS,
+    "tests/integration/builtin_schema_round_trip/retired_spatial.rs": (
+        '#[schema(id = "nara.Transform2d", version = 1)] struct RetiredPlanar',
+        '#[schema(id = "nara.Transform3d", version = 1)] struct RetiredVolume',
+    ),
+    "crates/nara_animation/src/graph/source.rs": (
+        'track.component.as_str() == "nara.Transform2d" && matches!(track.path.segments().first(),',
+    ),
+    "crates/nara_animation/tests/integration/property_animation_clip.rs": (
+        'let planar = |path: &str, keyframes| { PropertyTrack::new(None, ComponentTypeId::new("nara.Transform2d"),',
+        'let legacy = |target, path: &str, keys| { PropertyTrack::new(target, ComponentTypeId::new("nara.Transform2d"),',
+    ),
+    "crates/nara_animation/tests/integration/timeline.rs": (
+        'tracks: vec![TimelineTrack::Property { target: target.clone(), component_type: "nara.Transform2d".into(),',
+        'let input = |path: &str, key| TimelineTrack::Property { target: target.clone(), component_type: "nara.Transform2d".into(),',
+    ),
+    "crates/nara_animation/tests/integration/animation_graph/source_loading.rs": (
+        'let legacy = PropertyAnimationClip::from_ron(r#"PropertyAnimationClip(duration_ns: 30, tracks: [\n'
+        '        (component: "nara.Transform2d", path: "scale.x", keyframes: [\n'
+        '            (time_ns: 0, value: F32(2.0)), (time_ns: 30, value: F32(3.0)),\n'
+        '        ]),\n    ])"#',
+    ),
+    "crates/nara_nav_bake/src/bake/three_d/scene.rs": (
+        'let retired = ["nara.Transform2d", "nara.Transform3d"].map(ComponentTypeId::new);',
+    ),
+    "crates/nara_nav_bake/src/bake/three_d/tests/authored_scene.rs": (
+        'fn scene_bake_rejects_retired_parent_poses_before_appending_geometry() { '
+        'for id in ["nara.Transform2d", "nara.Transform3d"] {',
+    ),
+    "crates/nara_nav_bake/src/bake/three_d/tests/authored_scene/cache.rs": (
+        'write_scene("nara.Transform2d"); write_prefab("nara.Transform3d");',
+        'assert_rejected(room, "nara.Transform2d");',
+        'assert_rejected(&prefab_id, "nara.Transform3d");',
+        'write_prefab("nara.Transform3d"); assert_rejected(&prefab_id, "nara.Transform3d");',
+    ),
+}
+
+
+def migration_input_spans(relative, source):
+    if relative not in SPATIAL_MIGRATION_INPUTS:
+        return []
+    tokens = list(rust_tokens(source))
+    values = [token for token, _ in tokens]
+    spans = []
+    for context in SPATIAL_MIGRATION_INPUTS[relative]:
+        expected = [token for token, _ in rust_tokens(context)]
+        for start, token in enumerate(values):
+            if token != expected[0] or values[start:start + len(expected)] != expected:
+                continue
+            spans.extend((offset, offset + len(value))
+                         for value, offset in tokens[start:start + len(expected)]
+                         if rust_string_value(value) is not None)
+            break
+    return spans
+
+
+def check_retired_spatial_tokens(root=Path(".")):
+    root = Path(root)
+    directories = (
+        "src", "crates", "tests", "examples", "reference-game", "reference-game-3d", "tools",
+        "docs/architecture", "docs/guides",
+    )
+    files = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *directories],
+        cwd=root, encoding="utf-8",
+    ).split("\0")
+    violations = []
+    for relative in sorted(set(files)):
+        path = root / relative
+        if path.suffix.lower() not in {
+            ".rs", ".ron", ".toml", ".json", ".gltf", ".in", ".fret", ".wesl", ".wgsl",
+            ".py", ".js", ".mjs", ".ts", ".md",
+        }:
+            continue
+        if not path.is_file():
+            continue
+        source = path.read_text(encoding="utf-8")
+        allowed_strings = migration_input_spans(relative, source)
+        for match in RETIRED_SPATIAL_TOKENS.finditer(source):
+            if any(start <= match.start() and match.end() <= end for start, end in allowed_strings):
+                continue
+            line = source.count("\n", 0, match.start()) + 1
+            violations.append(f"{relative}:{line} uses retired spatial token {match.group()}")
+    if violations:
+        raise SystemExit("\n".join(violations))
+
+
 def check_rust_sources():
     prohibited = re.compile(
         r"\bpub\s+mod\s+__private\b|\b__RuntimeDriverPort\b|"
@@ -1475,6 +1600,7 @@ def main(argv=None):
     parser.add_argument("--skip-webgpu-tests", action="store_true",
                         help="Skip the WebGPU shader unit-test build and run")
     args = parser.parse_args(argv)
+    check_retired_spatial_tokens()
     check_asset_classification()
     check_workspace_manifests()
     check_workspace_dag_health()

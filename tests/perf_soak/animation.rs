@@ -5,9 +5,9 @@ use nara_animation::{
     TweenPlugin,
 };
 use nara_asset::{AssetPlugin, add_asset};
-use nara_core::Vec2;
+use nara_core::{Vec2, Vec3};
 use nara_reflect::{ComponentTypeId, Schema};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 use std::time::Duration;
 
 #[test]
@@ -20,11 +20,17 @@ fn workload(bench: &mut Bench) {
     app.add_plugins((AssetPlugin, AnimationPlugin, TweenPlugin))
         .unwrap();
     let length = Duration::from_secs(4);
-    let key = |t, x| PropertyKeyframe::new(t, KeyframeValue::Vec2(Vec2::splat(x)), Easing::Linear);
+    let key = |time, value| {
+        PropertyKeyframe::new(
+            time,
+            KeyframeValue::Vec3(Vec3::splat(value)),
+            Easing::Linear,
+        )
+    };
     let child = "4f99b200-2a5e-4872-8d3d-000000000002".parse().unwrap();
     let track = PropertyTrack::new(
         Some(child),
-        ComponentTypeId::new(Transform2d::COMPONENT_ID),
+        ComponentTypeId::new(Transform::COMPONENT_ID),
         "translation".parse().unwrap(),
         vec![key(Duration::ZERO, 0.), key(length, 4.)],
     )
@@ -41,11 +47,11 @@ fn workload(bench: &mut Bench) {
         let world = app.world_mut().unwrap();
         let ids = (0..256)
             .map(|_| {
-                let target = world.spawn(Transform2d::default()).id();
+                let target = world.spawn(Transform::default()).id();
                 let owner = world
                     .spawn((
                         AnimationTargetEntities::new([(child, target)].into()),
-                        Transform2d::default(),
+                        Transform::default(),
                         AnimationPlayer::new(clip),
                         Tween2d::new(length, Easing::QuadIn).with_scale(Vec2::ONE, Vec2::splat(2.)),
                     ))
@@ -62,9 +68,9 @@ fn workload(bench: &mut Bench) {
         }
         let world = app.world_mut().unwrap();
         for (id, target) in ids {
-            let t = world.get::<Transform2d>(id).unwrap();
+            let t = world.get::<Transform>(id).unwrap();
             assert!(t.scale.x > 1.);
-            let translated = world.get::<Transform2d>(target).unwrap().translation.x;
+            let translated = world.get::<Transform>(target).unwrap().translation.x;
             assert!(translated > if measured { 2. } else { 0. });
             assert!(world.get::<AnimationPlayer>(id).unwrap().error().is_none());
             assert!(world.despawn(id));

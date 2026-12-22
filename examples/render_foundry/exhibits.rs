@@ -32,7 +32,7 @@ pub fn spawn_material_exhibits(
         reactor,
         ReactorCore,
         Outline3d::VISIBLE,
-        Transform3d::from_translation(REACTOR_CENTER),
+        Transform::from_translation(REACTOR_CENTER),
     ));
 
     let guard = StandardMaterial::from_color(Color::rgb(0.055, 0.29, 0.34))
@@ -52,7 +52,7 @@ pub fn spawn_material_exhibits(
             guard.clone(),
             containment.clone(),
             Outline3d::VISIBLE,
-            Transform3d::from_translation(REACTOR_CENTER),
+            Transform::from_translation(REACTOR_CENTER),
         ));
     }
 
@@ -65,7 +65,7 @@ pub fn spawn_material_exhibits(
             .roughness(0.15),
         prism,
         NotShadowCaster,
-        Transform3d::from_translation(lens_position)
+        Transform::from_translation(lens_position)
             .with_rotation(Quat::from_rotation_y(-0.46))
             .with_scale(Vec3::splat(0.84)),
     ));
@@ -73,11 +73,11 @@ pub fn spawn_material_exhibits(
         Name::new("PrismSocket"),
         Mesh3d::from_mesh(geometry::cylinder(0.60, 0.45, 8)?),
         chassis.clone(),
-        Transform3d::from_translation(Vec3::new(lens_position.x, 0.225, lens_position.z)),
+        Transform::from_translation(Vec3::new(lens_position.x, 0.225, lens_position.z)),
     ));
 
     let diagnostic_size = Vec2::new(3.05, 1.78);
-    let diagnostic_mount = Transform3d::from_translation(Vec3::new(-4.18, 1.67, -0.67))
+    let diagnostic_mount = Transform::from_translation(Vec3::new(-4.18, 1.67, -0.67))
         .with_rotation(Quat::from_rotation_y(0.21));
     world.spawn((
         Name::new("ArrayDiagnosticDisplay"),
@@ -95,13 +95,13 @@ pub fn spawn_material_exhibits(
             (diagnostic_size + Vec2::splat(0.15)).extend(0.20),
         )?),
         chassis.clone(),
-        Transform3d {
+        Transform {
             translation: diagnostic_mount.translation - diagnostic_mount.rotation * Vec3::Z * 0.13,
             ..diagnostic_mount
         },
     ));
 
-    let meter = Transform3d::from_translation(Vec3::new(5.28, 1.36, 0.96))
+    let meter = Transform::from_translation(Vec3::new(5.28, 1.36, 0.96))
         .with_rotation(Quat::from_rotation_y(-0.22));
     world.spawn((
         Name::new("StorageHarmonicColumns"),
@@ -115,7 +115,7 @@ pub fn spawn_material_exhibits(
         Name::new("HarmonicRail"),
         Mesh3d::from_mesh(geometry::cuboid(Vec3::new(2.32, 0.26, 0.50))?),
         chassis.clone(),
-        Transform3d {
+        Transform {
             translation: meter.translation - Vec3::Y * 0.86,
             ..meter
         },
@@ -126,7 +126,7 @@ pub fn spawn_material_exhibits(
             Name::new("HarmonicRailFoot"),
             Mesh3d::from_mesh(foot.clone()),
             chassis.clone(),
-            Transform3d {
+            Transform {
                 translation: meter.translation + meter.rotation * Vec3::new(x, -1.16, 0.0),
                 ..meter
             },
@@ -196,19 +196,19 @@ pub fn spawn_lod_beacons(
                 transition_width: 0.85,
                 shadow_lod: ShadowLodPolicy::HighestDetail,
             },
-            Transform3d::from_translation(position).with_rotation(Quat::from_rotation_y(0.27)),
+            Transform::from_translation(position).with_rotation(Quat::from_rotation_y(0.27)),
         ));
         world.spawn((
             Name::new("BeaconSocket"),
             Mesh3d::from_mesh(socket.clone()),
             chassis.clone(),
-            Transform3d::from_translation(Vec3::new(position.x, 0.39, position.z)),
+            Transform::from_translation(Vec3::new(position.x, 0.39, position.z)),
         ));
         world.spawn((
             Name::new("BeaconStem"),
             Mesh3d::from_mesh(stem.clone()),
             chassis.clone(),
-            Transform3d::from_translation(Vec3::new(position.x, 0.95, position.z)),
+            Transform::from_translation(Vec3::new(position.x, 0.95, position.z)),
         ));
     }
     Ok(())

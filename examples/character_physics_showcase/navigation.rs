@@ -51,7 +51,7 @@ impl Court {
             barrier.get_mut::<NavObstacle3d>().unwrap().enabled = false;
             barrier.insert((
                 RigidBody3d::KinematicPosition,
-                Transform3d::from_translation(BARRIER_UP),
+                Transform::from_translation(BARRIER_UP),
                 Velocity3d::default(),
                 Teleport3d,
             ));
@@ -62,7 +62,7 @@ impl Court {
 
     pub(crate) fn draw_route(self, world: &mut World) {
         let agent = world.get::<NavAgent3d>(self.agent).unwrap();
-        let feet = world.get::<Transform3d>(self.agent).unwrap().translation;
+        let feet = world.get::<Transform>(self.agent).unwrap().translation;
         let mut line = [Vec3::ZERO; ROUTE_SEGMENTS + 1];
         let count = agent.remaining().len().min(ROUTE_SEGMENTS);
         line[0] = feet;
@@ -331,7 +331,7 @@ pub(crate) fn spawn(world: &mut World, kit: &Kit) -> DemoResult<Court> {
     let barrier = world
         .spawn((
             Name::new("Droppable navigation barrier"),
-            Transform3d::from_translation(BARRIER_UP),
+            Transform::from_translation(BARRIER_UP),
             Collider3d::Cuboid {
                 half_extents: BARRIER_HALF,
             },
@@ -412,7 +412,7 @@ pub(crate) fn spawn(world: &mut World, kit: &Kit) -> DemoResult<Court> {
     let agent = world
         .spawn((
             Name::new("Autonomous survey rover"),
-            Transform3d::from_translation(START),
+            Transform::from_translation(START),
             nav,
         ))
         .id();
@@ -488,7 +488,7 @@ pub(crate) fn register_landing(world: &mut World) {
     world.resource::<Arena>().court.enable_when_landed(world);
 }
 
-pub(crate) fn patrol(mut agents: Query<(&Transform3d, &mut NavAgent3d)>, arena: Res<Arena>) {
+pub(crate) fn patrol(mut agents: Query<(&Transform, &mut NavAgent3d)>, arena: Res<Arena>) {
     let (pose, mut agent) = agents.get_mut(arena.court.agent).unwrap();
     if agent.is_finished() && !agent.is_partial() {
         let next = if pose.translation.distance(GOAL) < 0.10 {

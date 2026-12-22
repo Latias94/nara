@@ -172,7 +172,7 @@ pub(crate) fn verify_gallery(source: RuntimeAssetSource, dir: &std::path::Path) 
                 world
                     .entity_mut(camera)
                     .remove::<(SpringArm3d, CameraTarget3d)>()
-                    .insert(Transform3d {
+                    .insert(Transform {
                         translation: TERMINAL_POSITION + offset,
                         rotation: look_rotation(-offset),
                         ..Default::default()
@@ -240,7 +240,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
             .filter(|event| rig.is_footstep(event))
             .count();
         let mut drone_query = world
-            .try_query::<(&MaintenanceDrone, &Transform3d)>()
+            .try_query::<(&MaintenanceDrone, &Transform)>()
             .ok_or("the maintenance drone did not spawn")?;
         let (_, drone_pose) = drone_query.single(world)?;
         let origin = *drone_origin.get_or_insert(drone_pose.translation);
@@ -325,7 +325,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                 .iter()
                 .map(|&entity| {
                     world
-                        .get::<Transform3d>(entity)
+                        .get::<Transform>(entity)
                         .copied()
                         .ok_or("pilot joint has no local pose")
                 })
@@ -349,7 +349,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                 if state != "Run" || !stride {
                     let run = world.resource::<Run>();
                     let pos = world
-                        .get::<Transform3d>(run.actors.player)
+                        .get::<Transform>(run.actors.player)
                         .map(|t| t.translation);
                     let fwd_fixed = world.resource::<FixedActionState>().button("move-forward");
                     let fwd_live = world

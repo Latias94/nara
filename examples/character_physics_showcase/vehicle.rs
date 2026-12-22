@@ -40,8 +40,8 @@ impl Buggy {
     }
 }
 
-fn start_pose() -> Transform3d {
-    Transform3d::from_xyz(X_START, 0.86, LANE).with_rotation(Quat::from_rotation_y(-FRAC_PI_2))
+fn start_pose() -> Transform {
+    Transform::from_xyz(X_START, 0.86, LANE).with_rotation(Quat::from_rotation_y(-FRAC_PI_2))
 }
 
 fn road_height(x: f32) -> f32 {
@@ -84,7 +84,7 @@ fn road_strip(
     let mut entity = world.spawn((
         Mesh3d::from_mesh(Arc::new(mesh)),
         finish.material(),
-        Transform3d::IDENTITY,
+        Transform::IDENTITY,
     ));
     if lift == 0.0 {
         entity.insert((

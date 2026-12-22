@@ -87,7 +87,7 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
             clear_color: Some(Color::rgb(0.012, 0.018, 0.075)),
             ..Default::default()
         },
-        Transform3d::default(),
+        Transform::default(),
         HdrSettings::aces(),
         BloomSettings {
             enabled: true,
@@ -144,7 +144,7 @@ fn controls(
 fn camera(
     clock: Res<VirtualTime>,
     mut director: ResMut<Director>,
-    mut camera: Single<&mut Transform3d, With<MainView>>,
+    mut camera: Single<&mut Transform, With<MainView>>,
 ) {
     if !director.paused {
         director.time += clock.delta_seconds();
@@ -155,7 +155,7 @@ fn camera(
         _ => (Vec3::new(-10., 13., 11.), Vec3::new(0., 3., 0.)),
     };
     let orbit = Quat::from_rotation_y(0.17 * (director.time * 0.22).sin());
-    **camera = Transform3d::from_translation(orbit * eye).looking_at(aim, Vec3::Y);
+    **camera = Transform::from_translation(orbit * eye).looking_at(aim, Vec3::Y);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

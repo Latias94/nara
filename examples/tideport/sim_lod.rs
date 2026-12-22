@@ -158,7 +158,7 @@ pub fn spawn_live_resident(world: &mut World, record: ResidentRecord) -> Entity 
         .spawn((
             Name::new(format!("Resident {:03}", record.id)),
             ResidentMarker,
-            Transform3d::from_translation(position),
+            Transform::from_translation(position),
             agent,
         ))
         .id()

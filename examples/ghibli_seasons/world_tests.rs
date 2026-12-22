@@ -136,7 +136,7 @@ fn world_portraits() -> DemoResult<()> {
                 clear_color: Some(Color::rgb(0.48, 0.72, 0.94)),
                 ..Default::default()
             },
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
         ))
         .id();
     let sun = world.spawn(DirectionalLight::default()).id();
@@ -168,7 +168,7 @@ fn world_portraits() -> DemoResult<()> {
                         color: c.sun_color,
                         shadows_enabled: true,
                     },
-                    Transform3d::IDENTITY.with_looking_to(c.sun_direction, Y),
+                    Transform::IDENTITY.with_looking_to(c.sun_direction, Y),
                 ));
                 world.entity_mut(sky).insert(AmbientLight {
                     intensity: c.ambient_intensity,
@@ -177,7 +177,7 @@ fn world_portraits() -> DemoResult<()> {
                 let (eye, focus, lens) = shot.pose();
                 world
                     .entity_mut(cam)
-                    .insert(Transform3d::from_translation(eye).looking_at(focus, Y));
+                    .insert(Transform::from_translation(eye).looking_at(focus, Y));
                 world.get_mut::<Camera3d>(cam).unwrap().projection = Projection3d::Perspective {
                     fov_y: 2.0 * (12.0 / lens).atan(),
                     near: 0.15,
@@ -262,11 +262,7 @@ fn fixed_climate_keeps_static_components_clean_and_wind_live() -> DemoResult<()>
         tick_showcase_world(&mut world);
     }
     assert_ne!(wind(&world), initial);
-    assert_eq!(
-        changes::<Transform3d>(&mut world),
-        1,
-        "only the wheel spins"
-    );
+    assert_eq!(changes::<Transform>(&mut world), 1, "only the wheel spins");
     macro_rules! clean {
         ($($component:ty),*) => {
             $(assert_eq!(changes::<$component>(&mut world), 0, stringify!($component));)*
@@ -295,7 +291,7 @@ fn fixed_climate_keeps_static_components_clean_and_wind_live() -> DemoResult<()>
     let paused = wind(&world);
     tick_showcase_world(&mut world);
     assert_eq!(wind(&world), paused);
-    clean!(Transform3d, GiDirtyRegion3d);
+    clean!(Transform, GiDirtyRegion3d);
     {
         let mut ctrl = world.resource_mut::<SeasonController>();
         ctrl.set_target_season(3.0);

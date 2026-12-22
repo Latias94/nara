@@ -17,7 +17,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
             target,
             ..Default::default()
         },
-        Transform3d {
+        Transform {
             translation: position,
             rotation: view,
             ..Default::default()
@@ -31,7 +31,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.9, 1.6, 0.9))?),
         matte,
-        Transform3d::from_translation(Vec3::Y * 0.8),
+        Transform::from_translation(Vec3::Y * 0.8),
     ));
     let point = world
         .spawn((
@@ -41,7 +41,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
                 intensity: 55.0,
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::new(-2.3, 2.8, -0.9)),
+            Transform::from_translation(Vec3::new(-2.3, 2.8, -0.9)),
         ))
         .id();
     let spot_position = Vec3::new(2.0, 3.5, -2.3);
@@ -53,7 +53,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
                 intensity: 75.0,
                 ..Default::default()
             },
-            Transform3d {
+            Transform {
                 translation: spot_position,
                 rotation: Quat::from_rotation_arc(Vec3::NEG_Z, -spot_position.normalize()),
                 ..Default::default()

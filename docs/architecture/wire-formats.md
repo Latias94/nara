@@ -114,5 +114,7 @@ their owner's codecs. NPAK kind tags and payload magics are separate namespaces.
 | `NRBK` | nara_net rollback Postcard message with magic, version, session, seat and tick data, inputs, acknowledgments and optional confirmed checksum. |
 | `NDC1` | nara_dev_protocol local development handshake followed by length-prefixed frames with sequence, flags, topic and up to 4 MiB of payload. |
 
-[ADR-009](adr/ADR-009-modular-plugins-and-runtime-seams.md) defines bridge v1 grants, bounded
-batches and action confirmations. Session protocols require matching peers and carry no save migration guarantee.
+[Runtime batch v2 and live bridge v3](adr/ADR-009-modular-plugins-and-runtime-seams.md#runtime-batch-v2-and-live-bridge-v3)
+pack local `nara.Transform` as ten-float TRS rows or two-float XY rows. XY requires separate
+`translation.x` and `translation.y` grants and preserves Z, rotation and scale.
+Session protocols require matching peers and carry no save migration guarantee.

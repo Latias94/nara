@@ -59,6 +59,8 @@ use nara_editor_core::{
 use nara_manifest::ProjectManifest;
 
 mod render_and_gameplay;
+mod retired_spatial;
+mod unified_spatial;
 
 const SCENE: &str = "ab700000-6231-7000-8000-000000000001";
 const LEFT: &str = "ab700000-6231-7000-8000-000000000002";
@@ -802,8 +804,7 @@ export component Status() {
         world.get::<AudioStreamPlayback>(root).unwrap().state(),
         PlaybackState::Idle
     );
-    assert!(world.get::<Transform2d>(root).is_some());
-    assert!(world.get::<Transform3d>(root).is_some());
+    assert!(world.get::<Transform>(root).is_some());
 
     let tick = FixedTime::DEFAULT_TIMESTEP;
     app.step_fixed(tick).unwrap();
@@ -1419,7 +1420,7 @@ fn cooked_lod_fixture() -> (App, Entity, Arc<MeshAsset>) {
         .insert(Mesh3d::from_mesh(Arc::clone(&original)));
     world.spawn((
         Camera3d::default(),
-        Transform3d::from_translation(Vec3::X * 10_000.0),
+        Transform::from_translation(Vec3::X * 10_000.0),
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1622,7 +1623,7 @@ export component Panel() {
         },
     );
     let (panel, mount) = WorldUiMount::from_ui_id(ui, Vec2::splat(2.0), panel_extent);
-    world.spawn((panel, mount, Transform3d::from_translation(Vec3::NEG_Z)));
+    world.spawn((panel, mount, Transform::from_translation(Vec3::NEG_Z)));
 
     let (mesh, material) = (
         allocate_anonymous_handle().unwrap(),
@@ -1647,7 +1648,7 @@ export component Panel() {
         .spawn((
             Mesh3d::from_mesh(Arc::clone(&cube)),
             Pickable3d::Triangles,
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             LodGroup3d {
                 levels: vec![LodLevel3d {
                     max_distance: Some(5.0),

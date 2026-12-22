@@ -26,7 +26,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
                 },
                 ..Default::default()
             },
-            Transform3d::from_translation(2.0 * Vec3::Z),
+            Transform::from_translation(2.0 * Vec3::Z),
             cube.clone(),
         ))
         .id();
@@ -49,7 +49,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
             StandardMaterial::from_color(Color::WHITE)
                 .roughness(roughness)
                 .metallic(metallic),
-            Transform3d::from_translation(Vec3::X * x),
+            Transform::from_translation(Vec3::X * x),
         ));
     }
     let mut runner = builder.start()?;

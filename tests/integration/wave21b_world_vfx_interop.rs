@@ -17,7 +17,7 @@ use nara::{
     render3d::{
         AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, PointLight, Projection3d, geometry,
     },
-    scene::spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform3d},
+    scene::spatial::{GlobalTransform, SpatialPlugin, Transform},
     vfx3d::{
         GpuParticleEmitter3d, GpuParticleMesh3d, GpuParticleRenderer3d, GpuParticleSpawnShape3d,
         GpuParticleWorldInteraction3d, Vfx3dSimulationPlugin, install_vfx_3d,
@@ -81,7 +81,6 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
     app.add_plugins((
         AssetPlugin,
         SpatialPlugin,
-        Spatial3dPlugin,
         World3dSimulationPlugin,
         Vfx3dSimulationPlugin,
     ))
@@ -143,7 +142,7 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
                 intensity: 1.8,
                 shadows_enabled: false,
             },
-            Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.25, -1.0, -0.3), Vec3::Y).unwrap(),
+            Transform::from_looking_to(Vec3::ZERO, Vec3::new(0.25, -1.0, -0.3), Vec3::Y).unwrap(),
         ));
         // Warm lantern lighting the dry terrain plateau via unified SCENE_LIGHTING.
         world.spawn((
@@ -153,10 +152,10 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
                 range: 9.0,
                 shadows_enabled: false,
             },
-            Transform3d::from_xyz(-3.5, 4.2, -1.0),
+            Transform::from_xyz(-3.5, 4.2, -1.0),
         ));
-        world.spawn((SurfaceAccumulation3d::default(), Transform3d::IDENTITY));
-        world.spawn((terrain, Transform3d::IDENTITY));
+        world.spawn((SurfaceAccumulation3d::default(), Transform::IDENTITY));
+        world.spawn((terrain, Transform::IDENTITY));
         world.spawn(River3d {
             points: vec![
                 make_river_pt(-8.0),
@@ -202,7 +201,7 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
         world.spawn((
             terrain_emitter,
             GpuParticleMesh3d(AssetSlot::handle(leaf_handle)),
-            Transform3d::from_xyz(-3.6, 3.6, 0.0),
+            Transform::from_xyz(-3.6, 3.6, 0.0),
         ));
 
         // Emitter B: Bright orange autumn leaves dropping into the upstream river (x = 3.4, z = -4.2)
@@ -217,7 +216,7 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
         world.spawn((
             river_emitter,
             GpuParticleMesh3d(AssetSlot::handle(leaf_handle)),
-            Transform3d::from_xyz(3.4, 1.2, -4.2),
+            Transform::from_xyz(3.4, 1.2, -4.2),
         ));
     }
 
@@ -240,8 +239,8 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
     .with_post_process_mode(PostProcessMode::Disabled);
     let viewport = ViewportRect::from_extent(image.extent()).unwrap();
     let camera_world = Mat4::from(
-        GlobalTransform3d::from_transform(
-            Transform3d::from_xyz(0.0, 14.5, 10.5)
+        GlobalTransform::from_transform(
+            Transform::from_xyz(0.0, 14.5, 10.5)
                 .try_looking_at(Vec3::new(0.0, 0.5, 0.0), Vec3::Y)
                 .unwrap(),
         )

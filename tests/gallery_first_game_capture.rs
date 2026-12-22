@@ -12,7 +12,7 @@ mod game {
     pub(super) fn player_x(world: &mut World) -> Result<f32, Box<dyn Error>> {
         let _ = main;
         Ok(world
-            .query_filtered::<&Transform2d, With<Player>>()
+            .query_filtered::<&Transform, With<Player>>()
             .single(world)?
             .translation
             .x)

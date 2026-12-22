@@ -5,7 +5,7 @@ use std::error::Error;
 use std::{io, path::Path};
 
 use nara::{
-    app::{FrameCleanup, FrameIntent, FrameIntentSet},
+    app::{FrameCleanup, FrameCleanupSet, FrameIntent, FrameIntentSet},
     audio::AudioBusId,
     ecs::{
         bevy_ecs::schedule::common_conditions::{not, resource_changed, resource_exists},
@@ -14,7 +14,7 @@ use nara::{
     input::{ActionPhase, InputBinding},
     prelude::*,
     render2d::{animation::SpriteAnimationUpdateSet, sprite::SpriteSourceHydrationSet},
-    scene::spatial::propagate_spatial,
+    scene::spatial::{SpatialConsumerSet, SpatialFixedSet, propagate_spatial},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use nara::{
@@ -354,7 +354,9 @@ fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(
     if cfg!(not(target_arch = "wasm32")) {
         app.add_systems(
             FrameCleanup,
-            menu::save_on_exit.after(crate::campaign::checkpoint_progress),
+            menu::save_on_exit
+                .in_set(FrameCleanupSet::Prepare)
+                .after(crate::campaign::checkpoint_progress),
         )?;
     }
     app.add_systems(
@@ -365,13 +367,15 @@ fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(
             hud::update,
         )
             .chain()
-            .after(crate::simulation::setup_sounds),
+            .in_set(SpatialSet::StartupReady),
     )?
     .add_systems(FrameIntent, controls)?
     .add_systems(Update, world::update_fade)?
     .add_systems(
         CoreStage::PostUpdate,
-        hud::update.run_if(resource_exists::<menu::MenuFlow>),
+        hud::update
+            .after(SpatialConsumerSet::FloatingText)
+            .run_if(resource_exists::<menu::MenuFlow>),
     )?
     .add_systems(
         CoreStage::TaskUpdate,
@@ -393,14 +397,16 @@ fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(
         FixedUpdate,
         (
             crate::simulation::read_pilot_actions
-                .in_set(FixedUpdateSet::Prepare)
+                .in_set(FixedSimSet::Input)
                 .run_if(gameplay_active),
             (
                 world::update_appearance
-                    .before(SpatialSet::AfterFixed)
+                    .in_set(SpatialFixedSet::TransformWriters)
                     .before(SpriteAnimationUpdateSet)
                     .run_if(gameplay_active),
-                hud::update.run_if(not(resource_exists::<menu::MenuFlow>)),
+                hud::update
+                    .after(SpatialFixedSet::AudioSpatial)
+                    .run_if(not(resource_exists::<menu::MenuFlow>)),
             )
                 .in_set(FixedUpdateSet::Finalize),
         ),
@@ -412,9 +418,31 @@ fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
-fn night_relay_schedules_are_unambiguous() -> Result<(), Box<dyn Error>> {
-    // Inspect the game's actual registrations independently of engine plugin schedules.
+fn night_relay_fixed_update_with_animation_is_unambiguous() -> Result<(), Box<dyn Error>> {
+    use nara::ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+
     let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    assert!(app.has_plugin(nara::animation::AnimationPlugin::declaration().id));
+    app.set_schedule_build_settings(
+        FixedUpdate,
+        ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        },
+    )?;
+    install_presentation_systems(&mut app, RenderTarget::PrimaryWindow)?;
+    crate::simulation::install_systems(&mut app)?;
+    let report = app.inspect_schedule(FixedUpdate)?;
+    assert!(report.ambiguities.is_empty(), "{report:#?}");
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn night_relay_schedules_are_unambiguous() -> Result<(), Box<dyn Error>> {
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin)?;
     install_presentation_systems(&mut app, RenderTarget::PrimaryWindow)?;
     crate::simulation::install_systems(&mut app)?;
     for report in [

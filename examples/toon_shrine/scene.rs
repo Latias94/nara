@@ -275,7 +275,7 @@ pub fn setup_shrine(
             msaa: MsaaSamples::Off,
             ..Default::default()
         },
-        Transform3d::from_translation(Vec3::new(0.3, 4.9, 13.8))
+        Transform::from_translation(Vec3::new(0.3, 4.9, 13.8))
             .looking_at(Vec3::new(0.0, 2.75, -0.8), Vec3::Y),
     ));
     if interactive {
@@ -287,38 +287,38 @@ pub fn setup_shrine(
         Name::new("IslandGrassTop"),
         Mesh3d::from_mesh(island_grass),
         grass_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.0, 0.0)),
     ));
     world.spawn((
         Name::new("IslandCliffUpper"),
         Mesh3d::from_mesh(island_cliff_upper),
         cliff_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.0, -1.4, 0.0)),
+        Transform::from_translation(Vec3::new(0.0, -1.4, 0.0)),
     ));
     world.spawn((
         Name::new("IslandCliffLower"),
         Mesh3d::from_mesh(island_cliff_lower),
         cliff_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.2, -3.4, -0.2)),
+        Transform::from_translation(Vec3::new(0.2, -3.4, -0.2)),
     ));
     world.spawn((
         Name::new("IslandCliffTip"),
         Mesh3d::from_mesh(island_tip),
         cliff_mat.clone(),
-        Transform3d::from_translation(Vec3::new(-0.2, -5.2, 0.1)),
+        Transform::from_translation(Vec3::new(-0.2, -5.2, 0.1)),
     ));
     world.spawn((
         Name::new("CourtyardPlaza"),
         Mesh3d::from_mesh(plaza_disc),
         stone_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.0, 0.42, -0.3)),
+        Transform::from_translation(Vec3::new(0.0, 0.42, -0.3)),
     ));
     for (idx, (y, z)) in [(0.34, 4.8), (0.45, 3.95)].into_iter().enumerate() {
         world.spawn((
             Name::new(format!("ShrineStep{idx}")),
             Mesh3d::from_mesh(Arc::clone(&step_mesh)),
             stone_mat.clone(),
-            Transform3d::from_translation(Vec3::new(0.0, y, z)),
+            Transform::from_translation(Vec3::new(0.0, y, z)),
         ));
     }
 
@@ -330,19 +330,19 @@ pub fn setup_shrine(
             Name::new(format!("SatelliteGrass{idx}")),
             Mesh3d::from_mesh(Arc::clone(&islet_grass)),
             grass_mat.clone(),
-            Transform3d::from_translation(pos),
+            Transform::from_translation(pos),
         ));
         world.spawn((
             Name::new(format!("SatelliteRock{idx}")),
             Mesh3d::from_mesh(Arc::clone(&islet_rock)),
             cliff_mat.clone(),
-            Transform3d::from_translation(pos + Vec3::new(0.0, -1.05, 0.0)),
+            Transform::from_translation(pos + Vec3::new(0.0, -1.05, 0.0)),
         ));
         world.spawn((
             Name::new(format!("SatelliteCrystal{idx}")),
             Mesh3d::from_mesh(Arc::clone(&monolith_mesh)),
             crystal_mat.clone(),
-            Transform3d {
+            Transform {
                 translation: pos + Vec3::new(0.0, 1.15, 0.0),
                 rotation: Quat::from_rotation_y(0.5 + idx as f32) * Quat::from_rotation_z(0.14),
                 scale: Vec3::splat(0.55),
@@ -358,32 +358,32 @@ pub fn setup_shrine(
             Name::new("ToriiPlinth"),
             Mesh3d::from_mesh(Arc::clone(&plinth_mesh)),
             slate_mat.clone(),
-            Transform3d::from_translation(Vec3::new(x, base_y + 0.24, torii_z)),
+            Transform::from_translation(Vec3::new(x, base_y + 0.24, torii_z)),
         ));
         world.spawn((
             Name::new("ToriiPillar"),
             Mesh3d::from_mesh(Arc::clone(&pillar_mesh)),
             vermilion_mat.clone(),
-            Transform3d::from_translation(Vec3::new(x, base_y + 2.65, torii_z)),
+            Transform::from_translation(Vec3::new(x, base_y + 2.65, torii_z)),
         ));
     }
     world.spawn((
         Name::new("ToriiNuki"),
         Mesh3d::from_mesh(nuki_mesh),
         vermilion_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.0, base_y + 3.95, torii_z)),
+        Transform::from_translation(Vec3::new(0.0, base_y + 3.95, torii_z)),
     ));
     world.spawn((
         Name::new("ToriiKasagi"),
         Mesh3d::from_mesh(kasagi_mid),
         vermilion_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.0, base_y + 4.92, torii_z)),
+        Transform::from_translation(Vec3::new(0.0, base_y + 4.92, torii_z)),
     ));
     world.spawn((
         Name::new("ToriiCap"),
         Mesh3d::from_mesh(kasagi_cap),
         slate_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.0, base_y + 5.18, torii_z)),
+        Transform::from_translation(Vec3::new(0.0, base_y + 5.18, torii_z)),
     ));
     for (sign, x) in [(-1.0_f32, -3.15_f32), (1.0, 3.15)] {
         let tilt = Quat::from_rotation_z(sign * 0.20);
@@ -391,7 +391,7 @@ pub fn setup_shrine(
             Name::new("ToriiWing"),
             Mesh3d::from_mesh(Arc::clone(&kasagi_wing)),
             vermilion_mat.clone(),
-            Transform3d {
+            Transform {
                 translation: Vec3::new(x, base_y + 5.06, torii_z),
                 rotation: tilt,
                 scale: Vec3::ONE,
@@ -401,7 +401,7 @@ pub fn setup_shrine(
             Name::new("ToriiWingCap"),
             Mesh3d::from_mesh(Arc::clone(&kasagi_wing)),
             slate_mat.clone(),
-            Transform3d {
+            Transform {
                 translation: Vec3::new(x, base_y + 5.26, torii_z),
                 rotation: tilt,
                 scale: Vec3::new(1.04, 0.44, 1.12),
@@ -412,13 +412,13 @@ pub fn setup_shrine(
         Name::new("ToriiPlaque"),
         Mesh3d::from_mesh(plaque_mesh),
         slate_mat.clone(),
-        Transform3d::from_translation(Vec3::new(0.0, base_y + 4.44, torii_z + 0.14)),
+        Transform::from_translation(Vec3::new(0.0, base_y + 4.44, torii_z + 0.14)),
     ));
     world.spawn((
         Name::new("ToriiPlaqueCrest"),
         Mesh3d::from_mesh(Arc::clone(&g_core)),
         gold_mat.clone().with_emissive(Vec3::new(0.9, 0.65, 0.12)),
-        Transform3d {
+        Transform {
             translation: Vec3::new(0.0, base_y + 4.44, torii_z + 0.24),
             rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
             scale: Vec3::splat(1.25),
@@ -438,7 +438,7 @@ pub fn setup_shrine(
                 range: 9.0,
                 shadows_enabled: false,
             },
-            Transform3d::from_translation(lpos),
+            Transform::from_translation(lpos),
         ));
     }
     for (idx, pos) in [Vec3::new(-3.2, base_y, 2.85), Vec3::new(3.2, base_y, 2.85)]
@@ -449,13 +449,13 @@ pub fn setup_shrine(
             Name::new(format!("StoneLanternBase{idx}")),
             Mesh3d::from_mesh(Arc::clone(&lantern_base)),
             stone_mat.clone(),
-            Transform3d::from_translation(pos + Vec3::new(0.0, 0.11, 0.0)),
+            Transform::from_translation(pos + Vec3::new(0.0, 0.11, 0.0)),
         ));
         world.spawn((
             Name::new(format!("StoneLanternPost{idx}")),
             Mesh3d::from_mesh(Arc::clone(&lantern_post)),
             stone_mat.clone(),
-            Transform3d::from_translation(pos + Vec3::new(0.0, 0.82, 0.0)),
+            Transform::from_translation(pos + Vec3::new(0.0, 0.82, 0.0)),
         ));
         world.spawn((
             Name::new(format!("StoneLanternGlow{idx}")),
@@ -467,19 +467,19 @@ pub fn setup_shrine(
                 range: 10.5,
                 shadows_enabled: false,
             },
-            Transform3d::from_translation(pos + Vec3::new(0.0, 1.72, 0.0)),
+            Transform::from_translation(pos + Vec3::new(0.0, 1.72, 0.0)),
         ));
         world.spawn((
             Name::new(format!("StoneLanternRoof{idx}")),
             Mesh3d::from_mesh(Arc::clone(&lantern_roof)),
             slate_mat.clone(),
-            Transform3d::from_translation(pos + Vec3::new(0.0, 2.08, 0.0)),
+            Transform::from_translation(pos + Vec3::new(0.0, 2.08, 0.0)),
         ));
         world.spawn((
             Name::new(format!("StoneLanternCap{idx}")),
             Mesh3d::from_mesh(Arc::clone(&lantern_cap)),
             gold_mat.clone(),
-            Transform3d::from_translation(pos + Vec3::new(0.0, 2.28, 0.0)),
+            Transform::from_translation(pos + Vec3::new(0.0, 2.28, 0.0)),
         ));
     }
 
@@ -489,7 +489,7 @@ pub fn setup_shrine(
         Name::new("SakuraTrunk"),
         Mesh3d::from_mesh(Arc::clone(&trunk_mesh)),
         bark_mat.clone(),
-        Transform3d {
+        Transform {
             translation: tree_base + Vec3::new(0.0, 1.45, 0.0),
             rotation: Quat::from_rotation_z(-0.14),
             scale: Vec3::ONE,
@@ -503,7 +503,7 @@ pub fn setup_shrine(
             Name::new("SakuraBranch"),
             Mesh3d::from_mesh(Arc::clone(&branch_mesh)),
             bark_mat.clone(),
-            Transform3d {
+            Transform {
                 translation: tree_base + offset,
                 rotation: rot,
                 scale: Vec3::ONE,
@@ -528,7 +528,7 @@ pub fn setup_shrine(
             } else {
                 sakura_blush.clone()
             },
-            Transform3d {
+            Transform {
                 translation: tree_base + offset,
                 rotation: Quat::IDENTITY,
                 scale: Vec3::new(radius, radius * 0.82, radius),
@@ -542,7 +542,7 @@ pub fn setup_shrine(
         Name::new("PineTrunk"),
         Mesh3d::from_mesh(trunk_mesh),
         bark_mat,
-        Transform3d {
+        Transform {
             translation: pine_base + Vec3::new(0.0, 1.35, 0.0),
             rotation: Quat::from_rotation_z(0.08),
             scale: Vec3::new(0.85, 0.9, 0.85),
@@ -561,7 +561,7 @@ pub fn setup_shrine(
             Name::new(format!("PineCanopy{idx}")),
             Mesh3d::from_mesh(Arc::clone(&blossom_sphere)),
             pine_mat.clone(),
-            Transform3d {
+            Transform {
                 translation: pine_base + offset,
                 rotation: Quat::IDENTITY,
                 scale,
@@ -572,7 +572,7 @@ pub fn setup_shrine(
     // ---------------- HERO CEL-SHADED SHRINE GUARDIAN AUTOMATON ----------------
     let g_pos = Vec3::new(0.25, base_y, 1.55);
     let g_rot = Quat::from_rotation_y(-0.26);
-    let g_xform = |local: Vec3, rot: Quat, scale: Vec3| Transform3d {
+    let g_xform = |local: Vec3, rot: Quat, scale: Vec3| Transform {
         translation: g_pos + g_rot * local,
         rotation: g_rot * rot,
         scale,
@@ -695,7 +695,7 @@ pub fn setup_shrine(
             range: 7.5,
             shadows_enabled: false,
         },
-        Transform3d::from_translation(orb_anchor),
+        Transform::from_translation(orb_anchor),
     ));
 
     // ---------------- FLOATING RUNIC CRYSTAL MONOLITH BEHIND TORII ----------------
@@ -711,7 +711,7 @@ pub fn setup_shrine(
             range: 11.0,
             shadows_enabled: false,
         },
-        Transform3d {
+        Transform {
             translation: mono_pos,
             rotation: Quat::from_rotation_y(0.6) * Quat::from_rotation_z(0.18),
             scale: Vec3::ONE,
@@ -726,7 +726,7 @@ pub fn setup_shrine(
         },
         Mesh3d::from_mesh(halo_torus),
         gold_mat.clone().with_emissive(Vec3::new(0.85, 0.55, 0.12)),
-        Transform3d {
+        Transform {
             translation: mono_pos,
             rotation: Quat::from_rotation_x(0.78),
             scale: Vec3::ONE,
@@ -741,7 +741,7 @@ pub fn setup_shrine(
         },
         Mesh3d::from_mesh(small_halo),
         gold_mat.with_emissive(Vec3::new(0.6, 0.95, 1.2)),
-        Transform3d {
+        Transform {
             translation: mono_pos,
             rotation: Quat::from_rotation_x(-0.62),
             scale: Vec3::ONE,
@@ -766,7 +766,7 @@ pub fn setup_shrine(
             },
             Mesh3d::from_mesh(Arc::clone(&petal_mesh)),
             petal_mat.clone().without_shadow_cast(),
-            Transform3d::from_translation(Vec3::new(c * radius, base_y, s * radius - 0.5)),
+            Transform::from_translation(Vec3::new(c * radius, base_y, s * radius - 0.5)),
         ));
     }
 
@@ -777,7 +777,7 @@ pub fn setup_shrine(
         Name::new("ShrineSteleFrame"),
         Mesh3d::from_mesh(stele_mesh),
         slate_mat,
-        Transform3d {
+        Transform {
             translation: stele_pos + stele_rot * Vec3::new(0.0, 0.0, -0.14),
             rotation: stele_rot,
             scale: Vec3::ONE,
@@ -827,7 +827,7 @@ pub fn setup_shrine(
 type MonolithQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static RunicMonolith, &'static mut Transform3d),
+    (&'static RunicMonolith, &'static mut Transform),
     (
         Without<RunicHalo>,
         Without<GuardianOrb>,
@@ -837,7 +837,7 @@ type MonolithQuery<'w, 's> = Query<
 type HaloQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static RunicHalo, &'static mut Transform3d),
+    (&'static RunicHalo, &'static mut Transform),
     (
         Without<RunicMonolith>,
         Without<GuardianOrb>,
@@ -847,7 +847,7 @@ type HaloQuery<'w, 's> = Query<
 type OrbQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static GuardianOrb, &'static mut Transform3d),
+    (&'static GuardianOrb, &'static mut Transform),
     (
         Without<RunicMonolith>,
         Without<RunicHalo>,
@@ -857,7 +857,7 @@ type OrbQuery<'w, 's> = Query<
 type PetalQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static SpiritPetal, &'static mut Transform3d),
+    (&'static SpiritPetal, &'static mut Transform),
     (
         Without<RunicMonolith>,
         Without<RunicHalo>,

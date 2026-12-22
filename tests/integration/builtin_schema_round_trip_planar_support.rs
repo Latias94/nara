@@ -13,7 +13,7 @@ use nara_render_core::{
     },
 };
 use nara_render_host::write_rgba8_png;
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::spatial::{GlobalTransform, Transform};
 use nara_world_3d::{
     PlanarReflectionView3d, WaterPlanarReflectionRig3d, install_world_3d_features,
 };
@@ -31,7 +31,7 @@ pub(super) fn batch_with_reflection(
 }
 
 pub(super) fn pose(eye: Vec3, target: Vec3) -> Mat4 {
-    Transform3d::from_translation(eye)
+    Transform::from_translation(eye)
         .try_looking_at(target, Vec3::Y)
         .unwrap()
         .affine()
@@ -184,8 +184,8 @@ pub(super) fn light(world: &mut World, sun: Vec3, strength: f32) {
             intensity: strength,
             shadows_enabled: false,
         },
-        GlobalTransform3d::from_transform(
-            Transform3d::from_looking_to(Vec3::ZERO, -sun, Vec3::Y).unwrap(),
+        GlobalTransform::from_transform(
+            Transform::from_looking_to(Vec3::ZERO, -sun, Vec3::Y).unwrap(),
         ),
     ));
 }
@@ -203,7 +203,7 @@ pub(super) fn shape(
     world.spawn((
         mesh,
         material(descriptor),
-        GlobalTransform3d::from_transform(Transform3d::from_translation(position)),
+        GlobalTransform::from_transform(Transform::from_translation(position)),
     ));
 }
 

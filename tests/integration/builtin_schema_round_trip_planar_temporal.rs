@@ -11,7 +11,7 @@ use nara_render_core::{
     graph::PassId,
 };
 use nara_render_data::{RenderLayers, TaaSettings};
-use nara_scene::spatial::GlobalTransform3d;
+use nara_scene::spatial::GlobalTransform;
 use nara_world_3d::{
     PlanarReflectionError, VolumetricClouds3d, Water3d, WaterPlanarReflectionRig3d,
     WaterPlanarReflections,
@@ -91,7 +91,7 @@ pub(super) fn run(capture_name: &str, register_taa: impl FnOnce(&mut RenderPassR
     };
     let reflection = rig.bind_water(&mut water);
     let surface = world
-        .spawn((water, reflection, GlobalTransform3d::IDENTITY))
+        .spawn((water, reflection, GlobalTransform::IDENTITY))
         .id();
     let clouds = world
         .spawn(VolumetricClouds3d {

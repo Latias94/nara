@@ -176,7 +176,7 @@ fn spawn_atmosphere(
             msaa: MsaaSamples::Off,
             ..Default::default()
         },
-        Transform3d::from_xyz(10.8, 7.7, 18.6).looking_at(Vec3::new(-0.8, 4.0, -12.2), Vec3::Y),
+        Transform::from_xyz(10.8, 7.7, 18.6).looking_at(Vec3::new(-0.8, 4.0, -12.2), Vec3::Y),
         GtaoSettings::default(),
         AutoExposure3d {
             exposure_compensation_ev: 0.55,
@@ -429,7 +429,7 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) -> DemoRe
 
     world.spawn((
         Name::new("Willow pond"),
-        Transform3d::from_translation(Vec3::new(POND.x, WATER_LEVEL, POND.y)),
+        Transform::from_translation(Vec3::new(POND.x, WATER_LEVEL, POND.y)),
         Water3d {
             size: POND_RADII * 2.36,
             subdivisions: 96,
@@ -652,7 +652,7 @@ impl<'a> Group<'a> {
         let parent = world
             .spawn((
                 Name::new(name.to_owned()),
-                Transform3d::from_translation(position),
+                Transform::from_translation(position),
             ))
             .id();
         Self {
@@ -666,7 +666,7 @@ impl<'a> Group<'a> {
         &mut self,
         mesh: Arc<MeshAsset>,
         material: &StandardMaterial,
-        transform: Transform3d,
+        transform: Transform,
     ) -> Entity {
         self.world
             .spawn((
@@ -715,15 +715,15 @@ impl<'a> Group<'a> {
     }
 }
 
-fn local_pose(translation: Vec3, rotation: Quat, scale: Vec3) -> Transform3d {
-    Transform3d {
+fn local_pose(translation: Vec3, rotation: Quat, scale: Vec3) -> Transform {
+    Transform {
         translation,
         rotation,
         scale,
     }
 }
 
-fn span(a: Vec3, b: Vec3, width: f32, depth: f32) -> Transform3d {
+fn span(a: Vec3, b: Vec3, width: f32, depth: f32) -> Transform {
     let axis = b - a;
     local_pose(
         (a + b) * 0.5,
@@ -890,7 +890,7 @@ fn build_cafe(
                 ..Default::default()
             },
         )?;
-        cafe.mesh(Arc::new(gable), &palette.plaster, Transform3d::default());
+        cafe.mesh(Arc::new(gable), &palette.plaster, Transform::default());
         let slab = local_pose(
             Vec3::new(0., (eave + ridge) * 0.5, side * slope_depth * 0.5),
             Quat::from_rotation_x(side * rise.atan2(slope_depth)),
@@ -955,7 +955,7 @@ fn build_cafe(
         }
         cafe.world.spawn((
             ChildOf(cafe.parent),
-            Transform3d::from_translation(p + Vec3::Z * 0.21),
+            Transform::from_translation(p + Vec3::Z * 0.21),
             PointLight {
                 color: Color::rgb(1.0, 0.49, 0.16),
                 intensity: if index == 1 { 27.0 } else { 43.0 },
@@ -1263,7 +1263,7 @@ fn power_lines(
             });
             let spline = Spline3d::try_catmull_rom(points, CatmullRomKind::Centripetal, false)?;
             let cable = cable_mesh(&spline)?;
-            utility.mesh(Arc::new(cable), &palette.rubber, Transform3d::default());
+            utility.mesh(Arc::new(cable), &palette.rubber, Transform::default());
         }
     }
     Ok(())
@@ -1313,7 +1313,7 @@ struct Cyclist {
 }
 
 impl Cyclist {
-    fn pose(&self, distance: f32) -> Transform3d {
+    fn pose(&self, distance: f32) -> Transform {
         let t = self.route.distance_to_t(distance);
         let p = self.route.sample_position(t);
         let direction = self.route.sample_tangent(t);
@@ -1342,7 +1342,7 @@ enum CyclePart {
 }
 
 impl CyclePart {
-    fn pose(self, seconds: f32) -> Transform3d {
+    fn pose(self, seconds: f32) -> Transform {
         let crank_angle = -seconds * 6.4 + 0.66;
         let leg = |side: f32| {
             let (s, c) = (crank_angle
@@ -1430,7 +1430,7 @@ fn build_cyclist(
         .insert((cyclist, transform));
     bike.world.spawn((
         ChildOf(bike.parent),
-        Transform3d::from_translation(Vec3::new(0., 0.29, 0.)),
+        Transform::from_translation(Vec3::new(0., 0.29, 0.)),
         WorldInteractor3d {
             shape: InteractorShape3d::Capsule {
                 half_height: 0.73,
@@ -1639,8 +1639,8 @@ fn build_cyclist(
 
 fn animate_cyclist(
     time: Res<VirtualTime>,
-    mut cyclists: Query<(&Cyclist, &mut Transform3d)>,
-    mut parts: Query<(&CyclePart, &mut Transform3d), Without<Cyclist>>,
+    mut cyclists: Query<(&Cyclist, &mut Transform)>,
+    mut parts: Query<(&CyclePart, &mut Transform), Without<Cyclist>>,
 ) {
     if time.delta.is_zero() {
         return;

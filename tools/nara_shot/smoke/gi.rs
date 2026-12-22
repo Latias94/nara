@@ -16,7 +16,7 @@ use nara::{
     scene::{
         authoring::{SceneDocument, SceneEntity},
         components::{AmbientLight, Camera3dSource, DirectionalLight, Mesh3d, StandardMaterial},
-        spatial::Transform3d,
+        spatial::Transform,
     },
 };
 use serde_json::json;
@@ -32,7 +32,7 @@ fn write_archive(path: &Path, gi_enabled: bool, casts_shadows: bool) {
     camera.set(&Camera3dSource::default()).unwrap();
     camera.set(&HdrSettings::linear()).unwrap();
     camera
-        .set(&Transform3d::from_xyz(2.3, 3.7, 6.5).looking_at(Vec3::new(0.0, 0.45, -0.5), Vec3::Y))
+        .set(&Transform::from_xyz(2.3, 3.7, 6.5).looking_at(Vec3::new(0.0, 0.45, -0.5), Vec3::Y))
         .unwrap();
     camera
         .set(&SscsSettings {
@@ -77,7 +77,7 @@ fn write_archive(path: &Path, gi_enabled: bool, casts_shadows: bool) {
         })
         .unwrap();
     lights
-        .set(&Transform3d::from_rotation(Quat::from_rotation_arc(
+        .set(&Transform::from_rotation(Quat::from_rotation_arc(
             Vec3::Z,
             Vec3::new(0.7, 1.0, 0.2).normalize(),
         )))
@@ -111,7 +111,7 @@ fn write_archive(path: &Path, gi_enabled: bool, casts_shadows: bool) {
         let id = format!("0193f300-657f-7000-8000-{:012x}", i + 5);
         let mut entity = SceneEntity::new(id.parse().unwrap(), name);
         entity
-            .set(&Transform3d::from_translation(center).with_scale(size))
+            .set(&Transform::from_translation(center).with_scale(size))
             .unwrap();
         entity
             .set(&Mesh3d::product(AssetProductRef::primary(
@@ -294,7 +294,7 @@ fn strict_capture_distinguishes_ssil_history_exhaustion_from_warmup() {
         let id = format!("0193f300-657f-7000-8000-{:012x}", index + 0x100);
         let mut camera = SceneEntity::new(id.parse().unwrap(), name.as_str());
         camera.set(&Camera3dSource::default()).unwrap();
-        camera.set(&Transform3d::from_xyz(0.0, 0.0, 4.0)).unwrap();
+        camera.set(&Transform::from_xyz(0.0, 0.0, 4.0)).unwrap();
         camera.set(&SsilSettings::default()).unwrap();
         camera.set(&TaaSettings::default()).unwrap();
         camera.set(&SsrSettings::default()).unwrap();
@@ -306,7 +306,7 @@ fn strict_capture_distinguishes_ssil_history_exhaustion_from_warmup() {
             MESH_ID.parse().unwrap(),
         )))
         .unwrap();
-    receiver.set(&Transform3d::IDENTITY).unwrap();
+    receiver.set(&Transform::IDENTITY).unwrap();
     scene.entities.push(receiver);
     write_quad_archive(&archive, &scene);
 
@@ -375,7 +375,7 @@ fn reports_unresolved_explicit_lightmaps_only_on_visible_meshes() {
     let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
     let mut camera = SceneEntity::new(MAIN_CAMERA.parse().unwrap(), "Main");
     camera.set(&Camera3dSource::default()).unwrap();
-    camera.set(&Transform3d::from_xyz(0.0, 0.0, 4.0)).unwrap();
+    camera.set(&Transform::from_xyz(0.0, 0.0, 4.0)).unwrap();
     let without_atlas = camera.id;
     scene.entities.push(camera);
     for (index, x, atlas) in [
@@ -389,7 +389,7 @@ fn reports_unresolved_explicit_lightmaps_only_on_visible_meshes() {
             MESH_ID.parse().unwrap(),
         )))
         .unwrap();
-        mesh.set(&Transform3d::from_xyz(x, 0.0, 0.0)).unwrap();
+        mesh.set(&Transform::from_xyz(x, 0.0, 0.0)).unwrap();
         mesh.set(&Lightmap3dSource {
             atlas,
             ..Default::default()

@@ -308,6 +308,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn directed_camera_child_is_visible_in_the_entity_id_pass() {
+        use nara::{
+            app::App,
+            camera_rig::{CameraBrain3d, VirtualCamera3d},
+            core::Vec3,
+            reflect::ComponentSchemaCatalog,
+            render_core::{ExtractedViews, RenderImage2d, RenderTarget, ViewportRect},
+            render3d::{Mesh3d, geometry},
+            scene::{
+                SceneAsset, SceneManager,
+                authoring::{SceneDocument, SceneEntity},
+                cook::cook_flattened_scene,
+                spatial::{ChildOf, GlobalTransform, Transform},
+                switch_scene_asset_sync,
+            },
+        };
+        let mut app = App::new();
+        app.add_plugins(nara::DefaultPlugins::offscreen()).unwrap();
+        let world = app.world_mut().unwrap();
+        let uuid = "0193f300-657f-7000-8000-000000000002".parse().unwrap();
+        let mut doc = SceneDocument::new("0193f300-657f-7000-8000-000000000001".parse().unwrap());
+        doc.entities.push(SceneEntity::new(uuid, "Camera child"));
+        let catalog = ComponentSchemaCatalog::from_components(
+            nara::render_data::builtin_render_data_schemas().unwrap(),
+        )
+        .unwrap();
+        let asset =
+            SceneAsset::from_cooked(cook_flattened_scene(&doc, &catalog).unwrap().bytes).unwrap();
+        let instance = switch_scene_asset_sync(
+            world,
+            "0193f300-657f-7000-8000-000000000001".parse().unwrap(),
+            &asset,
+        )
+        .unwrap();
+        let child = world.resource::<SceneManager>().entities(instance).unwrap()[&uuid];
+        let camera = world
+            .spawn((
+                Camera3d {
+                    viewport: ViewportRect::new(0, 0, 100, 100),
+                    ..Camera3d::default().with_target(RenderTarget::Image(
+                        RenderImage2d::allocate_handle().unwrap(),
+                    ))
+                },
+                CameraBrain3d::default(),
+                Transform::from_xyz(100.0, 0.0, 0.0),
+            ))
+            .id();
+        world.spawn((
+            VirtualCamera3d::default(),
+            Transform::from_xyz(20.0, 0.0, 0.0),
+        ));
+        world.entity_mut(child).insert((
+            ChildOf(camera),
+            Transform::from_xyz(0.0, 0.0, -3.0),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+        ));
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+        let world = app.world_mut().unwrap();
+        let view = world.resource::<ExtractedViews>().as_slice()[0];
+        assert_eq!(view.camera_entity, camera);
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation().x,
+            100.0
+        );
+        let scene = Arc::new(SceneMeshes::freeze(world));
+        assert_eq!(
+            scene
+                .visible(world, &view)
+                .map(|m| m.entity)
+                .collect::<Vec<_>>(),
+            [child]
+        );
+        let mut capture = SomCapture::new(scene);
+        capture.prepare(world, view);
+        let prepared = capture.prepared.unwrap();
+        assert_eq!(prepared.meshes.len(), 1);
+        let mesh = &prepared.meshes[0];
+        assert_eq!(mesh.uuid, Some(uuid));
+        assert_eq!(capture.mapping[0].entity_uuid, uuid);
+        assert_eq!(capture.mapping[0].id, 1);
+        let points: Vec<_> = mesh
+            .triangles()
+            .flat_map(|(_, triangle)| triangle)
+            .collect();
+        assert_eq!(points.len(), 36);
+        assert!(
+            points
+                .iter()
+                .all(|p| (p.x - 20.0).abs() <= 0.5 && (p.z + 3.0).abs() <= 0.5)
+        );
+    }
+
+    #[test]
     fn summarizes_exposed_pixels_in_frozen_id_order() {
         let mapping = (1..=3)
             .map(|id| CaptureSomMapping {

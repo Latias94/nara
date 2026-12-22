@@ -8,7 +8,7 @@ use nara_core::Affine3A;
 use nara_nav::{
     NavMesh3dAsset, NavMesh3dQuery, NavMeshTile3d, NavObstacle3d, NavTileCoord, TiledNavMesh3d,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use super::*;
 
@@ -82,15 +82,9 @@ fn navigation_layer_draws_resident_tiles_and_falls_back_to_standalone() {
 fn paused_extract_rebuilds_developer_layers_from_propagated_transforms() {
     let mut app = App::new();
     app.add_plugins(crate::DefaultPlugins::offscreen()).unwrap();
-    #[cfg(not(feature = "render-3d"))]
-    app.add_systems(
-        CoreStage::Extract,
-        nara_scene::spatial::propagate_spatial_3d,
-    )
-    .unwrap();
     let world = app.world_mut().unwrap();
     let parent = world
-        .spawn((Transform3d::IDENTITY, NavObstacle3d::default()))
+        .spawn((Transform::IDENTITY, NavObstacle3d::default()))
         .id();
     #[cfg(feature = "render-3d")]
     {
@@ -100,7 +94,7 @@ fn paused_extract_rebuilds_developer_layers_from_propagated_transforms() {
         use std::sync::Arc;
 
         let child = world
-            .spawn((Transform3d::from_translation(Vec3::Y), ChildOf(parent)))
+            .spawn((Transform::from_translation(Vec3::Y), ChildOf(parent)))
             .id();
         let joint = |name: &str, parent| SkeletonJoint {
             name: name.into(),
@@ -116,7 +110,7 @@ fn paused_extract_rebuilds_developer_layers_from_propagated_transforms() {
     let frame = app.update_with_delta(Duration::ZERO).unwrap();
     assert!(frame.status.simulation_paused);
     let world = app.world_mut().unwrap();
-    world.get_mut::<Transform3d>(parent).unwrap().translation = Vec3::X * 10.0;
+    world.get_mut::<Transform>(parent).unwrap().translation = Vec3::X * 10.0;
     for (skeletons, navigation) in [(true, true), (false, true), (true, false), (false, false)] {
         *app.world_mut().unwrap().resource_mut::<DebugDrawLayers>() = DebugDrawLayers {
             skeletons,

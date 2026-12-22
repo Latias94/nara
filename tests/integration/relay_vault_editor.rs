@@ -21,7 +21,7 @@ use nara::{
         authoring::{SceneDocument, SceneEntity},
         components::{Collider3dSource, PointLight},
         cook::cook_flattened_scene,
-        spatial::Transform3d,
+        spatial::Transform,
         switch_scene_sync,
     },
 };
@@ -56,7 +56,7 @@ fn vault_editor_snapshot_cooks_prefab_edits_and_wall_motion_through_undo_and_reo
     let scene_path = root.join("assets").join(ROOM);
     let mut scene = SceneDocument::read(&scene_path)?;
     let mut baffle = SceneEntity::new(wall, "Interior baffle wall");
-    baffle.set(&Transform3d::from_translation(WALL_CLEAR))?;
+    baffle.set(&Transform::from_translation(WALL_CLEAR))?;
     baffle.set(&Collider3dSource {
         shape: "cuboid".into(),
         half_extents: Vec3::new(0.14, 0.76, 0.48),
@@ -72,10 +72,10 @@ fn vault_editor_snapshot_cooks_prefab_edits_and_wall_motion_through_undo_and_reo
     let baseline = Products::cook(root)?;
     let straight = baseline.verify_lane(false, 26.0)?;
 
-    let transform = Transform3d::from_translation(WALL_BLOCKING).encode_component()?;
+    let transform = Transform::from_translation(WALL_BLOCKING).encode_component()?;
     assert!(session.apply(EditorCommand::SetField {
         entities: vec![wall],
-        component: ComponentTypeId::new(Transform3d::COMPONENT_ID),
+        component: ComponentTypeId::new(Transform::COMPONENT_ID),
         path: "translation".parse()?,
         value: transform.field("translation")?.clone(),
     })?);
@@ -109,7 +109,7 @@ fn vault_editor_snapshot_cooks_prefab_edits_and_wall_motion_through_undo_and_reo
     );
     assert_eq!(
         row(session.preview_scene(), wall)
-            .typed::<Transform3d>()?
+            .typed::<Transform>()?
             .unwrap()
             .translation,
         WALL_BLOCKING

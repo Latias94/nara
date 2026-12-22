@@ -68,7 +68,7 @@ pub(crate) struct SceneActor {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Marker {
-    pub(crate) pose: Transform2d,
+    pub(crate) pose: Transform,
     pub(crate) radius: f32,
 }
 
@@ -83,7 +83,7 @@ pub(crate) struct Arena {
 pub(crate) struct SceneRow<'a> {
     pub name: &'a str,
     pub is_child: bool,
-    pub pose: Option<Transform2d>,
+    pub pose: Option<Transform>,
     pub visibility: Option<Visibility>,
     pub collider: Option<ColliderSource>,
     pub pilot: bool,
@@ -94,7 +94,7 @@ pub(crate) struct SceneRow<'a> {
 }
 
 struct BoundRow {
-    pose: Transform2d,
+    pose: Transform,
     visibility: Visibility,
     collider: Option<Collider2d>,
     actor: Option<Actor>,
@@ -105,7 +105,7 @@ impl<'a> SceneRow<'a> {
         Self {
             name: entity.get::<Name>().map_or("unnamed entity", Name::as_str),
             is_child: entity.contains::<ChildOf>(),
-            pose: entity.get::<Transform2d>().copied(),
+            pose: entity.get::<Transform>().copied(),
             visibility: entity.get::<Visibility>().copied(),
             collider: entity.get::<ColliderSource>().copied(),
             pilot: entity.contains::<Pilot>(),
@@ -120,7 +120,7 @@ impl<'a> SceneRow<'a> {
         Self {
             name: row.get::<Name>().map_or("unnamed entity", Name::as_str),
             is_child: row.parent().is_some(),
-            pose: row.get::<Transform2d>().copied(),
+            pose: row.get::<Transform>().copied(),
             visibility: row.get::<Visibility>().copied(),
             collider: row.get::<ColliderSource>().copied(),
             pilot: row.get::<Pilot>().is_some(),
@@ -154,7 +154,7 @@ impl<'a> SceneRow<'a> {
     fn bind(&self) -> Result<BoundRow, String> {
         let actor = self.role()?;
         if actor.is_some() && self.pose.is_none() {
-            return Err(format!("{} requires a Transform 2D", self.name));
+            return Err(format!("{} requires a Transform", self.name));
         }
         if self.is_child && (actor.is_some() || self.collider.is_some()) {
             return Err(format!(
@@ -263,7 +263,7 @@ impl ArenaPlan {
                     role.collision_groups(),
                     SceneActor {
                         role,
-                        rotation: row.pose.rotation,
+                        rotation: row.pose.z_angle(),
                         visibility: row.visibility,
                     },
                 ));
@@ -305,13 +305,12 @@ impl Patrol {
     }
 
     pub(crate) fn position(self, elapsed_seconds: f32) -> Vec2 {
-        self.marker.pose.translation
-            + self.offset * (self.fraction(elapsed_seconds) - self.fraction(0.0))
+        self.marker.pose.xy() + self.offset * (self.fraction(elapsed_seconds) - self.fraction(0.0))
     }
 
     #[cfg(feature = "desktop")]
     pub(crate) fn endpoints(self) -> (Vec2, Vec2) {
-        let start = self.marker.pose.translation - self.offset * self.fraction(0.0);
+        let start = self.marker.pose.xy() - self.offset * self.fraction(0.0);
         (start, start + self.offset)
     }
 

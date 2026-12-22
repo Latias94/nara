@@ -18,6 +18,101 @@ GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
 
+class RetiredSpatialTokenTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def check_source(self, path, source):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source, encoding="utf-8")
+        with patch.object(check_boundaries.subprocess, "check_output", return_value=path + "\0"):
+            check_boundaries.check_retired_spatial_tokens(self.root)
+
+    def test_rejects_every_retired_symbol_and_component_id(self):
+        for symbol in (*check_boundaries.RETIRED_SPATIAL_SYMBOLS, "nara.Transform2d", "nara.Transform3d"):
+            with self.subTest(symbol=symbol):
+                with self.assertRaisesRegex(SystemExit, "retired spatial token"):
+                    self.check_source("src/lib.rs", f"use scene::{symbol};")
+
+    def test_checks_templates_assets_tools_and_active_guides(self):
+        for path in (
+            "crates/nara_project/src/workflow/template/main.scene.ron",
+            "crates/nara_project/src/workflow/template_3d/assets/model.gltf.in",
+            "reference-game/assets/main.scene.ron", "reference-game-3d/assets/light.prefab.RON",
+            "examples/scene.rs", "tests/integration/example.rs", "tools/webgpu_e2e/fixture.json",
+            "tools/nara_shot/camera.rs", "docs/guides/first-2d-game.md",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(SystemExit, "retired spatial token nara.Transform2d"):
+                    self.check_source(path, '"nara.Transform2d.translation": (1.0, 2.0)')
+
+    def test_preserves_uv_and_view_callback_types_and_unified_symbols(self):
+        self.check_source("src/lib.rs", """
+            UvTransform2d ViewEntityTransform2d Transform GlobalTransform SpatialPlugin
+            RenderOrder2d GlobalRenderOrder2d OriginExempt CameraPresentationPoses3d
+            MyTransform3d Transform2dExtension
+        """)
+
+    def test_retired_protocol_ops_and_schedule_labels(self):
+        for name in ("read_transforms2d", "read_transforms3d", "write_transforms2d",
+                     "write_transforms3d", "transforms2d", "transforms3d", "set_transform2d",
+                     "set_transform3d", "PosePostProcessSet::Propagate", "SpatialSet::AfterFixed",
+                     "SpatialSet::PostUpdate", "PosePostProcessSet :: Propagate"):
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, "retired spatial token"):
+                self.check_source("docs/guides/bridge.md", name)
+        self.check_source("src/lib.rs", "SpatialFixedSet::Propagate read_transforms_xy write_transforms")
+
+    def test_allows_only_audited_migration_contexts(self):
+        path = "crates/nara_scene/src/cooked/wire.rs"
+        rejection = 'let retired = ["nara.Transform2d", "nara.Transform3d"].map(|id| (type_hash(id), id));'
+        self.check_source(path, rejection)
+        for source in (rejection + rejection, f'let output = r#"{rejection}"#;'):
+            with self.assertRaisesRegex(SystemExit, "retired spatial token"):
+                self.check_source(path, source)
+        self.check_source("crates/nara_scene_data/src/authoring/migration/spatial.rs",
+                          '#[schema(crate = "nara_reflect", id = "nara.Transform2d", version = 1, default)] '
+                          'struct PlanarSource {}')
+
+    def test_retired_wire_tags_are_only_allowed_in_the_decoder_rejection(self):
+        path = "crates/nara_dev_protocol/src/editor_ipc.rs"
+        rejection = """
+            for retired_tag in ["set_transform2d", "set_transform3d"] {
+                value["op"] = json!(retired_tag);
+                assert!(serde_json::from_value::<ProposalOpWire>(value.clone()).is_err());
+            }
+        """
+        self.check_source(path, rejection)
+        with self.assertRaisesRegex(SystemExit, "retired spatial token set_transform2d"):
+            self.check_source(path, rejection + 'output.push_str("set_transform2d");')
+
+    def test_migration_files_cannot_register_or_emit_retired_ids(self):
+        for path in check_boundaries.SPATIAL_MIGRATION_INPUTS:
+            for source in ('use scene::Transform2d;', 'let plugin = Spatial3dPlugin;',
+                           'let name = "Transform3d";', '// Transform2d',
+                           'let component = ComponentTypeId::new("nara.Transform2d");',
+                           '#[schema(id = "nara.Transform3d", version = 1)] struct NewOutput;',
+                           'let ids = ["nara.Transform2d", "nara.Transform3d"];',
+                           'let default = "nara.Transform2d";', 'output.push_str("nara.Transform3d");',
+                           'let input = r#"(component: "nara.Transform2d")"#;'):
+                with self.subTest(path=path, source=source), self.assertRaisesRegex(SystemExit, "retired spatial token"):
+                    self.check_source(path, source)
+
+    def test_rejection_tests_are_not_a_directory_wide_escape(self):
+        with self.assertRaisesRegex(SystemExit, "retired spatial token"):
+            self.check_source("tests/integration/other_rejection.rs", '"nara.Transform3d"')
+
+    def test_scan_excludes_historical_wave_documents(self):
+        with patch.object(check_boundaries.subprocess, "check_output", return_value="") as listing:
+            check_boundaries.check_retired_spatial_tokens(self.root)
+        arguments = listing.call_args.args[0]
+        self.assertNotIn("docs", arguments)
+        self.assertNotIn("docs/plans", arguments)
+        self.assertIn("docs/guides", arguments)
+
+
 class GpuDebugAnnotationTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

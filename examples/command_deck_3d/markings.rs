@@ -123,7 +123,7 @@ pub fn project(world: &mut World) -> DemoResult {
             },
             DecalMaterial3d::from_image(image.clone()),
             Visibility::Inherited,
-            Transform3d::from_translation(p).with_rotation(rotation),
+            Transform::from_translation(p).with_rotation(rotation),
         ));
         count += 1;
     };

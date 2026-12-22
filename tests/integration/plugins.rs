@@ -103,7 +103,7 @@ mod audio_occlusion_tests {
         audio::{AUDIO_OCCLUSION_3D_PLUGIN_ID, AudioOcclusion3dPlugin},
         audio::{AudioOcclusion3d, AudioPlugin, SpatialAudio3d},
         physics3d::Physics3dPlugin,
-        scene::spatial::Spatial3dPlugin,
+        scene::spatial::SpatialPlugin,
     };
 
     fn occlusion_after_step(app: &mut App) -> f32 {
@@ -205,7 +205,7 @@ mod audio_occlusion_tests {
     fn standalone_occlusion_requires_audio() {
         let mut app = App::new();
         assert_eq!(
-            app.add_plugins((Spatial3dPlugin, Physics3dPlugin, AudioOcclusion3dPlugin))
+            app.add_plugins((SpatialPlugin, Physics3dPlugin, AudioOcclusion3dPlugin))
                 .err(),
             Some(AddPluginsError::Plan(PluginPlanError::MissingPlugin {
                 plugin: AUDIO_OCCLUSION_3D_PLUGIN_ID,
@@ -232,7 +232,7 @@ mod audio_occlusion_tests {
         let mut standalone = App::new();
         assert!(matches!(
             standalone
-                .add_plugins((Spatial3dPlugin, WorldPartitionPlugin))
+                .add_plugins((SpatialPlugin, WorldPartitionPlugin))
                 .err(),
             Some(AddPluginsError::Plan(PluginPlanError::MissingPlugin {
                 required,

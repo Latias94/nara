@@ -27,7 +27,7 @@ use nara::{
     },
     scene::{
         SceneManager,
-        spatial::{ChildOf, Children, Frustum, GlobalTransform3d, InheritedVisibility},
+        spatial::{ChildOf, Children, Frustum, GlobalTransform, InheritedVisibility},
     },
 };
 
@@ -62,11 +62,16 @@ impl SceneMeshes {
         let mut query = world.query_filtered::<EntityRef, Or<(With<Mesh3d>, With<LodGroup3d>)>>();
         let unassigned = model_primitives_using_default(world);
         let manager = world.resource::<SceneManager>();
+        let presentation = world.get_resource::<nara::render_data::CameraPresentationPoses3d>();
         let mut snapshots = AssetSnapshots::default();
         let mut meshes: Vec<_> = query
             .iter(world)
             .filter_map(|entity| {
-                let transform = entity.get::<GlobalTransform3d>()?.affine();
+                let global = entity.get::<GlobalTransform>()?;
+                let transform = presentation.map_or_else(
+                    || global.affine(),
+                    |poses| poses.resolve(entity.id(), global),
+                );
                 if !transform.is_finite()
                     || entity
                         .get::<InheritedVisibility>()

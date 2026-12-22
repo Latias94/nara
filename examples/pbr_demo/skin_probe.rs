@@ -48,9 +48,9 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
                 },
                 ..Default::default()
             },
-            Transform3d {
+            Transform {
                 rotation,
-                ..Transform3d::from_translation(z * Vec3::Z)
+                ..Transform::from_translation(z * Vec3::Z)
             },
         ));
     }
@@ -142,7 +142,7 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
     let joints = CENTERS.map(|center| {
         world
             .spawn((
-                Transform3d::from_translation(center * Vec3::X),
+                Transform::from_translation(center * Vec3::X),
                 ChildOf(sample),
             ))
             .id()
@@ -251,9 +251,9 @@ fn set_pose(
     scales: [Vec3; 2],
     about_origin: bool,
 ) {
-    world.get_mut::<Transform3d>(sample).unwrap().scale.x = world_sign;
+    world.get_mut::<Transform>(sample).unwrap().scale.x = world_sign;
     for ((joint, scale), center) in joints.into_iter().zip(scales).zip(CENTERS) {
-        let mut transform = world.get_mut::<Transform3d>(joint).unwrap();
+        let mut transform = world.get_mut::<Transform>(joint).unwrap();
         transform.scale = scale;
         transform.translation.x = if about_origin {
             center * scale.x

@@ -144,7 +144,7 @@ pub fn build(world: &mut World, a: &art::Art) -> DemoResult<()> {
     for i in -2..=2 {
         world.spawn((
             Sprite::from_image(a.water, Vec2::new(192., 256.)).with_layer(-6),
-            Transform2d::from_xy(128., i as f32 * 256.),
+            Transform::from_xy(128., i as f32 * 256.),
         ));
     }
     for side in [-1., 1.] {
@@ -154,7 +154,7 @@ pub fn build(world: &mut World, a: &art::Art) -> DemoResult<()> {
                     Sprite::from_image(a.deck, Vec2::new(128., 64.))
                         .with_normal_map(a.normal)
                         .with_layer(-5),
-                    Transform2d::from_xy(
+                    Transform::from_xy(
                         128. + side * (144. + 128. * i as f32),
                         32. + 64. * j as f32,
                     ),
@@ -166,15 +166,15 @@ pub fn build(world: &mut World, a: &art::Art) -> DemoResult<()> {
             let y = i as f32 * 64.;
             world.spawn((
                 Sprite::from_image(a.pier, Vec2::new(64., 12.)).with_layer(-4),
-                Transform2d {
-                    translation: Vec2::new(x, y),
-                    rotation: side * std::f32::consts::FRAC_PI_2,
+                Transform {
+                    translation: Vec3::new(x, y, 0.0),
+                    rotation: Quat::from_rotation_z(side * std::f32::consts::FRAC_PI_2),
                     ..Default::default()
                 },
             ));
             world.spawn((
                 Sprite::from_color(Vec2::new(3., 26.), CYAN).with_layer(-3),
-                Transform2d::from_xy(x - side * 7., y),
+                Transform::from_xy(x - side * 7., y),
                 Unlit2d,
             ));
         }
@@ -182,7 +182,7 @@ pub fn build(world: &mut World, a: &art::Art) -> DemoResult<()> {
     for y in BRIDGES {
         world.spawn((
             Sprite::from_image(a.bridge, Vec2::new(176., 80.)).with_layer(-2),
-            Transform2d::from_xy(128., y),
+            Transform::from_xy(128., y),
         ));
     }
     for b in BLOCKS {
@@ -197,7 +197,7 @@ pub fn build(world: &mut World, a: &art::Art) -> DemoResult<()> {
         };
         world.spawn((
             sprite.with_layer(2),
-            Transform2d::from_translation(b.center),
+            Transform::from_translation(b.center.extend(0.0)),
             Collider2d::rect(b.size),
             LightOccluder2d::rect(b.size),
             LightOccluderShape2d::polygon(b.corners())?,
@@ -206,7 +206,7 @@ pub fn build(world: &mut World, a: &art::Art) -> DemoResult<()> {
     }
     world.spawn((
         Sprite::from_image(a.colony, Vec2::splat(112.)).with_layer(3),
-        Transform2d::from_translation(BASE),
+        Transform::from_translation(BASE.extend(0.0)),
         Unlit2d,
         Beacon,
         PointLight2d::default().with_radius(210.).with_color(CYAN),
@@ -215,7 +215,7 @@ pub fn build(world: &mut World, a: &art::Art) -> DemoResult<()> {
         Sprite::from_image(a.ring, Vec2::splat(150.))
             .with_layer(4)
             .with_tint(CYAN),
-        Transform2d::from_translation(BASE),
+        Transform::from_translation(BASE.extend(0.0)),
         Unlit2d,
     ));
     for (x, y, angle, color) in [
@@ -228,7 +228,7 @@ pub fn build(world: &mut World, a: &art::Art) -> DemoResult<()> {
         (572., 274., -2.34, CYAN),
         (584., -238., 2.6, AMBER),
     ] {
-        let pos = Transform2d::from_xy(x, y);
+        let pos = Transform::from_xy(x, y);
         world.spawn((
             pos,
             Search(angle),
@@ -267,7 +267,7 @@ pub fn build(world: &mut World, a: &art::Art) -> DemoResult<()> {
                 home,
                 returning: false,
             },
-            Transform2d::from_translation(home),
+            Transform::from_translation(home.extend(0.0)),
             agent,
             Sprite::from_image(a.drone, Vec2::splat(30.))
                 .with_tint(PINK)
@@ -286,11 +286,11 @@ fn flank(i: usize, player: Vec2) -> Vec2 {
 pub fn agents(
     mut game: ResMut<Game>,
     nav: Res<NavMesh2dQuery>,
-    mut squad: Query<(&mut Flanker, &mut NavAgent2d, &mut Transform2d)>,
+    mut squad: Query<(&mut Flanker, &mut NavAgent2d, &mut Transform)>,
 ) {
     for (mut unit, mut agent, mut t) in &mut squad {
         if agent.velocity().length_squared() > 1. {
-            t.rotation = agent.velocity().to_angle();
+            t.rotation = Quat::from_rotation_z(agent.velocity().to_angle());
         }
         if agent.active_off_mesh_link().is_some() {
             game.saw_bridge = true;

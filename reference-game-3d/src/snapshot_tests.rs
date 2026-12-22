@@ -304,7 +304,7 @@ fn snapshot_resolves_a_new_glb_and_its_auxiliary_products_without_cook() -> Game
         "0193f300-657f-7000-8000-000000000202".parse()?,
         "Preview robot",
     );
-    robot.set(&Transform3d::from_translation(Vec3::X))?;
+    robot.set(&Transform::from_translation(Vec3::X))?;
     robot.set(&ModelScene3dSource {
         model: reference,
         material: None,
@@ -532,7 +532,7 @@ fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible(
     let half_extents = Vec3::new(0.56, 0.44, 0.48);
     let station_center = Vec3::new(1.98, half_extents.y, 4.35);
     let station = authored_row(&mut document, STATION.parse()?);
-    station.set(&Transform3d::from_translation(station_center))?;
+    station.set(&Transform::from_translation(station_center))?;
     station.set(&Collider3dSource {
         half_extents,
         ..Default::default()
@@ -545,10 +545,10 @@ fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible(
         "0193f300-657f-7000-8000-000000000117".parse()?,
         "Cell mount",
     );
-    parent.set(&Transform3d::from_translation(parent_center))?;
+    parent.set(&Transform::from_translation(parent_center))?;
     let cell = authored_row(&mut document, AMBER_CELL.parse()?);
     cell.parent = Some(parent.id);
-    cell.set(&Transform3d::from_translation(cell_center - parent_center))?;
+    cell.set(&Transform::from_translation(cell_center - parent_center))?;
     cell.set(&Collider3dSource {
         shape: "sphere".into(),
         radius,
@@ -602,7 +602,7 @@ fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible(
         .collect();
     assert_eq!(caps.len(), 2);
     for &cap in &caps {
-        let transform = app.world().get::<Transform3d>(cap).unwrap();
+        let transform = app.world().get::<Transform>(cap).unwrap();
         let scale = radius / 0.30;
         assert!((transform.translation.y.abs() - 0.28 * scale).abs() < 1e-4);
         assert!(
@@ -638,7 +638,7 @@ fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible(
             .copied()
             .find(|&entity| {
                 world
-                    .get::<Transform3d>(entity)
+                    .get::<Transform>(entity)
                     .is_some_and(|transform| transform.scale == size)
             })
             .expect("the pedestal slab must be parented to Vault structure");
@@ -680,7 +680,7 @@ fn malformed_snapshots_report_room_contract_violations() -> GameResult<()> {
     ] {
         let mut scaled = document.clone();
         let row = authored_row(&mut scaled, id);
-        let mut transform = row.typed::<Transform3d>()?.unwrap();
+        let mut transform = row.typed::<Transform>()?.unwrap();
         transform.scale = Vec3::splat(1.25);
         row.set(&transform)?;
         reject_room(&scaled, &format!("resize via Collider3dSource.{size}"))?;
@@ -699,7 +699,7 @@ fn malformed_snapshots_report_room_contract_violations() -> GameResult<()> {
         "0193f300-657f-7000-8000-000000000117".parse()?,
         "Cell mount",
     );
-    parent.set(&Transform3d {
+    parent.set(&Transform {
         scale: Vec3::ZERO,
         ..Default::default()
     })?;
@@ -772,7 +772,7 @@ fn cooked_vault_navmesh_severs_closed_doorway_and_interlocks_courier_crossing() 
                 .is_none(),
             "closed doorway must refuse cross-door routes"
         );
-        let courier_pose = world.get::<Transform3d>(door.courier_entity()).unwrap();
+        let courier_pose = world.get::<Transform>(door.courier_entity()).unwrap();
         assert!(courier_pose.translation.z > GATE_CENTER.z);
     }
     assert_eq!(cast_doorway(&live)?, Some(gate));
@@ -873,10 +873,10 @@ fn cooked_vault_navmesh_severs_closed_doorway_and_interlocks_courier_crossing() 
             .get::<NavAgent3d>(restored_door.courier_entity())
             .unwrap();
         let live_pose = live_world
-            .get::<Transform3d>(live_door.courier_entity())
+            .get::<Transform>(live_door.courier_entity())
             .unwrap();
         let restored_pose = restored_world
-            .get::<Transform3d>(restored_door.courier_entity())
+            .get::<Transform>(restored_door.courier_entity())
             .unwrap();
         assert_eq!(live_pose, restored_pose);
 
@@ -944,7 +944,7 @@ fn single_source_wall_move_and_restore_keeps_raycast_nav_bake_and_reopen_in_sync
         for wall in VAULT_GEOMETRY.walls {
             assert!(
                 children.iter().any(|child| {
-                    world.get::<Transform3d>(*child).is_some_and(|pose| {
+                    world.get::<Transform>(*child).is_some_and(|pose| {
                         pose.translation == wall.center && pose.scale == wall.half_extents * 2.0
                     })
                 }),
@@ -996,7 +996,7 @@ fn single_source_wall_move_and_restore_keeps_raycast_nav_bake_and_reopen_in_sync
     let wall_id: EntityUuid = BAFFLE_WALL.parse()?;
     let mut authored = SceneDocument::read(&scene_path)?;
     let mut wall_row = SceneEntity::new(wall_id, "Interior baffle wall");
-    wall_row.set(&Transform3d::from_translation(WALL_CLEAR))?;
+    wall_row.set(&Transform::from_translation(WALL_CLEAR))?;
     wall_row.set(&Collider3dSource {
         shape: "cuboid".into(),
         half_extents: WALL_HALF,
@@ -1151,7 +1151,7 @@ fn translate(
     translation: Vec3,
 ) -> GameResult<()> {
     let row = authored_row(document, entity);
-    let mut transform = row.typed::<Transform3d>()?.expect("authored transform");
+    let mut transform = row.typed::<Transform>()?.expect("authored transform");
     transform.translation = translation;
     row.set(&transform)?;
     Ok(())
@@ -1164,7 +1164,7 @@ fn position(document: &SceneDocument, entity: EntityUuid) -> GameResult<Vec3> {
         .find(|row| row.id == entity)
         .expect("authored entity");
     Ok(row
-        .typed::<Transform3d>()?
+        .typed::<Transform>()?
         .expect("authored transform")
         .translation)
 }
@@ -1205,10 +1205,7 @@ fn room_app(source: &RuntimeAssetSource) -> GameResult<App> {
 
 fn assert_visual(world: &World, entity: Entity, center: Vec3) {
     assert_eq!(
-        world
-            .get::<GlobalTransform3d>(entity)
-            .unwrap()
-            .translation(),
+        world.get::<GlobalTransform>(entity).unwrap().translation(),
         center
     );
     assert!(world.get::<Mesh3d>(entity).is_some());
@@ -1314,7 +1311,7 @@ fn phase(app: &App) -> Phase {
 fn player_position(app: &App) -> Vec3 {
     let world = app.world();
     world
-        .get::<Transform3d>(world.resource::<Run>().actors.player)
+        .get::<Transform>(world.resource::<Run>().actors.player)
         .unwrap()
         .translation
 }

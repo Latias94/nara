@@ -30,6 +30,7 @@ fn controls_and_swept_motion() -> DemoResult {
         app.update_with_delta(step)?;
         Ok(())
     };
+    runner::check_spatial_storage(app.world())?;
     let initial_total = app.world().resource::<Hud>().total.clone();
     tap(&mut app, &[Digit1, Space, KeyL, F3])?;
     let game = app.world().resource::<Game>();
@@ -46,6 +47,7 @@ fn controls_and_swept_motion() -> DemoResult {
     tap(&mut app, &[Digit3])?;
     assert_eq!(app.world().resource::<Game>().tick, tick);
     let world = app.world();
+    runner::check_spatial_storage(world)?;
     assert_eq!(world.resource::<Hud>().total, initial_total);
     assert_eq!(
         world

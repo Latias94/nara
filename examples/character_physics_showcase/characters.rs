@@ -41,7 +41,7 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
     let robot = world
         .spawn((
             Name::new("Wind and reach test rig"),
-            Transform3d::from_translation(ROBOT),
+            Transform::from_translation(ROBOT),
         ))
         .id();
     let parent = Some(robot);
@@ -128,7 +128,7 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
                 offset: Vec3::ZERO,
                 radius: TORSO_RADIUS,
             },
-            Transform3d::from_translation(TORSO_CENTER),
+            Transform::from_translation(TORSO_CENTER),
             ChildOf(robot),
         ))
         .id();
@@ -222,7 +222,7 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
             Vec3::X * ARM_LENGTHS[i - 1]
         };
         let joint = world
-            .spawn((Transform3d::from_translation(offset), ChildOf(arm_parent)))
+            .spawn((Transform::from_translation(offset), ChildOf(arm_parent)))
             .id();
         arm_parent = joint;
         let scale = 0.39 - 0.067 * i as f32;
@@ -280,7 +280,7 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
     let beacon = world
         .spawn((
             Name::new("Orbiting FABRIK target"),
-            Transform3d::from_translation(beacon_position(0.0)),
+            Transform::from_translation(beacon_position(0.0)),
         ))
         .id();
     kit.part(
@@ -353,7 +353,7 @@ fn beacon_position(time: f32) -> Vec3 {
 pub(crate) fn orbit_beacon(
     time: Res<VirtualTime>,
     arena: Res<Arena>,
-    mut transforms: Query<&mut Transform3d>,
+    mut transforms: Query<&mut Transform>,
 ) {
     transforms.get_mut(arena.pose.beacon).unwrap().translation =
         beacon_position(time.elapsed_seconds() as f32);
@@ -383,7 +383,7 @@ fn scarf_chain(
     let joints = std::array::from_fn(|i| {
         let offset = if i == 0 { SCARF_ANCHOR } else { scarf_step() };
         parent = world
-            .spawn((Transform3d::from_translation(offset), ChildOf(parent)))
+            .spawn((Transform::from_translation(offset), ChildOf(parent)))
             .id();
         parent
     });
@@ -484,7 +484,7 @@ fn attach_ribbon(
             Mesh3d::from_mesh(Arc::new(mesh)),
             MeshSkin3d::new(skeleton, joints)?,
             fabric,
-            Transform3d::IDENTITY,
+            Transform::IDENTITY,
             ChildOf(robot),
         ))
         .id())
@@ -542,8 +542,8 @@ impl Dummy {
     }
 }
 
-fn dummy_pose(seconds: f32) -> Transform3d {
-    Transform3d::from_translation(
+fn dummy_pose(seconds: f32) -> Transform {
+    Transform::from_translation(
         DUMMY + Vec3::new(0.30 * (seconds * 1.8).sin(), 0.0, 0.08 * seconds.sin()),
     )
     .with_rotation(
@@ -564,7 +564,7 @@ fn proxy_bodies(
 
 pub(crate) fn animate_dummy(
     time: Res<FixedTime>,
-    mut rigs: Query<(&Ragdoll3d, &mut DummyMotion, &mut Transform3d)>,
+    mut rigs: Query<(&Ragdoll3d, &mut DummyMotion, &mut Transform)>,
 ) {
     for (rig, mut motion, mut transform) in &mut rigs {
         if rig.mode == RagdollMode::Kinematic {
@@ -770,7 +770,7 @@ pub(crate) fn spawn_dummy(world: &mut World, kit: &Kit) -> DemoResult<Dummy> {
         let anchor = world
             .spawn((
                 physical,
-                Transform3d::from_translation(bone.center - parent_center),
+                Transform::from_translation(bone.center - parent_center),
                 ChildOf(parent),
             ))
             .id();
@@ -848,7 +848,7 @@ pub(crate) fn spawn_dummy(world: &mut World, kit: &Kit) -> DemoResult<Dummy> {
 mod tests {
     use nara::{
         ecs::IntoScheduleConfigs, physics3d::Physics3dPlugin, physics3d::ragdoll::Ragdoll3dPlugin,
-        scene::spatial::Spatial3dPlugin,
+        scene::spatial::SpatialPlugin,
     };
 
     use super::*;
@@ -857,7 +857,7 @@ mod tests {
     #[test]
     fn early_release_configures_all_proxies_before_switching_to_physical() -> DemoResult {
         let mut app = App::new();
-        app.add_plugins((Spatial3dPlugin, Physics3dPlugin, Ragdoll3dPlugin))?;
+        app.add_plugins((SpatialPlugin, Physics3dPlugin, Ragdoll3dPlugin))?;
         app.insert_resource(FixedTime::new(STEP)?)?;
         app.add_systems(FixedUpdate, animate_dummy.in_set(FixedUpdateSet::Prepare))?;
         let world = app.world_mut()?;

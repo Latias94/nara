@@ -27,7 +27,7 @@ use nara::{
     render3d::{ModelAnimations, ModelScene3d, StandardMaterial},
     scene::{
         Name,
-        spatial::{ChildOf, Children, MorphWeights3d, Transform3d},
+        spatial::{ChildOf, Children, MorphWeights3d, Transform},
     },
 };
 
@@ -72,7 +72,7 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     let visuals = world
         .spawn((
             Name::new("Maintenance robot"),
-            Transform3d::from_translation(-Vec3::Y * (PLAYER_HALF_HEIGHT + PLAYER_RADIUS)),
+            Transform::from_translation(-Vec3::Y * (PLAYER_HALF_HEIGHT + PLAYER_RADIUS)),
             ChildOf(actor),
         ))
         .id();
@@ -332,7 +332,7 @@ mod tests {
             };
             let track = PropertyTrack::new(
                 None,
-                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                ComponentTypeId::new(Transform::COMPONENT_ID),
                 "translation".parse()?,
                 vec![key(Duration::ZERO, 0.0), key(duration, end_x)],
             )?;
@@ -350,7 +350,7 @@ mod tests {
         let graph = add_asset(world, pilot_graph(idle, run_clip, jump)?)?;
         let mut player = AnimationGraphPlayer::new(graph);
         player.set_marker_overlay(run_clip, footstep_markers())?;
-        let entity = world.spawn((Transform3d::default(), player)).id();
+        let entity = world.spawn((Transform::default(), player)).id();
         world.insert_resource(PilotRig {
             player: entity,
             joints: vec![],
@@ -364,7 +364,7 @@ mod tests {
     fn animation_digest(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
         let entity = world.resource::<PilotRig>().player;
         let player = world.get::<AnimationGraphPlayer>(entity).unwrap();
-        let x = world.get::<Transform3d>(entity).unwrap().translation.x;
+        let x = world.get::<Transform>(entity).unwrap().translation.x;
         let mut digest = CanonicalDigest::new("relay-vault.pilot-animation.v1");
         digest.push_str(player.current_state().unwrap_or_default());
         let elapsed = player.state_elapsed().unwrap_or_default();
@@ -393,12 +393,9 @@ mod tests {
         let actor = app.world().resource::<Run>().actors.player;
         let world = app.world_mut()?;
         // Start on a clear lane behind the drone station so a wall cannot end the run early.
-        world.get_mut::<Transform3d>(actor).unwrap().translation =
+        world.get_mut::<Transform>(actor).unwrap().translation =
             Vec3::new(-2.2, simulation::START.y, 5.5);
-        world.spawn((
-            Transform3d::from_translation(Vec3::X * -4.0),
-            AudioListener3d,
-        ));
+        world.spawn((Transform::from_translation(Vec3::X * -4.0), AudioListener3d));
         install_footstep_audio(&mut app)?;
 
         let step = FixedTime::DEFAULT_TIMESTEP;
@@ -472,7 +469,7 @@ mod tests {
         for _ in 0..12 {
             app.update_with_delta(step)?;
         }
-        let pose = |app: &App| app.world().get::<Transform3d>(entity).unwrap().translation;
+        let pose = |app: &App| app.world().get::<Transform>(entity).unwrap().translation;
         let send_key = |app: &mut App, key, phase| -> GameResult<()> {
             app.world_mut()?
                 .write_message(key_edge(key, phase))

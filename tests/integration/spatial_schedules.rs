@@ -1,0 +1,326 @@
+use std::time::Duration;
+
+#[cfg(any(feature = "runtime-2d", feature = "render-3d"))]
+use nara::MinimalPlugins;
+use nara::{
+    app::{RuntimeTimeSettings, StartupStage},
+    ecs::{
+        Disabled,
+        bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings, ScheduleLabel},
+    },
+    prelude::*,
+    scene::spatial::{
+        FloatingOrigin3d, WorldOriginOffset3d, WorldOriginRebase, effective_sub_order_2d,
+    },
+};
+
+#[derive(Component)]
+struct StartupProbe;
+
+fn startup_spawn(mut commands: Commands) {
+    commands.spawn((StartupProbe, Transform::from_xyz(1.0, 2.0, 3.0)));
+}
+
+fn startup_ready(poses: Query<&GlobalTransform, With<StartupProbe>>) {
+    assert_eq!(
+        poses.single().unwrap().translation(),
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+}
+
+#[cfg(any(feature = "runtime-2d", feature = "render-3d"))]
+fn install(planar: bool, volume: bool, optional: bool) -> App {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).unwrap();
+    #[cfg(feature = "render-wgpu")]
+    app.add_plugins((
+        nara::render_core::RenderPlugin::default(),
+        nara::post_process::PostProcessPlugin,
+    ))
+    .unwrap();
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "presentation-ui"
+    ))]
+    app.add_plugin(nara::render_core::image::ImagePlugin)
+        .unwrap();
+    #[cfg(any(feature = "scene-cooked", feature = "animation-3d"))]
+    app.add_plugins((
+        AnimationPlugin,
+        TweenPlugin,
+        nara::animation::timeline::TimelinePlugin,
+    ))
+    .unwrap();
+    #[cfg(feature = "runtime-2d")]
+    if planar {
+        app.add_plugins((
+            nara::render2d::Camera2dPlugin,
+            nara::render2d::mesh2d::Mesh2dPlugin,
+            nara::render2d::particles::ParticlePlugin,
+            nara::render2d::animation::SpriteAnimationPlugin,
+        ))
+        .unwrap();
+        #[cfg(all(feature = "presentation-2d", feature = "render-wgpu"))]
+        app.add_plugins((
+            nara::render_core::image::ImagePreparePlugin,
+            nara::render2d::sprite_render::SpriteRenderPlugin,
+        ))
+        .unwrap();
+    }
+    #[cfg(feature = "render-3d")]
+    if volume {
+        app.add_plugins(nara::render3d::Render3dPlugin).unwrap();
+    }
+    if optional {
+        #[cfg(feature = "physics-2d")]
+        if planar {
+            app.add_plugin(Physics2dPlugin).unwrap();
+        }
+        #[cfg(feature = "physics-3d")]
+        if volume {
+            app.add_plugin(Physics3dPlugin).unwrap();
+        }
+        #[cfg(feature = "ragdoll")]
+        if volume {
+            app.add_plugin(nara::physics3d::ragdoll::Ragdoll3dPlugin)
+                .unwrap();
+        }
+        #[cfg(feature = "camera-rig-2d")]
+        if planar {
+            app.add_plugin(nara::camera_rig::CameraRig2dPlugin).unwrap();
+        }
+        #[cfg(feature = "camera-rig-3d")]
+        if volume {
+            app.add_plugin(nara::camera_rig::CameraRig3dPlugin).unwrap();
+        }
+        #[cfg(feature = "picking-2d")]
+        if planar {
+            app.add_plugin(nara::picking::RayPick2dPlugin).unwrap();
+        }
+        #[cfg(feature = "picking-3d")]
+        if volume {
+            app.add_plugin(nara::picking::RayPick3dPlugin).unwrap();
+        }
+        #[cfg(feature = "nav-2d")]
+        if planar {
+            app.add_plugin(nara::nav::Nav2dPlugin).unwrap();
+        }
+        #[cfg(feature = "nav-3d")]
+        if volume {
+            app.add_plugin(nara::nav::Nav3dPlugin).unwrap();
+        }
+        #[cfg(feature = "world-3d-sim")]
+        if volume {
+            app.add_plugin(nara::world3d::World3dSimulationPlugin)
+                .unwrap();
+        }
+        #[cfg(feature = "world-3d")]
+        if volume {
+            app.add_plugin(nara::world3d::World3dRenderPlugin).unwrap();
+        }
+        #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
+        if volume {
+            app.add_plugin(nara::scene::WorldPartitionPlugin).unwrap();
+        }
+        #[cfg(feature = "animation-3d")]
+        if volume {
+            app.add_plugins((
+                nara::animation::PosePostProcessPlugin,
+                nara::animation::AnimationRetargetPlugin,
+            ))
+            .unwrap();
+        }
+        #[cfg(feature = "audio")]
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        #[cfg(feature = "audio-occlusion-3d")]
+        if volume {
+            app.add_plugin(nara::audio::AudioOcclusion3dPlugin).unwrap();
+        }
+    }
+    let _ = (planar, volume);
+    app
+}
+
+pub(crate) fn assert_strict_schedule(app: &mut App, label: impl ScheduleLabel) {
+    let label = label.intern();
+    let settings = ScheduleBuildSettings {
+        ambiguity_detection: LogLevel::Error,
+        ..Default::default()
+    };
+    app.set_schedule_build_settings(label, settings).unwrap();
+    let report = app.inspect_schedule(label).unwrap();
+    assert!(
+        report.ambiguities.is_empty(),
+        "schedule report has ambiguities: {report:#?}"
+    );
+}
+
+fn exercise(mut app: App, rebase: bool, order: bool) {
+    app.add_systems(
+        StartupStage::Scene,
+        (
+            startup_spawn.in_set(SpatialSet::StartupSetup),
+            startup_ready.in_set(SpatialSet::StartupReady),
+        ),
+    )
+    .unwrap();
+    for label in [
+        StartupStage::Scene.intern(),
+        CoreStage::FixedUpdate.intern(),
+        CoreStage::PostUpdate.intern(),
+        CoreStage::Extract.intern(),
+        WorldOriginRebase.intern(),
+    ] {
+        assert_strict_schedule(&mut app, label);
+    }
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(Transform::from_xyz(8000.0, 0.0, 0.0)).id();
+    if rebase {
+        world.entity_mut(root).insert(FloatingOrigin3d);
+    }
+    if order {
+        world.entity_mut(root).insert(RenderOrder2d {
+            sub_order: 2.5,
+            ..Default::default()
+        });
+    }
+    let child = world
+        .spawn((Transform::from_xyz(2.0, 3.0, 4.0), ChildOf(root)))
+        .id();
+    let exempt = world
+        .spawn((OriginExempt, Transform::from_xyz(9.0, 8.0, 7.0)))
+        .id();
+    let first_frame = app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(first_frame.status.fixed_steps, 0);
+    assert_eq!(
+        app.world().resource::<WorldOriginOffset3d>().generation,
+        u64::from(rebase)
+    );
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(child)
+            .unwrap()
+            .translation(),
+        Vec3::new(if rebase { 2.0 } else { 8002.0 }, 3.0, 4.0)
+    );
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(exempt)
+            .unwrap()
+            .translation(),
+        Vec3::new(9.0, 8.0, 7.0)
+    );
+    assert_eq!(
+        effective_sub_order_2d(app.world(), child),
+        if order { 2.5 } else { 0.0 }
+    );
+    if rebase {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform>(root)
+            .unwrap()
+            .translation
+            .x = -8000.0;
+    }
+    let fixed_frame = app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(fixed_frame.status.fixed_steps, 1);
+    assert_eq!(
+        app.world().resource::<WorldOriginOffset3d>().generation,
+        if rebase { 2 } else { 0 }
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(root)
+        .remove::<RenderOrder2d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<GlobalRenderOrder2d>(root).is_none());
+    assert_eq!(effective_sub_order_2d(app.world(), child), 0.0);
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(child)
+        .unwrap()
+        .translation
+        .y = 17.0;
+    let frame = app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(frame.status.simulation_paused);
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(child)
+            .unwrap()
+            .translation()
+            .y,
+        17.0
+    );
+    app.world_mut().unwrap().entity_mut(child).insert(Disabled);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(child)
+        .unwrap()
+        .translation
+        .z = 11.0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(child)
+        .remove::<Disabled>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform>(child)
+            .unwrap()
+            .translation()
+            .z,
+        11.0
+    );
+}
+
+#[cfg(any(feature = "runtime-2d", feature = "render-3d"))]
+fn matrix(planar: bool, volume: bool) {
+    for optional in [false, true] {
+        for rebase in [false, true] {
+            for order in [false, true] {
+                exercise(install(planar, volume, optional), rebase, order);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "runtime-2d")]
+#[test]
+fn strict_planar_plugin_matrix_builds_and_runs_every_spatial_schedule() {
+    matrix(true, false);
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+fn strict_volume_plugin_matrix_builds_and_runs_every_spatial_schedule() {
+    matrix(false, true);
+}
+
+#[cfg(all(feature = "runtime-2d", feature = "render-3d"))]
+#[test]
+fn strict_mixed_plugin_matrix_builds_and_runs_every_spatial_schedule() {
+    matrix(true, true);
+}
+
+#[cfg(all(feature = "render-3d", feature = "runtime-ui"))]
+#[test]
+fn strict_volume_with_world_ui_builds_and_runs_every_spatial_schedule() {
+    let mut app = install(false, true, true);
+    app.add_plugin(nara::ui::UiPlugin).unwrap();
+    exercise(app, true, true);
+}
+
+#[cfg(not(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui")))]
+#[test]
+fn strict_headless_defaults_build_and_run_every_spatial_schedule() {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::headless()).unwrap();
+    exercise(app, true, true);
+}

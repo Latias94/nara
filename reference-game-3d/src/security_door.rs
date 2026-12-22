@@ -14,7 +14,7 @@ use nara::{
     },
     physics3d::{ExternalForce3d, Joint3d, RigidBody3d, Teleport3d, Velocity3d},
     prelude::Name,
-    scene::spatial::Transform3d,
+    scene::spatial::Transform,
 };
 
 use crate::{
@@ -163,12 +163,12 @@ impl SecurityDoorInterlock {
 /// Computes the deterministic door leaf world transform around [`GATE_HINGE_PIVOT`]
 /// for a controller closure progress in `0.0..=1.0`.
 #[must_use]
-pub(crate) fn door_leaf_pose(progress: f32) -> Transform3d {
+pub(crate) fn door_leaf_pose(progress: f32) -> Transform {
     let openness = (1.0 - progress).clamp(0.0, 1.0);
     let angle = openness * FRAC_PI_2;
     let rotation = Quat::from_rotation_y(angle);
     let translation = GATE_HINGE_PIVOT + rotation * Vec3::new(GATE_HALF.x, 0.0, 0.0);
-    Transform3d {
+    Transform {
         translation,
         rotation,
         scale: Vec3::ONE,
@@ -243,7 +243,7 @@ pub(crate) fn install(app: &mut App) -> GameResult<bool> {
                     mission: CourierMission::FetchFarObjective,
                 },
                 courier_agent(FAR_OBJECTIVE),
-                Transform3d::from_translation(staging),
+                Transform::from_translation(staging),
             ))
             .id();
         world.insert_resource(SecurityDoorInterlock {
@@ -262,12 +262,14 @@ pub(crate) fn install(app: &mut App) -> GameResult<bool> {
     Ok(installed)
 }
 
-fn install_systems(app: &mut App) -> GameResult<()> {
+pub(crate) fn install_systems(app: &mut App) -> GameResult<()> {
     app.add_systems(
         CoreStage::FixedUpdate,
         step_security_door
             .in_set(FixedUpdateSet::Prepare)
-            .after(AdvanceRun),
+            .after(AdvanceRun)
+            // Sample this tick's manual patrol crossings before changing the link policy.
+            .after(crate::drone::PatrolStep),
     )?
     .add_systems(
         CoreStage::FixedUpdate,
@@ -284,9 +286,9 @@ fn step_security_door(
     mut nav: ResMut<NavMesh3dQuery>,
     mut interlock: ResMut<SecurityDoorInterlock>,
     mut restarts: MessageReader<RunRestarted>,
-    mut couriers: Query<(&mut VaultCourierDrone, &mut NavAgent3d, &mut Transform3d)>,
+    mut couriers: Query<(&mut VaultCourierDrone, &mut NavAgent3d, &mut Transform)>,
     other_agents: Query<&NavAgent3d, Without<VaultCourierDrone>>,
-    mut gates: Query<(&mut Transform3d, &mut RigidBody3d), Without<VaultCourierDrone>>,
+    mut gates: Query<(&mut Transform, &mut RigidBody3d), Without<VaultCourierDrone>>,
 ) {
     if !restarts.is_empty() {
         restarts.clear();
@@ -300,7 +302,7 @@ fn step_security_door(
         if let Ok((mut courier, mut agent, mut pose)) = couriers.get_mut(interlock.courier_entity) {
             courier.mission = CourierMission::FetchFarObjective;
             *agent = courier_agent(FAR_OBJECTIVE);
-            *pose = Transform3d::from_translation(staging);
+            *pose = Transform::from_translation(staging);
         }
         if interlock.drive_mode == DoorDriveMode::Interlocked
             && let Ok((mut gate_pose, mut body)) = gates.get_mut(interlock.gate_entity)
@@ -354,7 +356,7 @@ fn step_security_door(
 
 fn sync_courier_and_occupancy(
     mut interlock: ResMut<SecurityDoorInterlock>,
-    mut couriers: Query<(&mut VaultCourierDrone, &NavAgent3d, &Transform3d)>,
+    mut couriers: Query<(&mut VaultCourierDrone, &NavAgent3d, &Transform)>,
     other_agents: Query<&NavAgent3d, Without<VaultCourierDrone>>,
 ) {
     let link = interlock.controller.link;
@@ -462,7 +464,7 @@ pub(crate) struct SecurityDoorSnapshot {
     pub(crate) progress: f32,
     pub(crate) policy: OffMeshLinkPolicy,
     pub(crate) occupancy: usize,
-    pub(crate) gate_pose: Transform3d,
+    pub(crate) gate_pose: Transform,
     pub(crate) courier_mission: CourierMission,
     pub(crate) courier_position: Vec3,
     pub(crate) courier_rotation: Quat,
@@ -477,13 +479,13 @@ pub(crate) fn capture_snapshot(world: &World) -> GameResult<SecurityDoorSnapshot
         .get_resource::<SecurityDoorInterlock>()
         .ok_or("SecurityDoorInterlock is not installed")?;
     let gate_pose = *world
-        .get::<Transform3d>(interlock.gate_entity)
+        .get::<Transform>(interlock.gate_entity)
         .ok_or("security gate transform is missing")?;
     let courier = *world
         .get::<VaultCourierDrone>(interlock.courier_entity)
         .ok_or("vault courier drone component is missing")?;
     let courier_pose = *world
-        .get::<Transform3d>(interlock.courier_entity)
+        .get::<Transform>(interlock.courier_entity)
         .ok_or("vault courier transform is missing")?;
     let agent = world
         .get::<NavAgent3d>(interlock.courier_entity)
@@ -576,7 +578,7 @@ pub(crate) fn restore_snapshot(
             mission: snapshot.courier_mission,
         },
         agent,
-        Transform3d {
+        Transform {
             translation: restored_position,
             rotation: snapshot.courier_rotation,
             scale: Vec3::ONE,
@@ -599,13 +601,13 @@ pub(crate) fn step_digest(world: &World) -> GameResult<[u8; 32]> {
         .get_resource::<SecurityDoorInterlock>()
         .ok_or("SecurityDoorInterlock is not installed")?;
     let gate_pose = *world
-        .get::<Transform3d>(interlock.gate_entity)
+        .get::<Transform>(interlock.gate_entity)
         .ok_or("security gate transform is missing")?;
     let courier = *world
         .get::<VaultCourierDrone>(interlock.courier_entity)
         .ok_or("vault courier drone component is missing")?;
     let courier_pose = *world
-        .get::<Transform3d>(interlock.courier_entity)
+        .get::<Transform>(interlock.courier_entity)
         .ok_or("vault courier transform is missing")?;
     let agent = world
         .get::<NavAgent3d>(interlock.courier_entity)
@@ -814,9 +816,7 @@ mod tests {
                     .is_none(),
                 "closed security door must refuse cross-door routes"
             );
-            let courier_pose = world
-                .get::<Transform3d>(interlock.courier_entity())
-                .unwrap();
+            let courier_pose = world.get::<Transform>(interlock.courier_entity()).unwrap();
             assert!(
                 courier_pose.translation.z > GATE_CENTER.z,
                 "courier must remain on the near side while closed: {:?}",
@@ -857,7 +857,7 @@ mod tests {
         assert_eq!(cast_doorway_centerline_ray(&app)?, None);
         let courier_pose = app
             .world()
-            .get::<Transform3d>(
+            .get::<Transform>(
                 app.world()
                     .resource::<SecurityDoorInterlock>()
                     .courier_entity(),
@@ -871,6 +871,40 @@ mod tests {
             "unexpected courier landing pose: {:?}",
             courier_pose.translation
         );
+        Ok(())
+    }
+
+    #[test]
+    fn closing_on_patrol_entry_drains_in_the_same_tick() -> GameResult<()> {
+        let mut app = doorway_app()?;
+        let world = app.world_mut()?;
+        let controller = {
+            let mut door = world.resource_mut::<SecurityDoorInterlock>();
+            door.controller.set_progress(0.0);
+            door.request_close();
+            door.controller
+        };
+        let spec = VAULT_GEOMETRY.security_door_link;
+        let mut nav = world.resource_mut::<NavMesh3dQuery>();
+        controller.sync_query(&mut nav);
+        let route = nav
+            .find_path(spec.start, spec.end, spec.max_snap_distance)
+            .ok_or("missing doorway patrol route")?;
+        let patrol = crate::drone::install_test_patrol(&mut app, route)?;
+        step(&mut app, 1)?;
+
+        let world = app.world();
+        let door = world.resource::<SecurityDoorInterlock>();
+        let crossing = world
+            .get::<NavAgent3d>(patrol)
+            .unwrap()
+            .active_off_mesh_link()
+            .ok_or("patrol did not enter the link")?;
+        assert_eq!(crossing.id, door.link_id());
+        assert_eq!(door.occupancy(), 1);
+        // Closure alone cannot reach the drain threshold in one tick.
+        assert!(door.progress() < DOOR_DRAIN_THRESHOLD);
+        assert_eq!(door.policy(), OffMeshLinkPolicy::DrainOnly);
         Ok(())
     }
 
@@ -1027,10 +1061,10 @@ mod tests {
                 .get::<NavAgent3d>(restored_door.courier_entity())
                 .unwrap();
             let live_pos = live_world
-                .get::<Transform3d>(live_door.courier_entity())
+                .get::<Transform>(live_door.courier_entity())
                 .unwrap();
             let restored_pos = restored_world
-                .get::<Transform3d>(restored_door.courier_entity())
+                .get::<Transform>(restored_door.courier_entity())
                 .unwrap();
             assert_eq!(live_pos, restored_pos);
 

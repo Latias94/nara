@@ -56,6 +56,9 @@ rumble); Windows, macOS, and browser Wasm enable gamepads automatically.
 Open `assets/main.scene.ron` and change the `game.Spin` component's `radians_per_second` to `2.0`.
 Run the game again. The scene mounts `assets/sprite.prefab.ron`, which defines the sprite's size,
 tint, starting transform, and PNG. Edit the prefab to change those defaults across its instances.
+Set the local pose with `nara.Transform` and use the optional `nara.RenderOrder2d.sub_order`
+to adjust inherited painter order. In Rust, use `Transform::from_xy` for a planar pose and
+`set_xy` to move it while preserving geometric Z.
 Keep a source file and its `.meta` sidecar together when renaming or moving it. The sidecar UUID
 is the identity used by scene and prefab components. Update `[delivery].scenes` if an entry uses
 the old path.
@@ -96,14 +99,14 @@ fn add_controls(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 fn control_sprite(
     time: Res<FixedTime>,
     actions: Res<FixedActionState>,
-    mut sprites: Query<&mut Transform2d, With<Spin>>,
+    mut sprites: Query<&mut Transform, With<Spin>>,
 ) {
     let translation = actions.axis_2d("move") * 120.0 * time.delta_seconds();
     for mut transform in &mut sprites {
         if actions.just_pressed("reset") {
-            transform.translation = Vec2::ZERO;
+            transform.set_xy(Vec2::ZERO);
         } else {
-            transform.translation += translation;
+            transform.translation += translation.extend(0.0);
         }
     }
 }
@@ -138,7 +141,7 @@ let mut app = App::new();
 app.add_plugins(DefaultPlugins::new("My Game").with_physics_2d_ppm(32.0))?;
 let world = app.world_mut()?;
 world.spawn((Camera2d::default(), Lighting2d { ambient: Color::rgb(0.15, 0.15, 0.2) }));
-world.spawn((PointLight2d::default(), Transform2d::from_xy(64.0, 32.0)));
+world.spawn((PointLight2d::default(), Transform::from_xy(64.0, 32.0)));
 # Ok(())
 # }
 ```

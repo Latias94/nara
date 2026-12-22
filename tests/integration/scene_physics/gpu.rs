@@ -119,7 +119,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
             viewport_height: extent.height as f32,
             ..Default::default()
         },
-        Transform2d::default(),
+        Transform::default(),
     ));
 
     let context = GpuContext::request(Default::default(), None).unwrap();

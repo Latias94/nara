@@ -42,6 +42,8 @@ mod scene_physics;
 mod shader_wesl_profile;
 #[cfg(all(feature = "physics-2d", feature = "physics-3d"))]
 mod shared_collision_events;
+#[cfg(feature = "runtime-core")]
+mod spatial_schedules;
 #[cfg(all(feature = "full-3d", not(target_family = "wasm")))]
 mod wave21b_world_vfx_interop;
 #[cfg(all(feature = "runtime-input", feature = "render-wgpu"))]

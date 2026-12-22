@@ -5,7 +5,7 @@ use nara::{
     core::Affine3A,
     ecs::bevy_ecs::system::RunSystemOnce,
     prelude::*,
-    scene::spatial::{GlobalTransform3d, propagate_spatial_3d},
+    scene::spatial::{GlobalTransform, propagate_spatial},
 };
 
 use super::{offscreen_builder, read_pixels, showcase};
@@ -151,7 +151,7 @@ fn setup(
     ModelScene3d::new(handle).instantiate(world, model)?;
 
     world
-        .run_system_once(propagate_spatial_3d)
+        .run_system_once(propagate_spatial)
         .map_err(|error| format!("could not propagate model transforms: {error:?}"))?;
     // Cook converts imported models to Baozi's WGPU scene space with -Z toward the front.
     let rotation =
@@ -159,7 +159,7 @@ fn setup(
     let view_from_world = Affine3A::from_quat(rotation.inverse());
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for (mesh, global) in world.query::<(&Mesh3d, &GlobalTransform3d)>().iter(world) {
+    for (mesh, global) in world.query::<(&Mesh3d, &GlobalTransform)>().iter(world) {
         let bounds = nara::asset::AssetResolver::resolve(world, Some(&mesh.0))
             .value
             .ok_or("model mesh is not resident")?
@@ -182,7 +182,7 @@ fn setup(
     let camera = showcase::studio_camera(
         world,
         target,
-        Transform3d {
+        Transform {
             translation: center + rotation * Vec3::Z * (half.z + clearance),
             rotation,
             ..Default::default()
@@ -204,7 +204,7 @@ fn setup(
 fn orbit(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<RealTime>,
-    mut cameras: Query<(&OrbitCenter, &mut Transform3d)>,
+    mut cameras: Query<(&OrbitCenter, &mut Transform)>,
 ) {
     let left = i8::from(keys.pressed(KeyCode::ArrowLeft));
     let right = i8::from(keys.pressed(KeyCode::ArrowRight));

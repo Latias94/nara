@@ -438,7 +438,7 @@ fn sync_live_resident_poses(world: &mut World, records: &[ResidentRecord]) {
         if record.tier != TIER_LIVE || record.crossing.is_some() {
             continue;
         }
-        if let Some(mut pose) = world.get_mut::<Transform3d>(entity) {
+        if let Some(mut pose) = world.get_mut::<Transform>(entity) {
             pose.translation = record.position;
         }
         let target = if crosses_channel(record.origin, record.destination) {

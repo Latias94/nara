@@ -5,7 +5,7 @@ use nara::{
     ecs::{Entity, World},
     nav::{NavAreaId, OffMeshLink3d},
     physics3d::{Collider3d, CollisionGroups3d},
-    scene::spatial::Transform3d,
+    scene::spatial::Transform,
 };
 
 /// Tag identifying the security doorway off-mesh link in cooked vault navmeshes.
@@ -204,7 +204,7 @@ impl VaultLevelGeometry {
                     .into(),
                     indices: [[0, 2, 1], [0, 3, 2]].into(),
                 },
-                Transform3d::from_translation(self.floor.center),
+                Transform::from_translation(self.floor.center),
                 solid_groups,
             ))
             .id();
@@ -225,7 +225,7 @@ impl VaultLevelGeometry {
                 Collider3d::ConvexHull {
                     points: ridge_points.into(),
                 },
-                Transform3d::from_translation(self.ridge.center),
+                Transform::from_translation(self.ridge.center),
                 solid_groups,
             ))
             .id();
@@ -236,7 +236,7 @@ impl VaultLevelGeometry {
                     Collider3d::Cuboid {
                         half_extents: wall.half_extents,
                     },
-                    Transform3d::from_translation(wall.center),
+                    Transform::from_translation(wall.center),
                     solid_groups,
                 ))
                 .id()

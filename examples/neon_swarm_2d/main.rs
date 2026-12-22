@@ -137,7 +137,7 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
             clear_color: Some(Color::rgb(0.003, 0.01, 0.025)),
             ..Default::default()
         },
-        Transform2d::default(),
+        Transform::default(),
         Lighting2d::default(),
         HdrSettings::linear(),
         BloomSettings {
@@ -155,7 +155,7 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
     world.spawn((
         Pilot,
         TopDownCharacter::new(Collider2d::circle(16.), 0.25)?,
-        Transform2d::from_translation(START),
+        Transform::from_translation(START.extend(0.0)),
         Sprite::from_image(a.craft, Vec2::splat(74.)).with_layer(10),
         Unlit2d,
         trail(CYAN, 10.),
@@ -167,14 +167,14 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
         Sprite::from_image(a.ring, Vec2::splat(103.))
             .with_tint(CYAN)
             .with_layer(9),
-        Transform2d::from_translation(START),
+        Transform::from_translation(START.extend(0.0)),
         Unlit2d,
     ));
     for i in 0..BLAST_COUNT {
         let color = if i % 2 == 0 { PINK } else { AMBER };
         world.spawn((
             swarm::Blast(i, 0.),
-            Transform2d::from_translation(START),
+            Transform::from_translation(START.extend(0.0)),
             PointLight2d::default().with_color(color).with_radius(96.),
             LightShadow2d::default().with_source_radius(2.),
             Unlit2d,
@@ -259,7 +259,7 @@ fn pilot(
     keys: Res<ButtonInput<KeyCode>>,
     clock: Res<FixedTime>,
     physics: Res<PhysicsWorld2d>,
-    mut pilot: Single<(&TopDownCharacter, &mut Transform2d)>,
+    mut pilot: Single<(&TopDownCharacter, &mut Transform)>,
 ) -> SystemResult {
     game.time += clock.delta_seconds();
     game.tick += 1;
@@ -277,16 +277,17 @@ fn pilot(
     };
     let motion = physics.move_top_down_character(
         controller,
-        PhysicsPose2d::new(t.translation, 0.),
+        PhysicsPose2d::new(t.xy(), 0.),
         input * clock.delta_seconds() * 202.,
         clock.delta(),
         None,
     )?;
-    t.translation = (t.translation + motion.translation).clamp(-PLAYER_LIMIT, PLAYER_LIMIT);
+    let position = (t.xy() + motion.translation).clamp(-PLAYER_LIMIT, PLAYER_LIMIT);
+    t.set_xy(position);
     if input.length_squared() > 0.001 {
-        t.rotation = input.to_angle();
+        t.rotation = Quat::from_rotation_z(input.to_angle());
     }
-    game.player = t.translation;
+    game.player = t.xy();
     Ok(())
 }
 fn lights(
@@ -324,8 +325,8 @@ fn lights(
 }
 fn camera(
     game: Res<Game>,
-    mut cam: Single<(&mut Camera2d, &mut Transform2d, &mut Lighting2d)>,
-    mut ring: Single<&mut Transform2d, (With<Reticle>, Without<Camera2d>)>,
+    mut cam: Single<(&mut Camera2d, &mut Transform, &mut Lighting2d)>,
+    mut ring: Single<&mut Transform, (With<Reticle>, Without<Camera2d>)>,
 ) {
     if !game.is_changed() {
         return;
@@ -341,8 +342,8 @@ fn camera(
     } else {
         Vec2::ZERO
     };
-    if t.translation != position {
-        t.translation = position;
+    if t.xy() != position {
+        t.set_xy(position);
     }
     let ambient = if game.lit {
         Color::rgb(0.18, 0.23, 0.33)
@@ -352,8 +353,8 @@ fn camera(
     if light.ambient != ambient {
         light.ambient = ambient;
     }
-    ring.translation = game.player;
-    ring.rotation = game.time;
+    ring.set_xy(game.player);
+    ring.rotation = Quat::from_rotation_z(game.time);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
