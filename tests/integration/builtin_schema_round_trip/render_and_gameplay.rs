@@ -27,7 +27,9 @@ fn heightfield() -> AssetId {
     "0193f990-1111-7000-8001-000000000001".parse().unwrap()
 }
 fn round_trip<T: Component + Schema + Default>(edited: T) {
-    let schemas = nara_cook::schema::scene_schemas(&ComponentSchemaCatalog::default()).unwrap();
+    let schemas =
+        nara_test_support::nara_cook::schema::scene_schemas(&ComponentSchemaCatalog::default())
+            .unwrap();
     let schema = schemas
         .iter()
         .find(|schema| schema.id.as_str() == T::COMPONENT_ID)
@@ -283,7 +285,9 @@ fn cook_rejects_wrong_length_and_nonfinite_irradiance_coefficients() {
 
 #[test]
 fn registers_all_wave10d_components_with_native_and_reflection_catalogs() {
-    let schemas = nara_cook::schema::scene_schemas(&ComponentSchemaCatalog::default()).unwrap();
+    let schemas =
+        nara_test_support::nara_cook::schema::scene_schemas(&ComponentSchemaCatalog::default())
+            .unwrap();
     let mut app = app();
     app.update_with_delta(std::time::Duration::ZERO).unwrap();
     let reflected = component_registry(app.world()).unwrap();

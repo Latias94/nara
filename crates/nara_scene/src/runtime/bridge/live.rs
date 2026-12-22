@@ -28,7 +28,7 @@ use super::{
     resolve, revision, wire,
 };
 
-pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 4;
+pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 5;
 const MAX_CALLERS: usize = 64;
 // Postcard stores numbers in binary and strings without JSON escaping.
 const MAX_CANONICAL_BYTES: usize = 16 * MAX_RUNTIME_BRIDGE_REQUEST_BYTES;
@@ -277,6 +277,16 @@ pub enum LiveBridgeRequest {
     LookupOperationStatus(OperationKey),
 }
 
+/// Nearest Transform ancestor in the sampled entity's scene instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialParent {
+    Root,
+    Entity(nara_core::EntityUuid),
+    /// A missing, cyclic, foreign or runtime-only parent has no authoring address.
+    Unresolved,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveBridgeResponse {
@@ -290,6 +300,8 @@ pub enum LiveBridgeResponse {
         /// Add to a movable root's runtime translation for authoring comparisons only.
         #[serde(default)]
         translation_origin: Option<[f64; 3]>,
+        /// Present only for translation and its coordinate members.
+        spatial_parent: Option<SpatialParent>,
     },
     Receipt(ReliableWriteReceipt),
     OperationStatus(OperationStatus),
@@ -763,9 +775,20 @@ fn dispatch(
             let read_error = |error: RuntimeBridgeError| LiveBridgeError::ReadFailed(error.into());
             let entity = resolve(world, target).map_err(read_error)?;
             let value = read_field(world, entity, &component, &path).map_err(read_error)?;
-            let translation_origin = translation_origin(world, entity, &component, &path);
+            let spatial_parent =
+                translation_parent(world, target.instance, entity, &component, &path);
+            let translation_origin = if spatial_parent == Some(SpatialParent::Root)
+                && crate::SpatialRoots::contains_in(world, entity)
+            {
+                world
+                    .get_resource::<crate::WorldOriginOffset3d>()
+                    .map(|origin| origin.accumulated_offset)
+            } else {
+                None
+            };
             let value = budget
                 .reserve::<Option<[f64; 3]>>(1)
+                .and_then(|()| budget.reserve::<Option<SpatialParent>>(1))
                 .and_then(|()| budget.reserve_value(&value))
                 .map_err(|_| LiveBridgeError::ResponseUnavailable)?;
             let field_version = FieldVersionKey {
@@ -779,6 +802,7 @@ fn dispatch(
                 value,
                 field_version,
                 translation_origin,
+                spatial_parent,
             }
         }
         LiveBridgeRequest::LookupOperationStatus(key) => {
@@ -808,13 +832,14 @@ fn has_permissions(component: &RuntimeComponentCapability) -> bool {
         || permissions.remove
 }
 
-fn translation_origin(
+fn translation_parent(
     world: &World,
+    instance: SceneInstanceId,
     entity: nara_ecs::Entity,
     component: &ComponentTypeId,
     path: &ComponentFieldPath,
-) -> Option<[f64; 3]> {
-    use crate::{SpatialRoots, WorldOriginOffset3d, spatial::Transform};
+) -> Option<SpatialParent> {
+    use crate::spatial::{ChildOf, Transform};
     use nara_reflect::{ComponentFieldPathSegment::Field, Schema};
 
     if component.as_str() != Transform::COMPONENT_ID {
@@ -826,8 +851,31 @@ fn translation_origin(
             if name == "translation" && matches!(axis.as_str(), "x" | "y" | "z") => {}
         _ => return None,
     }
-    let origin = world.get_resource::<WorldOriginOffset3d>()?;
-    SpatialRoots::contains_in(world, entity).then_some(origin.accumulated_offset)
+    let mut cursor = entity;
+    let mut visited = nara_ecs::EntityHashSet::default();
+    loop {
+        let Ok(node) = world.get_entity(cursor) else {
+            return Some(SpatialParent::Unresolved);
+        };
+        let Some(parent) = node.get::<ChildOf>() else {
+            return Some(SpatialParent::Root);
+        };
+        cursor = parent.parent();
+        if cursor == entity || !visited.insert(cursor) {
+            return Some(SpatialParent::Unresolved);
+        }
+        if world.get::<Transform>(cursor).is_some() {
+            return Some(
+                world
+                    .resource::<SceneManager>()
+                    .address_of(world, cursor)
+                    .filter(|address| address.instance == instance)
+                    .map_or(SpatialParent::Unresolved, |address| {
+                        SpatialParent::Entity(address.entity)
+                    }),
+            );
+        }
+    }
 }
 
 fn read_field(

@@ -34,6 +34,12 @@ fn observed_sample() -> LiveFieldSample {
     use nara_scene::spatial::Transform;
 
     LiveFieldSample {
+        field_version: Some(0),
+        translation: Some(Box::new(TranslationSample {
+            origin: None,
+            spatial_parent: SpatialParent::Root,
+            raw_value: ComponentValue::f64(12.).unwrap(),
+        })),
         stamp: LiveSampleStamp {
             session_epoch: 37,
             control_gen: 5,
@@ -629,6 +635,10 @@ fn snapshot_game_helper() {
                 assert_eq!(frame.payload.as_slice(), br#""describe_capabilities""#);
             }
             if Path::new(BRIDGE_SILENT).is_file() {
+                if let Some(game) = &mut runtime {
+                    // Commit the request but drop its response to exercise status recovery.
+                    game.reply(&frame.payload);
+                }
                 fs::write(BRIDGE_SILENT_SEEN, []).unwrap();
                 fs::write(BRIDGE_FLUSHED, []).unwrap();
                 continue;
@@ -638,6 +648,8 @@ fn snapshot_game_helper() {
             enum Reply {
                 Field {
                     stamp: LiveSampleStamp,
+                    field_version: u64,
+                    spatial_parent: SpatialParent,
                     value: nara_reflect::ComponentValue,
                 },
             }
@@ -649,6 +661,8 @@ fn snapshot_game_helper() {
             } else {
                 nara_reflect::runtime_wire::encode_json(&Reply::Field {
                     stamp: observed.stamp,
+                    field_version: 0,
+                    spatial_parent: SpatialParent::Root,
                     value: observed.value,
                 })
                 .unwrap()

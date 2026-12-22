@@ -20,3 +20,4 @@ uuid = { workspace = true, features = ["v5"] }
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 nara_asset = { workspace = true, features = ["cook"] }
+tempfile.workspace = true

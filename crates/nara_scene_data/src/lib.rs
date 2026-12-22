@@ -19,7 +19,7 @@ pub mod authoring {
     pub use crate::documents::authoring::*;
     pub use migration::*;
 }
-#[cfg(any(feature = "authoring", feature = "cooked"))]
+#[cfg(feature = "schema")]
 pub mod components;
 mod easing;
 mod entity_identity;

@@ -89,6 +89,34 @@ impl Plugin for TilemapSchedulePlugin {
     }
 }
 
+#[cfg(feature = "render-wgpu")]
+#[derive(Default)]
+struct SpatialRenderSchedulePlugin;
+
+#[cfg(feature = "render-wgpu")]
+impl Plugin for SpatialRenderSchedulePlugin {
+    fn declaration() -> &'static nara_app::PluginDeclaration {
+        use nara_app::{PluginCategory, PluginDeclaration, PluginId, RollbackCompatibility};
+        const DECLARATION: PluginDeclaration = PluginDeclaration::new(
+            PluginId::new("nara.spatial.render-schedule"),
+            PluginCategory::Render,
+        )
+        .with_rollback_compatibility(RollbackCompatibility::PresentationOnly);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        use nara_ecs::IntoScheduleConfigs;
+        use nara_render_core::runtime_integration::RenderExtractSet;
+        use nara_scene::spatial::SpatialExtractSet;
+        app.configure_sets(
+            nara_app::CoreStage::Extract,
+            RenderExtractSet::Views.in_set(SpatialExtractSet::MergeViews),
+        )?;
+        Ok(())
+    }
+}
+
 /// Installs the game plugins selected by the enabled Cargo features.
 /// Optional bridges build when their prerequisites are active in the plugin plan.
 /// With `nav-bake-3d`, install the grid returned by
@@ -280,6 +308,7 @@ impl PluginGroup for DefaultPlugins {
             if windowed || self.render_offscreen {
                 plugins
                     .add_default::<nara_render_core::RenderPlugin>()
+                    .add_default::<SpatialRenderSchedulePlugin>()
                     .add_default::<nara_post_process::PostProcessPlugin>()
             } else {
                 plugins

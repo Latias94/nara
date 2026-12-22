@@ -117,7 +117,7 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   and all features of `nara_scene` exclude Spade. Rapier 2D uses Spade through Parry in 2D profiles.
   Across all targets, `nara_reflect` excludes all asset crates, `nara_scene` excludes `nara_save` and
   `nara_content`, and all five shipping profiles exclude `tempfile` and `nara_dev_protocol`.
-  `headless,physics-2d` excludes `nara_input`, `nara_window`, `nara_render_2d`, `wgpu`, and `winit`.
+  `headless,physics-2d` excludes cooked archives, Zstd, `nara_input`, `nara_window`, `nara_render_2d`, `wgpu`, and `winit`.
   `headless,physics-3d` and `headless,ragdoll,world-3d-sim` preserve the same isolation.
   Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across all features and targets. `nara_render_shaders`, `nara_render_frame`, and `nara_render_data` stay
   GPU- and window-free; `nara_render_core` excludes `winit`, `nara_render_host`, and

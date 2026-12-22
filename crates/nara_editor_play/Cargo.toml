@@ -14,7 +14,7 @@ nara_dev_protocol.workspace = true
 nara_editor_core = { workspace = true, optional = true }
 nara_project = { workspace = true, features = ["workflow"] }
 nara_reflect.workspace = true
-nara_scene = { workspace = true, features = ["authoring", "runtime"] }
+nara_scene = { workspace = true, features = ["authoring", "serde"] }
 ron.workspace = true
 serde.workspace = true
 tempfile.workspace = true
@@ -24,7 +24,7 @@ thiserror.workspace = true
 nara_app.workspace = true
 nara_asset.workspace = true
 nara_project = { workspace = true, features = ["replay"] }
-nara_scene = { workspace = true, features = ["cook", "serde"] }
+nara_scene = { workspace = true, features = ["cook"] }
 
 [features]
 default = ["authoring"]

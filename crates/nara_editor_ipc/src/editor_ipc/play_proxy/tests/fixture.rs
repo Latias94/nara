@@ -81,6 +81,8 @@ impl PlayFixture {
 
     pub(super) fn field() -> LiveFieldSample {
         LiveFieldSample {
+            field_version: None,
+            translation: None,
             stamp: STAMP,
             field: LiveFieldAddress {
                 target: LiveEntityAddress {

@@ -3,7 +3,7 @@ use nara_ecs::Component;
 /// Per-instance weights for a 3D mesh's morph targets. Put these on a mesh entity or its model node.
 #[derive(Component, Clone, Debug, Default, PartialEq)]
 #[cfg_attr(
-    any(feature = "authoring", feature = "cooked"),
+    feature = "schema",
     derive(nara_reflect::Schema),
     schema(
         crate = "nara_reflect",

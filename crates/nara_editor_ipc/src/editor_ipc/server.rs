@@ -43,6 +43,14 @@ impl EditorControlServer {
         })
     }
 
+    /// Bind using a generation persisted across editor processes.
+    pub fn bind_next(runtime_dir: &Path, workspace_root: &Path) -> Result<Self, EditorIpcError> {
+        Ok(Self {
+            transport: ControlTransport::bind_next(runtime_dir, workspace_root)?,
+            service: EditorPlayService::default(),
+        })
+    }
+
     pub fn endpoint(&self) -> &EditorIpcEndpointRecord {
         self.transport.record()
     }

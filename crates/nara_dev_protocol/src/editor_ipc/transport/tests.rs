@@ -156,6 +156,66 @@ fn discovery_is_replaced_atomically_and_old_owner_cannot_remove_it() {
 }
 
 #[test]
+fn restart_advances_a_crashed_publishers_epoch_and_rejects_stale_races() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let crashed = bind(root, 41);
+    let path = crashed.discovery_path().to_owned();
+    let bytes = fs::read(&path).unwrap();
+    drop(crashed);
+    let directory = discovery::open_directory(root, false).unwrap();
+    directory
+        .create_file(path.file_name().unwrap().to_str().unwrap())
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
+    let fresh = ControlTransport::bind_next(root, root).unwrap();
+    assert_eq!(fresh.record().boot_epoch, 42);
+    assert_eq!(
+        ControlTransport::bind(root, root, 41)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        EditorIpcErrorCode::Conflict
+    );
+    assert_eq!(
+        DiscoveredEndpoint::discover(root, root).unwrap().record(),
+        fresh.record()
+    );
+    drop(fresh);
+    assert_eq!(
+        ControlTransport::bind_next(root, root)
+            .unwrap()
+            .record()
+            .boot_epoch,
+        43
+    );
+}
+
+#[test]
+fn failed_directory_sync_removes_the_replaced_record_before_unlock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let old = bind(root, 7);
+    let error =
+        ControlTransport::bind_publisher(root, root, 8, Publication::publish_with_failed_sync)
+            .map(drop)
+            .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected directory sync failure")
+    );
+    assert!(!old.discovery_path().exists());
+    let replacement = bind(root, 9);
+    drop(old);
+    assert_eq!(
+        DiscoveredEndpoint::discover(root, root).unwrap().record(),
+        replacement.record()
+    );
+}
+
+#[test]
 fn older_boot_epoch_cannot_replace_the_published_endpoint() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();

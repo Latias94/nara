@@ -1,7 +1,7 @@
 use std::{
     error::Error,
     fs,
-    path::{self, Path, PathBuf},
+    path::{self, Path},
     process::Command,
 };
 
@@ -67,13 +67,9 @@ fn generated_starters_reload_authored_products() -> Result<(), Box<dyn Error>> {
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
-    let scratch = PathBuf::from(std::env::var_os("AGENT_SCRATCH").ok_or("set AGENT_SCRATCH")?)
-        .canonicalize()?;
-    let ephemeral = scratch.join("ephemeral");
-    fs::create_dir_all(&ephemeral)?;
     let temporary = tempfile::Builder::new()
         .prefix("generated-play-")
-        .tempdir_in(ephemeral)?;
+        .tempdir()?;
     let target = std::env::var_os("NARA_GENERATED_PLAY_TARGET")
         .map(path::absolute)
         .transpose()?

@@ -328,6 +328,8 @@ pub(crate) fn stage_post_play_review(ws: &mut Workspace, entity: EntityUuid) {
         LiveSceneInstanceId(1),
     );
     let sample = LiveFieldSample {
+        field_version: None,
+        translation: None,
         stamp: LiveSampleStamp {
             session_epoch: 9,
             control_gen: 1,

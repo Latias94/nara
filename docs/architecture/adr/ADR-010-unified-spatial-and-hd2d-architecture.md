@@ -56,7 +56,7 @@ one hierarchy, including transparent relay entities and reflected geometry.
   Migration compares expanded poses, including required components.
   Graph migration preflights legacy additive scale curves before rewriting
   their clips. Cook regenerates products against the new Schema set.
-- Packed bridge batch v2 and live v4 have a ten-float TRS operation and a two-float XY
+- Packed bridge batch v2 and live v5 have a ten-float TRS operation and a two-float XY
   operation. The XY operation requires each axis grant and updates only
   those field versions. Authoring spatial snapshot v2 carries world
   affines. Editor Control IPC v2 consumes the unified snapshot and pose op.

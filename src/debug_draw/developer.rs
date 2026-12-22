@@ -12,7 +12,8 @@ pub(crate) struct DeveloperGeometryPlugin;
 impl Plugin for DeveloperGeometryPlugin {
     fn declaration() -> &'static PluginDeclaration {
         static DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(PluginId::new("nara.debug-geometry"), PluginCategory::Render);
+            PluginDeclaration::new(PluginId::new("nara.debug-geometry"), PluginCategory::Render)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly);
         &DECLARATION
     }
 

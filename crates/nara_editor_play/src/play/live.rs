@@ -30,6 +30,7 @@ mod review;
 mod writes;
 
 pub(super) use baseline::{attach_prefab_origins, prefab_origins};
+pub use nara_scene::bridge::live::SpatialParent;
 pub use protocol::PLAY_BRIDGE_PROTOCOL_VERSION;
 use protocol::ReplyKind;
 pub use writes::LiveWriteState;
@@ -71,8 +72,7 @@ impl From<LiveSampleStamp> for LiveFence {
     }
 }
 
-/// A world-scoped SceneInstanceId on the wire. The authoring-only supervisor does not link
-/// the scene runtime or construct an ECS instance.
+/// A world-scoped SceneInstanceId on the wire. The supervisor never constructs an ECS instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct LiveSceneInstanceId(pub u64);
@@ -94,7 +94,18 @@ pub struct LiveFieldAddress {
 pub struct LiveFieldSample {
     pub stamp: LiveSampleStamp,
     pub field: LiveFieldAddress,
+    /// Value in authoring coordinates, for Inspector display and Keep.
     pub value: ComponentValue,
+    /// Only a direct read can supply a version for this exact path.
+    pub field_version: Option<u64>,
+    pub translation: Option<Box<TranslationSample>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranslationSample {
+    pub raw_value: ComponentValue,
+    pub origin: Option<[f64; 3]>,
+    pub spatial_parent: SpatialParent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,6 +386,8 @@ pub enum LiveWriteError {
     Validation,
     TooManyTransformTargets,
     RuntimeRejected,
+    StaleFieldVersion,
+    MissingAtomicCodec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -452,6 +465,57 @@ pub enum LiveWriteOp {
 pub struct FencedWrite {
     pub operation: LiveWriteOp,
     pub expected_value: Option<ComponentValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_field_version: Option<u64>,
+}
+
+impl LiveFieldSample {
+    pub fn runtime_value(&self) -> &ComponentValue {
+        self.translation
+            .as_ref()
+            .map_or(&self.value, |sample| &sample.raw_value)
+    }
+
+    /// Both the replacement and the comparison guard are in runtime coordinates.
+    pub fn fenced_write(&self, runtime_value: ComponentValue) -> FencedWrite {
+        FencedWrite {
+            operation: LiveWriteOp::WriteField {
+                target: self.field.target,
+                component: self.field.component.clone(),
+                path: self.field.path.clone(),
+                value: runtime_value,
+            },
+            expected_value: Some(self.runtime_value().clone()),
+            expected_field_version: self.field_version,
+        }
+    }
+
+    /// Derive an Inspector leaf without attributing the enclosing record's version to it.
+    pub fn leaf(&self, path: ComponentFieldPath) -> Option<Self> {
+        let tail = ComponentFieldPath::new(
+            path.segments()
+                .strip_prefix(self.field.path.segments())?
+                .iter()
+                .cloned(),
+        );
+        let translation = match self.translation.as_deref() {
+            Some(sample) => Some(Box::new(TranslationSample {
+                raw_value: sample.raw_value.get_path(&tail).ok()?.clone(),
+                ..*sample
+            })),
+            None => None,
+        };
+        Some(Self {
+            stamp: self.stamp,
+            field: LiveFieldAddress {
+                path,
+                ..self.field.clone()
+            },
+            value: self.value.get_path(&tail).ok()?.clone(),
+            field_version: None,
+            translation,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -39,6 +39,8 @@ fn registry() -> EditorRegistry {
 
 fn sample(entity: EntityUuid, value: f64) -> LiveFieldSample {
     LiveFieldSample {
+        field_version: None,
+        translation: None,
         stamp: LiveSampleStamp {
             session_epoch: 37,
             control_gen: 5,
@@ -538,7 +540,7 @@ fn capability_discovery_binds_a_distinct_entry_asset_and_never_rebinds() {
     baseline.bind_main_scene(&capabilities);
     assert_eq!(baseline.provenance(sample.field.target.entity), None);
     capabilities.main_scene.as_mut().unwrap().asset = asset;
-    for prior in [2, 3] {
+    for prior in [2, 3, 4] {
         capabilities.protocol_version = prior;
         baseline.bind_main_scene(&capabilities);
         assert_eq!(baseline.provenance(sample.field.target.entity), None);
@@ -560,6 +562,8 @@ fn capability_discovery_binds_a_distinct_entry_asset_and_never_rebinds() {
     enum ReadReply {
         Field {
             stamp: LiveSampleStamp,
+            field_version: u64,
+            spatial_parent: SpatialParent,
             value: ComponentValue,
         },
     }
@@ -577,6 +581,8 @@ fn capability_discovery_binds_a_distinct_entry_asset_and_never_rebinds() {
     };
     let reply = nara_reflect::runtime_wire::encode_json(&ReadReply::Field {
         stamp: sample.stamp,
+        field_version: 0,
+        spatial_parent: SpatialParent::Root,
         value: sample.value,
     })
     .unwrap();
@@ -1052,6 +1058,8 @@ fn same_stamp_root_offset_is_applied_once_before_review_and_keep() {
     enum Reply {
         Field {
             stamp: LiveSampleStamp,
+            field_version: u64,
+            spatial_parent: SpatialParent,
             value: ComponentValue,
             translation_origin: Option<[f64; 3]>,
         },
@@ -1086,6 +1094,8 @@ fn same_stamp_root_offset_is_applied_once_before_review_and_keep() {
         let reply = nara_reflect::runtime_wire::encode_json(&Reply::Field {
             stamp: sample.stamp,
             value: sample.value,
+            field_version: 7,
+            spatial_parent: SpatialParent::Root,
             translation_origin: origin,
         })
         .unwrap();
@@ -1102,6 +1112,60 @@ fn same_stamp_root_offset_is_applied_once_before_review_and_keep() {
             LiveFieldDiff3Way::Unchanged
         );
     }
+    for (authored, offset) in [(0.1_f32, 2048_f32), (1., 33554432.)] {
+        let runtime = authored - offset;
+        let origin = Some([f64::from(offset), 0., 0.]);
+        let mut scene = scene();
+        let mut root = row();
+        root.set(&Transform::from_xyz(authored, 2., 3.)).unwrap();
+        scene.entities.push(root);
+        let baseline =
+            PlayBaselineSnapshot::for_instance(scene.clone(), 37, LiveSceneInstanceId(2));
+        let mut editor = EditorSession::new(EditorDocument::new(scene).unwrap(), registry());
+        for whole in [false, true] {
+            let unchanged = read(f64::from(runtime), origin, whole);
+            assert_eq!(
+                baseline.diff(&editor, &unchanged).unwrap(),
+                LiveFieldDiff3Way::Unchanged
+            );
+            let review = PostPlayReview::new(baseline.clone(), None, false, [unchanged]).unwrap();
+            assert!(review.pending_changes(&editor).unwrap().is_empty());
+            assert_eq!(
+                review
+                    .keep_all(&mut editor, Default::default())
+                    .unwrap()
+                    .captured_count,
+                0
+            );
+            let edit = read(f64::from(runtime.next_up()), origin, whole);
+            assert_eq!(
+                baseline.diff(&editor, &edit).unwrap(),
+                LiveFieldDiff3Way::LiveOnlyChanged
+            );
+        }
+        let mut vector = read(f64::from(runtime), origin, true);
+        let axis = ComponentFieldPath::from_fields(["y"]);
+        *vector.value.get_path_mut(&axis).unwrap() = scalar(4.);
+        *vector
+            .translation
+            .as_mut()
+            .unwrap()
+            .raw_value
+            .get_path_mut(&axis)
+            .unwrap() = scalar(4.);
+        baseline
+            .capture_live_batch(&mut editor, &[vector], Default::default())
+            .unwrap();
+        assert_eq!(
+            editor.preview_scene().entities[0]
+                .typed::<Transform>()
+                .unwrap()
+                .unwrap()
+                .translation
+                .x,
+            authored
+        );
+    }
     let moved = read(53., origin, true);
     let report = baseline
         .capture_live_batch(&mut session, &[moved], BatchCapturePolicy::default())
@@ -1116,4 +1180,35 @@ fn same_stamp_root_offset_is_applied_once_before_review_and_keep() {
             .x,
         2101.
     );
+}
+
+#[test]
+fn authoring_reparent_after_sampling_detaches_the_translation() {
+    let mut source = scene();
+    let root = row();
+    let child = root.id;
+    let mut parent = row();
+    parent.id = "0193f300-657f-7000-8000-000000000101".parse().unwrap();
+    let id = parent.id;
+    source.entities.extend([root, parent]);
+    let baseline = PlayBaselineSnapshot::for_instance(source.clone(), 37, LiveSceneInstanceId(2));
+    let mut editor = EditorSession::new(EditorDocument::new(source).unwrap(), registry());
+    let mut live = sample(child, 14.);
+    live.translation = Some(Box::new(TranslationSample {
+        raw_value: live.value.clone(),
+        origin: None,
+        spatial_parent: SpatialParent::Root,
+    }));
+    let review = PostPlayReview::new(baseline, None, false, [live]).unwrap();
+    editor
+        .apply(EditorCommand::Reparent {
+            entities: vec![child],
+            parent: Some(id),
+        })
+        .unwrap();
+    let report = review
+        .keep_all(&mut editor, BatchCapturePolicy::OverwriteConflicts)
+        .unwrap();
+    assert_eq!(report.detached.len(), 1);
+    assert_eq!(report.captured_count, 0);
 }

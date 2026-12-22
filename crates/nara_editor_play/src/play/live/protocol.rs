@@ -25,7 +25,7 @@ use crate::play::{
     PendingPlaySample, PlayModeSession, PlaySampleRequest, PlayState, Snapshot, SnapshotReply,
 };
 
-pub const PLAY_BRIDGE_PROTOCOL_VERSION: u32 = 4;
+pub use nara_scene::bridge::live::LIVE_BRIDGE_PROTOCOL_VERSION as PLAY_BRIDGE_PROTOCOL_VERSION;
 pub(super) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
@@ -137,12 +137,22 @@ enum Response {
         stamp: LiveSampleStamp,
         #[serde(default)]
         translation_origin: Option<[f64; 3]>,
+        spatial_parent: Option<super::SpatialParent>,
+        field_version: u64,
         #[serde(deserialize_with = "deserialize_component_value")]
         value: ComponentValue,
     },
     Receipt(ReliableWriteReceipt),
     OperationStatus(OperationStatus),
     Error(LiveBridgeRejection),
+}
+
+impl LiveFieldAddress {
+    pub(super) fn is_translation(&self) -> bool {
+        use nara_reflect::ComponentFieldPathSegment::Field;
+        self.component.as_str() == "nara.Transform"
+            && matches!(self.path.segments(), [Field(name), ..] if name == "translation")
+    }
 }
 
 // Only the child knows which entity owns a movable spatial root at this stamp.
@@ -275,12 +285,32 @@ impl PendingLiveReply {
                     stamp,
                     value,
                     translation_origin,
+                    spatial_parent,
+                    field_version,
                 }),
-            ) if *session_epoch == stamp.session_epoch => Ok(LiveReply::Field(LiveFieldSample {
-                stamp,
-                field: field.clone(),
-                value: authored_value(field, value, translation_origin)?,
-            })),
+            ) if *session_epoch == stamp.session_epoch => {
+                let mut sample = LiveFieldSample {
+                    stamp,
+                    field: field.clone(),
+                    value,
+                    field_version: Some(field_version),
+                    translation: None,
+                };
+                if field.is_translation() {
+                    let spatial_parent = spatial_parent.ok_or(LiveRequestError::InvalidResponse)?;
+                    if translation_origin.is_some() && spatial_parent != super::SpatialParent::Root
+                    {
+                        return Err(LiveRequestError::InvalidResponse);
+                    }
+                    let authored = authored_value(field, sample.value.clone(), translation_origin)?;
+                    sample.translation = Some(Box::new(super::TranslationSample {
+                        raw_value: std::mem::replace(&mut sample.value, authored),
+                        origin: translation_origin,
+                        spatial_parent,
+                    }));
+                }
+                Ok(LiveReply::Field(sample))
+            }
             (ReplyKind::Write(key, count), Ok(Response::Receipt(receipt)))
                 if valid_receipt(receipt, *key, *count) =>
             {
@@ -657,18 +687,16 @@ mod tests {
                 .map(|operation| FencedWrite {
                     operation,
                     expected_value: None,
+                    expected_field_version: None,
                 })
                 .collect(),
         }
     }
 
     #[test]
-    fn packed_writes_interoperate_with_live_v4_and_batch_v2_row_order() {
+    fn packed_writes_interoperate_with_live_v5_and_batch_v2_row_order() {
         assert_eq!(RUNTIME_BRIDGE_PROTOCOL_VERSION, 2);
-        assert_eq!(
-            PLAY_BRIDGE_PROTOCOL_VERSION,
-            nara_scene::bridge::live::LIVE_BRIDGE_PROTOCOL_VERSION
-        );
+        assert_eq!(PLAY_BRIDGE_PROTOCOL_VERSION, 5);
         let targets = vec![target(2), target(1)];
         let trs = vec![
             1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, -2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0, 1.0, 0.0, 0.0,

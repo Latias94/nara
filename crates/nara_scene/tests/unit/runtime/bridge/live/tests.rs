@@ -175,12 +175,13 @@ fn translation_origin_follows_live_ancestry_and_preserves_runtime_guards() {
             value,
             field_version,
             translation_origin,
+            spatial_parent,
         } = decode_json(&bytes).unwrap()
         else {
             panic!("expected field")
         };
         assert_eq!(observed, stamp);
-        (value, field_version, translation_origin)
+        (value, field_version, translation_origin, spatial_parent)
     };
     let world = fixture.app.world_mut().unwrap();
     let entity = resolve(world, target).unwrap();
@@ -208,8 +209,13 @@ fn translation_origin_follows_live_ancestry_and_preserves_runtime_guards() {
         .remove::<OriginExempt>()
         .insert(Transform::IDENTITY);
     assert_eq!(read(world, "translation.x").2, None);
+    assert_eq!(
+        read(world, "translation").3,
+        Some(SpatialParent::Unresolved)
+    );
     world.entity_mut(relay).remove::<Transform>();
-    let (value, version, origin) = read(world, "translation.x");
+    let (value, version, origin, parent) = read(world, "translation.x");
+    assert_eq!(parent, Some(SpatialParent::Root));
     assert_eq!(origin, Some(offset));
     assert_eq!(value.as_f64(), Some(1.));
     let mut write = fixture.write(2., value.as_f64());
@@ -218,13 +224,18 @@ fn translation_origin_follows_live_ancestry_and_preserves_runtime_guards() {
     assert_eq!(fixture.receipt(batch).committed_prefix, 1);
     assert_eq!(
         read(fixture.app.world_mut().unwrap(), "translation.x"),
-        (ComponentValue::f64(2.).unwrap(), version + 1, Some(offset))
+        (
+            ComponentValue::f64(2.).unwrap(),
+            version + 1,
+            Some(offset),
+            Some(SpatialParent::Root)
+        )
     );
 }
 
 #[cfg(feature = "postcard")]
 #[test]
-fn translation_origin_v4_appends_the_option_after_the_field_version() {
+fn translation_v5_appends_parent_after_origin_and_field_version() {
     use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
     let mut fixture = Fixture::new(Default::default());
     let request = LiveBridgeRequest::ReadField {
@@ -250,12 +261,16 @@ fn translation_origin_v4_appends_the_option_after_the_field_version() {
                 .unwrap();
         let mut expected = v3.clone();
         expected.extend(encode_postcard(&translation_origin).unwrap());
+        assert!(decode_postcard_prefix::<LiveBridgeResponse>(&expected).is_err());
+        let spatial_parent = Some(SpatialParent::Root);
+        expected.extend(encode_postcard(&spatial_parent).unwrap());
         assert_eq!(response, expected);
         let field = LiveBridgeResponse::Field {
             stamp,
             value: value.clone(),
             field_version: 0,
             translation_origin,
+            spatial_parent,
         };
         assert_eq!(
             decode_postcard_prefix::<LiveBridgeResponse>(&response).unwrap(),
@@ -294,7 +309,7 @@ fn discovers_grants_actions_caps_and_the_current_stamp_on_json() {
     let LiveBridgeResponse::Capabilities(capabilities) = decode_json(&reply).unwrap() else {
         panic!("expected capabilities");
     };
-    assert_eq!(LIVE_BRIDGE_PROTOCOL_VERSION, 4);
+    assert_eq!(LIVE_BRIDGE_PROTOCOL_VERSION, 5);
     assert_eq!(capabilities.protocol_version, LIVE_BRIDGE_PROTOCOL_VERSION);
     assert!(capabilities.supports_field_versions);
     assert!(capabilities.supports_atomic_multi_field_write);

@@ -1389,13 +1389,15 @@ class HeadlessPhysics2dGraphTests(unittest.TestCase):
     def test_checks_runtime_and_build_dependencies_on_all_targets(self):
         with patch.object(check_boundaries, "packages", return_value={"nara", "rapier2d", "nara_physics2d"}) as graph:
             check_boundaries.check_headless_physics_2d()
-        graph.assert_called_once_with(
-            "-p", "nara", "--no-default-features", "--features", "headless,physics-2d",
-            "--target", "all", edges="normal,build",
-        )
+        for edges in ("normal,build", "normal,build,dev"):
+            graph.assert_any_call(
+                "-p", "nara", "--no-default-features", "--features", "headless,physics-2d",
+                "--target", "all", edges=edges,
+            )
 
-    def test_rejects_gpu_window_renderer_and_input_dependencies(self):
-        for package in ("wgpu", "winit", "nara_render_2d", "nara_post_process", "nara_window", "nara_input"):
+    def test_rejects_presentation_input_and_cooked_dependencies(self):
+        for package in ("wgpu", "winit", "nara_render_2d", "nara_post_process", "nara_window", "nara_input",
+                        "nara_asset_npak", "ruzstd", "zstd", "zstd-safe", "zstd-sys"):
             with self.subTest(package=package):
                 with patch.object(check_boundaries, "packages", return_value={"nara", "nara_physics2d", package}):
                     with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {package}$"):

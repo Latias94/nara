@@ -377,6 +377,7 @@ fn replacement_completes_the_old_read_once_and_preserves_the_ordinary_write_tick
                     value: field.value,
                 },
                 expected_value: None,
+                expected_field_version: None,
             }],
         },
     )

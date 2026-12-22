@@ -191,16 +191,18 @@ impl From<&LiveWriteOp> for WriteEffect {
                 path,
                 value,
             } => {
-                // The built-in transform codecs let us compute the exact typed value. For
-                // arbitrary codecs and quaternion writes, the receipt only proves commitment.
+                // Only scale is independent of both quaternion normalization and
+                // the origin and spatial parent sampled by ReadField.
                 let rotation = ComponentFieldPath::from_fields(["rotation"]);
                 let quaternion = component.as_str() == Transform::COMPONENT_ID
                     && path.segments().starts_with(rotation.segments());
-                let exact = match component.as_str() {
-                    Transform::COMPONENT_ID if !quaternion => {
-                        canonical_field(Transform::default(), path, value)
-                    }
-                    _ => None,
+                use nara_reflect::ComponentFieldPathSegment::Field;
+                let exact = if component.as_str() == Transform::COMPONENT_ID
+                    && matches!(path.segments(), [Field(name), ..] if name == "scale")
+                {
+                    canonical_field(Transform::default(), path, value)
+                } else {
+                    None
                 };
                 // Quaternion normalization couples all four rotation channels.
                 let path = if quaternion { rotation } else { path.clone() };
@@ -256,10 +258,14 @@ impl WriteEffect {
                 if let Some(value) = exact {
                     cache.invalidate(affected, stamp);
                     cache.record(LiveFieldSample {
+                        field_version: None,
+                        translation: None,
                         stamp,
                         field: affected.clone(),
                         value: value.clone(),
                     });
+                } else if affected.is_translation() {
+                    cache.invalidate(affected, stamp);
                 } else {
                     // An opaque codec can normalize sibling fields of the same record.
                     let mut root = affected.clone();
@@ -333,6 +339,7 @@ mod tests {
                 operations: vec![FencedWrite {
                     operation,
                     expected_value: None,
+                    expected_field_version: None,
                 }],
             },
         )
@@ -369,6 +376,8 @@ mod tests {
                 "scale.z",
             ] {
                 let sample = LiveFieldSample {
+                    field_version: None,
+                    translation: None,
                     stamp,
                     field: field(target, path),
                     value: ComponentValue::f64(7.0).unwrap(),
@@ -538,6 +547,8 @@ mod tests {
         };
         let mut cache = LiveSampleCache::default();
         let sample = LiveFieldSample {
+            field_version: None,
+            translation: None,
             field: field(target(1), "translation"),
             stamp,
             value: Transform::from_xyz(0., 0., 30.)

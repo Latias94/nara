@@ -485,10 +485,15 @@ def check_fret_adr(path=WORKSPACE_ADR):
 
 
 def check_headless_physics_2d():
+    profile = ("--no-default-features", "--features", "headless,physics-2d", "--target", "all")
     check_dependencies(
         "nara", re.compile(r"^(?:wgpu|winit|nara_render_2d|nara_render_host|nara_post_process|nara_window|nara_input)$"),
-        "--no-default-features", "--features", "headless,physics-2d", "--target", "all",
-        required=("nara_physics2d",),
+        *profile, required=("nara_physics2d",),
+    )
+    # Include dev edges here too. Test-only authoring dependencies can unify cooked features.
+    check_dependencies(
+        "nara", re.compile(r"^(?:nara_asset_npak|ruzstd|zstd(?:-safe|-sys)?)$"),
+        *profile, edges="normal,build,dev",
     )
 
 

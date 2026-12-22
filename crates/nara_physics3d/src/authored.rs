@@ -10,10 +10,7 @@ use nara_asset::{
     Asset, AssetAppExt, AssetError, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates,
     Assets,
     convex_hull::{ConvexHullSetAsset, ConvexHullSetLoader, convex_collision_kind},
-    model::{
-        Material3dAsset, MeshAsset, MeshTopology, ModelAsset, SkeletonAsset,
-        register_model_asset_loaders,
-    },
+    model::{MeshAsset, MeshTopology, ModelAsset},
 };
 use nara_core::{Affine3A, Mat3};
 use nara_ecs::{
@@ -36,15 +33,8 @@ pub(super) fn register_asset_loaders(app: &mut App) -> Result<(), PluginError> {
         return Ok(());
     };
     let registry = server.loader_registry();
-    let has_model_loaders = registry.contains::<ModelAsset>()
-        || registry.contains::<MeshAsset>()
-        || registry.contains::<SkeletonAsset>()
-        || registry.contains::<Material3dAsset>();
     let hull = registry.contains::<ConvexHullSetAsset>();
-    if !has_model_loaders {
-        // Scene activation can preload the model and its linked products during app setup.
-        register_model_asset_loaders(app)?;
-    }
+    nara_asset::model::register_default_model_asset_loaders(app)?;
     if !hull {
         app.register_asset_loader(ConvexHullSetLoader)?;
     }

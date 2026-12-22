@@ -50,13 +50,15 @@ use nara::{
     },
     ui::{Ui, UiSurfaceMode},
 };
-use nara_cook::{delivery::cook_project, process::ProjectTrust, schema::builtin_subsystem_schemas};
 use nara_core::Mat4;
-use nara_editor_core::{
+use nara_test_support::nara_cook::{
+    delivery::cook_project, process::ProjectTrust, schema::builtin_subsystem_schemas,
+};
+use nara_test_support::nara_editor_core::{
     AggregateState, EditorCommand, EditorDocument, EditorRegistry, EditorSession, InspectorModel,
     InspectorPatch,
 };
-use nara_manifest::ProjectManifest;
+use nara_test_support::nara_manifest::ProjectManifest;
 
 mod render_and_gameplay;
 mod retired_spatial;

@@ -55,6 +55,10 @@ pub(super) fn sample_bytes(sample: &LiveFieldSample) -> usize {
         }
     }
     let mut stack = vec![&sample.value];
+    if let Some(translation) = &sample.translation {
+        total = total.saturating_add(std::mem::size_of::<super::TranslationSample>());
+        stack.push(&translation.raw_value);
+    }
     while let Some(value) = stack.pop() {
         match value {
             ComponentValue::Null
@@ -115,18 +119,20 @@ impl LiveSampleCache {
         if bytes > LIVE_SAMPLE_CACHE_MAX_BYTES {
             return;
         }
-        if let Some(index) = self
-            .samples
-            .iter()
-            .position(|(seen, _)| seen.field == sample.field)
-        {
-            if self.samples[index].0.stamp > sample.stamp {
-                return;
-            }
-            if let Some((_, old_bytes)) = self.samples.remove(index) {
-                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
-            }
+        // Never mix a record and one of its leaves in the same Keep batch.
+        // A delayed enclosing read cannot displace a newer concrete observation.
+        if self.samples.iter().any(|(seen, _)| {
+            seen.stamp > sample.stamp && fields_intersect(&seen.field, &sample.field)
+        }) {
+            return;
         }
+        self.samples.retain(|(seen, bytes)| {
+            if fields_intersect(&seen.field, &sample.field) {
+                self.total_bytes -= *bytes;
+                return false;
+            }
+            true
+        });
         while self.samples.len() >= LIVE_SAMPLE_CACHE_CAPACITY
             || self.total_bytes.saturating_add(bytes) > LIVE_SAMPLE_CACHE_MAX_BYTES
         {
@@ -155,15 +161,11 @@ impl LiveSampleCache {
             if !keep
                 && matches!(scope, super::writes::WriteScope::Xy(_))
                 && seen.field.path.top_level_field() == Some("translation")
-                && let Some(z) = seen.value.get("z")
             {
-                let mut field = seen.field.clone();
-                field.path = nara_reflect::ComponentFieldPath::from_fields(["translation", "z"]);
-                preserved = Some(LiveFieldSample {
-                    field,
-                    stamp: seen.stamp,
-                    value: z.clone(),
-                });
+                preserved = seen.leaf(nara_reflect::ComponentFieldPath::from_fields([
+                    "translation",
+                    "z",
+                ]));
             }
             if !keep {
                 self.total_bytes = self.total_bytes.saturating_sub(*bytes);

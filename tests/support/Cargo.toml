@@ -1,0 +1,20 @@
+[package]
+name = "nara_test_support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Workspace tests exercise the authoring stack through nara_shot as well.
+default = ["scene-cook", "ui-source"]
+ui-source = ["dep:nara_ui"]
+scene-cook = ["dep:nara_cook", "dep:nara_editor_core", "dep:nara_editor_play", "dep:nara_manifest"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_cook = { workspace = true, optional = true, features = ["2d", "3d", "baozi-importer"] }
+nara_editor_core = { workspace = true, optional = true }
+nara_editor_play = { workspace = true, optional = true, features = ["authoring"] }
+nara_manifest = { workspace = true, optional = true }
+nara_ui = { workspace = true, optional = true, features = ["fret-source"] }

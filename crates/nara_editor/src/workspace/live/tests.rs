@@ -17,6 +17,8 @@ fn bind(ws: &mut Workspace, entity: EntityUuid) -> LiveFieldSample {
     let target = baseline.provenance(entity).unwrap().target;
     ws.live.baseline = Some(baseline);
     LiveFieldSample {
+        field_version: None,
+        translation: None,
         stamp: LiveSampleStamp {
             session_epoch: 9,
             control_gen: 1,
@@ -271,4 +273,31 @@ fn keep_all_never_splices_quaternion_hemispheres() {
     assert_eq!(current, (-live).encode().unwrap());
     ws.observe_field(sample, &BTreeMap::new()).unwrap();
     assert!(ws.live_deltas.is_empty());
+}
+
+#[test]
+fn concrete_grants_sample_only_valid_uncovered_paths() {
+    let (_project, ws) = crate::workspace::fixture();
+    let schema = ws
+        .session()
+        .registry()
+        .schema(&ComponentTypeId::new("nara.Transform"))
+        .unwrap();
+    for (grants, expected) in [
+        (vec!["translation.x"], vec!["translation.x"]),
+        (
+            vec!["translation.y", "translation.z", "translation.w"],
+            vec!["translation.y", "translation.z"],
+        ),
+        (vec!["translation.x", "translation"], vec!["translation"]),
+    ] {
+        let scope = FieldScope::AllowList(grants.into_iter().map(|p| p.parse().unwrap()).collect());
+        assert_eq!(
+            readable_paths(schema, &scope)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 }

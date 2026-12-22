@@ -7,7 +7,7 @@ use super::Transform;
 /// The listener's transformed local `+X` axis defines the right channel.
 #[derive(Component, Clone, Copy, Debug, Default)]
 #[cfg_attr(
-    any(feature = "authoring", feature = "cooked"),
+    feature = "schema",
     derive(nara_reflect::Schema),
     schema(
         crate = "nara_reflect",

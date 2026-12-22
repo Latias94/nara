@@ -83,6 +83,7 @@ members = [
     "crates/nara_vfx_3d",
     "crates/nara_window",
     "crates/nara_world_3d",
+    "tests/support",
     "tools/nara_shot",
 ]
 
@@ -264,10 +265,7 @@ bytemuck.workspace = true
 raw-window-handle.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
-nara_cook = { workspace = true, features = ["2d", "3d", "baozi-importer"] }
-nara_editor_core.workspace = true
-nara_editor_play = { workspace = true, features = ["authoring"] }
-nara_manifest.workspace = true
+nara_test_support = { path = "tests/support", default-features = false }
 nara_render_3d = { workspace = true, features = ["shader-reflect"] }
 tempfile.workspace = true
 
@@ -305,7 +303,7 @@ scene-authoring = ["runtime-core", "nara_scene/authoring", "nara_animation/autho
 scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_animation/runtime", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime", "nara_physics3d?/scene-runtime"]
 scene-3d = ["runtime-core"]
 scene-hot-reload = ["scene-cook", "asset-watch", "nara_scene/hot-reload"]
-scene-cook = ["scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
+scene-cook = ["nara_test_support/scene-cook", "scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
 content = ["runtime-core", "dep:nara_content", "nara_content/runtime"]
 save = ["runtime-core", "dep:nara_save"]
 web-save = ["save", "nara_save/web-save"]
@@ -334,13 +332,13 @@ render-3d = ["animation-3d", "render-wgpu", "dep:nara_pbr_shader", "dep:nara_pos
 world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
 gi-3d = ["render-3d", "dep:nara_gi_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
-presentation-ui = ["runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
+presentation-ui = ["nara_test_support/ui-source", "runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
 ui-complex-scripts = ["nara_ui?/complex-scripts"]
 ui-source = ["runtime-ui", "nara_ui/fret-source"]
 ui-authoring = ["ui-source", "nara_ui/fret-authoring"]
 asset-authoring = ["runtime-core", "nara_asset/authoring"]
 asset-cook = ["asset-authoring", "nara_asset/cook"]
-asset-cooked = ["runtime-core", "nara_asset/cooked", "nara_audio?/cooked"]
+asset-cooked = ["runtime-core", "nara_asset/cooked", "nara_audio?/cooked", "nara_physics3d?/cooked"]
 asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render_core?/image-import"]
 asset-watch = ["asset-image-import", "nara_asset/hot-reload"]
 material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring", "dep:nara_render_core", "nara_render_core/material"]

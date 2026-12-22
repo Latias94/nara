@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use nara_core::{DocumentId, EntityUuid};
 use nara_reflect::{
@@ -29,7 +32,7 @@ impl PlayBaselineSnapshot {
         resolution: CaptureResolution,
     ) -> Result<bool, CaptureError> {
         let (baseline, current) = self.compared_values(authoring, sample)?;
-        if sample.equivalent(&current, &sample.value) {
+        if sample.matches_authored(&current) {
             return Ok(false);
         }
         if !sample.equivalent(&current, &baseline)
@@ -42,7 +45,8 @@ impl PlayBaselineSnapshot {
                 stamp: sample.stamp,
             })));
         }
-        let command = capture_command(authoring, sample)?;
+        let sample = sample.for_capture(&current);
+        let command = capture_command(authoring, &sample)?;
         let mut staged = authoring.snapshot_for_background()?;
         if !staged.apply(command.clone())? {
             return Ok(false);
@@ -172,11 +176,13 @@ impl PlayBaselineSnapshot {
                     .get_or_insert_with(|| BatchCaptureError::invalid(index, field, error));
             }
             match LiveFieldDiff3Way::compare(&baseline, sample, &current) {
-                LiveFieldDiff3Way::LiveOnlyChanged => accepted.push((index, sample)),
+                LiveFieldDiff3Way::LiveOnlyChanged => {
+                    accepted.push((index, sample.for_capture(&current)))
+                }
                 LiveFieldDiff3Way::ConflictBothChanged => {
                     let resolution = policy.resolve(field);
                     if resolution == Some(CaptureResolution::OverwriteWithLive) {
-                        accepted.push((index, sample));
+                        accepted.push((index, sample.for_capture(&current)));
                         continue;
                     }
                     let conflict = BatchCaptureConflict {
@@ -295,7 +301,7 @@ fn validate_live_value(
 fn stage_capture(
     authoring: &EditorSession,
     comparison: &CaptureComparison<'_>,
-    accepted: &[(usize, &LiveFieldSample)],
+    accepted: &[(usize, Cow<'_, LiveFieldSample>)],
     skip_detached: bool,
 ) -> Result<Option<EditorCommand>, BatchCaptureError> {
     if accepted.is_empty() {
@@ -303,7 +309,7 @@ fn stage_capture(
     }
     let mut local = BTreeMap::new();
     let mut commands = Vec::new();
-    for &(index, sample) in accepted {
+    for &(index, ref sample) in accepted {
         let field = &sample.field;
         if comparison.origins.contains_key(&field.target.entity) {
             commands.push((index, set_field_command(sample)));
@@ -346,7 +352,7 @@ fn stage_capture(
     }
     let round_tripped = compact_capture_scene(&staged)?;
     let mut saved = CompactScene::new(&round_tripped, staged.registry().catalog());
-    for &(index, sample) in accepted {
+    for &(index, ref sample) in accepted {
         let normalized = saved
             .field(&sample.field)
             .map_err(|error| BatchCaptureError::invalid(index, &sample.field, error))?;

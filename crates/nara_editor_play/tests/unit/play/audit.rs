@@ -22,6 +22,8 @@ fn variant(sample: &LiveFieldSample, path: &str, value: f64) -> LiveFieldSample 
     let mut sample = sample.clone();
     sample.field.path = path.parse().unwrap();
     sample.value = ComponentValue::f64(value).unwrap();
+    sample.translation = None;
+    sample.field_version = None;
     sample
 }
 
@@ -304,6 +306,7 @@ fn reliable_write_receipts_update_only_committed_samples_including_via_lookup() 
                             value: sample.value.clone(),
                         },
                         expected_value: None,
+                        expected_field_version: None,
                     })
                     .collect(),
             },
@@ -377,12 +380,11 @@ fn reliable_write_receipts_update_only_committed_samples_including_via_lookup() 
             .latest_samples()
             .map(|sample| (&sample.field, sample))
             .collect();
-        assert_eq!(samples[&x.field].value, updates[0].value);
-        assert_eq!(samples[&x.field].stamp, receipt_stamp);
+        assert!(!samples.contains_key(&x.field));
         assert_eq!(samples[&y.field], &y);
         if prefix == 3 {
             assert!(!samples.contains_key(&w.field));
-            assert_eq!(samples[&z.field].value, updates[2].value);
+            assert!(!samples.contains_key(&z.field));
         } else {
             assert_eq!(samples[&w.field], &w);
             assert_eq!(samples[&z.field], &z);

@@ -10,20 +10,23 @@ repository.workspace = true
 [dependencies]
 nara_animation = { workspace = true, optional = true, features = ["runtime", "skeletal-3d"] }
 nara_app.workspace = true
-nara_asset = { workspace = true, features = ["runtime", "cooked"] }
+nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_physics.workspace = true
 nara_reflect.workspace = true
 nara_render_frame = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
-nara_scene = { workspace = true, features = ["cooked"] }
+nara_scene = { workspace = true, features = ["schema"] }
 rapier3d.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 nara_input = { workspace = true, features = ["replay"] }
+# The vehicle hierarchy and archive reload fixtures exercise the cooked codecs.
+nara_scene = { workspace = true, features = ["cooked"] }
 
 [features]
 ragdoll = ["dep:nara_animation"]
 debug-draw = ["dep:nara_render_frame"]
-scene-runtime = ["nara_scene/runtime"]
+cooked = ["nara_asset/cooked"]
+scene-runtime = ["cooked", "nara_scene/runtime"]

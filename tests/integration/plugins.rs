@@ -326,3 +326,23 @@ mod gamepad_tests {
         }
     }
 }
+
+#[cfg(all(
+    feature = "debug-draw",
+    feature = "net-rollback",
+    not(feature = "scene-cooked")
+))]
+#[test]
+fn offscreen_debug_geometry_accepts_strict_rollback() {
+    use nara_app::{App, PluginGroup, PluginId};
+    use nara_net::rollback::{RollbackAdmissionPolicy, RollbackWorldRunner};
+    let mut app = App::new();
+    app.add_plugins(
+        nara::DefaultPlugins::offscreen()
+            .build()
+            .disable::<nara_asset::AssetPlugin>(),
+    )
+    .unwrap();
+    assert!(app.has_plugin(PluginId::new("nara.debug-geometry")));
+    RollbackWorldRunner::new_with_policy(app, RollbackAdmissionPolicy::Strict).unwrap();
+}

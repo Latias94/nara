@@ -75,6 +75,11 @@ impl ControlTransport {
         )
     }
 
+    /// Allocate and publish the next workspace generation under the discovery lock.
+    pub fn bind_next(runtime_dir: &Path, workspace_root: &Path) -> Result<Self, EditorIpcError> {
+        Self::bind_publisher(runtime_dir, workspace_root, 0, Publication::publish_next)
+    }
+
     fn bind_publisher(
         runtime_dir: &Path,
         workspace_root: &Path,

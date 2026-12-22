@@ -156,9 +156,9 @@ pub(crate) fn assert_strict_schedule(app: &mut App, label: impl ScheduleLabel) {
     );
 }
 
-#[cfg(any(feature = "full-2d", feature = "full-3d"))]
+#[cfg(feature = "render-wgpu")]
 #[test]
-fn full_offscreen_plugin_group_extracts_without_ambiguity() {
+fn offscreen_plugin_group_extracts_without_ambiguity() {
     let mut app = App::new();
     app.add_plugins(nara::DefaultPlugins::offscreen()).unwrap();
     #[cfg(feature = "debug-hud")]
@@ -335,7 +335,7 @@ fn strict_volume_with_world_ui_builds_and_runs_every_spatial_schedule() {
     exercise(app, true, true);
 }
 
-#[cfg(not(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui")))]
+#[cfg(not(any(feature = "runtime-2d", feature = "render-3d")))]
 #[test]
 fn strict_headless_defaults_build_and_run_every_spatial_schedule() {
     let mut app = App::new();

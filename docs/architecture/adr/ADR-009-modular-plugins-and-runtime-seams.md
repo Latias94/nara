@@ -50,7 +50,7 @@ contracts must be usable on hosts with different execution and transport capabil
   Scope the address to its world or session. Recheck the session, scene revision, and live
   target before mutation. Persist stable UUIDs in saves and source documents.
 
-### Runtime batch v2 and live bridge v4
+### Runtime batch v2 and live bridge v5
 
 - Open a world-scoped `nara_scene::bridge::RuntimeBridgeSession` and call `execute_runtime_batch`
   at an exclusive world boundary. Results acknowledge operations in request order, with independent

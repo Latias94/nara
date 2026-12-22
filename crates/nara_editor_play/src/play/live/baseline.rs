@@ -175,6 +175,65 @@ impl LiveFieldSample {
         self.field.component.as_str() == "nara.Transform"
             && self.field.path == nara_reflect::ComponentFieldPath::from_fields(["rotation"])
     }
+    /// Match the subtraction performed by shift_roots. Adding the offset back
+    /// can lose low bits even when the runtime never edited the translation.
+    pub(super) fn matches_authored(&self, authored: &ComponentValue) -> bool {
+        let Some(origin) = self.translation.as_ref().and_then(|sample| sample.origin) else {
+            return self.equivalent(&self.value, authored);
+        };
+        let raw = self.runtime_value();
+        let matches = |a: &ComponentValue, b: &ComponentValue, offset: f64| {
+            a.as_f64()
+                .zip(b.as_f64())
+                .is_some_and(|(a, b)| f64::from(a as f32 - offset as f32) == b)
+        };
+        let axes = ["x", "y", "z"];
+        if let [_, nara_reflect::ComponentFieldPathSegment::Field(axis)] =
+            self.field.path.segments()
+        {
+            return axes
+                .iter()
+                .position(|name| *name == axis)
+                .is_some_and(|i| matches(authored, raw, origin[i]));
+        }
+        axes.into_iter().zip(origin).all(|(axis, offset)| {
+            authored
+                .get(axis)
+                .zip(raw.get(axis))
+                .is_some_and(|(a, b)| matches(a, b, offset))
+        })
+    }
+
+    #[cfg(feature = "authoring")]
+    pub(super) fn for_capture(&self, current: &ComponentValue) -> std::borrow::Cow<'_, Self> {
+        let mut result = std::borrow::Cow::Borrowed(self);
+        // A changed vector may still contain untouched axes that lost precision.
+        if self.field.path.top_level_field() == Some("translation")
+            && self
+                .translation
+                .as_ref()
+                .is_some_and(|s| s.origin.is_some())
+        {
+            for axis in ["x", "y", "z"] {
+                if let Some(value) = current.get(axis)
+                    && self.value.get(axis) != Some(value)
+                    && let Some(leaf) = self.leaf(nara_reflect::ComponentFieldPath::from_fields([
+                        "translation",
+                        axis,
+                    ]))
+                    && leaf.matches_authored(value)
+                    && let Ok(slot) = result
+                        .to_mut()
+                        .value
+                        .get_path_mut(&nara_reflect::ComponentFieldPath::from_fields([axis]))
+                {
+                    *slot = value.clone();
+                }
+            }
+        }
+        result
+    }
+
     pub(super) fn equivalent(&self, a: &ComponentValue, b: &ComponentValue) -> bool {
         if a == b {
             return true;
@@ -199,9 +258,9 @@ impl LiveFieldDiff3Way {
         authoring: &ComponentValue,
     ) -> Self {
         match (
-            live.equivalent(&live.value, baseline),
+            live.matches_authored(baseline),
             live.equivalent(authoring, baseline),
-            live.equivalent(&live.value, authoring),
+            live.matches_authored(authoring),
         ) {
             (true, true, _) => Self::Unchanged,
             (false, true, _) => Self::LiveOnlyChanged,
@@ -236,6 +295,28 @@ impl<'a> CompactScene<'a> {
             rows: index_entities(scene),
             values: BTreeMap::new(),
         }
+    }
+
+    fn spatial_parent(
+        &self,
+        field: &LiveFieldAddress,
+    ) -> Result<super::SpatialParent, CaptureError> {
+        let mut id = field.target.entity;
+        for _ in 0..self.rows.len() {
+            let row = self.rows.get(&id).ok_or(CaptureError::ProvenanceMismatch)?;
+            let Some(parent) = row.parent else {
+                return Ok(super::SpatialParent::Root);
+            };
+            let ancestor = self
+                .rows
+                .get(&parent)
+                .ok_or(CaptureError::ProvenanceMismatch)?;
+            if ancestor.components.contains_key(&field.component) {
+                return Ok(super::SpatialParent::Entity(parent));
+            }
+            id = parent;
+        }
+        Err(CaptureError::ProvenanceMismatch)
     }
 
     fn record(&self, field: &LiveFieldAddress) -> Option<&'a SceneComponent> {
@@ -354,6 +435,17 @@ impl<'a> CaptureComparison<'a> {
             .ok_or(CaptureError::MissingAuthoringField)?;
         if baseline.version() != current.version() {
             return Err(CaptureError::StaleSchema);
+        }
+        if field.is_translation() {
+            let launched = self.snapshot_values.spatial_parent(field)?;
+            if self.current_values.spatial_parent(field)? != launched
+                || sample
+                    .translation
+                    .as_ref()
+                    .is_some_and(|sample| sample.spatial_parent != launched)
+            {
+                return Err(CaptureError::ProvenanceMismatch);
+            }
         }
         let path = override_path(field)?;
         if matches!(

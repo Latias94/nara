@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use super::*;
 use nara_editor_ipc::editor_ipc::{
     EDITOR_IPC_DIR_ENV, EditorControlServer, default_host_runtime_dir,
@@ -69,6 +67,8 @@ impl FeedbackCache {
         } else {
             // A receipt does not retain the sampled payload.
             let address = LiveFieldSample {
+                field_version: None,
+                translation: None,
                 stamp: sample.stamp,
                 field: sample.field.clone(),
                 value: ComponentValue::Null,
@@ -135,12 +135,7 @@ impl Workspace {
     }
 
     pub(crate) fn bind_control_at(&mut self, runtime_dir: &Path) {
-        static EPOCH: AtomicU64 = AtomicU64::new(1);
-        match EditorControlServer::bind(
-            runtime_dir,
-            self.project.directory(),
-            EPOCH.fetch_add(1, Ordering::Relaxed),
-        ) {
+        match EditorControlServer::bind_next(runtime_dir, self.project.directory()) {
             Ok(server) => {
                 let wake = self.wake.clone();
                 match server.into_background(move || {
@@ -350,6 +345,8 @@ impl Workspace {
         }
         if let Some(delta) = self.live_deltas.get_mut(&key)
             && delta.sample.value == sample.value
+            && delta.sample.translation == sample.translation
+            && delta.sample.field_version == sample.field_version
         {
             delta.sample.stamp = sample.stamp;
             return false;
@@ -414,19 +411,12 @@ impl Workspace {
             if schema.version() != capability.schema_version {
                 continue;
             }
-            for field in schema.fields() {
-                let allowed = match &capability.permissions.read {
-                    FieldScope::All => true,
-                    FieldScope::None => false,
-                    FieldScope::AllowList(paths) => paths.contains(field.path()),
-                };
-                if allowed {
-                    fields.push((&capability.component, field));
-                }
+            for path in readable_paths(schema, &capability.permissions.read) {
+                fields.push((&capability.component, schema, path));
             }
         }
         if !fields.is_empty() {
-            let (component, field) = fields[self.live.next % fields.len()];
+            let (component, schema, path) = fields[self.live.next % fields.len()];
             self.live.next = self.live.next.wrapping_add(1);
             self.live.waiting = play
                 .send(jobs::PlayRequest::Read(
@@ -434,9 +424,13 @@ impl Workspace {
                     LiveFieldAddress {
                         target: provenance.target,
                         component: component.clone(),
-                        path: field.path().clone(),
+                        path: path.clone(),
                     },
-                    leaf_paths(field),
+                    schema
+                        .field_at_path(path)
+                        .filter(|field| field.path() == path)
+                        .map(leaf_paths)
+                        .unwrap_or_else(|| vec![path.clone()]),
                 ))
                 .is_ok();
         }
@@ -595,6 +589,28 @@ fn field_key(sample: &LiveFieldSample) -> FieldKey {
     )
 }
 
+fn readable_paths<'a>(
+    schema: &'a nara_reflect::ComponentSchema,
+    scope: &'a FieldScope,
+) -> Vec<&'a ComponentFieldPath> {
+    match scope {
+        FieldScope::None => Vec::new(),
+        FieldScope::All => schema
+            .fields()
+            .iter()
+            .map(ComponentFieldSchema::path)
+            .collect(),
+        FieldScope::AllowList(paths) => paths
+            .iter()
+            .filter(|path| {
+                schema
+                    .field_at_path(path)
+                    .is_some_and(|field| field.path() == *path || !paths.contains(field.path()))
+            })
+            .collect(),
+    }
+}
+
 fn leaf_paths(field: &ComponentFieldSchema) -> Vec<ComponentFieldPath> {
     crate::inspector::leaves(field.shape())
         .into_iter()
@@ -611,7 +627,7 @@ fn leaf_paths(field: &ComponentFieldSchema) -> Vec<ComponentFieldPath> {
         .collect()
 }
 
-/// Reads use the authorized schema root. Both live and post-Play samples are
+/// Reads use the granted concrete path. Both live and post-Play samples are
 /// split at exactly the same record boundaries as editable Inspector rows.
 fn project_sample(
     session: &EditorSession,
@@ -619,12 +635,15 @@ fn project_sample(
     initial: &ComponentValue,
     current: &ComponentValue,
 ) -> Vec<(LiveFieldSample, bool)> {
-    if sample.is_transform_rotation() {
-        use nara_editor_play::play::LiveFieldDiff3Way;
-        let differs = matches!(
-            LiveFieldDiff3Way::compare(initial, &sample, current),
+    use nara_editor_play::play::LiveFieldDiff3Way;
+    let changed = |initial: &ComponentValue, sample: &LiveFieldSample, current: &ComponentValue| {
+        matches!(
+            LiveFieldDiff3Way::compare(initial, sample, current),
             LiveFieldDiff3Way::LiveOnlyChanged | LiveFieldDiff3Way::ConflictBothChanged
-        );
+        )
+    };
+    if sample.is_transform_rotation() {
+        let differs = changed(initial, &sample, current);
         return vec![(sample, differs)];
     }
     let schema = session.registry().schema(&sample.field.component);
@@ -634,7 +653,7 @@ fn project_sample(
         .map(leaf_paths)
         .unwrap_or_default();
     if paths.is_empty() || (paths.len() == 1 && paths[0] == sample.field.path) {
-        let differs = &sample.value != initial && &sample.value != current;
+        let differs = changed(initial, &sample, current);
         return vec![(sample, differs)];
     }
     paths
@@ -646,17 +665,12 @@ fn project_sample(
                     .iter()
                     .cloned(),
             );
-            let value = sample.value.get_path(&tail).ok()?;
-            let differs =
-                value != initial.get_path(&tail).ok()? && value != current.get_path(&tail).ok()?;
-            let leaf = LiveFieldSample {
-                stamp: sample.stamp,
-                field: LiveFieldAddress {
-                    path,
-                    ..sample.field.clone()
-                },
-                value: value.clone(),
-            };
+            let leaf = sample.leaf(path)?;
+            let differs = changed(
+                initial.get_path(&tail).ok()?,
+                &leaf,
+                current.get_path(&tail).ok()?,
+            );
             Some((leaf, differs))
         })
         .collect()

@@ -362,31 +362,12 @@ fn gltf_animation_keys_use_names_only_when_unique_in_the_document() {
 
 #[test]
 fn animated_glb_cache_reimports_the_transform_binding_and_reuses_the_new_bundle() {
-    use std::{fs, path::PathBuf, time::SystemTime};
-
     use nara_animation::PropertyAnimationClip;
     use nara_asset::{ImporterRegistry, NpakEntryKind, cook::ImportCache};
     use nara_reflect::{ComponentFieldPath, ComponentTypeId};
 
-    struct CacheDirectory(PathBuf);
-    impl Drop for CacheDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let timestamp = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let scratch = std::env::var_os("AGENT_SCRATCH")
-        .map(|root| PathBuf::from(root).join("ephemeral"))
-        .unwrap_or_else(std::env::temp_dir);
-    fs::create_dir_all(&scratch).unwrap();
-    let directory = scratch.join(format!("nara-baozi-{}-{timestamp}", std::process::id()));
-    fs::create_dir(&directory).unwrap();
-    let directory = CacheDirectory(directory);
-    let cache = ImportCache::new(&directory.0).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(directory.path()).unwrap();
 
     let source = glb(
         br#"{

@@ -3256,14 +3256,10 @@ dependencies = [
  "nara_audio",
  "nara_camera_rig",
  "nara_content",
- "nara_cook",
  "nara_core",
  "nara_ecs",
- "nara_editor_core",
- "nara_editor_play",
  "nara_gi_3d",
  "nara_input",
- "nara_manifest",
  "nara_nav",
  "nara_nav_bake",
  "nara_net",
@@ -3281,6 +3277,7 @@ dependencies = [
  "nara_render_host",
  "nara_save",
  "nara_scene",
+ "nara_test_support",
  "nara_ui",
  "nara_vfx_3d",
  "nara_window",
@@ -3848,6 +3845,7 @@ dependencies = [
  "nara_core",
  "nara_reflect",
  "nara_scene",
+ "tempfile",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -4445,6 +4443,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "nara_test_support"
+version = "0.1.0"
+dependencies = [
+ "nara_cook",
+ "nara_editor_core",
+ "nara_editor_play",
+ "nara_manifest",
+ "nara_ui",
 ]
 
 [[package]]

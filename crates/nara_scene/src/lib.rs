@@ -22,7 +22,7 @@ pub use reparent::{ReparentError, detach_parent_in_place, set_parent_in_place};
 mod runtime;
 #[cfg(feature = "authoring")]
 pub use nara_scene_data::authoring;
-#[cfg(any(feature = "authoring", feature = "cooked"))]
+#[cfg(any(feature = "schema", feature = "authoring", feature = "cooked"))]
 pub use nara_scene_data::components;
 #[cfg(feature = "schema")]
 pub use nara_scene_data::render_assets;
