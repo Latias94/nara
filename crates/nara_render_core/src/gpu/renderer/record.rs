@@ -10,7 +10,7 @@ impl Renderer {
         (plan, submission): (&TargetPlan, &SubmissionBindings),
         images: &mut Vec<(RenderImagePacket, WgpuImageOutput)>,
         recording: &mut SubmissionRecording<'_>,
-    ) -> Result<(usize, usize), WgpuRenderError> {
+    ) -> Result<(usize, usize, usize), WgpuRenderError> {
         nara_app::profile_scope!("nara.render.record");
         let graph = &plan.frame.graph;
         let slots = self.resources.graph_textures(
@@ -185,7 +185,13 @@ impl Renderer {
             }
             Ok(())
         })
-        .map(|()| (context.world_instances, context.draw_calls));
+        .map(|()| {
+            (
+                context.world_instances,
+                context.draw_calls,
+                context.ui_draws,
+            )
+        });
         if recorded.is_ok() {
             images.extend(output);
         } else if let Some((_, output)) = output {

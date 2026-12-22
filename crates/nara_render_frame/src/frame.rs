@@ -197,8 +197,8 @@ impl RenderFramePacket {
             .flatten()
     }
     /// Call after the submission outcome is known. Stamping a packet precedes submission.
-    pub fn finish_submission(&self, world: &mut nara_ecs::World, success: bool) {
-        self.overrides.finish(world, success);
+    pub fn finish_submission(&self, world: &mut nara_ecs::World, success: bool) -> bool {
+        self.overrides.finish(world, success)
     }
 
     /// Device generation for submitted packets. Manual CPU preparation precedes device binding.

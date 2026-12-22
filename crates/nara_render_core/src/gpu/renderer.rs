@@ -256,6 +256,7 @@ struct TargetReport {
     image_output: Option<usize>,
     views: usize,
     world_instances: usize,
+    ui_draws: usize,
     draw_calls: usize,
     passes: Arc<[crate::graph::PassId]>,
     inspection: Arc<super::RenderGraphInspection>,
@@ -308,6 +309,11 @@ impl RenderReport {
     pub fn world_instances(&self, target: RenderFrameTarget) -> usize {
         self.target(target)
             .map_or(0, |report| report.world_instances)
+    }
+
+    /// Actual UI commands recorded for this destination, excluding fullscreen passes.
+    pub fn ui_draws(&self, target: RenderFrameTarget) -> usize {
+        self.target(target).map_or(0, |report| report.ui_draws)
     }
 
     /// Returns the draw commands reported by the passes of this destination.

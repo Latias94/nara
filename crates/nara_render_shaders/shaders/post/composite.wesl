@@ -1,5 +1,5 @@
 import package::core::color::{aces_fitted, agx, linear_to_srgb, srgb_to_linear};
-import package::post::fullscreen::fullscreen_position;
+import package::post::fullscreen::{fullscreen_position, canvas_pixel, canvas_linear};
 import package::post::sanitize::sanitize_post_color;
 import package::post::vignette::vignette_multiplier;
 
@@ -24,6 +24,7 @@ struct Settings {
     final_output: u32,
     finish_camera: u32,
     bloom_soft_knee: f32,
+    linear_canvas: u32,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -209,10 +210,7 @@ fn tone_map(rgb: vec3f, alpha: f32) -> vec3f {
 }
 
 fn world_pixel(position: vec2f) -> vec2i {
-    let size = textureDimensions(source);
-    let rect = settings.physical_rect;
-    let uv = (position - rect.xy) / (rect.zw - rect.xy);
-    return clamp(vec2i(floor(uv * vec2f(size))), vec2i(0), vec2i(size) - vec2i(1));
+    return canvas_pixel(position, settings.physical_rect, textureDimensions(source));
 }
 
 fn raster_precision(color: vec4f) -> vec4f {
@@ -352,6 +350,10 @@ fn fs_composite_bloom_world(@builtin(position) position: vec4f) -> @location(0) 
 @fragment
 fn fs_output(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = world_pixel(position.xy);
+    if settings.linear_canvas != 0u {
+        let color = canvas_linear(source, position.xy, settings.physical_rect);
+        return output_color(sanitize_post_color(color, -HALF_FLOAT_MAX), pixel);
+    }
     return output_color(scene_color(pixel), pixel);
 }
 

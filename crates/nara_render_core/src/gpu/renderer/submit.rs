@@ -484,7 +484,7 @@ impl Renderer {
                         recording,
                     )
                 });
-                let (world_instances, draw_calls) = match result {
+                let (world_instances, draw_calls, ui_draws) = match result {
                     Ok(recorded) => recorded,
                     Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
                         drop(target_encoder.take());
@@ -516,6 +516,7 @@ impl Renderer {
                     packet: frame.packet,
                     image_output: target.is_none().then(|| images.len() - 1),
                     world_instances,
+                    ui_draws,
                     draw_calls,
                     passes: Arc::clone(&plan.frame.pass_ids),
                     inspection: Arc::clone(&plan.frame.inspection),

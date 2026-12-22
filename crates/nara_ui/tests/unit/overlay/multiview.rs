@@ -197,6 +197,8 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
         assert!(output.report.pass_count(image_packet.target()) > 0);
         assert!(output.report.draw_calls(window_packet.target()) >= 2);
         assert!(output.report.draw_calls(image_packet.target()) > 0);
+        assert_eq!(output.report.world_instances(image_packet.target()), 0);
+        assert!(output.report.ui_draws(image_packet.target()) > 0);
         assert_eq!(output.images.len(), 1);
         assert_eq!(output.images[0].0, image);
         assert_eq!(

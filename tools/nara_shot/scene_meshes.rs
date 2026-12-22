@@ -39,6 +39,7 @@ const MAX_MATERIAL_FINDINGS: usize = 256;
 
 #[derive(Default)]
 pub struct SceneMeshes {
+    visibility: HashMap<RenderViewId, nara::render3d::ViewVisibility>,
     meshes: Vec<SceneMesh>,
 }
 
@@ -132,22 +133,37 @@ impl SceneMeshes {
             })
             .collect();
         meshes.sort_unstable_by_key(|mesh| (mesh.uuid, mesh.entity.to_bits()));
-        Self { meshes }
+        let visibility = world
+            .get_resource::<nara::render_core::ExtractedViews>()
+            .into_iter()
+            .flat_map(|views| views.as_slice())
+            .filter(|view| view.mapping_3d().is_some())
+            .map(|view| {
+                (
+                    view.id,
+                    nara::render3d::ViewVisibility::capture(world, view),
+                )
+            })
+            .collect();
+        Self { meshes, visibility }
     }
 
     /// Mirrors the stock layer and rigid-mesh frustum filters. Dynamic geometry is kept for
     /// coverage diagnostics without guessing its animated or per-view bounds.
     pub fn visible<'a>(
         &'a self,
-        _world: &World,
         view: &ExtractedView,
     ) -> impl Iterator<Item = &'a SceneMesh> + use<'a> {
-        let layers = RenderLayers(view.view_layers);
+        let visibility = self
+            .visibility
+            .get(&view.id)
+            .cloned()
+            .unwrap_or_else(|| RenderLayers(view.view_layers).into());
         let frustum = view
             .mapping_3d()
             .and_then(|mapping| Frustum::from_clip_matrix(mapping.world_to_clip_matrix()));
         self.meshes.iter().filter(move |mesh| {
-            mesh.layers.intersects(layers)
+            visibility.sees(mesh.entity, mesh.layers)
                 && mesh
                     .bounds
                     .zip(frustum)
@@ -167,14 +183,13 @@ impl SceneMeshes {
             .collect()
     }
 
-    fn missing_materials(
+    pub(super) fn missing_materials(
         &self,
-        world: &World,
         view: &ExtractedView,
         rejection: impl Fn(Entity) -> Option<CaptureMissingMaterialReason>,
     ) -> CaptureMissingMatProbe {
         let mut report = CaptureMissingMatProbe::default();
-        for mesh in self.visible(world, view) {
+        for mesh in self.visible(view) {
             report.checked_meshes += 1;
             let reason = if mesh.mesh.is_none() {
                 CaptureMissingMaterialReason::LodUnobserved
@@ -261,11 +276,11 @@ impl MaterialProbePass {
         self.recording_enabled = true;
     }
 
-    pub fn finish(&mut self, world: &World) {
+    pub fn finish(&mut self) {
         for probe in self.recorded.drain(..) {
-            let report = self.meshes.missing_materials(world, &probe.view, |entity| {
-                probe.rejections.get(&entity).copied()
-            });
+            let report = self
+                .meshes
+                .missing_materials(&probe.view, |entity| probe.rejections.get(&entity).copied());
             if let Some((_, existing)) = self
                 .reports
                 .iter_mut()

@@ -1,7 +1,10 @@
 use nara_app::{Plugin, PluginGroup, PluginGroupBuilder};
 #[cfg(any(
     feature = "debug-hud",
-    all(feature = "runtime-ui", feature = "render-3d"),
+    all(
+        feature = "runtime-ui",
+        any(feature = "render-3d", feature = "camera-rig-3d")
+    ),
     all(feature = "scene-3d", feature = "scene-cooked"),
     feature = "runtime-2d",
     feature = "ragdoll",
@@ -94,7 +97,11 @@ impl Plugin for TilemapSchedulePlugin {
 
 #[cfg(all(
     feature = "runtime-ui",
-    any(feature = "runtime-2d", feature = "render-3d")
+    any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "camera-rig-3d"
+    )
 ))]
 /// Orders UI mount asset requests after per-view atmosphere composition.
 /// Included in DefaultPlugins. Install after UiPlugin in custom plugin groups.
@@ -103,7 +110,11 @@ pub struct AtmosphereUiSchedulePlugin;
 
 #[cfg(all(
     feature = "runtime-ui",
-    any(feature = "runtime-2d", feature = "render-3d")
+    any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "camera-rig-3d"
+    )
 ))]
 impl Plugin for AtmosphereUiSchedulePlugin {
     fn declaration() -> &'static nara_app::PluginDeclaration {
@@ -118,46 +129,11 @@ impl Plugin for AtmosphereUiSchedulePlugin {
     }
 
     fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
-        use nara_ecs::{IntoScheduleConfigs, SystemSet, bevy_ecs::schedule::NodeId};
-        use nara_render_data::AtmosphereSet;
-        use nara_scene::spatial::SpatialExtractSet;
-        // UI mount and HUD publication both depend directly on merged views.
-        // Complete composition first, before mount requests mutate AssetServer.
-        let label = nara_app::CoreStage::Extract;
-        let graph = app
-            .get_schedule(label)
-            .expect("UiPlugin installs Extract")
-            .graph();
-        let publish = graph
-            .system_sets
-            .get_key(SpatialExtractSet::PublishViews.intern())
-            .expect("UiPlugin publishes views");
-        let views = graph
-            .system_sets
-            .get_key(nara_render_core::view::RenderExtractSet::Views.intern())
-            .expect("UiPlugin consumes merged views");
-        let members = graph.hierarchy().graph();
-        let mounts: Vec<_> = graph
-            .systems
-            .iter()
-            .filter(|(key, _, _)| {
-                graph
-                    .dependency()
-                    .graph()
-                    .contains_edge(NodeId::Set(views), NodeId::System(*key))
-                    && members.contains_edge(NodeId::Set(publish), NodeId::System(*key))
-            })
-            .flat_map(|(_, system, _)| system.default_system_sets())
-            .collect();
-        if mounts.is_empty() {
-            return Err(nara_app::PluginError::SetupFailed {
-                plugin: Self::declaration().id,
-                message: "UI publication must be installed before atmosphere scheduling".into(),
-            });
-        }
-        for mount in mounts {
-            app.configure_sets(label, AtmosphereSet::Pbr.before(mount))?;
-        }
+        use nara_ecs::IntoScheduleConfigs;
+        app.configure_sets(
+            nara_app::CoreStage::Extract,
+            nara_render_data::AtmosphereSet::Pbr.before(nara_ui::UiExtractSet::SyncOverlays),
+        )?;
         Ok(())
     }
 }
@@ -446,7 +422,11 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
         #[cfg(all(
             feature = "runtime-ui",
-            any(feature = "runtime-2d", feature = "render-3d")
+            any(
+                feature = "runtime-2d",
+                feature = "render-3d",
+                feature = "camera-rig-3d"
+            )
         ))]
         let plugins = plugins.add_definition(optional_default::<AtmosphereUiSchedulePlugin>());
         #[cfg(feature = "debug-draw")]
@@ -572,7 +552,10 @@ impl PluginGroup for DefaultPlugins {
 
 #[cfg(any(
     feature = "debug-hud",
-    all(feature = "runtime-ui", feature = "render-3d"),
+    all(
+        feature = "runtime-ui",
+        any(feature = "render-3d", feature = "camera-rig-3d")
+    ),
     all(feature = "scene-3d", feature = "scene-cooked"),
     feature = "runtime-2d",
     feature = "ragdoll",

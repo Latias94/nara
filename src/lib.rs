@@ -234,7 +234,11 @@ mod plugins;
 
 #[cfg(all(
     feature = "runtime-ui",
-    any(feature = "runtime-2d", feature = "render-3d")
+    any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "camera-rig-3d"
+    )
 ))]
 pub use plugins::AtmosphereUiSchedulePlugin;
 #[cfg(feature = "runtime-core")]

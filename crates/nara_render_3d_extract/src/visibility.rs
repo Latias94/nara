@@ -9,6 +9,11 @@ use crate::camera::CameraEntityExclusions3d;
 #[cfg(feature = "wgpu")]
 use crate::gpu::instances::Draw;
 
+#[derive(Default, nara_ecs::Resource)]
+pub(crate) struct FrozenVisibility(
+    pub std::collections::HashMap<nara_render_core::RenderViewId, ViewVisibility>,
+);
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ViewVisibility {
     pub layers: RenderLayers,
@@ -17,6 +22,12 @@ pub struct ViewVisibility {
 
 impl ViewVisibility {
     pub fn capture(world: &World, view: &nara_render_core::ExtractedView) -> Self {
+        if let Some(visibility) = world
+            .get_resource::<FrozenVisibility>()
+            .and_then(|views| views.0.get(&view.id))
+        {
+            return visibility.clone();
+        }
         Self::with_layers(
             world,
             view.camera_entity,
@@ -24,12 +35,17 @@ impl ViewVisibility {
         )
     }
     pub fn with_layers(world: &World, camera: Entity, layers: RenderLayers) -> Self {
+        Self::freeze(layers, world.get::<CameraEntityExclusions3d>(camera))
+    }
+    pub(crate) fn freeze(
+        layers: RenderLayers,
+        exclusions: Option<&CameraEntityExclusions3d>,
+    ) -> Self {
         Self {
             layers,
-            excluded_entities: world
-                .get::<CameraEntityExclusions3d>(camera)
-                .filter(|entities| !entities.0.is_empty())
-                .map(|entities| Arc::new(entities.0.clone())),
+            excluded_entities: exclusions
+                .filter(|set| !set.0.is_empty())
+                .map(|set| Arc::new(set.0.clone())),
         }
     }
     pub fn layers(&self) -> RenderLayers {

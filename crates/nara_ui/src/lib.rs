@@ -124,7 +124,7 @@ pub use {
     surface::{
         Ui, UiActionEvent, UiFrameWork, UiId, UiPresentation, UiSafeAreaMode, UiSurfaceMode,
     },
-    ui_overlay::{UiOverlay, UiOverlayError, UiOverlayStatus},
+    ui_overlay::{UiExtractSet, UiOverlay, UiOverlayError, UiOverlayStatus},
     world_ui::{WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource},
 };
 #[cfg(feature = "fret-assets")]

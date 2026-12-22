@@ -1129,9 +1129,43 @@ fn empty_view_sky_ignores_camera_translation_and_tracks_rotation() {
     }
 }
 
+fn verify_msaa_history_isolation() {
+    let mut fixture = Fixture::new();
+    let changing = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
+    let stable = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
+    for (entity, x) in [(changing, 0), (stable, EXTENT.width / 2)] {
+        fixture.world().get_mut::<Camera>(entity).unwrap().viewport =
+            ViewportRect::new(x, 0, EXTENT.width / 2, EXTENT.height);
+    }
+    let mut harness = fixture.start();
+    harness.frame();
+    for (samples, reset) in [
+        (MsaaSamples::Off, false),
+        (MsaaSamples::X4, true),
+        (MsaaSamples::X4, false),
+        (MsaaSamples::Off, true),
+    ] {
+        harness.change(|world| {
+            world
+                .get_mut::<Camera>(changing)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = samples
+        });
+        harness.frame();
+        assert_eq!(
+            harness.observe(changing).metadata.temporal.reset_geometry,
+            reset
+        );
+        assert!(!harness.observe(stable).metadata.temporal.reset_geometry);
+    }
+}
+
 #[test]
 #[ignore = "requires native Vulkan"]
 fn moving_cube_leaves_static_floor_stationary_including_msaa_edges() {
+    verify_msaa_history_isolation();
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut fixture = Fixture::new();
         let camera = fixture.camera(

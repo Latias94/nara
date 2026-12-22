@@ -491,12 +491,10 @@ pub fn migrate_camera_sources(
     migrate_camera_sources_with_bindings(src, schemas, |_| Vec::new())
 }
 
-/// The resolver supplies every original expanded target of each track, including shared uses.
-pub fn migrate_camera_sources_with_bindings<'a>(
-    src: &mut MigrationDocumentSet,
+fn prepare_camera_graph(
+    src: &MigrationDocumentSet,
     schemas: &ComponentSchemaCatalog,
-    mut resolve: impl FnMut(&str) -> Vec<&'a crate::authoring::SceneEntity>,
-) -> Result<(), CameraSourceMigrationError> {
+) -> Result<(MigrationDocumentSet, ComponentSchemaCatalog), CameraSourceMigrationError> {
     for (id, version) in &src.path_versions {
         if spatial::retired(id) {
             return Err(fail(id, "run migrate-spatial first"));
@@ -607,6 +605,52 @@ pub fn migrate_camera_sources_with_bindings<'a>(
             }
         }
     }
+    Ok((original, cat))
+}
+
+/// Original rows and mount provenance after binding the legacy camera descriptors.
+pub struct CameraBindingSnapshot {
+    pub templates: BTreeMap<AssetId, SceneDocument>,
+    pub scenes: Vec<crate::authoring::prefab::ExpandedScene>,
+    pub prefabs: BTreeMap<AssetId, crate::authoring::prefab::ExpandedScene>,
+}
+
+pub fn camera_binding_snapshot(
+    src: &MigrationDocumentSet,
+    schemas: &ComponentSchemaCatalog,
+) -> Result<CameraBindingSnapshot, CameraSourceMigrationError> {
+    let (original, cat) = prepare_camera_graph(src, schemas)?;
+    let load = |id| original.prefabs.get(&id).cloned().ok_or("missing prefab");
+    let expand = |doc: &SceneDocument| {
+        expand_prefabs_for_editor(doc, &cat, load).map_err(|e| fail(doc.id, e))
+    };
+    let scenes = original
+        .documents
+        .iter()
+        .map(expand)
+        .collect::<Result<_, _>>()?;
+    let mut templates = BTreeMap::new();
+    let mut prefabs = BTreeMap::new();
+    for (&id, doc) in &original.prefabs {
+        let template =
+            resolve_prefab_variant_chain(id, doc, &cat, load).map_err(|e| fail(id, e))?;
+        prefabs.insert(id, expand(&template)?);
+        templates.insert(id, template);
+    }
+    Ok(CameraBindingSnapshot {
+        templates,
+        scenes,
+        prefabs,
+    })
+}
+
+/// The resolver supplies every original expanded target of each track, including shared uses.
+pub fn migrate_camera_sources_with_bindings<'a>(
+    src: &mut MigrationDocumentSet,
+    schemas: &ComponentSchemaCatalog,
+    mut resolve: impl FnMut(&str) -> Vec<&'a crate::authoring::SceneEntity>,
+) -> Result<(), CameraSourceMigrationError> {
+    let (original, cat) = prepare_camera_graph(src, schemas)?;
     let expected = snapshot(&original, &cat)?;
     let mut next = original.clone();
     for doc in next.documents.iter_mut().chain(next.prefabs.values_mut()) {

@@ -44,6 +44,7 @@ pub struct RenderPassContext<'a> {
     timing: Option<&'a mut TimestampRecording>,
     #[cfg(feature = "timestamp-support")]
     counters: Option<&'a mut CounterRecording>,
+    pub(in crate::gpu) ui_draws: usize,
     pub(in crate::gpu) world_instances: usize,
     pub(in crate::gpu) draw_calls: usize,
     #[cfg(feature = "debug-draw")]
@@ -97,6 +98,7 @@ impl<'a> RenderPassContext<'a> {
             timing: None,
             #[cfg(feature = "timestamp-support")]
             counters: None,
+            ui_draws: 0,
             world_instances: 0,
             draw_calls: 0,
             #[cfg(feature = "debug-draw")]
@@ -302,6 +304,12 @@ impl<'a> RenderPassContext<'a> {
 
     pub fn resident_image(&self, hash: Option<ImageContentHash>) -> Option<&wgpu::TextureView> {
         self.resources.images.resident_view(hash)
+    }
+
+    /// Count visible UI commands separately from fullscreen and scene passes.
+    pub fn record_ui_draws(&mut self, count: usize) {
+        self.ui_draws = self.ui_draws.saturating_add(count);
+        self.record_draw_calls(count);
     }
 
     /// Counts submitted world instances for this destination's presentation report.

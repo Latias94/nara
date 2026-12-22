@@ -52,7 +52,7 @@ impl SomCapture {
         };
         let wireframe = scene_meshes::wireframe(world, &view);
         let mut meshes = Vec::new();
-        for mesh in self.scene.visible(world, &view) {
+        for mesh in self.scene.visible(&view) {
             if mesh.unsupported_geometry || mesh.alpha_mode != AlphaMode::Opaque || wireframe {
                 coverage.approximate_meshes += 1;
             } else if mesh.uuid.is_some() {
@@ -362,6 +362,16 @@ mod tests {
             Transform::from_xyz(0.0, 0.0, -3.0),
             Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
         ));
+        let excluded = world
+            .spawn((
+                ChildOf(camera),
+                Transform::from_xyz(0., 0., -3.),
+                Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+            ))
+            .id();
+        world
+            .entity_mut(camera)
+            .insert(nara::render3d::CameraEntityExclusions3d([excluded].into()));
         app.update_with_delta(std::time::Duration::ZERO).unwrap();
         let world = app.world_mut().unwrap();
         let view = world.resource::<ExtractedViews>().as_slice()[0];
@@ -370,13 +380,23 @@ mod tests {
             world.get::<GlobalTransform>(child).unwrap().translation().x,
             100.0
         );
+        // Coplanar geometry without a material must remain excluded even after a live edit.
+        world
+            .entity_mut(camera)
+            .remove::<nara::render3d::CameraEntityExclusions3d>();
         let scene = Arc::new(SceneMeshes::freeze(world));
         assert_eq!(
-            scene
-                .visible(world, &view)
-                .map(|m| m.entity)
-                .collect::<Vec<_>>(),
+            scene.visible(&view).map(|m| m.entity).collect::<Vec<_>>(),
             [child]
+        );
+        let missing = scene.missing_materials(&view, |_| None);
+        assert_eq!(missing.checked_meshes, 1);
+        assert_eq!(missing.unassigned_meshes, 1);
+        assert!(
+            crate::probes::coplanar(&scene, &view)
+                .unwrap()
+                .candidates
+                .is_empty()
         );
         let mut capture = SomCapture::new(scene);
         capture.prepare(world, view);

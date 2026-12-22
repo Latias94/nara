@@ -1152,3 +1152,67 @@ fn first_frame_requires_a_completed_presentation_and_retries_rejections() {
     assert!(!first.starting());
     assert!(!first.observe(Some(&Rc::new(Cell::new(Failed))), status, &timeline));
 }
+
+#[test]
+fn partial_desktop_targets_publish_only_after_retry() {
+    use nara_render_core::{
+        ExtractedViews, OverrideSnapshot, RenderFrameBuilder, RenderFrameSourceGeneration,
+        ViewOverrides,
+    };
+    for window_count in 0..=2 {
+        let mut world = World::new();
+        let id = RenderViewId::try_acquire().unwrap();
+        let mut table = ViewOverrides::default();
+        table.begin(1);
+        table.insert(id, 1u32);
+        assert!(table.commit(1));
+        table.begin(2);
+        table.insert(id, 2);
+        let mut frozen = OverrideSnapshot::new(2);
+        frozen.capture(&table);
+        world.insert_resource(table);
+        let mut views = ExtractedViews::default();
+        views.set_overrides(frozen);
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let windows: Vec<_> = (0..window_count)
+            .map(|index| {
+                let mut w = Window::new("target", WindowResolution::new(20, 20));
+                w.id = WindowId::new(index + 1);
+                w
+            })
+            .collect();
+        let images: Vec<_> = (window_count..2)
+            .map(|_| {
+                RenderImagePacket::new(
+                    RenderImage2d::allocate_handle().unwrap(),
+                    Extent2d::new(20, 20).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let frame = || {
+            let mut builder = RenderFrameBuilder::new(source, 5, &views);
+            for window in &windows {
+                builder.add_window(window, true);
+            }
+            for &image in &images {
+                builder.add_image(image);
+            }
+            builder.build().unwrap()
+        };
+        let mut publication = TargetPublication::default();
+        let first = frame();
+        let success = first.packets()[0].target().logical_id();
+        publication.observe(&mut world, first.packets(), [success]);
+        assert_eq!(world.resource::<ViewOverrides<u32>>().get(id), Some(&1));
+        assert!(!first.packets()[1].finish_submission(&mut world, true));
+        let retry = frame();
+        publication.observe(
+            &mut world,
+            retry.packets(),
+            [retry.packets()[1].target().logical_id()],
+        );
+        assert!(!retry.packets()[0].finish_submission(&mut world, false));
+        assert_eq!(world.resource::<ViewOverrides<u32>>().get(id), Some(&2));
+    }
+}

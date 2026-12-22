@@ -94,6 +94,8 @@ pub enum CaptureError {
     Reference(PixelError),
     #[error("strict PNG validation failed: {0}")]
     Strict(PixelError),
+    #[error("view {0} has no visible content: {1}")]
+    EmptyView(usize, PixelError),
     #[error("could not publish output PNG: {0}")]
     Output(PixelError),
     #[error(transparent)]
@@ -142,6 +144,7 @@ impl CaptureError {
             Self::NoCamera(_) => "nara.shot.no_camera",
             Self::InvalidCamera(_) => "nara.shot.invalid_camera",
             Self::Reference(_) => "nara.shot.invalid_reference",
+            Self::EmptyView(..) => "nara.shot.empty_view",
             Self::Strict(_) => "nara.shot.strict_png_failed",
             Self::Output(_) => "nara.shot.output_failed",
             Self::Archive(_) | Self::ArchiveIo(_) => "nara.shot.invalid_archive",
@@ -238,7 +241,7 @@ pub(crate) fn run_with_setup(
         .passes_mut()
         .view_pass_mut::<MaterialProbePass>(ViewPipelineId::RENDER_3D)
     {
-        pass.finish(app.world());
+        pass.finish();
     }
     let mut writer = ViewWriter {
         batch: options.strict.then(pixels::PngBatch::default),
@@ -408,44 +411,7 @@ pub(super) fn prepare_preview(
     .map_err(Box::new)?;
     // Unknown game logic may be omitted, but never silently drop capture inputs.
     for component in &spawned.skipped_components {
-        for id in [
-            "Camera",
-            "CameraBrain",
-            "VirtualCamera",
-            "CameraFollow",
-            "CameraFraming",
-            "CameraShake",
-            "CameraConfiner",
-            "CameraLens",
-            "TelephotoRig",
-            "FlyCamera3d",
-            "OrbitCamera3d",
-            "SpringArm3d",
-            "AtmosphereVolume",
-            "AtmosphereSettings",
-            "ColorGradingSettings",
-            "BloomSettings",
-            "HdrSettings",
-            "VignetteSettings",
-            "ScreenFadeSettings",
-            "SharpenSettings",
-            "FxaaSettings",
-            "DepthOfFieldSettings",
-            "VolumetricGodrays3d",
-            "Fog3d",
-            "TaaSettings",
-        ] {
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"nara.nscn.component-id.v1\0nara.");
-            hash.update(id.as_bytes());
-            if component.type_hash
-                == u64::from_le_bytes(*hash.finalize().as_bytes().first_chunk().unwrap())
-            {
-                return Err(CaptureError::InvalidCamera(format!(
-                    "missing capture component nara.{id}"
-                )));
-            }
-        }
+        check_skipped_camera_component(component.type_hash)?;
     }
     validate_scene_budget(world)?;
     prepare_models_and_textures(world)?;
@@ -455,6 +421,7 @@ pub(super) fn prepare_preview(
         app.update_with_delta(fixed_dt)?;
     }
     app.update_with_delta(Duration::ZERO)?;
+    check_routes(&app)?;
     let fixed_steps = app.world().resource::<FixedTime>().tick();
     if fixed_steps != u64::from(options.steps) {
         return Err(CaptureError::FixedSteps {
@@ -494,6 +461,16 @@ pub(super) fn preview_renderer(app: &mut App, backend: Backend) -> Result<Render
     let requirements = app.world().resource::<GpuDeviceRequirements>().clone();
     let gpu = OffscreenRunner::request_gpu(backends, Some(requirements))?;
     let mut renderer = Renderer::new(gpu);
+    #[cfg(test)]
+    {
+        let info = adapter_info(&renderer);
+        eprintln!("Capture adapter {} ({})", info.name, info.backend);
+        if let Ok(backend) = std::env::var("WGPU_BACKEND")
+            && matches!(backend.as_str(), "vulkan" | "dx12")
+        {
+            assert_eq!(info.backend, backend);
+        }
+    }
     renderer.adopt_passes(app.world_mut()?)?;
     Ok(renderer)
 }
@@ -524,6 +501,7 @@ fn render_frames(
         if index > 1 {
             app.update_with_delta(Duration::ZERO)?;
         }
+        check_routes(app)?;
         let final_frame = index == options.frames;
         let meshes = if final_frame && collect_meshes {
             Some(Arc::new(SceneMeshes::freeze(app.world_mut()?)))
@@ -581,6 +559,13 @@ fn render_frames(
             if packet.views().is_empty() {
                 return Err(CaptureError::NoCamera(view_index + 1));
             }
+            if final_frame {
+                pixels::validate_content(
+                    output.report.world_instances(target),
+                    output.report.ui_draws(target),
+                )
+                .map_err(|error| CaptureError::EmptyView(view_index + 1, error))?;
+            }
             metric.frame_index = packet.frame_index();
             let draw_calls = output.report.draw_calls(target) as u64;
             metric.view_draw_calls.push(draw_calls);
@@ -599,6 +584,72 @@ fn render_frames(
         }
     }
     Err(CaptureError::MissingOutput)
+}
+
+fn component_hash(id: &str) -> u64 {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"nara.nscn.component-id.v1\0");
+    hash.update(id.as_bytes());
+    u64::from_le_bytes(*hash.finalize().as_bytes().first_chunk().unwrap())
+}
+fn check_skipped_camera_component(hash: u64) -> Result<(), CaptureError> {
+    use nara::{
+        camera_rig::*,
+        prelude::Schema,
+        render_data::*,
+        scene::components::{CameraSource, Fog3dSource},
+    };
+    for id in [
+        CameraSource::COMPONENT_ID,
+        CameraBrain::COMPONENT_ID,
+        VirtualCamera::COMPONENT_ID,
+        CameraFollow::COMPONENT_ID,
+        CameraFraming::COMPONENT_ID,
+        CameraShake::COMPONENT_ID,
+        CameraConfiner::COMPONENT_ID,
+        CameraLens::COMPONENT_ID,
+        TelephotoRig::COMPONENT_ID,
+        FlyCamera3d::COMPONENT_ID,
+        OrbitCamera3d::COMPONENT_ID,
+        SpringArm3d::COMPONENT_ID,
+        AtmosphereVolume::COMPONENT_ID,
+        AtmosphereSettings::COMPONENT_ID,
+        ColorGradingSettings::COMPONENT_ID,
+        BloomSettings::COMPONENT_ID,
+        HdrSettings::COMPONENT_ID,
+        VignetteSettings::COMPONENT_ID,
+        ScreenFadeSettings::COMPONENT_ID,
+        SharpenSettings::COMPONENT_ID,
+        FxaaSettings::COMPONENT_ID,
+        DepthOfFieldSettings::COMPONENT_ID,
+        VolumetricGodrays3d::COMPONENT_ID,
+        Fog3dSource::COMPONENT_ID,
+        TaaSettings::COMPONENT_ID,
+        MotionBlurSettings::COMPONENT_ID,
+        SsrSettings::COMPONENT_ID,
+        AutoExposure3d::COMPONENT_ID,
+        OutlineSettings3d::COMPONENT_ID,
+        GtaoSettings::COMPONENT_ID,
+        SsilSettings::COMPONENT_ID,
+        SscsSettings::COMPONENT_ID,
+        MotionVectors3d::COMPONENT_ID,
+        TemporalJitter3d::COMPONENT_ID,
+        PainterlySettings3d::COMPONENT_ID,
+        InkCreaseSettings3d::COMPONENT_ID,
+        VolumetricFog3d::COMPONENT_ID,
+        EnvironmentSettings3d::COMPONENT_ID,
+        ProceduralSky::COMPONENT_ID,
+        AtmosphericSky3d::COMPONENT_ID,
+        VolumetricClouds3d::COMPONENT_ID,
+        LodSettings3d::COMPONENT_ID,
+    ] {
+        if hash == component_hash(id) {
+            return Err(CaptureError::InvalidCamera(format!(
+                "missing capture component {id}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_scene_budget(world: &mut World) -> Result<(), CaptureError> {
@@ -716,6 +767,7 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
             PosePostProcessPlugin,
             World3dPlugin,
             UiPlugin,
+            nara::AtmosphereUiSchedulePlugin,
         ))?;
     app.insert_resource(FixedTime::new(fixed_dt)?)?
         .insert_resource(RuntimeTimeSettings::default().with_max_delta(Duration::from_secs(1))?)?;
@@ -726,6 +778,14 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
     Ok(app)
 }
 
+#[derive(nara::ecs::Resource)]
+struct RoutingFailure(String);
+fn check_routes(app: &App) -> Result<(), CaptureError> {
+    match app.world().get_resource::<RoutingFailure>() {
+        Some(error) => Err(CaptureError::InvalidCamera(error.0.clone())),
+        None => Ok(()),
+    }
+}
 fn bind_preview_cameras(
     app: &mut App,
     images: &[RenderImagePacket],
@@ -735,12 +795,17 @@ fn bind_preview_cameras(
         .map_err(CaptureError::InvalidCamera)?
         .into();
     let camera_routes = Arc::clone(&bindings);
-    // Enable selected cameras before the camera brains prepare their shot overrides.
+    app.add_systems(CoreStage::First, camera::restore)?;
     app.add_systems(
         CoreStage::Extract,
-        (move |world: &mut World| camera::route(world, &camera_routes))
-            .after(propagate_spatial)
-            .before(nara::render_core::CameraCanvasSet::Collect),
+        (move |world: &mut World| {
+            if let Err(error) = camera::route(world, &camera_routes) {
+                world.insert_resource(RoutingFailure(error));
+            }
+        })
+        .after(propagate_spatial)
+        .after(nara::scene::spatial::SpatialExtractSet::PrepareCamera)
+        .before(nara::render_core::CameraCanvasSet::Collect),
     )?;
     Ok(bindings)
 }
@@ -812,8 +877,72 @@ mod tests {
     use nara_dev_protocol::visual_verification::CameraTarget;
 
     #[test]
+    fn missing_camera_registration_is_fatal_but_unknown_game_data_can_skip() {
+        for id in [
+            "nara.Fog3dSource",
+            "nara.MotionBlurSettings",
+            "nara.SsrSettings",
+            "nara.AutoExposure3d",
+            "nara.OutlineSettings3d",
+        ] {
+            assert!(
+                matches!(check_skipped_camera_component(component_hash(id)),Err(CaptureError::InvalidCamera(message)) if message.contains(id))
+            );
+        }
+        check_skipped_camera_component(component_hash("game.Health")).unwrap();
+
+        // Deliberately omit all registrations and inspect the actual skipped wire column.
+        use nara::{
+            reflect::ComponentSchemaCatalog,
+            scene::{
+                authoring::{SceneDocument, SceneEntity},
+                components::Fog3dSource,
+                cook::cook_flattened_scene,
+                cooked::{CookedRegistry, CookedScene},
+            },
+        };
+        let mut scene = SceneDocument::new("0193f300-657f-7000-8000-000000000001".parse().unwrap());
+        let mut camera = SceneEntity::new(
+            "0193f300-657f-7000-8000-000000000002".parse().unwrap(),
+            "Fog",
+        );
+        camera.set(&Fog3dSource::default()).unwrap();
+        scene.entities.push(camera);
+        let catalog = ComponentSchemaCatalog::from_components(
+            nara::render_data::builtin_render_data_schemas().unwrap(),
+        )
+        .unwrap();
+        let cooked = cook_flattened_scene(&scene, &catalog).unwrap();
+        let parsed = CookedScene::parse(&cooked.bytes).unwrap();
+        let prepared = parsed
+            .prepare_with_policy(&CookedRegistry::new(), UnknownComponentPolicy::Skip)
+            .unwrap();
+        // Cooking can add required spatial columns alongside fog.
+        let missing = prepared
+            .skipped_components()
+            .iter()
+            .find(|column| column.type_hash == component_hash("nara.Fog3dSource"))
+            .expect("expected the unregistered fog column");
+        assert_eq!(missing.row_count, 1);
+        assert!(matches!(
+            check_skipped_camera_component(missing.type_hash),
+            Err(CaptureError::InvalidCamera(_))
+        ));
+    }
+    #[test]
     fn preview_app_installs_world_3d_and_gi_without_plugin_conflicts() {
         let mut app = preview_app(&[], Duration::from_millis(16)).unwrap();
+        use nara::ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+        app.set_schedule_build_settings(
+            CoreStage::Extract,
+            ScheduleBuildSettings {
+                ambiguity_detection: LogLevel::Error,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = app.inspect_schedule(CoreStage::Extract).unwrap();
+        assert!(report.ambiguities.is_empty(), "{:?}", report.ambiguities);
         assert!(app.has_plugin(nara::world3d::WORLD_3D_SIMULATION_PLUGIN_ID));
         assert!(app.has_plugin(nara::world3d::WORLD_3D_RENDER_PLUGIN_ID));
         assert!(app.has_plugin(Gi3dPlugin::declaration().id));
@@ -824,6 +953,123 @@ mod tests {
                 .contains::<nara::asset::Heightfield3dAsset>()
         );
         app.update_with_delta(Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn flat_metadata_preserves_parent_shear_and_virtual_lens() {
+        use nara::{
+            render_data::{Camera, CameraProjection},
+            scene::spatial::ChildOf,
+        };
+        let settings = CaptureSettings::default();
+        let extent = Extent2d::new(settings.width, settings.height).unwrap();
+        let images =
+            [RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap()];
+        let mut app = preview_app(&images, Duration::from_millis(16)).unwrap();
+        let world = app.world_mut().unwrap();
+        let parent = world
+            .spawn(Transform {
+                scale: Vec3::new(1., 2., 1.),
+                ..Default::default()
+            })
+            .id();
+        let projection = CameraProjection::Orthographic {
+            height: 100.,
+            zoom: 1.,
+            near: 0.1,
+            far: 1000.,
+        };
+        let physical = world
+            .spawn((
+                Camera {
+                    projection,
+                    ..Camera::flat_2d()
+                },
+                ChildOf(parent),
+                Transform::from_xyz(1., 2., 0.).with_rotation(Quat::from_rotation_z(0.5)),
+            ))
+            .id();
+        bind_preview_cameras(&mut app, &images, &settings).unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world_mut().unwrap();
+        let (origin, x, y, _) = world
+            .get::<GlobalTransform>(physical)
+            .unwrap()
+            .affine_2d_axes();
+        assert!(x.dot(y).abs() > 0.1);
+        let view = world.resource::<ExtractedViews>().as_slice()[0];
+        let (pose, height, zoom) = view.mapping_2d().unwrap().camera();
+        assert_eq!((height, zoom), (100., 1.));
+        assert_eq!(
+            pose,
+            nara::core::Mat3::from_cols(x.extend(0.), y.extend(0.), origin.extend(1.))
+        );
+        world.entity_mut(physical).insert(CameraBrain::default());
+        world.spawn(VirtualCamera {
+            height: Some(80.),
+            zoom: Some(4.),
+            ..Default::default()
+        });
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let view = app.world().resource::<ExtractedViews>().as_slice()[0];
+        let (_, height, zoom) = view.mapping_2d().unwrap().camera();
+        assert_eq!((height, zoom), (20., 4.));
+    }
+    #[test]
+    fn capture_build_isolates_unselected_viewports_and_canvas_requests() {
+        use nara::{
+            core::Vec2,
+            render_core::{PixelArtPreset2d, ViewportRect},
+            render_data::{Camera, CameraPipeline},
+        };
+        use nara_dev_protocol::visual_verification::CameraOverride;
+        for camera in [
+            None,
+            Some(CameraOverride::TwoD {
+                center: Vec2::ZERO,
+                zoom: 2.,
+            }),
+            Some(CameraOverride::ThreeD {
+                eye: Vec3::Z,
+                target: Vec3::ZERO,
+                fov_deg: 60.,
+            }),
+        ] {
+            let mut settings = CaptureSettings::default();
+            settings.camera = camera;
+            settings.width = 320;
+            settings.height = 180;
+            let extent = Extent2d::new(settings.width, settings.height).unwrap();
+            let images =
+                [
+                    RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
+                        .unwrap(),
+                ];
+            let mut app = preview_app(&images, Duration::from_millis(16)).unwrap();
+            for order in 0..3 {
+                let mut cam = Camera::flat_2d();
+                cam.order = order;
+                cam.viewport = ViewportRect::new(0, 0, 64, 64);
+                if let CameraPipeline::Flat2d(config) = &mut cam.pipeline {
+                    config.pixel_art =
+                        Some(PixelArtPreset2d::default().with_nearest_sampling(order == 1));
+                }
+                app.world_mut().unwrap().spawn(cam);
+            }
+            bind_preview_cameras(&mut app, &images, &settings).unwrap();
+            for index in 1..=2 {
+                app.update_with_delta(Duration::ZERO).unwrap();
+                check_routes(&app).unwrap();
+                let views = app.world().resource::<ExtractedViews>();
+                assert_eq!(views.len(), 1);
+                OffscreenFrame::capture(
+                    views,
+                    index,
+                    RenderFrameSourceGeneration::try_acquire().unwrap(),
+                )
+                .unwrap();
+            }
+        }
     }
 
     #[test]

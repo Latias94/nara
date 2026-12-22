@@ -360,6 +360,12 @@ impl UiOverlay {
     }
 }
 
+/// Extract ordering for asset requests and overlay mounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
+pub enum UiExtractSet {
+    SyncOverlays,
+}
+
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     app.add_systems(CoreStage::First, sync_overlays.before(InputSet::RouteUi))?
         .add_systems(
@@ -372,6 +378,7 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
         .add_systems(
             CoreStage::Extract,
             sync_overlays
+                .in_set(UiExtractSet::SyncOverlays)
                 .in_set(SpatialExtractSet::PublishViews)
                 .after(RenderExtractSet::Views),
         )?

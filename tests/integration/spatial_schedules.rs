@@ -432,3 +432,138 @@ fn default_sprite_plugin_has_one_identity() {
     #[cfg(feature = "runtime-2d")]
     assert!(!disabled.has_plugin(SpriteAnimation2dProjectionPlugin::declaration().id));
 }
+
+#[cfg(all(feature = "camera-rig-3d", feature = "runtime-ui"))]
+#[test]
+fn explicit_ui_order_ignores_unrelated_publish_systems() {
+    use nara::{
+        render_core::view::RenderExtractSet, render_data::AtmosphereSet,
+        scene::spatial::SpatialExtractSet,
+    };
+    let mut app = App::new();
+    app.add_plugins(nara::MinimalPlugins).unwrap();
+    app.add_plugins((
+        AnimationPlugin,
+        TweenPlugin,
+        nara::animation::timeline::TimelinePlugin,
+        CameraRigPlugin,
+        nara::ui::UiPlugin,
+    ))
+    .unwrap();
+    app.add_systems(
+        CoreStage::Extract,
+        (|| {})
+            .in_set(SpatialExtractSet::PublishViews)
+            .after(RenderExtractSet::Views)
+            .before(AtmosphereSet::Weights),
+    )
+    .unwrap();
+    app.add_plugin(nara::AtmosphereUiSchedulePlugin).unwrap();
+    assert_strict_schedule(&mut app, CoreStage::Extract);
+}
+
+#[cfg(all(feature = "camera-rig-2d", feature = "runtime-2d"))]
+#[test]
+fn director_and_shake_advance_once_per_presented_interval() {
+    use nara::{
+        camera_rig::{
+            CameraBrain, CameraFollow, CameraFollowTarget, CameraShake, CameraShakeState,
+            VirtualCamera,
+        },
+        render_core::{ExtractedViews, RenderImage2d, RenderTarget, ViewportRect},
+        render_data::Camera,
+        scene::Easing,
+    };
+    let mut app = install(true, false, true);
+    let world = app.world_mut().unwrap();
+    let anchor = world.spawn(Transform::IDENTITY).id();
+    let camera = world
+        .spawn((
+            Camera {
+                target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
+                viewport: ViewportRect::new(0, 0, 100, 100),
+                ..Camera::flat_2d()
+            },
+            CameraBrain::default().with_default_blend(1., Easing::Linear),
+            CameraShake {
+                initial_trauma: 1.,
+                decay: 1.,
+                ..Default::default()
+            },
+            CameraFollowTarget(anchor),
+            CameraFollow::default(),
+        ))
+        .id();
+    world.spawn(VirtualCamera::default());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut().unwrap().spawn((
+        VirtualCamera {
+            priority: 1,
+            ..Default::default()
+        },
+        Transform::from_xy(10., 0.),
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let sample = |app: &App| {
+        let world = app.world();
+        (
+            world
+                .get::<CameraBrain>(camera)
+                .unwrap()
+                .transition()
+                .unwrap()
+                .elapsed,
+            world.get::<CameraShakeState>(camera).unwrap().trauma(),
+        )
+    };
+    let frame = app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert!(frame.status.fixed_steps > 1);
+    assert_eq!(sample(&app), (0.1, 0.9));
+    for _ in 0..2 {
+        app.update_display_boundary(true).unwrap();
+        assert_eq!(sample(&app), (0.1, 0.9));
+    }
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert_eq!(sample(&app), (0.1, 0.9));
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(false);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Camera>(camera)
+        .unwrap()
+        .enabled = false;
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert!(app.world().resource::<ExtractedViews>().is_empty());
+    assert_eq!(sample(&app), (0.1, 0.9));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Camera>(camera)
+        .unwrap()
+        .enabled = true;
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert_eq!(sample(&app), (0.2, 0.9_f32 - 0.1));
+    app.world_mut().unwrap().despawn(anchor);
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    // Missing tracking input holds the center, while the active director keeps its clock.
+    assert_eq!(sample(&app), (0.2 + 0.1, 0.9_f32 - 0.1 - 0.1));
+    let world = app.world_mut().unwrap();
+    let late = world.spawn(Transform::IDENTITY).id();
+    world.entity_mut(camera).insert(CameraFollowTarget(late));
+    world.get_mut::<Camera>(camera).unwrap().viewport = None;
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert!(app.world().resource::<ExtractedViews>().is_empty());
+    assert_eq!(sample(&app), (0.2 + 0.1, 0.9_f32 - 0.1 - 0.1));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Camera>(camera)
+        .unwrap()
+        .viewport = ViewportRect::new(0, 0, 100, 100);
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert_eq!(sample(&app), (0.4, 0.9_f32 - 0.1 - 0.1 - 0.1));
+}

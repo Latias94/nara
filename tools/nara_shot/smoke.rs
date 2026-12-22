@@ -85,6 +85,14 @@ fn capture_archive_with_setup(
     capture::run_with_setup(&options, &out, configure_app)
 }
 
+// Keep the Vulkan baseline and exercise the same assertions in the DX12 job.
+fn smoke_backend() -> &'static str {
+    match env::var("WGPU_BACKEND").as_deref() {
+        Ok("dx12") => "dx12",
+        _ => "vulkan",
+    }
+}
+
 fn smoke_output(prefix: &str) -> (PathBuf, Option<tempfile::TempDir>) {
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix);
@@ -435,6 +443,15 @@ fn write_archive(path: &Path) {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn captures_multiple_cameras_with_aovs_and_visual_probes() {
+    fn add_flat_content(app: &mut nara::app::App) {
+        app.world_mut()
+            .unwrap()
+            .spawn(nara::render2d::sprite::Sprite::from_color(
+                Vec2::splat(12.),
+                Color::WHITE,
+            ));
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    }
     let (folder, cleanup) = smoke_output("nara-shot-");
     let archive = folder.join("scene.npak");
     let out = folder.join("shot.png");
@@ -482,7 +499,14 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
     let Command::Capture(options, out) = args::parse(args).unwrap() else {
         panic!("expected capture");
     };
-    let report = capture::run(&options, &out)
+    assert!(matches!(
+        capture::run(&options, &out),
+        Err(capture::CaptureError::EmptyView(
+            3,
+            crate::pixels::PixelError::Blank
+        ))
+    ));
+    let report = capture::run_with_setup(&options, &out, add_flat_content)
         .unwrap_or_else(|error| crate::failure(error.code(), &error.to_string()));
     assert!(report.ok, "{:?}", report.diagnostics);
     let json = serde_json::to_value(report).unwrap();
@@ -631,7 +655,60 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
     let Command::Capture(flat, flat_out) = args::parse(args).unwrap() else {
         panic!("expected capture");
     };
-    let flat = capture::run(&flat, &flat_out).unwrap();
+    let post_only = capture::run_with_setup(&flat, &flat_out, |app| {
+        let world = app.world_mut().unwrap();
+        let view = world
+            .resource::<nara::render_core::ExtractedViews>()
+            .as_slice()[0];
+        world
+            .entity_mut(view.camera_entity)
+            .insert(nara::render_data::VignetteSettings {
+                enabled: true,
+                intensity: 1.,
+                ..Default::default()
+            });
+        world
+            .get_mut::<nara::render_data::Camera>(view.camera_entity)
+            .unwrap()
+            .clear_color = Some(Color::WHITE);
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    });
+    assert!(matches!(
+        post_only,
+        Err(capture::CaptureError::EmptyView(
+            1,
+            crate::pixels::PixelError::Blank
+        ))
+    ));
+    let wrong_layer = capture::run_with_setup(&flat, &flat_out, |app| {
+        app.world_mut().unwrap().spawn((
+            nara::render2d::sprite::Sprite::from_color(Vec2::splat(12.), Color::WHITE),
+            RenderLayers::layer(5),
+        ));
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    });
+    assert!(matches!(
+        wrong_layer,
+        Err(capture::CaptureError::EmptyView(
+            1,
+            crate::pixels::PixelError::Blank
+        ))
+    ));
+    let offscreen = capture::run_with_setup(&flat, &flat_out, |app| {
+        app.world_mut().unwrap().spawn((
+            nara::render2d::sprite::Sprite::from_color(Vec2::splat(12.), Color::WHITE),
+            Transform::from_xy(100_000., 100_000.),
+        ));
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    });
+    assert!(matches!(
+        offscreen,
+        Err(capture::CaptureError::EmptyView(
+            1,
+            crate::pixels::PixelError::Blank
+        ))
+    ));
+    let flat = capture::run_with_setup(&flat, &flat_out, add_flat_content).unwrap();
     assert!(flat.ok);
     let flat = serde_json::to_value(flat).unwrap();
     assert_eq!(flat["out"], evidence.primary.out);
@@ -743,12 +820,14 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
     probe.set(&capture_settings).unwrap();
 
     let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
-    scene.entities.extend([
-        taa_camera(MAIN_CAMERA, "Main", false, 4.0),
-        mirror,
-        emitter,
-        probe,
-    ]);
+    // Keep the unlit receiver distinguishable from the background before the bake.
+    let mut receiver_view = taa_camera(MAIN_CAMERA, "Main", false, 4.0);
+    let mut source = receiver_view.typed::<CameraSource>().unwrap().unwrap();
+    source.clear_color = Some(Color::rgb(0.02, 0.03, 0.04));
+    receiver_view.set(&source).unwrap();
+    scene
+        .entities
+        .extend([receiver_view, mirror, emitter, probe]);
     let mirror_mesh = geometry::quad(Vec2::splat(3.8))
         .unwrap()
         .encode_cooked()
@@ -825,7 +904,7 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
         let out = folder.join(name);
         let mut settings = vec![
             "--backend",
-            "vulkan",
+            smoke_backend(),
             "--width",
             "96",
             "--height",
@@ -920,7 +999,7 @@ fn entity_id_matches_sloped_scene_depth_through_a_halton_cycle() {
             &folder.join(format!("sample-{frame}.png")),
             &[
                 "--backend",
-                "vulkan",
+                smoke_backend(),
                 "--width",
                 "96",
                 "--height",

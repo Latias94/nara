@@ -168,7 +168,12 @@ impl FlatFrame {
         orthographic_half_extents(self.viewport_height / self.zoom, viewport)
     }
     fn mapping(self, viewport: ViewportRect) -> Option<ViewMapping2d> {
-        ViewMapping2d::from_orthographic_half_extents(self.pose.into(), self.half_view(viewport)?)
+        ViewMapping2d::orthographic_lens(
+            self.pose.into(),
+            self.viewport_height,
+            self.zoom,
+            viewport,
+        )
     }
 }
 #[cfg(not(feature = "2d"))]

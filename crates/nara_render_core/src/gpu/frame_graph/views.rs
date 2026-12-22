@@ -189,7 +189,8 @@ pub(super) fn declare_views(
                     false,
                 ));
             }
-            let direct_output = (replaces_raster && packet.views().len() == 1).then_some(output);
+            let direct_output = (canvas.is_none() && replaces_raster && packet.views().len() == 1)
+                .then_some(output);
             chain.camera(
                 settings,
                 &planned,

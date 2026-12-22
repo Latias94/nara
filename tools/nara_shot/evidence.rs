@@ -108,9 +108,8 @@ impl ViewWriter<'_> {
             self.options.width,
             self.options.height,
             self.options.conversion,
-            self.options.strict,
         )
-        .map_err(CaptureError::Strict)?;
+        .map_err(|error| CaptureError::EmptyView(view_index, error))?;
         let comparison = (index == 0)
             .then_some(self.reference.zip(self.options.compare.as_deref()))
             .flatten()
@@ -244,7 +243,7 @@ impl ViewWriter<'_> {
         let camera = shot.map(|shot| &shot.config);
         let geometry = self
             .meshes
-            .and_then(|meshes| probes::coplanar(meshes, self.world, view));
+            .and_then(|meshes| probes::coplanar(meshes, view));
         let depth = depth.zip(camera).map(|(values, camera)| {
             probes::depth_edges(
                 values,

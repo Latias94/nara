@@ -316,6 +316,7 @@ impl<'a> RenderFrameBuilder<'a> {
             grouped_views[target_index].1.push(index);
         }
 
+        let overrides = self.views.overrides.attempt();
         let mut packets = Vec::with_capacity(self.targets.len());
         for (destination, (views, extraction_indices)) in
             self.targets.into_iter().zip(grouped_views)
@@ -333,7 +334,7 @@ impl<'a> RenderFrameBuilder<'a> {
             let world_canvas = validate_geometry(target, canvas, &views)?;
             let logical_target = target.logical_id();
             packets.push(Some(RenderFramePacket {
-                overrides: self.views.overrides.clone(),
+                overrides: overrides.clone(),
                 source_generation: self.source,
                 frame_index: self.index,
                 submission_id: None,

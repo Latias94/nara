@@ -179,7 +179,7 @@ fn captures_sscs_and_ddgi_with_visible_contact_shadows_and_bounce() {
                 "--height",
                 "216",
                 "--backend",
-                "vulkan",
+                super::smoke_backend(),
                 "--camera",
                 "Main",
                 "--steps",
@@ -217,7 +217,7 @@ fn captures_sscs_and_ddgi_with_visible_contact_shadows_and_bounce() {
             json["adapter"]["backend"]
                 .as_str()
                 .unwrap()
-                .eq_ignore_ascii_case("vulkan")
+                .eq_ignore_ascii_case(super::smoke_backend())
         );
     }
     assert_eq!(off_json["camera"], on_json["camera"]);
@@ -284,7 +284,7 @@ fn strict_capture_distinguishes_ssil_history_exhaustion_from_warmup() {
         "--steps",
         "0",
         "--backend",
-        "vulkan",
+        super::smoke_backend(),
         "--default-light",
         "--require-gi",
     ];
@@ -407,7 +407,7 @@ fn reports_unresolved_explicit_lightmaps_only_on_visible_meshes() {
         "--steps",
         "0",
         "--backend",
-        "vulkan",
+        super::smoke_backend(),
         "--default-light",
     ];
     for severity in [CaptureSeverity::Warning, CaptureSeverity::Error] {

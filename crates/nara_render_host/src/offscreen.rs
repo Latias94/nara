@@ -57,31 +57,40 @@ impl OffscreenFrame {
         renderer: &mut Renderer,
         world: &mut World,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        let output = renderer.render_frame(world, &self.0, &[]);
-        self.finish(world, self.complete(&output));
+        let output = renderer
+            .render_frame(world, &self.0, &[])
+            .and_then(|output| {
+                self.validate(&output)?;
+                Ok(output)
+            });
+        self.finish(world, output.is_ok());
         output
     }
 
-    fn complete(&self, output: &Result<RenderFrameOutput, WgpuRenderError>) -> bool {
-        output.as_ref().is_ok_and(|out| {
-            self.0
-                .packets()
-                .iter()
-                .all(|packet| out.report.presented_packet(packet.target()).is_some())
-        })
+    fn validate(&self, output: &RenderFrameOutput) -> Result<(), WgpuRenderError> {
+        for packet in self.0.packets() {
+            let RenderFrameTarget::Image(image) = packet.target() else {
+                return Err(WgpuRenderError::InvalidTarget("expected image target"));
+            };
+            if output.report.presented_packet(packet.target()).is_none()
+                || !output.images.iter().any(|(id, _)| *id == image)
+            {
+                return Err(WgpuRenderError::IncompleteImage(image.image()));
+            }
+        }
+        Ok(())
     }
 
     // All targets captured together share the same immutable override snapshot.
     fn finish(&self, world: &mut World, success: bool) {
-        if let Some(packet) = self.0.packets().first() {
-            packet.finish_submission(world, success);
-            if !success
-                && world
-                    .get_resource::<nara_render_core::OverrideSnapshot>()
-                    .is_some_and(|s| s.generation() == packet.override_generation())
-            {
-                discard_candidate(world);
-            }
+        if let Some(packet) = self.0.packets().first()
+            && packet.finish_submission(world, success)
+            && !success
+            && world
+                .get_resource::<nara_render_core::OverrideSnapshot>()
+                .is_some_and(|s| s.generation() == packet.override_generation())
+        {
+            discard_candidate(world);
         }
     }
 }
@@ -134,7 +143,11 @@ fn failed_offscreen_submission_keeps_committed_overrides_and_canvas() {
         }
         let frame = OffscreenFrame(builder.build().unwrap());
         frame.finish(world, success);
-        frame.0.packets()[1].finish_submission(world, !success);
+        assert!(!frame.0.packets()[1].finish_submission(world, !success));
+        frame.finish(world, !success);
+        if generation == 1 {
+            assert!(world.resource::<CanvasCandidate>().canvas().is_some());
+        }
         if !success {
             assert!(world.resource::<CanvasCandidate>().canvas().is_none());
         }
@@ -569,13 +582,13 @@ impl OffscreenRunner {
             Err(error) => {
                 self.runtime.with_driver_scope(|scope| {
                     scope.with_world_mut(|world| {
-                        if let Some(snapshot) = world
+                        if world
                             .get_resource::<nara_render_core::OverrideSnapshot>()
                             .cloned()
+                            .is_none_or(|snapshot| snapshot.finish(world, false))
                         {
-                            snapshot.finish(world, false);
+                            discard_candidate(world);
                         }
-                        discard_candidate(world);
                     })
                 })?;
                 return Err(error.into());
@@ -596,28 +609,34 @@ impl OffscreenRunner {
         } else {
             Ok(())
         };
+        let validated = output
+            .map_err(OffscreenRunnerError::from)
+            .and_then(|output| {
+                completion?;
+                let primary = self
+                    .primary
+                    .map(|primary| {
+                        let (packet, _) = Self::image(&output, primary)?;
+                        output
+                            .report
+                            .presented_packet(RenderFrameTarget::Image(*packet))
+                            .map(|_| *packet)
+                            .ok_or(OffscreenRunnerError::MissingImage(primary))
+                    })
+                    .transpose()?;
+                frame.validate(&output)?;
+                Ok((output, primary))
+            });
         let observation = self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                frame.finish(world, completion.is_ok() && frame.complete(&output));
+                frame.finish(world, validated.is_ok());
                 self.renderer.publish_telemetry(world)
             })
         })?;
         if let Some(fault) = observation.post_operation_fault {
             return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
         }
-        let output = output?;
-        completion?;
-
-        let _primary = self
-            .primary
-            .map(|primary| {
-                let (packet, _) = Self::image(&output, primary)?;
-                output
-                    .report
-                    .presented_packet(RenderFrameTarget::Image(*packet))
-                    .ok_or(OffscreenRunnerError::MissingImage(primary))
-            })
-            .transpose()?;
+        let (output, _primary) = validated?;
         let steady = index > self.config.warmup_frames;
         let work = output.report.work;
         if steady
@@ -634,7 +653,12 @@ impl OffscreenRunner {
         }
         #[cfg(feature = "render-diagnostics")]
         if self.config.diagnostics {
-            self.publish_diagnostics(&output, _primary)?;
+            let primary = _primary.and_then(|packet| {
+                output
+                    .report
+                    .presented_packet(RenderFrameTarget::Image(packet))
+            });
+            self.publish_diagnostics(&output, primary)?;
         }
         if steady && self.config.collect_timings {
             self.samples.cpu.push(elapsed);

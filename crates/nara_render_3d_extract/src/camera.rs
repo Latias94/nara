@@ -97,6 +97,7 @@ pub fn install_pbr_view_extraction(app: &mut App) -> Result<(), PluginError> {
     CanvasCandidate::install(app)?;
     app.init_resource::<CameraPipelines>()?
         .init_resource::<PbrViewPoses>()?
+        .init_resource::<crate::visibility::FrozenVisibility>()?
         .init_resource::<ActiveCameraLenses>()?
         .init_resource::<CameraExtractionInstalled>()?
         .init_resource::<AdditionalViews>()?
@@ -142,6 +143,7 @@ type PbrCameras<'w, 's> = Query<
         Option<&'static CameraBinding>,
         Has<Disabled>,
         &'static mut CameraIdentity,
+        Option<&'static CameraEntityExclusions3d>,
     ),
 >;
 
@@ -155,6 +157,8 @@ struct CameraExtraction<'w, 's> {
     world_origin: Option<Res<'w, WorldOriginOffset3d>>,
     overrides: Res<'w, CameraShotOverrides>,
     poses: ResMut<'w, PbrViewPoses>,
+    filters: ResMut<'w, crate::visibility::FrozenVisibility>,
+    filter_scratch: nara_ecs::Local<'s, crate::visibility::FrozenVisibility>,
     scratch: nara_ecs::Local<'s, HashMap<RenderViewId, PbrViewPose>>,
     presentation: Option<Res<'w, CameraPresentationPoses>>,
     cameras: PbrCameras<'w, 's>,
@@ -177,8 +181,10 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     }
     let canvas = scene.canvas.canvas();
     scene.scratch.clear();
+    scene.filter_scratch.0.clear();
     let captured = scene.views.capture(ViewDimension::ThreeD, |views| {
-        for (entity, camera, global, visibility, binding, disabled, identity) in &mut scene.cameras
+        for (entity, camera, global, visibility, binding, disabled, identity, exclusions) in
+            &mut scene.cameras
         {
             if !matches!(camera.pipeline, CameraPipeline::Pbr3d(_))
                 || !camera.is_active(binding, visibility, disabled)
@@ -207,6 +213,10 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             let id = CameraIdentity::acquire(identity)
                 .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
             scene.scratch.insert(id, resolved);
+            scene.filter_scratch.0.insert(
+                id,
+                crate::visibility::ViewVisibility::freeze(camera.render_layers, exclusions),
+            );
             let mut view = ExtractedView::from_camera(
                 id,
                 entity,
@@ -227,6 +237,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
         Ok::<_, CameraExtractionError>(())
     });
     if captured.is_ok() {
+        std::mem::swap(&mut scene.filters.0, &mut scene.filter_scratch.0);
         std::mem::swap(&mut scene.poses.0, &mut scene.scratch);
         scene.views.set_world_origin_offset(
             scene

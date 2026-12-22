@@ -136,7 +136,32 @@ fn pixel_canvas_checkerboard_respects_physical_fit_and_independent_sampling() {
             ),
         )
         .unwrap();
-    let world = World::new();
+    let mut world = World::new();
+    let mut lut = ColorGradingLut::try_new(
+        2,
+        (0..8)
+            .map(|i| {
+                let bit = |b| if i & b == 0 { 0 } else { 255 };
+                [bit(1), bit(4), bit(2), 255]
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    lut.domain = LutDomain::Linear;
+    let camera = world
+        .spawn((
+            BloomSettings {
+                enabled: true,
+                threshold: 2.,
+                ..Default::default()
+            },
+            ColorGradingSettings {
+                lut: Some(lut),
+                ..Default::default()
+            },
+            FxaaSettings::default(),
+        ))
+        .id();
     let cases = [
         (800, 600, 1., 80., 120., 2., true, true),
         (1000, 750, 1.25, 20., 105., 3., true, true),
@@ -146,6 +171,8 @@ fn pixel_canvas_checkerboard_respects_physical_fit_and_independent_sampling() {
         (159, 90, 1., 0., 0.28125, 159. / 320., true, true),
         (800, 600, 1., 0., 75., 2.5, false, true),
         (800, 600, 1., 80., 120., 2., true, false),
+        (604, 600, 1.25, 0., 130.125, 604. / 320., false, true),
+        (624, 600, 1.25, 0., 124.5, 624. / 320., false, true),
     ];
     for (index, (width, height, dpi, x0, y0, scale, integer, nearest)) in
         cases.into_iter().enumerate()
@@ -222,6 +249,125 @@ fn pixel_canvas_checkerboard_respects_physical_fit_and_independent_sampling() {
                     .all(|(a, b)| a.abs_diff(b) <= 1),
                 "case {index} texel {u},{v} {pixel:?} vs {expected:?}"
             );
+        }
+    }
+    for transpose in [false, true] {
+        let (w, h) = if transpose { (180, 320) } else { (320, 180) };
+        let mut reference = Vec::new();
+        for (index, (width, height, nearest)) in [
+            (320, 180, true),
+            (640, 360, true),
+            (640, 360, false),
+            (604, 600, true),
+            (624, 600, true),
+            (604, 600, false),
+            (624, 600, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (width, height) = if transpose {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let mut preset = PixelArtPreset2d::default()
+                .with_integer_scaling(false)
+                .with_nearest_sampling(nearest);
+            preset.virtual_resolution = [w, h].into();
+            let canvas = WorldCanvas::from_pixel_art(preset).unwrap();
+            let extent = Extent2d::new(width, height).unwrap();
+            let window = Window::new(
+                "post canvas",
+                WindowResolution::new(width, height).with_scale_factor(1.25),
+            );
+            let mut views = ExtractedViews::default();
+            let original = window_camera_packet(extent, Some(canvas), Color::BLACK, camera);
+            views.push(ExtractedView {
+                target: RenderTarget::Window(window.id),
+                ..original.views()[0]
+            });
+            let runtime = RuntimeInstance::start(App::new()).unwrap();
+            let packet = build_render_frame_packet_with_world_canvas(
+                runtime.generation(),
+                index as u64 + 1,
+                Some(window.id),
+                [&window],
+                &views,
+                Some(canvas),
+            )
+            .unwrap()
+            .unwrap();
+            runtime.finish().unwrap();
+            let mapping = packet.world_canvas().unwrap().mapping();
+            let input = RenderInput::capture(&world, packet);
+            let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+            let (pixels, report) = target.draw_with_world(&mut renderer, &world, &input);
+            assert!(
+                report
+                    .pass_ids(input.packet().target())
+                    .contains(&PassId("nara.post.output"))
+            );
+            for effect in ["nara.bloom.extract", "nara.color_grading", "nara.fxaa"] {
+                assert!(
+                    report
+                        .pass_ids(input.packet().target())
+                        .contains(&PassId(effect)),
+                    "missing {effect}"
+                );
+            }
+            if !transpose && matches!(index, 3..=6) {
+                write_readback_proof(
+                    &format!("post-canvas-{width}-{nearest}.png"),
+                    extent,
+                    &[&pixels],
+                );
+            }
+            if index == 0 {
+                assert_ne!(pixels[0], pixels[1]);
+                reference = pixels;
+                continue;
+            }
+            let scale = width as f64 / w as f64;
+            let scale = scale.min(height as f64 / h as f64);
+            let x0 = (width as f64 - w as f64 * scale) * 0.5;
+            let y0 = (height as f64 - h as f64 * scale) * 0.5;
+            assert_eq!(
+                mapping.physical_edges(),
+                [x0, y0, width as f64 - x0, height as f64 - y0]
+            );
+            for (i, pixel) in pixels.iter().enumerate() {
+                let point = [
+                    (i as u32 % width) as f64 + 0.5,
+                    (i as u32 / width) as f64 + 0.5,
+                ];
+                let Some([u, v]) = mapping.panel_to_target_physical(point) else {
+                    assert_eq!(*pixel, [0, 0, 0, 255]);
+                    continue;
+                };
+                if nearest {
+                    assert_eq!(
+                        *pixel,
+                        reference[(v as u32 * w + u as u32) as usize],
+                        "{point:?}"
+                    );
+                    continue;
+                }
+                let x = (u - 0.5).clamp(0., (w - 1) as f32);
+                let y = (v - 0.5).clamp(0., (h - 1) as f32);
+                for (c, &actual) in pixel.iter().enumerate() {
+                    let row = |j: u32| {
+                        let sample = |i: u32| reference[(j * w + i) as usize][c] as f32;
+                        sample(x as u32) * (1. - x.fract()) + sample(x.ceil() as u32) * x.fract()
+                    };
+                    let expected =
+                        row(y as u32) * (1. - y.fract()) + row(y.ceil() as u32) * y.fract();
+                    assert!(
+                        (actual as f32 - expected).abs() <= 1.01,
+                        "{point:?}: {actual} vs {expected}"
+                    );
+                }
+            }
         }
     }
     renderer.check_errors().unwrap();

@@ -618,7 +618,7 @@ struct Settings {
     final_output: u32,
     finish_camera: u32,
     bloom_soft_knee: f32,
-    _padding: u32,
+    linear_canvas: u32,
 }
 
 impl Settings {
@@ -681,7 +681,7 @@ impl Settings {
             bloom_soft_knee: bloom.map_or(0.0, |bloom| {
                 nonnegative(bloom.soft_knee).min(nonnegative(bloom.threshold))
             }),
-            _padding: 0,
+            linear_canvas: 0,
         }
     }
 }
@@ -725,6 +725,9 @@ impl TargetSettings {
             effects.vignette = None;
         }
         let mut settings = Settings::new(effects, viewport.extent(), rect, viewport, format);
+        settings.linear_canvas = u32::from(
+            canvas.is_some_and(|c| c.canvas().sampling() == crate::DisplaySampling::Linear),
+        );
         settings.final_output = u32::from(options.final_output);
         settings.finish_camera = u32::from(options.finish != CameraFinish::None);
         let buffer = context.upload_buffer(
@@ -753,25 +756,20 @@ impl TargetSettings {
 /// The physical canvas rectangle and its covered pixel centers.
 #[derive(Clone, Copy)]
 pub struct CanvasViewport {
-    edges: [f32; 4],
+    edges: [f64; 4],
 }
 
 impl CanvasViewport {
     #[must_use]
     pub fn new(canvas: WorldCanvasFrame) -> Self {
-        let mapping = canvas.mapping();
-        let rect = mapping.content_rect();
-        let scale = mapping.pixels_per_point();
-        let min = rect.min.map(|point| point * scale);
-        let max = rect.max.map(|point| point * scale);
         Self {
-            edges: [min[0], min[1], max[0], max[1]],
+            edges: canvas.mapping().physical_edges(),
         }
     }
 
     #[must_use]
-    pub const fn edges(self) -> [f32; 4] {
-        self.edges
+    pub fn edges(self) -> [f32; 4] {
+        self.edges.map(|edge| edge as f32)
     }
 
     pub(super) fn target_edges(viewport: Option<Self>, extent: Extent2d) -> [f32; 4] {

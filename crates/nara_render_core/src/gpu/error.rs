@@ -23,6 +23,8 @@ pub enum WgpuRenderError {
     },
     #[error("all pooled render targets are still in use")]
     TargetsBusy,
+    #[error("incomplete submission, missing image {0:?}")]
+    IncompleteImage(nara_asset::Handle<crate::RenderImage2d>),
     #[error("WGPU validation failed: {0}")]
     Validation(String),
     #[error(transparent)]

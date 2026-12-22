@@ -32,13 +32,6 @@ impl Bindings {
         sources: &MigrationDocumentSet,
         catalog: &ComponentSchemaCatalog,
     ) -> Result<Self, String> {
-        let load = |id| {
-            sources
-                .prefabs
-                .get(&id)
-                .cloned()
-                .ok_or("missing prefab source")
-        };
         let mut declared = BTreeSet::new();
         let mut ambiguous = BTreeSet::new();
         // Count declarations, not instances. Inherited variant rows belong to the base.
@@ -56,24 +49,22 @@ impl Bindings {
                 ambiguous.extend(&variant.removed_children);
             }
         }
-        let templates = sources
-            .prefabs
-            .iter()
-            .map(|(&id, doc)| {
-                resolve_prefab_variant_chain(id, doc, catalog, load)
-                    .map(|resolved| (id, resolved))
-                    .map_err(|e| format!("prefab {id}: {e}"))
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let snapshot = nara_scene::authoring::camera_binding_snapshot(sources, catalog)
+            .map_err(|e| e.to_string())?;
+        let templates = snapshot.templates;
         let mut scenes = Vec::new();
-        for (doc, is_prefab) in sources
+        for (doc, scene, is_prefab) in sources
             .documents
             .iter()
-            .map(|d| (d, false))
-            .chain(templates.values().map(|d| (d, true)))
+            .zip(snapshot.scenes)
+            .map(|(d, s)| (d, s, false))
+            .chain(
+                snapshot
+                    .prefabs
+                    .into_iter()
+                    .map(|(id, s)| (&templates[&id], s, true)),
+            )
         {
-            let scene = expand_prefabs_for_editor(doc, catalog, load)
-                .map_err(|e| format!("document {}: {e}", doc.id))?;
             let mut aliases = BTreeMap::<_, BTreeSet<_>>::new();
             for row in &doc.entities {
                 aliases.entry(row.id).or_default().insert(row.id);

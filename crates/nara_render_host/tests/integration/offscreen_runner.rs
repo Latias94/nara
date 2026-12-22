@@ -289,6 +289,7 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
             gpu.adapter().features() & timestamp_features
         );
     }
+    verify_incomplete_submissions(gpu.clone());
     check_offscreen_runner(gpu);
 }
 
@@ -363,7 +364,123 @@ fn vulkan_runner_profiles_graph_nodes_with_pass_timestamp_writes() {
     };
     let gpu = gpu.context();
     assert_eq!(gpu.device().features(), features);
+    verify_incomplete_submissions(gpu.clone());
     check_offscreen_runner(gpu);
+}
+
+fn verify_incomplete_submissions(gpu: GpuContext) {
+    use nara_render_core::{
+        ExtractedViews, OverrideSnapshot, RenderFrameSourceGeneration, ViewOverrides,
+    };
+    use nara_render_host::OffscreenFrame;
+    struct Busy(RenderImagePacket, Rc<Cell<bool>>);
+    impl RenderPass for Busy {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            if context.frame.target() == RenderFrameTarget::Image(self.0) && self.1.get() {
+                return Err(WgpuRenderError::TargetsBusy);
+            }
+            begin_color_pass(
+                context.encoder,
+                context.target.view,
+                "test busy",
+                wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+            );
+            Ok(())
+        }
+    }
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let mut builder =
+        OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default()).unwrap();
+    let primary = builder.primary_image();
+    let secondary =
+        RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let world = builder.app_mut().world_mut().unwrap();
+    world.resource_mut::<RenderImageTargets>().insert(secondary);
+    let busy = Rc::new(Cell::new(true));
+    world.init_non_send::<RenderPassRegistry>();
+    world
+        .non_send_mut::<RenderPassRegistry>()
+        .register_overlay(PassId("test.busy"), Busy(secondary, busy.clone()))
+        .unwrap();
+    let mut runner = builder.start().unwrap();
+    let id = RenderViewId::try_acquire().unwrap();
+    let extract = |runner: &mut OffscreenRunner, generation: u64| {
+        runner.runtime_mut().drive(Duration::ZERO).unwrap();
+        runner
+            .runtime_mut()
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let mut values = world.get_resource_or_init::<ViewOverrides<u64>>();
+                    values.begin(generation);
+                    values.insert(id, generation);
+                    let mut snapshot = OverrideSnapshot::new(generation);
+                    snapshot.capture(&values);
+                    world
+                        .resource_mut::<ExtractedViews>()
+                        .set_overrides(snapshot);
+                })
+            })
+            .unwrap();
+    };
+    extract(&mut runner, 1);
+    let frame = OffscreenFrame::capture(
+        runner.runtime().world().resource::<ExtractedViews>(),
+        1,
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+    )
+    .unwrap();
+    let mut other = nara_ecs::World::new();
+    other.init_resource::<ViewOverrides<u64>>();
+    assert!(
+        matches!(frame.submit(runner.renderer_mut(),&mut other),Err(WgpuRenderError::IncompleteImage(image)) if image==secondary.image())
+    );
+    assert_eq!(other.resource::<ViewOverrides<u64>>().generation(), 0);
+    assert!(
+        matches!(runner.render_current(),Err(OffscreenRunnerError::Gpu(WgpuRenderError::IncompleteImage(image))) if image==secondary.image())
+    );
+    assert_eq!(
+        runner
+            .runtime()
+            .world()
+            .resource::<ViewOverrides<u64>>()
+            .generation(),
+        0
+    );
+    busy.set(false);
+    assert_eq!(runner.render_current().unwrap().images.len(), 2);
+    assert_eq!(
+        runner
+            .runtime()
+            .world()
+            .resource::<ViewOverrides<u64>>()
+            .get(id),
+        Some(&1)
+    );
+    runner
+        .runtime_mut()
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world
+                    .resource_mut::<RenderImageTargets>()
+                    .remove(primary.image())
+            })
+        })
+        .unwrap();
+    extract(&mut runner, 2);
+    assert!(
+        matches!(runner.render_current(),Err(OffscreenRunnerError::MissingImage(image)) if image==primary.image())
+    );
+    assert_eq!(
+        runner
+            .runtime()
+            .world()
+            .resource::<ViewOverrides<u64>>()
+            .get(id),
+        Some(&1)
+    );
+    runner.finish().unwrap();
 }
 
 fn check_offscreen_runner(gpu: GpuContext) {

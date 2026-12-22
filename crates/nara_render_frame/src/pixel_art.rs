@@ -349,6 +349,34 @@ mod tests {
         assert_eq!(p.snap_bounded_center(c, 0., min, max), Vec2::new(-0.9, 0.3));
     }
     #[test]
+    fn fractional_physical_bounds_preserve_half_open_pixel_centers() {
+        for transpose in [false, true] {
+            for (width, min, max) in [(604., 130.125, 469.875), (624., 124.5, 475.5)] {
+                let mut preset = PixelArtPreset2d::default().with_integer_scaling(false);
+                let mut size = Vec2::new(width, 600.);
+                if transpose {
+                    size = Vec2::new(size.y, size.x);
+                    preset.virtual_resolution = UVec2::new(180, 320);
+                }
+                let mapping = preset.display_mapping(size / 1.25, 1.25).unwrap();
+                let axis = usize::from(!transpose);
+                assert_eq!(mapping.physical_edges()[axis], min);
+                assert_eq!(mapping.physical_edges()[axis + 2], max);
+                let sample = |p| {
+                    let mut point = [100.5; 2];
+                    point[axis] = p;
+                    mapping.panel_to_target_physical(point)
+                };
+                if width == 604. {
+                    assert_eq!(sample(224.5).unwrap()[axis], 50.);
+                } else {
+                    assert!(sample(124.5).is_some());
+                    assert!(sample(475.5).is_none());
+                }
+            }
+        }
+    }
+    #[test]
     fn golden_physical_edges_and_round_trips() {
         let preset = PixelArtPreset2d::default();
         let mut seed = 71_u32;

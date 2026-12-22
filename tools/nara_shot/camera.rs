@@ -1,12 +1,10 @@
 use std::collections::BTreeSet;
 
 use nara::{
-    core::{Color, Mat3, Vec3},
+    core::{Color, Vec3},
     ecs::{Entity, Or, With, World},
     render_core::{ExtractedView, ExtractedViews, RenderImagePacket, RenderTarget, ViewDimension},
-    render3d::{
-        Camera, CameraPipeline, CameraProjection, Pbr3dCameraConfig, PbrViewPose, PbrViewPoses,
-    },
+    render3d::{Camera, CameraProjection, Pbr3dCameraConfig, PbrViewPose, PbrViewPoses},
     scene::{
         Name, SceneManager,
         components::{
@@ -35,6 +33,7 @@ pub fn bind(
     images: &[RenderImagePacket],
     settings: &CaptureSettings,
 ) -> Result<Vec<CameraBinding>, String> {
+    restore(world);
     let mut used = BTreeSet::new();
     let mut bindings = Vec::with_capacity(images.len());
     for (index, image) in images.iter().enumerate() {
@@ -100,18 +99,28 @@ fn find_authored(
             "camera selector {selector:?} is ambiguous. Select by UUID"
         ));
     }
-    let live = world.get::<Camera>(entity).map(Camera::kind);
-    let source = world.get::<CameraSource>(entity).map(|c| c.pipeline);
+    Ok((
+        entity,
+        validated_dimension(
+            world.get::<Camera>(entity),
+            world.get::<CameraSource>(entity),
+        )?,
+    ))
+}
+
+fn validated_dimension(
+    camera: Option<&Camera>,
+    source: Option<&CameraSource>,
+) -> Result<ViewDimension, String> {
+    let live = camera.map(Camera::kind);
+    let source = source.map(|s| s.pipeline);
     if live.zip(source).is_some_and(|(a, b)| a != b) {
-        return Err(format!(
-            "camera {selector:?} has conflicting source and live pipelines"
-        ));
+        return Err("conflicting source and live camera pipelines".into());
     }
-    let dimension = match live.or(source).ok_or("missing camera pipeline")? {
+    Ok(match live.or(source).ok_or("missing camera pipeline")? {
         CameraKind::Flat2d => ViewDimension::TwoD,
         CameraKind::Pbr3d => ViewDimension::ThreeD,
-    };
-    Ok((entity, dimension))
+    })
 }
 
 fn spawn_override(
@@ -148,8 +157,11 @@ fn spawn_override(
                 Camera {
                     target,
                     projection: CameraProjection::Orthographic {
-                        height: viewport_height(height, zoom)?,
-                        zoom: 1.,
+                        height: {
+                            viewport_height(height, zoom)?;
+                            height as f32
+                        },
+                        zoom,
                         near: 0.1,
                         far: 1000.,
                     },
@@ -160,47 +172,72 @@ fn spawn_override(
     })
 }
 
-pub fn route(world: &mut World, bindings: &[CameraBinding]) {
+#[derive(nara::ecs::Resource, Default)]
+struct RoutedCameras(Vec<(Entity, bool, RenderTarget)>);
+
+pub fn restore(world: &mut World) {
+    if let Some(previous) = world.remove_resource::<RoutedCameras>() {
+        for (entity, enabled, target) in previous.0 {
+            if let Some(mut camera) = world.get_mut::<Camera>(entity) {
+                camera.enabled = enabled;
+                camera.target = target;
+            }
+        }
+    }
+}
+
+pub fn route(world: &mut World, bindings: &[CameraBinding]) -> Result<(), String> {
+    restore(world);
     let automatic = bindings.iter().find(|b| b.explicit.is_none());
     let mut first = None;
-    let mut cameras = world.query::<(
+    let mut candidates = world.query::<(
         Entity,
-        &mut Camera,
+        &Camera,
         Option<&CameraSource>,
-        &InheritedVisibility,
+        Option<&InheritedVisibility>,
     )>();
-    for (entity, mut camera, source, visibility) in cameras.iter_mut(world) {
-        let dimension = match camera.pipeline {
-            CameraPipeline::Flat2d(_) => ViewDimension::TwoD,
-            CameraPipeline::Pbr3d(_) => ViewDimension::ThreeD,
-        };
-        if let Some(binding) = bindings
+    let mut routes = RoutedCameras::default();
+    for (entity, camera, source, visibility) in candidates.iter(world) {
+        let explicit = bindings
             .iter()
-            .find(|b| b.explicit == Some((entity, dimension)))
-        {
-            camera.target = binding.target;
-            camera.enabled = true;
+            .any(|b| b.explicit.is_some_and(|(e, _)| e == entity));
+        // Image producers supply scene textures and must survive private camera selection.
+        if !explicit && matches!(camera.target, RenderTarget::Image(_)) {
             continue;
         }
-        if bindings.iter().any(|b| b.target == camera.target) {
-            camera.target = RenderTarget::PrimaryWindow;
-        }
-        if automatic.is_some()
-            && visibility.get()
-            && camera.enabled
-            && source.is_none_or(|s| s.enabled && s.pipeline == camera.kind())
+        if explicit
+            || automatic.is_some()
+                && visibility.is_none_or(|v| v.get())
+                && camera.enabled
+                && source.is_none_or(|s| s.enabled)
         {
-            consider(
-                &mut first,
-                camera.order,
-                entity,
-                dimension == ViewDimension::ThreeD,
-            );
+            let dimension = validated_dimension(Some(camera), source)?;
+            if !explicit {
+                consider(
+                    &mut first,
+                    camera.order,
+                    entity,
+                    dimension == ViewDimension::ThreeD,
+                );
+            }
+        }
+        routes.0.push((entity, camera.enabled, camera.target));
+    }
+    for &(entity, _, _) in &routes.0 {
+        let mut camera = world.get_mut::<Camera>(entity).unwrap();
+        let selected = bindings.iter().find(|binding| {
+            binding.explicit.map_or_else(
+                || first.is_some_and(|(_, e, _)| entity == e),
+                |(e, _)| e == entity,
+            )
+        });
+        camera.enabled = selected.is_some();
+        if let Some(binding) = selected {
+            camera.target = binding.target;
         }
     }
-    if let Some((binding, (_, entity, _))) = automatic.zip(first) {
-        world.get_mut::<Camera>(entity).unwrap().target = binding.target;
-    }
+    world.insert_resource(routes);
+    Ok(())
 }
 
 fn consider(first: &mut Option<(i32, Entity, bool)>, order: i32, entity: Entity, is_3d: bool) {
@@ -297,14 +334,10 @@ pub fn describe(
     let scene_entity = world.resource::<SceneManager>().address_of(world, entity);
     let extent = view.viewport.extent();
     let pose = if let Some(mapping) = view.mapping_2d() {
-        // The submitted mapping already includes framing, zoom, snapping and shake.
-        let viewport_height = 2.0 * mapping.clip_to_world_matrix().y_axis.truncate().length();
-        let half =
-            nara::render_core::view::orthographic_half_extents(viewport_height, view.viewport)?;
-        let world_from_camera = mapping.clip_to_world_matrix() * Mat3::from_scale(half.recip());
+        let (world_from_camera, viewport_height, zoom) = mapping.camera();
         CaptureCameraPose::TwoD {
             center: mapping.clip_to_world(nara::core::Vec2::ZERO).to_array(),
-            zoom: extent.height as f32 / viewport_height,
+            zoom,
             viewport_height,
             world_from_camera: [
                 world_from_camera.x_axis.x,
@@ -407,13 +440,18 @@ mod tests {
         });
         let mut settings = CaptureSettings::default();
         let auto = bind(&mut world, &images[..1], &settings).unwrap();
-        route(&mut world, &auto);
+        route(&mut world, &auto).unwrap();
         assert_eq!(world.get::<Camera>(flat).unwrap().target, auto[0].target);
+        assert!(!world.get::<Camera>(pbr).unwrap().enabled);
+        world.get_mut::<Camera>(pbr).unwrap().order = -1;
+        route(&mut world, &auto).unwrap();
+        assert_eq!(world.get::<Camera>(pbr).unwrap().target, auto[0].target);
+        assert!(!world.get::<Camera>(flat).unwrap().enabled);
         settings.cameras = ["Pbr", "Flat"]
             .map(|name| CameraTarget::Name(name.into()))
             .to_vec();
         let bindings = bind(&mut world, &images, &settings).unwrap();
-        route(&mut world, &bindings);
+        route(&mut world, &bindings).unwrap();
         for (index, entity) in [pbr, flat].into_iter().enumerate() {
             assert_eq!(
                 world.get::<Camera>(entity).unwrap().target,
@@ -425,6 +463,14 @@ mod tests {
         world.entity_mut(pbr).insert(CameraSource::flat_2d());
         assert!(
             find_authored(&mut world, &settings.cameras[0])
+                .unwrap_err()
+                .contains("conflicting")
+        );
+        restore(&mut world);
+        world.get_mut::<Camera>(pbr).unwrap().target = RenderTarget::PrimaryWindow;
+        world.get_mut::<Camera>(flat).unwrap().target = RenderTarget::PrimaryWindow;
+        assert!(
+            route(&mut world, &auto)
                 .unwrap_err()
                 .contains("conflicting")
         );

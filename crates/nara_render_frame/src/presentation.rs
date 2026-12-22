@@ -207,6 +207,11 @@ impl DisplayMapping2d {
         )
     }
 
+    /// Half-open physical edges before logical point conversion.
+    pub fn physical_edges(self) -> [f64; 4] {
+        let [x, y] = self.physical_min;
+        [x, y, x + self.physical_size[0], y + self.physical_size[1]]
+    }
     /// Maps physical pixel coordinates without rounding via logical points.
     pub fn panel_to_target_physical(self, point: [f64; 2]) -> Option<[f32; 2]> {
         if !(0..2).all(|i| {

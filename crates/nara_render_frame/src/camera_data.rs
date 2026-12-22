@@ -90,11 +90,31 @@ impl<C: Component> CameraViewIdentity<C> {
 /// One validated invertible affine camera/projection mapping, shared by drawing and picking.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewMapping2d {
+    world_from_camera: Mat3,
+    viewport_height: f32,
+    zoom: f32,
     world_to_clip: Mat3,
     clip_to_world: Mat3,
 }
 
 impl ViewMapping2d {
+    /// Validated pose and effective lens frozen before projection and affine composition.
+    pub fn camera(self) -> (Mat3, f32, f32) {
+        (self.world_from_camera, self.viewport_height, self.zoom)
+    }
+    pub fn orthographic_lens(
+        world_from_camera: Mat3,
+        height: f32,
+        zoom: f32,
+        viewport: ViewportRect,
+    ) -> Option<Self> {
+        if !zoom.is_finite() || zoom <= 0. {
+            return None;
+        }
+        let mut mapping = Self::orthographic(world_from_camera, height / zoom, viewport)?;
+        mapping.zoom = zoom;
+        Some(mapping)
+    }
     #[must_use]
     pub fn orthographic(
         world_from_camera: Mat3,
@@ -122,6 +142,9 @@ impl ViewMapping2d {
             && determinant.is_finite()
             && determinant != 0.0)
             .then_some(Self {
+                world_from_camera,
+                viewport_height: half_extents.y * 2.,
+                zoom: 1.,
                 world_to_clip,
                 clip_to_world,
             })

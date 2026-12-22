@@ -317,9 +317,10 @@ impl Camera {
             return None;
         };
         let (origin, x, y, _) = pose.affine_2d_axes();
-        ViewMapping2d::orthographic(
+        ViewMapping2d::orthographic_lens(
             Mat3::from_cols(x.extend(0.), y.extend(0.), origin.extend(1.)),
-            height / zoom,
+            height,
+            zoom,
             viewport,
         )
     }

@@ -101,7 +101,7 @@ cargo run --locked --example platformer_demo --no-default-features --features 2d
   4× MSAA, GPU-driven Hi-Z culling, skinning, `MeshBuilder3d` procedural geometry, custom
   `Material3d` hooks (including `vertex_displace`, `direct_light_custom`/`indirect_light_custom`,
   and `FullPbr` custom transmission), GPU compute mesh/atlas/billboard particles, `TaaSettings`,
-  `SsrSettings`, `DepthOfFieldSettings` (`CameraLens3d`/`LensTrack3d`), `MotionBlurSettings`,
+  `SsrSettings`, `DepthOfFieldSettings` (`CameraLens`/`LensTrack`), `MotionBlurSettings`,
   `PainterlySettings3d`, `InkCreaseSettings3d`, multiscale bloom, dual-LUT `ColorGradingSettings`,
   ACES/AgX tone mapping, trails, textured decals, and level-of-detail groups. `nara_world_3d` adds
   continuous `EnvironmentFrame3d`/`EnvironmentHistory3d`, 16-layer clipmap terrain
@@ -421,7 +421,7 @@ cargo run --locked --example pbr_demo --features render-3d,desktop-winit,scene-c
 
 Attach an `EnvironmentMap` to a 3D camera for linear HDR image-based lighting from a panorama
 or six cubemap faces. A resident `Skybox` image supplies the same lighting path. Set
-`Camera3d::msaa` to `MsaaSamples::X4` for four-sample coverage. Use `--verify-ibl`,
+`Pbr3dCameraConfig::msaa` to `MsaaSamples::X4` for four-sample coverage. Use `--verify-ibl`,
 `--verify-local-shadows`, or `--verify-msaa` with `pbr_demo` to read back the effects.
 
 Run the release stress scene to measure mixed rendering and check steady GPU allocations.

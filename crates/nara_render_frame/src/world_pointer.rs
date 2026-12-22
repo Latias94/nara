@@ -698,7 +698,9 @@ fn publish_world_frame(
     let RenderFrameTarget::Window(window) = packet.target() else {
         return;
     };
-    packet.finish_submission(world, true);
+    if authority.is_none() {
+        packet.finish_submission(world, true);
+    }
     if !packet.views().is_empty() {
         crate::canvas::publish_canvas(world, packet.world_canvas().map(WorldCanvasFrame::canvas));
     }

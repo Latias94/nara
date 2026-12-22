@@ -256,6 +256,37 @@ impl<T: Clone> FirstFrame<T> {
     }
 }
 
+/// A retry can submit only the targets which were busy on the previous draw.
+#[derive(Default)]
+struct TargetPublication {
+    generation: Option<(nara_render_core::RenderFrameSourceGeneration, u64, u64)>,
+    submitted: HashSet<RenderTarget>,
+}
+impl TargetPublication {
+    fn observe(
+        &mut self,
+        world: &mut World,
+        packets: &[nara_render_core::RenderFramePacket],
+        successes: impl IntoIterator<Item = RenderTarget>,
+    ) {
+        let Some(first) = packets.first() else { return };
+        let generation = (
+            first.source_generation(),
+            first.frame_index(),
+            first.override_generation(),
+        );
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.submitted.clear();
+        }
+        self.submitted.extend(successes);
+        let complete = packets
+            .iter()
+            .all(|packet| self.submitted.contains(&packet.target().logical_id()));
+        first.finish_submission(world, complete);
+    }
+}
+
 /// Owns the GPU epoch and per-window surface leases for a Winit session.
 #[derive(Default)]
 pub struct DesktopPresentationDriver {
@@ -273,6 +304,7 @@ pub struct DesktopPresentationDriver {
     wake: Option<WinitMaintenanceWake>,
     windows: Option<QueryState<&'static Window>>,
     last_frame: Option<u64>,
+    publication: TargetPublication,
     pending_registration_error: Option<String>,
     #[cfg(target_arch = "wasm32")]
     web: web::WebPresentation,
@@ -857,6 +889,7 @@ impl DesktopPresentationDriver {
                 if let Some(stats) = &mut self.stats {
                     stats.record(renderer, presented.len());
                 }
+                let mut successes = Vec::new();
                 let mut published = false;
                 for (id, extent, present_mode, stamp) in presented {
                     let (_, input) = packets[&id];
@@ -898,18 +931,16 @@ impl DesktopPresentationDriver {
                     observation.last_error = self.pending_registration_error.take();
                     observation.latest = Some(frame);
                     observation.windows.insert(id, frame);
+                    successes.push(RenderTarget::Window(id));
                     published = true;
                 }
-                // Image-only submissions have no window presentation callback.
-                if !published
-                    && packets.is_empty()
-                    && let Some((image, _)) = output.images.first()
-                    && let Some(packet) = output
+                successes.extend(output.images.iter().filter_map(|(image, _)| {
+                    output
                         .report
                         .presented_packet(RenderFrameTarget::Image(*image))
-                {
-                    packet.finish_submission(world, true);
-                }
+                        .map(|_| RenderTarget::Image(image.image()))
+                }));
+                self.publication.observe(world, frame.packets(), successes);
                 if published {
                     retry_first_frame = self.first_frame.observe(
                         Some(&output.report.ticket),

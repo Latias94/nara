@@ -111,16 +111,16 @@ impl Plugin for CameraRigPlugin {
         let pbr = nara_render_3d::PbrViewSet::PrepareOverrides;
         #[cfg(not(feature = "3d"))]
         let pbr = SpatialExtractSet::PbrViews;
+        // Feature unification can enable 2D in a PBR-only app without FlatViewPlugin.
+        let flat = follow::prepare_flat.in_set(SpatialExtractSet::FlatViews);
         #[cfg(feature = "2d")]
-        let flat = nara_render_2d::FlatViewSet::PrepareOverrides;
-        #[cfg(not(feature = "2d"))]
-        let flat = SpatialExtractSet::FlatViews;
+        let flat = flat.in_set(nara_render_2d::FlatViewSet::PrepareOverrides);
         app.add_systems(CoreStage::First, clear_diagnostics)?
             .add_systems(
                 CoreStage::Extract,
                 crate::volumes::publish_weights.in_set(nara_render_data::AtmosphereSet::Weights),
             )?
-            .add_systems(CoreStage::Extract, follow::prepare_flat.in_set(flat))?
+            .add_systems(CoreStage::Extract, flat)?
             .add_systems(
                 CoreStage::Extract,
                 (require_pipelines, restore_telephoto_projection)

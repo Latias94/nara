@@ -141,17 +141,25 @@ impl OverrideSnapshot {
             .get(&id)
             .map(Arc::as_ref)
     }
-    pub fn finish(&self, world: &mut World, success: bool) {
-        // All target packets from one extraction share a single submission outcome.
+    /// Share frozen values but start a fresh outcome for each frame build.
+    pub(crate) fn attempt(&self) -> Self {
+        Self {
+            finished: Default::default(),
+            ..self.clone()
+        }
+    }
+    pub fn finish(&self, world: &mut World, success: bool) -> bool {
+        // Cloned packets share one outcome per submission attempt.
         if self
             .finished
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            return;
+            return false;
         }
         for table in self.tables.values() {
             (table.finish)(world, table, self.generation, success);
         }
+        true
     }
 }
 

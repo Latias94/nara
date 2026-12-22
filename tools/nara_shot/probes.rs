@@ -1,6 +1,5 @@
 use nara::{
     core::{Aabb3d, Vec2, Vec3},
-    ecs::World,
     render_core::ExtractedView,
     scene::spatial::Frustum,
 };
@@ -123,16 +122,12 @@ pub fn depth_edges(
     report
 }
 
-pub fn coplanar(
-    meshes: &SceneMeshes,
-    world: &World,
-    view: &ExtractedView,
-) -> Option<CaptureCoplanarProbe> {
+pub fn coplanar(meshes: &SceneMeshes, view: &ExtractedView) -> Option<CaptureCoplanarProbe> {
     let frustum = Frustum::from_clip_matrix(view.mapping_3d()?.world_to_clip_matrix())?;
     let mut triangles = Vec::new();
     let mut skipped_meshes = 0;
     let mut truncated = false;
-    'meshes: for mesh in meshes.visible(world, view) {
+    'meshes: for mesh in meshes.visible(view) {
         if mesh.unsupported_geometry {
             skipped_meshes += 1;
             continue;

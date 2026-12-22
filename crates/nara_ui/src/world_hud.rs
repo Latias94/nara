@@ -381,6 +381,7 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
         .add_systems(
             CoreStage::Extract,
             queue_world_hud
+                .in_set(crate::UiExtractSet::SyncOverlays)
                 .in_set(SpatialExtractSet::PublishViews)
                 .after(RenderExtractSet::Views)
                 .before(UiBindingSet),

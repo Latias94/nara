@@ -23,7 +23,7 @@ pub enum PixelError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Png(#[from] image::ImageError),
-    #[error("strict PNG capture is blank (uniform color or fully transparent)")]
+    #[error("capture is blank (no visible scene or UI draws, uniform color or fully transparent)")]
     Blank,
     #[error("strict PNG capture has invalid RGBA dimensions or byte length ({0} x {1})")]
     InvalidRgba(u32, u32),
@@ -63,17 +63,19 @@ pub fn convert_view(
     width: u32,
     height: u32,
     conversion: ColorConversion,
-    strict: bool,
 ) -> Result<(), PixelError> {
-    if strict {
-        validate_raw(pixels, width, height)?;
-    }
+    validate_raw(pixels, width, height)?;
     convert(pixels, conversion);
-    if strict {
-        let pixels = pixels.as_chunks::<4>().0;
-        if pixels.iter().all(|pixel| pixel == &pixels[0]) {
-            return Err(PixelError::Blank);
-        }
+    let pixels = pixels.as_chunks::<4>().0;
+    if pixels.iter().all(|pixel| pixel == &pixels[0]) {
+        return Err(PixelError::Blank);
+    }
+    Ok(())
+}
+
+pub fn validate_content(world_instances: usize, ui_draws: usize) -> Result<(), PixelError> {
+    if world_instances == 0 && ui_draws == 0 {
+        return Err(PixelError::Blank);
     }
     Ok(())
 }
@@ -330,21 +332,30 @@ mod tests {
             width,
             height,
             ColorConversion::Straight,
-            true,
         )
     }
 
     #[test]
+    fn acceptance_requires_scene_or_hud_and_observable_pixels() {
+        assert!(validate_content(0, 0).is_err());
+        assert!(validate_content(0, 1).is_ok());
+        assert!(validate_content(1, 0).is_ok());
+        let mut flat = [0, 0, 0, 255, 0, 0, 0, 255];
+        assert!(convert_view(&mut flat, 2, 1, ColorConversion::Straight).is_err());
+        flat[0] = 255;
+        convert_view(&mut flat, 2, 1, ColorConversion::Straight).unwrap();
+    }
+    #[test]
     fn opaque_conversion_cannot_hide_transparency_or_create_a_uniform_view() {
         let mut transparent = [1, 2, 3, 0, 4, 5, 6, 0];
         assert!(matches!(
-            convert_view(&mut transparent, 2, 1, ColorConversion::Opaque, true),
+            convert_view(&mut transparent, 2, 1, ColorConversion::Opaque),
             Err(PixelError::Blank)
         ));
         assert_eq!(transparent, [1, 2, 3, 0, 4, 5, 6, 0]);
         let mut alpha_only = [1, 2, 3, 10, 1, 2, 3, 30];
         assert!(matches!(
-            convert_view(&mut alpha_only, 2, 1, ColorConversion::Opaque, true),
+            convert_view(&mut alpha_only, 2, 1, ColorConversion::Opaque),
             Err(PixelError::Blank)
         ));
     }

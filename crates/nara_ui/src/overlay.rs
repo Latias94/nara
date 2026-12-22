@@ -403,7 +403,7 @@ impl RenderPass for FretOverlay {
                 }
             }
             gpu.prepared_targets += 1;
-            context.record_draw_calls(stats.draw_calls as usize);
+            context.record_ui_draws(stats.draw_calls as usize);
             let after = native_counts(context.device);
             surface.work = UiFrameWork {
                 new_buffers: (after.0 - before.0).max(0),

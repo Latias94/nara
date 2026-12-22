@@ -915,7 +915,9 @@ fn camera_migration_checks_variant_root_scope_and_joint_projection_samples() {
         "variant.prefab.ron",
         INNER,
         "nara.prefab",
-        &format!(r#"Prefab(version:1,id:"{INNER}",variant:(base_prefab:"{PREFAB}"))"#),
+        &format!(
+            r#"Prefab(version:1,id:"{INNER}",variant:(base_prefab:"{PREFAB}",overrides:{{"{lens}.near":0.5}}))"#
+        ),
     );
     source_asset(
         root,
