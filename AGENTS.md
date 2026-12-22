@@ -78,7 +78,7 @@ Check the active milestone's exit gates and record observed results and platform
 | --- | --- |
 | Product direction and reference-game priorities | [Strategy](STRATEGY.md) |
 | Crate ownership and extension seams | [Architecture overview](docs/architecture/overview.md) |
-| The contract governing the boundary you change | [ADR-001 through ADR-009](docs/architecture/adr/) |
+| The contract governing the boundary you change | [ADR-001 through ADR-011](docs/architecture/adr/) |
 | Baozi admission and Fret integration details | [Integration notes](docs/architecture/baozi-and-fret-integration.md) |
 | Active milestone, exit gates, and co-development | [Unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md) |
 | Historical platform and workflow results | [v2 verification record](docs/plans/v2-refactor-master-plan.md) |

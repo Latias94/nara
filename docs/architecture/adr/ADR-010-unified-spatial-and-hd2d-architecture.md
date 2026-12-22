@@ -1,6 +1,6 @@
 # ADR-010 Unified spatial and HD-2D architecture
 
-**Status** Proposed for Wave 98
+**Status** Accepted (Waves 98–99B landed; Wave 100D HD-2D stack pending)
 
 ## Context
 

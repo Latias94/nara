@@ -140,6 +140,7 @@ for source editing. `ui-authoring` adds the Cook importers and asset links.
 | [ADR-008](adr/ADR-008-agent-tooling-and-verification-contract.md) | Read-only inspection, machine diagnostics, capture, and replay |
 | [ADR-009](adr/ADR-009-modular-plugins-and-runtime-seams.md) | Plugins, editor descriptors, runtime capabilities, and scripting seams |
 | [ADR-010](adr/ADR-010-unified-spatial-and-hd2d-architecture.md) | Unified affine hierarchy, optional planar painter order, origin domains, and spatial handoffs |
+| [ADR-011](adr/ADR-011-ai-native-runtime-cli-and-creation.md) | AI-native runtime sessions, 12-verb CLI/MCP diagnostics, transactions, and composable creation |
 
 The first nine ADRs are a one-time pre-`v0.1.0` clean-slate consolidation (previous `ADR-007` and
 `ADR-008` merged into `ADR-007`; previous `ADR-009` became `ADR-008`; previous `ADR-010` became
