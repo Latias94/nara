@@ -2,7 +2,7 @@ use nara_dev_protocol::dev_channel::{DevChannelFrame, DevFrameEncoding, TOPIC_BR
 use nara_reflect::{ComponentCapability, ComponentSchema, ComponentSchemaCatalog, Schema};
 use nara_scene::{
     authoring::{PrefabInstance, SceneComponent, SceneEntity, builtin_component_schemas},
-    spatial::{Transform2d, Transform3d},
+    spatial::{RenderOrder2d, Transform},
 };
 
 use super::{
@@ -25,7 +25,7 @@ fn row() -> SceneEntity {
         "e66193e0-2e80-4a44-934a-08330b93cb75".parse().unwrap(),
         "Pilot",
     );
-    row.set(&Transform2d::from_xy(10.0, 0.0)).unwrap();
+    row.set(&Transform::from_xy(10.0, 0.0)).unwrap();
     row
 }
 
@@ -50,7 +50,7 @@ fn sample(entity: EntityUuid, value: f64) -> LiveFieldSample {
                 instance: LiveSceneInstanceId(2),
                 entity,
             },
-            component: ComponentTypeId::new(Transform2d::COMPONENT_ID),
+            component: ComponentTypeId::new(Transform::COMPONENT_ID),
             path: "translation.x".parse().unwrap(),
         },
         value: scalar(value),
@@ -138,19 +138,20 @@ fn batch_rejects_a_live_value_that_would_change_in_compact_ron() {
 fn multiple_fields() -> (PlayBaselineSnapshot, EditorSession, Vec<LiveFieldSample>) {
     let mut authored = scene();
     let mut first = row();
-    first.set(&Transform3d::default()).unwrap();
+    first.set(&RenderOrder2d::default()).unwrap();
     let mut second = row();
     second.id = "e66193e0-2e80-4a44-934a-08330b93cb76".parse().unwrap();
     let x = sample(first.id, 12.0);
     let mut y = sample(first.id, 6.0);
     y.field.path = "translation.y".parse().unwrap();
-    let mut three_d = sample(first.id, 2.0);
-    three_d.field.component = ComponentTypeId::new(Transform3d::COMPONENT_ID);
+    let mut order = sample(first.id, 2.0);
+    order.field.component = ComponentTypeId::new(RenderOrder2d::COMPONENT_ID);
+    order.field.path = "sub_order".parse().unwrap();
     let other = sample(second.id, 15.0);
     authored.entities = vec![first, second];
     let baseline = PlayBaselineSnapshot::for_instance(authored.clone(), 37, LiveSceneInstanceId(2));
     let authoring = EditorSession::new(EditorDocument::new(authored).unwrap(), registry());
-    (baseline, authoring, vec![x, y, three_d, other])
+    (baseline, authoring, vec![x, y, order, other])
 }
 
 #[test]
@@ -501,9 +502,9 @@ fn review_cache_updates_existing_addresses_evicts_oldest_and_rejects_wrong_epoch
 fn capability_discovery_binds_a_distinct_entry_asset_and_never_rebinds() {
     let mut source = scene();
     let mut entity = row();
-    entity.set(&Transform3d::default()).unwrap();
+    entity.set(&Transform::default()).unwrap();
     let mut sample = sample(entity.id, 12.0);
-    sample.field.component = ComponentTypeId::new(Transform3d::COMPONENT_ID);
+    sample.field.component = ComponentTypeId::new(Transform::COMPONENT_ID);
     source.entities.push(entity);
     let mut session = EditorSession::new(EditorDocument::new(source).unwrap(), registry());
     let asset: AssetId = "fa8ab534-212d-46e1-a170-2dc0ed468598".parse().unwrap();
@@ -537,6 +538,10 @@ fn capability_discovery_binds_a_distinct_entry_asset_and_never_rebinds() {
     baseline.bind_main_scene(&capabilities);
     assert_eq!(baseline.provenance(sample.field.target.entity), None);
     capabilities.main_scene.as_mut().unwrap().asset = asset;
+    capabilities.protocol_version = 2;
+    baseline.bind_main_scene(&capabilities);
+    assert_eq!(baseline.provenance(sample.field.target.entity), None);
+    capabilities.protocol_version = PLAY_BRIDGE_PROTOCOL_VERSION;
     baseline.bind_main_scene(&capabilities);
     capabilities.main_scene.as_mut().unwrap().instance = LiveSceneInstanceId(40);
     capabilities.stamp.session_epoch += 1;
@@ -644,6 +649,68 @@ fn captures_the_stamped_local_value_in_one_undoable_edit() {
     );
     assert!(session.undo().unwrap());
     assert_eq!(session.document().scene(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn xy_capture_preserves_geometric_z_quaternion_scale_and_painter_order() {
+    use nara_core::{Quat, Vec3};
+
+    let pose = Transform {
+        translation: Vec3::new(10.0, 20.0, 30.0),
+        rotation: Quat::from_rotation_y(0.7),
+        scale: Vec3::new(-2.0, 3.0, 4.0),
+    };
+    let order = RenderOrder2d {
+        sub_order: 6.0,
+        ..Default::default()
+    };
+    let mut authored = scene();
+    let mut entity = row();
+    entity.set(&pose).unwrap();
+    entity.set(&order).unwrap();
+    let mut horizontal = sample(entity.id, 12.0);
+    horizontal.field.path = "translation.x".parse().unwrap();
+    let mut vertical = horizontal.clone();
+    vertical.field.path = "translation.y".parse().unwrap();
+    vertical.value = scalar(24.0);
+    authored.entities.push(entity);
+    let baseline = PlayBaselineSnapshot::for_instance(authored.clone(), 37, LiveSceneInstanceId(2));
+    let mut session =
+        EditorSession::new(EditorDocument::new(authored.clone()).unwrap(), registry());
+    let result = baseline
+        .capture_live_batch(
+            &mut session,
+            &[horizontal, vertical],
+            BatchCapturePolicy::default(),
+        )
+        .unwrap();
+    assert_eq!(result.captured_count, 2);
+    let changed = &session.document().scene().entities[0];
+    assert_eq!(
+        changed.typed::<Transform>().unwrap(),
+        Some(Transform {
+            translation: Vec3::new(12.0, 24.0, 30.0),
+            ..pose
+        })
+    );
+    assert_eq!(changed.typed::<RenderOrder2d>().unwrap(), Some(order));
+    let schemas = session.registry().catalog();
+    let reopened = SceneDocument::parse_with(
+        &session
+            .document()
+            .scene()
+            .to_ron_with(schemas.components())
+            .unwrap(),
+        schemas.components(),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.entities[0].typed::<Transform>().unwrap(),
+        changed.typed::<Transform>().unwrap()
+    );
+    assert!(session.undo().unwrap());
+    assert_eq!(session.document().scene(), &authored);
     assert!(!session.can_undo());
 }
 
@@ -973,5 +1040,78 @@ fn timed_out_write_never_consumes_a_late_ack_as_a_new_reply() {
         matches!(pending.result, Some(Err(LiveRequestError::UnknownOutcome {
             key: found, request_op_count: 1, reason: UnknownOutcomeReason::Timeout,
         })) if found == key)
+    );
+}
+
+#[test]
+fn same_stamp_root_offset_is_applied_once_before_review_and_keep() {
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Reply {
+        Field {
+            stamp: LiveSampleStamp,
+            value: ComponentValue,
+            translation_origin: Option<[f64; 3]>,
+        },
+    }
+    let mut doc = scene();
+    let mut root = row();
+    let id = root.id;
+    root.set(&Transform::from_xyz(2100., 2., 3.)).unwrap();
+    doc.entities.push(root);
+    let baseline = PlayBaselineSnapshot::for_instance(doc.clone(), 37, LiveSceneInstanceId(2));
+    let mut session = EditorSession::new(EditorDocument::new(doc).unwrap(), registry());
+    let read = |x, origin, whole| {
+        let mut sample = sample(id, x);
+        if whole {
+            sample.field.path = "translation".parse().unwrap();
+            sample.value = Transform::from_xyz(x as f32, 2., 3.)
+                .get_field(&sample.field.path)
+                .unwrap();
+        }
+        let pending = PendingLiveReply {
+            ticket: LiveRequestTicket {
+                session: 1,
+                sequence: 2,
+            },
+            deadline: Instant::now(),
+            kind: ReplyKind::Field {
+                session_epoch: 37,
+                field: sample.field,
+            },
+            result: None,
+        };
+        let reply = nara_reflect::runtime_wire::encode_json(&Reply::Field {
+            stamp: sample.stamp,
+            value: sample.value,
+            translation_origin: origin,
+        })
+        .unwrap();
+        let LiveReply::Field(sample) = pending.decode(&reply).unwrap() else {
+            panic!()
+        };
+        sample
+    };
+    let origin = Some([2048., 0., 0.]);
+    assert_eq!(read(52., None, false).value, scalar(52.));
+    for whole in [true, false] {
+        assert_eq!(
+            baseline.diff(&session, &read(52., origin, whole)).unwrap(),
+            LiveFieldDiff3Way::Unchanged
+        );
+    }
+    let moved = read(53., origin, true);
+    let report = baseline
+        .capture_live_batch(&mut session, &[moved], BatchCapturePolicy::default())
+        .unwrap();
+    assert_eq!(report.captured_count, 1);
+    assert_eq!(
+        session.preview_scene().entities[0]
+            .typed::<Transform>()
+            .unwrap()
+            .unwrap()
+            .translation
+            .x,
+        2101.
     );
 }

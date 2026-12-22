@@ -33,7 +33,7 @@ use nara_scene::{
         ReflectionProbe3dSource, RigidBody3d, Sensor3d, SkyboxSource, SpatialAudio3d, Spline3d,
         SpotLight, Trail3dSource,
     },
-    spatial::{MorphWeights3d, Transform3d, Visibility, WorldWind3d},
+    spatial::{MorphWeights3d, Transform, Visibility, WorldWind3d},
 };
 
 /// Selects whether the 3D editor viewport renders through the orbital Studio camera
@@ -225,7 +225,7 @@ macro_rules! preview_3d_table {
 
 const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = preview_3d_table! {
     Supported => [
-        Transform3d::COMPONENT_ID => "3D local transform propagated into preview world space",
+        Transform::COMPONENT_ID => "3D local transform propagated into preview world space",
         Visibility::COMPONENT_ID => "Hierarchy visibility propagated into the 3D preview",
         MorphWeights3d::COMPONENT_ID => "Morph weights evaluated on instantiated preview meshes",
         ModelScene3dSource::COMPONENT_ID => "Model scene hierarchy, meshes, materials, skinning, morphs, embedded lights, and cameras previewed live",
@@ -686,7 +686,7 @@ mod tests {
         components::{
             Camera3dSource, Collider3dSource, DirectionalLight, ParticleEmitter3dSource, PointLight,
         },
-        spatial::{Transform3d, Visibility},
+        spatial::{Transform, Visibility},
     };
 
     use super::{
@@ -747,7 +747,7 @@ mod tests {
     fn unlit_room_has_studio_fill_only_in_studio_mode_and_never_in_game_camera() {
         let mut doc = SceneDocument::new("4a66a71f-f13a-4d5b-8c0c-b561f7838399".parse().unwrap());
         let mut room = SceneEntity::new(entity_id(1), "Unlit Room");
-        room.set(&Transform3d::IDENTITY).unwrap();
+        room.set(&Transform::IDENTITY).unwrap();
         room.set(&Collider3dSource::default()).unwrap();
         doc.entities = vec![room];
 
@@ -802,7 +802,7 @@ mod tests {
         let mut doc = SceneDocument::new("4a66a71f-f13a-4d5b-8c0c-b561f783839a".parse().unwrap());
 
         let mut hidden_cam = SceneEntity::new(entity_id(1), "Hidden Cam");
-        hidden_cam.set(&Transform3d::IDENTITY).unwrap();
+        hidden_cam.set(&Transform::IDENTITY).unwrap();
         hidden_cam.set(&Visibility::Hidden).unwrap();
         hidden_cam
             .set(&Camera3dSource {
@@ -812,7 +812,7 @@ mod tests {
             .unwrap();
 
         let mut primary_cam = SceneEntity::new(entity_id(2), "Main Cam");
-        primary_cam.set(&Transform3d::IDENTITY).unwrap();
+        primary_cam.set(&Transform::IDENTITY).unwrap();
         primary_cam
             .set(&Camera3dSource {
                 order: 1,
@@ -822,7 +822,7 @@ mod tests {
         primary_cam.set(&BloomSettings::default()).unwrap();
 
         let mut secondary_cam = SceneEntity::new(entity_id(3), "Secondary Cam");
-        secondary_cam.set(&Transform3d::IDENTITY).unwrap();
+        secondary_cam.set(&Transform::IDENTITY).unwrap();
         secondary_cam
             .set(&Camera3dSource {
                 order: 5,
@@ -831,7 +831,7 @@ mod tests {
             .unwrap();
 
         let mut fx = SceneEntity::new(entity_id(4), "Effects");
-        fx.set(&Transform3d::IDENTITY).unwrap();
+        fx.set(&Transform::IDENTITY).unwrap();
         fx.set(&DirectionalLight::default()).unwrap();
         fx.set(&PointLight::default()).unwrap();
         fx.set(&ParticleEmitter3dSource::default()).unwrap();
@@ -894,7 +894,7 @@ mod tests {
                 entity.set(&Visibility::Inherited).unwrap();
             }
             if depth == 999 || depth == 1999 {
-                entity.set(&Transform3d::IDENTITY).unwrap();
+                entity.set(&Transform::IDENTITY).unwrap();
                 entity.set(&PointLight::default()).unwrap();
                 entity.set(&Collider3dSource::default()).unwrap();
                 entity
@@ -912,7 +912,7 @@ mod tests {
         cycle_a.set(&Visibility::Inherited).unwrap();
         let mut cycle_b = SceneEntity::new(entity_id(2002), "CycleB");
         cycle_b.parent = Some(entity_id(2001));
-        cycle_b.set(&Transform3d::IDENTITY).unwrap();
+        cycle_b.set(&Transform::IDENTITY).unwrap();
         cycle_b.set(&PointLight::default()).unwrap();
         entities.push(cycle_a);
         entities.push(cycle_b);

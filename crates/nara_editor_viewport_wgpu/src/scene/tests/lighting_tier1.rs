@@ -49,7 +49,7 @@ fn assert_synced<T: Component + Schema + PartialEq + std::fmt::Debug>(
 fn tier1_lighting_components_follow_incremental_edits_and_visibility() {
     let [light_id, wall_id] = [440, 441].map(entity_id);
     let mut wall = sprite_entity(wall_id, 0, None);
-    wall.set(&Transform2d::from_xy(12.0, 0.0)).unwrap();
+    wall.set(&Transform::from_xy(12.0, 0.0)).unwrap();
     wall.set(&LightOccluder2d::rect(Vec2::new(16.0, 8.0)))
         .unwrap();
     let mut doc = document(vec![SceneEntity::new(light_id, "Key"), wall]);

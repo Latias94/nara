@@ -27,7 +27,7 @@ fn scale_fixture(entity_count: u128, asset_count: usize) -> (tempfile::TempDir, 
     .unwrap();
     let png = encode_rgba8_png(8, 8, &[127; 8 * 8 * 4]).unwrap();
     let animation = br#"(duration_ns: 1000000000,
-        tracks: [(component: "nara.Transform2d", path: "rotation", keyframes: [
+        tracks: [(component: "nara.Transform", path: "rotation_z", keyframes: [
             (time_ns: 0, value: F32(0.0)),
             (time_ns: 1000000000, value: F32(1.0)),
         ])])"#;
@@ -66,10 +66,10 @@ fn scale_fixture(entity_count: u128, asset_count: usize) -> (tempfile::TempDir, 
         if index != root {
             row.parent = Some(entity(root));
         }
-        row.set(&Transform2d::from_translation(Vec2::new(
+        row.set(&Transform::from_xy(
             (index % 50) as f32,
             (index / 50) as f32,
-        )))
+        ))
         .unwrap();
         row.set(&SpriteSource::default()).unwrap();
         scene.entities.push(row);
@@ -879,7 +879,7 @@ fn inspector_distinguishes_live_capture_from_authored_and_undo() {
             let field = rows(&ui.inspector.store, "nara.inspector.rows")
                 .iter()
                 .filter_map(UiValue::as_object)
-                .find(|row| row["id"].as_str() == Some("nara.Transform2d::rotation"))
+                .find(|row| row["id"].as_str() == Some("nara.Transform::rotation"))
                 .unwrap();
             field["field_state"].as_str().unwrap().to_owned()
         };
@@ -891,18 +891,10 @@ fn inspector_distinguishes_live_capture_from_authored_and_undo() {
         assert_eq!(state(&mut ui), "Kept");
         assert!(ui.workspace().undo());
         assert_eq!(state(&mut ui), "Authored");
-        ui.scrub(
-            ui.control("nara.Transform2d::rotation", "number"),
-            20.,
-            None,
-        );
+        ui.scrub(ui.control("nara.Transform::rotation", "z"), 20., None);
         assert_eq!(state(&mut ui), "Modified");
         stage_post_play_review(ui.workspace(), entity);
-        ui.scrub(
-            ui.control("nara.Transform2d::rotation", "number"),
-            10.,
-            None,
-        );
+        ui.scrub(ui.control("nara.Transform::rotation", "z"), 10., None);
         assert!(!ui.workspace().keep_live_all());
         assert_eq!(state(&mut ui), "Rejected");
     })

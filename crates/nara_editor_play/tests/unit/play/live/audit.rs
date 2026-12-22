@@ -11,7 +11,8 @@ fn batch_rejects_ancestor_paths_in_both_orders_before_diffing_unchanged_children
     child.value = scalar(10.0);
     let mut parent = child.clone();
     parent.field.path = "translation".parse().unwrap();
-    parent.value = ComponentValue::map([("x", scalar(30.0)), ("y", scalar(0.0))]);
+    parent.value =
+        ComponentValue::map([("x", scalar(30.0)), ("y", scalar(0.0)), ("z", scalar(0.0))]);
     let before = authoring.document().scene().clone();
     let revision = authoring.revision();
     assert_eq!(
@@ -162,7 +163,7 @@ fn skipping_conflicts_cannot_hide_invalid_samples() {
                 let mut invalid = sample(clean.field.target.entity, 0.100_000_000_000_01);
                 invalid.field.path = "translation.x".parse().unwrap();
                 current.entities[0]
-                    .set(&Transform2d::from_xy(2.0, 0.0))
+                    .set(&Transform::from_xy(2.0, 0.0))
                     .unwrap();
                 (clean, invalid)
             } else {

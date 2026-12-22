@@ -124,7 +124,7 @@ fn hierarchy_authoring_commands_are_single_step_undoable() {
         .unwrap();
     assert!(row.parent.is_none());
     assert!(
-        row.typed::<nara_scene::spatial::Transform3d>()
+        row.typed::<nara_scene::spatial::Transform>()
             .unwrap()
             .is_some()
     );
@@ -270,8 +270,8 @@ fn switch_and_gizmo_samples_invalidate_preview() {
         .find(|row| row.id == id)
         .unwrap();
     assert_eq!(
-        row.typed::<Transform2d>().unwrap().unwrap().translation,
-        Vec2::ZERO
+        row.typed::<Transform>().unwrap().unwrap().translation,
+        Vec3::ZERO
     );
 }
 
@@ -310,12 +310,12 @@ fn post_play_capture_targets_launch_document_after_tab_switch() {
             .iter()
             .find(|row| row.id == entity)
             .unwrap()
-            .typed::<Transform2d>()
+            .typed::<Transform>()
             .unwrap()
             .unwrap()
-            .rotation
+            .z_angle()
     };
-    assert_eq!(rotation(&ws), 1.25);
+    assert!((rotation(&ws) - 1.25).abs() < 1e-6);
     assert!(ws.undo());
     assert_eq!(rotation(&ws), 0.0);
 }
@@ -336,10 +336,10 @@ pub(crate) fn stage_post_play_review(ws: &mut Workspace, entity: EntityUuid) {
         },
         field: LiveFieldAddress {
             target: baseline.provenance(entity).unwrap().target,
-            component: ComponentTypeId::new("nara.Transform2d"),
+            component: ComponentTypeId::new("nara.Transform"),
             path: "rotation".parse().unwrap(),
         },
-        value: ComponentValue::f64(1.25).unwrap(),
+        value: rotation_value(1.25),
     };
     ws.review_live(PostPlayReview::new(baseline, None, false, [sample]).unwrap());
     ws.post_play_review_open = true;
@@ -666,34 +666,36 @@ fn dangling_references_and_opaque_records_remain_lossless_with_distinct_diagnost
 }
 
 #[test]
-fn reparent_preserves_planar_and_spatial_world_pose_and_depth_in_one_step() {
+fn reparent_preserves_unified_world_pose_and_painter_order_in_one_step() {
     use nara_core::Quat;
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::RenderOrder2d;
     let (_copy, mut ws) = fixture();
     let parent = EntityUuid::try_random().unwrap();
     let mut row = SceneEntity::new(parent, "Rig");
-    let planar = Transform2d {
-        rotation: 0.45,
-        scale: Vec2::splat(2.),
-        ..Transform2d::from_xyz(70., -10., 3.)
-    };
-    let spatial = Transform3d {
+    let parent_pose = Transform {
         rotation: Quat::from_rotation_y(0.75),
         scale: Vec3::splat(3.),
-        ..Transform3d::from_xyz(-4., 2., 5.)
+        ..Transform::from_xyz(-4., 2., 5.)
     };
-    row.set(&planar).unwrap();
-    row.set(&spatial).unwrap();
+    row.set(&parent_pose).unwrap();
+    row.set(&RenderOrder2d {
+        sub_order: 1.25,
+        ..Default::default()
+    })
+    .unwrap();
     assert!(ws.apply(EditorCommand::Create(row)));
     let child = EntityUuid::try_random().unwrap();
     let mut row = SceneEntity::new(child, "Probe");
-    let pose = Transform2d {
-        rotation: -0.1,
-        ..Transform2d::from_xyz(10., 5., 7.)
+    let pose = Transform {
+        rotation: Quat::from_rotation_z(-0.1),
+        ..Transform::from_xyz(10., 5., 7.)
     };
-    let pose3 = Transform3d::from_xyz(1., 3., 6.).with_rotation(Quat::from_rotation_x(-0.33));
     row.set(&pose).unwrap();
-    row.set(&pose3).unwrap();
+    row.set(&RenderOrder2d {
+        sub_order: 0.75,
+        ..Default::default()
+    })
+    .unwrap();
     assert!(ws.apply(EditorCommand::Create(row)));
     let before = ws.session().document().scene().clone();
     for destination in [Some(parent), None] {
@@ -708,13 +710,14 @@ fn reparent_preserves_planar_and_spatial_world_pose_and_depth_in_one_step() {
             .find(|row| row.id == child)
             .unwrap();
         assert_eq!(row.parent, destination);
-        let local = row.typed::<Transform2d>().unwrap().unwrap();
-        let local3 = row.typed::<Transform3d>().unwrap().unwrap();
-        let p = destination.map_or(Transform2d::IDENTITY, |_| planar);
-        let p3 = destination.map_or(Transform3d::IDENTITY, |_| spatial);
-        assert!((p.affine() * local.affine()).abs_diff_eq(pose.affine(), 1e-4));
-        assert_eq!(p.z + local.z, pose.z);
-        assert!((p3.affine() * local3.affine()).abs_diff_eq(pose3.affine(), 1e-4));
+        let local = row.typed::<Transform>().unwrap().unwrap();
+        let parent_transform = destination.map_or(Transform::IDENTITY, |_| parent_pose);
+        assert!((parent_transform.affine() * local.affine()).abs_diff_eq(pose.affine(), 1e-4));
+        let parent_order = destination.map_or(0.0, |_| 1.25);
+        assert_eq!(
+            parent_order + row.typed::<RenderOrder2d>().unwrap().unwrap().sub_order,
+            0.75
+        );
         assert!(ws.undo());
         assert_eq!(ws.session().document().scene(), &prior);
         assert!(ws.redo());
@@ -724,20 +727,18 @@ fn reparent_preserves_planar_and_spatial_world_pose_and_depth_in_one_step() {
 }
 
 #[test]
-fn groups_compensate_the_first_transform_in_each_space() {
-    use nara_scene::spatial::Transform3d;
+fn groups_compensate_only_the_first_unified_transform() {
     let (_tmp, mut ws) = fixture();
     let [parent, group, planar, spatial] =
         std::array::from_fn(|_| EntityUuid::try_random().unwrap());
     let mut root = SceneEntity::new(parent, "Parent");
-    root.set(&Transform2d::from_xyz(7., 1., 4.)).unwrap();
-    root.set(&Transform3d::from_xyz(3., 4., 5.)).unwrap();
+    root.set(&Transform::from_xyz(7., 1., 4.)).unwrap();
     let mut a = SceneEntity::new(planar, "2D");
     a.parent = Some(group);
-    a.set(&Transform2d::IDENTITY).unwrap();
+    a.set(&Transform::IDENTITY).unwrap();
     let mut b = SceneEntity::new(spatial, "3D");
     b.parent = Some(planar);
-    b.set(&Transform3d::IDENTITY).unwrap();
+    b.set(&Transform::IDENTITY).unwrap();
     for row in [root, SceneEntity::new(group, "Group"), a, b] {
         assert!(ws.apply(EditorCommand::Create(row)));
     }
@@ -747,12 +748,12 @@ fn groups_compensate_the_first_transform_in_each_space() {
     let row = |id| rows.iter().find(|r| r.id == id).unwrap();
     assert!(row(group).components.is_empty());
     assert_eq!(
-        row(planar).typed::<Transform2d>().unwrap().unwrap(),
-        Transform2d::from_xyz(-7., -1., -4.)
+        row(planar).typed::<Transform>().unwrap().unwrap(),
+        Transform::from_xyz(-7., -1., -4.)
     );
     assert_eq!(
-        row(spatial).typed::<Transform3d>().unwrap().unwrap(),
-        Transform3d::from_xyz(-3., -4., -5.)
+        row(spatial).typed::<Transform>().unwrap().unwrap(),
+        Transform::IDENTITY
     );
     assert_eq!(row(spatial).parent, Some(planar));
     assert!(ws.undo());
@@ -777,22 +778,22 @@ fn restore_skips_a_newer_sidecar_conflict() {
 
 #[test]
 fn reparent_preserves_state_on_singular_parent_rejection() {
-    use nara_scene::spatial::Transform3d;
+    use nara_scene::spatial::Transform;
     let (_copy, mut ws) = fixture();
     for spatial in [false, true] {
         let parent = EntityUuid::try_random().unwrap();
         let mut row = SceneEntity::new(parent, "Zero scale");
         let child = if spatial {
-            row.set(&Transform3d {
+            row.set(&Transform {
                 scale: Vec3::ZERO,
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             })
             .unwrap();
             ws.create_3d(Vec3::ONE).unwrap()
         } else {
-            row.set(&Transform2d {
-                scale: Vec2::X,
-                ..Transform2d::IDENTITY
+            row.set(&Transform {
+                scale: Vec3::new(1.0, 0.0, 1.0),
+                ..Transform::IDENTITY
             })
             .unwrap();
             ws.create(Vec2::ONE, None, None).unwrap()

@@ -35,8 +35,8 @@ impl Workbench {
         assert_ne!(leaf.id, child);
         assert_eq!(leaf.name, "New Entity");
         assert_eq!(
-            leaf.typed::<Transform2d>().unwrap().unwrap(),
-            Transform2d::from_translation(Vec2::ONE)
+            leaf.typed::<Transform>().unwrap().unwrap(),
+            Transform::from_xy(1.0, 1.0)
         );
         self.round_trip(&before);
         pasted

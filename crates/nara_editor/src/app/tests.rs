@@ -10,7 +10,7 @@ use nara_editor_core::EditorDocument;
 use nara_editor_ipc::spatial_ai::ProposalStateWire;
 use nara_editor_viewport::viewport::{TileBrushMode, selected_tilemap};
 use nara_project::workflow::mcp::{McpOptions, serve_io};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 use super::*;
 use crate::{
@@ -679,9 +679,8 @@ fn project_switch_reviews_live_changes_then_saves_captured_authoring_edits() {
         editor.click("save-close");
         assert!(editor.app.pending_close.is_none());
         assert_eq!(editor.workspace().project.directory(), target_directory);
-        assert_eq!(
-            rotation(EditorDocument::open(path).unwrap().scene(), entity),
-            1.25
+        assert!(
+            (rotation(EditorDocument::open(path).unwrap().scene(), entity) - 1.25).abs() < 1e-6
         );
     })
     .unwrap();
@@ -707,8 +706,8 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
                 concat!(
                     r#"{{"name":"nara_editor_submit_proposal","arguments":{{"proposal":{{"#,
                     r#""proposal_id":"proposal-{index:02}","document_id":"{tab}","base_scene_rev":"{scene_rev}","#,
-                    r#""expected_entity_revs":{{"{target}":"{revision}"}},"ops":[{{"op":"set_field","#,
-                    r#""entity":"{target}","component":"nara.Transform2d","field_path":"rotation","value_ron":"1.25"}}],"#,
+                    r#""expected_entity_revs":{{"{target}":"{revision}"}},"ops":[{{"op":"set_transform","#,
+                    r#""entity":"{target}","translation":[2.0,3.0,4.0],"rotation":[0.0,0.0,{z},{w}],"scale":[1.0,2.0,3.0]}}],"#,
                     r#""summary":"Rotate the test entity"}}}}}}"#,
                 ),
                 index = index,
@@ -716,6 +715,8 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
                 scene_rev = snapshot.base_scene_rev,
                 target = target,
                 revision = revision,
+                z = nara_core::Quat::from_rotation_z(1.25).z,
+                w = nara_core::Quat::from_rotation_z(1.25).w,
             )
         };
         let submit = |ws: &mut Workspace, indices: std::ops::Range<usize>| {
@@ -735,12 +736,12 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
         assert!(ws.open_asset(&VfsPath::new("sector-2.scene.ron").unwrap()));
 
         editor.command(CMD_REVIEW_PROPOSALS);
-        assert!(get_str(&editor.overlay.store, "nara.proposal.details").unwrap().contains("1.25"));
+        assert!(get_str(&editor.overlay.store, "nara.proposal.details").unwrap().contains("Position [2, 3, 4]"));
         assert_eq!(get_str(&editor.overlay.store, "nara.proposal.id"), Some("proposal-00"));
         editor.click("proposal-accept");
         let ws = editor.workspace();
         assert_eq!(ws.active_tab().id, tab);
-        assert_eq!(rotation(ws.session().preview_scene(), entity), 1.25);
+        assert!((rotation(ws.session().preview_scene(), entity) - 1.25).abs() < 1e-6);
         assert_eq!(ws.documents.proposal_status("proposal-00").unwrap().state, ProposalStateWire::Accepted);
         assert_eq!(ws.documents.queued_proposal_count(), 63);
         assert!(ws.console.entries().back().unwrap().message.contains("Accepted AI proposal"));
@@ -769,10 +770,10 @@ fn rotation(scene: &nara_scene::authoring::SceneDocument, entity: EntityUuid) ->
         .iter()
         .find(|row| row.id == entity)
         .unwrap()
-        .typed::<Transform2d>()
+        .typed::<Transform>()
         .unwrap()
         .unwrap()
-        .rotation
+        .z_angle()
 }
 
 fn ipc_calls(workspace: &mut Workspace, runtime_dir: &Path, calls: &[String]) -> String {
@@ -1027,7 +1028,7 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
                     .find(|row| row.name == "Maintenance station")
                     .unwrap();
                 let position = target
-                    .typed::<nara_scene::spatial::Transform3d>()
+                    .typed::<nara_scene::spatial::Transform>()
                     .unwrap()
                     .unwrap()
                     .translation;
@@ -1460,7 +1461,7 @@ impl Workbench {
 }
 
 #[test]
-fn mounted_number_and_mixed_vec2_scrubs_acknowledge_and_undo() {
+fn mounted_rotation_and_mixed_vec3_scrubs_acknowledge_and_undo() {
     with_workbench_stack(|| {
         let (copy, ws) = fixture();
         drop(ws);
@@ -1475,17 +1476,13 @@ fn mounted_number_and_mixed_vec2_scrubs_acknowledge_and_undo() {
             .unwrap();
         ui.inspector_frame();
         let before = ui.document().clone();
-        ui.scrub(
-            ui.control("nara.Transform2d::rotation", "number"),
-            20.,
-            None,
-        );
+        ui.scrub(ui.control("nara.Transform::rotation", "z"), 20., None);
         assert!(rotation(ui.document(), b) > rotation(&before, b));
         ui.round_trip(&before);
         ui.workspace().select([a, b]);
         ui.inspector_frame();
         let before = ui.document().clone();
-        let x = ui.control("nara.Transform2d::translation", "x");
+        let x = ui.control("nara.Transform::translation", "x");
         ui.scrub(x, 20., None);
         let pane = &ui.inspector;
         assert_eq!(
@@ -1502,7 +1499,7 @@ fn mounted_number_and_mixed_vec2_scrubs_acknowledge_and_undo() {
                 .iter()
                 .find(|row| row.id == id)
                 .unwrap();
-            let position = row.typed::<Transform2d>().unwrap().unwrap().translation;
+            let position = row.typed::<Transform>().unwrap().unwrap().translation;
             assert!((position.x - expected).abs() < 1e-5, "{position:?}");
         }
         ui.round_trip(&before);
@@ -1518,7 +1515,7 @@ fn mounted_vec3_cross_axis_scrub_is_one_transaction() {
         // Studio stacks axes on narrow inspectors. A vertical sweep joins the second axis.
         ui.inspector_width = 216.;
         let id = ui.inspect("Maintenance station");
-        let field = "nara.Transform3d::translation";
+        let field = "nara.Transform::translation";
         assert!(ui.point(ui.control(field, "x"))[1] < ui.point(ui.control(field, "y"))[1]);
         let before = ui.document().clone();
         ui.scrub(ui.control(field, "x"), 10., Some(ui.control(field, "y")));
@@ -1527,7 +1524,7 @@ fn mounted_vec3_cross_axis_scrub_is_one_transaction() {
                 .iter()
                 .find(|e| e.id == id)
                 .unwrap()
-                .typed::<nara_scene::spatial::Transform3d>()
+                .typed::<nara_scene::spatial::Transform>()
                 .unwrap()
                 .unwrap()
                 .translation

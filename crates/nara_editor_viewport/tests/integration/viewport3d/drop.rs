@@ -14,7 +14,7 @@ use nara_scene::{
         PrefabInstance, SceneAssetRecord, SceneDocument, SceneEntity, builtin_component_schemas,
     },
     components::ModelScene3dSource,
-    spatial::Transform3d,
+    spatial::Transform,
 };
 
 fn entity(suffix: u8) -> EntityUuid {
@@ -171,7 +171,7 @@ fn each_model_extension_stores_a_typed_source_and_undoes_in_one_action() {
         assert_eq!(row.name, "Robot");
         assert_eq!(row.parent, None);
         assert_eq!(
-            row.typed::<Transform3d>().unwrap(),
+            row.typed::<Transform>().unwrap(),
             Some(placement.transform())
         );
         let model = row.typed::<ModelScene3dSource>().unwrap().unwrap();
@@ -194,7 +194,7 @@ fn prefab_drop_keeps_reference_and_inherits_scale_and_rotation_through_nested_ro
     let asset = source("prefabs/Robot.PREFAB.RON");
     let base_id: AssetId = "44444444-4444-4444-8444-444444444444".parse().unwrap();
     let mut base = SceneDocument::new("55555555-5555-4555-8555-555555555555".parse().unwrap());
-    let original = Transform3d {
+    let original = Transform {
         translation: Vec3::splat(5.0),
         rotation: Quat::from_rotation_y(0.6),
         scale: Vec3::new(2.0, 0.5, 1.0),
@@ -203,7 +203,7 @@ fn prefab_drop_keeps_reference_and_inherits_scale_and_rotation_through_nested_ro
     root.set(&original).unwrap();
     let mut child = SceneEntity::new(entity(11), "Arm");
     child.parent = Some(root.id);
-    let child_transform = Transform3d::from_translation(Vec3::Y);
+    let child_transform = Transform::from_translation(Vec3::Y);
     child.set(&child_transform).unwrap();
     base.entities.extend([root, child]);
     let mut variant = SceneDocument::new("66666666-6666-4666-8666-666666666666".parse().unwrap());
@@ -233,13 +233,13 @@ fn prefab_drop_keeps_reference_and_inherits_scale_and_rotation_through_nested_ro
     let root = projected.iter().find(|row| row.id == id).unwrap();
     let child = projected.iter().find(|row| row.parent == Some(id)).unwrap();
     assert_eq!(
-        root.typed::<Transform3d>().unwrap(),
-        Some(Transform3d {
+        root.typed::<Transform>().unwrap(),
+        Some(Transform {
             translation: placement.position(),
             ..original
         })
     );
-    assert_eq!(child.typed::<Transform3d>().unwrap(), Some(child_transform));
+    assert_eq!(child.typed::<Transform>().unwrap(), Some(child_transform));
     check_one_undo_and_redo(&mut session, &before);
     assert_eq!(session.prefab_sources().get(&asset.id), Some(&variant));
     assert_eq!(session.prefab_sources().get(&base_id), Some(&base));
@@ -261,7 +261,7 @@ fn prefab_without_transform_receives_one_as_an_instance_component() {
     assert_eq!(reference.added_components.len(), 1);
     assert_eq!(
         session.preview_scene().entities[0]
-            .typed::<Transform3d>()
+            .typed::<Transform>()
             .unwrap(),
         Some(placement.transform())
     );

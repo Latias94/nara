@@ -4,7 +4,7 @@ use crate::viewport_common::{
 };
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_dev_protocol::gizmo::GizmoMode3d;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use std::f64::consts::TAU;
 
 /// The selection and authored transforms held by one active editor gesture.
@@ -12,7 +12,7 @@ use std::f64::consts::TAU;
 #[must_use = "commit or cancel the selection gesture"]
 pub struct GizmoSelection3d {
     gizmo: Gizmo3d,
-    gesture: GizmoSession<Transform3d, Affine3A>,
+    gesture: GizmoSession<Transform, Affine3A>,
 }
 
 impl_gizmo_selection!(
@@ -96,10 +96,10 @@ impl GizmoSelection3d {
                         {
                             return Err(GizmoTransformError::InvalidTransform(entity));
                         }
-                        return Ok(Transform3d { scale, ..original });
+                        return Ok(Transform { scale, ..original });
                     }
                     if uniform_scale.is_none()
-                        && Transform3d::try_from_affine(parent_world * original.affine()).is_none()
+                        && Transform::try_from_affine(parent_world * original.affine()).is_none()
                     {
                         return Err(GizmoTransformError::InvalidTransform(entity));
                     }
@@ -109,7 +109,7 @@ impl GizmoSelection3d {
                 let local_origin = original.translation.as_dvec3();
                 let offset = parent.matrix3 * local_origin + (parent.translation - pivot);
                 let local_movement = inverse_parent * (movement + linear_delta * offset);
-                let mut transform = Transform3d {
+                let mut transform = Transform {
                     translation: (local_origin + local_movement).as_vec3(),
                     ..original
                 };
@@ -172,7 +172,7 @@ impl GizmoSelection3d {
     }
 }
 
-fn finite_transform(transform: Transform3d) -> bool {
+fn finite_transform(transform: Transform) -> bool {
     transform.translation.is_finite()
         && transform.rotation.is_finite()
         && transform.scale.is_finite()

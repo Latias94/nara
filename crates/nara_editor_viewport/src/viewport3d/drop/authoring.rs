@@ -12,7 +12,7 @@ use nara_scene::{
         SceneEntity, prefab::expand_prefabs_for_editor,
     },
     components::ModelScene3dSource,
-    spatial::Transform3d,
+    spatial::Transform,
 };
 use thiserror::Error;
 
@@ -138,7 +138,7 @@ fn asset_drop_command_3d(
         instance.prefab = Some(PrefabInstance::new(asset.id));
         let original = inherited_transform(session, &instance)?.unwrap_or_default();
         let placement = preview.transform();
-        let transform = Transform3d {
+        let transform = Transform {
             translation: placement.translation,
             rotation: if placement.rotation == Quat::IDENTITY {
                 original.rotation
@@ -147,7 +147,7 @@ fn asset_drop_command_3d(
             },
             ..original
         };
-        let schema = Transform3d::type_schema().map_err(EditorError::from)?;
+        let schema = Transform::type_schema().map_err(EditorError::from)?;
         Some(EditorCommand::SetComponent {
             entities: vec![entity],
             component: schema.id().clone(),
@@ -179,7 +179,7 @@ fn asset_drop_command_3d(
 fn inherited_transform(
     session: &EditorSession,
     instance: &SceneEntity,
-) -> Result<Option<Transform3d>, AssetDropError3D> {
+) -> Result<Option<Transform>, AssetDropError3D> {
     let mut probe = SceneDocument::new(session.document().scene().id);
     probe.entities.push(instance.clone());
     let expanded = expand_prefabs_for_editor(&probe, session.registry().catalog(), |id| {

@@ -89,7 +89,7 @@ fn spatial_entity_id(suffix: u16) -> EntityUuid {
 fn box_entity(
     id: EntityUuid,
     name: &str,
-    transform: nara_scene::spatial::Transform3d,
+    transform: nara_scene::spatial::Transform,
     half_extents: Vec3,
 ) -> nara_scene::authoring::SceneEntity {
     use nara_scene::{authoring::SceneEntity, components::Collider3dSource};
@@ -107,7 +107,7 @@ fn box_entity(
 
 #[test]
 fn local_scene_spatial_query_pinpoints_narrow_and_low_doorway_capsule_clearance_failures() {
-    use nara_scene::{authoring::SceneDocument, spatial::Transform3d};
+    use nara_scene::{authoring::SceneDocument, spatial::Transform};
 
     let query = LocalSceneSpatialQuery::default();
     let left_jamb = spatial_entity_id(1);
@@ -122,13 +122,13 @@ fn local_scene_spatial_query_pinpoints_narrow_and_low_doorway_capsule_clearance_
         box_entity(
             left_jamb,
             "LeftJamb",
-            Transform3d::from_translation(Vec3::new(-1.35, 1.5, 0.0)),
+            Transform::from_translation(Vec3::new(-1.35, 1.5, 0.0)),
             Vec3::new(1.0, 1.5, 0.2),
         ),
         box_entity(
             right_jamb,
             "RightJamb",
-            Transform3d::from_translation(Vec3::new(1.35, 1.5, 0.0)),
+            Transform::from_translation(Vec3::new(1.35, 1.5, 0.0)),
             Vec3::new(1.0, 1.5, 0.2),
         ),
     ];
@@ -172,19 +172,19 @@ fn local_scene_spatial_query_pinpoints_narrow_and_low_doorway_capsule_clearance_
         box_entity(
             left_jamb,
             "LeftJamb",
-            Transform3d::from_translation(Vec3::new(-1.60, 1.5, 0.0)),
+            Transform::from_translation(Vec3::new(-1.60, 1.5, 0.0)),
             Vec3::new(1.0, 1.5, 0.2),
         ),
         box_entity(
             right_jamb,
             "RightJamb",
-            Transform3d::from_translation(Vec3::new(1.60, 1.5, 0.0)),
+            Transform::from_translation(Vec3::new(1.60, 1.5, 0.0)),
             Vec3::new(1.0, 1.5, 0.2),
         ),
         box_entity(
             lintel,
             "LowLintel",
-            Transform3d::from_translation(Vec3::new(0.0, 2.15, 0.0)),
+            Transform::from_translation(Vec3::new(0.0, 2.15, 0.0)),
             Vec3::new(0.60, 0.50, 0.2),
         ),
     ];
@@ -203,7 +203,7 @@ fn local_scene_spatial_query_pinpoints_narrow_and_low_doorway_capsule_clearance_
 
     // Raising the lintel underside to y = 2.05m clears the 1.90m capsule with +0.15m margin.
     low_doc.entities[2]
-        .set(&Transform3d::from_translation(Vec3::new(0.0, 2.55, 0.0)))
+        .set(&Transform::from_translation(Vec3::new(0.0, 2.55, 0.0)))
         .unwrap();
     let clear_report = query.check_capsule_clearance(&low_doc, doorway_probe, None);
     assert!(clear_report.clear);
@@ -217,7 +217,7 @@ fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_m
     use nara_scene::{
         authoring::{SceneDocument, SceneEntity},
         components::Collider3dSource,
-        spatial::Transform3d,
+        spatial::Transform,
     };
 
     use nara_editor_core::{EditorDocument, EditorRegistry, EditorSession};
@@ -231,7 +231,7 @@ fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_m
 
     let mut parent = SceneEntity::new(parent_id, "MirroredFrame");
     parent
-        .set(&Transform3d {
+        .set(&Transform {
             translation: Vec3::ZERO,
             rotation: Quat::IDENTITY,
             scale: Vec3::new(-1.0, 1.0, 1.0),
@@ -242,7 +242,7 @@ fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_m
     let mut mirrored_wall = box_entity(
         mirrored_wall_id,
         "MirroredWall",
-        Transform3d::from_translation(Vec3::new(2.0, 1.0, 0.0)),
+        Transform::from_translation(Vec3::new(2.0, 1.0, 0.0)),
         Vec3::new(0.25, 1.0, 1.0),
     );
     mirrored_wall.parent = Some(parent_id);
@@ -250,18 +250,18 @@ fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_m
     let floor = box_entity(
         floor_id,
         "Floor",
-        Transform3d::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+        Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
         Vec3::new(10.0, 0.5, 10.0),
     );
     let actor = box_entity(
         actor_id,
         "Crate",
-        Transform3d::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+        Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
         Vec3::splat(0.5),
     );
     let mut sphere = SceneEntity::new(sphere_id, "Orb");
     sphere
-        .set(&Transform3d::from_translation(Vec3::new(4.0, 1.0, 0.0)))
+        .set(&Transform::from_translation(Vec3::new(4.0, 1.0, 0.0)))
         .unwrap();
     sphere
         .set(&Collider3dSource {
@@ -272,7 +272,7 @@ fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_m
         .unwrap();
     let mut pillar = SceneEntity::new(capsule_id, "PillarCapsule");
     pillar
-        .set(&Transform3d::from_translation(Vec3::new(0.0, 1.0, 4.0)))
+        .set(&Transform::from_translation(Vec3::new(0.0, 1.0, 4.0)))
         .unwrap();
     pillar
         .set(&Collider3dSource {
@@ -328,7 +328,7 @@ fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_m
     // resting actor on floor -> support Clear, overlap Clear, reachability Unknown with explicit reason!
     let registry = EditorRegistry::new(
         [
-            Transform3d::type_schema().unwrap(),
+            Transform::type_schema().unwrap(),
             Collider3dSource::type_schema().unwrap(),
         ],
         ComponentSchemaCatalog::default(),
@@ -355,12 +355,18 @@ fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_m
     // Move actor into the mirrored wall at (-2.0, 1.0, 0.0) -> overlap Conflict!
     let mut colliding_doc = doc.clone();
     colliding_doc.entities[3]
-        .set(&Transform3d::from_translation(Vec3::new(-2.0, 1.0, 0.0)))
+        .set(&Transform::from_translation(Vec3::new(-2.0, 1.0, 0.0)))
         .unwrap();
+    let colliding_snapshot =
+        nara_scene::authoring::AuthoringSpatialSnapshot::from_document_without_prefabs(
+            colliding_doc.id,
+            &colliding_doc,
+            session.registry().catalog(),
+        );
     let colliding_placement = PlacementQuery {
-        entity: snapshot.entity(actor_id).unwrap(),
+        entity: colliding_snapshot.entity(actor_id).unwrap(),
         before: &snapshot,
-        proposed: &snapshot,
+        proposed: &colliding_snapshot,
         before_scene: &doc,
         proposed_scene: &colliding_doc,
     };
@@ -368,12 +374,39 @@ fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_m
         query.overlap(colliding_placement),
         SpatialQueryResult::Conflict { .. }
     ));
+    colliding_doc.entities[3]
+        .components
+        .remove(&nara_reflect::ComponentTypeId::new(Transform::COMPONENT_ID));
+    colliding_doc.entities[3].parent = Some(parent_id);
+    let implicit_snapshot =
+        nara_scene::authoring::AuthoringSpatialSnapshot::from_document_without_prefabs(
+            colliding_doc.id,
+            &colliding_doc,
+            session.registry().catalog(),
+        );
+    assert!(
+        implicit_snapshot
+            .entity(actor_id)
+            .unwrap()
+            .world_affine
+            .is_none()
+    );
+    assert!(matches!(
+        query.overlap(PlacementQuery {
+            entity: implicit_snapshot.entity(actor_id).unwrap(),
+            before: &snapshot,
+            proposed: &implicit_snapshot,
+            before_scene: &doc,
+            proposed_scene: &colliding_doc,
+        }),
+        SpatialQueryResult::Conflict { .. }
+    ));
 }
 
 fn cylinder_entity(
     id: EntityUuid,
     name: &str,
-    transform: nara_scene::spatial::Transform3d,
+    transform: nara_scene::spatial::Transform,
     half_height: f32,
     radius: f32,
 ) -> nara_scene::authoring::SceneEntity {
@@ -394,9 +427,7 @@ fn cylinder_entity(
 #[test]
 fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
     use nara_reflect::{ComponentSchemaCatalog, Schema as _};
-    use nara_scene::{
-        authoring::SceneDocument, components::Collider3dSource, spatial::Transform3d,
-    };
+    use nara_scene::{authoring::SceneDocument, components::Collider3dSource, spatial::Transform};
 
     use nara_editor_core::{EditorDocument, EditorRegistry, EditorSession};
 
@@ -404,7 +435,7 @@ fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
     let cyl_b = spatial_entity_id(21);
     let registry = EditorRegistry::new(
         [
-            Transform3d::type_schema().unwrap(),
+            Transform::type_schema().unwrap(),
             Collider3dSource::type_schema().unwrap(),
         ],
         ComponentSchemaCatalog::default(),
@@ -412,7 +443,7 @@ fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
     .unwrap();
     let query = LocalSceneSpatialQuery::default();
 
-    let eval = |ta: Transform3d, tb: Transform3d| -> SpatialQueryResult {
+    let eval = |ta: Transform, tb: Transform| -> SpatialQueryResult {
         let mut doc = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839004".parse().unwrap());
         doc.entities = vec![
             cylinder_entity(cyl_a, "ColumnA", ta, 1.0, 1.0),
@@ -435,16 +466,16 @@ fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
     // Bounding OBB SAT would falsely treat these as overlapping 2x2 squares.
     assert_eq!(
         eval(
-            Transform3d::IDENTITY,
-            Transform3d::from_translation(Vec3::new(1.5, 0.0, 1.5)),
+            Transform::IDENTITY,
+            Transform::from_translation(Vec3::new(1.5, 0.0, 1.5)),
         ),
         SpatialQueryResult::Clear
     );
 
     // Diagonal offset (1.2, 0.0, 1.2): radial distance sqrt(2.88) ~= 1.6971 < 2.0 (overlaps by ~0.303m).
     match eval(
-        Transform3d::IDENTITY,
-        Transform3d::from_translation(Vec3::new(1.2, 0.0, 1.2)),
+        Transform::IDENTITY,
+        Transform::from_translation(Vec3::new(1.2, 0.0, 1.2)),
     ) {
         SpatialQueryResult::Conflict { detail } => {
             assert!(
@@ -459,8 +490,8 @@ fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
     let flipped = Quat::from_rotation_x(std::f32::consts::PI);
     assert_eq!(
         eval(
-            Transform3d::IDENTITY,
-            Transform3d {
+            Transform::IDENTITY,
+            Transform {
                 translation: Vec3::new(1.5, 0.0, 1.5),
                 rotation: flipped,
                 scale: Vec3::ONE,
@@ -470,8 +501,8 @@ fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
     );
     assert!(matches!(
         eval(
-            Transform3d::IDENTITY,
-            Transform3d {
+            Transform::IDENTITY,
+            Transform {
                 translation: Vec3::new(1.2, 0.0, 1.2),
                 rotation: flipped,
                 scale: Vec3::ONE,
@@ -483,8 +514,8 @@ fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
     // Vertically separated collinear cylinders remain clear.
     assert_eq!(
         eval(
-            Transform3d::IDENTITY,
-            Transform3d::from_translation(Vec3::new(0.0, 2.05, 0.0)),
+            Transform::IDENTITY,
+            Transform::from_translation(Vec3::new(0.0, 2.05, 0.0)),
         ),
         SpatialQueryResult::Clear
     );
@@ -493,12 +524,12 @@ fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
     let tilt = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
     assert_eq!(
         eval(
-            Transform3d {
+            Transform {
                 translation: Vec3::ZERO,
                 rotation: tilt,
                 scale: Vec3::ONE,
             },
-            Transform3d {
+            Transform {
                 translation: tilt * Vec3::new(1.5, 0.0, 1.5),
                 rotation: tilt,
                 scale: Vec3::ONE,
@@ -508,12 +539,12 @@ fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
     );
     assert!(matches!(
         eval(
-            Transform3d {
+            Transform {
                 translation: Vec3::ZERO,
                 rotation: tilt,
                 scale: Vec3::ONE,
             },
-            Transform3d {
+            Transform {
                 translation: tilt * Vec3::new(1.2, 0.0, 1.2),
                 rotation: tilt,
                 scale: Vec3::ONE,
@@ -521,4 +552,54 @@ fn parallel_axis_cylinder_overlap_uses_exact_radial_and_axial_narrowphase() {
         ),
         SpatialQueryResult::Conflict { .. }
     ));
+}
+
+#[test]
+fn sheared_box_bounds_only_produce_an_unknown_overlap() {
+    use nara_editor_core::{EditorDocument, EditorRegistry, EditorSession};
+    use nara_scene::{
+        authoring::{SceneDocument, SceneEntity},
+        spatial::Transform,
+    };
+    let [parent, id, other] = [41, 42, 43].map(spatial_entity_id);
+    let mut root = SceneEntity::new(parent, "Parent");
+    root.set(&Transform::from_scale(Vec3::new(3., 1., 1.)))
+        .unwrap();
+    let mut child = box_entity(
+        id,
+        "Sheared",
+        Transform::from_xyz(0., 1., 0.)
+            .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_4)),
+        Vec3::ONE,
+    );
+    child.parent = Some(parent);
+    let mut doc = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839004".parse().unwrap());
+    doc.entities = vec![
+        root,
+        child,
+        box_entity(
+            other,
+            "Outside",
+            Transform::from_xyz(3.5, 1., 1.2),
+            Vec3::splat(0.1),
+        ),
+    ];
+    let session = EditorSession::new(
+        EditorDocument::new(doc.clone()).unwrap(),
+        EditorRegistry::default(),
+    );
+    let cut = session.authoring_snapshot();
+    for target in [id, other] {
+        let result = LocalSceneSpatialQuery::default().overlap(PlacementQuery {
+            entity: cut.entity(target).unwrap(),
+            before: &cut,
+            proposed: &cut,
+            before_scene: &doc,
+            proposed_scene: &doc,
+        });
+        assert!(
+            matches!(result, SpatialQueryResult::Unknown { .. }),
+            "{result:?}"
+        );
+    }
 }

@@ -22,7 +22,7 @@ use nara_reflect::{
 };
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
-    spatial::Transform3d,
+    spatial::Transform,
 };
 use serde::{Deserialize, Serialize};
 
@@ -187,13 +187,13 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
     let entity_id: EntityUuid = "eacc9233-14de-434b-b8ba-96a74e659710".parse().unwrap();
     let mut document = SceneDocument::new(document_id);
     let mut root = SceneEntity::new(entity_id, "Root");
-    root.set(&Transform3d::IDENTITY).unwrap();
+    root.set(&Transform::IDENTITY).unwrap();
     document.entities.push(root);
 
     let session = EditorSession::new(
         EditorDocument::new(document).unwrap(),
         EditorRegistry::new(
-            [Transform3d::type_schema().unwrap()],
+            [Transform::type_schema().unwrap()],
             ComponentSchemaCatalog::default(),
         )
         .unwrap(),
@@ -229,7 +229,7 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
         base_scene_rev: snapshot.base_scene_rev.clone(),
         expected_entity_revs: snapshot.expected_entity_revs([entity_id]),
         spatial_read_revs: snapshot.spatial_read_revs([entity_id]),
-        ops: vec![ProposalOpWire::SetTransform3d {
+        ops: vec![ProposalOpWire::SetTransform {
             entity: entity_id,
             translation: target_translation,
             rotation: Quat::IDENTITY,
@@ -339,7 +339,7 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
             })
             .unwrap();
         assert_eq!(decision.status.state, ProposalStateWire::Accepted);
-        let transform: Transform3d = workspace
+        let transform: Transform = workspace
             .session(document_id)
             .unwrap()
             .preview_scene()

@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn curve_samples_real_easing_and_places_exact_keys() {
         let source = r#"(duration_ns: 1000000000,
-            tracks: [(component: "nara.Transform2d", path: "rotation", keyframes: [
+            tracks: [(component: "nara.Transform", path: "rotation_z", keyframes: [
                 (time_ns: 0, value: F32(0.0), easing: SineInOut),
                 (time_ns: 1000000000, value: F32(1.0)),
             ])])"#;

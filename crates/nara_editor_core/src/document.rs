@@ -48,6 +48,7 @@ mod prefabs;
 mod presets;
 mod reparent;
 pub use presets::EntityPreset;
+pub(crate) use reparent::validate_domains;
 
 #[cfg(any(unix, windows))]
 use disk::ReadLockedDocument;
@@ -144,6 +145,12 @@ pub enum EditorError {
     SingularParent(EntityUuid),
     #[error("cannot preserve world pose for {0}: local transform is non-finite or requires shear")]
     UnrepresentableTransform(EntityUuid),
+    #[error(
+        "cannot preserve painter order for {0}: local sub-order is non-finite or loses precision"
+    )]
+    UnrepresentableRenderOrder(EntityUuid),
+    #[error("cannot edit {0}: the edit crosses or invalidates an origin domain")]
+    OriginDomainConflict(EntityUuid),
     #[error(transparent)]
     Scene(#[from] SceneDocumentError),
     #[error(transparent)]
@@ -753,6 +760,16 @@ impl EditorSession {
             let rows = edits::prepare_rows(scene, &self.registry, slots, command)?;
             if rows.is_empty() {
                 return Ok(false);
+            }
+            let catalog = self.registry.catalog();
+            if rows.iter().any(|(slot, row)| {
+                reparent::domain_changed(&scene.entities[slot.authored], row, catalog)
+            }) {
+                let mut candidate = self.projection.scene(scene).clone();
+                for (slot, row) in &rows {
+                    candidate.entities[slot.projected.unwrap_or(slot.authored)].clone_from(row);
+                }
+                validate_domains(&candidate, catalog)?;
             }
             if let Some(gesture) = &mut self.gesture {
                 gesture.record_rows(scene, &rows);

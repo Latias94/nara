@@ -1,5 +1,5 @@
 use nara_reflect::{ComponentTypeId, ComponentValue, Schema, runtime_wire::encode_json};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use serde::Serialize;
 
 use super::*;
@@ -273,19 +273,19 @@ fn reliable_write_receipts_update_only_committed_samples_including_via_lookup() 
         let (mut play, path) = launch_ready();
         let x = observed_sample();
         let y = variant(&x, "translation.y", 2.0);
-        let z = variant(&x, "z", 3.0);
+        let z = variant(&x, "translation.z", 3.0);
         play.record_live_samples(&[x.clone(), y.clone(), z.clone()])
             .unwrap();
         let mut receipt_stamp = x.stamp;
         receipt_stamp.fixed_tick += 1;
         let mut w = variant(&x, "rotation.w", 1.0);
-        w.field.component = ComponentTypeId::new(Transform3d::COMPONENT_ID);
+        w.field.component = ComponentTypeId::new(Transform::COMPONENT_ID);
         play.record_live_sample(&w).unwrap();
         let rotate = variant(&w, "rotation.x", 0.5);
         let updates = [
             variant(&x, "translation.x", 100.0),
             rotate,
-            variant(&z, "z", 300.0),
+            variant(&z, "translation.z", 300.0),
         ];
         let batch = ReliableWriteBatch::new(
             x.stamp.session_epoch,

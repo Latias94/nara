@@ -45,18 +45,17 @@ use nara_render_core::{
     image::{ImageAsset, ImagePlugin, ImagePreparePlugin},
 };
 use nara_render_data::{CanvasGroup2d, ClipMask2d, TextureRegion};
+use nara_scene::components::{
+    AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, ModelScene3dSource,
+    PointLight, Projection3dSource, SkyboxSource, SpotLight, TilemapSource,
+};
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SceneEntity, SpriteSource},
     spatial::{
-        ChildOf, GlobalTransform2d, InheritedVisibility, SpatialPlugin, Transform2d, Visibility,
+        ChildOf, EulerRot, GlobalRenderOrder2d, GlobalTransform, InheritedVisibility, OriginExempt,
+        RenderOrder2d, SpatialAffineOverride, SpatialPlugin, Transform, Visibility,
+        effective_sub_order_2d, is_origin_exempt,
     },
-};
-use nara_scene::{
-    components::{
-        AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, ModelScene3dSource,
-        PointLight, Projection3dSource, SkyboxSource, SpotLight, TilemapSource,
-    },
-    spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
 
 use crate::{PreviewAssets, PreviewError, PreviewStamp};
@@ -128,7 +127,6 @@ impl PreviewScene {
             AssetPlugin,
             ImagePlugin,
             SpatialPlugin,
-            Spatial3dPlugin,
             RenderPlugin::default(),
             Camera2dPlugin,
             ImagePreparePlugin,
@@ -145,7 +143,7 @@ impl PreviewScene {
                     clear_color: Some(Color::rgb(0.018, 0.024, 0.035)),
                     ..Camera2d::default()
                 },
-                Transform2d::IDENTITY,
+                Transform::IDENTITY,
             ))
             .id();
         let shaded = ShadedScene::new(app.world_mut()?, target)?;
@@ -633,7 +631,8 @@ impl PreviewScene {
         preview: Option<(EntityUuid, &PropertyAnimationClip, Duration)>,
     ) -> Result<bool, PreviewError> {
         use nara_editor_core::animation_timeline::KeyframeValue::*;
-        use nara_reflect::SchemaValue;
+        use nara_editor_core::animation_timeline::PropertyAnimationError;
+        use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment::Field, SchemaValue};
         let next = preview.map(|(target, clip, time)| (stamp, target, clip.clone(), time));
         if self.animation == next {
             return Ok(false);
@@ -651,7 +650,42 @@ impl PreviewScene {
             }
         }
         if let Some((root, clip, elapsed)) = preview {
+            // PropertyBatch is private to the runtime. Match its three rotation families
+            // after UUID resolution, including quaternion member tracks, before any write.
+            let mut rotations = BTreeMap::new();
+            for track in clip.tracks() {
+                if track.component.as_str() != Transform::COMPONENT_ID {
+                    continue;
+                }
+                let family = match track.path.segments() {
+                    [Field(name)]
+                        if matches!(
+                            name.as_str(),
+                            "rotation" | "rotation_z" | "rotation_euler"
+                        ) =>
+                    {
+                        name.as_str()
+                    }
+                    [Field(name), Field(axis)]
+                        if name == "rotation" && matches!(axis.as_str(), "x" | "y" | "z" | "w") =>
+                    {
+                        "rotation"
+                    }
+                    _ => continue,
+                };
+                let id = track.target_child.map_or(root, |child| {
+                    document.animation_targets.resolve(root, child)
+                });
+                if let Some(&entity) = self.entities.get(&id)
+                    && rotations
+                        .insert(entity, family)
+                        .is_some_and(|prior| prior != family)
+                {
+                    return Err(PropertyAnimationError::CompetingRotationTracks { entity }.into());
+                }
+            }
             let time = elapsed.min(clip.duration());
+            let rotation_path = ComponentFieldPath::from_fields(["rotation"]);
             for track in clip.tracks() {
                 let Some(component) = rows
                     .get_mut(&track.target_child.map_or(root, |child| {
@@ -662,17 +696,43 @@ impl PreviewScene {
                 else {
                     continue;
                 };
-                let encoded = match track.sample(time).as_ref() {
-                    F32(value) => value.encode(),
-                    Vec2(value) => value.encode(),
-                    Vec3(value) => value.encode(),
-                    Vec4(value) => value.encode(),
-                    Quat(value) => value.encode(),
-                    Color(value) => value.encode(),
+                let mut path = &track.path;
+                let sample = track.sample(time);
+                let encoded = match (
+                    track.component.as_str(),
+                    track.path.top_level_field(),
+                    sample.as_ref(),
+                ) {
+                    (Transform::COMPONENT_ID, Some("rotation_z"), F32(angle)) => {
+                        path = &rotation_path;
+                        nara_core::Quat::from_rotation_z(*angle).encode()
+                    }
+                    (Transform::COMPONENT_ID, Some("rotation_euler"), Vec3(angles)) => {
+                        path = &rotation_path;
+                        nara_core::Quat::from_euler(EulerRot::XYZ, angles.x, angles.y, angles.z)
+                            .encode()
+                    }
+                    (RenderOrder2d::COMPONENT_ID, Some("sort_group"), I64(value)) => {
+                        let Ok(value) = i32::try_from(*value) else {
+                            continue;
+                        };
+                        Some(value).encode()
+                    }
+                    (RenderOrder2d::COMPONENT_ID, Some("y_sort_offset"), F32(value)) => {
+                        Some(*value).encode()
+                    }
+                    (_, _, F32(value)) => value.encode(),
+                    (_, _, Vec2(value)) => value.encode(),
+                    (_, _, Vec3(value)) => value.encode(),
+                    (_, _, Vec4(value)) => value.encode(),
+                    (_, _, Quat(value)) => value.encode(),
+                    (_, _, Color(value)) => value.encode(),
+                    (_, _, I64(value)) => value.encode(),
+                    (_, _, Bool(value)) => value.encode(),
                     _ => continue,
                 };
                 if let Ok(value) = encoded {
-                    let _ = component.set_path(&track.path, value);
+                    let _ = component.set_path(path, value);
                 }
             }
         }
@@ -685,8 +745,8 @@ impl PreviewScene {
                 updates.push((
                     id,
                     entity,
-                    row.transform,
-                    row.spatial,
+                    row.preview_transform(),
+                    row.render_order_2d,
                     sprite,
                     row.lighting_2d,
                 ));
@@ -694,12 +754,13 @@ impl PreviewScene {
         }
         self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                for (id, entity, transform, spatial, sprite, lighting_2d) in updates {
+                for (id, entity, transform, render_order_2d, sprite, lighting_2d) in updates {
                     self.lighting_2d.sync(id, &lighting_2d);
                     let mut row = world.entity_mut(entity);
-                    row.insert((transform, spatial));
+                    set_optional(&mut row, render_order_2d);
                     set_optional(&mut row, sprite);
                     lighting_2d.apply(&mut row);
+                    sync_preview_transform(&mut row, transform);
                 }
             })
         })?;
@@ -821,8 +882,8 @@ impl PreviewScene {
     pub fn world_3d(&self, id: EntityUuid) -> Option<Affine3A> {
         self.runtime
             .world()
-            .get::<GlobalTransform3d>(*self.entities.get(&id)?)
-            .map(GlobalTransform3d::affine)
+            .get::<GlobalTransform>(*self.entities.get(&id)?)
+            .map(GlobalTransform::affine)
     }
     pub fn marker(&self, id: EntityUuid) -> Option<SpatialMarker> {
         self.shaded.markers.get(&id).copied()
@@ -855,11 +916,15 @@ impl PreviewScene {
         {
             return None;
         }
-        self.world_3d(id)
+        presentation_affine(self.world(), *self.entities.get(&id)?)
     }
 
+    /// Whether the authored components suggest the 3D viewport for automatic mode selection.
     pub fn has_3d(&self) -> bool {
-        !self.shaded.markers.is_empty()
+        self.shaded
+            .markers
+            .values()
+            .any(|marker| marker.suggests_3d_view)
     }
     pub(super) fn visible_3d(
         &self,
@@ -963,12 +1028,6 @@ impl PreviewScene {
             let Some(affine) = visible_affine(world, entity) else {
                 continue;
             };
-            let Some(global) = world.get::<GlobalTransform2d>(entity) else {
-                continue;
-            };
-            if !global.z().is_finite() {
-                continue;
-            }
             let locked = is_locked(id);
             let mut clip_masks = clip_memo.resolve(world, entity, max_depth);
             let mut path = Vec::new();
@@ -978,70 +1037,70 @@ impl PreviewScene {
             if let Some(sprite) = sprite {
                 let center = sprite.local_center();
                 let half_size = sprite.visible_size().abs() * 0.5;
-                if let Some(bounds) = LocalBounds2D::new(center - half_size, center + half_size) {
-                    let painter = sprite_painter_order(world, entity, sprite, global);
-                    if let Some(mut entry) =
+                if let Some(bounds) = LocalBounds2D::new(center - half_size, center + half_size)
+                    && let Some(painter) = sprite_painter_order(world, entity, sprite, affine)
+                    && let Some(mut entry) =
                         PickEntry2D::new(id, bounds, affine, PickOrder2D::default())
-                    {
-                        entry.alpha_mask =
-                            sprite_alpha_mask(world, sprite, &self.image_alpha_by_handle);
-                        entry.clip_masks = if tilemap.is_some() {
-                            clip_masks.clone()
-                        } else {
-                            std::mem::take(&mut clip_masks)
-                        };
-                        entry.locked = locked;
-                        let entry_hierarchy = if tilemap.is_some() {
-                            hierarchy.clone()
-                        } else {
-                            std::mem::take(&mut hierarchy)
-                        };
-                        staged.push(StagedPick2D {
-                            painter,
-                            hierarchy: entry_hierarchy,
-                            entity_index: entity.index_u32(),
-                            id,
-                            entry,
-                        });
-                    }
+                {
+                    entry.alpha_mask =
+                        sprite_alpha_mask(world, sprite, &self.image_alpha_by_handle);
+                    entry.clip_masks = if tilemap.is_some() {
+                        clip_masks.clone()
+                    } else {
+                        std::mem::take(&mut clip_masks)
+                    };
+                    entry.locked = locked;
+                    let entry_hierarchy = if tilemap.is_some() {
+                        hierarchy.clone()
+                    } else {
+                        std::mem::take(&mut hierarchy)
+                    };
+                    staged.push(StagedPick2D {
+                        painter,
+                        hierarchy: entry_hierarchy,
+                        entity_index: entity.index_u32(),
+                        id,
+                        entry,
+                    });
                 }
             }
 
             if let Some((map, tilemap)) = tilemap {
                 let min = Vec2::new(map.origin_x as f32, map.origin_y as f32) * map.tile_size;
                 let max = min + Vec2::new(map.width as f32, map.height as f32) * map.tile_size;
-                if let Some(bounds) = LocalBounds2D::new(min, max) {
-                    let painter = PainterOrder {
-                        layer: tilemap.layer.index,
-                        z: global.z(),
-                        sort_key: tilemap.sort_key,
-                        sort_y: 0.0,
-                    };
-                    if let Some(mut entry) =
+                if let Some(bounds) = LocalBounds2D::new(min, max)
+                    && let Some(painter) = painter_order(
+                        world,
+                        entity,
+                        affine,
+                        tilemap.layer.index,
+                        tilemap.sort_key,
+                        None,
+                    )
+                    && let Some(mut entry) =
                         PickEntry2D::new(id, bounds, affine, PickOrder2D::default())
-                    {
-                        let cells = world.get::<CachedTileCells>(entity).map_or_else(
-                            || Arc::from(map.cells.0.as_slice()),
-                            |cached| Arc::clone(&cached.0),
-                        );
-                        entry.tile_grid = Some(PickTileGrid2D {
-                            tile_size: map.tile_size,
-                            origin_x: map.origin_x,
-                            origin_y: map.origin_y,
-                            width: map.width,
-                            height: map.height,
-                            cells,
-                        });
-                        entry.clip_masks = clip_masks;
-                        entry.locked = locked;
-                        staged.push(StagedPick2D {
-                            painter,
-                            hierarchy,
-                            entity_index: entity.index_u32(),
-                            id,
-                            entry,
-                        });
-                    }
+                {
+                    let cells = world.get::<CachedTileCells>(entity).map_or_else(
+                        || Arc::from(map.cells.0.as_slice()),
+                        |cached| Arc::clone(&cached.0),
+                    );
+                    entry.tile_grid = Some(PickTileGrid2D {
+                        tile_size: map.tile_size,
+                        origin_x: map.origin_x,
+                        origin_y: map.origin_y,
+                        width: map.width,
+                        height: map.height,
+                        cells,
+                    });
+                    entry.clip_masks = clip_masks;
+                    entry.locked = locked;
+                    staged.push(StagedPick2D {
+                        painter,
+                        hierarchy,
+                        entity_index: entity.index_u32(),
+                        id,
+                        entry,
+                    });
                 }
             }
         }
@@ -1096,8 +1155,8 @@ impl PreviewScene {
     pub fn world_affine(&self, entity: EntityUuid) -> Option<Affine2> {
         self.runtime
             .world()
-            .get::<GlobalTransform2d>(*self.entities.get(&entity)?)
-            .map(GlobalTransform2d::affine)
+            .get::<GlobalTransform>(*self.entities.get(&entity)?)
+            .and_then(projected_affine)
     }
 
     pub(crate) fn append_colliders(&self, frame: &mut OverlayFrame, stroke: OverlayStroke) {
@@ -1106,11 +1165,11 @@ impl PreviewScene {
             if let Some(geometry) =
                 world.get::<nara_scene::components::ColliderGeometrySource>(entity)
             {
-                if let Some(local) = world.get::<Transform2d>(entity)
+                if let Some(local) = world.get::<Transform>(entity)
                     && let Some(affine) = visible_affine(world, entity)
                     && let Some(angle) =
-                        nara_physics::parented_collider_rotation_2d(affine, local.scale)
-                    && let Ok((mut points, closed)) = geometry.shape.outline(local.scale)
+                        nara_physics::parented_collider_rotation_2d(affine, local.scale.truncate())
+                    && let Ok((mut points, closed)) = geometry.shape.outline(local.scale.truncate())
                 {
                     let pose = Affine2::from_angle_translation(angle, affine.translation);
                     if closed {
@@ -1128,11 +1187,17 @@ impl PreviewScene {
             }
             if let (Some(collider), Some(local), Some(affine)) = (
                 world.get::<ColliderSource>(entity),
-                world.get::<Transform2d>(entity),
+                world.get::<Transform>(entity),
                 visible_affine(world, entity),
             ) && let Ok(shape) = nara_physics2d::resolve_authored_collider(collider, local)
             {
-                append_collider(&mut frame.primitives, shape, affine, local.scale, stroke);
+                append_collider(
+                    &mut frame.primitives,
+                    shape,
+                    affine,
+                    local.scale.truncate(),
+                    stroke,
+                );
             }
         }
     }
@@ -1194,6 +1259,7 @@ pub struct SpatialMarker {
     light: Option<LightOverlay3d>,
     pub(super) camera: bool,
     pub(super) empty: bool,
+    suggests_3d_view: bool,
 }
 
 impl SpatialMarker {
@@ -1207,6 +1273,7 @@ impl SpatialMarker {
 
     fn read(
         entity: &SceneEntity,
+        suggests_3d_view: bool,
         directional: Option<DirectionalLight>,
         spot: Option<SpotLight>,
         point: Option<PointLight>,
@@ -1257,6 +1324,7 @@ impl SpatialMarker {
                     collider: None,
                     camera,
                     empty: false,
+                    suggests_3d_view,
                     light,
                 });
             }
@@ -1301,7 +1369,8 @@ impl SpatialMarker {
             bounds,
             collider,
             camera,
-            empty: false,
+            empty: !suggests_3d_view,
+            suggests_3d_view,
             light,
         })
     }
@@ -1348,8 +1417,9 @@ struct SceneRow {
     id: EntityUuid,
     name: String,
     parent: Option<EntityUuid>,
-    transform: Transform2d,
-    spatial: Transform3d,
+    transform: Option<Transform>,
+    render_order_2d: Option<RenderOrder2d>,
+    origin_exempt: Option<OriginExempt>,
     model: Option<ModelScene3dSource>,
     mesh_3d: Option<Mesh3d>,
     material_3d: Option<StandardMaterial>,
@@ -1382,6 +1452,18 @@ struct SceneRow {
 impl SceneRow {
     fn read(entity: &SceneEntity) -> Result<Self, PreviewError> {
         let visibility = typed::<Visibility>(entity)?.unwrap_or_default();
+        let transform = typed::<Transform>(entity)?;
+        let suggests_3d_view = is_3d(entity);
+        let sprite = typed::<SpriteSource>(entity)?;
+        let map = typed::<TilemapSource>(entity)?;
+        let planar_draw = sprite.is_some()
+            || map.is_some()
+            || entity.components.keys().any(|id| {
+                matches!(
+                    id.as_str(),
+                    "nara.Mesh2dSource" | "nara.Text2d" | "nara.MultiMesh2d"
+                )
+            });
         let directional = typed(entity)?;
         let spot = typed(entity)?;
         let point = typed(entity)?;
@@ -1403,23 +1485,34 @@ impl SceneRow {
             not_shadow_caster: typed(entity)?,
             not_shadow_receiver: typed(entity)?,
             render_layers: typed(entity)?,
-            spatial: typed::<Transform3d>(entity)?.unwrap_or_default(),
+            render_order_2d: typed(entity)?,
+            origin_exempt: typed(entity)?,
             proxy: None,
-            bounds: is_3d(entity)
-                .then(|| SpatialMarker::read(entity, directional, spot, point))
+            bounds: (suggests_3d_view || (transform.is_some() && !planar_draw))
+                .then(|| SpatialMarker::read(entity, suggests_3d_view, directional, spot, point))
                 .transpose()?,
-            transform: typed::<Transform2d>(entity)?.unwrap_or_default(),
+            transform,
             authored_visibility: visibility,
             visibility,
-            map: typed(entity)?,
+            map,
             orientations: typed(entity)?,
             tileset: None,
-            sprite: typed::<SpriteSource>(entity)?,
+            sprite,
             collider: typed::<ColliderSource>(entity)?,
             geometry: typed(entity)?,
             clip_mask: typed(entity)?,
             canvas_group: typed(entity)?,
             lighting_2d: Lighting2dRow::read(entity)?,
+        })
+    }
+
+    fn preview_transform(&self) -> Option<Transform> {
+        self.transform.or_else(|| {
+            (self.model.is_some()
+                || self.camera_3d.is_some()
+                || self.lighting_2d.camera.is_some()
+                || self.collider.is_some())
+            .then_some(Transform::IDENTITY)
         })
     }
 
@@ -1490,7 +1583,7 @@ fn apply_rows(
                         id: row.id,
                         authored_visibility: row.authored_visibility,
                     },
-                    row.transform,
+                    GlobalTransform::IDENTITY,
                     row.visibility,
                 ))
                 .id()
@@ -1516,13 +1609,10 @@ fn apply_rows(
         let id = entities[&row.id];
         shaded.apply(world, id, &mut row, images);
         let sprite = row.renderer_sprite(images, world.get_resource::<AssetServer>());
+        let transform = row.preview_transform();
         let mut entity = world.entity_mut(id);
-        if entity.get::<Transform3d>() != Some(&row.spatial) {
-            entity.insert(row.spatial);
-        }
-        if entity.get::<Transform2d>() != Some(&row.transform) {
-            entity.insert(row.transform);
-        }
+        set_optional(&mut entity, row.render_order_2d);
+        set_optional(&mut entity, row.origin_exempt);
         if entity
             .get::<PreviewEntity>()
             .is_some_and(|preview| preview.authored_visibility != row.authored_visibility)
@@ -1566,6 +1656,7 @@ fn apply_rows(
         }
         set_optional(&mut entity, row.map);
         row.lighting_2d.apply(&mut entity);
+        sync_preview_transform(&mut entity, transform);
         if entity.get::<ChildOf>().is_none()
             && let Some(parent) = row.parent.and_then(|id| entities.get(&id).copied())
         {
@@ -1623,6 +1714,24 @@ fn sync_tiles(
     }
 }
 
+fn sync_preview_transform(entity: &mut EntityWorldMut<'_>, value: Option<Transform>) {
+    let value = value.or_else(|| {
+        let world = entity.world();
+        let transform_id = world.component_id::<Transform>()?;
+        entity
+            .archetype()
+            .components()
+            .iter()
+            .any(|&id| {
+                world
+                    .get_required_components_by_id(id)
+                    .is_some_and(|required| required.iter_ids().any(|id| id == transform_id))
+            })
+            .then_some(Transform::IDENTITY)
+    });
+    set_optional(entity, value);
+}
+
 fn set_optional<T: Component + PartialEq>(entity: &mut EntityWorldMut<'_>, value: Option<T>) {
     if entity.get::<T>() != value.as_ref() {
         if let Some(value) = value {
@@ -1636,18 +1745,20 @@ fn set_optional<T: Component + PartialEq>(entity: &mut EntityWorldMut<'_>, value
 fn camera_geometry(
     camera: ViewportCamera2D,
     extent: Extent2d,
-) -> Result<(Transform2d, ViewportRect, f32), PreviewError> {
+) -> Result<(Transform, ViewportRect, f32), PreviewError> {
     let viewport = ViewportRect::from_extent(extent).ok_or(PreviewError::InvalidExtent)?;
     let logical = camera.panel_size().as_vec2().as_dvec2();
     let aspect_adjustment =
         (logical.x * f64::from(extent.height)) / (logical.y * f64::from(extent.width));
     let viewport_height = (logical.y / f64::from(camera.zoom())) as f32;
-    let transform = Transform2d {
-        translation: camera.center().0,
-        scale: Vec2::new(aspect_adjustment as f32, 1.0),
-        ..Transform2d::IDENTITY
+    let transform = Transform {
+        translation: camera.center().0.extend(0.0),
+        scale: Vec3::new(aspect_adjustment as f32, 1.0, 1.0),
+        ..Transform::IDENTITY
     };
-    ViewMapping2d::orthographic(transform.matrix(), viewport_height, viewport)
+    let affine = projected_affine(&GlobalTransform::from_transform(transform))
+        .ok_or(PreviewError::InvalidCamera)?;
+    ViewMapping2d::orthographic(affine.into(), viewport_height, viewport)
         .ok_or(PreviewError::InvalidCamera)?;
     Ok((transform, viewport, viewport_height))
 }
@@ -1656,8 +1767,22 @@ fn visible_affine(world: &World, entity: Entity) -> Option<Affine2> {
     if !world.get::<InheritedVisibility>(entity)?.get() {
         return None;
     }
-    let affine = world.get::<GlobalTransform2d>(entity)?.affine();
+    projected_affine(world.get::<GlobalTransform>(entity)?)
+}
+
+fn projected_affine(global: &GlobalTransform) -> Option<Affine2> {
+    let (origin, x_axis, y_axis, _) = global.affine_2d_axes();
+    let affine = Affine2::from_cols(x_axis, y_axis, origin);
     affine.is_finite().then_some(affine)
+}
+
+fn presentation_affine(world: &World, entity: Entity) -> Option<Affine3A> {
+    let global = world.get::<GlobalTransform>(entity)?;
+    Some(
+        world
+            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+            .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)),
+    )
 }
 
 fn tile_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
@@ -1692,38 +1817,95 @@ fn rgba8_alpha_pixels(image: &ImageAsset) -> Option<AlphaPixels> {
     Some((extent.width, extent.height, Arc::from(image.pixels())))
 }
 
-fn sprite_painter_order(
+fn sprite_painter_order<'a>(
+    world: &'a World,
+    mut entity: Entity,
+    mut sprite: &'a Sprite,
+    affine: Affine2,
+) -> Option<PainterOrder> {
+    let mut painter = painter_order(
+        world,
+        entity,
+        affine,
+        sprite.layer,
+        sprite.sort_key,
+        sprite.y_sort_anchor,
+    )?;
+    for _ in 0..world.entities().len() {
+        let order = render_order_2d(world, entity);
+        if !sprite.inherit_sort
+            || sprite.layer != 0
+            || order.layer != 0
+            || order.sort_group.is_some()
+            || order.y_sort_offset.is_some()
+            || sprite.y_sort_anchor.is_some()
+        {
+            break;
+        }
+        let Some(parent) = world.get::<ChildOf>(entity).map(ChildOf::parent) else {
+            break;
+        };
+        let Some(parent_sprite) = world.get::<Sprite>(parent) else {
+            break;
+        };
+        let Some(affine) = world
+            .get::<GlobalTransform>(parent)
+            .and_then(projected_affine)
+        else {
+            break;
+        };
+        let Some(order) = painter_order(
+            world,
+            parent,
+            affine,
+            parent_sprite.layer,
+            parent_sprite.sort_key,
+            parent_sprite.y_sort_anchor,
+        ) else {
+            break;
+        };
+        if sprite.sort_key != 0 && sprite.sort_key != order.sort_key {
+            break;
+        }
+        painter.layer = order.layer;
+        painter.sort_key = order.sort_key;
+        painter.sort_y = order.sort_y;
+        entity = parent;
+        sprite = parent_sprite;
+    }
+    Some(painter)
+}
+
+fn render_order_2d(world: &World, entity: Entity) -> GlobalRenderOrder2d {
+    world
+        .get::<RenderOrder2d>(entity)
+        .and_then(|_| world.get::<GlobalRenderOrder2d>(entity).copied())
+        .unwrap_or_else(|| GlobalRenderOrder2d {
+            sub_order: effective_sub_order_2d(world, entity),
+            ..Default::default()
+        })
+}
+
+fn painter_order(
     world: &World,
     entity: Entity,
-    sprite: &Sprite,
-    global: &GlobalTransform2d,
-) -> PainterOrder {
-    if sprite.inherit_sort
-        && sprite.y_sort_anchor.is_none()
-        && let Some(parent) = world.get::<ChildOf>(entity).map(ChildOf::parent)
-        && let (Some(parent_sprite), Some(parent_global)) = (
-            world.get::<Sprite>(parent),
-            world.get::<GlobalTransform2d>(parent),
-        )
-        && parent_sprite.sort_key == sprite.sort_key
-    {
-        return PainterOrder {
-            layer: parent_sprite.layer,
-            z: parent_global.z(),
-            sort_key: sprite.sort_key,
-            sort_y: parent_sprite.y_sort_anchor.map_or(0.0, |anchor| {
-                parent_global.affine().transform_point2(anchor).y
-            }),
-        };
-    }
-    PainterOrder {
-        layer: sprite.layer,
-        z: global.z(),
-        sort_key: sprite.sort_key,
-        sort_y: sprite
-            .y_sort_anchor
-            .map_or(0.0, |anchor| global.affine().transform_point2(anchor).y),
-    }
+    affine: Affine2,
+    layer: i32,
+    sort_key: i32,
+    anchor: Option<Vec2>,
+) -> Option<PainterOrder> {
+    let order = render_order_2d(world, entity);
+    let z = order.sub_order + 0.0;
+    let sort_y = order.y_sort_offset.map_or_else(
+        || anchor.map_or(0.0, |anchor| affine.transform_point2(anchor).y),
+        |offset| affine.translation.y + affine.matrix2.y_axis.y * offset,
+    ) + 0.0;
+    (z.is_finite() && sort_y.is_finite()).then_some(PainterOrder {
+        layer: layer.saturating_add(order.layer),
+        z,
+        sort_key: order.sort_group.unwrap_or(sort_key),
+        sort_y,
+    })
 }
 
 fn sprite_alpha_mask(
@@ -1768,13 +1950,12 @@ fn sprite_alpha_mask(
 }
 
 fn entity_own_clip_masks(world: &World, entity: Entity, masks: &mut Vec<PickClipMask2D>) {
-    let Some(global) = world.get::<GlobalTransform2d>(entity) else {
+    let Some(global) = world.get::<GlobalTransform>(entity) else {
         return;
     };
-    let affine = global.affine();
-    if !affine.is_finite() {
+    let Some(affine) = projected_affine(global) else {
         return;
-    }
+    };
     if let Some(&clip) = world.get::<ClipMask2d>(entity) {
         masks.push(PickClipMask2D {
             world_from_local: affine,

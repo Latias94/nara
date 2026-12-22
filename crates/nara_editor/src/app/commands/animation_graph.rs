@@ -6,10 +6,88 @@ use nara_asset::{
     NpakEntryKind, SuffixClassification, classify_authoring_filename, model::ModelAsset,
     source::ProjectAssetSource,
 };
+use nara_core::EntityUuid;
 use nara_core::vfs::{self, DirAssetSource, VfsPath};
 use nara_editor_core::animation_graph_preview::*;
-use nara_scene::spatial::Transform3d;
-use std::{cell::RefCell, sync::Weak, time::Duration};
+use nara_editor_core::{DocumentStamp, EditorSession};
+use nara_reflect::Schema;
+use nara_scene::authoring::SceneEntity;
+use nara_scene::spatial::{RenderOrder2d, Transform};
+use std::{cell::RefCell, collections::BTreeSet, sync::Weak, time::Duration};
+
+type RestContext = (DocumentStamp, Option<EntityUuid>);
+
+fn rest_context(session: &EditorSession) -> RestContext {
+    (session.stamp(), session.selection().active())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Binding {
+    target: Option<EntityUuid>,
+    resolved: Option<EntityUuid>,
+    owner_alias: bool,
+    order: Option<RenderOrder2d>,
+}
+
+fn binding(session: &EditorSession, target: Option<EntityUuid>) -> anyhow::Result<Binding> {
+    let scene = session.preview_scene();
+    let owner = session.selection().active();
+    let resolved = match (owner, target) {
+        (Some(owner), Some(id)) if scene.animation_targets.players().contains_key(&owner) => {
+            Some(scene.animation_targets.resolve(owner, id))
+        }
+        (Some(owner), Some(id)) => Some(
+            session
+                .expanded_scene()
+                .and_then(|expanded| expanded.expanded_entity_reference(owner, id))
+                .unwrap_or(id),
+        ),
+        (_, Some(id)) => Some(id),
+        (_, None) => owner,
+    };
+    let row = resolved
+        .and_then(|id| scene.entities.binary_search_by_key(&id, |row| row.id).ok())
+        .map(|i| &scene.entities[i]);
+    let order = row
+        .map(SceneEntity::typed::<RenderOrder2d>)
+        .transpose()?
+        .flatten();
+    Ok(Binding {
+        target,
+        resolved,
+        owner_alias: target.is_some() && owner == resolved,
+        order,
+    })
+}
+
+fn bind_render_order_rest(
+    session: &EditorSession,
+    rig: &mut PreviewRig,
+) -> anyhow::Result<Vec<Binding>> {
+    let targets: BTreeSet<_> = rig
+        .clips
+        .values()
+        .flat_map(PropertyAnimationClip::tracks)
+        .filter(|t| t.target_child.is_some() || t.component.as_str() == RenderOrder2d::COMPONENT_ID)
+        .map(|t| t.target_child)
+        .collect();
+    targets
+        .into_iter()
+        .map(|target| {
+            let bound = binding(session, target)?;
+            match target {
+                Some(id) if !bound.owner_alias => {
+                    if let Some(order) = bound.order {
+                        rig.render_order_rest.insert(id, order);
+                    }
+                }
+                _ => rig.owner_render_order_rest = bound.order,
+            }
+            Ok(bound)
+        })
+        .collect()
+}
+
 impl EditorApp {
     /// Select and evaluate an indexed graph for an embedded workbench or an offscreen capture.
     pub fn open_animation_graph(
@@ -70,7 +148,11 @@ pub(in crate::app) fn is_graph(path: &VfsPath) -> bool {
         })
     )
 }
-fn load(ws: &Workspace, path: &VfsPath) -> anyhow::Result<AnimationGraphPreviewController> {
+fn load(
+    ws: &Workspace,
+    path: &VfsPath,
+    panel: &mut GraphPanel,
+) -> anyhow::Result<AnimationGraphPreviewController> {
     let project = &ws.project;
     let db = project.asset_database();
     let directory = DirAssetSource::new(project.directory())?;
@@ -116,7 +198,7 @@ fn load(ws: &Workspace, path: &VfsPath) -> anyhow::Result<AnimationGraphPreviewC
                 node.id,
                 PreviewBone {
                     parent: node.parent.map(|i| model.nodes()[i as usize].id),
-                    rest: Transform3d::try_from_affine(node.local_transform)
+                    rest: Transform::try_from_affine(node.local_transform)
                         .context("Invalid bone transform")?,
                 },
             );
@@ -136,13 +218,28 @@ fn load(ws: &Workspace, path: &VfsPath) -> anyhow::Result<AnimationGraphPreviewC
             "Missing animation product {reference}"
         );
     }
-    controller.attach(|g| Ok(Box::new(AnimationGraphPreviewSession::new(g, rig)?)))?;
+    let session = ws.session();
+    panel.rest_context = Some(rest_context(session));
+    let bindings = bind_render_order_rest(session, &mut rig)?;
+    if bindings.is_empty() {
+        panel.rest_context = None;
+    }
+    let aliases = bindings
+        .iter()
+        .filter(|b| b.owner_alias)
+        .filter_map(|b| b.target)
+        .collect();
+    panel.bindings = bindings;
+    let graph = nara_editor_core::bind_preview_owner(controller.graph(), &mut rig, &aliases)?;
+    controller.attach(|_| Ok(Box::new(AnimationGraphPreviewSession::new(&graph, rig)?)))?;
     Ok(controller)
 }
 
 struct GraphPanel {
     root: PathBuf,
     revision: u64,
+    rest_context: Option<RestContext>,
+    bindings: Vec<Binding>,
     path: VfsPath,
     controller: Option<AnimationGraphPreviewController>,
     selected: Option<usize>,
@@ -153,16 +250,40 @@ impl GraphPanel {
         let mut panel = Self {
             root: ws.project.directory().into(),
             revision: ws.asset_scan_revision,
+            rest_context: None,
+            bindings: Vec::new(),
             path: path.clone(),
             controller: None,
             selected: None,
             error: String::new(),
         };
-        match load(ws, path) {
+        match load(ws, path, &mut panel) {
             Ok(controller) => panel.controller = Some(controller),
             Err(e) => panel.error = format!("{e:#}"),
         }
         panel
+    }
+    fn refresh(&mut self, ws: &Workspace, path: &VfsPath) {
+        let session = ws.session();
+        let current = rest_context(session);
+        if self.rest_context.is_none_or(|old| old == current) {
+            return;
+        }
+        if self.controller.is_some()
+            && self.bindings.iter().all(|previous| {
+                binding(session, previous.target).is_ok_and(|next| next == *previous)
+            })
+        {
+            self.rest_context = Some(current);
+            return;
+        }
+        let mut next = Self::new(ws, path);
+        next.selected = self.selected.filter(|&i| {
+            next.controller
+                .as_ref()
+                .is_some_and(|controller| i < controller.graph().parameters.len())
+        });
+        *self = next;
     }
     fn dispatch(&mut self, action: &str, store: &mut DataStore) -> anyhow::Result<()> {
         let c = self.controller.as_mut().context("Preview unavailable")?;
@@ -340,13 +461,14 @@ pub(in crate::app) fn update(
             && panels[i].1.path == *path
             && panels[i].1.revision == ws.asset_scan_revision
         {
+            panels[i].1.refresh(ws, path);
             &mut panels[i].1
         } else {
             if let Some(i) = index {
                 panels.swap_remove(i);
             }
             let lease: Arc<str> = path.as_str().into();
-            let mut panel = GraphPanel::new(ws, path);
+            let panel = GraphPanel::new(ws, path);
             if let Some(UiValue::Str(old)) = store.get(key)
                 && old.as_ref() == path.as_str()
             {
@@ -355,11 +477,12 @@ pub(in crate::app) fn update(
             set_value(store, "nara.anim.path", UiValue::Str(lease.clone()));
             set_str(store, "nara.anim.value_input", "");
             set_str(store, "nara.anim.time_input", "");
-            let playing = panel.sync(store, 0.);
             panels.push((Arc::downgrade(&lease), panel));
-            return playing;
+            &mut panels.last_mut().unwrap().1
         };
-        if let Some(action) = action {
+        if let Some(action) = action
+            && panel.controller.is_some()
+        {
             panel.error = panel
                 .dispatch(action, store)
                 .err()
@@ -368,3 +491,6 @@ pub(in crate::app) fn update(
         panel.sync(store, delta)
     })
 }
+
+#[cfg(test)]
+mod tests;

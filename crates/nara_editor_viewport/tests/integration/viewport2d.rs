@@ -1,9 +1,10 @@
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-use nara_core::{Affine2, EntityUuid, Mat3, Vec2};
+use nara_core::{Affine2, Affine3A, EntityUuid, Mat3, Vec2, Vec3};
 use nara_editor_viewport::viewport::{
     Gizmo2D, GizmoDelta2D, GizmoGeometry2D, GizmoHandle, GizmoSnap, GridSnap, LocalBounds2D,
     PanelPoint, PanelSize, PickCandidate2D, ToolMode, ViewportCamera2D, WorldPoint,
+    project_affine_xy,
 };
 
 fn camera(zoom: f32) -> ViewportCamera2D {
@@ -167,11 +168,19 @@ fn picking_uses_paint_order_and_the_half_open_pane() {
 
 #[test]
 fn picking_and_selection_outline_share_the_exact_reflected_sheared_quad() {
-    let transform = Affine2::from_cols(
-        Vec2::new(-2.0, 1.0),
-        Vec2::new(0.5, 2.0),
-        Vec2::new(7.0, 4.0),
+    let affine = Affine3A::from_mat3_translation(
+        Mat3::from_cols(
+            Vec3::new(-2.0, 1.0, 3.0),
+            Vec3::new(0.5, 2.0, -0.75),
+            Vec3::new(4.0, -3.0, 2.0),
+        ),
+        Vec3::new(7.0, 4.0, 19.0),
     );
+    let transform = project_affine_xy(affine);
+    assert!(nara_scene::spatial::Transform::try_from_affine(affine).is_none());
+    assert_eq!(transform.matrix2.x_axis, Vec2::new(-2.0, 1.0));
+    assert_eq!(transform.matrix2.y_axis, Vec2::new(0.5, 2.0));
+    assert!(transform.matrix2.determinant() < 0.0);
     let candidate =
         PickCandidate2D::from_matrix(entity(1), unit_bounds(), transform.into()).unwrap();
     assert_eq!(
@@ -200,6 +209,18 @@ fn picking_rejects_degenerate_or_projective_inputs() {
     assert_eq!(LocalBounds2D::new(Vec2::ZERO, Vec2::X), None);
     assert_eq!(LocalBounds2D::new(Vec2::ONE, Vec2::ZERO), None);
     assert_eq!(LocalBounds2D::new(Vec2::ZERO, Vec2::splat(f32::NAN)), None);
+    for affine in [
+        Affine3A::from_mat3_translation(
+            Mat3::from_cols(Vec3::X, Vec3::new(2.0, 0.0, 1.0), Vec3::Z),
+            Vec3::ZERO,
+        ),
+        Affine3A::from_translation(Vec3::new(f32::INFINITY, 0.0, 0.0)),
+    ] {
+        assert_eq!(
+            PickCandidate2D::new(entity(1), unit_bounds(), project_affine_xy(affine)),
+            None
+        );
+    }
     for invalid in [
         Affine2::from_scale(Vec2::Y),
         Affine2::from_cols(Vec2::ONE, Vec2::splat(2.0), Vec2::ZERO),

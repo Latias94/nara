@@ -18,7 +18,7 @@ use nara_render_data::{
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SpriteSource},
     components::{AnimationSource, Camera2dSource, Spline2d, SpriteAnimatorSource, TilemapSource},
-    spatial::{Transform2d, Visibility},
+    spatial::{RenderOrder2d, Transform, Visibility},
 };
 
 /// How an authored 2D component is handled in the static 2D editor scene viewport.
@@ -72,7 +72,8 @@ macro_rules! preview_2d_table {
 
 const PREVIEW_2D_CAPABILITIES: &[Preview2dCapability] = preview_2d_table! {
     Supported => [
-        Transform2d::COMPONENT_ID => "2D local transform propagated into preview world space",
+        Transform::COMPONENT_ID => "Unified local transform projected into preview world space",
+        RenderOrder2d::COMPONENT_ID => "Painter order accumulated independently of geometric depth",
         Visibility::COMPONENT_ID => "Hierarchy visibility propagated into the 2D preview",
         SpriteSource::COMPONENT_ID => "Hydrated to preview Sprite with orientation, nine-slice, blend mode, normal map/scale, and 2D material",
         TilemapSource::COMPONENT_ID => "Hydrated to preview Tilemap across native .tileset.ron, Tiled, and LDtk tileset products",
@@ -261,7 +262,7 @@ mod tests {
     use nara_scene::{
         authoring::{ColliderSource, SceneComponent, SceneDocument, SceneEntity, SpriteSource},
         components::TilemapSource,
-        spatial::Transform2d,
+        spatial::{RenderOrder2d, Transform},
     };
 
     use super::{
@@ -291,7 +292,8 @@ mod tests {
             );
         }
         for supported in [
-            Transform2d::COMPONENT_ID,
+            Transform::COMPONENT_ID,
+            RenderOrder2d::COMPONENT_ID,
             SpriteSource::COMPONENT_ID,
             TilemapSource::COMPONENT_ID,
             PointLight2d::COMPONENT_ID,
@@ -324,7 +326,7 @@ mod tests {
     fn report_distinguishes_supported_overlay_play_only_and_unknown_2d_components() {
         let mut doc = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7838399".parse().unwrap());
         let mut lamp = SceneEntity::new(entity_id(1), "Lamp");
-        lamp.set(&Transform2d::IDENTITY).unwrap();
+        lamp.set(&Transform::IDENTITY).unwrap();
         lamp.set(&SpriteSource::default()).unwrap();
         lamp.set(&PointLight2d::default()).unwrap();
         lamp.set(&SpotLight2d::default()).unwrap();
@@ -346,7 +348,7 @@ mod tests {
         lamp.set(&ColliderSource::default()).unwrap();
 
         let mut fx = SceneEntity::new(entity_id(2), "Particles");
-        fx.set(&Transform2d::IDENTITY).unwrap();
+        fx.set(&Transform::IDENTITY).unwrap();
         fx.set(&ParticleEmitter2d::default()).unwrap();
         fx.components.insert(
             ComponentTypeId::new("nara.CustomEffect2d"),

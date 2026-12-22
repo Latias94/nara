@@ -114,9 +114,7 @@ impl Workspace {
         let id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).ok()?;
         let mut row = SceneEntity::new(id, "New 3D Entity");
         row.parent = parent;
-        if let Err(error) = row.set(&nara_scene::spatial::Transform3d::from_translation(
-            position,
-        )) {
+        if let Err(error) = row.set(&nara_scene::spatial::Transform::from_translation(position)) {
             self.warn(error.to_string());
             return None;
         }
@@ -171,7 +169,7 @@ impl Workspace {
             });
             let mut entity = SceneEntity::new(id, name);
             entity.parent = parent;
-            entity.set(&Transform2d::from_translation(center))?;
+            entity.set(&Transform::from_xy(center.x, center.y))?;
             let mut commands = Vec::new();
             if let Some(asset) = image {
                 entity.set(&SpriteSource {

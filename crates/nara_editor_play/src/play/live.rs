@@ -296,7 +296,7 @@ pub const LIVE_SAMPLE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub(super) struct LiveSampleCache {
     samples: VecDeque<(LiveFieldSample, usize)>,
     total_bytes: usize,
-    invalidations: VecDeque<(LiveFieldAddress, LiveSampleStamp)>,
+    invalidations: VecDeque<(writes::WriteScope, LiveSampleStamp)>,
 }
 
 /// Retains the launch baseline and last observed runtime values after Snapshot Play ends.
@@ -436,11 +436,13 @@ pub enum LiveWriteOp {
         target: LiveEntityAddress,
         component: ComponentTypeId,
     },
-    WriteTransforms2d {
+    /// Packed `[tx, ty]` rows preserve geometric Z, orientation, and scale.
+    WriteTransformsXy {
         targets: Vec<LiveEntityAddress>,
         values: Vec<f32>,
     },
-    WriteTransforms3d {
+    /// Packed `[tx, ty, tz, qx, qy, qz, qw, sx, sy, sz]` rows replace the full pose.
+    WriteTransforms {
         targets: Vec<LiveEntityAddress>,
         values: Vec<f32>,
     },

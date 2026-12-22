@@ -1138,10 +1138,8 @@ impl ProposalStatus {
             if !promoted.is_some_and(|entities| entities.contains(&entity))
                 && (!changed
                     || old.is_some_and(|old| {
-                        old.world_transform_2d == next.world_transform_2d
-                            && old.world_transform_3d == next.world_transform_3d
-                            && old.local_transform_2d == next.local_transform_2d
-                            && old.local_transform_3d == next.local_transform_3d
+                        old.world_affine == next.world_affine
+                            && old.local_transform == next.local_transform
                             && !find_row(&before_scene.entities, entity)
                                 .zip(find_row(&proposed_scene.entities, entity))
                                 .is_some_and(|(before, after)| {
@@ -1158,7 +1156,7 @@ impl ProposalStatus {
                 before_scene,
                 proposed_scene,
             };
-            let checks = if next.world_transform_2d.is_none() && next.world_transform_3d.is_none() {
+            let checks = if next.world_affine.is_none() {
                 let unknown = SpatialQueryResult::Unknown {
                     reason: "the entity has no resolved world pose".into(),
                 };

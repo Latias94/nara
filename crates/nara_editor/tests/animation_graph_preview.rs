@@ -18,7 +18,7 @@ fn project() -> tempfile::TempDir {
     )
     .unwrap();
     fs::write(assets.join("pilot.anim.ron.meta"),r#"AssetMeta(id:"919617ea-c89c-4f83-9cce-b084de435a83",importer:"nara.property-animation",settings:())"#).unwrap();
-    fs::write(assets.join("pilot.anim.ron"),r#"PropertyAnimationClip(duration_ns:1000000000,mode:Loop,tracks:[(component:"nara.Transform3d",path:"translation",keyframes:[(time_ns:0,value:Vec3((0.0,0.0,0.0))),(time_ns:1000000000,value:Vec3((1.0,0.0,0.0)))])])"#).unwrap();
+    fs::write(assets.join("pilot.anim.ron"),r#"PropertyAnimationClip(duration_ns:1000000000,mode:Loop,tracks:[(component:"nara.Transform",path:"translation",keyframes:[(time_ns:0,value:Vec3((0.0,0.0,0.0))),(time_ns:1000000000,value:Vec3((1.0,0.0,0.0)))])])"#).unwrap();
     fs::write(assets.join("pilot.animgraph.ron.meta"),r#"AssetMeta(id:"919617ea-c89c-4f83-9cce-b084de435a84",importer:"nara.animation-graph",settings:())"#).unwrap();
     fs::write(assets.join("pilot.animgraph.ron"),r#"AnimationGraph(parameters:[(name:"speed",default:Float(0.75)),(name:"jump",default:Trigger),(name:"moving",default:Bool(true))],root:StateMachine((initial:0,states:[(name:"Idle",node:C_),(name:"Run",node:Blend1D((parameter:"speed",samples:[(0.0,C_),(1.0,C_)])))],transitions:[(from:State(0),to:1,conditions:[Bool(parameter:"moving",value:true)],crossfade_ns:200000000)])))"#.replace("C_",r#"Clip((clip:Asset("919617ea-c89c-4f83-9cce-b084de435a83")))"#)).unwrap();
     tmp

@@ -1,5 +1,5 @@
 use nara_core::{Quat, Vec3};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 use super::{GridSnap, PanelPoint, ViewportCamera3D, dot, narrow_vec3};
 
@@ -18,7 +18,7 @@ pub struct PlacementSurface3D {
 /// The pose displayed while dragging an asset over the viewport.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlacementPreview3D {
-    transform: Transform3d,
+    transform: Transform,
     normal: Vec3,
 }
 
@@ -78,17 +78,17 @@ impl PlacementPreview3D {
             return None;
         }
         Some(Self {
-            transform: Transform3d {
+            transform: Transform {
                 translation,
                 rotation: surface_rotation(normal),
-                ..Transform3d::IDENTITY
+                ..Transform::IDENTITY
             },
             normal: narrow_vec3(normal),
         })
     }
 
     #[must_use]
-    pub const fn transform(self) -> Transform3d {
+    pub const fn transform(self) -> Transform {
         self.transform
     }
 

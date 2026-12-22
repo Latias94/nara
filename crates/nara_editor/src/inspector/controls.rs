@@ -347,7 +347,7 @@ impl InspectorPanel {
         } else {
             None
         };
-        let mut angles = (row_id(store, index) == Some("nara.Transform3d::rotation"))
+        let mut angles = (row_id(store, index) == Some("nara.Transform::rotation"))
             .then(|| self.rotation_degrees.clone());
         let commands = match bound.commands(
             session,
@@ -388,12 +388,11 @@ impl InspectorPanel {
 mod tests {
     use super::*;
     use nara_core::Vec2;
-    use nara_scene::spatial::Transform2d;
+    use nara_scene::spatial::Transform;
 
     #[test]
     fn euler_degrees_edit_quaternion_and_history_names_the_entity() {
         use nara_core::{Quat, Vec3};
-        use nara_scene::spatial::Transform3d;
         let (_copy, mut ws) = crate::workspace::fixture();
         let entity = ws.create_3d(Vec3::ONE).unwrap();
         assert!(ws.apply(EditorCommand::Rename {
@@ -414,9 +413,7 @@ mod tests {
             .as_list()
             .unwrap()
             .iter()
-            .position(|r| {
-                r.as_object().unwrap()["id"].as_str() == Some("nara.Transform3d::rotation")
-            })
+            .position(|r| r.as_object().unwrap()["id"].as_str() == Some("nara.Transform::rotation"))
             .unwrap();
         let fields = row(&store, index).unwrap().as_object().unwrap();
         assert_eq!(fields["kind"].as_str(), Some("vec3"));
@@ -442,7 +439,7 @@ mod tests {
             .iter()
             .find(|r| r.id == entity)
             .unwrap()
-            .typed::<Transform3d>()
+            .typed::<Transform>()
             .unwrap()
             .unwrap()
             .rotation;
@@ -464,7 +461,7 @@ mod tests {
         let mut store = DataStore::new();
         InspectorPanel::seed(&mut store);
         panel.sync(&mut store, &ws, false, true);
-        let id = "nara.Transform2d::scale";
+        let id = "nara.Transform::scale";
         let index = store
             .get(store.find_path("nara.inspector.rows").unwrap())
             .unwrap()
@@ -480,7 +477,7 @@ mod tests {
                 .iter()
                 .find(|row| row.id == entity)
                 .unwrap()
-                .typed::<Transform2d>()
+                .typed::<Transform>()
                 .unwrap()
                 .unwrap()
                 .scale
@@ -504,9 +501,9 @@ mod tests {
             ),
             ControlResult::Accepted { .. }
         ));
-        assert_eq!(scale(&ws), Vec2::new(6., 3.));
+        assert_eq!(scale(&ws), nara_core::Vec3::new(6., 3., 3.));
         assert!(ws.undo());
-        assert_eq!(scale(&ws), Vec2::new(2., 1.));
+        assert_eq!(scale(&ws), nara_core::Vec3::new(2., 1., 1.));
     }
 
     #[test]
@@ -527,11 +524,11 @@ mod tests {
         let index = rows
             .iter()
             .position(|r| {
-                r.as_object().unwrap()["id"].as_str() == Some("nara.Transform2d::translation")
+                r.as_object().unwrap()["id"].as_str() == Some("nara.Transform::translation")
             })
             .unwrap();
         let row = rows[index].as_object().unwrap();
-        assert_eq!(row["kind"].as_str(), Some("vec2"));
+        assert_eq!(row["kind"].as_str(), Some("vec3"));
         assert_eq!(row["x"], UiValue::Null);
         assert_eq!(row["mixed"], UiValue::Bool(true));
         let positions = |ws: &Workspace| {
@@ -542,7 +539,7 @@ mod tests {
                     .iter()
                     .find(|e| e.id == id)
                     .unwrap()
-                    .typed::<Transform2d>()
+                    .typed::<Transform>()
                     .unwrap()
                     .unwrap()
                     .translation
@@ -575,7 +572,7 @@ mod tests {
                 canonical: vec![UiValue::Null]
             }
         );
-        let moved = original.map(|p| p + Vec2::new(2., 0.));
+        let moved = original.map(|position| position + nara_core::Vec3::new(2., 0., 0.));
         assert_eq!(positions(&ws), moved);
         assert!(ws.undo());
         assert_eq!(positions(&ws), original);
@@ -602,7 +599,10 @@ mod tests {
                 canonical: vec![UiValue::F64(7.)]
             }
         );
-        assert_eq!(positions(&ws), original.map(|p| Vec2::new(7., p.y)));
+        assert_eq!(
+            positions(&ws),
+            original.map(|position| nara_core::Vec3::new(7., position.y, position.z))
+        );
         assert_eq!(panel.draft_count(), 0);
     }
 

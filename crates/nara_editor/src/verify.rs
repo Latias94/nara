@@ -831,7 +831,7 @@ impl VerifyDriver {
                 .iter()
                 .filter(|row| {
                     row.components
-                        .contains_key(&ComponentTypeId::new("nara.Transform2d"))
+                        .contains_key(&ComponentTypeId::new("nara.Transform"))
                 })
                 .take(2)
                 .map(|row| row.id)
@@ -980,12 +980,15 @@ pub(crate) fn copy_relay_project(root: &std::path::Path) -> Result<TempDir> {
             )?;
         }
     }
+    #[cfg(test)]
+    crate::workspace::migrate_fixture_assets(scratch.path())?;
     Ok(scratch)
 }
 
 fn verify_prefab(root: &std::path::Path) -> Result<()> {
     use nara_project::workflow::ProjectTrust;
-    use nara_scene::spatial::Transform2d;
+    use nara_reflect::SchemaValue;
+    use nara_scene::spatial::Transform;
     let copy = copy_relay_project(root)?;
     let open = || Workspace::open(copy.path(), ProjectTrust::Untrusted, None);
     let mut ws = open()?;
@@ -999,25 +1002,27 @@ fn verify_prefab(root: &std::path::Path) -> Result<()> {
         .find(|row| row.prefab.is_some())
         .context("Missing prefab mount")?
         .id;
-    let rotation = |session: &nara_editor_core::EditorSession, entity: EntityUuid| -> Result<f32> {
+    let rotation = |session: &nara_editor_core::EditorSession,
+                    entity: EntityUuid|
+     -> Result<nara_core::Quat> {
         Ok(session
             .preview_scene()
             .entities
             .iter()
             .find(|row| row.id == entity)
             .context("Missing projected entity")?
-            .typed::<Transform2d>()?
-            .context("Missing Transform2d")?
+            .typed::<Transform>()?
+            .context("Missing Transform")?
             .rotation)
     };
     let original = rotation(ws.session(), instance)?;
-    let expected = original + 0.5;
+    let expected = original * nara_core::Quat::from_rotation_z(0.5);
     ensure!(
         ws.apply(EditorCommand::SetField {
             entities: vec![instance],
-            component: ComponentTypeId::new("nara.Transform2d"),
+            component: ComponentTypeId::new("nara.Transform"),
             path: "rotation".parse()?,
-            value: ComponentValue::f64(expected.into())?
+            value: expected.encode()?
         }),
         "Cannot edit prefab override"
     );
@@ -1027,7 +1032,7 @@ fn verify_prefab(root: &std::path::Path) -> Result<()> {
     crate::inspector::InspectorPanel::seed(&mut store);
     inspector.sync(&mut store, &ws, false, true);
     let (_, edit) = inspector
-        .request_apply_prefab("nara.Transform2d::rotation")
+        .request_apply_prefab("nara.Transform::rotation")
         .context("Inspector did not bind the rotation override")?;
     ensure!(
         ws.session().can_apply_to_prefab(&edit),

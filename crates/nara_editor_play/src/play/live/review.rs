@@ -107,7 +107,7 @@ impl LiveSampleCache {
         if self
             .invalidations
             .iter()
-            .any(|(field, stamp)| *stamp > sample.stamp && fields_intersect(field, &sample.field))
+            .any(|(field, stamp)| *stamp > sample.stamp && field.intersects(&sample.field))
         {
             return;
         }
@@ -141,26 +141,56 @@ impl LiveSampleCache {
     }
 
     pub(super) fn invalidate(&mut self, field: &LiveFieldAddress, stamp: LiveSampleStamp) {
+        self.invalidate_scope(super::writes::WriteScope::Field(field.clone()), stamp);
+    }
+
+    pub(super) fn invalidate_scope(
+        &mut self,
+        scope: super::writes::WriteScope,
+        stamp: LiveSampleStamp,
+    ) {
+        let mut preserved = None;
         self.samples.retain(|(seen, bytes)| {
-            let keep = seen.stamp > stamp || !fields_intersect(&seen.field, field);
+            let keep = seen.stamp > stamp || !scope.intersects(&seen.field);
+            if !keep
+                && matches!(scope, super::writes::WriteScope::Xy(_))
+                && seen.field.path.top_level_field() == Some("translation")
+                && let Some(z) = seen.value.get("z")
+            {
+                let mut field = seen.field.clone();
+                field.path = nara_reflect::ComponentFieldPath::from_fields(["translation", "z"]);
+                preserved = Some(LiveFieldSample {
+                    field,
+                    stamp: seen.stamp,
+                    value: z.clone(),
+                });
+            }
             if !keep {
                 self.total_bytes = self.total_bytes.saturating_sub(*bytes);
             }
             keep
         });
+        if let Some(z) = preserved
+            && !self
+                .samples
+                .iter()
+                .any(|(sample, _)| sample.field == z.field && sample.stamp >= z.stamp)
+        {
+            self.record(z);
+        }
         if let Some(index) = self
             .invalidations
             .iter()
-            .position(|(seen, _)| seen == field)
+            .position(|(seen, _)| *seen == scope)
         {
             if self.invalidations[index].1 > stamp {
                 return;
             }
             self.invalidations.remove(index);
-        } else if self.invalidations.len() == LIVE_SAMPLE_CACHE_CAPACITY {
+        } else if self.invalidations.len() == super::writes::MAX_WRITE_RECORDS {
             self.invalidations.pop_front();
         }
-        self.invalidations.push_back((field.clone(), stamp));
+        self.invalidations.push_back((scope, stamp));
     }
 }
 

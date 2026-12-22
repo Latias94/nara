@@ -14,7 +14,9 @@ use dopesheet::{
     transaction::{EditDelta, EditOp},
     view::Viewport2D,
 };
-pub use nara_animation::{Easing, KeyframeValue, PropertyAnimationClip, PropertyPlaybackMode};
+pub use nara_animation::{
+    Easing, KeyframeValue, PropertyAnimationClip, PropertyAnimationError, PropertyPlaybackMode,
+};
 use nara_animation::{PropertyAnimationClipError, PropertyKeyframe, PropertyMarker, PropertyTrack};
 
 mod interaction;
@@ -1393,6 +1395,52 @@ mod tests {
     }
 
     #[test]
+    fn unified_spatial_tracks_keep_their_paths_through_dopesheet_edits() {
+        for (component, path, value, channels) in [
+            ("nara.Transform", "translation", "Vec3((1.0, 2.0, 3.0))", 3),
+            ("nara.Transform", "rotation_z", "F32(12.0)", 1),
+            (
+                "nara.Transform",
+                "rotation_euler",
+                "Vec3((1.0, 2.0, 12.0))",
+                3,
+            ),
+            ("nara.Transform", "scale", "Vec3((1.0, -2.0, 3.0))", 3),
+            ("nara.RenderOrder2d", "sub_order", "F32(1.25)", 1),
+        ] {
+            let clip = PropertyAnimationClip::from_ron(&format!(
+                r#"(duration_ns:100000000, tracks:[(component:"{component}",path:"{path}",
+                    keyframes:[(time_ns:0,value:{value})])])"#,
+            ))
+            .unwrap();
+            let mut editor =
+                AnimationTimelineSession::new("spatial.anim.ron", clip.clone()).unwrap();
+            let summary = &editor.track_summaries()[0];
+            assert_eq!(summary.label, format!("{component}.{path}"));
+            assert_eq!(summary.editable_channels, channels);
+            assert!(
+                editor
+                    .apply(InsertSampledKey {
+                        track_index: 0,
+                        time_ms: 50
+                    })
+                    .unwrap()
+            );
+            let rebuilt = editor.to_clip().unwrap();
+            assert_eq!(rebuilt.tracks()[0].component.as_str(), component);
+            assert_eq!(rebuilt.tracks()[0].path.to_string(), path);
+            assert_eq!(
+                rebuilt.tracks()[0].keyframes()[1].value,
+                clip.tracks()[0].keyframes()[0].value
+            );
+            assert!(editor.undo().unwrap());
+            assert_eq!(editor.to_clip().unwrap(), clip);
+            assert!(editor.redo().unwrap());
+            assert_eq!(editor.to_clip().unwrap(), rebuilt);
+        }
+    }
+
+    #[test]
     fn rejected_changes_are_atomic_and_preserve_redo() {
         let mut editor = session();
         assert!(editor.apply(upsert(4.0)).unwrap());
@@ -1666,16 +1714,16 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn relay_curve_insertion_is_one_undo_and_round_trips_with_disk_guard() {
-        use nara_core::Vec2;
+        use nara_core::Vec3;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cell-breathe.anim.ron");
         let source = r#"(
     duration_ns: 1600000000,
     mode: PingPong,
     tracks: [
-        (component: "nara.Transform2d", path: "scale", keyframes: [
-            (time_ns: 0, value: Vec2((1.0, 1.0)), easing: SineInOut),
-            (time_ns: 1600000000, value: Vec2((1.22, 1.22))),
+        (component: "nara.Transform", path: "scale", keyframes: [
+            (time_ns: 0, value: Vec3((1.0, 1.0, 1.0)), easing: SineInOut),
+            (time_ns: 1600000000, value: Vec3((1.22, 1.22, 1.0))),
         ]),
     ],
 )
@@ -1684,11 +1732,11 @@ mod tests {
         let mut editor = AnimationTimelineSession::open(&path).unwrap();
         let original = editor.to_clip().unwrap();
         for (ms, expected) in [(0, 1.), (800, 1.11), (1600, 1.22), (2400, 1.11)] {
-            let KeyframeValue::Vec2(value) = editor.sample(0, Duration::from_millis(ms)).unwrap()
+            let KeyframeValue::Vec3(value) = editor.sample(0, Duration::from_millis(ms)).unwrap()
             else {
                 panic!()
             };
-            assert!(value.abs_diff_eq(Vec2::splat(expected), 1e-5));
+            assert!(value.abs_diff_eq(Vec3::new(expected, expected, 1.0), 1e-5));
         }
         editor
             .apply(InsertSampledKey {
@@ -1698,7 +1746,7 @@ mod tests {
             .unwrap();
         let sampled = original.tracks()[0].sample(Duration::from_millis(800));
         assert_eq!(&editor.selected_track_keys()[1].value, sampled.as_ref());
-        let value = KeyframeValue::Vec2(Vec2::new(1.30, 0.90));
+        let value = KeyframeValue::Vec3(Vec3::new(1.30, 0.90, 1.0));
         editor
             .apply(SetKeyValue {
                 track_index: 0,

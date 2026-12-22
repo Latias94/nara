@@ -4,7 +4,7 @@ use nara_core::Vec2;
 use nara_core::{Color, EntityUuid, Vec3};
 use nara_reflect::Schema as _;
 #[cfg(feature = "authoring")]
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     components::{
@@ -196,7 +196,7 @@ impl SceneIssue {
             Self::MissingCamera3d => {
                 row.name = "Camera".into();
                 row.set(
-                    &Transform3d::from_translation(Vec3::new(0., 4., 8.))
+                    &Transform::from_translation(Vec3::new(0., 4., 8.))
                         .looking_at(Vec3::ZERO, Vec3::Y),
                 )?;
                 row.set(&Camera3dSource::default())?;
@@ -204,13 +204,13 @@ impl SceneIssue {
             Self::MissingLighting => {
                 row.name = "Sun Light".into();
                 row.set(
-                    &Transform3d::from_translation(Vec3::new(4., 8., 3.))
+                    &Transform::from_translation(Vec3::new(4., 8., 3.))
                         .looking_at(Vec3::ZERO, Vec3::Y),
                 )?;
                 row.set(&DirectionalLight::default())?;
             }
             Self::MissingGround => {
-                row.set(&Transform3d::from_translation(Vec3::new(0., -0.1, 0.)))?;
+                row.set(&Transform::from_translation(Vec3::new(0., -0.1, 0.)))?;
                 row.set(&Collider3dSource {
                     half_extents: Vec3::new(6., 0.1, 6.),
                     ..Default::default()

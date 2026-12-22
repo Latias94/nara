@@ -1,13 +1,13 @@
 use fret_core::{EditMode, UiValue};
 use nara_core::{Mat3, Quat};
 use nara_reflect::{ComponentValue, SchemaValue};
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 // XYZ controls compose as Z * Y * X. Keep the nearest equivalent angles
 // across the +/-180 boundary and keep roll stable at the pitch poles.
 fn degrees(value: &ComponentValue, previous: Option<[f64; 3]>) -> Option<[f64; 3]> {
     let rotation = Quat::decode(value.into(), "rotation").ok()?;
-    let basis = Mat3::from_quat(Transform3d::from_rotation(rotation).orientation());
+    let basis = Mat3::from_quat(Transform::from_rotation(rotation).orientation());
     let x = basis.x_axis;
     let y = basis.y_axis;
     let z = basis.z_axis;

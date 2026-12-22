@@ -25,10 +25,10 @@ fn bind(ws: &mut Workspace, entity: EntityUuid) -> LiveFieldSample {
         },
         field: LiveFieldAddress {
             target,
-            component: ComponentTypeId::new("nara.Transform2d"),
+            component: ComponentTypeId::new("nara.Transform"),
             path: "rotation".parse().unwrap(),
         },
-        value: ComponentValue::f64(1.25).unwrap(),
+        value: crate::workspace::rotation_value(1.25),
     }
 }
 
@@ -64,7 +64,7 @@ fn failed_keep_marks_only_conflicts_and_rechecks_after_sampling_and_history() {
     for sample in [&a, &b] {
         assert!(ws.observe_field(sample.clone(), &clear).unwrap());
     }
-    edit(&mut ws, &a, ComponentValue::f64(0.5).unwrap());
+    edit(&mut ws, &a, crate::workspace::rotation_value(0.5));
     assert!(!ws.keep_live_all());
     assert_eq!(status(&ws, &a), "Rejected");
     assert_eq!(status(&ws, &b), "Live");
@@ -74,7 +74,7 @@ fn failed_keep_marks_only_conflicts_and_rechecks_after_sampling_and_history() {
     ws.observe_field(a.clone(), &clear).unwrap();
     assert_eq!(status(&ws, &a), "Rejected");
     let mut advanced = a.clone();
-    advanced.value = ComponentValue::f64(1.75).unwrap();
+    advanced.value = crate::workspace::rotation_value(1.75);
     ws.observe_field(advanced, &clear).unwrap();
     assert_eq!(status(&ws, &a), "Rejected");
     ws.observe_field(a.clone(), &clear).unwrap();
@@ -212,7 +212,7 @@ fn feedback_is_bounded_and_discarded_at_stop_and_review_clear() {
     let (_project, mut ws) = crate::workspace::fixture();
     let id = ws.create(Vec2::ZERO, None, None).unwrap();
     let mut sample = bind(&mut ws, id);
-    sample.value = ComponentValue::f64(0.).unwrap();
+    sample.value = crate::workspace::rotation_value(0.);
     ws.observe_field(sample.clone(), &BTreeMap::new()).unwrap();
     assert!(ws.live.feedback.entries.is_empty());
     assert_eq!(
@@ -241,4 +241,34 @@ fn feedback_is_bounded_and_discarded_at_stop_and_review_clear() {
     ws.dismiss_post_play();
     assert_eq!(ws.live.feedback.bytes, 0);
     assert!(ws.live.feedback.entries.is_empty() && ws.live.baseline.is_none());
+}
+
+#[test]
+fn keep_all_never_splices_quaternion_hemispheres() {
+    use nara_reflect::SchemaValue;
+    let (_project, mut ws) = crate::workspace::fixture();
+    let id = ws.create(Vec2::ZERO, None, None).unwrap();
+    let sample = bind(&mut ws, id);
+    let a = std::f32::consts::FRAC_1_SQRT_2;
+    let initial = nara_core::Quat::from_xyzw(0., 0., a, a);
+    let live = nara_core::Quat::from_xyzw(0., 0., -a, a);
+    edit(&mut ws, &sample, initial.encode().unwrap());
+    let mut sample = bind(&mut ws, id);
+    sample.value = live.encode().unwrap();
+    ws.observe_field(sample.clone(), &BTreeMap::new()).unwrap();
+    assert_eq!(ws.live_deltas.len(), 1);
+    assert!(ws.live_deltas.contains_key(&field_key(&sample)));
+    edit(&mut ws, &sample, (-live).encode().unwrap());
+    assert!(ws.keep_live_all());
+    let current = ws
+        .live
+        .baseline
+        .as_ref()
+        .unwrap()
+        .compared_values(ws.session(), &sample)
+        .unwrap()
+        .1;
+    assert_eq!(current, (-live).encode().unwrap());
+    ws.observe_field(sample, &BTreeMap::new()).unwrap();
+    assert!(ws.live_deltas.is_empty());
 }

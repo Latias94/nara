@@ -153,12 +153,7 @@ impl InspectorPanel {
 
         let mut ui_rows = Vec::new();
         let mut components: Vec<_> = model.components.iter().collect();
-        components.sort_by_key(|component| {
-            !matches!(
-                component.id.as_str(),
-                "nara.Transform2d" | "nara.Transform3d"
-            )
-        });
+        components.sort_by_key(|component| component.id.as_str() != "nara.Transform");
         for component in components {
             let section_key = component.id.as_str().to_owned();
             let expanded =
@@ -341,7 +336,7 @@ impl InspectorPanel {
                     if let Some(kind) = stops::kind(shape) {
                         label.push_str(kind.hint());
                     }
-                    let numbers = if row_id == "nara.Transform3d::rotation"
+                    let numbers = if row_id == "nara.Transform::rotation"
                         && widget_kind == FieldWidgetKind::Vector(4)
                     {
                         label = "Rotation (°)".into();

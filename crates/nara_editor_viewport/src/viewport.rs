@@ -29,9 +29,10 @@ pub use preview_support::{
 #[cfg(feature = "authoring")]
 pub use tile_brush::{TileBrushState, TileGrid, TileStroke, autotile_mask, selected_tilemap};
 
-use nara_core::{Mat3, Vec2};
+use nara_core::{Affine2, Affine3A, Mat3, Vec2};
 #[cfg(feature = "authoring")]
 pub use nara_editor_core::{TileBrushMode, ToolMode};
+use nara_scene::spatial::GlobalTransform;
 
 #[cfg(feature = "authoring")]
 pub use crate::viewport_common::GizmoTransformError;
@@ -49,6 +50,13 @@ pub use picking::{
 pub use transform::GizmoSelection2D;
 
 const FLIP_Y: Vec2 = Vec2::new(1.0, -1.0);
+
+/// Projects the affine's XY basis columns directly, retaining reflection and shear.
+#[must_use]
+pub fn project_affine_xy(affine: Affine3A) -> Affine2 {
+    let (origin, x_axis, y_axis, _) = GlobalTransform::from_affine(affine).affine_2d_axes();
+    Affine2::from_cols(x_axis, y_axis, origin)
+}
 
 /// A position in pane-local logical pixels, including positions outside the pane during capture.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -1,6 +1,10 @@
 mod assets;
 mod autosave;
 mod documents;
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+pub(crate) use fixtures::migrate_fixture_assets;
 pub mod hot_reload;
 pub mod jobs;
 mod live;
@@ -35,7 +39,7 @@ use nara_scene::{
     authoring::{
         SceneAssetRecord, SceneComponent, SceneEntity, SpriteSource, builtin_component_schemas,
     },
-    spatial::{Transform2d, Visibility},
+    spatial::{Transform, Visibility},
 };
 #[cfg(test)]
 use std::fs;
@@ -496,6 +500,7 @@ pub(crate) fn copy_vault_project() -> tempfile::TempDir {
             std::fs::copy(file.path(), assets.join(file.file_name())).unwrap();
         }
     }
+    migrate_fixture_assets(project.path()).unwrap();
     project
 }
 
@@ -511,5 +516,10 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Workspace) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) fn rotation_value(angle: f32) -> ComponentValue {
+    use nara_reflect::SchemaValue;
+    nara_core::Quat::from_rotation_z(angle).encode().unwrap()
+}
 #[cfg(test)]
 pub(crate) use tests::stage_post_play_review;

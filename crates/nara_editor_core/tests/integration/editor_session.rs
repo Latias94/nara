@@ -1,6 +1,6 @@
 use std::fs;
 
-use nara_core::{AssetId, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, Vec3, vfs::VfsPath};
 use nara_editor_core::{
     EditorCommand, EditorDocument, EditorError, EditorProject, EditorRegistry, EditorSession,
     HierarchyModel, InspectorModel, InspectorValue, PrefabFieldOverride,
@@ -15,7 +15,7 @@ use nara_scene::{
         PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
         SpriteSource, UnknownComponent, builtin_component_schemas, prefab::PrefabError,
     },
-    spatial::Transform2d,
+    spatial::Transform,
 };
 
 fn id(n: u64) -> EntityUuid {
@@ -91,8 +91,7 @@ fn actor(n: u64, value: u64) -> SceneEntity {
             ComponentValue::map([("shield", ComponentValue::U64(value))]),
         ),
     );
-    row.set(&Transform2d::from_translation(Vec2::new(n as f32, 0.0)))
-        .unwrap();
+    row.set(&Transform::from_xy(n as f32, 0.0)).unwrap();
     row
 }
 
@@ -272,11 +271,11 @@ fn mixed_fields_gestures_and_unknown_components_survive_save_and_reopen() {
     assert!(fs::read_to_string(&path).unwrap().contains(payload));
     assert_eq!(
         loaded.entities[0]
-            .typed::<Transform2d>()
+            .typed::<Transform>()
             .unwrap()
             .unwrap()
             .translation,
-        Vec2::X
+        Vec3::X
     );
     session
         .apply(EditorCommand::RemoveComponent {

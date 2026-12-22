@@ -28,7 +28,7 @@ fn animation_actions_round_trip_the_selected_asset() {
             &path,
             r#"PropertyAnimationClip(
                 duration_ns: 1000000000,
-                tracks: [(component: "nara.Transform2d", path: "z",
+                tracks: [(component: "nara.RenderOrder2d", path: "sub_order",
                     keyframes: [(time_ns: 0, value: F32(1.5))])],
             )"#,
         )

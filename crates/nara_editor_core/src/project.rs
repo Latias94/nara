@@ -899,7 +899,7 @@ impl EditorProject {
                 .get(&asset)
                 .ok_or(ProjectError::MissingDocument(asset))?;
             let document = if asset == id { prefab } else { source };
-            expand_prefabs_for_editor(document, catalog, |target| {
+            let expanded = expand_prefabs_for_editor(document, catalog, |target| {
                 if target == id {
                     return Ok(prefab.clone());
                 }
@@ -915,6 +915,7 @@ impl EditorProject {
                     source,
                 }))
             })?;
+            crate::document::validate_domains(&expanded.document, catalog)?;
         }
         lock.replace_document(&path, &baseline, prefab, schemas)
             .map_err(|error| match error {

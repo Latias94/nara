@@ -200,9 +200,9 @@ mod tests {
         let mut panel = InspectorPanel::default();
         let mut store = DataStore::new();
         InspectorPanel::seed(&mut store);
-        ws.create(Vec2::ONE, None, None).unwrap();
+        crate::inspector::tests::ordered_entity(&mut ws, Vec2::ONE);
         panel.sync(&mut store, &ws, false, true);
-        let row = "nara.Transform2d::rotation";
+        let row = "nara.RenderOrder2d::sub_order";
         let field = panel.fields[row].clone();
         let state = |store: &DataStore| {
             let rows = store
@@ -315,10 +315,10 @@ mod tests {
         let mut panel = InspectorPanel::default();
         let mut store = DataStore::new();
         InspectorPanel::seed(&mut store);
-        let a = ws.create(Vec2::ZERO, None, None).unwrap();
-        let b = ws.create(Vec2::ONE, None, None).unwrap();
-        let c = ws.create(Vec2::ONE, None, None).unwrap();
-        let row = "nara.Transform2d::rotation";
+        let a = crate::inspector::tests::ordered_entity(&mut ws, Vec2::ZERO);
+        let b = crate::inspector::tests::ordered_entity(&mut ws, Vec2::ONE);
+        let c = crate::inspector::tests::ordered_entity(&mut ws, Vec2::ONE);
+        let row = "nara.RenderOrder2d::sub_order";
         ws.select([a, b]);
         panel.sync(&mut store, &ws, false, true);
         let type_value = |panel: &mut InspectorPanel, store: &mut DataStore, text: &str| {
@@ -341,8 +341,8 @@ mod tests {
         type_value(&mut panel, &mut store, "3");
         assert!(ws.apply(EditorCommand::SetField {
             entities: vec![b],
-            component: nara_reflect::ComponentTypeId::new("nara.Transform2d"),
-            path: ComponentFieldPath::from_fields(["rotation"]),
+            component: nara_reflect::ComponentTypeId::new("nara.RenderOrder2d"),
+            path: ComponentFieldPath::from_fields(["sub_order"]),
             value: ComponentValue::f64(4.).unwrap()
         }));
         panel.sync(&mut store, &ws, false, true);
@@ -356,15 +356,15 @@ mod tests {
 #[test]
 fn collapsed_section_retains_its_draft_binding() {
     let (_root, mut ws) = crate::workspace::fixture();
-    let entity = ws.create(nara_core::Vec2::ZERO, None, None).unwrap();
+    let entity = crate::inspector::tests::ordered_entity(&mut ws, nara_core::Vec2::ZERO);
     let mut panel = InspectorPanel::default();
     let mut store = DataStore::new();
     InspectorPanel::seed(&mut store);
     panel.sync(&mut store, &ws, false, true);
-    let key = "nara.Transform2d::rotation";
+    let key = "nara.RenderOrder2d::sub_order";
     let bound = panel.fields[key].clone();
     panel.record_text(&mut store, Some(&bound), Some("1.25"));
-    panel.toggle_section("nara.Transform2d");
+    panel.toggle_section("nara.RenderOrder2d");
     panel.sync(&mut store, &ws, false, true);
     assert!(!panel.fields.contains_key(key));
     assert!(panel.apply_pending_drafts(&mut store, &mut ws));
@@ -376,10 +376,10 @@ fn collapsed_section_retains_its_draft_binding() {
             .iter()
             .find(|e| e.id == entity)
             .unwrap()
-            .typed::<nara_scene::spatial::Transform2d>()
+            .typed::<nara_scene::spatial::RenderOrder2d>()
             .unwrap()
             .unwrap()
-            .rotation,
+            .sub_order,
         1.25
     );
 }

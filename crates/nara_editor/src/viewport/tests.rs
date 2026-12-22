@@ -1,7 +1,7 @@
 use super::*;
 use fret_render::UiSurface;
 use nara_core::{AssetId, vfs::DirAssetSource};
-use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::Transform;
 
 #[test]
 fn workspace_preview_updates_lighting_on_create_hide_and_undo() {
@@ -22,7 +22,7 @@ fn workspace_preview_updates_lighting_on_create_hide_and_undo() {
     let light = DirectionalLight2d::default()
         .with_color(nara_core::Color::rgb(1.0, 0.5, 0.25))
         .with_intensity(4.0);
-    sun.set(&Transform2d::IDENTITY).unwrap();
+    sun.set(&Transform::IDENTITY).unwrap();
     sun.set(&light).unwrap();
     sun.set(&LightInfluence2d {
         order: -5,
@@ -238,10 +238,10 @@ fn exercise_interleaved_buttons() {
             .iter()
             .find(|row| row.id == entity)
             .unwrap()
-            .typed::<Transform2d>()
+            .typed::<Transform>()
             .unwrap()
             .unwrap()
-            .translation
+            .xy()
     };
 
     send(&mut ws, down(PointerButton::Primary, point));
@@ -271,7 +271,7 @@ fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
     use nara_core::Quat;
     use nara_editor_core::EditorCommand;
     use nara_editor_viewport::viewport3d::GizmoHandle3d;
-    use nara_scene::{authoring::SceneEntity, spatial::Transform3d};
+    use nara_scene::{authoring::SceneEntity, spatial::Transform};
     let (_copy, mut ws) = crate::workspace::fixture();
     let id = open_spatial_tab(&mut ws);
     let mut viewport = EditorViewport::new().unwrap();
@@ -279,15 +279,12 @@ fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
     assert_eq!(viewport.mode, ViewportMode::TwoD);
     let target = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
     let mut row = SceneEntity::new(target, "Target");
-    row.set(&Transform3d::IDENTITY).unwrap();
+    row.set(&Transform::IDENTITY).unwrap();
     assert!(ws.apply(EditorCommand::Create(row)));
     viewport.sync_workspace(&ws);
-    assert_eq!(
-        viewport.mode,
-        ViewportMode::ThreeD,
-        "{:?}",
-        viewport.last_error
-    );
+    assert_eq!(viewport.mode, ViewportMode::TwoD);
+    viewport.toggle_mode();
+    assert_eq!(viewport.mode, ViewportMode::ThreeD);
     viewport.toggle_mode();
     assert!(ws.apply(EditorCommand::Rename {
         entity: target,
@@ -325,11 +322,11 @@ fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
     let camera = viewport.camera_3d;
     let read = |ws: &Workspace| {
         ws.session().preview_scene().entities[0]
-            .typed::<Transform3d>()
+            .typed::<Transform>()
             .unwrap()
             .unwrap()
     };
-    let mut expected = Transform3d::IDENTITY;
+    let mut expected = Transform::IDENTITY;
     for (tool, handle) in [
         (ToolMode::Move, GizmoHandle3d::TranslateX),
         (ToolMode::Move, GizmoHandle3d::TranslateXY),
@@ -463,6 +460,7 @@ fn spatial_pointer_capture_rolls_back_on_focus_loss_and_commits_once_on_release(
         let target = ws.create_3d(Vec3::ZERO).unwrap();
         let mut viewport = EditorViewport::new().unwrap();
         viewport.sync_workspace(&ws);
+        viewport.toggle_mode();
         assert_eq!(viewport.mode, ViewportMode::ThreeD);
         let (mut ui, _mount, node) = scene_pane();
         let bounds = ui.tree.bounds(node).unwrap();
@@ -577,6 +575,7 @@ fn picking_uses_last_successfully_presented_spatial_frame() {
     let target = ws.create_3d(Vec3::ZERO).unwrap();
     let mut viewport = EditorViewport::new().unwrap();
     viewport.sync_workspace(&ws);
+    viewport.toggle_mode();
     let center = PanelPoint(viewport.camera_3d.panel_size().as_vec2() * 0.5);
     assert!(viewport.pick_3d(center).is_none());
     present(&mut viewport, &ws, Vec2::ZERO);
@@ -621,9 +620,26 @@ fn picking_uses_last_successfully_presented_spatial_frame() {
 
 #[test]
 fn first_layout_frames_once_and_manual_mode_survives_same_document_refresh() {
+    use nara_editor_core::{EditorCommand, EntityPreset};
+
+    let create_cube = |ws: &mut Workspace, position| {
+        let entity = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+        assert!(
+            ws.apply(
+                EditorCommand::create_preset(
+                    entity,
+                    "Cube",
+                    EntityPreset::Cube,
+                    Vec2::ZERO,
+                    position
+                )
+                .unwrap()
+            )
+        );
+    };
     let (_copy, mut ws) = crate::workspace::fixture();
     open_spatial_tab(&mut ws);
-    ws.create_3d(Vec3::X * 10.).unwrap();
+    create_cube(&mut ws, Vec3::X * 10.);
     let mut viewport = EditorViewport::new().unwrap();
     let initial = viewport.camera_3d;
     viewport.sync_workspace(&ws);
@@ -647,7 +663,7 @@ fn first_layout_frames_once_and_manual_mode_survives_same_document_refresh() {
     viewport.sync_workspace(&ws);
     assert_eq!(viewport.mode, ViewportMode::TwoD);
     open_spatial_tab(&mut ws);
-    ws.create_3d(Vec3::ONE).unwrap();
+    create_cube(&mut ws, Vec3::ONE);
     viewport.sync_workspace(&ws);
     assert_eq!(viewport.mode, ViewportMode::ThreeD);
 }
@@ -667,6 +683,9 @@ impl SpatialPane {
         let mut viewport = EditorViewport::new().unwrap();
         viewport.tool = tool;
         viewport.sync_workspace(ws);
+        if viewport.mode != ViewportMode::ThreeD {
+            viewport.toggle_mode();
+        }
         viewport.camera_3d =
             ViewportCamera3D::new(size, Vec3::Z * 8., Vec3::ZERO, Default::default()).unwrap();
         let origin = Vec2::new(b.x, b.y);
@@ -804,7 +823,7 @@ fn spatial_drag_release_samples_final_pointer_and_shift() {
         assert!(ws.undo());
         assert_eq!(
             ws.session().preview_scene().entities[0]
-                .typed::<nara_scene::spatial::Transform3d>()
+                .typed::<nara_scene::spatial::Transform>()
                 .unwrap()
                 .unwrap()
                 .translation,
@@ -818,20 +837,20 @@ fn spatial_drag_release_samples_final_pointer_and_shift() {
 fn rejected_spatial_gizmo_consumes_press_without_clobbering_selection() {
     crate::blueprints::with_workbench_stack(|| {
         use nara_editor_core::EditorCommand;
-        use nara_scene::{authoring::SceneEntity, spatial::Transform3d};
+        use nara_scene::{authoring::SceneEntity, spatial::Transform};
         let (_copy, mut ws) = crate::workspace::fixture();
         open_spatial_tab(&mut ws);
         let parent = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
         let child = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
         let mut root = SceneEntity::new(parent, "Collapsed");
-        root.set(&Transform3d {
+        root.set(&Transform {
             scale: Vec3::new(0., 1., 1.),
             ..Default::default()
         })
         .unwrap();
         let mut row = SceneEntity::new(child, "Child");
         row.parent = Some(parent);
-        row.set(&Transform3d::IDENTITY).unwrap();
+        row.set(&Transform::IDENTITY).unwrap();
         assert!(ws.apply(EditorCommand::Batch(vec![
             EditorCommand::Create(root),
             EditorCommand::Create(row)
@@ -932,9 +951,7 @@ fn spatial_select_marquee_uses_the_presented_camera_and_reverse_range() {
 #[test]
 fn spatial_placement_rejects_images_and_batches_model_and_prefab() {
     use nara_core::vfs::VfsPath;
-    use nara_scene::{
-        authoring::SceneEntity, components::ModelScene3dSource, spatial::Transform3d,
-    };
+    use nara_scene::{authoring::SceneEntity, components::ModelScene3dSource, spatial::Transform};
     let root = tempfile::tempdir().unwrap();
     let assets = root.path().join("assets");
     std::fs::create_dir(&assets).unwrap();
@@ -951,7 +968,7 @@ fn spatial_placement_rejects_images_and_batches_model_and_prefab() {
         EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap(),
         "Root",
     );
-    row.set(&Transform3d::IDENTITY).unwrap();
+    row.set(&Transform::IDENTITY).unwrap();
     prefab.entities.push(row);
     prefab.write(assets.join("Actor.prefab.ron")).unwrap();
     let mut ws = Workspace::open(
@@ -995,7 +1012,7 @@ fn spatial_placement_rejects_images_and_batches_model_and_prefab() {
             .iter()
             .find(|r| r.id == entity)
             .unwrap();
-        let transform = placed.typed::<Transform3d>().unwrap().unwrap();
+        let transform = placed.typed::<Transform>().unwrap().unwrap();
         if name == "Model.glb" {
             assert_eq!(transform.translation, Vec3::X);
         } else {
@@ -1032,7 +1049,7 @@ fn render_shaded_fixture() {
     use nara_scene::{
         authoring::SceneEntity,
         components::ModelScene3dSource,
-        spatial::{Transform3d, Visibility},
+        spatial::{Transform, Visibility},
     };
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("assets");
@@ -1074,7 +1091,7 @@ fn render_shaded_fixture() {
     let back = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
     let mut panel = SceneEntity::new(front, "Imported panel");
     panel
-        .set(&Transform3d::from_xyz(-0.65, 1.62, 1.6).with_rotation(Quat::from_rotation_y(-0.52)))
+        .set(&Transform::from_xyz(-0.65, 1.62, 1.6).with_rotation(Quat::from_rotation_y(-0.52)))
         .unwrap();
     panel
         .set(&ModelScene3dSource {
@@ -1087,7 +1104,7 @@ fn render_shaded_fixture() {
         })
         .unwrap();
     let mut rear = SceneEntity::new(back, "Selected clay block");
-    rear.set(&Transform3d::from_xyz(0.0, 1.0, 0.0).with_scale(Vec3::new(0.56, 1.9, 0.56)))
+    rear.set(&Transform::from_xyz(0.0, 1.0, 0.0).with_scale(Vec3::new(0.56, 1.9, 0.56)))
         .unwrap();
     assert!(ws.apply(EditorCommand::Batch(vec![
         EditorCommand::DeclareAsset(asset),
@@ -1186,7 +1203,7 @@ fn render_shaded_fixture() {
         .iter_mut()
         .find(|row| row.id == front)
         .unwrap();
-    let mut transform = row.typed::<Transform3d>().unwrap().unwrap();
+    let mut transform = row.typed::<Transform>().unwrap().unwrap();
     transform.translation.y += 0.15;
     row.set(&transform).unwrap();
     let changes = nara_editor_core::SceneChangeSet {
@@ -1403,6 +1420,7 @@ fn same_gpu_3d_2d_3d_switch_and_device_recovery() {
         ws.create_3d(Vec3::ZERO).unwrap();
         let mut viewport = EditorViewport::new().unwrap();
         viewport.sync_workspace(&ws);
+        viewport.toggle_mode();
         let (mut ui, _mount, node) = scene_pane();
         let (config, instance) = create_shared_gpu().unwrap();
         let mut shared = SharedGpuContext::from_shared(&config).unwrap().unwrap();
@@ -1456,13 +1474,13 @@ fn same_gpu_3d_2d_3d_switch_and_device_recovery() {
 fn incomplete_geometry_keeps_full_and_incremental_spatial_sync_live() {
     use nara_editor_core::{EditorCommand, InspectorModel};
     use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue};
-    use nara_scene::{authoring::SceneEntity, components::Collider3dSource, spatial::Transform3d};
+    use nara_scene::{authoring::SceneEntity, components::Collider3dSource, spatial::Transform};
     let (_copy, mut ws) = crate::workspace::fixture();
     open_spatial_tab(&mut ws);
     let [target, other] = [0, 1].map(|_| EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap());
     for id in [target, other] {
         let mut row = SceneEntity::new(id, "Target");
-        row.set(&Transform3d::IDENTITY).unwrap();
+        row.set(&Transform::IDENTITY).unwrap();
         if id == target {
             row.set(&Collider3dSource::default()).unwrap();
         }
@@ -1490,7 +1508,7 @@ fn incomplete_geometry_keeps_full_and_incremental_spatial_sync_live() {
         let x = (i + 1) as f32;
         assert!(ws.apply(EditorCommand::SetField {
             entities: vec![other],
-            component: ComponentTypeId::new("nara.Transform3d"),
+            component: ComponentTypeId::new("nara.Transform"),
             path: ComponentFieldPath::from_fields(["translation", "x"]),
             value: ComponentValue::f64(x.into()).unwrap()
         }));
@@ -1700,16 +1718,16 @@ fn timeline_previews_relay_scale_only_in_the_viewport() {
     check(&mut viewport, &panel, &ws, Vec2::splat(1.11));
     panel.timeline_command("add", &mut store, &mut ws);
     panel.sync_timeline(&mut store, &ws, 0., true);
-    set_str(&mut store, "nara.anim.value_input", "(1.30, 0.90)");
+    set_str(&mut store, "nara.anim.value_input", "1.30");
     panel.timeline_command("value", &mut store, &mut ws);
     panel.sync_timeline(&mut store, &ws, 0., true);
-    check(&mut viewport, &panel, &ws, Vec2::new(1.30, 0.90));
+    check(&mut viewport, &panel, &ws, Vec2::new(1.30, 1.11));
     panel.timeline_command("undo", &mut store, &mut ws);
     assert!(!panel.animation_pending());
     check(&mut viewport, &panel, &ws, Vec2::splat(1.11));
     panel.timeline_command("redo", &mut store, &mut ws);
     panel.timeline_command("save", &mut store, &mut ws);
-    check(&mut viewport, &panel, &ws, Vec2::new(1.30, 0.90));
+    check(&mut viewport, &panel, &ws, Vec2::new(1.30, 1.11));
     panel.timeline_command("play", &mut store, &mut ws);
     panel.sync_timeline(&mut store, &ws, 0.8, false);
     panel.timeline_command("play", &mut store, &mut ws);
@@ -1721,7 +1739,8 @@ fn timeline_previews_relay_scale_only_in_the_viewport() {
         panel.animation_preview(&ws).unwrap().2,
         std::time::Duration::from_millis(400)
     );
-    check(&mut viewport, &panel, &ws, Vec2::new(1.30, 0.90));
+    let unchanged_y = 1.0 + 0.22 * (1.0 - std::f32::consts::FRAC_PI_4.cos()) * 0.5;
+    check(&mut viewport, &panel, &ws, Vec2::new(1.30, unchanged_y));
     panel.timeline_command("undo", &mut store, &mut ws);
     panel.timeline_command("cancel", &mut store, &mut ws);
     check(&mut viewport, &panel, &ws, Vec2::ONE);
@@ -1738,7 +1757,7 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
     use nara_scene::{
         authoring::{SceneDocument, SceneEntity},
         components::Collider3dSource,
-        spatial::Transform3d,
+        spatial::Transform,
     };
 
     let (_tmp, mut ws) = crate::workspace::fixture();
@@ -1765,7 +1784,7 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
         "91c87da8-b82a-4a5f-90d0-ab6ea3881001".parse().unwrap(),
         "LeftJamb",
     );
-    left.set(&Transform3d::from_translation(Vec3::new(-1.35, 1.5, 0.0)))
+    left.set(&Transform::from_translation(Vec3::new(-1.35, 1.5, 0.0)))
         .unwrap();
     left.set(&Collider3dSource {
         shape: "cuboid".into(),
@@ -1778,7 +1797,7 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
         "RightJamb",
     );
     right
-        .set(&Transform3d::from_translation(Vec3::new(1.35, 1.5, 0.0)))
+        .set(&Transform::from_translation(Vec3::new(1.35, 1.5, 0.0)))
         .unwrap();
     right
         .set(&Collider3dSource {
@@ -1799,9 +1818,10 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
         "91c87da8-b82a-4a5f-90d0-ab6ea3881003".parse().unwrap(),
         "DoorwayProbeAnchor",
     );
-    marker.set(&Transform3d::IDENTITY).unwrap();
+    marker.set(&Transform::IDENTITY).unwrap();
     assert!(ws.apply(nara_editor_core::EditorCommand::Create(marker)));
     viewport.sync_workspace(&ws);
+    viewport.toggle_mode();
     assert_eq!(viewport.mode, ViewportMode::ThreeD);
     let layout = ViewportLayout {
         origin: Vec2::ZERO,
@@ -1844,7 +1864,7 @@ fn game_camera_blocks_asset_placement_drop_preview_and_picking() {
         viewport::Preview3dViewMode,
         viewport3d::{PlacementPreview3D, PlacementSurface3D},
     };
-    use nara_scene::{authoring::SceneEntity, components::Camera3dSource, spatial::Transform3d};
+    use nara_scene::{authoring::SceneEntity, components::Camera3dSource, spatial::Transform};
 
     let root = tempfile::tempdir().unwrap();
     let assets = root.path().join("assets");
@@ -1861,7 +1881,7 @@ fn game_camera_blocks_asset_placement_drop_preview_and_picking() {
         EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap(),
         "Root",
     );
-    prefab_root.set(&Transform3d::IDENTITY).unwrap();
+    prefab_root.set(&Transform::IDENTITY).unwrap();
     prefab.entities.push(prefab_root);
     prefab.write(assets.join("Actor.prefab.ron")).unwrap();
 
@@ -1877,7 +1897,7 @@ fn game_camera_blocks_asset_placement_drop_preview_and_picking() {
     let camera_id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
     let mut camera_row = SceneEntity::new(camera_id, "GameCamera");
     camera_row
-        .set(&Transform3d::from_translation(Vec3::new(0.0, 2.0, 6.0)))
+        .set(&Transform::from_translation(Vec3::new(0.0, 2.0, 6.0)))
         .unwrap();
     camera_row.set(&Camera3dSource::default()).unwrap();
     assert!(ws.apply(EditorCommand::Create(camera_row)));
@@ -2026,7 +2046,7 @@ fn viewport_reuses_cached_2d_pick_entries_and_tile_occupancy_across_camera_redra
     .unwrap();
 
     let mut row = SceneEntity::new(map_id, "CachedMap");
-    row.set(&Transform2d::from_xy(0.0, 0.0)).unwrap();
+    row.set(&Transform::from_xy(0.0, 0.0)).unwrap();
     row.set(&TilemapSource {
         tileset: tileset_id,
         tile_size: Vec2::splat(16.0),

@@ -1058,10 +1058,10 @@ impl EditorApp {
                                     ws.selected_asset = Some(path);
                                 }
                                 if !self.inspector_panel.pinned
-                                    && !ws
-                                        .selected_asset
-                                        .as_ref()
-                                        .is_some_and(crate::panels::assets::is_animation)
+                                    && !ws.selected_asset.as_ref().is_some_and(|path| {
+                                        crate::panels::assets::is_animation(path)
+                                            || commands::animation_graph::is_graph(path)
+                                    })
                                 {
                                     ws.select([]);
                                 }

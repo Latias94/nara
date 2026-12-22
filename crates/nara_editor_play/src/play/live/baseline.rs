@@ -113,7 +113,8 @@ impl PlayBaselineSnapshot {
     }
 
     pub(super) fn bind_main_scene(&mut self, capabilities: &LiveCapabilities) {
-        if self.instance.is_none()
+        if capabilities.protocol_version == super::PLAY_BRIDGE_PROTOCOL_VERSION
+            && self.instance.is_none()
             && let Some(main) = capabilities.main_scene
             && self.mounted_asset.is_none_or(|asset| main.asset == asset)
             && capabilities
@@ -169,6 +170,28 @@ impl PlayBaselineSnapshot {
     }
 }
 
+impl LiveFieldSample {
+    pub fn is_transform_rotation(&self) -> bool {
+        self.field.component.as_str() == "nara.Transform"
+            && self.field.path == nara_reflect::ComponentFieldPath::from_fields(["rotation"])
+    }
+    pub(super) fn equivalent(&self, a: &ComponentValue, b: &ComponentValue) -> bool {
+        if a == b {
+            return true;
+        }
+        if !self.is_transform_rotation() {
+            return false;
+        }
+        let orientation = |value: &ComponentValue| {
+            let axis = |name| value.get(name)?.as_f64().map(|v| v as f32);
+            nara_core::Vec4::new(axis("x")?, axis("y")?, axis("z")?, axis("w")?).try_normalize()
+        };
+        orientation(a)
+            .zip(orientation(b))
+            .is_some_and(|(a, b)| a.abs_diff_eq(b, 1e-6) || a.abs_diff_eq(-b, 1e-6))
+    }
+}
+
 impl LiveFieldDiff3Way {
     pub fn compare(
         baseline: &ComponentValue,
@@ -176,9 +199,9 @@ impl LiveFieldDiff3Way {
         authoring: &ComponentValue,
     ) -> Self {
         match (
-            &live.value == baseline,
-            authoring == baseline,
-            &live.value == authoring,
+            live.equivalent(&live.value, baseline),
+            live.equivalent(authoring, baseline),
+            live.equivalent(&live.value, authoring),
         ) {
             (true, true, _) => Self::Unchanged,
             (false, true, _) => Self::LiveOnlyChanged,

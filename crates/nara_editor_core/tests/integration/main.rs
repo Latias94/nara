@@ -7,4 +7,6 @@ mod outliner;
 mod project_authoring;
 #[cfg(any(unix, windows))]
 mod redo_reload;
+#[cfg(any(unix, windows))]
+mod unified_transform;
 mod value_draft;

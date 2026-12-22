@@ -836,13 +836,13 @@ fn studio_scale_link_scrubs_all_axes_in_one_edit() {
         let toggle = labeled(&ui.inspector, "Link Scale axes");
         ui.tap_at(center(&ui.inspector, toggle));
         assert_eq!(ui.document(), &before);
-        ui.scrub(ui.control("nara.Transform3d::scale", "x"), 10., None);
+        ui.scrub(ui.control("nara.Transform::scale", "x"), 10., None);
         let scale = |doc: &nara_scene::authoring::SceneDocument| {
             doc.entities
                 .iter()
                 .find(|row| row.id == id)
                 .unwrap()
-                .typed::<nara_scene::spatial::Transform3d>()
+                .typed::<nara_scene::spatial::Transform>()
                 .unwrap()
                 .unwrap()
                 .scale

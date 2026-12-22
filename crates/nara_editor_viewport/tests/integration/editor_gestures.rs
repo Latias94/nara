@@ -1,4 +1,4 @@
-use nara_core::{Affine2, AssetId, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
+use nara_core::{Affine3A, AssetId, DocumentId, EntityUuid, Quat, Vec2, Vec3, vfs::VfsPath};
 use nara_editor_core::{EditorCommand, EditorDocument, EditorError, EditorRegistry, EditorSession};
 use nara_editor_viewport::viewport::{Gizmo2D, GizmoDelta2D, GizmoSelection2D, WorldPoint};
 use nara_reflect::{
@@ -11,7 +11,7 @@ use nara_scene::{
         PrefabInstance, SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
         builtin_component_schemas, prefab::PrefabError,
     },
-    spatial::Transform2d,
+    spatial::Transform,
 };
 
 fn id(n: u64) -> EntityUuid {
@@ -87,8 +87,7 @@ fn actor(n: u64, value: u64) -> SceneEntity {
             ComponentValue::map([("shield", ComponentValue::U64(value))]),
         ),
     );
-    row.set(&Transform2d::from_translation(Vec2::new(n as f32, 0.0)))
-        .unwrap();
+    row.set(&Transform::from_xy(n as f32, 0.0)).unwrap();
     row
 }
 
@@ -96,18 +95,17 @@ fn actor(n: u64, value: u64) -> SceneEntity {
 fn gizmo_applies_one_world_space_edit_across_selected_roots() {
     let mut scene = document();
     let mut separate = actor(1, 1);
-    let outer = Transform2d {
-        translation: Vec2::new(8.0, 0.0),
-        rotation: std::f32::consts::FRAC_PI_2,
-        scale: Vec2::new(2.0, 1.0),
-        ..Default::default()
+    let outer = Transform {
+        translation: Vec3::new(8.0, 0.0, 0.0),
+        rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        scale: Vec3::new(2.0, 1.0, 1.0),
     };
     separate.parent = Some(id(4));
-    separate.set(&Transform2d::from_xy(2.0, 0.0)).unwrap();
+    separate.set(&Transform::from_xy(2.0, 0.0)).unwrap();
     let mut inherited = actor(2, 1);
     inherited.parent = Some(id(5));
     let mut pivot = actor(3, 1);
-    pivot.set(&Transform2d::from_xy(10.0, 0.0)).unwrap();
+    pivot.set(&Transform::from_xy(10.0, 0.0)).unwrap();
     let mut other_parent = actor(4, 1);
     other_parent.set(&outer).unwrap();
     let mut middle = actor(5, 1);
@@ -131,16 +129,16 @@ fn gizmo_applies_one_world_space_edit_across_selected_roots() {
             .iter()
             .find(|row| row.id == entity)
             .unwrap()
-            .typed::<Transform2d>()
+            .typed::<Transform>()
             .unwrap()
             .unwrap()
     };
     let assert_position = |session: &EditorSession, entity, expected: Vec2| {
         let local = transform(session, entity).translation;
         let world = if entity == id(1) {
-            outer.affine().transform_point2(local)
+            outer.affine().transform_point3(local).truncate()
         } else {
-            local
+            local.truncate()
         };
         assert!(
             world.abs_diff_eq(expected, 0.0001),
@@ -159,7 +157,7 @@ fn gizmo_applies_one_world_space_edit_across_selected_roots() {
     assert!(selection.commit(&mut session));
     assert_position(&session, id(1), Vec2::new(12.0, 2.0));
     assert_position(&session, id(3), Vec2::new(14.0, -2.0));
-    assert_eq!(transform(&session, id(2)), Transform2d::from_xy(2.0, 0.0));
+    assert_eq!(transform(&session, id(2)), Transform::from_xy(2.0, 0.0));
     assert!(session.undo().unwrap());
     assert!(!session.can_undo());
     assert_position(&session, id(1), Vec2::new(8.0, 4.0));
@@ -176,7 +174,7 @@ fn gizmo_applies_one_world_space_edit_across_selected_roots() {
     );
     assert_position(&session, id(1), Vec2::new(6.0, -2.0));
     assert_position(&session, id(3), Vec2::new(10.0, 0.0));
-    assert!((transform(&session, id(1)).rotation - std::f32::consts::FRAC_PI_2).abs() < 0.0001);
+    assert!((transform(&session, id(1)).z_angle() - std::f32::consts::FRAC_PI_2).abs() < 0.0001);
     assert!(selection.cancel(&mut session));
 
     let mut selection = begin(&mut session);
@@ -191,11 +189,12 @@ fn gizmo_applies_one_world_space_edit_across_selected_roots() {
     assert!(
         transform(&session, id(1))
             .scale
-            .abs_diff_eq(Vec2::new(0.5, 2.0), 0.0001)
+            .abs_diff_eq(Vec3::new(0.5, 2.0, 1.0), 0.0001)
     );
     assert!(
         transform(&session, id(3))
             .scale
+            .truncate()
             .abs_diff_eq(factors, 0.0001)
     );
     assert!(selection.cancel(&mut session));
@@ -249,7 +248,7 @@ fn local_gizmo_ticks_keep_authored_and_preview_tables_and_roll_back_failed_batch
 
     session.selection_mut().replace([id(2)]);
     let gizmo = Gizmo2D::new(WorldPoint(Vec2::ZERO), 0.0).unwrap();
-    let mut selected = GizmoSelection2D::begin(&mut session, gizmo, |_| Some(Affine2::IDENTITY))
+    let mut selected = GizmoSelection2D::begin(&mut session, gizmo, |_| Some(Affine3A::IDENTITY))
         .unwrap()
         .unwrap();
     let gesture = session.gizmo_lease().unwrap().gesture().clone();
@@ -304,7 +303,7 @@ fn gizmo_2d_rejects_read_only_and_missing_inherited_transforms_before_leasing() 
     scene.entities.push(actor(1, 1));
     let readonly = EditorRegistry::new(
         [ComponentSchema::new(
-            ComponentTypeId::new(<Transform2d as nara_reflect::Schema>::COMPONENT_ID),
+            ComponentTypeId::new(<Transform as nara_reflect::Schema>::COMPONENT_ID),
             "Transform",
             ComponentSchemaVersion::ONE,
         )],

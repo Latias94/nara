@@ -315,7 +315,7 @@ impl PreviewScene {
             let rows = &document.entities;
             let row = &rows[rows.binary_search_by_key(&active, |row| row.id).ok()?];
             let local = row
-                .typed::<nara_scene::spatial::Transform3d>()
+                .typed::<nara_scene::spatial::Transform>()
                 .ok()?
                 .unwrap_or_default();
             let parent = match row.parent {
@@ -325,7 +325,7 @@ impl PreviewScene {
             if mode == GizmoMode3d::Scale {
                 return Gizmo3d::local_scale(world.translation.into(), parent, local.orientation());
             }
-            nara_scene::spatial::Transform3d::try_from_affine(parent)?.orientation()
+            nara_scene::spatial::Transform::try_from_affine(parent)?.orientation()
                 * local.orientation()
         } else {
             Quat::IDENTITY

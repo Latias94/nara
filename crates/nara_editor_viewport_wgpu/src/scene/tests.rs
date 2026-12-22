@@ -1,6 +1,7 @@
 use std::{error::Error as _, fs};
 
 use nara_asset::{AssetScanMode, AssetSourcePath, image::ImageImportError};
+use nara_core::Quat;
 use nara_core::vfs::VfsPath;
 use nara_editor_viewport::viewport::{PanelPoint, PanelSize, WorldPoint};
 use nara_render_2d::material::SpriteMaterialAssetError;
@@ -13,6 +14,7 @@ use nara_scene::authoring::SceneAssetRecord;
 use super::*;
 
 mod lighting_tier1;
+mod unified_spatial;
 
 const PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -48,7 +50,7 @@ fn loop_end_pose_and_restore_use_the_expanded_prefab_child() {
     let [root, local, authored] = [1, 2, 3].map(entity_id);
     let mut child = SceneEntity::new(authored, "Child");
     child.parent = Some(local);
-    child.set(&Transform2d::IDENTITY).unwrap();
+    child.set(&Transform::IDENTITY).unwrap();
     let mut player = SceneEntity::new(local, "Local");
     player
         .set(&nara_scene::components::AnimationSource { clip: asset_id(2) })
@@ -71,7 +73,13 @@ fn loop_end_pose_and_restore_use_the_expanded_prefab_child() {
     scene
         .install_document(doc, Some(&PreviewAssets::default()))
         .unwrap();
-    let clip=PropertyAnimationClip::from_ron(&format!(r#"(duration_ns:1000000000, mode:Loop,tracks:[(target_child:Some("{authored}"),component:"nara.Transform2d",path:"rotation",keyframes:[(time_ns:0,value:F32(0.0)),(time_ns:1000000000,value:F32(1.0))])])"#)).unwrap();
+    let clip = PropertyAnimationClip::from_ron(&format!(
+        r#"(duration_ns: 1000000000, mode: Loop, tracks: [(
+            target_child: Some("{authored}"), component: "nara.Transform", path: "rotation_z",
+            keyframes: [(time_ns: 0, value: F32(0.0)), (time_ns: 1000000000, value: F32(1.0))],
+        )])"#
+    ))
+    .unwrap();
     let stamp = PreviewStamp {
         document: session.stamp(),
         assets: crate::AssetRevision::default(),
@@ -79,16 +87,16 @@ fn loop_end_pose_and_restore_use_the_expanded_prefab_child() {
     let rotation = |s: &PreviewScene| {
         s.runtime
             .world()
-            .get::<Transform2d>(s.entities[&resolved])
+            .get::<Transform>(s.entities[&resolved])
             .unwrap()
             .rotation
     };
     scene
         .preview_animation(doc, stamp, Some((root, &clip, clip.duration())))
         .unwrap();
-    assert_eq!(rotation(&scene), 1.);
+    assert!(rotation(&scene).abs_diff_eq(Quat::from_rotation_z(1.0), 1e-6));
     scene.preview_animation(doc, stamp, None).unwrap();
-    assert_eq!(rotation(&scene), 0.);
+    assert_eq!(rotation(&scene), Quat::IDENTITY);
 }
 
 fn sprite_entity(id: EntityUuid, layer: i32, image: Option<AssetId>) -> SceneEntity {
@@ -172,9 +180,7 @@ fn visibility_patches_only_changed_entities_and_restores_authored_policy() {
 #[test]
 fn offscreen_scene_bounds_are_available_before_the_first_render() {
     let mut sprite = sprite_entity(entity_id(1), 0, None);
-    sprite
-        .set(&Transform2d::from_xy(12_000.0, -8_000.0))
-        .unwrap();
+    sprite.set(&Transform::from_xy(12_000.0, -8_000.0)).unwrap();
     let mut hidden = sprite_entity(entity_id(2), 0, None);
     hidden.set(&Visibility::Hidden).unwrap();
     let mut scene = PreviewScene::new().unwrap();
@@ -195,13 +201,16 @@ fn picks_follow_the_renderer_and_reparenting_preserves_surviving_entities() {
     let back_id = entity_id(3);
     let hidden_id = entity_id(4);
     let mut parent = SceneEntity::new(parent_id, "Hidden parent");
-    let parent_transform = Transform2d {
-        translation: Vec2::new(3.0, 2.0),
-        rotation: 0.3,
-        scale: Vec2::new(2.0, 1.0),
-        z: 4.0,
-    };
+    let parent_transform = Transform::from_xyz(3.0, 2.0, -8.0)
+        .with_rotation_z(0.3)
+        .with_scale(Vec3::new(2.0, 1.0, 3.0));
     parent.set(&parent_transform).unwrap();
+    parent
+        .set(&RenderOrder2d {
+            sub_order: 4.0,
+            ..Default::default()
+        })
+        .unwrap();
     parent.set(&Visibility::Hidden).unwrap();
     let mut front = sprite_entity(front_id, 0, None);
     front.parent = Some(parent_id);
@@ -213,9 +222,10 @@ fn picks_follow_the_renderer_and_reparenting_preserves_surviving_entities() {
         })
         .unwrap();
     let mut back = sprite_entity(back_id, 0, None);
-    back.set(&Transform2d {
-        z: 1.0,
-        ..Transform2d::IDENTITY
+    back.set(&Transform::from_xyz(0.0, 0.0, 12.0)).unwrap();
+    back.set(&RenderOrder2d {
+        sub_order: 1.0,
+        ..Default::default()
     })
     .unwrap();
     let mut hidden = sprite_entity(hidden_id, 10, None);
@@ -224,14 +234,14 @@ fn picks_follow_the_renderer_and_reparenting_preserves_surviving_entities() {
     let mut document = document(vec![front, parent, back, hidden]);
     let mut scene = PreviewScene::new().unwrap();
     scene.set_document(&document, None).unwrap();
-    assert_eq!(
-        scene.world_affine(front_id),
-        Some(parent_transform.affine())
+    let projected = Affine2::from_scale_angle_translation(
+        parent_transform.scale.truncate(),
+        0.3,
+        parent_transform.xy(),
     );
-    assert_eq!(
-        scene.world_affine(parent_id),
-        Some(parent_transform.affine())
-    );
+    for id in [parent_id, front_id] {
+        assert!(scene.world_affine(id).unwrap().abs_diff_eq(projected, 1e-6));
+    }
     assert_eq!(scene.selection_quad(hidden_id), None);
 
     let mut overlay = OverlayFrame::default();
@@ -241,7 +251,7 @@ fn picks_follow_the_renderer_and_reparenting_preserves_surviving_entities() {
     // matching `nara_physics2d` runtime hydration and `nara_project` spatial inspection.
     assert!(
         matches!(overlay.primitives.as_slice(), [OverlayPrimitive::Circle { center, radius, .. }]
-            if *center == parent_transform.translation && (*radius - 2.0).abs() < 1e-6)
+            if *center == parent_transform.xy() && (*radius - 2.0).abs() < 1e-6)
     );
 
     let camera = ViewportCamera2D::new(
@@ -321,7 +331,7 @@ fn image_ids_share_residency_and_bad_edits_leave_the_preview_intact() {
     let initial_frame = world.resource::<RealTime>().frame;
 
     document.entities[0]
-        .set(&Transform2d::from_xy(4.0, 7.0))
+        .set(&Transform::from_xy(4.0, 7.0))
         .unwrap();
     document.entities[1] = sprite_entity(second_id, 0, Some(missing_image));
     assert!(matches!(
@@ -574,9 +584,9 @@ fn incremental_preview_only_reads_delta_rows_and_preserves_surviving_children() 
     let [parent, child, other, new] = [1, 2, 3, 4].map(entity_id);
     let spatial = |id, position| {
         let mut row = SceneEntity::new(id, "Spatial");
-        row.set(&Transform3d {
+        row.set(&Transform {
             translation: position,
-            ..Transform3d::IDENTITY
+            ..Transform::IDENTITY
         })
         .unwrap();
         row
@@ -763,7 +773,7 @@ fn incremental_lights_replace_studio_and_proxy_geometry_survives_transform_edits
     light.set(&PointLight::default()).unwrap();
     doc.entities.push(light);
     doc.entities[0]
-        .set(&Transform3d::from_translation(Vec3::X))
+        .set(&Transform::from_translation(Vec3::X))
         .unwrap();
     scene
         .install_changes(
@@ -876,7 +886,7 @@ fn model_reload_preserves_instances_and_reports_invalid_sources_without_losing_t
         .render_input_3d(camera, extent, CameraShading3d::Lit, &[id])
         .unwrap();
     doc.entities[0]
-        .set(&Transform3d::from_translation(Vec3::X))
+        .set(&Transform::from_translation(Vec3::X))
         .unwrap();
     scene
         .install_changes(
@@ -892,7 +902,7 @@ fn model_reload_preserves_instances_and_reports_invalid_sources_without_losing_t
     assert_eq!(
         scene
             .world()
-            .get::<GlobalTransform3d>(primitive)
+            .get::<GlobalTransform>(primitive)
             .unwrap()
             .affine()
             .translation
@@ -1026,7 +1036,7 @@ fn failed_proxy_install_preserves_previous_world_and_assets() {
 fn hidden_parent_light_restores_studio_lighting() {
     use nara_render_3d::{ProceduralSky, Skybox};
     let mut parent = SceneEntity::new(entity_id(1), "Rig");
-    parent.set(&Transform3d::IDENTITY).unwrap();
+    parent.set(&Transform::IDENTITY).unwrap();
     let mut light = SceneEntity::new(entity_id(2), "Key");
     light.parent = Some(parent.id);
     light.set(&DirectionalLight::default()).unwrap();
@@ -1384,7 +1394,7 @@ fn morph_and_skinned_model_bounds_match_presented_geometry() {
         let mesh = nara_asset::AssetResolver::resolve(world, Some(&slot.0))
             .value
             .unwrap();
-        let global = world.get::<GlobalTransform3d>(entity).unwrap().affine();
+        let global = world.get::<GlobalTransform>(entity).unwrap().affine();
         let weight = world.get::<MorphWeights3d>(entity).unwrap().weights[0];
         let skin = world.get::<SkinnedMesh>(entity);
         assert_eq!(weight, if skin.is_some() { 0.75 } else { 0.25 });
@@ -1504,7 +1514,7 @@ fn audit2d_preview_installs_authored_point_light() {
     let id = entity_id(313);
     let mut row = SceneEntity::new(id, "Lamp");
     let light = nara_render_data::PointLight2d::default().with_radius(37.0);
-    row.set(&Transform2d::from_xy(4.0, 5.0)).unwrap();
+    row.set(&Transform::from_xy(4.0, 5.0)).unwrap();
     row.set(&light).unwrap();
     let mut scene = PreviewScene::new().unwrap();
     scene.set_document(&document(vec![row]), None).unwrap();
@@ -1630,7 +1640,7 @@ fn preview_2d_lighting_updates_removes_and_surfaces_support_manifest() {
     let ambient = Lighting2d {
         ambient: Color::rgb(0.25, 0.3, 0.4),
     };
-    lamp.set(&Transform2d::from_xy(10.0, 12.0)).unwrap();
+    lamp.set(&Transform::from_xy(10.0, 12.0)).unwrap();
     lamp.set(&initial_point).unwrap();
     lamp.set(&spot).unwrap();
     lamp.set(&shadow).unwrap();
@@ -1644,13 +1654,13 @@ fn preview_2d_lighting_updates_removes_and_surfaces_support_manifest() {
         Vec2::new(0.0, 8.0),
     ])
     .unwrap();
-    blocker.set(&Transform2d::from_xy(20.0, 12.0)).unwrap();
+    blocker.set(&Transform::from_xy(20.0, 12.0)).unwrap();
     blocker.set(&occluder).unwrap();
     blocker.set(&polygon).unwrap();
     blocker.set(&Unlit2d).unwrap();
 
     let mut fx = SceneEntity::new(fx_id, "Sparks");
-    fx.set(&Transform2d::IDENTITY).unwrap();
+    fx.set(&Transform::IDENTITY).unwrap();
     fx.set(&ParticleEmitter2d::default()).unwrap();
 
     let mut doc = document(vec![lamp, blocker, fx]);
@@ -1958,7 +1968,7 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
 
     let map_row = |id: EntityUuid, tileset: AssetId| {
         let mut row = SceneEntity::new(id, "Map");
-        row.set(&Transform2d::IDENTITY).unwrap();
+        row.set(&Transform::IDENTITY).unwrap();
         row.set(&TilemapSource {
             tileset,
             tile_size: Vec2::splat(16.0),
@@ -2026,7 +2036,7 @@ fn preview_uses_authored_sprite_layout_and_scaled_open_path() {
     use nara_scene::components::{ColliderGeometrySource, ColliderShapeSource};
     let id = entity_id(1);
     let mut row = sprite_entity(id, 0, None);
-    row.set(&Transform2d::from_xy(4.0, 5.0).with_scale(Vec2::new(2.0, 3.0)))
+    row.set(&Transform::from_xy(4.0, 5.0).with_scale(Vec3::new(2.0, 3.0, 1.0)))
         .unwrap();
     row.set(&SpriteSource {
         anchor: Some(Vec2::new(0.0, -0.5)),
@@ -2067,7 +2077,7 @@ fn game_camera_mode_disables_studio_fill_and_never_mutates_scene_document() {
 
     let room_id = entity_id(401);
     let mut room = SceneEntity::new(room_id, "Unlit Room");
-    room.set(&Transform3d::IDENTITY).unwrap();
+    room.set(&Transform::IDENTITY).unwrap();
     room.set(&Collider3dSource::default()).unwrap();
 
     let doc = document(vec![room]);
@@ -2209,7 +2219,7 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
 
     let [cam_id, lamp_id, proxy_id, missing_model_id, fx_id] =
         [410, 411, 412, 413, 414].map(entity_id);
-    let cam_pose = Transform3d::from_xyz(3.0, 2.5, 7.0).looking_at(Vec3::ZERO, Vec3::Y);
+    let cam_pose = Transform::from_xyz(3.0, 2.5, 7.0).looking_at(Vec3::ZERO, Vec3::Y);
     let custom_clear = Color::rgb(0.05, 0.08, 0.14);
     let authored_fov = 42.0_f32.to_radians();
 
@@ -2234,16 +2244,16 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
     cam.set(&BloomSettings::default()).unwrap();
 
     let mut lamp = SceneEntity::new(lamp_id, "Key Lamp");
-    lamp.set(&Transform3d::from_xyz(0.0, 4.0, 2.0)).unwrap();
+    lamp.set(&Transform::from_xyz(0.0, 4.0, 2.0)).unwrap();
     lamp.set(&PointLight::default()).unwrap();
 
     let mut proxy = SceneEntity::new(proxy_id, "Crate Proxy");
-    proxy.set(&Transform3d::IDENTITY).unwrap();
+    proxy.set(&Transform::IDENTITY).unwrap();
     proxy.set(&Collider3dSource::default()).unwrap();
 
     let missing_ref = AssetProductRef::primary(asset_id(413));
     let mut missing = SceneEntity::new(missing_model_id, "Pending Prop");
-    missing.set(&Transform3d::from_xyz(-2.0, 0.0, 0.0)).unwrap();
+    missing.set(&Transform::from_xyz(-2.0, 0.0, 0.0)).unwrap();
     missing
         .set(&ModelScene3dSource {
             model: missing_ref,
@@ -2256,7 +2266,7 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
         .unwrap();
 
     let mut fx = SceneEntity::new(fx_id, "Vault FX");
-    fx.set(&Transform3d::IDENTITY).unwrap();
+    fx.set(&Transform::IDENTITY).unwrap();
     fx.set(&ParticleEmitter3dSource::default()).unwrap();
     fx.set(&DdgiVolume3d::default()).unwrap();
 
@@ -2300,7 +2310,7 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
         scene.world().get::<RenderLayers>(camera_entity),
         Some(&RenderLayers::layer(2))
     );
-    let actual_pose = scene.world().get::<Transform3d>(camera_entity).unwrap();
+    let actual_pose = scene.world().get::<Transform>(camera_entity).unwrap();
     assert!(
         actual_pose
             .translation
@@ -2358,7 +2368,7 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
     assert_eq!(restored.shading, CameraShading3d::Wireframe);
     assert_eq!(restored.msaa, MsaaSamples::Off);
     assert!(scene.world().get::<RenderLayers>(camera_entity).is_none());
-    let restored_pose = scene.world().get::<Transform3d>(camera_entity).unwrap();
+    let restored_pose = scene.world().get::<Transform>(camera_entity).unwrap();
     assert!(
         restored_pose
             .translation
@@ -2430,7 +2440,7 @@ fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
     );
 
     let mut row = SceneEntity::new(entity, "Wall Model");
-    row.set(&Transform3d::from_xyz(1.0, 0.0, 0.0)).unwrap();
+    row.set(&Transform::from_xyz(1.0, 0.0, 0.0)).unwrap();
     row.set(&ModelScene3dSource {
         model: model_ref,
         material: None,
@@ -2500,10 +2510,7 @@ fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
             far: Some(80.0),
         }
     );
-    let active_pose = scene
-        .world()
-        .get::<Transform3d>(scene.shaded.camera)
-        .unwrap();
+    let active_pose = scene.world().get::<Transform>(scene.shaded.camera).unwrap();
     assert!(
         active_pose
             .translation
@@ -2559,7 +2566,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
 
     let tilemap_entity = |id: EntityUuid, layer: i32, cells: Vec<u16>| {
         let mut row = SceneEntity::new(id, "Tilemap");
-        row.set(&Transform2d::IDENTITY).unwrap();
+        row.set(&Transform::IDENTITY).unwrap();
         row.set(&TilemapSource {
             tileset: asset_id(200),
             tile_size: Vec2::splat(16.0),
@@ -2575,7 +2582,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
     };
     let positioned_sprite = |id: EntityUuid, layer: i32, image: Option<AssetId>| {
         let mut row = SceneEntity::new(id, "Sprite");
-        row.set(&Transform2d::from_xy(16.0, 16.0)).unwrap();
+        row.set(&Transform::from_xy(16.0, 16.0)).unwrap();
         row.set(&SpriteSource {
             size: Vec2::splat(32.0),
             layer,
@@ -2743,7 +2750,7 @@ fn invalid_tilemap_validation_does_not_poison_shared_tileset_or_remain_pickable(
     let map_b_id = entity_id(412);
     let make_map = |id: EntityUuid, name: &str, layer: i32, cells: Vec<u16>| {
         let mut row = SceneEntity::new(id, name);
-        row.set(&Transform2d::IDENTITY).unwrap();
+        row.set(&Transform::IDENTITY).unwrap();
         row.set(&TilemapSource {
             tileset: tileset_id,
             tile_size: Vec2::splat(16.0),
@@ -2914,7 +2921,7 @@ fn tilemap_pick_occupancy_reuses_arc_across_camera_redraws_and_updates_on_edit()
     );
 
     let mut map_row = SceneEntity::new(map_id, "LargeMap");
-    map_row.set(&Transform2d::IDENTITY).unwrap();
+    map_row.set(&Transform::IDENTITY).unwrap();
     map_row
         .set(&TilemapSource {
             tileset: tileset_id,
@@ -3002,7 +3009,7 @@ fn tilemap_pick_occupancy_reuses_arc_across_camera_redraws_and_updates_on_edit()
 
     // Moving the map transform without editing cells still reuses the cached occupancy Arc.
     doc.entities[0]
-        .set(&Transform2d::from_xy(32.0, 16.0))
+        .set(&Transform::from_xy(32.0, 16.0))
         .unwrap();
     scene
         .install_changes(

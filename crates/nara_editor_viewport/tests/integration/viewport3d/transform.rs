@@ -8,7 +8,7 @@ use nara_editor_viewport::viewport3d::{
 };
 use nara_scene::{
     authoring::{PrefabInstance, SceneDocument, SceneEntity, builtin_component_schemas},
-    spatial::Transform3d,
+    spatial::Transform,
 };
 
 fn id(serial: u64) -> EntityUuid {
@@ -29,7 +29,7 @@ fn session(rows: impl IntoIterator<Item = SceneEntity>) -> EditorSession {
     EditorSession::new(EditorDocument::new(scene(rows)).unwrap(), registry)
 }
 
-fn row(serial: u64, parent: Option<u64>, transform: Option<Transform3d>) -> SceneEntity {
+fn row(serial: u64, parent: Option<u64>, transform: Option<Transform>) -> SceneEntity {
     let mut row = SceneEntity::new(id(serial), format!("Actor {serial}"));
     row.parent = parent.map(id);
     if let Some(transform) = transform {
@@ -38,7 +38,7 @@ fn row(serial: u64, parent: Option<u64>, transform: Option<Transform3d>) -> Scen
     row
 }
 
-fn authored(session: &EditorSession, serial: u64) -> Option<Transform3d> {
+fn authored(session: &EditorSession, serial: u64) -> Option<Transform> {
     session
         .preview_scene()
         .entities
@@ -71,18 +71,18 @@ fn assert_affine(actual: Affine3A, expected: Affine3A) {
 
 #[test]
 fn mixed_hierarchy_world_translation_has_one_undo_and_moves_descendants_once() {
-    let parent = Transform3d {
+    let parent = Transform {
         translation: Vec3::new(8.0, 4.0, -5.0),
         rotation: Quat::from_rotation_z(0.8),
         scale: Vec3::new(2.0, 3.0, 0.5),
     };
-    let first = Transform3d {
+    let first = Transform {
         translation: Vec3::new(3.0, -2.0, 1.5),
         rotation: Quat::from_rotation_x(0.3),
         scale: Vec3::new(1.0, 2.0, -1.0),
     };
-    let child = Transform3d::from_translation(Vec3::new(1.0, 5.0, 3.0));
-    let separate = Transform3d::from_translation(Vec3::splat(-6.0));
+    let child = Transform::from_translation(Vec3::new(1.0, 5.0, 3.0));
+    let separate = Transform::from_translation(Vec3::splat(-6.0));
     let mut session = session([
         row(1, None, Some(parent)),
         row(2, Some(1), Some(first)),
@@ -128,7 +128,7 @@ fn mixed_hierarchy_world_translation_has_one_undo_and_moves_descendants_once() {
         );
         assert_eq!(
             authored(&session, 6),
-            Some(Transform3d::from_translation(movement))
+            Some(Transform::from_translation(movement))
         );
     }
     assert!(gesture.commit(&mut session));
@@ -143,7 +143,7 @@ fn mixed_hierarchy_world_translation_has_one_undo_and_moves_descendants_once() {
 
 #[test]
 fn dropping_the_gizmo_selection_restores_the_preview_before_the_next_drag() {
-    let mut session = session([row(1, None, Some(Transform3d::IDENTITY))]);
+    let mut session = session([row(1, None, Some(Transform::IDENTITY))]);
     session.selection_mut().replace([id(1)]);
     let before = session.document().scene().clone();
     let gizmo = gizmo(Vec3::ZERO, GizmoMode3d::Translate);
@@ -168,10 +168,10 @@ fn dropping_the_gizmo_selection_restores_the_preview_before_the_next_drag() {
 
 #[test]
 fn escape_cancel_and_a_return_to_the_press_restore_exact_component_records() {
-    let first = Transform3d {
+    let first = Transform {
         rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 2.0),
         scale: Vec3::new(-2.0, 1.0, 0.0),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     };
     let mut session = session([
         row(1, None, Some(first)),
@@ -212,17 +212,17 @@ fn escape_cancel_and_a_return_to_the_press_restore_exact_component_records() {
 
 #[test]
 fn group_rotation_uses_the_shared_pivot_and_preserves_trs_with_a_uniform_parent() {
-    let parent = Transform3d {
+    let parent = Transform {
         translation: Vec3::new(-5.0, -2.0, 3.0),
         rotation: Quat::from_rotation_y(0.4),
         scale: Vec3::splat(2.5),
     };
-    let first = Transform3d {
+    let first = Transform {
         translation: Vec3::new(3.0, -2.0, 1.5),
         rotation: Quat::from_rotation_x(0.8),
         scale: Vec3::new(-1.0, 0.0, 2.0),
     };
-    let other = Transform3d::from_translation(Vec3::new(7.0, 1.0, 1.0));
+    let other = Transform::from_translation(Vec3::new(7.0, 1.0, 1.0));
     let mut session = session([
         row(1, None, Some(parent)),
         row(2, Some(1), Some(first)),
@@ -256,12 +256,12 @@ fn group_rotation_uses_the_shared_pivot_and_preserves_trs_with_a_uniform_parent(
 
 #[test]
 fn local_axis_scale_uses_the_captured_world_basis_and_undoes_the_edit() {
-    let parent = Transform3d {
+    let parent = Transform {
         translation: Vec3::new(8.0, 4.0, -5.0),
         rotation: Quat::from_rotation_y(0.65),
         scale: Vec3::splat(2.0),
     };
-    let original = Transform3d {
+    let original = Transform {
         translation: Vec3::new(3.0, 4.0, 5.0),
         rotation: Quat::from_rotation_z(0.67),
         scale: Vec3::new(-3.0, 2.0, 4.0),
@@ -295,19 +295,19 @@ fn local_axis_scale_uses_the_captured_world_basis_and_undoes_the_edit() {
 
 #[test]
 fn nonuniform_parent_shear_keeps_world_position_and_fits_a_signed_local_trs() {
-    let grandparent = Transform3d {
+    let grandparent = Transform {
         rotation: Quat::from_rotation_y(0.44),
         scale: Vec3::new(2.0, 0.4, -3.0),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     };
-    let parent = Transform3d {
+    let parent = Transform {
         translation: Vec3::new(-6.0, 2.0, 5.0),
         rotation: Quat::from_rotation_z(0.65),
         scale: Vec3::new(0.8, 2.0, 1.5),
     };
     let parent_world = grandparent.affine() * parent.affine();
-    assert!(Transform3d::try_from_affine(parent_world).is_none());
-    let original = Transform3d {
+    assert!(Transform::try_from_affine(parent_world).is_none());
+    let original = Transform {
         translation: Vec3::new(2.0, -3.0, 4.0),
         rotation: Quat::from_rotation_x(0.5),
         scale: Vec3::new(-1.0, 2.0, 3.0),
@@ -337,7 +337,7 @@ fn nonuniform_parent_shear_keeps_world_position_and_fits_a_signed_local_trs() {
         * parent_world
         * original.affine();
     let ideal_local = parent_world.inverse() * ideal_world;
-    assert!(Transform3d::try_from_affine(ideal_local).is_none());
+    assert!(Transform::try_from_affine(ideal_local).is_none());
     assert_vec(edited.translation, Vec3::from(ideal_local.translation));
     let actual = Mat3::from(edited.affine().matrix3);
     let ideal = Mat3::from(ideal_local.matrix3);
@@ -366,13 +366,13 @@ fn nonuniform_parent_shear_keeps_world_position_and_fits_a_signed_local_trs() {
 #[test]
 fn missing_or_singular_parents_and_invalid_deltas_leave_the_document_unchanged() {
     let mut session = session([
-        row(1, None, Some(Transform3d::IDENTITY)),
+        row(1, None, Some(Transform::IDENTITY)),
         row(
             2,
             Some(1),
-            Some(Transform3d::from_translation(Vec3::X * f32::MAX)),
+            Some(Transform::from_translation(Vec3::X * f32::MAX)),
         ),
-        row(3, None, Some(Transform3d::IDENTITY)),
+        row(3, None, Some(Transform::IDENTITY)),
     ]);
     let gizmo = gizmo(Vec3::ZERO, GizmoMode3d::Translate);
     assert!(
@@ -416,9 +416,9 @@ fn missing_or_singular_parents_and_invalid_deltas_leave_the_document_unchanged()
 
 #[test]
 fn scale_edits_reject_overflow_and_preserve_nonzero_authored_axes() {
-    let original = Transform3d {
+    let original = Transform {
         scale: Vec3::new(f32::MAX, -2.0, f32::from_bits(1)),
-        ..Transform3d::IDENTITY
+        ..Transform::IDENTITY
     };
     let mut session = session([row(1, None, Some(original))]);
     session.selection_mut().replace([id(1)]);
@@ -454,7 +454,7 @@ fn scale_edits_reject_overflow_and_preserve_nonzero_authored_axes() {
 #[test]
 fn returning_a_prefab_gizmo_to_its_initial_pose_does_not_store_a_redundant_override() {
     let prefab_id = AssetId::try_from_uuid(id(4).as_uuid()).unwrap();
-    let prefab = scene([row(2, None, Some(Transform3d::from_translation(Vec3::ONE)))]);
+    let prefab = scene([row(2, None, Some(Transform::from_translation(Vec3::ONE)))]);
     let mut instance = row(1, None, None);
     instance.prefab = Some(PrefabInstance::new(prefab_id));
     let mut session = session([instance]);
@@ -472,7 +472,7 @@ fn returning_a_prefab_gizmo_to_its_initial_pose_does_not_store_a_redundant_overr
     );
     assert_eq!(
         authored(&session, 1),
-        Some(Transform3d::from_translation(Vec3::ONE + Vec3::X))
+        Some(Transform::from_translation(Vec3::ONE + Vec3::X))
     );
     assert!(
         gesture
@@ -488,12 +488,12 @@ fn returning_a_prefab_gizmo_to_its_initial_pose_does_not_store_a_redundant_overr
 fn inherited_child_without_transform_is_rejected_before_opening_a_gesture() {
     let prefab_id = AssetId::try_from_uuid(id(4).as_uuid()).unwrap();
     let prefab = scene([
-        row(2, None, Some(Transform3d::IDENTITY)),
+        row(2, None, Some(Transform::IDENTITY)),
         row(3, Some(2), None),
     ]);
     let mut instance = row(1, None, None);
     instance.prefab = Some(PrefabInstance::new(prefab_id));
-    let mut session = session([instance, row(5, None, Some(Transform3d::IDENTITY))]);
+    let mut session = session([instance, row(5, None, Some(Transform::IDENTITY))]);
     session.set_prefabs([(prefab_id, prefab)].into()).unwrap();
     let inherited = session
         .preview_scene()
@@ -502,7 +502,7 @@ fn inherited_child_without_transform_is_rejected_before_opening_a_gesture() {
         .find(|row| row.parent == Some(id(1)))
         .unwrap();
     assert!(session.is_inherited_entity(inherited.id));
-    assert!(inherited.typed::<Transform3d>().unwrap().is_none());
+    assert!(inherited.typed::<Transform>().unwrap().is_none());
     let inherited = inherited.id;
     let before = session.document().scene().clone();
     session.selection_mut().replace([id(5), inherited]);
@@ -523,17 +523,17 @@ fn inherited_child_without_transform_is_rejected_before_opening_a_gesture() {
 
 #[test]
 fn local_scale_under_nonuniform_parent_preserves_authored_rotation() {
-    let parent = Transform3d {
+    let parent = Transform {
         scale: Vec3::new(2., 1., 1.),
         ..Default::default()
     };
-    let child = Transform3d {
+    let child = Transform {
         rotation: Quat::from_rotation_z(FRAC_PI_2 / 2.),
         translation: Vec3::new(1., 2., 3.),
         ..Default::default()
     };
     let world = parent.affine() * child.affine();
-    assert!(Transform3d::try_from_affine(world).is_none());
+    assert!(Transform::try_from_affine(world).is_none());
     let gizmo =
         Gizmo3d::local_scale(world.translation.into(), parent.affine(), child.rotation).unwrap();
     assert_vec(
@@ -582,7 +582,7 @@ fn local_scale_under_nonuniform_parent_preserves_authored_rotation() {
             .unwrap()
     );
     assert!(drag.commit(&mut session));
-    let expected = Transform3d {
+    let expected = Transform {
         scale: Vec3::new(2., 1., 1.),
         ..child
     };

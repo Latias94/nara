@@ -619,6 +619,14 @@ fn project_sample(
     initial: &ComponentValue,
     current: &ComponentValue,
 ) -> Vec<(LiveFieldSample, bool)> {
+    if sample.is_transform_rotation() {
+        use nara_editor_play::play::LiveFieldDiff3Way;
+        let differs = matches!(
+            LiveFieldDiff3Way::compare(initial, &sample, current),
+            LiveFieldDiff3Way::LiveOnlyChanged | LiveFieldDiff3Way::ConflictBothChanged
+        );
+        return vec![(sample, differs)];
+    }
     let schema = session.registry().schema(&sample.field.component);
     let paths = schema
         .and_then(|schema| schema.field_at_path(&sample.field.path))

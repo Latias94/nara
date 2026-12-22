@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use nara_core::{Aabb3d, Affine3A, EntityUuid, Ray3d, Vec3};
+use nara_reflect::Schema;
 use nara_scene::{
     authoring::{AuthoringSpatialSnapshot, SceneDocument, SceneEntity, SpatialSnapshotEntity},
     components::{Collider3dSource, Sensor3d},
-    spatial::Transform3d,
+    spatial::Transform,
 };
 
 /// A missing backend, unresolved geometry or unsupported query must be reported as unknown.
@@ -159,7 +160,7 @@ pub struct LocalRaycastHit3d {
 }
 
 /// Pure-CPU local geometric spatial query provider operating directly over a [`SceneDocument`]'s
-/// authored [`Transform3d`] hierarchy (including parent chains and negative scale) and
+/// authored [`Transform`] hierarchy (including parent chains and negative scale) and
 /// [`Collider3dSource`] shapes (boxes, spheres, capsules, cylinders, inline hulls/trimeshes).
 ///
 /// Navigation reachability always reports [`SpatialQueryResult::Unknown`] with an explicit
@@ -324,7 +325,7 @@ impl LocalSceneSpatialQuery {
 impl SpatialQueryProvider for LocalSceneSpatialQuery {
     fn support(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
         let entity = placement.entity.entity;
-        let frames = resolve_world_transforms(placement.proposed_scene);
+        let frames = snapshot_world_affines(placement.proposed_scene, placement.proposed);
         let target = match extract_entity_collider(placement.proposed_scene, &frames, entity) {
             EntityColliderState::Resolved(collider) => collider,
             EntityColliderState::Missing => {
@@ -378,7 +379,7 @@ impl SpatialQueryProvider for LocalSceneSpatialQuery {
 
     fn overlap(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
         let entity = placement.entity.entity;
-        let frames = resolve_world_transforms(placement.proposed_scene);
+        let frames = snapshot_world_affines(placement.proposed_scene, placement.proposed);
         let target = match extract_entity_collider(placement.proposed_scene, &frames, entity) {
             EntityColliderState::Resolved(collider) => collider,
             EntityColliderState::Missing => {
@@ -397,12 +398,17 @@ impl SpatialQueryProvider for LocalSceneSpatialQuery {
         };
 
         let others = extract_scene_colliders_with_frames(placement.proposed_scene, &frames);
+        let mut uncertain = false;
         let mut deepest: Option<(EntityUuid, String, f32)> = None;
         for other in &others {
             if other.entity == entity {
                 continue;
             }
             let depth = shapes_overlap_depth(&target.shape, &other.shape);
+            if depth > self.overlap_tolerance && (target.sheared || other.sheared) {
+                uncertain = true;
+                continue;
+            }
             if depth > self.overlap_tolerance
                 && deepest.as_ref().is_none_or(|(_, _, best)| depth > *best)
             {
@@ -412,6 +418,10 @@ impl SpatialQueryProvider for LocalSceneSpatialQuery {
         if let Some((other_id, other_name, depth)) = deepest {
             SpatialQueryResult::Conflict {
                 detail: format!("overlaps '{other_name}' ({other_id}) by {depth:.3}m"),
+            }
+        } else if uncertain {
+            SpatialQueryResult::Unknown {
+                reason: "sheared collider bounds overlap without an exact narrow-phase test".into(),
             }
         } else {
             SpatialQueryResult::Clear
@@ -427,6 +437,7 @@ impl SpatialQueryProvider for LocalSceneSpatialQuery {
 
 #[derive(Debug, Clone)]
 struct LocalCollider3d {
+    sheared: bool,
     entity: EntityUuid,
     name: String,
     shape: LocalColliderShape3d,
@@ -519,10 +530,33 @@ fn classify_clearance_block(outward_normal: Vec3) -> ClearanceBlockKind {
     }
 }
 
+fn snapshot_world_affines(
+    scene: &SceneDocument,
+    snapshot: &AuthoringSpatialSnapshot,
+) -> BTreeMap<EntityUuid, Option<Affine3A>> {
+    let frames = snapshot
+        .entities
+        .iter()
+        .filter(|row| {
+            row.component_types
+                .iter()
+                .any(|component| component == Transform::COMPONENT_ID)
+        })
+        .map(|row| (row.entity, row.world_affine))
+        .collect();
+    resolve_world_transforms_with_frames(scene, frames)
+}
+
 fn resolve_world_transforms(scene: &SceneDocument) -> BTreeMap<EntityUuid, Option<Affine3A>> {
+    resolve_world_transforms_with_frames(scene, BTreeMap::new())
+}
+
+fn resolve_world_transforms_with_frames(
+    scene: &SceneDocument,
+    mut resolved: BTreeMap<EntityUuid, Option<Affine3A>>,
+) -> BTreeMap<EntityUuid, Option<Affine3A>> {
     let by_id: BTreeMap<EntityUuid, &SceneEntity> =
         scene.entities.iter().map(|row| (row.id, row)).collect();
-    let mut resolved: BTreeMap<EntityUuid, Option<Affine3A>> = BTreeMap::new();
     let max_depth = scene.entities.len();
 
     for row in &scene.entities {
@@ -552,9 +586,9 @@ fn resolve_world_transforms(scene: &SceneDocument) -> BTreeMap<EntityUuid, Optio
         for id in chain.into_iter().rev() {
             let entity_row = by_id[&id];
             current = current.and_then(|parent| {
-                let local = match entity_row.typed::<Transform3d>() {
+                let local = match entity_row.typed::<Transform>() {
                     Ok(Some(transform)) => transform,
-                    Ok(None) => Transform3d::IDENTITY,
+                    Ok(None) => Transform::IDENTITY,
                     Err(_) => return None,
                 };
                 let composed = parent * local.affine();
@@ -611,10 +645,10 @@ fn build_entity_collider(row: &SceneEntity, frame: Option<Affine3A>) -> EntityCo
         return EntityColliderState::Invalid(error.to_string());
     }
     let Some(world) = frame else {
-        return EntityColliderState::Invalid("could not resolve world Transform3d".into());
+        return EntityColliderState::Invalid("could not resolve world Transform".into());
     };
     if !world.is_finite() || world.matrix3.as_dmat3().determinant() == 0.0 {
-        return EntityColliderState::Invalid("singular or non-finite world Transform3d".into());
+        return EntityColliderState::Invalid("singular or non-finite world Transform".into());
     }
 
     let col_x = Vec3::from(world.matrix3.x_axis);
@@ -627,7 +661,7 @@ fn build_entity_collider(row: &SceneEntity, frame: Option<Affine3A>) -> EntityCo
         .into_iter()
         .all(|s| s.is_finite() && s > 1.0e-6)
     {
-        return EntityColliderState::Invalid("degenerate world Transform3d scale".into());
+        return EntityColliderState::Invalid("degenerate world Transform scale".into());
     }
     let axes = [col_x / sx, col_y / sy, col_z / sz];
     let center = Vec3::from(world.translation);
@@ -723,6 +757,7 @@ fn build_entity_collider(row: &SceneEntity, frame: Option<Affine3A>) -> EntityCo
     };
 
     EntityColliderState::Resolved(LocalCollider3d {
+        sheared: !orthogonal,
         entity: row.id,
         name: row.name.clone(),
         shape,

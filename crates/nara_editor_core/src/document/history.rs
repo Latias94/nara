@@ -319,7 +319,7 @@ impl ScenePatch {
                     });
                 if let Some(id) = component {
                     let name = id.as_str().rsplit('.').next().unwrap_or(id.as_str());
-                    if matches!(name, "Transform2d" | "Transform3d")
+                    if name == "Transform"
                         && let (Some(a), Some(b)) = (
                             old.components.get(id).and_then(|v| v.value()),
                             new.components.get(id).and_then(|v| v.value()),

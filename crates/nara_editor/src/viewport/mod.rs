@@ -1027,7 +1027,7 @@ impl EditorViewport {
         };
         let id = workspace.active_tab().id;
         match GizmoSelection2D::begin_in_workspace(&mut workspace.documents, id, gizmo, |p| {
-            self.scene.world_affine(p)
+            self.scene.world_3d(p)
         }) {
             Ok(Some(selection)) => Start::Started(DragAction::Gizmo { drag, selection }),
             Ok(None) => Start::Miss,

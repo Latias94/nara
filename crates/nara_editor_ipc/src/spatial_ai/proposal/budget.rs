@@ -73,7 +73,7 @@ pub(super) fn proposal_bytes(proposal: &SubmitProposalWire) -> usize {
                         .map(|(key, value)| key.capacity() + value.capacity())
                         .sum::<usize>()
             }
-            Op::SetTransform3d { .. } | Op::DeleteEntity { .. } => 0,
+            Op::SetTransform { .. } | Op::DeleteEntity { .. } => 0,
         };
     }
     bytes

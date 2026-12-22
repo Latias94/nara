@@ -176,7 +176,7 @@ fn describe_proposal(
                 field_path,
                 value_ron,
             } => format!("Set {component}.{field_path} on {entity} to {value_ron}"),
-            ProposalOpWire::SetTransform3d {
+            ProposalOpWire::SetTransform {
                 entity,
                 translation,
                 rotation,

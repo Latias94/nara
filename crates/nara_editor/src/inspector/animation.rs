@@ -366,7 +366,7 @@ fn edit(
 fn sub_millisecond_keys_survive_integer_insertion_and_stale_row_actions() {
     let clip = nara_editor_core::animation_timeline::PropertyAnimationClip::from_ron(
         r#"(
-        duration_ns: 10000000, tracks:[(component:"nara.Transform2d",path:"rotation",keyframes:[
+        duration_ns: 10000000, tracks:[(component:"nara.Transform",path:"rotation_z",keyframes:[
             (time_ns:1100000,value:F32(1.0)), (time_ns:1500000,value:F32(2.0))])])"#,
     )
     .unwrap();

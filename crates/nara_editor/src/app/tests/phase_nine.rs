@@ -149,7 +149,7 @@ fn asset_cards_use_clip_data_and_invalidate_changed_materials_and_atlases() {
     panel.sync(&mut store, &ws, true);
     panel.flush_thumbnails(&mut store, &ws).unwrap();
     for (path, caption) in [
-        ("cell-breathe.anim.ron", "Anim · 1 track"),
+        ("cell-breathe.anim.ron", "Anim · 2 tracks"),
         ("courier.flipbook.ron", "Flipbook · 3f"),
         ("gate.mat2d.ron", "Material"),
         ("phase-nine.mat3d.ron", "Material"),
@@ -272,7 +272,10 @@ fn remote_tab_follows_the_play_document_and_selects_sampled_entities() {
             let row = rows[0].as_object().unwrap();
             assert_eq!(row["label"].as_str(), Some("New Entity"));
             assert_eq!(row["badge"].as_str(), Some("1 live"));
-            assert_eq!(row["summary"].as_str(), Some("rotation = 1.250"));
+            assert_eq!(
+                row["summary"].as_str(),
+                Some("rotation = W 0.811 · X 0.000 · Y 0.000 · Z 0.585")
+            );
         }
         click_hierarchy(&mut ui, "remote-row");
         assert_eq!(ui.workspace().session().selection().active(), Some(entity));

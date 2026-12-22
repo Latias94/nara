@@ -3,7 +3,7 @@ use nara_core::{EntityUuid, Vec2, Vec3};
 use nara_scene::{
     authoring::{SceneComponentError, SceneEntity, SpriteSource},
     components::{Camera2dSource, Camera3dSource, Collider3dSource, DirectionalLight, PointLight},
-    spatial::{Transform2d, Transform3d},
+    spatial::Transform,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,11 +39,12 @@ impl EditorCommand {
         focus: Vec3,
     ) -> Result<Self, SceneComponentError> {
         let mut row = SceneEntity::new(id, name);
-        if preset.is_spatial() {
-            row.set(&Transform3d::from_translation(focus))?;
+        let translation = if preset.is_spatial() {
+            focus
         } else {
-            row.set(&Transform2d::from_translation(center))?;
-        }
+            center.extend(0.0)
+        };
+        row.set(&Transform::from_translation(translation))?;
         match preset {
             EntityPreset::Empty2d | EntityPreset::Empty3d => {}
             EntityPreset::Sprite => row.set(&SpriteSource {

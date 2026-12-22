@@ -145,7 +145,7 @@ impl ShadedScene {
                     shading: CameraShading3d::Lit,
                     ..Default::default()
                 },
-                Transform3d::IDENTITY,
+                Transform::IDENTITY,
                 OutlineSettings3d {
                     enabled: true,
                     color: ORANGE,
@@ -154,7 +154,7 @@ impl ShadedScene {
             ))
             .id();
         let studio = world
-            .spawn(Transform3d::from_xyz(3.0, 6.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y))
+            .spawn(Transform::from_xyz(3.0, 6.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y))
             .id();
         let mut scene = Self {
             camera,
@@ -312,7 +312,7 @@ impl ShadedScene {
                     continue;
                 }
             }
-            marker.empty = marker.collider.is_none()
+            marker.empty |= marker.collider.is_none()
                 && row.model.is_none()
                 && row.mesh_3d.is_none()
                 && (marker.camera
@@ -883,30 +883,43 @@ impl ShadedScene {
 
         if self.view_mode.is_game_camera() {
             let (_, resolved, _, _) = self.resolve_active_game_camera(world, entities);
-            let (transform, projection, aspect_ratio, clear_color, msaa, layers) =
+            let origin_exempt = resolved
+                .as_ref()
+                .is_some_and(|resolved| is_origin_exempt(world, resolved.entity));
+            let (transform, affine_override, projection, aspect_ratio, clear_color, msaa, layers) =
                 if let Some(resolved) = resolved {
-                    let global = world
-                        .get::<GlobalTransform3d>(resolved.entity)
-                        .map(GlobalTransform3d::affine)
-                        .unwrap_or(Affine3A::IDENTITY);
-                    let transform = Transform3d::try_from_affine(global)
+                    let global =
+                        presentation_affine(world, resolved.entity).unwrap_or(Affine3A::IDENTITY);
+                    let aspect = resolved.aspect_ratio.or(Some(size.x / size.y));
+                    let valid = |affine: Affine3A| {
+                        resolved
+                            .projection
+                            .view_mapping_for_aspect(affine.into(), viewport, aspect)
+                            .is_some()
+                    };
+                    let affine_override =
+                        valid(global).then(|| SpatialAffineOverride(global.as_daffine3()));
+                    let transform = Transform::try_from_affine(global)
+                        .filter(|pose| valid(pose.affine()))
                         .or_else(|| {
                             let position = Vec3::from(global.translation);
                             let forward = global.transform_vector3(Vec3::NEG_Z);
                             let up = global.transform_vector3(Vec3::Y);
-                            Transform3d::from_looking_to(position, forward, up)
+                            Transform::from_looking_to(position, forward, up)
+                                .filter(|pose| valid(pose.affine()))
                         })
                         .ok_or(PreviewError::InvalidCamera)?;
                     (
                         transform,
+                        affine_override,
                         resolved.projection,
-                        resolved.aspect_ratio.or(Some(size.x / size.y)),
+                        aspect,
                         resolved.clear_color.or(Some(Color::BLACK)),
                         resolved.msaa,
                         resolved.layers,
                     )
                 } else {
-                    let transform = Transform3d::from_looking_to(
+                    let transform = Transform::from_looking_to(
                         camera.position(),
                         camera.forward(),
                         camera.up(),
@@ -914,6 +927,7 @@ impl ShadedScene {
                     .ok_or(PreviewError::InvalidCamera)?;
                     (
                         transform,
+                        None,
                         projection_from_viewport(camera.projection()),
                         Some(size.x / size.y),
                         Some(Color::BLACK),
@@ -924,6 +938,8 @@ impl ShadedScene {
 
             let mut entity = world.entity_mut(self.camera);
             entity.insert(transform);
+            set_optional(&mut entity, affine_override);
+            set_optional(&mut entity, origin_exempt.then_some(OriginExempt));
             set_optional(&mut entity, None::<GtaoSettings>);
             set_optional(&mut entity, layers);
             if let Some(mut outline) = entity.get_mut::<OutlineSettings3d>() {
@@ -943,10 +959,12 @@ impl ShadedScene {
         }
 
         let transform =
-            Transform3d::from_looking_to(camera.position(), camera.forward(), camera.up())
+            Transform::from_looking_to(camera.position(), camera.forward(), camera.up())
                 .ok_or(PreviewError::InvalidCamera)?;
         let mut entity = world.entity_mut(self.camera);
         entity.insert(transform);
+        set_optional(&mut entity, None::<SpatialAffineOverride>);
+        set_optional(&mut entity, None::<OriginExempt>);
         set_optional(
             &mut entity,
             (shading == CameraShading3d::AmbientOcclusion).then(GtaoSettings::default),
@@ -1038,7 +1056,7 @@ impl Instance {
                     ChildOf(entity),
                     Mesh3d::product(primitive.mesh),
                     surface,
-                    Transform3d::IDENTITY,
+                    Transform::IDENTITY,
                 ));
                 if let Some(layers) = options.layers {
                     child.insert(layers);
@@ -1107,7 +1125,7 @@ fn spawn_model_light(
     let Some((scale, rotation, translation)) = light.local_axes.try_decompose_trs() else {
         return false;
     };
-    let pose = Transform3d {
+    let pose = Transform {
         scale,
         rotation,
         translation,
@@ -1162,7 +1180,7 @@ fn spawn_model_camera(
     enabled: bool,
 ) -> Option<ModelEmbeddedCamera> {
     let (scale, rotation, translation) = camera.local_axes.try_decompose_trs()?;
-    let pose = Transform3d {
+    let pose = Transform {
         scale,
         rotation,
         translation,

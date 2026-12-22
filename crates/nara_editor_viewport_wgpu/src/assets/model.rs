@@ -8,7 +8,7 @@ use nara_asset::{
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_editor_core::{ColliderProduct, EditorProject, ModelProducts, ModelRequirement};
 use nara_render_3d::SkinnedMesh;
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::Transform;
 
 pub(crate) struct PreparedModel {
     record: AssetRecord,
@@ -17,7 +17,7 @@ pub(crate) struct PreparedModel {
     digest: blake3::Hash,
     companions: Option<Vec<Companion>>,
     pub model: ModelAsset,
-    pub transforms: Vec<Transform3d>,
+    pub transforms: Vec<Transform>,
     pub meshes: HashMap<AssetProductRef, MeshAsset>,
     convex_hulls: Vec<AssetProductRef>,
     pub materials: HashMap<AssetProductRef, Material3dAsset>,
@@ -210,7 +210,7 @@ impl ModelProducts for CollisionModels {
     }
 }
 
-fn global_poses(model: &ModelAsset, transforms: &[Transform3d]) -> Vec<Option<Affine3A>> {
+fn global_poses(model: &ModelAsset, transforms: &[Transform]) -> Vec<Option<Affine3A>> {
     let nodes = model.nodes();
     // Validated forests permit parents after children. Resolve each chain once without
     // recursing, then transform the actual vertices to avoid inflating rotated bounds.
@@ -284,7 +284,7 @@ pub fn model_thumbnail(
         .nodes()
         .iter()
         .map(|node| {
-            Transform3d::try_from_affine(node.local_transform).context("invalid model transform")
+            Transform::try_from_affine(node.local_transform).context("invalid model transform")
         })
         .collect::<Result<Vec<_>>>()?;
     let globals = global_poses(&model, &transforms);
@@ -403,7 +403,7 @@ impl PreparedModel {
         let transforms: Vec<_> = nodes
             .iter()
             .map(|n| {
-                Transform3d::try_from_affine(n.local_transform).context("invalid model transform")
+                Transform::try_from_affine(n.local_transform).context("invalid model transform")
             })
             .collect::<Result<_>>()?;
         let globals = global_poses(&model, &transforms);
@@ -492,7 +492,7 @@ impl PreparedModel {
         let transforms: Vec<_> = model
             .nodes()
             .iter()
-            .map(|node| Transform3d::try_from_affine(node.local_transform).unwrap())
+            .map(|node| Transform::try_from_affine(node.local_transform).unwrap())
             .collect();
         let skins = vec![None; model.nodes().len()];
         let bounds = Aabb3d::from_center_half_extents(Vec3::ZERO, Vec3::splat(0.5)).unwrap();

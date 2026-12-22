@@ -29,10 +29,12 @@ impl PlayBaselineSnapshot {
         resolution: CaptureResolution,
     ) -> Result<bool, CaptureError> {
         let (baseline, current) = self.compared_values(authoring, sample)?;
-        if current == sample.value {
+        if sample.equivalent(&current, &sample.value) {
             return Ok(false);
         }
-        if current != baseline && resolution != CaptureResolution::OverwriteWithLive {
+        if !sample.equivalent(&current, &baseline)
+            && resolution != CaptureResolution::OverwriteWithLive
+        {
             return Err(CaptureError::Conflict(Box::new(CaptureConflict {
                 baseline,
                 live: sample.value.clone(),

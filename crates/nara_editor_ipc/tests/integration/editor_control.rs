@@ -29,7 +29,7 @@ use nara_scene::{
         SceneEntity, prefab::expand_prefabs,
     },
     components::Collider3dSource,
-    spatial::Transform3d,
+    spatial::{RenderOrder2d, Transform},
 };
 
 fn entity(index: u64) -> EntityUuid {
@@ -78,7 +78,8 @@ fn registry() -> EditorRegistry {
     });
     EditorRegistry::new(
         [
-            Transform3d::type_schema().unwrap(),
+            Transform::type_schema().unwrap(),
+            RenderOrder2d::type_schema().unwrap(),
             Collider3dSource::type_schema().unwrap(),
             nara_scene::components::TilemapSource::type_schema().unwrap(),
             ComponentSchema::new(component(), "Properties", ComponentSchemaVersion::ONE)
@@ -117,11 +118,11 @@ fn tags(keys: &[&str]) -> ComponentValue {
 fn source() -> SceneDocument {
     let mut scene = SceneDocument::new("e758d936-79b6-4bb5-97a1-a1497b6725ca".parse().unwrap());
     let mut root = SceneEntity::new(entity(1), "Root");
-    root.set(&Transform3d::IDENTITY).unwrap();
+    root.set(&Transform::IDENTITY).unwrap();
     root.components.insert(component(), properties(None));
     let mut child = SceneEntity::new(entity(2), "Child");
     child.parent = Some(root.id);
-    child.set(&Transform3d::IDENTITY).unwrap();
+    child.set(&Transform::IDENTITY).unwrap();
     let mut observer = SceneEntity::new(entity(3), "Observer");
     observer
         .components
@@ -181,7 +182,7 @@ fn edit(target: EntityUuid, field: &str, value: ComponentValue) -> EditorCommand
 }
 
 fn transform(target: EntityUuid, position: Vec3) -> Op {
-    Op::SetTransform3d {
+    Op::SetTransform {
         entity: target,
         translation: position,
         rotation: Quat::IDENTITY,
@@ -192,14 +193,155 @@ fn transform(target: EntityUuid, position: Vec3) -> Op {
 fn transform_edit(target: EntityUuid, position: Vec3) -> EditorCommand {
     EditorCommand::SetComponent {
         entities: vec![target],
-        component: ComponentTypeId::new(Transform3d::COMPONENT_ID),
+        component: ComponentTypeId::new(Transform::COMPONENT_ID),
         value: SceneComponent::known(
             ComponentSchemaVersion::ONE,
-            Transform3d::from_translation(position)
+            Transform::from_translation(position)
                 .encode_component()
                 .unwrap(),
         ),
     }
+}
+
+#[test]
+fn unified_pose_proposal_preserves_painter_order_and_round_trips_undo() {
+    let mut scene = source();
+    let order = RenderOrder2d {
+        layer: 4,
+        sub_order: 7.5,
+        y_sort_offset: Some(2.0),
+        sort_group: Some(9),
+    };
+    scene.entities[0].set(&order).unwrap();
+    let (mut workspace, document) = open(ProposalWorkspace::new(), scene);
+    let before = canonical(&workspace, document);
+    let cut = workspace.authoring_snapshot(document).unwrap();
+    let pose = Transform {
+        translation: Vec3::new(2.0, 3.0, 11.0),
+        rotation: Quat::from_rotation_y(0.7),
+        scale: Vec3::new(-2.0, 3.0, 4.0),
+    };
+    let proposal = wire(
+        &cut,
+        "unified-pose",
+        &[entity(1)],
+        vec![Op::SetTransform {
+            entity: entity(1),
+            translation: pose.translation,
+            rotation: pose.rotation,
+            scale: pose.scale,
+        }],
+    );
+    workspace.submit_proposal(proposal).unwrap();
+    assert_eq!(canonical(&workspace, document), before);
+    workspace.decide_proposal(accept("unified-pose")).unwrap();
+    let after = workspace.authoring_snapshot(document).unwrap();
+    let row = after.entity(entity(1)).unwrap();
+    assert_eq!(row.local_transform, Some(pose));
+    assert_eq!(row.world_affine, Some(pose.affine()));
+    assert_eq!(row.local_render_order_2d, Some(order));
+    assert_eq!(row.world_render_order_2d.unwrap().sub_order, 7.5);
+    assert!(workspace.undo(document).unwrap());
+    assert_eq!(canonical(&workspace, document), before);
+    assert!(!workspace.undo(document).unwrap());
+    assert!(workspace.redo(document).unwrap());
+    assert_eq!(workspace.authoring_snapshot(document).unwrap(), after);
+}
+
+#[test]
+fn snapshot_v2_preserves_world_shear_and_separate_painter_order_revisions() {
+    use nara_reflect::runtime_wire::{decode_json, encode_json};
+
+    #[derive(serde::Deserialize)]
+    struct AffineRow {
+        entity: EntityUuid,
+        world_affine: Option<[f32; 12]>,
+    }
+    #[derive(serde::Deserialize)]
+    struct AffineSnapshot {
+        snapshot_version: u32,
+        entities: Vec<AffineRow>,
+    }
+
+    let mut scene = source();
+    let parent = Transform::from_xyz(3.0, -4.0, 11.0)
+        .with_rotation(Quat::from_rotation_y(0.3))
+        .with_scale(Vec3::new(-2.0, 3.0, 4.0));
+    let child = Transform::from_xyz(1.0, 2.0, 5.0)
+        .with_rotation_z(0.7)
+        .with_scale(Vec3::new(2.0, 1.0, 0.5));
+    scene.entities[0].set(&parent).unwrap();
+    scene.entities[1].set(&child).unwrap();
+    for (row, sub_order) in scene.entities.iter_mut().zip([1.25, 0.75]) {
+        row.set(&RenderOrder2d {
+            sub_order,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let (mut workspace, document) = open(ProposalWorkspace::new(), scene);
+    let before = workspace.authoring_snapshot(document).unwrap();
+    assert_eq!(before.snapshot_version, 2);
+    let world = parent.affine() * child.affine();
+    assert!(Transform::try_from_affine(world).is_none());
+    let row = before.entity(entity(2)).unwrap();
+    assert_eq!(row.local_transform, Some(child));
+    assert_eq!(row.world_affine, Some(world));
+    assert_eq!(row.world_render_order_2d.unwrap().sub_order, 2.0);
+    assert!(row.read_dependencies.contains(&entity(1)));
+    let encoded = encode_json(&before).unwrap();
+    let roundtrip: AuthoringSpatialSnapshot = decode_json(&encoded).unwrap();
+    assert_eq!(roundtrip, before);
+    let wire_snapshot: AffineSnapshot = decode_json(&encoded).unwrap();
+    assert_eq!(wire_snapshot.snapshot_version, 2);
+    assert_eq!(
+        wire_snapshot
+            .entities
+            .iter()
+            .find(|row| row.entity == entity(2))
+            .unwrap()
+            .world_affine,
+        Some(world.to_cols_array())
+    );
+
+    let mut proposal = wire(
+        &before,
+        "painter-ancestor",
+        &[entity(2)],
+        vec![transform(entity(2), Vec3::Y)],
+    );
+    proposal.spatial_read_revs = before.spatial_read_revs([entity(2)]);
+    workspace.submit_proposal(proposal).unwrap();
+    workspace
+        .apply(
+            document,
+            EditorCommand::SetField {
+                entities: vec![entity(1)],
+                component: ComponentTypeId::new(RenderOrder2d::COMPONENT_ID),
+                path: "sub_order".parse().unwrap(),
+                value: ComponentValue::f64(2.25).unwrap(),
+            },
+        )
+        .unwrap();
+    let after = workspace.authoring_snapshot(document).unwrap();
+    let changed = after.entity(entity(2)).unwrap();
+    assert_eq!(changed.world_affine, Some(world));
+    assert_eq!(changed.world_render_order_2d.unwrap().sub_order, 3.0);
+    assert_ne!(changed.entity_rev, row.entity_rev);
+    let status = workspace.proposal_status("painter-ancestor").unwrap();
+    assert_eq!(status.state, State::Stale);
+    assert!(status.conflict_entities.contains(&entity(1)));
+    assert!(
+        workspace
+            .decide_proposal(accept("painter-ancestor"))
+            .is_err()
+    );
+    assert!(workspace.undo(document).unwrap());
+    assert_eq!(workspace.authoring_snapshot(document).unwrap(), before);
+    assert_eq!(
+        workspace.proposal_status("painter-ancestor").unwrap().state,
+        State::Stale
+    );
 }
 
 fn create(target: EntityUuid, parent: Option<EntityUuid>) -> Op {
@@ -309,6 +451,52 @@ impl Host {
     ) -> Response {
         self.request(workspace, Request::SubmitProposal { proposal })
     }
+}
+
+#[test]
+fn editor_endpoint_mixed_versions_preserve_the_newest_boot_epoch() {
+    use nara_dev_protocol::editor_ipc::{EditorIpcEndpointRecord, transport::DiscoveredEndpoint};
+    use nara_reflect::runtime_wire::{decode_json, encode_json};
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Discovery {
+        endpoint: EditorIpcEndpointRecord,
+        client_half_token_hex: String,
+        server_half_token_hex: String,
+    }
+
+    let host = Host::new();
+    let discovery_path = host.server.discovery_path().to_owned();
+    let mut record: Discovery = decode_json(&std::fs::read(&discovery_path).unwrap()).unwrap();
+    assert_eq!(record.endpoint.protocol_version, 2);
+    record.endpoint.protocol_version = 1;
+    let published = encode_json(&record).unwrap();
+    std::fs::write(&discovery_path, &published).unwrap();
+    assert_eq!(
+        DiscoveredEndpoint::discover(host.runtime.path(), &host.workspace_root)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        Code::ProtocolMismatch
+    );
+    assert_eq!(
+        EditorControlServer::bind(host.runtime.path(), &host.workspace_root, 12)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        Code::Conflict
+    );
+    assert_eq!(std::fs::read(&discovery_path).unwrap(), published);
+    let newer = EditorControlServer::bind(host.runtime.path(), &host.workspace_root, 14).unwrap();
+    assert_eq!(newer.endpoint().protocol_version, 2);
+    assert_eq!(newer.endpoint().boot_epoch, 14);
+    drop(host.server);
+    assert_eq!(
+        DiscoveredEndpoint::discover(host.runtime.path(), &host.workspace_root)
+            .unwrap()
+            .record(),
+        newer.endpoint()
+    );
 }
 
 #[test]
@@ -847,7 +1035,7 @@ impl SpatialQueryProvider for OverlapProvider {
     fn overlap(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
         if placement
             .entity
-            .world_transform_3d
+            .world_affine
             .is_some_and(|pose| pose.translation.x > 2.0)
         {
             SpatialQueryResult::Conflict {
@@ -943,7 +1131,7 @@ fn promotion_defers_incoming_edits_and_reassesses_on_commit_and_cancel() {
                 .unwrap()
                 .entity(entity(1))
                 .unwrap()
-                .local_transform_3d
+                .local_transform
                 .unwrap()
                 .translation,
             Vec3::X
@@ -991,7 +1179,7 @@ fn promotion_defers_incoming_edits_and_reassesses_on_commit_and_cancel() {
                     .unwrap()
                     .entity(entity(1))
                     .unwrap()
-                    .local_transform_3d
+                    .local_transform
                     .unwrap()
                     .translation,
                 Vec3::Z
@@ -1033,10 +1221,10 @@ fn live_prefab_snapshot_matches_the_disk_constructor_and_stales_on_override() {
     scene.entities.push(mount);
     let mut prefab = SceneDocument::new("4f881ad8-0d82-4b86-b2cd-d33f72b5db67".parse().unwrap());
     let mut root = SceneEntity::new(entity(6), "Prefab Root");
-    root.set(&Transform3d::IDENTITY).unwrap();
+    root.set(&Transform::IDENTITY).unwrap();
     let mut child = SceneEntity::new(entity(7), "Prefab Child");
     child.parent = Some(root.id);
-    child.set(&Transform3d::IDENTITY).unwrap();
+    child.set(&Transform::IDENTITY).unwrap();
     prefab.entities = vec![root, child];
     let expanded = expand_prefabs(&scene, catalog, |_| Ok::<_, &str>(prefab.clone())).unwrap();
     let target = expanded.resolve_target(instance, &[entity(7)]).unwrap().id;
@@ -1358,9 +1546,9 @@ fn promoted_gizmo_gesture_must_clear_the_final_pose_before_commit() {
     let mut scene = source();
     let original_pose = 3.0 * Vec3::X;
     scene.entities[0]
-        .set(&Transform3d {
+        .set(&Transform {
             translation: original_pose,
-            ..Transform3d::IDENTITY
+            ..Transform::IDENTITY
         })
         .unwrap();
     let (mut workspace, document) = open(
@@ -1503,8 +1691,8 @@ fn collider_resize_checks_placement_at_the_unchanged_world_pose() {
         fn overlap(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
             let id = placement.entity.entity;
             assert_eq!(
-                placement.entity.world_transform_3d,
-                placement.before.entity(id).unwrap().world_transform_3d
+                placement.entity.world_affine,
+                placement.before.entity(id).unwrap().world_affine
             );
             let row = placement
                 .proposed_scene

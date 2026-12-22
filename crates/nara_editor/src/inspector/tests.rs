@@ -1,11 +1,29 @@
 use super::*;
 
+pub(super) fn ordered_entity(ws: &mut Workspace, center: nara_core::Vec2) -> EntityUuid {
+    use nara_scene::{authoring::SceneEntity, spatial::RenderOrder2d};
+    let entity = ws.create(center, None, None).unwrap();
+    let mut row = SceneEntity::new(entity, "Ordered");
+    row.set(&RenderOrder2d::default()).unwrap();
+    assert!(
+        ws.apply(EditorCommand::SetComponent {
+            entities: vec![entity],
+            component: ComponentTypeId::new(RenderOrder2d::COMPONENT_ID),
+            value: row
+                .components
+                .remove(&ComponentTypeId::new(RenderOrder2d::COMPONENT_ID))
+                .unwrap(),
+        })
+    );
+    entity
+}
+
 #[test]
 fn property_filter_keeps_matching_sections_and_draft_bindings() {
     use nara_core::Vec2;
 
     let (_copy, mut ws) = crate::workspace::fixture();
-    let entity = ws.create(Vec2::ZERO, None, None).unwrap();
+    let entity = ordered_entity(&mut ws, Vec2::ZERO);
     ws.select([entity]);
     let mut store = DataStore::new();
     let mut panel = InspectorPanel::default();
@@ -16,8 +34,8 @@ fn property_filter_keeps_matching_sections_and_draft_bindings() {
         .fields
         .iter()
         .find(|(_, field)| {
-            field.target.key.component.as_str() == "nara.Transform2d"
-                && field.target.key.path.to_string() == "rotation"
+            field.target.key.component.as_str() == "nara.RenderOrder2d"
+                && field.target.key.path.to_string() == "sub_order"
         })
         .map(|(row, field)| {
             (
@@ -39,7 +57,7 @@ fn property_filter_keeps_matching_sections_and_draft_bindings() {
     assert!(rows.iter().any(|row| {
         row.as_object().is_some_and(|object| {
             object.get("role").and_then(UiValue::as_str) == Some("section")
-                && object.get("id").and_then(UiValue::as_str) == Some("nara.Transform2d")
+                && object.get("id").and_then(UiValue::as_str) == Some("nara.RenderOrder2d")
         })
     }));
     let filtered_field = rows
@@ -57,7 +75,11 @@ fn property_filter_keeps_matching_sections_and_draft_bindings() {
     assert_ne!(ws.session().preview_scene(), &before);
     assert!(ws.undo());
     assert_eq!(ws.session().preview_scene(), &before);
-    set_str(&mut store, "nara.inspector.property_search", "tRaNsFoRm");
+    set_str(
+        &mut store,
+        "nara.inspector.property_search",
+        "rEnDeRoRdEr2D",
+    );
     panel.sync(&mut store, &ws, false, false);
     let rows = store
         .get(store.find_path("nara.inspector.rows").unwrap())
@@ -67,7 +89,7 @@ fn property_filter_keeps_matching_sections_and_draft_bindings() {
     let component_fields = panel
         .fields
         .keys()
-        .filter(|id| id.starts_with("nara.Transform2d::"))
+        .filter(|id| id.starts_with("nara.RenderOrder2d::"))
         .count();
     assert_eq!(rows.len(), component_fields + 1);
     set_str(
@@ -94,13 +116,13 @@ fn drafts_are_scoped_and_stale_values_cannot_be_committed() {
     let mut panel = InspectorPanel::default();
     InspectorPanel::seed(&mut store);
     let doc = ws.active_tab().id;
-    let b = ws.create(Vec2::ONE, None, None).unwrap();
-    let a = ws.create(Vec2::ZERO, None, None).unwrap();
+    let b = ordered_entity(&mut ws, Vec2::ONE);
+    let a = ordered_entity(&mut ws, Vec2::ZERO);
     panel.sync(&mut store, &ws, false, false);
     let (row, bound) = panel
         .fields
         .iter()
-        .find(|(_, field)| field.target.key.path.to_string() == "rotation")
+        .find(|(_, field)| field.target.key.path.to_string() == "sub_order")
         .map(|(row, bound)| (row.clone(), bound.clone()))
         .unwrap();
     panel.record_text(&mut store, Some(&bound), Some("not-a-number"));
@@ -225,7 +247,7 @@ fn leaf_actions_never_match_parent_overrides_or_live_deltas() {
         .id;
     let overrides = ws.session().prefab_overrides(entity);
     let parent = FieldKey {
-        component: ComponentTypeId::new("nara.Transform3d"),
+        component: ComponentTypeId::new("nara.Transform"),
         path: ComponentFieldPath::from_fields(["translation"]),
         member: ComponentFieldPath::from_fields([] as [&str; 0]),
     };

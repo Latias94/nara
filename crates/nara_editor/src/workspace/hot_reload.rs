@@ -484,8 +484,8 @@ fn worker_exit_preserves_later_messages_and_ui_refresh_requests() {
 fn background_prefab_adopts_disk_and_reprojects_consumers_or_flags_local_conflict() {
     use nara_core::{EntityUuid, vfs::VfsPath};
     use nara_editor_core::{EditorCommand, EditorSession};
-    use nara_reflect::{ComponentTypeId, ComponentValue};
-    use nara_scene::spatial::Transform2d;
+    use nara_reflect::ComponentTypeId;
+    use nara_scene::spatial::Transform;
 
     let (_copy, mut ws) = super::fixture();
     let consumer = ws.active_tab().id;
@@ -510,16 +510,16 @@ fn background_prefab_adopts_disk_and_reprojects_consumers_or_flags_local_conflic
             .iter()
             .find(|row| row.id == id)
             .unwrap()
-            .typed::<Transform2d>()
+            .typed::<Transform>()
             .unwrap()
             .unwrap()
-            .rotation
+            .z_angle()
     };
     let change_disk = |value| {
         let mut disk = SceneDocument::read(&path).unwrap();
         let row = &mut disk.entities[0];
-        let mut transform = row.typed::<Transform2d>().unwrap().unwrap();
-        transform.rotation = value;
+        let mut transform = row.typed::<Transform>().unwrap().unwrap();
+        transform.rotation = nara_core::Quat::from_rotation_z(value);
         row.set(&transform).unwrap();
         disk.write(&path).unwrap();
     };
@@ -545,9 +545,9 @@ fn background_prefab_adopts_disk_and_reprojects_consumers_or_flags_local_conflic
 
     assert!(ws.apply(EditorCommand::SetField {
         entities: vec![root],
-        component: ComponentTypeId::new("nara.Transform2d"),
+        component: ComponentTypeId::new("nara.Transform"),
         path: "rotation".parse().unwrap(),
-        value: ComponentValue::f64(2.0).unwrap(),
+        value: super::rotation_value(2.0),
     }));
     assert!(ws.switch_tab(consumer));
     change_disk(3.0);

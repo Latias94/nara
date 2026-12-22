@@ -29,7 +29,7 @@ pub(super) struct Lighting2dRow {
     transmittance: Option<LightTransmittance2d>,
     raster: Option<LightingRaster2d>,
     tilemap_occluder: Option<TilemapOccluderSource2d>,
-    camera: Option<Camera2dSource>,
+    pub(super) camera: Option<Camera2dSource>,
     unlit: Option<Unlit2d>,
     ambient: Option<Lighting2d>,
 }

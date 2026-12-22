@@ -11,7 +11,7 @@ use nara_scene::{
         RawRon, SceneComponent, SceneDocument, SceneEntity, UnknownComponent,
         prefab::{PrefabOverridePath, decode_override_value},
     },
-    spatial::{Transform2d, Transform3d},
+    spatial::Transform,
 };
 
 use super::ProposalError;
@@ -20,7 +20,7 @@ use nara_editor_core::{EditorCommand, EditorSession, InspectorPatch, check_edita
 pub(super) fn target(op: &ProposalOpWire) -> EntityUuid {
     match op {
         ProposalOpWire::SetField { entity, .. }
-        | ProposalOpWire::SetTransform3d { entity, .. }
+        | ProposalOpWire::SetTransform { entity, .. }
         | ProposalOpWire::CreateEntity { entity, .. }
         | ProposalOpWire::DeleteEntity { entity }
         | ProposalOpWire::PatchBitmask { entity, .. }
@@ -29,15 +29,21 @@ pub(super) fn target(op: &ProposalOpWire) -> EntityUuid {
 }
 
 pub(super) fn is_transform(component: &str) -> bool {
-    matches!(
-        component,
-        Transform2d::COMPONENT_ID | Transform3d::COMPONENT_ID
-    )
+    component == Transform::COMPONENT_ID
 }
 
 pub(super) fn is_placement(op: &ProposalOpWire) -> bool {
     match op {
-        ProposalOpWire::CreateEntity { .. } | ProposalOpWire::SetTransform3d { .. } => true,
+        ProposalOpWire::CreateEntity { .. } | ProposalOpWire::SetTransform { .. } => true,
+        ProposalOpWire::SetField {
+            component,
+            field_path,
+            ..
+        } if component == nara_scene::spatial::RenderOrder2d::COMPONENT_ID
+            && field_path == "sub_order" =>
+        {
+            true
+        }
         ProposalOpWire::SetField { component, .. }
         | ProposalOpWire::PatchBitmask { component, .. }
         | ProposalOpWire::PatchSet { component, .. } => is_transform(component),
@@ -81,20 +87,24 @@ pub(super) fn lower(
                 continue;
             }
             ProposalOpWire::DeleteEntity { .. } => continue,
-            ProposalOpWire::SetTransform3d {
+            ProposalOpWire::SetTransform {
                 translation,
                 rotation,
                 scale,
                 ..
             } => {
-                if !rotation.is_normalized() {
+                if !(translation.is_finite()
+                    && rotation.is_finite()
+                    && rotation.is_normalized()
+                    && scale.is_finite())
+                {
                     return Err(ProposalError::invalid(
-                        "a proposed rotation must be a unit quaternion",
+                        "a proposed transform requires finite translation and scale and a unit quaternion",
                     ));
                 }
-                let id = ComponentTypeId::new(Transform3d::COMPONENT_ID);
+                let id = ComponentTypeId::new(Transform::COMPONENT_ID);
                 let schema = registry.editable(&id).map_err(ProposalError::invalid)?;
-                let value = Transform3d {
+                let value = Transform {
                     translation: *translation,
                     rotation: *rotation,
                     scale: *scale,

@@ -30,7 +30,7 @@ const IGNORE_CHANNEL_EOF: &str = "ignore-channel-eof";
 
 fn observed_sample() -> LiveFieldSample {
     use nara_reflect::{ComponentTypeId, ComponentValue, Schema};
-    use nara_scene::spatial::Transform2d;
+    use nara_scene::spatial::Transform;
 
     LiveFieldSample {
         stamp: LiveSampleStamp {
@@ -44,7 +44,7 @@ fn observed_sample() -> LiveFieldSample {
                 instance: LiveSceneInstanceId(2),
                 entity: "e66193e0-2e80-4a44-934a-08330b93cb75".parse().unwrap(),
             },
-            component: ComponentTypeId::new(Transform2d::COMPONENT_ID),
+            component: ComponentTypeId::new(Transform::COMPONENT_ID),
             path: "translation.x".parse().unwrap(),
         },
         value: ComponentValue::f64(12.0).unwrap(),
@@ -56,7 +56,7 @@ fn snapshot_resolves_prefabs_from_the_captured_source_cut() {
     use nara_scene::{
         authoring::{PrefabInstance, builtin_component_schemas},
         components::AnimationSource,
-        spatial::Transform2d,
+        spatial::Transform,
     };
 
     let catalog =
@@ -74,7 +74,7 @@ fn snapshot_resolves_prefabs_from_the_captured_source_cut() {
         "Prefab",
     );
     let authored_root = row.id;
-    row.set(&Transform2d::from_xy(20.0, 0.0)).unwrap();
+    row.set(&Transform::from_xy(20.0, 0.0)).unwrap();
     row.set(&AnimationSource {
         clip: "01951a29-2e18-7000-9000-000000000004".parse().unwrap(),
     })
@@ -83,7 +83,7 @@ fn snapshot_resolves_prefabs_from_the_captured_source_cut() {
     let captured = BTreeMap::from([(asset, prefab)]);
     let mut live = captured.clone();
     live.get_mut(&asset).unwrap().entities[0]
-        .set(&Transform2d::from_xy(90.0, 0.0))
+        .set(&Transform::from_xy(90.0, 0.0))
         .unwrap();
 
     let snapshot = flatten_snapshot(&scene, &captured, &catalog)
@@ -97,10 +97,7 @@ fn snapshot_resolves_prefabs_from_the_captured_source_cut() {
         roundtrip.animation_targets.resolve(instance, authored_root),
         instance
     );
-    let pose = roundtrip.entities[0]
-        .typed::<Transform2d>()
-        .unwrap()
-        .unwrap();
+    let pose = roundtrip.entities[0].typed::<Transform>().unwrap().unwrap();
     assert_eq!(pose.translation.x, 20.0);
     let changed = flatten_snapshot(&scene, &live, &catalog).unwrap().unwrap();
     assert_ne!(snapshot, changed);
@@ -112,7 +109,7 @@ fn unsaved_3d_edits_survive_snapshot_undo_redo_and_reopen() {
     use nara_core::Vec3;
     use nara_editor_core::{EditorCommand, EditorDocument, EditorRegistry, EditorSession};
     use nara_reflect::{ComponentTypeId, Schema};
-    use nara_scene::{authoring::builtin_component_schemas, spatial::Transform3d};
+    use nara_scene::{authoring::builtin_component_schemas, spatial::Transform};
 
     let temporary = tempfile::tempdir().unwrap();
     let scene_path = temporary.path().join("vault.scene.ron");
@@ -129,7 +126,7 @@ fn unsaved_3d_edits_survive_snapshot_undo_redo_and_reopen() {
     let moved = [Vec3::new(0.0, 0.76, 0.4), Vec3::new(1.5, 1.0, -1.5)];
     for ((id, name), position) in ids.into_iter().zip(["Wall", "Cell"]).zip(original) {
         let mut row = SceneEntity::new(id, name);
-        row.set(&Transform3d::from_translation(position)).unwrap();
+        row.set(&Transform::from_translation(position)).unwrap();
         scene.entities.push(row);
     }
     let positions = |scene: &SceneDocument| {
@@ -139,7 +136,7 @@ fn unsaved_3d_edits_survive_snapshot_undo_redo_and_reopen() {
                 .iter()
                 .find(|row| row.id == id)
                 .unwrap()
-                .typed::<Transform3d>()
+                .typed::<Transform>()
                 .unwrap()
                 .unwrap()
                 .translation
@@ -148,14 +145,14 @@ fn unsaved_3d_edits_survive_snapshot_undo_redo_and_reopen() {
     let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry);
     session.save_as(&scene_path).unwrap();
     for (id, position) in ids.into_iter().zip(moved) {
-        let encoded = Transform3d::from_translation(position)
+        let encoded = Transform::from_translation(position)
             .encode_component()
             .unwrap();
         assert!(
             session
                 .apply(EditorCommand::SetField {
                     entities: vec![id],
-                    component: ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                    component: ComponentTypeId::new(Transform::COMPONENT_ID),
                     path: "translation".parse().unwrap(),
                     value: encoded.field("translation").unwrap().clone(),
                 })

@@ -394,6 +394,7 @@ pub(super) fn expand_resolving<'a>(
     mut load: impl FnMut(AssetId) -> Option<&'a SceneDocument>,
 ) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
     if !scene.entities.iter().any(|row| row.prefab.is_some()) {
+        super::validate_domains(scene, registry.catalog())?;
         return Ok(None);
     }
     let scene = expand_prefabs_for_editor(scene, registry.catalog(), |asset| {
@@ -401,6 +402,7 @@ pub(super) fn expand_resolving<'a>(
             .cloned()
             .ok_or(EditorError::MissingPrefab(asset))
     })?;
+    super::validate_domains(&scene.document, registry.catalog())?;
     Ok(Some(Arc::new(scene)))
 }
 

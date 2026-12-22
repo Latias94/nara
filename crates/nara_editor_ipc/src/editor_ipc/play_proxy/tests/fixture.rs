@@ -10,7 +10,7 @@ use nara_editor_play::play::{
 };
 use nara_project::workflow::ProjectTrust;
 use nara_reflect::{ComponentTypeId, ComponentValue, Schema};
-use nara_scene::{authoring::SceneDocument, spatial::Transform2d};
+use nara_scene::{authoring::SceneDocument, spatial::Transform};
 use tempfile::TempDir;
 
 use super::{LiveSceneInstanceId, STAMP, TEST_TIMEOUT};
@@ -87,7 +87,7 @@ impl PlayFixture {
                     instance: LiveSceneInstanceId(2),
                     entity: "e66193e0-2e80-4a44-934a-08330b93cb75".parse().unwrap(),
                 },
-                component: ComponentTypeId::new(Transform2d::COMPONENT_ID),
+                component: ComponentTypeId::new(Transform::COMPONENT_ID),
                 path: "translation.x".parse().unwrap(),
             },
             value: ComponentValue::f64(12.0).unwrap(),
