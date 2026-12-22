@@ -121,7 +121,7 @@ struct Verification {
     input_after: u64,
     ui_actions: MessageCursor<UiActionEvent>,
     callsign_commits: usize,
-    caret_width: f32,
+    caret_x: f32,
     rumble: MessageCursor<GamepadRumble>,
     rumble_pulses: u32,
     flight_origin: Vec2,
@@ -145,7 +145,7 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
         input_after: 0,
         ui_actions: MessageCursor::default(),
         callsign_commits: 0,
-        caret_width: 0.0,
+        caret_x: 0.0,
         rumble: MessageCursor::default(),
         rumble_pulses: 0,
         flight_origin: Vec2::ZERO,
@@ -368,7 +368,7 @@ impl Verification {
                 let Some(caret) = ime_candidate(world, ui, presented.window) else {
                     return Ok(None);
                 };
-                self.caret_width = caret.size[0];
+                self.caret_x = caret.position[0];
                 select_text(world);
                 send(world, InputEdgeKind::Ime(ImeEventKind::Enabled));
                 preedit(world, CALLSIGN);
@@ -390,7 +390,7 @@ impl Verification {
                     Some(CALLSIGN),
                     CALLSIGN_SC_FONT,
                 ) && ime_candidate(world, ui, presented.window)
-                    .is_some_and(|candidate| candidate.size[0] > self.caret_width)
+                    .is_some_and(|candidate| candidate.position[0] > self.caret_x)
                 {
                     send(
                         world,
@@ -844,7 +844,7 @@ fn focus_menu_control(world: &mut World, id: UiId, target: &str) -> bool {
 }
 
 fn node_text(tree: &UiTree, node: NodeId) -> Option<&str> {
-    match tree.kind(node)?.text_content()? {
+    match tree.text_content(node)? {
         TextContent::Plain(text) => Some(text),
         TextContent::Rich(_) => None,
     }
