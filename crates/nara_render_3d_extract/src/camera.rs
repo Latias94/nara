@@ -6,7 +6,7 @@ use nara_ecs::{
     SystemParam, SystemSet, bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
-    ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewLoadOp, WorldCanvas,
+    CanvasCandidate, ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewLoadOp,
     runtime_integration::RenderExtractSet,
     view::{AdditionalViews, CameraViewIdentity, RenderWorldOrigin, resolve_camera_viewport},
 };
@@ -94,6 +94,7 @@ pub fn install_pbr_view_extraction(app: &mut App) -> Result<(), PluginError> {
         return Ok(());
     }
     nara_render_data::install_camera_preparation(app)?;
+    CanvasCandidate::install(app)?;
     app.init_resource::<CameraPipelines>()?
         .init_resource::<PbrViewPoses>()?
         .init_resource::<ActiveCameraLenses>()?
@@ -148,7 +149,7 @@ type PbrCameras<'w, 's> = Query<
 struct CameraExtraction<'w, 's> {
     views: ResMut<'w, AdditionalViews>,
     primary_window: Option<Res<'w, PrimaryWindowId>>,
-    canvas: Option<Res<'w, WorldCanvas>>,
+    canvas: Res<'w, CanvasCandidate>,
     windows: Query<'w, 's, &'static Window>,
     image_targets: Option<Res<'w, RenderImageTargets>>,
     world_origin: Option<Res<'w, WorldOriginOffset3d>>,
@@ -171,7 +172,10 @@ enum CameraExtractionError {
 
 fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     let primary_window = scene.primary_window.as_deref().map(|resource| resource.0);
-    let canvas = scene.canvas.as_deref().copied();
+    if scene.canvas.failed() {
+        return Ok(());
+    }
+    let canvas = scene.canvas.canvas();
     scene.scratch.clear();
     let captured = scene.views.capture(ViewDimension::ThreeD, |views| {
         for (entity, camera, global, visibility, binding, disabled, identity) in &mut scene.cameras

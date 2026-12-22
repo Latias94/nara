@@ -62,6 +62,25 @@ pub const RENDER_PLUGIN_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(RENDER_PLUGIN_ID, PluginCategory::Render)
         .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly);
 
+impl crate::CanvasCandidate {
+    /// Install the shared resolver once, including for standalone view producers.
+    pub fn install(app: &mut App) -> Result<(), PluginError> {
+        if app.world().contains_resource::<Self>() {
+            return Ok(());
+        }
+        app.init_resource::<RenderImageTargets>()?
+            .init_resource::<crate::CanvasCandidate>()?
+            .add_systems(
+                CoreStage::Extract,
+                crate::canvas::resolve_canvas
+                    .in_set(CameraCanvasSet::Resolve)
+                    .after(CameraCanvasSet::Collect)
+                    .before(RenderExtractSet::AdditionalViews),
+            )?;
+        Ok(())
+    }
+}
+
 impl Plugin for RenderPlugin {
     fn declaration() -> &'static PluginDeclaration {
         &RENDER_PLUGIN_DECLARATION
@@ -73,6 +92,7 @@ impl Plugin for RenderPlugin {
         if let Some(canvas) = self.world_canvas {
             app.insert_resource(canvas)?;
         }
+        crate::CanvasCandidate::install(app)?;
         app.init_resource::<ClearColor>()?
             .init_resource::<AdditionalViews>()?
             .init_resource::<ExtractedViews>()?
@@ -83,15 +103,6 @@ impl Plugin for RenderPlugin {
                 freeze_overrides
                     .after(CameraCanvasSet::Freeze)
                     .after(CameraCanvasSet::Merge),
-            )?
-            .init_resource::<RenderImageTargets>()?
-            .init_resource::<crate::CanvasCandidate>()?
-            .add_systems(
-                CoreStage::Extract,
-                crate::canvas::resolve_canvas
-                    .in_set(CameraCanvasSet::Resolve)
-                    .after(CameraCanvasSet::Collect)
-                    .before(RenderExtractSet::AdditionalViews),
             )?
             .configure_sets(
                 CoreStage::Extract,
@@ -156,7 +167,7 @@ struct NonFiniteClearColor {
 }
 
 fn merge_views(mut frame: ViewMerge) -> Result<(), BevyError> {
-    if frame.canvas_status.failed {
+    if frame.canvas_status.failed() {
         return Ok(());
     }
     let (Some(two_d), Some(three_d)) = (
@@ -214,7 +225,7 @@ fn merge_views(mut frame: ViewMerge) -> Result<(), BevyError> {
         .extend(frame.scratch.iter().map(|v| (v.id, v.camera_entity)));
     frame.extracted.replace(
         &mut frame.scratch,
-        frame.canvas_status.canvas,
+        frame.canvas_status.canvas(),
         &frame.image_targets,
         time,
     );

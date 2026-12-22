@@ -4,8 +4,7 @@ use nara_ecs::{
     bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
-    DisplaySampling, DisplayScale, ExtractedView, RenderImageTargets, RenderTarget, RenderViewId,
-    ViewDimension, ViewLoadOp, WorldCanvas,
+    CanvasCandidate, ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewLoadOp,
     runtime_integration::{RenderExtractSet, ViewEntityTransform2d},
     view::{AdditionalViews, CameraViewIdentity, resolve_camera_viewport},
 };
@@ -18,7 +17,7 @@ use nara_scene::spatial::{
 };
 use nara_window::{PrimaryWindowId, Window};
 
-use super::{Camera, CameraPipeline, CameraProjection, PixelArtPreset2d};
+use super::{Camera, CameraPipeline, CameraProjection};
 type CameraIdentity = CameraViewIdentity<Camera>;
 
 pub const FLAT_VIEW_PLUGIN_ID: PluginId = PluginId::new("nara.flat-views");
@@ -47,6 +46,7 @@ impl Plugin for FlatViewPlugin {
         nara_render_data::install_camera_sources(app)?;
         #[cfg(not(feature = "camera-scene"))]
         nara_render_data::install_camera_preparation(app)?;
+        CanvasCandidate::install(app)?;
         app.init_resource::<CameraPipelines>()?
             .world_mut()?
             .resource_mut::<CameraPipelines>()
@@ -154,7 +154,7 @@ struct CameraExtraction<'w, 's> {
     image_targets: Option<Res<'w, RenderImageTargets>>,
     primary_window: Option<Res<'w, PrimaryWindowId>>,
     windows: Query<'w, 's, &'static Window>,
-    canvas: Option<Res<'w, WorldCanvas>>,
+    canvas: Res<'w, CanvasCandidate>,
     cameras: Query<'w, 's, CameraQuery>,
 }
 
@@ -165,6 +165,9 @@ fn prepare_views(
     scene.views.ready = false;
     scene.views.without_parallax.clear();
     scene.views.views.clear();
+    if scene.canvas.failed() {
+        return Ok(());
+    }
     if let Err(error) = collect_views(&mut scene) {
         scene.views.views.clear();
         scene.views.without_parallax.clear();
@@ -174,37 +177,8 @@ fn prepare_views(
     Ok(())
 }
 
-// A published automatic canvas belongs to the previous submission. Only explicit
-// configurations survive the removal of the last window preset.
-fn explicit_canvas(canvas: &WorldCanvas) -> bool {
-    let size = canvas.extent();
-    let preset = PixelArtPreset2d::new(nara_core::UVec2::new(size.width, size.height))
-        .with_integer_scaling(canvas.scale() == DisplayScale::IntegerFit)
-        .with_nearest_sampling(canvas.sampling() == DisplaySampling::Nearest);
-    WorldCanvas::from_pixel_art(preset).and_then(|c| c.with_bar_color(canvas.bar_color()))
-        == Some(*canvas)
-}
-
 fn collect_views(scene: &mut CameraExtraction) -> Result<(), CameraExtractionError> {
-    // Frame preparation validates agreement across all window declarations.
-    let canvas = scene
-        .canvas
-        .as_deref()
-        .copied()
-        .filter(explicit_canvas)
-        .or_else(|| {
-            scene
-                .cameras
-                .iter()
-                .find_map(|(_, camera, _, visibility, binding, disabled, _)| {
-                    if matches!(camera.target, RenderTarget::Image(_))
-                        || !camera.is_active(binding, visibility, disabled)
-                    {
-                        return None;
-                    }
-                    WorldCanvas::from_pixel_art(camera.flat()?.pixel_art?)
-                })
-        });
+    let canvas = scene.canvas.canvas();
     let primary_window = scene.primary_window.as_deref().map(|resource| resource.0);
     for (entity, camera, global, visibility, binding, disabled, identity) in &mut scene.cameras {
         let CameraPipeline::Flat2d(config) = camera.pipeline else {

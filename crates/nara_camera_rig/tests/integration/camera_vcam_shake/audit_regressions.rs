@@ -4,15 +4,16 @@ use nara_render_data::DepthOfFieldSettings;
 use nara_scene::spatial::OriginExempt;
 
 use super::{
-    AnimationPlugin, Camera, CameraBrain, CameraCutMarker, ChildOf, CoreStage, Duration, Easing,
-    FixedUpdateSet, FloatingOrigin3d, GlobalTransform, IntoScheduleConfigs, Query, Res, SpatialSet,
-    TimelineAsset, TimelinePlugin, TimelineTarget, Transform, Vec3, VirtualCamera,
-    WorldOriginOffset3d, add_asset, advance, app, brain, camera, mapping, presentation,
+    AnimationPlugin, Camera, CameraBrain, CameraCutMarker, ChildOf, Duration, Easing,
+    FloatingOrigin3d, GlobalTransform, TimelineAsset, TimelinePlugin, TimelineTarget, Transform,
+    Vec3, VirtualCamera, WorldOriginOffset3d, add_asset, advance, app, brain, camera, mapping,
+    presentation,
 };
 
 #[cfg(feature = "physics-3d")]
 #[test]
 fn spring_arm_eye_collision_and_directed_branch_refresh_inside_the_origin_barrier() {
+    use super::{CoreStage, FixedUpdateSet, IntoScheduleConfigs, Query, Res, SpatialSet};
     use nara_camera_rig::{CameraPresentationPoses, SpringArmSweep3d};
     use nara_physics3d::{Collider3d, Physics3dPlugin};
 

@@ -2,7 +2,8 @@ use super::*;
 use nara_app::{App, CoreStage, PluginError};
 use nara_ecs::{
     Allow, Commands, DetectChangesMut, Disabled, IntoScheduleConfigs, Or, Query, ResMut, SystemSet,
-    With, bevy_ecs::schedule::ApplyDeferred,
+    With,
+    bevy_ecs::{error::BevyError, schedule::ApplyDeferred},
 };
 use nara_render_frame::view_values::{CameraCanvasInputs, CameraCanvasSet};
 use nara_scene::spatial::{SpatialExtractSet, SpatialFixedSet, SpatialSet, SpatialTaskSet};
@@ -132,15 +133,15 @@ fn prepare(
         nara_ecs::Has<Disabled>,
         Option<&CameraBinding>,
     )>,
-) -> Result<(), nara_ecs::bevy_ecs::error::BevyError> {
+) -> Result<(), BevyError> {
     inputs.failed = true;
     inputs.declarations.clear();
     for (e, camera, mut identity, visibility, disabled, binding) in &mut cameras {
         if camera.is_active(binding, visibility, disabled) {
             if let Some(installed) = pipelines.as_deref() {
-                installed.require(camera.kind())?;
+                installed.require(camera.kind()).map_err(BevyError::error)?;
             }
-            camera.validate(e)?;
+            camera.validate(e).map_err(BevyError::error)?;
             if let Some(preset) = camera.flat().and_then(|v| v.pixel_art) {
                 inputs.declarations.push((e, camera.target, preset));
             }

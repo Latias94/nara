@@ -223,6 +223,8 @@ impl Plugin for CameraRigPlugin {
                     refresh_presented_lenses,
                     shake::maintain_shake_state,
                     sync_lens_dof,
+                    #[cfg(feature = "3d")]
+                    publish_pbr_lenses,
                     prepare_overrides,
                     mark_camera_frame_prepared,
                 )
@@ -235,6 +237,14 @@ impl Plugin for CameraRigPlugin {
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         crate::register(app)
     }
+}
+
+#[cfg(feature = "3d")]
+fn publish_pbr_lenses(
+    resolved: Res<crate::ResolvedCameraLenses>,
+    mut active: ResMut<nara_render_3d::ActiveCameraLenses>,
+) {
+    active.0.extend(resolved.iter_dof());
 }
 
 #[derive(Default, Resource)]

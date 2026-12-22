@@ -495,7 +495,7 @@ fn automatic_canvas_failure_keeps_presented_pointer_until_next_success() {
     let mut preset = PixelArtPreset2d::default();
     app.insert_resource(decl(preset)).unwrap();
     app.update().unwrap();
-    let canvas = app.world().resource::<CanvasCandidate>().canvas.unwrap();
+    let canvas = app.world().resource::<CanvasCandidate>().canvas().unwrap();
     let mut fixture =
         PointerFixture::new(Some(canvas), &[ViewportRect::new(0, 0, 320, 180).unwrap()]);
     fixture.world.remove_resource::<WorldCanvas>();
@@ -507,7 +507,7 @@ fn automatic_canvas_failure_keeps_presented_pointer_until_next_success() {
     preset.virtual_resolution *= 2;
     app_world.insert_resource(decl(preset));
     app.update().unwrap();
-    let candidate = app.world().resource::<CanvasCandidate>().canvas.unwrap();
+    let candidate = app.world().resource::<CanvasCandidate>().canvas().unwrap();
     assert_ne!(candidate, canvas);
     assert_eq!(app.world().get_resource::<WorldCanvas>(), Some(&canvas));
     let next = PointerFixture::new(

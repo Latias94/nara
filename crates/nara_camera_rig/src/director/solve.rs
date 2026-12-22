@@ -558,6 +558,12 @@ pub(crate) fn refresh_presented_lenses(
         {
             let mut shot = shot;
             let lens = match (brain.active(), brain.state.endpoint) {
+                // A virtual eye can inherit another director's presentation transform.
+                // Keep the solved endpoint when a confiner or arm displaced the eye.
+                (Some(source), Some(endpoint)) if shot.pose.pbr() == Some(endpoint) => shots
+                    .get(source)
+                    .ok()
+                    .and_then(|item| lenses.sample_presented(source, item.2)),
                 (Some(source), Some(endpoint)) => lenses.sample_endpoint(source, endpoint),
                 (None, Some(endpoint)) if brain.is_directed_blend() => {
                     lenses.sample_endpoint(entity, endpoint)

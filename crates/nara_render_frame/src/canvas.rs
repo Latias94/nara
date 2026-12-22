@@ -1,6 +1,6 @@
 use nara_core::Color;
 #[cfg(feature = "runtime")]
-use nara_ecs::Resource;
+use nara_ecs::{Resource, bevy_ecs::error::BevyError};
 
 use crate::{DisplayMapping2d, Extent2d};
 #[cfg(feature = "runtime")]
@@ -131,10 +131,23 @@ mod tests;
 #[derive(thiserror::Error, Debug)]
 #[error("camera {0:?} requests a pixel canvas incompatible with its target")]
 struct CanvasConflict(nara_ecs::Entity);
+/// Window raster resolved for this extraction, before presentation commits it.
 #[derive(Resource, Default)]
 pub struct CanvasCandidate {
-    pub canvas: Option<WorldCanvas>,
-    pub failed: bool,
+    canvas: Option<WorldCanvas>,
+    failed: bool,
+}
+
+impl CanvasCandidate {
+    /// A successful extraction without a fixed canvas uses the physical window extent.
+    pub fn canvas(&self) -> Option<WorldCanvas> {
+        self.canvas
+    }
+
+    /// Failed preparation or resolution invalidates all producers for this extraction.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
 }
 
 pub(crate) fn publish_canvas(world: &mut nara_ecs::World, canvas: Option<WorldCanvas>) {
@@ -158,29 +171,31 @@ pub(crate) fn resolve_canvas(
     canvas: Option<nara_ecs::Res<WorldCanvas>>,
     images: nara_ecs::Res<crate::RenderImageTargets>,
     mut status: nara_ecs::ResMut<CanvasCandidate>,
-) -> Result<(), nara_ecs::bevy_ecs::error::BevyError> {
+) -> Result<(), BevyError> {
     let current = canvas.as_deref().copied();
     let mut target = current.filter(|c| !c.automatic);
+    status.canvas = None;
     status.failed = true;
     if inputs.as_deref().is_some_and(|input| input.failed) {
         // Preparation reported a typed error. Neither canvas nor views may advance.
         return Ok(());
     }
     for &(entity, destination, preset) in inputs.iter().flat_map(|v| &v.declarations) {
-        let mut wanted = WorldCanvas::from_pixel_art(preset).ok_or(CanvasConflict(entity))?;
+        let mut wanted = WorldCanvas::from_pixel_art(preset)
+            .ok_or_else(|| BevyError::error(CanvasConflict(entity)))?;
         if let crate::RenderTarget::Image(handle) = destination {
             if images
                 .get(handle)
                 .is_none_or(|image| image.extent() != wanted.extent)
             {
-                return Err(CanvasConflict(entity).into());
+                return Err(BevyError::error(CanvasConflict(entity)));
             }
         } else if let Some(active) = target {
             if active.extent != wanted.extent
                 || active.scale != wanted.scale
                 || active.sampling != wanted.sampling
             {
-                return Err(CanvasConflict(entity).into());
+                return Err(BevyError::error(CanvasConflict(entity)));
             }
         } else {
             wanted.automatic = true;

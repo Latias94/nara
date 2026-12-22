@@ -112,7 +112,7 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
             order: 0,
             viewport,
             mapping: camera
-                .view_mapping(Mat4::from_translation(camera_position), viewport)
+                .mapping_3d(Mat4::from_translation(camera_position), viewport)
                 .unwrap()
                 .into(),
             load: ViewLoadOp::Clear(Color::BLACK),

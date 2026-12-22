@@ -22,12 +22,12 @@ pub fn install_atmosphere(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<ViewVolumeWeights>()?
         .init_resource::<VolumeDiagnostics>()?
         .init_resource::<OverrideSnapshot>()?
-        .add_systems(
+        // PublishViews readers must finish before the frame host mutates ExtractedViews.
+        .configure_sets(
             CoreStage::Extract,
-            freeze
-                .after(AtmosphereSet::Pbr)
-                .in_set(CameraCanvasSet::Freeze),
+            CameraCanvasSet::Freeze.after(SpatialExtractSet::PublishViews),
         )?
+        .add_systems(CoreStage::Extract, freeze.in_set(CameraCanvasSet::Freeze))?
         .init_resource::<ViewOverrides<ColorGradingSettings>>()?
         .init_resource::<ViewOverrides<ResolvedAtmosphere>>()?
         .configure_sets(

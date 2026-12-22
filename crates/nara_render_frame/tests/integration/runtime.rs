@@ -329,7 +329,7 @@ fn automatic_canvas_withdraws_and_preserves_explicit_configuration() {
     let canvas = app
         .world()
         .resource::<nara_render_frame::CanvasCandidate>()
-        .canvas
+        .canvas()
         .unwrap();
     assert!(!app.world().contains_resource::<WorldCanvas>());
     assert_eq!(canvas.sampling(), preset.display_sampling());

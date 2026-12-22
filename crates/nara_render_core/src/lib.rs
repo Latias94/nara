@@ -116,8 +116,8 @@ pub use frame::{
 pub use nara_core::{Color, RenderLayerMask};
 #[cfg(feature = "runtime")]
 pub use nara_render_frame::{
-    CapturedRenderTime, ExtractedView, ExtractedViews, NormalizedViewport, PostProcessMode,
-    PresentedMeshDraw, PresentedMeshes3d, PresentedPoint2d, PresentedRay3d,
+    CanvasCandidate, CapturedRenderTime, ExtractedView, ExtractedViews, NormalizedViewport,
+    PostProcessMode, PresentedMeshDraw, PresentedMeshes3d, PresentedPoint2d, PresentedRay3d,
     PresentedSpriteGeometry2d, PresentedSpriteHit2d, PresentedSpritePicks2d,
     RenderFramePacketError, RenderFrameTarget, RenderImagePacket, RenderTarget, RenderWindowPacket,
     SpritePickPosition2d, TargetMeshes, ViewDimension, ViewDraws, ViewLoadOp, ViewMapping,

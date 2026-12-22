@@ -26,6 +26,97 @@ fn app() -> App {
     .unwrap();
     app
 }
+
+#[cfg(all(feature = "2d", feature = "3d"))]
+#[test]
+fn first_frame_pixel_canvas_is_shared_by_flat_and_fullscreen_pbr() {
+    use nara_app::{CoreStage, RuntimeInstance};
+    use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+    use nara_render_frame::{
+        CanvasCandidate, ExtractedViews, PixelArtPreset2d, ViewportRect, WorldCanvas,
+        build_render_frame_packet, runtime_integration::publish_presented_world_frame,
+    };
+    use nara_window::{PrimaryWindowId, Window, WindowResolution};
+
+    let mut app = app();
+    app.set_schedule_build_settings(
+        CoreStage::Extract,
+        ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let window = Window::new("Mixed", WindowResolution::new(800, 600));
+    world.insert_resource(PrimaryWindowId(window.id));
+    let window = world.spawn(window).id();
+    let pbr = world.spawn(Camera::pbr_3d()).id();
+    let preset = PixelArtPreset2d::new(nara_core::UVec2::new(320, 180));
+    let flat = world.spawn(Camera::pixel_art(preset).unwrap()).id();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let world = runtime.world();
+    assert!(!world.contains_resource::<WorldCanvas>());
+    let window = world.get::<Window>(window).unwrap();
+    let packet = build_render_frame_packet(
+        runtime.generation(),
+        1,
+        Some(window.id),
+        [window],
+        world.resource::<ExtractedViews>(),
+    )
+    .unwrap()
+    .unwrap();
+    let viewport = ViewportRect::new(0, 0, 320, 180).unwrap();
+    assert_eq!(packet.world_canvas().unwrap().extent(), viewport.extent());
+    assert_eq!(packet.views().len(), 2);
+    for (eye, is_pbr) in [(flat, false), (pbr, true)] {
+        let view = packet
+            .views()
+            .iter()
+            .find(|v| v.camera_entity == eye)
+            .unwrap();
+        assert_eq!(view.viewport, viewport);
+        assert_eq!(view.mapping_3d().is_some(), is_pbr);
+    }
+
+    // The last published raster must not survive withdrawal of the preset.
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                publish_presented_world_frame(world, &packet, None);
+                assert!(world.contains_resource::<WorldCanvas>());
+                *world.get_mut::<Camera>(flat).unwrap() = Camera::flat_2d();
+            })
+        })
+        .unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let previous = runtime.world().resource::<ExtractedViews>().clone();
+    assert_eq!(previous.world_canvas(), None);
+    assert_eq!(previous.len(), 2);
+    for view in previous.as_slice() {
+        assert_eq!(Some(view.viewport), ViewportRect::new(0, 0, 800, 600));
+    }
+
+    // Incompatible declarations must leave both dimensions at the same generation.
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                *world.get_mut::<Camera>(flat).unwrap() = Camera::pixel_art(preset).unwrap();
+                world.spawn(
+                    Camera::pixel_art(PixelArtPreset2d::new(nara_core::UVec2::new(160, 90)))
+                        .unwrap(),
+                );
+            })
+        })
+        .unwrap();
+    assert!(runtime.drive(Duration::ZERO).is_err());
+    assert!(runtime.world().resource::<CanvasCandidate>().failed());
+    assert_eq!(runtime.world().resource::<ExtractedViews>(), &previous);
+    runtime.finish().unwrap();
+}
+
 #[test]
 #[cfg(any(feature = "3d", not(feature = "2d")))]
 fn mixed_channels_keep_pbr_and_missing_camera_is_reported() {
