@@ -4,8 +4,8 @@ use nara_app::VirtualTime;
 use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    AtmosphericSky3d, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, Projection3d, ShadowConfig3d,
-    StandardMaterial, geometry,
+    AtmosphericSky3d, Camera, CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d,
+    ShadowConfig3d, StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -20,7 +20,7 @@ use nara_world_3d::{VolumetricClouds3d, VolumetricGodrays3d, install_world_3d_fe
 
 const VIEW_WIDTH: usize = 96;
 const HEIGHT: usize = 80;
-const PROJECTION: Projection3d = Projection3d::Perspective {
+const PROJECTION: CameraProjection = CameraProjection::Perspective {
     fov_y: 0.8,
     near: 0.1,
     far: None,
@@ -69,6 +69,7 @@ impl Offscreen {
             )
             .unwrap();
             views.push(ExtractedView {
+                view_layers: nara_render_core::RenderLayerMask::DEFAULT,
                 id: RenderViewId::try_acquire().unwrap(),
                 camera_entity: camera,
                 target: RenderTarget::Image(image.image()),
@@ -234,7 +235,7 @@ fn clouds_and_godrays_follow_each_views_atmosphere() {
         Vec3::new(-4.0, 4.0, -15.0),
         Vec3::new(2.0, 8.0, 1.5),
     );
-    let cameras = [noon, night].map(|sky| world.spawn((Camera3d::default(), sky)).id());
+    let cameras = [noon, night].map(|sky| world.spawn((Camera::pbr_3d(), sky)).id());
     let pose =
         Transform::from_looking_to(Vec3::Y * 2.0, Vec3::new(0.0, 0.5, -1.0), Vec3::Y).unwrap();
     let mut render = Offscreen::new(cameras, [pose; 2]);
@@ -295,7 +296,7 @@ fn integrated_environment_keeps_cloud_phase_across_rate_changes_in_two_views() {
     history.advance(10_000.0);
     world.insert_resource(history);
     let sky = AtmosphericSky3d::noon();
-    let cameras = [(); 2].map(|_| world.spawn((Camera3d::default(), sky)).id());
+    let cameras = [(); 2].map(|_| world.spawn((Camera::pbr_3d(), sky)).id());
     let poses = [0.0, 25.0].map(|x| {
         Transform::from_looking_to(Vec3::new(x, 2.0, 0.0), Vec3::new(0.0, 0.5, -1.0), Vec3::Y)
             .unwrap()
@@ -369,7 +370,7 @@ fn spatial_wind_warps_clouds_cloud_shadows_and_dust_at_fixed_mean_flow() {
         Vec3::new(128.0, -0.5, -90.0),
         Vec3::new(900.0, 1.0, 800.0),
     );
-    let cameras = [(); 2].map(|_| world.spawn(Camera3d::default()).id());
+    let cameras = [(); 2].map(|_| world.spawn(Camera::pbr_3d()).id());
     // A 256 m shift repeats both density fields but puts each view in a different wind tile phase.
     let poses = [0.0, 256.0].map(|x| {
         Transform::from_looking_to(Vec3::new(x, 5.0, 10.0), Vec3::new(0.0, 0.11, -1.0), Vec3::Y)
@@ -517,7 +518,7 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
         )
         .unwrap(),
     ];
-    let cameras = poses.map(|pose| world.spawn((Camera3d::default(), day, pose)).id());
+    let cameras = poses.map(|pose| world.spawn((Camera::pbr_3d(), day, pose)).id());
     let mut render = Offscreen::new(cameras, poses);
     assert_eq!(
         render.gpu.adapter().get_info().backend,

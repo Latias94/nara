@@ -12,11 +12,11 @@ fn directed_static_cache_updates_without_canonical_changes_and_survives_degenera
     propagate(&mut world);
     let mut table = InstanceTable::default();
     refresh(&mut table, &world);
-    world.init_resource::<CameraPresentationPoses3d>();
+    world.init_resource::<CameraPresentationPoses>();
     for position in [20.0, 21.0, 21.0] {
         world.increment_change_tick();
         world
-            .resource_mut::<CameraPresentationPoses3d>()
+            .resource_mut::<CameraPresentationPoses>()
             .insert_pose(child, Affine3A::from_translation(Vec3::X * position));
         refresh(&mut table, &world);
         let slot = table.authored_slot(child).unwrap();
@@ -27,7 +27,7 @@ fn directed_static_cache_updates_without_canonical_changes_and_survives_degenera
         );
     }
     world
-        .resource_mut::<CameraPresentationPoses3d>()
+        .resource_mut::<CameraPresentationPoses>()
         .clear_poses();
     refresh(&mut table, &world);
     assert_eq!(
@@ -38,12 +38,12 @@ fn directed_static_cache_updates_without_canonical_changes_and_survives_degenera
         100.0
     );
     world
-        .resource_mut::<CameraPresentationPoses3d>()
+        .resource_mut::<CameraPresentationPoses>()
         .insert_pose(child, Affine3A::from_scale(Vec3::ZERO));
     refresh(&mut table, &world);
     assert!(table.order.is_empty());
     world
-        .resource_mut::<CameraPresentationPoses3d>()
+        .resource_mut::<CameraPresentationPoses>()
         .clear_poses();
     refresh(&mut table, &world);
     assert_eq!(
@@ -74,7 +74,7 @@ fn directed_skin_palette_keeps_host_local_pose_and_rejects_missing_or_nonfinite_
         .unwrap(),
     );
     let skin = MeshSkin3d::new(skeleton, vec![joint]).unwrap();
-    let mut poses = CameraPresentationPoses3d::default();
+    let mut poses = CameraPresentationPoses::default();
     poses.insert_pose(joint, Affine3A::from_translation(Vec3::X * 21.0));
     world.insert_resource(poses);
     let mut palette = Vec::new();
@@ -85,7 +85,7 @@ fn directed_skin_palette_keeps_host_local_pose_and_rejects_missing_or_nonfinite_
         &mut palette,
     );
     assert_eq!(palette, [Mat4::from_translation(Vec3::X)]);
-    world.remove_resource::<CameraPresentationPoses3d>();
+    world.remove_resource::<CameraPresentationPoses>();
     write_presentation_palette(
         &skin,
         &world,
@@ -96,7 +96,7 @@ fn directed_skin_palette_keeps_host_local_pose_and_rejects_missing_or_nonfinite_
     write_presentation_palette(&skin, &world, Mat4::NAN, &mut palette);
     assert!(palette.is_empty());
     world.despawn(joint);
-    world.init_resource::<CameraPresentationPoses3d>();
+    world.init_resource::<CameraPresentationPoses>();
     write_presentation_palette(&skin, &world, Mat4::IDENTITY, &mut palette);
     assert!(palette.is_empty());
 }

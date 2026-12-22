@@ -1,3 +1,5 @@
+#[cfg(feature = "render")]
+mod atmosphere;
 mod ergonomics;
 mod foliage_trees;
 #[cfg(feature = "physics")]

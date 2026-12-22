@@ -50,22 +50,26 @@ fn standalone_group_installs_the_core_and_keeps_explicit_settings() {
 fn camera_projection_matches_offset_viewports_and_authored_aspect() {
     let viewport = ViewportRect::new(50, 20, 400, 200).unwrap();
     let pose = Mat4::from_translation(Vec3::new(10., 0., 0.));
-    let (camera, layers) = Camera3d {
-        aspect_ratio: Some(1.),
-        ..Default::default()
+    let camera = Camera {
+        pipeline: nara_render_data::CameraPipeline::Pbr3d(nara_render_data::Pbr3dCameraConfig {
+            aspect_ratio: Some(1.),
+            msaa: MsaaSamples::X4,
+            shading: CameraShading3d::Normals,
+            ..Default::default()
+        }),
+
+        ..Camera::pbr_3d()
     }
     .with_target(RenderTarget::PrimaryWindow)
     .with_order(3)
     .with_viewport(viewport)
-    .with_msaa(MsaaSamples::X4)
-    .with_shading(CameraShading3d::Normals)
     .with_clear_color(Color::RED)
     .without_clear_color()
-    .into_layered_bundle(RenderLayers::layer(2));
-    assert_eq!(camera.msaa, MsaaSamples::X4);
-    assert_eq!(camera.shading, CameraShading3d::Normals);
+    .with_render_layers(RenderLayers::layer(2));
+    assert_eq!(camera.pbr().unwrap().msaa, MsaaSamples::X4);
+    assert_eq!(camera.pbr().unwrap().shading, CameraShading3d::Normals);
     assert_eq!(camera.clear_color, None);
-    assert_eq!(layers, RenderLayers::layer(2));
+    assert_eq!(camera.render_layers, RenderLayers::layer(2));
     assert!(camera.world_to_viewport(Vec3::Z, pose, viewport).is_none());
     assert!(
         camera
@@ -73,14 +77,15 @@ fn camera_projection_matches_offset_viewports_and_authored_aspect() {
             .is_none()
     );
     for projection in [
-        Projection3d::default(),
-        Projection3d::Orthographic {
-            viewport_height: 4.,
+        CameraProjection::default(),
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 4.,
             near: 0.,
             far: 8.,
         },
     ] {
-        let camera = camera.with_projection(projection);
+        let camera = camera.try_with_projection(projection).unwrap();
         let point = Vec3::new(11., 1., -4.);
         let clip = projection
             .view_mapping_for_aspect(pose, viewport, Some(1.))
@@ -141,7 +146,7 @@ fn material_builders_preserve_binding_validation() {
 fn viewport_builders_replace_and_clear_both_overrides() {
     let pixels = ViewportRect::new(8, 8, 16, 32).unwrap();
     let normalized = nara_render_core::NormalizedViewport::quadrant(1).unwrap();
-    let first = Camera3d::default()
+    let first = Camera::pbr_3d()
         .with_viewport(pixels)
         .with_normalized_viewport(normalized);
     assert_eq!(
@@ -166,23 +171,24 @@ fn viewport_builders_replace_and_clear_both_overrides() {
 fn projection_rejects_invalid_pixels_but_extrapolates_beyond_finite_far() {
     let viewport = ViewportRect::new(0, 0, 800, 600).unwrap();
     for projection in [
-        Projection3d::Orthographic {
-            viewport_height: 2.,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.,
             near: 0.,
             far: 10.,
         },
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: 1.,
             near: 0.1,
             far: Some(10.),
         },
     ] {
-        let camera = Camera3d::default().with_projection(projection);
+        let camera = Camera::pbr_3d().try_with_projection(projection).unwrap();
         let project = |point| camera.world_to_viewport(point, Mat4::IDENTITY, viewport);
         assert_eq!(project(Vec3::Z), None);
         assert_eq!(project(Vec3::new(1e37, 0., -1.)), None);
         assert!(project(Vec3::NEG_Z * 20.).unwrap().z < 0.);
-        let mapping = camera.view_mapping(Mat4::IDENTITY, viewport).unwrap();
+        let mapping = camera.mapping_3d(Mat4::IDENTITY, viewport).unwrap();
         for empty in [
             ViewportRect {
                 physical_width: 0,

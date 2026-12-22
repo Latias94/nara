@@ -15,7 +15,7 @@ use crate::{RenderFeature3dCascades, ShadowConfig3d, render_feature::ShadowProje
 use super::{
     instances::{Draw, pad_vertex_bounds},
     pipeline::DEPTH_FORMAT,
-    scene::{Camera, Scene, ViewData, ViewVisibility},
+    scene::{Scene, ViewData, ViewGeometry, ViewVisibility},
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -46,7 +46,7 @@ pub(super) struct CascadeProjection {
 }
 
 impl CascadeProjection {
-    pub(super) fn new(camera: Camera, config: ShadowConfig3d) -> Option<Self> {
+    pub(super) fn new(camera: ViewGeometry, config: ShadowConfig3d) -> Option<Self> {
         let origin = camera.relative_origin(None);
         let mapping = ViewMapping3d::new(camera.relative_clip(origin))?;
         let near_center_relative = mapping.ray(Vec2::ZERO)?.origin();
@@ -111,7 +111,7 @@ impl CascadeProjection {
 impl Cascades {
     pub(super) fn new(
         scene: &Scene,
-        camera: Camera,
+        camera: ViewGeometry,
         projection: &CascadeProjection,
         visibility: &ViewVisibility,
         resolution: u32,
@@ -226,7 +226,7 @@ impl Cascades {
         })
     }
 
-    pub(super) fn write_view(&self, data: &mut ViewData, camera: Camera) {
+    pub(super) fn write_view(&self, data: &mut ViewData, camera: ViewGeometry) {
         let origin = Vec4::from_array(data.camera_world_origin).truncate();
         data.shadow_matrices = self
             .matrices
@@ -261,7 +261,7 @@ impl Cascades {
     pub(super) fn to_feature_cascades<'a>(
         &self,
         shadow_map: &'a wgpu::TextureView,
-        camera: Camera,
+        camera: ViewGeometry,
     ) -> RenderFeature3dCascades<'a> {
         RenderFeature3dCascades {
             shadow_map,

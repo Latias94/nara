@@ -102,9 +102,9 @@ mod native {
     use nara_core::{Color, Quat, Vec2};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
-        Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
-        PointLight, Projection3d, Render3dCorePlugin, ShadowConfig3d, SpotLight, StandardMaterial,
-        TemporalJitter3d, geometry,
+        Camera, CameraCut3d, CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples,
+        NotShadowCaster, PointLight, Render3dCorePlugin, ShadowConfig3d, SpotLight,
+        StandardMaterial, TemporalJitter3d, geometry,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
@@ -186,11 +186,11 @@ mod native {
         id: RenderViewId,
         camera: Entity,
         pose: Transform,
-        projection: Projection3d,
+        projection: CameraProjection,
     }
 
     impl TestView {
-        fn new(camera: Entity, projection: Projection3d) -> Self {
+        fn new(camera: Entity, projection: CameraProjection) -> Self {
             Self {
                 id: RenderViewId::try_acquire().unwrap(),
                 camera,
@@ -202,8 +202,9 @@ mod native {
         fn orthographic(camera: Entity, viewport_height: f32) -> Self {
             Self::new(
                 camera,
-                Projection3d::Orthographic {
-                    viewport_height,
+                CameraProjection::Orthographic {
+                    zoom: 1.0,
+                    height: viewport_height,
                     near: 0.1,
                     far: 80.0,
                 },
@@ -301,6 +302,11 @@ mod native {
                 let viewport =
                     ViewportRect::new(index as u32 * width, 0, width, extent.height).unwrap();
                 views.push(ExtractedView {
+                    view_layers: world
+                        .get::<Camera>(camera.camera)
+                        .map_or(nara_render_core::RenderLayerMask::DEFAULT, |c| {
+                            c.render_layers.mask()
+                        }),
                     id: camera.id,
                     camera_entity: camera.camera,
                     target: RenderTarget::Image(self.image.image()),
@@ -378,7 +384,7 @@ mod native {
 
         let mut world = World::new();
         let cameras = [TestView::orthographic(
-            world.spawn(Camera3d::default()).id(),
+            world.spawn(Camera::pbr_3d()).id(),
             4.0,
         )];
         let mut render = FogRenderTest::new(64, 64);
@@ -468,7 +474,7 @@ mod native {
             Vec3::new(0.0, 3.5, -15.0),
             Vec3::new(2.4, 0.55, 25.5),
         );
-        let camera = TestView::orthographic(world.spawn(Camera3d::default()).id(), 5.4);
+        let camera = TestView::orthographic(world.spawn(Camera::pbr_3d()).id(), 5.4);
         let mut render = FogRenderTest::new(256, 160);
 
         let shadowed = render.draw(&world, std::slice::from_ref(&camera));
@@ -562,7 +568,7 @@ mod native {
                 Vec3::new(1.08, 0.20, 3.1),
             );
         }
-        let camera = TestView::orthographic(world.spawn(Camera3d::default()).id(), 6.0);
+        let camera = TestView::orthographic(world.spawn(Camera::pbr_3d()).id(), 6.0);
         let mut render = FogRenderTest::new(288, 160);
         let shadowed = render.draw(&world, std::slice::from_ref(&camera));
         world.get_mut::<PointLight>(point).unwrap().shadows_enabled = false;
@@ -589,7 +595,10 @@ mod native {
         let mut world = World::new();
         let layers = RenderLayers::layer(3);
         let cameras = [layers, RenderLayers::layer(4)].map(|layer| {
-            TestView::orthographic(world.spawn((Camera3d::default(), layer)).id(), 4.0)
+            TestView::orthographic(
+                world.spawn(Camera::pbr_3d().with_render_layers(layer)).id(),
+                4.0,
+            )
         });
         let mut render = FogRenderTest::new(384, 128);
         let clear = render.draw(&world, &cameras);
@@ -677,7 +686,10 @@ mod native {
         let mut cameras = layers.map(|layer| {
             TestView::orthographic(
                 world
-                    .spawn((Camera3d::default(), TemporalJitter3d::default(), layer))
+                    .spawn((
+                        Camera::pbr_3d().with_render_layers(layer),
+                        TemporalJitter3d::default(),
+                    ))
                     .id(),
                 5.0,
             )
@@ -779,12 +791,18 @@ mod native {
             let mut world = World::new();
             let camera = TestView::new(
                 world
-                    .spawn(Camera3d {
-                        msaa,
-                        ..Default::default()
+                    .spawn(Camera {
+                        pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                            nara_render_data::Pbr3dCameraConfig {
+                                msaa,
+                                ..Default::default()
+                            },
+                        ),
+
+                        ..Camera::pbr_3d()
                     })
                     .id(),
-                Projection3d::default(),
+                CameraProjection::default(),
             );
             let cameras = [camera];
             let mut render = FogRenderTest::new(256, 144);
@@ -862,9 +880,15 @@ mod native {
             let world = app.world_mut().unwrap();
             let camera = TestView::orthographic(
                 world
-                    .spawn(Camera3d {
-                        msaa,
-                        ..Default::default()
+                    .spawn(Camera {
+                        pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                            nara_render_data::Pbr3dCameraConfig {
+                                msaa,
+                                ..Default::default()
+                            },
+                        ),
+
+                        ..Camera::pbr_3d()
                     })
                     .id(),
                 4.0,
@@ -941,13 +965,20 @@ mod native {
             let mut world = World::new();
             let camera = TestView::new(
                 world
-                    .spawn(Camera3d {
-                        msaa,
-                        ..Default::default()
+                    .spawn(Camera {
+                        pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                            nara_render_data::Pbr3dCameraConfig {
+                                msaa,
+                                ..Default::default()
+                            },
+                        ),
+
+                        ..Camera::pbr_3d()
                     })
                     .id(),
-                Projection3d::Orthographic {
-                    viewport_height: 4.0,
+                CameraProjection::Orthographic {
+                    zoom: 1.0,
+                    height: 4.0,
                     near: 1.0,
                     far: 5.0,
                 },

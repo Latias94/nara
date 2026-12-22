@@ -166,7 +166,7 @@ impl ViewBounds {
                     .get::<GlobalTransform>(view.camera_entity)
                     .map(|global| {
                         world
-                            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                            .get_resource::<nara_render_data::CameraPresentationPoses>()
                             .map_or_else(
                                 || global.affine(),
                                 |poses| poses.resolve(view.camera_entity, global),

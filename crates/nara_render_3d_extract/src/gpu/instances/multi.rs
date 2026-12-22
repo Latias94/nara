@@ -239,7 +239,7 @@ impl MultiExtractor {
                 .copied()
                 .unwrap_or(RenderLayers(multi.layers));
             let world_from_host = world
-                .get_resource::<super::CameraPresentationPoses3d>()
+                .get_resource::<super::CameraPresentationPoses>()
                 .map_or_else(
                     || transform.affine(),
                     |poses| poses.resolve(entity.id(), transform),

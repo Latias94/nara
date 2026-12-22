@@ -84,7 +84,7 @@ impl<T: Component, S> SurfaceExtraction<T, S> {
                 .map(|view| {
                     (
                         view.id,
-                        nara_render_3d::ViewVisibility::capture(world, view.camera_entity),
+                        nara_render_3d::ViewVisibility::capture(world, view),
                     )
                 }),
         );
@@ -103,7 +103,7 @@ impl<T: Component, S> SurfaceExtraction<T, S> {
                         .get()
                         .then(|| {
                             let pose = world
-                                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                                .get_resource::<nara_render_data::CameraPresentationPoses>()
                                 .map_or_else(
                                     || transform.affine(),
                                     |poses| poses.resolve(entity, transform),
@@ -175,7 +175,7 @@ pub(crate) fn camera_position(world: &World, view: &ExtractedView) -> Option<Vec
             .get::<GlobalTransform>(view.camera_entity)
             .map(|global| {
                 world
-                    .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                    .get_resource::<nara_render_data::CameraPresentationPoses>()
                     .map_or_else(
                         || global.affine(),
                         |poses| poses.resolve(view.camera_entity, global),
@@ -232,6 +232,7 @@ impl SurfaceFrustum {
 
 #[cfg(test)]
 pub(crate) fn test_frame(
+    world: &World,
     cameras: impl IntoIterator<Item = (Entity, nara_core::ViewMapping3d)>,
 ) -> RenderFramePacket {
     use nara_core::Color;
@@ -246,6 +247,16 @@ pub(crate) fn test_frame(
     let mut views = ExtractedViews::default();
     for (order, (camera_entity, mapping)) in cameras.into_iter().enumerate() {
         views.push(ExtractedView {
+            view_layers: world
+                .get::<nara_render_data::Camera>(camera_entity)
+                .map(|c| c.render_layers)
+                .or_else(|| {
+                    world
+                        .get::<nara_render_data::RenderLayers>(camera_entity)
+                        .copied()
+                })
+                .unwrap_or_default()
+                .mask(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             viewport,

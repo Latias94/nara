@@ -23,7 +23,7 @@ use crate::vfx::{
     self, Billboard3d, BillboardAlignment3d, LifetimeCurve, ParticleEmitter3d, ParticleSettings3d,
     ParticleShape3d, Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode,
 };
-use nara_render_3d::{Camera3d, Mesh3d, MsaaSamples, Projection3d, StandardMaterial};
+use nara_render_3d::{Camera, CameraProjection, Mesh3d, MsaaSamples, StandardMaterial};
 
 use crate::gpu::readback::{capture_pixels, pass_with_vfx, read_image};
 
@@ -34,9 +34,7 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
     app.add_plugin(SpatialPlugin).unwrap();
     vfx::install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let occluder = add_occluder(world);
     let effects = add_effects(world);
     let trail = effects[effects.len() - 1];
@@ -65,12 +63,14 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 2.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         }
@@ -92,7 +92,9 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
     for (sample_index, samples) in [MsaaSamples::Off, MsaaSamples::X4].into_iter().enumerate() {
         app.world_mut()
             .unwrap()
-            .get_mut::<Camera3d>(camera)
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
             .unwrap()
             .msaa = samples;
         for frame in 0..10 {
@@ -164,7 +166,9 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
     for (frame, samples) in [(22, MsaaSamples::Off), (23, MsaaSamples::X4)] {
         app.world_mut()
             .unwrap()
-            .get_mut::<Camera3d>(camera)
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
             .unwrap()
             .msaa = samples;
         let (output, _) = render(&mut renderer, app.world(), frame);
@@ -187,11 +191,12 @@ fn layered_vfx_composites_additive_batches_and_renders_rotated_meshes_and_flipbo
     vfx::install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
     let layer = RenderLayers::layer(3);
-    let main = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let main = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let effects = world
-        .spawn((HdrSettings::linear(), Camera3d::default(), layer))
+        .spawn((
+            HdrSettings::linear(),
+            Camera::pbr_3d().with_render_layers(layer),
+        ))
         .id();
     let additive = add_layered_effects(world, layer);
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -210,8 +215,9 @@ fn layered_vfx_composites_additive_batches_and_renders_rotated_meshes_and_flipbo
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let target = RenderFrameTarget::Image(image);
     let mut views = ExtractedViews::default();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 2.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
         near: 0.1,
         far: 10.0,
     };
@@ -221,6 +227,12 @@ fn layered_vfx_composites_additive_batches_and_renders_rotated_meshes_and_flipbo
     ] {
         let viewport = ViewportRect::new(order as u32 * 64, 0, 64, 32).unwrap();
         views.push(ExtractedView {
+            view_layers: app
+                .world()
+                .get::<Camera>(camera_entity)
+                .unwrap()
+                .render_layers
+                .mask(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             target: RenderTarget::Image(image.image()),

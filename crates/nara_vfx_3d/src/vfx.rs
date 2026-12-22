@@ -140,7 +140,7 @@ fn rebase_vfx(
 
 fn advance_particles(
     time: Res<VirtualTime>,
-    presentation: Option<Res<nara_render_data::CameraPresentationPoses3d>>,
+    presentation: Option<Res<nara_render_data::CameraPresentationPoses>>,
     mut emitters: Query<(Entity, &GlobalTransform, &mut ParticleEmitter3d)>,
 ) {
     let delta = time.delta.as_secs_f64();
@@ -155,7 +155,7 @@ fn advance_particles(
 
 fn record_trails(
     time: Res<VirtualTime>,
-    presentation: Option<Res<nara_render_data::CameraPresentationPoses3d>>,
+    presentation: Option<Res<nara_render_data::CameraPresentationPoses>>,
     mut trails: Query<(Entity, &GlobalTransform, &mut Trail3d)>,
 ) {
     let delta = time.delta_seconds();

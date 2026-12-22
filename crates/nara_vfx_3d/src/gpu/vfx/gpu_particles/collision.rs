@@ -2,12 +2,14 @@ use std::collections::HashMap;
 
 use nara_core::Mat4;
 use nara_ecs::{Entity, World};
-use nara_render_3d::{Camera3d, CameraCut3d, RenderFeature3dPrepare, RenderFeature3dView};
+use nara_render_3d::{Camera, CameraCut3d, RenderFeature3dPrepare, RenderFeature3dView};
+use nara_render_core::view::CameraViewIdentity;
 use nara_render_core::{
     RenderFramePacket, RenderFrameSourceGeneration, RenderPresentationStamp, RenderTarget,
     RenderViewId, ViewportRect, gpu::GpuAllocation,
 };
-use nara_render_data::RenderLayers;
+use nara_render_data::{CameraBinding, RenderLayers};
+use nara_scene::spatial::InheritedVisibility;
 
 use crate::vfx::gpu_origin::ParticleOrigin;
 
@@ -49,6 +51,7 @@ impl Source {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CameraIdentity {
+    physical: Option<(u64, Option<RenderViewId>)>,
     layers: RenderLayers,
     cut: Option<u64>,
     exempt: bool,
@@ -63,44 +66,78 @@ struct CollisionCamera {
 #[derive(Default)]
 pub(super) struct CollisionCameras(HashMap<Entity, CollisionCamera>);
 
+impl CollisionCamera {
+    fn resolve(world: &World, entity: Entity, frames: &[&RenderFramePacket]) -> Option<Self> {
+        let physical = world.get::<Camera>(entity);
+        let identity = world.get::<CameraViewIdentity<Camera>>(entity);
+        if let Some(camera) = physical {
+            identity?;
+            camera.pbr()?;
+            if !camera.is_active(
+                world.get::<CameraBinding>(entity),
+                world.get::<InheritedVisibility>(entity),
+                world.get::<nara_ecs::Disabled>(entity).is_some(),
+            ) {
+                return None;
+            }
+        } else if identity.is_some() || !world.entities().contains(entity) {
+            // The required identity may survive removal of the physical camera.
+            return None;
+        }
+        let assigned = identity.and_then(CameraViewIdentity::id);
+        let mut present = false;
+        let matched = frames
+            .iter()
+            .flat_map(|frame| frame.views().iter().map(move |view| (*frame, view)))
+            .filter(|(_, view)| view.camera_entity == entity)
+            .inspect(|_| present = true)
+            .filter(|(_, view)| {
+                view.mapping_3d().is_some() && assigned.is_none_or(|id| id == view.id)
+            })
+            .min_by_key(|(_, view)| view.id);
+        let (source, layers) = match matched {
+            Some((frame, view)) => (
+                Some(Source::new(frame, view.id)),
+                RenderLayers::from_mask(view.view_layers),
+            ),
+            // Busy destinations may be absent. Only a live physical camera can vouch for its mask.
+            None if !present => (None, physical?.render_layers),
+            None => return None,
+        };
+        let origin = ParticleOrigin::capture(world, entity);
+        Some(Self {
+            identity: CameraIdentity {
+                physical: identity.map(|id| (id.incarnation(), assigned)),
+                layers,
+                cut: physical
+                    .and_then(Camera::pbr)
+                    .and_then(|pbr| pbr.history_cut)
+                    .into_iter()
+                    .chain(world.get::<CameraCut3d>(entity).copied())
+                    .map(CameraCut3d::revision)
+                    .max(),
+                exempt: origin.exempt,
+            },
+            origin,
+            source,
+        })
+    }
+
+    fn accepts(&self, identity: CameraIdentity, source: Source) -> bool {
+        identity == self.identity && self.source.is_none_or(|current| current == source)
+    }
+}
+
 impl CollisionCameras {
     pub fn extract(&mut self, world: &World, frames: &[&RenderFramePacket], emitters: &[Emitter]) {
         self.0.clear();
         for emitter in emitters {
-            if let Some(camera) = emitter.settings.collision_camera
-                && let Ok(entity) = world.get_entity(camera)
+            if let Some(entity) = emitter.settings.collision_camera
+                && let std::collections::hash_map::Entry::Vacant(entry) = self.0.entry(entity)
+                && let Some(camera) = CollisionCamera::resolve(world, entity, frames)
+                && emitter.layers.intersects(camera.identity.layers)
             {
-                let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
-                if emitter.layers.intersects(layers) {
-                    self.0.entry(camera).or_insert_with(|| {
-                        let origin = ParticleOrigin::capture(world, camera);
-                        CollisionCamera {
-                            identity: CameraIdentity {
-                                layers,
-                                cut: entity
-                                    .get::<Camera3d>()
-                                    .and_then(|camera| camera.history_cut)
-                                    .into_iter()
-                                    .chain(entity.get::<CameraCut3d>().copied())
-                                    .map(CameraCut3d::revision)
-                                    .max(),
-                                exempt: origin.exempt,
-                            },
-                            origin,
-                            source: None,
-                        }
-                    });
-                }
-            }
-        }
-        for frame in frames {
-            for view in frame.views() {
-                if let Some(camera) = self.0.get_mut(&view.camera_entity)
-                    && view.mapping_3d().is_some()
-                    && camera.source.is_none_or(|source| view.id < source.view)
-                {
-                    camera.source = Some(Source::new(frame, view.id));
-                }
+                entry.insert(camera);
             }
         }
     }
@@ -114,9 +151,8 @@ impl CollisionCameras {
         let entity = emitter.settings.collision_camera?;
         let camera = self.0.get(&entity)?;
         let sample = depths.0.get(&entity)?.committed.as_ref()?;
-        (sample.identity == camera.identity
-            && emitter.layers.intersects(sample.identity.layers)
-            && camera.source.is_none_or(|source| source == sample.source))
+        (camera.accepts(sample.identity, sample.source)
+            && emitter.layers.intersects(sample.identity.layers))
         .then(|| {
             let basis = camera.origin.basis(global_origin);
             let origin = std::array::from_fn(|axis| {
@@ -215,7 +251,19 @@ pub(super) struct CollisionDepths(HashMap<Entity, CollisionFrames>);
 
 impl CollisionDepths {
     pub fn prune(&mut self, cameras: &CollisionCameras) {
-        self.0.retain(|entity, _| cameras.0.contains_key(entity));
+        self.0.retain(|entity, frames| {
+            let Some(camera) = cameras.0.get(entity) else {
+                return false;
+            };
+            if frames
+                .committed
+                .as_ref()
+                .is_some_and(|sample| !camera.accepts(sample.identity, sample.source))
+            {
+                frames.committed = None;
+            }
+            true
+        });
     }
 
     pub fn finish(&mut self, target: Option<RenderTarget>, submitted: bool) {
@@ -251,5 +299,74 @@ impl CollisionDepths {
             }
             frames.committed.is_some() || frames.pending.is_some() || frames.spare.is_some()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_render_core::{
+        Extent2d, ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket,
+        build_image_render_frame_packet,
+    };
+
+    #[test]
+    fn collision_uses_the_frozen_view_mask_without_a_layer_component() {
+        let mut world = World::new();
+        let layers = RenderLayers::layer(3);
+        let camera = Camera::pbr_3d().with_render_layers(layers);
+        let entity = world.spawn(camera).id();
+        let image = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(8, 8).unwrap(),
+        )
+        .unwrap();
+        let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            entity,
+            layers.mask(),
+            RenderTarget::Image(image.image()),
+            viewport,
+            camera.mapping_3d(Mat4::IDENTITY, viewport).unwrap(),
+            0,
+            Some(nara_core::Color::BLACK),
+        ));
+        let packet = build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            0,
+            &views,
+            image,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(world.get::<RenderLayers>(entity).is_none());
+        world.get_mut::<Camera>(entity).unwrap().render_layers = RenderLayers::DEFAULT;
+        let captured = CollisionCamera::resolve(&world, entity, &[&packet]).unwrap();
+        assert_eq!(captured.identity.layers, layers);
+        let source = captured.source.unwrap();
+        let busy = CollisionCamera::resolve(&world, entity, &[]).unwrap();
+        assert!(!busy.accepts(captured.identity, source));
+        world.get_mut::<Camera>(entity).unwrap().render_layers = layers;
+        assert!(
+            CollisionCamera::resolve(&world, entity, &[])
+                .unwrap()
+                .accepts(captured.identity, source)
+        );
+    }
+
+    #[test]
+    fn busy_collision_camera_retires_on_flat_switch_and_reincarnation() {
+        let mut world = World::new();
+        let entity = world.spawn(Camera::pbr_3d()).id();
+        let original = CollisionCamera::resolve(&world, entity, &[]).unwrap();
+        *world.get_mut::<Camera>(entity).unwrap() = Camera::flat_2d();
+        assert!(CollisionCamera::resolve(&world, entity, &[]).is_none());
+        world.entity_mut(entity).remove::<Camera>();
+        assert!(CollisionCamera::resolve(&world, entity, &[]).is_none());
+        world.entity_mut(entity).insert(Camera::pbr_3d());
+        let replacement = CollisionCamera::resolve(&world, entity, &[]).unwrap();
+        assert_ne!(original.identity.physical, replacement.identity.physical);
     }
 }

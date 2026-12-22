@@ -91,7 +91,7 @@ fn compute_only_feature_never_prepares_draws_or_allocates_raster_scratch() {
     let mut renderer = Renderer::new(gpu);
     pass.register(renderer.passes_mut()).unwrap();
     let mut world = World::new();
-    let camera = world.spawn(crate::Camera3d::default()).id();
+    let camera = world.spawn(crate::Camera::pbr_3d()).id();
     let extent = Extent2d::new(16, 16).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -99,9 +99,10 @@ fn compute_only_feature_never_prepares_draws_or_allocates_raster_scratch() {
     views.push(ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(image.image()),
         viewport,
-        crate::Projection3d::default()
+        crate::CameraProjection::default()
             .view_mapping(Mat4::IDENTITY, viewport)
             .unwrap(),
         0,
@@ -179,9 +180,10 @@ fn image_capture_cache_restores_targets_in_dependency_order() {
         views.push(ExtractedView::from_camera(
             id,
             Entity::PLACEHOLDER,
+            nara_render_core::RenderLayerMask::DEFAULT,
             RenderTarget::Image(image.image()),
             viewport,
-            crate::Projection3d::default()
+            crate::CameraProjection::default()
                 .view_mapping(Mat4::IDENTITY, viewport)
                 .unwrap(),
             0,
@@ -259,7 +261,7 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
         RenderImagePacket, RenderTarget, RenderViewId, build_image_render_frame_packet,
     };
 
-    use crate::{Camera3d, Projection3d};
+    use crate::{Camera, CameraProjection};
 
     #[derive(Resource)]
     struct CounterResource(u32);
@@ -320,7 +322,7 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
 
     let mut world = World::new();
     world.insert_resource(CounterResource(6));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let viewport = ViewportRect::new(0, 0, extent.width, extent.height).unwrap();
@@ -328,9 +330,10 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
     extracted.push(ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(image.image()),
         viewport,
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: 1.0,
             near: 0.1,
             far: None,

@@ -33,15 +33,9 @@ fn selection_outline_requires_an_explicit_mask_dependency_per_target() {
     let window_readback = ImageReadback::new(&gpu, extent);
     let mut world = scene_world();
     let mask_position = Vec3::X * 20.0;
-    let mask_camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
-    let secondary_camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
-    let primary_camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let mask_camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let secondary_camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let primary_camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let mask_view = full_view(mask, mask_camera, Mat4::from_translation(mask_position));
     let primary_view = ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
@@ -146,16 +140,19 @@ fn after_opaque_depth_occludes_visible_outlines() {
     world
         .entity_mut(mesh)
         .insert(Outline3d::VISIBLE.with_color(Color::rgb(0.0, 1.0, 0.0)));
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     let input = RenderInput::capture(
         &world,
         single_target(image, [full_view(image, camera, Mat4::IDENTITY)]),
     );
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let mut renderer = renderer(&gpu, Gpu3dPass::default());
         renderer
             .passes_mut()
@@ -213,9 +210,7 @@ fn decals_project_on_after_opaque_receivers_without_stock_meshes() {
         },
         Transform::from_translation(Vec3::NEG_Z * 3.0),
     ));
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     let input = RenderInput::capture(
         &world,
@@ -231,7 +226,12 @@ fn decals_project_on_after_opaque_receivers_without_stock_meshes() {
     ));
     let mut renderer = renderer(&gpu, pass);
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         for frame in 0..10 {
             let (output, report) = renderer.render_to_image(&world, &input).unwrap();
             if frame >= 2 {
@@ -269,9 +269,15 @@ fn skipped_post_process_does_not_request_depth_or_normals() {
     );
     let camera = world
         .spawn((
-            Camera3d {
-                msaa: MsaaSamples::X4,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::X4,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             HdrSettings::linear(),
         ))
@@ -344,9 +350,7 @@ fn view_normals_use_inverse_transpose_for_a_scaled_camera() {
             ..Default::default()
         },
     ));
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     let input = RenderInput::capture(
         &world,
@@ -356,7 +360,12 @@ fn view_normals_use_inverse_transpose_for_a_scaled_camera() {
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     register_probe(&mut renderer);
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         for frame in 0..10 {
             let (output, report) = renderer.render_to_image(&world, &input).unwrap();
             if frame >= 2 {
@@ -393,13 +402,9 @@ fn custom_post_process_uses_the_captured_eye_and_material_clock() {
     let image = image_target(32, 32);
     let readback = ImageReadback::new(&gpu, image.extent());
     let mut world = scene_world();
-    let background_camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let background_camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let position = Vec3::X * 0.5;
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     let background = full_view(image, background_camera, Mat4::IDENTITY);
     let view = ExtractedView {
@@ -495,13 +500,11 @@ fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
     let gpu = request_gpu();
     let image = image_target(32, 16);
     let mut world = scene_world();
-    let moving = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let moving = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let still = world
         .spawn((
             HdrSettings::linear(),
-            Camera3d::default(),
+            Camera::pbr_3d(),
             nara_render_3d::MotionVectors3d { enabled: false },
         ))
         .id();
@@ -510,6 +513,7 @@ fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
         ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            nara_render_core::RenderLayerMask::DEFAULT,
             RenderTarget::Image(image.image()),
             viewport,
             ORTHOGRAPHIC.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
@@ -564,9 +568,7 @@ fn decal_exclusions_skip_indirect_displaced_multimesh_depth() {
     let mut world = scene_world();
     world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
     let image = image_target(32, 32);
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let view = full_view(image, camera, Mat4::IDENTITY);
     let material = Material3d::from_wgsl(
         "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {

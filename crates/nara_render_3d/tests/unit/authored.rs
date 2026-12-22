@@ -96,24 +96,36 @@ fn fog_tracks_changes_and_only_clears_owned_components() {
 
 #[test]
 fn projection_only_changes_invalidate_the_camera_snapshot() {
-    use crate::Camera3d;
-    use nara_scene::components::{Camera3dSource, Projection3dSource};
-
-    let mut world = nara_ecs::World::new();
-    let entity = world.spawn(Camera3dSource::default()).id();
-    super::hydrate(&mut world);
-    world.get_mut::<Camera3d>(entity).unwrap().order = 7;
-    super::hydrate(&mut world);
-    assert_eq!(world.get::<Camera3d>(entity).unwrap().order, 7);
-    world.entity_mut(entity).insert(Projection3dSource {
-        near: -1.0,
-        ..Default::default()
-    });
-    super::hydrate(&mut world);
-    assert!(world.get::<Camera3d>(entity).is_none());
-    world.entity_mut(entity).remove::<Projection3dSource>();
-    super::hydrate(&mut world);
-    assert!(world.get::<Camera3d>(entity).is_some());
+    use crate::Camera;
+    use nara_scene::components::CameraSource;
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
+    let entity = app.world_mut().unwrap().spawn(CameraSource::pbr_3d()).id();
+    app.update().unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Camera>(entity)
+        .unwrap()
+        .order = 7;
+    app.update().unwrap();
+    let live = *app.world().get::<Camera>(entity).unwrap();
+    assert_eq!(live.order, 7);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CameraSource>(entity)
+        .unwrap()
+        .near = -1.;
+    app.update().unwrap();
+    assert_eq!(app.world().get::<Camera>(entity), Some(&live));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CameraSource>(entity)
+        .unwrap()
+        .near = 0.25;
+    app.update().unwrap();
+    let updated = app.world().get::<Camera>(entity).unwrap();
+    assert_eq!((updated.order, updated.projection.near()), (7, 0.25));
 }
 
 #[test]

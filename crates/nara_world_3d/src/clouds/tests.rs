@@ -62,8 +62,10 @@ fn rejected_cloud_identity_retries_and_each_target_commits_its_own_history() {
         })
         .id();
     let mapping = ViewMapping3d::new(Mat4::IDENTITY).unwrap();
-    let a = crate::gpu::test_frame([(world.spawn_empty().id(), mapping)]);
-    let b = crate::gpu::test_frame([(world.spawn_empty().id(), mapping)]);
+    let camera = world.spawn_empty().id();
+    let a = crate::gpu::test_frame(&world, [(camera, mapping)]);
+    let camera = world.spawn_empty().id();
+    let b = crate::gpu::test_frame(&world, [(camera, mapping)]);
     let views = [&a, &b];
     let mut cloud = VolumetricCloudsFeature3d::default();
 
@@ -148,7 +150,7 @@ fn cloud_reflections_have_no_march_or_history_scratch() {
     let main = world.spawn_empty().id();
     let mirror = world.spawn(crate::PlanarReflectionGuard).id();
     let mapping = ViewMapping3d::new(Mat4::IDENTITY).unwrap();
-    let frame = crate::gpu::test_frame([(main, mapping), (mirror, mapping)]);
+    let frame = crate::gpu::test_frame(&world, [(main, mapping), (mirror, mapping)]);
     let mut clouds = VolumetricCloudsFeature3d::default();
     clouds.extract(&world, &[&frame]);
     for view in frame.views() {

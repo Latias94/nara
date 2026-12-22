@@ -15,7 +15,7 @@ use nara_render_core::{
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
-use crate::{Projection3d, WindField3d, wind::WindNoise};
+use crate::{CameraProjection, WindField3d, wind::WindNoise};
 
 use super::super::{
     DeviceData, DrawPass, Gpu3dPass, MeshDrawContext, MeshPool, Scene, ShadowFallback,
@@ -26,7 +26,7 @@ use super::super::{
     local_shadows::TileData,
     material::SurfaceData,
     reflections::{CaptureRequest, Probe},
-    scene::{Camera, ViewData},
+    scene::{ViewData, ViewGeometry},
 };
 use super::{
     FrameData, PbrLightingBindings, PbrViewGroups, SurfaceView, ViewBindings, WindBindings, append,
@@ -60,10 +60,7 @@ impl Gpu3dPass {
             .flat_map(|frame| frame.views())
             .filter_map(|view| {
                 let frustum = Frustum::from_clip_matrix(view.mapping_3d()?.world_to_clip_matrix())?;
-                let layers = world
-                    .get::<RenderLayers>(view.camera_entity)
-                    .copied()
-                    .unwrap_or_default();
+                let layers = RenderLayers::from_mask(view.view_layers);
                 // This pass plans captures across all targets and only needs their combined admission.
                 Some((1, layers, frustum))
             });
@@ -486,19 +483,19 @@ fn face_camera(
     request: CaptureRequest,
     origin: Vec3,
     index: u32,
-) -> Result<(Camera, Frustum), WgpuRenderError> {
+) -> Result<(ViewGeometry, Frustum), WgpuRenderError> {
     let (_, viewport) = face_viewport(request)?;
     let (direction, up) = FACE_AXES[index as usize];
     let transform =
         Mat4::from_translation(origin) * look_to_mat4(Vec3::ZERO, direction, up).inverse();
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: FRAC_PI_2,
         near: request.settings().near,
         far: Some(request.settings().far),
     };
     let camera = projection
         .view_mapping(transform, viewport)
-        .and_then(Camera::new)
+        .and_then(ViewGeometry::new)
         .ok_or(CAPTURE_CAMERA)?;
     let clip = camera.relative_clip(origin);
     let frustum = Frustum::from_clip_matrix(clip).ok_or(CAPTURE_CAMERA)?;
@@ -511,7 +508,7 @@ fn capture_face(
     limits: &wgpu::Limits,
     (lights, lighting, wind): (&ViewLights, &super::LightBindings, &WindField3d),
     request: CaptureRequest,
-    (camera, direction, origin): (Camera, Vec3, Vec3),
+    (camera, direction, origin): (ViewGeometry, Vec3, Vec3),
 ) -> Result<ViewBindings, WgpuRenderError> {
     let (extent, viewport) = face_viewport(request)?;
     let side = request.settings().resolution;

@@ -1,7 +1,7 @@
 use crate::{
-    AmbientLight, DetailLayer3d, DirectionalLight, Gpu3dPass, Material3dAsset,
-    Material3dDescriptor, Mesh3d, Projection3d, StandardMaterial, SurfaceMapping3d, TextureRef,
-    geometry, gpu::readback::read_image,
+    AmbientLight, CameraProjection, DetailLayer3d, DirectionalLight, Gpu3dPass, Material3dAsset,
+    Material3dDescriptor, Mesh3d, StandardMaterial, SurfaceMapping3d, TextureRef, geometry,
+    gpu::readback::read_image,
 };
 use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
@@ -243,13 +243,15 @@ fn detail_showcase_and_zero_mask_identity() {
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 4.2,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 4.2,
             near: 0.1,
             far: 20.0,
         }

@@ -22,7 +22,7 @@ use nara_gpu_driven_3d::InstanceBounds;
 use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::{RenderViewId, gpu::mesh_asset::MeshKey};
 use nara_render_data::{
-    CameraPresentationPoses3d, DetailLayer3d, LodGroup3d, MaterialInstanceData3d, Mesh3d,
+    CameraPresentationPoses, DetailLayer3d, LodGroup3d, MaterialInstanceData3d, Mesh3d,
     MultiMesh3dInstance, NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d,
     RenderLayers, SkinnedMesh, StandardMaterial,
     model_scene::ModelMorphWeights,
@@ -538,7 +538,7 @@ impl InstanceTable {
                                 entity,
                                 mesh,
                                 transform: world
-                                    .get_resource::<CameraPresentationPoses3d>()
+                                    .get_resource::<CameraPresentationPoses>()
                                     .map_or_else(
                                         || transform.affine(),
                                         |poses| poses.resolve(entity.id(), transform),

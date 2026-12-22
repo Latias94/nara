@@ -19,8 +19,8 @@ use nara_scene::spatial::{GlobalTransform, Transform, propagate_spatial, registe
 #[cfg(feature = "shader-reflect")]
 use crate::Material3d;
 use crate::{
-    Camera3d, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Gpu3dPass, Mesh3d,
-    PointLight, Projection3d, StandardMaterial, geometry,
+    Camera, CameraProjection, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Gpu3dPass,
+    Mesh3d, PointLight, StandardMaterial, geometry,
     gpu::{
         readback::{read_image, wait_for_submission},
         schedule::{ATLAS, IBL_BAKE, OPAQUE, TRANSPARENT},
@@ -171,7 +171,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
                 ..Transform::from_translation(eye)
             }
             .matrix();
-            let mapping = Projection3d::default()
+            let mapping = CameraProjection::default()
                 .view_mapping(camera_to_world, viewport)
                 .unwrap()
                 .into();
@@ -181,6 +181,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
                 owners.push(id);
             }
             views.push(ExtractedView {
+                view_layers: nara_render_core::RenderLayerMask::DEFAULT,
                 id,
                 camera_entity: camera,
                 target: RenderTarget::Image(image.image()),
@@ -349,13 +350,15 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
     let viewport = ViewportRect::from_extent(target).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity,
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 2.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         }
@@ -413,9 +416,7 @@ fn image_environment_supplies_the_sky_and_ibl_for_every_slot_kind() {
     };
 
     let mut world = World::new();
-    let camera = world
-        .spawn((HdrSettings::linear(), Camera3d::default()))
-        .id();
+    let camera = world.spawn((HdrSettings::linear(), Camera::pbr_3d())).id();
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
         StandardMaterial::from_asset(
@@ -448,13 +449,15 @@ fn image_environment_supplies_the_sky_and_ibl_for_every_slot_kind() {
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         viewport,
         order: 0,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 2.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         }
@@ -531,7 +534,7 @@ fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
     let camera = world
         .spawn((
             HdrSettings::linear(),
-            Camera3d::default(),
+            Camera::pbr_3d(),
             EnvironmentMap::try_cubemap(4, faces.map(|color| vec![color; 16])).unwrap(),
         ))
         .id();
@@ -551,13 +554,15 @@ fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 2.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         }
@@ -607,9 +612,13 @@ fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
         "{mirror:?}"
     );
 
-    world
-        .entity_mut(camera)
-        .insert(Camera3d::default().with_exposure(2.0));
+    world.entity_mut(camera).insert(Camera {
+        pipeline: nara_render_data::CameraPipeline::Pbr3d(nara_render_data::Pbr3dCameraConfig {
+            exposure: 2.0,
+            ..Default::default()
+        }),
+        ..Camera::pbr_3d()
+    });
     let [sky, mirror] = render(&world, 3);
     assert!(sky[0] > 200 && mirror[2] > 200, "{sky:?} {mirror:?}");
     renderer.check_errors().unwrap();
@@ -663,8 +672,9 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     let extent = Extent2d::new(8, 8).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 2.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
         near: 0.0,
         far: 20.0,
     };
@@ -686,6 +696,7 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     let draw = |renderer: &mut Renderer, world: &World, eye, frame| {
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: view,
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),
@@ -858,13 +869,15 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 2.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         }
@@ -1248,13 +1261,15 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
     let pose = nara_core::camera::rh::view::look_to_mat4(eye, -eye.normalize(), Vec3::Y).inverse();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 6.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 6.0,
             near: 0.1,
             far: 20.0,
         }

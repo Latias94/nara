@@ -4,7 +4,7 @@ use nara_render_core::{
     RenderTarget, RenderViewId, ViewLoadOp, ViewportRect, viewport_physical_to_clip,
 };
 
-use nara_render_data::Projection3d;
+use nara_render_data::CameraProjection;
 
 use super::*;
 
@@ -45,19 +45,21 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
     let world_from_camera = Mat4::from_rotation_translation(rotation, translation);
     let camera_point = Vec3::new(0.55, -0.32, -3.75);
     for projection in [
-        Projection3d::default(),
-        Projection3d::Perspective {
+        CameraProjection::default(),
+        CameraProjection::Perspective {
             fov_y: 1.1,
             near: 0.2,
             far: Some(24.0),
         },
-        Projection3d::Orthographic {
-            viewport_height: 4.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 4.0,
             near: 0.3,
             far: 12.0,
         },
     ] {
         let view = ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: Entity::PLACEHOLDER,
             target: RenderTarget::PrimaryWindow,
@@ -95,11 +97,11 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
         let relative = Mat4::from_cols_array_2d(&uniform.clip_to_relative) * clip;
         let orthographic_view = Vec3::from_slice(&uniform.orthographic_view_intensity);
         let from_anchor = match projection {
-            Projection3d::Perspective { .. } => {
+            CameraProjection::Perspective { .. } => {
                 assert_eq!(orthographic_view, Vec3::ZERO);
                 camera_point
             }
-            Projection3d::Orthographic { near, .. } => {
+            CameraProjection::Orthographic { near, .. } => {
                 assert!(orthographic_view.abs_diff_eq(rotation * Vec3::Z, 1e-5));
                 camera_point + near * Vec3::Z
             }

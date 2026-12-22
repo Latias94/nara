@@ -10,7 +10,7 @@ use nara_asset::{
 };
 use nara_core::{Color, Vec2, Vec3, ViewMapping3d};
 use nara_ecs::{Entity, World};
-use nara_render_3d::{AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Projection3d};
+use nara_render_3d::{AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
@@ -23,8 +23,9 @@ use nara_world_3d::{Heightfield3dAsset, Terrain3d, TerrainLayer3d, install_world
 
 const SIZE: usize = 96;
 const SAMPLES: usize = 33;
-const PROJECTION: Projection3d = Projection3d::Orthographic {
-    viewport_height: 7.0,
+const PROJECTION: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 7.0,
     near: 0.1,
     far: 40.0,
 };
@@ -79,6 +80,7 @@ impl Probe {
     fn render(&mut self, world: &World) -> (Vec<u8>, WgpuNativeWorkStats) {
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: self.view_id,
             camera_entity: self.camera,
             target: RenderTarget::Image(self.image.image()),
@@ -180,7 +182,7 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_ao_roughness_height_arrays() {
     world.init_resource::<AssetServer>();
     world.init_resource::<Assets<ImageAsset>>();
     let camera = world
-        .spawn(Camera3d::default().with_projection(PROJECTION))
+        .spawn(Camera::pbr_3d().try_with_projection(PROJECTION).unwrap())
         .id();
     let ambient = world
         .spawn(AmbientLight {
@@ -398,7 +400,7 @@ fn terrain_array_retries_under_the_segmented_staging_budget() {
     world.init_resource::<Assets<ImageAsset>>();
     set_runtime_asset_source(&mut world, RuntimeAssetSource::new(backend.clone())).unwrap();
     let camera = world
-        .spawn(Camera3d::default().with_projection(PROJECTION))
+        .spawn(Camera::pbr_3d().try_with_projection(PROJECTION).unwrap())
         .id();
     world.spawn(AmbientLight {
         color: Color::WHITE,
@@ -465,7 +467,7 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
     world.init_resource::<AssetServer>();
     world.init_resource::<Assets<ImageAsset>>();
     let camera = world
-        .spawn(Camera3d::default().with_projection(PROJECTION))
+        .spawn(Camera::pbr_3d().try_with_projection(PROJECTION).unwrap())
         .id();
     world.spawn(AmbientLight {
         color: Color::BLACK,

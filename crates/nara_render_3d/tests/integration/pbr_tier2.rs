@@ -17,8 +17,8 @@ use nara_asset::{
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    Camera3d, CameraShading3d, DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, Gpu3dPass,
-    Mesh3d, MsaaSamples, Projection3d, ReflectionProbe3d, RenderLayers, StandardMaterial,
+    Camera, CameraProjection, CameraShading3d, DirectionalLight, EnvironmentMap, Fog3d, FogMode3d,
+    Gpu3dPass, Mesh3d, MsaaSamples, ReflectionProbe3d, RenderLayers, StandardMaterial,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -34,8 +34,9 @@ use crate::common::{ImageReadback, capture_pixels};
 
 const SIDE: u32 = 65;
 const SAMPLE_MODES: [MsaaSamples; 2] = [MsaaSamples::Off, MsaaSamples::X4];
-const PROJECTION: Projection3d = Projection3d::Orthographic {
-    viewport_height: 2.0,
+const PROJECTION: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 2.0,
     near: 0.1,
     far: 12.0,
 };
@@ -85,11 +86,17 @@ impl Fixture {
             .unwrap()
             .with_post_process_mode(PostProcessMode::Disabled);
         let mut world = World::new();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let mut views = ExtractedViews::default();
         let mut push_view = |camera_entity, x, load| {
             let viewport = ViewportRect::new(x, 0, SIDE, SIDE).unwrap();
             views.push(ExtractedView {
+                view_layers: if split && x == 0 {
+                    RenderLayers::layer(2)
+                } else {
+                    RenderLayers::DEFAULT
+                }
+                .mask(),
                 id: RenderViewId::try_acquire().unwrap(),
                 camera_entity,
                 target: RenderTarget::Image(image.image()),
@@ -105,7 +112,7 @@ impl Fixture {
         let mut clear = ViewLoadOp::Clear(Color::BLACK);
         if split {
             let adjacent = world
-                .spawn((Camera3d::default(), RenderLayers::layer(2)))
+                .spawn(Camera::pbr_3d().with_render_layers(RenderLayers::layer(2)))
                 .id();
             push_view(adjacent, 0, ViewLoadOp::Clear(Color::rgb(1.0, 0.0, 0.0)));
             clear = ViewLoadOp::ClearViewport(Color::BLACK);
@@ -126,7 +133,12 @@ impl Fixture {
     }
 
     fn render(&mut self, samples: MsaaSamples, capture: &str, uses_mips: bool) -> Vec<[u8; 4]> {
-        self.world.get_mut::<Camera3d>(self.camera).unwrap().msaa = samples;
+        self.world
+            .get_mut::<Camera>(self.camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let packet =
             build_image_render_frame_packet(self.generation, self.frame, &self.views, self.image)
                 .unwrap()
@@ -315,7 +327,9 @@ fn neutral_transmission_preserves_fog_exposure_and_sorted_blend_layers() {
     fixture.world.entity_mut(fixture.camera).remove::<Fog3d>();
     fixture
         .world
-        .get_mut::<Camera3d>(fixture.camera)
+        .get_mut::<Camera>(fixture.camera)
+        .unwrap()
+        .pbr_mut()
         .unwrap()
         .exposure = -24.0;
     for (backdrop, color) in backgrounds {
@@ -675,9 +689,13 @@ fn stock_transmission_refracts_absorbs_and_blurs_a_view_local_snapshot() {
 #[ignore = "requires a native Vulkan adapter"]
 fn parallax_moves_mask_coverage_and_vertex_color_is_opt_in_at_fourteen_textures() {
     let mut fixture = Fixture::new(false, 14);
-    fixture.world.entity_mut(fixture.camera).insert(Camera3d {
-        shading: CameraShading3d::Unlit,
-        ..Default::default()
+    fixture.world.entity_mut(fixture.camera).insert(Camera {
+        pipeline: nara_render_data::CameraPipeline::Pbr3d(nara_render_data::Pbr3dCameraConfig {
+            shading: CameraShading3d::Unlit,
+            ..Default::default()
+        }),
+
+        ..Camera::pbr_3d()
     });
     fixture.mesh(
         Vec2::ONE,
@@ -730,7 +748,9 @@ fn parallax_moves_mask_coverage_and_vertex_color_is_opt_in_at_fourteen_textures(
     }
     fixture
         .world
-        .get_mut::<Camera3d>(fixture.camera)
+        .get_mut::<Camera>(fixture.camera)
+        .unwrap()
+        .pbr_mut()
         .unwrap()
         .shading = CameraShading3d::Lit;
     fixture.update(

@@ -1,5 +1,5 @@
 use nara_core::Color;
-use nara_render_3d::Projection3d;
+use nara_render_3d::CameraProjection;
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, ViewportRect,
@@ -67,7 +67,7 @@ fn camera_debug_flags_use_aligned_existing_uniform_lanes() {
 #[test]
 fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let image = RenderImagePacket::new(
         RenderImage2d::allocate_handle().unwrap(),
         Extent2d::new(16, 16).unwrap(),
@@ -75,7 +75,7 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
     .unwrap();
     let target = RenderTarget::Image(image.image());
     let viewport = ViewportRect::from_extent(image.extent()).unwrap();
-    let mapping = Projection3d::default()
+    let mapping = CameraProjection::default()
         .view_mapping(Mat4::IDENTITY, viewport)
         .unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -87,6 +87,7 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
             views.push(ExtractedView::from_camera(
                 id,
                 camera,
+                nara_render_core::RenderLayerMask::DEFAULT,
                 target,
                 viewport,
                 mapping,

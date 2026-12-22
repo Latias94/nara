@@ -61,15 +61,22 @@ fn custom_aux_multimesh_draws_three_gpu_lods_and_conservative_bounds() {
     world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
     let camera = world
         .spawn((
-            Camera3d {
-                msaa: MsaaSamples::Off,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::Off,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             HdrSettings::linear(),
         ))
         .id();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 8.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 8.0,
         near: 0.1,
         far: 80.0,
     };
@@ -77,6 +84,7 @@ fn custom_aux_multimesh_draws_three_gpu_lods_and_conservative_bounds() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(image.image()),
         viewport,
         projection.view_mapping(Mat4::IDENTITY, viewport).unwrap(),

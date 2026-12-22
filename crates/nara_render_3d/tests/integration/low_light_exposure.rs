@@ -4,7 +4,7 @@ use nara_app::VirtualTime;
 use nara_core::{Color, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    AtmosphericSky3d, AutoExposure3d, Camera3d, CameraCut3d, Gpu3dPass, Projection3d,
+    AtmosphericSky3d, AutoExposure3d, Camera, CameraCut3d, CameraProjection, Gpu3dPass,
 };
 use nara_render_core::{
     CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration,
@@ -42,7 +42,7 @@ fn low_light_toe_retains_starry_night_and_bright_to_dim_adaptation() {
         ..settings
     };
     let camera = world
-        .spawn((HdrSettings::linear(), Camera3d::default(), settings))
+        .spawn((HdrSettings::linear(), Camera::pbr_3d(), settings))
         .id();
     let image = RenderImage2d::allocate_handle().unwrap();
     let extent = Extent2d::new(129, 129).unwrap();
@@ -50,12 +50,13 @@ fn low_light_toe_retains_starry_night_and_bright_to_dim_adaptation() {
     let image_packet = RenderImagePacket::new(image, extent).unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let pose = Transform::from_looking_to(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: 0.9,
         near: 0.1,
         far: None,
     };
     let view = ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image),

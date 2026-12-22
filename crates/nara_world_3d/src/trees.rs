@@ -1029,8 +1029,8 @@ mod wind_render_tests {
     use nara_core::{Vec2, Vec3};
     use nara_ecs::World;
     use nara_render_3d::{
-        AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
-        Projection3d, ShadowConfig3d,
+        AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples,
+        NotShadowCaster, ShadowConfig3d,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -1164,9 +1164,15 @@ mod wind_render_tests {
                 NotShadowCaster,
             ));
             let camera = world
-                .spawn(Camera3d {
-                    msaa: MsaaSamples::Off,
-                    ..Default::default()
+                .spawn(Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: MsaaSamples::Off,
+                            ..Default::default()
+                        },
+                    ),
+
+                    ..Camera::pbr_3d()
                 })
                 .id();
             let camera_pose = Transform::from_translation(origin + Vec3::new(0.0, 8.0, 16.0))
@@ -1178,10 +1184,12 @@ mod wind_render_tests {
             let view = ExtractedView::from_camera(
                 RenderViewId::try_acquire().unwrap(),
                 camera,
+                nara_render_core::RenderLayerMask::DEFAULT,
                 RenderTarget::Image(image.image()),
                 viewport,
-                Projection3d::Orthographic {
-                    viewport_height: 10.5,
+                CameraProjection::Orthographic {
+                    zoom: 1.0,
+                    height: 10.5,
                     near: 0.1,
                     far: 100.0,
                 }

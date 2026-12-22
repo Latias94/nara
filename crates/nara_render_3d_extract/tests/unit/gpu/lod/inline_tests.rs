@@ -7,7 +7,7 @@ use nara_render_core::{
 use nara_scene::spatial::Transform;
 use nara_window::{Window, WindowResolution};
 
-use crate::camera::Projection3d;
+use crate::camera::CameraProjection;
 use crate::lod::LodLevel3d;
 
 use super::*;
@@ -18,8 +18,9 @@ const VIEWPORT: ViewportRect = match ViewportRect::new(0, 0, 8, 8) {
     Some(viewport) => viewport,
     None => panic!("invalid test viewport"),
 };
-const PROJECTION: Projection3d = Projection3d::Orthographic {
-    viewport_height: 4.0,
+const PROJECTION: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 4.0,
     near: 2.0,
     far: 40.0,
 };
@@ -77,6 +78,7 @@ fn view(id: RenderViewId, camera: Entity, window: WindowId, distance: f32) -> Ex
     ExtractedView::from_camera(
         id,
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Window(window),
         VIEWPORT,
         PROJECTION
@@ -474,7 +476,7 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
         (
             1920,
             1080,
-            Projection3d::Perspective {
+            CameraProjection::Perspective {
                 fov_y: 0.6,
                 near: 0.1,
                 far: None,
@@ -484,7 +486,7 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
         (
             3840,
             2160,
-            Projection3d::Perspective {
+            CameraProjection::Perspective {
                 fov_y: 1.4,
                 near: 0.1,
                 far: None,
@@ -498,6 +500,7 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
             ExtractedView::from_camera(
                 id,
                 camera,
+                nara_render_core::RenderLayerMask::DEFAULT,
                 RenderTarget::Window(primary.id),
                 viewport,
                 projection

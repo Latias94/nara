@@ -8,8 +8,9 @@ use nara_render_data::skinning::{SkinWinding, skin_joint_range};
 #[test]
 fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
     let viewport = nara_render_core::ViewportRect::new(0, 0, 120, 80).unwrap();
-    let projection = crate::Projection3d::Orthographic {
-        viewport_height: 5.0,
+    let projection = crate::CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 5.0,
         near: 3.0,
         far: 60.0,
     }
@@ -17,7 +18,7 @@ fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
     .unwrap();
     let origin = Vec3::new(2.0, 4.0, 8.0);
     let world_to_clip = projection * Mat4::from_translation(-origin);
-    let camera = Camera::new(ViewMapping3d::new(world_to_clip).unwrap()).unwrap();
+    let camera = ViewGeometry::new(ViewMapping3d::new(world_to_clip).unwrap()).unwrap();
     let settings = ViewSettings {
         portals: false,
         samples: MsaaSamples::Off,

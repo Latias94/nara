@@ -48,9 +48,7 @@ fn cloud_shadow_shared_texture_attenuates_only_its_light_and_reaches_consumer() 
         Vec3::NEG_Z * 3.0,
         StandardMaterial::default(),
     );
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     propagate_scene(&mut world);
     let state = Arc::new(Mutex::new(None));
@@ -176,9 +174,7 @@ fn full_material_samples_wind_and_cloud_with_or_without_a_cloud_producer() {
     )
     .unwrap();
     world.entity_mut(mesh).insert(material);
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let input = RenderInput::capture(&world, packet);
@@ -229,12 +225,16 @@ fn late_features_read_their_views_lighting_without_stock_meshes() {
         ));
         world.spawn((PointLight::default(), layers));
         let camera = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), layers))
+            .spawn((
+                HdrSettings::linear(),
+                Camera::pbr_3d().with_render_layers(layers),
+            ))
             .id();
         let viewport = ViewportRect::new(index as u32 * 32, 0, 32, 32).unwrap();
         let view = ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            world.get::<Camera>(camera).unwrap().render_layers.mask(),
             RenderTarget::Image(image.image()),
             viewport,
             ORTHOGRAPHIC.view_mapping(Mat4::IDENTITY, viewport).unwrap(),

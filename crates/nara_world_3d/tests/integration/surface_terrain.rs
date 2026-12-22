@@ -16,8 +16,8 @@ use nara_asset::{
 use nara_core::{Color, Quat, Vec2, Vec3, Vec4, ViewMapping3d};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    AmbientLight, Camera3d, DirectionalLight, FeatureDescriptor, FeatureFlags, FeatureHook,
-    FeatureTextureRead, Gpu3dPass, Projection3d, RenderFeature3d, RenderFeature3dPrepare,
+    AmbientLight, Camera, CameraProjection, DirectionalLight, FeatureDescriptor, FeatureFlags,
+    FeatureHook, FeatureTextureRead, Gpu3dPass, RenderFeature3d, RenderFeature3dPrepare,
     RenderFeature3dStage, ViewBlackboard, WorldAccumulationFieldMetadata, WorldFieldBounds3d,
     WorldFieldShared, WorldTerrainHeightFieldMetadata,
 };
@@ -260,16 +260,17 @@ impl Scene {
         let mut world = World::new();
         let pose = Transform::from_translation(Vec3::new(0.0, 23.0, 15.0))
             .with_looking_to(Vec3::new(0.0, -23.0, -15.0), Vec3::Y);
-        let projection = Projection3d::Orthographic {
-            viewport_height: 24.0,
+        let projection = CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 24.0,
             near: 0.1,
             far: 60.0,
         };
         let camera = world
             .spawn((
-                Camera3d {
+                Camera {
                     projection,
-                    ..Default::default()
+                    ..Camera::pbr_3d()
                 },
                 GlobalTransform::from_transform(pose),
             ))
@@ -328,6 +329,7 @@ impl Scene {
         });
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: self.view,
             camera_entity: self.camera,
             target: RenderTarget::Image(self.image.image()),
@@ -533,8 +535,9 @@ fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
     assert_eq!(after, capture.read(&scene.gpu));
 
     let camera = scene.world.get::<GlobalTransform>(scene.camera).unwrap();
-    scene.mapping = Projection3d::Orthographic {
-        viewport_height: 10.0,
+    scene.mapping = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 10.0,
         near: 0.1,
         far: 60.0,
     }
@@ -870,14 +873,14 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
     }
     let pose = Transform::from_translation(Vec3::new(0.0, 23.0, 26.0))
         .with_looking_to(Vec3::new(0.0, -23.0, -26.0), Vec3::Y);
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: 0.9,
         near: 0.1,
         far: Some(120.0),
     };
     scene
         .world
-        .get_mut::<Camera3d>(scene.camera)
+        .get_mut::<Camera>(scene.camera)
         .unwrap()
         .projection = projection;
     *scene

@@ -14,13 +14,14 @@ fn ochre_workshop() -> (OffscreenRunner, RenderImagePacket, nara_ecs::Entity) {
     let target = image(world, CAPTURE);
     let camera = world
         .spawn((
-            Camera3d {
+            Camera {
                 clear_color: Some(Color::srgb(0.34, 0.54, 0.68)),
                 viewport_clear: false,
                 ..camera(
                     target,
-                    Projection3d::Orthographic {
-                        viewport_height: 4.4,
+                    CameraProjection::Orthographic {
+                        zoom: 1.0,
+                        height: 4.4,
                         near: 0.1,
                         far: 50.0,
                     },
@@ -279,7 +280,7 @@ fn depth_of_field_keeps_sensor_height_scale_across_viewport_aspects() {
     let world = builder.app_mut().world_mut().unwrap();
     let focal_length = 0.1_f32;
     let sensor_height = 0.020;
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: 2.0 * (sensor_height / (2.0 * focal_length)).atan(),
         near: 0.1,
         far: Some(40.0),
@@ -713,13 +714,14 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
     let target = image(world, extent);
     let camera = world
         .spawn((
-            Camera3d {
+            Camera {
                 clear_color: Some(Color::rgb(0.05, 0.05, 0.05)),
                 viewport_clear: false,
                 ..camera(
                     target,
-                    Projection3d::Orthographic {
-                        viewport_height: 4.0,
+                    CameraProjection::Orthographic {
+                        zoom: 1.0,
+                        height: 4.0,
                         near: 0.1,
                         far: 20.0,
                     },

@@ -32,7 +32,7 @@ use nara_window::{Window, WindowResolution};
 
 use nara_animation::MeshSkin3d;
 use nara_render_3d::{
-    Camera3d, Gpu3dPass, Mesh3d, ModelScene3d, MsaaSamples, Outline3d, Projection3d,
+    Camera, CameraProjection, Gpu3dPass, Mesh3d, ModelScene3d, MsaaSamples, Outline3d,
     Render3dCorePlugin, RenderLayers, SELECTION_OUTLINE_3D_PASS_ID, SkinnedMesh, Skybox,
     StandardMaterial,
 };
@@ -77,7 +77,12 @@ fn outline_mask_tracks_deformed_coverage_and_stays_inside_its_views() {
     let frame = frame.build().unwrap();
 
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         world.entity_mut(model).insert(Outline3d::VISIBLE);
         world.entity_mut(masked).insert(Outline3d::VISIBLE);
         if samples == MsaaSamples::X4 {
@@ -229,7 +234,12 @@ fn occluded_outlines_bypass_depth_without_changing_visible_only_instances() {
     let packet = single_view_frame(image, camera);
 
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let (pixels, _) = render_image(&mut renderer, &world, &packet);
         let pixel = |x: usize| pixels[16 * 32 + x];
         // The two selected instances share a mesh and material behind the same wall.
@@ -266,7 +276,12 @@ fn blended_outline_uses_fractional_and_zero_material_alpha() {
     let packet = single_view_frame(image_target(Extent2d::new(32, 32).unwrap()), camera);
 
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let (pixels, _) = render_image(&mut renderer, &world, &packet);
         let [red, green, blue, alpha] = pixels[16 * 32 + 10];
         assert_eq!([red, blue, alpha], [0, 0, 255], "{samples:?}");
@@ -378,8 +393,18 @@ fn mixed_sample_views_keep_both_masks_in_one_target() {
         (MsaaSamples::Off, MsaaSamples::X4),
         (MsaaSamples::X4, MsaaSamples::Off),
     ] {
-        world.get_mut::<Camera3d>(left).unwrap().msaa = left_samples;
-        world.get_mut::<Camera3d>(right).unwrap().msaa = right_samples;
+        world
+            .get_mut::<Camera>(left)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = left_samples;
+        world
+            .get_mut::<Camera>(right)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = right_samples;
         let (pixels, _) = render_image(&mut renderer, &world, &packet);
         let row = &pixels[20 * 76..21 * 76];
         for (x, samples) in [(4_usize, left_samples), (40, right_samples)] {
@@ -404,7 +429,12 @@ fn outline_without_a_consumer_costs_no_draws_or_gpu_allocations() {
         .id();
     let camera = world.spawn(test_camera()).id();
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         for (mode, register_outline) in [
             (PostProcessMode::Disabled, true),
             (PostProcessMode::Inherit, false),
@@ -466,9 +496,15 @@ fn stock_outline_only_allocates_and_draws_for_visible_selections() {
                 Outline3d::VISIBLE,
             ));
             let camera = world
-                .spawn(Camera3d {
-                    msaa: samples,
-                    ..Default::default()
+                .spawn(Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: samples,
+                            ..Default::default()
+                        },
+                    ),
+
+                    ..Camera::pbr_3d()
                 })
                 .id();
             world.entity_mut(camera).insert(HdrSettings::linear());
@@ -529,7 +565,7 @@ fn stock_and_direct_renderers_default_to_agx_only_on_3d_targets() {
         ),
         StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(4.0, 2.0, 1.0)),
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     propagate_scene(world);
     let extent = Extent2d::new(32, 32).unwrap();
     let three_d = single_view_frame(image_target(extent), camera);
@@ -539,6 +575,7 @@ fn stock_and_direct_renderers_default_to_agx_only_on_3d_targets() {
     let two_d = image_frame(
         image,
         [ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera_2d,
             target: RenderTarget::Image(image.image()),
@@ -622,7 +659,12 @@ fn opaque_picture_in_picture_erases_covered_masks_without_a_border_halo() {
 
     for samples in SAMPLE_MODES {
         for camera in [main, inset] {
-            world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+            world
+                .get_mut::<Camera>(camera)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = samples;
         }
         let (uncovered, _) = render_image(&mut renderer, &world, &packet);
         // This edge of the main view will fall inside the inset after adding its skybox.
@@ -716,9 +758,9 @@ fn selection_renderer(gpu: &GpuContext, register_outline: bool) -> Renderer {
     renderer
 }
 
-fn test_camera() -> (Camera3d, HdrSettings, OutlineSettings3d) {
+fn test_camera() -> (Camera, HdrSettings, OutlineSettings3d) {
     (
-        Camera3d::default(),
+        Camera::pbr_3d(),
         HdrSettings::linear(),
         OutlineSettings3d {
             enabled: true,
@@ -739,13 +781,15 @@ fn orthographic_view(
     order: i32,
     camera_x: f32,
 ) -> ExtractedView {
-    let projection = Projection3d::Orthographic {
-        viewport_height: viewport.physical_height as f32 / 8.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: viewport.physical_height as f32 / 8.0,
         near: 0.1,
         far: 20.0,
     };
     let transform = Mat4::from_translation(Vec3::new(camera_x, 0.0, 3.0));
     ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target,
@@ -966,13 +1010,14 @@ fn selection_mask_3d_pass_tracks_skin_and_charges_native_work() {
     world.entity_mut(selected).insert(Outline3d::VISIBLE);
     let camera = world
         .spawn((
-            Camera3d {
-                projection: Projection3d::Orthographic {
-                    viewport_height: 4.0,
+            Camera {
+                projection: CameraProjection::Orthographic {
+                    zoom: 1.0,
+                    height: 4.0,
                     near: 0.1,
                     far: 20.0,
                 },
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             Transform::from_xyz(0.0, 0.0, 3.0),
         ))
@@ -1022,13 +1067,14 @@ fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
     let mut world = World::new();
     let camera = world
         .spawn((
-            Camera3d::default()
-                .with_msaa(MsaaSamples::Off)
-                .with_projection(Projection3d::Orthographic {
-                    viewport_height: 4.0,
+            Camera::pbr_3d()
+                .try_with_projection(CameraProjection::Orthographic {
+                    zoom: 1.0,
+                    height: 4.0,
                     near: 0.1,
                     far: 20.0,
-                }),
+                })
+                .unwrap(),
             Transform::from_xyz(0.0, 0.0, 3.0),
             HdrSettings::linear(),
         ))
@@ -1121,11 +1167,14 @@ fn selection_cutouts_discard_both_occluder_depth_and_selected_coverage() {
     let mut world = World::new();
     let camera = world
         .spawn((
-            Camera3d::default().with_projection(Projection3d::Orthographic {
-                viewport_height: 2.0,
-                near: 0.1,
-                far: 10.0,
-            }),
+            Camera::pbr_3d()
+                .try_with_projection(CameraProjection::Orthographic {
+                    zoom: 1.0,
+                    height: 2.0,
+                    near: 0.1,
+                    far: 10.0,
+                })
+                .unwrap(),
             Transform::from_xyz(0.0, 0.0, 3.0),
         ))
         .id();

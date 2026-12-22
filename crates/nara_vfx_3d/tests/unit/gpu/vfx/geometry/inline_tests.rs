@@ -6,7 +6,7 @@ use nara_ecs::Entity;
 use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
 
 use crate::vfx::{FULL_UV_RECT, VfxBlendMode, VfxStyle};
-use nara_render_3d::Projection3d;
+use nara_render_3d::CameraProjection;
 
 use super::*;
 
@@ -207,11 +207,12 @@ fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
 fn view(matrix: Mat4) -> ExtractedView {
     let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
     ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,
         viewport,
-        mapping: Projection3d::default()
+        mapping: CameraProjection::default()
             .view_mapping(matrix, viewport)
             .unwrap()
             .into(),

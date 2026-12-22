@@ -12,7 +12,7 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform, Transform};
 
 use crate::{
-    Camera3d, CameraEntityExclusions3d, Mesh3d, NotShadowCaster, Projection3d, ShadowConfig3d,
+    Camera, CameraEntityExclusions3d, CameraProjection, Mesh3d, NotShadowCaster, ShadowConfig3d,
     geometry,
 };
 
@@ -118,8 +118,9 @@ fn camera_visibility_filters_draws_and_shadow_casters_before_batching() {
     let extent = Extent2d::new(16, 16).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 2.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
         near: 0.1,
         far: 20.0,
     };
@@ -146,16 +147,15 @@ fn camera_visibility_filters_draws_and_shadow_casters_before_batching() {
     ];
     let mut expected = Vec::new();
     for (order, (layers, excluded, entities)) in cases.into_iter().enumerate() {
-        let mut camera = world.spawn(Camera3d::default());
-        if let Some(layers) = layers {
-            camera.insert(layers);
-        }
+        let layers = layers.unwrap_or_default();
+        let mut camera = world.spawn(Camera::pbr_3d().with_render_layers(layers));
         if let Some(excluded) = excluded {
             camera.insert(CameraEntityExclusions3d([excluded].into()));
         }
         let id = RenderViewId::try_acquire().unwrap();
         expected.push((id, entities));
         views.push(ExtractedView {
+            view_layers: layers.mask(),
             id,
             camera_entity: camera.id(),
             target: RenderTarget::Image(image.image()),
@@ -204,23 +204,25 @@ fn camera_visibility_filters_draws_and_shadow_casters_before_batching() {
 fn shadow_packet(world: &mut World, image: RenderImagePacket, eyes: &[f32]) -> RenderFramePacket {
     let mut views = ExtractedViews::default();
     let viewport = ViewportRect::from_extent(image.extent()).unwrap();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 6.,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 6.,
         near: 0.1,
         far: 60.,
     };
     let target = RenderTarget::Image(image.image());
     for (order, &z) in eyes.iter().enumerate() {
         let camera = world
-            .spawn(Camera3d {
+            .spawn(Camera {
                 projection,
                 target,
-                ..Default::default()
+                ..Camera::pbr_3d()
             })
             .id();
         views.push(ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            nara_render_core::RenderLayerMask::DEFAULT,
             target,
             viewport,
             projection
@@ -355,8 +357,9 @@ fn too_small_projected_handles_perspective_ortho_near_plane_and_zero_threshold()
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let size = [1000.0, 1000.0];
 
-    let ortho_clip = Projection3d::Orthographic {
-        viewport_height: 10.0,
+    let ortho_clip = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 10.0,
         near: 0.1,
         far: 100.0,
     }
@@ -376,7 +379,7 @@ fn too_small_projected_handles_perspective_ortho_near_plane_and_zero_threshold()
     assert!(too_small_projected(tiny, ortho_clip, size, 2.0));
     assert!(!too_small_projected(large, ortho_clip, size, 2.0));
 
-    let persp_clip = Projection3d::Perspective {
+    let persp_clip = CameraProjection::Perspective {
         fov_y: std::f32::consts::FRAC_PI_2,
         near: 0.1,
         far: Some(1000.0),
@@ -410,12 +413,18 @@ fn too_small_projected_handles_perspective_ortho_near_plane_and_zero_threshold()
 }
 
 fn batch_frame(world: &mut World) -> RenderFramePacket {
-    let camera = world.spawn(Camera3d::default()).id();
+    batch_frame_for(world, RenderLayers::DEFAULT)
+}
+fn batch_frame_for(world: &mut World, layers: RenderLayers) -> RenderFramePacket {
+    let camera = world
+        .spawn(Camera::pbr_3d().with_render_layers(layers))
+        .id();
     let extent = Extent2d::new(16, 16).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let mapping = Projection3d::Orthographic {
-        viewport_height: 2.0,
+    let mapping = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
         near: 0.1,
         far: 20.0,
     }
@@ -423,6 +432,7 @@ fn batch_frame(world: &mut World) -> RenderFramePacket {
     .unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: layers.mask(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
@@ -878,13 +888,13 @@ fn multi_mesh_dense_runs_obey_layers_winding_and_indirect_budget() {
     let mut scene = Scene::default();
     let mut draws = ViewDraws::default();
     let mut pool = MeshPool::default();
-    let mut prepare = |world: &World, budget| {
-        scene.capture(world, &frame, true, &crate::gpu::LodViews::default());
+    let mut prepare = |world: &World, frame: &RenderFramePacket, budget| {
+        scene.capture(world, frame, true, &crate::gpu::LodViews::default());
         let mut limits = indirect_limits();
         limits.instances = budget;
         draws.prepare(
             &scene,
-            &frame,
+            frame,
             Some(CullAdmission {
                 limits,
                 pool: &mut pool,
@@ -908,13 +918,15 @@ fn multi_mesh_dense_runs_obey_layers_winding_and_indirect_budget() {
             view.outlines.len(),
         )
     };
-    assert_eq!(prepare(&world, 8), (0, 0, vec![], 0));
-    world.entity_mut(camera).insert(layer);
+    assert_eq!(prepare(&world, &frame, 8), (0, 0, vec![], 0));
+    world.get_mut::<Camera>(camera).unwrap().render_layers = layer;
+    assert_eq!(prepare(&world, &frame, 8), (0, 0, vec![], 0));
+    let frame = batch_frame_for(&mut world, layer);
     let slots: Vec<_> = (0..8).collect();
-    assert_eq!(prepare(&world, 8), (1, 8, slots.clone(), 0));
-    assert_eq!(prepare(&world, 3), (8, 3, slots.clone(), 0));
+    assert_eq!(prepare(&world, &frame, 8), (1, 8, slots.clone(), 0));
+    assert_eq!(prepare(&world, &frame, 3), (8, 3, slots.clone(), 0));
     world.entity_mut(host).insert(crate::Outline3d::VISIBLE);
-    assert_eq!(prepare(&world, 8), (1, 8, slots.clone(), 1));
+    assert_eq!(prepare(&world, &frame, 8), (1, 8, slots.clone(), 1));
     world
         .get_mut::<crate::MultiMesh3d>(host)
         .unwrap()
@@ -927,7 +939,7 @@ fn multi_mesh_dense_runs_obey_layers_winding_and_indirect_budget() {
             }],
         )
         .unwrap();
-    assert_eq!(prepare(&world, 8), (8, 8, slots, 2));
+    assert_eq!(prepare(&world, &frame, 8), (8, 8, slots, 2));
 }
 
 #[test]
@@ -1080,7 +1092,7 @@ fn oblique_view_rejects_cascades_before_caster_collection() {
         )
         .unwrap(),
     ));
-    let perspective = Projection3d::default()
+    let perspective = CameraProjection::default()
         .view_mapping(Mat4::IDENTITY, view.viewport)
         .unwrap()
         .world_to_clip_matrix();
@@ -1189,7 +1201,12 @@ fn material_requests_reuse_sets_until_view_or_live_material_changes() {
     assert!(update(&world, true, false).0);
     assert!(!update(&world, true, false).0);
     assert!(update(&world, true, true).0);
-    world.get_mut::<Camera3d>(camera).unwrap().shading = CameraShading3d::Wireframe;
+    world
+        .get_mut::<Camera>(camera)
+        .unwrap()
+        .pbr_mut()
+        .unwrap()
+        .shading = CameraShading3d::Wireframe;
     assert!(update(&world, true, true).0);
     assert!(!update(&world, true, true).0);
     world

@@ -8,8 +8,8 @@ use nara_render_core::{Extent2d, RenderImage2d, RenderImagePacket, RenderTarget,
 use nara_scene::spatial::SpatialPlugin;
 
 use crate::camera::{
-    Camera3d, Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d, Projection3d,
-    install_camera3d_extraction,
+    Camera, CameraProjection, CameraShotOverrides, PbrViewSet, ShotOverride,
+    install_pbr_view_extraction,
 };
 
 fn fixture() -> App {
@@ -23,7 +23,7 @@ fn fixture() -> App {
         },
     )
     .unwrap();
-    install_camera3d_extraction(&mut app).unwrap();
+    install_pbr_view_extraction(&mut app).unwrap();
     app
 }
 
@@ -35,17 +35,18 @@ fn selection_mask_uses_the_extracted_shot_after_overrides_are_cleared() {
     let camera = app
         .world_mut()
         .unwrap()
-        .spawn(Camera3d {
+        .spawn(Camera {
             target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
             viewport: ViewportRect::new(0, 0, 64, 64),
-            ..Default::default()
+            ..Camera::pbr_3d()
         })
         .id();
     let offset = Mat4::from_translation(Vec3::X);
-    let shot = CameraShotOverride3d {
+    let shot = ShotOverride::Pbr {
         world_from_camera: Mat4::from_translation(Vec3::new(4.0, 2.0, 5.0)),
-        projection: Projection3d::Orthographic {
-            viewport_height: 4.0,
+        projection: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 4.0,
             near: 0.1,
             far: 20.0,
         },
@@ -53,12 +54,23 @@ fn selection_mask_uses_the_extracted_shot_after_overrides_are_cleared() {
     };
     app.add_systems(
         CoreStage::Extract,
-        (move |mut overrides: ResMut<CameraShotOverrides3d>| overrides.insert(camera, shot))
-            .in_set(Camera3dExtractSet::PrepareOverrides),
+        (move |mut overrides: ResMut<CameraShotOverrides>| overrides.insert(camera, shot))
+            .in_set(PbrViewSet::PrepareOverrides),
     )
     .unwrap();
     app.update().unwrap();
-    assert!(app.world().resource::<CameraShotOverrides3d>().is_empty());
+    let ShotOverride::Pbr {
+        projection,
+        world_from_camera,
+        ..
+    } = shot
+    else {
+        unreachable!()
+    };
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<CameraShotOverrides>()
+        .clear();
     let image = RenderImage2d::allocate_handle().unwrap();
     let mut pass = crate::SelectionMask3dPass::from_materials(image, camera, |_| true);
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -69,8 +81,8 @@ fn selection_mask_uses_the_extracted_shot_after_overrides_are_cleared() {
         builder.add_image(RenderImagePacket::new(image, extent).unwrap());
         let frame = builder.build().unwrap();
         let frozen = pass.extract(app.world(), &frame.packets()[0], 1);
-        let expected = shot.projection.view_mapping(
-            shot.world_from_camera * offset,
+        let expected = projection.view_mapping(
+            world_from_camera * offset,
             ViewportRect::from_extent(extent).unwrap(),
         );
         assert_eq!(frozen.snapshot().camera, expected);

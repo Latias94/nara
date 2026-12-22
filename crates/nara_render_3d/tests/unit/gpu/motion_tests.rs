@@ -101,7 +101,7 @@ fn motion_50000_slots_bound_write_count_and_preserve_reorders() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
-    use crate::{CameraCut3d, Gpu3dPass, Mesh3d, MotionVectors3d, Projection3d, geometry};
+    use crate::{CameraCut3d, CameraProjection, Gpu3dPass, Mesh3d, MotionVectors3d, geometry};
     use nara_ecs::{Schedule, World};
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
@@ -121,14 +121,15 @@ fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
         .unwrap();
     let mut world = World::new();
     let camera = world
-        .spawn((crate::Camera3d::default(), MotionVectors3d::default()))
+        .spawn((crate::Camera::pbr_3d(), MotionVectors3d::default()))
         .id();
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let target = RenderTarget::Image(image.image());
-    let projection = Projection3d::Orthographic {
-        viewport_height: 4.,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 4.,
         near: 0.1,
         far: 16.,
     };
@@ -137,6 +138,7 @@ fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
     views.push(ExtractedView::from_camera(
         id,
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         target,
         viewport,
         projection.view_mapping(Mat4::IDENTITY, viewport).unwrap(),

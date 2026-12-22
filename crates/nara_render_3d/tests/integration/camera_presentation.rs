@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use nara_app::{App, CoreStage};
-use nara_camera_rig::{CameraBrain3d, CameraRig3dPlugin, VirtualCamera3d};
+use nara_camera_rig::{CameraBrain, CameraRigPlugin, VirtualCamera};
 use nara_core::{Vec2, Vec3};
 use nara_ecs::{
     ChildOf, IntoScheduleConfigs, Res, ResMut, Resource,
@@ -9,7 +9,7 @@ use nara_ecs::{
 };
 use nara_input::InputPlugin;
 use nara_picking::{Pickable3d, RayPick3d, RayPick3dPlugin, RayPickHit3d, RayPickQuery3d};
-use nara_render_3d::{Camera3d, Mesh3d, Render3dPlugins, geometry};
+use nara_render_3d::{Camera, Mesh3d, Render3dPlugins, geometry};
 use nara_render_3d_extract::gpu::{instances::InstanceTable, lod::LodViews};
 use nara_render_core::{ExtractedViews, RenderImage2d, RenderTarget, ViewportRect};
 use nara_scene::{
@@ -40,7 +40,7 @@ fn directed_camera_rotation_preserves_world_space_celestial_lighting() {
     for sun in [true, false] {
         let mut app = App::new();
         app.add_plugins(Render3dPlugins).unwrap();
-        app.add_plugins((InputPlugin, CameraRig3dPlugin)).unwrap();
+        app.add_plugins((InputPlugin, CameraRigPlugin)).unwrap();
         let cycle = DayNightCycle3d {
             paused: true,
             time_of_day_hours: if sun { 9.0 } else { 0.0 },
@@ -57,14 +57,17 @@ fn directed_camera_rotation_preserves_world_space_celestial_lighting() {
         world.spawn(cycle);
         let camera = world
             .spawn((
-                Camera3d::default(),
-                CameraBrain3d::default().with_default_blend(0.0, Easing::Linear),
+                Camera::pbr_3d(),
+                CameraBrain::default().with_default_blend(0.0, Easing::Linear),
                 Transform::from_xyz(100.0, 0.0, 0.0),
             ))
             .id();
         let director = world
             .spawn((
-                VirtualCamera3d::default(),
+                VirtualCamera {
+                    kind: nara_camera_rig::ShotKind::Pbr3d,
+                    ..Default::default()
+                },
                 Transform {
                     translation: Vec3::X * 20.0,
                     rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
@@ -82,7 +85,7 @@ fn directed_camera_rotation_preserves_world_space_celestial_lighting() {
         for enabled in [true, false] {
             app.world_mut()
                 .unwrap()
-                .get_mut::<VirtualCamera3d>(director)
+                .get_mut::<VirtualCamera>(director)
                 .unwrap()
                 .enabled = enabled;
             app.update_with_delta(Duration::ZERO).unwrap();
@@ -110,7 +113,7 @@ fn directed_camera_rotation_preserves_world_space_celestial_lighting() {
 fn directed_camera_children_extract_and_pick_without_mutating_canonical_poses() {
     let mut app = App::new();
     app.add_plugins(Render3dPlugins).unwrap();
-    app.add_plugins((InputPlugin, CameraRig3dPlugin, RayPick3dPlugin))
+    app.add_plugins((InputPlugin, CameraRigPlugin, RayPick3dPlugin))
         .unwrap();
     for stage in [
         CoreStage::FixedUpdate,
@@ -129,25 +132,30 @@ fn directed_camera_children_extract_and_pick_without_mutating_canonical_poses() 
     app.init_resource::<CenterHit>().unwrap();
     app.add_systems(
         CoreStage::Extract,
-        pick_center.in_set(SpatialExtractSet::PublishViews),
+        pick_center
+            .in_set(SpatialExtractSet::PublishViews)
+            .before(nara_render_data::AtmosphereSet::Pbr),
     )
     .unwrap();
     let world = app.world_mut().unwrap();
     let camera = world
         .spawn((
-            Camera3d {
+            Camera {
                 viewport: ViewportRect::new(0, 0, 100, 100),
-                ..Camera3d::default().with_target(RenderTarget::Image(
+                ..Camera::pbr_3d().with_target(RenderTarget::Image(
                     RenderImage2d::allocate_handle().unwrap(),
                 ))
             },
-            CameraBrain3d::default().with_default_blend(0.0, Easing::Linear),
+            CameraBrain::default().with_default_blend(0.0, Easing::Linear),
             Transform::from_xyz(100.0, 0.0, 0.0),
         ))
         .id();
     let director = world
         .spawn((
-            VirtualCamera3d::default(),
+            VirtualCamera {
+                kind: nara_camera_rig::ShotKind::Pbr3d,
+                ..Default::default()
+            },
             Transform::from_xyz(20.0, 0.0, 0.0),
         ))
         .id();
@@ -168,9 +176,9 @@ fn directed_camera_children_extract_and_pick_without_mutating_canonical_poses() 
         (true, false, 100.0),
     ] {
         let world = app.world_mut().unwrap();
-        world.get_mut::<VirtualCamera3d>(director).unwrap().enabled = enabled;
+        world.get_mut::<VirtualCamera>(director).unwrap().enabled = enabled;
         if !attached {
-            world.entity_mut(camera).remove::<CameraBrain3d>();
+            world.entity_mut(camera).remove::<CameraBrain>();
         }
         app.update_with_delta(Duration::from_millis(20)).unwrap();
         let world = app.world();

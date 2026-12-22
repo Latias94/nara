@@ -147,8 +147,8 @@ mod native {
     use nara_core::{Color, Mat4, ViewMapping3d};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
-        Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
-        Projection3d, ShadowConfig3d, StandardMaterial, TemporalJitter3d, geometry, halton_2_3,
+        Camera, CameraCut3d, CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples,
+        NotShadowCaster, ShadowConfig3d, StandardMaterial, TemporalJitter3d, geometry, halton_2_3,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -250,10 +250,11 @@ mod native {
             camera: Entity,
             viewport: ViewportRect,
             pose: Mat4,
-            projection: Projection3d,
+            projection: CameraProjection,
             load: ViewLoadOp,
         ) -> ExtractedView {
             ExtractedView {
+                view_layers: nara_render_core::RenderLayerMask::DEFAULT,
                 id: RenderViewId::try_acquire().unwrap(),
                 camera_entity: camera,
                 target: RenderTarget::Image(self.image.image()),
@@ -265,6 +266,14 @@ mod native {
         }
 
         fn draw(&mut self, world: &World, views: &[ExtractedView]) -> Frame {
+            self.try_draw(world, views).unwrap()
+        }
+
+        fn try_draw(
+            &mut self,
+            world: &World,
+            views: &[ExtractedView],
+        ) -> Result<Frame, nara_render_core::gpu::WgpuRenderError> {
             let mut extracted = ExtractedViews::default();
             for (order, &view) in views.iter().enumerate() {
                 extracted.push(ExtractedView {
@@ -280,11 +289,10 @@ mod native {
             )
             .unwrap()
             .unwrap();
-            self.frame += 1;
             let (output, report) = self
                 .renderer
-                .render_to_image(world, &RenderInput::capture(world, packet))
-                .unwrap();
+                .render_to_image(world, &RenderInput::capture(world, packet))?;
+            self.frame += 1;
             self.renderer.check_errors().unwrap();
             let extent = self.image.extent();
             let mut encoder = self
@@ -334,15 +342,211 @@ mod native {
             self.readback.unmap();
             drop(output);
             self.renderer.poll_gpu().unwrap();
-            Frame {
+            Ok(Frame {
                 extent,
                 rgba,
                 work: report.work,
                 passes: report
                     .pass_ids(nara_render_core::RenderFrameTarget::Image(self.image))
                     .to_vec(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct HistoryObservations {
+        reject: bool,
+        cuts: Vec<(bool, bool)>,
+    }
+    type Observations = Arc<std::sync::Mutex<HistoryObservations>>;
+    struct HistoryProbe(Observations);
+    impl nara_render_3d::RenderFeature3d for HistoryProbe {
+        fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+            nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterTransparent,
+            )
+        }
+        fn prepare(
+            &mut self,
+            _: &mut nara_render_3d::RenderFeature3dPrepare<'_, '_>,
+            board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+        ) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
+            let temporal = &board.attachments().temporal;
+            let mut seen = self.0.lock().unwrap();
+            seen.cuts
+                .push((temporal.reset_geometry, temporal.reset_lighting));
+            if std::mem::take(&mut seen.reject) {
+                return Err(nara_render_core::gpu::WgpuRenderError::InvalidTarget(
+                    "history probe abort",
+                ));
+            }
+            Ok(())
+        }
+    }
+    fn history_scene() -> (RenderTest, World, ExtractedView, Observations) {
+        let mut test = RenderTest::new(64, 64);
+        let seen = Observations::default();
+        test.renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .register_feature(HistoryProbe(seen.clone()));
+        let mut world = World::new();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        let view = test.view(
+            camera,
+            ViewportRect::new(0, 0, 64, 64).unwrap(),
+            camera_pose(Vec3::new(0., 1.6, 6.), Vec3::ZERO),
+            CameraProjection::Perspective {
+                near: 0.1,
+                far: Some(60.),
+                fov_y: 0.9,
+            },
+            ViewLoadOp::Clear(Color::BLACK),
+        );
+        box_mesh(&mut world, Vec3::ZERO, Vec3::splat(2.), Color::WHITE);
+        (test, world, view, seen)
+    }
+
+    #[test]
+    #[ignore = "requires native GPU"]
+    fn msaa_changes_reset_geometry_on_both_edges_even_after_a_failed_submission() {
+        let (mut test, mut world, view, seen) = history_scene();
+        let old = CameraCut3d::default();
+        let latest = CameraCut3d::default();
+        world.entity_mut(view.camera_entity).insert(latest);
+        for (samples, abort) in [
+            (MsaaSamples::Off, false),
+            (MsaaSamples::X4, true),
+            (MsaaSamples::X4, false),
+            (MsaaSamples::Off, false),
+            (MsaaSamples::Off, false),
+        ] {
+            world
+                .get_mut::<Camera>(view.camera_entity)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = samples;
+            seen.lock().unwrap().reject = abort;
+            let result = test.try_draw(&world, &[view]);
+            if abort {
+                assert!(matches!(
+                    result,
+                    Err(nara_render_core::gpu::WgpuRenderError::InvalidTarget(
+                        "history probe abort"
+                    ))
+                ));
+            } else {
+                result.unwrap();
             }
         }
+        world
+            .get_mut::<Camera>(view.camera_entity)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .history_cut = Some(old);
+        test.draw(&world, &[view]);
+        world
+            .entity_mut(view.camera_entity)
+            .insert(CameraCut3d::default());
+        test.draw(&world, &[view]);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .cuts
+                .iter()
+                .map(|c| c.0)
+                .collect::<Vec<_>>(),
+            [true, true, true, true, false, false, true]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires native GPU"]
+    fn godray_history_tracks_admitted_shadows_and_resolution_but_not_intensity() {
+        let (mut test, mut world, view, seen) = history_scene();
+        world.insert_resource(ShadowConfig3d {
+            cascade_resolution: 256,
+            shadow_distance: 45.,
+            ..Default::default()
+        });
+        let light = sun(&mut world, Vec3::new(0., 16., -30.), 3., false);
+        let rays = world
+            .spawn(VolumetricGodrays3d {
+                enabled: true,
+                intensity: 1.,
+                density: 0.04,
+                resolution_scale: 0.5,
+                ..Default::default()
+            })
+            .id();
+        for (shadows, intensity, scale) in [
+            (false, 1., 0.5),
+            (true, 1., 0.5),
+            (true, 2., 0.5),
+            (true, 2., 1.),
+            (false, 2., 1.),
+            (false, 1., 0.5),
+        ] {
+            world
+                .get_mut::<DirectionalLight>(light)
+                .unwrap()
+                .shadows_enabled = shadows;
+            let mut config = world.get_mut::<VolumetricGodrays3d>(rays).unwrap();
+            config.intensity = intensity;
+            config.resolution_scale = scale;
+            test.draw(&world, &[view]);
+        }
+        assert_eq!(
+            seen.lock().unwrap().cuts,
+            [
+                (true, true),
+                (false, true),
+                (false, false),
+                (false, true),
+                (false, true),
+                (false, false)
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires native GPU"]
+    fn lut_slot_swap_preserves_lighting_history_while_domain_and_content_changes_reset_it() {
+        use nara_render_data::{ColorGradingLut, ColorGradingSettings, LutDomain};
+        let (mut test, mut world, view, seen) = history_scene();
+        let a = ColorGradingLut::try_new(2, [[0, 0, 0, 255]; 8]).unwrap();
+        let mut b = ColorGradingLut::try_new(2, [[255, 0, 0, 255]; 8]).unwrap();
+        b.domain = LutDomain::Srgb;
+        let mut grading = ColorGradingSettings {
+            enabled: true,
+            lut: Some(a),
+            secondary_lut: Some(b),
+            lut_blend: 0.49,
+            ..Default::default()
+        };
+        for step in 0..4 {
+            match step {
+                1 => {
+                    std::mem::swap(&mut grading.lut, &mut grading.secondary_lut);
+                    grading.lut_blend = 0.51;
+                }
+                2 => grading.lut.as_mut().unwrap().domain = LutDomain::Linear,
+                3 => {
+                    grading.secondary_lut =
+                        Some(ColorGradingLut::try_new(2, [[0, 255, 0, 255]; 8]).unwrap())
+                }
+                _ => {}
+            }
+            world.entity_mut(view.camera_entity).insert(grading.clone());
+            test.draw(&world, &[view]);
+        }
+        assert_eq!(
+            seen.lock().unwrap().cuts,
+            [(true, true), (false, false), (false, true), (false, true)]
+        );
     }
 
     fn camera_pose(position: Vec3, target: Vec3) -> Mat4 {
@@ -522,12 +726,12 @@ mod native {
                 GlobalTransform::IDENTITY,
             ))
             .id();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let view = test.view(
             camera,
             ViewportRect::from_extent(test.image.extent()).unwrap(),
             camera_pose(Vec3::new(0.0, 8.0, 20.0), Vec3::ZERO),
-            Projection3d::Perspective {
+            CameraProjection::Perspective {
                 fov_y: FRAC_PI_4,
                 near: 0.1,
                 far: Some(100.0),
@@ -632,9 +836,9 @@ mod native {
             Vec3::new(2.8, 5.0, 1.0),
             Color::rgb(0.19, 0.025, 0.02),
         );
-        let left = world.spawn(Camera3d::default()).id();
-        let right = world.spawn(Camera3d::default()).id();
-        let projection = Projection3d::Perspective {
+        let left = world.spawn(Camera::pbr_3d()).id();
+        let right = world.spawn(Camera::pbr_3d()).id();
+        let projection = CameraProjection::Perspective {
             fov_y: FRAC_PI_4,
             near: 0.1,
             far: None,
@@ -666,7 +870,12 @@ mod native {
             (MsaaSamples::X4, "clouds-x4"),
         ] {
             for camera in [left, right] {
-                world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+                world
+                    .get_mut::<Camera>(camera)
+                    .unwrap()
+                    .pbr_mut()
+                    .unwrap()
+                    .msaa = samples;
             }
             world.get_mut::<VolumetricClouds3d>(clouds).unwrap().enabled = false;
             let clear = test.draw(&world, &views);
@@ -724,8 +933,8 @@ mod native {
         let eye = Vec3::Y * 2.0;
         let offset = Vec3::new(33_554_432.0, 0.0, -33_554_432.0);
         let cameras = [
-            world.spawn(Camera3d::default()).id(),
-            world.spawn(Camera3d::default()).id(),
+            world.spawn(Camera::pbr_3d()).id(),
+            world.spawn(Camera::pbr_3d()).id(),
         ];
         let views = [Vec3::ZERO, offset]
             .into_iter()
@@ -736,7 +945,7 @@ mod native {
                     ViewportRect::new(if offset == Vec3::ZERO { 0 } else { 129 }, 0, 129, 81)
                         .unwrap(),
                     Mat4::from_translation(eye + offset),
-                    Projection3d::Perspective {
+                    CameraProjection::Perspective {
                         fov_y: 0.11,
                         near: 0.1,
                         far: None,
@@ -806,12 +1015,12 @@ mod native {
             pose,
             GlobalTransform::from_transform(pose),
         ));
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let view = test.view(
             camera,
             ViewportRect::from_extent(test.image.extent()).unwrap(),
             camera_pose(Vec3::new(0.0, 16.0, 18.0), Vec3::ZERO),
-            Projection3d::default(),
+            CameraProjection::default(),
             ViewLoadOp::Clear(twilight()),
         );
         let clear = test.draw(&world, &[view]);
@@ -904,13 +1113,14 @@ mod native {
             terrain_pose,
             GlobalTransform::from_transform(terrain_pose),
         ));
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let view = test.view(
             camera,
             ViewportRect::from_extent(test.image.extent()).unwrap(),
             camera_pose(Vec3::new(0.0, 12.0, 0.5), Vec3::ZERO),
-            Projection3d::Orthographic {
-                viewport_height: 8.0,
+            CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 8.0,
                 near: 0.1,
                 far: 50.0,
             },
@@ -961,9 +1171,9 @@ mod native {
             scale: 8.0,
             ..Default::default()
         };
-        let jittered = world.spawn((Camera3d::default(), jitter)).id();
-        let explicit = world.spawn(Camera3d::default()).id();
-        let projection = Projection3d::default();
+        let jittered = world.spawn((Camera::pbr_3d(), jitter)).id();
+        let explicit = world.spawn(Camera::pbr_3d()).id();
+        let projection = CameraProjection::default();
         let pose = Mat4::from_translation(Vec3::Y * 2.0);
         let make_view = |x, camera| {
             test.view(
@@ -1026,13 +1236,13 @@ mod native {
                 camera,
                 ViewportRect::new(x, 0, 129, 81).unwrap(),
                 camera_pose(Vec3::Y * 2.0, Vec3::new(dx, 5.0, -10.0)),
-                Projection3d::default(),
+                CameraProjection::default(),
                 ViewLoadOp::ClearViewport(twilight()),
             )
         };
         let cameras = [
-            world.spawn(Camera3d::default()).id(),
-            world.spawn(Camera3d::default()).id(),
+            world.spawn(Camera::pbr_3d()).id(),
+            world.spawn(Camera::pbr_3d()).id(),
         ];
         let views = [
             make_view(0, cameras[0], 0.0),
@@ -1079,15 +1289,15 @@ mod native {
             ..Default::default()
         });
         let cameras = [
-            world.spawn(Camera3d::default()).id(),
-            world.spawn(Camera3d::default()).id(),
+            world.spawn(Camera::pbr_3d()).id(),
+            world.spawn(Camera::pbr_3d()).id(),
         ];
         let views = std::array::from_fn::<_, 2, _>(|i| {
             test.view(
                 cameras[i],
                 ViewportRect::new(i as u32 * 129, 0, 129, 81).unwrap(),
                 camera_pose(Vec3::new(0.0, 1.7, 6.0), Vec3::new(0.0, 1.7, -4.0)),
-                Projection3d::Perspective {
+                CameraProjection::Perspective {
                     fov_y: 0.74,
                     near: 0.1,
                     far: None,
@@ -1127,12 +1337,12 @@ mod native {
             Vec3::new(2.0, 5.0, 1.1),
             Color::rgb(0.1, 0.07, 0.04),
         );
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let view = test.view(
             camera,
             ViewportRect::from_extent(test.image.extent()).unwrap(),
             camera_pose(Vec3::Y * 2.0, Vec3::new(0.0, 6.0, -10.0)),
-            Projection3d::default(),
+            CameraProjection::default(),
             ViewLoadOp::Clear(twilight()),
         );
         let clouds = world
@@ -1207,13 +1417,13 @@ mod native {
                 ..Default::default()
             })
             .id();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let extent = test.image.extent();
         let view = test.view(
             camera,
             ViewportRect::from_extent(extent).unwrap(),
             Mat4::IDENTITY,
-            Projection3d::default(),
+            CameraProjection::default(),
             ViewLoadOp::Clear(twilight()),
         );
         for enabled in [false, true] {
@@ -1273,10 +1483,11 @@ mod native {
                 ..Default::default()
             })
             .id();
-        let left = world.spawn(Camera3d::default()).id();
-        let right = world.spawn(Camera3d::default()).id();
-        let projection = Projection3d::Orthographic {
-            viewport_height: 10.0,
+        let left = world.spawn(Camera::pbr_3d()).id();
+        let right = world.spawn(Camera::pbr_3d()).id();
+        let projection = CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 10.0,
             near: 0.1,
             far: 60.0,
         };
@@ -1301,7 +1512,12 @@ mod native {
             (MsaaSamples::X4, "godrays-x4"),
         ] {
             for camera in [left, right] {
-                world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+                world
+                    .get_mut::<Camera>(camera)
+                    .unwrap()
+                    .pbr_mut()
+                    .unwrap()
+                    .msaa = samples;
             }
             world
                 .get_mut::<DirectionalLight>(sunlight)

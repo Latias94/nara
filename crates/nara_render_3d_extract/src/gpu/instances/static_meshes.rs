@@ -199,7 +199,7 @@ impl StaticMeshes {
         let refresh_detail = inspect || self.detail_images != revision;
         self.detail_images = revision;
         let origin = world.get_resource::<WorldOriginOffset3d>().copied();
-        let presentation = world.get_resource::<CameraPresentationPoses3d>();
+        let presentation = world.get_resource::<CameraPresentationPoses>();
         let directed = presentation.is_some_and(|poses| !poses.is_empty());
         let lightmaps = has_lightmaps(world);
         for cached in cache.values_mut() {
@@ -353,7 +353,7 @@ impl InstanceTable {
                     entity,
                     mesh: &mesh,
                     transform: world
-                        .get_resource::<CameraPresentationPoses3d>()
+                        .get_resource::<CameraPresentationPoses>()
                         .map_or_else(|| transform.affine(), |poses| poses.resolve(id, transform)),
                     layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
                     request: DrawRequest::AUTHORED,

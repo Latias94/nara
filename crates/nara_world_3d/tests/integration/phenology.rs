@@ -182,8 +182,8 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
     use nara_core::Vec2;
     use nara_ecs::{Schedule, World};
     use nara_render_3d::{
-        AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
-        Projection3d, ShadowConfig3d, StandardMaterial, geometry,
+        AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples,
+        NotShadowCaster, ShadowConfig3d, StandardMaterial, geometry,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -273,9 +273,15 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
         NotShadowCaster,
     ));
     let camera = world
-        .spawn(Camera3d {
-            msaa: MsaaSamples::X4,
-            ..Default::default()
+        .spawn(Camera {
+            pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                nara_render_data::Pbr3dCameraConfig {
+                    msaa: MsaaSamples::X4,
+                    ..Default::default()
+                },
+            ),
+
+            ..Camera::pbr_3d()
         })
         .id();
     register_spatial(&mut world);
@@ -288,10 +294,12 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(image.image()),
         viewport,
-        Projection3d::Orthographic {
-            viewport_height: 10.6,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 10.6,
             near: 0.1,
             far: 70.0,
         }

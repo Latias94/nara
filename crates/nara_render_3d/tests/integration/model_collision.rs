@@ -11,7 +11,7 @@ use nara_asset::{
     },
 };
 use nara_core::{Affine3A, AssetId, Color, Vec3};
-use nara_render_3d::{Camera3d, MeshColliderMode, ModelScene3d, Render3dCorePlugin};
+use nara_render_3d::{Camera, MeshColliderMode, ModelScene3d, Render3dCorePlugin};
 use nara_scene::{
     components::MeshCollider3d,
     spatial::{ChildOf, SpatialPlugin, Transform},
@@ -188,12 +188,12 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
     use nara_input::InputPlugin;
     use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsPose3d, PhysicsWorld3d};
 
-    use nara_camera_rig::{CameraRig3dPlugin, CameraTarget3d, SpringArmCollision3d};
+    use nara_camera_rig::{CameraFollowTarget, CameraRigPlugin, SpringArmCollision3d};
 
     use nara_camera_rig::{SpringArm3d, SpringArmSweep3d};
     let (reference, source) = test_model();
     let mut app = model_app(source);
-    app.add_plugins((InputPlugin, Physics3dPlugin, CameraRig3dPlugin))
+    app.add_plugins((InputPlugin, Physics3dPlugin, CameraRigPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
     let level = world.spawn(Transform::IDENTITY).id();
@@ -224,9 +224,9 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
     arm.collision = Some(SpringArmSweep3d::default());
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             arm,
-            CameraTarget3d(target),
+            CameraFollowTarget(target),
             SpringArmCollision3d {
                 exclude_root: Some(player),
                 ..Default::default()

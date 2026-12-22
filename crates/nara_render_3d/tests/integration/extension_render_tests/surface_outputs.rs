@@ -195,9 +195,15 @@ fn feature_surface_outputs_are_analytical_and_reactive_mask_is_on_demand() {
         let mut world = scene_world();
         let camera = world
             .spawn((
-                Camera3d {
-                    msaa: samples,
-                    ..Default::default()
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: samples,
+                            ..Default::default()
+                        },
+                    ),
+
+                    ..Camera::pbr_3d()
                 },
                 MotionVectors3d { enabled: true },
             ))
@@ -297,9 +303,7 @@ fn custom_transmission_refracts_background_with_stylized_pbr_hooks() {
     let extent = image.extent();
     let readback = ImageReadback::new(&gpu, extent);
     let mut world = scene_world();
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     world.spawn((
         DirectionalLight {
             intensity: 1.0,
@@ -391,7 +395,12 @@ fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let mut renderer = renderer(&gpu, pass);
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let mut draw = |ior, stylized| {
             if stylized {
                 world
@@ -471,13 +480,12 @@ fn custom_transmission_scene_color_uv_matches_offset_split_screen_viewports() {
     let readback = ImageReadback::new(&gpu, extent);
     let mut world = scene_world();
     let views = [0, side].map(|x| {
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let viewport = ViewportRect::new(x, 0, side, side).unwrap();
         ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            nara_render_core::RenderLayerMask::DEFAULT,
             RenderTarget::Image(image.image()),
             viewport,
             ORTHOGRAPHIC.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
@@ -606,9 +614,15 @@ fn opaque_mrt_demand_adds_only_one_background_draw_and_no_steady_allocations() {
         let mut world = scene_world();
         let camera = world
             .spawn((
-                Camera3d {
-                    msaa: MsaaSamples::Off,
-                    ..Default::default()
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: MsaaSamples::Off,
+                            ..Default::default()
+                        },
+                    ),
+
+                    ..Camera::pbr_3d()
                 },
                 MotionVectors3d { enabled: velocity },
             ))
@@ -702,9 +716,15 @@ fn mrt_prewarm_avoids_cold_pipelines_on_first_opaque_frame() {
     let mut world = scene_world();
     let camera = world
         .spawn((
-            Camera3d {
-                msaa: MsaaSamples::Off,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::Off,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             MotionVectors3d { enabled: false },
             nara_render_3d::TaaSettings::default(),

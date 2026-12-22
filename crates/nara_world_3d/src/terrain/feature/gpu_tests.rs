@@ -8,8 +8,8 @@ use nara_core::{Aabb3d, Color, Mat4, Vec2, Vec3};
 use nara_ecs::World;
 use nara_pbr_shader::{PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask};
 use nara_render_3d::{
-    AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, MaterialLayoutTier, MsaaSamples,
-    Projection3d, PsoPrewarmTarget, RenderFeature3d, RenderFeature3dPrepare,
+    AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass, MaterialLayoutTier,
+    MsaaSamples, PsoPrewarmTarget, RenderFeature3d, RenderFeature3dPrepare,
     RenderFeature3dShadowCasterView, ShadowConfig3d,
 };
 use nara_render_core::{
@@ -44,10 +44,11 @@ fn rejected_runtime_splat_falls_back_until_the_grid_is_repaired() {
     let mut world = World::new();
     let entity = world.spawn(terrain).id();
     let mut feature = TerrainFeature3d::default();
-    let frame = crate::gpu::test_frame([(
-        world.spawn_empty().id(),
-        ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
-    )]);
+    let camera = world.spawn_empty().id();
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+    );
     world
         .entity_mut(entity)
         .insert(nara_scene::spatial::InheritedVisibility::VISIBLE);
@@ -321,7 +322,7 @@ fn terrain_lighting_releases_bind_groups_when_the_cookie_atlas_is_replaced() {
         Terrain3d::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(8.0), 0.0).unwrap()),
         GlobalTransform::IDENTITY,
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let light = world
         .spawn((
             DirectionalLight {
@@ -342,13 +343,15 @@ fn terrain_lighting_releases_bind_groups_when_the_cookie_atlas_is_replaced() {
         .unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 7.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 7.0,
             near: 0.1,
             far: 30.0,
         }
@@ -425,19 +428,21 @@ fn distant_terrain_uploads_the_native_camera_relative_cascade_projection() {
     let eye = Transform::from_translation(base + Vec3::new(0.0, 10.0, 9.0))
         .try_looking_at(base, Vec3::Y)
         .unwrap();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let extent = Extent2d::new(32, 32).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 14.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 14.0,
             near: 0.1,
             far: 40.0,
         }
@@ -508,8 +513,9 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
     assert!(prewarm.compiled > 0);
     assert_eq!(prewarm.failed, 0);
     let mut world = World::new();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 4.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 4.0,
         near: 0.1,
         far: 20.0,
     };
@@ -517,7 +523,7 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
         .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
         .unwrap();
     let camera_entity = world
-        .spawn(Camera3d::default().with_projection(projection))
+        .spawn(Camera::pbr_3d().try_with_projection(projection).unwrap())
         .id();
     world.spawn(AmbientLight {
         color: Color::WHITE,
@@ -536,6 +542,7 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity,
         target: RenderTarget::Image(image.image()),

@@ -862,6 +862,12 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         true
     }
 
+    /// Discrete revision of a lighting effect after per-view raster admission.
+    /// Continuous parameters such as intensities and blending weights must be excluded.
+    fn lighting_history_key(&self, _view: &ExtractedView) -> Option<u64> {
+        None
+    }
+
     fn descriptor(&self) -> FeatureDescriptor;
 
     fn name(&self) -> &'static str {

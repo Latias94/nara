@@ -24,8 +24,9 @@ use nara_render_core::{
 use nara_scene::spatial::{MorphWeights3d, Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::{
-    Camera3d, CameraShading3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass, GtaoSettings, Mesh3d,
-    MsaaSamples, Outline3d, PointLight, Projection3d, SkinnedMesh, StandardMaterial, geometry,
+    Camera, CameraProjection, CameraShading3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
+    GtaoSettings, Mesh3d, MsaaSamples, Outline3d, PointLight, SkinnedMesh, StandardMaterial,
+    geometry,
 };
 
 use crate::common::{read_image, wait_for_submission};
@@ -104,10 +105,10 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
         ..Default::default()
     };
     let left_camera = world
-        .spawn((HdrSettings::linear(), Camera3d::default(), camera_fog))
+        .spawn((HdrSettings::linear(), Camera::pbr_3d(), camera_fog))
         .id();
     let right_camera = world
-        .spawn((HdrSettings::linear(), Camera3d::default(), camera_fog))
+        .spawn((HdrSettings::linear(), Camera::pbr_3d(), camera_fog))
         .id();
     propagate_scene(&mut world);
 
@@ -119,7 +120,7 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
             camera,
             ViewportRect::new(x, 9, 103, 109).unwrap(),
             pose,
-            Projection3d::default(),
+            CameraProjection::default(),
         )
     });
     let right = ExtractedView {
@@ -133,7 +134,7 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
         left_camera,
         left.viewport,
         back_pose,
-        Projection3d::default(),
+        CameraProjection::default(),
     );
     let gtao = GtaoSettings {
         half_resolution: false,
@@ -148,7 +149,12 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
 
     for samples in SAMPLE_MODES {
         for camera in [left_camera, right_camera] {
-            world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+            world
+                .get_mut::<Camera>(camera)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = samples;
         }
         world.entity_mut(left_camera).insert(gtao);
         set_shading(&mut world, left_camera, CameraShading3d::Lit);
@@ -314,9 +320,15 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
     world.spawn((points, Transform::from_translation(point_offset)));
     let camera = world
         .spawn((
-            Camera3d {
-                shading: CameraShading3d::Wireframe,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        shading: CameraShading3d::Wireframe,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             HdrSettings::linear(),
         ))
@@ -347,14 +359,20 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
     let pose = Mat4::from_translation(Vec3::Z * 5.0);
     let hidden = Vec3::new(0.28, 0.28 * 1.4 / 1.8, 0.0);
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         for projection in [
-            Projection3d::Orthographic {
-                viewport_height: 4.0,
+            CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 4.0,
                 near: 0.1,
                 far: 20.0,
             },
-            Projection3d::Perspective {
+            CameraProjection::Perspective {
                 fov_y: 0.74,
                 near: 0.1,
                 far: None,
@@ -427,9 +445,15 @@ fn wireframe_renders_sloped_triangles_without_depth_fighting() {
     ));
     let camera = world
         .spawn((
-            Camera3d {
-                shading: CameraShading3d::Wireframe,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        shading: CameraShading3d::Wireframe,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             HdrSettings::linear(),
         ))
@@ -445,14 +469,20 @@ fn wireframe_renders_sloped_triangles_without_depth_fighting() {
     let corner_b = rotation * Vec3::new(2.0, 0.0, 2.0);
 
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         for projection in [
-            Projection3d::Orthographic {
-                viewport_height: 5.0,
+            CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 5.0,
                 near: 0.1,
                 far: 20.0,
             },
-            Projection3d::Perspective {
+            CameraProjection::Perspective {
                 fov_y: 0.74,
                 near: 0.1,
                 far: None,
@@ -498,7 +528,12 @@ impl RenderPass for ViewDepthProbe {
 }
 
 fn set_shading(world: &mut World, camera: Entity, shading: CameraShading3d) {
-    world.get_mut::<Camera3d>(camera).unwrap().shading = shading;
+    world
+        .get_mut::<Camera>(camera)
+        .unwrap()
+        .pbr_mut()
+        .unwrap()
+        .shading = shading;
 }
 
 fn propagate_scene(world: &mut World) {
@@ -607,9 +642,10 @@ impl Probe {
         camera_entity: Entity,
         viewport: ViewportRect,
         pose: Mat4,
-        projection: Projection3d,
+        projection: CameraProjection,
     ) -> ExtractedView {
         ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             target: RenderTarget::Image(self.image.image()),
@@ -695,13 +731,29 @@ fn visibility_readback_reacts_to_portals_and_software_depth() {
     let camera = world
         .spawn((
             HdrSettings::linear(),
-            Camera3d::default().with_shading(CameraShading3d::Unlit),
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        shading: CameraShading3d::Unlit,
+                        ..Default::default()
+                    },
+                ),
+                ..Camera::pbr_3d()
+            },
         ))
         .id();
     let auxiliary = world
         .spawn((
             HdrSettings::linear(),
-            Camera3d::default().with_shading(CameraShading3d::Unlit),
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        shading: CameraShading3d::Unlit,
+                        ..Default::default()
+                    },
+                ),
+                ..Camera::pbr_3d()
+            },
         ))
         .id();
     world
@@ -714,14 +766,14 @@ fn visibility_readback_reacts_to_portals_and_software_depth() {
         camera,
         ViewportRect::new(0, 0, 128, 96).unwrap(),
         Mat4::IDENTITY,
-        Projection3d::default(),
+        CameraProjection::default(),
     );
     // Same location in the closed room, independent auxiliary camera.
     let aux_view = probe.view(
         auxiliary,
         ViewportRect::new(0, 0, 128, 96).unwrap(),
         Mat4::IDENTITY,
-        Projection3d::default(),
+        CameraProjection::default(),
     );
     let (pixels, _) = probe.read(&world, [aux_view]);
     assert!(probe.pixel(&pixels, 64, 48)[0] > 128);

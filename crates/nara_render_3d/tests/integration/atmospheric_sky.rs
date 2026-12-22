@@ -5,7 +5,7 @@ use nara_asset::AssetPlugin;
 use nara_core::{Color, Quat, Vec3};
 use nara_ecs::{ChildOf, Component, IntoScheduleConfigs, Query, With};
 use nara_render_3d::{
-    AmbientLight, AtmosphericSky3d, Camera3d, DayNightCycle3d, DayNightMoonLight, DayNightSunLight,
+    AmbientLight, AtmosphericSky3d, Camera, DayNightCycle3d, DayNightMoonLight, DayNightSunLight,
     DirectionalLight, EnvironmentSettings3d, Fog3d, Render3dCorePlugin, Skybox,
     atmospheric_sky_for_view,
 };
@@ -179,7 +179,7 @@ fn plugin_advances_and_drives_camera_and_lights_before_extraction() {
     let world = app.world_mut().unwrap();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             AtmosphericSky3d::noon(),
             Fog3d::default(),
             DayNightCycle3d {
@@ -277,18 +277,18 @@ fn standalone_cycle_drives_fog_on_active_cameras() {
         color: Color::BLACK,
         ..Default::default()
     };
-    let active = world.spawn((Camera3d::default(), fog)).id();
+    let active = world.spawn((Camera::pbr_3d(), fog)).id();
     let disabled = world
         .spawn((
-            Camera3d {
+            Camera {
                 enabled: false,
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             fog,
         ))
         .id();
     let hidden = world
-        .spawn((Camera3d::default(), fog, Visibility::Hidden))
+        .spawn((Camera::pbr_3d(), fog, Visibility::Hidden))
         .id();
     app.update_with_delta(Duration::ZERO).unwrap();
     let expected = Fog3d {
@@ -324,9 +324,9 @@ fn standalone_cycle_supplies_the_sky_and_lights_with_per_camera_overrides() {
     };
     let hidden = world.spawn(Visibility::Hidden).id();
     world.spawn((camera_cycle, ChildOf(hidden)));
-    let overridden = world.spawn((Camera3d::default(), camera_cycle)).id();
-    let camera = world.spawn(Camera3d::default()).id();
-    let authored = world.spawn((Camera3d::default(), Skybox::default())).id();
+    let overridden = world.spawn((Camera::pbr_3d(), camera_cycle)).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
+    let authored = world.spawn((Camera::pbr_3d(), Skybox::default())).id();
     let environment = world
         .spawn((cycle, AtmosphericSky3d::CLEAR, Visibility::Visible))
         .id();
@@ -382,7 +382,7 @@ fn celestial_lighting_uses_the_camera_sky_even_with_zero_sun_intensity() {
     };
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             cycle,
             AtmosphericSky3d {
                 sun_intensity: 0.0,
@@ -424,7 +424,7 @@ fn the_day_clock_retains_fractional_steps_and_accepts_external_edits() {
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             DayNightCycle3d {
                 time_of_day_hours: 20.0,
                 day_length_seconds: 86_400.0,
@@ -474,7 +474,7 @@ fn parented_celestial_lights_use_the_current_ancestor_transform() {
         paused: true,
         ..Default::default()
     };
-    world.spawn((Camera3d::default(), cycle));
+    world.spawn((Camera::pbr_3d(), cycle));
     let ancestor = world
         .spawn((
             Rotating,
@@ -521,24 +521,24 @@ fn shared_lights_follow_the_first_enabled_and_visible_camera() {
         ..Default::default()
     };
     world.spawn((
-        Camera3d {
+        Camera {
             enabled: false,
-            ..Default::default()
+            ..Camera::pbr_3d()
         },
         cycle_at(0.0),
     ));
     let hidden = world.spawn((Transform::default(), Visibility::Hidden)).id();
-    world.spawn((Camera3d::default(), cycle_at(7.0), ChildOf(hidden)));
+    world.spawn((Camera::pbr_3d(), cycle_at(7.0), ChildOf(hidden)));
     let visible_cycle = cycle_at(12.0);
-    let first_visible = world.spawn((Camera3d::default(), visible_cycle)).id();
+    let first_visible = world.spawn((Camera::pbr_3d(), visible_cycle)).id();
     let later_cycle = cycle_at(16.0);
-    world.spawn((Camera3d::default(), later_cycle, Fog3d::default()));
+    world.spawn((Camera::pbr_3d(), later_cycle, Fog3d::default()));
     let sun = world.spawn(DayNightSunLight).id();
     for (disable, expected) in [(false, visible_cycle), (true, later_cycle)] {
         if disable {
             app.world_mut()
                 .unwrap()
-                .get_mut::<Camera3d>(first_visible)
+                .get_mut::<Camera>(first_visible)
                 .unwrap()
                 .enabled = false;
         }
@@ -558,7 +558,7 @@ fn auto_fog_scales_the_sky_horizon_by_environment_intensity() {
     let cameras = [0.0, 0.4].map(|intensity| {
         world
             .spawn((
-                Camera3d::default(),
+                Camera::pbr_3d(),
                 AtmosphericSky3d::sunset(),
                 DayNightCycle3d {
                     time_of_day_hours: 17.92,
@@ -600,7 +600,7 @@ fn twilight_visibility_preserves_authored_star_brightness() {
     };
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             cycle,
             AtmosphericSky3d {
                 star_intensity: 0.0,
@@ -654,7 +654,7 @@ mod gpu_tests {
     use nara_core::Vec2;
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
-        Gpu3dPass, Mesh3d, MsaaSamples, ProceduralSky, Projection3d, RenderFeature3d,
+        CameraProjection, Gpu3dPass, Mesh3d, MsaaSamples, ProceduralSky, RenderFeature3d,
         RenderFeature3dLighting, Skybox, StandardMaterial, geometry,
     };
     use nara_render_core::{
@@ -769,12 +769,13 @@ mod gpu_tests {
                 Vec3::Y
             };
             let pose = Transform::from_looking_to(eye, direction, up).unwrap();
-            let projection = Projection3d::Perspective {
+            let projection = CameraProjection::Perspective {
                 fov_y,
                 near: 0.1,
                 far: None,
             };
             ExtractedView {
+                view_layers: nara_render_core::RenderLayerMask::DEFAULT,
                 id: RenderViewId::try_acquire().unwrap(),
                 camera_entity: entity,
                 target: RenderTarget::Image(self.image.image()),
@@ -950,7 +951,7 @@ mod gpu_tests {
         let a = world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d::default(),
+                Camera::pbr_3d(),
                 noon,
                 gradient,
                 EnvironmentSettings3d {
@@ -962,9 +963,15 @@ mod gpu_tests {
         let b = world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d {
-                    msaa: MsaaSamples::X4,
-                    ..Default::default()
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: MsaaSamples::X4,
+                            ..Default::default()
+                        },
+                    ),
+
+                    ..Camera::pbr_3d()
                 },
                 dusk,
                 gradient,
@@ -1047,7 +1054,7 @@ mod gpu_tests {
             ..AtmosphericSky3d::midnight()
         };
         let camera = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), midnight))
+            .spawn((HdrSettings::linear(), Camera::pbr_3d(), midnight))
             .id();
         let views = [render.camera(camera, 0, midnight.moon_direction, Vec3::ZERO, 0.7)];
         let (output, _) = render.render(&world, &views).unwrap();
@@ -1104,7 +1111,7 @@ mod gpu_tests {
         };
         cycle.apply_to_sky(&mut sky);
         let sidereal_angle = sky.sidereal_angle_rad;
-        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let camera = world.spawn((Camera::pbr_3d(), sky)).id();
         let views = [render.camera(camera, 0, Vec3::Y, Vec3::ZERO, 0.7)];
         let target = RenderFrameTarget::Image(render.image);
         let blue_energy = |pixels: &[[u8; 4]]| {
@@ -1163,7 +1170,7 @@ mod gpu_tests {
             ibl_update_interval_frames: 1,
             ..AtmosphericSky3d::midnight()
         };
-        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let camera = world.spawn((Camera::pbr_3d(), sky)).id();
         let views = [render.camera(camera, 0, Vec3::Y, Vec3::ZERO, 0.9)];
         let (output, _) = render.render(&world, &views).unwrap();
         let initial = render.pixels(&output);
@@ -1216,7 +1223,7 @@ mod gpu_tests {
             cirrus_coverage: 0.0,
             ..AtmosphericSky3d::midnight()
         };
-        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let camera = world.spawn((Camera::pbr_3d(), sky)).id();
         let views = [render.camera(camera, 0, Vec3::Y, Vec3::ZERO, 1.32)];
         let mut draw = |sky| {
             world.entity_mut(camera).insert(sky);
@@ -1261,7 +1268,7 @@ mod gpu_tests {
             ibl_update_interval_frames: 1,
             ..AtmosphericSky3d::sunset()
         };
-        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let camera = world.spawn((Camera::pbr_3d(), sky)).id();
         let direction = Vec3::new(sky.sun_direction.x, 0.31, sky.sun_direction.z).normalize();
         let views = [render.camera(camera, 0, direction, Vec3::ZERO, 0.88)];
         let target = RenderFrameTarget::Image(render.image);
@@ -1406,8 +1413,8 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             StandardMaterial::from_asset(Arc::new(material)),
             shader,
         ));
-        let first_camera = world.spawn(Camera3d::default()).id();
-        let sibling_camera = world.spawn(Camera3d::default()).id();
+        let first_camera = world.spawn(Camera::pbr_3d()).id();
+        let sibling_camera = world.spawn(Camera::pbr_3d()).id();
         let sibling = RenderImagePacket::new(
             RenderImage2d::allocate_handle().unwrap(),
             render.image.extent(),
@@ -1457,12 +1464,12 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             ..AtmosphericSky3d::noon()
         };
         let camera = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), sky))
+            .spawn((HdrSettings::linear(), Camera::pbr_3d(), sky))
             .id();
         let sibling = world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d::default(),
+                Camera::pbr_3d(),
                 AtmosphericSky3d::noon(),
             ))
             .id();
@@ -1545,7 +1552,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             ..AtmosphericSky3d::noon()
         };
         let camera = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), sky))
+            .spawn((HdrSettings::linear(), Camera::pbr_3d(), sky))
             .id();
         let material = Material3dAsset::new(Material3dDescriptor {
             base_color: Color::WHITE,
@@ -1582,7 +1589,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         let noon = AtmosphericSky3d::noon();
         let dusk = AtmosphericSky3d::sunset();
         let camera = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), noon))
+            .spawn((HdrSettings::linear(), Camera::pbr_3d(), noon))
             .id();
         let material = Material3dAsset::new(Material3dDescriptor {
             base_color: Color::WHITE,
@@ -1653,10 +1660,10 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             ..AtmosphericSky3d::noon()
         };
         let main_cam = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), make_sky(0.0)))
+            .spawn((HdrSettings::linear(), Camera::pbr_3d(), make_sky(0.0)))
             .id();
         let refl_cam = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), make_sky(0.0)))
+            .spawn((HdrSettings::linear(), Camera::pbr_3d(), make_sky(0.0)))
             .id();
         let material = Material3dAsset::new(Material3dDescriptor {
             base_color: Color::WHITE,

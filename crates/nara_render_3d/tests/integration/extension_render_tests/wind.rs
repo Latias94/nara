@@ -17,9 +17,7 @@ fn custom_vertex_displacement_samples_periodic_world_wind() {
         noise_scale: 2.0,
         ..Default::default()
     });
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let shader = Material3d::from_wgsl_with_options(
         r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
@@ -86,9 +84,7 @@ fn world_wind_texture_repeats_and_keeps_residency_on_parameter_update() {
     let image = image_target(16, 4).with_post_process_mode(PostProcessMode::Disabled);
     let readback = ImageReadback::new(&gpu, image.extent());
     let mut world = scene_world();
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let mut pass = Gpu3dPass::default();
     pass.register_feature(WindProbe::default());
@@ -227,9 +223,7 @@ fn custom_material_reads_environment_history_and_continuous_wind_uv() {
     let extent = image.extent();
     let readback = ImageReadback::new(&gpu, extent);
     let mut world = scene_world();
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let hook = Material3d::from_wgsl_with_options(
         r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {

@@ -12,10 +12,10 @@ use nara_app::profiling::RuntimeBudgetSnapshot;
 use nara_core::{Aabb3d, Color, Mat4, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    Camera3d, DirectionalLight, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureRead,
-    Gpu3dPass, MsaaSamples, PointLight, Projection3d, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dStage, ShadowConfig3d, SpotLight,
-    ViewBlackboard,
+    Camera, CameraProjection, DirectionalLight, FeatureDescriptor, FeatureFlags, FeatureHook,
+    FeatureTextureRead, Gpu3dPass, MsaaSamples, PointLight, RenderFeature3d,
+    RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dStage, ShadowConfig3d,
+    SpotLight, ViewBlackboard,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrame, RenderFrameBuilder,
@@ -517,9 +517,10 @@ impl Fixture {
             let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
                 .unwrap()
                 .with_post_process_mode(PostProcessMode::Disabled);
-            let camera = world.spawn(Camera3d::default()).id();
-            let projection = Projection3d::Orthographic {
-                viewport_height: 4.0,
+            let camera = world.spawn(Camera::pbr_3d()).id();
+            let projection = CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 4.0,
                 near: 0.1,
                 far: 12.0,
             };
@@ -529,6 +530,7 @@ impl Fixture {
             views.push(ExtractedView::from_camera(
                 RenderViewId::try_acquire().unwrap(),
                 camera,
+                nara_render_core::RenderLayerMask::DEFAULT,
                 RenderTarget::Image(image.image()),
                 viewport,
                 mapping,

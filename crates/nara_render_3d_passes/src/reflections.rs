@@ -582,7 +582,7 @@ impl Probe {
         }
         let transform = GlobalTransform::from_affine(
             world
-                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                .get_resource::<nara_render_data::CameraPresentationPoses>()
                 .map_or_else(
                     || transform.affine(),
                     |poses| poses.resolve(entity.id(), transform),

@@ -203,7 +203,7 @@ impl AuthoredClouds {
                 .filter_map(|(entity, volume, transform)| {
                     let center = Vec3::from(
                         world
-                            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                            .get_resource::<nara_render_data::CameraPresentationPoses>()
                             .map_or_else(
                                 || transform.affine(),
                                 |poses| poses.resolve(entity.id(), transform),
@@ -246,10 +246,7 @@ impl AuthoredClouds {
             let Some(mapping) = view.mapping_3d() else {
                 continue;
             };
-            let layers = world
-                .get::<RenderLayers>(view.camera_entity)
-                .copied()
-                .unwrap_or_default();
+            let layers = RenderLayers::from_mask(view.view_layers);
             let frustum = SurfaceFrustum::new(view);
             let eye = camera_position(world, view).unwrap_or_default().as_dvec3();
             let (clip, clip_origin) = mapping
@@ -423,7 +420,7 @@ fn query<'a, D: nara_ecs::bevy_ecs::query::QueryData>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nara_render_3d::Projection3d;
+    use nara_render_3d::CameraProjection;
     use nara_render_core::ViewportRect;
     use nara_scene::spatial::Transform;
 
@@ -451,20 +448,23 @@ mod tests {
         spawn(Vec3::new(0.0, 2.0, -20.0), 10.0, RenderLayers::layer(7));
         let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
         let mapping = |pose| {
-            Projection3d::default()
+            CameraProjection::default()
                 .view_mapping(pose, viewport)
                 .unwrap()
         };
-        let frame = crate::gpu::test_frame([
-            (front, mapping(Mat4::IDENTITY)),
-            (
-                back,
-                mapping(
-                    Mat4::from_translation(Vec3::Y * 15.0)
-                        * Mat4::from_rotation_y(std::f32::consts::PI),
+        let frame = crate::gpu::test_frame(
+            &world,
+            [
+                (front, mapping(Mat4::IDENTITY)),
+                (
+                    back,
+                    mapping(
+                        Mat4::from_translation(Vec3::Y * 15.0)
+                            * Mat4::from_rotation_y(std::f32::consts::PI),
+                    ),
                 ),
-            ),
-        ]);
+            ],
+        );
         let front = frame.views()[0].id;
         let back = frame.views()[1].id;
         let origin = WorldOriginOffset3d::default();

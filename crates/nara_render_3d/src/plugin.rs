@@ -79,14 +79,20 @@ impl Plugin for Render3dCorePlugin {
             }
         })?;
         crate::Material3dPropertyAnimationPlugin.build(app)?;
+        nara_render_data::install_camera_sources(app)?;
         authored::register_dependency_kinds(app)?;
         model_scene::install_model_scenes(app)?;
         app.insert_resource(model_scene::ModelCameraInstantiator3d(|entity, camera| {
-            entity.insert(crate::Camera3d {
+            entity.insert(crate::Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        aspect_ratio: camera.aspect_ratio,
+                        ..Default::default()
+                    },
+                ),
                 enabled: camera.enabled,
                 projection: camera.projection,
-                aspect_ratio: camera.aspect_ratio,
-                ..Default::default()
+                ..crate::Camera::pbr_3d()
             });
         }))?;
         app.add_systems(
@@ -95,10 +101,12 @@ impl Plugin for Render3dCorePlugin {
                 .chain()
                 .after(AssetLoadSet::Publish)
                 .after(SceneUpdateSet)
+                .after(nara_render_data::CameraHydrationSet)
                 .before(model_scene::ModelSceneUpdateSet)
                 .in_set(nara_scene::spatial::SpatialTaskSet::Render3d),
         )?;
-        crate::camera::install_camera3d_extraction(app)?;
+        crate::camera::install_pbr_view_extraction(app)?;
+        crate::atmosphere::install(app)?;
         lod::install(app)?;
         app.register_required_components::<DayNightCycle3d, InheritedVisibility>(
             RENDER_3D_CORE_PLUGIN_ID,

@@ -173,7 +173,7 @@ impl RenderFeature3d for GpuParticles {
                 .map(|view| {
                     (
                         view.id,
-                        nara_render_3d::ViewVisibility::capture(world, view.camera_entity),
+                        nara_render_3d::ViewVisibility::capture(world, view),
                     )
                 }),
         );
@@ -182,7 +182,7 @@ impl RenderFeature3d for GpuParticles {
             |(entity, settings, clock, playback, transform)| {
                 let transform = GlobalTransform::from_affine(
                     world
-                        .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                        .get_resource::<nara_render_data::CameraPresentationPoses>()
                         .map_or_else(
                             || transform.affine(),
                             |poses| poses.resolve(entity.id(), transform),

@@ -511,10 +511,7 @@ impl CloudShadowProjections {
             let Some(eye) = camera_position(world, view) else {
                 continue;
             };
-            let mask = world
-                .get::<RenderLayers>(view.camera_entity)
-                .copied()
-                .unwrap_or_default();
+            let mask = RenderLayers::from_mask(view.view_layers);
             let direction = self
                 .query
                 .as_ref()
@@ -538,7 +535,7 @@ impl CloudShadowProjections {
                         return None;
                     }
                     let direction = world
-                        .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                        .get_resource::<nara_render_data::CameraPresentationPoses>()
                         .map_or_else(
                             || transform.affine(),
                             |poses| poses.resolve(entity.id(), transform),
@@ -804,7 +801,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             .config
             .filter(|clouds| clouds.density > 0.0 || self.authored.has_heroes());
         self.atmospheres
-            .capture(world, frames, self.config.is_some());
+            .capture(world, frames, |_| self.config.is_some());
         if self.config.is_some() {
             self.elapsed = virtual_elapsed(world, frames);
         }

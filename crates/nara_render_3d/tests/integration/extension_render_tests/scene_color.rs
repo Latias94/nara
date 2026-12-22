@@ -32,9 +32,7 @@ fn scene_color_samples_opaque_at_both_sample_counts() {
         Vec3::NEG_Z * 3.0,
         unlit(Color::rgb(0.0, 0.0, 1.0), AlphaMode::Opaque),
     );
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     let view = full_view(image, camera, Mat4::IDENTITY);
     let packet = single_target(image, [view]);
@@ -54,7 +52,12 @@ fn scene_color_samples_opaque_at_both_sample_counts() {
         ),
     ];
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let mut renderer = renderer(&gpu, Gpu3dPass::default());
         for (tier, mode) in passes {
             let has_extra_texture = tier != MaterialLayoutTier::FullPbr;
@@ -202,17 +205,19 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         material,
     ));
     let left = world
-        .spawn((HdrSettings::linear(), Camera3d::default(), left_layer))
+        .spawn((
+            HdrSettings::linear(),
+            Camera::pbr_3d().with_render_layers(left_layer),
+        ))
         .id();
-    let right = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let right = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     let views = [(left, 0), (right, 16)].map(|(camera, x)| {
         let viewport = ViewportRect::new(x, 0, 16, 16).unwrap();
         ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            world.get::<Camera>(camera).unwrap().render_layers.mask(),
             RenderTarget::Image(image.image()),
             viewport,
             ORTHOGRAPHIC.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
@@ -231,8 +236,18 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         })
         .unwrap();
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(left).unwrap().msaa = samples;
-        world.get_mut::<Camera3d>(right).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(left)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
+        world
+            .get_mut::<Camera>(right)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let input = RenderInput::capture(&world, packet.clone());
         let (output, _) = renderer.render_to_image(&world, &input).unwrap();
         let pixels = readback.read(&gpu, &output);
@@ -260,9 +275,7 @@ fn scene_color_opaque_and_mask_publish_depth_and_visible_outline_after_the_snaps
     let extent = image.extent();
     let readback = ImageReadback::new(&gpu, extent);
     let mut world = scene_world();
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let only = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let color = single_target(
         color_image,
@@ -324,7 +337,12 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {{
         .id();
     // Assign the scene anew for each sample count so every readback includes the first draw.
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         world.entity_mut(front).insert((
             opaque.clone(),
             plane(3.0, 0.0),

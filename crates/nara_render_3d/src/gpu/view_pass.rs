@@ -263,6 +263,17 @@ impl Gpu3dPass {
             });
             self.draws.shadow_image_reads_changed = result.is_ok() && reads != *inspected;
         }
+        if !self.has_hdr_format
+            && frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit
+        {
+            for check in &self.depth_effect_diagnostics {
+                if frame.views().iter().any(|view| {
+                    view.mapping_3d().is_some() && (check.requested)(world, frame, view)
+                }) {
+                    check.inputs_available(false, true);
+                }
+            }
+        }
         self.target_captures.requests().borrow_mut().begin();
         self.shared_plans.get_mut().clear();
         self.wind = crate::wind::ExtractedWind3d::capture(world);
@@ -274,6 +285,24 @@ impl Gpu3dPass {
         {
             use nara_render_core::gpu::post_process::{MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND};
             if let Some(settings) = self.scene.target.views.get_mut(&view.id) {
+                // Match the scheduler's raster admission after shadow planning. An admitted
+                // OPAQUE_DEPTH feature requests its own resolved depth in that same stage.
+                let has_csm = self
+                    .draws
+                    .view(view.id)
+                    .is_ok_and(|b| b.shadows.cascades.is_some());
+                let revisions = self.features.iter().flatten().filter_map(|feature| {
+                    let revision = feature.lighting_history_key(view)?;
+                    schedule::raster_feature_active(feature.as_ref(), view, has_csm)
+                        .then(|| (feature.name(), revision))
+                });
+                settings.lighting_cut = Some(super::scene::lighting_revision(
+                    world,
+                    frame,
+                    view,
+                    settings.fog,
+                    revisions,
+                ));
                 let velocity_demand = has_consumer(view.id, MOTION_VECTORS_DEMAND);
                 settings.motion_vectors = world
                     .get::<crate::MotionVectors3d>(view.camera_entity)
@@ -336,6 +365,9 @@ impl RenderViewPass for Gpu3dPass {
 
     fn prepare_device(&mut self, gpu: &GpuContext) {
         self.reset_device_epoch(gpu);
+        self.has_hdr_format = !self.depth_effect_diagnostics.is_empty()
+            && gpu.linear_scene_format()
+                == Some(nara_render_core::gpu::post_process::HDR_SCENE_FORMAT);
         self.shadow_texture_limit = Some(gpu.device().limits().max_texture_dimension_2d);
         self.driven.prepare_device(gpu);
     }
@@ -359,7 +391,12 @@ impl RenderViewPass for Gpu3dPass {
                 .get_resource::<nara_render_core::RenderImageTargets>()
                 .is_some_and(|targets| targets.is_retained_target(target))
         };
-        let alive = |camera| world.get::<crate::Camera3d>(camera).is_some();
+        let alive = |camera| {
+            world
+                .get::<crate::Camera>(camera)
+                .and_then(crate::Camera::pbr)
+                .is_some()
+        };
         self.view_jitters
             .lock()
             .stage_retirements_retaining(alive, frames, complete, retained);
@@ -368,7 +405,7 @@ impl RenderViewPass for Gpu3dPass {
             .stage_retirements_retaining(alive, frames, complete, retained);
         // Manual views have no camera identity. ECS identities survive camera removal.
         use nara_render_core::view::CameraViewIdentity;
-        type Identity = CameraViewIdentity<crate::Camera3d>;
+        type Identity = CameraViewIdentity<crate::Camera>;
         let manual = |e| world.entities().contains(e) && world.get::<Identity>(e).is_none();
         self.csm
             .stage_retirements_retaining(|e| alive(e) || manual(e), frames, complete, retained);
@@ -615,6 +652,15 @@ impl RenderViewPass for Gpu3dPass {
             ));
         }
         schedule::plan(self, graph, view)?;
+        // Missing shared writers remove the candidate before its record hook runs.
+        for check in &self.depth_effect_diagnostics {
+            if graph.has_shared_transient_consumer(check.demand) {
+                check.inputs_available(
+                    self.has_hdr_format,
+                    graph.has_shared_transient_producer(Render3dShared::DEPTH_LABEL),
+                );
+            }
+        }
         if self
             .scene
             .views

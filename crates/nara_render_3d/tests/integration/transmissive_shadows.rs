@@ -13,8 +13,8 @@ use nara_asset::{
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster, PointLight,
-    Projection3d, ShadowConfig3d, SpotLight, StandardMaterial, geometry,
+    Camera, CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
+    PointLight, ShadowConfig3d, SpotLight, StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -141,12 +141,19 @@ impl Fixture {
             ..Default::default()
         });
         let camera = world
-            .spawn(Camera3d {
-                msaa: MsaaSamples::Off,
-                ..Default::default()
+            .spawn(Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::Off,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             })
             .id();
         let view = ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),
@@ -260,8 +267,9 @@ impl Fixture {
 fn camera_mapping(viewport: ViewportRect, yaw: f32) -> nara_render_core::ViewMapping {
     let rotation = Quat::from_rotation_y(yaw);
     let pose = Mat4::from_rotation_translation(rotation, WALL_CENTER + rotation * Vec3::Z * 6.0);
-    Projection3d::Orthographic {
-        viewport_height: 4.0,
+    CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 4.0,
         near: 0.1,
         far: 12.0,
     }
@@ -304,7 +312,7 @@ fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
     let temporal = fixture
         .world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             HdrSettings::linear(),
             TaaSettings {
                 sharpen_strength: 0.0,
@@ -373,6 +381,7 @@ fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
                 ..ExtractedView::from_camera(
                     RenderViewId::try_acquire().unwrap(),
                     camera,
+                    nara_render_core::RenderLayerMask::DEFAULT,
                     RenderTarget::Image(image.image()),
                     viewport,
                     camera_mapping(viewport, 0.0),

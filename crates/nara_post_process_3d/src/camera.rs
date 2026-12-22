@@ -31,7 +31,35 @@ struct ViewEffect<S, const N: usize> {
     kernel: NativeKernel,
 }
 
-impl<S: Component + Copy, const N: usize> ViewEffect<S, N> {
+trait CameraEffect: Component + Copy {
+    fn resolve<'a>(
+        world: &'a World,
+        _frame: &'a RenderFramePacket,
+        view: &nara_render_core::ExtractedView,
+    ) -> Option<&'a Self> {
+        world.get::<Self>(view.camera_entity)
+    }
+}
+impl CameraEffect for TaaSettings {}
+impl CameraEffect for MotionBlurSettings {}
+impl CameraEffect for SsrSettings {}
+impl CameraEffect for DepthOfFieldSettings {
+    fn resolve<'a>(
+        world: &'a World,
+        frame: &'a RenderFramePacket,
+        view: &nara_render_core::ExtractedView,
+    ) -> Option<&'a Self> {
+        if frame.post_process_mode() == nara_render_core::PostProcessMode::Disabled {
+            return None;
+        }
+        match frame.view_override::<nara_render_data::ResolvedAtmosphere>(view.id) {
+            Some(atmosphere) => atmosphere.dof.as_ref(),
+            None => world.get::<Self>(view.camera_entity),
+        }
+    }
+}
+
+impl<S: CameraEffect, const N: usize> ViewEffect<S, N> {
     const fn new(labels: [&'static str; N], kernel: Kernel) -> Self {
         Self {
             labels,
@@ -52,7 +80,7 @@ impl<S: Component + Copy, const N: usize> ViewEffect<S, N> {
                 .iter()
                 .filter(|view| {
                     view.dimension() == ViewDimension::ThreeD
-                        && world.get::<S>(view.camera_entity).is_some_and(&active)
+                        && S::resolve(world, frame, view).is_some_and(&active)
                         && (!needs_velocity
                             || world
                                 .get::<MotionVectors3d>(view.camera_entity)
@@ -65,12 +93,12 @@ impl<S: Component + Copy, const N: usize> ViewEffect<S, N> {
 
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         self.settings.clear();
-        self.settings
-            .extend(frame.views().iter().filter_map(|view| {
-                world
-                    .get::<S>(view.camera_entity)
-                    .map(|value| (view.id, *value))
-            }));
+        self.settings.extend(
+            frame
+                .views()
+                .iter()
+                .filter_map(|view| S::resolve(world, frame, view).map(|value| (view.id, *value))),
+        );
     }
 
     fn view(
@@ -114,6 +142,7 @@ macro_rules! camera_pass {
                 match Kernel::$kernel {
                     Kernel::Taa => &[MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND],
                     Kernel::MotionBlur => &[MOTION_VECTORS_DEMAND],
+                    Kernel::DepthOfField => &[DOF_DEMAND],
                     _ => &[],
                 }
             }
@@ -199,15 +228,17 @@ impl TaaPass {
         let velocity = graph.read(2)?.target.view;
         let reactive = graph.read(3)?.target.view;
         let (current, previous, valid) = {
+            // Lighting changes invalidate the sample, but the resident texture can stay bound.
+            // The shader skips reprojection and writes the current scene as the new history.
             let [pair] = context.prepare_history_group(
                 id,
-                [(
-                    TAA_HISTORY,
-                    descriptor,
-                    view.temporal.reset_geometry || view.temporal.reset_lighting,
-                )],
+                [(TAA_HISTORY, descriptor, view.temporal.reset_geometry)],
             )?;
-            (pair.current.clone(), pair.prev.cloned(), pair.history_valid)
+            (
+                pair.current.clone(),
+                pair.prev.cloned(),
+                pair.history_valid && !view.temporal.reset_lighting,
+            )
         };
         let [dx, dy] = view.jitter_pixels.to_array();
         let blend = bounded(settings.blend_factor, 0.0, 0.99);
@@ -354,16 +385,63 @@ impl MotionBlurPass {
     }
 }
 
+const DOF_DEMAND: &str = "nara.3d.dof.resolved_depth";
+
+fn dof_active(settings: &DepthOfFieldSettings) -> bool {
+    settings.enabled && bounded(settings.max_blur_px, 0.0, 48.0) >= 0.5
+}
+
+pub(super) const DOF_DIAGNOSTICS: nara_render_3d::DepthEffectDiagnostics =
+    nara_render_3d::DepthEffectDiagnostics {
+        demand: DOF_DEMAND,
+        requested: |world, frame, view| {
+            DepthOfFieldSettings::resolve(world, frame, view).is_some_and(dof_active)
+        },
+        missing_inputs: warn_dof_inputs,
+    };
+
 camera_pass!(
     /// Gathers near- and far-field HDR bokeh before tone mapping. The label is resolved depth.
     DepthOfFieldPass,
     DepthOfFieldSettings,
-    |settings| settings.enabled && bounded(settings.max_blur_px, 0.0, 48.0) >= 0.5,
+    dof_active,
     1,
     DepthOfField,
     [depth],
-    [depth]
+    [depth],
+    fn plan_view_with_gpu(
+        &self,
+        _: &World,
+        _: &RenderFramePacket,
+        output: PooledTextureDescriptor,
+        _: &GpuContext,
+        _: PostProcessInvocation<'_>,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        if !DOF_DIAGNOSTICS.inputs_available(output.format == HDR_SCENE_FORMAT, true) {
+            return Ok(None);
+        }
+        Ok(Some(Vec::new()))
+    }
 );
+
+#[cfg(test)]
+static DOF_WARNING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DOF_WARNING: std::sync::Once = std::sync::Once::new();
+
+fn warn_dof_inputs() {
+    DOF_WARNING.call_once(|| {
+        #[cfg(test)]
+        DOF_WARNING_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+            severity: nara_core::DiagnosticSeverity::Warning,
+            code: Some("dof_missing_inputs".into()),
+            message:
+                "Depth of field requires HDR scene color and resolved depth from the same view."
+                    .into(),
+            location: None,
+        })
+    });
+}
 
 fn coc_radius_scale(
     projection: Mat4,
@@ -392,6 +470,15 @@ impl DepthOfFieldPass {
         settings: DepthOfFieldSettings,
         view: ViewFrameContext3d,
     ) -> Result<(), WgpuRenderError> {
+        let (Ok(color), Ok(depth)) = (graph.read(0), graph.read(1)) else {
+            warn_dof_inputs();
+            return Ok(());
+        };
+        if color.target.format != HDR_SCENE_FORMAT || !depth.target.format.is_depth_stencil_format()
+        {
+            warn_dof_inputs();
+            return Ok(());
+        }
         let radius = bounded(settings.max_blur_px, 0.0, 48.0);
         let focal_length = bounded(settings.focal_length_mm, 1.0, 1000.0) * 0.001;
         let focus = bounded(settings.focus_distance, focal_length + 0.001, 1e8);
@@ -403,12 +490,12 @@ impl DepthOfFieldPass {
             [0.0; 2]
         };
         let uniform = CameraUniform::new(view, [focus, scale, radius, 0.0], [dx, dy, 0.0, 0.0]);
-        let scene = graph.read(0)?.target.view;
+        let scene = color.target.view;
         self.0.kernel.upload(context, &uniform)?.draw(
             context,
             false,
             (graph.write(0)?.target.view, uniform.scissor()),
-            [scene, graph.read(1)?.target.view, scene, scene, scene],
+            [scene, depth.target.view, scene, scene, scene],
         );
         Ok(())
     }

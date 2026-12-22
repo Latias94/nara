@@ -16,7 +16,7 @@ use nara_render_core::{
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use crate::{
-    EnvironmentMap, Gpu3dPass, Mesh3d, PointLight, Projection3d, ReflectionProbe3d,
+    CameraProjection, EnvironmentMap, Gpu3dPass, Mesh3d, PointLight, ReflectionProbe3d,
     StandardMaterial,
 };
 
@@ -64,13 +64,15 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mut views = ExtractedViews::default();
     let view = ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 4.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 4.0,
             near: 0.1,
             far: 10.0,
         }
@@ -281,7 +283,7 @@ fn full_cube_array_recovers_cache_hits_across_targets_and_rejected_frames() {
         RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap()
     });
     let ids = images.map(|_| RenderViewId::try_acquire().unwrap());
-    let mapping = Projection3d::default()
+    let mapping = CameraProjection::default()
         .view_mapping(Mat4::IDENTITY, viewport)
         .unwrap()
         .into();
@@ -290,6 +292,7 @@ fn full_cube_array_recovers_cache_hits_across_targets_and_rejected_frames() {
         let mut views = ExtractedViews::default();
         for ((image, camera_entity), id) in images.into_iter().zip(cameras).zip(ids) {
             views.push(ExtractedView {
+                view_layers: nara_render_core::RenderLayerMask::DEFAULT,
                 id,
                 camera_entity,
                 target: RenderTarget::Image(image.image()),

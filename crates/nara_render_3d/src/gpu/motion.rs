@@ -24,7 +24,7 @@ use super::{
     frame::{Binding, append, append_storage, nonempty},
     instances::{DrawData, InstanceTable},
     pipeline::{DEPTH_FORMAT, Pipelines, RasterPipeline, depth_state},
-    scene::{Camera, Matrix, ViewSettings},
+    scene::{Matrix, ViewGeometry, ViewSettings},
     set_viewport,
 };
 
@@ -215,7 +215,7 @@ fn compatible_material(
 
 #[derive(Clone, Copy)]
 pub(super) struct MotionInputs {
-    camera: Camera,
+    camera: ViewGeometry,
     origin: Vec3,
     jitter: ViewJitter3d,
     temporal: ViewTemporalContext,
@@ -224,7 +224,7 @@ pub(super) struct MotionInputs {
 
 impl MotionInputs {
     pub(super) fn new(
-        camera: Camera,
+        camera: ViewGeometry,
         settings: Option<&ViewSettings>,
         jitter: ViewJitter3d,
         temporal: ViewTemporalContext,

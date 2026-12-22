@@ -4,7 +4,7 @@ use nara_ecs::{
     Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, With, World,
     bevy_ecs::{entity::EntityHashMap, query::Or},
 };
-use nara_render_3d::Camera3d;
+use nara_render_3d::Camera;
 use nara_scene::spatial::{
     OriginRebaseHandlerSet, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
     is_origin_exempt,
@@ -25,16 +25,23 @@ pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-type Tracked = Or<(With<GpuParticleEmitter3d>, With<Camera3d>)>;
+type Tracked = Or<(With<GpuParticleEmitter3d>, With<Camera>)>;
 
 fn record_displacement(
     event: Res<WorldOriginRebaseEvent>,
     poses: Res<WorldOriginRebasePoses3d>,
-    tracked: Query<Entity, Tracked>,
+    tracked: Query<(Entity, Option<&Camera>, nara_ecs::Has<GpuParticleEmitter3d>), Tracked>,
     mut origins: ResMut<ParticleOrigins>,
 ) {
-    origins.0.retain(|entity, _| tracked.contains(*entity));
-    for entity in &tracked {
+    origins.0.retain(|entity, _| {
+        tracked
+            .get(*entity)
+            .is_ok_and(|(_, c, emitter)| emitter || c.and_then(Camera::pbr).is_some())
+    });
+    for (entity, camera, emitter) in &tracked {
+        if !emitter && camera.and_then(Camera::pbr).is_none() {
+            continue;
+        }
         let displacement = poses.translate_position(entity, Vec3::ZERO, -event.delta);
         let residual = poses.translate_position(entity, -displacement, -event.delta);
         if displacement != Vec3::ZERO || residual != Vec3::ZERO {
@@ -61,7 +68,7 @@ impl ParticleOrigin {
                 .get_resource::<ParticleOrigins>()
                 .filter(|_| {
                     world.get::<GpuParticleEmitter3d>(entity).is_some()
-                        || world.get::<Camera3d>(entity).is_some()
+                        || world.get::<Camera>(entity).and_then(Camera::pbr).is_some()
                 })
                 .map(|origins| origins.0.get(&entity).copied().unwrap_or_default()),
         }

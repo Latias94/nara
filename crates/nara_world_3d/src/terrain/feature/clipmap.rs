@@ -161,10 +161,11 @@ fn tile_cache_reuses_exact_passes_and_retires_with_target() {
     use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
     let mut world = World::new();
-    let frame = crate::gpu::test_frame([(
-        world.spawn_empty().id(),
-        ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
-    )]);
+    let camera = world.spawn_empty().id();
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+    );
     let id = frame.views()[0].id;
     for height in [0.0, 0.5] {
         world.spawn((

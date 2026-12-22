@@ -40,7 +40,7 @@ impl Exclusions {
     pub(crate) fn capture<'a>(
         &mut self,
         volumes: impl Iterator<Item = ExclusionQuery<'a>>,
-        presentation: Option<&nara_render_data::CameraPresentationPoses3d>,
+        presentation: Option<&nara_render_data::CameraPresentationPoses>,
     ) {
         self.active.clear();
         self.active.extend(volumes.filter_map(

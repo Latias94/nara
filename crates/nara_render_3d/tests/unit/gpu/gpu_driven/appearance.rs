@@ -275,7 +275,12 @@ fn multi_mesh_custom_appearance_matches_direct_and_indirect_with_motion_and_msaa
         .set_custom_ranges(&[(0, &[(-Vec4::X).to_array().map(f32::to_bits)])])
         .unwrap();
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
-        world.get_mut::<Camera3d>(view.camera_entity).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(view.camera_entity)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
         let direct = probe.render_pixels(&world, image, view, &readback);
         if samples == MsaaSamples::Off {

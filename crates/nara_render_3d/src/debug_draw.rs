@@ -15,7 +15,7 @@ use crate::{DirectionalLight, PointLight, SpotLight};
 /// of intensity. A positive, finite `directional_length` draws rays for directional lights.
 /// Ambient lighting has no world-space geometry.
 pub fn lights_3d(draw: &mut DebugDraw3d, world: &World, directional_length: f32, color: Color) {
-    let presentation = world.get_resource::<nara_render_data::CameraPresentationPoses3d>();
+    let presentation = world.get_resource::<nara_render_data::CameraPresentationPoses>();
     let resolve = |entity, global: &GlobalTransform| {
         GlobalTransform::from_affine(
             presentation.map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)),
@@ -120,7 +120,7 @@ pub fn skeletons(draw: &mut DebugDraw3d, world: &World) {
             ) && drawn.insert(joint)
             {
                 let presentation =
-                    world.get_resource::<nara_render_data::CameraPresentationPoses3d>();
+                    world.get_resource::<nara_render_data::CameraPresentationPoses>();
                 let start = presentation
                     .map_or_else(|| start.affine(), |poses| poses.resolve(*parent, start));
                 let end =

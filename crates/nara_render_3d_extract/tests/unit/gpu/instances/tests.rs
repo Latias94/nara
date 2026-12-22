@@ -1737,8 +1737,8 @@ fn model_scene_and_baked_draws_share_mask4_visibility_and_shadow_flag_semantics(
 
     let mut live_table = InstanceTable::default();
     refresh(&mut live_table, app.world());
-    let live_view1 = ViewVisibility::capture(app.world(), cam_mask1);
-    let live_view4 = ViewVisibility::capture(app.world(), cam_mask4);
+    let live_view1 = ViewVisibility::with_layers(app.world(), cam_mask1, mask1);
+    let live_view4 = ViewVisibility::with_layers(app.world(), cam_mask4, mask4);
     let live_summary: Vec<_> = live_table
         .draws
         .iter()
@@ -1769,8 +1769,8 @@ fn model_scene_and_baked_draws_share_mask4_visibility_and_shadow_flag_semantics(
     propagate(&mut baked_world);
     let mut baked_table = InstanceTable::default();
     refresh(&mut baked_table, &baked_world);
-    let baked_view1 = ViewVisibility::capture(&baked_world, baked_cam1);
-    let baked_view4 = ViewVisibility::capture(&baked_world, baked_cam4);
+    let baked_view1 = ViewVisibility::with_layers(&baked_world, baked_cam1, mask1);
+    let baked_view4 = ViewVisibility::with_layers(&baked_world, baked_cam4, mask4);
     let baked_summary: Vec<_> = baked_table
         .draws
         .iter()
@@ -1795,8 +1795,8 @@ fn model_scene_and_baked_draws_share_mask4_visibility_and_shadow_flag_semantics(
         .remove::<NotShadowCaster>();
     app.update().unwrap();
     refresh(&mut live_table, app.world());
-    let updated_view1 = ViewVisibility::capture(app.world(), cam_mask1);
-    let updated_view4 = ViewVisibility::capture(app.world(), cam_mask4);
+    let updated_view1 = ViewVisibility::with_layers(app.world(), cam_mask1, mask1);
+    let updated_view4 = ViewVisibility::with_layers(app.world(), cam_mask4, mask4);
     let updated_summary: Vec<_> = live_table
         .draws
         .iter()

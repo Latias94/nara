@@ -40,6 +40,7 @@ fn view() -> ExtractedView {
     ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         Entity::PLACEHOLDER,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         ViewportRect::new(3, 6, 16, 16).unwrap(),
         ViewMapping3d::new(Mat4::IDENTITY).unwrap(),

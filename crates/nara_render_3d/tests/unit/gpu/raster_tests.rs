@@ -24,7 +24,7 @@ use nara_render_core::{
 #[cfg(feature = "shader-reflect")]
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
-use crate::{Camera3d, Gpu3dPass, MsaaSamples, Projection3d};
+use crate::{Camera, CameraProjection, Gpu3dPass, MsaaSamples};
 #[cfg(feature = "shader-reflect")]
 use crate::{
     DirectionalLight, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d, PointLight,
@@ -60,20 +60,18 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
     let extent = Extent2d::new(32, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let target = RenderTarget::Image(image.image());
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
-    let prior_camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 2.0,
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let prior_camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
         near: 0.1,
         far: 10.0,
     };
     let viewport = ViewportRect::new(8, 0, 16, 16).unwrap();
     let full_raster = ViewportRect::from_extent(extent).unwrap();
     let prior = ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: prior_camera,
         target,
@@ -86,6 +84,7 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
         load: ViewLoadOp::Clear(Color::rgb(1.0, 1.0, 0.0)),
     };
     let view = ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target,
@@ -175,7 +174,12 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
                 ));
             }
         }
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let mut views = ExtractedViews::default();
         views.push(prior);
         views.push(ExtractedView { load, ..view });
@@ -454,8 +458,9 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
     let extent = Extent2d::new(32, 32).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let target = RenderTarget::Image(image.image());
-    let projection = Projection3d::Orthographic {
-        viewport_height: 4.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 4.0,
         near: 0.1,
         far: 10.0,
     };
@@ -500,9 +505,15 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
         for (index, &(clear, _)) in quad_colors.iter().enumerate() {
             let camera = world
                 .spawn((
-                    Camera3d {
-                        msaa: samples,
-                        ..Default::default()
+                    Camera {
+                        pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                            nara_render_data::Pbr3dCameraConfig {
+                                msaa: samples,
+                                ..Default::default()
+                            },
+                        ),
+
+                        ..Camera::pbr_3d()
                     },
                     HdrSettings::linear(),
                 ))
@@ -512,6 +523,7 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
                 .resolve(extent)
                 .unwrap();
             extracted.push(ExtractedView {
+                view_layers: nara_render_core::RenderLayerMask::DEFAULT,
                 id: RenderViewId::try_acquire().unwrap(),
                 camera_entity: camera,
                 target,
