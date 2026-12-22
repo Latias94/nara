@@ -126,6 +126,7 @@ Delivery:
     --default-light, --require-gi, --color-conversion, --backend, --compare, --channel-tolerance,
     --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio.
   nara inspect export-profile [project] [--preset <name>] [--target <host|web>] [--json]
+  nara migrate-camera [project] --out <new directory> [--json]
   nara migrate-spatial [project] --out <new directory> [--depth-target <entity UUID>]... [--json]
   nara export [project] [--preset <name>] [--target <host|web>] --out <new directory> --trusted [--force] [--unlocked] [--json]
 
@@ -499,30 +500,69 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             return Ok(exit_code(failure));
         }
         #[cfg(feature = "delivery")]
-        Command::MigrateSpatial {
+        Command::MigrateSources {
+            camera,
             project,
             output,
             depth_targets,
             json,
         } => {
-            let files = nara_cook::spatial_migration::stage_spatial_migration(
-                &project,
-                &output,
-                &depth_targets,
-            )?;
+            let (files, unchanged) = if camera {
+                match nara_project::workflow::stage_camera_migration(&project, &output) {
+                    Ok(report) => (report.files, Some(report.unchanged)),
+                    Err(error) if json => {
+                        let (kind, diagnostics) = cli_failure(&error);
+                        let blocked = diagnostics
+                            .iter()
+                            .filter_map(|d| d.asset_id)
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len();
+                        write_report(
+                            &serde_json::json!({
+                                "schema_version": DIAGNOSTICS_SCHEMA_VERSION,
+                                "ok": false,
+                                "diagnostics": diagnostics,
+                                "files": [],
+                                "changed": 0,
+                                "unchanged": null,
+                                "blocked": blocked,
+                            }),
+                            Some(kind),
+                        )?;
+                        return Ok(ExitCode::from(kind.exit_code()));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                (
+                    nara_project::workflow::stage_spatial_migration(
+                        &project,
+                        &output,
+                        &depth_targets,
+                    )?,
+                    None,
+                )
+            };
+            let label = if camera { "Camera" } else { "Spatial" };
             if json {
-                write_json(&serde_json::json!({
+                let mut report = serde_json::json!({
                     "schema_version": DIAGNOSTICS_SCHEMA_VERSION,
                     "ok": true,
                     "diagnostics": [],
                     "files": files,
-                }))?;
+                });
+                if let Some(unchanged) = unchanged {
+                    report["changed"] = files.len().into();
+                    report["unchanged"] = unchanged.into();
+                    report["blocked"] = 0.into();
+                }
+                write_json(&report)?;
             } else if files.is_empty() {
-                writeln!(io::stdout().lock(), "Spatial sources are up to date.")?;
+                writeln!(io::stdout().lock(), "{label} sources are up to date.")?;
             } else {
                 writeln!(
                     io::stdout().lock(),
-                    "Staged {} spatial source files in {}.",
+                    "Staged {} {label} source files in {}.",
                     files.len(),
                     output.display()
                 )?;

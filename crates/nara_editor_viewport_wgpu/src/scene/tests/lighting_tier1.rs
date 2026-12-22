@@ -11,7 +11,7 @@ use nara_render_data::{
     LightingRaster2d, LightingSnap2d, LocalLightOptics2d, Msaa2d, SelfShadow2d,
     TilemapOccluderSource2d,
 };
-use nara_scene::components::Camera2dSource;
+use nara_scene::components::CameraSource;
 
 use super::*;
 
@@ -206,7 +206,7 @@ fn tier1_lighting_components_follow_incremental_edits_and_visibility() {
 fn camera_ambient_and_raster_follow_the_same_visible_active_camera() {
     let [first_id, second_id, scene_id] = [442, 443, 444].map(entity_id);
     let mut first = SceneEntity::new(first_id, "Gameplay camera");
-    first.set(&Camera2dSource::default()).unwrap();
+    first.set(&CameraSource::flat_2d()).unwrap();
     let scene_ambient = Lighting2d {
         ambient: Color::rgb(0.1, 0.2, 0.3),
     };
@@ -216,7 +216,7 @@ fn camera_ambient_and_raster_follow_the_same_visible_active_camera() {
     let mut ambient_row = SceneEntity::new(scene_id, "Scene ambient");
     ambient_row.set(&scene_ambient).unwrap();
     let mut second = SceneEntity::new(second_id, "Secondary camera");
-    let mut source = Camera2dSource {
+    let mut source = CameraSource {
         order: 2,
         ..Default::default()
     };
@@ -252,11 +252,23 @@ fn camera_ambient_and_raster_follow_the_same_visible_active_camera() {
     assert!(!scene.sync_hidden(&Default::default()).unwrap());
     assert_eq!(settings(&scene), (None, None));
 
+    source.order = 0;
+    doc.entities[1].set(&source).unwrap();
+    update_rows(&mut scene, &doc, &assets, vec![second_id]);
+    assert_eq!(settings(&scene), (None, None));
+    doc.entities[1]
+        .set(&CameraSource {
+            order: -10,
+            ..CameraSource::pbr_3d()
+        })
+        .unwrap();
+    update_rows(&mut scene, &doc, &assets, vec![second_id]);
+    assert_eq!(settings(&scene), (None, None));
     source.order = -1;
     doc.entities[1].set(&source).unwrap();
     update_rows(&mut scene, &doc, &assets, vec![second_id]);
     assert_eq!(settings(&scene), (Some(camera_ambient), Some(raster)));
-    source.active = false;
+    source.enabled = false;
     doc.entities[1].set(&source).unwrap();
     update_rows(&mut scene, &doc, &assets, vec![second_id]);
     assert_eq!(settings(&scene), (None, None));

@@ -6,7 +6,7 @@ use nara_render_data::{Mesh2dSource, MultiMesh2d, MultiMesh3d};
 use nara_scene::{
     authoring::{SceneEntity, SpatialSnapshotEntity, SpatialUnresolvedPrefab},
     components::{
-        Camera2dSource, Camera3dSource, Mesh3d, ModelScene3dSource, SpriteSource, TilemapSource,
+        CameraKind, CameraSource, Mesh3d, ModelScene3dSource, SpriteSource, TilemapSource,
     },
     spatial::RenderOrder2d,
 };
@@ -126,27 +126,31 @@ pub(in crate::workflow) fn digest_interruptible(
                 bounds.maxs.to_array(),
             );
         }
-        has_2d |= has_2d_geometry(row)
+        let pipeline = row
+            .typed::<CameraSource>()
+            .ok()
+            .flatten()
+            .map(|source| source.pipeline);
+        has_2d |= pipeline == Some(CameraKind::Flat2d)
+            || has_2d_geometry(row)
             || projected.is_some_and(|row| {
                 row.component_types.iter().any(|id| {
                     matches!(
                         id.as_str(),
                         RenderOrder2d::COMPONENT_ID
-                            | Camera2dSource::COMPONENT_ID
                             | SpriteSource::COMPONENT_ID
                             | Mesh2dSource::COMPONENT_ID
                             | MultiMesh2d::COMPONENT_ID
                     )
                 })
             });
-        has_3d |= has_3d_geometry(row)
+        has_3d |= pipeline == Some(CameraKind::Pbr3d)
+            || has_3d_geometry(row)
             || projected.is_some_and(|row| {
                 row.component_types.iter().any(|id| {
                     matches!(
                         id.as_str(),
-                        Camera3dSource::COMPONENT_ID
-                            | Mesh3d::COMPONENT_ID
-                            | MultiMesh3d::COMPONENT_ID
+                        Mesh3d::COMPONENT_ID | MultiMesh3d::COMPONENT_ID
                     )
                 })
             });

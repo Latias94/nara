@@ -8,10 +8,12 @@ use nara_asset::{
     image::{AddressMode, ImageAsset, SamplerDescriptor},
 };
 use nara_core::{EntityUuid, Vec2, Vec3};
-use nara_render_data::{AtmosphericSky3d, EnvironmentSettings3d, ProceduralSky, RenderLayers};
+use nara_render_data::{
+    AtmosphericSky3d, Camera, EnvironmentSettings3d, ProceduralSky, RenderLayers,
+};
 use nara_scene::{
     authoring::SceneEntity,
-    components::{Camera3dSource, EnvironmentMapSource, SkyboxSource},
+    components::{CameraSource, EnvironmentMapSource, SkyboxSource},
 };
 use serde::Serialize;
 
@@ -50,8 +52,15 @@ pub(super) struct Views {
 
 impl Views {
     pub(super) fn add(&mut self, row: &SceneEntity, layers: RenderLayers) -> Result<(), BakeError> {
-        let camera = row.typed::<Camera3dSource>()?;
-        if camera.is_some_and(|camera| !camera.enabled) {
+        let camera = row
+            .typed::<CameraSource>()?
+            .map(|source| Camera::from_source(&source, Some(layers)))
+            .transpose()
+            .map_err(super::invalid)?;
+        let layers = camera.map_or(layers, |c| c.render_layers);
+        if layers.is_empty()
+            || camera.is_some_and(|camera| !camera.enabled || camera.pbr().is_none())
+        {
             return Ok(());
         }
         let skybox = row.typed::<SkyboxSource>()?;
@@ -98,12 +107,11 @@ impl Views {
         products: &mut Products<'_>,
         warnings: &mut Vec<UnbakedEnvironment>,
     ) -> Result<Environment, BakeError> {
-        let views = if self.cameras.is_empty() {
-            &self.standalone
-        } else {
-            &self.cameras
-        };
-        let mut views = views.iter().filter(|view| layers.intersects(view.layers));
+        let matches = |view: &&View| layers.intersects(view.layers);
+        let mut views = self.cameras.iter().filter(matches);
+        if views.clone().next().is_none() {
+            views = self.standalone.iter().filter(matches);
+        }
         let Some(first) = views.next() else {
             return Ok(Environment::default());
         };
@@ -200,4 +208,49 @@ impl Environment {
             }
         }
     }
+}
+
+#[test]
+fn only_enabled_pbr_views_contribute_and_explicit_masks_win() {
+    let mut views = Views::default();
+    let mut row = SceneEntity::new(
+        "0513a100-1111-7000-8000-000000000006".parse().unwrap(),
+        "Camera",
+    );
+    row.set(&ProceduralSky::default()).unwrap();
+    views.add(&row, RenderLayers::DEFAULT).unwrap();
+    for source in [
+        CameraSource::flat_2d(),
+        CameraSource {
+            enabled: false,
+            ..CameraSource::pbr_3d()
+        },
+        CameraSource {
+            render_layers: Some(4),
+            ..CameraSource::pbr_3d()
+        },
+    ] {
+        row.set(&source).unwrap();
+        views.add(&row, RenderLayers::DEFAULT).unwrap();
+    }
+    assert_eq!(views.standalone.len(), 1);
+    assert_eq!(views.cameras.len(), 1);
+    assert_eq!(views.cameras[0].layers.bits(), 4);
+
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join("assets")).unwrap();
+    std::fs::write(
+        project.path().join("nara.toml"),
+        "[project]\nname='Sky'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    let index = super::Inspection::open(project.path()).unwrap();
+    let mut products = Products::new(&index, project.path(), &|| false);
+    let mut warnings = Vec::new();
+    let sky = views
+        .resolve(RenderLayers::DEFAULT, &mut products, &mut warnings)
+        .unwrap();
+    assert!(sky.sample(Vec3::Y).length_squared() > 0.0);
+    assert!(sky.replaces_diffuse_ibl());
+    assert!(warnings.is_empty());
 }

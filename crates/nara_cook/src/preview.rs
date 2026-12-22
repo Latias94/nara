@@ -58,7 +58,7 @@ fn preview_importers(
         importers.register(PreviewDocumentImporter {
             importer,
             kind,
-            version: format!("{version}.{fingerprint}"),
+            version: format!("{version}.{}.{fingerprint}", document_links::LINK_VERSION),
             schemas: Arc::clone(&schemas),
         })?;
     }

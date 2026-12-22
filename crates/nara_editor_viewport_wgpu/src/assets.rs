@@ -164,6 +164,17 @@ impl PreviewAssets {
             if let Some(surface) = typed::<LightSurface2d>(row)? {
                 surface.visit_asset_links(&mut image_link);
             }
+            if let Some(settings) = typed::<nara_render_data::AtmosphereSettings>(row)? {
+                image_products.extend(
+                    settings
+                        .lut
+                        .as_ref()
+                        .and_then(|lut| lut.image().product_ref()),
+                );
+            }
+            if let Some(settings) = typed::<nara_render_data::ColorGradingSettings>(row)? {
+                image_products.extend(settings.lut_products().into_iter().flatten());
+            }
             if let Some(model) = typed::<ModelScene3dSource>(row)? {
                 let key = model.model;
                 overrides.extend(model.material);

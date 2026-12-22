@@ -28,8 +28,8 @@ use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     components::{
         AmbientLight, AudioListener3d, AudioReverbZone3d, AudioVelocity3d, Billboard3dSource,
-        Camera3dSource, Collider3dSource, Decal3dSource, DirectionalLight, EnvironmentMapSource,
-        Fog3dSource, ModelScene3dSource, ParticleEmitter3dSource, PointLight, Projection3dSource,
+        CameraSource, Collider3dSource, Decal3dSource, DirectionalLight, EnvironmentMapSource,
+        Fog3dSource, ModelScene3dSource, ParticleEmitter3dSource, PointLight,
         ReflectionProbe3dSource, RigidBody3d, Sensor3d, SkyboxSource, SpatialAudio3d, Spline3d,
         SpotLight, Trail3dSource,
     },
@@ -73,7 +73,7 @@ impl Preview3dViewMode {
 /// Resolution state of the active 3D authored camera for Game-Camera preview parity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preview3dCameraStatus {
-    /// An authored `nara.Camera3dSource` entity is active (lowest `order`, tie-broken by entity ID).
+    /// An authored `nara.Camera` entity is active (lowest `order`, tie-broken by entity ID).
     AuthoredEntity {
         entity: EntityUuid,
         name: String,
@@ -92,7 +92,7 @@ pub enum Preview3dCameraStatus {
 impl Default for Preview3dCameraStatus {
     fn default() -> Self {
         Self::NoAuthoredCamera {
-            reason: "No authored Camera3dSource or enabled model camera in scene".to_owned(),
+            reason: "No authored PBR camera or enabled model camera in scene".to_owned(),
         }
     }
 }
@@ -118,7 +118,7 @@ impl Preview3dCameraStatus {
         match self {
             Self::AuthoredEntity { name, order, .. } => {
                 let label = if name.trim().is_empty() {
-                    "Camera3dSource"
+                    "CameraSource"
                 } else {
                     name
                 };
@@ -231,8 +231,7 @@ const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = preview_3d_table! {
         ModelScene3dSource::COMPONENT_ID => "Model scene hierarchy, meshes, materials, skinning, morphs, embedded lights, and cameras previewed live",
         Mesh3d::COMPONENT_ID => "Standalone 3D mesh product rendered directly in the 3D preview",
         StandardMaterial::COMPONENT_ID => "Authored PBR material applied to preview 3D meshes",
-        Camera3dSource::COMPONENT_ID => "Active authored camera pose, clear color, aspect ratio, and MSAA applied in Game Camera mode",
-        Projection3dSource::COMPONENT_ID => "Authored perspective FOV / orthographic height and clip planes applied in Game Camera mode",
+        CameraSource::COMPONENT_ID => "Active PBR camera pose, projection, clear color, aspect ratio, and MSAA applied in Game Camera mode",
         DirectionalLight::COMPONENT_ID => "Installed as a live 3D directional light in the preview lighting pass",
         PointLight::COMPONENT_ID => "Installed as a live 3D point light in the preview lighting pass",
         SpotLight::COMPONENT_ID => "Installed as a live 3D spot light in the preview lighting pass",
@@ -318,10 +317,16 @@ const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = preview_3d_table! {
         SpatialAudio3d::COMPONENT_ID => "3D spatial audio playback runs in Play",
         AudioReverbZone3d::COMPONENT_ID => "3D audio reverb zones run in Play",
         AudioVelocity3d::COMPONENT_ID => "3D Doppler velocity tracking runs in Play",
-        "nara.CameraRig3d" => "3D camera rig follow and spring-arm damping run in Play",
-        "nara.VirtualCamera3d" => "Virtual 3D camera blending runs in Play",
-        "nara.CameraBrain3d" => "3D camera brain switching runs in Play",
-        "nara.CameraShake3d" => "3D camera shake impulses run in Play",
+        "nara.CameraFollow" => "Camera follow runs in Play",
+        "nara.CameraFraming" => "Group framing runs in Play",
+        "nara.CameraConfiner" => "Camera confinement runs in Play",
+        "nara.CameraShake" => "Camera shake runs in Play",
+        "nara.VirtualCamera" => "Virtual camera blending runs in Play",
+        "nara.CameraBrain" => "Camera switching runs in Play",
+        "nara.CameraLens" => "Lens control runs in Play",
+        "nara.TelephotoRig" => "Telephoto framing runs in Play",
+        "nara.AtmosphereVolume" => "Atmosphere weighting runs in Play",
+        "nara.AtmosphereSettings" => "Atmosphere blending runs in Play",
         "nara.Velocity3d" => "3D rigid-body velocity integration runs in Play",
         "nara.PhysicsMaterial3d" => "3D contact friction and restitution run in Play",
         "nara.Damping3d" => "3D linear and angular damping run in Play",
@@ -529,7 +534,9 @@ impl Preview3dParityReport {
             {
                 authored_light_count += 1;
             }
-            if let Ok(Some(camera)) = entity.typed::<Camera3dSource>() {
+            if let Ok(Some(camera)) = entity.typed::<CameraSource>()
+                && camera.pipeline == nara_scene::components::CameraKind::Pbr3d
+            {
                 authored_camera_count += 1;
                 if visible && camera.enabled {
                     let candidate = (camera.order, entity.id, entity.name.clone());
@@ -568,11 +575,10 @@ impl Preview3dParityReport {
                 order,
             },
             None if disabled_or_hidden_cameras > 0 => Preview3dCameraStatus::NoAuthoredCamera {
-                reason: "Authored Camera3dSource entities exist, but none are enabled and visible"
-                    .to_owned(),
+                reason: "Authored PBR cameras exist, but none are enabled and visible".to_owned(),
             },
             None if has_model_with_cameras_disabled => Preview3dCameraStatus::NoAuthoredCamera {
-                reason: "No authored Camera3dSource (ModelScene3dSource.enable_cameras is false)"
+                reason: "No authored PBR camera (ModelScene3dSource.enable_cameras is false)"
                     .to_owned(),
             },
             None => Preview3dCameraStatus::default(),
@@ -684,7 +690,7 @@ mod tests {
     use nara_scene::{
         authoring::{SceneComponent, SceneDocument, SceneEntity, SpriteSource},
         components::{
-            Camera3dSource, Collider3dSource, DirectionalLight, ParticleEmitter3dSource, PointLight,
+            CameraSource, Collider3dSource, DirectionalLight, ParticleEmitter3dSource, PointLight,
         },
         spatial::{Transform, Visibility},
     };
@@ -723,7 +729,7 @@ mod tests {
             );
         }
         assert_eq!(
-            preview_3d_capability(Camera3dSource::COMPONENT_ID).map(|c| c.support),
+            preview_3d_capability(CameraSource::COMPONENT_ID).map(|c| c.support),
             Some(Preview3dSupportLevel::Supported)
         );
         assert_eq!(
@@ -805,18 +811,18 @@ mod tests {
         hidden_cam.set(&Transform::IDENTITY).unwrap();
         hidden_cam.set(&Visibility::Hidden).unwrap();
         hidden_cam
-            .set(&Camera3dSource {
+            .set(&CameraSource {
                 order: -10,
-                ..Default::default()
+                ..CameraSource::pbr_3d()
             })
             .unwrap();
 
         let mut primary_cam = SceneEntity::new(entity_id(2), "Main Cam");
         primary_cam.set(&Transform::IDENTITY).unwrap();
         primary_cam
-            .set(&Camera3dSource {
+            .set(&CameraSource {
                 order: 1,
-                ..Default::default()
+                ..CameraSource::pbr_3d()
             })
             .unwrap();
         primary_cam.set(&BloomSettings::default()).unwrap();
@@ -824,9 +830,9 @@ mod tests {
         let mut secondary_cam = SceneEntity::new(entity_id(3), "Secondary Cam");
         secondary_cam.set(&Transform::IDENTITY).unwrap();
         secondary_cam
-            .set(&Camera3dSource {
+            .set(&CameraSource {
                 order: 5,
-                ..Default::default()
+                ..CameraSource::pbr_3d()
             })
             .unwrap();
 
@@ -898,9 +904,9 @@ mod tests {
                 entity.set(&PointLight::default()).unwrap();
                 entity.set(&Collider3dSource::default()).unwrap();
                 entity
-                    .set(&Camera3dSource {
+                    .set(&CameraSource {
                         order: if depth == 999 { 0 } else { 2 },
-                        ..Default::default()
+                        ..CameraSource::pbr_3d()
                     })
                     .unwrap();
             }

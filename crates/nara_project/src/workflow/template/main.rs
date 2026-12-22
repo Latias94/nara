@@ -70,6 +70,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn build_app(source: RuntimeAssetSource, entry: AssetId) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")).with_process_owned_gamepad(true))?;
+    // DefaultPlugins installs CameraRigPlugin once for the selected camera pipeline.
+    debug_assert!(app.has_plugin(nara::camera_rig::CAMERA_RIG_PLUGIN_ID));
     app.set_asset_source(source)?;
     #[cfg(all(
         feature = "source",

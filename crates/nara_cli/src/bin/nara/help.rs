@@ -92,6 +92,15 @@ private editor tools and requires --trusted.
 Example: nara mcp serve
 ",
         #[cfg(feature = "delivery")]
+        "migrate-camera" => "Stage unified camera scene, prefab, animation and timeline sources.
+
+Usage: nara migrate-camera [project | --project <dir>] --out <new directory> [--json]
+
+Run migrate-spatial first for projects with retired transforms. Use a new directory outside
+the asset scan. Review the staged files before applying them and recooking.
+Example: nara migrate-camera --out camera-updates --json
+",
+        #[cfg(feature = "delivery")]
         "migrate-spatial" => "Stage Wave 98 scene, prefab, and property animation source updates.
 
 Usage: nara migrate-spatial [project | --project <dir>] --out <new directory> [--depth-target <entity UUID>]... [--json]

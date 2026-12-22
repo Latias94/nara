@@ -13,8 +13,8 @@ use nara_editor_viewport::{
 };
 use nara_render_3d::{
     GtaoSettings, Mesh3d, MsaaSamples, NotShadowCaster, NotShadowReceiver, Outline3d,
-    OutlineSettings3d, ProceduralSky, Projection3d, RenderLayers, RenderQualityTier,
-    ShadowConfig3d, Skybox, StandardMaterial,
+    OutlineSettings3d, ProceduralSky, RenderLayers, RenderQualityTier, ShadowConfig3d, Skybox,
+    StandardMaterial,
 };
 use nara_render_data::geometry;
 use nara_scene::spatial::MorphWeights3d;
@@ -26,9 +26,7 @@ const STUDIO_CLEAR_COLOR: Color = Color::rgb(0.032, 0.042, 0.058);
 #[derive(Clone)]
 struct AuthoredCamera3d {
     name: String,
-    source: Camera3dSource,
-    projection: Projection3d,
-    layers: Option<RenderLayers>,
+    source: Camera,
 }
 
 #[derive(Clone)]
@@ -37,17 +35,18 @@ struct ModelEmbeddedCamera {
     node_id: EntityUuid,
     name: String,
     enabled: bool,
-    projection: Projection3d,
+    projection: CameraProjection,
     aspect_ratio: Option<f32>,
+}
+
+struct AuthoredSky {
+    camera_owned: bool,
+    components: (Option<Skybox>, Option<ProceduralSky>),
 }
 
 struct ResolvedGameCamera {
     entity: Entity,
-    projection: Projection3d,
-    aspect_ratio: Option<f32>,
-    clear_color: Option<Color>,
-    msaa: MsaaSamples,
-    layers: Option<RenderLayers>,
+    camera: Camera,
     sky_owner: Option<EntityUuid>,
 }
 
@@ -67,11 +66,12 @@ pub(super) struct ShadedScene {
     view_mode: Preview3dViewMode,
     quality_tier: RenderQualityTier,
     studio_fill_active: bool,
+    last_game_camera: Option<Entity>,
     names: HashMap<EntityUuid, String>,
     cameras: BTreeMap<EntityUuid, AuthoredCamera3d>,
     lights: HashSet<EntityUuid>,
     ambient: HashSet<EntityUuid>,
-    skies: BTreeMap<EntityUuid, (Option<Skybox>, Option<ProceduralSky>)>,
+    skies: BTreeMap<EntityUuid, AuthoredSky>,
     models: HashMap<AssetProductRef, Arc<PreparedModel>>,
     pub selected: HashSet<EntityUuid>,
     pub missing_models: HashMap<EntityUuid, AssetProductRef>,
@@ -138,12 +138,11 @@ impl ShadedScene {
         world.insert_resource(ShadowConfig3d::for_quality_tier(quality_tier));
         let camera = world
             .spawn((
-                Camera3d {
+                Camera {
                     enabled: false,
                     target: RenderTarget::Image(target),
                     clear_color: Some(STUDIO_CLEAR_COLOR),
-                    shading: CameraShading3d::Lit,
-                    ..Default::default()
+                    ..Camera::pbr_3d()
                 },
                 Transform::IDENTITY,
                 OutlineSettings3d {
@@ -162,6 +161,7 @@ impl ShadedScene {
             view_mode: Preview3dViewMode::Studio,
             quality_tier,
             studio_fill_active: false,
+            last_game_camera: None,
             names: HashMap::new(),
             cameras: BTreeMap::new(),
             markers: BTreeMap::new(),
@@ -348,6 +348,20 @@ impl ShadedScene {
         self.skies.remove(id);
     }
 
+    pub(super) fn sync_camera(&mut self, row: &SceneRow) {
+        if let Some(source) = row.camera_3d {
+            self.cameras.insert(
+                row.id,
+                AuthoredCamera3d {
+                    name: row.name.clone(),
+                    source,
+                },
+            );
+        } else {
+            self.cameras.remove(&row.id);
+        }
+    }
+
     pub fn apply(
         &mut self,
         world: &mut World,
@@ -357,6 +371,7 @@ impl ShadedScene {
     ) {
         self.remove(&row.id);
         self.names.insert(row.id, row.name.clone());
+        self.sync_camera(row);
         let mut object = world.entity_mut(entity);
         set_optional(&mut object, row.directional);
         set_optional(&mut object, row.point);
@@ -367,6 +382,7 @@ impl ShadedScene {
         set_optional(&mut object, row.not_shadow_caster);
         set_optional(&mut object, row.not_shadow_receiver);
         set_optional(&mut object, row.render_layers);
+        set_optional(&mut object, row.gtao);
 
         let model = row
             .model
@@ -413,37 +429,6 @@ impl ShadedScene {
             object.remove::<(Proxy, Mesh3d, StandardMaterial, Outline3d)>();
             return;
         };
-        if let Some(camera_source) = row.camera_3d {
-            let projection = row
-                .projection_3d
-                .filter(|proj| proj.validate().is_ok())
-                .unwrap_or_default();
-            let projection = match projection.orthographic_height {
-                Some(viewport_height) => Projection3d::Orthographic {
-                    viewport_height,
-                    near: projection.near,
-                    far: projection.far.unwrap_or(1_000.0),
-                },
-                None => Projection3d::Perspective {
-                    fov_y: projection.fov_y,
-                    near: projection.near,
-                    far: projection.far,
-                },
-            };
-            let mut validated = camera_source;
-            if validated.validate().is_err() {
-                validated.aspect_ratio = None;
-            }
-            self.cameras.insert(
-                row.id,
-                AuthoredCamera3d {
-                    name: row.name.clone(),
-                    source: validated,
-                    projection,
-                    layers: row.render_layers,
-                },
-            );
-        }
         if marker.light.is_some() {
             self.lights.insert(row.id);
         }
@@ -480,7 +465,13 @@ impl ShadedScene {
                     ground: s.ground,
                 }),
             });
-            self.skies.insert(row.id, (sky, row.gradient));
+            self.skies.insert(
+                row.id,
+                AuthoredSky {
+                    camera_owned: row.camera_owned,
+                    components: (sky, row.gradient),
+                },
+            );
         }
 
         let standalone_mesh = if row.model.is_none() {
@@ -629,7 +620,12 @@ impl ShadedScene {
             for cam in &instance.cameras {
                 if cam.enabled {
                     model_cam_count += 1;
-                    if owner_visible && best_model.is_none() {
+                    if owner_visible
+                        && best_model.is_none()
+                        && world
+                            .get::<InheritedVisibility>(cam.entity)
+                            .is_some_and(|v| v.get())
+                    {
                         best_model = Some((owner_id, cam, instance.layers));
                     }
                 } else {
@@ -652,15 +648,7 @@ impl ShadedScene {
                 },
                 Some(ResolvedGameCamera {
                     entity: ecs_entity,
-                    projection: cam.projection,
-                    aspect_ratio: cam.source.aspect_ratio,
-                    clear_color: cam.source.clear_color,
-                    msaa: if cam.source.msaa_4x {
-                        MsaaSamples::X4
-                    } else {
-                        MsaaSamples::Off
-                    },
-                    layers: cam.layers,
+                    camera: cam.source,
                     sky_owner: Some(id),
                 }),
                 total_cameras,
@@ -677,11 +665,17 @@ impl ShadedScene {
                 },
                 Some(ResolvedGameCamera {
                     entity: cam.entity,
-                    projection: cam.projection,
-                    aspect_ratio: cam.aspect_ratio,
-                    clear_color: None,
-                    msaa: MsaaSamples::Off,
-                    layers,
+                    camera: Camera {
+                        projection: cam.projection,
+                        render_layers: layers.unwrap_or_default(),
+                        pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                            nara_render_data::Pbr3dCameraConfig {
+                                aspect_ratio: cam.aspect_ratio,
+                                ..Default::default()
+                            },
+                        ),
+                        ..Camera::pbr_3d()
+                    },
                     sky_owner: Some(owner_id),
                 }),
                 total_cameras,
@@ -690,13 +684,15 @@ impl ShadedScene {
         }
 
         let reason = if !self.cameras.is_empty() {
-            "Authored Camera3dSource entities exist, but none are enabled and visible"
+            "Authored PBR cameras exist, but none are enabled and visible"
+        } else if model_cam_count > 0 {
+            "Enabled embedded cameras exist, but none are visible"
         } else if disabled_model_cams > 0 {
             "Model contains embedded camera(s), but ModelScene3dSource.enable_cameras is false"
         } else if !self.missing_models.is_empty() {
-            "No authored Camera3dSource in scene (model assets pending or missing)"
+            "No authored PBR camera in scene (model assets pending or missing)"
         } else {
-            "No authored Camera3dSource or enabled model camera in scene"
+            "No authored PBR camera or enabled model camera in scene"
         };
         (
             Preview3dCameraStatus::NoAuthoredCamera {
@@ -720,22 +716,42 @@ impl ShadedScene {
         let has_authored_light = scene_lights + model_lights > 0;
         let has_authored_ambient = self.ambient.iter().any(visible);
 
-        let active_sky_owner = if self.view_mode.is_game_camera() {
-            self.resolve_active_game_camera(world, entities)
-                .1
-                .and_then(|resolved| resolved.sky_owner)
-        } else {
-            None
+        let active = self
+            .view_mode
+            .is_game_camera()
+            .then(|| self.resolve_active_game_camera(world, entities).1)
+            .flatten();
+        let fallback_sky = |id: &EntityUuid, sky: &AuthoredSky| {
+            if !visible(id) {
+                return false;
+            }
+            if !self.view_mode.is_game_camera() {
+                return true;
+            }
+            if sky.camera_owned {
+                return false;
+            }
+            let layers = entities
+                .get(id)
+                .and_then(|&e| world.get::<RenderLayers>(e))
+                .copied()
+                .unwrap_or_default();
+            let mask = active.as_ref().map_or(RenderLayers::DEFAULT, |resolved| {
+                resolved.camera.render_layers
+            });
+            mask.intersects(layers)
         };
-        let authored_sky = active_sky_owner
+        let authored_sky = active
+            .as_ref()
+            .and_then(|resolved| resolved.sky_owner)
             .filter(visible)
-            .and_then(|id| self.skies.get(&id).cloned())
+            .and_then(|id| self.skies.get(&id))
             .or_else(|| {
                 self.skies
                     .iter()
-                    .find(|(id, _)| visible(id))
-                    .map(|(_, sky)| sky.clone())
-            });
+                    .find_map(|(id, sky)| fallback_sky(id, sky).then_some(sky))
+            })
+            .map(|sky| sky.components.clone());
 
         if self.view_mode.is_game_camera() {
             self.studio_fill_active = false;
@@ -879,82 +895,106 @@ impl ShadedScene {
         }
 
         let size = camera.panel_size().as_vec2();
-        let viewport = ViewportRect::from_extent(extent).ok_or(PreviewError::InvalidExtent)?;
+        let mut viewport = ViewportRect::from_extent(extent).ok_or(PreviewError::InvalidExtent)?;
 
         if self.view_mode.is_game_camera() {
             let (_, resolved, _, _) = self.resolve_active_game_camera(world, entities);
+            let game_camera = resolved.as_ref().map(|resolved| resolved.entity);
             let origin_exempt = resolved
                 .as_ref()
                 .is_some_and(|resolved| is_origin_exempt(world, resolved.entity));
-            let (transform, affine_override, projection, aspect_ratio, clear_color, msaa, layers) =
-                if let Some(resolved) = resolved {
-                    let global =
-                        presentation_affine(world, resolved.entity).unwrap_or(Affine3A::IDENTITY);
-                    let aspect = resolved.aspect_ratio.or(Some(size.x / size.y));
-                    let valid = |affine: Affine3A| {
-                        resolved
-                            .projection
-                            .view_mapping_for_aspect(affine.into(), viewport, aspect)
-                            .is_some()
-                    };
-                    let affine_override =
-                        valid(global).then(|| SpatialAffineOverride(global.as_daffine3()));
-                    let transform = Transform::try_from_affine(global)
-                        .filter(|pose| valid(pose.affine()))
-                        .or_else(|| {
-                            let position = Vec3::from(global.translation);
-                            let forward = global.transform_vector3(Vec3::NEG_Z);
-                            let up = global.transform_vector3(Vec3::Y);
-                            Transform::from_looking_to(position, forward, up)
-                                .filter(|pose| valid(pose.affine()))
-                        })
-                        .ok_or(PreviewError::InvalidCamera)?;
-                    (
-                        transform,
-                        affine_override,
-                        resolved.projection,
-                        aspect,
-                        resolved.clear_color.or(Some(Color::BLACK)),
-                        resolved.msaa,
-                        resolved.layers,
-                    )
-                } else {
-                    let transform = Transform::from_looking_to(
-                        camera.position(),
-                        camera.forward(),
-                        camera.up(),
-                    )
+            let (transform, affine_override, mut game) = if let Some(resolved) = resolved {
+                let global = presentation_affine(world, resolved.entity)
                     .ok_or(PreviewError::InvalidCamera)?;
-                    (
-                        transform,
-                        None,
-                        projection_from_viewport(camera.projection()),
-                        Some(size.x / size.y),
-                        Some(Color::BLACK),
-                        MsaaSamples::Off,
-                        None,
+                viewport = match (
+                    resolved.camera.viewport,
+                    resolved.camera.normalized_viewport,
+                ) {
+                    (None, None) => viewport,
+                    (None, Some(edges)) => {
+                        edges.resolve(extent).ok_or(PreviewError::InvalidCamera)?
+                    }
+                    (Some(rect), None) => ViewportRect::new(
+                        rect.physical_x,
+                        rect.physical_y,
+                        rect.physical_width
+                            .min(extent.width.saturating_sub(rect.physical_x)),
+                        rect.physical_height
+                            .min(extent.height.saturating_sub(rect.physical_y)),
                     )
+                    .ok_or(PreviewError::InvalidCamera)?,
+                    _ => return Err(PreviewError::InvalidCamera),
                 };
+                let aspect = resolved
+                    .camera
+                    .pbr()
+                    .ok_or(PreviewError::InvalidCamera)?
+                    .aspect_ratio
+                    .or(Some(
+                        viewport.physical_width as f32 / viewport.physical_height as f32,
+                    ));
+                let valid = |affine: Affine3A| {
+                    resolved
+                        .camera
+                        .projection
+                        .view_mapping_for_aspect(affine.into(), viewport, aspect)
+                        .is_some()
+                };
+                if !valid(global) {
+                    return Err(PreviewError::InvalidCamera);
+                }
+                let affine_override = Some(SpatialAffineOverride(global.as_daffine3()));
+                let transform = Transform::try_from_affine(global)
+                    .filter(|pose| valid(pose.affine()))
+                    .or_else(|| {
+                        let position = Vec3::from(global.translation);
+                        let forward = global.transform_vector3(Vec3::NEG_Z);
+                        let up = global.transform_vector3(Vec3::Y);
+                        Transform::from_looking_to(position, forward, up)
+                            .filter(|pose| valid(pose.affine()))
+                    })
+                    .ok_or(PreviewError::InvalidCamera)?;
+                (transform, affine_override, resolved.camera)
+            } else {
+                let transform =
+                    Transform::from_looking_to(camera.position(), camera.forward(), camera.up())
+                        .ok_or(PreviewError::InvalidCamera)?;
+                (
+                    transform,
+                    None,
+                    Camera {
+                        projection: projection_from_viewport(camera.projection()),
+                        ..Camera::pbr_3d()
+                    },
+                )
+            };
 
+            let gtao = game_camera
+                .and_then(|e| world.get::<GtaoSettings>(e))
+                .copied();
             let mut entity = world.entity_mut(self.camera);
             entity.insert(transform);
             set_optional(&mut entity, affine_override);
             set_optional(&mut entity, origin_exempt.then_some(OriginExempt));
-            set_optional(&mut entity, None::<GtaoSettings>);
-            set_optional(&mut entity, layers);
+            set_optional(&mut entity, gtao);
             if let Some(mut outline) = entity.get_mut::<OutlineSettings3d>() {
                 outline.enabled = false;
             }
             let mut view = entity
-                .get_mut::<Camera3d>()
+                .get_mut::<Camera>()
                 .ok_or(PreviewError::MissingCamera)?;
-            view.enabled = true;
-            view.viewport = Some(viewport);
-            view.shading = CameraShading3d::Lit;
-            view.aspect_ratio = aspect_ratio;
-            view.clear_color = clear_color;
-            view.msaa = msaa;
-            view.projection = projection;
+            game.target = view.target;
+            game.clear_color.get_or_insert(Color::BLACK);
+            let config = game.pbr_mut().ok_or(PreviewError::InvalidCamera)?;
+            config
+                .aspect_ratio
+                .get_or_insert(viewport.physical_width as f32 / viewport.physical_height as f32);
+            config.history_cut = view.pbr().and_then(|c| c.history_cut);
+            if !view.enabled || self.last_game_camera != game_camera {
+                game.reset_history();
+            }
+            self.last_game_camera = game_camera;
+            *view = game.with_viewport(viewport);
             return Ok(());
         }
 
@@ -969,30 +1009,37 @@ impl ShadedScene {
             &mut entity,
             (shading == CameraShading3d::AmbientOcclusion).then(GtaoSettings::default),
         );
-        set_optional(&mut entity, None::<RenderLayers>);
         if let Some(mut outline) = entity.get_mut::<OutlineSettings3d>() {
             outline.enabled = true;
         }
         let mut view = entity
-            .get_mut::<Camera3d>()
+            .get_mut::<Camera>()
             .ok_or(PreviewError::MissingCamera)?;
+        if self.last_game_camera.take().is_some() || !view.enabled {
+            view.reset_history();
+        }
         view.enabled = true;
+        view.order = 0;
+        view.viewport_clear = false;
+        view.render_layers = RenderLayers::DEFAULT;
         view.viewport = Some(viewport);
-        view.shading = shading;
-        view.aspect_ratio = Some(size.x / size.y);
         view.clear_color = Some(STUDIO_CLEAR_COLOR);
-        view.msaa = MsaaSamples::Off;
+        let config = view.pbr_mut().ok_or(PreviewError::InvalidCamera)?;
+        config.shading = shading;
+        config.exposure = 0.;
+        config.aspect_ratio = Some(size.x / size.y);
+        config.msaa = MsaaSamples::Off;
         view.projection = projection_from_viewport(camera.projection());
         Ok(())
     }
 }
 
-fn projection_from_viewport(projection: ViewportProjection3D) -> Projection3d {
+fn projection_from_viewport(projection: ViewportProjection3D) -> CameraProjection {
     match projection {
         ViewportProjection3D::Perspective {
             fov_y_radians,
             near,
-        } => Projection3d::Perspective {
+        } => CameraProjection::Perspective {
             fov_y: fov_y_radians,
             near,
             far: None,
@@ -1001,8 +1048,9 @@ fn projection_from_viewport(projection: ViewportProjection3D) -> Projection3d {
             vertical_size,
             near,
             far,
-        } => Projection3d::Orthographic {
-            viewport_height: vertical_size,
+        } => CameraProjection::Orthographic {
+            zoom: 1.,
+            height: vertical_size,
             near,
             far,
         },
@@ -1192,7 +1240,7 @@ fn spawn_model_camera(
             near,
             far,
         } => (
-            Projection3d::Perspective {
+            CameraProjection::Perspective {
                 fov_y: vertical_fov,
                 near,
                 far,
@@ -1205,8 +1253,9 @@ fn spawn_model_camera(
             near,
             far,
         } => (
-            Projection3d::Orthographic {
-                viewport_height: half_height * 2.0,
+            CameraProjection::Orthographic {
+                zoom: 1.,
+                height: half_height * 2.0,
                 near,
                 far,
             },

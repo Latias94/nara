@@ -25,7 +25,7 @@ use nara_render_data::{
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
     components::{
-        AmbientLight, Camera3dSource, DirectionalLight, EnvironmentMapSource, Mesh3d, PointLight,
+        AmbientLight, CameraSource, DirectionalLight, EnvironmentMapSource, Mesh3d, PointLight,
         SpotLight, StandardMaterial,
     },
     cooked::{CookedRegistry, CookedScene},
@@ -281,9 +281,9 @@ fn constant_environment_has_matching_probe_and_atlas_energy() {
             .retain(|row| [1, 9, 10, 11].map(entity).contains(&row.id));
         let mut camera = SceneEntity::new(entity(12), "IBL camera");
         camera
-            .set(&Camera3dSource {
+            .set(&CameraSource {
                 enabled: true,
-                ..Default::default()
+                ..CameraSource::pbr_3d()
             })
             .unwrap();
         camera
@@ -453,16 +453,16 @@ fn model_expansion_preserves_mask4_layers_and_shadow_flags_like_layers_scene() {
     let mut cam1 = SceneEntity::new(entity(2), "Mask1");
     cam1.set(&mask1).unwrap();
     cam1.set(&Transform::from_xyz(5.0, 3.8, 5.8)).unwrap();
-    cam1.set(&Camera3dSource::default()).unwrap();
+    cam1.set(&CameraSource::pbr_3d()).unwrap();
     scene.entities.push(cam1);
 
     let mut cam4 = SceneEntity::new(entity(3), "Mask4");
     cam4.set(&mask4).unwrap();
     cam4.set(&Transform::from_xyz(5.0, 3.8, 5.8)).unwrap();
-    cam4.set(&Camera3dSource {
+    cam4.set(&CameraSource {
         enabled: false,
         order: 1,
-        ..Default::default()
+        ..CameraSource::pbr_3d()
     })
     .unwrap();
     scene.entities.push(cam4);
@@ -619,6 +619,8 @@ fn registry() -> CookedRegistry {
         .register::<Lightmap3dSource>()
         .unwrap()
         .register::<IrradianceProbe3d>()
+        .unwrap()
+        .register::<nara_render_data::ProceduralSky>()
         .unwrap()
         .register::<nara_render_data::AtmosphericSky3d>()
         .unwrap()

@@ -28,15 +28,15 @@ use nara_editor_viewport::viewport::{
 use nara_editor_viewport::viewport3d::ViewportCamera3D;
 use nara_reflect::Schema;
 use nara_render_2d::{
-    Camera2d, Camera2dPlugin,
+    FlatViewPlugin,
     material::{AlphaMode, BlendMode, Material2dBinding},
     sprite::{NineSlice, PainterOrder, Sprite, SpriteScaleMode, painter_hierarchy_root},
     sprite_render::{SpriteRenderPlugin, SpriteRenderStats},
     tilemap::{TileCell, TileCoord, TileDefinition, TileIndex, TileLayer, TileSet, Tilemap},
 };
 use nara_render_3d::{
-    Camera3d, CameraShading3d, Mesh3d, NotShadowCaster, NotShadowReceiver, Render3dCorePlugin,
-    RenderLayers, RenderQualityTier, StandardMaterial,
+    CameraShading3d, Mesh3d, NotShadowCaster, NotShadowReceiver, Render3dCorePlugin, RenderLayers,
+    RenderQualityTier, StandardMaterial,
 };
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
@@ -44,10 +44,10 @@ use nara_render_core::{
     gpu::RenderInput,
     image::{ImageAsset, ImagePlugin, ImagePreparePlugin},
 };
-use nara_render_data::{CanvasGroup2d, ClipMask2d, TextureRegion};
+use nara_render_data::{Camera, CameraProjection, CanvasGroup2d, ClipMask2d, TextureRegion};
 use nara_scene::components::{
-    AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, ModelScene3dSource,
-    PointLight, Projection3dSource, SkyboxSource, SpotLight, TilemapSource,
+    AmbientLight, CameraKind, CameraSource, Collider3dSource, DirectionalLight, ModelScene3dSource,
+    PointLight, SkyboxSource, SpotLight, TilemapSource,
 };
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SceneEntity, SpriteSource},
@@ -128,7 +128,7 @@ impl PreviewScene {
             ImagePlugin,
             SpatialPlugin,
             RenderPlugin::default(),
-            Camera2dPlugin,
+            FlatViewPlugin,
             ImagePreparePlugin,
             SpriteRenderPlugin,
             Render3dCorePlugin,
@@ -138,10 +138,10 @@ impl PreviewScene {
         let camera = app
             .world_mut()?
             .spawn((
-                Camera2d {
+                Camera {
                     target: RenderTarget::Image(target),
                     clear_color: Some(Color::rgb(0.018, 0.024, 0.035)),
-                    ..Camera2d::default()
+                    ..Camera::default()
                 },
                 Transform::IDENTITY,
             ))
@@ -644,8 +644,19 @@ impl PreviewScene {
                     document.animation_targets.resolve(*root, child)
                 });
                 if let Ok(index) = document.entities.binary_search_by_key(&id, |row| row.id) {
-                    rows.entry(id)
+                    let row = rows
+                        .entry(id)
                         .or_insert_with(|| document.entities[index].clone());
+                    if track.component.as_str() == Transform::COMPONENT_ID
+                        && !row.components.contains_key(&track.component)
+                        && let Some(pose) = SceneRow::read(row)?.preview_transform()
+                    {
+                        row.set(&pose).map_err(|source| PreviewError::Component {
+                            entity: id,
+                            component: Transform::COMPONENT_ID,
+                            source,
+                        })?;
+                    }
                 }
             }
         }
@@ -721,6 +732,11 @@ impl PreviewScene {
                     (RenderOrder2d::COMPONENT_ID, Some("y_sort_offset"), F32(value)) => {
                         Some(*value).encode()
                     }
+                    (CameraSource::COMPONENT_ID, Some("render_layers"), I64(value)) => {
+                        u64::try_from(*value)
+                            .map_err(|_| PreviewError::InvalidCamera)?
+                            .encode()
+                    }
                     (_, _, F32(value)) => value.encode(),
                     (_, _, Vec2(value)) => value.encode(),
                     (_, _, Vec3(value)) => value.encode(),
@@ -742,25 +758,20 @@ impl PreviewScene {
             if let Some(&entity) = self.entities.get(&id) {
                 let row = SceneRow::read(&source)?;
                 let sprite = row.renderer_sprite(&self.images, server);
-                updates.push((
-                    id,
-                    entity,
-                    row.preview_transform(),
-                    row.render_order_2d,
-                    sprite,
-                    row.lighting_2d,
-                ));
+                updates.push((entity, row, sprite));
             }
         }
         self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                for (id, entity, transform, render_order_2d, sprite, lighting_2d) in updates {
-                    self.lighting_2d.sync(id, &lighting_2d);
+                for (entity, sampled, sprite) in updates {
+                    self.lighting_2d.sync(sampled.id, &sampled.lighting_2d);
+                    self.shaded.sync_camera(&sampled);
                     let mut row = world.entity_mut(entity);
-                    set_optional(&mut row, render_order_2d);
+                    set_optional(&mut row, sampled.render_layers);
+                    set_optional(&mut row, sampled.render_order_2d);
                     set_optional(&mut row, sprite);
-                    lighting_2d.apply(&mut row);
-                    sync_preview_transform(&mut row, transform);
+                    sync_preview_transform(&mut row, sampled.preview_transform());
+                    sampled.lighting_2d.apply(&mut row);
                 }
             })
         })?;
@@ -857,11 +868,6 @@ impl PreviewScene {
         self.runtime
             .with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
-                    world
-                        .entity_mut(self.camera)
-                        .get_mut::<Camera2d>()
-                        .ok_or(PreviewError::MissingCamera)?
-                        .enabled = false;
                     self.shaded.prepare_view(
                         world,
                         camera,
@@ -869,7 +875,13 @@ impl PreviewScene {
                         shading,
                         selection,
                         &self.entities,
-                    )
+                    )?;
+                    world
+                        .entity_mut(self.camera)
+                        .get_mut::<Camera>()
+                        .ok_or(PreviewError::MissingCamera)?
+                        .enabled = false;
+                    Ok::<(), PreviewError>(())
                 })
             })?
             .output?;
@@ -947,18 +959,22 @@ impl PreviewScene {
                     scope.with_world_mut(|world| {
                         world
                             .entity_mut(self.shaded.camera)
-                            .get_mut::<Camera3d>()
+                            .get_mut::<Camera>()
                             .ok_or(PreviewError::MissingCamera)?
                             .enabled = false;
                         let mut entity = world
                             .get_entity_mut(self.camera)
                             .map_err(|_| PreviewError::MissingCamera)?;
                         let mut camera = entity
-                            .get_mut::<Camera2d>()
+                            .get_mut::<Camera>()
                             .ok_or(PreviewError::MissingCamera)?;
                         camera.enabled = true;
                         camera.viewport = Some(viewport);
-                        camera.viewport_height = viewport_height;
+                        let CameraProjection::Orthographic { height, .. } = &mut camera.projection
+                        else {
+                            return Err(PreviewError::InvalidCamera);
+                        };
+                        *height = viewport_height;
                         entity.insert(transform);
                         Ok::<(), PreviewError>(())
                     })
@@ -1232,23 +1248,35 @@ impl PreviewScene {
 }
 
 pub fn is_3d(entity: &SceneEntity) -> bool {
-    entity.components.keys().any(|key| {
-        let Some(name) = key.as_str().strip_prefix("nara.") else {
-            return false;
-        };
-        name.strip_suffix("Source").unwrap_or(name).ends_with("3d")
-            || matches!(
-                name,
-                "DirectionalLight"
-                    | "PointLight"
-                    | "SpotLight"
-                    | "AmbientLight"
-                    | "ProceduralSky"
-                    | "SkyboxSource"
-                    | "NotShadowCaster"
-                    | "NotShadowReceiver"
-            )
-    })
+    entity
+        .typed::<CameraSource>()
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.pipeline == CameraKind::Pbr3d)
+        || entity.components.iter().any(|(key, component)| {
+            if key.as_str() == "nara.VirtualCamera" {
+                return component
+                    .value()
+                    .and_then(|value| value.get("kind"))
+                    .and_then(|kind| kind.get("Pbr3d"))
+                    .is_some();
+            }
+            let Some(name) = key.as_str().strip_prefix("nara.") else {
+                return false;
+            };
+            name.strip_suffix("Source").unwrap_or(name).ends_with("3d")
+                || matches!(
+                    name,
+                    "DirectionalLight"
+                        | "PointLight"
+                        | "SpotLight"
+                        | "AmbientLight"
+                        | "ProceduralSky"
+                        | "SkyboxSource"
+                        | "NotShadowCaster"
+                        | "NotShadowReceiver"
+                )
+        })
 }
 
 /// Compact geometry shared by picking, selection framing and the shaded preview.
@@ -1278,7 +1306,8 @@ impl SpatialMarker {
         spot: Option<SpotLight>,
         point: Option<PointLight>,
     ) -> Result<Self, PreviewError> {
-        let camera = typed::<Camera3dSource>(entity)?.is_some();
+        let camera =
+            typed::<CameraSource>(entity)?.is_some_and(|c| c.pipeline == CameraKind::Pbr3d);
         let light = if let Some(light) = directional {
             Some(LightOverlay3d::Directional {
                 position: Vec3::ZERO,
@@ -1423,8 +1452,9 @@ struct SceneRow {
     model: Option<ModelScene3dSource>,
     mesh_3d: Option<Mesh3d>,
     material_3d: Option<StandardMaterial>,
-    camera_3d: Option<Camera3dSource>,
-    projection_3d: Option<Projection3dSource>,
+    camera_3d: Option<Camera>,
+    camera_owned: bool,
+    gtao: Option<nara_render_data::GtaoSettings>,
     directional: Option<DirectionalLight>,
     point: Option<PointLight>,
     spot: Option<SpotLight>,
@@ -1464,6 +1494,8 @@ impl SceneRow {
                     "nara.Mesh2dSource" | "nara.Text2d" | "nara.MultiMesh2d"
                 )
             });
+        let render_layers = typed(entity)?;
+        let camera = typed::<CameraSource>(entity)?;
         let directional = typed(entity)?;
         let spot = typed(entity)?;
         let point = typed(entity)?;
@@ -1474,8 +1506,15 @@ impl SceneRow {
             model: typed(entity)?,
             mesh_3d: typed(entity)?,
             material_3d: typed(entity)?,
-            camera_3d: typed(entity)?,
-            projection_3d: typed(entity)?,
+            camera_owned: camera.is_some(),
+            gtao: typed(entity)?,
+            camera_3d: camera
+                .filter(|c| c.pipeline == CameraKind::Pbr3d)
+                .map(|source| {
+                    Camera::from_source(&source, render_layers)
+                        .map_err(|_| PreviewError::InvalidCamera)
+                })
+                .transpose()?,
             directional,
             point,
             spot,
@@ -1484,7 +1523,7 @@ impl SceneRow {
             gradient: typed(entity)?,
             not_shadow_caster: typed(entity)?,
             not_shadow_receiver: typed(entity)?,
-            render_layers: typed(entity)?,
+            render_layers,
             render_order_2d: typed(entity)?,
             origin_exempt: typed(entity)?,
             proxy: None,
@@ -1780,7 +1819,7 @@ fn presentation_affine(world: &World, entity: Entity) -> Option<Affine3A> {
     let global = world.get::<GlobalTransform>(entity)?;
     Some(
         world
-            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+            .get_resource::<nara_render_data::CameraPresentationPoses>()
             .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)),
     )
 }

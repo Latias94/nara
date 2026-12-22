@@ -210,7 +210,7 @@ impl Cooker {
                     .find(|track| is_retired_track(&track.component, &track.path))
                 {
                     return Err(asset.error(format!(
-                        "property animation targets retired spatial field {}.{}; migrate the source and recook",
+                        "property animation targets retired spatial field or camera binding {}.{}; migrate the source and recook",
                         track.component, track.path,
                     )));
                 }
@@ -350,7 +350,7 @@ impl Cooker {
                     .map_err(|error| asset.error(error))?
                 {
                     return Err(asset.error(
-                        "timeline targets a retired spatial field; migrate the source and recook",
+                        "timeline targets a retired spatial field or camera binding; migrate the source and recook",
                     ));
                 }
                 linked.extend(

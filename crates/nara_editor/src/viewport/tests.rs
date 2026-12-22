@@ -199,6 +199,14 @@ fn exercise_interleaved_buttons() {
         1.0,
     )
     .unwrap();
+    let layout = ViewportLayout {
+        origin: Vec2::new(bounds.x, bounds.y),
+        size: viewport.camera_2d.panel_size(),
+        scale: 1.,
+    };
+    viewport.layout = Some(layout);
+    viewport.pending_snapshot = viewport.snapshot(ws.session(), layout).map(Rc::new);
+    viewport.presented();
     let point = Vec2::new(bounds.x, bounds.y)
         + viewport
             .camera_2d
@@ -1864,7 +1872,7 @@ fn game_camera_blocks_asset_placement_drop_preview_and_picking() {
         viewport::Preview3dViewMode,
         viewport3d::{PlacementPreview3D, PlacementSurface3D},
     };
-    use nara_scene::{authoring::SceneEntity, components::Camera3dSource, spatial::Transform};
+    use nara_scene::{authoring::SceneEntity, components::CameraSource, spatial::Transform};
 
     let root = tempfile::tempdir().unwrap();
     let assets = root.path().join("assets");
@@ -1899,7 +1907,7 @@ fn game_camera_blocks_asset_placement_drop_preview_and_picking() {
     camera_row
         .set(&Transform::from_translation(Vec3::new(0.0, 2.0, 6.0)))
         .unwrap();
-    camera_row.set(&Camera3dSource::default()).unwrap();
+    camera_row.set(&CameraSource::pbr_3d()).unwrap();
     assert!(ws.apply(EditorCommand::Create(camera_row)));
 
     let mut viewport = EditorViewport::new().unwrap();
@@ -2134,4 +2142,41 @@ fn viewport_reuses_cached_2d_pick_entries_and_tile_occupancy_across_camera_redra
         &rebuilt_entry.tile_grid.as_ref().unwrap().cells
     ));
     assert_ne!(viewport.pick_2d(hit_point), Some(map_id));
+}
+
+#[test]
+fn stale_planar_gizmo_rejects_selection_document_and_asset_revisions() {
+    let (_copy, mut ws) = crate::workspace::fixture();
+    ws.create(Vec2::ZERO, None, None).unwrap();
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_scene(
+        ws.session().preview_scene(),
+        ws.preview_assets(),
+        ws.preview_revision(),
+        ws.session().selection().entities(),
+    );
+    present(&mut viewport, &ws, Vec2::ZERO);
+    let point = PanelPoint(viewport.camera_2d.panel_size().as_vec2() * 0.5);
+    for stale in 0..4 {
+        viewport.last_revision = Some(ws.preview_revision());
+        let mut frame = viewport
+            .snapshot(ws.session(), viewport.layout.unwrap())
+            .unwrap();
+        assert!(!frame.selection.is_empty());
+        match stale {
+            0 => viewport.last_revision = None,
+            1 => frame.selection.clear(),
+            2 => frame.stamp.assets = nara_editor_viewport_wgpu::AssetRevision::new(999),
+            _ => {
+                ws.create(Vec2::X, None, None).unwrap();
+            }
+        }
+        viewport.presented_snapshot = Some(Rc::new(frame));
+        viewport.dirty = false;
+        assert!(matches!(
+            viewport.begin_transform(&mut ws, point),
+            Start::Rejected
+        ));
+        assert!(viewport.dirty && !ws.session().gesture_active());
+    }
 }

@@ -334,6 +334,38 @@ mod tests {
     use nara_render_data::RenderLayers;
     use std::fs;
 
+    #[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
+    #[test]
+    fn camera_catalog_is_unique_across_pipeline_features() {
+        let builtin = scene_schemas(&Default::default()).unwrap();
+        let project = ComponentSchemaCatalog::from_components(builtin).unwrap();
+        let merged = scene_schemas(&project).unwrap();
+        for id in [
+            "nara.Camera",
+            "nara.CameraBrain",
+            "nara.VirtualCamera",
+            "nara.CameraFollow",
+            "nara.CameraFraming",
+            "nara.CameraShake",
+            "nara.CameraConfiner",
+            "nara.AtmosphereVolume",
+            "nara.AtmosphereSettings",
+            #[cfg(feature = "schema-3d")]
+            "nara.CameraLens",
+            #[cfg(feature = "schema-3d")]
+            "nara.TelephotoRig",
+        ] {
+            assert_eq!(
+                merged
+                    .iter()
+                    .filter(|schema| schema.id().as_str() == id)
+                    .count(),
+                1,
+                "{id}"
+            );
+        }
+    }
+
     #[test]
     fn publication_rejects_nested_paths_and_cleans_up_staging() {
         let root = tempfile::tempdir().unwrap();

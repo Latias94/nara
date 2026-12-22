@@ -123,12 +123,12 @@ impl EditorApp {
             Command::CreateEntity
             | Command::Sprite
             | Command::PointLight2d
-            | Command::Camera2d
+            | Command::FlatCamera
             | Command::Cube
             | Command::Sphere
             | Command::DirectionalLight
             | Command::PointLight
-            | Command::Camera3d => {
+            | Command::PbrCamera => {
                 let preset = action.preset(spatial).expect("preset command");
                 if preset.is_spatial() != spatial || self.viewport.dragging() {
                     return false;
