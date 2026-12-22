@@ -131,10 +131,10 @@ fn world_portraits() -> DemoResult<()> {
     build(world)?;
     let cam = world
         .spawn((
-            Camera3d {
+            Camera {
                 target,
                 clear_color: Some(Color::rgb(0.48, 0.72, 0.94)),
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             Transform::IDENTITY,
         ))
@@ -178,7 +178,7 @@ fn world_portraits() -> DemoResult<()> {
                 world
                     .entity_mut(cam)
                     .insert(Transform::from_translation(eye).looking_at(focus, Y));
-                world.get_mut::<Camera3d>(cam).unwrap().projection = Projection3d::Perspective {
+                world.get_mut::<Camera>(cam).unwrap().projection = CameraProjection::Perspective {
                     fov_y: 2.0 * (12.0 / lens).atan(),
                     near: 0.15,
                     far: None,

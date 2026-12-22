@@ -249,6 +249,26 @@ impl ColorGrading {
     }
 }
 
+fn grading_settings(
+    world: &World,
+    frame: &RenderFramePacket,
+    view: &ExtractedView,
+) -> ColorGradingSettings {
+    let mut settings = world
+        .get::<ColorGradingSettings>(view.camera_entity)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(resolved) = frame.view_override::<ColorGradingSettings>(view.id) {
+        settings.tint = resolved.tint;
+        settings.exposure = resolved.exposure;
+        settings.lut.clone_from(&resolved.lut);
+        settings.secondary_lut.clone_from(&resolved.secondary_lut);
+        settings.lut_blend = resolved.lut_blend;
+        settings.lut_identity_mix = resolved.lut_identity_mix;
+    }
+    settings
+}
+
 impl PostProcessPass for ColorGrading {
     fn overwrites_viewport(&self) -> bool {
         true
@@ -256,18 +276,15 @@ impl PostProcessPass for ColorGrading {
 
     fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
         cameras(frame, |view| {
-            world
-                .get::<ColorGradingSettings>(view.camera_entity)
-                .is_some_and(|settings| {
-                    settings.enabled
-                        && (settings.lut.is_some()
-                            || settings.secondary_lut.is_some()
-                            || finite_or(settings.exposure, 0.0) != 0.0
-                            || finite_or(settings.contrast, 1.0) != 1.0
-                            || finite_or(settings.saturation, 1.0) != 1.0
-                            || finite_or(settings.temperature, 0.0) != 0.0
-                            || finite_or(settings.tint, 0.0) != 0.0)
-                })
+            let settings = grading_settings(world, frame, view);
+            settings.enabled
+                && (settings.lut.is_some()
+                    || settings.secondary_lut.is_some()
+                    || finite_or(settings.exposure, 0.0) != 0.0
+                    || finite_or(settings.contrast, 1.0) != 1.0
+                    || finite_or(settings.saturation, 1.0) != 1.0
+                    || finite_or(settings.temperature, 0.0) != 0.0
+                    || finite_or(settings.tint, 0.0) != 0.0)
         })
     }
 
@@ -284,13 +301,12 @@ impl PostProcessPass for ColorGrading {
     fn prepare_view(
         &mut self,
         world: &World,
-        _: &RenderFramePacket,
+        frame: &RenderFramePacket,
         invocation: PostProcessInvocation<'_>,
     ) {
         self.settings = invocation
             .view
-            .and_then(|view| world.get::<ColorGradingSettings>(view.camera_entity))
-            .cloned()
+            .map(|view| grading_settings(world, frame, view))
             .unwrap_or_default();
         self.images = [&self.settings.lut, &self.settings.secondary_lut].map(|lut| {
             let lut = lut.as_ref()?;
@@ -331,7 +347,12 @@ impl PostProcessPass for ColorGrading {
                     finite_or(settings.temperature, 0.0).clamp(-1.0, 1.0),
                     finite_or(settings.tint, 0.0).clamp(-1.0, 1.0),
                     primary_domain,
-                    secondary_domain,
+                    // -1 explicitly selects identity mixing. Zero still means unavailable.
+                    if settings.lut_identity_mix && settings.secondary_lut.is_none() {
+                        -1.0
+                    } else {
+                        secondary_domain
+                    },
                 ],
             },
         )

@@ -113,11 +113,16 @@ fn repeated_scene_switches_release_unused_native_textures() {
     let target = RenderImage2d::allocate_handle().unwrap();
     let image = RenderImagePacket::new(target, extent).unwrap();
     app.world_mut().unwrap().spawn((
-        Camera2d {
+        Camera {
             target: RenderTarget::Image(target),
             viewport: Some(ViewportRect::from_extent(extent).unwrap()),
-            viewport_height: extent.height as f32,
-            ..Default::default()
+            projection: CameraProjection::Orthographic {
+                height: extent.height as f32,
+                zoom: 1.,
+                near: 0.1,
+                far: 1000.,
+            },
+            ..Camera::flat_2d()
         },
         Transform::default(),
     ));

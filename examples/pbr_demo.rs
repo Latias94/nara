@@ -192,9 +192,9 @@ fn setup_scene(
             radius: 3.0,
             ..Default::default()
         },
-        Camera3d {
+        Camera {
             target,
-            ..Default::default()
+            ..Camera::pbr_3d()
         },
         Transform {
             translation: Vec3::new(1.45, 1.15, 4.5),
@@ -244,11 +244,16 @@ fn setup_scene(
     #[cfg(feature = "render-2d")]
     {
         world.spawn((
-            Camera2d {
+            Camera {
                 target,
-                viewport_height: 2.0,
+                projection: CameraProjection::Orthographic {
+                    height: 2.0,
+                    zoom: 1.,
+                    near: 0.1,
+                    far: 1000.,
+                },
                 order: 1,
-                ..Default::default()
+                ..Camera::flat_2d()
             },
             Transform::default(),
         ));

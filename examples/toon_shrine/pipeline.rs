@@ -1494,7 +1494,8 @@ impl RenderViewPass for ToonShrinePipeline {
         for view in frames.iter().flat_map(|f| f.views()) {
             let camera = view.camera_entity;
             let cut = world
-                .get::<Camera3d>(camera)
+                .get::<Camera>(camera)
+                .and_then(Camera::pbr)
                 .and_then(|c| c.history_cut)
                 .into_iter()
                 .chain(world.get::<nara::render3d::CameraCut3d>(camera).copied())

@@ -166,15 +166,15 @@ fn spawn_atmosphere(
             intensity: 0.16,
             radius: 19.0,
         },
-        Camera3d {
+        Camera {
             target,
-            projection: Projection3d::Perspective {
+            projection: CameraProjection::Perspective {
                 fov_y: 49.0_f32.to_radians(),
                 near: 0.15,
                 far: None,
             },
-            msaa: MsaaSamples::Off,
-            ..Default::default()
+
+            ..Camera::pbr_3d()
         },
         Transform::from_xyz(10.8, 7.7, 18.6).looking_at(Vec3::new(-0.8, 4.0, -12.2), Vec3::Y),
         GtaoSettings::default(),

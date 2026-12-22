@@ -26,16 +26,16 @@ pub fn spawn_cameras(world: &mut World, target: RenderTarget, ctrl: &SeasonContr
         let (transform, shot) = authored_shot(kind);
         let mut entity = world.spawn((
             transform,
-            VirtualCamera3d {
+            VirtualCamera {
                 enabled: kind == ctrl.active_shot
                     && !(interactive && kind == CameraShotKind::FreeOrbit),
                 projection: Some(shot.projection),
-                ..Default::default()
+                ..VirtualCamera::pbr_3d()
             },
             shot.lens.expect("authored shot lens"),
         ));
         if kind == CameraShotKind::IntimateCloseup {
-            entity.insert(LensTrack3d {
+            entity.insert(LensTrack {
                 focus_target: Some(focus_anchor),
             });
         }
@@ -44,12 +44,12 @@ pub fn spawn_cameras(world: &mut World, target: RenderTarget, ctrl: &SeasonContr
     let (transform, shot) = authored_shot(ctrl.active_shot);
     let camera_entity = world
         .spawn((
-            Camera3d {
+            Camera {
                 target,
                 projection: shot.projection,
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
-            CameraBrain3d::new(0).with_default_blend(0.85, Easing::SineInOut),
+            CameraBrain::new(0).with_default_blend(0.85, Easing::SineInOut),
             transform,
         ))
         .id();
@@ -82,22 +82,22 @@ pub fn spawn_cameras(world: &mut World, target: RenderTarget, ctrl: &SeasonContr
     camera_entity
 }
 
-fn authored_shot(kind: CameraShotKind) -> (Transform, CameraShot3d) {
+fn authored_shot(kind: CameraShotKind) -> (Transform, CameraShot) {
     let (eye, mut focus, focal_length_mm) = kind.pose();
     if kind == CameraShotKind::CreekWalk {
         // Keep a forward center ray in the reflected camera's oblique frustum.
         focus.y = 2.1;
     }
     let transform = Transform::from_translation(eye).looking_at(focus, Vec3::Y);
-    let shot = CameraShot3d::new(
+    let shot = CameraShot::new(
         transform.affine(),
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: 0.8,
             near: 0.15,
             far: None,
         },
     )
-    .with_lens(CameraLens3d {
+    .with_lens(CameraLens {
         focal_length_mm,
         f_stop: match kind {
             CameraShotKind::CreekWalk => 5.6,
@@ -117,7 +117,7 @@ pub fn sync_cameras(world: &mut World, ctrl: &SeasonController, snap: bool) {
             for (kind, entity) in CameraShotKind::ALL.into_iter().zip(rig.shots) {
                 let selected = kind == ctrl.active_shot;
                 world
-                    .get_mut::<VirtualCamera3d>(entity)
+                    .get_mut::<VirtualCamera>(entity)
                     .expect("showcase shot")
                     .enabled = selected && !(rig.interactive && kind == CameraShotKind::FreeOrbit);
             }
@@ -162,19 +162,19 @@ pub fn sync_cameras(world: &mut World, ctrl: &SeasonController, snap: bool) {
         if snap && !live_orbit {
             let shot = rig.shots[ctrl.active_shot as usize];
             world
-                .get_mut::<CameraBrain3d>(camera)
+                .get_mut::<CameraBrain>(camera)
                 .expect("showcase brain")
                 .blend_state_mut()
                 .queue_cut(shot, 0.0);
             if changed {
                 world
-                    .get_mut::<Camera3d>(camera)
+                    .get_mut::<Camera>(camera)
                     .expect("showcase camera")
                     .reset_history();
             }
         } else if changed {
             world
-                .get_mut::<CameraBrain3d>(camera)
+                .get_mut::<CameraBrain>(camera)
                 .expect("showcase brain")
                 .clear_timeline_override();
         }

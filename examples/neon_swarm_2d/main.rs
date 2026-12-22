@@ -132,10 +132,10 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
     harbor::build(world, &a)?;
     swarm::Swarm::spawn(world, &a)?;
     world.spawn((
-        Camera2d {
+        Camera {
             target,
             clear_color: Some(Color::rgb(0.003, 0.01, 0.025)),
-            ..Default::default()
+            ..Camera::flat_2d()
         },
         Transform::default(),
         Lighting2d::default(),
@@ -325,8 +325,8 @@ fn lights(
 }
 fn camera(
     game: Res<Game>,
-    mut cam: Single<(&mut Camera2d, &mut Transform, &mut Lighting2d)>,
-    mut ring: Single<&mut Transform, (With<Reticle>, Without<Camera2d>)>,
+    mut cam: Single<(&mut Camera, &mut Transform, &mut Lighting2d)>,
+    mut ring: Single<&mut Transform, (With<Reticle>, Without<Camera>)>,
 ) {
     if !game.is_changed() {
         return;
@@ -334,8 +334,10 @@ fn camera(
     let (camera, t, light) = &mut *cam;
     let zoom = matches!(game.preset, Preset::Lights);
     let magnification = if zoom { 2.05 } else { 1. };
-    if camera.zoom != magnification {
-        camera.zoom = magnification;
+    if let CameraProjection::Orthographic { zoom, .. } = &mut camera.projection
+        && *zoom != magnification
+    {
+        *zoom = magnification;
     }
     let position = if zoom {
         game.player.clamp(-CAMERA_LIMIT, CAMERA_LIMIT)

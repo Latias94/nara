@@ -11,7 +11,7 @@ use super::{RenderPassContext, WgpuRenderError, premultiplied_clear_color};
 
 #[derive(Default)]
 pub(super) struct CanvasPipelines {
-    composite: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    composite: HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
     clear: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 
@@ -22,10 +22,15 @@ impl CanvasPipelines {
         source: &wgpu::TextureView,
         canvas: Option<WorldCanvasFrame>,
     ) -> Result<(), WgpuRenderError> {
+        let linear =
+            canvas.is_some_and(|c| c.canvas().sampling() == crate::DisplaySampling::Linear);
         let pipeline = self
             .composite
-            .entry(context.target.format)
-            .or_insert_with(|| create_pipeline(context.device, context.target.format, "fs_main"));
+            .entry((context.target.format, linear))
+            .or_insert_with(|| {
+                let entry = if linear { "fs_linear" } else { "fs_main" };
+                create_pipeline(context.device, context.target.format, entry)
+            });
         let viewport = canvas.map(CanvasViewport::new);
         let rect = CanvasViewport::target_edges(viewport, context.target.extent);
         let uniform = context.upload_buffer(

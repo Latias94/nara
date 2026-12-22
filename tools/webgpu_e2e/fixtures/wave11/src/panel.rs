@@ -8,12 +8,11 @@ pub(super) struct Hinge;
 pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
     let panel = world.spawn(OriginExempt).id();
     world.spawn((
-        Camera2d::default()
+        Camera::flat_2d()
             .with_normalized_viewport(
                 NormalizedViewport::from_edges(0.75, 0.0, 1.0, 1.0)
                     .ok_or("invalid panel viewport")?,
             )
-            .with_viewport_height(720.0)
             .with_viewport_clear(true)
             .with_clear_color(Color::rgb(0.012, 0.024, 0.045))
             .with_order(1),

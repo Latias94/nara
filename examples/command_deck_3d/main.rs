@@ -102,27 +102,27 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult<RenderImagePacke
             } else {
                 LABELS[i]
             }),
-            Camera3d {
+            Camera {
+                render_layers: if rtt || i == 1 {
+                    RenderLayers::DEFAULT
+                } else {
+                    RenderLayers::DEFAULT.union(DISPLAY)
+                },
                 target: if rtt {
                     RenderTarget::Image(feed.image())
                 } else {
                     target
                 },
-                projection: Projection3d::Perspective {
+                projection: CameraProjection::Perspective {
                     fov_y: fov.to_radians(),
                     near: 0.1,
                     far: None,
                 },
-                msaa: MsaaSamples::Off,
+
                 order: i as i32,
                 clear_color: Some(Color::rgb(0.006, 0.012, 0.033)),
                 viewport_clear: true,
-                ..Default::default()
-            },
-            if rtt || i == 1 {
-                RenderLayers::DEFAULT
-            } else {
-                RenderLayers::DEFAULT.union(DISPLAY)
+                ..Camera::pbr_3d()
             },
             HdrSettings::aces(),
             flight::camera(i, 0.),
@@ -218,7 +218,7 @@ fn views(
     clock: Res<RuntimeTimeSettings>,
     time: Res<VirtualTime>,
     mut hud: ResMut<Hud>,
-    mut cameras: Query<(&View, &mut Camera3d, &mut Transform)>,
+    mut cameras: Query<(&View, &mut Camera, &mut Transform)>,
 ) {
     let quad = deck.solo.is_none();
     for (&View(i), mut cam, mut pose) in &mut cameras {

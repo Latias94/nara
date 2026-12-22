@@ -40,16 +40,18 @@ pub(crate) fn configure(app: &mut App) -> Result<(), Box<dyn Error>> {
     let extent = ImageExtent::new(2, 1);
     let image = ImageAsset::new(extent, ImageFormat::Rgba8, ImageColorSpace::Srgb, pixels)?;
     let texture = add_asset(world, image)?;
-    let sound = add_asset(
-        world,
-        AudioClip::from_bytes(include_bytes!("assets/pickup.wav"))?,
-    )?;
+    let pickup = AudioClip::from_bytes(include_bytes!("assets/pickup.wav"))?;
+    let sound = add_asset(world, pickup)?;
     let half = Vec2::new(0.5, 1.0);
     let frames = [Vec2::ZERO, Vec2::new(0.5, 0.0)]
         .map(|min| Frame::new(TextureRegion::new(min, half), Duration::from_millis(150)).unwrap());
     let clip = Clip::new(PlaybackMode::Loop, frames)?;
     let character = TopDownCharacter::new(Collider2d::circle(16.0), 0.1)?;
-    world.spawn(Camera2d::default().with_viewport_height(300.0));
+    let mut camera = Camera::flat_2d();
+    if let CameraProjection::Orthographic { height, .. } = &mut camera.projection {
+        *height = 300.;
+    }
+    world.spawn(camera);
     world.spawn((
         Player(clip, character, sound),
         Transform::from_xy(-135.0, 0.0),

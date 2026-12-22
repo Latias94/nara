@@ -80,14 +80,15 @@ fn cameras(world: &mut World) -> Entity {
         let viewport = NormalizedViewport::from_edges(x, 0.0, x + 0.5, 1.0).unwrap();
         world
             .spawn((
-                Camera3d::default()
+                Camera::pbr_3d()
                     .with_order(i32::from(!left))
                     .with_normalized_viewport(viewport)
-                    .with_projection(Projection3d::Perspective {
+                    .try_with_projection(CameraProjection::Perspective {
                         fov_y: 50.0_f32.to_radians(),
                         near: 0.1,
                         far: None,
-                    }),
+                    })
+                    .expect("valid coastal perspective"),
                 camera_pose(0, left),
                 AtmosphericSky3d {
                     ibl_update_interval_frames: 20,

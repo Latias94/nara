@@ -188,7 +188,7 @@ Scene(
             id: "4f99b201-2a5e-4872-8d3d-000000000022",
             name: "Arena camera",
             components: {
-                "nara.Camera2dSource": (viewport_height: 390.0, clear_color: (0.009, 0.015, 0.026, 1.0)),
+                "nara.Camera": (orthographic_height: 390.0, clear_color: (0.009, 0.015, 0.026, 1.0)),
                 "nara.Transform": (translation: (-72.0, -20.0, 0.0)),
             },
         ),

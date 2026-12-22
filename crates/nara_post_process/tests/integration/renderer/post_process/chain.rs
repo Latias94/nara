@@ -9,6 +9,224 @@ use nara_render_core::{
 
 use super::*;
 
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn frozen_identity_lut_blends_linear_ramp_within_two_lsb() {
+    use nara_render_core::{OverrideSnapshot, ViewOverrides};
+    let extent = Extent2d::new(31, 2).unwrap();
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::TwoD,
+            PassId("test.linear_ramp"),
+            TestPattern::new(
+                r"
+        @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+            let t = (floor(pixel.x) + 1.0) / 32.0;
+            return vec4f(t, 0.5, 1.0 - t, 1.0);
+        }",
+            ),
+        )
+        .unwrap();
+    let mut lut = ColorGradingLut::try_new(
+        2,
+        (0..8)
+            .map(|i| {
+                [
+                    if i & 1 == 0 { 255 } else { 0 },
+                    0,
+                    if i & 4 == 0 { 255 } else { 0 },
+                    255,
+                ]
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    lut.domain = LutDomain::Linear;
+    let mut views = ExtractedViews::default();
+    let template = window_camera_packet(extent, None, Color::BLACK, camera);
+    let window = Window::new("ramp", WindowResolution::new(extent.width, extent.height));
+    let view = ExtractedView {
+        target: RenderTarget::Window(window.id),
+        ..template.views()[0]
+    };
+    views.push(view);
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let unavailable = nara_asset::AssetProductRef::primary(
+        "0193a100-1111-7000-8000-000000000001".parse().unwrap(),
+    );
+    let missing = ColorGradingLut::try_from_image(2, unavailable).unwrap();
+    let ramp = [0.25, 0., 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 1.];
+    let cases = ramp
+        .into_iter()
+        .map(|w| (w, true, None))
+        // Ordinary single and unavailable-secondary cases use the whole primary.
+        .chain([(0.25, false, None), (0.25, false, Some(missing))]);
+    for (index, (blend, identity, secondary_lut)) in cases.enumerate() {
+        let generation = index as u64 + 1;
+        let mut table = ViewOverrides::default();
+        table.begin(generation);
+        table.insert(
+            view.id,
+            ColorGradingSettings {
+                lut: Some(lut.clone()),
+                secondary_lut,
+                lut_identity_mix: identity,
+                lut_blend: blend,
+                ..Default::default()
+            },
+        );
+        let mut snapshot = OverrideSnapshot::new(generation);
+        snapshot.capture(&table);
+        views.set_overrides(snapshot);
+        let mut builder = RenderFrameBuilder::new(source, generation, &views);
+        builder.add_window(&window, false);
+        let packet = builder.build().unwrap().packets()[0].clone();
+        let input = RenderInput::capture(&world, packet);
+        let (pixels, report) = target.draw_with_world(&mut renderer, &world, &input);
+        if index > 0 && identity {
+            assert_no_native_creates(report.work);
+        }
+        let weight = if identity { blend } else { 1.0 };
+        if index == 0 {
+            write_readback_proof("linear-lut-quarter.png", extent, &[&pixels]);
+        }
+        for (x, pixel) in pixels.iter().enumerate() {
+            let t = ((x % 31) + 1) as f32 / 32.;
+            let expected = [
+                t * (1. - weight) + (1. - t) * weight,
+                0.5 * (1. - weight),
+                (1. - t) * (1. - weight) + t * weight,
+                1.,
+            ]
+            .map(|v| (255. * v).round() as u8);
+            for (a, b) in pixel.iter().zip(expected) {
+                assert!(
+                    a.abs_diff(b) <= 2,
+                    "x={x} weight={weight} {pixel:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+    assert!(world.get::<ColorGradingSettings>(camera).is_none());
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn pixel_canvas_checkerboard_respects_physical_fit_and_independent_sampling() {
+    use nara_render_core::PixelArtPreset2d;
+    let mut renderer = gpu();
+    println!("{:?}", renderer.context().adapter().get_info());
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::TwoD,
+            PassId("test.checker"),
+            TestPattern::new(
+                r"
+        @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+            let v = f32((u32(pixel.x) + u32(pixel.y)) % 2u);
+            return vec4f(v,1.0-v,0.0,1.0);
+        }",
+            ),
+        )
+        .unwrap();
+    let world = World::new();
+    let cases = [
+        (800, 600, 1., 80., 120., 2., true, true),
+        (1000, 750, 1.25, 20., 105., 3., true, true),
+        (1200, 900, 1.5, 120., 180., 3., true, true),
+        (1600, 1200, 2., 0., 150., 5., true, true),
+        (801, 601, 1., 81., 121., 2., true, true),
+        (159, 90, 1., 0., 0.28125, 159. / 320., true, true),
+        (800, 600, 1., 0., 75., 2.5, false, true),
+        (800, 600, 1., 80., 120., 2., true, false),
+    ];
+    for (index, (width, height, dpi, x0, y0, scale, integer, nearest)) in
+        cases.into_iter().enumerate()
+    {
+        let preset = PixelArtPreset2d::default()
+            .with_integer_scaling(integer)
+            .with_nearest_sampling(nearest);
+        let canvas = WorldCanvas::from_pixel_art(preset).unwrap();
+        let extent = Extent2d::new(width, height).unwrap();
+        let window = Window::new(
+            "canvas",
+            WindowResolution::new(width, height).with_scale_factor(dpi),
+        );
+        let mut views = ExtractedViews::default();
+        let original =
+            window_camera_packet(extent, Some(canvas), Color::BLACK, Entity::PLACEHOLDER);
+        views.push(ExtractedView {
+            target: RenderTarget::Window(window.id),
+            ..original.views()[0]
+        });
+        let runtime = RuntimeInstance::start(App::new()).unwrap();
+        let packet = build_render_frame_packet_with_world_canvas(
+            runtime.generation(),
+            index as u64 + 1,
+            Some(window.id),
+            [&window],
+            &views,
+            Some(canvas),
+        )
+        .unwrap()
+        .unwrap();
+        runtime.finish().unwrap();
+        let input = RenderInput::capture(&world, packet);
+        let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let pixels = target.draw(&mut renderer, &input).0;
+        if let Some(dir) = std::env::var_os("NARA_TEST_READBACK_DIR") {
+            crate::write_rgba8_png(
+                std::path::PathBuf::from(dir).join(format!("canvas-{index}.png")),
+                width,
+                height,
+                bytemuck::cast_slice(&pixels),
+            );
+        }
+        for (i, pixel) in pixels.into_iter().enumerate() {
+            let u = ((i as u32 % width) as f64 + 0.5 - x0) / scale;
+            let v = ((i as u32 / width) as f64 + 0.5 - y0) / scale;
+            let expected = if !(0.0..320.).contains(&u) || !(0.0..180.).contains(&v) {
+                [0, 0, 0, 255]
+            } else {
+                let odd = |p: f64, last: f64| {
+                    if nearest {
+                        return p.floor() % 2.;
+                    }
+                    let texel = (p - 0.5).clamp(0., last);
+                    if texel.floor() % 2. == 0. {
+                        texel.fract()
+                    } else {
+                        1. - texel.fract()
+                    }
+                };
+                let (a, b) = (odd(u, 319.), odd(v, 179.));
+                let red = a * (1. - b) + (1. - a) * b;
+                [
+                    (red * 255.).round() as u8,
+                    ((1. - red) * 255.).round() as u8,
+                    0,
+                    255,
+                ]
+            };
+            assert!(
+                pixel
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 1),
+                "case {index} texel {u},{v} {pixel:?} vs {expected:?}"
+            );
+        }
+    }
+    renderer.check_errors().unwrap();
+}
+
 const AFTER: PostProcessStage = PostProcessStage::AfterToneMapping;
 
 #[test]

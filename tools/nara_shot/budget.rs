@@ -83,7 +83,7 @@ pub fn run(options: &Options, strict: bool) -> Result<BudgetCapture, CaptureErro
     for index in 1..=WARMUP_FRAMES + u64::from(options.frames) {
         let start = Instant::now();
         app.update_with_delta(options.fixed_dt())?;
-        let world = app.world();
+        let world = app.world_mut()?;
         let views = world.resource::<ExtractedViews>();
         let frame = OffscreenFrame::capture(views, index, generation)?;
         let output = frame.submit(&mut renderer, world)?;

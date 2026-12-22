@@ -46,7 +46,7 @@ fn capture_first_game_gallery() -> Result<(), Box<dyn Error>> {
     let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
     let target = RenderTarget::Image(builder.primary_image().image());
     let world = builder.app_mut().world_mut()?;
-    world.query::<&mut Camera2d>().single_mut(world)?.target = target;
+    world.query::<&mut Camera>().single_mut(world)?.target = target;
     world.query::<&mut UiOverlay>().single_mut(world)?.target = target;
     let start_x = game::player_x(world)?;
     builder.app_mut().add_systems(

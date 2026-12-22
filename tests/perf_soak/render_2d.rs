@@ -3,7 +3,7 @@ use super::{App, Bench, FixedTime, benchmark, step};
 use nara_asset::{AssetPlugin, add_asset};
 use nara_core::{Color, Vec2};
 use nara_render_2d::{
-    Camera2d, Camera2dPlugin, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances,
+    Camera, FlatViewPlugin, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances,
     animation::{
         Clip, Frame, PlaybackMode, SpriteAnimation2dProjectionPlugin, SpriteAnimationClock,
         SpriteAnimationPlugin, SpriteAnimationSet, SpriteAnimator,
@@ -162,7 +162,7 @@ fn extraction_app() -> App {
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -345,14 +345,14 @@ fn tilemap_render_sync() {
 fn multi_viewport_2d() {
     benchmark(|bench| {
         let mut app = App::new();
-        app.add_plugins((SpatialPlugin, Camera2dPlugin)).unwrap();
+        app.add_plugins((SpatialPlugin, FlatViewPlugin)).unwrap();
         let mut targets = RenderImageTargets::default();
         let cameras = [(800, 600), (320, 180)].map(|(width, height)| {
             let image = RenderImage2d::allocate_handle().unwrap();
             let extent = Extent2d::new(width, height).unwrap();
             targets.insert(RenderImagePacket::new(image, extent).unwrap());
             let target = RenderTarget::Image(image);
-            let camera = Camera2d::default().with_target(target);
+            let camera = Camera::flat_2d().with_target(target);
             let id = app.world_mut().unwrap().spawn(camera).id();
             (id, target, extent)
         });

@@ -55,6 +55,7 @@ fn check_ingress(profile: ExecutionProfile) {
     let mut runtime = RuntimeInstance::start(app).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::PrimaryWindow,

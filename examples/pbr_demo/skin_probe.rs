@@ -36,17 +36,18 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
     ] {
         world.spawn((
             HdrSettings::linear(),
-            Camera3d {
+            Camera {
                 target,
                 viewport: ViewportRect::new(index * VIEW_SIDE, 0, VIEW_SIDE, VIEW_SIDE),
                 clear_color: (index == 0).then_some(Color::TRANSPARENT),
                 order: index as i32,
-                projection: Projection3d::Orthographic {
-                    viewport_height: 2.0,
+                projection: CameraProjection::Orthographic {
+                    height: 2.0,
+                    zoom: 1.,
                     near: 0.1,
                     far: 10.0,
                 },
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             Transform {
                 rotation,

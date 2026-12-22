@@ -3,10 +3,10 @@ use std::{sync::Arc, time::Duration};
 use nara_animation::MeshSkin3d;
 use nara_app::RuntimeTimeSettings;
 use nara_asset::model::{SkeletonAsset, SkeletonJoint};
-use nara_camera_rig::{CameraBrain3d, CameraRig3dPlugin, VirtualCamera3d};
+use nara_camera_rig::{CameraBrain, CameraRigPlugin, VirtualCamera};
 use nara_core::{Affine3A, Vec3};
 use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
-use nara_render_3d::{Camera3d, Render3dPlugins};
+use nara_render_3d::{Camera, Render3dPlugins};
 use nara_scene::{
     Easing,
     spatial::{ChildOf, FloatingOrigin3d, GlobalTransform, Transform, WorldOriginOffset3d},
@@ -20,7 +20,7 @@ fn paused_skeleton_follows_directed_camera_edits_cuts_and_rebase() {
     app.add_plugins(Render3dPlugins).unwrap();
     app.add_plugins((
         nara_input::InputPlugin,
-        CameraRig3dPlugin,
+        CameraRigPlugin,
         nara_render_core::gpu::DebugDrawPlugin,
         DeveloperGeometryPlugin,
     ))
@@ -40,22 +40,22 @@ fn paused_skeleton_follows_directed_camera_edits_cuts_and_rebase() {
     let anchor = world.spawn((FloatingOrigin3d, Transform::IDENTITY)).id();
     let camera = world
         .spawn((
-            Camera3d::default(),
-            CameraBrain3d::default().with_default_blend(0.0, Easing::Linear),
+            Camera::pbr_3d(),
+            CameraBrain::default().with_default_blend(0.0, Easing::Linear),
             Transform::from_xyz(100.0, 0.0, 0.0),
         ))
         .id();
     let first = world
         .spawn((
-            VirtualCamera3d {
+            VirtualCamera {
                 priority: 1,
-                ..Default::default()
+                ..VirtualCamera::pbr_3d()
             },
             Transform::from_xyz(20.0, 0.0, 0.0),
         ))
         .id();
     world.spawn((
-        VirtualCamera3d::default(),
+        VirtualCamera::pbr_3d(),
         Transform::from_xyz(8030.0, 0.0, 0.0),
     ));
     let root = world
@@ -113,7 +113,7 @@ fn paused_skeleton_follows_directed_camera_edits_cuts_and_rebase() {
     check(&mut app, true, 20.0, 2.0, 0);
     app.world_mut()
         .unwrap()
-        .get_mut::<VirtualCamera3d>(first)
+        .get_mut::<VirtualCamera>(first)
         .unwrap()
         .enabled = false;
     check(&mut app, true, 8030.0, 2.0, 0);

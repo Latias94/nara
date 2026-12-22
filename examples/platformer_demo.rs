@@ -73,7 +73,7 @@ fn capture(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
     let target = RenderTarget::Image(builder.primary_image().image());
     builder.app_mut().add_systems(
         Startup,
-        (move |mut camera: Single<&mut Camera2d>| {
+        (move |mut camera: Single<&mut Camera>| {
             camera.target = target;
         })
         .in_set(SpatialSet::StartupReady),
@@ -224,10 +224,15 @@ fn setup(world: &mut World) -> SystemResult {
         Sprite::from_color(size, Color::rgb(0.24, 0.38, 0.58)),
     ));
     world.spawn((
-        Camera2d {
-            viewport_height: 12.0,
+        Camera {
+            projection: CameraProjection::Orthographic {
+                height: 12.0,
+                zoom: 1.,
+                near: 0.1,
+                far: 1000.,
+            },
             clear_color: Some(Color::rgb(0.018, 0.024, 0.045)),
-            ..Default::default()
+            ..Camera::flat_2d()
         },
         Transform::default(),
     ));

@@ -265,15 +265,15 @@ pub fn setup_shrine(
             radius: 7.5,
         },
         FxaaSettings::default(),
-        Camera3d {
+        Camera {
             target: main_target,
-            projection: Projection3d::Perspective {
+            projection: CameraProjection::Perspective {
                 fov_y: 44.0_f32.to_radians(),
                 near: 0.15,
                 far: None,
             },
-            msaa: MsaaSamples::Off,
-            ..Default::default()
+
+            ..Camera::pbr_3d()
         },
         Transform::from_translation(Vec3::new(0.3, 4.9, 13.8))
             .looking_at(Vec3::new(0.0, 2.75, -0.8), Vec3::Y),
@@ -909,7 +909,7 @@ fn animate_shrine(
 fn handle_shrine_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut settings: ResMut<ToonSettings>,
-    mut bloom: Query<&mut BloomSettings, With<Camera3d>>,
+    mut bloom: Query<(&Camera, &mut BloomSettings)>,
     mut hud: ResMut<ShrineHudState>,
 ) {
     let mut dirty = false;
@@ -947,7 +947,7 @@ fn handle_shrine_keys(
         dirty = true;
     }
     if keys.just_pressed(KeyCode::KeyB)
-        && let Ok(mut bloom) = bloom.single_mut()
+        && let Some((_, mut bloom)) = bloom.iter_mut().find(|(camera, _)| camera.pbr().is_some())
     {
         settings.bloom_enabled = !settings.bloom_enabled;
         bloom.intensity = if settings.bloom_enabled {

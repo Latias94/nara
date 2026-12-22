@@ -47,7 +47,12 @@ fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
     graded = max(graded * vec3f(1.0 + warmth + tint, 1.0 - tint, 1.0 - warmth + tint), vec3f(0.0));
     let primary_domain = parameters.secondary.z;
     let secondary_domain = parameters.secondary.w;
-    if primary_domain != 0.0 && secondary_domain != 0.0 {
+    let identity_mix = secondary_domain < 0.0;
+    if identity_mix {
+        if primary_domain != 0.0 {
+            graded = mix(graded, sample_lut(color_lut, graded, primary_domain), parameters.primary.w);
+        }
+    } else if primary_domain != 0.0 && secondary_domain != 0.0 {
         let primary = sample_lut(color_lut, graded, primary_domain);
         let secondary = sample_lut(secondary_color_lut, graded, secondary_domain);
         graded = mix(primary, secondary, parameters.primary.w);

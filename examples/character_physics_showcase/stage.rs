@@ -237,15 +237,18 @@ pub(crate) fn build(world: &mut World, kit: &Kit, target: RenderTarget) -> DemoR
         .spawn((
             Name::new("Arena camera"),
             HdrSettings::aces(),
-            Camera3d {
+            Camera {
                 target,
-                projection: Projection3d::Perspective {
+                projection: CameraProjection::Perspective {
                     fov_y: 42.0_f32.to_radians(),
                     near: 0.09,
                     far: None,
                 },
-                msaa: MsaaSamples::X4,
-                ..Default::default()
+                pipeline: CameraPipeline::Pbr3d(Pbr3dCameraConfig {
+                    msaa: MsaaSamples::X4,
+                    ..Default::default()
+                }),
+                ..Camera::pbr_3d()
             },
             AtmosphericSky3d {
                 sun_direction: sun,

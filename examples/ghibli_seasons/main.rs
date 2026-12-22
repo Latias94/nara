@@ -8,7 +8,7 @@
 //! `MultiMesh3d` trees with phenology, `FoliageField3d`, `GpuParticleEmitter3d` 3D mesh particles,
 //! `CloudWeatherMap3d` + `HeroCloudVolume3d` + live Cloud IBL, responsive `DdgiVolume3d` +
 //! `GiDirtyRegion3d` + `GiEmissiveProxy3d`, `PainterlySettings3d`, `InkCreaseSettings3d`,
-//! pre-resident 4-season dual-LUT `ColorGradingSettings`, `LensTrack3d`, and transactional
+//! pre-resident 4-season dual-LUT `ColorGradingSettings`, `LensTrack`, and transactional
 //! `UiLivePreviewMode::Live` Fret HUD.
 //!
 //! Run `cargo run --locked --example ghibli_seasons --no-default-features --features dev-3d -- --help`

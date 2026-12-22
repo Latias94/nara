@@ -136,6 +136,29 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     );
 }
 
+#[test]
+fn sample_count_key_changes_and_removal_cut_both_histories() {
+    let mut previous = manual_temporal_sample(Vec3::ZERO, Mat4::IDENTITY);
+    // The 3D pass includes the sample count in the geometry revision, even for Off.
+    for (key, reset) in [
+        (Some(1), true),
+        (Some(4), true),
+        (Some(4), false),
+        (Some(1), true),
+        (None, true),
+        (None, false),
+    ] {
+        let mut next = previous;
+        next.cuts.geometry = key;
+        let context = next.context(Some(&previous), 1);
+        assert_eq!(
+            (context.reset_geometry, context.reset_lighting),
+            (reset, reset)
+        );
+        previous = next;
+    }
+}
+
 fn manual_temporal_sample(position: Vec3, relative: Mat4) -> TemporalSample {
     let extent = Extent2d::new(64, 64).unwrap();
     TemporalSample {

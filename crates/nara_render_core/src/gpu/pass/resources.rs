@@ -170,9 +170,8 @@ impl TemporalSample {
                 || camera.position.distance_squared(self.camera.position) > 32.0_f32.powi(2)
                 || camera.forward.dot(self.camera.forward) < 0.5
                 || camera.right.dot(self.camera.right) < 0.5
-        }) || previous.is_some_and(|prev| {
-            self.cuts.geometry.is_some() && prev.cuts.geometry != self.cuts.geometry
-        });
+        }) || previous
+            .is_some_and(|prev| prev.cuts.geometry != self.cuts.geometry);
         let previous_camera = previous_camera
             .filter(|_| !reset_geometry)
             .unwrap_or(self.camera);

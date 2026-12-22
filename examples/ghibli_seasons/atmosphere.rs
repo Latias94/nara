@@ -75,13 +75,13 @@ fn spawn_lut_warmup(
     };
     let camera = world
         .spawn((
-            Camera3d {
+            Camera {
                 target: RenderTarget::Image(image),
-                ..Default::default()
+                render_layers: RenderLayers::NONE,
+                ..Camera::pbr_3d()
             },
             grade,
             Transform::IDENTITY,
-            RenderLayers::NONE,
             PlanarReflectionGuard,
         ))
         .id();
@@ -365,9 +365,9 @@ pub fn sync_atmosphere_and_gi(
                     TimeOfDay::Moonlight => 0.6,
                 }
             };
-            let mut view = world.get_mut::<Camera3d>(camera).expect("showcase camera");
-            if view.exposure != ev {
-                view.exposure = ev;
+            let mut view = world.get_mut::<Camera>(camera).expect("showcase camera");
+            if view.pbr().is_some_and(|pbr| pbr.exposure != ev) {
+                view.pbr_mut().unwrap().exposure = ev;
             }
         }
         if shot_changed || previous_style != rig.style {

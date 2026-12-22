@@ -17,14 +17,15 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let cube = fixture_cube()?;
     let camera = world
         .spawn((
-            Camera3d {
+            Camera {
                 target,
-                projection: Projection3d::Orthographic {
-                    viewport_height: 2.0,
+                projection: CameraProjection::Orthographic {
+                    height: 2.0,
+                    zoom: 1.,
                     near: 0.1,
                     far: 10.0,
                 },
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             Transform::from_translation(2.0 * Vec3::Z),
             cube.clone(),

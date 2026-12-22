@@ -41,6 +41,15 @@ pub use nara_asset::watch as asset_watch;
 pub use nara_audio as audio;
 #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
 pub use nara_camera_rig as camera_rig;
+
+/// Explicit gameplay observer used to select music from atmosphere volumes.
+#[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, nara_ecs::Resource)]
+pub enum PrimaryMusicObserver {
+    Listener2d(nara_ecs::Entity),
+    Listener3d(nara_ecs::Entity),
+    Player(nara_ecs::Entity),
+}
 #[cfg(feature = "content")]
 pub use nara_content as content;
 #[cfg(feature = "gi-3d")]
@@ -223,6 +232,11 @@ pub mod __macro_support {
 #[cfg(feature = "runtime-core")]
 mod plugins;
 
+#[cfg(all(
+    feature = "runtime-ui",
+    any(feature = "runtime-2d", feature = "render-3d")
+))]
+pub use plugins::AtmosphereUiSchedulePlugin;
 #[cfg(feature = "runtime-core")]
 pub use plugins::{DefaultPlugins, MinimalPlugins};
 
@@ -278,8 +292,6 @@ pub mod prelude {
     pub use nara_asset::{export_mesh_to_glb, export_scene_to_glb};
     #[cfg(feature = "audio")]
     pub use nara_audio::{builtin_audio_schemas, prelude::*};
-    #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
-    pub use nara_camera_rig::prelude::*;
     #[cfg(feature = "content")]
     pub use nara_content::prelude::*;
     #[cfg(all(feature = "content", feature = "scene-authoring"))]
@@ -344,7 +356,7 @@ pub mod prelude {
     ))]
     pub use nara_render_core::{
         NormalizedViewport, PostProcessMode, RenderImage2d, RenderImagePacket, RenderImageTargets,
-        RenderTargetDependency, ViewLoadOp, WorldCanvas, WorldPointer,
+        RenderTargetDependency, ViewLoadOp, ViewOverrides, WorldCanvas, WorldPointer,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -364,7 +376,9 @@ pub mod prelude {
         feature = "render-wgpu"
     ))]
     pub use nara_render_data::{
-        AlphaMode, CameraPresentationPoses3d, RenderLayers, builtin_render_data_schemas, prelude::*,
+        AlphaMode, AtmosphereSettings, Camera, CameraPipeline, CameraPresentationPoses,
+        CameraProjection, Flat2dCameraConfig, Pbr3dCameraConfig, PixelArtPreset2d, RenderLayers,
+        builtin_render_data_schemas, prelude::*,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -447,6 +461,8 @@ pub mod prelude {
     };
     #[cfg(feature = "world-3d-sim")]
     pub use nara_world_3d::{Heightfield3dLoader, prelude::*};
+    #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
+    pub use {crate::PrimaryMusicObserver, nara_camera_rig::prelude::*};
 }
 
 #[cfg(all(test, feature = "ui-source"))]

@@ -311,10 +311,10 @@ pub fn setup(
         registry.register_view_pass(ViewPipelineId::RENDER_3D, CloudLabPipeline::default())?;
     }
     world.spawn((
-        Camera3d {
+        Camera {
             target,
-            msaa: MsaaSamples::Off,
-            ..Default::default()
+
+            ..Camera::pbr_3d()
         },
         Transform::from_translation(studio.eye()).looking_at(studio.focus, Vec3::Y),
         HdrSettings::aces(),

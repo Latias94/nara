@@ -344,17 +344,20 @@ pub fn setup_foundry(
             smoothness: 0.62,
             roundness: 0.35,
         },
-        Camera3d {
+        Camera {
             target: main_target,
-            projection: Projection3d::Perspective {
+            render_layers: RenderLayers::DEFAULT.union(DISPLAY_LAYER),
+            projection: CameraProjection::Perspective {
                 fov_y: 43.0_f32.to_radians(),
                 near: 0.1,
                 far: None,
             },
-            msaa: MsaaSamples::X4,
-            ..Default::default()
+            pipeline: CameraPipeline::Pbr3d(Pbr3dCameraConfig {
+                msaa: MsaaSamples::X4,
+                ..Default::default()
+            }),
+            ..Camera::pbr_3d()
         },
-        RenderLayers::DEFAULT.union(DISPLAY_LAYER),
         main_cam_transform,
         Skybox {
             color: Color::rgb(0.02, 0.03, 0.05),
@@ -393,15 +396,15 @@ pub fn setup_foundry(
         world.spawn((
             Name::new("SecurityRttCamera"),
             SecurityCamera,
-            Camera3d {
+            Camera {
                 target: RenderTarget::Image(rtt_packet.image()),
-                projection: Projection3d::Perspective {
+                projection: CameraProjection::Perspective {
                     fov_y: 61.0_f32.to_radians(),
                     near: 0.1,
                     far: None,
                 },
-                msaa: MsaaSamples::Off,
-                ..Default::default()
+
+                ..Camera::pbr_3d()
             },
             security_camera_transform(time),
             cool_env.clone(),
@@ -1136,7 +1139,7 @@ fn handle_toggles(
     keys: Res<ButtonInput<KeyCode>>,
     mut config: ResMut<FoundryConfig>,
     mut hud: ResMut<FoundryHudState>,
-    mut cameras: Query<(&mut Camera3d, &mut GtaoSettings, &mut BloomSettings), With<MainCamera>>,
+    mut cameras: Query<(&mut Camera, &mut GtaoSettings, &mut BloomSettings), With<MainCamera>>,
     mut shadows: ResMut<ShadowFilterMode>,
     mut transparency: ResMut<TransparencyMode>,
     mut glass: Query<&mut Visibility, With<SafetyGlass>>,
@@ -1177,13 +1180,13 @@ fn handle_toggles(
             (KeyCode::Digit5, CameraShading3d::AmbientOcclusion),
         ] {
             if keys.just_pressed(key) {
-                camera.shading = mode;
+                camera.pbr_mut().unwrap().shading = mode;
                 dirty = true;
             }
         }
         if keys.just_pressed(KeyCode::KeyM) {
             config.msaa_x4 = !config.msaa_x4;
-            camera.msaa = if config.msaa_x4 {
+            camera.pbr_mut().unwrap().msaa = if config.msaa_x4 {
                 MsaaSamples::X4
             } else {
                 MsaaSamples::Off

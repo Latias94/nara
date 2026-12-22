@@ -1,6 +1,26 @@
 use nara_app::App;
 use nara_render_core::plugin;
 
+#[test]
+fn canvas_plugin_key_includes_scale_and_sampling() {
+    use nara_render_core::{PixelArtPreset2d, WorldCanvas};
+    let preset = PixelArtPreset2d::default();
+    for other in [
+        preset,
+        preset.with_integer_scaling(false),
+        preset.with_nearest_sampling(false),
+    ] {
+        let mut app = App::new();
+        app.add_plugins(plugin(WorldCanvas::from_pixel_art(preset)))
+            .unwrap();
+        assert_eq!(
+            app.add_plugins(plugin(WorldCanvas::from_pixel_art(other)))
+                .is_ok(),
+            other == preset
+        );
+    }
+}
+
 #[cfg(feature = "wgpu")]
 #[test]
 fn runtime_requests_both_grading_luts_at_zero_blend() {

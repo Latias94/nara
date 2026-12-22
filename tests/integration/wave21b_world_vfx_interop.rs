@@ -15,7 +15,7 @@ use nara::{
     },
     render_wgpu::{wgpu, write_rgba8_png},
     render3d::{
-        AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, PointLight, Projection3d, geometry,
+        AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass, PointLight, geometry,
     },
     scene::spatial::{GlobalTransform, SpatialPlugin, Transform},
     vfx3d::{
@@ -129,9 +129,7 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
             .resource_mut::<Assets<MeshAsset>>()
             .insert(leaf_handle, leaf_mesh());
 
-        camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         world.spawn(AmbientLight {
             color: Color::rgb(0.55, 0.65, 0.82),
             intensity: 0.45,
@@ -246,8 +244,9 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
         )
         .affine(),
     );
-    let projection = Projection3d::Orthographic {
-        viewport_height: 15.0,
+    let projection = CameraProjection::Orthographic {
+        height: 15.0,
+        zoom: 1.,
         near: 0.1,
         far: 60.0,
     };
@@ -263,6 +262,7 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
         app.update_with_delta(dt).unwrap();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id: view_id,
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),

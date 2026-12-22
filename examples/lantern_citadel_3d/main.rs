@@ -76,16 +76,16 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
     let world = app.world_mut()?;
     world.spawn((
         MainView,
-        Camera3d {
+        Camera {
             target,
-            projection: Projection3d::Perspective {
+            projection: CameraProjection::Perspective {
                 fov_y: 42f32.to_radians(),
                 near: 0.1,
                 far: None,
             },
-            msaa: MsaaSamples::Off,
+
             clear_color: Some(Color::rgb(0.012, 0.018, 0.075)),
-            ..Default::default()
+            ..Camera::pbr_3d()
         },
         Transform::default(),
         HdrSettings::aces(),

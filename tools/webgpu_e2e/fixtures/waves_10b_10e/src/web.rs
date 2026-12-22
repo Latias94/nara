@@ -118,8 +118,8 @@ pub(super) fn camera_pose(frame: u32, left: bool) -> Transform {
 fn animate(
     mut frame: Local<u32>,
     time: Res<VirtualTime>,
-    mut cameras: Query<(&mut Camera3d, &mut Transform, &mut DayNightCycle3d)>,
-    mut boat: Single<&mut Transform, (With<Boat>, Without<Camera3d>)>,
+    mut cameras: Query<(&mut Camera, &mut Transform, &mut DayNightCycle3d)>,
+    mut boat: Single<&mut Transform, (With<Boat>, Without<Camera>)>,
 ) {
     for (mut camera, mut pose, mut cycle) in &mut cameras {
         let left = camera.order == 0;

@@ -55,7 +55,7 @@ fn install(planar: bool, volume: bool, optional: bool) -> App {
     #[cfg(feature = "runtime-2d")]
     if planar {
         app.add_plugins((
-            nara::render2d::Camera2dPlugin,
+            nara::render2d::FlatViewPlugin,
             nara::render2d::mesh2d::Mesh2dPlugin,
             nara::render2d::particles::ParticlePlugin,
             nara::render2d::animation::SpriteAnimationPlugin,
@@ -87,13 +87,11 @@ fn install(planar: bool, volume: bool, optional: bool) -> App {
             app.add_plugin(nara::physics3d::ragdoll::Ragdoll3dPlugin)
                 .unwrap();
         }
-        #[cfg(feature = "camera-rig-2d")]
-        if planar {
-            app.add_plugin(nara::camera_rig::CameraRig2dPlugin).unwrap();
-        }
-        #[cfg(feature = "camera-rig-3d")]
-        if volume {
-            app.add_plugin(nara::camera_rig::CameraRig3dPlugin).unwrap();
+        #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
+        if (planar && cfg!(feature = "camera-rig-2d"))
+            || (volume && cfg!(feature = "camera-rig-3d"))
+        {
+            app.add_plugin(CameraRigPlugin).unwrap();
         }
         #[cfg(feature = "picking-2d")]
         if planar {
@@ -184,13 +182,43 @@ fn exercise(mut app: App, rebase: bool, order: bool) {
         ),
     )
     .unwrap();
-    for label in [
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let runs = Arc::new([const { AtomicUsize::new(0) }; 7]);
+    for (index, label) in [
         StartupStage::Scene.intern(),
+        CoreStage::TaskUpdate.intern(),
         CoreStage::FixedUpdate.intern(),
         CoreStage::PostUpdate.intern(),
         CoreStage::Extract.intern(),
+        CoreStage::Last.intern(),
         WorldOriginRebase.intern(),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let counts = Arc::clone(&runs);
+        use nara::scene::spatial::{
+            SpatialConsumerSet, SpatialExtractSet, SpatialFixedSet, SpatialTaskSet,
+            WorldOriginRebaseSet,
+        };
+        let count = move || {
+            counts[index].fetch_add(1, Ordering::Relaxed);
+        };
+        let probe = match index {
+            0 => count.after(SpatialSet::StartupReady),
+            1 => count.after(SpatialTaskSet::Effects),
+            2 => count
+                .in_set(nara::app::FixedUpdateSet::Finalize)
+                .after(SpatialFixedSet::AudioSpatial),
+            3 => count.after(SpatialConsumerSet::FloatingText),
+            4 => count.after(SpatialExtractSet::PublishViews),
+            5 => count.into_configs(),
+            _ => count.after(WorldOriginRebaseSet),
+        };
+        app.add_systems(label, probe).unwrap();
         assert_strict_schedule(&mut app, label);
     }
     let world = app.world_mut().unwrap();
@@ -297,6 +325,9 @@ fn exercise(mut app: App, rebase: bool, order: bool) {
             .z,
         11.0
     );
+    let counts = runs.each_ref().map(|value| value.load(Ordering::Relaxed));
+    // Five display frames, three paused. The exact tick runs services but no extraction.
+    assert_eq!(counts, [1, 6, 1, 2, 5, 5, if rebase { 2 } else { 0 }]);
 }
 
 #[cfg(any(feature = "runtime-2d", feature = "render-3d"))]
@@ -332,11 +363,31 @@ fn strict_mixed_plugin_matrix_builds_and_runs_every_spatial_schedule() {
 #[test]
 fn strict_volume_with_world_ui_builds_and_runs_every_spatial_schedule() {
     let mut app = install(false, true, true);
-    app.add_plugin(nara::ui::UiPlugin).unwrap();
+    app.add_plugins((nara::ui::UiPlugin, nara::AtmosphereUiSchedulePlugin))
+        .unwrap();
     exercise(app, true, true);
 }
 
-#[cfg(not(any(feature = "runtime-2d", feature = "render-3d")))]
+#[cfg(any(
+    feature = "camera-rig-2d",
+    all(feature = "render-3d", feature = "camera-rig-3d")
+))]
+#[test]
+fn repeated_rig_definition_is_reused_and_manual_duplicate_rejected() {
+    use nara::app::PluginDefinition;
+    let mut app = install(
+        cfg!(feature = "camera-rig-2d"),
+        cfg!(feature = "camera-rig-3d"),
+        false,
+    );
+    for _ in 0..2 {
+        app.add_plugins(PluginDefinition::for_default::<CameraRigPlugin>())
+            .unwrap();
+    }
+    assert!(app.add_plugin(CameraRigPlugin).is_err());
+    exercise(app, true, true);
+}
+
 #[test]
 fn strict_headless_defaults_build_and_run_every_spatial_schedule() {
     let mut app = App::new();

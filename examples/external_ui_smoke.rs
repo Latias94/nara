@@ -97,7 +97,7 @@ mod native {
                 consumer: RenderTarget::PrimaryWindow,
             });
             world.spawn((
-                Camera2d::default().with_target(RenderTarget::Image(image)),
+                Camera::flat_2d().with_target(RenderTarget::Image(image)),
                 Transform::default(),
                 ScreenFadeSettings {
                     enabled: true,
