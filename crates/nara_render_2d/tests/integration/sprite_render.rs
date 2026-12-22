@@ -9,7 +9,7 @@ use nara_asset::{AssetEvents, AssetStates, Assets, Handle};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, World, schedule::IntoScheduleConfigs};
 use nara_render_2d::{
-    Camera2d, Camera2dPlugin,
+    Camera, FlatViewPlugin,
     material::{AlphaMode, SamplerDescriptor},
     sprite::{Sprite, TextureRegion},
     sprite_render::{
@@ -95,6 +95,7 @@ fn palette_materials(id: &str, alpha_mode: AlphaMode) -> Material2dLibrary {
 
 fn test_view() -> ExtractedView {
     ExtractedView {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,
@@ -120,7 +121,7 @@ fn sprite_app() -> App {
     app.add_plugins((
         nara_scene::spatial::SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -245,9 +246,9 @@ fn world_depth_and_authored_layers_sort_together_before_sibling_order() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();
     world.spawn((
-        Camera2d {
+        Camera {
             viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-            ..Camera2d::default()
+            ..Camera::default()
         },
         Transform::IDENTITY,
     ));
@@ -322,9 +323,9 @@ fn same_layer_sprites_sort_by_painter_depth_then_sibling_order() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();
     world.spawn((
-        Camera2d {
+        Camera {
             viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-            ..Camera2d::default()
+            ..Camera::default()
         },
         Transform::IDENTITY,
     ));
@@ -587,9 +588,9 @@ fn hidden_hierarchy_leaves_only_explicitly_visible_world_renderables() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();
     world.spawn((
-        Camera2d {
+        Camera {
             viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-            ..Camera2d::default()
+            ..Camera::default()
         },
         Transform::IDENTITY,
     ));
@@ -679,9 +680,9 @@ fn queueing_records_missing_prepared_texture_snapshot() {
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
-            Camera2d {
+            Camera {
                 viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-                ..Camera2d::default()
+                ..Camera::default()
             },
             Transform::default(),
         ));
@@ -713,9 +714,9 @@ fn queueing_uses_prepared_image_resource_keys_and_uvs() {
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
-            Camera2d {
+            Camera {
                 viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-                ..Camera2d::default()
+                ..Camera::default()
             },
             Transform::default(),
         ));
@@ -803,10 +804,15 @@ fn custom_material_captures_second_texture_and_preserves_stock_order() {
     insert_loaded_image(&mut app, texture);
     let world = app.world_mut().unwrap();
     world.spawn((
-        Camera2d {
+        Camera {
             target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
             viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-            viewport_height: 100.0,
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 100.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            },
             ..Default::default()
         },
         Transform::default(),
@@ -899,10 +905,15 @@ fn missing_custom_material_texture_skips_only_that_item() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();
     world.spawn((
-        Camera2d {
+        Camera {
             target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
             viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-            viewport_height: 100.0,
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 100.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            },
             ..Default::default()
         },
         Transform::default(),
@@ -952,9 +963,9 @@ fn same_image_with_different_samplers_splits_batches() {
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
-            Camera2d {
+            Camera {
                 viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-                ..Camera2d::default()
+                ..Camera::default()
             },
             Transform::default(),
         ));
@@ -1007,11 +1018,16 @@ fn app_pipeline_extracts_tilemaps_into_batches() {
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
-            Camera2d {
+            Camera {
                 target,
                 viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-                viewport_height: 100.0,
-                ..Camera2d::default()
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: 100.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                },
+                ..Camera::default()
             },
             Transform::default(),
         ));
@@ -1086,11 +1102,16 @@ fn tilemap_extraction_applies_tileset_image_and_atlas_uvs() {
 fn a_missing_tileset_handle_does_not_render_its_cells_as_white_quads() {
     let mut app = sprite_app();
     app.world_mut().unwrap().spawn((
-        Camera2d {
+        Camera {
             target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
             viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-            viewport_height: 100.0,
-            ..Camera2d::default()
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 100.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            },
+            ..Camera::default()
         },
         Transform::default(),
     ));

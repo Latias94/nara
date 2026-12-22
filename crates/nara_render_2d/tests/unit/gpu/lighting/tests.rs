@@ -54,6 +54,7 @@ fn per_view_budget_counts_match_selection_and_recover() {
         ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            nara_core::RenderLayerMask::DEFAULT,
             target,
             viewport,
             ViewMapping2d::orthographic(Mat3::from_translation(center), 2.0, viewport).unwrap(),
@@ -288,6 +289,7 @@ fn shadow_grid_includes_world_margin_and_halves_to_one() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         viewport,
         ViewMapping2d::orthographic(Mat3::IDENTITY, 10.0, viewport).unwrap(),
@@ -421,6 +423,7 @@ fn tiled_bvh_overflow_is_reported_without_jfa_overflow() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         viewport,
         ViewMapping2d::orthographic(Mat3::IDENTITY, 8.0, viewport).unwrap(),
@@ -491,6 +494,7 @@ fn check_standalone_lighting(downlevel: bool) {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         Entity::PLACEHOLDER,
+        nara_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(image.image()),
         viewport,
         ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport).unwrap(),

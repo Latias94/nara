@@ -393,6 +393,7 @@ fn view_selection_prefers_viewport_overlap_then_center_distance_minus_radius() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         viewport,
         ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap(),
@@ -459,6 +460,7 @@ fn view_lighting_follows_parallax_emitters_and_blockers() {
         let view = ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            nara_core::RenderLayerMask::DEFAULT,
             RenderTarget::PrimaryWindow,
             viewport,
             mapping,
@@ -569,6 +571,7 @@ fn eligible_offscreen_blockers_cannot_starve_the_visible_blocker() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         viewport,
         ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 20.0, viewport).unwrap(),
@@ -611,6 +614,7 @@ fn equal_distance_lights_sort_by_strength_then_entity_id() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         viewport,
         ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap(),
@@ -738,6 +742,7 @@ fn directional_layers_world_axis_and_shadow_selection_are_independent_of_local_b
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        layers.mask(),
         RenderTarget::PrimaryWindow,
         viewport,
         ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 4.0, viewport).unwrap(),

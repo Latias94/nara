@@ -20,7 +20,7 @@ use nara_render_core::{
 };
 use nara_scene::spatial::{SpatialPlugin, Transform};
 
-use crate::{Camera2d, Camera2dPlugin, gpu::tests::read};
+use crate::{Camera, FlatViewPlugin, gpu::tests::read};
 
 use nara_render_core::shader::register_post_process_wesl_importer;
 
@@ -84,7 +84,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
         AssetPlugin,
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
     ))
     .unwrap();
     app.set_asset_source(
@@ -107,7 +107,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     world.resource_mut::<RenderImageTargets>().insert(image);
     let camera = world
         .spawn((
-            Camera2d {
+            Camera {
                 target: RenderTarget::Image(image.image()),
                 ..Default::default()
             },

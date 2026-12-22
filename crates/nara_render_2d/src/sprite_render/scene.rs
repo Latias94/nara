@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use nara_core::Affine2;
 use nara_ecs::bevy_ecs::{entity::EntityHashMap, world::FromWorld};
-use nara_ecs::{Entity, Or, QueryState, Resource, With, Without, World, query_including_disabled};
+use nara_ecs::{Entity, Or, QueryState, Resource, With, World, query_including_disabled};
 use nara_render_core::{ExtractedView, ExtractedViews, RenderViewId, ViewMapping2d};
 use nara_render_data::{
     BackBufferCopy2d, BackBufferSprite2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
@@ -14,7 +14,7 @@ use nara_scene::spatial::{
 
 use crate::{
     camera::{
-        Camera2d,
+        Camera,
         parallax::{ParallaxAnchor2d, ParallaxPlacement, ParallaxScratch, is_disabled},
     },
     lighting::{LightingSources, LightingView2d},
@@ -40,10 +40,6 @@ pub(crate) struct ExtractedScene2d {
 impl ExtractedScene2d {
     pub(crate) fn view(&self, view: &ExtractedView) -> LightingView2d {
         self.views.get(&view.id).copied().unwrap_or_default()
-    }
-
-    pub(super) fn view_layers(&self, view: &ExtractedView) -> Option<RenderLayers> {
-        self.views.get(&view.id).map(|settings| settings.layers)
     }
 
     pub(crate) fn has_parallax(&self) -> bool {
@@ -87,7 +83,7 @@ pub(crate) struct SceneCapture {
     parented: QueryState<Entity, (Draws, With<ChildOf>)>,
     auxiliary: QueryState<(), Auxiliary>,
     effects: QueryState<(), Effects>,
-    parallax: QueryState<(), (With<ParallaxLayer2d>, Without<Camera2d>)>,
+    parallax: QueryState<Option<&'static Camera>, With<ParallaxLayer2d>>,
     scratch: ParallaxScratch,
     siblings: SiblingIndices,
     paths: Vec<(u32, Vec<usize>, Entity)>,
@@ -139,7 +135,10 @@ impl SceneCapture {
         scene.environment = EnvironmentSnapshot3d::capture(world);
 
         let effects = self.effects.iter(world).next().is_some();
-        let parallax = self.parallax.iter(world).next().is_some();
+        let parallax = self
+            .parallax
+            .iter(world)
+            .any(|camera| camera.and_then(Camera::flat).is_none());
         let order = effects || self.auxiliary.iter(world).next().is_some();
         if effects || parallax {
             for entity in self.draws.iter(world) {

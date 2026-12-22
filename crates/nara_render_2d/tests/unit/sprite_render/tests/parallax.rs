@@ -12,11 +12,16 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
     let cameras = centers.map(|center| {
         world
             .spawn((
-                Camera2d {
+                Camera {
                     target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
                     viewport,
-                    viewport_height: 100.0,
-                    ..Camera2d::default()
+                    projection: nara_render_data::CameraProjection::Orthographic {
+                        height: 100.0,
+                        zoom: 1.0,
+                        near: 0.1,
+                        far: 1000.0,
+                    },
+                    ..Camera::default()
                 },
                 Transform::from_xy(center.x, center.y),
             ))
@@ -137,4 +142,67 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
         .insert(Transform::from_xy(moved.x, moved.y));
     let second = update(&mut app, [moved, centers[1]]);
     assert!(Arc::ptr_eq(&first, &second));
+}
+
+#[test]
+fn queue_and_hud_keep_the_policy_extracted_before_camera_mutation() {
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    let camera = world
+        .spawn((
+            Camera {
+                target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
+                viewport: ViewportRect::new(0, 0, 100, 100),
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: 100.,
+                    zoom: 1.,
+                    near: 0.1,
+                    far: 1000.,
+                },
+                ..Camera::flat_2d()
+            },
+            Transform::from_xy(20., 0.),
+        ))
+        .id();
+    let sprite = world
+        .spawn((
+            Sprite::from_color(Vec2::ONE, Color::WHITE),
+            Transform::IDENTITY,
+            ParallaxLayer2d {
+                factor: Vec2::ONE,
+                offset: Vec2::ZERO,
+            },
+        ))
+        .id();
+    app.add_systems(
+        CoreStage::Extract,
+        (move |world: &mut World| {
+            let mut camera = world.get_mut::<Camera>(camera).unwrap();
+            let config = camera.flat_mut().unwrap();
+            config.parallax = !config.parallax;
+        })
+        .after(nara_scene::spatial::SpatialExtractSet::PublishViews),
+    )
+    .unwrap();
+    for expected in [Vec2::X * 20., Vec2::ZERO] {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        let view = &world.resource::<ExtractedViews>().as_slice()[0];
+        let pose = (world.resource::<ViewEntityTransform2d>().0)(world, sprite, view).unwrap();
+        assert_eq!(pose.translation, expected);
+        let item = &world.resource::<QueuedSpriteItems>().as_slice()[0];
+        assert!(
+            item.instance
+                .center
+                .abs_diff_eq(view.mapping_2d().unwrap().world_to_clip(expected), 1e-5)
+        );
+        #[cfg(feature = "wgpu")]
+        assert_eq!(
+            world
+                .resource::<super::super::scene::ExtractedScene2d>()
+                .view(view)
+                .disable_parallax,
+            expected == Vec2::ZERO
+        );
+    }
 }

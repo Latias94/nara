@@ -4,7 +4,7 @@ use nara_asset::{BlendMode, Handle, add_asset};
 use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_2d::{
-    Camera2d,
+    Camera,
     lighting::{
         LightOccluder2d, LightShadow2d, Lighting2d, LightingDefaults2d, PointLight2d, Unlit2d,
     },
@@ -40,7 +40,7 @@ fn workshop_showcase_gpu_readback() {
     .with_post_process_mode(PostProcessMode::Disabled);
     let (mut app, camera) = fixture_for(image, VIEW_HEIGHT);
     let world = app.world_mut().unwrap();
-    world.get_mut::<Camera2d>(camera).unwrap().clear_color = Some(Color::from_hex(0x0b111b));
+    world.get_mut::<Camera>(camera).unwrap().clear_color = Some(Color::from_hex(0x0b111b));
     world.insert_resource(LightingDefaults2d(Lighting2d {
         ambient: Color::rgb(0.18, 0.21, 0.27),
     }));

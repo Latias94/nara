@@ -18,7 +18,7 @@ use nara_ecs::{
 use nara_render_core::{Extent2d, RenderImage2d, RenderTarget};
 #[cfg(feature = "wgpu")]
 use nara_render_core::{
-    ExtractedView, PresentedRay3d, RenderImageRegistration, RenderPresentationStamp, RenderViewId,
+    ExtractedView, RenderImageRegistration, RenderPresentationStamp, RenderViewId,
 };
 use nara_window::WindowId;
 
@@ -461,11 +461,11 @@ impl Ui {
             #[cfg(feature = "wgpu")]
             if surface.world.visible && !settings.visible
                 || surface.world.interactive && !settings.interactive
-                || settings.layers != surface.world.layers
             {
                 surface.invalidate_world_input();
             }
-            // Keep the authored pose separate from the geometry published by a draw.
+            // Pose and layer changes affect the next draw. Retain each target's
+            // clickable geometry until its replacement is actually presented.
             surface.mode = mode;
             surface.world = settings;
         }
@@ -527,6 +527,8 @@ pub struct WorldUiPresentation {
     /// GPU work attributed to this view's draw of the panel.
     pub work: UiFrameWork,
     pub(crate) layout_revision: u64,
+    /// Frozen sort key used by the painter for panels without depth testing.
+    pub(crate) painter_depth: f64,
 }
 
 #[cfg(feature = "wgpu")]
@@ -641,6 +643,14 @@ impl Surface {
                     .is_some_and(|current| current.views.is_empty())
                 {
                     self.retire_world_window(window);
+                } else if let Some((owner, view)) = self.world_focus
+                    && owner == window
+                    && self.world_presented.get(&window).is_some_and(|current| {
+                        !current.views.iter().any(|item| item.view.id == view)
+                    })
+                {
+                    self.world_focus = None;
+                    self.document.blur_world_input();
                 }
             }
             RenderTarget::Image(image) => {
@@ -677,13 +687,6 @@ impl Surface {
         self.world_focus
             .and_then(|(_, id)| views.clone().find(|view| view.view.id == id))
             .or_else(|| views.next())
-    }
-
-    pub(crate) fn presented_world_mode(&self, ray: PresentedRay3d) -> Option<UiSurfaceMode> {
-        Some(
-            self.world_presentation(ray.target, ray.view, ray.presentation)?
-                .mode,
-        )
     }
 
     pub(crate) fn world_presentation(

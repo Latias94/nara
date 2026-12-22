@@ -9,7 +9,7 @@ use nara_scene::spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform};
 use nara_window::{PrimaryWindowId, Window, WindowId, WindowResolution};
 
 use crate::{
-    Camera2d, Camera2dPlugin,
+    Camera, FlatViewPlugin,
     sprite::Sprite,
     sprite_render::SpriteRenderPlugin,
     tilemap::{TileCell, TileCoord, TileIndex, Tilemap},
@@ -54,7 +54,7 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -70,9 +70,14 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
     world.insert_resource(PrimaryWindowId(first.id));
     for window in [&first, &second] {
         world.spawn(window.clone());
-        world.spawn(Camera2d {
+        world.spawn(Camera {
             target: RenderTarget::Window(window.id),
-            viewport_height: 2.0,
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 2.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            },
             ..Default::default()
         });
     }
@@ -312,7 +317,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -337,10 +342,15 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
     .enumerate()
     {
         world.spawn((
-            Camera2d {
+            Camera {
                 target,
                 viewport: ViewportRect::new(x, 0, width, 4),
-                viewport_height: 4.0,
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: 4.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                },
                 order: order as i32,
                 ..Default::default()
             },

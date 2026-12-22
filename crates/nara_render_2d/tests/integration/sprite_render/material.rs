@@ -107,7 +107,7 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
     app.add_systems(CoreStage::Update, move |world: &mut World| {
         if world.resource::<nara_app::RealTime>().frame == 2 {
             for camera in cameras {
-                world.entity_mut(camera).remove::<Camera2d>();
+                world.entity_mut(camera).remove::<Camera>();
             }
         }
     })
@@ -315,11 +315,16 @@ fn publish_image_snapshot(
 fn spawn_camera(world: &mut World) -> Entity {
     world
         .spawn((
-            Camera2d {
+            Camera {
                 target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
                 viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-                viewport_height: 100.0,
-                ..Camera2d::default()
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: 100.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                },
+                ..Camera::default()
             },
             Transform::default(),
         ))

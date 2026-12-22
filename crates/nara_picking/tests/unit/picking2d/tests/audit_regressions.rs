@@ -1,7 +1,7 @@
 use nara_app::RealTime;
 use nara_core::{Affine3A, Vec3};
 use nara_ecs::Disabled;
-use nara_render_2d::{Camera2d, Camera2dPlugin};
+use nara_render_2d::{Camera, FlatViewPlugin};
 use nara_render_frame::{RenderFramePacket, RenderPlugin};
 use nara_scene::{
     FloatingOrigin3d, WorldOriginOffset3d, WorldOriginRebase,
@@ -23,7 +23,7 @@ fn app(camera_center: Vec2) -> (App, Window) {
         SpatialPlugin,
         InputPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         RayPick2dPlugin,
     ))
     .unwrap();
@@ -36,8 +36,13 @@ fn app(camera_center: Vec2) -> (App, Window) {
     let world = app.world_mut().unwrap();
     world.spawn(window.clone());
     world.spawn((
-        Camera2d {
-            viewport_height: 100.0,
+        Camera {
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 100.,
+                zoom: 1.,
+                near: 0.1,
+                far: 1000.,
+            },
             ..Default::default()
         },
         Transform::from_translation(camera_center.extend(0.0)),
@@ -360,4 +365,273 @@ fn retained_2d_presentation_keeps_the_same_painter_winner_across_origin_domains(
 
     let hit = click(&mut app).unwrap();
     assert_eq!((hit.entity, hit.world_position), (exempt, Vec2::Y * REBASE));
+}
+
+#[test]
+fn pixel_canvas_picks_only_inside_the_presented_half_open_rect() {
+    use nara_render_data::PixelArtPreset2d;
+    for (dpi, left, top, right, bottom) in [
+        (1.0, 80., 120., 720., 480.),
+        (1.25, 20., 105., 980., 645.),
+        (1.5, 120., 180., 1080., 720.),
+        (2.0, 0., 150., 1600., 1050.),
+    ] {
+        let mut app = App::new();
+        app.add_plugins((
+            SpatialPlugin,
+            InputPlugin,
+            RenderPlugin::default(),
+            FlatViewPlugin,
+            RayPick2dPlugin,
+        ))
+        .unwrap();
+        let window = Window {
+            resolution: WindowResolution::new((800. * dpi) as u32, (600. * dpi) as u32)
+                .with_scale_factor(dpi),
+            focused: true,
+            ..Default::default()
+        };
+        app.insert_resource(PrimaryWindowId(window.id)).unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn(window.clone());
+        let layers = RenderLayers::layer(5);
+        let camera = world
+            .spawn((
+                Camera::pixel_art(PixelArtPreset2d::new(nara_core::UVec2::new(320, 180)))
+                    .unwrap()
+                    .with_render_layers(layers),
+                Transform::from_xy(-0.5, 0.5),
+            ))
+            .id();
+        // Cover the bars as well, so only presentation clipping can reject them.
+        let object = world
+            .spawn((
+                Sprite::from_color(Vec2::splat(2000.), Color::WHITE),
+                Pickable2d,
+                layers,
+                Transform::IDENTITY,
+            ))
+            .id();
+        let runtime = RuntimeInstance::start(App::new()).unwrap();
+        let generation = runtime.generation();
+        runtime.finish().unwrap();
+        app.update_display_boundary(false).unwrap();
+        let views = app.world().resource::<ExtractedViews>();
+        let view = views.as_slice()[0];
+        assert_eq!(view.viewport, ViewportRect::new(0, 0, 320, 180).unwrap());
+        assert_eq!(view.view_layers, layers.mask());
+        let packet = build_render_frame_packet_with_world_canvas(
+            generation,
+            1,
+            Some(window.id),
+            [&window],
+            views,
+            views.world_canvas(),
+        )
+        .unwrap()
+        .unwrap();
+        publish(&mut app, &packet);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .render_layers = RenderLayers::NONE;
+        let center = Vec2::new(400., 300.);
+        let mut probe = |point| {
+            send(&mut app, true, [press(point), release(point)])
+                .into_iter()
+                .find_map(|event| match event {
+                    PointerPickEvent2d::Click { pick, .. } => Some(pick.hit),
+                    _ => None,
+                })
+        };
+        let hit = probe(center).unwrap();
+        assert_eq!(hit.entity, object);
+        assert_eq!(hit.world_position, Vec2::new(-1., 1.));
+        for (axis, low, high) in [(0, left, right), (1, top, bottom)] {
+            let low = (low / dpi) as f32;
+            let high = (high / dpi) as f32;
+            for (edge, inside) in [
+                (low.next_down(), false),
+                (low, true),
+                (low.next_up(), true),
+                (high.next_down(), true),
+                (high, false),
+                (high.next_up(), false),
+            ] {
+                let mut point = center;
+                point[axis] = edge;
+                assert_eq!(
+                    probe(point).map(|hit| hit.entity),
+                    inside.then_some(object),
+                    "dpi={dpi}, point={point:?}"
+                );
+            }
+        }
+
+        // Removing the last declaration retires the previous automatic canvas.
+        let world = app.world_mut().unwrap();
+        *world.get_mut::<Camera>(camera).unwrap() = Camera::flat_2d();
+        app.update_display_boundary(false).unwrap();
+        let views = app.world().resource::<ExtractedViews>();
+        assert!(views.world_canvas().is_none());
+        assert_eq!(
+            views.as_slice()[0].viewport.physical_width,
+            window.resolution.physical_width
+        );
+        let explicit = nara_render_frame::WorldCanvas::new(480, 270).unwrap();
+        app.insert_resource(explicit).unwrap();
+        app.update_display_boundary(false).unwrap();
+        let views = app.world().resource::<ExtractedViews>();
+        assert_eq!(views.world_canvas(), Some(explicit));
+        assert_eq!(views.as_slice()[0].viewport.extent(), explicit.extent());
+    }
+}
+
+#[test]
+fn orthographic_pbr_drawable_keeps_its_flat_parallax_role_without_adding_a_view() {
+    use nara_render_data::{CameraPipelines, ParallaxLayer2d};
+    use nara_scene::components::CameraKind;
+
+    let (mut app, window) = app(Vec2::X * 20.0);
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<CameraPipelines>()
+        .register(CameraKind::Pbr3d);
+    let object = world
+        .spawn((
+            Camera::pbr_3d()
+                .try_with_projection(Camera::flat_2d().projection)
+                .unwrap(),
+            sprite(),
+            Pickable2d,
+            Transform::IDENTITY,
+            ParallaxLayer2d {
+                offset: Vec2::ZERO,
+                factor: Vec2::ONE,
+            },
+        ))
+        .id();
+    let packet = capture(&mut app, &window);
+    let [view] = packet.views() else {
+        panic!("expected only the flat view")
+    };
+    assert_ne!(view.camera_entity, object);
+    assert_eq!(
+        RayPickQuery2d::pick_pointer(app.world(), view, CENTER)
+            .unwrap()
+            .entity,
+        object
+    );
+    publish(&mut app, &packet);
+    assert_eq!(click(&mut app).unwrap().entity, object);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Camera>(view.camera_entity)
+        .unwrap()
+        .flat_mut()
+        .unwrap()
+        .parallax = false;
+    let packet = capture(&mut app, &window);
+    publish(&mut app, &packet);
+    assert!(click(&mut app).is_none());
+    let hit =
+        RayPickQuery2d::pick_pointer(app.world(), &packet.views()[0], CENTER - Vec2::X * 20.0)
+            .unwrap();
+    assert_eq!(hit.entity, object);
+}
+
+#[test]
+fn mesh_draw_transform_direct_query_and_cpu_edges_agree_with_and_without_parallax() {
+    use nara_render_frame::runtime_integration::ViewEntityTransform2d;
+    for enabled in [false, true] {
+        let center = Vec2::X * 20.;
+        let (mut app, window) = app(center);
+        let world = app.world_mut().unwrap();
+        world
+            .query::<&mut Camera>()
+            .single_mut(world)
+            .unwrap()
+            .flat_mut()
+            .unwrap()
+            .parallax = enabled;
+        let mesh = triangle_mesh(world);
+        let entity = world
+            .spawn((
+                mesh,
+                Transform::IDENTITY,
+                Pickable2d,
+                nara_render_data::ParallaxLayer2d {
+                    factor: Vec2::ONE,
+                    offset: Vec2::ZERO,
+                },
+            ))
+            .id();
+        let packet = capture(&mut app, &window);
+        let view = &packet.views()[0];
+        publish(&mut app, &packet);
+        let draw =
+            (app.world().resource::<ViewEntityTransform2d>().0)(app.world(), entity, view).unwrap();
+        assert_eq!(draw.translation, if enabled { center } else { Vec2::ZERO });
+        for position in [center, Vec2::ZERO] {
+            let point = view
+                .world_to_viewport(position + Vec2::splat(0.25))
+                .unwrap();
+            let expected = (position == draw.translation).then_some(entity);
+            assert_eq!(pick_mesh_pointer_2d(app.world(), view, point), expected);
+            let click = send(&mut app, true, [press(point), release(point)])
+                .into_iter()
+                .find_map(|event| match event {
+                    PointerPickEvent2d::Click { pick, .. } => Some(pick.hit.entity),
+                    _ => None,
+                });
+            assert_eq!(click, expected);
+        }
+    }
+}
+
+#[test]
+fn extracted_parallax_survives_camera_mutation_and_unpresented_replacement() {
+    use nara_render_frame::runtime_integration::ViewEntityTransform2d;
+    let (mut app, window) = app(Vec2::X * 20.);
+    let world = app.world_mut().unwrap();
+    let entity = world
+        .spawn((
+            sprite(),
+            Transform::IDENTITY,
+            Pickable2d,
+            nara_render_data::ParallaxLayer2d {
+                factor: Vec2::ONE,
+                offset: Vec2::ZERO,
+            },
+        ))
+        .id();
+    let packet = capture(&mut app, &window);
+    let view = &packet.views()[0];
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Camera>(view.camera_entity)
+        .unwrap()
+        .flat_mut()
+        .unwrap()
+        .parallax = false;
+    let world = app.world();
+    assert_eq!(
+        (world.resource::<ViewEntityTransform2d>().0)(world, entity, view)
+            .unwrap()
+            .translation,
+        Vec2::X * 20.
+    );
+    assert_eq!(
+        RayPickQuery2d::pick_pointer(world, view, CENTER)
+            .unwrap()
+            .entity,
+        entity
+    );
+    publish(&mut app, &packet);
+    assert_eq!(click(&mut app).unwrap().entity, entity);
+    let next = capture(&mut app, &window);
+    assert_eq!(click(&mut app).unwrap().entity, entity);
+    publish(&mut app, &next);
+    assert!(click(&mut app).is_none());
 }

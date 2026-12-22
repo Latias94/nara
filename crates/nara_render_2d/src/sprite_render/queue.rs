@@ -1,13 +1,12 @@
 use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 use crate::{
-    camera::CameraLayers2d,
     material::AlphaMode,
     sprite::{PainterOrder, SpriteMaterial},
 };
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
-use nara_ecs::{Entity, Local, Query, Res, ResMut, SystemParam};
+use nara_ecs::{Entity, Local, Res, ResMut, SystemParam};
 use nara_render_core::image::ImageAsset;
 use nara_render_core::{ExtractedView, ExtractedViews, RenderViewId, ViewMapping2d};
 use nara_render_data::RenderLayers;
@@ -26,8 +25,6 @@ use crate::sprite_render::{
 #[derive(SystemParam)]
 pub(super) struct SpriteViews<'w, 's> {
     views: Res<'w, ExtractedViews>,
-    layers: Option<Res<'w, CameraLayers2d>>,
-    authored_layers: Query<'w, 's, &'static RenderLayers>,
     scratch_usage: Local<'s, [Usage; 2]>,
     visible: Local<'s, Vec<SpriteView>>,
     parallax: ParallaxScene<'w, 's>,
@@ -43,19 +40,17 @@ struct SpriteView {
     view: ExtractedView,
     mapping: ViewMapping2d,
     layers: RenderLayers,
+    parallax: bool,
 }
 
 impl SpriteView {
-    fn new(
-        index: usize,
-        view: &ExtractedView,
-        layers: impl FnOnce() -> RenderLayers,
-    ) -> Option<Self> {
+    fn new(index: usize, view: &ExtractedView, parallax: bool) -> Option<Self> {
         Some(Self {
             index,
             view: *view,
             mapping: view.mapping_2d()?,
-            layers: layers(),
+            layers: view.view_layers.into(),
+            parallax,
         })
     }
 }
@@ -76,8 +71,6 @@ pub(super) fn queue_sprites(
     }
     let SpriteViews {
         views,
-        layers,
-        authored_layers,
         visible,
         scratch_usage,
         parallax,
@@ -93,17 +86,7 @@ pub(super) fn queue_sprites(
             .as_slice()
             .iter()
             .enumerate()
-            .filter_map(|(index, view)| {
-                SpriteView::new(index, view, || {
-                    #[cfg(feature = "wgpu")]
-                    if let Some(layers) = scene.as_ref().and_then(|scene| scene.view_layers(view)) {
-                        return layers;
-                    }
-                    CameraLayers2d::for_view(layers.as_deref(), view, |entity| {
-                        authored_layers.get(entity).copied().ok()
-                    })
-                })
-            }),
+            .filter_map(|(index, view)| SpriteView::new(index, view, parallax.enabled(view))),
     );
     let has_parallax = !parallax.is_empty();
     #[cfg(feature = "wgpu")]
@@ -183,14 +166,19 @@ fn queue_for_views(
             .iter()
             .filter(|view| view.layers.intersects(sprite.layers))
         {
-            let pose = placement(view.view.id, sprite.entity, view.mapping);
+            let mut place = |entity| {
+                view.parallax
+                    .then(|| placement(view.view.id, entity, view.mapping))
+                    .flatten()
+            };
+            let pose = place(sprite.entity);
             let world_sort_y = sprite
                 .sort_y_from_entity
                 .and_then(|(anchor, offset)| {
                     let pose = if anchor == sprite.entity {
                         pose
                     } else {
-                        placement(view.view.id, anchor, view.mapping)
+                        place(anchor)
                     }?;
                     Some(pose.presented.y + offset)
                 })
@@ -242,7 +230,10 @@ fn queue_for_views(
             .iter()
             .filter(|view| view.layers.intersects(map.layers))
         {
-            let pose = placement(view.view.id, map.entity, view.mapping);
+            let pose = view
+                .parallax
+                .then(|| placement(view.view.id, map.entity, view.mapping))
+                .flatten();
             for chunk in map.chunks.entries.values() {
                 #[cfg(feature = "wgpu")]
                 if queued.canvas_order.enabled
@@ -299,7 +290,7 @@ fn queue_item(
     world_sort_y: f32,
 ) -> Option<QueuedSpriteItem> {
     let mapping = view.mapping;
-    let instance = project_sprite(mapping, sprite, placement);
+    let instance = project_sprite(mapping, sprite, placement, view.parallax);
     if !clip_quad_may_intersect(&instance, Vec2::ZERO) {
         return None;
     }
@@ -584,9 +575,11 @@ impl SpriteBatches {
             .iter()
             .enumerate()
             .filter_map(|(local, view)| {
-                SpriteView::new(frame.extraction_view_index(local)?, view, || {
-                    scene.view(view).layers
-                })
+                SpriteView::new(
+                    frame.extraction_view_index(local)?,
+                    view,
+                    !scene.view(view).disable_parallax,
+                )
             })
             .collect();
         let mut queued = QueuedSpriteItems::default();
@@ -617,9 +610,10 @@ pub(super) fn project_sprite(
     mapping: ViewMapping2d,
     sprite: &ExtractedSprite,
     placement: Option<ParallaxPlacement>,
+    parallax: bool,
 ) -> SpriteInstance {
     if let Some([start, end]) = sprite.trail {
-        let camera = mapping.clip_to_world(Vec2::ZERO);
+        let camera = parallax.then(|| mapping.clip_to_world(Vec2::ZERO));
         let (start_center, start_offset) = start.place(camera);
         let (end_center, end_offset) = end.place(camera);
         let mut instance = world_to_clip_instance_with_uv(
@@ -637,7 +631,7 @@ pub(super) fn project_sprite(
         });
         return instance;
     }
-    let center = if let Some(anchor) = sprite.parallax_anchor {
+    let center = if parallax && let Some(anchor) = sprite.parallax_anchor {
         anchor.place(sprite.world_center, mapping.clip_to_world(Vec2::ZERO))
     } else {
         placement.map_or(sprite.world_center, |pose| {

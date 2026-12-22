@@ -60,6 +60,7 @@ impl Fixture {
         let view = RenderViewId::try_acquire().unwrap();
         let mut views = ExtractedViews::default();
         let base = ExtractedView {
+            view_layers: nara_core::RenderLayerMask::DEFAULT,
             id: view,
             camera_entity: camera,
             target: RenderTarget::PrimaryWindow,
@@ -146,10 +147,17 @@ export component Hud() {{
                 RenderTarget::Window(self.window.id),
                 self.presentation,
                 WorldUiPresentation {
+                    painter_depth: match mode {
+                        UiSurfaceMode::WorldSpace3d { transform, .. } => {
+                            1. - f64::from(transform.w_axis.z)
+                        }
+                        _ => unreachable!(),
+                    },
                     layout_revision: revision,
                     mode,
                     work: UiFrameWork::default(),
                     view: ExtractedView {
+                        view_layers: nara_core::RenderLayerMask::DEFAULT,
                         id: view,
                         camera_entity: self.camera,
                         target: RenderTarget::PrimaryWindow,
@@ -252,6 +260,7 @@ export component Hud() {{
 
     fn ray(&self) -> PresentedRay3d {
         PresentedRay3d {
+            view_layers: nara_core::RenderLayerMask::DEFAULT,
             window: self.window.id,
             camera: self.camera,
             view: self.view,
@@ -1573,5 +1582,149 @@ export component Hud() {
     assert_eq!(
         fixture.send([pad(GamepadButton::South, Pressed)], true),
         ["modal-ok"]
+    );
+}
+
+#[test]
+fn layer_change_keeps_the_displayed_button_until_its_window_presents() {
+    use crate::{
+        overlay::{FretOverlay, OverlayKind},
+        world_ui::WorldSurfaceSettings,
+    };
+    use nara_render_core::gpu::{RenderPass, RenderPresentationHook};
+    let mut fixture = Fixture::new();
+    let mode = panel(0.5, false);
+    let id = fixture.mount("button", mode, fixture.view);
+    let window = fixture.window.id;
+    let target = RenderTarget::Window(window);
+    let mut overlay = FretOverlay::new(fixture.app.world().non_send::<Ui>(), OverlayKind::World);
+    assert_eq!(fixture.click(true), ["button"]);
+    let mut views = ExtractedViews::default();
+    let image = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        let geometry = ui
+            .world_presentation(id, target, fixture.view, fixture.presentation)
+            .unwrap();
+        views.push(ExtractedView {
+            load: ViewLoadOp::Clear(Color::BLACK),
+            ..geometry.view
+        });
+        ui.surfaces
+            .borrow_mut()
+            .get_mut(&id)
+            .unwrap()
+            .publish_world_view(image, fixture.presentation, geometry, None);
+        ui.sync_world_surface(
+            id,
+            mode,
+            WorldSurfaceSettings {
+                layers: Some(crate::RenderLayers::layer(4)),
+                ..Default::default()
+            },
+        );
+    }
+    let replacement = build_render_frame_packet_for_source(
+        fixture.presentation.source_generation,
+        2,
+        Some(window),
+        [&fixture.window],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    overlay.abort_frame();
+    fixture.assert_focus(id, true);
+    assert_eq!(fixture.click(true), ["button"]);
+    overlay.on_window_submitted(fixture.app.world(), &replacement);
+    assert_eq!(fixture.click(true), ["button"]);
+    let world = fixture.app.world_mut().unwrap();
+    overlay.on_presented(world, &replacement).unwrap();
+    publish_presented_world_frame(world, &replacement, Some(WorldInputMapping2d::identity()));
+    assert!(fixture.click(true).is_empty());
+    let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+    assert!(
+        ui.world_presentation(id, image, fixture.view, fixture.presentation)
+            .is_some()
+    );
+    ui.sync_world_surface(
+        id,
+        mode,
+        WorldSurfaceSettings {
+            interactive: false,
+            ..Default::default()
+        },
+    );
+    assert!(
+        ui.world_presentation(id, image, fixture.view, fixture.presentation)
+            .is_none()
+    );
+}
+
+fn tilted_panel(z: f32, angle: f32) -> UiSurfaceMode {
+    let mut mode = panel(z, false);
+    if let UiSurfaceMode::WorldSpace3d { transform, .. } = &mut mode {
+        *transform *= Mat4::from_rotation_y(angle);
+    }
+    mode
+}
+
+#[test]
+fn captured_move_or_release_beyond_far_plane_cancels_even_inside_the_button() {
+    for move_first in [false, true] {
+        let mut fixture = Fixture::new();
+        let mode = tilted_panel(0.25, std::f32::consts::FRAC_PI_4);
+        let owner = fixture.mount("captured", mode, fixture.view);
+        let clipped = Vec2::new(70., 50.);
+        let ray = Ray3d::new(Vec3::new(0.4, 0., 1.), Vec3::NEG_Z).unwrap();
+        assert!(mode.intersect_world_ray(ray).unwrap().distance > 1.);
+        fixture.send([button(MouseButton::Left, Pressed, CENTER)], true);
+        assert_eq!(fixture.capture(owner), Some(PointerButton::Primary));
+        if move_first {
+            fixture.send([moved(clipped)], true);
+            assert_eq!(fixture.capture(owner), None);
+        }
+        assert!(
+            fixture
+                .send([button(MouseButton::Left, Released, clipped)], true)
+                .is_empty()
+        );
+        assert_eq!(fixture.capture(owner), None);
+        assert_eq!(fixture.click(true), ["captured"]);
+    }
+}
+
+#[test]
+fn crossing_panels_without_depth_testing_use_painted_anchor_order_for_press_and_release() {
+    let mut fixture = Fixture::new();
+    let front = tilted_panel(0.6, 0.65);
+    let back = tilted_panel(0.4, -0.65);
+    let crossing = Vec2::new(70., 50.);
+    let ray = Ray3d::new(Vec3::new(0.4, 0., 1.), Vec3::NEG_Z).unwrap();
+    assert!(
+        front.intersect_world_ray(ray).unwrap().distance
+            > back.intersect_world_ray(ray).unwrap().distance
+    );
+    let owner = fixture.mount("back", back, fixture.view);
+    fixture.send([button(MouseButton::Left, Pressed, crossing)], true);
+    assert_eq!(fixture.capture(owner), Some(PointerButton::Primary));
+    fixture.mount("front", front, fixture.view);
+    assert!(
+        fixture
+            .send([button(MouseButton::Left, Released, crossing)], true)
+            .is_empty()
+    );
+    assert_eq!(fixture.send(click_at(crossing), true), ["front"]);
+    assert_eq!(
+        fixture.send(
+            [
+                button(MouseButton::Left, Pressed, CENTER),
+                button(MouseButton::Left, Released, crossing)
+            ],
+            true
+        ),
+        ["front"]
     );
 }

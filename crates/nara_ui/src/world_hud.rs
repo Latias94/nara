@@ -132,11 +132,118 @@ pub struct ProjectedWorldHudItem {
     pub content: WorldHudContent,
 }
 
-/// Published after camera extraction, in view, entity, then component order.
+/// Candidate projections for binding and successful presentations for input consumers.
 #[derive(Resource, Debug, Default)]
 pub struct ProjectedWorldHud {
     items: Vec<ProjectedWorldHudItem>,
     rows: Mutex<Vec<CachedRows>>,
+    #[cfg(feature = "wgpu")]
+    presented: Mutex<std::collections::HashMap<RenderTarget, HudPresentation>>,
+}
+
+#[cfg(feature = "wgpu")]
+use nara_render_core::{
+    RenderFramePacket, RenderImageRegistration, RenderPresentationStamp, ViewLoadOp,
+};
+
+#[cfg(feature = "wgpu")]
+#[derive(Debug)]
+pub(crate) struct HudPresentation {
+    stamp: RenderPresentationStamp,
+    registration: Option<RenderImageRegistration>,
+    views: std::collections::HashMap<RenderViewId, Arc<[ProjectedWorldHudItem]>>,
+}
+
+#[cfg(feature = "wgpu")]
+impl ProjectedWorldHud {
+    /// The last successfully displayed rows for this physical target and exact view.
+    /// An empty slice denotes a visible view without labels. A stale stamp returns None.
+    pub fn presented_items(
+        &self,
+        target: RenderTarget,
+        view: RenderViewId,
+        stamp: RenderPresentationStamp,
+    ) -> Option<Arc<[ProjectedWorldHudItem]>> {
+        let presentations = self
+            .presented
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let current = presentations.get(&target)?;
+        if current.stamp != stamp
+            || current
+                .registration
+                .as_ref()
+                .is_some_and(|registration| !registration.is_live())
+        {
+            return None;
+        }
+        current.views.get(&view).cloned()
+    }
+
+    pub(crate) fn capture(&self, frame: &RenderFramePacket) -> HudPresentation {
+        let target = frame.target().logical_id();
+        let views = frame.views();
+        let first = views
+            .iter()
+            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
+            .unwrap_or(0);
+        let views = views[first..]
+            .iter()
+            .map(|view| {
+                let rows = self
+                    .items
+                    .iter()
+                    .filter(|item| item.view == view.id)
+                    .cloned()
+                    .map(|mut item| {
+                        item.target = target;
+                        item
+                    })
+                    .collect();
+                (view.id, rows)
+            })
+            .collect();
+        HudPresentation {
+            stamp: frame.presentation_stamp(),
+            registration: frame.image_registration().cloned(),
+            views,
+        }
+    }
+
+    pub(crate) fn present(&self, target: RenderTarget, snapshot: HudPresentation) {
+        let mut presented = self
+            .presented
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        presented.retain(|_, current| {
+            current
+                .registration
+                .as_ref()
+                .is_none_or(RenderImageRegistration::is_live)
+        });
+        presented.insert(target, snapshot);
+    }
+
+    pub(crate) fn retire(&self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
+        let mut presented = self
+            .presented
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if stamp.is_none_or(|stamp| {
+            presented
+                .get(&target)
+                .is_some_and(|current| current.stamp == stamp)
+        }) {
+            presented.remove(&target);
+        }
+    }
+
+    pub(crate) fn clear_presentations(&self) {
+        self.presented
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
 }
 
 #[derive(Debug)]
@@ -147,6 +254,8 @@ struct CachedRows {
 }
 
 impl ProjectedWorldHud {
+    /// Current extraction in view, entity, then component order. These candidates
+    /// can still be discarded. Use presented_items to pair a read with world input.
     pub fn items(&self) -> &[ProjectedWorldHudItem] {
         &self.items
     }
@@ -302,8 +411,8 @@ struct Projection<'a> {
     eye: Option<Vec3>,
     min: Vec2,
     max: Vec2,
-    origin: Vec2,
-    scale: Vec2,
+    canvas: Option<WorldCanvasFrame>,
+    pixels_per_point: f32,
 }
 
 impl<'a> Projection<'a> {
@@ -327,25 +436,13 @@ impl<'a> Projection<'a> {
                 viewport.physical_width as f32,
                 viewport.physical_height as f32,
             );
-        let (origin, scale) = if let Some(canvas) = canvas {
-            let rect = canvas.mapping().content_rect();
-            let origin = Vec2::from_array(rect.min);
-            let extent = canvas.extent();
-            let size = Vec2::from_array(rect.max) - origin;
-            (
-                origin,
-                size / Vec2::new(extent.width as f32, extent.height as f32),
-            )
-        } else {
-            (Vec2::ZERO, Vec2::splat(pixels_per_point.recip()))
-        };
         Self {
             view,
             eye,
             min,
             max,
-            origin,
-            scale,
+            canvas,
+            pixels_per_point,
         }
     }
 
@@ -374,11 +471,24 @@ impl<'a> Projection<'a> {
                 pixel.truncate()
             }
         };
-        // Clamp in raster space before applying the same affine mapping to
-        // both viewport edges and anchors, including the letterbox offset.
-        pixel
-            .is_finite()
-            .then(|| self.origin + pixel.clamp(self.min, self.max) * self.scale)
+        if !pixel.is_finite() {
+            return None;
+        }
+        let pixel = pixel.clamp(self.min, self.max);
+        let Some(canvas) = self.canvas else {
+            return Some(pixel / self.pixels_per_point);
+        };
+        let extent = canvas.extent();
+        let uv = pixel / Vec2::new(extent.width as f32, extent.height as f32);
+        let mapping = canvas.mapping();
+        // HUD anchors can sit on the closed far edge. Input uses half-open UVs.
+        let mut point = mapping.uv_to_panel(uv.min(Vec2::splat(1.0_f32.next_down())).to_array())?;
+        for axis in 0..2 {
+            if uv[axis] >= 1.0 {
+                point[axis] = mapping.content_rect().max[axis];
+            }
+        }
+        Some(Vec2::from_array(point))
     }
 }
 
@@ -395,8 +505,7 @@ type HasHud = Or<(With<WorldLabel>, With<WorldBar>, With<FloatingText>)>;
 
 fn collect_world_hud(
     views: Option<Res<ExtractedViews>>,
-    presentation: Option<Res<nara_render_data::CameraPresentationPoses3d>>,
-    cameras: Query<&RenderLayers>,
+    presentation: Option<Res<nara_render_data::CameraPresentationPoses>>,
     sources: Query<HudSource, HasHud>,
     (windows, primary): (Query<&Window>, Option<Res<PrimaryWindowId>>),
     mut scratch: Local<Vec<ProjectedWorldHudItem>>,
@@ -410,7 +519,7 @@ fn collect_world_hud(
         if view.viewport.extent().is_empty() {
             continue;
         }
-        let layers = cameras.get(view.camera_entity).copied().unwrap_or_default();
+        let layers = RenderLayers::from(view.view_layers);
         let window = view.target.window_id(primary);
         let resolution = window
             .and_then(|id| windows.iter().find(|window| window.id == id))
@@ -433,7 +542,9 @@ fn collect_world_hud(
         let projection = Projection::new(view, frame, pixels_per_point);
         let start = scratch.len();
         for (entity, transform, visibility, source_layers, label, bar, floating) in &sources {
-            if visibility.is_some_and(|visible| !visible.get()) {
+            if visibility.is_some_and(|visible| !visible.get())
+                || !layers.intersects(source_layers.copied().unwrap_or_default())
+            {
                 continue;
             }
             let origin = if view.mapping_2d().is_some()
@@ -444,9 +555,6 @@ fn collect_world_hud(
                 };
                 pose.translation.extend(0.0)
             } else {
-                if !layers.intersects(source_layers.copied().unwrap_or_default()) {
-                    continue;
-                }
                 presentation
                     .as_deref()
                     .map_or_else(

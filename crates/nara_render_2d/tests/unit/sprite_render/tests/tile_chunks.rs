@@ -1,8 +1,5 @@
 use crate::{
-    camera::{
-        Camera2dExtractSet, CameraShotOverrides2d, CameraViews2d, ParallaxLayer2d,
-        parallax::world_placement,
-    },
+    camera::{FlatViewSet, ParallaxLayer2d, PreparedFlatViews, parallax::world_placement},
     lighting::Unlit2d,
 };
 
@@ -220,12 +217,16 @@ fn chunk_visibility_uses_parallax_in_the_snapped_affine_view() {
     snapped.translation = snapped.translation.round();
     app.add_systems(
         CoreStage::Extract,
-        (move |views: Res<CameraViews2d>, mut overrides: ResMut<CameraShotOverrides2d>| {
+        (move |views: Res<PreparedFlatViews>,
+               mut overrides: ResMut<nara_render_data::CameraShotOverrides>| {
             let view = views.iter().next().unwrap();
             let shot = ViewMapping2d::orthographic(snapped.into(), 8.0, view.viewport).unwrap();
-            overrides.insert(view.camera_entity, shot);
+            overrides.insert(
+                view.camera_entity,
+                nara_render_data::ShotOverride::Flat(shot),
+            );
         })
-        .in_set(Camera2dExtractSet::PrepareOverrides),
+        .in_set(FlatViewSet::PrepareOverrides),
     )
     .unwrap();
     let world = app.world_mut().unwrap();
@@ -293,11 +294,16 @@ fn chunk_visibility_uses_parallax_in_the_snapped_affine_view() {
     assert!(queued[0].instance.center.abs().cmplt(Vec2::ONE).all());
 }
 
-fn camera(height: f32) -> Camera2d {
-    Camera2d {
+fn camera(height: f32) -> Camera {
+    Camera {
         target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
         viewport: ViewportRect::new(13, 17, 100, 100),
-        viewport_height: height,
+        projection: nara_render_data::CameraProjection::Orthographic {
+            height,
+            zoom: 1.0,
+            near: 0.1,
+            far: 1000.0,
+        },
         ..Default::default()
     }
 }

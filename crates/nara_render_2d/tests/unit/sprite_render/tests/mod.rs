@@ -3,7 +3,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::{sync::Arc, time::Duration};
 
-use crate::Camera2d;
+use crate::Camera;
 use crate::material::{AlphaMode, SamplerDescriptor};
 #[cfg(feature = "shader-reflect")]
 use crate::material::{
@@ -83,6 +83,7 @@ fn palette_materials(id: &str, alpha_mode: AlphaMode) -> Material2dLibrary {
 
 fn test_view() -> ExtractedView {
     ExtractedView {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,
@@ -108,7 +109,7 @@ fn sprite_app() -> App {
     app.add_plugins((
         nara_scene::spatial::SpatialPlugin,
         RenderPlugin::default(),
-        crate::Camera2dPlugin,
+        crate::FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))

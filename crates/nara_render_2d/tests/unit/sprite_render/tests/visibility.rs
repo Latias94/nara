@@ -81,6 +81,7 @@ fn clip_culling_retains_f32_vertex_cancellation_inside_an_exactly_offscreen_boun
         clip_view().mapping_2d().unwrap(),
         &sprite,
         None,
+        true,
     );
     let exact_left = f64::from(projected.center.x)
         - f64::from(projected.x_axis.x).abs()
@@ -143,9 +144,14 @@ fn direct_tile_changes_are_reobserved_even_after_dirty_chunks_are_cleared() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();
     world.spawn((
-        Camera2d {
+        Camera {
             viewport: Some(clip_view().viewport),
-            viewport_height: 2.0,
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 2.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            },
             ..Default::default()
         },
         Transform::default(),

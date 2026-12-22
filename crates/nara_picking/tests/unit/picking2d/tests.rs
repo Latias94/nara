@@ -239,6 +239,7 @@ fn stationary_2d_pointer_enters_when_a_new_camera_mapping_covers_it() {
     let present = |app: &mut App, frame, offset| {
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: nara_core::RenderLayerMask::DEFAULT,
             id: view,
             camera_entity: camera,
             target: RenderTarget::PrimaryWindow,
@@ -308,7 +309,7 @@ fn send(
 #[test]
 fn dpi_scaled_pointer_capture_survives_rebase_in_each_origin_domain() {
     use nara_ecs::Disabled;
-    use nara_render_2d::{Camera2d, Camera2dPlugin};
+    use nara_render_2d::{Camera, FlatViewPlugin};
     use nara_render_frame::RenderPlugin;
     use nara_scene::{FloatingOrigin3d, spatial::OriginExempt};
     use nara_window::PrimaryWindowId;
@@ -328,7 +329,7 @@ fn dpi_scaled_pointer_capture_survives_rebase_in_each_origin_domain() {
             SpatialPlugin,
             InputPlugin,
             RenderPlugin::default(),
-            Camera2dPlugin,
+            FlatViewPlugin,
             RayPick2dPlugin,
         ))
         .unwrap();
@@ -336,8 +337,13 @@ fn dpi_scaled_pointer_capture_survives_rebase_in_each_origin_domain() {
         let world = app.world_mut().unwrap();
         world.spawn(window.clone());
         world.spawn((
-            Camera2d {
-                viewport_height: 100.0,
+            Camera {
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: 100.,
+                    zoom: 1.,
+                    near: 0.1,
+                    far: 1000.,
+                },
                 ..Default::default()
             },
             Transform::from_xy(base, 0.0),
@@ -449,6 +455,7 @@ fn ray_pick_2d_replays_focus_from_the_start_of_the_frame() {
         let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: nara_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
             target: RenderTarget::PrimaryWindow,
@@ -601,6 +608,7 @@ fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() 
     let right_vp = ViewportRect::new(100, 0, 100, 200).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         id: base_view,
         camera_entity: base_camera,
         target: RenderTarget::PrimaryWindow,
@@ -610,6 +618,7 @@ fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() 
         load: ViewLoadOp::Clear(Color::BLACK),
     });
     views.push(ExtractedView {
+        view_layers: RenderLayers::layer(1).mask(),
         id: overlay_view,
         camera_entity: overlay_camera,
         target: RenderTarget::PrimaryWindow,
@@ -999,6 +1008,7 @@ fn unified_2d_picking_respects_alpha_holes_clip_masks_locks_and_camera_zoom() {
         )
         .unwrap();
         let view = ExtractedView {
+            view_layers: nara_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
             target: RenderTarget::PrimaryWindow,
@@ -1083,6 +1093,7 @@ fn submitted_pointer_click_skips_locked_foreground_in_painter_order() {
     let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         id: view,
         camera_entity: camera,
         target: RenderTarget::PrimaryWindow,

@@ -380,6 +380,7 @@ fn tint_shader(color: &str) -> String {
 fn view(target: RenderTarget, order: i32, x: u32, load: ViewLoadOp) -> ExtractedView {
     let viewport = ViewportRect::new(x, 0, 4, 4).unwrap();
     ExtractedView {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: nara_ecs::Entity::PLACEHOLDER,
         target,

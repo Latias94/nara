@@ -1,7 +1,7 @@
 use nara_app::{App, FixedTime, RuntimeInstance};
 use nara_scene::spatial::{SpatialPlugin, Transform};
 
-use crate::Camera2d;
+use crate::Camera;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterConfig, ParticlePlugin};
 use crate::sprite::{NineSlice, Sprite, SpriteScaleMode};
 use crate::sprite_render::SpriteRenderPlugin;
@@ -168,18 +168,23 @@ fn camera_pan_probe(mut harness: NativeSceneTest, view_writes: u64) {
     let mut app = sprite_scene(&harness, Color::BLACK);
     let world = app.world_mut().unwrap();
     let (moving_camera, mut camera) = world
-        .query::<(nara_ecs::Entity, &mut Camera2d)>()
+        .query::<(nara_ecs::Entity, &mut Camera)>()
         .single_mut(world)
         .unwrap();
     camera.viewport = ViewportRect::new(0, 0, 4, 4);
     let second_camera = world
         .spawn((
-            Camera2d {
+            Camera {
                 target: harness.logical_target(),
                 viewport: ViewportRect::new(4, 0, 4, 4),
-                viewport_height: 4.0,
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: 4.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                },
                 order: 1,
-                ..Camera2d::default()
+                ..Camera::default()
             },
             Transform::from_xy(1.75, 0.0),
         ))
@@ -267,18 +272,23 @@ pub(super) fn sprite_scene(harness: &NativeSceneTest, clear: Color) -> App {
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
-        crate::Camera2dPlugin,
+        crate::FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
     .unwrap();
     app.world_mut().unwrap().spawn((
-        Camera2d {
+        Camera {
             target: harness.logical_target(),
             viewport: ViewportRect::from_extent(harness.packet_target.extent()),
-            viewport_height: 4.0,
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 4.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            },
             clear_color: Some(clear),
-            ..Camera2d::default()
+            ..Camera::default()
         },
         Transform::default(),
     ));

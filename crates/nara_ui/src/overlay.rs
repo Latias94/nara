@@ -12,11 +12,11 @@ use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderPresentationStamp, RenderTarget,
-    RenderViewId, ViewportRect,
+    ViewportRect,
     gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::GlobalTransform;
+
 use nara_window::{
     Window, WindowCursorHint, WindowId, WindowImeClient, WindowImeRect, WindowImeState,
     WindowSafeAreaInsets,
@@ -61,10 +61,9 @@ pub(crate) struct FretOverlay {
     windows: BTreeSet<WindowId>,
     recorded: Vec<RecordedSurface>,
     pending: HashMap<(WindowId, RenderPresentationStamp), Vec<RecordedSurface>>,
+    pending_hud: HashMap<(WindowId, RenderPresentationStamp), crate::world_hud::HudPresentation>,
     touched: Vec<UiId>,
     order: Vec<PanelOrder>,
-    prepared_frame: Option<RenderFramePacket>,
-    cameras: HashMap<RenderViewId, ViewCamera>,
     projected: HashMap<UiId, WorldProjection>,
 }
 
@@ -75,12 +74,6 @@ struct RecordedSurface {
     work: UiFrameWork,
     world: Option<WorldUiPresentation>,
     world_input_revision: u64,
-}
-
-#[derive(Clone, Copy)]
-struct ViewCamera {
-    layers: RenderLayers,
-    billboard: Option<BillboardCamera>,
 }
 
 struct SurfaceGpu {
@@ -182,48 +175,15 @@ impl FretOverlay {
             windows: BTreeSet::new(),
             recorded: Vec::new(),
             pending: HashMap::new(),
+            pending_hud: HashMap::new(),
             touched: Vec::new(),
             order: Vec::new(),
-            prepared_frame: None,
-            cameras: HashMap::new(),
             projected: HashMap::new(),
         }
     }
 }
 
 impl RenderPass for FretOverlay {
-    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        if matches!(self.kind, OverlayKind::World) {
-            self.prepared_frame = Some(frame.clone());
-            self.cameras.clear();
-            self.cameras.extend(frame.views().iter().filter_map(|view| {
-                let mapping = view.mapping_3d()?;
-                let camera_pose = world
-                    .get::<GlobalTransform>(view.camera_entity)
-                    .map(|global| {
-                        GlobalTransform::from_affine(
-                            world
-                                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
-                                .map_or_else(
-                                    || global.affine(),
-                                    |poses| poses.resolve(view.camera_entity, global),
-                                ),
-                        )
-                    });
-                Some((
-                    view.id,
-                    ViewCamera {
-                        layers: world
-                            .get::<RenderLayers>(view.camera_entity)
-                            .copied()
-                            .unwrap_or_default(),
-                        billboard: BillboardCamera::from_mapping(mapping, camera_pose.as_ref()),
-                    },
-                ))
-            }));
-        }
-    }
-
     fn begin_frame(&mut self) {
         self.recorded.clear();
         self.touched.clear();
@@ -256,28 +216,10 @@ impl RenderPass for FretOverlay {
         let target = context.frame.target();
         let stamp = context.frame.presentation_stamp();
         let view = context.active_view().copied();
-        let camera = view.and_then(|view| {
-            if self
-                .prepared_frame
-                .as_ref()
-                .is_some_and(|frame| frame.matches_prepared(context.frame))
-                && let Some(&camera) = self.cameras.get(&view.id)
-            {
-                return Some(camera);
-            }
-            // Manually managed destinations may use only the extracted projection.
-            Some(ViewCamera {
-                layers: RenderLayers::DEFAULT,
-                billboard: BillboardCamera::from_mapping(view.mapping_3d()?, None),
-            })
-        });
+        let camera = view.and_then(|view| BillboardCamera::from_mapping(view.mapping_3d()?));
         let mut surfaces = self.surfaces.borrow_mut();
-        self.kind.draw_order(
-            &surfaces,
-            view.as_ref(),
-            camera.map_or(RenderLayers::DEFAULT, |camera| camera.layers),
-            &mut self.order,
-        );
+        self.kind
+            .draw_order(&surfaces, view.as_ref(), &mut self.order);
         for entry in &self.order {
             let id = entry.ui;
             let Some(surface) = surfaces.get_mut(&id) else {
@@ -290,7 +232,7 @@ impl RenderPass for FretOverlay {
                     mode: surface.mode,
                     view,
                     billboard: surface.world.billboard,
-                    camera: camera.and_then(|c| c.billboard),
+                    camera,
                     depth: context.view_depth().is_some(),
                 };
                 if let Some(cached) = self.projected.get(&id).filter(|c| c.key == key) {
@@ -478,6 +420,7 @@ impl RenderPass for FretOverlay {
                     stamp,
                     work: surface.work,
                     world: view.map(|view| WorldUiPresentation {
+                        painter_depth: entry.distance,
                         view,
                         mode,
                         work: surface.work,
@@ -498,6 +441,7 @@ impl RenderPass for FretOverlay {
         self.gpu.clear();
         self.projected.clear();
         self.pending.clear();
+        self.pending_hud.clear();
         self.abort_frame();
         if matches!(self.kind, OverlayKind::World) {
             for surface in self
@@ -556,10 +500,10 @@ impl OverlayKind {
         self,
         surfaces: &BTreeMap<UiId, Surface>,
         view: Option<&ExtractedView>,
-        view_layers: RenderLayers,
         order: &mut Vec<PanelOrder>,
     ) {
         order.clear();
+        let view_layers = view.map_or(RenderLayers::DEFAULT, |view| view.view_layers.into());
         let near_plane = view.and_then(ExtractedView::mapping_3d).map(|camera| {
             let clip = camera.world_to_clip_matrix();
             // In reverse Z, W - Z measures signed depth from the near plane for both lens types.

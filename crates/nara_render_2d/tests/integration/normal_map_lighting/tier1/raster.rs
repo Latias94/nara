@@ -1,6 +1,6 @@
 use nara_core::{Color, Vec2};
 use nara_render_2d::{
-    BackBufferCopy2d, Camera2d, CanvasGroup2d, RenderLayers, SpriteMask2d, SpriteMaskReceiver2d,
+    BackBufferCopy2d, Camera, CanvasGroup2d, RenderLayers, SpriteMask2d, SpriteMaskReceiver2d,
     lighting::PointLight2d, material::AlphaMode, sprite::Sprite,
 };
 use nara_render_core::{Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderTarget};
@@ -113,7 +113,7 @@ fn world_texel_snap_is_stable_under_pan_and_expands_light_bins() {
 fn msaa_x4_resolves_lighting_and_partial_geometry_coverage_together() {
     let (mut app, image, camera) = scene(Color::rgb(0.25, 0.25, 0.25));
     let world = app.world_mut().unwrap();
-    world.get_mut::<Camera2d>(camera).unwrap().clear_color = Some(Color::BLACK);
+    world.get_mut::<Camera>(camera).unwrap().clear_color = Some(Color::BLACK);
     world.entity_mut(camera).insert(LightingRaster2d::default());
     let receiver = rectangle(
         world,
@@ -173,9 +173,7 @@ fn msaa_x4_resolves_lighting_and_partial_geometry_coverage_together() {
 fn msaa_load_prefill_preserves_background_and_transparent_painter_order() {
     let (mut app, image, first_camera) = scene(Color::WHITE);
     let world = app.world_mut().unwrap();
-    world
-        .entity_mut(first_camera)
-        .insert(RenderLayers::layer(0));
+    world.get_mut::<Camera>(first_camera).unwrap().render_layers = RenderLayers::DEFAULT;
     let background = rectangle(
         world,
         Vec2::ZERO,
@@ -185,12 +183,18 @@ fn msaa_load_prefill_preserves_background_and_transparent_painter_order() {
     world.entity_mut(background).insert(RenderLayers::layer(0));
     let second_camera = world
         .spawn((
-            Camera2d::default()
+            Camera::default()
                 .with_target(nara_render_core::RenderTarget::Image(image.image()))
-                .with_viewport_height(super::super::VIEW_HEIGHT)
+                .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                    height: super::super::VIEW_HEIGHT,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                })
+                .unwrap()
                 .with_order(1)
-                .without_clear_color(),
-            RenderLayers::layer(1),
+                .without_clear_color()
+                .with_render_layers(RenderLayers::layer(1)),
             LightingRaster2d {
                 msaa: Msaa2d::X4,
                 ..Default::default()
@@ -254,16 +258,22 @@ fn inherit_load_msaa_additive_preserves_background() {
         Lighting2d::default(),
     ));
     let background = Color::rgb(0.08, 0.24, 0.36);
-    world.get_mut::<Camera2d>(first).unwrap().clear_color = Some(background);
-    world.entity_mut(first).insert(RenderLayers::layer(0));
+    world.get_mut::<Camera>(first).unwrap().clear_color = Some(background);
+    world.get_mut::<Camera>(first).unwrap().render_layers = RenderLayers::DEFAULT;
     let second = world
         .spawn((
-            Camera2d::default()
+            Camera::default()
                 .with_target(RenderTarget::Image(image.image()))
-                .with_viewport_height(super::VIEW_HEIGHT)
+                .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                    height: super::VIEW_HEIGHT,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                })
+                .unwrap()
                 .with_order(1)
-                .without_clear_color(),
-            RenderLayers::layer(1),
+                .without_clear_color()
+                .with_render_layers(RenderLayers::layer(1)),
             LightingRaster2d {
                 msaa: Msaa2d::X4,
                 ..Default::default()

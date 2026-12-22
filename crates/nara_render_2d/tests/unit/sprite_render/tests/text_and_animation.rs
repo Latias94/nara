@@ -30,11 +30,16 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 use crate::tilemap::{TileAnimationClock, TileAnimationFrame};
 use nara_render_data::Text2d;
 
-fn camera() -> Camera2d {
-    Camera2d {
+fn camera() -> Camera {
+    Camera {
         target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
         viewport: ViewportRect::new(0, 0, 128, 128),
-        viewport_height: 128.,
+        projection: nara_render_data::CameraProjection::Orthographic {
+            height: 128.,
+            zoom: 1.0,
+            near: 0.1,
+            far: 1000.0,
+        },
         ..Default::default()
     }
 }

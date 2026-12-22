@@ -23,6 +23,7 @@ fn submitted_quad_eligibility_is_frozen_but_despawn_reveals_the_next_hit() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         target,
         viewport,
         ViewMapping2d::orthographic(Mat3::IDENTITY, 8.0, viewport).unwrap(),
@@ -39,7 +40,7 @@ fn submitted_quad_eligibility_is_frozen_but_despawn_reveals_the_next_hit() {
     let frame = builder.build().unwrap();
     let packet = &frame.packets()[0];
     let mut capture = PresentedTarget2d::capture(packet);
-    let draws = capture.pick_list(view.id, RenderLayers::default()).unwrap();
+    let draws = capture.pick_list(view.id).unwrap();
     for (index, entity) in [back, front].into_iter().enumerate() {
         draws.geometry.push(PresentedPick2d::Quad(PickQuad2d {
             position: DrawPosition(0, index),
@@ -97,6 +98,7 @@ fn registered_image_picks_are_revoked_with_their_producer_epoch() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         target,
         viewport,
         ViewMapping2d::orthographic(Mat3::IDENTITY, 8.0, viewport).unwrap(),
@@ -115,7 +117,7 @@ fn registered_image_picks_are_revoked_with_their_producer_epoch() {
         let packet = &frame.packets()[0];
         let mut capture = PresentedTarget2d::capture(packet);
         capture
-            .pick_list(view.id, RenderLayers::default())
+            .pick_list(view.id)
             .unwrap()
             .geometry
             .push(PresentedPick2d::Quad(PickQuad2d {
@@ -145,4 +147,68 @@ fn registered_image_picks_are_revoked_with_their_producer_epoch() {
     picks.publish(&packet, Some(Box::new(capture)));
     assert!(pick(old_stamp).is_none());
     assert_eq!(pick(new_stamp).unwrap().entity, entity);
+}
+
+#[test]
+fn pick_list_uses_only_the_captured_views_layer_mask() {
+    use crate::mesh2d::Mesh2dVertex;
+    let mut world = World::new();
+    let camera = world.spawn(crate::Camera::flat_2d()).id();
+    let entity = world.spawn_empty().id();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let layers = RenderLayers::layer(5);
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        layers.mask(),
+        RenderTarget::Image(image.image()),
+        viewport,
+        ViewMapping2d::orthographic(Mat3::IDENTITY, 8., viewport).unwrap(),
+        0,
+        Some(nara_core::Color::BLACK),
+    );
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let mut targets = RenderImageTargets::default();
+    targets.insert(image);
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_image_targets(&targets);
+    let frame = builder.build().unwrap();
+    let mut capture = PresentedTarget2d::capture(&frame.packets()[0]);
+    assert!(capture.pick_list(view.id.subview(1)).is_none());
+    for (mask, expected) in [(RenderLayers::DEFAULT, None), (layers, Some(entity))] {
+        let vertices =
+            [Vec2::splat(-1.), Vec2::new(1., -1.), Vec2::Y].map(|position| Mesh2dVertex {
+                position,
+                uv: position,
+                color: [1.; 4],
+            });
+        capture
+            .pick_list(view.id)
+            .unwrap()
+            .geometry
+            .push(PresentedPick2d::Mesh(PickMesh2d {
+                entity,
+                geometry: Mesh2dAsset::new(vertices.to_vec(), vec![0, 1, 2]).unwrap(),
+                affine: Affine2::IDENTITY,
+                layers: mask,
+                palette: None,
+            }));
+        assert_eq!(
+            capture
+                .pick(
+                    view.id,
+                    SpritePickPosition2d::Raster(Vec2::splat(4.)),
+                    world.entities()
+                )
+                .map(|hit| hit.entity),
+            expected
+        );
+    }
 }

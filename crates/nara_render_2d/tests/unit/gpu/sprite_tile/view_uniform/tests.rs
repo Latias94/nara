@@ -7,6 +7,7 @@ use std::mem::{align_of, offset_of, size_of};
 fn view() -> ExtractedView {
     let viewport = ViewportRect::new(7, 13, 120, 60).unwrap();
     ExtractedView {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: nara_ecs::World::new().spawn_empty().id(),
         target: RenderTarget::PrimaryWindow,

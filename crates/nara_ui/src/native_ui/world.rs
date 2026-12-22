@@ -114,6 +114,7 @@ struct Route {
 #[derive(Clone, Copy)]
 struct Candidate {
     order: PanelOrder,
+    ray_distance: f32,
     point: Vec2,
 }
 
@@ -684,6 +685,11 @@ impl Batch<'_, '_> {
             exit(self.surfaces, self.output, self.pointer, route);
             return (None, true);
         };
+        // Capture extends across the panel's XY bounds, never past the far plane.
+        if !hit.within_depth(capture_ray) {
+            exit(self.surfaces, self.output, self.pointer, route);
+            return (None, true);
+        }
         let mut released_outside = false;
         if matches!(self.intent, Intent::Up(_)) {
             // The capture ray extends beyond its viewport. Only the topmost view can receive a click.
@@ -799,22 +805,32 @@ impl Batch<'_, '_> {
 
 impl Candidate {
     fn project(ui: UiId, surface: &Surface, ray: PresentedRay3d, clipped: bool) -> Option<Self> {
-        let mode = surface.presented_world_mode(ray)?;
+        let presented = surface.world_presentation(ray.target, ray.view, ray.presentation)?;
+        let mode = presented.mode;
         let UiSurfaceMode::WorldSpace3d { depth_test, .. } = mode else {
             return None;
         };
         let hit = mode.project_world_ray(ray.ray, clipped)?;
-        if clipped && ray.far_distance.is_some_and(|far| hit.distance > far) {
-            return None;
-        }
-        Some(Self {
+        let candidate = Self {
+            ray_distance: hit.distance,
             order: PanelOrder {
                 ui,
                 depth_test,
-                distance: f64::from(hit.distance),
+                distance: if depth_test {
+                    f64::from(hit.distance)
+                } else {
+                    presented.painter_depth
+                },
             },
             point: Vec2::new(hit.x, hit.y),
-        })
+        };
+        (!clipped || candidate.within_depth(ray)).then_some(candidate)
+    }
+
+    fn within_depth(self, ray: PresentedRay3d) -> bool {
+        self.ray_distance.is_finite()
+            && self.ray_distance >= 0.
+            && ray.far_distance.is_none_or(|far| self.ray_distance <= far)
     }
 
     fn visible(
@@ -827,7 +843,7 @@ impl Candidate {
     }
 
     fn occluded(self, occluder: Option<f32>) -> bool {
-        let distance = self.order.distance;
+        let distance = f64::from(self.ray_distance);
         let tolerance = f64::from(8.0 * f32::EPSILON) * distance.max(1.0);
         self.order.depth_test && occluder.is_some_and(|t| distance + tolerance >= f64::from(t))
     }

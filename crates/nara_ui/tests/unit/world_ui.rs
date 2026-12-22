@@ -38,10 +38,10 @@ fn directed_panel_mount_resolves_after_camera_publication_and_restores_next_fram
     let child = world
         .spawn((panel, Transform::from_xyz(0.0, 0.0, -3.0), ChildOf(parent)))
         .id();
-    world.init_resource::<CameraPresentationPoses3d>();
+    world.init_resource::<CameraPresentationPoses>();
     app.add_systems(
         CoreStage::Extract,
-        (move |mut poses: ResMut<CameraPresentationPoses3d>| {
+        (move |mut poses: ResMut<CameraPresentationPoses>| {
             poses.clear_poses();
             if poses.get_director(parent).is_some() {
                 poses.insert_pose(
@@ -50,14 +50,14 @@ fn directed_panel_mount_resolves_after_camera_publication_and_restores_next_fram
                 );
             }
         })
-        .in_set(SpatialExtractSet::Camera3d),
+        .in_set(SpatialExtractSet::PbrViews),
     )
     .unwrap();
     for directed in [true, false, true, false] {
         let mut poses = app
             .world_mut()
             .unwrap()
-            .resource_mut::<CameraPresentationPoses3d>();
+            .resource_mut::<CameraPresentationPoses>();
         poses.clear_directors();
         if directed {
             poses.insert_director(parent, Affine3A::from_translation(Vec3::X * 20.0));
@@ -597,6 +597,7 @@ fn billboard_mounts_keep_the_authored_world_pose_during_extraction() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         ViewportRect::new(0, 0, 100, 100).unwrap(),
         ViewMapping3d::from_camera(Mat4::from_translation(eye), projection).unwrap(),

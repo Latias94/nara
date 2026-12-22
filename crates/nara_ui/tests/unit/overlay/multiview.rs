@@ -125,7 +125,8 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
         let camera = world
             .spawn((
                 Transform::from_translation(Vec3::NEG_Z),
-                RenderLayers::layer(3),
+                nara_render_data::Camera::pbr_3d(),
+                RenderLayers::NONE,
             ))
             .id();
         let mapping = if side {
@@ -142,6 +143,7 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
         extracted.push(ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            RenderLayers::layer(3).mask(),
             target,
             ViewportRect::new(if side { 128 } else { 0 }, 0, 128, 128).unwrap(),
             mapping,
@@ -218,7 +220,10 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
         let ui = world.non_send::<Ui>();
         assert_eq!(world.get::<Transform>(entity), Some(&authored));
         assert_eq!(
-            world.get::<GlobalTransform>(entity).unwrap().matrix(),
+            world
+                .get::<nara_scene::spatial::GlobalTransform>(entity)
+                .unwrap()
+                .matrix(),
             authored.matrix()
         );
         let presentations: Vec<_> = extracted
@@ -517,6 +522,7 @@ fn invalid_panels_skip_draw_and_input_without_blocking_the_target_and_resume() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         ViewportRect::from_extent(extent).unwrap(),
         ViewMapping3d::from_camera(

@@ -1,6 +1,5 @@
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_render_core::ViewMapping3d;
-use nara_scene::spatial::GlobalTransform;
 
 use super::WorldUiBillboard;
 use crate::surface::world_panel_normal;
@@ -18,18 +17,10 @@ enum CameraFacing {
 }
 
 impl BillboardCamera {
-    pub(crate) fn from_mapping(
-        mapping: ViewMapping3d,
-        fallback: Option<&GlobalTransform>,
-    ) -> Option<Self> {
+    pub(crate) fn from_mapping(mapping: ViewMapping3d) -> Option<Self> {
         let clip_to_world = mapping.clip_to_world_matrix();
         let facing = if mapping.world_to_clip_matrix().row(3).truncate() == Vec3::ZERO {
-            CameraFacing::Parallel(
-                mapping
-                    .ray(Vec2::ZERO)
-                    .map(|ray| -ray.direction())
-                    .or_else(|| fallback.and_then(|camera| camera.back().try_normalize()))?,
-            )
+            CameraFacing::Parallel(-mapping.ray(Vec2::ZERO)?.direction())
         } else {
             // A perspective eye maps to the homogeneous clip point (0, 0, 1, 0).
             let origin = clip_to_world.z_axis;
@@ -37,12 +28,7 @@ impl BillboardCamera {
             CameraFacing::Eye(
                 mapping
                     .camera_world_position()
-                    .or_else(|| eye.is_finite().then_some(eye))
-                    .or_else(|| {
-                        fallback
-                            .map(GlobalTransform::translation)
-                            .filter(|eye| eye.is_finite())
-                    })?,
+                    .or_else(|| eye.is_finite().then_some(eye))?,
             )
         };
         let up = mapping
@@ -54,7 +40,6 @@ impl BillboardCamera {
                 let y = clip_to_world.y_axis;
                 (y.truncate() * center.w - center.truncate() * y.w).try_normalize()
             })
-            .or_else(|| fallback.and_then(|camera| camera.up().try_normalize()))
             .unwrap_or(Vec3::Y);
         Some(Self { facing, up })
     }

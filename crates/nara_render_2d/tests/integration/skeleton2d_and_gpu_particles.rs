@@ -6,7 +6,7 @@ use nara_core::{Affine2, Color, RenderLayerMask, Vec2};
 use nara_ecs::{Component, Entity, World, bevy_ecs::entity_disabling::Disabled};
 use nara_picking::{RayPickQuery2d, pick_mesh_2d};
 use nara_render_2d::{
-    Bone2d, Camera2d, Camera2dPlugin, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
+    Bone2d, Camera, CanvasGroup2d, ClipMask2d, FlatViewPlugin, GpuParticleEmitter2d,
     GpuParticlePlayback, GpuParticleSpawnShape2d, MeshSkin2d, Pickable2d, RenderLayers, Skeleton2d,
     SkinWeight2d,
     camera::ParallaxLayer2d,
@@ -45,7 +45,7 @@ fn fixture() -> (App, RenderImagePacket) {
         AssetPlugin,
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         Mesh2dPlugin,
         SpriteRenderPlugin,
@@ -60,10 +60,16 @@ fn fixture() -> (App, RenderImagePacket) {
     (app, target)
 }
 
-fn camera(target: RenderImagePacket, clear: Color) -> Camera2d {
-    Camera2d::default()
+fn camera(target: RenderImagePacket, clear: Color) -> Camera {
+    Camera::default()
         .with_target(RenderTarget::Image(target.image()))
-        .with_viewport_height(VIEW_HEIGHT)
+        .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+            height: VIEW_HEIGHT,
+            zoom: 1.0,
+            near: 0.1,
+            far: 1000.0,
+        })
+        .unwrap()
         .with_clear_color(clear)
 }
 
@@ -835,9 +841,15 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
     for (index, zoom) in [(0, 1.0), (1, 2.0)] {
-        world.spawn((
-            Camera2d {
-                zoom,
+        world.spawn(
+            Camera {
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: VIEW_HEIGHT,
+                    zoom,
+                    near: 0.1,
+                    far: 1000.0,
+                },
+                render_layers: RenderLayers::layer(index),
                 ..camera(target, Color::BLACK)
             }
             .with_order(i32::from(index))
@@ -845,8 +857,7 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
             .with_normalized_viewport(
                 NormalizedViewport::horizontal_split(u32::from(index), 2).unwrap(),
             ),
-            RenderLayers::layer(index),
-        ));
+        );
     }
     let origin = Vec2::new(-2.0, 0.0);
     let atlas = texture(world, &[[255, 0, 0, 255], [0, 0, 255, 255]]);

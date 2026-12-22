@@ -91,7 +91,6 @@ impl PresentedPick2d {
 
 struct PresentedView {
     view: ExtractedView,
-    layers: RenderLayers,
     draws: PresentedDraws2d,
 }
 
@@ -149,7 +148,6 @@ impl PresentedTarget2d {
                     view.id,
                     PresentedView {
                         view,
-                        layers: RenderLayers::default(),
                         draws: PresentedDraws2d::default(),
                     },
                 )
@@ -163,14 +161,8 @@ impl PresentedTarget2d {
         }
     }
 
-    pub(crate) fn pick_list(
-        &mut self,
-        view: RenderViewId,
-        layers: RenderLayers,
-    ) -> Option<&mut PresentedDraws2d> {
-        let presented = self.views.get_mut(&view)?;
-        presented.layers = layers;
-        Some(&mut presented.draws)
+    pub(crate) fn pick_list(&mut self, view: RenderViewId) -> Option<&mut PresentedDraws2d> {
+        Some(&mut self.views.get_mut(&view)?.draws)
     }
 
     pub(crate) fn set_producer_live(&mut self, live: Weak<PickLiveness>) {
@@ -199,9 +191,11 @@ impl PresentedSpriteGeometry2d for PresentedTarget2d {
             SpritePickPosition2d::Raster(position) => (position, position),
             SpritePickPosition2d::Target(position) => {
                 let raster = if let Some(canvas) = self.canvas {
-                    let mapping = canvas.mapping();
-                    let logical = position / mapping.pixels_per_point();
-                    Vec2::from_array(mapping.panel_to_target(logical.to_array())?)
+                    Vec2::from_array(
+                        canvas
+                            .mapping()
+                            .panel_to_target_physical(position.as_dvec2().to_array())?,
+                    )
                 } else {
                     position
                 };
@@ -217,7 +211,8 @@ impl PresentedSpriteGeometry2d for PresentedTarget2d {
         let world_position = mapping.clip_to_world(clip);
         let pixel_center = raster_position.floor() + Vec2::splat(0.5);
         let entity = presented.draws.topmost(pixel_center, |pick| {
-            eligible(pick.entity()) && pick.contains(clip, mapping, presented.layers)
+            eligible(pick.entity())
+                && pick.contains(clip, mapping, presented.view.view_layers.into())
         })?;
         Some(PresentedSpriteHit2d {
             entity,

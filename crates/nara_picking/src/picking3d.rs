@@ -172,6 +172,7 @@ impl RayPickQuery3d<'_, '_> {
         mut options: RayPick3d,
         layers: RenderLayers,
     ) -> Option<RayPickHit3d> {
+        let layers = layers.intersection(ray.view_layers.into());
         if let Some(far) = ray.far_distance
             && far < options.max_distance
         {
@@ -258,6 +259,7 @@ impl RayPickQuery3d<'_, '_> {
     /// `DefaultPlugins`).
     #[must_use]
     pub fn occluder_distance(&self, ray: PresentedRay3d, layers: RenderLayers) -> Option<f32> {
+        let layers = layers.intersection(ray.view_layers.into());
         let far = ray.far_distance.unwrap_or(f32::MAX);
         self.with_presented_view(ray, |view| {
             #[cfg(feature = "physics-3d")]
@@ -440,7 +442,7 @@ fn dispatch_scene_picks(
     routes.prune(
         entities,
         |window, pick| {
-            scene.camera(pick.camera).0.is_some()
+            scene.camera(pick.camera).is_some()
                 && pointer.is_3d_view_presented(window, pick.view)
                 && pick.hit.instance_index.is_none_or(|ordinal| {
                     scene
@@ -459,6 +461,7 @@ fn dispatch_scene_picks(
         |_, index, (window, seat, source), logical_position| {
             let (ray, hit) = hits.get(index)?;
             let hit = hit?;
+            let options = scene.camera(ray.camera)?;
             // UI routing can despawn the cached winner between the query and dispatch sets.
             let hit = if entities.contains_spawned(hit.entity) {
                 // UI systems may also reorder or hide records while keeping the host alive.
@@ -474,8 +477,9 @@ fn dispatch_scene_picks(
                     ..hit.into()
                 }
             } else {
-                let (options, layers) = scene.camera(ray.camera);
-                scene.query.cast_presented(ray, options?, layers)?
+                scene
+                    .query
+                    .cast_presented(ray, options, ray.view_layers.into())?
             };
             Some(PointerPick3d {
                 window,
@@ -490,7 +494,6 @@ fn dispatch_scene_picks(
         |camera| {
             scene
                 .camera(camera)
-                .0
                 .map_or(4.0, |camera| camera.drag_threshold)
         },
         &mut events,
@@ -501,7 +504,7 @@ fn dispatch_scene_picks(
                 return None;
             }
             let ray = pointer.topmost_ray_3d(window, logical_position)?;
-            let (options, layers) = scene.camera(ray.camera);
+            let options = scene.camera(ray.camera);
             Some(PointerPick3d {
                 window,
                 camera: ray.camera,
@@ -509,7 +512,9 @@ fn dispatch_scene_picks(
                 seat,
                 pointer: source,
                 logical_position,
-                hit: scene.query.cast_presented(ray, options?, layers)?,
+                hit: scene
+                    .query
+                    .cast_presented(ray, options?, ray.view_layers.into())?,
             })
         },
         &mut events,
@@ -536,21 +541,28 @@ fn capture_window_focus(
 
 #[derive(SystemParam)]
 struct PresentedScene<'w, 's> {
-    cameras: Query<'w, 's, (Option<&'static RayPick3d>, Option<&'static RenderLayers>)>,
+    cameras: Query<
+        'w,
+        's,
+        (
+            &'static RayPick3d,
+            Option<&'static nara_render_data::Camera>,
+        ),
+    >,
     panels: Option<Res<'w, PresentedDepthPanels>>,
     query: RayPickQuery3d<'w, 's>,
 }
 
 impl PresentedScene<'_, '_> {
-    fn camera(&self, entity: Entity) -> (Option<RayPick3d>, RenderLayers) {
-        self.cameras
-            .get(entity)
-            .map(|(pick, layers)| (pick.copied(), layers.copied().unwrap_or_default()))
-            .unwrap_or((None, RenderLayers::DEFAULT))
+    fn camera(&self, entity: Entity) -> Option<RayPick3d> {
+        let (options, camera) = self.cameras.get(entity).ok()?;
+        // Manual views may have a producer without a physical camera.
+        camera.is_none_or(|c| c.pbr().is_some()).then_some(*options)
     }
 
     fn intersections(&self, ray: PresentedRay3d) -> (Option<RayPickHit3d>, Option<f32>) {
-        let (pick_options, view_layers) = self.camera(ray.camera);
+        let pick_options = self.camera(ray.camera);
+        let view_layers = ray.view_layers.into();
         let scene_hit =
             pick_options.and_then(|options| self.query.cast_presented(ray, options, view_layers));
         let occluder_distance = self

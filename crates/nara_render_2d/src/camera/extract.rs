@@ -1,34 +1,36 @@
-use std::collections::HashMap;
-
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_ecs::{
     Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam, SystemSet,
     bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
-    ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d,
-    WorldCanvas,
+    DisplaySampling, DisplayScale, ExtractedView, RenderImageTargets, RenderTarget, RenderViewId,
+    ViewDimension, ViewLoadOp, WorldCanvas,
     runtime_integration::{RenderExtractSet, ViewEntityTransform2d},
-    view::{AdditionalViews, resolve_viewport},
+    view::{AdditionalViews, CameraViewIdentity, resolve_camera_viewport},
 };
-use nara_render_data::RenderLayers;
+use nara_render_data::{
+    CameraBinding, CameraPipelines, CameraPresentationPoses, CameraShotOverrides, ShotOverride,
+};
+use nara_scene::components::CameraKind;
 use nara_scene::spatial::{
     GlobalTransform, InheritedVisibility, SPATIAL_PLUGIN_ID, SpatialExtractSet,
 };
 use nara_window::{PrimaryWindowId, Window};
 
-use super::{Camera2d, CameraIdentity, CameraShot2d};
+use super::{Camera, CameraPipeline, CameraProjection, PixelArtPreset2d};
+type CameraIdentity = CameraViewIdentity<Camera>;
 
-pub const CAMERA_2D_PLUGIN_ID: PluginId = PluginId::new("nara.camera-2d");
+pub const FLAT_VIEW_PLUGIN_ID: PluginId = PluginId::new("nara.flat-views");
 
 /// Extracts orthographic views from the completed 2D scene state.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct Camera2dPlugin;
+pub struct FlatViewPlugin;
 
-impl Plugin for Camera2dPlugin {
+impl Plugin for FlatViewPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(CAMERA_2D_PLUGIN_ID, PluginCategory::Render)
+            PluginDeclaration::new(FLAT_VIEW_PLUGIN_ID, PluginCategory::Render)
                 .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[SPATIAL_PLUGIN_ID]);
         &DECLARATION
@@ -37,43 +39,44 @@ impl Plugin for Camera2dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         nara_render_data::register_render_data_schemas(app).map_err(|error| {
             PluginError::SetupFailed {
-                plugin: CAMERA_2D_PLUGIN_ID,
+                plugin: FLAT_VIEW_PLUGIN_ID,
                 message: error.to_string(),
             }
         })?;
         #[cfg(feature = "camera-scene")]
-        super::authored::install(app)?;
+        nara_render_data::install_camera_sources(app)?;
+        #[cfg(not(feature = "camera-scene"))]
+        nara_render_data::install_camera_preparation(app)?;
+        app.init_resource::<CameraPipelines>()?
+            .world_mut()?
+            .resource_mut::<CameraPipelines>()
+            .register(CameraKind::Flat2d);
         app.insert_resource(ViewEntityTransform2d(super::parallax::entity_transform))?;
         app.init_resource::<AdditionalViews>()?
-            .init_resource::<CameraLayers2d>()?
-            .init_resource::<CameraViews2d>()?
-            .init_resource::<CameraShotOverrides2d>()?
+            .init_resource::<PreparedFlatViews>()?
             .configure_sets(
                 CoreStage::Extract,
                 RenderExtractSet::Views.in_set(SpatialExtractSet::MergeViews),
             )?
             .configure_sets(
                 CoreStage::Extract,
-                SpatialExtractSet::Camera2d
+                SpatialExtractSet::FlatViews
                     .in_set(RenderExtractSet::AdditionalViews)
-                    .after(RenderExtractSet::Camera3d),
+                    .after(RenderExtractSet::PbrViews),
             )?
             .configure_sets(
                 CoreStage::Extract,
-                (
-                    Camera2dExtractSet::PrepareViews,
-                    Camera2dExtractSet::PrepareOverrides,
-                )
+                (FlatViewSet::PrepareViews, FlatViewSet::PrepareOverrides)
                     .chain()
-                    .in_set(SpatialExtractSet::Camera2d),
+                    .in_set(SpatialExtractSet::FlatViews),
             )?
             .add_systems(
                 CoreStage::Extract,
                 (
-                    prepare_views.in_set(Camera2dExtractSet::PrepareViews),
+                    prepare_views.in_set(FlatViewSet::PrepareViews),
                     extract_views
-                        .in_set(SpatialExtractSet::Camera2d)
-                        .after(Camera2dExtractSet::PrepareOverrides),
+                        .in_set(SpatialExtractSet::FlatViews)
+                        .after(FlatViewSet::PrepareOverrides),
                 ),
             )?;
         Ok(())
@@ -82,7 +85,7 @@ impl Plugin for Camera2dPlugin {
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         nara_render_data::register_render_data_schemas(app).map_err(|error| {
             PluginError::SetupFailed {
-                plugin: CAMERA_2D_PLUGIN_ID,
+                plugin: FLAT_VIEW_PLUGIN_ID,
                 message: error.to_string(),
             }
         })
@@ -95,57 +98,32 @@ mod tests;
 
 /// The base camera views are ready before controllers publish lens or pose overrides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
-pub enum Camera2dExtractSet {
+pub enum FlatViewSet {
     PrepareViews,
     PrepareOverrides,
 }
 
 /// The eligible orthographic views for the current extraction, before shot overrides.
 #[derive(Default, Resource)]
-pub struct CameraViews2d {
+pub struct PreparedFlatViews {
     views: Vec<ExtractedView>,
-    layers: HashMap<RenderViewId, RenderLayers>,
+    without_parallax: Vec<RenderViewId>,
     ready: bool,
 }
 
-impl CameraViews2d {
+impl PreparedFlatViews {
+    /// Parallax is enabled by default for manually supplied views.
+    pub fn parallax_enabled(&self, id: RenderViewId) -> bool {
+        !self.without_parallax.contains(&id)
+    }
+
+    /// IDs excluded from parallax in this extraction, for CPU presentation consumers.
+    pub fn views_without_parallax(&self) -> &[RenderViewId] {
+        &self.without_parallax
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &ExtractedView> {
         self.views.iter()
-    }
-}
-
-/// Optional view mappings from camera controllers, cleared at the start of extraction.
-#[derive(Default, Resource)]
-pub struct CameraShotOverrides2d(HashMap<Entity, ViewMapping2d>);
-
-impl CameraShotOverrides2d {
-    pub fn insert(&mut self, entity: Entity, mapping: ViewMapping2d) {
-        self.0.insert(entity, mapping);
-    }
-}
-
-#[derive(Default, Resource)]
-pub struct CameraLayers2d(HashMap<RenderViewId, RenderLayers>);
-
-impl CameraLayers2d {
-    pub fn for_view(
-        captured: Option<&Self>,
-        view: &ExtractedView,
-        read: impl FnOnce(Entity) -> Option<RenderLayers>,
-    ) -> RenderLayers {
-        Self::for_view_id(captured, view.id, view.camera_entity, read)
-    }
-
-    pub fn for_view_id(
-        captured: Option<&Self>,
-        view_id: RenderViewId,
-        camera_entity: Entity,
-        read: impl FnOnce(Entity) -> Option<RenderLayers>,
-    ) -> RenderLayers {
-        captured
-            .and_then(|captured| captured.0.get(&view_id).copied())
-            .or_else(|| read(camera_entity))
-            .unwrap_or_default()
     }
 }
 
@@ -155,33 +133,28 @@ enum CameraExtractionError {
     IdentityUnavailable { entity: Entity },
     #[error("camera entity {entity:?} has no GlobalTransform")]
     MissingGlobalTransform { entity: Entity },
-    #[error("camera entity {entity:?} has a non-finite completed transform")]
-    NonFiniteTransform { entity: Entity },
-    #[error("camera entity {entity:?} has a singular completed linear transform")]
-    SingularTransform { entity: Entity },
-    #[error("camera entity {entity:?} has an invalid orthographic projection")]
-    InvalidProjection { entity: Entity },
+    #[error(transparent)]
+    Invalid(#[from] nara_render_data::CameraError),
 }
 
 type CameraQuery = (
     Entity,
-    &'static Camera2d,
+    &'static Camera,
     Option<&'static GlobalTransform>,
     Option<&'static InheritedVisibility>,
-    Option<&'static RenderLayers>,
+    Option<&'static CameraBinding>,
+    nara_ecs::Has<nara_ecs::Disabled>,
     &'static mut CameraIdentity,
 );
 
 #[derive(SystemParam)]
 struct CameraExtraction<'w, 's> {
-    views: ResMut<'w, CameraViews2d>,
-    overrides: ResMut<'w, CameraShotOverrides2d>,
+    views: ResMut<'w, PreparedFlatViews>,
+    poses: Res<'w, CameraPresentationPoses>,
     image_targets: Option<Res<'w, RenderImageTargets>>,
     primary_window: Option<Res<'w, PrimaryWindowId>>,
     windows: Query<'w, 's, &'static Window>,
     canvas: Option<Res<'w, WorldCanvas>>,
-    #[cfg(feature = "camera-scene")]
-    authored: Query<'w, 's, &'static super::authored::HydratedCamera2d>,
     cameras: Query<'w, 's, CameraQuery>,
 }
 
@@ -190,103 +163,124 @@ fn prepare_views(
     mut additional: ResMut<AdditionalViews>,
 ) -> Result<(), BevyError> {
     scene.views.ready = false;
+    scene.views.without_parallax.clear();
     scene.views.views.clear();
-    scene.views.layers.clear();
-    scene.overrides.0.clear();
     if let Err(error) = collect_views(&mut scene) {
         scene.views.views.clear();
+        scene.views.without_parallax.clear();
         return additional.capture(ViewDimension::TwoD, |_| Err(BevyError::error(error)));
     }
     scene.views.ready = true;
     Ok(())
 }
 
+// A published automatic canvas belongs to the previous submission. Only explicit
+// configurations survive the removal of the last window preset.
+fn explicit_canvas(canvas: &WorldCanvas) -> bool {
+    let size = canvas.extent();
+    let preset = PixelArtPreset2d::new(nara_core::UVec2::new(size.width, size.height))
+        .with_integer_scaling(canvas.scale() == DisplayScale::IntegerFit)
+        .with_nearest_sampling(canvas.sampling() == DisplaySampling::Nearest);
+    WorldCanvas::from_pixel_art(preset).and_then(|c| c.with_bar_color(canvas.bar_color()))
+        == Some(*canvas)
+}
+
 fn collect_views(scene: &mut CameraExtraction) -> Result<(), CameraExtractionError> {
-    let canvas = scene.canvas.as_deref().copied();
+    // Frame preparation validates agreement across all window declarations.
+    let canvas = scene
+        .canvas
+        .as_deref()
+        .copied()
+        .filter(explicit_canvas)
+        .or_else(|| {
+            scene
+                .cameras
+                .iter()
+                .find_map(|(_, camera, _, visibility, binding, disabled, _)| {
+                    if matches!(camera.target, RenderTarget::Image(_))
+                        || !camera.is_active(binding, visibility, disabled)
+                    {
+                        return None;
+                    }
+                    WorldCanvas::from_pixel_art(camera.flat()?.pixel_art?)
+                })
+        });
     let primary_window = scene.primary_window.as_deref().map(|resource| resource.0);
-    for (entity, camera, global, visibility, layers, identity) in &mut scene.cameras {
-        if !camera.enabled || visibility.is_some_and(|visibility| !visibility.get()) {
+    for (entity, camera, global, visibility, binding, disabled, identity) in &mut scene.cameras {
+        let CameraPipeline::Flat2d(config) = camera.pipeline else {
+            continue;
+        };
+        if !camera.is_active(binding, visibility, disabled) {
             continue;
         }
-        #[cfg(feature = "camera-scene")]
-        if scene
-            .authored
-            .get(entity)
-            .is_ok_and(|authored| !authored.is_active())
-        {
-            continue;
-        }
-        let global = global.ok_or(CameraExtractionError::MissingGlobalTransform { entity })?;
-        let Some(viewport) = resolve_viewport(
+        let Some(viewport) = resolve_camera_viewport(
             camera.target,
             camera.viewport,
+            camera.normalized_viewport,
             primary_window,
             scene.windows.iter(),
             canvas,
             scene.image_targets.as_deref(),
-        )
-        .and_then(|rect| match (camera.viewport, camera.normalized_viewport) {
-            (None, Some(normalized)) => normalized.resolve(rect.extent()),
-            _ => Some(rect),
-        }) else {
+        ) else {
             continue;
         };
-        let affine = crate::projected_affine(global).ok_or_else(|| {
-            let (origin, x_axis, y_axis, _) = global.affine_2d_axes();
-            if origin.is_finite() && x_axis.is_finite() && y_axis.is_finite() {
-                CameraExtractionError::SingularTransform { entity }
-            } else {
-                CameraExtractionError::NonFiniteTransform { entity }
-            }
-        })?;
-        let mapping = CameraShot2d::new(affine, camera)
-            .mapping(viewport)
-            .ok_or(CameraExtractionError::InvalidProjection { entity })?;
+        let global = global.ok_or(CameraExtractionError::MissingGlobalTransform { entity })?;
+        let mut pose = scene.poses.resolve(entity, global);
+        // This is the undirected fallback only. A rig publishes its own final,
+        // constrained mapping after blending and shake.
+        if let Some(preset) = config.pixel_art
+            && let CameraProjection::Orthographic { height, zoom, .. } = camera.projection
+        {
+            let ppu = viewport.physical_height as f32 / (height / zoom);
+            let center = preset.snap_camera_center_with_ppu(
+                nara_core::Vec2::new(pose.translation.x, pose.translation.y),
+                ppu,
+            );
+            pose.translation.x = center.x;
+            pose.translation.y = center.y;
+        }
+        let mapping =
+            camera.try_mapping_2d(entity, &GlobalTransform::from_affine(pose), viewport)?;
         let id = CameraIdentity::acquire(identity)
             .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
-        scene
-            .views
-            .layers
-            .insert(id, layers.copied().unwrap_or_default());
-        scene.views.views.push(ExtractedView {
+        let mut view = ExtractedView::from_camera(
             id,
-            camera_entity: entity,
-            target: camera.target,
+            entity,
+            camera.render_layers.mask(),
+            camera.target,
             viewport,
-            mapping: mapping.into(),
-            order: camera.order,
-            load: match camera.clear_color {
-                Some(color) if camera.viewport_clear => ViewLoadOp::ClearViewport(color),
-                Some(color) => ViewLoadOp::Clear(color),
-                None => ViewLoadOp::Load,
-            },
-        });
+            mapping,
+            camera.order,
+            camera.clear_color,
+        );
+        if camera.viewport_clear
+            && let Some(color) = camera.clear_color
+        {
+            view.load = ViewLoadOp::ClearViewport(color);
+        }
+        if !config.parallax {
+            scene.views.without_parallax.push(id);
+        }
+        scene.views.views.push(view);
     }
     Ok(())
 }
 
 fn extract_views(
-    mut views: ResMut<CameraViews2d>,
-    overrides: Res<CameraShotOverrides2d>,
+    views: Res<PreparedFlatViews>,
+    overrides: Res<CameraShotOverrides>,
     mut additional: ResMut<AdditionalViews>,
-    mut layers: ResMut<CameraLayers2d>,
 ) {
     if !views.ready {
         return;
     }
-    let captured = additional.capture(ViewDimension::TwoD, |output| {
-        output.extend(views.iter().map(|view| {
-            let mut view = *view;
-            if let Some(mapping) = overrides.0.get(&view.camera_entity) {
+    let Ok(()) = additional.capture(ViewDimension::TwoD, |output| {
+        output.extend(views.iter().copied().map(|mut view| {
+            if let Some(ShotOverride::Flat(mapping)) = overrides.get(view.camera_entity) {
                 view.mapping = (*mapping).into();
             }
             view
         }));
         Ok::<(), std::convert::Infallible>(())
     });
-    match captured {
-        Ok(()) => (),
-        Err(error) => match error {},
-    }
-    std::mem::swap(&mut layers.0, &mut views.layers);
 }
