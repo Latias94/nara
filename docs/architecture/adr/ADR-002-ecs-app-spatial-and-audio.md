@@ -44,6 +44,11 @@ replaceable without changing game systems.
   `ChildOf`. Fixed simulation reads the publication after preparation and writes local poses in
   `SpatialFixedSet::TransformWriters` before `SpatialFixedSet::Propagate`. Presentation and
   Extract follow [ADR-010](ADR-010-unified-spatial-and-hd2d-architecture.md).
+- The camera source installer runs once per app. TaskUpdate publishes camera writes after scene
+  updates and asset publication in the Cameras phase. Property edits reconcile before fixed
+  CameraControls, PostUpdate CameraRig and Extract camera preparation, even at zero frame delta.
+  CameraSolve precedes ragdoll proxy synchronization and origin rebasing. Extract collects PBR,
+  reflection and flat views in order. Only a successful merge advances the view generation.
 - `OriginExempt` marks independent coordinate domains. The spatial plugin validates the hierarchy
   before rebasing movable roots. The nested schedule refreshes attachments before capturing
   per-entity displacement. Rebase handlers receive committed globals, captured displacement,

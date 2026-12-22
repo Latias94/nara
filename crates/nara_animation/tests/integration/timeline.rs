@@ -1396,3 +1396,71 @@ mod playback {
         assert_eq!(read(&app, real_entity).position_secs(), 0.25);
     }
 }
+
+#[cfg(feature = "authoring")]
+#[test]
+fn camera_timeline_preserves_cuts_named_targets_and_hermite_tangents() {
+    use nara_animation::{KeyframeValue as Value, PropertyTangents};
+    use nara_core::Vec2;
+    let target = TimelineTarget::Named("physical".into());
+    let cut = TimelineTrack::CameraCut {
+        markers: vec![CameraCutMarker {
+            time_secs: 0.75,
+            camera: target.clone(),
+            blend_secs: 0.125,
+        }],
+    };
+    let shake = |component: &str, lift: fn(Vec2) -> Value| TimelineTrack::Property {
+        target: target.clone(),
+        component_type: component.into(),
+        field_path: "max_translation".into(),
+        keyframes: vec![TimelineKeyframe {
+            time_secs: 0.25,
+            value: lift(Vec2::ONE),
+            interpolation: TimelineInterpolation::Hermite(Box::new(PropertyTangents {
+                incoming: lift(Vec2::X),
+                outgoing: lift(Vec2::Y),
+            })),
+        }],
+    };
+    let source = TimelineSource {
+        version: 1,
+        duration: 1.,
+        tracks: vec![shake("nara.CameraShake2d", Value::Vec2), cut.clone()],
+    };
+    use nara_scene_data::authoring::{RawRon, SceneComponent, SceneEntity, UnknownComponent};
+    let mut instance = SceneEntity::new(
+        nara_core::EntityUuid::try_from_uuid(uuid::Uuid::from_u128(7)).unwrap(),
+        "physical",
+    );
+    let id = nara_reflect::ComponentTypeId::new("nara.CameraShake2d");
+    instance.components.insert(
+        id.clone(),
+        SceneComponent::Unknown(UnknownComponent {
+            type_id: id,
+            version: nara_reflect::ComponentSchemaVersion::ONE,
+            raw: RawRon::from_ron("()").unwrap(),
+        }),
+    );
+    let mut wrong = instance.clone();
+    wrong.components.clear();
+    assert!(source.clone().migrate_camera_tracks().is_err());
+    assert!(
+        source
+            .clone()
+            .migrate_camera_tracks_with_bindings(|_| vec![&instance, &wrong])
+            .is_err()
+    );
+    let migrated = source
+        .migrate_camera_tracks_with_bindings(|name| {
+            assert_eq!(name, &target);
+            vec![&instance]
+        })
+        .unwrap();
+    let expected = [
+        shake("nara.CameraShake", |v| Value::Vec3(v.extend(0.))),
+        cut,
+    ];
+    assert_eq!(migrated.tracks, expected);
+    assert_eq!(migrated.migrate_camera_tracks().unwrap().tracks, expected);
+}

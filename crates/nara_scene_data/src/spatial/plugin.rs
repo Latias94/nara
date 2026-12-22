@@ -86,8 +86,8 @@ pub enum SpatialFixedSet {
     ApplyRagdollPose,
     TransformWriters,
     Propagate,
-    Camera2d,
-    Camera3d,
+    CameraControls,
+    CameraSolve,
     SpriteAnimation,
     Particles,
     HydrateAudioSources,
@@ -127,8 +127,8 @@ pub enum SpatialConsumerSet {
 pub enum SpatialExtractSet {
     PrepareCamera,
     Sky,
-    Camera3d,
-    Camera2d,
+    PbrViews,
+    FlatViews,
     MergeViews,
     PublishViews,
 }
@@ -344,8 +344,8 @@ fn install_fixed_handoffs(app: &mut App) -> Result<(), PluginError> {
     .configure_sets(
         fixed,
         (
-            Camera2d,
-            Camera3d,
+            CameraControls,
+            CameraSolve,
             WorldOriginRebaseSet,
             SpatialSet::PostRebaseRefresh,
             SpriteAnimation,
@@ -417,9 +417,9 @@ fn install_frame_handoffs(app: &mut App) -> Result<(), PluginError> {
             SpatialExtractSet::PrepareCamera,
             ExtractPropagate,
             SpatialExtractSet::Sky,
-            SpatialExtractSet::Camera3d,
+            SpatialExtractSet::PbrViews,
             PlanarReflectionViews,
-            SpatialExtractSet::Camera2d,
+            SpatialExtractSet::FlatViews,
             SpatialExtractSet::MergeViews,
             SpatialExtractSet::PublishViews,
         )

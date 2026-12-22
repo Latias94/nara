@@ -111,6 +111,7 @@ impl From<RuntimeGeneration> for RenderFrameSourceGeneration {
 /// A window overlay can have no world views.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderFramePacket {
+    overrides: crate::view_values::OverrideSnapshot,
     pub(crate) source_generation: RenderFrameSourceGeneration,
     frame_index: u64,
     pub(crate) submission_id: Option<NonZeroU64>,
@@ -185,6 +186,21 @@ impl PresentationEpoch {
 }
 
 impl RenderFramePacket {
+    pub fn override_generation(&self) -> u64 {
+        self.overrides.generation()
+    }
+    pub fn view_override<T: Send + Sync + 'static>(&self, id: crate::RenderViewId) -> Option<&T> {
+        self.views
+            .iter()
+            .any(|view| view.id == id)
+            .then(|| self.overrides.get(id))
+            .flatten()
+    }
+    /// Call after the submission outcome is known. Stamping a packet precedes submission.
+    pub fn finish_submission(&self, world: &mut nara_ecs::World, success: bool) {
+        self.overrides.finish(world, success);
+    }
+
     /// Device generation for submitted packets. Manual CPU preparation precedes device binding.
     pub fn gpu_epoch(&self) -> Option<NonZeroU64> {
         self.presentation_epoch.as_ref()?.gpu_epoch
@@ -216,6 +232,7 @@ impl RenderFramePacket {
             && self.logical_target == other.logical_target
             && self.adapted_from_window == other.adapted_from_window
             && self.world_canvas == other.world_canvas
+            && self.overrides == other.overrides
             && self.views == other.views
             && self
                 .world_origin_offset
@@ -503,6 +520,7 @@ pub fn build_window_overlay_frame_packet(
         return None;
     }
     Some(RenderFramePacket {
+        overrides: Default::default(),
         source_generation: RenderFrameSourceGeneration::runtime(generation),
         frame_index,
         submission_id: None,
@@ -572,6 +590,12 @@ pub fn build_render_frame_packet_for_source<'a>(
     image_target: Option<RenderImagePacket>,
     world_canvas: Option<WorldCanvas>,
 ) -> Result<Option<RenderFramePacket>, RenderFramePacketError> {
+    let overrides = views.overrides.clone();
+    let world_canvas = if views.captured_time().is_some() && image_target.is_none() {
+        views.world_canvas()
+    } else {
+        world_canvas
+    };
     let captured_time = views.captured_time();
     let world_origin_offset = views.world_origin_offset;
     let image_registration =
@@ -627,6 +651,7 @@ pub fn build_render_frame_packet_for_source<'a>(
     };
     let world_canvas = validate_geometry(target, world_canvas, views)?;
     Ok(Some(RenderFramePacket {
+        overrides,
         source_generation,
         frame_index,
         submission_id: None,

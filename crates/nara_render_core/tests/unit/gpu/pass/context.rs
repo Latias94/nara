@@ -21,6 +21,7 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
     let mut views = ExtractedViews::default();
     for id in [first, second] {
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id,
             camera_entity: Entity::PLACEHOLDER,
             target: RenderTarget::Image(image),
@@ -130,6 +131,7 @@ fn with_cache_context(mut test: impl FnMut(&mut RenderPassContext<'_>)) {
     let image = RenderImage2d::allocate_handle().unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::Image(image),

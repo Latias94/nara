@@ -1,5 +1,10 @@
 //! Preview and atomically apply source schema migrations before prefab expansion.
 
+mod camera;
+pub use camera::{
+    CameraSourceMigrationError, camera_track_destination, migrate_camera_sources,
+    migrate_camera_sources_with_bindings,
+};
 mod registry;
 mod spatial;
 pub use spatial::{

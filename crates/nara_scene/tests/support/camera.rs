@@ -6,17 +6,17 @@ Scene(
         (
             id: "4f99b200-2a5e-4872-8d3d-000000000001",
             name: "Default Camera",
-            components: {"nara.Camera2dSource": ()},
+            components: {"nara.Camera": ()},
         ),
         (
             id: "4f99b200-2a5e-4872-8d3d-000000000002",
             name: "Alternate Camera",
             components: {
-                "nara.Camera2dSource": (
-                    viewport_height: 180.0,
+                "nara.Camera": (
+                    orthographic_height: 180.0,
                     clear_color: (0.25, 0.5, 0.75, 1.0),
                     order: -2,
-                    active: false,
+                    enabled: false,
                 ),
             },
         ),

@@ -163,6 +163,7 @@ fn viewport_packet(
     let mut views = ExtractedViews::default();
     for (order, (camera_entity, viewport, load)) in world_views.into_iter().enumerate() {
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             target: RenderTarget::Window(window.id),

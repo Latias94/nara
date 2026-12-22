@@ -1550,6 +1550,7 @@ fn five_dual_lut_views_keep_ten_distinct_luts_resident() {
         let image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             target: RenderTarget::Image(image.image()),

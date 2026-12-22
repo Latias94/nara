@@ -60,6 +60,7 @@ fn fallback_viewport_clear_preserves_pixels_from_an_earlier_view() {
         ),
     ] {
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: Entity::PLACEHOLDER,
             target: RenderTarget::Image(image.image()),
@@ -119,6 +120,7 @@ fn debug_draw_helpers_render_in_their_own_viewports() {
     views.push(ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         Entity::PLACEHOLDER,
+        Default::default(),
         target,
         left,
         ViewMapping2d::orthographic(Mat3::IDENTITY, 10., left).unwrap(),
@@ -131,6 +133,7 @@ fn debug_draw_helpers_render_in_their_own_viewports() {
     views.push(ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         Entity::PLACEHOLDER,
+        Default::default(),
         target,
         right,
         ViewMapping3d::new(projection * view).unwrap(),
@@ -368,6 +371,7 @@ fn window_camera_packet(
     let viewport = ViewportRect::from_extent(scene_extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity,
         target: RenderTarget::Window(window.id),
@@ -865,6 +869,7 @@ fn stock_and_custom_pipelines_extract_their_views_once_per_target() {
             .unwrap();
         counters.push(calls);
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),

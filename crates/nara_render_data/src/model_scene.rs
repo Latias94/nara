@@ -148,7 +148,7 @@ pub struct ModelMorphWeights(pub Entity);
 #[derive(Clone, Copy, Debug, Component, PartialEq)]
 pub struct ModelCamera3d {
     pub enabled: bool,
-    pub projection: crate::Projection3d,
+    pub projection: crate::CameraProjection,
     pub aspect_ratio: Option<f32>,
 }
 
@@ -276,6 +276,7 @@ pub(super) struct PropagatedEntity {
     is_primitive: bool,
     applied_layers: Option<RenderLayers>,
     layers_overridden: bool,
+    camera_layers: Option<RenderLayers>,
     applied_not_shadow_caster: bool,
     caster_overridden: bool,
     applied_not_shadow_receiver: bool,
@@ -298,6 +299,7 @@ impl PropagatedEntity {
             is_primitive: true,
             applied_layers,
             layers_overridden: false,
+            camera_layers: None,
             applied_not_shadow_caster,
             caster_overridden: false,
             applied_not_shadow_receiver,
@@ -313,6 +315,10 @@ impl PropagatedEntity {
             is_primitive: false,
             applied_layers,
             layers_overridden: false,
+            camera_layers: Some(match applied_layers {
+                Some(mask) => mask,
+                None => RenderLayers::DEFAULT,
+            }),
             applied_not_shadow_caster: false,
             caster_overridden: true,
             applied_not_shadow_receiver: false,
@@ -666,6 +672,18 @@ fn sync_render_properties(world: &mut World, changes: &mut PropertyChanges) {
                     child.insert(settings);
                 } else {
                     child.remove::<LodSettings3d>();
+                }
+            }
+            if let Some(last) = entry.camera_layers
+                && child.contains::<ModelCamera3d>()
+                && let Some(mut camera) = child.get_mut::<crate::Camera>()
+            {
+                if camera.render_layers != last {
+                    // The physical mask has independent ownership from the drawable component.
+                    entry.camera_layers = None;
+                } else if next.layers != last {
+                    camera.render_layers = next.layers;
+                    entry.camera_layers = Some(next.layers);
                 }
             }
             if !entry.layers_overridden {

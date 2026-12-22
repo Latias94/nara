@@ -43,6 +43,7 @@ fn frozen_overlay_keeps_queues_camera_and_view_attachments_after_world_edits() {
     )
     .unwrap();
     let view = ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(target),

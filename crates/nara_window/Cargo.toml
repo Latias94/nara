@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Window lifecycle, surface creation, DPI scaling, and host event loop for Nara."
 
 [dependencies]
+nara_core.workspace = true
 bevy_platform = { workspace = true, optional = true, features = ["std"] }
 nara_app = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
@@ -19,7 +20,6 @@ thiserror = { workspace = true, optional = true }
 nara_dev_protocol = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-nara_core = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 
@@ -61,13 +61,12 @@ runtime = [
     "dep:raw-window-handle",
     "dep:thiserror",
 ]
-serde = ["dep:serde"]
+serde = ["dep:serde", "nara_core/serde"]
 supervised-play = ["winit", "dep:nara_dev_protocol"]
 winit = [
     "runtime",
     "dep:bevy_platform",
     "dep:js-sys",
-    "dep:nara_core",
     "dep:nara_input",
     "dep:wasm-bindgen",
     "dep:web-sys",

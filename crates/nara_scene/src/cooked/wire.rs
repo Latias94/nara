@@ -63,6 +63,24 @@ impl Column<'_> {
     }
 }
 
+const RETIRED_CAMERAS: [&str; 15] = [
+    "nara.Camera2dSource",
+    "nara.Camera3dSource",
+    "nara.Projection3dSource",
+    "nara.Camera2d",
+    "nara.Camera3d",
+    "nara.CameraBrain2d",
+    "nara.CameraBrain3d",
+    "nara.VirtualCamera2d",
+    "nara.VirtualCamera3d",
+    "nara.CameraRig2d",
+    "nara.CameraFraming2d",
+    "nara.CameraBounds2d",
+    "nara.CameraShake2d",
+    "nara.CameraShake3d",
+    "nara.CameraLens3d",
+];
+
 pub(crate) fn type_hash(component_id: &str) -> u64 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"nara.nscn.component-id.v1\0");
@@ -239,9 +257,14 @@ impl<'a> Reader<'a> {
         self.expect_minimum(count, COLUMN_HEADER_LEN)?;
         let mut columns = reserved::<Column<'a>>(count)?;
         let retired = ["nara.Transform2d", "nara.Transform3d"].map(|id| (type_hash(id), id));
+        let cameras = RETIRED_CAMERAS.map(|id| (type_hash(id), id));
         for _ in 0..count {
             let type_hash = u64::from_le_bytes(self.read_array()?);
-            if let Some(&(_, component)) = retired.iter().find(|(hash, _)| *hash == type_hash) {
+            if let Some(&(_, component)) = retired
+                .iter()
+                .chain(&cameras)
+                .find(|(hash, _)| *hash == type_hash)
+            {
                 return Err(CookedSceneError::RetiredComponent { component });
             }
             if columns
@@ -379,4 +402,21 @@ pub(super) fn hierarchy_order(
         order[start..].reverse();
     }
     Ok(order)
+}
+
+#[cfg(test)]
+#[test]
+fn late_empty_retired_column_precedes_row_validation() {
+    let mut bytes = Vec::new();
+    bytes.extend(0_u64.to_le_bytes());
+    bytes.extend([0; 32]);
+    bytes.extend(1_u32.to_le_bytes());
+    bytes.extend(8_u32.to_le_bytes());
+    bytes.extend([0; 8]);
+    let component = RETIRED_CAMERAS[0];
+    bytes.extend(type_hash(component).to_le_bytes());
+    bytes.extend([0; 40]);
+    assert!(
+        matches!(Reader::new(&bytes).columns(2,1),Err(CookedSceneError::RetiredComponent{component:id})if id==component)
+    );
 }

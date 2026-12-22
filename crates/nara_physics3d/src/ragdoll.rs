@@ -265,7 +265,7 @@ impl Plugin for Ragdoll3dPlugin {
                         .before(nara_app::FixedSimSet::TransformCommit),
                     sync_proxy_origin_domains
                         .in_set(FixedUpdateSet::Finalize)
-                        .after(SpatialFixedSet::Camera3d)
+                        .after(SpatialFixedSet::CameraSolve)
                         .before(WorldOriginRebaseSet),
                 ),
             )?

@@ -17,6 +17,10 @@ macro_rules! render_setters {
 
 pub mod atmosphere3d;
 mod auto_exposure3d;
+mod volumes;
+pub use volumes::*;
+mod camera;
+pub use camera::*;
 mod camera_presentation;
 mod canvas_group_2d;
 #[cfg(feature = "runtime")]
@@ -97,7 +101,7 @@ pub use atmosphere3d::{
     DayNightCycle3d, DayNightSample, HeroCloudVolume3d,
 };
 pub use auto_exposure3d::AutoExposure3d;
-pub use camera_presentation::CameraPresentationPoses3d;
+pub use camera_presentation::CameraPresentationPoses;
 pub use canvas_group_2d::{
     BackBufferCopy2d, BackBufferSprite2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
     SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
@@ -175,7 +179,7 @@ pub mod prelude {
     pub use nara_asset::AssetSlot;
     pub use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
 }
-pub use projection3d::Projection3d;
+pub use projection3d::CameraProjection;
 pub use reflection_capture3d::{
     ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
 };
@@ -295,6 +299,7 @@ macro_rules! render_components {
             ScreenFadeSettings,
             FxaaSettings,
             ColorGradingSettings,
+            AtmosphereSettings,
             OutlineSettings3d,
             MotionVectors3d,
             TemporalJitter3d,
@@ -445,6 +450,12 @@ pub fn register_render_data_schemas(
             if let Some(product) = product {
                 visit(field, product, nara_asset::NpakEntryKind::Image);
             }
+        }
+    })
+    .map_err(nara_scene::SceneError::from)?;
+    nara_scene::register_scene_dependency_kinds(app, |settings: &AtmosphereSettings, visit| {
+        if let Some(product) = settings.lut.as_ref().and_then(|v| v.image().product_ref()) {
+            visit("lut", product, nara_asset::NpakEntryKind::Image);
         }
     })
     .map_err(nara_scene::SceneError::from)?;

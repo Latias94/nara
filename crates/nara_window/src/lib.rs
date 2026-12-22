@@ -58,29 +58,7 @@ pub use winit::report_web_error;
 #[cfg(feature = "runtime")]
 pub use runtime::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct WindowId(u64);
-
-impl Default for WindowId {
-    fn default() -> Self {
-        Self::PRIMARY
-    }
-}
-
-impl WindowId {
-    pub const PRIMARY: Self = Self(1);
-
-    #[must_use]
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
+pub use nara_core::WindowId;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

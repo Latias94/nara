@@ -350,6 +350,11 @@ impl DeadBlend {
             if root_owns(root, field) || !target_available(world, field, &old.value, true)? {
                 continue;
             }
+            if matches!(field.native_rest, Some(NativeRest::CameraHeight(None))) {
+                pose.fields
+                    .insert(index, Sample::release(old.value.clone()));
+                continue;
+            }
             let rest = field.rest()?;
             if !rest.is_finite() {
                 return Err(AnimationGraphError::NonFiniteSample);

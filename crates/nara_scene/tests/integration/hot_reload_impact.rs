@@ -383,3 +383,47 @@ fn preserver_checks_the_prepared_candidate_in_preview_and_apply() {
         Some(instance)
     );
 }
+
+#[test]
+fn camera_source_survives_paused_reload_and_pipeline_change() {
+    use nara_scene::components::CameraSource;
+    let (mut app, scene) = setup();
+    let world = app.world_mut().unwrap();
+    let mut instance = additive(world, scene);
+    world
+        .resource_mut::<SceneHotReloadCoordinator>()
+        .set_policy(instance, RebuildInstance);
+    for camera in [
+        CameraSource {
+            orthographic_height: Some(120.),
+            ..CameraSource::flat_2d()
+        },
+        CameraSource {
+            far: Some(240.),
+            exposure: 2.,
+            ..CameraSource::pbr_3d()
+        },
+    ] {
+        let mut doc = SceneDocument::new("681a78dc-b6ab-4f3a-8eb6-4742d2ced237".parse().unwrap());
+        let mut row = SceneEntity::new(
+            "4f99b200-2a5e-4872-8d3d-000000000001".parse().unwrap(),
+            "lens",
+        );
+        row.set(&camera).unwrap();
+        doc.entities.push(row);
+        let bytes = cook_flattened_scene(&doc, &ComponentSchemaCatalog::default())
+            .unwrap()
+            .bytes;
+        let world = app.world_mut().unwrap();
+        let event = publish(world, scene, SceneAsset::from_cooked(bytes).unwrap());
+        world.trigger(event);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let manager = app.world().resource::<SceneManager>();
+        assert!(manager.state(instance).is_none());
+        instance = manager.ready_instances().next().unwrap().0;
+        assert_eq!(
+            app.world().get::<CameraSource>(root(app.world(), instance)),
+            Some(&camera)
+        );
+    }
+}

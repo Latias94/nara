@@ -537,6 +537,9 @@ pub enum PropertyAnimationClipError {
     #[error("retired planar track '{0}' requires Vec2 keys and tangents")]
     SpatialTrackValue(ComponentFieldPath),
     #[cfg(feature = "authoring")]
+    #[error("invalid camera track: {0}")]
+    CameraTrack(String),
+    #[cfg(feature = "authoring")]
     #[error(transparent)]
     Ron(#[from] ron::error::SpannedError),
     #[cfg(feature = "authoring")]
@@ -570,5 +573,20 @@ fn check_limit(
             maximum,
         });
     }
+    Ok(())
+}
+
+#[cfg(feature = "authoring")]
+pub(crate) fn camera_translation(id: &str, path: &str) -> bool {
+    id == "nara.CameraShake2d" && path == "max_translation"
+}
+#[cfg(feature = "authoring")]
+pub(crate) fn extend_camera_key(key: &mut KeyframeValue) -> Result<(), PropertyAnimationClipError> {
+    let KeyframeValue::Vec2(v) = key else {
+        return Err(PropertyAnimationClipError::CameraTrack(
+            "expected planar shake translation".into(),
+        ));
+    };
+    *key = KeyframeValue::Vec3(v.extend(0.));
     Ok(())
 }

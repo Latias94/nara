@@ -5,7 +5,24 @@ use super::Components;
 pub(super) fn implicit_poses(components: &Components) -> (bool, bool) {
     let mut planar = false;
     let mut volume = false;
-    for id in components.keys() {
+    use crate::components::CameraKind;
+    use nara_reflect::SchemaValue;
+    for (id, record) in components {
+        let key = match id.as_str() {
+            "nara.Camera" => Some("pipeline"),
+            "nara.VirtualCamera" => Some("kind"),
+            _ => None,
+        };
+        if let Some(field) = key {
+            let pbr = record
+                .value()
+                .and_then(|v| v.get_path(&field.parse().unwrap()).ok())
+                .is_some_and(|v| {
+                    CameraKind::decode(v.into(), field).ok() == Some(CameraKind::Pbr3d)
+                });
+            planar |= !pbr;
+            volume |= pbr;
+        }
         planar |= PLANAR.binary_search(&id.as_str()).is_ok();
         volume |= VOLUME.binary_search(&id.as_str()).is_ok();
     }
@@ -15,6 +32,7 @@ pub(super) fn implicit_poses(components: &Components) -> (bool, bool) {
 const PLANAR: &[&str] = &[
     "nara.Bone2d",
     "nara.Camera2dSource",
+    "nara.CameraBrain2d",
     "nara.CanvasGroup2d",
     "nara.ClipMask2d",
     "nara.ColliderGeometrySource",
@@ -44,6 +62,7 @@ const VOLUME: &[&str] = &[
     "nara.Billboard3dSource",
     "nara.BoneSocket",
     "nara.Camera3dSource",
+    "nara.CameraBrain3d",
     "nara.Collider3dSource",
     "nara.Decal3dSource",
     "nara.DirectionalLight",

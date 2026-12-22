@@ -5,12 +5,12 @@ use nara_scene::spatial::GlobalTransform;
 /// Unshaken presentation poses of directed cameras and their descendants.
 /// Simulation and physics continue to use canonical spatial transforms.
 #[derive(Default, Resource)]
-pub struct CameraPresentationPoses3d {
+pub struct CameraPresentationPoses {
     directors: EntityHashMap<Affine3A>,
     poses: EntityHashMap<Affine3A>,
 }
 
-impl CameraPresentationPoses3d {
+impl CameraPresentationPoses {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.poses.is_empty()

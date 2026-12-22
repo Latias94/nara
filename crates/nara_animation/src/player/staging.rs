@@ -55,6 +55,7 @@ impl RestoreComponent {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum NativeRest {
+    CameraHeight(Option<f32>),
     Rotation(nara_core::Quat),
     Order(OrderWrite),
 }
@@ -62,6 +63,24 @@ pub(crate) enum NativeRest {
 impl NativeRest {
     pub(crate) fn stage(self, world: &World, entity: Entity) -> Option<CommitProperty> {
         Some(match self {
+            Self::CameraHeight(height) => {
+                use nara_scene::components::CameraSource;
+                let old = world.get::<CameraSource>(entity)?.orthographic_height;
+                CommitProperty::callback(
+                    Box::new(move |world| {
+                        let Some(mut c) = world.get_mut::<CameraSource>(entity) else {
+                            return false;
+                        };
+                        c.orthographic_height = height;
+                        true
+                    }),
+                    Some(Box::new(move |world| {
+                        if let Some(mut c) = world.get_mut::<CameraSource>(entity) {
+                            c.orthographic_height = old;
+                        }
+                    })),
+                )
+            }
             Self::Rotation(rotation) => CommitProperty::new(
                 CommitWrite::Transform(entity, TransformWrite3d::Rotation(rotation)),
                 RestoreComponent::Transform(entity, *world.get::<Transform>(entity)?),

@@ -4,34 +4,7 @@ use nara_core::Extent2d;
 use nara_core::ViewportRect;
 use nara_window::{PresentMode, WindowId, WindowResolution};
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RenderTarget {
-    #[default]
-    PrimaryWindow,
-    Window(WindowId),
-    Image(Handle<RenderImage2d>),
-}
-
-impl RenderTarget {
-    #[cfg(feature = "runtime")]
-    pub(crate) fn canonical(self, primary: Option<WindowId>) -> Self {
-        if self == Self::PrimaryWindow {
-            Self::Window(primary.unwrap_or(WindowId::PRIMARY))
-        } else {
-            self
-        }
-    }
-
-    #[must_use]
-    pub fn window_id(self, primary_window_id: Option<WindowId>) -> Option<WindowId> {
-        match self {
-            Self::PrimaryWindow => Some(primary_window_id.unwrap_or(WindowId::PRIMARY)),
-            Self::Window(window_id) => Some(window_id),
-            Self::Image(_) => None,
-        }
-    }
-}
-
+use crate::RenderTarget;
 /// Immutable window state admitted for one render-frame submission.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderWindowPacket {

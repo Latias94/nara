@@ -14,7 +14,7 @@ use nara_scene::{
         builtin_component_schemas, prefab::expand_prefabs,
     },
     components::{
-        Camera2dSource, ColliderSource, SpriteSource, TilemapSource, Transform, Visibility,
+        CameraSource, ColliderSource, SpriteSource, TilemapSource, Transform, Visibility,
     },
     cook::{CookSceneError, cook_flattened_scene, cook_prefab, cook_scene},
     cooked::{CookedPrefab, CookedRegistry, CookedScene, CookedSceneError, UnknownComponentPolicy},
@@ -145,7 +145,7 @@ fn retired_spatial_columns_fail_scene_and_prefab_loading_even_with_skip() {
 #[test]
 fn cooked_instantiation_preflights_origin_domains_including_required_transforms() {
     let mut root = SceneEntity::new(id(10), "Implicit pose");
-    root.set(&Camera2dSource::default()).unwrap();
+    root.set(&CameraSource::default()).unwrap();
     let mut child = SceneEntity::new(id(11), "Exempt relay");
     child.parent = Some(root.id);
     child.set(&OriginExempt).unwrap();
@@ -962,4 +962,301 @@ fn orientation_planes_and_collider_variants_round_trip_through_ron_and_cook() {
         })
         .unwrap();
     assert!(cook_flattened_scene(&parsed, &catalog()).is_err());
+}
+
+mod retired_camera_columns {
+    use super::*;
+    fn check<T: Schema>(value: T) {
+        let mut row = SceneEntity::new(id(10), "retired camera");
+        row.set(&value).unwrap();
+        row.set(&nara_scene::components::AnimationSource { clip: asset(103) })
+            .unwrap();
+        row.set(&CameraSource::default()).unwrap();
+        let doc = document(30, vec![row]);
+        let schemas = ComponentSchemaCatalog::from_components([T::type_schema().unwrap()]).unwrap();
+        let scene = cook_flattened_scene(&doc, &schemas).unwrap();
+        let prefab = cook_prefab(asset(80), &doc, &schemas, |_| Err("unexpected prefab")).unwrap();
+        let registry = registry();
+        for policy in [UnknownComponentPolicy::Reject, UnknownComponentPolicy::Skip] {
+            let a = CookedScene::parse(&scene.bytes)
+                .and_then(|s| s.prepare_with_policy(&registry, policy).map(|_| ()));
+            let b = CookedPrefab::parse(&prefab.bytes)
+                .and_then(|s| s.prepare_with_policy(&registry, id(11), policy).map(|_| ()));
+            for (kind, result) in [("NSCN", a), ("NPRF", b)] {
+                assert!(
+                    matches!(result,Err(CookedSceneError::RetiredComponent{component}) if component==T::COMPONENT_ID),
+                    "{kind} {policy:?} {} {result:?}",
+                    T::COMPONENT_ID
+                );
+                #[cfg(feature = "runtime")]
+                super::super::runtime_prefab::assert_camera_rejected(
+                    if kind == "NSCN" {
+                        &scene.bytes
+                    } else {
+                        &prefab.bytes
+                    },
+                    policy,
+                    T::COMPONENT_ID,
+                );
+            }
+        }
+    }
+    macro_rules! retired {
+        ($name:ident,$id:literal) => {
+            #[test]
+            fn $name() {
+                #[derive(Schema)]
+                #[schema(crate="nara_reflect",id=$id,version=1)]
+                struct Column {
+                    enabled: bool,
+                }
+                check(Column { enabled: false });
+            }
+        };
+    }
+    retired!(camera2d_source, "nara.Camera2dSource");
+    retired!(camera3d_source, "nara.Camera3dSource");
+    retired!(projection3d_source, "nara.Projection3dSource");
+    retired!(camera2d, "nara.Camera2d");
+    retired!(camera3d, "nara.Camera3d");
+    retired!(camera_brain2d, "nara.CameraBrain2d");
+    retired!(camera_brain3d, "nara.CameraBrain3d");
+    retired!(virtual_camera2d, "nara.VirtualCamera2d");
+    retired!(virtual_camera3d, "nara.VirtualCamera3d");
+    retired!(camera_rig2d, "nara.CameraRig2d");
+    retired!(camera_framing2d, "nara.CameraFraming2d");
+    retired!(camera_bounds2d, "nara.CameraBounds2d");
+    retired!(camera_shake2d, "nara.CameraShake2d");
+    retired!(camera_shake3d, "nara.CameraShake3d");
+    retired!(camera_lens3d, "nara.CameraLens3d");
+
+    #[test]
+    fn nested_mount_cannot_hide_a_retired_camera() {
+        #[derive(Schema)]
+        #[schema(id = "nara.CameraBrain3d", version = 1)]
+        struct Brain {
+            channel: u32,
+        }
+        let mut row = SceneEntity::new(id(17), "brain");
+        row.set(&Brain { channel: 0 }).unwrap();
+        let inner = document(32, vec![row]);
+        let mut mount = SceneEntity::new(id(12), "nested");
+        mount.parent = Some(id(11));
+        mount.prefab = Some(PrefabInstance::new(asset(82)));
+        let outer = document(31, vec![SceneEntity::new(id(11), "outer"), mount]);
+        let schemas =
+            ComponentSchemaCatalog::from_components([Brain::type_schema().unwrap()]).unwrap();
+        let p = cook_prefab(asset(81), &outer, &schemas, |_| {
+            Ok::<_, &str>(inner.clone())
+        })
+        .unwrap();
+        assert!(matches!(
+            CookedPrefab::parse(&p.bytes),
+            Err(CookedSceneError::RetiredComponent {
+                component: Brain::COMPONENT_ID
+            })
+        ));
+    }
+    #[test]
+    fn digest_mismatch_and_business_skip_stay_distinct() {
+        let mut row = SceneEntity::new(id(10), "valid");
+        row.set(&CameraSource::pbr_3d()).unwrap();
+        row.set(&grid(id(10))).unwrap();
+        let doc = document(31, vec![row]);
+        let mut bytes = cook_flattened_scene(&doc, &catalog()).unwrap().bytes;
+        let mut reg = CookedRegistry::new();
+        reg.register_builtins().unwrap();
+        let scene = CookedScene::parse(&bytes).unwrap();
+        let prepared = scene
+            .prepare_with_policy(&reg, UnknownComponentPolicy::Skip)
+            .unwrap();
+        assert_eq!(prepared.skipped_components().len(), 1);
+        assert_eq!(
+            prepared.row(id(10)).unwrap().get::<CameraSource>(),
+            Some(&CameraSource::pbr_3d())
+        );
+        bytes[16] ^= 1;
+        assert!(matches!(
+            CookedScene::parse(&bytes),
+            Err(CookedSceneError::SchemaDigestMismatch)
+        ));
+    }
+}
+
+#[test]
+fn camera_v1_full_fields_round_trip_through_both_containers() {
+    use nara_scene::components::{CameraShadingSource, PixelCanvasSource, RasterRect, UnitRect};
+    let flat = CameraSource {
+        enabled: false,
+        order: -7,
+        viewport_clear: true,
+        clear_color: Some(Color::WHITE),
+        viewport: Some(RasterRect {
+            x: 3,
+            y: 9,
+            width: 143,
+            height: 91,
+        }),
+        render_layers: Some(0x8000_0000_0000_0005),
+        pixel_art: Some(PixelCanvasSource {
+            width: 640,
+            height: 360,
+            integer_scaling: false,
+            pixel_snap: false,
+            nearest_sampling: false,
+        }),
+        parallax: false,
+        zoom: 2.5,
+        ..CameraSource::flat_2d()
+    };
+    let pbr = CameraSource {
+        normalized_viewport: Some(UnitRect {
+            left: 0.25,
+            top: 0.,
+            right: 0.75,
+            bottom: 1.,
+        }),
+        orthographic_height: Some(3.),
+        fov_y: 1.2,
+        near: 0.2,
+        far: Some(113.),
+        zoom: 1.5,
+        aspect_ratio: Some(1.4),
+        msaa_4x: true,
+        shading: CameraShadingSource::Wireframe,
+        exposure: -1.25,
+        ..CameraSource::pbr_3d()
+    };
+    for value in [flat, pbr] {
+        let mut row = SceneEntity::new(id(10), "camera");
+        row.set(&value).unwrap();
+        let doc = document(1, vec![row]);
+        let doc = SceneDocument::parse(&doc.to_ron().unwrap()).unwrap();
+        assert_eq!(
+            doc.entities[0].typed::<CameraSource>().unwrap(),
+            Some(value)
+        );
+        let scene = cook_flattened_scene(&doc, &catalog()).unwrap();
+        let prefab = cook_prefab(asset(10), &doc, &catalog(), |_| Err("unexpected")).unwrap();
+        let s = CookedScene::parse(&scene.bytes).unwrap();
+        let p = CookedPrefab::parse(&prefab.bytes).unwrap();
+        let registry = registry();
+        assert_eq!(
+            s.prepare(&registry)
+                .unwrap()
+                .row(id(10))
+                .unwrap()
+                .get::<CameraSource>(),
+            Some(&value)
+        );
+        assert_eq!(
+            p.prepare(&registry, id(99))
+                .unwrap()
+                .scene()
+                .row(id(99))
+                .unwrap()
+                .get::<CameraSource>(),
+            Some(&value)
+        );
+    }
+}
+
+#[test]
+fn camera_column_schema_mismatch_with_valid_container_digest_is_fatal() {
+    let mut row = SceneEntity::new(id(10), "camera");
+    row.set(&CameraSource::pbr_3d()).unwrap();
+    let doc = document(30, vec![row]);
+    let hash = *CameraSource::type_schema()
+        .unwrap()
+        .postcard_schema_hash()
+        .as_bytes();
+    let digest = |column: &[u8]| {
+        let name = Name::type_schema().unwrap().postcard_schema_hash();
+        let mut columns = [
+            (CameraSource::COMPONENT_ID, column),
+            (Name::COMPONENT_ID, name.as_bytes().as_slice()),
+        ]
+        .map(|(id, schema)| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"nara.nscn.component-id.v1\0");
+            h.update(id.as_bytes());
+            (
+                u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap()),
+                schema,
+            )
+        });
+        columns.sort_by_key(|v| v.0);
+        let mut h = blake3::Hasher::new();
+        h.update(b"nara.nscn.schema-set.v1\0");
+        for (id, schema) in columns {
+            h.update(&id.to_le_bytes());
+            h.update(schema);
+        }
+        h.finalize()
+    };
+    for (offset, mut bytes) in [
+        (16, cook_flattened_scene(&doc, &catalog()).unwrap().bytes),
+        (
+            20,
+            cook_prefab(asset(80), &doc, &catalog(), |_| Err("unexpected"))
+                .unwrap()
+                .bytes,
+        ),
+    ] {
+        let i = bytes.windows(32).position(|v| v == hash).unwrap();
+        assert_eq!(&bytes[offset..offset + 16], &digest(&hash).as_bytes()[..16]);
+        bytes[i] ^= 1;
+        let header = digest(&bytes[i..i + 32]);
+        bytes[offset..offset + 16].copy_from_slice(&header.as_bytes()[..16]);
+        for policy in [UnknownComponentPolicy::Reject, UnknownComponentPolicy::Skip] {
+            let result = if offset == 16 {
+                CookedScene::parse(&bytes)
+                    .unwrap()
+                    .prepare_with_policy(&registry(), policy)
+                    .map(|_| ())
+            } else {
+                CookedPrefab::parse(&bytes)
+                    .unwrap()
+                    .prepare_with_policy(&registry(), id(11), policy)
+                    .map(|_| ())
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(CookedSceneError::SchemaMismatch {
+                        component: "nara.Camera"
+                    })
+                ),
+                "{result:?}"
+            );
+            #[cfg(feature = "runtime")]
+            super::runtime_prefab::assert_camera_rejected(&bytes, policy, "nara.Camera");
+        }
+    }
+}
+
+#[test]
+fn unrepresentable_camera_matrices_are_rejected_at_decode_and_cook() {
+    use nara_reflect::SchemaValue;
+    for (name, value) in [("fov_y", f32::from_bits(1)), ("near", f32::MAX * 0.75)] {
+        let mut row = SceneEntity::new(id(10), "camera");
+        row.set(&CameraSource {
+            far: Some(f32::MAX),
+            ..CameraSource::pbr_3d()
+        })
+        .unwrap();
+        let record = row
+            .components
+            .get_mut(&ComponentTypeId::new(CameraSource::COMPONENT_ID))
+            .unwrap();
+        record
+            .value_mut()
+            .unwrap()
+            .set_path(&name.parse().unwrap(), value.encode().unwrap())
+            .unwrap();
+        assert!(record.typed::<CameraSource>().is_err());
+        let doc = document(30, vec![row]);
+        assert!(cook_flattened_scene(&doc, &catalog()).is_err());
+        assert!(cook_prefab(asset(80), &doc, &catalog(), |_| Err("unexpected")).is_err());
+    }
 }

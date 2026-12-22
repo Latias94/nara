@@ -36,7 +36,7 @@ use nara_reflect::{
 use nara_scene::{
     RegisterSceneComponent, SceneManager, ScenePlugin,
     authoring::{SceneDocument, SceneEntity},
-    components::{AnimationSource, Camera2dSource},
+    components::{AnimationSource, CameraSource},
     cook::cook_flattened_scene,
     cooked::{CookedRegistry, CookedScene, UnknownComponentPolicy},
     spatial::{MorphWeights3d, Transform, Visibility},
@@ -1339,7 +1339,7 @@ fn scene_fixture() -> Vec<u8> {
     let mut document = SceneDocument::new(asset_id(1).to_string().parse().unwrap());
     let mut owner = SceneEntity::new(entity_id(1), "Player");
     owner.set(&Visibility::Visible).unwrap();
-    owner.set(&Camera2dSource::default()).unwrap();
+    owner.set(&CameraSource::default()).unwrap();
     owner.set(&Transform::default()).unwrap();
     owner
         .set(&MorphWeights3d {

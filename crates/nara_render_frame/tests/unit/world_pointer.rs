@@ -45,6 +45,7 @@ impl PointerFixture {
         let mut views = ExtractedViews::default();
         for (index, &viewport) in viewports.iter().enumerate() {
             views.push(ExtractedView {
+                view_layers: crate::RenderLayerMask::from_layers(&[3, 9]),
                 id: id.subview(index as u32),
                 camera_entity: camera,
                 target: RenderTarget::PrimaryWindow,
@@ -105,6 +106,16 @@ fn newest_presented_views_control_picking_and_unmapped_output_clears_it() {
     assert_eq!(fixture.pick(center), None);
     fixture.present(Some(WorldInputMapping2d::identity()));
     assert_eq!(fixture.pick(center), Some(Vec2::new(30.0, -5.0)));
+    let point = fixture
+        .pointer
+        .get(&fixture.world)
+        .unwrap()
+        .point_2d(fixture.window.id, center)
+        .unwrap();
+    assert_eq!(
+        point.view_layers,
+        crate::RenderLayerMask::from_layers(&[3, 9])
+    );
     assert_eq!(fixture.pick(Vec2::new(500.0, 162.5)), None);
 
     let image = RenderImagePacket::new(
@@ -303,6 +314,10 @@ fn presented_3d_rays_stay_window_scoped_and_choose_the_topmost_view() {
         (ray.frame_index, ray.view, ray.camera),
         (17, top.id, overlay)
     );
+    assert_eq!(
+        ray.view_layers,
+        crate::RenderLayerMask::from_layers(&[3, 9])
+    );
     assert_eq!(ray.ray.origin(), Vec3::new(3.0, 0.0, 1.0));
     assert_eq!(ray.ray.direction(), Vec3::NEG_Z);
     assert_eq!(ray.far_distance, Some(1.0));
@@ -430,4 +445,80 @@ fn overlapping_dimensions_share_order_stamp_and_capture() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn fractional_dpi_pointer_preserves_last_interior_point() {
+    for dpi in [1.25, 1.5] {
+        let resolution = WindowResolution::new(800, 450).with_scale_factor(dpi);
+        let canvas = WorldCanvas::from_pixel_art(
+            crate::PixelArtPreset2d::default().with_integer_scaling(false),
+        )
+        .unwrap();
+        let frame = super::PresentedWorldFrame {
+            window: crate::RenderWindowPacket {
+                id: Default::default(),
+                resolution,
+                present_mode: Default::default(),
+            },
+            presentation: PointerFixture::new(None, &[ViewportRect::new(0, 0, 1000, 650).unwrap()])
+                .frame
+                .presentation_stamp(),
+            canvas: Some(crate::WorldCanvasFrame::new(canvas, resolution).unwrap()),
+            input_mapping: WorldInputMapping2d::identity(),
+            views: Default::default(),
+            world_origin_offset: [0.; 3],
+            authority: None,
+        };
+        let max = frame.canvas.unwrap().mapping().content_rect().max[0];
+        assert!(
+            frame
+                .raster_point(Vec2::new(max.next_down(), 50.))
+                .unwrap()
+                .x
+                < 320.
+        );
+        assert!(frame.raster_point(Vec2::new(max, 50.)).is_none());
+        assert!(frame.raster_point(Vec2::new(max.next_up(), 50.)).is_none());
+    }
+}
+
+#[test]
+fn automatic_canvas_failure_keeps_presented_pointer_until_next_success() {
+    use crate::{CanvasCandidate, PixelArtPreset2d, view_values::CameraCanvasInputs};
+    let mut app = App::new();
+    app.add_plugins(crate::plugin(None)).unwrap();
+    let decl = |preset| CameraCanvasInputs {
+        declarations: vec![(Entity::PLACEHOLDER, RenderTarget::PrimaryWindow, preset)],
+        failed: false,
+    };
+    let mut preset = PixelArtPreset2d::default();
+    app.insert_resource(decl(preset)).unwrap();
+    app.update().unwrap();
+    let canvas = app.world().resource::<CanvasCandidate>().canvas.unwrap();
+    let mut fixture =
+        PointerFixture::new(Some(canvas), &[ViewportRect::new(0, 0, 320, 180).unwrap()]);
+    fixture.world.remove_resource::<WorldCanvas>();
+    fixture.present(Some(WorldInputMapping2d::identity()));
+    let center = Vec2::new(250., 162.5);
+    let hit = fixture.pick(center).unwrap();
+    let app_world = app.world_mut().unwrap();
+    app_world.insert_resource(canvas);
+    preset.virtual_resolution *= 2;
+    app_world.insert_resource(decl(preset));
+    app.update().unwrap();
+    let candidate = app.world().resource::<CanvasCandidate>().canvas.unwrap();
+    assert_ne!(candidate, canvas);
+    assert_eq!(app.world().get_resource::<WorldCanvas>(), Some(&canvas));
+    let next = PointerFixture::new(
+        Some(candidate),
+        &[ViewportRect::new(0, 0, 640, 360).unwrap()],
+    );
+    next.frame.finish_submission(&mut fixture.world, false);
+    assert_eq!(fixture.world.get_resource::<WorldCanvas>(), Some(&canvas));
+    assert_eq!(fixture.pick(center), Some(hit));
+    fixture
+        .world
+        .insert_resource(WorldCanvas::new(200, 100).unwrap());
+    assert_eq!(fixture.pick(center), None);
 }

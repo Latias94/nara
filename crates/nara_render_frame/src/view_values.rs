@@ -1,0 +1,170 @@
+//! Extraction scratch shared by headless systems and the runtime frame host.
+use crate::RenderViewId;
+use nara_ecs::{Entity, Resource};
+
+#[derive(Resource, Default)]
+pub struct MergedCameraViews {
+    pub generation: u64,
+    pub cameras: Vec<(RenderViewId, Entity)>,
+}
+use nara_ecs::World;
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+    sync::Arc,
+};
+
+type Values<T> = Arc<HashMap<RenderViewId, Arc<T>>>;
+
+/// Extraction writes to pending storage. Readers see only the last successful submission.
+#[derive(Resource, Debug)]
+pub struct ViewOverrides<T: Send + Sync + 'static> {
+    pending_generation: Option<u64>,
+    pending: Values<T>,
+    committed_generation: u64,
+    committed: Values<T>,
+}
+impl<T: Send + Sync + 'static> Default for ViewOverrides<T> {
+    fn default() -> Self {
+        Self {
+            pending_generation: None,
+            pending: Default::default(),
+            committed_generation: 0,
+            committed: Default::default(),
+        }
+    }
+}
+impl<T: Send + Sync + 'static> ViewOverrides<T> {
+    pub fn begin(&mut self, generation: u64) {
+        self.pending_generation = Some(generation);
+        self.pending = Default::default();
+    }
+    pub fn generation(&self) -> u64 {
+        self.committed_generation
+    }
+    pub fn pending_generation(&self) -> Option<u64> {
+        self.pending_generation
+    }
+    pub fn insert(&mut self, id: RenderViewId, value: T) {
+        Arc::make_mut(&mut self.pending).insert(id, Arc::new(value));
+    }
+    pub fn pending(&self, id: RenderViewId) -> Option<&T> {
+        self.pending.get(&id).map(Arc::as_ref)
+    }
+    pub fn get(&self, id: RenderViewId) -> Option<&T> {
+        self.committed.get(&id).map(Arc::as_ref)
+    }
+    pub fn get_at(&self, generation: u64, id: RenderViewId) -> Option<&T> {
+        self.get(id).filter(|_| self.generation() == generation)
+    }
+    pub fn discard(&mut self, generation: u64) {
+        if self.pending_generation == Some(generation) {
+            self.pending_generation = None;
+            self.pending = Default::default();
+        }
+    }
+    pub fn commit(&mut self, generation: u64) -> bool {
+        if self.pending_generation != Some(generation) || generation <= self.committed_generation {
+            return false;
+        }
+        self.committed_generation = generation;
+        self.committed = std::mem::take(&mut self.pending);
+        self.pending_generation = None;
+        true
+    }
+}
+
+/// A type-erased set of immutable tables. Cloning a packet shares its exact capture.
+#[derive(Resource, Clone, Default, Debug)]
+pub struct OverrideSnapshot {
+    generation: u64,
+    tables: HashMap<TypeId, FrozenTable>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+}
+#[derive(Clone, Debug)]
+struct FrozenTable {
+    values: Arc<dyn Any + Send + Sync>,
+    finish: fn(&mut World, &FrozenTable, u64, bool),
+}
+impl PartialEq for OverrideSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.tables.len() == other.tables.len()
+            && self.tables.iter().all(|(id, t)| {
+                other
+                    .tables
+                    .get(id)
+                    .is_some_and(|b| Arc::ptr_eq(&t.values, &b.values))
+            })
+    }
+}
+impl OverrideSnapshot {
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            ..Default::default()
+        }
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn capture<T: Send + Sync + 'static>(&mut self, table: &ViewOverrides<T>) {
+        if table.pending_generation() != Some(self.generation) {
+            return;
+        }
+        self.tables.insert(
+            TypeId::of::<T>(),
+            FrozenTable {
+                values: table.pending.clone(),
+                finish: |world, table, generation, success| {
+                    let Some(mut live) = world.get_resource_mut::<ViewOverrides<T>>() else {
+                        return;
+                    };
+                    if success && generation > live.generation() {
+                        live.committed = table
+                            .values
+                            .clone()
+                            .downcast()
+                            .expect("captured override type");
+                        live.committed_generation = generation;
+                    }
+                    live.discard(generation);
+                },
+            },
+        );
+    }
+    pub fn get<T: Send + Sync + 'static>(&self, id: RenderViewId) -> Option<&T> {
+        self.tables
+            .get(&TypeId::of::<T>())?
+            .values
+            .downcast_ref::<HashMap<RenderViewId, Arc<T>>>()?
+            .get(&id)
+            .map(Arc::as_ref)
+    }
+    pub fn finish(&self, world: &mut World, success: bool) {
+        // All target packets from one extraction share a single submission outcome.
+        if self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        for table in self.tables.values() {
+            (table.finish)(world, table, self.generation, success);
+        }
+    }
+}
+
+/// Crosses the camera-data boundary without importing the native window host.
+#[derive(Resource, Default)]
+pub struct CameraCanvasInputs {
+    pub declarations: Vec<(Entity, crate::RenderTarget, crate::PixelArtPreset2d)>,
+    pub failed: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
+pub enum CameraCanvasSet {
+    Collect,
+    Resolve,
+    Merge,
+    Freeze,
+}

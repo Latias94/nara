@@ -1,6 +1,6 @@
 use nara_core::{Affine3A, Vec3};
 use nara_ecs::World;
-use nara_render_data::CameraPresentationPoses3d;
+use nara_render_data::CameraPresentationPoses;
 use nara_scene::spatial::{GlobalTransform, Transform};
 
 #[test]
@@ -11,7 +11,7 @@ fn directed_snapshot_is_finite_encapsulated_and_falls_back_to_canonical() {
     let canonical = GlobalTransform::from_transform(Transform::from_xyz(100.0, 0.0, 0.0));
     let directed = Affine3A::from_translation(Vec3::X * 20.0);
     let invalid = Affine3A::from_translation(Vec3::NAN);
-    let mut poses = CameraPresentationPoses3d::default();
+    let mut poses = CameraPresentationPoses::default();
     assert_eq!(poses.resolve(child, &canonical), canonical.affine());
     poses.insert_director(camera, directed);
     poses.insert_director(child, invalid);

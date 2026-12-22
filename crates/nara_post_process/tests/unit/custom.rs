@@ -88,6 +88,7 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
     let mut view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        Default::default(),
         RenderTarget::Image(image.image()),
         viewport,
         ViewMapping3d::new(Mat4::IDENTITY).unwrap(),

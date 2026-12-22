@@ -63,10 +63,39 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         let targets =
             crate::checkpoint::save_components::<crate::AnimationTargetEntities>(w, owners);
         let roots = crate::checkpoint::save_components::<RootMotion3d>(w, owners);
+        // The optional lens field can cross the perspective/orthographic boundary in a tick.
+        let mut bound = owners.to_vec();
+        for &owner in owners {
+            if let Some(player) = w.get::<AnimationGraphPlayer>(owner) {
+                player.related(w, owner, &mut bound);
+            }
+        }
+        bound.sort_unstable();
+        bound.dedup();
+        let heights: Vec<_> = bound
+            .into_iter()
+            .filter_map(|e| {
+                Some((
+                    e,
+                    w.get::<nara_scene::components::CameraSource>(e)?
+                        .orthographic_height,
+                ))
+            })
+            .collect();
         let id = w.resource::<AnimationIds>().graph[SimClock::Fixed as usize];
         Box::new(move |world, phase, _| {
             targets(world, phase);
             roots(world, phase);
+            if phase == nara_app::FixedRestorePhase::Write {
+                for &(entity, height) in &heights {
+                    if let Some(mut camera) =
+                        world.get_mut::<nara_scene::components::CameraSource>(entity)
+                        && camera.orthographic_height != height
+                    {
+                        camera.orthographic_height = height;
+                    }
+                }
+            }
             if phase == nara_app::FixedRestorePhase::Write {
                 world.resource_mut::<AnimationIds>().graph[SimClock::Fixed as usize] = id;
             }

@@ -172,6 +172,7 @@ fn window_camera_packet(
     let viewport = crate::ViewportRect::from_extent(scene_extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(crate::ExtractedView {
+        view_layers: Default::default(),
         id: crate::RenderViewId::try_acquire().unwrap(),
         camera_entity,
         target: RenderTarget::Window(window.id),

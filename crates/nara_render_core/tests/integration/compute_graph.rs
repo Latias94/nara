@@ -279,6 +279,7 @@ fn vulkan_compute_retains_an_image_until_verified_consumer_completion() {
         let mut views = ExtractedViews::default();
         let viewport = ViewportRect::from_extent(target.extent()).unwrap();
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: Entity::PLACEHOLDER,
             target: RenderTarget::Image(target.image()),

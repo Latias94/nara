@@ -8,23 +8,44 @@ use crate::{DisplayRect, DisplayScale};
 
 /// Optional fixed raster extent for the world, independent of the native window and runtime UI.
 ///
-/// The finished world uses nearest sampling and integer physical scaling when it fits. Smaller
+/// By default the finished world uses nearest sampling and integer physical scaling when it fits. Smaller
 /// windows downscale the complete image fractionally. Simulation and camera coordinates remain
 /// fractional. With `runtime`, insert this resource directly or supply it to `nara_render_frame::plugin`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "runtime", derive(Resource))]
 pub struct WorldCanvas {
+    automatic: bool,
     extent: Extent2d,
     bar_color: Color,
+    scale: DisplayScale,
+    sampling: crate::DisplaySampling,
 }
 
 impl WorldCanvas {
+    pub fn from_pixel_art(preset: crate::PixelArtPreset2d) -> Option<Self> {
+        let v = preset.virtual_resolution;
+        Some(Self {
+            scale: preset.display_scale(),
+            sampling: preset.display_sampling(),
+            ..Self::new(v.x, v.y)?
+        })
+    }
+    pub const fn scale(self) -> DisplayScale {
+        self.scale
+    }
+    pub const fn sampling(self) -> crate::DisplaySampling {
+        self.sampling
+    }
+
     #[must_use]
     pub const fn new(width: u32, height: u32) -> Option<Self> {
         match Extent2d::new(width, height) {
             Some(extent) => Some(Self {
+                automatic: false,
                 extent,
                 bar_color: Color::BLACK,
+                scale: DisplayScale::IntegerFit,
+                sampling: crate::DisplaySampling::Nearest,
             }),
             None => None,
         }
@@ -65,7 +86,7 @@ impl WorldCanvasFrame {
     #[cfg(feature = "runtime")]
     pub fn new(canvas: WorldCanvas, resolution: nara_window::WindowResolution) -> Option<Self> {
         let pixels_per_point = resolution.scale_factor as f32;
-        let mapping = DisplayMapping2d::fit(
+        let mapping = DisplayMapping2d::fit_physical(
             canvas.extent,
             DisplayRect {
                 min: [0.0, 0.0],
@@ -75,7 +96,8 @@ impl WorldCanvasFrame {
                 ],
             },
             pixels_per_point,
-            DisplayScale::IntegerFit,
+            canvas.scale,
+            Some([resolution.physical_width, resolution.physical_height]),
         )?;
         Some(Self { canvas, mapping })
     }
@@ -105,3 +127,67 @@ impl WorldCanvasFrame {
 #[cfg(test)]
 #[path = "../tests/unit/canvas.rs"]
 mod tests;
+
+#[derive(thiserror::Error, Debug)]
+#[error("camera {0:?} requests a pixel canvas incompatible with its target")]
+struct CanvasConflict(nara_ecs::Entity);
+#[derive(Resource, Default)]
+pub struct CanvasCandidate {
+    pub canvas: Option<WorldCanvas>,
+    pub failed: bool,
+}
+
+pub(crate) fn publish_canvas(world: &mut nara_ecs::World, canvas: Option<WorldCanvas>) {
+    let current = world.get_resource::<WorldCanvas>().copied();
+    if current == canvas || current.is_some_and(|c| !c.automatic) {
+        return;
+    }
+    match canvas {
+        Some(candidate) if candidate.automatic => {
+            world.insert_resource(candidate);
+        }
+        None => {
+            world.remove_resource::<WorldCanvas>();
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn resolve_canvas(
+    inputs: Option<nara_ecs::Res<crate::view_values::CameraCanvasInputs>>,
+    canvas: Option<nara_ecs::Res<WorldCanvas>>,
+    images: nara_ecs::Res<crate::RenderImageTargets>,
+    mut status: nara_ecs::ResMut<CanvasCandidate>,
+) -> Result<(), nara_ecs::bevy_ecs::error::BevyError> {
+    let current = canvas.as_deref().copied();
+    let mut target = current.filter(|c| !c.automatic);
+    status.failed = true;
+    if inputs.as_deref().is_some_and(|input| input.failed) {
+        // Preparation reported a typed error. Neither canvas nor views may advance.
+        return Ok(());
+    }
+    for &(entity, destination, preset) in inputs.iter().flat_map(|v| &v.declarations) {
+        let mut wanted = WorldCanvas::from_pixel_art(preset).ok_or(CanvasConflict(entity))?;
+        if let crate::RenderTarget::Image(handle) = destination {
+            if images
+                .get(handle)
+                .is_none_or(|image| image.extent() != wanted.extent)
+            {
+                return Err(CanvasConflict(entity).into());
+            }
+        } else if let Some(active) = target {
+            if active.extent != wanted.extent
+                || active.scale != wanted.scale
+                || active.sampling != wanted.sampling
+            {
+                return Err(CanvasConflict(entity).into());
+            }
+        } else {
+            wanted.automatic = true;
+            target = Some(wanted);
+        }
+    }
+    status.canvas = target;
+    status.failed = false;
+    Ok(())
+}

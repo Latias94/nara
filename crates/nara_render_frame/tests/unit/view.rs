@@ -7,6 +7,7 @@ fn reverse_z_perspective_projects_physical_pixels_and_unprojects_infinite_rays()
         nara_core::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 2.0, 0.25);
     let mapping = ViewMapping3d::new(projection).unwrap();
     let view = ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,

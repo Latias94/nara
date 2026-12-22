@@ -29,6 +29,7 @@ fn mixed_views_are_sorted_and_each_physical_target_is_initialized() {
         .resource_mut::<RenderImageTargets>()
         .insert(image_target);
     let window_2d = ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity,
         target: RenderTarget::Window(primary),
@@ -149,6 +150,7 @@ fn presented_and_captured_rays_use_the_origin_frozen_with_the_extracted_views() 
 
     world.spawn(window.clone());
     let view = ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: world.spawn_empty().id(),
         target: RenderTarget::PrimaryWindow,
@@ -235,6 +237,7 @@ fn packet_rejects_invalid_view_lists() {
     )
     .unwrap();
     let first = ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,
@@ -308,5 +311,182 @@ fn packet_rejects_invalid_view_lists() {
             Err(error)
         );
     }
+    runtime.finish().unwrap();
+}
+
+#[test]
+fn automatic_canvas_withdraws_and_preserves_explicit_configuration() {
+    use nara_render_frame::{PixelArtPreset2d, view_values::CameraCanvasInputs};
+    let mut app = App::new();
+    app.add_plugins(plugin(None)).unwrap();
+    let preset = PixelArtPreset2d::default().with_nearest_sampling(false);
+    let inputs = CameraCanvasInputs {
+        failed: false,
+        declarations: vec![(Entity::PLACEHOLDER, RenderTarget::PrimaryWindow, preset)],
+    };
+    app.insert_resource(inputs).unwrap();
+    app.update().unwrap();
+    let canvas = app
+        .world()
+        .resource::<nara_render_frame::CanvasCandidate>()
+        .canvas
+        .unwrap();
+    assert!(!app.world().contains_resource::<WorldCanvas>());
+    assert_eq!(canvas.sampling(), preset.display_sampling());
+    assert_eq!(canvas.bar_color(), Color::BLACK);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<CameraCanvasInputs>()
+        .declarations
+        .clear();
+    app.update().unwrap();
+    assert!(!app.world().contains_resource::<WorldCanvas>());
+    let explicit = WorldCanvas::from_pixel_art(preset)
+        .unwrap()
+        .with_bar_color(Color::WHITE)
+        .unwrap();
+    app.world_mut().unwrap().insert_resource(explicit);
+    app.update().unwrap();
+    assert_eq!(*app.world().resource::<WorldCanvas>(), explicit);
+}
+#[test]
+fn overrides_cannot_cross_frame_generations() {
+    let id = RenderViewId::try_acquire().unwrap();
+    let mut values = nara_render_frame::ViewOverrides::default();
+    values.begin(2);
+    values.insert(id, 45);
+    assert!(values.commit(2));
+    assert_eq!(values.get_at(2, id), Some(&45));
+    assert_eq!(values.get_at(3, id), None);
+    values.begin(3);
+    assert_eq!(values.get(id), Some(&45));
+    assert!(values.commit(3));
+    assert_eq!(values.get(id), None);
+}
+
+#[test]
+fn packets_keep_frozen_overrides_across_failure_and_later_submissions() {
+    use nara_render_frame::{
+        RenderFrameSourceGeneration, RenderLayerMask, ViewOverrides,
+        build_image_render_frame_packet, view_values::OverrideSnapshot,
+    };
+    let mut world = nara_ecs::World::new();
+    world.init_resource::<ViewOverrides<u32>>();
+    let id = RenderViewId::try_acquire().unwrap();
+    let target = RenderImage2d::allocate_handle().unwrap();
+    let viewport = ViewportRect::new(0, 0, 10, 10).unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let capture = |world: &mut nara_ecs::World, generation| {
+        let mut values = world.resource_mut::<ViewOverrides<u32>>();
+        values.begin(generation);
+        values.insert(id, generation as u32);
+        let mut snapshot = OverrideSnapshot::new(generation);
+        snapshot.capture(&values);
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView::from_camera(
+            id,
+            Entity::PLACEHOLDER,
+            RenderLayerMask::ALL,
+            RenderTarget::Image(target),
+            viewport,
+            ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+            0,
+            Some(Color::WHITE),
+        ));
+        views.set_overrides(snapshot);
+        build_image_render_frame_packet(
+            source,
+            generation,
+            &views,
+            RenderImagePacket::new(target, viewport.extent()).unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let first = capture(&mut world, 1);
+    assert_eq!(first.views()[0].view_layers, RenderLayerMask::ALL);
+    first.finish_submission(&mut world, true);
+    let failed = capture(&mut world, 2);
+    failed.finish_submission(&mut world, false);
+    failed.finish_submission(&mut world, true);
+    assert_eq!(world.resource::<ViewOverrides<u32>>().get(id), Some(&1));
+    assert_eq!(world.resource::<ViewOverrides<u32>>().pending(id), None);
+    let third = capture(&mut world, 3);
+    third.finish_submission(&mut world, true);
+    assert_eq!(world.resource::<ViewOverrides<u32>>().get(id), Some(&3));
+    assert_eq!(first.view_override::<u32>(id), Some(&1));
+    assert_eq!(third.view_override::<u32>(id), Some(&3));
+}
+
+#[test]
+fn merged_view_snapshot_only_publishes_after_successful_presentation() {
+    use nara_app::CoreStage;
+    use nara_ecs::{IntoScheduleConfigs, Res, ResMut};
+    use nara_render_frame::{
+        ViewOverrides, WorldInputMapping2d,
+        runtime_integration::publish_presented_world_frame,
+        view_values::{CameraCanvasSet, MergedCameraViews, OverrideSnapshot},
+    };
+    let mut app = App::new();
+    app.add_plugins(plugin(None)).unwrap();
+    let window = Window::default();
+    let id = RenderViewId::try_acquire().unwrap();
+    let camera = app.world_mut().unwrap().spawn_empty().id();
+    let view = ExtractedView::from_camera(
+        id,
+        camera,
+        Default::default(),
+        RenderTarget::PrimaryWindow,
+        ViewportRect::new(0, 0, 16, 16).unwrap(),
+        ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+        0,
+        Some(Color::BLACK),
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AdditionalViews>()
+        .extend(ViewDimension::ThreeD, [view]);
+    app.init_resource::<ViewOverrides<u64>>().unwrap();
+    app.add_systems(
+        CoreStage::Extract,
+        (move |merged: Res<MergedCameraViews>,
+               mut values: ResMut<ViewOverrides<u64>>,
+               mut snapshot: ResMut<OverrideSnapshot>| {
+            values.begin(merged.generation);
+            values.insert(id, merged.generation);
+            *snapshot = OverrideSnapshot::new(merged.generation);
+            snapshot.capture(&values);
+        })
+        .after(CameraCanvasSet::Merge)
+        .in_set(CameraCanvasSet::Freeze),
+    )
+    .unwrap();
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    let mut first = None;
+    for generation in 1..=3 {
+        app.update().unwrap();
+        let world = app.world_mut().unwrap();
+        let packet = build_render_frame_packet(
+            runtime.generation(),
+            generation,
+            Some(window.id),
+            [&window],
+            world.resource::<ExtractedViews>(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(packet.view_override::<u64>(id), Some(&generation));
+        if generation == 2 {
+            packet.finish_submission(world, false);
+        } else {
+            publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
+        }
+        assert_eq!(
+            world.resource::<ViewOverrides<u64>>().get(id),
+            Some(&if generation == 2 { 1 } else { generation })
+        );
+        first.get_or_insert(packet);
+    }
+    assert_eq!(first.unwrap().view_override::<u64>(id), Some(&1));
     runtime.finish().unwrap();
 }

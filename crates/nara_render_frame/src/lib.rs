@@ -3,6 +3,8 @@
 #[cfg(feature = "material")]
 pub use bytemuck::{NoUninit, Pod, Zeroable};
 
+#[cfg(feature = "camera-data")]
+mod camera_data;
 #[cfg(feature = "runtime")]
 mod canvas;
 #[cfg(feature = "debug-draw")]
@@ -22,6 +24,12 @@ mod prepare;
 #[path = "../tests/unit/prepare.rs"]
 mod prepare_tests;
 mod presentation;
+#[cfg(feature = "camera-data")]
+pub use camera_data::*;
+#[cfg(feature = "camera-data")]
+mod pixel_art;
+#[cfg(feature = "camera-data")]
+pub use pixel_art::*;
 #[cfg(feature = "runtime")]
 mod presented_meshes;
 #[cfg(feature = "runtime")]
@@ -36,6 +44,8 @@ mod time;
 #[cfg(feature = "runtime")]
 pub mod view;
 mod view_id;
+#[cfg(feature = "camera-bridge")]
+pub mod view_values;
 #[cfg(feature = "runtime")]
 pub mod world_pointer;
 
@@ -58,7 +68,7 @@ pub mod runtime_integration {
 }
 
 #[cfg(feature = "runtime")]
-pub use canvas::{WorldCanvas, WorldCanvasFrame};
+pub use canvas::{CanvasCandidate, WorldCanvas, WorldCanvasFrame};
 #[cfg(feature = "debug-draw")]
 pub use debug_draw::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw2d, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
@@ -91,18 +101,16 @@ pub use presented_sprites::{
 #[cfg(feature = "runtime")]
 pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};
 #[cfg(feature = "runtime")]
-pub use target::{
-    PostProcessMode, RenderFrameTarget, RenderImagePacket, RenderTarget, RenderWindowPacket,
-};
+pub use target::{PostProcessMode, RenderFrameTarget, RenderImagePacket, RenderWindowPacket};
 #[cfg(feature = "runtime")]
 pub use time::CapturedRenderTime;
 #[cfg(feature = "runtime")]
 pub use view::{
-    ExtractedView, ExtractedViews, NormalizedViewport, ViewDimension, ViewLoadOp, ViewMapping,
-    ViewMapping2d, ViewMapping3d, ViewPipelineId, viewport_clip_to_physical,
-    viewport_physical_to_clip,
+    ExtractedView, ExtractedViews, ViewDimension, ViewLoadOp, ViewMapping, ViewPipelineId,
 };
 pub use view_id::RenderViewId;
+#[cfg(feature = "camera-bridge")]
+pub use view_values::ViewOverrides;
 #[cfg(feature = "runtime")]
 pub use world_pointer::{
     PresentedPoint2d, PresentedRay3d, WorldInputMapping2d, WorldPointer, WorldRayHit3d,

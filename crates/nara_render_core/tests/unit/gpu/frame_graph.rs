@@ -19,6 +19,7 @@ fn target_effects_resolve_camera_boundaries_and_composed_output() {
                 ViewPipelineId::new("test.second")
             };
             views.push(crate::ExtractedView {
+                view_layers: Default::default(),
                 id: crate::RenderViewId::try_acquire().unwrap(),
                 camera_entity: world.spawn(pipeline).id(),
                 target: crate::RenderTarget::Image(image),

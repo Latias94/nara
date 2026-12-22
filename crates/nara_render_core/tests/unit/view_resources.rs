@@ -12,6 +12,7 @@ fn failed_one_shots_and_replacements_never_publish() {
         let image = RenderImage2d::allocate_handle().unwrap();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id,
             camera_entity: nara_ecs::Entity::PLACEHOLDER,
             target: RenderTarget::Image(image),
@@ -118,6 +119,7 @@ fn begin_retaining_preserves_skipped_target_until_retention_ends() {
     let image = RenderImage2d::allocate_handle().unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: Default::default(),
         id,
         camera_entity: nara_ecs::Entity::PLACEHOLDER,
         target: RenderTarget::Image(image),

@@ -1139,6 +1139,14 @@ fn root_render_layers_and_shadow_flags_propagate_with_explicit_override_preceden
         .iter(world)
         .map(|layers| layers.copied())
         .collect();
+    let camera = world
+        .query_filtered::<Entity, With<ModelCamera3d>>()
+        .single(world)
+        .unwrap();
+    assert_eq!(
+        world.get::<crate::Camera>(camera).unwrap().render_layers,
+        mask4
+    );
     assert_eq!(camera_layers, vec![Some(mask4)]);
     assert_eq!(light_layers, vec![Some(mask4)]);
 
@@ -1172,6 +1180,39 @@ fn root_render_layers_and_shadow_flags_propagate_with_explicit_override_preceden
         .remove::<NotShadowCaster>();
     app.update_with_delta(Duration::from_millis(16)).unwrap();
 
+    assert_eq!(
+        app.world()
+            .get::<crate::Camera>(camera)
+            .unwrap()
+            .render_layers,
+        mask1
+    );
+    app.world_mut().unwrap().entity_mut(root).insert(mask4);
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<crate::Camera>(camera)
+            .unwrap()
+            .render_layers,
+        mask4
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(root)
+        .remove::<RenderLayers>();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<crate::Camera>(camera)
+            .unwrap()
+            .render_layers,
+        RenderLayers::DEFAULT
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<crate::Camera>(camera)
+        .unwrap()
+        .render_layers = mask8;
     // Un-overridden primitive tracks the root's live changes.
     let inherited_ref = app.world().entity(inherited);
     assert_eq!(
@@ -1198,6 +1239,13 @@ fn root_render_layers_and_shadow_flags_propagate_with_explicit_override_preceden
         .remove::<NotShadowReceiver>();
     app.update_with_delta(Duration::from_millis(16)).unwrap();
 
+    assert_eq!(
+        app.world()
+            .get::<crate::Camera>(camera)
+            .unwrap()
+            .render_layers,
+        mask8
+    );
     let inherited_ref = app.world().entity(inherited);
     assert_eq!(inherited_ref.get::<RenderLayers>().copied(), Some(mask4));
     assert!(inherited_ref.contains::<NotShadowCaster>());

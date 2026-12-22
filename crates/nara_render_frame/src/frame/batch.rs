@@ -333,6 +333,7 @@ impl<'a> RenderFrameBuilder<'a> {
             let world_canvas = validate_geometry(target, canvas, &views)?;
             let logical_target = target.logical_id();
             packets.push(Some(RenderFramePacket {
+                overrides: self.views.overrides.clone(),
                 source_generation: self.source,
                 frame_index: self.index,
                 submission_id: None,

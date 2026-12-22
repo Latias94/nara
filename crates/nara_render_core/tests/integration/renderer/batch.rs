@@ -171,6 +171,7 @@ fn overlay_scratch_declarations_distinguish_equal_size_targets_before_prepare() 
         RenderTarget::Image(image.image()),
     ] {
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: Entity::PLACEHOLDER,
             target,
@@ -261,6 +262,7 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
         })
         .id();
     let view = ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::PrimaryWindow,

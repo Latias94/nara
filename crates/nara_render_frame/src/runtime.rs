@@ -4,11 +4,12 @@ use nara_app::{
     VirtualTime,
 };
 use nara_ecs::{
-    Entity, IntoScheduleConfigs, Local, Res, ResMut, Resource, SystemParam,
+    DetectChanges, Entity, IntoScheduleConfigs, Local, Res, ResMut, Resource, SystemParam,
     bevy_ecs::error::BevyError,
 };
 use nara_window::{PrimaryWindowId, WindowSet};
 
+use crate::view_values::CameraCanvasSet;
 use crate::{
     CapturedRenderTime, Color, ExtractedView, ExtractedViews, RenderImageTargets, ViewDimension,
     ViewLoadOp, WorldCanvas, frame,
@@ -41,6 +42,7 @@ pub fn plugin(world_canvas: Option<WorldCanvas>) -> PluginDefinition {
         bytes.push(1);
         bytes.extend_from_slice(&canvas.extent().width.to_le_bytes());
         bytes.extend_from_slice(&canvas.extent().height.to_le_bytes());
+        bytes.extend([canvas.scale() as u8, canvas.sampling() as u8]);
         let color = canvas.bar_color();
         for value in [color.r, color.g, color.b, color.a] {
             bytes.extend_from_slice(&value.to_bits().to_le_bytes());
@@ -74,7 +76,23 @@ impl Plugin for RenderPlugin {
         app.init_resource::<ClearColor>()?
             .init_resource::<AdditionalViews>()?
             .init_resource::<ExtractedViews>()?
+            .init_resource::<crate::view_values::MergedCameraViews>()?
+            .init_resource::<crate::view_values::OverrideSnapshot>()?
+            .add_systems(
+                CoreStage::Extract,
+                freeze_overrides
+                    .after(CameraCanvasSet::Freeze)
+                    .after(CameraCanvasSet::Merge),
+            )?
             .init_resource::<RenderImageTargets>()?
+            .init_resource::<crate::CanvasCandidate>()?
+            .add_systems(
+                CoreStage::Extract,
+                crate::canvas::resolve_canvas
+                    .in_set(CameraCanvasSet::Resolve)
+                    .after(CameraCanvasSet::Collect)
+                    .before(RenderExtractSet::AdditionalViews),
+            )?
             .configure_sets(
                 CoreStage::Extract,
                 (RenderExtractSet::AdditionalViews, RenderExtractSet::Views).chain(),
@@ -87,7 +105,9 @@ impl Plugin for RenderPlugin {
             )?
             .add_systems(
                 CoreStage::Extract,
-                merge_views.in_set(RenderExtractSet::Views),
+                merge_views
+                    .in_set(RenderExtractSet::Views)
+                    .in_set(CameraCanvasSet::Merge),
             )?;
         Ok(())
     }
@@ -115,7 +135,9 @@ fn register_post_process_shader_loader(app: &mut App) -> Result<(), PluginError>
 
 #[derive(SystemParam)]
 struct ViewMerge<'w, 's> {
+    canvas_status: Res<'w, crate::CanvasCandidate>,
     contributions: Res<'w, AdditionalViews>,
+    merged: ResMut<'w, crate::view_values::MergedCameraViews>,
     extracted: ResMut<'w, ExtractedViews>,
     scratch: Local<'s, Vec<ExtractedView>>,
     image_targets: Res<'w, RenderImageTargets>,
@@ -125,7 +147,6 @@ struct ViewMerge<'w, 's> {
     render_time: Res<'w, RenderTime>,
     time_settings: Res<'w, RuntimeTimeSettings>,
     primary_window: Option<Res<'w, PrimaryWindowId>>,
-    canvas: Option<Res<'w, WorldCanvas>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +156,9 @@ struct NonFiniteClearColor {
 }
 
 fn merge_views(mut frame: ViewMerge) -> Result<(), BevyError> {
+    if frame.canvas_status.failed {
+        return Ok(());
+    }
     let (Some(two_d), Some(three_d)) = (
         frame.contributions.views(ViewDimension::TwoD),
         frame.contributions.views(ViewDimension::ThreeD),
@@ -182,12 +206,28 @@ fn merge_views(mut frame: ViewMerge) -> Result<(), BevyError> {
         *frame.render_time,
         *frame.time_settings,
     );
+    frame.merged.generation = frame.merged.generation.wrapping_add(1);
+    frame.merged.cameras.clear();
+    frame
+        .merged
+        .cameras
+        .extend(frame.scratch.iter().map(|v| (v.id, v.camera_entity)));
     frame.extracted.replace(
         &mut frame.scratch,
-        frame.canvas.as_deref().copied(),
+        frame.canvas_status.canvas,
         &frame.image_targets,
         time,
     );
+    frame.extracted.overrides = crate::view_values::OverrideSnapshot::new(frame.merged.generation);
     frame.extracted.world_origin_offset = frame.contributions.world_origin_offset();
     Ok(())
+}
+
+fn freeze_overrides(
+    mut views: ResMut<ExtractedViews>,
+    snapshot: Res<crate::view_values::OverrideSnapshot>,
+) {
+    if snapshot.is_changed() && views.overrides.generation() == snapshot.generation() {
+        views.overrides.clone_from(&snapshot);
+    }
 }

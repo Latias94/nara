@@ -128,6 +128,7 @@ fn window_camera_packet(
     let viewport = ViewportRect::from_extent(scene_extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity,
         target: RenderTarget::Window(window.id),

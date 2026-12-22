@@ -173,6 +173,7 @@ impl Harness {
                         .unwrap()
                         .with_post_process_mode(PostProcessMode::Disabled);
                 views.push(ExtractedView {
+                    view_layers: Default::default(),
                     id: RenderViewId::try_acquire().unwrap(),
                     camera_entity: world.spawn_empty().id(),
                     target: RenderTarget::Image(image.image()),

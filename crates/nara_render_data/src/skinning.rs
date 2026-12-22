@@ -11,7 +11,7 @@ pub fn write_presentation_palette(
     mesh_from_world: Mat4,
     matrices: &mut Vec<Mat4>,
 ) {
-    let Some(poses) = world.get_resource::<crate::CameraPresentationPoses3d>() else {
+    let Some(poses) = world.get_resource::<crate::CameraPresentationPoses>() else {
         binding.write_palette(world, mesh_from_world, matrices);
         return;
     };

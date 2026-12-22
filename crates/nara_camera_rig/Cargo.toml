@@ -29,6 +29,6 @@ nara_asset = { workspace = true, features = ["runtime"] }
 schema-2d = ["dep:nara_core", "dep:nara_ecs", "dep:nara_reflect"]
 schema-3d = ["dep:nara_core", "dep:nara_ecs", "dep:nara_reflect"]
 2d = ["schema-2d", "runtime", "dep:nara_render_2d"]
-3d = ["schema-3d", "runtime", "dep:nara_render_3d", "dep:nara_render_data", "nara_animation/skeletal-3d"]
+3d = ["schema-3d", "runtime", "dep:nara_render_3d", "nara_animation/skeletal-3d"]
 physics-3d = ["3d", "dep:nara_physics3d"]
-runtime = ["dep:nara_animation", "dep:nara_app", "dep:nara_core", "dep:nara_ecs", "dep:nara_input", "nara_reflect/runtime", "dep:nara_render_frame", "dep:nara_scene", "dep:nara_window"]
+runtime = ["dep:nara_render_data", "nara_render_data/runtime", "dep:nara_animation", "dep:nara_app", "dep:nara_core", "dep:nara_ecs", "dep:nara_input", "nara_reflect/runtime", "dep:nara_render_frame", "dep:nara_scene", "dep:nara_window"]

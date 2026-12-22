@@ -280,6 +280,13 @@ impl Bindings {
                             })
                         })
                     }
+                    "nara.Camera" if path.top_level_field() == Some("orthographic_height") => world
+                        .get::<nara_scene::components::CameraSource>(target)
+                        .and_then(|camera| {
+                            native_rest =
+                                Some(NativeRest::CameraHeight(camera.orthographic_height));
+                            camera.height().map(KeyframeValue::F32)
+                        }),
                     _ => read_rest_property(world, target, &track.component, path, authored).ok(),
                 };
                 pending.push(Field {

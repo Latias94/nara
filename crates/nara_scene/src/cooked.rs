@@ -812,7 +812,7 @@ fn cooked_cameras_use_builtin_native_registration_and_require_a_transform() {
     use nara_reflect::ComponentSchemaCatalog;
 
     use crate::{
-        authoring::SceneDocument, components::Camera2dSource, cook::cook_flattened_scene,
+        authoring::SceneDocument, components::CameraSource, cook::cook_flattened_scene,
         spatial::Transform,
     };
 
@@ -829,7 +829,7 @@ fn cooked_cameras_use_builtin_native_registration_and_require_a_transform() {
     for row in &document.entities {
         let entity = cameras[&row.id];
         assert_eq!(
-            world.get::<Camera2dSource>(entity).copied(),
+            world.get::<CameraSource>(entity).copied(),
             row.typed().unwrap()
         );
         assert_eq!(world.get::<Transform>(entity), Some(&Transform::IDENTITY));

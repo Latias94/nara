@@ -2,13 +2,13 @@ use nara_core::Mat4;
 use nara_core::ViewMapping3d;
 
 use super::*;
-use crate::Projection3d;
+use crate::CameraProjection;
 
-fn grid(projection: Projection3d) -> ClusterGrid {
+fn grid(projection: CameraProjection) -> ClusterGrid {
     grid_with_pose(projection, Mat4::IDENTITY)
 }
 
-fn grid_with_pose(projection: Projection3d, pose: Mat4) -> ClusterGrid {
+fn grid_with_pose(projection: CameraProjection, pose: Mat4) -> ClusterGrid {
     let viewport = ViewportRect::new(13, 17, 160, 90).unwrap();
     let mapping = projection.view_mapping(pose, viewport).unwrap();
     ClusterGrid::new(
@@ -20,7 +20,7 @@ fn grid_with_pose(projection: Projection3d, pose: Mat4) -> ClusterGrid {
 
 #[test]
 fn dense_and_sparse_packing_match_independent_cell_lists() {
-    let grid = grid(Projection3d::default());
+    let grid = grid(CameraProjection::default());
     let mut lists = ClusterLists::default();
     for count in [0usize, 1, 3, 15, 16, 63, 64, 65, 257, 1024] {
         let entries = || {
@@ -57,9 +57,10 @@ fn dense_and_sparse_packing_match_independent_cell_lists() {
 #[test]
 fn spheres_cross_view_edges_and_depth_slices_without_leaking_into_distant_cells() {
     for projection in [
-        Projection3d::default(),
-        Projection3d::Orthographic {
-            viewport_height: 2.0,
+        CameraProjection::default(),
+        CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 2.0,
             near: 0.1,
             far: 20.0,
         },
@@ -76,7 +77,7 @@ fn spheres_cross_view_edges_and_depth_slices_without_leaking_into_distant_cells(
         assert!(grid.sphere(Vec3::new(20.0, 0.0, -1.0), 0.16).is_none());
         assert!(grid.sphere(Vec3::ZERO, 0.2).is_some());
     }
-    let grid = grid(Projection3d::default());
+    let grid = grid(CameraProjection::default());
     let far_light = grid.sphere(Vec3::new(0.0, 0.0, -4_000.0), 1.0).unwrap();
     assert_eq!(far_light.slices, SLICES - 1..SLICES);
 }
@@ -84,13 +85,14 @@ fn spheres_cross_view_edges_and_depth_slices_without_leaking_into_distant_cells(
 #[test]
 fn finite_far_planes_keep_tangent_spheres_and_reject_disjoint_spheres() {
     for projection in [
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: 1.0,
             near: 0.5,
             far: Some(32.0),
         },
-        Projection3d::Orthographic {
-            viewport_height: 2.0,
+        CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 2.0,
             near: 0.5,
             far: 32.0,
         },
@@ -101,14 +103,15 @@ fn finite_far_planes_keep_tangent_spheres_and_reject_disjoint_spheres() {
         assert_eq!(tangent.slices, SLICES - 1..SLICES);
         assert!(grid.sphere(Vec3::NEG_Z * 33.0, 0.5).is_none());
     }
-    assert!(grid(Projection3d::default()).finite_span.is_none());
+    assert!(grid(CameraProjection::default()).finite_span.is_none());
 }
 
 #[test]
 fn an_oblique_far_plane_keeps_spheres_visible_beyond_its_center_depth() {
     let viewport = ViewportRect::new(0, 0, 160, 90).unwrap();
-    let mut clip = Projection3d::Orthographic {
-        viewport_height: 2.0,
+    let mut clip = CameraProjection::Orthographic {
+        zoom: 1.,
+        height: 2.0,
         near: 0.5,
         far: 32.0,
     }
@@ -133,8 +136,9 @@ fn an_oblique_far_plane_keeps_spheres_visible_beyond_its_center_depth() {
 #[test]
 fn distant_camera_depth_slack_widens_the_sphere_span() {
     let grid = grid_with_pose(
-        Projection3d::Orthographic {
-            viewport_height: 2.0,
+        CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 2.0,
             near: 0.0,
             far: 32.0,
         },
@@ -152,7 +156,7 @@ fn distant_camera_depth_slack_widens_the_sphere_span() {
 
 #[test]
 fn cluster_lists_preserve_order_and_reject_oversized_bindings() {
-    let grid = grid(Projection3d::default());
+    let grid = grid(CameraProjection::default());
     let entries = || {
         [3, 7, 101]
             .into_iter()
@@ -176,7 +180,7 @@ fn cluster_lists_preserve_order_and_reject_oversized_bindings() {
 
 #[test]
 fn combined_view_tables_preserve_relative_offsets_and_share_the_binding_limit() {
-    let grid = grid(Projection3d::default());
+    let grid = grid(CameraProjection::default());
     let entries = |indices: [u32; 2]| {
         indices
             .map(|index| (index, grid.sphere(Vec3::NEG_Z, 0.16).unwrap()))

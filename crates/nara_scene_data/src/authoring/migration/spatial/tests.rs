@@ -260,7 +260,7 @@ fn conflicting_dual_components_and_cross_dimension_inheritance_are_atomic() {
 
 #[test]
 fn required_camera_poses_reject_cross_dimension_changes_atomically() {
-    use crate::components::{Camera2dSource, Camera3dSource};
+    use crate::components::CameraSource;
     let schemas = ComponentSchemaCatalog::from_components(
         crate::authoring::builtin_component_schemas().unwrap(),
     )
@@ -276,7 +276,7 @@ fn required_camera_poses_reject_cross_dimension_changes_atomically() {
                     ..Default::default()
                 })
                 .unwrap();
-            child.set(&Camera2dSource::default()).unwrap();
+            child.set(&CameraSource::default()).unwrap();
         } else {
             parent
                 .set(&PlanarSource {
@@ -284,7 +284,7 @@ fn required_camera_poses_reject_cross_dimension_changes_atomically() {
                     ..Default::default()
                 })
                 .unwrap();
-            child.set(&Camera3dSource::default()).unwrap();
+            child.set(&CameraSource::pbr_3d()).unwrap();
         }
         let mut sources = MigrationDocumentSet {
             documents: vec![document(1, vec![parent, child])],
@@ -347,16 +347,16 @@ fn required_spline_poses_follow_the_source_schema_and_remain_implicit() {
 
 #[test]
 fn implicit_depth_targets_and_delegated_root_overrides_receive_sparse_order() {
-    use crate::components::Camera2dSource;
+    use crate::components::CameraSource;
     let schemas = ComponentSchemaCatalog::from_components(
         crate::authoring::builtin_component_schemas().unwrap(),
     )
     .unwrap();
     let mut root = SceneEntity::new(entity(10), "Camera");
-    root.set(&Camera2dSource::default()).unwrap();
+    root.set(&CameraSource::default()).unwrap();
     let mut child = SceneEntity::new(entity(11), "Child camera");
     child.parent = Some(root.id);
-    child.set(&Camera2dSource::default()).unwrap();
+    child.set(&CameraSource::default()).unwrap();
     child.set(&PlanarSource::default()).unwrap();
     let delegated = document(2, vec![mount(20, None, asset(1))]);
     let mut placed = mount(30, None, asset(2));
@@ -365,7 +365,7 @@ fn implicit_depth_targets_and_delegated_root_overrides_receive_sparse_order() {
         RawRon::from_ron("0.0").unwrap(),
     );
     let mut plain = SceneEntity::new(entity(31), "Depth only");
-    plain.set(&Camera2dSource::default()).unwrap();
+    plain.set(&CameraSource::default()).unwrap();
     let mut sources = MigrationDocumentSet {
         documents: vec![document(3, vec![placed, plain])],
         prefabs: [

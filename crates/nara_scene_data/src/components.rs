@@ -28,7 +28,7 @@ mod validate;
 pub use crate::spline::{Spline2d, Spline3d};
 mod vfx3d;
 pub use asset_links::{Links3d, SceneAssetLinkVisitor, SceneAssetLinks};
-pub use camera::Camera2dSource;
+pub use camera::*;
 pub use physics3d::*;
 pub use render3d::*;
 #[cfg(feature = "cook")]
@@ -837,9 +837,7 @@ macro_rules! builtin_components {
             TilemapTerrainIntent => native,
             AnimationSource => native,
             SpriteAnimatorSource => native,
-            Camera2dSource => initial,
-            Camera3dSource => initial,
-            Projection3dSource => initial,
+            CameraSource => initial,
             SkyboxSource => initial,
             EnvironmentMapSource => native,
             DirectionalLight => initial,

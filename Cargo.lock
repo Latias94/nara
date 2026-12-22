@@ -4307,6 +4307,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_reflect",
+ "nara_render_frame",
  "nara_render_settings",
  "nara_scene",
  "nara_sprite_anim",

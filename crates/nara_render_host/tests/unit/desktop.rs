@@ -320,6 +320,7 @@ fn publish_view(world: &mut World, target: RenderTarget, extent: Extent2d) {
     let mut frame = contributions.views(ViewDimension::TwoD).unwrap().to_vec();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     frame.push(ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target,
@@ -715,6 +716,7 @@ fn render_stats_enables_desktop_pass_timing() {
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::Image(image.image()),
@@ -913,6 +915,7 @@ fn render_desktop_frame_preflight_targets_busy_skips_surface_acquire() {
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::Image(image.image()),

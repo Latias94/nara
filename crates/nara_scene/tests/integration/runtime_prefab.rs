@@ -1955,3 +1955,58 @@ fn builder_replaces_authored_components_in_a_supplied_snapshot() {
     assert_eq!(pose.translation, Vec3::new(1., 2., 0.));
     assert_eq!(pose.scale, Vec3::new(2., 3., 1.));
 }
+
+pub(super) fn assert_camera_rejected(
+    bytes: &[u8],
+    policy: nara_scene::cooked::UnknownComponentPolicy,
+    component: &str,
+) {
+    use nara_asset::{AssetProductRef, AssetServer};
+    let scene = bytes.starts_with(b"NSCN");
+    let kind = if scene {
+        NpakEntryKind::Scene
+    } else {
+        NpakEntryKind::Prefab
+    };
+    let mut app = app(cooked_source([
+        (asset(80), kind, bytes.to_vec()),
+        (asset(CLIP), NpakEntryKind::PropertyAnimation, vec![1]),
+    ]));
+    let world = app.world_mut().unwrap();
+    let sentinel = world.spawn_empty().id();
+    let count = world.entities().len();
+    let error = if scene {
+        nara_scene::instantiate_scene_sync(
+            world,
+            asset(80),
+            SceneInstantiateOptions {
+                unknown_components: policy,
+                ..Default::default()
+            },
+        )
+        .err()
+    } else {
+        instantiate_prefab_sync(
+            world,
+            asset(80),
+            PrefabInstantiateOptions {
+                unknown_components: policy,
+                ..Default::default()
+            },
+        )
+        .err()
+    }
+    .expect("retired column reached spawn");
+    assert!(error.to_string().contains(component), "{error:?}");
+    assert_eq!(world.entities().len(), count);
+    assert!(world.get_entity(sentinel).is_ok());
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(manager.ready_instances().count(), 0);
+    assert!(manager.state(SceneInstanceId::from_raw(1)).is_none());
+    assert!(
+        world
+            .resource::<AssetServer>()
+            .get_product_handle::<FixtureClip>(AssetProductRef::primary(asset(CLIP)))
+            .is_none()
+    );
+}

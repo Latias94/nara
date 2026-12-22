@@ -1,4 +1,4 @@
-use std::f32::consts::{FRAC_PI_3, FRAC_PI_4, PI};
+use std::f32::consts::FRAC_PI_4;
 
 use nara_asset::AssetProductRef;
 use nara_core::{Color, EntityUuid, Vec3};
@@ -7,106 +7,6 @@ use nara_reflect::{ComponentCodecError, Schema};
 
 use super::physics3d::MeshColliderMode;
 use crate::spatial::{InheritedVisibility, Transform};
-
-/// A camera targeting the primary window. Add `Projection3dSource` to change its lens.
-#[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[require(Transform)]
-#[schema(
-    crate = "nara_reflect",
-    id = "nara.Camera3dSource",
-    version = 1,
-    default,
-    alias = "Camera 3D"
-)]
-pub struct Camera3dSource {
-    pub enabled: bool,
-    pub order: i32,
-    pub clear_color: Option<Color>,
-    pub aspect_ratio: Option<f32>,
-    pub msaa_4x: bool,
-}
-
-impl Camera3dSource {
-    pub fn validate(self) -> Result<(), ComponentCodecError> {
-        if self
-            .aspect_ratio
-            .is_none_or(|aspect| aspect.is_finite() && aspect > 0.0)
-        {
-            Ok(())
-        } else {
-            Err(ComponentCodecError::invalid_field(
-                "aspect_ratio",
-                "a finite positive aspect ratio",
-            ))
-        }
-    }
-}
-
-impl Default for Camera3dSource {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            order: 0,
-            clear_color: None,
-            aspect_ratio: None,
-            msaa_4x: false,
-        }
-    }
-}
-
-/// A reverse-Z lens with distances in world units and perspective FOV in radians.
-#[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]
-#[schema(
-    crate = "nara_reflect",
-    id = "nara.Projection3dSource",
-    version = 1,
-    default,
-    alias = "Projection 3D"
-)]
-pub struct Projection3dSource {
-    /// A vertical span selects orthographic projection. Otherwise the lens is perspective.
-    pub orthographic_height: Option<f32>,
-    #[schema(range(min_exclusive = 0.0))]
-    pub fov_y: f32,
-    #[schema(range(min_inclusive = 0.0))]
-    pub near: f32,
-    /// Infinite in perspective and 1,000 units in orthographic projection when omitted.
-    pub far: Option<f32>,
-}
-
-impl Default for Projection3dSource {
-    fn default() -> Self {
-        Self {
-            orthographic_height: None,
-            fov_y: FRAC_PI_3,
-            near: 0.1,
-            far: None,
-        }
-    }
-}
-
-impl Projection3dSource {
-    pub fn validate(self) -> Result<(), ComponentCodecError> {
-        let near = self.near;
-        let valid = if let Some(height) = self.orthographic_height {
-            let far = self.far.unwrap_or(1_000.0);
-            height.is_finite() && height > 0.0 && near >= 0.0 && far.is_finite() && far > near
-        } else {
-            near.is_finite()
-                && near > 0.0
-                && (0.0 < self.fov_y && self.fov_y < PI)
-                && self.far.is_none_or(|far| far.is_finite() && far > near)
-        };
-        if valid {
-            Ok(())
-        } else {
-            Err(ComponentCodecError::invalid_field(
-                "near",
-                "valid 3D lens and clip planes",
-            ))
-        }
-    }
-}
 
 /// Light emitted along the entity's world-transformed local `-Z` axis.
 #[derive(Component, Schema, Debug, Clone, Copy, PartialEq)]

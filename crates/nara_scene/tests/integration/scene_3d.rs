@@ -6,10 +6,10 @@ use nara_scene::{
     EntityIdentity,
     authoring::SceneDocument,
     components::{
-        AmbientLight, AudioListener3d, Camera3dSource, Collider3dSource, Decal3dSource,
+        AmbientLight, AudioListener3d, CameraSource, Collider3dSource, Decal3dSource,
         DirectionalLight, EnvironmentMapSource, Fog3dSource, Mesh3d, ModelScene3dSource,
-        PointLight, Projection3dSource, ReflectionProbe3dSource, RigidBody3d, Sensor3d,
-        SkyboxSource, SpatialAudio3d, SpotLight, StandardMaterial, Transform,
+        PointLight, ReflectionProbe3dSource, RigidBody3d, Sensor3d, SkyboxSource, SpatialAudio3d,
+        SpotLight, StandardMaterial, Transform,
     },
     cook::{CookSceneError, cook_scene},
     cooked::{CookedRegistry, CookedScene},
@@ -46,8 +46,7 @@ const SCENE: &str = r#"Scene(
         (
             id: "0193f990-1111-7000-8000-000000000011", name: "Camera",
             components: {
-                "nara.Camera3dSource": (msaa_4x: true),
-                "nara.Projection3dSource": (orthographic_height: 12.0, near: 0.0, far: 60.0),
+                "nara.Camera": (pipeline: {"Pbr3d": ()}, msaa_4x: true, orthographic_height: 12.0, near: 0.0, far: 60.0),
                 "nara.SkyboxSource": (gradient: true),
                 "nara.EnvironmentMapSource": (image: "@sky"),
                 "nara.ReflectionProbe3dSource": (image: "@sky"),
@@ -151,12 +150,9 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
     assert!(robot.get::<ModelScene3dSource>().unwrap().enable_shadows);
     assert_eq!(robot.get::<PointLight>().unwrap().range, 9.0);
     let camera = world.entity(entities[&entity(11)]);
-    assert!(camera.get::<Camera3dSource>().unwrap().msaa_4x);
+    assert!(camera.get::<CameraSource>().unwrap().msaa_4x);
     assert_eq!(
-        camera
-            .get::<Projection3dSource>()
-            .unwrap()
-            .orthographic_height,
+        camera.get::<CameraSource>().unwrap().orthographic_height,
         Some(12.0)
     );
     assert!(camera.get::<SkyboxSource>().unwrap().gradient);
@@ -219,17 +215,49 @@ fn cook_rejects_invalid_3d_lenses_and_missing_collider_meshes() {
     for (contents, expected) in [
         (
             SCENE.replace("near: 0.0, far: 60.0", "near: 61.0, far: 60.0"),
-            "nara.Projection3dSource",
+            "nara.Camera",
         ),
         (
             SCENE.replace("half_extents: (0.5, 1.0, 2.0)", "shape: \"mesh_bounds\""),
             "nara.Collider3dSource",
         ),
     ] {
-        let scene = SceneDocument::parse(&contents).unwrap();
-        assert!(matches!(
-            cook_scene(&scene, &ComponentSchemaCatalog::default(), |_| Ok::<_, &str>(prefab.clone())),
-            Err(CookSceneError::Component { component, .. }) if component.as_str() == expected
-        ));
+        let scene = if expected == "nara.Camera" {
+            use nara_reflect::{ComponentTypeId, SchemaValue};
+            assert!(
+                SceneDocument::parse(&contents)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("near")
+            );
+            let mut scene = SceneDocument::parse(SCENE).unwrap();
+            scene.entities[1]
+                .components
+                .get_mut(&ComponentTypeId::new(expected))
+                .unwrap()
+                .value_mut()
+                .unwrap()
+                .set_path(&"near".parse().unwrap(), 61f32.encode().unwrap())
+                .unwrap();
+            scene
+        } else {
+            SceneDocument::parse(&contents).unwrap()
+        };
+        let err = cook_scene(&scene, &ComponentSchemaCatalog::default(), |_| {
+            Ok::<_, &str>(prefab.clone())
+        })
+        .expect_err("invalid scene cooked");
+        use nara_scene::authoring::{SceneDocumentError, prefab::PrefabError};
+        match err {
+            CookSceneError::Prefab(PrefabError::InvalidDocument(doc))
+                if expected == "nara.Camera" =>
+            {
+                assert!(
+                    matches!(doc.source,SceneDocumentError::InvalidComponentValue{component,..} if component.as_str()==expected)
+                );
+            }
+            CookSceneError::Component { component, .. } => assert_eq!(component.as_str(), expected),
+            other => panic!("{other:?}"),
+        }
     }
 }

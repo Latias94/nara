@@ -8,7 +8,7 @@ use nara_reflect::SchemaValue;
 /// A right-handed projection looking down local `-Z` with local `+Y` up.
 /// The near plane maps to depth one and the far plane to depth zero.
 #[derive(Debug, Clone, Copy, PartialEq, SchemaValue)]
-pub enum Projection3d {
+pub enum CameraProjection {
     #[schema(discriminant = 0)]
     Perspective {
         /// Vertical field of view in radians, between zero and π.
@@ -21,7 +21,8 @@ pub enum Projection3d {
     #[schema(discriminant = 1)]
     Orthographic {
         /// Full vertical span in world units.
-        viewport_height: f32,
+        height: f32,
+        zoom: f32,
         /// Nonnegative distance to the near plane.
         near: f32,
         /// Finite distance to the far plane, greater than `near`.
@@ -29,7 +30,7 @@ pub enum Projection3d {
     },
 }
 
-impl Default for Projection3d {
+impl Default for CameraProjection {
     fn default() -> Self {
         Self::Perspective {
             fov_y: FRAC_PI_3,
@@ -39,7 +40,7 @@ impl Default for Projection3d {
     }
 }
 
-impl Projection3d {
+impl CameraProjection {
     #[must_use]
     pub const fn near(self) -> f32 {
         match self {
@@ -76,7 +77,12 @@ impl Projection3d {
         }
         let matrix = match self {
             Self::Perspective { fov_y, near, far } => {
-                if !(0.0 < fov_y && fov_y < PI && near.is_finite() && near > 0.0) {
+                if !(fov_y.is_normal()
+                    && 0.0 < fov_y
+                    && fov_y < PI
+                    && near.is_finite()
+                    && near > 0.0)
+                {
                     return None;
                 }
                 let aspect = fixed_aspect
@@ -94,14 +100,18 @@ impl Projection3d {
                 matrix
             }
             Self::Orthographic {
-                viewport_height,
+                height,
+                zoom,
                 near,
                 far,
             } => {
                 if !near.is_finite() || near < 0.0 || !far.is_finite() || far <= near {
                     return None;
                 }
-                let mut half = orthographic_half_extents(viewport_height, viewport)?;
+                if !height.is_finite() || height <= 0. || !zoom.is_finite() || zoom <= 0. {
+                    return None;
+                }
+                let mut half = orthographic_half_extents(height / zoom, viewport)?;
                 if let Some(aspect) = fixed_aspect {
                     half.x = half.y * aspect;
                     if half.x <= 0.0 || !half.x.is_finite() {
@@ -112,7 +122,7 @@ impl Projection3d {
                 directx::orthographic(-half.x, half.x, -half.y, half.y, far, near)
             }
         };
-        matrix.is_finite().then_some(matrix)
+        (matrix.is_finite() && matrix.x_axis.x != 0. && matrix.y_axis.y != 0.).then_some(matrix)
     }
 
     /// Combines the projection with the completed world transform of a camera.

@@ -16,6 +16,7 @@ nara_sprite_anim.workspace = true
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false }
+nara_render_frame = { workspace = true, features = ["camera-data"] }
 nara_render_settings.workspace = true
 nara_scene = { workspace = true, features = ["schema"] }
 ron = { workspace = true, optional = true }
@@ -27,7 +28,7 @@ uuid.workspace = true
 default = []
 authoring = ["dep:ron", "dep:serde", "nara_scene/authoring", "nara_asset/authoring"]
 cooked = ["nara_scene/cooked", "nara_reflect/postcard"]
-runtime = ["dep:nara_app", "nara_reflect/runtime", "nara_scene/runtime"]
+runtime = ["dep:nara_app", "nara_reflect/runtime", "nara_scene/runtime", "nara_render_frame/camera-bridge"]
 material-animation = ["runtime", "dep:nara_animation"]
 model-scene = ["runtime", "nara_animation/skeletal-3d", "nara_asset/cooked"]
 serde = [

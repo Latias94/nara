@@ -203,6 +203,7 @@ fn persistent_field_vulkan_validates_publication_order_and_rolls_back_a_resize()
         views.push(ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             Entity::PLACEHOLDER,
+            Default::default(),
             RenderTarget::Image(image.image()),
             viewport,
             ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport).unwrap(),

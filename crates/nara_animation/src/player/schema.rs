@@ -16,12 +16,21 @@ use super::{
 pub(super) fn schema_properties(
     world: &World,
     component: &ComponentTypeId,
-    builtin: impl FnOnce(&str) -> Option<SchemaPropertyOps>,
 ) -> Result<SchemaPropertyOps, PropertyAnimationError> {
     world
         .get_resource::<SceneRegistry>()
         .and_then(|registry| registry.schema_properties(component))
-        .or_else(|| builtin(component.as_str()))
+        .or_else(|| match component.as_str() {
+            Transform::COMPONENT_ID => Some(SchemaPropertyOps::of::<Transform>()),
+            MorphWeights3d::COMPONENT_ID => Some(SchemaPropertyOps::of::<MorphWeights3d>()),
+            nara_scene::spatial::Visibility::COMPONENT_ID => {
+                Some(SchemaPropertyOps::of::<nara_scene::spatial::Visibility>())
+            }
+            nara_scene::components::CameraSource::COMPONENT_ID => {
+                Some(SchemaPropertyOps::of::<nara_scene::components::CameraSource>())
+            }
+            _ => None,
+        })
         .ok_or_else(|| PropertyAnimationError::MissingApplier(component.clone()))
 }
 
@@ -32,11 +41,7 @@ pub(super) fn prepare_schema_property<T>(
     staged: &mut SchemaStage,
     next_slot: usize,
 ) -> Result<Option<CommitProperty>, PropertyAnimationError> {
-    let ops = schema_properties(world, sample.component, |component| match component {
-        Transform::COMPONENT_ID => Some(SchemaPropertyOps::of::<Transform>()),
-        MorphWeights3d::COMPONENT_ID => Some(SchemaPropertyOps::of::<MorphWeights3d>()),
-        _ => None,
-    })?;
+    let ops = schema_properties(world, sample.component)?;
     let component = ops.values(world, entity)?;
     let schema = component.schema()?;
     let path = sample.path;

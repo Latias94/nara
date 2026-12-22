@@ -112,6 +112,7 @@ pub fn migrate_spatial_sources(
     schemas: &ComponentSchemaCatalog,
     depth_track_targets: &BTreeSet<EntityUuid>,
 ) -> Result<(), SpatialSourceMigrationError> {
+    let schemas = super::camera::with_legacy(schemas).map_err(|e| invalid("camera catalog", e))?;
     let catalog = |mut builtins: Vec<ComponentSchema>| {
         builtins.extend(
             schemas
@@ -300,11 +301,51 @@ pub fn migrate_spatial_sources(
             .map_err(|e| invalid(before.id, e))?;
         validate_poses(&a.document, &b.document)?;
     }
+    // Decoding old camera columns is only for inspecting effective spatial requirements.
+    // Spatial migration preserves row order, prefab ownership and non-spatial payloads.
+    let restore = |raw: &Components, out: &mut Components| {
+        for (id, value) in raw {
+            if super::camera::legacy_id(id.as_str()) {
+                out.insert(id.clone(), value.clone());
+            }
+        }
+    };
+    for (raw, out) in sources
+        .documents
+        .iter()
+        .chain(sources.prefabs.values())
+        .zip(
+            staged
+                .documents
+                .iter_mut()
+                .chain(staged.prefabs.values_mut()),
+        )
+    {
+        let rows = raw
+            .entities
+            .iter()
+            .chain(raw.variant.iter().flat_map(|v| &v.added_children));
+        for (a, b) in rows.zip(
+            out.entities
+                .iter_mut()
+                .chain(out.variant.iter_mut().flat_map(|v| &mut v.added_children)),
+        ) {
+            debug_assert_eq!(a.id, b.id);
+            restore(&a.components, &mut b.components);
+            if let (Some(a), Some(b)) = (&a.prefab, &mut b.prefab) {
+                restore(&a.added_components, &mut b.added_components);
+            }
+        }
+    }
     *sources = staged;
     Ok(())
 }
 
-fn retired(id: &ComponentTypeId) -> bool {
+pub(super) fn retired_path(key: &str) -> bool {
+    key.contains(PlanarSource::COMPONENT_ID) || key.contains(VolumetricSource::COMPONENT_ID)
+}
+
+pub(super) fn retired(id: &ComponentTypeId) -> bool {
     matches!(
         id.as_str(),
         PlanarSource::COMPONENT_ID | VolumetricSource::COMPONENT_ID
@@ -410,7 +451,7 @@ fn retain_depth_target(
     Err("prefab depth override has no authored planar transform".to_owned())
 }
 
-fn expand_mounted_asset(
+pub(super) fn expand_mounted_asset(
     asset: AssetId,
     sources: &MigrationDocumentSet,
     catalog: &ComponentSchemaCatalog,
@@ -616,7 +657,9 @@ fn bind_retired(
     assets: &Assets,
     catalog: &ComponentSchemaCatalog,
 ) -> Result<(), String> {
-    for (id, component) in components.iter_mut().filter(|(id, _)| retired(id)) {
+    for (id, component) in components.iter_mut().filter(|(id, _)| {
+        retired(id) || super::camera::legacy_id(id.as_str()) && catalog.get(id.as_str()).is_some()
+    }) {
         let schema = catalog.get(id.as_str()).unwrap();
         if component.version() != schema.version() {
             return Err(format!("unsupported source version for {id}"));

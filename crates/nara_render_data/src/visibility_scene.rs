@@ -99,7 +99,7 @@ impl VisibilityScene3d {
                         .get::<GlobalTransform>(id)
                         .map_or(Mat4::IDENTITY, |global| {
                             world
-                                .get_resource::<crate::CameraPresentationPoses3d>()
+                                .get_resource::<crate::CameraPresentationPoses>()
                                 .map_or_else(|| global.affine(), |poses| poses.resolve(id, global))
                                 .into()
                         });

@@ -195,6 +195,7 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
             camera.insert(CustomPostProcess::new(shader, PostProcessStage::AfterView));
         }
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id,
             camera_entity: camera.id(),
             target: RenderTarget::Image(image.image()),
@@ -308,6 +309,7 @@ fn two_dimensional_stack_reads_view_uniforms_and_runs_in_vector_order() {
     views.push(ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        Default::default(),
         target,
         viewport,
         ViewMapping2d::orthographic(Mat3::from_translation(Vec2::new(2.0, 0.0)), 2.0, viewport)

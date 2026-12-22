@@ -2,11 +2,9 @@ use std::mem::discriminant;
 
 use nara_core::{Color, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
-use nara_reflect::{
-    ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaPropertyOps, SchemaValue,
-};
+use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaValue};
 
-use nara_scene::spatial::{MorphWeights3d, RenderOrder2d, Transform, Visibility};
+use nara_scene::spatial::{MorphWeights3d, RenderOrder2d, Transform};
 
 use super::{
     KeyframeValue, PropertyAnimationError, PropertyApplier, PropertyAppliers,
@@ -54,12 +52,7 @@ pub(crate) fn read_rest_property(
             value
         }
         _ => {
-            let ops = schema_properties(world, component, |component| match component {
-                Transform::COMPONENT_ID => Some(SchemaPropertyOps::of::<Transform>()),
-                Visibility::COMPONENT_ID => Some(SchemaPropertyOps::of::<Visibility>()),
-                MorphWeights3d::COMPONENT_ID => Some(SchemaPropertyOps::of::<MorphWeights3d>()),
-                _ => None,
-            })?;
+            let ops = schema_properties(world, component)?;
             return decode_rest_field(ops.values(world, target)?.read_field(path)?, path, authored);
         }
     };

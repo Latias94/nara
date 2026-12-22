@@ -24,8 +24,8 @@ crates own game services. `nara_scene_data` owns scene authoring documents, buil
 schemas, and spatial propagation. `nara_content` owns localization and typed game tables, and
 `nara_save` owns NSAV v1 checkpoints. Both are independent of `nara_scene` and exposed through
 `nara::content` and `nara::save`. `nara_render_data` owns GPU- and window-free rendering authoring
-components and schemas strictly one-way above `nara_scene` so 2D/3D/UI renderers and headless Cook
-share exact component identities. The native shell connects the UI-framework-independent
+components, the unified camera and per-view atmosphere values. It uses the window-free runtime `camera-bridge` and `camera-data` from
+`nara_render_frame` and depends inward on scene services. The native shell connects the UI-framework-independent
 `nara_editor_core` to those services. `nara_animation` owns skeletal poses, retargeting, and skin
 bindings and depends inward on scene services. `nara_camera_rig` and `nara_picking` own paired 2D
 and 3D features. They use CPU camera and presentation contracts. `nara_physics3d/ragdoll` owns

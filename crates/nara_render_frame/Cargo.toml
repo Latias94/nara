@@ -29,7 +29,9 @@ nara_asset = { workspace = true, features = ["cooked", "mip-bake", "tasks"] }
 
 [features]
 default = []
-runtime = ["dep:nara_app", "dep:nara_ecs", "dep:nara_window", "nara_asset/runtime", "nara_window/runtime"]
+camera-data = ["dep:nara_ecs"]
+camera-bridge = ["camera-data"]
+runtime = ["dep:nara_app", "camera-data", "camera-bridge", "dep:nara_window", "nara_asset/runtime", "nara_window/runtime"]
 serde = ["dep:serde", "nara_asset/serde", "nara_core/serde", "nara_window?/serde"]
 image = []
 image-runtime = ["image", "runtime"]

@@ -65,6 +65,11 @@ pub struct DisplayMapping2d {
     content: DisplayRect,
     uv: DisplayRect,
     pixels_per_point: f32,
+    pub(crate) physical_min: [f64; 2],
+    pub(crate) physical_size: [f64; 2],
+    pub(crate) available: [u32; 2],
+    pub(crate) factor: f64,
+    pub(crate) integer_scale: u32,
 }
 
 impl DisplayMapping2d {
@@ -74,6 +79,15 @@ impl DisplayMapping2d {
         panel: DisplayRect,
         pixels_per_point: f32,
         scale: DisplayScale,
+    ) -> Option<Self> {
+        Self::fit_physical(target, panel, pixels_per_point, scale, None)
+    }
+    pub(crate) fn fit_physical(
+        target: Extent2d,
+        panel: DisplayRect,
+        pixels_per_point: f32,
+        scale: DisplayScale,
+        physical: Option<[u32; 2]>,
     ) -> Option<Self> {
         if target.is_empty()
             || !panel.is_valid()
@@ -86,6 +100,15 @@ impl DisplayMapping2d {
         let dpi = f64::from(pixels_per_point);
         let available =
             [0, 1].map(|i| ((f64::from(panel.max[i]) - f64::from(panel.min[i])) * dpi).round());
+        let available = physical
+            .map(|size| size.map(f64::from))
+            .unwrap_or(available);
+        if !available
+            .iter()
+            .all(|n| (1.0..=f64::from(u32::MAX)).contains(n))
+        {
+            return None;
+        }
         let [w, h] = [target.width, target.height].map(f64::from);
         let fit = (available[0] / w).min(available[1] / h);
         let integer = scale == DisplayScale::IntegerFit && fit >= 1.0;
@@ -99,6 +122,8 @@ impl DisplayMapping2d {
             let value = (p / dpi) as f32;
             if f64::from(value) * dpi < p {
                 value.next_up()
+            } else if f64::from(value.next_down()) * dpi >= p {
+                value.next_down()
             } else {
                 value
             }
@@ -109,6 +134,11 @@ impl DisplayMapping2d {
         };
         content.is_valid().then_some(Self {
             target,
+            physical_min: min,
+            physical_size: size,
+            available: available.map(|n| n as u32),
+            factor: fit,
+            integer_scale: if integer { fit as u32 } else { 0 },
             panel,
             content,
             uv: DisplayRect::UNIT,
@@ -151,41 +181,55 @@ impl DisplayMapping2d {
 
     #[must_use]
     pub fn panel_to_uv(self, point: [f32; 2]) -> Option<[f32; 2]> {
-        self.content
-            .contains(point)
-            .then(|| self.panel_to_uv_unclipped(point))
-    }
-
-    fn panel_to_uv_unclipped(self, point: [f32; 2]) -> [f32; 2] {
-        std::array::from_fn(|axis| {
-            self.uv.min[axis]
-                + (point[axis] - self.content.min[axis])
-                    / (self.content.max[axis] - self.content.min[axis])
-                    * (self.uv.max[axis] - self.uv.min[axis])
+        self.panel_to_target(point).map(|v| {
+            [
+                v[0] / self.target.width as f32,
+                v[1] / self.target.height as f32,
+            ]
         })
     }
-
-    #[must_use]
     pub fn uv_to_panel(self, uv: [f32; 2]) -> Option<[f32; 2]> {
-        self.uv.contains(uv).then(|| {
-            std::array::from_fn(|axis| {
-                self.content.min[axis]
-                    + (uv[axis] - self.uv.min[axis]) / (self.uv.max[axis] - self.uv.min[axis])
-                        * (self.content.max[axis] - self.content.min[axis])
+        (0..2)
+            .all(|i| (self.uv.min[i]..self.uv.max[i]).contains(&uv[i]))
+            .then(|| {
+                [0, 1].map(|i| {
+                    let u = (f64::from(uv[i]) - f64::from(self.uv.min[i]))
+                        / (f64::from(self.uv.max[i]) - f64::from(self.uv.min[i]));
+                    let point = ((self.physical_min[i] + u * self.physical_size[i])
+                        / f64::from(self.pixels_per_point)) as f32;
+                    point.clamp(self.content.min[i], self.content.max[i].next_down())
+                })
             })
-        })
     }
-
-    #[must_use]
     pub fn panel_to_target(self, point: [f32; 2]) -> Option<[f32; 2]> {
-        self.content
-            .contains(point)
-            .then(|| self.panel_to_target_unclipped(point))
+        self.panel_to_target_physical(
+            point.map(|x| f64::from(x) * f64::from(self.pixels_per_point)),
+        )
     }
 
-    pub(crate) fn panel_to_target_unclipped(self, point: [f32; 2]) -> [f32; 2] {
-        let [u, v] = self.panel_to_uv_unclipped(point);
-        [u * self.target.width as f32, v * self.target.height as f32]
+    /// Maps physical pixel coordinates without rounding via logical points.
+    pub fn panel_to_target_physical(self, point: [f64; 2]) -> Option<[f32; 2]> {
+        if !(0..2).all(|i| {
+            (self.physical_min[i]..self.physical_min[i] + self.physical_size[i]).contains(&point[i])
+        }) {
+            return None;
+        }
+        let mut out = self.physical_to_target_unclipped(point);
+        for (i, size) in [self.target.width, self.target.height]
+            .into_iter()
+            .enumerate()
+        {
+            out[i] = out[i].min((self.uv.max[i] * size as f32).next_down());
+        }
+        Some(out)
+    }
+    pub(crate) fn physical_to_target_unclipped(self, point: [f64; 2]) -> [f32; 2] {
+        [0, 1].map(|i| {
+            let v = (point[i] - self.physical_min[i]) / self.factor;
+            let min = f64::from(self.uv.min[i]);
+            (min * f64::from([self.target.width, self.target.height][i])
+                + v * (f64::from(self.uv.max[i]) - min)) as f32
+        })
     }
 }
 

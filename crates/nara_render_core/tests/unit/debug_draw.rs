@@ -214,6 +214,7 @@ fn image_frame(
     let mut extracted = ExtractedViews::default();
     for (order, (viewport, mapping, load)) in views.into_iter().enumerate() {
         extracted.push(ExtractedView {
+            view_layers: Default::default(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: Entity::PLACEHOLDER,
             target: RenderTarget::Image(handle),

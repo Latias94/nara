@@ -540,3 +540,136 @@ fn code_first_graph_depth_accepts_32_nodes_and_rejects_33() {
         Err(AnimationGraphError::InvalidGraph(_))
     ));
 }
+
+#[test]
+fn camera_native_none_restores_on_cut_reload_and_graph_removal_without_registry() {
+    use nara_scene::components::CameraSource;
+    for action in ["cut", "reload", "remove", "invalid"] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        assert!(!world.contains_resource::<nara_scene::SceneRegistry>());
+        let animated = once(
+            world,
+            1000,
+            [
+                track::<CameraSource>(None, "orthographic_height", [(0, Value::F32(6.))]),
+                track::<CameraSource>(None, "exposure", [(0, Value::F32(1.))]),
+            ],
+        );
+        let released = once(world, 1000, []);
+        let handle = graph(
+            world,
+            machine(
+                [("active", animated), ("released", released.clone())],
+                vec![],
+            ),
+            [],
+        );
+        let e = world
+            .spawn((CameraSource::pbr_3d(), AnimationGraphPlayer::new(handle)))
+            .id();
+        let before = app.capture_fixed_timeline().unwrap();
+        app.step_fixed(ms(10)).unwrap();
+        let camera = |app: &App| *app.world().get::<CameraSource>(e).unwrap();
+        assert_eq!(
+            camera(&app).orthographic_height,
+            Some(6.),
+            "{:?}",
+            player(&app, e).error()
+        );
+        assert_eq!(camera(&app).exposure, 1.);
+        match action {
+            "remove" => {
+                app.world_mut()
+                    .unwrap()
+                    .entity_mut(e)
+                    .remove::<AnimationGraphPlayer>();
+            }
+            "reload" => reload(&mut app, handle, AnimationGraph::new(released, []).unwrap()),
+            "invalid" => app
+                .world_mut()
+                .unwrap()
+                .get_mut::<AnimationGraphPlayer>(e)
+                .unwrap()
+                .cross_fade_state("root", "released", ms(100))
+                .unwrap(),
+            _ => app
+                .world_mut()
+                .unwrap()
+                .get_mut::<AnimationGraphPlayer>(e)
+                .unwrap()
+                .travel_state("root", "released")
+                .unwrap(),
+        }
+        app.step_fixed(ms(10)).unwrap();
+        if action == "invalid" {
+            assert!(
+                matches!(
+                    player(&app, e).error(),
+                    Some(AnimationGraphError::MissingRestPose { .. })
+                ),
+                "{:?}",
+                player(&app, e).error()
+            );
+            assert_eq!(camera(&app).orthographic_height, Some(6.));
+            assert_eq!(camera(&app).exposure, 1.);
+            app.restore_fixed_timeline(&before).unwrap();
+            assert_eq!(camera(&app).orthographic_height, None);
+            continue;
+        }
+        assert_eq!(camera(&app).orthographic_height, None, "{action}");
+        if action != "remove" {
+            app.step_fixed(ms(200)).unwrap();
+            assert_eq!(camera(&app).exposure, 0.);
+        }
+    }
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn shared_camera_clip_requires_matching_original_instance_columns() {
+    use nara_scene_data::authoring::{RawRon, SceneComponent, SceneEntity, UnknownComponent};
+    let uuid = EntityUuid::try_from_uuid(uuid::Uuid::from_u128(39)).unwrap();
+    let instance = |name: &str| {
+        let mut row = SceneEntity::new(uuid, "camera");
+        let id = ComponentTypeId::new(name);
+        row.components.insert(
+            id.clone(),
+            SceneComponent::Unknown(UnknownComponent {
+                type_id: id,
+                version: nara_reflect::ComponentSchemaVersion::ONE,
+                raw: RawRon::from_ron("()").unwrap(),
+            }),
+        );
+        row
+    };
+    let flat = instance("nara.Camera2dSource");
+    let pbr = instance("nara.Camera3dSource");
+    for target in [None, Some(uuid)] {
+        let track = PropertyTrack::new(
+            target,
+            ComponentTypeId::new("nara.Camera2dSource"),
+            "active".parse().unwrap(),
+            vec![PropertyKeyframe::new(
+                ms(0),
+                Value::Bool(true),
+                Easing::Linear,
+            )],
+        )
+        .unwrap();
+        let clip = clip(100, Once, [track], &[]);
+        assert!(clip.migrate_camera_tracks().is_err());
+        assert!(
+            clip.migrate_camera_tracks_with_bindings(|_| vec![&flat, &pbr])
+                .is_err()
+        );
+        let migrated = clip
+            .migrate_camera_tracks_with_bindings(|id| {
+                assert_eq!(id, target);
+                vec![&flat]
+            })
+            .unwrap();
+        assert_eq!(migrated.tracks()[0].path.to_string(), "enabled");
+        assert_eq!(clip.tracks()[0].path.to_string(), "active");
+    }
+}

@@ -1,8 +1,8 @@
 use nara_reflect::{ComponentCodecError, ComponentValueRef, Schema};
 
 use super::{
-    Camera3dSource, Collider3dSource, Fog3dSource, ModelScene3dSource, Projection3dSource,
-    ReflectionProbe3dSource, SpatialAudio3d, SpotLight, TilemapSource,
+    CameraSource, Collider3dSource, Fog3dSource, ModelScene3dSource, ReflectionProbe3dSource,
+    SpatialAudio3d, SpotLight, TilemapSource,
 };
 
 /// Checks semantic constraints on built-in authored components before encoding.
@@ -49,8 +49,7 @@ pub fn validate_builtin_component(
         TilemapSource::COMPONENT_ID => TilemapSource::decode_component(value)?
             .validate()
             .map_err(|error| ComponentCodecError::Message(error.to_string())),
-        Camera3dSource::COMPONENT_ID => Camera3dSource::decode_component(value)?.validate(),
-        Projection3dSource::COMPONENT_ID => Projection3dSource::decode_component(value)?.validate(),
+        CameraSource::COMPONENT_ID => CameraSource::decode_component(value)?.validate(),
         Collider3dSource::COMPONENT_ID => Collider3dSource::decode_component(value)?.validate(),
         ModelScene3dSource::COMPONENT_ID => {
             let model = ModelScene3dSource::decode_component(value)?;

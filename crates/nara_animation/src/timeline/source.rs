@@ -131,6 +131,56 @@ impl TimelineSource {
         Ok(source)
     }
 
+    pub fn migrate_camera_tracks(self) -> Result<Self, TimelineSourceError> {
+        self.migrate_camera_tracks_with_bindings(|_| Vec::new())
+    }
+
+    pub fn migrate_camera_tracks_with_bindings<'a>(
+        mut self,
+        mut resolve: impl FnMut(
+            &super::TimelineTarget,
+        ) -> Vec<&'a nara_scene_data::authoring::SceneEntity>,
+    ) -> Result<Self, TimelineSourceError> {
+        use crate::clip::{camera_translation, extend_camera_key};
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            let TimelineTrack::Property {
+                target,
+                component_type,
+                field_path,
+                keyframes,
+            } = track
+            else {
+                continue;
+            };
+            let (id, path) = nara_scene_data::authoring::camera_track_destination(
+                component_type,
+                field_path,
+                || resolve(target),
+            )
+            .map_err(TimelineSourceError::CameraTrack)?;
+            if !seen.insert((target.clone(), id.clone(), path.clone())) {
+                return Err(TimelineError::InvalidTrack(index, "duplicate camera track").into());
+            }
+            if camera_translation(component_type, field_path) {
+                let extend = |key: &mut crate::KeyframeValue| {
+                    extend_camera_key(key)
+                        .map_err(|e| TimelineSourceError::CameraTrack(e.to_string()))
+                };
+                for key in keyframes {
+                    extend(&mut key.value)?;
+                    if let super::TimelineInterpolation::Hermite(t) = &mut key.interpolation {
+                        extend(&mut t.incoming)?;
+                        extend(&mut t.outgoing)?;
+                    }
+                }
+            }
+            *component_type = id;
+            *field_path = path;
+        }
+        self.clone().compile()?;
+        Ok(self)
+    }
     fn check_version(&self) -> Result<(), TimelineSourceError> {
         if self.version != VERSION {
             return Err(TimelineSourceError::UnsupportedVersion(self.version));
@@ -142,6 +192,8 @@ impl TimelineSource {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TimelineSourceError {
+    #[error("camera track: {0}")]
+    CameraTrack(String),
     #[error("timeline source exceeds {MAX_TIMELINE_SOURCE_BYTES} bytes")]
     SourceTooLarge,
     #[error("unsupported timeline source version {0}")]

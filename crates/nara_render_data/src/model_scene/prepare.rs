@@ -22,8 +22,8 @@ use nara_scene::{
 use nara_animation::{MeshSkin3d, ModelInstance3d};
 
 use crate::{
-    LodGroup3d, LodLevel3d, Mesh3d, NotShadowCaster, NotShadowReceiver, Projection3d, RenderLayers,
-    StandardMaterial,
+    CameraProjection, LodGroup3d, LodLevel3d, Mesh3d, NotShadowCaster, NotShadowReceiver,
+    RenderLayers, StandardMaterial,
 };
 
 use super::{
@@ -488,7 +488,7 @@ impl LocalAttachment {
                 near,
                 far,
             } => (
-                Projection3d::Perspective {
+                CameraProjection::Perspective {
                     fov_y: vertical_fov,
                     near,
                     far,
@@ -501,8 +501,9 @@ impl LocalAttachment {
                 near,
                 far,
             } => (
-                Projection3d::Orthographic {
-                    viewport_height: half_height * 2.0,
+                CameraProjection::Orthographic {
+                    zoom: 1.,
+                    height: half_height * 2.0,
                     near,
                     far,
                 },
@@ -569,7 +570,12 @@ impl LocalAttachment {
         }
         match self.attachment {
             Attachment::Camera(camera) => {
-                child.insert(camera);
+                let mut physical = crate::Camera::pbr_3d()
+                    .with_enabled(camera.enabled)
+                    .with_render_layers(layers.unwrap_or_default());
+                physical.projection = camera.projection;
+                physical.pbr_mut().unwrap().aspect_ratio = camera.aspect_ratio;
+                child.insert((camera, physical));
                 if let Some(install) = install_camera {
                     install(&mut child, camera);
                 }

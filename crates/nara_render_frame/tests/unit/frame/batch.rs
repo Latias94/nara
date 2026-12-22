@@ -71,6 +71,7 @@ fn views_route_to_targets_and_dependencies_order_reverse_declarations() {
     window.id = WindowId::new(7);
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let first = ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,

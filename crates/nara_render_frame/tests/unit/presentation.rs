@@ -68,3 +68,23 @@ fn undersized_integer_canvas_downscales_and_crop_round_trips() {
         .is_none()
     );
 }
+
+#[test]
+fn fractional_dpi_uv_is_half_open_and_clamps_rounded_edges() {
+    let m = DisplayMapping2d::fit(
+        Extent2d::new(320, 180).unwrap(),
+        DisplayRect {
+            min: [0.; 2],
+            max: [801., 600.],
+        },
+        1.25,
+        DisplayScale::IntegerFit,
+    )
+    .unwrap();
+    for x in [0., 1_f32.next_down()] {
+        let p = m.uv_to_panel([x, 0.5]).unwrap();
+        assert!((m.panel_to_target(p).unwrap()[0] - 320. * x).abs() < 0.001);
+    }
+    assert!(m.uv_to_panel([1., 0.]).is_none());
+    assert!(m.with_uv(DisplayRect::UNIT).is_some());
+}

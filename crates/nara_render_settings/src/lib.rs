@@ -7,6 +7,8 @@ use nara_asset::{
 
 mod dynamic_resolution;
 mod metrics;
+mod volumes;
+pub use volumes::*;
 mod shadow;
 mod temporal;
 pub use dynamic_resolution::{DynamicResolutionConfig, DynamicResolutionController};
@@ -431,6 +433,10 @@ pub struct ColorGradingSettings {
     /// Display-linear interpolation weight for the secondary LUT, clamped to `0..=1`.
     #[schema(default)]
     pub lut_blend: f32,
+    /// Runtime blend from the graded input to the primary LUT using lut_blend.
+    #[schema(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub lut_identity_mix: bool,
 }
 
 #[cfg(test)]
@@ -481,6 +487,7 @@ impl Default for ColorGradingSettings {
             lut: None,
             secondary_lut: None,
             lut_blend: 0.0,
+            lut_identity_mix: false,
         }
     }
 }

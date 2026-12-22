@@ -192,6 +192,7 @@ mod native {
         let viewport = ViewportRect::from_extent(accepted.extent()).unwrap();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: Default::default(),
             id: view_id,
             target,
             viewport,

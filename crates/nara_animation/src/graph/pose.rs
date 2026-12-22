@@ -293,6 +293,17 @@ impl PoseScratch {
         self.projected_axes.clear();
         for (_, pose) in poses.iter().filter(|(weight, _)| *weight > 0.0) {
             for (&key, sample) in &pose.fields {
+                let binding = fields.field(key);
+                if matches!(
+                    binding.native_rest,
+                    Some(crate::player::staging::NativeRest::CameraHeight(None))
+                ) && binding.rest().is_err()
+                    && poses
+                        .iter()
+                        .any(|(weight, other)| *weight > 0. && !other.fields.contains_key(&key))
+                {
+                    return Err(binding.missing_rest());
+                }
                 if let Some(overlap) = AxisOverlap::find(key, fields) {
                     self.projected_axes.entry(overlap.parent).or_default()[overlap.axis]
                         .get_or_insert(AxisProjection {

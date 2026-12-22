@@ -52,7 +52,7 @@ const STATE_EVENTS_PER_TICK: usize = 1024;
 /// Advances an independent instance of a shared animation graph.
 /// On the same entity, this player owns sampling while a property player is suspended.
 #[derive(Component, Clone)]
-#[component(on_discard = crate::material::discard_graph)]
+#[component(on_discard = discard_player)]
 pub struct AnimationGraphPlayer {
     graph: Handle<AnimationGraph>,
     pub clock: SimClock,
@@ -71,6 +71,35 @@ pub struct AnimationGraphPlayer {
     bindings: Bindings,
     held_fields: Vec<usize>,
     error: Option<AnimationGraphError>,
+}
+
+// Removing a graph ends its ownership. A paused graph still owns its pose.
+fn discard_player(
+    mut world: nara_ecs::bevy_ecs::world::DeferredWorld,
+    context: nara_ecs::bevy_ecs::lifecycle::HookContext,
+) {
+    let player = world
+        .get::<AnimationGraphPlayer>(context.entity)
+        .expect("discarding player");
+    let heights: Vec<_> = player
+        .held_fields
+        .iter()
+        .filter_map(|&index| {
+            let field = player.bindings.field(&player.bindings, index);
+            match field.native_rest {
+                Some(crate::player::staging::NativeRest::CameraHeight(height)) => {
+                    Some((field.target, height))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    for (target, height) in heights {
+        if let Some(mut camera) = world.get_mut::<nara_scene::components::CameraSource>(target) {
+            camera.orthographic_height = height;
+        }
+    }
+    crate::material::discard_graph(world, context);
 }
 
 /// Read-only view of a state machine and its last committed activation.

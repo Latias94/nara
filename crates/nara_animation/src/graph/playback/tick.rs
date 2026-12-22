@@ -385,6 +385,23 @@ fn prepare(
         {
             continue;
         }
+        // A perspective lens has no scalar height. The outgoing value only tags a native
+        // release, and must never become a numeric rest for interpolation.
+        if matches!(
+            field.native_rest,
+            Some(crate::player::staging::NativeRest::CameraHeight(None))
+        ) {
+            match world.get::<nara_scene::components::CameraSource>(field.target) {
+                Some(camera) => {
+                    if let Some(height) = camera.orthographic_height {
+                        pose.fields
+                            .insert(index, Sample::release(crate::KeyframeValue::F32(height)));
+                    }
+                }
+                None => scratch.unavailable_restores.push(index),
+            }
+            continue;
+        }
         if let Ok(rest) = field.rest() {
             if read_rest_property(world, field.target, &field.component, &field.path, rest).is_ok()
             {

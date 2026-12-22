@@ -4,7 +4,7 @@ use nara_core::EntityUuid;
 use nara_ecs::{DetectChangesMut, Entity, Resource, World};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 use nara_scene::{
-    components::{Camera2dSource, TilemapSource},
+    components::{CameraSource, TilemapSource},
     cooked::{PreparedScene, PreparedSceneRow, skipped_component},
     spatial::{MorphWeights3d, RenderOrder2d, Transform, Visibility},
 };
@@ -103,7 +103,7 @@ impl Default for PropertyAppliers {
                         || {
                             // Both source types require a transform when inserted by Bevy.
                             row.get::<Transform>().is_some()
-                                || row.get::<Camera2dSource>().is_some()
+                                || row.get::<CameraSource>().is_some()
                                 || row.get::<TilemapSource>().is_some()
                         },
                     )?;

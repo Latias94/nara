@@ -7,7 +7,7 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 
 use crate::atmosphere3d::{DayNightMoonLight, DayNightSunLight};
-use crate::{AreaLight3d, CameraPresentationPoses3d, LightCookie3d, RenderLayers};
+use crate::{AreaLight3d, CameraPresentationPoses, LightCookie3d, RenderLayers};
 use nara_asset::{
     AssetResolver,
     image::{ImageAsset, ImageFlags, ImageFormat},
@@ -254,7 +254,7 @@ impl SceneLights {
         shadowmask_key: impl Fn(Option<nara_scene::SceneInstanceId>, nara_core::EntityUuid) -> [u32; 4],
     ) {
         let warned = world.get_resource::<CookieWarnings>();
-        let presentation = world.get_resource::<CameraPresentationPoses3d>();
+        let presentation = world.get_resource::<CameraPresentationPoses>();
         let resolve = |entity, global: &GlobalTransform| {
             GlobalTransform::from_affine(
                 presentation.map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)),

@@ -59,6 +59,7 @@ fn typed_material_pixels_are_isolated_and_gpu_allocations_stop_after_warmup() {
             ..ExtractedView::from_camera(
                 RenderViewId::try_acquire().unwrap(),
                 camera,
+                Default::default(),
                 RenderTarget::Image(target.image()),
                 viewport,
                 mapping,

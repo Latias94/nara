@@ -158,6 +158,7 @@ impl WorldPointer<'_, '_> {
             presentation: frame.presentation,
             target: RenderTarget::Window(frame.window.id),
             camera: view.camera_entity,
+            view_layers: view.view_layers,
             view: view.id,
             mapping: view.mapping_2d()?,
             screen_position,
@@ -186,6 +187,7 @@ impl WorldPointer<'_, '_> {
             presentation: frame.presentation,
             target: RenderTarget::Window(window),
             camera: view.camera_entity,
+            view_layers: view.view_layers,
             view: view.id,
             screen_position,
             world_position,
@@ -297,6 +299,7 @@ impl WorldPointer<'_, '_> {
 /// A 2D world point projected through a particular successfully presented view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PresentedPoint2d {
+    pub view_layers: crate::RenderLayerMask,
     pub window: WindowId,
     pub frame_index: u64,
     pub presentation: RenderPresentationStamp,
@@ -312,6 +315,7 @@ pub struct PresentedPoint2d {
 /// A ray starting at the near plane of a particular successfully presented view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PresentedRay3d {
+    pub view_layers: crate::RenderLayerMask,
     pub window: WindowId,
     pub frame_index: u64,
     pub presentation: RenderPresentationStamp,
@@ -346,9 +350,7 @@ impl PresentedRay3d {
             .find(|candidate| candidate.id == view)?;
         let raster_position = if let Some(canvas) = packet.world_canvas() {
             let mapping = canvas.mapping();
-            Vec2::from_array(
-                mapping.panel_to_target((pixel / mapping.pixels_per_point()).to_array())?,
-            )
+            Vec2::from_array(mapping.panel_to_target_physical(pixel.to_array().map(f64::from))?)
         } else {
             pixel
         };
@@ -397,6 +399,7 @@ impl PresentedRay3d {
             frame_index: presentation.frame_index,
             presentation,
             camera: view.camera_entity,
+            view_layers: view.view_layers,
             view: view.id,
             ray,
             raster_position,
@@ -605,37 +608,40 @@ impl PresentedWorldFrame {
 
     fn raster_point_impl(&self, position: Vec2, clipped: bool) -> Option<Vec2> {
         let resolution = self.window.resolution;
-        let scale = resolution.scale_factor as f32;
+        let scale = resolution.scale_factor;
         if !position.is_finite() || !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        let extent = Vec2::new(
-            resolution.physical_width as f32,
-            resolution.physical_height as f32,
-        );
-        let final_physical = position * scale;
-        if clipped && !contains(final_physical, Vec2::ZERO, extent) {
+        let extent = [resolution.physical_width, resolution.physical_height].map(f64::from);
+        let physical = position.to_array().map(|p| f64::from(p) * scale);
+        let m = self.input_mapping.final_to_source_physical();
+        let inside = |p: [f64; 2]| (0..2).all(|i| (0.0..extent[i]).contains(&p[i]));
+        if clipped && m != Mat3::IDENTITY && !inside(physical) {
             return None;
         }
-        let source_physical = self
-            .input_mapping
-            .final_to_source_physical()
-            .transform_point2(final_physical);
-        if clipped && !contains(source_physical, Vec2::ZERO, extent) {
-            return None;
-        }
+        let source = [0, 1].map(|i| {
+            f64::from(m.x_axis[i]) * physical[0]
+                + f64::from(m.y_axis[i]) * physical[1]
+                + f64::from(m.z_axis[i])
+        });
         let raster_point = if let Some(canvas) = self.canvas {
             let mapping = canvas.mapping();
-            let logical = source_physical / mapping.pixels_per_point();
-            let rect = mapping.content_rect();
-            let min = Vec2::from_array(rect.min);
-            let max = Vec2::from_array(rect.max);
-            if clipped && !contains(logical, min, max) {
+            Vec2::from_array(if clipped {
+                mapping.panel_to_target_physical(source)?
+            } else {
+                mapping.physical_to_target_unclipped(source)
+            })
+        } else {
+            if clipped && !inside(source) {
                 return None;
             }
-            Vec2::from_array(mapping.panel_to_target_unclipped(logical.to_array()))
-        } else {
-            source_physical
+            Vec2::from_array([0, 1].map(|i| {
+                if clipped {
+                    (source[i] as f32).min((extent[i] as f32).next_down())
+                } else {
+                    source[i] as f32
+                }
+            }))
         };
         raster_point.is_finite().then_some(raster_point)
     }
@@ -692,6 +698,10 @@ fn publish_world_frame(
     let RenderFrameTarget::Window(window) = packet.target() else {
         return;
     };
+    packet.finish_submission(world, true);
+    if !packet.views().is_empty() {
+        crate::canvas::publish_canvas(world, packet.world_canvas().map(WorldCanvasFrame::canvas));
+    }
     let world_origin_offset = packet.resolve_world_origin(world);
     let mut presented = world.get_resource_or_init::<PresentedWorldFrames>();
     presented.latest = Some(window.id);

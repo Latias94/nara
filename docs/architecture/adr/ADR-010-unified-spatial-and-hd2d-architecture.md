@@ -61,6 +61,34 @@ one hierarchy, including transparent relay entities and reflected geometry.
   those field versions. Authoring spatial snapshot v2 carries world
   affines. Editor Control IPC v2 consumes the unified snapshot and pose op.
 
+## Camera and environment publication
+
+- One nara.Camera v1 source owns one physical camera per entity. The pipeline selects flat
+  orthographic or PBR perspective or orthographic rendering. Both projections preserve the
+  spatial basis. The camera stores its effective layer mask and submitted input snapshots
+  retain it. Replacing the component or changing pipeline retires its view identity.
+- Source hydration preserves runtime bindings and independently edited fields. A conflicting
+  pipeline transition leaves the last valid lens and configuration intact. Migrate spatial
+  sources first, expand prefab layers, fold the old camera columns and compare effective rows
+  before publishing the source set. Both cooked containers reject retired camera IDs before
+  applying the unknown-component policy.
+- Pixel canvases share a double-precision physical fit with half-open input bounds. Sampling
+  is independent of scale. Cameras sharing the window canvas must agree on both policies
+  and the virtual resolution. Image targets use their own extent.
+- Extract resolves an automatic canvas candidate after visibility propagation. The window
+  host publishes it with the presented views. A rejected submission leaves picking on the
+  last presentation. Explicit canvas changes and window resizes invalidate stale geometry.
+- Frame packets share immutable per-generation overrides. Window presentation confirms a
+  submission. Image-only hosts report its outcome through RenderFramePacket::finish_submission.
+  A submission stamp alone cannot confirm success. Read overrides from the packet while
+  recording commands and from the committed table when inspecting the last submission.
+- Migration resolves legacy camera tracks against every original expanded target. Unresolved
+  or incompatible shared bindings block the batch. Spatial migration keeps opaque camera
+  records intact until the camera pass can fold them into the new schema.
+- Compute volume weights from the unshaken observer. Compose each channel from its live base
+  in stable priority order. Keep the two largest LUT contributions, including identity, and
+  record truncation. Metadata for tilt shift has no rendering effect in this wave.
+
 ## Consequences
 
 The spatial layer stays headless. Physics, navigation and rendering retain

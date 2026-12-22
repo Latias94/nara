@@ -121,7 +121,7 @@ pub use nara_render_frame::{
     PresentedSpriteGeometry2d, PresentedSpriteHit2d, PresentedSpritePicks2d,
     RenderFramePacketError, RenderFrameTarget, RenderImagePacket, RenderTarget, RenderWindowPacket,
     SpritePickPosition2d, TargetMeshes, ViewDimension, ViewDraws, ViewLoadOp, ViewMapping,
-    ViewMapping2d, ViewMapping3d, ViewPipelineId, WorldCanvas, WorldCanvasFrame,
+    ViewMapping2d, ViewMapping3d, ViewOverrides, ViewPipelineId, WorldCanvas, WorldCanvasFrame,
     WorldInputMapping2d, WorldPointer, WorldRayHit3d, viewport_clip_to_physical,
     viewport_physical_to_clip,
 };
