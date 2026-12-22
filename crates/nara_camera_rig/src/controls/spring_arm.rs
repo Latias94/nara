@@ -20,7 +20,10 @@ use super::runtime::{damping_weight, view_rotation};
 /// Smoothed pivot and extension of a [`SpringArm3d`].
 #[derive(Component, Debug, Default)]
 #[component(clone_behavior = Ignore)]
-pub struct SpringArmState3d(Option<ArmState>);
+pub struct SpringArmState3d {
+    solved: Option<ArmState>,
+    pub(crate) target_exempt: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ArmState {
@@ -29,6 +32,7 @@ struct ArmState {
     pivot: Vec3,
     offset: Vec3,
     distance: f32,
+    safe: f32,
 }
 
 pub(super) struct ArmGoal {
@@ -52,22 +56,28 @@ impl ArmGoal {
 }
 
 impl SpringArmState3d {
+    pub(super) fn confine(&mut self, bounds: &crate::CameraBounds) -> Option<(Vec3, bool)> {
+        let s = self.solved.as_mut()?;
+        let (distance, conflict) = bounds.arm(s.pivot, s.offset, s.safe, s.distance);
+        s.distance = distance;
+        Some((eye_position(s.pivot, s.offset, distance), conflict))
+    }
     /// Snap to the next sampled target and safe distance, for example after a teleport.
     pub fn reset(&mut self) {
-        self.0 = None;
+        self.solved = None;
     }
 
     pub(super) fn target_changed(&self, target: Entity, position: Vec3) -> bool {
-        self.0
+        self.solved
             .is_none_or(|state| state.target != target || state.target_position != position)
     }
 
-    pub(super) fn target(&self) -> Option<Entity> {
-        self.0.map(|state| state.target)
+    pub(crate) fn target(&self) -> Option<Entity> {
+        self.solved.map(|state| state.target)
     }
 
     pub(super) fn rebase(&mut self, translate: impl Fn(Entity, Vec3) -> Vec3) {
-        if let Some(state) = &mut self.0 {
+        if let Some(state) = &mut self.solved {
             state.pivot = translate(state.target, state.pivot);
             state.target_position = translate(state.target, state.target_position);
         }
@@ -79,11 +89,12 @@ impl SpringArmState3d {
         #[cfg(feature = "physics-3d")] physics: &mut SpringArmPhysics,
         #[cfg(feature = "physics-3d")] collision: SpringArmCollision3d,
     ) -> Option<Vec3> {
-        let state = self.0.as_mut()?;
+        let state = self.solved.as_mut()?;
         #[cfg(feature = "physics-3d")]
         if let Some(safe) = settings.collision.and_then(|sweep| {
             physics.clearance(sweep, collision, state.target, state.pivot, state.offset)
         }) {
+            state.safe = safe;
             state.distance = if settings.extension_damping > 0.0 {
                 state.distance.min(safe)
             } else {
@@ -120,7 +131,7 @@ impl SpringArmState3d {
         {
             return;
         }
-        let state = self.0.filter(|state| state.target == target);
+        let state = self.solved.filter(|state| state.target == target);
         let mut pivot = state.map_or(target_pivot, |state| {
             state.pivot.lerp(
                 target_pivot,
@@ -161,12 +172,13 @@ impl SpringArmState3d {
             pose.rotation = rotation;
         }
         pose.translation = translation;
-        self.0 = Some(ArmState {
+        self.solved = Some(ArmState {
             target,
             target_position,
             pivot,
             offset,
             distance,
+            safe: safe_distance,
         });
     }
 }
@@ -254,5 +266,129 @@ impl SpringArmPhysics<'_, '_> {
         Some(hit.map_or(rest_distance, |hit| {
             (rest_distance * hit.fraction - sweep.padding.max(0.0)).clamp(0.0, rest_distance)
         }))
+    }
+}
+
+/// Re-sweep a changed presentation direction without advancing pivot lag or damping.
+#[derive(nara_ecs::SystemParam)]
+pub(crate) struct EyeSolver<'w, 's> {
+    constraints: crate::confiner::Constraints<'w, 's>,
+    bounds: nara_ecs::Query<'w, 's, &'static crate::CameraConfiner>,
+    arms: nara_ecs::Query<'w, 's, (&'static SpringArm3d, &'static SpringArmState3d)>,
+    #[cfg(feature = "physics-3d")]
+    physics: SpringArmPhysics<'w, 's>,
+    #[cfg(feature = "physics-3d")]
+    collisions: Query<'w, 's, &'static SpringArmCollision3d>,
+}
+/// Separate from the physical arm, which may be pointing in another direction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DirectedArm {
+    target: Entity,
+    distance: f32,
+    recovering: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EyeSolution {
+    pub eye: Vec3,
+    pub arm: Option<DirectedArm>,
+    conflict: bool,
+}
+impl EyeSolution {
+    fn free(eye: Vec3) -> Self {
+        Self {
+            eye,
+            arm: None,
+            conflict: false,
+        }
+    }
+    pub fn apply(self, mut shot: crate::CameraShot) -> crate::CameraShot {
+        if let crate::ShotPose::Pbr(ref mut pose) = shot.pose {
+            pose.translation = self.eye.into();
+        }
+        shot
+    }
+}
+
+impl EyeSolver<'_, '_> {
+    pub fn local_bounds(&mut self, entity: Entity) -> Option<crate::CameraBounds> {
+        self.constraints
+            .local(entity, self.bounds.get(entity).ok(), false)
+    }
+
+    // Trials may query collision geometry, but only the adopted eye commits history and issues.
+    pub fn solve(
+        &mut self,
+        entity: Entity,
+        eye: Vec3,
+        previous: Option<DirectedArm>,
+        seconds: f32,
+    ) -> EyeSolution {
+        let bounds = self.local_bounds(entity);
+        let Some((arm, state)) = self
+            .arms
+            .get(entity)
+            .ok()
+            .and_then(|(a, s)| Some((a, s.solved?)))
+        else {
+            return EyeSolution::free(bounds.as_ref().map_or(eye, |b| b.project_eye(eye)));
+        };
+        let previous = previous.filter(|p| p.target == state.target);
+        let offset = eye - state.pivot;
+        let requested = offset.length();
+        if !requested.is_finite() {
+            return EyeSolution::free(eye_position(state.pivot, state.offset, state.distance));
+        }
+        #[cfg(feature = "physics-3d")]
+        let safe = arm.collision.map_or(requested, |sweep| {
+            self.physics
+                .clearance(
+                    sweep,
+                    self.collisions.get(entity).copied().unwrap_or_default(),
+                    state.target,
+                    state.pivot,
+                    offset,
+                )
+                .unwrap_or_else(|| {
+                    previous
+                        .map_or(state.distance, |p| p.distance)
+                        .min(requested)
+                })
+        });
+        #[cfg(not(feature = "physics-3d"))]
+        let safe = requested;
+        let desired = previous
+            .filter(|p| p.recovering && p.distance < safe)
+            .map_or(safe, |p| {
+                p.distance + (safe - p.distance) * damping_weight(arm.extension_damping, seconds)
+            });
+        let (distance, conflict) = bounds.map_or((desired, false), |b| {
+            b.arm(state.pivot, offset, safe, desired)
+        });
+        EyeSolution {
+            eye: if distance == requested {
+                eye
+            } else {
+                eye_position(state.pivot, offset, distance)
+            },
+            arm: Some(DirectedArm {
+                target: state.target,
+                distance,
+                recovering: distance < requested,
+            }),
+            conflict,
+        }
+    }
+    pub fn commit(&mut self, entity: Entity, result: EyeSolution) -> Vec3 {
+        if result.conflict {
+            self.constraints
+                .diagnostics
+                .report(entity, crate::RigIssue::ConfinerCollisionConflict);
+        }
+        result.eye
+    }
+    pub fn resolve(&mut self, entity: Entity, eye: Vec3) -> Vec3 {
+        let result = self.solve(entity, eye, None, 0.);
+        self.commit(entity, result)
     }
 }

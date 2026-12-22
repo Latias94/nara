@@ -1,19 +1,19 @@
 use nara_app::{FixedMessage, VirtualTime};
-use nara_camera_rig::{CameraLens3d, CameraTarget3d, LensTrack3d, OrbitCamera3d, SpringArm3d};
+use nara_camera_rig::{CameraFollowTarget, CameraLens, LensTrack, OrbitCamera3d, SpringArm3d};
 use nara_render_data::DepthOfFieldSettings;
 use nara_scene::spatial::OriginExempt;
 
 use super::{
-    AnimationPlugin, Camera3d, CameraBrain3d, CameraCutMarker, ChildOf, CoreStage, Duration,
-    Easing, FixedUpdateSet, FloatingOrigin3d, GlobalTransform, IntoScheduleConfigs, Query, Res,
-    SpatialSet, TimelineAsset, TimelinePlugin, TimelineTarget, Transform, Vec3, VirtualCamera3d,
+    AnimationPlugin, Camera, CameraBrain, CameraCutMarker, ChildOf, CoreStage, Duration, Easing,
+    FixedUpdateSet, FloatingOrigin3d, GlobalTransform, IntoScheduleConfigs, Query, Res, SpatialSet,
+    TimelineAsset, TimelinePlugin, TimelineTarget, Transform, Vec3, VirtualCamera,
     WorldOriginOffset3d, add_asset, advance, app, brain, camera, mapping, presentation,
 };
 
 #[cfg(feature = "physics-3d")]
 #[test]
 fn spring_arm_eye_collision_and_directed_branch_refresh_inside_the_origin_barrier() {
-    use nara_camera_rig::{CameraPresentationPoses3d, SpringArmSweep3d};
+    use nara_camera_rig::{CameraPresentationPoses, SpringArmSweep3d};
     use nara_physics3d::{Collider3d, Physics3dPlugin};
 
     let mut app = app();
@@ -34,26 +34,26 @@ fn spring_arm_eye_collision_and_directed_branch_refresh_inside_the_origin_barrie
         .spawn((
             camera(),
             OrbitCamera3d::default(),
-            CameraTarget3d(target),
-            CameraBrain3d::new(7),
+            CameraFollowTarget(target),
+            CameraBrain::new(7),
         ))
         .id();
     let camera = world
         .spawn((
             camera(),
-            CameraTarget3d(target),
+            CameraFollowTarget(target),
             SpringArm3d {
                 collision: Some(SpringArmSweep3d::default()),
                 extension_damping: 0.0,
                 ..SpringArm3d::new(rest)
             },
-            CameraBrain3d::default(),
+            CameraBrain::default(),
         ))
         .id();
     let local = Vec3::Y * 2.0;
     let virtual_shot = world
         .spawn((
-            VirtualCamera3d::default(),
+            VirtualCamera::pbr_3d(),
             Transform::from_translation(local),
             ChildOf(camera),
         ))
@@ -65,8 +65,8 @@ fn spring_arm_eye_collision_and_directed_branch_refresh_inside_the_origin_barrie
         CoreStage::FixedUpdate,
         (move |origin: Res<WorldOriginOffset3d>,
                poses: Query<(&Transform, &GlobalTransform)>,
-               brains: Query<&CameraBrain3d>,
-               presented: Res<CameraPresentationPoses3d>| {
+               brains: Query<&CameraBrain>,
+               presented: Res<CameraPresentationPoses>| {
             if origin.generation == 1 {
                 let (eye, global) = poses.get(camera).unwrap();
                 assert_eq!(eye.translation, pivot + rest);
@@ -90,7 +90,10 @@ fn spring_arm_eye_collision_and_directed_branch_refresh_inside_the_origin_barrie
                 );
                 assert_eq!(global.translation(), eye.translation);
                 let fallback = brains.get(orbit).unwrap().current_shot().unwrap();
-                assert_eq!(Vec3::from(fallback.pose.translation), eye.translation);
+                assert_eq!(
+                    Vec3::from(fallback.pose.pbr().unwrap().translation),
+                    eye.translation
+                );
             }
         })
         .in_set(FixedUpdateSet::Finalize)
@@ -127,7 +130,7 @@ fn first_paused_display_tracks_a_late_parent_transform() {
         .spawn((
             camera(),
             SpringArm3d::new(rest).with_follow_damping(0.0),
-            CameraTarget3d(target),
+            CameraFollowTarget(target),
         ))
         .id();
     advance(&mut app, 20);
@@ -167,18 +170,15 @@ fn fixed_timeline_cut_presents_the_start_before_advancing_a_short_blend() {
     let mut app = app();
     app.add_plugins((AnimationPlugin, TimelinePlugin)).unwrap();
     let world = app.world_mut().unwrap();
-    let camera = world.spawn((camera(), CameraBrain3d::default())).id();
+    let camera = world.spawn((camera(), CameraBrain::default())).id();
     let start = world
-        .spawn(VirtualCamera3d {
+        .spawn(VirtualCamera {
             priority: 1,
-            ..Default::default()
+            ..VirtualCamera::pbr_3d()
         })
         .id();
     let end = world
-        .spawn((
-            VirtualCamera3d::default(),
-            Transform::from_xyz(20.0, 0.0, 0.0),
-        ))
+        .spawn((VirtualCamera::pbr_3d(), Transform::from_xyz(20.0, 0.0, 0.0)))
         .id();
     let timeline = add_asset(world, TimelineAsset::new(1.0, Vec::new()).unwrap()).unwrap();
     advance(&mut app, 0);
@@ -224,7 +224,7 @@ fn virtual_camera_autofocus_reads_presented_children_and_freezes_the_start_lens(
     let camera = world
         .spawn((
             camera(),
-            CameraBrain3d::default().with_default_blend(0.5, Easing::Linear),
+            CameraBrain::default().with_default_blend(0.5, Easing::Linear),
             DepthOfFieldSettings::default(),
         ))
         .id();
@@ -232,15 +232,15 @@ fn virtual_camera_autofocus_reads_presented_children_and_freezes_the_start_lens(
         .spawn((Transform::from_xyz(0.0, 0.0, -3.0), ChildOf(camera)))
         .id();
     let pose = Transform::from_xyz(0.0, 0.0, 100.0);
-    let source_lens = CameraLens3d {
+    let source_lens = CameraLens {
         focus_distance: 50.0,
         ..Default::default()
     };
     world.spawn((
-        VirtualCamera3d::default(),
+        VirtualCamera::pbr_3d(),
         pose,
         source_lens,
-        LensTrack3d {
+        LensTrack {
             focus_target: Some(target),
         },
     ));
@@ -274,13 +274,13 @@ fn virtual_camera_autofocus_reads_presented_children_and_freezes_the_start_lens(
     assert_eq!(dof(&app), 3.0);
 
     app.world_mut().unwrap().spawn((
-        VirtualCamera3d {
+        VirtualCamera {
             priority: 1,
-            ..Default::default()
+            ..VirtualCamera::pbr_3d()
         },
         pose,
         source_lens,
-        LensTrack3d {
+        LensTrack {
             focus_target: Some(target),
         },
     ));
@@ -304,11 +304,11 @@ fn virtual_camera_autofocus_reads_presented_children_and_freezes_the_start_lens(
 fn autofocus_resolves_the_lens_entity_and_target_in_the_same_presented_snapshot() {
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let director = world.spawn((camera(), CameraBrain3d::new(1))).id();
+    let director = world.spawn((camera(), CameraBrain::new(1))).id();
     world.spawn((
-        VirtualCamera3d {
+        VirtualCamera {
             channel: 1,
-            ..Default::default()
+            ..VirtualCamera::pbr_3d()
         },
         Transform::from_xyz(0.0, 0.0, 100.0),
     ));
@@ -317,13 +317,13 @@ fn autofocus_resolves_the_lens_entity_and_target_in_the_same_presented_snapshot(
         .id();
     let lens = world
         .spawn((
-            VirtualCamera3d {
+            VirtualCamera {
                 channel: 2,
-                ..Default::default()
+                ..VirtualCamera::pbr_3d()
             },
             ChildOf(director),
             Transform::from_xyz(0.0, 0.0, -1.0),
-            LensTrack3d {
+            LensTrack {
                 focus_target: Some(target),
             },
         ))
@@ -331,7 +331,7 @@ fn autofocus_resolves_the_lens_entity_and_target_in_the_same_presented_snapshot(
     let receiver = world
         .spawn((
             camera(),
-            CameraBrain3d::new(2),
+            CameraBrain::new(2),
             DepthOfFieldSettings::default(),
         ))
         .id();
@@ -372,7 +372,7 @@ fn targetless_orbit_focus_rebases_even_when_its_disabled_eye_cannot_round_the_sh
     advance(&mut app, 0);
     let extreme = 2.0_f32.powi(38);
     let world = app.world_mut().unwrap();
-    world.get_mut::<Camera3d>(camera).unwrap().enabled = false;
+    world.get_mut::<Camera>(camera).unwrap().enabled = false;
     world.get_mut::<Transform>(camera).unwrap().translation.x = extreme;
     world.spawn((FloatingOrigin3d, Transform::from_xyz(4096.0, 0.0, 0.0)));
     app.step_fixed(Duration::from_millis(20)).unwrap();
@@ -391,7 +391,7 @@ fn targetless_orbit_focus_rebases_even_when_its_disabled_eye_cannot_round_the_sh
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Camera3d>(camera)
+        .get_mut::<Camera>(camera)
         .unwrap()
         .enabled = true;
     app.update_display_boundary(true).unwrap();
@@ -412,8 +412,8 @@ fn fallback_blend_origin_tracks_a_solved_exempt_follow_target_during_rebase() {
         .spawn((
             camera(),
             SpringArm3d::new(Vec3::Z * 6.0),
-            CameraTarget3d(target),
-            CameraBrain3d::default().with_default_blend(1.0, Easing::Linear),
+            CameraFollowTarget(target),
+            CameraBrain::default().with_default_blend(1.0, Easing::Linear),
         ))
         .id();
     advance(&mut app, 0);
@@ -423,7 +423,7 @@ fn fallback_blend_origin_tracks_a_solved_exempt_follow_target_during_rebase() {
         Some(expected)
     );
     app.world_mut().unwrap().spawn((
-        VirtualCamera3d::default(),
+        VirtualCamera::pbr_3d(),
         OriginExempt,
         Transform::from_xyz(4128.0, 0.0, 6.0),
     ));
@@ -435,6 +435,8 @@ fn fallback_blend_origin_tracks_a_solved_exempt_follow_target_during_rebase() {
                 .unwrap()
                 .from
                 .pose
+                .pbr()
+                .unwrap()
                 .translation
         ),
         expected
@@ -445,7 +447,10 @@ fn fallback_blend_origin_tracks_a_solved_exempt_follow_target_during_rebase() {
     app.step_fixed(Duration::from_millis(20)).unwrap();
     let blend = brain(&app, camera).transition().unwrap();
     assert_eq!(blend.elapsed, 0.0);
-    assert_eq!(Vec3::from(blend.from.pose.translation), expected);
+    assert_eq!(
+        Vec3::from(blend.from.pose.pbr().unwrap().translation),
+        expected
+    );
     app.update_display_boundary(true).unwrap();
     assert_eq!(
         mapping(&app, camera).camera_world_position(),

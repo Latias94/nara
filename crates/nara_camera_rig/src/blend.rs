@@ -3,8 +3,7 @@ use std::cmp::Reverse;
 use nara_core::Vec3;
 use nara_ecs::{Entity, Resource};
 use nara_scene::{Easing, SpatialRoots, WorldOriginRebasePoses3d};
-#[cfg(feature = "2d")]
-use {crate::rig2d::FramingOrigin2d, nara_core::Vec2, std::sync::Arc};
+use {crate::follow::FramingOrigin2d, nara_core::Vec2, std::sync::Arc};
 
 /// Determines how a virtual camera takes over from the current shot.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -39,9 +38,7 @@ pub struct CameraBlendState<T> {
     timeline: Option<(Entity, Option<f32>)>,
     shot_origin: Option<ShotOrigin>,
     blend_origins: Vec<(ShotOrigin, f64)>,
-    #[cfg(feature = "3d")]
     directed: bool,
-    #[cfg(feature = "3d")]
     pub(crate) fixed_cut_frame: Option<u64>,
 }
 
@@ -94,11 +91,7 @@ impl EntityOrigin {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ShotOrigin {
     Entity(EntityOrigin),
-    #[cfg(feature = "3d")]
-    World {
-        exempt: bool,
-    },
-    #[cfg(feature = "2d")]
+    World { exempt: bool },
     Framing(Arc<FramingOrigin2d>),
 }
 
@@ -108,20 +101,15 @@ impl ShotOrigin {
     }
 
     fn rebase(&mut self, poses: &WorldOriginRebasePoses3d, shift: Vec3) -> RebasedShotOrigin {
-        #[cfg(not(feature = "2d"))]
-        let _ = (poses, shift);
         match self {
             Self::Entity(origin) => RebasedShotOrigin::Entity(*origin),
-            #[cfg(feature = "3d")]
             Self::World { exempt } => RebasedShotOrigin::World { exempt: *exempt },
-            #[cfg(feature = "2d")]
             Self::Framing(origin) => {
                 RebasedShotOrigin::Framing(Arc::make_mut(origin).rebase(poses, shift))
             }
         }
     }
 
-    #[cfg(feature = "2d")]
     pub(crate) fn rebase_point(
         &mut self,
         point: Vec3,
@@ -134,11 +122,7 @@ impl ShotOrigin {
 
 enum RebasedShotOrigin {
     Entity(EntityOrigin),
-    #[cfg(feature = "3d")]
-    World {
-        exempt: bool,
-    },
-    #[cfg(feature = "2d")]
+    World { exempt: bool },
     Framing(Vec2),
 }
 
@@ -146,7 +130,6 @@ impl RebasedShotOrigin {
     fn translate(&self, point: Vec3, poses: &WorldOriginRebasePoses3d, shift: Vec3) -> Vec3 {
         match self {
             Self::Entity(origin) => origin.translate(point, poses, shift),
-            #[cfg(feature = "3d")]
             Self::World { exempt } => {
                 if *exempt {
                     point
@@ -154,7 +137,6 @@ impl RebasedShotOrigin {
                     point + shift
                 }
             }
-            #[cfg(feature = "2d")]
             Self::Framing(displacement) => point + displacement.extend(0.0),
         }
     }
@@ -169,9 +151,7 @@ impl<T> Default for CameraBlendState<T> {
             timeline: None,
             shot_origin: None,
             blend_origins: Vec::new(),
-            #[cfg(feature = "3d")]
             directed: false,
-            #[cfg(feature = "3d")]
             fixed_cut_frame: None,
         }
     }
@@ -251,6 +231,9 @@ impl<T: Copy> CameraBlendState<T> {
         }
     }
 
+    pub(crate) fn constrain(&mut self, apply: impl FnOnce(T) -> T) {
+        self.current = self.current.map(apply);
+    }
     pub fn progress(&self) -> f32 {
         self.blend
             .as_ref()
@@ -265,7 +248,6 @@ impl<T: Copy> CameraBlendState<T> {
         self.timeline = None;
     }
 
-    #[cfg(feature = "3d")]
     pub(crate) fn has_pending_cut(&self) -> bool {
         self.timeline
             .is_some_and(|(_, duration)| duration.is_some())
@@ -320,7 +302,6 @@ impl<T: Copy> CameraBlendState<T> {
             }
         }
         self.active = target;
-        #[cfg(feature = "3d")]
         {
             self.directed = false;
         }
@@ -341,27 +322,22 @@ impl<T: Copy> CameraBlendState<T> {
     }
 
     pub fn advance(&mut self, delta: f64, to: T, mix: impl FnOnce(T, T, f32) -> T) -> T {
-        #[cfg(feature = "3d")]
         let before = self.blend.map(|blend| blend.elapsed);
         let current = self.sample(delta, to, mix);
-        #[cfg(feature = "3d")]
         if before != self.blend.map(|blend| blend.elapsed) {
             self.directed = false;
         }
         current
     }
 
-    #[cfg(feature = "3d")]
     pub(crate) fn mark_directed(&mut self) {
         self.directed = true;
     }
 
-    #[cfg(feature = "3d")]
     pub(crate) fn is_directed_blend(&self) -> bool {
         self.directed && self.blend.is_some()
     }
 
-    #[cfg(feature = "3d")]
     pub(crate) fn end_manual_transition(&mut self) {
         if !self.directed {
             self.blend = None;
@@ -393,12 +369,16 @@ impl<T: Copy> CameraBlendState<T> {
     }
 }
 
+type IndexEntry = ((crate::ShotKind, u32), Reverse<i32>, u64, Entity);
 /// Eligible shots ordered by channel, then by priority and the entity tie-breaker.
 #[derive(Default, Resource)]
-pub(crate) struct ShotIndex(Vec<(u32, Reverse<i32>, u64, Entity)>);
+pub(crate) struct ShotIndex(Vec<IndexEntry>);
 
 impl ShotIndex {
-    pub(crate) fn rebuild(&mut self, shots: impl Iterator<Item = (u32, i32, Entity)>) {
+    pub(crate) fn rebuild(
+        &mut self,
+        shots: impl Iterator<Item = ((crate::ShotKind, u32), i32, Entity)>,
+    ) {
         self.0.clear();
         self.0.extend(shots.map(|(channel, priority, entity)| {
             (channel, Reverse(priority), entity.to_bits(), entity)
@@ -406,7 +386,10 @@ impl ShotIndex {
         self.0.sort_unstable();
     }
 
-    pub(crate) fn channel(&self, channel: u32) -> impl Iterator<Item = Entity> + '_ {
+    pub(crate) fn channel(
+        &self,
+        channel: (crate::ShotKind, u32),
+    ) -> impl Iterator<Item = Entity> + '_ {
         let start = self.0.partition_point(|shot| shot.0 < channel);
         self.0[start..]
             .iter()

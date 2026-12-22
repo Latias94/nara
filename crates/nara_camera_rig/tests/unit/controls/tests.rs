@@ -14,10 +14,11 @@ use nara_scene::spatial::{ChildOf, GlobalTransform, SpatialPlugin, Transform, Vi
 use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
-use nara_render_3d::Camera3d;
+use nara_render_data::Camera;
 
 use super::{
-    CameraRig3dPlugin, CameraTarget3d, FlyCamera3d, FlyCameraCommand3d, OrbitCamera3d, SpringArm3d,
+    CameraFollowTarget, CameraRigPlugin, FlyCamera3d, FlyCameraCommand3d, OrbitCamera3d,
+    SpringArm3d,
 };
 
 #[cfg(feature = "physics-3d")]
@@ -31,13 +32,13 @@ const STEP: Duration = Duration::from_millis(40);
 
 #[test]
 fn repeated_shake_sample_preserves_the_pre_decay_offset() {
-    use super::{CameraShake3d, CameraShake3dState};
+    use super::{CameraShake, CameraShakeState};
 
-    let mut state = CameraShake3dState::default();
-    let settings = CameraShake3d {
+    let mut state = CameraShakeState::default();
+    let settings = CameraShake {
         initial_trauma: 1.0,
         decay: 1.0,
-        ..Default::default()
+        ..CameraShake::pbr_3d()
     };
     let time = nara_app::VirtualTime {
         frame: 1,
@@ -66,118 +67,119 @@ fn repeated_shake_sample_preserves_the_pre_decay_offset() {
 
 #[test]
 fn lens_from_fov_preserves_the_vertical_angle_within_the_optical_range() {
-    use super::CameraLens3d;
+    use super::CameraLens;
 
     let fov = 53.0_f32.to_radians();
-    let lens = CameraLens3d::from_fov_y(fov, 36.0);
+    let lens = CameraLens::from_fov_y(fov, 36.0);
     assert_eq!(lens.sensor_height_mm, 36.0);
     assert!((lens.fov_y() - fov).abs() < 1e-6);
     assert_eq!(
-        CameraLens3d::from_fov_y(f32::NAN, f32::INFINITY),
-        CameraLens3d::default()
+        CameraLens::from_fov_y(f32::NAN, f32::INFINITY),
+        CameraLens::default()
     );
     assert_eq!(
-        CameraLens3d::from_fov_y(f32::MIN_POSITIVE, 24.0).focal_length_mm,
+        CameraLens::from_fov_y(f32::MIN_POSITIVE, 24.0).focal_length_mm,
         1000.0
     );
 }
 
 #[test]
 fn removing_the_lens_restores_fov_before_the_brain_samples_the_camera() {
-    use super::{CameraBrain3d, CameraLens3d};
-    use nara_render_data::Projection3d;
+    use super::{CameraBrain, CameraLens};
+    use nara_render_data::CameraProjection;
 
     let mut app = app();
-    let lens = CameraLens3d::default();
+    let lens = CameraLens::default();
     let camera = app
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d {
-                projection: Projection3d::Perspective {
+            Camera {
+                projection: CameraProjection::Perspective {
                     fov_y: 0.9,
                     near: 0.2,
                     far: None,
                 },
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
-            CameraBrain3d::default(),
+            CameraBrain::default(),
             lens,
         ))
         .id();
     app.update_with_delta(STEP).unwrap();
     assert_eq!(
-        app.world().get::<Camera3d>(camera).unwrap().projection,
-        Projection3d::Perspective {
+        app.world().get::<Camera>(camera).unwrap().projection,
+        CameraProjection::Perspective {
             fov_y: lens.fov_y(),
             near: 0.2,
             far: None,
         }
     );
     let world = app.world_mut().unwrap();
-    world.get_mut::<Camera3d>(camera).unwrap().projection = Projection3d::Perspective {
+    world.get_mut::<Camera>(camera).unwrap().projection = CameraProjection::Perspective {
         fov_y: lens.fov_y(),
         near: 0.3,
         far: Some(125.0),
     };
-    world.entity_mut(camera).remove::<CameraLens3d>();
+    world.entity_mut(camera).remove::<CameraLens>();
     app.update_with_delta(STEP).unwrap();
-    let expected = Projection3d::Perspective {
+    let expected = CameraProjection::Perspective {
         fov_y: 0.9,
         near: 0.3,
         far: Some(125.0),
     };
     assert_eq!(
-        app.world().get::<Camera3d>(camera).unwrap().projection,
+        app.world().get::<Camera>(camera).unwrap().projection,
         expected
     );
-    let brain = app.world().get::<CameraBrain3d>(camera).unwrap();
+    let brain = app.world().get::<CameraBrain>(camera).unwrap();
     assert_eq!(brain.current_shot().unwrap().projection, expected);
 }
 
 #[test]
 fn lens_removal_keeps_an_orthographic_edit_and_rebinds_the_next_baseline() {
-    use super::CameraLens3d;
-    use nara_render_data::Projection3d;
+    use super::CameraLens;
+    use nara_render_data::CameraProjection;
 
     let mut app = app();
-    let lens = CameraLens3d::default();
+    let lens = CameraLens::default();
     let camera = app
         .world_mut()
         .unwrap()
-        .spawn((Camera3d::default(), lens))
+        .spawn((Camera::pbr_3d(), lens))
         .id();
     app.update_with_delta(STEP).unwrap();
-    let orthographic = Projection3d::Orthographic {
-        viewport_height: 8.0,
+    let orthographic = CameraProjection::Orthographic {
+        height: 8.0,
+        zoom: 1.,
         near: 0.5,
         far: 125.0,
     };
     let world = app.world_mut().unwrap();
-    world.get_mut::<Camera3d>(camera).unwrap().projection = orthographic;
+    world.get_mut::<Camera>(camera).unwrap().projection = orthographic;
     app.update_with_delta(STEP).unwrap();
     assert_eq!(
-        app.world().get::<Camera3d>(camera).unwrap().projection,
+        app.world().get::<Camera>(camera).unwrap().projection,
         orthographic
     );
 
-    let perspective = Projection3d::Perspective {
+    let perspective = CameraProjection::Perspective {
         fov_y: 0.45,
         near: 0.5,
         far: Some(125.0),
     };
     app.world_mut()
         .unwrap()
-        .get_mut::<Camera3d>(camera)
+        .get_mut::<Camera>(camera)
         .unwrap()
         .projection = perspective;
     app.update_with_delta(STEP).unwrap();
     let world = app.world_mut().unwrap();
-    world.get_mut::<Camera3d>(camera).unwrap().enabled = false;
-    world.entity_mut(camera).remove::<CameraLens3d>();
+    world.get_mut::<Camera>(camera).unwrap().enabled = false;
+    world.entity_mut(camera).remove::<CameraLens>();
     app.update_with_delta(STEP).unwrap();
     assert_eq!(
-        app.world().get::<Camera3d>(camera).unwrap().projection,
+        app.world().get::<Camera>(camera).unwrap().projection,
         perspective
     );
 }
@@ -192,7 +194,9 @@ fn fly_camera_schema_registers_authored_controls() {
         ComponentRegistryPlugin,
         InputPlugin,
         SpatialPlugin,
-        CameraRig3dPlugin,
+        #[cfg(feature = "2d")]
+        nara_render_2d::FlatViewPlugin,
+        CameraRigPlugin,
     ))
     .unwrap();
     let schemas = crate::builtin_camera_rig_schemas().unwrap();
@@ -221,48 +225,48 @@ fn fly_camera_schema_registers_authored_controls() {
 
 #[test]
 fn lens_optics_mix_focal_length_aperture_and_focus_with_projection() {
-    use super::{CameraLens3d, CameraShot3d};
+    use super::{CameraLens, CameraShot};
     use nara_core::Affine3A;
-    use nara_render_data::Projection3d;
+    use nara_render_data::CameraProjection;
 
-    let a = CameraLens3d::default();
+    let a = CameraLens::default();
     assert!((a.fov_y().to_degrees() - 37.849_29).abs() < 0.0001);
-    let b = CameraLens3d {
+    let b = CameraLens {
         focal_length_mm: 140.0,
         f_stop: 16.0,
         focus_distance: 48.0,
         ..a
     };
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: 1.0,
         near: 0.2,
         far: Some(130.0),
     };
-    let from = CameraShot3d::new(Affine3A::IDENTITY, projection).with_lens(a);
-    let to = CameraShot3d::new(Affine3A::from_translation(Vec3::X * 2.0), projection).with_lens(b);
-    let middle = CameraShot3d::mix(from, to, 0.5);
+    let from = CameraShot::new(Affine3A::IDENTITY, projection).with_lens(a);
+    let to = CameraShot::new(Affine3A::from_translation(Vec3::X * 2.0), projection).with_lens(b);
+    let middle = CameraShot::mix(from, to, 0.5);
     let lens = middle.lens.unwrap();
     assert!((lens.focal_length_mm - 70.0).abs() < 1e-4);
     assert!((lens.focus_distance - 24.0).abs() < 1e-4);
     assert!((lens.f_stop - 8.0).abs() < 1e-4);
-    assert_eq!(Vec3::from(middle.pose.translation), Vec3::X);
+    assert_eq!(Vec3::from(middle.pose.pbr().unwrap().translation), Vec3::X);
     assert_eq!(
         middle.projection,
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: lens.fov_y(),
             near: 0.2,
             far: Some(130.0)
         }
     );
-    assert_eq!(CameraShot3d::mix(from, to, f32::NAN).lens, Some(a));
-    assert_eq!(CameraShot3d::mix(from, to, 1.0).lens, Some(b));
-    let lensless = CameraShot3d::new(to.pose, Projection3d::default());
-    assert_eq!(CameraShot3d::mix(from, lensless, 0.0).lens, Some(a));
-    let end = CameraShot3d::mix(from, lensless, 1.0);
+    assert_eq!(CameraShot::mix(from, to, f32::NAN).lens, Some(a));
+    assert_eq!(CameraShot::mix(from, to, 1.0).lens, Some(b));
+    let lensless = CameraShot::new(to.pose.pbr().unwrap(), CameraProjection::default());
+    assert_eq!(CameraShot::mix(from, lensless, 0.0).lens, Some(a));
+    let end = CameraShot::mix(from, lensless, 1.0);
     assert_eq!(end.lens, None);
     assert_eq!(end.projection, lensless.projection);
-    assert_eq!(CameraShot3d::mix(lensless, to, 1.0).lens, Some(b));
-    let invalid = CameraLens3d {
+    assert_eq!(CameraShot::mix(lensless, to, 1.0).lens, Some(b));
+    let invalid = CameraLens {
         focal_length_mm: f32::NAN,
         focus_distance: f32::INFINITY,
         sensor_height_mm: 0.0,
@@ -273,7 +277,7 @@ fn lens_optics_mix_focal_length_aperture_and_focus_with_projection() {
 
 #[test]
 fn switching_to_a_lensless_shot_restores_the_physical_cameras_dof() {
-    use super::{CameraBrain3d, CameraLens3d, VirtualCamera3d};
+    use super::{CameraBrain, CameraLens, VirtualCamera};
     use nara_render_data::DepthOfFieldSettings;
 
     let mut app = app();
@@ -285,8 +289,10 @@ fn switching_to_a_lensless_shot_restores_the_physical_cameras_dof() {
         focal_length_mm: 45.0,
         max_blur_px: 18.0,
     };
-    let camera = world.spawn((CameraBrain3d::default(), dof)).id();
-    let lens = CameraLens3d {
+    let camera = world
+        .spawn((Camera::pbr_3d(), CameraBrain::default(), dof))
+        .id();
+    let lens = CameraLens {
         focus_distance: 2.0,
         f_stop: 1.4,
         focal_length_mm: 85.0,
@@ -294,27 +300,27 @@ fn switching_to_a_lensless_shot_restores_the_physical_cameras_dof() {
     };
     let closeup = world
         .spawn((
-            VirtualCamera3d {
+            VirtualCamera {
                 priority: 1,
-                ..Default::default()
+                ..VirtualCamera::pbr_3d()
             },
             lens,
         ))
         .id();
-    let wide = world.spawn(VirtualCamera3d::default()).id();
+    let wide = world.spawn(VirtualCamera::pbr_3d()).id();
     app.update_with_delta(STEP).unwrap();
     let read = |app: &App| *app.world().get::<DepthOfFieldSettings>(camera).unwrap();
     assert_eq!(read(&app).focus_distance, 2.0);
 
     app.world_mut()
         .unwrap()
-        .get_mut::<VirtualCamera3d>(closeup)
+        .get_mut::<VirtualCamera>(closeup)
         .unwrap()
         .enabled = false;
     for _ in 0..10 {
         app.update_with_delta(STEP).unwrap();
     }
-    let brain = app.world().get::<CameraBrain3d>(camera).unwrap();
+    let brain = app.world().get::<CameraBrain>(camera).unwrap();
     assert_eq!(brain.active(), Some(wide));
     assert_eq!(brain.blend_progress(), 1.0);
     assert_eq!(read(&app), dof);
@@ -322,7 +328,7 @@ fn switching_to_a_lensless_shot_restores_the_physical_cameras_dof() {
 
 #[test]
 fn lens_autofocus_uses_inverse_affine_view_depth() {
-    use super::{CameraBrain3d, CameraLens3d, LensTrack3d, VirtualCamera3d};
+    use super::{CameraBrain, CameraLens, LensTrack, VirtualCamera};
     use nara_render_data::DepthOfFieldSettings;
 
     let mut app = app();
@@ -332,8 +338,8 @@ fn lens_autofocus_uses_inverse_affine_view_depth() {
         .id();
     let shot = world
         .spawn((
-            VirtualCamera3d::default(),
-            LensTrack3d {
+            VirtualCamera::pbr_3d(),
+            LensTrack {
                 focus_target: Some(target),
             },
             Transform {
@@ -343,7 +349,11 @@ fn lens_autofocus_uses_inverse_affine_view_depth() {
         ))
         .id();
     let camera = world
-        .spawn((CameraBrain3d::default(), DepthOfFieldSettings::default()))
+        .spawn((
+            Camera::pbr_3d(),
+            CameraBrain::default(),
+            DepthOfFieldSettings::default(),
+        ))
         .id();
     app.update_with_delta(STEP).unwrap();
     assert_eq!(
@@ -358,8 +368,8 @@ fn lens_autofocus_uses_inverse_affine_view_depth() {
     let world = app.world_mut().unwrap();
     let tracked = world
         .spawn((
-            Camera3d::default(),
-            LensTrack3d {
+            Camera::pbr_3d(),
+            LensTrack {
                 focus_target: Some(target),
             },
             Transform {
@@ -375,22 +385,22 @@ fn lens_autofocus_uses_inverse_affine_view_depth() {
             .get::<DepthOfFieldSettings>(tracked)
             .unwrap()
             .focus_distance,
-        CameraLens3d::default().focus_distance
+        CameraLens::default().focus_distance
     );
     assert_eq!(
-        app.world().get::<CameraBrain3d>(camera).unwrap().active(),
+        app.world().get::<CameraBrain>(camera).unwrap().active(),
         Some(shot)
     );
 }
 
 #[test]
 fn lens_track_updates_camera_fov_and_thin_lens_settings_before_extraction() {
-    use super::{CameraBrain3d, CameraLens3d, LensTrack3d, VirtualCamera3d};
-    use nara_render_data::{DepthOfFieldSettings, Projection3d};
+    use super::{CameraBrain, CameraLens, LensTrack, VirtualCamera};
+    use nara_render_data::{CameraProjection, DepthOfFieldSettings};
 
     let mut app = app();
     let world = app.world_mut().unwrap();
-    let lens = CameraLens3d {
+    let lens = CameraLens {
         focal_length_mm: 70.0,
         f_stop: 2.0,
         ..Default::default()
@@ -398,27 +408,29 @@ fn lens_track_updates_camera_fov_and_thin_lens_settings_before_extraction() {
     let target = world
         .spawn(Transform::from_translation(Vec3::new(3.0, 4.0, -9.0)))
         .id();
-    let track = LensTrack3d {
+    let track = LensTrack {
         focus_target: Some(target),
     };
     let dof = DepthOfFieldSettings {
         max_blur_px: 23.0,
         ..Default::default()
     };
-    let camera = world.spawn((Camera3d::default(), lens, track, dof)).id();
-    let directed = world.spawn((CameraBrain3d::new(2), dof)).id();
+    let camera = world.spawn((Camera::pbr_3d(), lens, track, dof)).id();
+    let directed = world
+        .spawn((Camera::pbr_3d(), CameraBrain::new(2), dof))
+        .id();
     world.spawn((
-        VirtualCamera3d {
+        VirtualCamera {
             channel: 2,
-            ..Default::default()
+            ..VirtualCamera::pbr_3d()
         },
         lens,
         track,
         Transform::from_translation(Vec3::Z),
     ));
     app.update_with_delta(STEP).unwrap();
-    let Projection3d::Perspective { fov_y, .. } =
-        app.world().get::<Camera3d>(camera).unwrap().projection
+    let CameraProjection::Perspective { fov_y, .. } =
+        app.world().get::<Camera>(camera).unwrap().projection
     else {
         panic!("perspective")
     };
@@ -436,7 +448,7 @@ fn lens_track_updates_camera_fov_and_thin_lens_settings_before_extraction() {
     assert_eq!(read_dof(&app, directed).focus_distance, 10.0);
     assert_eq!(
         app.world()
-            .get::<CameraBrain3d>(directed)
+            .get::<CameraBrain>(directed)
             .unwrap()
             .current_shot()
             .unwrap()
@@ -468,7 +480,9 @@ fn app() -> App {
     app.add_plugin(AssetPlugin).unwrap();
     app.add_plugin(InputPlugin).unwrap();
     app.add_plugin(SpatialPlugin).unwrap();
-    app.add_plugin(CameraRig3dPlugin).unwrap();
+    #[cfg(feature = "2d")]
+    app.add_plugin(nara_render_2d::FlatViewPlugin).unwrap();
+    app.add_plugin(CameraRigPlugin).unwrap();
     app.insert_resource(PrimaryWindowId(WindowId::new(WINDOW.get())))
         .unwrap();
     app
@@ -595,7 +609,7 @@ fn exact_substeps_use_fixed_delta_and_sample_pointer_impulses_once() {
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             FlyCamera3d::default()
                 .with_input_seat(Some(SEAT))
                 .with_move_damping(0.0)
@@ -676,11 +690,7 @@ fn fly_routes_one_window_and_seat_and_releases_consumed_controls() {
         .with_speed(10.0)
         .with_boost_multiplier(2.0)
         .with_move_damping(0.0);
-    let entity = app
-        .world_mut()
-        .unwrap()
-        .spawn((Camera3d::default(), fly))
-        .id();
+    let entity = app.world_mut().unwrap().spawn((Camera::pbr_3d(), fly)).id();
     send(&mut app, OTHER_WINDOW, SEAT, [key(KeyCode::KeyA, Pressed)]);
     send(
         &mut app,
@@ -736,11 +746,7 @@ fn fly_wasd_uses_scaled_elapsed_time_but_the_full_exact_step() {
         .unwrap();
     let fly = FlyCamera3d::default().with_move_damping(0.0);
     let distance = fly.speed * STEP.as_secs_f32();
-    let entity = app
-        .world_mut()
-        .unwrap()
-        .spawn((Camera3d::default(), fly))
-        .id();
+    let entity = app.world_mut().unwrap().spawn((Camera::pbr_3d(), fly)).id();
     send(
         &mut app,
         WINDOW,
@@ -794,9 +800,9 @@ fn fly_rmb_respects_consumed_press_and_motion_without_a_delayed_jump() {
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d {
+            Camera {
                 target: RenderTarget::Window(WindowId::new(OTHER_WINDOW.get())),
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             fly,
         ))
@@ -838,7 +844,7 @@ fn fly_paused_time_drops_pointer_motion_and_a_rebound_seat_drops_held_input() {
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn((Camera3d::default(), FlyCamera3d::default()))
+        .spawn((Camera::pbr_3d(), FlyCamera3d::default()))
         .id();
     app.world_mut()
         .unwrap()
@@ -883,7 +889,13 @@ fn orbit_fixture() -> (App, Entity, Entity) {
         ..OrbitCamera3d::default()
     };
     let camera = world
-        .spawn((Camera3d::default(), orbit.with_target(target)))
+        .spawn((
+            Camera::pbr_3d(),
+            #[cfg(feature = "3d")]
+            orbit.with_target(target),
+            #[cfg(not(feature = "3d"))]
+            (orbit, CameraFollowTarget(target)),
+        ))
         .id();
     (app, parent, camera)
 }
@@ -999,17 +1011,15 @@ fn hidden_rigs_hold_their_pose_and_discard_held_controls() {
     let target = world.spawn(Transform::IDENTITY).id();
     let orbit = OrbitCamera3d::default();
     let cameras = [
+        world.spawn((Camera::pbr_3d(), FlyCamera3d::default())).id(),
         world
-            .spawn((Camera3d::default(), FlyCamera3d::default()))
-            .id(),
-        world
-            .spawn((Camera3d::default(), orbit, CameraTarget3d(target)))
+            .spawn((Camera::pbr_3d(), orbit, CameraFollowTarget(target)))
             .id(),
         world
             .spawn((
-                Camera3d::default(),
+                Camera::pbr_3d(),
                 SpringArm3d::new(Vec3::Z),
-                CameraTarget3d(target),
+                CameraFollowTarget(target),
             ))
             .id(),
     ];
@@ -1046,7 +1056,13 @@ fn spring_follow(partitions: &[Duration]) -> Vec3 {
     let mut arm = SpringArm3d::new(Vec3::Z * 5.0);
     arm.pivot_offset = Vec3::Y;
     let camera = world
-        .spawn((Camera3d::default(), arm.with_target(target)))
+        .spawn((
+            Camera::pbr_3d(),
+            #[cfg(feature = "3d")]
+            arm.with_target(target),
+            #[cfg(not(feature = "3d"))]
+            (arm, CameraFollowTarget(target)),
+        ))
         .id();
     app.step_fixed(STEP).unwrap();
     assert_vec(
@@ -1083,7 +1099,7 @@ fn spring_arm_preserves_follow_lag_through_a_rebase_while_disabled() {
     arm.pivot_offset = Vec3::Y;
     arm.follow_damping = 2.0;
     let camera = world
-        .spawn((Camera3d::default(), arm, CameraTarget3d(target)))
+        .spawn((Camera::pbr_3d(), arm, CameraFollowTarget(target)))
         .id();
     app.step_fixed(STEP).unwrap();
     assert_vec(
@@ -1127,17 +1143,17 @@ fn targetless_orbit_keeps_its_pending_pan_but_targeted_focus_stays_local() {
         pan_sensitivity: 0.01,
         ..OrbitCamera3d::default()
     };
-    let camera = world.spawn((Camera3d::default(), settings)).id();
+    let camera = world.spawn((Camera::pbr_3d(), settings)).id();
     let target = world.spawn(Transform::from_translation(shift)).id();
     let targeted = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             OrbitCamera3d {
                 focus: Vec3::Y * 2.0,
                 input_seat: None,
                 ..settings
             },
-            CameraTarget3d(target),
+            CameraFollowTarget(target),
         ))
         .id();
     app.update_with_delta(STEP).unwrap();
@@ -1189,7 +1205,7 @@ fn fly_damped_run(partitions: &[Duration]) -> Vec3 {
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             FlyCamera3d::default()
                 .with_speed(10.0)
                 .with_move_damping(12.0),
@@ -1221,7 +1237,7 @@ fn fly_move_damping_is_exact_across_frame_partitions_and_decelerates_smoothly() 
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             FlyCamera3d::default()
                 .with_speed(10.0)
                 .with_move_damping(12.0),
@@ -1253,7 +1269,7 @@ fn fly_prefers_raw_mouse_motion_without_double_counting_and_supports_look_dampin
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             FlyCamera3d::default()
                 .with_look_sensitivity(0.05)
                 .with_move_damping(0.0),
@@ -1289,7 +1305,7 @@ fn fly_prefers_raw_mouse_motion_without_double_counting_and_supports_look_dampin
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             FlyCamera3d::default()
                 .with_look_sensitivity(0.1)
                 .with_look_damping(15.0),
@@ -1332,7 +1348,7 @@ fn fly_grab_cursor_locks_on_rmb_and_restores_on_release_and_capture_loss() {
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             FlyCamera3d::default().with_grab_cursor_on_look(true),
         ))
         .id();
@@ -1404,7 +1420,7 @@ fn removing_or_disabling_the_last_camera_releases_its_cursor_grab() {
                     original,
                 ))
                 .id();
-            let mut camera = world.spawn(Camera3d::default());
+            let mut camera = world.spawn(Camera::pbr_3d());
             if orbit {
                 camera.insert(OrbitCamera3d {
                     grab_cursor_on_drag: true,
@@ -1464,11 +1480,9 @@ fn fly_and_orbit_share_a_window_grab_until_the_last_holder_releases() {
             original,
         ))
         .id();
-    let fly = world
-        .spawn((Camera3d::default(), FlyCamera3d::default()))
-        .id();
+    let fly = world.spawn((Camera::pbr_3d(), FlyCamera3d::default())).id();
     world.spawn((
-        Camera3d::default(),
+        Camera::pbr_3d(),
         OrbitCamera3d {
             grab_cursor_on_drag: true,
             input_seat: Some(SEAT),
@@ -1511,7 +1525,7 @@ fn fly_wheel_scales_speed_only_while_looking_and_clamps_to_range() {
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             FlyCamera3d::default()
                 .with_speed(10.0)
                 .with_speed_range(2.0, 20.0)
@@ -1561,7 +1575,7 @@ fn spring_arm_max_lag_distance_bounds_pivot_separation() {
         .with_follow_damping(2.0)
         .with_max_lag_distance(Some(1.5));
     let camera = world
-        .spawn((Camera3d::default(), arm, CameraTarget3d(target)))
+        .spawn((Camera::pbr_3d(), arm, CameraFollowTarget(target)))
         .id();
     app.step_fixed(STEP).unwrap();
 
@@ -1579,7 +1593,7 @@ fn spring_arm_max_lag_distance_bounds_pivot_separation() {
 
 #[test]
 fn lens_focus_is_translation_invariant_at_large_world_coordinates() {
-    use super::LensTrack3d;
+    use super::LensTrack;
     use nara_render_data::DepthOfFieldSettings;
 
     let focus = |offset: Vec3| {
@@ -1592,8 +1606,8 @@ fn lens_focus_is_translation_invariant_at_large_world_coordinates() {
             .id();
         let camera = world
             .spawn((
-                Camera3d::default(),
-                LensTrack3d {
+                Camera::pbr_3d(),
+                LensTrack {
                     focus_target: Some(target),
                 },
                 Transform {

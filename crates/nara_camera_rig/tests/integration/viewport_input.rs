@@ -6,8 +6,8 @@ use nara_input::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPlugin, InputPointerId, InputSeatId,
     InputWindowId, MouseButton, MouseWheelUnit, TouchPhase,
 };
-use nara_render_2d::{Camera2d, Camera2dPlugin};
-use nara_render_3d::Camera3d;
+use nara_render_2d::FlatViewPlugin;
+use nara_render_data::Camera;
 use nara_render_frame::{
     ExtractedViews, RenderPlugin, ViewportRect, WorldInputMapping2d,
     build_render_frame_packet_with_world_canvas,
@@ -16,7 +16,7 @@ use nara_render_frame::{
 use nara_scene::spatial::{SpatialPlugin, Transform};
 use nara_window::{PrimaryWindowId, Window, WindowResolution};
 
-use nara_camera_rig::{CameraInputTarget, CameraRig2dPlugin, CameraRig3dPlugin, FlyCamera3d};
+use nara_camera_rig::{CameraInputTarget, CameraRigPlugin, FlyCamera3d};
 
 #[test]
 fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
@@ -29,9 +29,8 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
         InputPlugin,
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
-        CameraRig2dPlugin,
-        CameraRig3dPlugin,
+        FlatViewPlugin,
+        CameraRigPlugin,
     ))
     .unwrap();
     let window = Window {
@@ -43,17 +42,22 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
     let world = app.world_mut().unwrap();
     world.spawn(window.clone());
     let left = world
-        .spawn(Camera2d {
+        .spawn(Camera {
             viewport: ViewportRect::new(0, 0, 100, 100),
-            viewport_height: 100.0,
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 100.,
+                zoom: 1.,
+                near: 0.1,
+                far: 1000.,
+            },
             ..Default::default()
         })
         .id();
     let right = world
         .spawn((
-            Camera3d {
+            Camera {
                 viewport: ViewportRect::new(100, 0, 100, 100),
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             FlyCamera3d::default()
                 .with_speed(10.0)

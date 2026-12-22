@@ -72,7 +72,9 @@ pub use player::{
     AudioFinished, AudioPlayback, AudioPlayer, AudioVoiceBudget, AudioVoiceDiagnostics,
     PlaybackState, VoiceVirtualization, reconcile_audio_voices, setup_audio, update_audio_players,
 };
-pub use plugin::{AUDIO_PLUGIN_ID, AudioPlugin, AudioSpatialSet, builtin_audio_schemas};
+pub use plugin::{
+    AUDIO_PLUGIN_ID, AudioPlugin, AudioSpatialSet, MusicDeckSet, builtin_audio_schemas,
+};
 pub use source::AudioClipSource;
 pub use spatial::{
     AttenuationModel, AudioAttenuation, AudioCone3d, AudioListener2d, AudioOcclusion,
@@ -97,7 +99,7 @@ pub mod prelude {
         AudioReverbZone3d, AudioSendId, AudioStream, AudioStreamError, AudioStreamFormat,
         AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer, AudioStreamSettings,
         AudioVelocity3d, AudioVoiceBudget, AudioVoiceDiagnostics, BeatQuantize, BusDucking,
-        BusEffectConfig, LookaheadLimiterSettings, MusicClock, MusicDeck, MusicError,
+        BusEffectConfig, LookaheadLimiterSettings, MusicClock, MusicDeck, MusicDeckSet, MusicError,
         MusicStateMix, MusicStemSpec, OneShot, OneShotOptions, PlaybackState, ReverbSendConfig,
         SpatialAudio2d, SpatialAudio3d, StreamPlayback, VoiceVirtualization,
     };

@@ -1,9 +1,6 @@
-//! Camera controllers, virtual shots, and viewport-scoped input for 2D and 3D scenes.
-//!
-//! Use `schema-2d` or `schema-3d` to collect authored schemas without an app or renderer.
-//! The `2d` and `3d` features also expose the corresponding runtime types and plugins.
+//! Unified camera direction, presentation effects and spatial constraints.
+#![cfg(any(feature = "runtime", feature = "schema-2d", feature = "schema-3d"))]
 
-#[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
 macro_rules! collect_schemas {
     ($($component:ty),+;) => {{
         use nara_reflect::Schema as _;
@@ -11,7 +8,7 @@ macro_rules! collect_schemas {
     }};
 }
 
-#[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg(feature = "runtime")]
 macro_rules! register_schemas {
     ($($component:ty),+; $app:expr, $plugin:expr) => {{
         $(nara_scene::register_builtin_scene_component::<$component>($app)
@@ -23,24 +20,79 @@ macro_rules! register_schemas {
     }};
 }
 
-#[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg(feature = "runtime")]
 mod blend;
-#[cfg(any(feature = "2d", feature = "3d"))]
+pub mod confiner;
+pub mod controls;
+pub mod director;
+#[cfg(feature = "runtime")]
 mod effects;
-#[cfg(any(feature = "2d", feature = "3d"))]
+pub mod follow;
+#[cfg(feature = "runtime")]
 mod input;
-#[cfg(feature = "schema-2d")]
-pub mod rig2d;
-#[cfg(feature = "schema-3d")]
-pub mod rig3d;
-#[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
+pub mod optics;
 mod schema_values;
+pub mod shake;
+pub mod volumes;
 
-#[cfg(any(feature = "2d", feature = "3d"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
-struct CameraRig3dSet;
+pub use confiner::*;
+pub use controls::*;
+pub use director::*;
+pub use follow::*;
+pub use optics::*;
+pub use shake::*;
+pub use volumes::*;
+#[cfg(feature = "runtime")]
+pub use {
+    blend::{CameraBlendState, CameraBlendTransition, CameraTransition},
+    input::CameraInputTarget,
+    nara_render_data::{Camera, CameraPresentationPoses, CameraProjection},
+    nara_render_frame::{PixelArtPreset2d, PixelArtRect2d, PixelArtViewport2d},
+};
 
-#[cfg(feature = "2d")]
+pub mod prelude {
+    pub use crate::*;
+}
+
+macro_rules! shared {
+    ($visit:ident $(, $arg:expr)*) => {
+        $visit!(CameraBrain, VirtualCamera, CameraFollow, CameraFraming,
+                CameraShake, CameraConfiner, AtmosphereVolume; $($arg),*)
+    };
+}
+
+#[cfg(feature = "schema-3d")]
+macro_rules! spatial {
+    ($visit:ident $(, $arg:expr)*) => {
+        $visit!(FlyCamera3d, OrbitCamera3d, SpringArm3d, CameraLens, TelephotoRig; $($arg),*)
+    };
+}
+
+/// Shared component schemas appear once, including in dual-pipeline catalogs.
+pub fn builtin_camera_rig_schemas()
+-> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
+    let schemas: Result<_, nara_reflect::ComponentCodecError> = shared!(collect_schemas);
+    #[cfg(feature = "schema-3d")]
+    {
+        let mut schemas: Vec<_> = schemas?;
+        let extra: Result<_, nara_reflect::ComponentCodecError> = spatial!(collect_schemas);
+        schemas.extend(extra?);
+        Ok(schemas)
+    }
+    #[cfg(not(feature = "schema-3d"))]
+    schemas
+}
+#[cfg(feature = "runtime")]
+fn register(app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+    let result: Result<(), nara_app::PluginError> =
+        shared!(register_schemas, app, CAMERA_RIG_PLUGIN_ID);
+    result?;
+    #[cfg(feature = "schema-3d")]
+    return spatial!(register_schemas, app, CAMERA_RIG_PLUGIN_ID);
+    #[cfg(not(feature = "schema-3d"))]
+    Ok(())
+}
+#[cfg(feature = "runtime")]
 fn projected_pose(global: &nara_scene::spatial::GlobalTransform) -> Option<nara_core::Affine2> {
     let (origin, x, y, _) = global.affine_2d_axes();
     (origin.is_finite()
@@ -50,53 +102,22 @@ fn projected_pose(global: &nara_scene::spatial::GlobalTransform) -> Option<nara_
         .then(|| nara_core::Affine2::from_cols(x, y, origin))
 }
 
-#[cfg(any(feature = "2d", feature = "3d"))]
-pub use blend::{CameraBlendState, CameraBlendTransition, CameraTransition};
-#[cfg(any(feature = "2d", feature = "3d"))]
-pub use input::CameraInputTarget;
-#[cfg(feature = "3d")]
-pub use nara_render_data::CameraPresentationPoses3d;
-#[cfg(feature = "schema-2d")]
-pub use rig2d::*;
-#[cfg(feature = "schema-3d")]
-pub use rig3d::*;
-
-/// Camera controls, tracking, and virtual shots for the enabled dimensions.
-pub mod prelude {
-    #[cfg(feature = "physics-3d")]
-    pub use crate::SpringArmCollision3d;
-    #[cfg(any(feature = "2d", feature = "3d"))]
-    pub use crate::{CameraBlendState, CameraBlendTransition, CameraInputTarget, CameraTransition};
-    #[cfg(feature = "2d")]
-    pub use crate::{
-        CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin,
-        CameraShake2d, CameraShake2dState, CameraTarget2d, CameraTargetGroup2d, CameraTracking2d,
-        PixelArtPreset2d, PixelArtRect2d, PixelArtViewport2d, VirtualCamera2d,
-    };
-    #[cfg(feature = "3d")]
-    pub use crate::{
-        CameraBrain3d, CameraLens3d, CameraPresentationPoses3d, CameraRig3dPlugin, CameraShake3d,
-        CameraShake3dState, CameraShot3d, CameraTarget3d, FlyCamera3d, FlyCameraCommand3d,
-        LensTrack3d, LensTracks, OrbitCamera3d, OrbitCameraState3d, SpringArm3d, SpringArmState3d,
-        SpringArmSweep3d, VirtualCamera3d, sync_lens_to_camera,
-    };
-    #[cfg(feature = "2d")]
-    pub use nara_render_2d::camera::CameraShot2d;
-}
-
-/// Schemas for the enabled dimensions' authored camera components.
-#[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
-pub fn builtin_camera_rig_schemas()
--> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
-    let mut schemas = Vec::new();
-    #[cfg(feature = "schema-2d")]
-    schemas.extend(rig2d::schemas()?);
-    #[cfg(feature = "schema-3d")]
-    schemas.extend(rig3d::schemas()?);
-    Ok(schemas)
-}
-
-#[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg(feature = "runtime")]
 fn exact_step(time: nara_ecs::Res<nara_app::FixedTime>) -> bool {
     time.is_exact_frame()
 }
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    feature = "schema-3d",
+    any(feature = "3d", not(feature = "2d"))
+))]
+#[path = "../tests/unit/controls/tests.rs"]
+mod controller_tests;
+#[cfg(all(test, feature = "runtime"))]
+#[path = "../tests/unit/pixel_art.rs"]
+mod pixel_art_tests;
+#[cfg(all(test, feature = "runtime"))]
+#[path = "../tests/unit/unified.rs"]
+mod unified;

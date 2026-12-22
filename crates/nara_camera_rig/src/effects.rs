@@ -80,7 +80,6 @@ enum CameraCutTarget<'a> {
 }
 
 impl CameraCut<'_> {
-    #[cfg(feature = "2d")]
     pub(crate) fn into_owned(self) -> CameraCut<'static> {
         CameraCut {
             target: match self.target {
@@ -93,7 +92,6 @@ impl CameraCut<'_> {
         }
     }
 
-    #[cfg(feature = "2d")]
     pub(crate) fn same_target(&self, other: &Self) -> bool {
         self.target == other.target
     }
@@ -118,7 +116,7 @@ impl CameraCut<'_> {
     }
 }
 
-/// Live impulse amplitude shared by the 2D and 3D shake components.
+/// Live impulse amplitude shared by both noise samplers.
 #[derive(Debug, Default)]
 pub struct CameraTrauma {
     initial: Option<f32>,
@@ -155,7 +153,6 @@ impl CameraTrauma {
     }
 
     /// Clears live trauma and suppresses any not-yet-admitted initial impulse.
-    #[cfg(feature = "3d")]
     pub fn reset(&mut self) {
         self.set(0.0);
         if self.initial.is_none() {
@@ -201,13 +198,11 @@ pub fn finite_nonnegative(value: f32) -> f32 {
 pub struct CameraShakeNoise(pub u32);
 
 impl CameraShakeNoise {
-    #[cfg(feature = "2d")]
     pub fn sample_1d(self, phase: f64) -> f32 {
         let (x, weight) = lattice(phase);
         self.line(x, 0, weight) as f32
     }
 
-    #[cfg(feature = "3d")]
     pub fn sample_3d(self, phase: [f64; 3]) -> f32 {
         let [(x, x_weight), (y, y_weight), (z, z_weight)] = phase.map(lattice);
         let plane = |z: u32| {
@@ -242,7 +237,7 @@ fn lattice(phase: f64) -> (u32, f64) {
     )
 }
 
-#[cfg(all(test, feature = "3d"))]
+#[cfg(test)]
 mod tests {
     #[test]
     fn seeded_3d_noise_is_bounded_and_smooth_at_lattice_boundaries() {

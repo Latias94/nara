@@ -1,4 +1,5 @@
-use super::*;
+use crate::{CameraFollow, PixelArtPreset2d};
+use nara_core::{UVec2, Vec2};
 
 #[test]
 fn pixel_art_320x180_integer_scale_and_letterbox_rejection_across_odd_sizes_and_dpis() {
@@ -161,7 +162,7 @@ fn slow_camera_pan_produces_monotonic_jitter_free_snapped_steps() {
         previous = snapped;
     }
     assert_eq!(steps, 14);
-    assert_eq!(preset.camera_rig().pixel_snap, Some(1.0));
+    assert_eq!(CameraFollow::pixel_art(preset).pixel_snap, Some(1.0));
 }
 
 #[test]
@@ -188,7 +189,6 @@ fn downscale_and_invalid_inputs_behave_safely() {
     );
 }
 
-#[cfg(feature = "2d")]
 #[test]
 fn preset_coordinates_display_mapping_sampling_and_camera_height() {
     let preset = PixelArtPreset2d::new(UVec2::new(320, 180));
@@ -200,7 +200,10 @@ fn preset_coordinates_display_mapping_sampling_and_camera_height() {
         preset.display_sampling(),
         nara_render_frame::DisplaySampling::Nearest
     );
-    assert_eq!(preset.camera_2d().viewport_height, 180.0);
+    assert!(matches!(
+        crate::Camera::pixel_art(preset).unwrap().projection,
+        crate::CameraProjection::Orthographic { height: 180., .. }
+    ));
     let mapping = preset
         .display_mapping(Vec2::new(1281.0, 721.0), 1.5)
         .unwrap();
@@ -237,7 +240,6 @@ fn fractional_dpi_projection_stays_inside_both_half_open_edges() {
     );
 }
 
-#[cfg(feature = "2d")]
 #[test]
 fn rounded_physical_window_selects_same_integer_fit_as_display_mapping() {
     let preset = PixelArtPreset2d::default();

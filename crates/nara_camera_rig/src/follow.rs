@@ -2,62 +2,16 @@ use nara_core::{Affine2, EntityUuid, Vec2};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema};
 
-/// An axis-aligned world rectangle that contains the camera footprint when it fits.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Component, Schema)]
-#[schema(
-    id = "nara.CameraBounds2d",
-    version = 1,
-    group = "Camera",
-    default,
-    authoring_initial,
-    validate = Self::validate_schema
-)]
-#[require(CameraRig2d)]
-pub struct CameraBounds2d {
-    pub min: Vec2,
-    pub max: Vec2,
-}
-
-impl CameraBounds2d {
-    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
-        if !self.is_valid() {
-            return Err(ComponentCodecError::invalid_field(
-                "max",
-                "finite camera bounds with min <= max on both axes",
-            ));
-        }
-        Ok(())
-    }
-    #[must_use]
-    pub const fn new(min: Vec2, max: Vec2) -> Self {
-        Self { min, max }
-    }
-
-    #[must_use]
-    pub fn is_valid(self) -> bool {
-        self.min.is_finite() && self.max.is_finite() && self.min.cmple(self.max).all()
-    }
-
-    #[must_use]
-    pub fn center_limits(self, half_view: Vec2) -> (Vec2, Vec2) {
-        let midpoint = self.min * 0.5 + self.max * 0.5;
-        (
-            (self.min + half_view).min(midpoint),
-            (self.max - half_view).max(midpoint),
-        )
-    }
-}
-
 /// Follows an entity in the same scene instance without changing the authored camera pose.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Component, Schema)]
 #[schema(
-    id = "nara.CameraRig2d",
+    id = "nara.CameraFollow",
     version = 1,
     group = "Camera",
     default,
     authoring_initial
 )]
-pub struct CameraRig2d {
+pub struct CameraFollow {
     pub target: Option<EntityUuid>,
     pub deadzone: Vec2,
     pub smooth_time: f32,
@@ -71,7 +25,7 @@ pub struct CameraRig2d {
     pub look_ahead_speed_threshold: f32,
 }
 
-impl CameraRig2d {
+impl CameraFollow {
     #[must_use]
     pub const fn with_target(mut self, target: EntityUuid) -> Self {
         self.target = Some(target);
@@ -85,8 +39,8 @@ impl CameraRig2d {
     }
 
     #[must_use]
-    pub const fn with_pixel_snap(mut self, world_units_per_pixel: f32) -> Self {
-        self.pixel_snap = Some(world_units_per_pixel);
+    pub const fn with_pixel_snap(mut self, pixels_per_world_unit: f32) -> Self {
+        self.pixel_snap = Some(pixels_per_world_unit);
         self
     }
 
@@ -126,19 +80,18 @@ impl CameraRig2d {
         }
     }
 }
-
 /// Frames a group using the rig's follow smoothing for both the center and the zoom.
 #[derive(Debug, Clone, PartialEq, Component, Schema)]
 #[schema(
-    id = "nara.CameraFraming2d",
+    id = "nara.CameraFraming",
     version = 1,
     group = "Camera",
     default,
     authoring_initial,
     validate = Self::validate_schema
 )]
-#[require(CameraRig2d)]
-pub struct CameraFraming2d {
+#[require(CameraFollow)]
+pub struct CameraFraming {
     /// Target origins in the same scene instance.
     pub targets: Vec<EntityUuid>,
     /// Padding on each side of the group in unzoomed camera-space units.
@@ -149,7 +102,7 @@ pub struct CameraFraming2d {
     pub max_zoom: f32,
 }
 
-impl Default for CameraFraming2d {
+impl Default for CameraFraming {
     fn default() -> Self {
         Self {
             targets: Vec::new(),
@@ -160,7 +113,7 @@ impl Default for CameraFraming2d {
     }
 }
 
-impl CameraFraming2d {
+impl CameraFraming {
     fn validate_schema(&self) -> Result<(), ComponentCodecError> {
         if !self.margin.is_finite() || self.margin.min_element() < 0.0 {
             return Err(ComponentCodecError::invalid_field(
@@ -178,36 +131,24 @@ impl CameraFraming2d {
     }
 }
 
-/// Authored settings for seeded view shake. The renderer tracks and decays live trauma.
-#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
-#[schema(
-    id = "nara.CameraShake2d",
-    version = 1,
-    group = "Camera",
-    default,
-    authoring_initial
-)]
-pub struct CameraShake2d {
-    #[schema(range = 0.0..=1.0)]
-    pub initial_trauma: f32,
-    pub decay: f32,
-    pub max_translation: Vec2,
-    pub max_rotation: f32,
-    /// Multiplies the stock axis frequencies. Zero holds the noise at a fixed phase.
-    #[schema(range(min_inclusive = 0.0))]
-    pub frequency: f32,
-    pub seed: u32,
-}
-
-impl Default for CameraShake2d {
-    fn default() -> Self {
+#[cfg(feature = "runtime")]
+mod tracking;
+#[cfg(feature = "runtime")]
+pub use tracking::{CameraFollowTarget, CameraTargetGroup, CameraTracking};
+#[cfg(feature = "runtime")]
+pub(crate) use tracking::{
+    CameraRigExtraction, FramingOrigin2d, ensure_rig_state, rebase_tracking,
+};
+#[cfg(feature = "runtime")]
+mod flat;
+#[cfg(feature = "runtime")]
+pub(crate) use flat::*;
+#[cfg(feature = "runtime")]
+impl CameraFollow {
+    pub fn pixel_art(preset: crate::PixelArtPreset2d) -> Self {
         Self {
-            initial_trauma: 0.0,
-            decay: 1.5,
-            max_translation: Vec2::splat(6.0),
-            max_rotation: 0.03,
-            frequency: 1.0,
-            seed: 0,
+            pixel_snap: preset.pixel_snap.then_some(1.),
+            ..Self::default()
         }
     }
 }

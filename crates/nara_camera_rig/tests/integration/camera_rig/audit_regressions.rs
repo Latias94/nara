@@ -1,7 +1,7 @@
 use nara_animation::{AnimationPlugin, timeline::TimelinePlugin};
 use nara_app::{SimClock, VirtualTime};
 use nara_asset::AssetPlugin;
-use nara_camera_rig::{CameraBrain2d, CameraTargetGroup2d, VirtualCamera2d};
+use nara_camera_rig::{CameraBrain, CameraTargetGroup, VirtualCamera};
 use nara_ecs::{IntoScheduleConfigs, Query, Res};
 use nara_scene::{
     Easing, FloatingOrigin3d, WorldOriginOffset3d,
@@ -20,10 +20,10 @@ fn timeline_cut_resolves_after_same_frame_visibility_is_published() {
             .unwrap();
         let world = app.world_mut().unwrap();
         let camera = world
-            .spawn((image_camera(100.0), CameraBrain2d::default()))
+            .spawn((image_camera(100.0), CameraBrain::default()))
             .id();
         let preferred = world
-            .spawn(VirtualCamera2d {
+            .spawn(VirtualCamera {
                 priority: 1,
                 ..Default::default()
             })
@@ -31,7 +31,7 @@ fn timeline_cut_resolves_after_same_frame_visibility_is_published() {
         let position = Vec2::new(24.0, -8.0);
         let cut = world
             .spawn((
-                VirtualCamera2d::default(),
+                VirtualCamera::default(),
                 Transform::from_translation(position.extend(0.0)),
                 Visibility::Hidden,
             ))
@@ -49,8 +49,7 @@ fn timeline_cut_resolves_after_same_frame_visibility_is_published() {
         .unwrap();
 
         advance(&mut app, 0);
-        let active =
-            |app: &nara_app::App| app.world().get::<CameraBrain2d>(camera).unwrap().active();
+        let active = |app: &nara_app::App| app.world().get::<CameraBrain>(camera).unwrap().active();
         assert_eq!(active(&app), Some(preferred));
         assert!(!app.world().get::<InheritedVisibility>(cut).unwrap().get());
         advance(&mut app, 20);
@@ -72,7 +71,7 @@ fn paused_tracking_keeps_the_origin_of_group_centers_and_retired_targets() {
             .spawn((
                 image_camera(100.0),
                 Transform::from_xy(4096.0, 0.0),
-                super::CameraRig2d::default().with_smooth_time(0.1),
+                super::CameraFollow::default().with_smooth_time(0.1),
             ))
             .id();
         if group {
@@ -81,11 +80,11 @@ fn paused_tracking_keeps_the_origin_of_group_centers_and_retired_targets() {
                 .id();
             world
                 .entity_mut(camera)
-                .insert(CameraTargetGroup2d(vec![first, second]));
+                .insert(CameraTargetGroup(vec![first, second]));
         } else {
             world
                 .entity_mut(camera)
-                .insert(super::CameraTarget2d(first));
+                .insert(super::CameraFollowTarget(first));
         }
         advance(&mut app, 100);
         let before = center(&app, camera);
@@ -124,9 +123,9 @@ fn mixed_framing_refits_retained_extrema_and_rebases_a_frozen_blend_start() {
         .spawn((
             image_camera(100.0),
             Transform::from_xy(4096.0, 0.0),
-            super::CameraRig2d::default().with_smooth_time(0.1),
-            CameraTargetGroup2d(vec![left, middle, right]),
-            CameraBrain2d::default().with_default_blend(1.0, Easing::Linear),
+            super::CameraFollow::default().with_smooth_time(0.1),
+            CameraTargetGroup(vec![left, middle, right]),
+            CameraBrain::default().with_default_blend(1.0, Easing::Linear),
         ))
         .id();
     advance(&mut app, 100);
@@ -143,19 +142,19 @@ fn mixed_framing_refits_retained_extrema_and_rebases_a_frozen_blend_start() {
 
     app.world_mut().unwrap().spawn((
         OriginExempt,
-        VirtualCamera2d::default(),
+        VirtualCamera::default(),
         Transform::from_xy(4200.0, 0.0),
     ));
     app.update_display_boundary(true).unwrap();
     let from = |app: &nara_app::App| {
         let blend = app
             .world()
-            .get::<CameraBrain2d>(output)
+            .get::<CameraBrain>(output)
             .unwrap()
             .transition()
             .unwrap();
         assert_eq!(blend.elapsed, 0.0);
-        blend.from.pose.translation
+        blend.from.pose.flat().unwrap().translation
     };
     assert!(from(&app).abs_diff_eq(rebased, 0.001));
     app.world_mut()
@@ -174,14 +173,14 @@ fn unmappable_high_priority_shot_falls_through_to_a_valid_camera() {
     let mut app = app(false);
     let world = app.world_mut().unwrap();
     let camera = world
-        .spawn((image_camera(100.0), CameraBrain2d::default()))
+        .spawn((image_camera(100.0), CameraBrain::default()))
         .id();
     let valid = world
-        .spawn((VirtualCamera2d::default(), Transform::from_xy(12.0, 3.0)))
+        .spawn((VirtualCamera::default(), Transform::from_xy(12.0, 3.0)))
         .id();
     let preferred = world
         .spawn((
-            VirtualCamera2d {
+            VirtualCamera {
                 priority: 1,
                 transition: nara_camera_rig::CameraTransition::Cut,
                 ..Default::default()
@@ -191,7 +190,7 @@ fn unmappable_high_priority_shot_falls_through_to_a_valid_camera() {
         .id();
 
     advance(&mut app, 0);
-    let active = |app: &nara_app::App| app.world().get::<CameraBrain2d>(camera).unwrap().active();
+    let active = |app: &nara_app::App| app.world().get::<CameraBrain>(camera).unwrap().active();
     assert_eq!(active(&app), Some(valid));
     assert_eq!(center(&app, camera), Vec2::new(12.0, 3.0));
 
@@ -199,15 +198,15 @@ fn unmappable_high_priority_shot_falls_through_to_a_valid_camera() {
     world
         .entity_mut(preferred)
         .insert(Transform::from_xy(20.0, 0.0));
-    let mut candidate = world.get_mut::<VirtualCamera2d>(preferred).unwrap();
+    let mut candidate = world.get_mut::<VirtualCamera>(preferred).unwrap();
     candidate.zoom = Some(f32::MIN_POSITIVE);
-    candidate.viewport_height = Some(100.0);
+    candidate.height = Some(100.0);
     advance(&mut app, 0);
     assert_eq!(active(&app), Some(valid));
 
     app.world_mut()
         .unwrap()
-        .get_mut::<VirtualCamera2d>(preferred)
+        .get_mut::<VirtualCamera>(preferred)
         .unwrap()
         .zoom = None;
     advance(&mut app, 0);
@@ -225,8 +224,8 @@ fn blend_starts_at_the_rebased_fallback_in_the_follow_targets_origin_domain() {
     let camera = world
         .spawn((
             image_camera(100.0),
-            super::CameraTarget2d(target),
-            CameraBrain2d::default().with_default_blend(1.0, Easing::Linear),
+            super::CameraFollowTarget(target),
+            CameraBrain::default().with_default_blend(1.0, Easing::Linear),
         ))
         .id();
     advance(&mut app, 0);
@@ -240,18 +239,21 @@ fn blend_starts_at_the_rebased_fallback_in_the_follow_targets_origin_domain() {
         .world_mut()
         .unwrap()
         .spawn((
-            VirtualCamera2d::default(),
+            VirtualCamera::default(),
             OriginExempt,
             Transform::from_xy(4128.0, 0.0),
         ))
         .id();
     app.update_display_boundary(true).unwrap();
 
-    let brain = app.world().get::<CameraBrain2d>(camera).unwrap();
+    let brain = app.world().get::<CameraBrain>(camera).unwrap();
     assert_eq!(brain.active(), Some(shot));
     let blend = brain.transition().unwrap();
     assert_eq!(blend.elapsed, 0.0);
-    assert_eq!(blend.from.pose.translation, Vec2::X * 4096.0);
+    assert_eq!(
+        blend.from.pose.flat().unwrap().translation,
+        Vec2::X * 4096.0
+    );
     assert_eq!(center(&app, camera), Vec2::X * 4096.0);
     advance(&mut app, 125);
     assert_eq!(center(&app, camera), Vec2::X * 4100.0);
@@ -267,8 +269,8 @@ fn paused_lookahead_samples_exact_step_motion_without_advancing_display_time() {
     let camera = world
         .spawn((
             image_camera(100.0),
-            super::CameraTarget2d(target),
-            super::CameraRig2d::default().with_look_ahead(Vec2::X * 0.2),
+            super::CameraFollowTarget(target),
+            super::CameraFollow::default().with_look_ahead(Vec2::X * 0.2),
         ))
         .id();
     advance(&mut app, 0);
