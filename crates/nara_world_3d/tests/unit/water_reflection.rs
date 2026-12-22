@@ -210,6 +210,11 @@ fn reflection_excludes_bound_entities_and_preserves_the_default_layer() {
         ))
         .id();
     let camera = rig.camera_entity;
+    assert!(
+        world
+            .get::<nara_render_data::InternalViewProducer>(camera)
+            .is_some()
+    );
     rig.reflection_layer_exclude = RenderLayers::layer(5);
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let plan = rig

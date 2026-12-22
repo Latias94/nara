@@ -48,8 +48,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new("First 3D Game"))?;
     let world = app.world_mut()?;
+    let mut camera = Camera::pbr_3d();
+    camera.pbr_mut().unwrap().msaa = MsaaSamples::X4;
     world.spawn((
-        Camera3d { msaa: MsaaSamples::X4, ..Default::default() },
+        camera,
         Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)),
         EnvironmentMap::try_equirectangular(2, 1, vec![[0.1, 0.12, 0.16]; 2])?,
     ));
@@ -90,7 +92,7 @@ For natural worlds, GI, and stylized optics under `full-3d` / `dev-3d`, see `Mes
 `EnvironmentFrame3d` / `EnvironmentHistory3d`, `Terrain3dSource` + `TerrainMaterialSet3d`,
 `River3d` + `HydrologyField3d` + `WaterPlanarReflectionRig3d`, `SurfaceAccumulation3d`,
 `HeroCloudVolume3d` + `CloudWeatherMap3d`, `DdgiVolume3d` + `GiDirtyRegion3d` + `GiEmissiveProxy3d`,
-`CameraLens3d` + `LensTrack3d`, and `examples/ghibli_seasons/`. For multiplayer replication and
+`CameraLens` + `LensTrack`, and `examples/ghibli_seasons/`. For multiplayer replication and
 deterministic rollback, enable `net`, `net-ecs`, or `net-rollback` (`RollbackSession`).
 
 Place a `.glb` under your project's `assets` directory. Register it in `model.glb.meta` with a

@@ -114,7 +114,7 @@ impl FrameTime {
         self.exact_step.is_some()
     }
 
-    pub(crate) fn start(&self, world: &mut World, started_at: Instant) {
+    pub(crate) fn start(&self, world: &mut World, started_at: Instant, historical: bool) {
         if self.resuming {
             return;
         }
@@ -125,6 +125,7 @@ impl FrameTime {
             world.insert_resource(FrameExecutionStart {
                 frame: self.real.frame,
                 started_at,
+                historical,
             });
         }
     }

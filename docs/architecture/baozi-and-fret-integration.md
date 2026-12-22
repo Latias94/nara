@@ -186,7 +186,7 @@ or textures during the sample.
 `PassTargetKey::with_depth_compare` now lets Fret share Nara's reverse-Z scene depth. The
 offscreen probe renders a `WorldSpace3D` panel in the 3D view overlay and compares `GreaterEqual`
 with an `Always` control and a panel-free capture. It projects the panel's logical point through
-the active `Camera3d`, casts the pointer ray back to the same panel transform, and dispatches one
+the active PBR `Camera`, casts the pointer ray back to the same panel transform, and dispatches one
 `Ray3D` action. Back-face and out-of-bounds rays are rejected. The desktop HUD records into final
 color and applies the presented window's safe-area insets as logical root padding.
 [GPU probe](../../tests/integration/ordered_hierarchy.rs)

@@ -405,6 +405,7 @@ impl WaterPlanarReflectionRig3d {
                     ..Camera::pbr_3d()
                 },
                 PlanarReflectionGuard,
+                nara_render_data::InternalViewProducer,
                 OwnedPlanarReflectionCamera {
                     image,
                     view_id,

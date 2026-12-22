@@ -42,14 +42,12 @@ pub use nara_audio as audio;
 #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
 pub use nara_camera_rig as camera_rig;
 
-/// Explicit gameplay observer used to select music from atmosphere volumes.
+#[cfg(feature = "audio")]
 #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, nara_ecs::Resource)]
-pub enum PrimaryMusicObserver {
-    Listener2d(nara_ecs::Entity),
-    Listener3d(nara_ecs::Entity),
-    Player(nara_ecs::Entity),
-}
+mod atmosphere_music;
+#[cfg(feature = "audio")]
+#[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
+pub use atmosphere_music::*;
 #[cfg(feature = "content")]
 pub use nara_content as content;
 #[cfg(feature = "gi-3d")]
@@ -246,6 +244,9 @@ pub use plugins::{DefaultPlugins, MinimalPlugins};
 
 #[cfg(feature = "runtime-core")]
 pub mod prelude {
+    #[cfg(feature = "audio")]
+    #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
+    pub use crate::atmosphere_music::*;
     #[cfg(feature = "debug-draw")]
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
     #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
@@ -296,6 +297,8 @@ pub mod prelude {
     pub use nara_asset::{export_mesh_to_glb, export_scene_to_glb};
     #[cfg(feature = "audio")]
     pub use nara_audio::{builtin_audio_schemas, prelude::*};
+    #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
+    pub use nara_camera_rig::prelude::*;
     #[cfg(feature = "content")]
     pub use nara_content::prelude::*;
     #[cfg(all(feature = "content", feature = "scene-authoring"))]
@@ -465,8 +468,6 @@ pub mod prelude {
     };
     #[cfg(feature = "world-3d-sim")]
     pub use nara_world_3d::{Heightfield3dLoader, prelude::*};
-    #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
-    pub use {crate::PrimaryMusicObserver, nara_camera_rig::prelude::*};
 }
 
 #[cfg(all(test, feature = "ui-source"))]

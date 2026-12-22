@@ -1,4 +1,9 @@
 #[cfg(all(
+    feature = "audio",
+    any(feature = "camera-rig-2d", feature = "camera-rig-3d")
+))]
+mod atmosphere_music;
+#[cfg(all(
     any(target_os = "linux", target_os = "macos", windows),
     feature = "scene-cook",
     feature = "presentation-2d",

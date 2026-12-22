@@ -140,7 +140,7 @@ use nara::prelude::*;
 let mut app = App::new();
 app.add_plugins(DefaultPlugins::new("My Game").with_physics_2d_ppm(32.0))?;
 let world = app.world_mut()?;
-world.spawn((Camera2d::default(), Lighting2d { ambient: Color::rgb(0.15, 0.15, 0.2) }));
+world.spawn((Camera::flat_2d(), Lighting2d { ambient: Color::rgb(0.15, 0.15, 0.2) }));
 world.spawn((PointLight2d::default(), Transform::from_xy(64.0, 32.0)));
 # Ok(())
 # }

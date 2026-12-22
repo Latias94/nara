@@ -288,6 +288,26 @@ impl SpatialRoots<'_, '_> {
         true
     }
 
+    /// Resolves the inherited origin domain, rejecting cycles, missing ancestors and
+    /// exempt markers underneath a movable root. Disabled relays still participate.
+    pub fn checked_exemption(&mut self, entity: Entity) -> Option<bool> {
+        self.visited.clear();
+        let mut cursor = Some(entity);
+        let (mut marked, mut fixed) = (false, false);
+        while let Some(node) = cursor {
+            if !self.visited.insert(node) {
+                return None;
+            }
+            let (parent, transform, exempt) = self.hierarchy.get(node).ok()?;
+            marked |= exempt;
+            if transform || exempt {
+                fixed = exempt;
+            }
+            cursor = parent.map(ChildOf::parent);
+        }
+        (!marked || fixed).then_some(fixed)
+    }
+
     pub fn is_exempt(&mut self, entity: Entity) -> bool {
         self.visited.clear();
         let mut cursor = Some(entity);

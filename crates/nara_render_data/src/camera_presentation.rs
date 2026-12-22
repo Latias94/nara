@@ -2,6 +2,10 @@ use nara_core::Affine3A;
 use nara_ecs::{Entity, Resource, bevy_ecs::entity::EntityHashMap};
 use nara_scene::spatial::GlobalTransform;
 
+/// A renderer-owned view producer that cannot serve as a gameplay observer.
+#[derive(nara_ecs::Component, Debug, Clone, Copy)]
+pub struct InternalViewProducer;
+
 /// Unshaken presentation poses of directed cameras and their descendants.
 /// Simulation and physics continue to use canonical spatial transforms.
 #[derive(Default, Resource)]

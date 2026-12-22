@@ -101,7 +101,7 @@ pub use atmosphere3d::{
     DayNightCycle3d, DayNightSample, HeroCloudVolume3d,
 };
 pub use auto_exposure3d::AutoExposure3d;
-pub use camera_presentation::CameraPresentationPoses;
+pub use camera_presentation::{CameraPresentationPoses, InternalViewProducer};
 pub use canvas_group_2d::{
     BackBufferCopy2d, BackBufferSprite2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
     SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,

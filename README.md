@@ -92,6 +92,10 @@ cargo run --locked --example platformer_demo --no-default-features --features 2d
   synchronize with the native window during play. [Input in the 2D quickstart](docs/guides/first-2d-game.md#add-movement-and-an-action)
 - Cooked 3D navigation supports agents with RVO avoidance, dynamic obstacles, and off-mesh links.
   Kira supplies 3D spatial attenuation, Vorbis and Opus streaming, playback control, and crossfade.
+- Create a `Camera` with `Camera::flat_2d()` or `Camera::pbr_3d()`. Both pipelines use the same
+  `CameraRigPlugin`. To change music by location, install `AtmosphereMusicPlugin` with audio and
+  the rig, supply `AtmosphereMusic` and a `PrimaryMusicObserver`, and insert a `MusicDeck`.
+  Only the selected player or listener drives next-bar transitions, even with several views.
 - Both renderers use `CompiledRenderGraph` (with cross-frame persistent ping-pong textures and
   temporal reprojection) and support `RenderLayers`. The 2D renderer includes sprites, tilemaps,
   tiled 2D lighting with JFA SDF soft shadows, particles, and trails. The 3D renderer includes

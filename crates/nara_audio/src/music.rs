@@ -203,6 +203,7 @@ struct Snapshot {
 /// Author stems with matching loop lengths or integer multiples of a common phrase.
 #[derive(Resource)]
 pub struct MusicDeck {
+    instance_id: u64,
     clock: MusicClock,
     stems: Vec<MusicStemSpec>,
     states: Arc<[MusicStateMix]>,
@@ -255,7 +256,9 @@ impl MusicDeck {
                 .map(|s| AtomicU32::new(s.initial_weight.to_bits()))
                 .collect(),
         });
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
+            instance_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             clock,
             stems,
             states: states.into(),
@@ -268,6 +271,12 @@ impl MusicDeck {
             voice: None,
             error: None,
         })
+    }
+
+    /// Process-local identity, stable across moves and playback changes.
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     #[must_use]

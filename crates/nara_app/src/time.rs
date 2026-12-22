@@ -128,9 +128,15 @@ impl VirtualTime {
 pub struct FrameExecutionStart {
     frame: u64,
     started_at: Instant,
+    historical: bool,
 }
 
 impl FrameExecutionStart {
+    /// True for a reproduced display boundary, including recorded pauses.
+    pub const fn is_historical(self) -> bool {
+        self.historical
+    }
+
     pub const fn frame(self) -> u64 {
         self.frame
     }

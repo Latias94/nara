@@ -5,11 +5,13 @@ from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PureWindowsPath
 import ast
+import io
 import json
 import os
 import re
 import shlex
 import subprocess
+import tokenize
 import tomllib
 
 
@@ -342,10 +344,12 @@ def check_tooling_boundaries():
         *all_configurations,
     )
     for profile in ("schema-2d", "schema-3d"):
-        check_dependencies(
-            "nara_cook", re.compile(r"^(?:nara_render_(?:[23]d|frame)|nara_window|nara_input|wgpu|winit)$"),
-            "--no-default-features", "--features", profile, "--target", "all",
-        )
+        options = ("--no-default-features", "--features", profile, "--target", "all")
+        graph = resolved_features("-p", "nara_cook", *options)
+        check_dependency_bans("nara_cook", graph, re.compile(
+            r"^(?:nara_render_[23]d|nara_window|nara_input|wgpu|winit)$"), options)
+        if "runtime" in graph.get("nara_render_frame", ()):
+            raise SystemExit(f"nara_cook {profile} enables nara_render_frame/runtime")
     check_dependencies(
         "nara_cook",
         re.compile(rf"{PHYSICS_3D_PACKAGES}|^(?:wgpu|winit|nara_bake_lighting|nara_pbr_shader|"
@@ -517,11 +521,13 @@ def check_headless_3d_simulation():
 
 
 def check_camera_and_picking_boundaries():
+    check_dependencies("nara_render_frame", re.compile(r"^(?:nara_window|wgpu|winit)$"),
+                       "--no-default-features", "--features", "camera-data", "--target", "all")
     no_renderer_backend = re.compile(r"^(?:wgpu|winit|nara_pbr_shader)$")
     for dimension in ("2d", "3d"):
         check_dependencies(
             "nara_camera_rig",
-            re.compile(r"^(?:nara_render_(?:[23]d|frame)|nara_window|nara_input|nara_app|wgpu|winit)$"),
+            re.compile(r"^(?:nara_render_(?:[23]d|frame)|nara_window|nara_input|nara_app|nara_audio|nara_pbr_shader|wgpu|winit)$"),
             "--no-default-features", "--features", f"schema-{dimension}", "--target", "all",
         )
         check_dependencies(
@@ -529,6 +535,7 @@ def check_camera_and_picking_boundaries():
             "--no-default-features", "--features", f"headless,camera-rig-{dimension},picking-{dimension}",
             "--target", "all", required=("nara_camera_rig", "nara_picking", f"nara_render_{dimension}", "nara_input"),
         )
+    check_dependencies("nara_camera_rig", re.compile(r"^nara_audio$"), "--all-features", "--target", "all")
     for package in ("nara_camera_rig", "nara_picking"):
         check_dependencies(package, no_renderer_backend, "--all-features", "--target", "all", edges="normal,build,dev")
     for package in ("nara_render_3d", "nara_render_3d_extract"):
@@ -621,6 +628,10 @@ def check_reference_game_defaults(game, *target):
 def check_reference_game_profiles(game):
     package = f"nara-{game}"
     manifest = ("--manifest-path", f"{game}/Cargo.toml", "--no-default-features")
+    if game == "reference-game":
+        for target in ((), ("--target", "wasm32-unknown-unknown")):
+            check_dependencies(package, re.compile(rf"^(?:{FLAT_PROFILE_BANS})$"), *manifest,
+                               "--features", "desktop", *target, edges="normal")
     for feature, target in (("desktop", ()), ("web", ("--target", "wasm32-unknown-unknown"))):
         check_reference_game_defaults(game, *target)
         options = (*manifest, "--features", feature, *target)
@@ -628,6 +639,8 @@ def check_reference_game_profiles(game):
         forbidden = rf"{SHIPPING_ASSET_BANS.pattern}|^{'zstd-sys' if feature == 'web' else 'web-sys'}$"
         if game == "reference-game-3d":
             forbidden += r"|^spade$"
+        else:
+            forbidden += rf"|^(?:{FLAT_PROFILE_BANS})$"
         allowed = fret_bitmap_png(package, *options) if "png" in graph else ()
         check_dependencies(package, re.compile(forbidden), *options, allowed=allowed)
         check_play_features("-p", package, *options)
@@ -745,6 +758,11 @@ def check_workspace_manifests(root=Path(".")):
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
             cwd=workspace, encoding="utf-8",
         ))
+        for package in metadata["packages"]:
+            # Cargo has already parsed [features] for every member, including the facade.
+            for feature in package.get("features", {}):
+                if feature.startswith("legacy-"):
+                    raise SystemExit(f"{package['name']} declares retired feature {feature}")
         check_ecs_dependencies(metadata["packages"])
         if workspace == root:
             check_tool_targets(root, metadata["packages"])
@@ -763,6 +781,9 @@ CRATES_2D = {"nara_render_2d", "nara_physics2d"}
 CRATES_3D = {
     "nara_render_3d", "nara_physics3d", "nara_world_3d", *RENDER_3D_EXTENSIONS,
 }
+FLAT_PROFILE_BANS = "|".join(sorted(CRATES_3D | {
+    "nara_pbr_shader", "rerecast", "nara_sprite_3d", "nara_gridmap_3d",
+}))
 MAX_REQUIRED_DEPTH = 7
 
 
@@ -1145,6 +1166,42 @@ def check_packaging_escapes(root=Path(".")):
         raise SystemExit("\n".join(sorted(errors)))
 
 
+# Concrete nextest identities, including unit tests outside tests/integration.
+CAMERA_GPU_TESTS = {
+    "nara_render_2d": (
+        "gpu::sprite_tile::tests::native::meshes::mesh_pixels_follow_the_extracted_parallax_switch_after_live_camera_edits",
+    ),
+    "nara_post_process::integration": (
+        "renderer::post_process::chain::frozen_identity_lut_blends_linear_ramp_within_two_lsb",
+        "renderer::post_process::chain::pixel_canvas_checkerboard_respects_physical_fit_and_independent_sampling",
+    ),
+    "nara_world_3d::integration": (
+        "ocean_volumetrics::native::msaa_changes_reset_geometry_on_both_edges_even_after_a_failed_submission",
+        "ocean_volumetrics::native::godray_history_tracks_admitted_shadows_and_resolution_but_not_intensity",
+        "ocean_volumetrics::native::lut_slot_swap_preserves_lighting_history_while_domain_and_content_changes_reset_it",
+    ),
+    "nara_post_process_3d::temporal_post_process": (
+        "mirrored_camera_preserves_single_sided_draws_and_publishes_its_origin_domain",
+        "depth_of_field_separates_near_focus_and_far_layers",
+    ),
+    "nara_shot::bin/nara-shot": ("smoke::captures_multiple_cameras_with_aovs_and_visual_probes",),
+}
+
+
+def gpu_rule_matches(line, binary, test):
+    """Match one positive disjunct in the repository's line-oriented nextest filters."""
+    rule = line.strip().removeprefix("|").strip()
+    if rule.startswith("(") and rule.endswith(")"):
+        rule = rule[1:-1].strip()
+    selector, _, predicate = rule.partition(" & ")
+    if selector != f"binary_id(={binary})":
+        return False
+    if not predicate or predicate == f"test(={test})":
+        return True
+    pattern = re.fullmatch(r"test\(/(.+)/\)", predicate)
+    return bool(pattern and re.search(pattern[1], test))
+
+
 def check_nextest_gpu_coverage(root=Path(".")):
     """Ensure GPU-ignored tests stay bounded by .config/nextest.toml gpu/gpu-sw groups."""
     root = root.resolve()
@@ -1159,6 +1216,9 @@ def check_nextest_gpu_coverage(root=Path(".")):
             if entry.get("test-group") == group_name
         )
         group_filters[group_name] = combined
+
+    if group_filters["gpu"].strip() != group_filters["gpu-sw"].strip():
+        raise SystemExit("nextest gpu and gpu-sw must cover the same tests")
 
     gpu_ignore = re.compile(
         r'#\[ignore\s*=\s*"([^"]*(?:wgpu|vulkan|gpu|adapter|metal|dx12)[^"]*)"\]', re.I
@@ -1180,22 +1240,24 @@ def check_nextest_gpu_coverage(root=Path(".")):
                     gpu_packages.add(file.relative_to(base_dir).parts[0])
 
     errors = []
+    for group, flt in group_filters.items():
+        for binary, tests in CAMERA_GPU_TESTS.items():
+            for test in tests:
+                if not any(gpu_rule_matches(line, binary, test) for line in flt.splitlines()):
+                    errors.append(f"{binary} {test} missing from nextest test-group '{group}'")
+
     for pkg in sorted(gpu_packages):
         for group_name, flt in group_filters.items():
             covered = (
                 f"binary_id(={pkg})" in flt
                 or f"binary_id(={pkg}::" in flt
-                or (
-                    pkg in ("nara_render_2d", "nara_render_3d", "nara_render_core")
-                    and "nara_render_(2d|3d|core)" in flt
-                )
             )
             if not covered:
                 errors.append(
                     f"package {pkg} has GPU #[ignore] tests missing from nextest test-group '{group_name}'"
                 )
 
-    for crate in ("nara_render_2d", "nara_render_3d", "nara_world_3d"):
+    for crate in ("nara_render_2d", "nara_render_3d", "nara_render_core", "nara_post_process", "nara_world_3d"):
         integ = root / "crates" / crate / "tests/integration"
         if not integ.is_dir():
             continue
@@ -1207,7 +1269,8 @@ def check_nextest_gpu_coverage(root=Path(".")):
                     mods.add(mod)
         for mod in sorted(mods):
             for group_name, flt in group_filters.items():
-                if not re.search(rf"\b{re.escape(mod)}\b", flt):
+                rules = [line for line in flt.splitlines() if f"binary_id(={crate}::integration)" in line]
+                if not any(re.search(rf"\b{re.escape(mod)}\b", rule) for rule in rules):
                     errors.append(
                         f"{crate}::integration::{mod} has GPU #[ignore] tests missing from nextest test-group '{group_name}'"
                     )
@@ -1245,6 +1308,11 @@ SPATIAL_MIGRATION_INPUTS = {
         'for retired_tag in ["set_transform2d", "set_transform3d"] { '
         'value["op"] = json!(retired_tag); '
         'assert!(serde_json::from_value::<ProposalOpWire>(value.clone()).is_err()); }',
+    ),
+    "crates/nara_scene_data/src/authoring/migration/camera/tests.rs": (
+        'assert!(camera_track_destination("nara.Transform2d", "rotation", Vec::new).is_err());',
+        'let id = ComponentTypeId::new("nara.Transform2d"); src.documents[0].entities[0].components.insert('
+        'id.clone(), SceneComponent::Unknown(crate::authoring::UnknownComponent { type_id: id,',
     ),
     "crates/nara_scene_data/src/authoring/migration/spatial.rs": (
         '#[schema(crate = "nara_reflect", id = "nara.Transform2d", version = 1, default)] struct PlanarSource',
@@ -1292,13 +1360,13 @@ SPATIAL_MIGRATION_INPUTS = {
 }
 
 
-def migration_input_spans(relative, source):
-    if relative not in SPATIAL_MIGRATION_INPUTS:
+def migration_input_spans(relative, source, inputs=SPATIAL_MIGRATION_INPUTS):
+    if relative not in inputs:
         return []
     tokens = list(rust_tokens(source))
     values = [token for token, _ in tokens]
     spans = []
-    for context in SPATIAL_MIGRATION_INPUTS[relative]:
+    for context in inputs[relative]:
         expected = [token for token, _ in rust_tokens(context)]
         for start, token in enumerate(values):
             if token != expected[0] or values[start:start + len(expected)] != expected:
@@ -1337,6 +1405,214 @@ def check_retired_spatial_tokens(root=Path(".")):
                 continue
             line = source.count("\n", 0, match.start()) + 1
             violations.append(f"{relative}:{line} uses retired spatial token {match.group()}")
+    if violations:
+        raise SystemExit("\n".join(violations))
+
+
+RETIRED_CAMERA_SYMBOLS = (
+    'Camera2d', 'Camera3d', 'Camera2dSource', 'Camera3dSource',
+    'Projection3dSource', 'Projection3d', 'Camera2dPlugin', 'CAMERA_2D_PLUGIN_ID',
+    'Camera2dExtractSet', 'Camera3dExtractSet', 'install_camera3d_extraction', 'CameraViews2d',
+    'CameraLayers2d', 'CameraShot2d', 'CameraShot3d', 'CameraShotOverride3d',
+    'CameraShotOverrides2d', 'CameraShotOverrides3d', 'HydratedCamera2d', 'CameraSourceHydrationSet',
+    'CameraPresentationPoses3d', 'CameraBrain2d', 'CameraBrain3d', 'VirtualCamera2d',
+    'VirtualCamera3d', 'CameraRig2d', 'CameraRig2dPlugin', 'CameraRig3dPlugin',
+    'CAMERA_RIG_2D_PLUGIN_ID', 'CAMERA_RIG_3D_PLUGIN_ID', 'CameraRig3dSet', 'CameraBounds2d',
+    'CameraFraming2d', 'CameraShake2d', 'CameraShake3d', 'CameraShake2dState',
+    'CameraShake3dState', 'CameraTracking2d', 'CameraControls2d', 'CameraTarget2d',
+    'CameraTarget3d', 'CameraTargetGroup2d', 'CameraLens3d', 'LensTrack3d',
+    'VirtualCameras2d', 'VirtualCameras3d', 'CameraRig3d',
+)
+RETIRED_CAMERA_IDS = (
+    'nara.camera-2d',
+    'nara.camera-rig-2d',
+    'nara.render.3d.camera-rig',
+)
+RETIRED_CAMERA_TOKENS = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, RETIRED_CAMERA_SYMBOLS + RETIRED_CAMERA_IDS)) + r")\b", re.ASCII
+)
+
+RETIRED_RIG_MODULE = re.compile(
+    r"\b(?:mod|use|as)\s+(?:r#)?rig[23]d\b|\b(?:r#)?rig[23]d\s*::|::\s*(?:r#)?rig[23]d\b|"
+    r"\buse\s+[\w\s#:,*]*\{[\w\s#:,*{}]*?\brig[23]d\b", re.ASCII
+)
+BINARY_ASSETS = {".fretb", ".png", ".wav", ".otf", ".ttf", ".glb", ".ogg", ".nm3s", ".opus"}
+
+
+def retired_feature_uses(source):
+    if 'legacy-' not in source or 'cfg' not in source:
+        return
+    items = list(rust_tokens(source))
+    tokens = [token for token, _ in items]
+    for index, token in enumerate(tokens):
+        if token not in {"cfg", "cfg_attr"}:
+            continue
+        start = index + 1
+        if tokens[start:start + 1] == ["!"]:
+            start += 1
+        if tokens[start:start + 1] != ["("]:
+            continue
+        for pos in range(start + 3, rust_group_end(tokens, start)):
+            if tokens[pos - 2:pos] == ["feature", "="]:
+                feature = rust_string_value(tokens[pos])
+                if feature and feature.startswith("legacy-"):
+                    yield items[pos][1], feature
+
+
+# Each context admits only its literal tokens, once, in the specified source.
+CAMERA_MIGRATION_INPUTS = {
+    'crates/nara_scene_data/src/authoring/migration/camera/catalog.rs': (
+        'descriptor!(Planar, "nara.Camera2dSource", {',
+        'descriptor!(Spatial, "nara.Camera3dSource", {',
+        'descriptor!(Projection, "nara.Projection3dSource", {',
+        'descriptor!(FlatBrain, "nara.CameraBrain2d", {',
+        'descriptor!(PbrBrain, "nara.CameraBrain3d", {',
+        'descriptor!(FlatShot, "nara.VirtualCamera2d", {',
+        'descriptor!(PbrShot, "nara.VirtualCamera3d", {',
+        'descriptor!(Follow, "nara.CameraRig2d", {',
+        'descriptor!(Framing, "nara.CameraFraming2d", {',
+        'descriptor!(Bounds, "nara.CameraBounds2d", {',
+        'descriptor!(FlatShake, "nara.CameraShake2d", {',
+        'descriptor!(PbrShake, "nara.CameraShake3d", {',
+        'descriptor!(Lens, "nara.CameraLens3d", {',
+        'pub(super) const IDS: [(&str, &str); 15] = [ ("nara.Camera2dSource", "nara.Camera"), '
+        '("nara.Camera3dSource", "nara.Camera"), ("nara.Projection3dSource", "nara.Camera"), '
+        '("nara.Camera2d", "nara.Camera"), ("nara.Camera3d", "nara.Camera"), ("nara.CameraBrain2d", '
+        '"nara.CameraBrain"), ("nara.CameraBrain3d", "nara.CameraBrain"), ("nara.VirtualCamera2d", '
+        '"nara.VirtualCamera"), ("nara.VirtualCamera3d", "nara.VirtualCamera"), ("nara.CameraRig2d", '
+        '"nara.CameraFollow"), ("nara.CameraFraming2d", "nara.CameraFraming"), '
+        '("nara.CameraBounds2d", "nara.CameraConfiner"), ("nara.CameraShake2d", "nara.CameraShake"), '
+        '("nara.CameraShake3d", "nara.CameraShake"), ("nara.CameraLens3d", "nara.CameraLens"), ];',
+    ),
+    'crates/nara_scene_data/src/authoring/migration/camera.rs': (
+        'if matches!(id.as_str(), "nara.Camera2d" | "nara.Camera3d") {',
+        '("nara.Camera2d" | "nara.Camera3d", _) => {',
+        '&& (*version != 1 || matches!(id.as_str(), "nara.Camera2d" | "nara.Camera3d"))',
+    ),
+    'crates/nara_scene_data/src/authoring/migration/spatial/requirements.rs': (
+        'const PLANAR: &[&str] = &[ "nara.Bone2d", "nara.Camera2dSource", "nara.CameraBrain2d", '
+        '"nara.CanvasGroup2d",',
+        '"nara.Trail2d", "nara.VirtualCamera2d", ];',
+        '"nara.BoneSocket", "nara.Camera3dSource", "nara.CameraBrain3d", "nara.Collider3dSource",',
+        '"nara.VehicleWheel3d", "nara.VirtualCamera3d", "nara.Water3d",',
+    ),
+    'crates/nara_scene/src/cooked/wire.rs': (
+        'const RETIRED_CAMERAS: [&str; 15] = [ "nara.Camera2dSource", "nara.Camera3dSource", '
+        '"nara.Projection3dSource", "nara.Camera2d", "nara.Camera3d", "nara.CameraBrain2d", '
+        '"nara.CameraBrain3d", "nara.VirtualCamera2d", "nara.VirtualCamera3d", "nara.CameraRig2d", '
+        '"nara.CameraFraming2d", "nara.CameraBounds2d", "nara.CameraShake2d", "nara.CameraShake3d", '
+        '"nara.CameraLens3d", ];',
+    ),
+    'crates/nara_scene/tests/integration/cooked.rs': (
+        'retired!(camera2d_source, "nara.Camera2dSource");',
+        'retired!(camera3d_source, "nara.Camera3dSource");',
+        'retired!(projection3d_source, "nara.Projection3dSource");',
+        'retired!(camera2d, "nara.Camera2d");',
+        'retired!(camera3d, "nara.Camera3d");',
+        'retired!(camera_brain2d, "nara.CameraBrain2d");',
+        'retired!(camera_brain3d, "nara.CameraBrain3d");',
+        'retired!(virtual_camera2d, "nara.VirtualCamera2d");',
+        'retired!(virtual_camera3d, "nara.VirtualCamera3d");',
+        'retired!(camera_rig2d, "nara.CameraRig2d");',
+        'retired!(camera_framing2d, "nara.CameraFraming2d");',
+        'retired!(camera_bounds2d, "nara.CameraBounds2d");',
+        'retired!(camera_shake2d, "nara.CameraShake2d");',
+        'retired!(camera_shake3d, "nara.CameraShake3d");',
+        'retired!(camera_lens3d, "nara.CameraLens3d");',
+        '#[schema(id = "nara.CameraBrain3d", version = 1)] struct Brain {',
+    ),
+    'crates/nara_animation/src/clip.rs': (
+        'fn camera_translation(id: &str, path: &str) -> bool { id == "nara.CameraShake2d" && path == '
+        '"max_translation" }',
+    ),
+    'crates/nara_animation/tests/integration/timeline.rs': (
+        'tracks: vec![shake("nara.CameraShake2d", Value::Vec2), cut.clone()],',
+        'let id = nara_reflect::ComponentTypeId::new("nara.CameraShake2d");',
+    ),
+    'crates/nara_animation/tests/integration/animation_graph/reload_regressions.rs': (
+        'let flat = instance("nara.Camera2dSource"); let pbr = instance("nara.Camera3dSource");',
+        'let track = PropertyTrack::new( target, ComponentTypeId::new("nara.Camera2dSource"), '
+        '"active".parse().unwrap(),',
+    ),
+}
+
+
+def camera_definition_spans(source):
+    """Only the three audited Python assignments may declare the retired spellings."""
+    expected = {
+        "RETIRED_CAMERA_SYMBOLS": RETIRED_CAMERA_SYMBOLS,
+        "RETIRED_CAMERA_IDS": RETIRED_CAMERA_IDS,
+        "CAMERA_MIGRATION_INPUTS": CAMERA_MIGRATION_INPUTS,
+    }
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    spans = []
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        name = getattr(node.targets[0], "id", None)
+        if name not in expected:
+            continue
+        try:
+            if ast.literal_eval(node.value) != expected.pop(name):
+                continue
+        except (ValueError, SyntaxError):
+            continue
+        for value in ast.walk(node.value):
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                spans.append(((value.lineno, value.col_offset), (value.end_lineno, value.end_col_offset)))
+    # Tokenize adjacent literals separately so even an intervening comment is checked.
+    offsets = [0]
+    for line in source.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    return [(offsets[t.start[0] - 1] + t.start[1], offsets[t.end[0] - 1] + t.end[1])
+            for t in tokenize.generate_tokens(io.StringIO(source).readline)
+            if t.type == tokenize.STRING and any(
+                start <= t.start and t.end <= end for start, end in spans)]
+
+
+def check_retired_camera_tokens(root=Path(".")):
+    roots = (
+        "src", "crates", "tests", "examples", "reference-game", "reference-game-3d", "tools",
+        "ci", ".github", "docs/architecture", "docs/guides", "README.md", "Cargo.toml",
+    )
+    files = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *roots],
+        cwd=root, encoding="utf-8",
+    ).split("\0")
+    violations = []
+    for relative in sorted(set(files)):
+        path = Path(root) / relative
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        try:
+            source = data.decode("utf-8").replace("\r\n", "\n")
+        except UnicodeDecodeError as error:
+            if path.suffix.lower() not in BINARY_ASSETS:
+                violations.append(f"{relative}: invalid UTF-8 at byte {error.start}")
+            continue
+        if "\0" in source:
+            if path.suffix.lower() not in BINARY_ASSETS:
+                violations.append(f"{relative}: NUL byte in text file")
+            continue
+        for match in RETIRED_RIG_MODULE.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            violations.append(f"{relative}:{line} uses retired camera module {match.group()}")
+        for offset, feature in retired_feature_uses(source):
+            line = source.count("\n", 0, offset) + 1
+            violations.append(f"{relative}:{line} uses retired feature {feature}")
+        matches = list(RETIRED_CAMERA_TOKENS.finditer(source))
+        if not matches:
+            continue
+        spans = (camera_definition_spans(source) if relative == "ci/check_boundaries.py"
+                 else migration_input_spans(relative, source, CAMERA_MIGRATION_INPUTS))
+        for match in matches:
+            if not any(a <= match.start() and match.end() <= b for a, b in spans):
+                line = source.count("\n", 0, match.start()) + 1
+                violations.append(f"{relative}:{line} uses retired camera token {match.group()}")
     if violations:
         raise SystemExit("\n".join(violations))
 
@@ -1508,6 +1784,7 @@ def read_rust_sources(directory):
 
 
 def check_source_size(root=Path(".")):
+    production_limits = {"nara_render_data": 28_000, "nara_render_2d": 28_500}
     packages = [(Path("."), 1_500)]
     packages.extend(
         (manifest.parent.relative_to(root), 30_000)
@@ -1519,13 +1796,17 @@ def check_source_size(root=Path(".")):
         source = package if package == capture else package / "src"
         sources = read_rust_sources(root / source)
         total = sum(len(source.splitlines()) for source in sources.values())
+        if not package.name:
+            print(f"root src: {total:,} Rust lines")
+            if total > limit:
+                raise SystemExit(f"root src has {total:,} Rust lines, above the {limit:,}-line limit")
         if package.name == "nara_project" and total > PROJECT_SOURCE_LIMIT:
             raise SystemExit(f"{source.as_posix()} has {total:,} Rust lines, "
                              f"above the {PROJECT_SOURCE_LIMIT:,}-line limit")
         if package.name in TOOLING_PACKAGES:
             print(f"{source.as_posix()}: {total:,} Rust lines")
         report_production = package.name in (
-            *ASSET_CRATES, *EDITOR_CRATES, "nara_nav", "nara_nav_bake",
+            *production_limits, *ASSET_CRATES, *EDITOR_CRATES, "nara_nav", "nara_nav_bake",
             "nara_render_3d", "nara_render_3d_extract", "nara_render_3d_passes",
         )
         if total <= limit and not report_production:
@@ -1534,6 +1815,9 @@ def check_source_size(root=Path(".")):
         production = total - unit_tests
         if report_production:
             print(f"{source.as_posix()}: {production:,} production Rust lines")
+        if package.name in production_limits and production > production_limits[package.name]:
+            raise SystemExit(f"{source.as_posix()} has {production:,} production Rust lines, "
+                             f"above the {production_limits[package.name]:,}-line limit")
         if production <= limit:
             continue
         integration_tests = sum(
@@ -1608,6 +1892,7 @@ def main(argv=None):
                         help="Skip the WebGPU shader unit-test build and run")
     args = parser.parse_args(argv)
     check_retired_spatial_tokens()
+    check_retired_camera_tokens()
     check_asset_classification()
     check_workspace_manifests()
     check_workspace_dag_health()
@@ -1637,7 +1922,7 @@ def main(argv=None):
         "nav-3d": SHIPPING_BANS.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
-        extra_opposite = f"|nara_world_3d|nara_pbr_shader|{RENDER_3D_EXTENSIONS_PATTERN}" if other == "3d" else ""
+        extra_opposite = f"|{FLAT_PROFILE_BANS}" if other == "3d" else ""
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}{extra_opposite})$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
@@ -1692,7 +1977,9 @@ def main(argv=None):
         "nara", re.compile(r"^nara_input$"),
         "--no-default-features", "--features", "render-3d", required=("nara_vfx_3d",),
     )
-    check_dependencies("nara_render_3d", re.compile(r"^(nara_input|nara_physics3d|nara_camera_rig|nara_picking)$"), "--all-features")
+    for renderer in ("nara_render_3d", "nara_render_3d_extract", "nara_render_3d_passes"):
+        check_dependencies(renderer, re.compile(r"^(nara_input|nara_physics3d|nara_camera_rig|nara_picking)$"),
+                           "--all-features", "--target", "all")
     check_dependencies(
         "nara", SHIPPING_BANS,
         "--no-default-features", "--features",
@@ -1759,7 +2046,7 @@ def main(argv=None):
     first_game = Path("examples/first_game.rs")
     lines = len(first_game.read_text(encoding="utf-8").splitlines())
     if lines > 100:
-        print(f"Warning: {first_game} has {lines} lines, above the 100-line target")
+        raise SystemExit(f"{first_game} has {lines} lines, above the 100-line limit")
     print("Dependency and source boundaries passed.")
 
 

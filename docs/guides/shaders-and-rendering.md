@@ -70,7 +70,7 @@ fn beacon(world: &mut World, source: &str) -> Result<Entity, Box<dyn std::error:
 
 Insert the component for each effect on its camera. `HdrSettings` selects tone mapping (3D cameras
 default to AgX). Use `TaaSettings` for temporal antialiasing, `SsrSettings` for screen-space
-reflections, `DepthOfFieldSettings` (optionally driven by `CameraLens3d` / `LensTrack3d`),
+reflections, `DepthOfFieldSettings` (optionally driven by `CameraLens` / `LensTrack`),
 `MotionBlurSettings`, `BloomSettings::hdr()` / `BloomSettings::soft_2d()`,
 `VignetteSettings`, `ScreenFadeSettings`, and `SharpenSettings::mild()` / `strong()`.
 `FxaaSettings` and dual-LUT `ColorGradingSettings` add antialiasing and seasonal/mood color
@@ -166,7 +166,7 @@ let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None)?;
 let mut builder = OffscreenRunner::builder(gpu, app, Extent2d::new(8, 8).unwrap(), Default::default())?;
 let image = builder.primary_image().image();
 builder.app_mut().world_mut()?.spawn((
-    Camera3d::default().with_target(RenderTarget::Image(image)).with_clear_color(Color::WHITE),
+    Camera::pbr_3d().with_target(RenderTarget::Image(image)).with_clear_color(Color::WHITE),
     HdrSettings::linear(),
     Tint([0.0, 0.0, 1.0, 1.0]),
 ));

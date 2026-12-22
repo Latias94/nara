@@ -25,7 +25,9 @@ test-group = "subprocess-tools"
 # Serialize GPU-heavy workspace binaries without throttling CPU-only tests.
 [[profile.default.overrides]]
 filter = '''
-  (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
+  (binary_id(=nara_render_2d) & test(/^gpu::/))
+  | (binary_id(=nara_render_3d) & test(/^gpu::/))
+  | (binary_id(=nara_render_core) & test(/^gpu::/))
   | (binary_id(=nara_render_3d_extract) & test(/^gpu::/))
   | (binary_id(=nara_render_3d_passes) & test(/^(bindings|material)::tests::/))
   | (binary_id(=nara_ibl_3d) & test(/^(cache::tests::|ibl_tests::)/))
@@ -94,7 +96,9 @@ inherits = "ci"
 # Use the same GPU selection as the default profile, serialized for software Vulkan.
 [[profile.ci-sw-gpu.overrides]]
 filter = '''
-  (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
+  (binary_id(=nara_render_2d) & test(/^gpu::/))
+  | (binary_id(=nara_render_3d) & test(/^gpu::/))
+  | (binary_id(=nara_render_core) & test(/^gpu::/))
   | (binary_id(=nara_render_3d_extract) & test(/^gpu::/))
   | (binary_id(=nara_render_3d_passes) & test(/^(bindings|material)::tests::/))
   | (binary_id(=nara_ibl_3d) & test(/^(cache::tests::|ibl_tests::)/))

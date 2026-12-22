@@ -380,12 +380,12 @@ jobs:
       - name: Test native reflection diagnostics
         if: matrix.suite == 'core' && runner.os == 'Linux'
         run: cargo nextest run --locked -p nara_reflect --no-default-features --no-tests fail
-      - name: Test built-in schema round trips
+      - name: Test atmosphere music, spatial schedules and built-in schema round trips
         if: matrix.suite == 'core' && runner.os == 'Linux'
         run: >-
           cargo nextest run --locked -p nara
-          --features ui-source,scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio-occlusion-3d,camera-rig-2d,camera-rig-3d,picking-3d
-          -E 'binary(=integration) & test(/^builtin_schema_round_trip::/)' --no-tests fail
+          --features ui-source,scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio-occlusion-3d,camera-rig-2d,camera-rig-3d,picking-3d,world-3d
+          -E 'binary(=integration) & test(/^(atmosphere_music|spatial_schedules|builtin_schema_round_trip)::/)' --no-tests fail
       - name: Test offscreen capture helper without GPU
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara_shot --no-tests fail

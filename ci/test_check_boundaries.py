@@ -1,5 +1,6 @@
 import json
 import re
+import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stdout
@@ -16,6 +17,132 @@ else:
 PIN = "bb96e0a0302d932993a6ddd5e5604a24611ce18e"
 GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
+
+
+class RetiredCameraTokenTests(unittest.TestCase):
+    names = check_boundaries.RETIRED_CAMERA_SYMBOLS + check_boundaries.RETIRED_CAMERA_IDS
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def scan(self, relative, source):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(source if isinstance(source, bytes) else source.encode("utf-8"))
+        with patch.object(check_boundaries.subprocess, "check_output", return_value=relative + "\0"):
+            check_boundaries.check_retired_camera_tokens(self.root)
+
+    def test_all_retired_tokens_in_all_contexts(self):
+        self.assertEqual(len(set(check_boundaries.RETIRED_CAMERA_SYMBOLS)), 47)
+        self.assertEqual(len(set(self.names)), 50)
+        for path, template in (
+            ("src/lib.rs", "type Alias = {};"), ("tests/foo.rs", "pub use old::{} as A;"),
+            ("crates/demo/src/lib.rs", "use old::{};"), ("examples/demo.rs", "old::{}::new();"),
+            ("src/module.rs", "#[cfg(any())] pub mod {};"), ("reference-game/a.ron", '(id: "nara.{}")'),
+            ("reference-game-3d/a.json", '{{"type":"{}"}}'), ("tools/starter.rs.in", "// {}"),
+            (".github/workflows/build.yml", "run: {}"), ("ci/test_check_boundaries.py", "# {}"),
+            ("README.md", "中{}文"), ("Cargo.toml", '{} = []'),
+        ):
+            with self.subTest(path=path), self.assertRaises(SystemExit) as caught:
+                self.scan(path, "\n".join(template.format(name) for name in self.names))
+            self.assertEqual(str(caught.exception).splitlines(), [
+                f"{path}:{line} uses retired camera token {name}" for line, name in enumerate(self.names, 1)
+            ])
+
+    def test_corrupt_text_is_rejected_even_if_it_looks_binary(self):
+        for path in ("src/lib.rs", "tools/starter.rs.in", "tools/untracked.template", ".github/build.yml"):
+            for bad, error in ((b"\0", "NUL"), (b"\xff", "invalid UTF-8")):
+                with self.subTest(path=path, bad=bad), self.assertRaisesRegex(SystemExit, error):
+                    self.scan(path, b"// " + bad + b"\nuse old::" + self.names[0].encode() + b";")
+        self.scan("examples/texture.png", b"\x89PNG\r\n\x1a\n\0")
+
+    def test_rig_modules_include_aliases_paths_and_nested_exports(self):
+        for name in ("rig2d", "rig3d"):
+            for source in (f"pub mod {name};", f"mod {name} {{}}", f"{name}::run();",
+                           f"use crate::{name};", f"pub use foo::{name} as alias;",
+                           f"pub use foo as {name};", f"pub use foo::{{bar, {name}}};",
+                           f"use r#{name}::item;", f"use {name} as alias;"):
+                with self.subTest(source=source), self.assertRaisesRegex(SystemExit, "retired camera module"):
+                    self.scan("tools/template.rs.in", source)
+
+    def test_rig_local_names_and_unrelated_keys_are_allowed(self):
+        self.scan("src/lib.rs", "fn f() { let rig2d = 1; let rig3d = rig2d; }")
+        self.scan("tools/input.json", '{"rig2d": 1, "rig3d": 2}')
+        self.scan("README.md", "The variables rig2d and rig3d are counters.")
+
+    def test_rejects_legacy_cfg_but_allows_unrelated_feature_text(self):
+        feature = "legacy-camera"
+        for cfg in (f'#[cfg(feature = "{feature}")]', f'#[cfg_attr(any(feature="{feature}"),test)]',
+                    f'cfg!(all(test, feature = r#"{feature}"#))'):
+            with self.subTest(cfg=cfg), self.assertRaisesRegex(SystemExit, "retired feature legacy-"):
+                self.scan("src/lib.rs", cfg)
+        self.scan("src/lib.rs", 'let feature = "legacy-camera";')
+
+    def test_real_git_index_and_untracked_template_exclude_plans(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        for path in ("README.md", "tools/untracked.template", "docs/plans/history.md"):
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("\n".join(self.names), encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=self.root, check=True)
+        with self.assertRaises(SystemExit) as caught:
+            check_boundaries.check_retired_camera_tokens(self.root)
+        self.assertEqual(len(str(caught.exception).splitlines()), 2 * len(self.names))
+        self.assertNotIn("history.md", str(caught.exception))
+        for name in self.names:
+            self.assertIn(f"uses retired camera token {name}", str(caught.exception))
+
+    def test_only_audited_literal_spans_once(self):
+        for path, contexts in check_boundaries.CAMERA_MIGRATION_INPUTS.items():
+            with self.subTest(path=path):
+                source = "\n".join(contexts)
+                self.scan(path, source)
+                for bad in (source + source, '// ' + contexts[0], 'r#"' + contexts[0] + '"#'):
+                    with self.assertRaisesRegex(SystemExit, "retired camera token"):
+                        self.scan(path, bad)
+                with self.assertRaises(SystemExit) as caught:
+                    self.scan(path, source + ' // ' + ' '.join(self.names))
+                self.assertEqual(len(str(caught.exception).splitlines()), len(self.names))
+
+    def test_definition_cannot_exempt_same_line_payload(self):
+        path = "ci/check_boundaries.py"
+        source = Path(check_boundaries.__file__).read_text(encoding="utf-8")
+        self.scan(path, source)
+        extra = self.names[0]
+        with self.assertRaisesRegex(SystemExit, "retired camera token"):
+            self.scan(path, source.replace(repr(extra), repr(extra) + ', # ' + extra + '\n    ' + repr(extra), 1))
+
+    def test_preserves_distinct_types_and_ascii_identifier_boundaries(self):
+        self.scan("docs/guides/cameras.md", """
+            CameraCut3d CameraLightingCut3d CameraEntityExclusions3d CameraShading3d CameraGeometry3d
+            PortalVisibilityCamera3d ModelCamera3d ModelCameraProjection PointProjection3d
+            ViewportCamera2D ViewportCamera3D CameraFramingGuide2d PixelArtPreset2d ParallaxLayer2d
+            ViewMapping2d ViewMapping3d FlyCamera3d OrbitCamera3d SpringArm3d SpringArmSweep3d
+            AudioListener2d AudioListener3d AudioListenerPoses3d CameraPresentationPoses Camera
+            CameraRigPlugin CameraProjection CameraLens LensTrack CameraShake VirtualCamera CameraBrain
+        """ + ' '.join('prefix_' + name + '_suffix' for name in self.names))
+
+
+class CameraBoundaryTests(unittest.TestCase):
+    def test_cook_schema_admits_data_and_bridge_but_rejects_runtime(self):
+        with patch.object(check_boundaries, "check_dependencies"), patch.object(
+            check_boundaries, "resolved_features", return_value={"nara_render_frame": {"camera-data", "camera-bridge"}}
+        ) as graph:
+            check_boundaries.check_tooling_boundaries()
+            for profile in ("schema-2d", "schema-3d"):
+                def features(*args):
+                    return injected if profile in args else {}
+
+                graph.side_effect = features
+                for package in ("nara_render_2d", "nara_render_3d", "nara_window", "nara_input", "wgpu", "winit"):
+                    injected = {package: set()}
+                    with self.assertRaisesRegex(SystemExit, package):
+                        check_boundaries.check_tooling_boundaries()
+                injected = {"nara_render_frame": {"runtime"}}
+                with self.assertRaisesRegex(SystemExit, "nara_render_frame/runtime"):
+                    check_boundaries.check_tooling_boundaries()
 
 
 class RetiredSpatialTokenTests(unittest.TestCase):
@@ -52,7 +179,7 @@ class RetiredSpatialTokenTests(unittest.TestCase):
     def test_preserves_uv_and_view_callback_types_and_unified_symbols(self):
         self.check_source("src/lib.rs", """
             UvTransform2d ViewEntityTransform2d Transform GlobalTransform SpatialPlugin
-            RenderOrder2d GlobalRenderOrder2d OriginExempt CameraPresentationPoses3d
+            RenderOrder2d GlobalRenderOrder2d OriginExempt CameraPresentationPoses
             MyTransform3d Transform2dExtension
         """)
 
@@ -75,6 +202,13 @@ class RetiredSpatialTokenTests(unittest.TestCase):
         self.check_source("crates/nara_scene_data/src/authoring/migration/spatial.rs",
                           '#[schema(crate = "nara_reflect", id = "nara.Transform2d", version = 1, default)] '
                           'struct PlanarSource {}')
+
+    def test_spatial_inputs_in_camera_migration_are_literal_only(self):
+        path = "crates/nara_scene_data/src/authoring/migration/camera/tests.rs"
+        for context in check_boundaries.SPATIAL_MIGRATION_INPUTS[path]:
+            self.check_source(path, context)
+            with self.assertRaisesRegex(SystemExit, "retired spatial token"):
+                self.check_source(path, context + ' // nara.Transform2d')
 
     def test_retired_wire_tags_are_only_allowed_in_the_decoder_rejection(self):
         path = "crates/nara_dev_protocol/src/editor_ipc.rs"
@@ -337,6 +471,19 @@ class PackagingEscapeTests(unittest.TestCase):
         )
         check_boundaries.check_packaging_escapes(self.root)
 
+    def test_both_gpu_filters_can_agree_and_still_miss_a_camera_test(self):
+        cfg = self.root / ".config/nextest.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        source = Path(".config/nextest.toml").read_text(encoding="utf-8")
+        rule = "binary_id(=nara_render_2d) & test(/^gpu::/)"
+        self.assertEqual(source.count(rule), 2)
+        cfg.write_text(source.replace(rule, rule.replace("^gpu::", "^other::")), encoding="utf-8")
+        with self.assertRaises(SystemExit) as caught:
+            check_boundaries.check_nextest_gpu_coverage(self.root)
+        for group in ("gpu", "gpu-sw"):
+            self.assertRegex(str(caught.exception), rf"nara_render_2d .*mesh_pixels_follow_.*'{group}'")
+
+    @patch.object(check_boundaries, "CAMERA_GPU_TESTS", {})
     def test_nextest_gpu_coverage_rejects_unlisted_package_and_module(self):
         cfg = self.root / ".config/nextest.toml"
         cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -359,6 +506,9 @@ class PackagingEscapeTests(unittest.TestCase):
             encoding="utf-8",
         )
         check_boundaries.check_nextest_gpu_coverage(self.root)
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("alpha|beta", "alpha", 1), encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "gpu and gpu-sw"):
+            check_boundaries.check_nextest_gpu_coverage(self.root)
 
 
 class FretLockfileTests(unittest.TestCase):
@@ -521,7 +671,7 @@ class BoundaryCliTests(unittest.TestCase):
             }
             for profile in ("2d", "full-2d"):
                 for target in ((), ("--target", "wasm32-unknown-unknown")):
-                    for forbidden in ("nara_render_3d_extract", "nara_render_3d_passes"):
+                    for forbidden in check_boundaries.FLAT_PROFILE_BANS.split("|"):
                         self.assertRegex(forbidden, selections[profile, target])
             self.assertEqual(
                 [call.args for call in checks["check_stock_wasm_shader_compilers"].call_args_list],
@@ -988,10 +1138,6 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_bake_lighting", ("--all-features", "--target", "all"), ("wgpu", "winit")),
             ("nara_nav_bake", ("--all-features", "--target", "all"), ("wgpu", "winit")),
             ("nara_cook", ("--all-features", "--target", "all"), ("wgpu", "winit")),
-            ("nara_cook", ("--no-default-features", "--features", "schema-2d", "--target", "all"),
-             ("nara_render_frame", "nara_render_2d", "nara_window", "nara_input")),
-            ("nara_cook", ("--no-default-features", "--features", "schema-3d", "--target", "all"),
-             ("nara_render_frame", "nara_render_3d", "nara_window", "nara_input")),
             ("nara_cook", ("--no-default-features", "--features", "2d", "--target", "all"),
              ("wgpu", "winit", "nara_physics3d", "rapier3d", "parry3d", "rerecast",
               "nara_bake_lighting", "nara_pbr_shader", "nara_render_3d", "nara_window", "nara_input")),
@@ -1013,7 +1159,9 @@ class CoreDependencyTests(unittest.TestCase):
                             return allowed | {dependency}
                         return allowed
 
-                    with patch.object(check_boundaries, "packages", side_effect=graph):
+                    with patch.object(check_boundaries, "packages", side_effect=graph), patch.object(
+                        check_boundaries, "resolved_features", return_value={},
+                    ):
                         with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {dependency}$"):
                             check_boundaries.check_tooling_boundaries()
 
@@ -1276,6 +1424,12 @@ class ToolTargetTests(unittest.TestCase):
             )
         ]}
 
+    def test_workspace_rejects_legacy_feature_declaration(self):
+        manifest = check_boundaries.tomllib.loads('[features]\nlegacy-camera = []\n')
+        self.metadata["packages"][0].update(manifest)
+        with self.assertRaisesRegex(SystemExit, "nara declares retired feature legacy-camera"):
+            self.check()
+
     def check(self, game_dependency=None):
         def workspace_metadata(command, *, cwd, encoding):
             if cwd == self.root:
@@ -1436,7 +1590,7 @@ class PbrBoundaryTests(unittest.TestCase):
             )
         for crate in ("nara_camera_rig", "nara_picking"):
             graph.assert_any_call("-p", crate, "--all-features", "--target", "all", edges="normal,build,dev")
-            for forbidden in ("wgpu", "winit", "nara_pbr_shader"):
+            for forbidden in ("wgpu", "winit", "nara_pbr_shader", *(("nara_audio",) if crate == "nara_camera_rig" else ())):
                 def packages(*args, edges):
                     if args[1] == crate and "--all-features" in args:
                         return {forbidden}
@@ -1451,7 +1605,7 @@ class PbrBoundaryTests(unittest.TestCase):
     def test_camera_schema_profiles_reject_runtime_dependencies(self):
         for profile in ("schema-2d", "schema-3d"):
             for dep in ("nara_render_2d", "nara_render_3d", "nara_render_frame", "nara_window",
-                        "nara_input", "nara_app", "wgpu", "winit"):
+                        "nara_input", "nara_app", "wgpu", "winit", "nara_audio", "nara_pbr_shader"):
                 def graph(*args, edges):
                     if args == ("-p", "nara_camera_rig", "--no-default-features", "--features", profile,
                                 "--target", "all"):

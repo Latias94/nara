@@ -1,16 +1,4 @@
 use nara_app::{Plugin, PluginGroup, PluginGroupBuilder};
-#[cfg(any(
-    feature = "debug-hud",
-    all(
-        feature = "runtime-ui",
-        any(feature = "render-3d", feature = "camera-rig-3d")
-    ),
-    all(feature = "scene-3d", feature = "scene-cooked"),
-    feature = "runtime-2d",
-    feature = "ragdoll",
-    feature = "audio-occlusion-3d"
-))]
-use nara_app::{PluginDefinition, PluginId};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MinimalPlugins;
@@ -24,11 +12,7 @@ impl PluginGroup for MinimalPlugins {
             .add_default::<nara_scene::SpatialPlugin>();
         #[cfg(feature = "scene-cooked")]
         let plugins = plugins.add_default::<nara_scene::ScenePlugin>();
-        #[cfg(all(
-            feature = "scene-cooked",
-            any(feature = "physics-2d", feature = "runtime-2d")
-        ))]
-        let plugins = plugins.add_default::<TilemapSchedulePlugin>();
+        let plugins = plugins.add_default::<SpatialAssetSchedulePlugin>();
         #[cfg(any(
             feature = "runtime-2d",
             feature = "camera-rig-3d",
@@ -48,35 +32,22 @@ impl PluginGroup for MinimalPlugins {
     }
 }
 
-#[cfg(all(
-    feature = "scene-cooked",
-    any(feature = "physics-2d", feature = "runtime-2d")
-))]
 #[derive(Default)]
-struct TilemapSchedulePlugin;
+struct SpatialAssetSchedulePlugin;
 
-#[cfg(all(
-    test,
-    feature = "scene-cooked",
-    any(feature = "physics-2d", feature = "runtime-2d")
-))]
 #[test]
-fn minimal_plugins_reuse_the_tilemap_schedule() {
+fn minimal_plugins_reuse_the_spatial_asset_schedule() {
     let mut app = nara_app::App::new();
     app.add_plugins((MinimalPlugins, MinimalPlugins)).unwrap();
-    assert!(app.has_plugin(TilemapSchedulePlugin::declaration().id));
+    assert!(app.has_plugin(SpatialAssetSchedulePlugin::declaration().id));
 }
 
-#[cfg(all(
-    feature = "scene-cooked",
-    any(feature = "physics-2d", feature = "runtime-2d")
-))]
-impl Plugin for TilemapSchedulePlugin {
+impl Plugin for SpatialAssetSchedulePlugin {
     fn declaration() -> &'static nara_app::PluginDeclaration {
         use nara_app::{PluginCategory, PluginDeclaration, PluginId, RollbackCompatibility};
 
         const DECLARATION: PluginDeclaration = PluginDeclaration::new(
-            PluginId::new("nara.tilemap.schedule"),
+            PluginId::new("nara.spatial.asset-schedule"),
             PluginCategory::Runtime,
         )
         .with_rollback_compatibility(RollbackCompatibility::Deterministic);
@@ -85,11 +56,19 @@ impl Plugin for TilemapSchedulePlugin {
 
     fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
         use nara_ecs::IntoScheduleConfigs;
-        use nara_scene::{ResolveTilemapAssets, spatial::SpatialFixedSet};
-
+        // The asset publisher is exclusive even without the cooked scene loader.
+        app.configure_sets(
+            nara_app::CoreStage::TaskUpdate,
+            nara_scene::spatial::SpatialTaskSet::Partition.after(nara_asset::AssetLoadSet::Refresh),
+        )?;
+        #[cfg(all(
+            feature = "scene-cooked",
+            any(feature = "physics-2d", feature = "runtime-2d")
+        ))]
         app.configure_sets(
             nara_app::CoreStage::FixedUpdate,
-            ResolveTilemapAssets.in_set(SpatialFixedSet::ResolveTilemapAssets),
+            nara_scene::ResolveTilemapAssets
+                .in_set(nara_scene::spatial::SpatialFixedSet::ResolveTilemapAssets),
         )?;
         Ok(())
     }
@@ -177,7 +156,7 @@ impl Plugin for SpatialRenderSchedulePlugin {
 }
 
 /// Installs the game plugins selected by the enabled Cargo features.
-/// Optional bridges build when their prerequisites are active in the plugin plan.
+/// Install AtmosphereMusicPlugin explicitly alongside audio and the camera rig to opt into zone music.
 /// With `nav-bake-3d`, install the grid returned by
 /// `nara::nav::RerecastTileBaker::bake_initial` to supply a source for dynamic tile rebakes.
 #[derive(Clone, Debug)]
@@ -190,7 +169,7 @@ pub struct DefaultPlugins {
     deterministic_rollback: bool,
     #[cfg(feature = "physics-2d")]
     physics_2d_ppm: Option<f32>,
-    gamepad: gamepad_slot::Slot,
+    gamepad: GamepadMode,
 }
 
 impl Default for DefaultPlugins {
@@ -211,11 +190,8 @@ impl DefaultPlugins {
             window: Some(nara_window::Window::new(title, Default::default())),
             #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
             window_requested: true,
-            render_offscreen: false,
-            deterministic_rollback: false,
-            #[cfg(feature = "physics-2d")]
-            physics_2d_ppm: None,
-            gamepad: gamepad_slot::Slot::default_window(),
+            gamepad: GamepadMode::PlatformDefault,
+            ..Self::headless()
         }
     }
 
@@ -231,24 +207,16 @@ impl DefaultPlugins {
             deterministic_rollback: false,
             #[cfg(feature = "physics-2d")]
             physics_2d_ppm: None,
-            gamepad: gamepad_slot::Slot::none(),
+            gamepad: GamepadMode::Disabled,
         }
     }
 
     /// Installs the rendering and 2D/3D presentation plugins without opening a window or a
     /// physical audio device, ready for offscreen rendering and screenshot verification.
     pub const fn offscreen() -> Self {
-        Self {
-            #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
-            window: None,
-            #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
-            window_requested: false,
-            render_offscreen: true,
-            deterministic_rollback: false,
-            #[cfg(feature = "physics-2d")]
-            physics_2d_ppm: None,
-            gamepad: gamepad_slot::Slot::none(),
-        }
+        let mut plugins = Self::headless();
+        plugins.render_offscreen = true;
+        plugins
     }
 
     /// Configures the default plugin stack for deterministic rollback netcode by omitting
@@ -271,7 +239,7 @@ impl DefaultPlugins {
 
     /// Leaves gamepad setup to the caller. Synthetic input remains available.
     pub const fn without_gamepad(mut self) -> Self {
-        self.gamepad = gamepad_slot::Slot::none();
+        self.gamepad = GamepadMode::Disabled;
         self
     }
 
@@ -280,7 +248,9 @@ impl DefaultPlugins {
     /// down at process exit. Set `force_feedback` to request rumble on supported controllers.
     /// On browser Wasm this selects the ordinary browser gamepad provider.
     pub const fn with_process_owned_gamepad(mut self, force_feedback: bool) -> Self {
-        self.gamepad = gamepad_slot::Slot::process_owned(force_feedback);
+        self.gamepad = GamepadMode::ProcessOwned {
+            _force_feedback: force_feedback,
+        };
         self
     }
 
@@ -336,9 +306,8 @@ impl PluginGroup for DefaultPlugins {
         let plugins = PluginGroupBuilder::new().add_group(MinimalPlugins);
         #[cfg(feature = "render-wgpu")]
         let plugins = {
-            #[cfg(all(
-                feature = "desktop-winit",
-                any(
+            let windowed = has_window
+                && cfg!(any(
                     windows,
                     target_os = "macos",
                     target_os = "linux",
@@ -347,23 +316,7 @@ impl PluginGroup for DefaultPlugins {
                     target_os = "netbsd",
                     target_os = "openbsd",
                     all(target_arch = "wasm32", target_os = "unknown")
-                )
-            ))]
-            let windowed = self.window.is_some();
-            #[cfg(not(all(
-                feature = "desktop-winit",
-                any(
-                    windows,
-                    target_os = "macos",
-                    target_os = "linux",
-                    target_os = "freebsd",
-                    target_os = "dragonfly",
-                    target_os = "netbsd",
-                    target_os = "openbsd",
-                    all(target_arch = "wasm32", target_os = "unknown")
-                )
-            )))]
-            let windowed = false;
+                ));
             if windowed || self.render_offscreen {
                 plugins
                     .add_default::<nara_render_core::RenderPlugin>()
@@ -508,7 +461,13 @@ impl PluginGroup for DefaultPlugins {
         cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
             #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
             if let Some(window) = self.window {
-                let plugins = self.gamepad.install(plugins);
+                #[cfg(all(feature = "gamepad", any(windows, target_os = "macos", target_os = "linux",
+                    all(target_arch = "wasm32", target_os = "unknown"))))]
+                let plugins = match self.gamepad {
+                    GamepadMode::PlatformDefault if !cfg!(target_os = "linux") => plugins.add(nara_input::GamepadPlugin::default()),
+                    GamepadMode::ProcessOwned { _force_feedback: feedback } => plugins.add(nara_input::GamepadPlugin::process_owned(feedback)),
+                    _ => plugins,
+                };
                 #[cfg(all(feature = "audio", not(feature = "audio-device")))]
                 let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
                 #[cfg(feature = "audio-device")]
@@ -531,7 +490,7 @@ impl PluginGroup for DefaultPlugins {
         if self.window_requested {
             return plugins.add_default::<MissingWindowBackendPlugin>();
         }
-        let _ = self.gamepad;
+
         #[cfg(feature = "audio")]
         let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
         if self.render_offscreen {
@@ -561,9 +520,10 @@ impl PluginGroup for DefaultPlugins {
     feature = "ragdoll",
     feature = "audio-occlusion-3d"
 ))]
-fn optional_default<P: Plugin + Default>() -> PluginDefinition {
-    let prerequisites: &'static [PluginId] = P::declaration().requires_plugins;
-    PluginDefinition::for_default::<P>().with_optional_dependencies(prerequisites, prerequisites)
+fn optional_default<P: Plugin + Default>() -> nara_app::PluginDefinition {
+    let prerequisites = P::declaration().requires_plugins;
+    nara_app::PluginDefinition::for_default::<P>()
+        .with_optional_dependencies(prerequisites, prerequisites)
 }
 
 #[cfg(feature = "physics-2d")]
@@ -643,76 +603,10 @@ impl nara_app::Plugin for MissingWindowBackendPlugin {
     }
 }
 
-#[cfg(all(
-    feature = "desktop-winit",
-    feature = "render-wgpu",
-    feature = "gamepad",
-    any(
-        windows,
-        target_os = "macos",
-        target_os = "linux",
-        all(target_arch = "wasm32", target_os = "unknown")
-    )
-))]
-mod gamepad_slot {
-    use nara_app::PluginGroupBuilder;
-    use nara_input::GamepadPlugin;
-
-    #[derive(Clone, Debug)]
-    pub(super) struct Slot(Option<GamepadPlugin>);
-
-    impl Slot {
-        pub(super) fn default_window() -> Self {
-            Self(cfg!(not(target_os = "linux")).then(GamepadPlugin::default))
-        }
-        pub(super) const fn none() -> Self {
-            Self(None)
-        }
-        pub(super) const fn process_owned(force_feedback: bool) -> Self {
-            Self(Some(GamepadPlugin::process_owned(force_feedback)))
-        }
-        pub(super) fn install(self, plugins: PluginGroupBuilder) -> PluginGroupBuilder {
-            match self.0 {
-                Some(plugin) => plugins.add(plugin),
-                None => plugins,
-            }
-        }
-    }
-}
-
-#[cfg(not(all(
-    feature = "desktop-winit",
-    feature = "render-wgpu",
-    feature = "gamepad",
-    any(
-        windows,
-        target_os = "macos",
-        target_os = "linux",
-        all(target_arch = "wasm32", target_os = "unknown")
-    )
-)))]
-mod gamepad_slot {
-    #[derive(Clone, Debug)]
-    pub(super) struct Slot;
-
-    impl Slot {
-        pub(super) const fn default_window() -> Self {
-            Self
-        }
-        pub(super) const fn none() -> Self {
-            Self
-        }
-        pub(super) const fn process_owned(_force_feedback: bool) -> Self {
-            Self
-        }
-        cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
-            #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
-            pub(super) fn install(
-                self,
-                plugins: nara_app::PluginGroupBuilder,
-            ) -> nara_app::PluginGroupBuilder {
-                plugins
-            }
-        }
-    }
+/// The platform backend is selected only for windowed apps.
+#[derive(Clone, Debug)]
+enum GamepadMode {
+    PlatformDefault,
+    Disabled,
+    ProcessOwned { _force_feedback: bool },
 }

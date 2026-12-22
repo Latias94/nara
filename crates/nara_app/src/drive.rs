@@ -294,7 +294,7 @@ impl App {
         started_at: Instant,
         poll_services: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
-        time.start(&mut self.world, started_at);
+        time.start(&mut self.world, started_at, !poll_services);
         #[cfg(feature = "profiling")]
         let _profile = profiling::frame_span(&self.world).entered();
         let status = if time.resuming {
