@@ -1,9 +1,10 @@
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_ecs::{IntoScheduleConfigs, World};
-use nara_render_core::{DebugDrawDeveloperSet, DeveloperDebugGeometry};
+use nara_ecs::IntoScheduleConfigs;
+use nara_render_core::DebugDrawDeveloperSet;
 use nara_scene::spatial::{SpatialExtractSet, SpatialSet};
 
-use super::DebugDrawLayers;
+#[cfg(all(feature = "debug-hud", any(feature = "render-3d", feature = "nav-3d")))]
+use super::{DebugDrawLayers, DeveloperDebugGeometry};
 
 #[derive(Default)]
 pub(crate) struct DeveloperGeometryPlugin;
@@ -25,8 +26,10 @@ impl Plugin for DeveloperGeometryPlugin {
                 DebugDrawDeveloperSet::Populate,
             )
                 .chain()
-                .after(SpatialExtractSet::Camera3d),
+                .after(SpatialExtractSet::Camera3d)
+                .before(SpatialSet::PlanarReflectionViews),
         )?;
+        #[cfg(all(feature = "debug-hud", any(feature = "render-3d", feature = "nav-3d")))]
         app.add_systems(
             CoreStage::Extract,
             extract_geometry
@@ -37,7 +40,8 @@ impl Plugin for DeveloperGeometryPlugin {
     }
 }
 
-fn extract_geometry(world: &mut World) {
+#[cfg(all(feature = "debug-hud", any(feature = "render-3d", feature = "nav-3d")))]
+fn extract_geometry(world: &mut nara_ecs::World) {
     let Some(layers) = world.get_resource::<DebugDrawLayers>().copied() else {
         return;
     };
@@ -55,10 +59,15 @@ fn extract_geometry(world: &mut World) {
     );
 }
 
-#[cfg(all(test, feature = "render-3d", feature = "camera-rig-3d"))]
+#[cfg(all(
+    test,
+    feature = "debug-hud",
+    feature = "render-3d",
+    feature = "camera-rig-3d"
+))]
 #[path = "../../tests/unit/debug_draw/directed.rs"]
 mod directed;
 
-#[cfg(all(test, feature = "nav-3d"))]
+#[cfg(all(test, feature = "debug-hud", feature = "nav-3d"))]
 #[path = "../../tests/unit/debug_draw/developer.rs"]
 mod tests;

@@ -3721,6 +3721,8 @@ dependencies = [
 name = "nara_editor_play"
 version = "0.1.0"
 dependencies = [
+ "nara_app",
+ "nara_asset",
  "nara_core",
  "nara_dev_protocol",
  "nara_editor_core",
@@ -3754,6 +3756,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",

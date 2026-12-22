@@ -84,7 +84,7 @@ pub enum PreviewError {
     InvalidCamera,
     #[cfg(feature = "scene-preview")]
     #[error(transparent)]
-    Animation(#[from] nara_editor_core::animation_timeline::PropertyAnimationError),
+    Animation(#[from] nara_animation::PropertyAnimationError),
     #[error("Could not preview tilemap: {0}")]
     Tilemap(String),
     #[error("the preview scene did not extract its camera")]

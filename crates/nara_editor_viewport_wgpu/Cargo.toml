@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 blake3 = { workspace = true, optional = true }
+nara_animation = { workspace = true, optional = true, features = ["runtime"] }
 nara_app.workspace = true
 nara_asset = { workspace = true, optional = true, features = ["authoring", "image-import"] }
 nara_core = { workspace = true, optional = true, features = ["native-fs"] }
@@ -39,6 +40,7 @@ tempfile.workspace = true
 default = ["scene-preview"]
 scene-preview = [
     "dep:blake3",
+    "dep:nara_animation",
     "dep:nara_asset",
     "dep:nara_core",
     "dep:nara_editor_core",

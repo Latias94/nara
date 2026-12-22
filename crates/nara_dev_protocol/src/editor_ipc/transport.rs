@@ -67,6 +67,24 @@ impl ControlTransport {
         workspace_root: &Path,
         boot_epoch: u64,
     ) -> Result<Self, EditorIpcError> {
+        Self::bind_publisher(
+            runtime_dir,
+            workspace_root,
+            boot_epoch,
+            Publication::publish,
+        )
+    }
+
+    fn bind_publisher(
+        runtime_dir: &Path,
+        workspace_root: &Path,
+        boot_epoch: u64,
+        publish: impl FnOnce(
+            &Path,
+            native::PrivateDirectory,
+            Discovery,
+        ) -> Result<Publication, EditorIpcError>,
+    ) -> Result<Self, EditorIpcError> {
         let workspace_hash = workspace_hash(workspace_root)?;
         let directory = discovery::open_directory(runtime_dir, true)?;
         let mut entropy = ZeroizingArray::new([0; 48]);
@@ -93,7 +111,7 @@ impl ControlTransport {
             client_half_token_hex,
             server_half_token_hex,
         };
-        let publication = Publication::publish(runtime_dir, directory, info)?;
+        let publication = publish(runtime_dir, directory, info)?;
         Ok(Self {
             publication,
             listener,

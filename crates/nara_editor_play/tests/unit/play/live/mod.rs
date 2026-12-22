@@ -538,9 +538,11 @@ fn capability_discovery_binds_a_distinct_entry_asset_and_never_rebinds() {
     baseline.bind_main_scene(&capabilities);
     assert_eq!(baseline.provenance(sample.field.target.entity), None);
     capabilities.main_scene.as_mut().unwrap().asset = asset;
-    capabilities.protocol_version = 2;
-    baseline.bind_main_scene(&capabilities);
-    assert_eq!(baseline.provenance(sample.field.target.entity), None);
+    for prior in [2, 3] {
+        capabilities.protocol_version = prior;
+        baseline.bind_main_scene(&capabilities);
+        assert_eq!(baseline.provenance(sample.field.target.entity), None);
+    }
     capabilities.protocol_version = PLAY_BRIDGE_PROTOCOL_VERSION;
     baseline.bind_main_scene(&capabilities);
     capabilities.main_scene.as_mut().unwrap().instance = LiveSceneInstanceId(40);

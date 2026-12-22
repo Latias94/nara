@@ -238,7 +238,7 @@ impl Plugin for PhysicsDebugDraw2dPlugin {
         app.init_resource::<PhysicsDebugDraw2dConfig>()?
             .add_systems(
                 CoreStage::Extract,
-                populate.in_set(DebugDrawDeveloperSet::Populate),
+                populate.in_set(DebugDrawDeveloperSet::Physics2d),
             )?;
         Ok(())
     }

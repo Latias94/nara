@@ -156,6 +156,130 @@ impl Fixture {
 }
 
 #[test]
+fn translation_origin_follows_live_ancestry_and_preserves_runtime_guards() {
+    use crate::spatial::{ChildOf, OriginExempt, WorldOriginOffset3d};
+    let mut fixture = Fixture::new(Default::default());
+    let target = fixture.target;
+    let stamp = fixture.stamp;
+    let read = |world: &mut World, path: &str| {
+        let request = LiveBridgeRequest::ReadField {
+            session_epoch: stamp.session_epoch,
+            target,
+            component: ComponentTypeId::new(Transform::COMPONENT_ID),
+            path: path.parse().unwrap(),
+        };
+        let bytes =
+            execute_live_bridge_json(world, stamp, &encode_json(&request).unwrap()).unwrap();
+        let LiveBridgeResponse::Field {
+            stamp: observed,
+            value,
+            field_version,
+            translation_origin,
+        } = decode_json(&bytes).unwrap()
+        else {
+            panic!("expected field")
+        };
+        assert_eq!(observed, stamp);
+        (value, field_version, translation_origin)
+    };
+    let world = fixture.app.world_mut().unwrap();
+    let entity = resolve(world, target).unwrap();
+    assert_eq!(read(world, "translation.x").2, None);
+    let offset = [2048., 256., -128.];
+    world.insert_resource(WorldOriginOffset3d {
+        accumulated_offset: offset,
+        ..Default::default()
+    });
+    let relay = world.spawn_empty().id();
+    world.entity_mut(entity).insert(ChildOf(relay));
+    for path in [
+        "translation",
+        "translation.x",
+        "translation.y",
+        "translation.z",
+    ] {
+        assert_eq!(read(world, path).2, Some(offset));
+    }
+    assert_eq!(read(world, "scale.x").2, None);
+    world.entity_mut(relay).insert(OriginExempt);
+    assert_eq!(read(world, "translation").2, None);
+    world
+        .entity_mut(relay)
+        .remove::<OriginExempt>()
+        .insert(Transform::IDENTITY);
+    assert_eq!(read(world, "translation.x").2, None);
+    world.entity_mut(relay).remove::<Transform>();
+    let (value, version, origin) = read(world, "translation.x");
+    assert_eq!(origin, Some(offset));
+    assert_eq!(value.as_f64(), Some(1.));
+    let mut write = fixture.write(2., value.as_f64());
+    write.expected_field_version = Some(version);
+    let batch = fixture.batch(1, stamp.into(), vec![write]);
+    assert_eq!(fixture.receipt(batch).committed_prefix, 1);
+    assert_eq!(
+        read(fixture.app.world_mut().unwrap(), "translation.x"),
+        (ComponentValue::f64(2.).unwrap(), version + 1, Some(offset))
+    );
+}
+
+#[cfg(feature = "postcard")]
+#[test]
+fn translation_origin_v4_appends_the_option_after_the_field_version() {
+    use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
+    let mut fixture = Fixture::new(Default::default());
+    let request = LiveBridgeRequest::ReadField {
+        session_epoch: fixture.stamp.session_epoch,
+        target: fixture.target,
+        component: ComponentTypeId::new(Transform::COMPONENT_ID),
+        path: "translation.x".parse().unwrap(),
+    };
+    let world = fixture.app.world_mut().unwrap();
+    let stamp = fixture.stamp;
+    let value = ComponentValue::f64(1.).unwrap();
+    let v3 = encode_postcard(&(1u8, stamp, &value, 0u64)).unwrap();
+    assert!(decode_postcard_prefix::<LiveBridgeResponse>(&v3).is_err());
+    for translation_origin in [None, Some([2048., 32., -1.])] {
+        if let Some(offset) = translation_origin {
+            world.insert_resource(crate::WorldOriginOffset3d {
+                accumulated_offset: offset,
+                ..Default::default()
+            });
+        }
+        let response =
+            execute_live_bridge_postcard(world, stamp, &encode_postcard(&request).unwrap())
+                .unwrap();
+        let mut expected = v3.clone();
+        expected.extend(encode_postcard(&translation_origin).unwrap());
+        assert_eq!(response, expected);
+        let field = LiveBridgeResponse::Field {
+            stamp,
+            value: value.clone(),
+            field_version: 0,
+            translation_origin,
+        };
+        assert_eq!(
+            decode_postcard_prefix::<LiveBridgeResponse>(&response).unwrap(),
+            (field.clone(), &[][..])
+        );
+        let mut json = serde_json::to_value(&field).unwrap();
+        assert!(
+            json["field"]
+                .as_object_mut()
+                .unwrap()
+                .remove("translation_origin")
+                .is_some()
+        );
+        assert!(matches!(
+            serde_json::from_value::<LiveBridgeResponse>(json).unwrap(),
+            LiveBridgeResponse::Field {
+                translation_origin: None,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
 fn discovers_grants_actions_caps_and_the_current_stamp_on_json() {
     let mut fixture = Fixture::new(LiveReceiptLimits::default());
     fixture
@@ -170,7 +294,7 @@ fn discovers_grants_actions_caps_and_the_current_stamp_on_json() {
     let LiveBridgeResponse::Capabilities(capabilities) = decode_json(&reply).unwrap() else {
         panic!("expected capabilities");
     };
-    assert_eq!(LIVE_BRIDGE_PROTOCOL_VERSION, 3);
+    assert_eq!(LIVE_BRIDGE_PROTOCOL_VERSION, 4);
     assert_eq!(capabilities.protocol_version, LIVE_BRIDGE_PROTOCOL_VERSION);
     assert!(capabilities.supports_field_versions);
     assert!(capabilities.supports_atomic_multi_field_write);

@@ -213,11 +213,18 @@ impl<'a> Reader<'a> {
             };
             entities.push(EntityRow { id, parent });
         }
-        hierarchy_order(
-            count,
-            |slot| entities[slot].parent,
-            |slot| CookedSceneError::HierarchyCycle(entities[slot].id),
-        )?;
+        // Strictly decreasing parent indices prove acyclicity without scratch storage.
+        if entities
+            .iter()
+            .enumerate()
+            .any(|(slot, row)| row.parent.is_some_and(|parent| parent >= slot))
+        {
+            hierarchy_order(
+                count,
+                |slot| entities[slot].parent,
+                |slot| CookedSceneError::HierarchyCycle(entities[slot].id),
+            )?;
+        }
         Ok(entities)
     }
 

@@ -630,8 +630,8 @@ impl PreviewScene {
         stamp: PreviewStamp,
         preview: Option<(EntityUuid, &PropertyAnimationClip, Duration)>,
     ) -> Result<bool, PreviewError> {
+        use nara_animation::PropertyAnimationError;
         use nara_editor_core::animation_timeline::KeyframeValue::*;
-        use nara_editor_core::animation_timeline::PropertyAnimationError;
         use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment::Field, SchemaValue};
         let next = preview.map(|(target, clip, time)| (stamp, target, clip.clone(), time));
         if self.animation == next {

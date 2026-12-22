@@ -212,7 +212,7 @@ fn private_access_error(action: &str, error: io::Error) -> EditorIpcError {
 }
 
 fn record_name(workspace_hash: &str) -> String {
-    format!("{workspace_hash}.json")
+    format!("{workspace_hash}.v2.json")
 }
 
 fn read_record(directory: &PrivateDirectory, name: &str) -> Result<Discovery, EditorIpcError> {
@@ -241,7 +241,20 @@ pub(super) fn read(
     directory: &PrivateDirectory,
     workspace_hash: &str,
 ) -> Result<Discovery, EditorIpcError> {
-    let info = read_record(directory, &record_name(workspace_hash))?;
+    let info = match read_record(directory, &record_name(workspace_hash)) {
+        Ok(info) => info,
+        Err(error) if error.code == EditorIpcErrorCode::NotFound => {
+            // Only diagnose an older publisher. Never connect through an unversioned path.
+            if let Ok(legacy) = read_record(directory, &format!("{workspace_hash}.json"))
+                && legacy.endpoint.workspace_hash == workspace_hash
+                && legacy.endpoint.protocol_version != EDITOR_IPC_PROTOCOL_VERSION
+            {
+                legacy.verify(workspace_hash)?;
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     info.verify(workspace_hash)?;
     Ok(info)
 }
@@ -262,6 +275,16 @@ impl Publication {
         let hash = &info.endpoint.workspace_hash;
         info.verify(hash)?;
         let name = record_name(hash);
+        Self::publish_record(runtime_dir, directory, info, name)
+    }
+
+    fn publish_record(
+        runtime_dir: &Path,
+        directory: PrivateDirectory,
+        info: Discovery,
+        name: String,
+    ) -> Result<Self, EditorIpcError> {
+        let hash = &info.endpoint.workspace_hash;
         let path = runtime_dir.join(DIRECTORY_NAME).join(&name);
         let bytes = ZeroizingBytes::new(encode_json(&info).map_err(|_| {
             EditorIpcError::new(
@@ -303,6 +326,17 @@ impl Publication {
             name,
             directory,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish_v1(
+        runtime_dir: &Path,
+        directory: PrivateDirectory,
+        mut info: Discovery,
+    ) -> Result<Self, EditorIpcError> {
+        info.endpoint.protocol_version = 1;
+        let name = format!("{}.json", info.endpoint.workspace_hash);
+        Self::publish_record(runtime_dir, directory, info, name)
     }
 
     pub(super) fn path(&self) -> &Path {

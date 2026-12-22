@@ -14,9 +14,7 @@ use dopesheet::{
     transaction::{EditDelta, EditOp},
     view::Viewport2D,
 };
-pub use nara_animation::{
-    Easing, KeyframeValue, PropertyAnimationClip, PropertyAnimationError, PropertyPlaybackMode,
-};
+pub use nara_animation::{Easing, KeyframeValue, PropertyAnimationClip, PropertyPlaybackMode};
 use nara_animation::{PropertyAnimationClipError, PropertyKeyframe, PropertyMarker, PropertyTrack};
 
 mod interaction;

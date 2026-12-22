@@ -113,7 +113,8 @@ impl Plugin for SpriteRenderPlugin {
             CoreStage::Extract,
             (extract::request_textures, record_trails, extract_sprites)
                 .chain()
-                .after(RenderExtractSet::Views),
+                .after(RenderExtractSet::Views)
+                .before(nara_scene::spatial::SpatialExtractSet::PublishViews),
         )?;
         app.add_systems(CoreStage::Queue, queue_sprites)?;
         app.add_systems(CoreStage::Sort, sort_and_batch_sprites)?;
@@ -125,7 +126,9 @@ impl Plugin for SpriteRenderPlugin {
             crate::gpu::install_gpu_particles(app)?;
             app.add_systems(
                 CoreStage::Extract,
-                subtrees::extract_subtrees.after(extract::request_textures),
+                subtrees::extract_subtrees
+                    .after(extract::request_textures)
+                    .before(nara_scene::spatial::SpatialExtractSet::PublishViews),
             )?;
             app.init_resource::<nara_render_core::PresentedSpritePicks2d>()?;
             app.init_resource::<crate::lighting::LightingDiagnostics2d>()?;

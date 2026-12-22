@@ -25,7 +25,7 @@ use crate::play::{
     PendingPlaySample, PlayModeSession, PlaySampleRequest, PlayState, Snapshot, SnapshotReply,
 };
 
-pub const PLAY_BRIDGE_PROTOCOL_VERSION: u32 = 3;
+pub const PLAY_BRIDGE_PROTOCOL_VERSION: u32 = 4;
 pub(super) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
@@ -663,8 +663,12 @@ mod tests {
     }
 
     #[test]
-    fn packed_writes_interoperate_with_live_v3_and_batch_v2_row_order() {
+    fn packed_writes_interoperate_with_live_v4_and_batch_v2_row_order() {
         assert_eq!(RUNTIME_BRIDGE_PROTOCOL_VERSION, 2);
+        assert_eq!(
+            PLAY_BRIDGE_PROTOCOL_VERSION,
+            nara_scene::bridge::live::LIVE_BRIDGE_PROTOCOL_VERSION
+        );
         let targets = vec![target(2), target(1)];
         let trs = vec![
             1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, -2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0, 1.0, 0.0, 0.0,

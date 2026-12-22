@@ -287,10 +287,10 @@ fn mirrored_camera_preserves_single_sided_draws_and_publishes_its_origin_domain(
             &[0, 0, 0],
             "{label}, back-facing quad"
         );
+        let (rgba, remainder) = pixels.rgba.as_chunks::<4>();
+        assert!(remainder.is_empty(), "{label}, incomplete RGBA pixel");
         assert!(
-            pixels
-                .rgba
-                .chunks_exact(4)
+            rgba.iter()
                 .filter(|pixel| pixel[1] > 200 && pixel[0] < 30 && pixel[2] < 30)
                 .count()
                 > 80,

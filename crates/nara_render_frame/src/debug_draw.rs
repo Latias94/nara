@@ -43,6 +43,9 @@ pub enum DebugDrawDeveloperSet {
     Clear,
     /// Appends the geometry for enabled layers.
     Populate,
+    /// Ordered contributors to Populate share a single geometry resource.
+    Physics2d,
+    Physics3d,
 }
 
 /// Stable ID for the debug drawing plugin.
@@ -72,6 +75,15 @@ impl Plugin for DebugDrawPlugin {
                     DebugDrawDeveloperSet::Populate,
                 )
                     .chain(),
+            )?
+            .configure_sets(
+                CoreStage::Extract,
+                (
+                    DebugDrawDeveloperSet::Physics2d,
+                    DebugDrawDeveloperSet::Physics3d,
+                )
+                    .chain()
+                    .in_set(DebugDrawDeveloperSet::Populate),
             )?
             .add_systems(
                 CoreStage::Extract,

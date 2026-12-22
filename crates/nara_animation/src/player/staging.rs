@@ -75,6 +75,13 @@ impl NativeRest {
 }
 
 impl CommitProperty {
+    pub(super) fn transform(entity: Entity, before: Transform, write: TransformWrite3d) -> Self {
+        Self::new(
+            CommitWrite::Transform(entity, write),
+            RestoreComponent::Transform(entity, before),
+        )
+    }
+
     fn new(write: CommitWrite, restore_component: RestoreComponent) -> Self {
         Self {
             write: Some(write),
@@ -157,10 +164,11 @@ impl CommitProperty {
 
 pub(crate) fn commit_properties(
     world: &mut World,
-    mut writes: Vec<CommitProperty>,
+    mut writes: impl AsMut<[CommitProperty]>,
     require_restore: bool,
     is_current: impl Fn(&mut World) -> bool,
 ) -> Result<bool, PropertyAnimationError> {
+    let writes = writes.as_mut();
     world.flush();
     if !is_current(world) {
         return Ok(false);
@@ -180,21 +188,16 @@ pub(crate) fn commit_properties(
         if !applied || !current {
             // A failed writer can have side effects. Restore its field as well, and restore
             // captured components even when a hook touched one whose write was never reached.
-            let pending = writes.split_off(index + 1);
-            let mut components = Vec::new();
-            for write in writes.into_iter().rev() {
-                if let Some(restore) = write.restore_field {
+            let (attempted, pending) = writes.split_at_mut(index + 1);
+            for write in attempted.iter_mut().rev() {
+                if let Some(restore) = write.restore_field.take() {
                     restore(world);
                 }
-                components.extend(write.restore_component);
             }
-            components.extend(
-                pending
-                    .into_iter()
-                    .filter_map(|write| write.restore_component),
-            );
-            for restore in components {
-                restore.restore(world);
+            for write in attempted.iter_mut().rev().chain(pending) {
+                if let Some(restore) = write.restore_component.take() {
+                    restore.restore(world);
+                }
             }
             world.flush();
             return Ok(false);
@@ -279,10 +282,8 @@ impl<'a> PropertyBatch<'a> {
                     PropertyAnimationError::MissingComponent(Transform::COMPONENT_ID),
                 )?;
                 let write = field.prepare(transform, path, value)?;
-                self.writes.push(CommitProperty::new(
-                    CommitWrite::Transform(entity, write),
-                    RestoreComponent::Transform(entity, *transform),
-                ));
+                self.writes
+                    .push(CommitProperty::transform(entity, *transform, write));
             }
             RenderOrder2d::COMPONENT_ID if let Some(field) = OrderField::parse(path) => {
                 let order = world.get::<RenderOrder2d>(entity).ok_or(

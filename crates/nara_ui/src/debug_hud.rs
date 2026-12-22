@@ -181,7 +181,13 @@ impl Plugin for UiDebugHudPlugin {
                     .before(InputSet::RouteUi),
             )?
             .add_systems(CoreStage::Update, toggle_layers)?
-            .add_systems(CoreStage::Extract, update_overlays)?;
+            .add_systems(
+                CoreStage::Extract,
+                update_overlays
+                    .after(nara_scene::spatial::SpatialExtractSet::PublishViews)
+                    .after(crate::mounted_asset::patch_bundles)
+                    .before(crate::binding::UiBindingSet),
+            )?;
         app.world_mut()?.insert_non_send(DebugHud {
             metrics: Panel::new(metrics),
             inspector: Panel::new(inspector),

@@ -60,7 +60,8 @@ pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
         CoreStage::Extract,
         extract
             .after(RenderExtractSet::Views)
-            .after(crate::sprite_render::request_textures),
+            .after(crate::sprite_render::request_textures)
+            .before(nara_scene::spatial::SpatialExtractSet::PublishViews),
     )?;
     Ok(())
 }

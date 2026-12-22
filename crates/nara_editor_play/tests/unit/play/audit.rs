@@ -390,7 +390,7 @@ fn reliable_write_receipts_update_only_committed_samples_including_via_lookup() 
     }
 }
 
-fn collect_reply(
+pub(super) fn collect_reply(
     play: &mut PlayModeSession,
     ticket: LiveRequestTicket,
 ) -> Result<LiveReply, LiveRequestError> {

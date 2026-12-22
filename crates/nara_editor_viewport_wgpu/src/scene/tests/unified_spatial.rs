@@ -510,7 +510,7 @@ fn animation_aliases_and_painter_channels_restore_the_authored_pose() {
         (component:"nara.Transform",path:"rotation_euler",keyframes:[(time_ns:0,value:Vec3((0.0,1.0,0.0)))])])"#)).unwrap();
     let before = *scene.world().get::<Transform>(entity).unwrap();
     for invalid in [&conflict, &member] {
-        use nara_editor_core::animation_timeline::PropertyAnimationError::CompetingRotationTracks;
+        use nara_animation::PropertyAnimationError::CompetingRotationTracks;
         let result = scene.preview_animation(doc, stamp, Some((id, invalid, Duration::ZERO)));
         assert!(
             matches!(result,Err(PreviewError::Animation(CompetingRotationTracks{entity:e})) if e==entity)

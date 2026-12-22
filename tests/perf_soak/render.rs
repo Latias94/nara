@@ -24,6 +24,25 @@ fn workload(bench: &mut Bench) {
     let mut targets = RenderImageTargets::default();
     targets.insert(RenderImagePacket::new(image, Extent2d::new(800, 600).unwrap()).unwrap());
     app.insert_resource(targets).unwrap();
+    // Startup installs persistent observers. Count them in the camera teardown baseline.
+    app.update_with_delta(Duration::ZERO).unwrap();
+    // Bevy batches freed indices. Exercise a full recycling cycle before measuring
+    // retained render memory so growing the world's entity metadata is accounted for separately.
+    let world = app.world_mut().unwrap();
+    let baseline = world.entity_count();
+    let mut indices = std::collections::HashSet::new();
+    loop {
+        let id = world.spawn_empty().id();
+        assert!(world.despawn(id));
+        if !indices.insert(id.index()) {
+            break;
+        }
+        assert!(
+            indices.len() <= 256,
+            "entity allocator failed to recycle indices"
+        );
+    }
+    assert_eq!(world.entity_count(), baseline);
     let mut run = |measure: Option<&mut Bench>| {
         let camera = app
             .world_mut()
@@ -96,6 +115,7 @@ fn workload(bench: &mut Bench) {
         assert!(mesh.visible_instances().is_empty() && slots.as_slice().is_empty());
         assert!(app.world_mut().unwrap().despawn(camera));
         app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().entity_count(), baseline);
         assert!(
             app.world()
                 .resource::<AdditionalViews>()

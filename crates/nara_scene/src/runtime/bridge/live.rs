@@ -28,7 +28,7 @@ use super::{
     resolve, revision, wire,
 };
 
-pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 3;
+pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 4;
 const MAX_CALLERS: usize = 64;
 // Postcard stores numbers in binary and strings without JSON escaping.
 const MAX_CANONICAL_BYTES: usize = 16 * MAX_RUNTIME_BRIDGE_REQUEST_BYTES;
@@ -287,6 +287,9 @@ pub enum LiveBridgeResponse {
         value: ComponentValue,
         #[serde(default)]
         field_version: u64,
+        /// Add to a movable root's runtime translation for authoring comparisons only.
+        #[serde(default)]
+        translation_origin: Option<[f64; 3]>,
     },
     Receipt(ReliableWriteReceipt),
     OperationStatus(OperationStatus),
@@ -485,7 +488,12 @@ impl FieldVersionKey {
         }
         if let Some(expected) = expected_value
             && !same_representation(
-                &read_field(world, self.target, &self.component, &self.path)?,
+                &read_field(
+                    world,
+                    resolve(world, self.target)?,
+                    &self.component,
+                    &self.path,
+                )?,
                 expected,
             )
         {
@@ -752,10 +760,13 @@ fn dispatch(
             if session_epoch != live.epoch {
                 return Err(LiveBridgeError::SessionMismatch);
             }
-            let value = read_field(world, target, &component, &path)
-                .map_err(|error| LiveBridgeError::ReadFailed(error.into()))?;
+            let read_error = |error: RuntimeBridgeError| LiveBridgeError::ReadFailed(error.into());
+            let entity = resolve(world, target).map_err(read_error)?;
+            let value = read_field(world, entity, &component, &path).map_err(read_error)?;
+            let translation_origin = translation_origin(world, entity, &component, &path);
             let value = budget
-                .reserve_value(&value)
+                .reserve::<Option<[f64; 3]>>(1)
+                .and_then(|()| budget.reserve_value(&value))
                 .map_err(|_| LiveBridgeError::ResponseUnavailable)?;
             let field_version = FieldVersionKey {
                 target,
@@ -767,6 +778,7 @@ fn dispatch(
                 stamp,
                 value,
                 field_version,
+                translation_origin,
             }
         }
         LiveBridgeRequest::LookupOperationStatus(key) => {
@@ -796,13 +808,34 @@ fn has_permissions(component: &RuntimeComponentCapability) -> bool {
         || permissions.remove
 }
 
+fn translation_origin(
+    world: &World,
+    entity: nara_ecs::Entity,
+    component: &ComponentTypeId,
+    path: &ComponentFieldPath,
+) -> Option<[f64; 3]> {
+    use crate::{SpatialRoots, WorldOriginOffset3d, spatial::Transform};
+    use nara_reflect::{ComponentFieldPathSegment::Field, Schema};
+
+    if component.as_str() != Transform::COMPONENT_ID {
+        return None;
+    }
+    match path.segments() {
+        [Field(name)] if name == "translation" => {}
+        [Field(name), Field(axis)]
+            if name == "translation" && matches!(axis.as_str(), "x" | "y" | "z") => {}
+        _ => return None,
+    }
+    let origin = world.get_resource::<WorldOriginOffset3d>()?;
+    SpatialRoots::contains_in(world, entity).then_some(origin.accumulated_offset)
+}
+
 fn read_field(
     world: &World,
-    target: LiveEntityAddress,
+    entity: nara_ecs::Entity,
     component: &ComponentTypeId,
     path: &ComponentFieldPath,
 ) -> Result<ComponentValue, RuntimeBridgeError> {
-    let entity = resolve(world, target)?;
     let capabilities = world
         .get_resource::<RuntimeCapabilities>()
         .cloned()

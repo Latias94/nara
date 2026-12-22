@@ -279,46 +279,58 @@ pub(crate) fn apply_sample<'a>(
     samples: impl Iterator<Item = PropertySample<'a>>,
     is_current: impl Fn(&mut World) -> bool,
 ) -> Result<bool, PropertyAnimationError> {
-    // A single built-in transform field needs no heap-backed transaction.
-    // Keep the same flush, ownership checks and restoration as a staged write.
-    let mut samples = samples;
+    // A planar tween writes two axes of the same Transform. Stage both on the stack
+    // and use the normal transaction so a stale owner restores the entire pose.
+    let mut samples = samples.peekable();
     let first = samples.next();
     let second = samples.next();
-    if let (Some(sample), None) = (&first, &second)
+    if let Some(sample) = &first
         && sample.component.as_str() == Transform::COMPONENT_ID
+        && samples.peek().is_none()
         && world
             .get_resource::<PropertyAppliers>()
             .and_then(|writers| writers.get(sample.component))
             .is_some_and(|writer| writer.native_transform)
+        && let Some(field) = TransformField3d::parse(sample.path)
+        && second.as_ref().is_none_or(|other| {
+            other.component == sample.component
+                && other.target == sample.target
+                && TransformField3d::parse(other.path).is_some_and(|next| {
+                    matches!(
+                        (field, next),
+                        (
+                            TransformField3d::Scale(Some(0)),
+                            TransformField3d::Scale(Some(1))
+                        ) | (
+                            TransformField3d::Translation(Some(0)),
+                            TransformField3d::Translation(Some(1))
+                        )
+                    )
+                })
+        })
     {
         let Some(entity) = property_target(world, owner, sample.target)? else {
             return Ok(false);
         };
-        if !skipped_component(world, entity, sample.component)
-            && let Some(field) = TransformField3d::parse(sample.path)
-        {
+        if !skipped_component(world, entity, sample.component) {
             let before =
                 *world
                     .get::<Transform>(entity)
                     .ok_or(PropertyAnimationError::MissingComponent(
                         Transform::COMPONENT_ID,
                     ))?;
-            let write = field.prepare(&before, sample.path, &sample.value)?;
-            world.flush();
-            if !is_current(world) {
-                return Ok(false);
+            let prepare = |field: TransformField3d, sample: &PropertySample| {
+                field
+                    .prepare(&before, sample.path, &sample.value)
+                    .map(|write| CommitProperty::transform(entity, before, write))
+            };
+            let write = prepare(field, sample)?;
+            if let Some(other) = &second
+                && let Some(next) = TransformField3d::parse(other.path)
+            {
+                return commit_properties(world, [write, prepare(next, other)?], false, is_current);
             }
-            let applied = world
-                .get_mut::<Transform>(entity)
-                .map(|t| write.commit(t))
-                .is_some();
-            world.flush();
-            if is_current(world) && applied {
-                return Ok(true);
-            }
-            restore_component(world, entity, before);
-            world.flush();
-            return Ok(false);
+            return commit_properties(world, [write], false, is_current);
         }
     }
     apply_properties(

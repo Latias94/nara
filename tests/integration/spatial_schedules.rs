@@ -156,6 +156,24 @@ pub(crate) fn assert_strict_schedule(app: &mut App, label: impl ScheduleLabel) {
     );
 }
 
+#[cfg(any(feature = "full-2d", feature = "full-3d"))]
+#[test]
+fn full_offscreen_plugin_group_extracts_without_ambiguity() {
+    let mut app = App::new();
+    app.add_plugins(nara::DefaultPlugins::offscreen()).unwrap();
+    #[cfg(feature = "debug-hud")]
+    assert!(app.has_plugin(UiDebugHudPlugin::declaration().id));
+    #[cfg(all(feature = "debug-draw", feature = "physics-2d"))]
+    assert!(app.has_plugin(debug_draw::PhysicsDebugDraw2dPlugin::declaration().id));
+    #[cfg(all(feature = "debug-draw", feature = "physics-3d"))]
+    assert!(app.has_plugin(debug_draw::PhysicsDebugDraw3dPlugin::declaration().id));
+    assert_strict_schedule(&mut app, CoreStage::Extract);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let frame = app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(frame.status.fixed_steps, 1);
+    app.update_with_delta(Duration::ZERO).unwrap();
+}
+
 fn exercise(mut app: App, rebase: bool, order: bool) {
     app.add_systems(
         StartupStage::Scene,

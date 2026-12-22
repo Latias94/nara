@@ -21,7 +21,10 @@ tempfile.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_app.workspace = true
+nara_asset.workspace = true
 nara_project = { workspace = true, features = ["replay"] }
+nara_scene = { workspace = true, features = ["cook", "serde"] }
 
 [features]
 default = ["authoring"]

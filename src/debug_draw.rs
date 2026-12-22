@@ -13,7 +13,5 @@ pub use nara_render_core::{
     gpu::DebugDrawPlugin,
 };
 
-#[cfg(all(feature = "debug-hud", any(feature = "render-3d", feature = "nav-3d")))]
 mod developer;
-#[cfg(all(feature = "debug-hud", any(feature = "render-3d", feature = "nav-3d")))]
 pub(crate) use developer::DeveloperGeometryPlugin;

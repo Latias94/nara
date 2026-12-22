@@ -329,7 +329,7 @@ impl PluginGroup for DefaultPlugins {
         };
         #[cfg(feature = "runtime-ui")]
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
-        #[cfg(all(feature = "debug-hud", any(feature = "render-3d", feature = "nav-3d")))]
+        #[cfg(feature = "debug-draw")]
         let plugins = if wants_render {
             plugins.add_default::<crate::debug_draw::DeveloperGeometryPlugin>()
         } else {

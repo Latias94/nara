@@ -47,7 +47,9 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.world_mut()?.init_non_send::<ParticleExtraction>();
     app.add_systems(
         CoreStage::Extract,
-        prepare_emitters.after(crate::sprite_render::request_textures),
+        prepare_emitters
+            .after(crate::sprite_render::request_textures)
+            .before(nara_scene::spatial::SpatialExtractSet::PublishViews),
     )?;
     app.add_systems(
         WorldOriginRebase,

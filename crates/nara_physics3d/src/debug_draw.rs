@@ -350,7 +350,7 @@ impl Plugin for PhysicsDebugDraw3dPlugin {
         app.init_resource::<PhysicsDebugDraw3dConfig>()?
             .add_systems(
                 CoreStage::Extract,
-                populate.in_set(DebugDrawDeveloperSet::Populate),
+                populate.in_set(DebugDrawDeveloperSet::Physics3d),
             )?;
         Ok(())
     }

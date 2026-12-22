@@ -208,6 +208,92 @@ fn discovery_rejects_v1_and_publication_respects_its_boot_epoch() {
 }
 
 #[test]
+fn mixed_publishers_are_isolated_in_every_launch_and_shutdown_order() {
+    for v1_first in [false, true] {
+        for stop_v1_first in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let root = workspace.path();
+            let start_v1 = || {
+                ControlTransport::bind_publisher(root, root, 99, Publication::publish_v1).unwrap()
+            };
+            let discover = || DiscoveredEndpoint::discover(root, root);
+            let assert_current = |server: &ControlTransport| {
+                assert_eq!(discover().unwrap().record(), server.record());
+                assert_eq!(server.discovery_path(), discovery_path(root, root).unwrap());
+            };
+            let (v1, v2) = if v1_first {
+                let old = start_v1();
+                assert_eq!(
+                    discover().map(drop).unwrap_err().code,
+                    EditorIpcErrorCode::ProtocolMismatch
+                );
+                (old, bind(root, 10))
+            } else {
+                let current = bind(root, 10);
+                assert_current(&current);
+                (start_v1(), current)
+            };
+            let hash = workspace_hash(root).unwrap();
+            assert_eq!(
+                v1.discovery_path().file_name().unwrap(),
+                format!("{hash}.json").as_str()
+            );
+            assert_eq!(
+                v2.discovery_path().file_name().unwrap(),
+                format!("{hash}.v2.json").as_str()
+            );
+            let old = fs::read(v1.discovery_path()).unwrap();
+            assert_current(&v2);
+            assert_eq!(
+                ControlTransport::bind(root, root, 9)
+                    .map(drop)
+                    .unwrap_err()
+                    .code,
+                EditorIpcErrorCode::Conflict
+            );
+            assert_current(&v2);
+            let newer = bind(root, 11);
+            drop(v2);
+            assert_current(&newer);
+            assert_eq!(fs::read(v1.discovery_path()).unwrap(), old);
+            if stop_v1_first {
+                drop(v1);
+                assert_current(&newer);
+                drop(newer);
+            } else {
+                drop(newer);
+                assert_eq!(fs::read(v1.discovery_path()).unwrap(), old);
+                assert_eq!(
+                    discover().map(drop).unwrap_err().code,
+                    EditorIpcErrorCode::ProtocolMismatch
+                );
+                drop(v1);
+            }
+            assert_eq!(
+                discover().map(drop).unwrap_err().code,
+                EditorIpcErrorCode::NotFound
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_v2_does_not_fall_back_to_a_legacy_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let _v1 = ControlTransport::bind_publisher(root, root, 99, Publication::publish_v1).unwrap();
+    let v2 = bind(root, 10);
+    fs::write(v2.discovery_path(), b"{").unwrap();
+    assert_eq!(
+        DiscoveredEndpoint::discover(root, root)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        EditorIpcErrorCode::InvalidFrame
+    );
+}
+
+#[test]
 fn client_reuses_connection_and_reply_port_echoes_id() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();

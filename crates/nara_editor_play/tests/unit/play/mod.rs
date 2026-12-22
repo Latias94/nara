@@ -13,6 +13,7 @@ use nara_scene::authoring::SceneEntity;
 use super::*;
 
 mod audit;
+mod rebased;
 
 const CONTINUE_READY: &str = "continue-ready";
 const CONTINUE_PAUSE: &str = "continue-pause";
@@ -574,6 +575,9 @@ fn snapshot_game_helper() {
     writeln!(stdout, "NARA_EDITOR ready").unwrap();
     stdout.flush().unwrap();
     await_permission(CONTINUE_READY);
+    let mut runtime = Path::new(rebased::ENABLE)
+        .exists()
+        .then(|| rebased::Game::load(&simulated));
     sender
         .send_frame(DevControlEvent::Ready.into_frame(0))
         .unwrap();
@@ -638,7 +642,9 @@ fn snapshot_game_helper() {
                 },
             }
             let observed = observed_sample();
-            let payload = if Path::new(BRIDGE_REPLY).is_file() {
+            let payload = if let Some(game) = &mut runtime {
+                game.reply(&frame.payload)
+            } else if Path::new(BRIDGE_REPLY).is_file() {
                 fs::read(BRIDGE_REPLY).unwrap()
             } else {
                 nara_reflect::runtime_wire::encode_json(&Reply::Field {
@@ -674,8 +680,12 @@ fn snapshot_game_helper() {
             }
             DevControlCommand::Resume => DevControlEvent::Running,
             DevControlCommand::Step => {
-                simulated.entities[0].name = "Simulated pilot".to_owned();
-                simulated.write(path).unwrap();
+                if let Some(game) = &mut runtime {
+                    game.step();
+                } else {
+                    simulated.entities[0].name = "Simulated pilot".to_owned();
+                    simulated.write(path).unwrap();
+                }
                 DevControlEvent::Stepped
             }
             DevControlCommand::Shutdown => {

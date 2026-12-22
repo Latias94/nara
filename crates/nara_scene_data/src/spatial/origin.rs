@@ -252,15 +252,38 @@ pub struct SpatialRoots<'w, 's> {
 impl SpatialRoots<'_, '_> {
     pub fn contains(&mut self, entity: Entity) -> bool {
         self.visited.clear();
+        Self::is_root(entity, &mut self.visited, |node| {
+            let (parent, transform, exempt) = self.hierarchy.get(node).ok()?;
+            Some((parent.map(ChildOf::parent), transform, exempt))
+        })
+    }
+
+    /// Checks the live hierarchy at an exclusive world boundary, including disabled relays.
+    pub fn contains_in(world: &World, entity: Entity) -> bool {
+        Self::is_root(entity, &mut EntityHashSet::default(), |node| {
+            let node = world.get_entity(node).ok()?;
+            Some((
+                node.get::<ChildOf>().map(ChildOf::parent),
+                node.contains::<Transform>(),
+                node.contains::<OriginExempt>(),
+            ))
+        })
+    }
+
+    fn is_root(
+        entity: Entity,
+        visited: &mut EntityHashSet,
+        lookup: impl Fn(Entity) -> Option<(Option<Entity>, bool, bool)>,
+    ) -> bool {
         let mut cursor = Some(entity);
         while let Some(node) = cursor {
-            let Ok((parent, transform, exempt)) = self.hierarchy.get(node) else {
+            let Some((parent, transform, exempt)) = lookup(node) else {
                 return false;
             };
-            if exempt || (transform != (node == entity)) || !self.visited.insert(node) {
+            if exempt || (transform != (node == entity)) || !visited.insert(node) {
                 return false;
             }
-            cursor = parent.map(ChildOf::parent);
+            cursor = parent;
         }
         true
     }
