@@ -34,5 +34,5 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-nara_asset = { workspace = true, features = ["runtime"] }
+nara_asset = { workspace = true, features = ["runtime", "cooked"] }
 nara_nav = { workspace = true, features = ["2d", "3d"] }
