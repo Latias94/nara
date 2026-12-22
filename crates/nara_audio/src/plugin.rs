@@ -26,6 +26,12 @@ const DECLARATION: PluginDeclaration =
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
 pub struct AudioSpatialSet;
 
+/// Queue score changes before this set in CoreStage::Last.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
+pub enum MusicDeckSet {
+    Start,
+}
+
 /// Installs the shared mixer. Gameplay clip players run in fixed-step finalization.
 /// Realtime clip players continue in late frame updates (`CoreStage::Last`) while paused.
 ///
@@ -132,7 +138,7 @@ impl Plugin for AudioPlugin {
         app.add_systems(
             CoreStage::Last,
             (
-                crate::music::start_music_deck,
+                crate::music::start_music_deck.in_set(MusicDeckSet::Start),
                 advance_realtime_clock,
                 update_realtime_players.in_set(AudioSpatialSet),
                 update_realtime_streams,

@@ -8,7 +8,7 @@ use nara_audio::{
 };
 use nara_audio::{AudioOcclusion3dPlugin, AudioOcclusionProbe3d};
 #[cfg(feature = "integration-tests")]
-use nara_camera_rig::{CameraBrain3d, CameraRig3dPlugin, VirtualCamera3d};
+use nara_camera_rig::{CameraBrain, CameraRigPlugin, VirtualCamera};
 use nara_core::Vec3;
 use nara_ecs::{Disabled, Entity, Query, World};
 #[cfg(feature = "integration-tests")]
@@ -98,19 +98,15 @@ fn assert_blocked_response(app: &App, emitter: Entity, initial: f32, delta: Dura
 #[cfg(feature = "integration-tests")]
 #[test]
 fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
+    use nara_camera_rig::Camera;
     use nara_input::InputPlugin;
-    use nara_render_3d::Camera3d;
 
     let mut app = app();
-    app.add_plugins((InputPlugin, CameraRig3dPlugin)).unwrap();
+    app.add_plugins((InputPlugin, CameraRigPlugin)).unwrap();
     let world = app.world_mut().unwrap();
     let clip = add_tone(world);
-    world.spawn((
-        Camera3d::default(),
-        CameraBrain3d::default(),
-        AudioListener3d,
-    ));
-    world.spawn(VirtualCamera3d::default());
+    world.spawn((Camera::pbr_3d(), CameraBrain::default(), AudioListener3d));
+    world.spawn(VirtualCamera::pbr_3d());
     world.spawn((
         Transform::from_xyz(2.0, 0.0, -3.0),
         Collider3d::Sphere { radius: 0.4 },
@@ -131,9 +127,9 @@ fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
     assert_eq!(factor(&app, emitter), 0.0);
 
     app.world_mut().unwrap().spawn((
-        VirtualCamera3d {
+        VirtualCamera {
             priority: 1,
-            ..Default::default()
+            ..VirtualCamera::pbr_3d()
         },
         Transform::from_xyz(8.0, 0.0, 0.0),
     ));
@@ -152,27 +148,24 @@ fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
 #[cfg(feature = "integration-tests")]
 #[test]
 fn directed_listener_occlusion_restores_canonical_pose_on_disable_and_detach() {
+    use nara_camera_rig::Camera;
     use nara_input::InputPlugin;
-    use nara_render_3d::Camera3d;
     use nara_scene::{Easing, spatial::GlobalTransform};
 
     let mut app = app();
-    app.add_plugins((InputPlugin, CameraRig3dPlugin)).unwrap();
+    app.add_plugins((InputPlugin, CameraRigPlugin)).unwrap();
     let world = app.world_mut().unwrap();
     let clip = add_tone(world);
     let listener = world
         .spawn((
-            Camera3d::default(),
-            CameraBrain3d::default().with_default_blend(0.0, Easing::Linear),
+            Camera::pbr_3d(),
+            CameraBrain::default().with_default_blend(0.0, Easing::Linear),
             AudioListener3d,
             Transform::from_xyz(100.0, 0.0, 0.0),
         ))
         .id();
     let director = world
-        .spawn((
-            VirtualCamera3d::default(),
-            Transform::from_xyz(20.0, 0.0, 0.0),
-        ))
+        .spawn((VirtualCamera::pbr_3d(), Transform::from_xyz(20.0, 0.0, 0.0)))
         .id();
     let blocker = world
         .spawn((
@@ -198,9 +191,9 @@ fn directed_listener_occlusion_restores_canonical_pose_on_disable_and_detach() {
         (true, false, 0.0),
     ] {
         let world = app.world_mut().unwrap();
-        world.get_mut::<VirtualCamera3d>(director).unwrap().enabled = enabled;
+        world.get_mut::<VirtualCamera>(director).unwrap().enabled = enabled;
         if !attached {
-            world.entity_mut(listener).remove::<CameraBrain3d>();
+            world.entity_mut(listener).remove::<CameraBrain>();
         }
         app.update_with_delta(STEP).unwrap();
         app.step_fixed(STEP).unwrap();

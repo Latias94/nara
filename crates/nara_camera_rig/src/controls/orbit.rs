@@ -15,6 +15,7 @@ pub struct OrbitCameraState3d {
     desired: OrbitPose,
     current: Option<OrbitPose>,
     origin: Option<(Entity, Vec3)>,
+    pub(crate) target_exempt: bool,
     input: RoutedInput,
 }
 
@@ -54,7 +55,7 @@ impl OrbitCameraState3d {
         }
     }
 
-    pub(super) fn target(&self) -> Option<Entity> {
+    pub(crate) fn target(&self) -> Option<Entity> {
         self.origin.map(|(target, _)| target)
     }
 

@@ -6,16 +6,16 @@ use nara_ecs::{
     SystemResult, World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponents, query::Allow},
 };
-use nara_render_3d::Camera3d;
-use nara_render_data::{DepthOfFieldSettings, Projection3d};
+use nara_render_data::Camera;
+use nara_render_data::{CameraProjection, DepthOfFieldSettings};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
-use super::{CameraBrain3d, CameraLens3d, CameraPresentationPoses3d};
+use crate::{CameraBrain, CameraLens, CameraPresentationPoses};
 
 const MIN_FOCAL_LENGTH_MM: f32 = 1.0;
 const MAX_FOCAL_LENGTH_MM: f32 = 1000.0;
 
-impl CameraLens3d {
+impl CameraLens {
     /// Constructs a lens for a vertical field of view in radians and a sensor height in
     /// millimeters. The focal length is clamped to the supported lens range. Angles outside
     /// `(0, π)` use the default focal length.
@@ -33,7 +33,7 @@ impl CameraLens3d {
         lens
     }
 
-    pub(super) fn sanitized(self) -> Self {
+    pub(crate) fn sanitized(self) -> Self {
         let defaults = Self::default();
         let finite = |value: f32, default, min, max| {
             if value.is_finite() && value > 0.0 {
@@ -67,7 +67,7 @@ impl CameraLens3d {
         2.0 * (lens.sensor_height_mm / (2.0 * lens.focal_length_mm)).atan()
     }
 
-    pub(super) fn mix(self, other: Self, weight: f32) -> Self {
+    pub(crate) fn mix(self, other: Self, weight: f32) -> Self {
         let (a, b) = (self.sanitized(), other.sanitized());
         let log_lerp = |a: f32, b: f32| (a.ln() + (b.ln() - a.ln()) * weight).exp();
         Self {
@@ -80,9 +80,9 @@ impl CameraLens3d {
         .sanitized()
     }
 
-    pub(super) fn project(self, projection: Projection3d) -> Projection3d {
+    pub(crate) fn project(self, projection: CameraProjection) -> CameraProjection {
         match projection {
-            Projection3d::Perspective { near, far, .. } => Projection3d::Perspective {
+            CameraProjection::Perspective { near, far, .. } => CameraProjection::Perspective {
                 fov_y: self.fov_y(),
                 near,
                 far,
@@ -105,56 +105,69 @@ impl CameraLens3d {
 /// Uses a live entity to place the focal plane. Missing targets and targets behind the
 /// camera use the authored focus distance.
 #[derive(Debug, Default, Clone, Copy, Component)]
-#[require(CameraLens3d)]
-pub struct LensTrack3d {
+#[require(CameraLens)]
+pub struct LensTrack {
     pub focus_target: Option<Entity>,
 }
 
 #[derive(SystemParam)]
 pub struct LensTracks<'w, 's> {
-    lenses: Query<'w, 's, (&'static CameraLens3d, Option<&'static LensTrack3d>)>,
+    lenses: Query<
+        'w,
+        's,
+        (&'static CameraLens, Option<&'static LensTrack>),
+        nara_ecs::Without<crate::TelephotoRig>,
+    >,
     poses: Query<'w, 's, &'static GlobalTransform>,
-    presentation: Option<Res<'w, CameraPresentationPoses3d>>,
+    presentation: Option<Res<'w, CameraPresentationPoses>>,
 }
 
 type LensCamera<'w> = (
     Entity,
-    &'w Camera3d,
+    &'w Camera,
     &'w GlobalTransform,
     &'w InheritedVisibility,
-    Option<&'w CameraBrain3d>,
+    Option<&'w CameraBrain>,
     Option<&'w mut DepthOfFieldSettings>,
+    Option<&'w nara_render_data::CameraBinding>,
 );
 
 type LensProjection<'w> = (
     Entity,
-    &'w mut Camera3d,
+    &'w mut Camera,
     &'w InheritedVisibility,
-    Option<&'w CameraLens3d>,
+    Option<&'w CameraLens>,
     Has<Disabled>,
+    Option<&'w nara_render_data::CameraBinding>,
+    Has<crate::TelephotoRig>,
+    &'w nara_render_frame::CameraViewIdentity<Camera>,
 );
 
 impl LensTracks<'_, '_> {
-    pub(super) fn sample_presented(
-        &self,
-        entity: Entity,
-        global: &GlobalTransform,
-    ) -> Option<CameraLens3d> {
+    pub(crate) fn authored(&self, entity: Entity) -> Option<CameraLens> {
+        self.lenses
+            .get(entity)
+            .ok()
+            .map(|(lens, _)| lens.sanitized())
+    }
+
+    pub fn sample_presented(&self, entity: Entity, global: &GlobalTransform) -> Option<CameraLens> {
         let posed = |entity| self.presentation.as_ref()?.get(entity);
-        self.sample_at(
-            entity,
-            posed(entity).unwrap_or_else(|| global.affine()),
-            |target| {
-                posed(target)
-                    .map(|pose| pose.translation.into())
-                    .or_else(|| {
-                        self.poses
-                            .get(target)
-                            .ok()
-                            .map(GlobalTransform::translation)
-                    })
-            },
-        )
+        self.sample_endpoint(entity, posed(entity).unwrap_or_else(|| global.affine()))
+    }
+
+    pub(crate) fn sample_endpoint(&self, entity: Entity, pose: Affine3A) -> Option<CameraLens> {
+        let posed = |entity| self.presentation.as_ref()?.get(entity);
+        self.sample_at(entity, pose, |target| {
+            posed(target)
+                .map(|pose| pose.translation.into())
+                .or_else(|| {
+                    self.poses
+                        .get(target)
+                        .ok()
+                        .map(GlobalTransform::translation)
+                })
+        })
     }
 
     fn sample_at(
@@ -162,7 +175,7 @@ impl LensTracks<'_, '_> {
         entity: Entity,
         pose: Affine3A,
         target_position: impl FnOnce(Entity) -> Option<nara_core::Vec3>,
-    ) -> Option<CameraLens3d> {
+    ) -> Option<CameraLens> {
         let (&lens, track) = self.lenses.get(entity).ok()?;
         let mut lens = lens.sanitized();
         if let Some(target) = track
@@ -194,7 +207,7 @@ pub fn sync_lens_to_camera(world: &mut World) -> SystemResult {
     Ok(())
 }
 
-pub(super) fn sync_lens_projection(world: &mut World) -> SystemResult {
+pub(crate) fn sync_lens_projection(world: &mut World) -> SystemResult {
     // Share a single perspective baseline across frame updates, exact steps, and extraction.
     world.run_system_cached(apply_lens_projection)?;
     Ok(())
@@ -202,25 +215,37 @@ pub(super) fn sync_lens_projection(world: &mut World) -> SystemResult {
 
 fn apply_lens_projection(
     mut cameras: Query<LensProjection<'static>, Allow<Disabled>>,
-    mut baselines: Local<EntityHashMap<f32>>,
-    mut removed: RemovedComponents<Camera3d>,
+    mut baselines: Local<EntityHashMap<(u64, f32)>>,
+    mut removed: RemovedComponents<Camera>,
 ) {
     for entity in removed.read() {
         baselines.remove(&entity);
     }
-    for (entity, camera, visibility, lens, disabled) in &mut cameras {
-        let Projection3d::Perspective { fov_y, near, far } = camera.projection else {
+    for (entity, camera, visibility, lens, disabled, binding, tele, identity) in &mut cameras {
+        if baselines
+            .get(&entity)
+            .is_some_and(|(id, _)| *id != identity.incarnation())
+        {
+            baselines.remove(&entity);
+        }
+        if tele || camera.pbr().is_none() {
+            baselines.remove(&entity);
+            continue;
+        }
+        let CameraProjection::Perspective { fov_y, near, far } = camera.projection else {
             baselines.remove(&entity);
             continue;
         };
         let fov_y = match lens {
-            Some(lens) if camera.enabled && visibility.get() && !disabled => {
-                baselines.entry(entity).or_insert(fov_y);
+            Some(lens) if camera.is_active(binding, Some(visibility), disabled) => {
+                baselines
+                    .entry(entity)
+                    .or_insert((identity.incarnation(), fov_y));
                 lens.fov_y()
             }
             Some(_) => continue,
             None => {
-                let Some(baseline) = baselines.remove(&entity) else {
+                let Some((_, baseline)) = baselines.remove(&entity) else {
                     continue;
                 };
                 baseline
@@ -228,12 +253,30 @@ fn apply_lens_projection(
         };
         camera
             .map_unchanged(|camera| &mut camera.projection)
-            .set_if_neq(Projection3d::Perspective { fov_y, near, far });
+            .set_if_neq(CameraProjection::Perspective { fov_y, near, far });
     }
 }
 
-pub(super) fn sync_lens_dof(
+/// Resolved optical fields for this extraction, independent of whether DoF is enabled.
+#[derive(Default, nara_ecs::Resource)]
+pub struct ResolvedCameraLenses(EntityHashMap<CameraLens>);
+
+impl ResolvedCameraLenses {
+    pub fn get(&self, camera: Entity) -> Option<CameraLens> {
+        self.0.get(&camera).copied()
+    }
+
+    /// Payload for the PBR atmosphere pass. The consumer owns the blur budget.
+    pub fn iter_dof(&self) -> impl Iterator<Item = (Entity, DepthOfFieldSettings)> + '_ {
+        self.0
+            .iter()
+            .map(|(&entity, &lens)| (entity, lens.dof(DepthOfFieldSettings::default())))
+    }
+}
+
+pub(crate) fn sync_lens_dof(
     tracks: LensTracks,
+    mut resolved: Option<nara_ecs::ResMut<ResolvedCameraLenses>>,
     mut cameras: Query<LensCamera<'static>>,
     mut baselines: Local<EntityHashMap<DepthOfFieldSettings>>,
     mut removed: RemovedComponents<DepthOfFieldSettings>,
@@ -241,16 +284,22 @@ pub(super) fn sync_lens_dof(
     for entity in removed.read() {
         baselines.remove(&entity);
     }
-    for (entity, camera, global, visibility, brain, dof) in &mut cameras {
-        if !camera.enabled || !visibility.get() {
+    if let Some(map) = resolved.as_mut() {
+        map.0.clear();
+    }
+    for (entity, camera, global, visibility, brain, dof, binding) in &mut cameras {
+        if camera.pbr().is_none() || !camera.is_active(binding, Some(visibility), false) {
             continue;
         }
+        let lens = brain
+            .filter(|brain| brain.active().is_some() || brain.is_directed_blend())
+            .and_then(CameraBrain::current_shot)
+            .and_then(|shot| shot.lens)
+            .or_else(|| tracks.sample_presented(entity, global));
+        if let (Some(map), Some(lens)) = (resolved.as_mut(), lens) {
+            map.0.insert(entity, lens);
+        }
         if let Some(mut dof) = dof {
-            let lens = brain
-                .filter(|brain| brain.active().is_some() || brain.is_directed_blend())
-                .and_then(CameraBrain3d::current_shot)
-                .and_then(|shot| shot.lens)
-                .or_else(|| tracks.sample_presented(entity, global));
             if let Some(lens) = lens {
                 baselines.entry(entity).or_insert(*dof);
                 let settings = lens.dof(*dof);

@@ -216,7 +216,6 @@ pub(crate) struct RigControls {
 }
 
 impl RoutedInput {
-    #[cfg(feature = "3d")]
     pub(crate) fn is_looking(&self) -> bool {
         self.look
     }
@@ -225,7 +224,6 @@ impl RoutedInput {
         self.look || self.pan
     }
 
-    #[cfg(feature = "3d")]
     pub(crate) fn wants_cursor_grab(&self) -> bool {
         self.is_dragging()
     }

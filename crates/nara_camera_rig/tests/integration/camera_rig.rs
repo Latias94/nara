@@ -2,12 +2,13 @@ use std::time::Duration;
 
 use nara_app::{App, CoreStage};
 use nara_camera_rig::{
-    CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d, CameraShake2dState,
-    CameraTarget2d,
+    CameraConfiner, CameraFollow, CameraFollowTarget, CameraRigPlugin, CameraShake,
+    CameraShakeState,
 };
 use nara_core::{Vec2, Vec3};
 use nara_ecs::{Commands, Entity, With};
-use nara_render_2d::{Camera2d, Camera2dPlugin, camera::ParallaxLayer2d};
+use nara_render_2d::FlatViewPlugin;
+use nara_render_data::{Camera, CameraProjection, ParallaxLayer2d};
 use nara_render_frame::{
     ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewportRect,
     WorldCanvas,
@@ -19,11 +20,11 @@ mod audit_regressions;
 
 #[test]
 fn public_blend_supports_2d_shots() {
-    use nara_camera_rig::prelude::{CameraBlendState, CameraShot2d};
-    let shot = CameraShot2d::new(Default::default(), &image_camera(20.0));
-    let mut state = CameraBlendState::<CameraShot2d>::default();
+    use nara_camera_rig::prelude::{CameraBlendState, CameraShot};
+    let shot = CameraShot::new(nara_core::Affine2::IDENTITY, image_camera(20.0).projection);
+    let mut state = CameraBlendState::<CameraShot>::default();
     let result = state.advance(0.1, shot, |_, to, _| to);
-    assert_eq!(result.viewport_height, 20.0);
+    assert_eq!(result.projection, flat_projection(20.));
 }
 
 fn app(window: bool) -> App {
@@ -31,8 +32,9 @@ fn app(window: bool) -> App {
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
-        CameraRig2dPlugin,
+        nara_input::InputPlugin,
+        FlatViewPlugin,
+        CameraRigPlugin,
     ))
     .unwrap();
     if window {
@@ -41,12 +43,20 @@ fn app(window: bool) -> App {
     app
 }
 
-fn image_camera(height: f32) -> Camera2d {
-    Camera2d {
+fn flat_projection(height: f32) -> CameraProjection {
+    CameraProjection::Orthographic {
+        height,
+        zoom: 1.,
+        near: 0.1,
+        far: 1000.,
+    }
+}
+fn image_camera(height: f32) -> Camera {
+    Camera {
         target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
         viewport: ViewportRect::new(0, 0, 100, 100),
-        viewport_height: height,
-        ..Camera2d::default()
+        projection: flat_projection(height),
+        ..Camera::default()
     }
 }
 
@@ -75,7 +85,7 @@ fn advance(app: &mut App, millis: u64) {
 
 #[test]
 fn paused_extract_resamples_without_advancing_blend_tracking_or_shake() {
-    use nara_camera_rig::{CameraBrain2d, VirtualCamera2d};
+    use nara_camera_rig::{CameraBrain, VirtualCamera};
     use nara_scene::Easing;
 
     let mut app = app(false);
@@ -84,23 +94,23 @@ fn paused_extract_resamples_without_advancing_blend_tracking_or_shake() {
     let camera = world
         .spawn((
             image_camera(100.0),
-            CameraTarget2d(target),
-            CameraRig2d {
+            CameraFollowTarget(target),
+            CameraFollow {
                 smooth_time: 0.5,
                 ..Default::default()
             },
-            CameraBrain2d::default().with_default_blend(1.0, Easing::Linear),
-            CameraShake2d {
+            CameraBrain::default().with_default_blend(1.0, Easing::Linear),
+            CameraShake {
                 initial_trauma: 1.0,
                 decay: 1.0,
                 ..Default::default()
             },
         ))
         .id();
-    world.spawn(VirtualCamera2d::default());
+    world.spawn(VirtualCamera::default());
     advance(&mut app, 0);
     app.world_mut().unwrap().spawn((
-        VirtualCamera2d {
+        VirtualCamera {
             priority: 1,
             ..Default::default()
         },
@@ -110,7 +120,7 @@ fn paused_extract_resamples_without_advancing_blend_tracking_or_shake() {
     advance(&mut app, 100);
     let elapsed = |app: &App| {
         app.world()
-            .get::<CameraBrain2d>(camera)
+            .get::<CameraBrain>(camera)
             .unwrap()
             .transition()
             .unwrap()
@@ -119,7 +129,7 @@ fn paused_extract_resamples_without_advancing_blend_tracking_or_shake() {
     assert_eq!(elapsed(&app), 0.1);
     let trauma = app
         .world()
-        .get::<CameraShake2dState>(camera)
+        .get::<CameraShakeState>(camera)
         .unwrap()
         .trauma();
     assert_eq!(trauma, 0.9);
@@ -134,7 +144,7 @@ fn paused_extract_resamples_without_advancing_blend_tracking_or_shake() {
     assert_eq!(elapsed(&app), 0.1);
     assert_eq!(
         app.world()
-            .get::<CameraShake2dState>(camera)
+            .get::<CameraShakeState>(camera)
             .unwrap()
             .trauma(),
         trauma
@@ -152,7 +162,7 @@ fn resize(app: &mut App, window: Entity, width: u32, height: u32) {
 
 #[test]
 fn explicit_2d_cut_overrides_the_brain_blend_and_respects_channels() {
-    use nara_camera_rig::{CameraBrain2d, CameraTransition, VirtualCamera2d};
+    use nara_camera_rig::{CameraBrain, CameraTransition, VirtualCamera};
     use nara_scene::Easing;
 
     let mut app = app(false);
@@ -160,23 +170,23 @@ fn explicit_2d_cut_overrides_the_brain_blend_and_respects_channels() {
     let output = world
         .spawn((
             image_camera(100.0),
-            CameraBrain2d::new(7).with_default_blend(2.0, Easing::Linear),
+            CameraBrain::new(7).with_default_blend(2.0, Easing::Linear),
         ))
         .id();
     let start = world
-        .spawn(VirtualCamera2d {
+        .spawn(VirtualCamera {
             channel: 7,
             ..Default::default()
         })
         .id();
-    world.spawn(VirtualCamera2d {
+    world.spawn(VirtualCamera {
         channel: 9,
         priority: 100,
         ..Default::default()
     });
     advance(&mut app, 0);
     assert_eq!(
-        app.world().get::<CameraBrain2d>(output).unwrap().active(),
+        app.world().get::<CameraBrain>(output).unwrap().active(),
         Some(start)
     );
     let position = Vec2::new(18.0, -12.0);
@@ -184,7 +194,7 @@ fn explicit_2d_cut_overrides_the_brain_blend_and_respects_channels() {
         .world_mut()
         .unwrap()
         .spawn((
-            VirtualCamera2d {
+            VirtualCamera {
                 channel: 7,
                 priority: 1,
                 blend_duration: 3.0,
@@ -195,7 +205,7 @@ fn explicit_2d_cut_overrides_the_brain_blend_and_respects_channels() {
         ))
         .id();
     advance(&mut app, 0);
-    let brain = app.world().get::<CameraBrain2d>(output).unwrap();
+    let brain = app.world().get::<CameraBrain>(output).unwrap();
     assert_eq!(brain.active(), Some(shot));
     assert!(brain.transition().is_none());
     assert!(center(&app, output).abs_diff_eq(position, 1e-5));
@@ -206,7 +216,7 @@ fn cuts_without_a_2d_brain_expire_before_the_next_tick() {
     use nara_animation::{AnimationPlugin, timeline::TimelinePlugin};
     use nara_app::SimClock;
     use nara_asset::AssetPlugin;
-    use nara_camera_rig::{CameraBrain2d, VirtualCamera2d};
+    use nara_camera_rig::{CameraBrain, VirtualCamera};
 
     for (clock, fresh) in [
         (SimClock::Fixed, false),
@@ -220,7 +230,7 @@ fn cuts_without_a_2d_brain_expire_before_the_next_tick() {
         let world = app.world_mut().unwrap();
         let preferred = world
             .spawn((
-                VirtualCamera2d {
+                VirtualCamera {
                     priority: 1,
                     ..Default::default()
                 },
@@ -228,7 +238,7 @@ fn cuts_without_a_2d_brain_expire_before_the_next_tick() {
             ))
             .id();
         let cut = world
-            .spawn((VirtualCamera2d::default(), Transform::IDENTITY))
+            .spawn((VirtualCamera::default(), Transform::IDENTITY))
             .id();
         super::schedule_cut(world, cut, clock);
         advance(&mut app, 0);
@@ -237,13 +247,13 @@ fn cuts_without_a_2d_brain_expire_before_the_next_tick() {
         let output = app
             .world_mut()
             .unwrap()
-            .spawn((image_camera(100.0), CameraBrain2d::default()))
+            .spawn((image_camera(100.0), CameraBrain::default()))
             .id();
         if fresh {
             super::schedule_cut(app.world_mut().unwrap(), cut, clock);
         }
         advance(&mut app, 20);
-        let active = app.world().get::<CameraBrain2d>(output).unwrap().active();
+        let active = app.world().get::<CameraBrain>(output).unwrap().active();
         assert_eq!(active, Some(if fresh { cut } else { preferred }));
     }
 }
@@ -252,18 +262,18 @@ fn cuts_without_a_2d_brain_expire_before_the_next_tick() {
 fn fixed_timeline_cut_survives_batches_without_2d_presentation() {
     use nara_animation::{AnimationPlugin, timeline::TimelinePlugin};
     use nara_asset::AssetPlugin;
-    use nara_camera_rig::{CameraBrain2d, VirtualCamera2d};
+    use nara_camera_rig::{CameraBrain, VirtualCamera};
 
     let mut app = app(false);
     app.add_plugins((AssetPlugin, AnimationPlugin, TimelinePlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
     let output = world
-        .spawn((image_camera(100.0), CameraBrain2d::default()))
+        .spawn((image_camera(100.0), CameraBrain::default()))
         .id();
     let preferred = world
         .spawn((
-            VirtualCamera2d {
+            VirtualCamera {
                 priority: 1,
                 ..Default::default()
             },
@@ -273,12 +283,12 @@ fn fixed_timeline_cut_survives_batches_without_2d_presentation() {
     let cut_position = Vec2::new(10.0, 20.0);
     let cut = world
         .spawn((
-            VirtualCamera2d::default(),
+            VirtualCamera::default(),
             Transform::from_translation(cut_position.extend(0.0)),
         ))
         .id();
     super::cut_to_self(world, cut);
-    let active = |app: &App| app.world().get::<CameraBrain2d>(output).unwrap().active();
+    let active = |app: &App| app.world().get::<CameraBrain>(output).unwrap().active();
     advance(&mut app, 0);
     assert_eq!(active(&app), Some(preferred));
     super::batch_fixed_camera_cut(&mut app);
@@ -290,7 +300,7 @@ fn fixed_timeline_cut_survives_batches_without_2d_presentation() {
 #[test]
 fn same_frame_shake_reattachment_restarts_from_authored_trauma() {
     let mut app = app(false);
-    let shake = CameraShake2d {
+    let shake = CameraShake {
         initial_trauma: 0.25,
         decay: 0.0,
         ..Default::default()
@@ -300,14 +310,14 @@ fn same_frame_shake_reattachment_restarts_from_authored_trauma() {
     advance(&mut app, 16);
     let world = app.world_mut().unwrap();
     world
-        .get_mut::<CameraShake2dState>(entity)
+        .get_mut::<CameraShakeState>(entity)
         .unwrap()
         .add_trauma(0.5);
-    world.get_mut::<CameraShake2d>(entity).unwrap().seed = 42;
+    world.get_mut::<CameraShake>(entity).unwrap().seed = 42;
     advance(&mut app, 16);
     assert_eq!(
         app.world()
-            .get::<CameraShake2dState>(entity)
+            .get::<CameraShakeState>(entity)
             .unwrap()
             .trauma(),
         0.75
@@ -316,12 +326,12 @@ fn same_frame_shake_reattachment_restarts_from_authored_trauma() {
     app.world_mut()
         .unwrap()
         .entity_mut(entity)
-        .remove::<CameraShake2d>()
+        .remove::<CameraShake>()
         .insert((Transform::from_xy(100.0, -20.0), shake));
     advance(&mut app, 16);
     assert_eq!(
         app.world()
-            .get::<CameraShake2dState>(entity)
+            .get::<CameraShakeState>(entity)
             .unwrap()
             .trauma(),
         0.25
@@ -330,15 +340,15 @@ fn same_frame_shake_reattachment_restarts_from_authored_trauma() {
 
 #[test]
 fn camera_plugin_accepts_an_existing_tracking_requirement() {
-    use nara_camera_rig::CameraTracking2d;
+    use nara_camera_rig::CameraTracking;
 
     let mut app = App::new();
     app.add_plugin(SpatialPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    world.register_required_components::<CameraRig2d, CameraTracking2d>();
-    let entity = world.spawn(CameraRig2d::default()).id();
-    app.add_plugin(Camera2dPlugin).unwrap();
-    assert!(app.world().get::<CameraTracking2d>(entity).is_some());
+    world.register_required_components::<CameraFollow, CameraTracking>();
+    let entity = world.spawn(CameraFollow::default()).id();
+    app.add_plugin(FlatViewPlugin).unwrap();
+    assert!(app.world().get::<CameraTracking>(entity).is_some());
 }
 
 #[test]
@@ -346,16 +356,16 @@ fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
     let mut app = app(false);
     let world = app.world_mut().unwrap();
     let target = world.spawn(Transform::IDENTITY).id();
-    let rig = CameraRig2d::default().with_smooth_time(0.2);
+    let rig = CameraFollow::default().with_smooth_time(0.2);
     let ahead = world
         .spawn((
             image_camera(100.0),
             rig.with_look_ahead(Vec2::new(0.2, 0.0)),
-            CameraTarget2d(target),
+            CameraFollowTarget(target),
         ))
         .id();
     let baseline = world
-        .spawn((image_camera(100.0), rig, CameraTarget2d(target)))
+        .spawn((image_camera(100.0), rig, CameraFollowTarget(target)))
         .id();
     advance(&mut app, 0);
     app.world_mut()
@@ -369,7 +379,9 @@ fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
 
     let world = app.world_mut().unwrap();
     let replacement = world.spawn(Transform::from_xy(-50.0, -2.0)).id();
-    world.entity_mut(ahead).insert(CameraTarget2d(replacement));
+    world
+        .entity_mut(ahead)
+        .insert(CameraFollowTarget(replacement));
     advance(&mut app, 100);
     let expected = (Vec2::new(30.0, 5.0) * weight).lerp(Vec2::new(-50.0, -2.0), weight);
     assert!(center(&app, ahead).abs_diff_eq(expected, 1e-5));
@@ -382,14 +394,14 @@ fn parallax_preserves_authored_transforms_when_the_active_camera_changes() {
     let target = world.spawn(Transform::from_xy(10.0, 20.0)).id();
     let primary = world
         .spawn((
-            Camera2d::default(),
-            CameraRig2d::default(),
-            CameraTarget2d(target),
+            Camera::default(),
+            CameraFollow::default(),
+            CameraFollowTarget(target),
         ))
         .id();
     let second = world
         .spawn((
-            Camera2d::default().with_order(10),
+            Camera::default().with_order(10),
             Transform::from_xy(40.0, 50.0),
         ))
         .id();
@@ -440,7 +452,7 @@ fn parallax_preserves_authored_transforms_when_the_active_camera_changes() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Camera2d>(primary)
+        .get_mut::<Camera>(primary)
         .unwrap()
         .enabled = false;
     advance(&mut app, 16);
@@ -459,12 +471,12 @@ fn damping_uses_the_completed_target_and_the_same_result_at_different_frame_rate
             .spawn((
                 image_camera(100.0),
                 Transform::IDENTITY,
-                CameraRig2d {
+                CameraFollow {
                     deadzone: Vec2::new(20.0, 10.0),
                     smooth_time: 0.2,
-                    ..CameraRig2d::default()
+                    ..CameraFollow::default()
                 },
-                CameraTarget2d(target),
+                CameraFollowTarget(target),
             ))
             .id();
         app.add_systems(CoreStage::PostUpdate, move |mut commands: Commands| {
@@ -493,17 +505,17 @@ fn deadzone_and_world_bounds_follow_the_current_window_geometry() {
     let target = world.spawn(Transform::from_xy(8.0, -6.0)).id();
     let camera = world
         .spawn((
-            Camera2d {
-                viewport_height: 60.0,
-                ..Camera2d::default()
+            Camera {
+                projection: flat_projection(60.0),
+                ..Camera::default()
             },
             Transform::IDENTITY,
-            CameraRig2d {
+            CameraFollow {
                 deadzone: Vec2::new(20.0, 16.0),
-                ..CameraRig2d::default()
+                ..CameraFollow::default()
             },
-            CameraBounds2d::new(Vec2::new(-60.0, -90.0), Vec2::new(140.0, 90.0)),
-            CameraTarget2d(target),
+            CameraConfiner::new(Vec2::new(-60.0, -90.0), Vec2::new(140.0, 90.0)),
+            CameraFollowTarget(target),
         ))
         .id();
 
@@ -555,18 +567,18 @@ fn bounds_and_pixel_snap_use_the_clipped_world_canvas_viewport() {
     let target = world.spawn(Transform::from_xy(200.0, 0.3)).id();
     let camera = world
         .spawn((
-            Camera2d {
+            Camera {
                 viewport: ViewportRect::new(50, 0, 100, 100),
-                viewport_height: 100.0,
-                ..Camera2d::default()
+                projection: flat_projection(100.0),
+                ..Camera::default()
             },
             Transform::IDENTITY,
-            CameraRig2d {
+            CameraFollow {
                 pixel_snap: Some(2.0),
-                ..CameraRig2d::default()
+                ..CameraFollow::default()
             },
-            CameraBounds2d::new(Vec2::splat(-100.0), Vec2::splat(100.3)),
-            CameraTarget2d(target),
+            CameraConfiner::new(Vec2::splat(-100.0), Vec2::splat(100.3)),
+            CameraFollowTarget(target),
         ))
         .id();
     advance(&mut app, 0);
@@ -589,7 +601,7 @@ fn bounds_and_pixel_snap_use_the_clipped_world_canvas_viewport() {
     assert_eq!(center(&app, camera), Vec2::new(75.0, 0.5));
     app.world_mut()
         .unwrap()
-        .get_mut::<CameraRig2d>(camera)
+        .get_mut::<CameraFollow>(camera)
         .unwrap()
         .pixel_snap = None;
     advance(&mut app, 0);
@@ -603,17 +615,17 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
     let anchor = Vec2::new(8.0, -4.0);
     let transform = Transform::from_translation(anchor.extend(0.0));
     let target = world.spawn(transform).id();
-    let rig = CameraRig2d {
+    let rig = CameraFollow {
         deadzone: Vec2::splat(2.0),
-        ..CameraRig2d::default()
+        ..CameraFollow::default()
     };
     let cameras = [37, 37, 38].map(|seed| {
-        let shake = CameraShake2d {
+        let shake = CameraShake {
             decay: 2.0,
             seed,
-            ..CameraShake2d::default()
+            ..CameraShake::default()
         };
-        let mut state = CameraShake2dState::default();
+        let mut state = CameraShakeState::default();
         state.add_trauma(f32::NAN);
         state.add_trauma(-1.0);
         assert_eq!(state.trauma(), 0.0);
@@ -624,7 +636,7 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
                 image_camera(100.0),
                 transform,
                 rig,
-                CameraTarget2d(target),
+                CameraFollowTarget(target),
                 shake,
                 state,
             ))
@@ -646,10 +658,7 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
     advance(&mut app, 125);
     assert_eq!(view(&app, first).mapping, view(&app, second).mapping);
     assert_eq!(
-        app.world()
-            .get::<CameraShake2dState>(first)
-            .unwrap()
-            .trauma(),
+        app.world().get::<CameraShakeState>(first).unwrap().trauma(),
         0.75
     );
 
@@ -668,7 +677,7 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
         assert_eq!(app.world().get::<Transform>(camera), Some(&transform));
         assert_eq!(
             app.world()
-                .get::<CameraShake2dState>(camera)
+                .get::<CameraShakeState>(camera)
                 .unwrap()
                 .trauma(),
             0.0
@@ -687,7 +696,7 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
 fn shake_displays_the_full_impulse_before_a_long_frame_consumes_it() {
     let mut app = app(false);
     let world = app.world_mut().unwrap();
-    let shake = CameraShake2d {
+    let shake = CameraShake {
         initial_trauma: 0.125,
         ..Default::default()
     };
@@ -698,7 +707,7 @@ fn shake_displays_the_full_impulse_before_a_long_frame_consumes_it() {
         .spawn((
             image_camera(100.0),
             Transform::IDENTITY,
-            CameraShake2d {
+            CameraShake {
                 decay: 0.0,
                 ..shake
             },
@@ -710,7 +719,7 @@ fn shake_displays_the_full_impulse_before_a_long_frame_consumes_it() {
     assert_eq!(view(&app, camera).mapping, view(&app, reference).mapping);
     assert_eq!(
         app.world()
-            .get::<CameraShake2dState>(camera)
+            .get::<CameraShakeState>(camera)
             .unwrap()
             .trauma(),
         0.0
@@ -729,19 +738,19 @@ fn invalid_effects_and_non_finite_targets_keep_the_camera_renderable() {
         .spawn((
             image_camera(100.0),
             Transform::IDENTITY,
-            CameraRig2d {
+            CameraFollow {
                 deadzone: Vec2::splat(f32::NAN),
                 smooth_time: f32::NEG_INFINITY,
                 pixel_snap: Some(f32::INFINITY),
                 ..Default::default()
             },
-            CameraTarget2d(target),
-            CameraBounds2d::new(Vec2::splat(20.0), Vec2::ZERO),
-            CameraShake2d {
+            CameraFollowTarget(target),
+            CameraConfiner::new(Vec2::splat(20.0), Vec2::ZERO),
+            CameraShake {
                 initial_trauma: 1.0,
-                max_translation: Vec2::new(f32::INFINITY, f32::NAN),
-                max_rotation: f32::NAN,
-                ..CameraShake2d::default()
+                max_translation: Vec3::new(f32::INFINITY, f32::NAN, 0.),
+                max_rotation: Vec3::splat(f32::NAN),
+                ..CameraShake::default()
             },
         ))
         .id();
@@ -760,29 +769,29 @@ fn authored_camera_reload_hydrates_in_paused_tasks_and_preserves_runtime_fields(
     use nara_app::{RuntimeInstance, RuntimeState, RuntimeTimeSettings};
     use nara_core::Color;
     use nara_ecs::{Local, Query, schedule::IntoScheduleConfigs};
-    use nara_render_2d::camera::CameraSourceHydrationSet;
+    use nara_render_data::CameraHydrationSet;
     use nara_render_frame::ViewLoadOp;
-    use nara_scene::components::Camera2dSource;
+    use nara_scene::components::CameraSource;
 
     let mut app = app(false);
     app.insert_resource(RuntimeTimeSettings::default().with_paused(true))
         .unwrap();
     let mut initial = image_camera(90.0);
     initial.clear_color = Some(Color::BLACK);
-    let source = Camera2dSource {
-        viewport_height: 120.0,
-        ..Camera2dSource::default()
+    let source = CameraSource {
+        orthographic_height: Some(120.),
+        ..CameraSource::default()
     };
-    let updated = Camera2dSource {
-        viewport_height: 180.0,
+    let updated = CameraSource {
+        orthographic_height: Some(180.),
         clear_color: Some(Color::WHITE),
         order: -4,
         ..source
     };
     let camera = app.world_mut().unwrap().spawn((initial, source)).id();
     let override_height = 75.0;
-    let expected = Camera2d {
-        viewport_height: override_height,
+    let expected = Camera {
+        projection: flat_projection(override_height),
         clear_color: updated.clear_color,
         order: updated.order,
         ..initial
@@ -796,17 +805,20 @@ fn authored_camera_reload_hydrates_in_paused_tasks_and_preserves_runtime_fields(
                 }
                 *drove_once = true;
             })
-            .before(CameraSourceHydrationSet),
-            (move |cameras: Query<(&Camera2dSource, &Camera2d)>| {
+            .before(CameraHydrationSet),
+            (move |cameras: Query<(&CameraSource, &Camera)>| {
                 let (source, actual) = cameras.get(camera).unwrap();
                 if *source == updated {
                     assert_eq!(*actual, expected);
                 } else {
-                    assert_eq!(actual.viewport_height, source.viewport_height);
+                    assert_eq!(
+                        actual.projection,
+                        flat_projection(source.orthographic_height.unwrap())
+                    );
                     assert_eq!(actual.clear_color, source.clear_color);
                 }
             })
-            .after(CameraSourceHydrationSet),
+            .after(CameraHydrationSet),
         ),
     )
     .unwrap();
@@ -817,16 +829,17 @@ fn authored_camera_reload_hydrates_in_paused_tasks_and_preserves_runtime_fields(
     runtime
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                world.get_mut::<Camera2d>(camera).unwrap().viewport_height = override_height;
+                world.get_mut::<Camera>(camera).unwrap().projection =
+                    flat_projection(override_height);
             })
         })
         .unwrap();
     runtime.drive(Duration::ZERO).unwrap();
-    assert_eq!(runtime.world().get::<Camera2d>(camera), Some(&expected));
+    assert_eq!(runtime.world().get::<Camera>(camera), Some(&expected));
     let extracted = &runtime.world().resource::<ExtractedViews>().as_slice()[0];
     assert_eq!(extracted.camera_entity, camera);
     assert_eq!(extracted.load, ViewLoadOp::Clear(Color::WHITE));
-    let half_height = expected.viewport_height / 2.0;
+    let half_height = override_height / 2.;
     assert_eq!(
         extracted.mapping_2d().unwrap().clip_to_world(Vec2::Y).y,
         half_height
@@ -838,20 +851,21 @@ fn authored_camera_reload_hydrates_in_paused_tasks_and_preserves_runtime_fields(
 fn authored_activity_and_inherited_visibility_are_independent() {
     use nara_core::Color;
     use nara_render_frame::ViewLoadOp;
-    use nara_scene::{Name, components::Camera2dSource, spatial::Visibility};
+    use nara_scene::{Name, components::CameraSource, spatial::Visibility};
 
     let mut app = app(true);
     let world = app.world_mut().unwrap();
     let parent = world.spawn(Transform::from_xy(20.0, -5.0)).id();
-    let default = world.spawn(Camera2dSource::default()).id();
+    let default = world.spawn(CameraSource::default()).id();
     let color = Color::rgb(0.25, 0.5, 0.75);
     let authored = world
         .spawn((
-            Camera2dSource {
-                viewport_height: 180.0,
+            CameraSource {
+                orthographic_height: Some(180.),
                 clear_color: Some(color),
                 order: -2,
-                active: false,
+                enabled: false,
+                ..CameraSource::default()
             },
             Name::new("Alternate Camera"),
             Visibility::Inherited,
@@ -861,11 +875,8 @@ fn authored_activity_and_inherited_visibility_are_independent() {
     advance(&mut app, 0);
     assert_eq!(views(&app).len(), 1);
     assert_eq!(views(&app)[0].camera_entity, default);
-    assert_eq!(
-        app.world().get::<Camera2d>(default),
-        Some(&Camera2d::default())
-    );
-    assert_eq!(app.world().get::<Camera2d>(authored).unwrap().order, -2);
+    assert_eq!(app.world().get::<Camera>(default), Some(&Camera::default()));
+    assert_eq!(app.world().get::<Camera>(authored).unwrap().order, -2);
     assert_eq!(
         app.world().get::<Visibility>(authored),
         Some(&Visibility::Inherited)
@@ -877,9 +888,9 @@ fn authored_activity_and_inherited_visibility_are_independent() {
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Camera2dSource>(authored)
+        .get_mut::<CameraSource>(authored)
         .unwrap()
-        .active = true;
+        .enabled = true;
     advance(&mut app, 0);
     assert_eq!(views(&app)[0].camera_entity, authored);
     assert_eq!(views(&app)[0].load, ViewLoadOp::Clear(color));
@@ -901,32 +912,29 @@ fn authored_activity_and_inherited_visibility_are_independent() {
     assert_eq!(view(&app, authored).id, id);
 
     let world = app.world_mut().unwrap();
-    world.get_mut::<Camera2dSource>(authored).unwrap().active = false;
-    world.get_mut::<Camera2d>(authored).unwrap().viewport_height = 95.0;
+    world.get_mut::<CameraSource>(authored).unwrap().enabled = false;
+    world.get_mut::<Camera>(authored).unwrap().projection = flat_projection(95.);
     advance(&mut app, 0);
     assert_eq!(views(&app).len(), 1);
     app.world_mut()
         .unwrap()
-        .get_mut::<Camera2dSource>(authored)
+        .get_mut::<CameraSource>(authored)
         .unwrap()
-        .active = true;
+        .enabled = true;
     advance(&mut app, 0);
     assert_eq!(view(&app, authored).id, id);
     assert_eq!(
-        app.world()
-            .get::<Camera2d>(authored)
-            .unwrap()
-            .viewport_height,
-        95.0
+        app.world().get::<Camera>(authored).unwrap().projection,
+        flat_projection(95.)
     );
 
     app.world_mut()
         .unwrap()
         .entity_mut(authored)
-        .remove::<Camera2dSource>();
+        .remove::<CameraSource>();
     advance(&mut app, 0);
     assert_eq!(views(&app).len(), 1);
-    assert!(app.world().get::<Camera2d>(authored).is_none());
+    assert!(app.world().get::<Camera>(authored).is_none());
     assert!(app.world().get::<Name>(authored).is_some());
     assert!(app.world().get::<ChildOf>(authored).is_some());
     assert_eq!(

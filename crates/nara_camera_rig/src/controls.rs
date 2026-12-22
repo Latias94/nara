@@ -1,7 +1,7 @@
 use nara_core::{InputSeatId, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
-#[cfg(feature = "3d")]
+#[cfg(feature = "runtime")]
 use nara_scene::spatial::Transform;
 
 use crate::schema_values::PoseEntity3d;
@@ -16,7 +16,7 @@ use crate::schema_values::PoseEntity3d;
     authoring_initial,
     validate = Self::validate_schema
 )]
-#[cfg_attr(feature = "3d", require(Transform))]
+#[cfg_attr(feature = "runtime", require(Transform))]
 pub struct OrbitCamera3d {
     /// Input seat. `None` disables stock controls.
     pub input_seat: Option<InputSeatId>,
@@ -149,7 +149,7 @@ impl OrbitCamera3d {
     default,
     authoring_initial
 )]
-#[cfg_attr(feature = "3d", require(Transform))]
+#[cfg_attr(feature = "runtime", require(Transform))]
 pub struct SpringArm3d {
     pub target: Option<PoseEntity3d>,
     pub pivot_offset: Vec3,
@@ -158,43 +158,6 @@ pub struct SpringArm3d {
     pub extension_damping: f32,
     pub max_lag_distance: Option<f32>,
     pub collision: Option<SpringArmSweep3d>,
-}
-
-/// Authored settings for a seeded camera-local presentation offset.
-#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
-#[schema(
-    id = "nara.CameraShake3d",
-    version = 1,
-    group = "Camera",
-    default,
-    authoring_initial
-)]
-pub struct CameraShake3d {
-    #[schema(range = 0.0..=1.0)]
-    pub initial_trauma: f32,
-    /// Trauma removed per virtual second.
-    #[schema(range(min_inclusive = 0.0))]
-    pub decay: f32,
-    pub max_translation: Vec3,
-    /// Maximum pitch, yaw, and roll in radians.
-    pub max_rotation: Vec3,
-    /// Noise rate in lattice cells per virtual second.
-    #[schema(range(min_inclusive = 0.0))]
-    pub frequency: f32,
-    pub seed: u32,
-}
-
-impl Default for CameraShake3d {
-    fn default() -> Self {
-        Self {
-            initial_trauma: 0.0,
-            decay: 1.5,
-            max_translation: Vec3::splat(0.1),
-            max_rotation: Vec3::splat(0.03),
-            frequency: 10.0,
-            seed: 0,
-        }
-    }
 }
 
 /// Durable sphere-sweep settings. Gameplay can supply a live exclusion and query filter.
@@ -278,29 +241,45 @@ impl SpringArm3d {
     }
 }
 
-/// Physical lens of a render camera or virtual shot. World units are meters.
-#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
-#[schema(
-    id = "nara.CameraLens3d",
-    version = 1,
-    group = "Camera",
-    default,
-    authoring_initial
-)]
-pub struct CameraLens3d {
-    pub focal_length_mm: f32,
-    pub sensor_height_mm: f32,
-    pub f_stop: f32,
-    pub focus_distance: f32,
-}
+mod fly;
+mod telephoto;
+pub use fly::*;
+pub use telephoto::*;
+#[cfg(feature = "runtime")]
+mod orbit;
+#[cfg(feature = "runtime")]
+mod runtime;
+#[cfg(feature = "runtime")]
+mod spring_arm;
+#[cfg(feature = "physics-3d")]
+pub use spring_arm::SpringArmCollision3d;
+#[cfg(feature = "runtime")]
+pub(crate) use spring_arm::{DirectedArm, EyeSolver};
+#[cfg(feature = "runtime")]
+pub use {
+    orbit::OrbitCameraState3d,
+    runtime::{CAMERA_RIG_PLUGIN_ID, CameraRigPlugin},
+    spring_arm::SpringArmState3d,
+};
 
-impl Default for CameraLens3d {
-    fn default() -> Self {
-        Self {
-            focal_length_mm: 35.0,
-            sensor_height_mm: 24.0,
-            f_stop: 4.0,
-            focus_distance: 12.0,
+#[cfg(feature = "runtime")]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum RigIssue {
+    MissingPhysicalCamera,
+    InvalidBounds,
+    ConfinerTooSmall,
+    ConfinerCollisionConflict,
+    TelephotoConflict,
+    InvalidTelephoto,
+}
+#[cfg(feature = "runtime")]
+#[derive(Default, nara_ecs::Resource)]
+pub struct RigDiagnostics(pub Vec<(nara_ecs::Entity, RigIssue)>);
+#[cfg(feature = "runtime")]
+impl RigDiagnostics {
+    pub(crate) fn report(&mut self, entity: nara_ecs::Entity, issue: RigIssue) {
+        if !self.0.contains(&(entity, issue)) {
+            self.0.push((entity, issue))
         }
     }
 }

@@ -45,7 +45,7 @@ fn clip(frames: &[Frame]) -> AudioClip {
     })
 }
 
-fn app_with_deck() -> App {
+fn app_before_start() -> App {
     let mut app = App::new();
     app.add_plugin(AudioPlugin::mock()).unwrap();
     let deck = test_deck();
@@ -56,6 +56,11 @@ fn app_with_deck() -> App {
             .insert(stem.clip, clip(&[Frame::from_mono(0.25); 16]));
     }
     world.insert_resource(deck);
+    app
+}
+
+fn app_with_deck() -> App {
+    let mut app = app_before_start();
     app.update_with_delta(Duration::ZERO).unwrap();
     app
 }
@@ -309,4 +314,47 @@ fn steady_mock_rendering_and_crossfades_neither_allocate_nor_free() {
     let count = CALLBACK_ALLOCATIONS.replace(None);
     assert_eq!(count, Some(0));
     assert_eq!(deck.stem_weight(1), Some(1.0));
+}
+
+#[test]
+fn next_bar_replaces_pending_zone_and_fallback_before_the_boundary() {
+    let mut app = app_with_deck();
+    for (replacement, before, after) in [
+        ("calm", [1.0, 0.0], [1.0, 0.0]),
+        ("storm", [1.0, 0.0], [0.25, 0.75]),
+        ("calm", [0.25, 0.75], [1.0, 0.0]),
+    ] {
+        cue(&mut app, "typhoon", BeatQuantize::NextBar, 0.0);
+        advance(&mut app, 1200);
+        cue(&mut app, replacement, BeatQuantize::NextBar, 0.0);
+        advance(&mut app, 799);
+        assert_eq!(weights(&app), before);
+        advance(&mut app, 1);
+        assert_eq!(weights(&app), after);
+    }
+}
+
+#[test]
+fn last_stage_can_replace_a_cue_before_the_first_deck_start() {
+    use nara_ecs::{IntoScheduleConfigs, ResMut};
+    let mut app = app_before_start();
+    cue(&mut app, "typhoon", BeatQuantize::NextBar, 0.0);
+    app.add_systems(
+        nara_app::CoreStage::Last,
+        (|mut deck: ResMut<MusicDeck>| {
+            assert!(deck.voice.is_none());
+            deck.transition_to_state("storm", BeatQuantize::NextBar, 0.0)
+                .unwrap();
+        })
+        .before(crate::MusicDeckSet::Start),
+    )
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let deck = app.world().resource::<MusicDeck>();
+    assert!(deck.voice.is_some());
+    assert_eq!(deck.order, 2);
+    advance(&mut app, 1999);
+    assert_eq!(weights(&app), [1.0, 0.0]);
+    advance(&mut app, 1);
+    assert_eq!(weights(&app), [0.25, 0.75]);
 }

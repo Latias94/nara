@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
-use nara_app::{App, PluginError, VirtualTime};
+use nara_app::VirtualTime;
 use nara_core::{Affine2, Vec2, Vec3};
 use nara_ecs::{
-    Allow, Commands, Component, DetectChanges, DetectChangesMut, Disabled, Entity, On, Query, Ref,
-    Res, SystemParam, With, Without,
-    bevy_ecs::{change_detection::Tick, lifecycle::Remove},
+    Commands, Component, DetectChanges, DetectChangesMut, Entity, Query, Ref, Res, SystemParam,
+    With, Without, bevy_ecs::change_detection::Tick,
 };
 use nara_render_frame::{RenderViewId, ViewportRect, view::orthographic_half_extents};
 use nara_scene::{
@@ -13,126 +12,52 @@ use nara_scene::{
     spatial::{GlobalTransform, InheritedVisibility, SpatialRoots},
 };
 
-use nara_render_2d::camera::{Camera2d, CameraShot2d};
-
-use super::{CAMERA_RIG_2D_PLUGIN_ID, CameraBounds2d, CameraFraming2d, CameraRig2d, CameraShake2d};
-use crate::blend::{EntityOrigin, ShotOrigin};
-use crate::effects::{CameraShakeNoise, CameraTrauma, finite_nonnegative};
-
+use super::flat::FlatFrame;
+use crate::{
+    Camera, CameraBounds, CameraConfiner, CameraFollow, CameraFraming, CameraShake,
+    CameraShakeState, RigIssue,
+    blend::{EntityOrigin, ShotOrigin},
+    confiner::{Constraints, flat_pose},
+    effects::finite_nonnegative,
+};
 /// A live follow target for a code-first camera. Overrides the authored scene reference.
 #[derive(Debug, Clone, Copy, Component)]
-#[require(CameraRig2d)]
-pub struct CameraTarget2d(pub Entity);
+#[require(CameraFollow)]
+pub struct CameraFollowTarget(pub Entity);
 
 /// Live targets for group framing. These replace the list of authored target references.
 #[derive(Debug, Default, Clone, Component)]
-#[require(CameraFraming2d)]
-pub struct CameraTargetGroup2d(pub Vec<Entity>);
-
-/// Live trauma for a [`CameraShake2d`] rig.
-#[derive(Debug, Default, Component)]
-#[component(clone_behavior = Ignore)]
-pub struct CameraShake2dState(CameraTrauma, Affine2);
-
-impl CameraShake2dState {
-    #[must_use]
-    pub const fn trauma(&self) -> f32 {
-        self.0.get()
-    }
-
-    #[must_use]
-    pub const fn is_shaking(&self) -> bool {
-        self.trauma() > 0.0
-    }
-
-    /// Sets the live trauma in `0..=1`. NaN sets it to zero.
-    pub fn set_trauma(&mut self, amount: f32) {
-        self.0.set(amount);
-    }
-
-    pub fn clear(&mut self, settings: &CameraShake2d) {
-        self.0.clear(settings.initial_trauma);
-    }
-
-    /// Adds a finite positive impulse, saturating at full trauma.
-    pub fn add_trauma(&mut self, amount: f32) {
-        self.0.add(amount);
-    }
-
-    fn advance(&mut self, shake: &CameraShake2d, time: &VirtualTime) -> Affine2 {
-        let strength = self.0.advance(
-            shake.initial_trauma,
-            shake.decay,
-            time.delta_seconds(),
-            time.frame,
-        );
-        if strength == 0.0 {
-            return Affine2::IDENTITY;
-        }
-        let elapsed = time.elapsed_seconds() * f64::from(finite_nonnegative(shake.frequency));
-        let translation = strength
-            * Vec2::new(
-                finite_nonnegative(shake.max_translation.x)
-                    * CameraShakeNoise(shake.seed).sample_1d(elapsed * 9.0),
-                finite_nonnegative(shake.max_translation.y)
-                    * CameraShakeNoise(shake.seed ^ 0xa511_e9b3).sample_1d(elapsed * 11.0),
-            );
-        let rotation = strength
-            * finite_nonnegative(shake.max_rotation)
-            * CameraShakeNoise(shake.seed ^ 0x63d8_3595).sample_1d(elapsed * 13.0);
-        Affine2::from_angle_translation(rotation, translation)
-    }
-}
+#[require(CameraFraming)]
+pub struct CameraTargetGroup(pub Vec<Entity>);
 
 #[derive(Default, PartialEq, Component)]
 #[component(clone_behavior = Ignore)]
-pub struct CameraTracking2d(Option<Tracking>);
+pub struct CameraTracking(Option<Tracking>);
 
-pub(super) fn register_rig_requirements(app: &mut App) -> Result<(), PluginError> {
-    app.register_required_components::<CameraRig2d, CameraTracking2d>(CAMERA_RIG_2D_PLUGIN_ID)?;
-    app.register_required_components::<CameraShake2d, CameraShake2dState>(CAMERA_RIG_2D_PLUGIN_ID)?;
-    app.add_observer(reset_removed_shake)?;
-    Ok(())
-}
-
-fn reset_removed_shake(
-    event: On<Remove<CameraShake2d>>,
-    mut states: Query<&mut CameraShake2dState, Allow<Disabled>>,
-) {
-    if let Ok(mut state) = states.get_mut(event.entity) {
-        *state = CameraShake2dState::default();
-    }
-}
-
-pub(super) fn ensure_rig_state(
+type NeedsFollow = (With<CameraConfiner>, Without<CameraFollow>);
+pub(crate) fn ensure_rig_state(
     mut commands: Commands,
-    rigs: Query<Entity, (With<CameraRig2d>, Without<CameraTracking2d>)>,
-    shakes: Query<Entity, (With<CameraShake2d>, Without<CameraShake2dState>)>,
-    old_rigs: Query<Entity, (Without<CameraRig2d>, With<CameraTracking2d>)>,
-    old_shakes: Query<Entity, (Without<CameraShake2d>, With<CameraShake2dState>)>,
+    rigs: Query<Entity, (With<CameraFollow>, Without<CameraTracking>)>,
+    old: Query<Entity, (Without<CameraFollow>, With<CameraTracking>)>,
+    confined: Query<(Entity, &Camera), NeedsFollow>,
 ) {
     for entity in &rigs {
         commands
             .entity(entity)
-            .try_insert(CameraTracking2d::default());
+            .try_insert(CameraTracking::default());
     }
-    for entity in &shakes {
-        commands
-            .entity(entity)
-            .try_insert(CameraShake2dState::default());
+    for entity in &old {
+        commands.entity(entity).try_remove::<CameraTracking>();
     }
-    for entity in &old_rigs {
-        commands.entity(entity).try_remove::<CameraTracking2d>();
-    }
-    for entity in &old_shakes {
-        commands.entity(entity).try_remove::<CameraShake2dState>();
+    for (entity, camera) in &confined {
+        if camera.flat().is_some() {
+            commands.entity(entity).try_insert(CameraFollow::default());
+        }
     }
 }
 
-pub(super) fn rebase_tracking(
-    mut tracking: Query<(Entity, &mut CameraTracking2d)>,
-    mut bounds: Query<(Entity, &mut CameraBounds2d)>,
-    mut roots: SpatialRoots,
+pub(crate) fn rebase_tracking(
+    mut tracking: Query<(Entity, &mut CameraTracking), nara_ecs::Allow<nara_ecs::Disabled>>,
     event: Res<WorldOriginRebaseEvent>,
     poses: Res<WorldOriginRebasePoses3d>,
 ) {
@@ -154,12 +79,6 @@ pub(super) fn rebase_tracking(
                     .translate(target.position.extend(0.0), &poses, -event.delta)
                     .truncate();
             }
-        }
-    }
-    for (entity, mut bounds) in &mut bounds {
-        if !roots.is_exempt(entity) {
-            let shift = event.delta.truncate();
-            *bounds = CameraBounds2d::new(bounds.min - shift, bounds.max - shift);
         }
     }
 }
@@ -191,7 +110,7 @@ impl TargetSample {
         previous: Option<Self>,
         elapsed: std::time::Duration,
         delta: std::time::Duration,
-        rig: &CameraRig2d,
+        rig: &CameraFollow,
     ) -> Self {
         let mut sample = Self {
             origin,
@@ -267,19 +186,19 @@ type Targets<'w, 's> = Query<
     'w,
     's,
     (
-        Option<&'static CameraTarget2d>,
-        Option<&'static CameraTargetGroup2d>,
+        Option<&'static CameraFollowTarget>,
+        Option<&'static CameraTargetGroup>,
         Option<&'static SceneMember>,
     ),
 >;
 
 #[derive(SystemParam)]
-pub(super) struct CameraRigExtraction<'w, 's> {
-    rigs: Query<'w, 's, (Ref<'static, CameraRig2d>, &'static mut CameraTracking2d)>,
-    shakes:
-        Query<'w, 's, (&'static CameraShake2d, &'static mut CameraShake2dState), With<Camera2d>>,
-    bounds: Query<'w, 's, &'static CameraBounds2d>,
-    framing: Query<'w, 's, &'static CameraFraming2d>,
+pub(crate) struct CameraRigExtraction<'w, 's> {
+    rigs: Query<'w, 's, (Ref<'static, CameraFollow>, &'static mut CameraTracking)>,
+    shakes: Query<'w, 's, (&'static CameraShake, &'static mut CameraShakeState), With<Camera>>,
+    constraints: Constraints<'w, 's>,
+    bounds: Query<'w, 's, &'static CameraConfiner>,
+    framing: Query<'w, 's, &'static CameraFraming>,
     targets: Targets<'w, 's>,
     scenes: Option<Res<'w, SceneManager>>,
     globals: Query<
@@ -294,26 +213,21 @@ pub(super) struct CameraRigExtraction<'w, 's> {
 }
 
 impl CameraRigExtraction<'_, '_> {
-    pub(super) fn advance_shakes(&mut self, time: &VirtualTime) {
-        for (settings, mut state) in &mut self.shakes {
-            state.1 = state.advance(settings, time);
-        }
-    }
-
-    pub(super) fn shake(&self, entity: Entity) -> Affine2 {
+    pub(super) fn shake(&mut self, entity: Entity, time: &VirtualTime) -> Affine2 {
         self.shakes
-            .get(entity)
-            .map_or(Affine2::IDENTITY, |(_, state)| state.1)
+            .get_mut(entity)
+            .map_or(Affine2::IDENTITY, |(settings, mut state)| {
+                state.advance(settings, time)
+            })
     }
-
     pub(super) fn track(
         &mut self,
         entity: Entity,
         view: RenderViewId,
-        mut shot: CameraShot2d,
+        mut shot: FlatFrame,
         viewport: ViewportRect,
         time: &VirtualTime,
-    ) -> Option<(CameraShot2d, ShotOrigin)> {
+    ) -> Option<(FlatFrame, ShotOrigin)> {
         let delta = time.delta_seconds();
         let origin = ShotOrigin::new(entity, &mut self.roots);
         let Ok((rig, mut tracking)) = self.rigs.get_mut(entity) else {
@@ -336,12 +250,9 @@ impl CameraRigExtraction<'_, '_> {
         {
             current = previous.clone();
         }
-        let bounds = self
-            .bounds
-            .get(entity)
-            .ok()
-            .copied()
-            .filter(|bounds| bounds.is_valid());
+        let local = self
+            .constraints
+            .local(entity, self.bounds.get(entity).ok(), true);
         let (live, group, member) = self.targets.get(entity).ok()?;
         let entities = member.and_then(|member| self.scenes.as_deref()?.entities(member.0));
         let position = |target| {
@@ -366,7 +277,7 @@ impl CameraRigExtraction<'_, '_> {
                 .collect();
             let basis = [base.matrix2.x_axis, base.matrix2.y_axis];
             let origin = FramingOrigin2d { basis, members };
-            let frame = frame_group(framing, shot, viewport, bounds, &origin)?;
+            let frame = frame_group(framing, shot, viewport, local.as_ref(), &origin)?;
             Some((frame, ShotOrigin::Framing(Arc::new(origin))))
         });
         let weight = rig.follow_weight(delta);
@@ -376,7 +287,7 @@ impl CameraRigExtraction<'_, '_> {
                 .unwrap_or(shot.zoom)
                 .clamp(frame.min_zoom, frame.max_zoom);
             let candidate_zoom = from * (1.0 - weight) + frame.zoom * weight;
-            let candidate = CameraShot2d {
+            let candidate = FlatFrame {
                 zoom: candidate_zoom,
                 ..shot
             };
@@ -387,7 +298,7 @@ impl CameraRigExtraction<'_, '_> {
         } else if let Some(zoom) = current.framing_zoom {
             let next = zoom * (1.0 - weight) + shot.zoom * weight;
             let candidate_zoom = if next != shot.zoom { next } else { shot.zoom };
-            let candidate = CameraShot2d {
+            let candidate = FlatFrame {
                 zoom: candidate_zoom,
                 ..shot
             };
@@ -399,9 +310,17 @@ impl CameraRigExtraction<'_, '_> {
             }
         }
 
-        let half_footprint = world_half_footprint(base, shot.half_view(viewport)?);
-        let limits = bounds.map(|bounds| bounds.center_limits(half_footprint));
-        let center = constrain(current.center, limits, None);
+        let half = shot.half_view(viewport)?;
+        let project = |translation| {
+            let pose = Affine2 {
+                translation,
+                ..base
+            };
+            flat_pose(local.as_ref(), pose, half, Affine2::IDENTITY, None)
+                .0
+                .translation
+        };
+        let center = project(current.center);
         let (goal, goal_origin) = if let Some((frame, origin)) = framing {
             current.target = None;
             (frame.center, Some(origin))
@@ -430,7 +349,7 @@ impl CameraRigExtraction<'_, '_> {
                 (center, None)
             }
         };
-        let goal = constrain(goal, limits, None);
+        let goal = project(goal);
         let smoothed = center.lerp(goal, weight);
         current.center = if smoothed.is_finite() {
             if weight > 0.0
@@ -438,57 +357,39 @@ impl CameraRigExtraction<'_, '_> {
             {
                 current.center_origin = goal_origin;
             }
-            constrain(smoothed, limits, None)
+            project(smoothed)
         } else {
             center
         };
         shot.pose.translation = current.center;
         let origin = current.center_origin.clone();
-        tracking.set_if_neq(CameraTracking2d(Some(current)));
+        tracking.set_if_neq(CameraTracking(Some(current)));
         Some((shot, origin))
     }
 
     pub(super) fn display_pose(
-        &self,
+        &mut self,
         entity: Entity,
         base: Affine2,
-        half_view: Vec2,
+        half: Vec2,
         shake: Affine2,
+        preset: Option<f32>,
     ) -> Affine2 {
-        let mut display = Affine2 {
-            matrix2: shake.matrix2 * base.matrix2,
-            translation: base.translation,
-        };
-        let bounds = self
-            .bounds
-            .get(entity)
-            .ok()
-            .copied()
-            .filter(|bounds| bounds.is_valid());
-        let limits = bounds.map(|bounds| {
-            let shaken = world_half_footprint(display, half_view);
-            let half_world = bounds.max * 0.5 - bounds.min * 0.5;
-            let unshaken = world_half_footprint(base, half_view);
-            if (shaken.cmpgt(half_world) & unshaken.cmple(half_world)).any() {
-                // Keep a fitting view inside the world when rotation would make it too large.
-                display.matrix2 = base.matrix2;
-                bounds.center_limits(unshaken)
-            } else {
-                bounds.center_limits(shaken)
-            }
-        });
-        let offset = base.translation + shake.translation;
-        let center = if offset.is_finite() {
-            offset
-        } else {
-            base.translation
-        };
-        let pixel_snap = self
+        let snap = self
             .rigs
             .get(entity)
             .ok()
-            .and_then(|(rig, _)| rig.pixel_snap);
-        display.translation = constrain(center, limits, pixel_snap);
+            .and_then(|(rig, _)| rig.pixel_snap)
+            .or(preset);
+        let bounds = self
+            .constraints
+            .local(entity, self.bounds.get(entity).ok(), true);
+        let (display, small) = flat_pose(bounds.as_ref(), base, half, shake, snap);
+        if small {
+            self.constraints
+                .diagnostics
+                .report(entity, RigIssue::ConfinerTooSmall)
+        }
         display
     }
 }
@@ -539,13 +440,13 @@ impl FramingOrigin2d {
 }
 
 fn frame_group(
-    framing: &CameraFraming2d,
-    shot: CameraShot2d,
+    framing: &CameraFraming,
+    shot: FlatFrame,
     viewport: ViewportRect,
-    bounds: Option<CameraBounds2d>,
+    bounds: Option<&CameraBounds>,
     origin: &FramingOrigin2d,
 ) -> Option<GroupFrame> {
-    let CameraFraming2d {
+    let CameraFraming {
         margin,
         min_zoom,
         max_zoom,
@@ -574,13 +475,32 @@ fn frame_group(
         fit_zoom(f64::from(half_view.x), half_x).min(fit_zoom(f64::from(half_view.y), half_y));
     // A world that can contain the view sets a lower zoom limit. The authored maximum takes
     // precedence when the view cannot fit even at the tightest allowed zoom.
-    let min_zoom = bounds.map_or(min_zoom, |bounds| {
-        let half_world = (bounds.max.as_dvec2() - bounds.min.as_dvec2()) * 0.5;
-        let view = half_view.as_dvec2();
-        let footprint = matrix.x_axis.abs() * view.x + matrix.y_axis.abs() * view.y;
-        (fit_zoom(footprint.x, half_world.x).max(fit_zoom(footprint.y, half_world.y)) as f32)
-            .clamp(min_zoom, max_zoom)
-    });
+    let min_zoom = match bounds {
+        Some(CameraBounds::Rect { min, max }) => {
+            let half_world = (max.as_dvec2() - min.as_dvec2()) * 0.5;
+            let view = half_view.as_dvec2();
+            let footprint = matrix.x_axis.abs() * view.x + matrix.y_axis.abs() * view.y;
+            (fit_zoom(footprint.x, half_world.x).max(fit_zoom(footprint.y, half_world.y)) as f32)
+                .clamp(min_zoom, max_zoom)
+        }
+        Some(CameraBounds::Convex { .. }) => {
+            // Feasibility is monotone in zoom. Search positive f32 bit patterns to
+            // find the first representable zoom that fits even for extreme ranges.
+            let fits =
+                |zoom| !flat_pose(bounds, shot.pose, half_view / zoom, Affine2::IDENTITY, None).1;
+            let (mut lo, mut hi) = (min_zoom.to_bits(), max_zoom.to_bits());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if fits(f32::from_bits(mid)) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            f32::from_bits(lo)
+        }
+        _ => min_zoom,
+    };
     center.is_finite().then_some(GroupFrame {
         center,
         zoom: (desired as f32).clamp(min_zoom, max_zoom),
@@ -589,30 +509,6 @@ fn frame_group(
     })
 }
 
-fn world_half_footprint(base: Affine2, half_view: Vec2) -> Vec2 {
-    base.matrix2.x_axis.abs() * half_view.x + base.matrix2.y_axis.abs() * half_view.y
-}
-
-fn constrain(center: Vec2, limits: Option<(Vec2, Vec2)>, pixel_snap: Option<f32>) -> Vec2 {
-    let (min, max) = limits.unwrap_or((Vec2::splat(f32::MIN), Vec2::splat(f32::MAX)));
-    let Some(ppu) = pixel_snap.filter(|&ppu| ppu.is_finite() && ppu > 0.0) else {
-        return center.clamp(min, max);
-    };
-    let ppu = f64::from(ppu);
-    let snap = |value: f32, min: f32, max: f32| {
-        let first_pixel = (f64::from(min) * ppu).ceil();
-        let last_pixel = (f64::from(max) * ppu).floor();
-        if first_pixel > last_pixel {
-            return value.clamp(min, max);
-        }
-        let pixel = (f64::from(value) * ppu)
-            .round()
-            .clamp(first_pixel, last_pixel);
-        (pixel / ppu) as f32
-    };
-    Vec2::new(snap(center.x, min.x, max.x), snap(center.y, min.y, max.y)).clamp(min, max)
-}
-
 #[cfg(test)]
-#[path = "../../tests/unit/rig2d/tracking.rs"]
+#[path = "../../tests/unit/tracking.rs"]
 mod tests;

@@ -1,9 +1,10 @@
 use super::*;
+use crate::{CameraShake, CameraShakeState, effects::CameraShakeNoise};
 
 #[test]
 fn repeated_shake_sample_preserves_the_pre_decay_offset() {
-    let mut state = CameraShake2dState::default();
-    let settings = CameraShake2d {
+    let mut state = CameraShakeState::default();
+    let settings = CameraShake {
         initial_trauma: 1.0,
         decay: 1.0,
         ..Default::default()
@@ -49,22 +50,22 @@ fn shake_noise_is_seeded_bounded_and_smooth_across_lattice_points() {
 
 #[test]
 fn trauma_setter_clamps_and_frequency_scales_the_seeded_phase() {
-    let mut first = CameraShake2dState::default();
+    let mut first = CameraShakeState::default();
     first.set_trauma(-0.5);
     assert!(!first.is_shaking());
     first.set_trauma(2.0);
     assert!(first.is_shaking());
     assert_eq!(first.trauma(), 1.0);
-    let mut second = CameraShake2dState::default();
+    let mut second = CameraShakeState::default();
     second.add_trauma(1.0);
-    let settings = CameraShake2d::default();
+    let settings = CameraShake::default();
     let time = |millis| VirtualTime {
         elapsed: std::time::Duration::from_millis(millis),
         ..Default::default()
     };
     assert_eq!(
         first.advance(
-            &CameraShake2d {
+            &CameraShake {
                 frequency: 2.0,
                 ..settings
             },
@@ -79,7 +80,7 @@ fn trauma_setter_clamps_and_frequency_scales_the_seeded_phase() {
 #[test]
 fn look_ahead_damps_speed_and_uses_a_lower_threshold_to_stop_leading() {
     let origin = EntityOrigin::with_domain(Entity::PLACEHOLDER, false);
-    let settings = CameraRig2d {
+    let settings = CameraFollow {
         look_ahead_smooth_time: 0.5,
         look_ahead_speed_threshold: 4.0,
         ..Default::default()
@@ -125,4 +126,39 @@ fn look_ahead_damps_speed_and_uses_a_lower_threshold_to_stop_leading() {
     );
     assert_eq!(resumed.velocity, Vec2::ZERO);
     assert_eq!(resumed.predicted(Vec2::ONE), Vec2::X * 106.0);
+}
+
+#[test]
+fn convex_framing_finds_the_minimum_zoom_for_the_full_view() {
+    let mut world = nara_ecs::World::new();
+    let mut member = || EntityOrigin::with_domain(world.spawn_empty().id(), false);
+    let origin = FramingOrigin2d {
+        basis: [Vec2::X, Vec2::Y],
+        members: vec![(member(), -Vec2::X * 20.), (member(), Vec2::X * 20.)],
+    };
+    let bounds = CameraBounds::Convex {
+        vertices: vec![
+            Vec2::new(-5., -5.),
+            Vec2::new(5., -5.),
+            Vec2::new(5., 5.),
+            Vec2::new(-5., 5.),
+        ],
+    };
+    let shot = FlatFrame {
+        pose: Affine2::IDENTITY,
+        viewport_height: 20.,
+        zoom: 1.,
+        near: 0.,
+        far: 10.,
+    };
+    let frame = frame_group(
+        &CameraFraming::default(),
+        shot,
+        ViewportRect::new(0, 0, 100, 100).unwrap(),
+        Some(&bounds),
+        &origin,
+    )
+    .unwrap();
+    assert_eq!(frame.min_zoom, 2.);
+    assert_eq!(frame.zoom, 2.);
 }

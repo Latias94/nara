@@ -1,25 +1,48 @@
 use crate::effects::{CameraShakeNoise, CameraTrauma, finite_nonnegative};
 use nara_app::{App, PluginError, VirtualTime};
-use nara_core::{Mat4, Quat, Vec3};
+use nara_core::{Affine2, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{
     Allow, Commands, Component, Disabled, Entity, On, Query, With, Without,
     bevy_ecs::lifecycle::Remove,
 };
 
-use super::CameraShake3d;
+use super::CameraShake;
 
-use super::CAMERA_RIG_3D_PLUGIN_ID;
+use crate::CAMERA_RIG_PLUGIN_ID;
 
-/// Live trauma and noise phase for [`CameraShake3d`].
+/// Live trauma and noise phase for [`CameraShake`].
 #[derive(Debug, Default, Component)]
 #[component(clone_behavior = Ignore)]
-pub struct CameraShake3dState {
+pub struct CameraShakeState {
     trauma: CameraTrauma,
     elapsed: f64,
     last_frame: Option<u64>,
 }
 
-impl CameraShake3dState {
+impl CameraShakeState {
+    pub(crate) fn advance(&mut self, shake: &CameraShake, time: &VirtualTime) -> Affine2 {
+        let strength = self.trauma.advance(
+            shake.initial_trauma,
+            shake.decay,
+            time.delta_seconds(),
+            time.frame,
+        );
+        if strength == 0.0 {
+            return Affine2::IDENTITY;
+        }
+        let elapsed = time.elapsed_seconds() * f64::from(finite_nonnegative(shake.frequency));
+        let translation = strength
+            * Vec2::new(
+                finite_nonnegative(shake.max_translation.x)
+                    * CameraShakeNoise(shake.seed).sample_1d(elapsed * 9.0),
+                finite_nonnegative(shake.max_translation.y)
+                    * CameraShakeNoise(shake.seed ^ 0xa511_e9b3).sample_1d(elapsed * 11.0),
+            );
+        let rotation = strength
+            * finite_nonnegative(shake.max_rotation.z)
+            * CameraShakeNoise(shake.seed ^ 0x63d8_3595).sample_1d(elapsed * 13.0);
+        Affine2::from_angle_translation(rotation, translation)
+    }
     #[must_use]
     pub const fn trauma(&self) -> f32 {
         self.trauma.get()
@@ -57,14 +80,14 @@ impl CameraShake3dState {
     }
 
     /// Stops the shake and records `settings.initial_trauma` as already applied.
-    pub fn clear(&mut self, settings: &CameraShake3d) {
+    pub fn clear(&mut self, settings: &CameraShake) {
         self.trauma.clear(settings.initial_trauma);
         self.elapsed = 0.0;
     }
 
-    pub(super) fn sample_frame(
+    pub(crate) fn sample_frame(
         &mut self,
-        settings: &CameraShake3d,
+        settings: &CameraShake,
         frame: u64,
         time: &VirtualTime,
     ) -> Option<Mat4> {
@@ -102,32 +125,32 @@ impl CameraShake3dState {
     }
 }
 
-pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.register_required_components::<CameraShake3d, CameraShake3dState>(CAMERA_RIG_3D_PLUGIN_ID)?;
+pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
+    app.register_required_components::<CameraShake, CameraShakeState>(CAMERA_RIG_PLUGIN_ID)?;
     app.add_observer(reset_removed_shake)?;
     Ok(())
 }
 
 fn reset_removed_shake(
-    event: On<Remove<CameraShake3d>>,
-    mut states: Query<&mut CameraShake3dState, Allow<Disabled>>,
+    event: On<Remove<CameraShake>>,
+    mut states: Query<&mut CameraShakeState, Allow<Disabled>>,
 ) {
     if let Ok(mut state) = states.get_mut(event.entity) {
-        *state = CameraShake3dState::default();
+        *state = CameraShakeState::default();
     }
 }
 
-pub(super) fn maintain_shake_state(
+pub(crate) fn maintain_shake_state(
     mut commands: Commands,
-    missing: Query<Entity, (With<CameraShake3d>, Without<CameraShake3dState>)>,
-    detached: Query<Entity, (Without<CameraShake3d>, With<CameraShake3dState>)>,
+    missing: Query<Entity, (With<CameraShake>, Without<CameraShakeState>)>,
+    detached: Query<Entity, (Without<CameraShake>, With<CameraShakeState>)>,
 ) {
     for entity in &missing {
         commands
             .entity(entity)
-            .try_insert(CameraShake3dState::default());
+            .try_insert(CameraShakeState::default());
     }
     for entity in &detached {
-        commands.entity(entity).try_remove::<CameraShake3dState>();
+        commands.entity(entity).try_remove::<CameraShakeState>();
     }
 }
