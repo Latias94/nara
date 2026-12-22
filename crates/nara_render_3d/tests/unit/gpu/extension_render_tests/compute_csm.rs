@@ -15,7 +15,7 @@ use nara_render_core::{
 use nara_scene::spatial::{GlobalTransform, Transform};
 
 use crate::{
-    Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, Projection3d, RenderFeature3d,
+    Camera, CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, RenderFeature3d,
     RenderFeature3dPrepare, StandardMaterial, geometry,
 };
 
@@ -232,13 +232,11 @@ fn fs_main() -> @location(0) vec4f {
                 .unwrap(),
         ),
     ));
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let extent = Extent2d::new(16, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: std::f32::consts::FRAC_PI_4,
         near: 0.1,
         far: Some(50.0),
@@ -250,6 +248,7 @@ fn fs_main() -> @location(0) vec4f {
         .into();
     let mut extracted = ExtractedViews::default();
     extracted.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),

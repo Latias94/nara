@@ -8,7 +8,7 @@ use nara_asset::{
 };
 use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::World;
-use nara_render_3d::{AmbientLight, AtmosphericSky3d, Camera3d, Mesh3d, Projection3d, geometry};
+use nara_render_3d::{AmbientLight, AtmosphericSky3d, Camera, CameraProjection, Mesh3d, geometry};
 use nara_render_core::{
     Extent2d, ExtractedViews, PostProcessMode, RenderFrameBuilder, RenderFrameTarget, RenderViewId,
     ViewLoadOp, graph::PassId,
@@ -65,11 +65,12 @@ fn sparse_cloud_phases_keep_a_one_pixel_hero_stationary_in_deck_wind() {
     }
     let eye = Vec3::Y * 96.;
     let mut main = view(
-        world.spawn(Camera3d::default()).id(),
+        world.spawn(Camera::pbr_3d()).id(),
         scene.destination,
         pose(eye, eye - Vec3::Z),
-        Projection3d::Orthographic {
-            viewport_height: 33.,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 33.,
             near: 0.1,
             far: 200.,
         },
@@ -146,13 +147,14 @@ fn hero_clouds_keep_the_same_density_on_coincident_world_rays() {
         let target = image(scene.destination.extent())
             .with_hdr()
             .with_post_process_mode(PostProcessMode::Disabled);
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let sample = view(
             camera,
             target,
             pose(eye, eye - Vec3::Z),
-            Projection3d::Orthographic {
-                viewport_height: 170.0,
+            CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 170.0,
                 near: 0.1,
                 far: 250.0,
             },
@@ -198,7 +200,7 @@ fn planar_reflection_inherits_camera_environment_and_respects_overrides() {
     let environment = EnvironmentMap::try_equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             sky,
             Skybox::default(),
             environment,
@@ -270,7 +272,18 @@ fn planar_reflection_inherits_camera_environment_and_respects_overrides() {
 fn planar_reflection_infinite_finite_and_orthographic_reverse_z() {
     let mut world = World::new();
     let camera = world
-        .spawn((Camera3d::default().with_exposure(1.5), RenderLayers::ALL))
+        .spawn(
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        exposure: 1.5,
+                        ..Default::default()
+                    },
+                ),
+                ..Camera::pbr_3d()
+            }
+            .with_render_layers(RenderLayers::ALL),
+        )
         .id();
     let producer = world.spawn_empty().id();
     let extent = Extent2d::new(400, 240).unwrap();
@@ -293,18 +306,20 @@ fn planar_reflection_infinite_finite_and_orthographic_reverse_z() {
     let destination = image(extent);
     for projection in [
         perspective(0.9),
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: 0.9,
             near: 0.1,
             far: Some(120.0),
         },
-        Projection3d::Orthographic {
-            viewport_height: 14.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 14.0,
             near: 0.1,
             far: 90.0,
         },
     ] {
-        let main = view(camera, destination, main_pose, projection);
+        let mut main = view(camera, destination, main_pose, projection);
+        main.view_layers = world.get::<Camera>(camera).unwrap().render_layers.mask();
         let plan = plan_planar_reflection_view(&world, &main, &rig).unwrap();
         let reflected = plan.view.mapping_3d().unwrap();
         let distance = (eye - rig.plane_origin).dot(normal);
@@ -345,7 +360,7 @@ fn hero_cloud_towers_and_ground_shadow() {
     let sun = Vec3::new(-0.35, 0.54, -0.76).normalize();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             AtmosphericSky3d {
                 sun_direction: sun,
                 cirrus_coverage: 0.0,
@@ -445,9 +460,7 @@ fn hero_cloud_towers_and_ground_shadow() {
 fn cloud_weather_map_replaces_and_tracks_the_resident_asset() {
     let mut scene = Scene::new(true);
     let mut world = World::new();
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     light(&mut world, Vec3::new(0.2, 0.8, -0.4).normalize(), 1.0);
     world.spawn(VolumetricClouds3d {
         coverage: 0.0,
@@ -503,7 +516,17 @@ fn cloud_weather_map_replaces_and_tracks_the_resident_asset() {
 fn planar_reflection_auto_renders_landmark_and_clips_submerged_object() {
     let mut scene = Scene::new(true);
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default().with_exposure(0.35)).id();
+    let camera = world
+        .spawn(Camera {
+            pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                nara_render_data::Pbr3dCameraConfig {
+                    exposure: 0.35,
+                    ..Default::default()
+                },
+            ),
+            ..Camera::pbr_3d()
+        })
+        .id();
     let producer = world.spawn_empty().id();
     let main = view(
         camera,
@@ -652,7 +675,7 @@ fn ibl_cloud_reflection_and_diffuse_bounce() {
     let mut world = World::new();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             AtmosphericSky3d {
                 cirrus_coverage: 0.0,
                 ibl_update_interval_frames: 4,
@@ -738,5 +761,36 @@ fn ibl_cloud_reflection_and_diffuse_bounce() {
         assert!(!report.pass_ids(target).contains(&bake));
         assert_no_allocations(&report);
         scene.pixels(&output);
+    }
+}
+
+#[test]
+fn orthographic_reflection_rejects_center_rays_behind_parallel_or_beyond_far() {
+    let mut world = World::new();
+    let camera = world.spawn(Camera::pbr_3d()).id();
+    let extent = Extent2d::new(400, 240).unwrap();
+    let rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent).unwrap();
+    for pitch in [5.0_f32, 0., -5., -30.] {
+        let eye = Vec3::Y;
+        let main = view(
+            camera,
+            image(extent),
+            pose(eye, eye - Vec3::Z + Vec3::Y * pitch.to_radians().tan()),
+            CameraProjection::Orthographic {
+                zoom: 1.,
+                height: 10.,
+                near: 0.1,
+                far: 10.,
+            },
+        );
+        let result = plan_planar_reflection_view(&world, &main, &rig);
+        if pitch == -30. {
+            assert!(result.is_ok());
+        } else {
+            assert!(
+                matches!(result, Err(PlanarReflectionError::InvalidPlane)),
+                "pitch {pitch}"
+            );
+        }
     }
 }

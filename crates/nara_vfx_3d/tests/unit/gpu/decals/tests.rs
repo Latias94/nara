@@ -9,7 +9,7 @@ use nara_ecs::Schedule;
 use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
-use nara_render_3d::Projection3d;
+use nara_render_3d::CameraProjection;
 
 use super::*;
 
@@ -232,12 +232,14 @@ fn each_view_uploads_its_own_decal_budget() {
 fn orthographic_view_at(x: f32) -> ExtractedView {
     let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
     ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 2.0,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         }
@@ -339,10 +341,11 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
     let mut gpu = GpuDecals::default();
     let limits = wgpu::Limits::default();
     for (projection, has_excluded_depth) in [
-        (Projection3d::default(), false),
+        (CameraProjection::default(), false),
         (
-            Projection3d::Orthographic {
-                viewport_height: 3.0,
+            CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 3.0,
                 near: 0.2,
                 far: 18.0,
             },
@@ -350,6 +353,7 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
         ),
     ] {
         let view = ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: Entity::PLACEHOLDER,
             target: RenderTarget::PrimaryWindow,
@@ -456,11 +460,12 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
     scene.capture(&world, std::iter::once((RenderLayers::ALL, frustum)));
     let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
     let view = ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,
         viewport,
-        mapping: Projection3d::default()
+        mapping: CameraProjection::default()
             .view_mapping(Mat4::from_translation(Vec3::Z * 2.0), viewport)
             .unwrap()
             .into(),

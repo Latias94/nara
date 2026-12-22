@@ -20,10 +20,8 @@ fn blended_rtt_color_and_bindings_survive_reuse_resize_and_eviction() {
         )
         .base_color_texture(nara_asset::TextureRef::render_target(producer.image())),
     );
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
-    let source_camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let source_camera = world.spawn(Camera::pbr_3d()).id();
     propagate_scene(&mut world);
     let consumer_view = full_view(consumer, camera, Mat4::IDENTITY);
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();

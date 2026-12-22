@@ -36,7 +36,7 @@ fn ocean_field_covers_matrix_only_cameras_independently_of_view_order() {
     );
     let mut feature = HydrologyFeature3d::default();
     for [a, b] in [views, [views[1], views[0]]] {
-        let frame = crate::gpu::test_frame([a, b, unrelated]);
+        let frame = crate::gpu::test_frame(&world, [a, b, unrelated]);
         feature.extract(&world, &[&frame]);
         for view in frame.views() {
             let mut metadata = ViewMetadata::default();
@@ -91,8 +91,10 @@ fn world_field_scope_preserves_disjoint_and_excluded_hydrology_in_either_order()
     );
     let mut feature = HydrologyFeature3d::default();
 
-    let frame =
-        crate::gpu::test_frame([river_camera, water_camera, combined_camera, excluded_camera]);
+    let frame = crate::gpu::test_frame(
+        &world,
+        [river_camera, water_camera, combined_camera, excluded_camera],
+    );
     feature.extract(&world, &[&frame]);
     for view in frame.views() {
         let mut metadata = ViewMetadata::default();
@@ -113,7 +115,7 @@ fn world_field_scope_preserves_disjoint_and_excluded_hydrology_in_either_order()
 
     let mut expected = None;
     for cameras in [[river_camera, water_camera], [water_camera, river_camera]] {
-        let disjoint = crate::gpu::test_frame(cameras);
+        let disjoint = crate::gpu::test_frame(&world, cameras);
         feature.extract(&world, &[&disjoint]);
         let keys: Vec<_> = feature.scopes.keys().copied().collect();
         assert_eq!(keys.len(), 2);
@@ -126,11 +128,11 @@ fn world_field_scope_preserves_disjoint_and_excluded_hydrology_in_either_order()
                     .get::<WorldHydrologyFieldMetadata>()
                     .unwrap()
                     .render_layers,
-                *world.get::<RenderLayers>(view.camera_entity).unwrap()
+                RenderLayers::from_mask(view.view_layers)
             );
         }
     }
-    let river_only = crate::gpu::test_frame([river_camera]);
+    let river_only = crate::gpu::test_frame(&world, [river_camera]);
     feature.extract(&world, &[&river_only]);
     let mut metadata = ViewMetadata::default();
     feature.publish_view_metadata(&river_only.views()[0], &mut metadata);

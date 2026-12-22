@@ -14,7 +14,7 @@ fn perspective_grid_covers_the_padded_frustum_with_half_the_threads_or_less() {
     for projection in [
         directx::perspective_infinite_reverse(1.0, 1.6, 0.1),
         directx::perspective(1.0, 1.6, 0.1, 50.0),
-        nara_render_3d::Projection3d::Perspective {
+        nara_render_3d::CameraProjection::Perspective {
             fov_y: 1.0,
             near: 0.1,
             far: Some(50.0),
@@ -90,10 +90,13 @@ fn camera_motion_and_rotation_preserve_world_cell_coordinates() {
 fn cascade_and_reflection_filters_also_control_caster_bounds() {
     let mut world = nara_ecs::World::new();
     let camera = world.spawn_empty().id();
-    let frame = crate::gpu::test_frame([(
-        camera,
-        nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
-    )]);
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(
+            camera,
+            nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+        )],
+    );
     let field = FoliageField3d::new(Arc::new(
         Heightfield3dAsset::flat(4, 4, Vec2::splat(10.0), 0.0).unwrap(),
     ));
@@ -192,10 +195,13 @@ fn quality_tiers_preserve_density_on_the_gpu_lattice() {
 fn blade_budgets_saturate_and_zero_skips_extraction() {
     let mut world = nara_ecs::World::new();
     let camera = world.spawn_empty().id();
-    let frame = crate::gpu::test_frame([(
-        camera,
-        nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
-    )]);
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(
+            camera,
+            nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+        )],
+    );
     let baseline = FoliageField3d::new(Arc::new(
         Heightfield3dAsset::flat(2, 2, Vec2::ONE, 0.).unwrap(),
     ));

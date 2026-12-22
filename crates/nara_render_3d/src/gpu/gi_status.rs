@@ -6,7 +6,7 @@ use nara_ecs::{Entity, World};
 use nara_render_core::{RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId};
 use nara_render_data::{DdgiVolume3d, SscsSettings};
 
-use crate::{Camera3d, CameraShading3d, Gpu3dPass, Render3dShared};
+use crate::{Camera, CameraShading3d, Gpu3dPass, Render3dShared};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -120,7 +120,8 @@ impl Gpu3dPass {
                 continue;
             };
             let lit = world
-                .get::<Camera3d>(camera)
+                .get::<Camera>(camera)
+                .and_then(Camera::pbr)
                 .is_none_or(|camera| camera.shading == CameraShading3d::Lit);
             let mut status = Gi3dViewStatus::default();
             if lit

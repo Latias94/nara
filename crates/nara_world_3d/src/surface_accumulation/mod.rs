@@ -23,7 +23,7 @@ use nara_render_core::{
         SubmissionPassPlan, WgpuRenderError,
     },
 };
-use nara_render_data::{CameraPresentationPoses3d, RenderLayers};
+use nara_render_data::{CameraPresentationPoses, RenderLayers};
 use nara_scene::{
     EnvironmentFrame3d, WorldOriginOffset3d,
     spatial::{GlobalTransform, is_origin_exempt, local_affine, wind3d::EnvironmentSnapshot3d},
@@ -478,7 +478,7 @@ fn position(world: &World, entity: Entity) -> Option<Vec3> {
         .map(|global| {
             Vec3::from(
                 world
-                    .get_resource::<CameraPresentationPoses3d>()
+                    .get_resource::<CameraPresentationPoses>()
                     .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global))
                     .translation,
             )
@@ -597,7 +597,7 @@ fn capture_sources(
         )
     };
     let in_field = |position: Vec3| relative(position.as_dvec3().to_array(), local_basis);
-    let presentation = world.get_resource::<CameraPresentationPoses3d>();
+    let presentation = world.get_resource::<CameraPresentationPoses>();
     let resolve = |entity, global: &GlobalTransform| {
         presentation.map_or_else(|| global.affine(), |poses| poses.resolve(entity, global))
     };
@@ -733,8 +733,10 @@ mod tests {
             .insert(SpatialAffineOverride(DAffine3::from_translation(
                 next.as_dvec3(),
             )));
-        let packet =
-            crate::gpu::test_frame([(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())]);
+        let packet = crate::gpu::test_frame(
+            world,
+            [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+        );
         let mut producer = SurfaceAccumulationFeature3d::default();
         producer.extract(world, &[&packet]);
         let frame = producer
@@ -761,7 +763,7 @@ mod tests {
             world.spawn(ChildOf(relay)).id(),
         ];
         let mapping = ViewMapping3d::new(Mat4::IDENTITY).unwrap();
-        let packet = crate::gpu::test_frame(cameras.map(|camera| (camera, mapping)));
+        let packet = crate::gpu::test_frame(&world, cameras.map(|camera| (camera, mapping)));
         let mut producer = SurfaceAccumulationFeature3d::default();
         producer.extract(&world, &[&packet]);
         assert_eq!(producer.scopes.len(), 2);
@@ -830,8 +832,10 @@ mod tests {
                     world.entity_mut(anchor).insert(OriginExempt);
                 }
                 let mut producer = SurfaceAccumulationFeature3d::default();
-                let packet =
-                    crate::gpu::test_frame([(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())]);
+                let packet = crate::gpu::test_frame(
+                    &world,
+                    [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+                );
                 producer.extract(&world, &[&packet]);
                 let before = producer
                     .scopes
@@ -908,11 +912,14 @@ mod tests {
             anchor_layers,
         ));
         let matrix = ViewMapping3d::new(Mat4::from_translation(Vec3::X * 400.0)).unwrap();
-        let frame = crate::gpu::test_frame([
-            (camera, matrix),
-            (anchor_camera, matrix),
-            (unrelated, matrix),
-        ]);
+        let frame = crate::gpu::test_frame(
+            &world,
+            [
+                (camera, matrix),
+                (anchor_camera, matrix),
+                (unrelated, matrix),
+            ],
+        );
         let mut producer = SurfaceAccumulationFeature3d::default();
         producer.extract(&world, &[&frame]);
         assert!(producer.scopes.values().any(|s| {
@@ -1043,7 +1050,7 @@ mod tests {
                 GlobalTransform::from_transform(Transform::from_xyz(100.0, 0.0, 0.0)),
             ))
             .id();
-        let mut poses = CameraPresentationPoses3d::default();
+        let mut poses = CameraPresentationPoses::default();
         poses.insert_pose(entity, Affine3A::from_translation(Vec3::X * 20.0));
         world.insert_resource(poses);
         let mut sources = Vec::new();
@@ -1074,7 +1081,7 @@ mod tests {
                 100.0
             );
             world
-                .resource_mut::<CameraPresentationPoses3d>()
+                .resource_mut::<CameraPresentationPoses>()
                 .clear_poses();
         }
     }
@@ -1091,7 +1098,10 @@ mod tests {
         let heat = world
             .spawn((SurfaceAccumulationWarmSource3d::default(), heat_pose(0.25)))
             .id();
-        let frame = crate::gpu::test_frame([(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())]);
+        let frame = crate::gpu::test_frame(
+            &world,
+            [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+        );
         let mut producer = SurfaceAccumulationFeature3d::default();
         producer.extract(&world, &[&frame]);
         let before = producer
@@ -1131,7 +1141,10 @@ mod tests {
         let mut world = World::new();
         let camera = world.spawn_empty().id();
         world.spawn(SurfaceAccumulation3d::default());
-        let frame = crate::gpu::test_frame([(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())]);
+        let frame = crate::gpu::test_frame(
+            &world,
+            [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+        );
         let mut producer = SurfaceAccumulationFeature3d::default();
         producer.extract(&world, &[&frame]);
         let captured = producer

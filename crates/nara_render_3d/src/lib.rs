@@ -8,7 +8,11 @@
 extern crate self as nara_render_3d;
 
 #[cfg(feature = "wgpu")]
+mod atmosphere;
+#[cfg(feature = "wgpu")]
 mod authored;
+#[cfg(feature = "wgpu")]
+pub use atmosphere::{PbrViewInheritance, fog_for_view, global_godrays};
 #[cfg(feature = "runtime")]
 pub use nara_render_3d_extract::camera;
 #[cfg(all(test, feature = "wgpu"))]
@@ -69,8 +73,10 @@ mod auto_exposure;
 pub use auto_exposure::AutoExposure3d;
 #[cfg(feature = "runtime")]
 pub use camera::{
-    Camera3d, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraShading3d,
-    CameraShotOverride3d, CameraShotOverrides3d, MsaaSamples, Projection3d,
+    ActiveCameraLenses, Camera, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d,
+    CameraPipeline, CameraProjection, CameraShading3d, CameraShotOverrides, MsaaSamples,
+    Pbr3dCameraConfig, PbrViewPose, PbrViewPoses, PbrViewSet, ShotOverride,
+    install_pbr_view_extraction,
 };
 #[cfg(feature = "wgpu")]
 pub use components::*;
@@ -86,11 +92,11 @@ pub use gpu::scene_lighting_layout_entries;
 pub use gpu::screen_lighting::{ScreenLightingFallbacks, contact_shadow_layout};
 #[cfg(feature = "wgpu")]
 pub use gpu::{
-    CameraGeometry3d, CascadeRedraw, CascadeStats, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode,
-    GpuDrivenStats, LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource,
-    MultiMesh3dUpdateMetrics, PsoPrewarmOutcome, PsoPrewarmReport, PsoPrewarmTarget,
-    ScalarAtlasStats, SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d, ViewVisibility,
-    configure_pso_prewarm,
+    CameraGeometry3d, CascadeRedraw, CascadeStats, DepthEffectDiagnostics, Gpu3dPass,
+    GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, LightAtlasAdmission, LightAtlasDrop,
+    LightAtlasFallback, LightAtlasSource, MultiMesh3dUpdateMetrics, PsoPrewarmOutcome,
+    PsoPrewarmReport, PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, SelectionMesh3d,
+    SelectionSnapshot3d, ViewVisibility, configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
 pub use gpu::{clusters, fog as view_fog};
@@ -204,10 +210,11 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
-        Camera3d, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraShading3d,
-        CameraShotOverride3d, CameraShotOverrides3d, DepthOfFieldSettings, Material3dAsset,
-        Material3dDescriptor, MotionBlurSettings, MsaaSamples, OutlineSettings3d, Projection3d,
-        SsrSettings, StandardMaterial, TaaSettings,
+        Camera, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraPipeline,
+        CameraProjection, CameraShading3d, CameraShotOverrides, DepthOfFieldSettings,
+        Material3dAsset, Material3dDescriptor, MotionBlurSettings, MsaaSamples, OutlineSettings3d,
+        Pbr3dCameraConfig, PbrViewSet, ShotOverride, SsrSettings, StandardMaterial, TaaSettings,
+        install_pbr_view_extraction,
     };
     #[cfg(feature = "wgpu")]
     pub use nara_render_core::prelude::{

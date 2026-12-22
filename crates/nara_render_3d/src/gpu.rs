@@ -105,9 +105,31 @@ use shadows::ShadowFallback;
 pub use shadows::{CascadeRedraw, CascadeStats};
 use view_pass::TargetCaptures;
 
+/// Reports missing inputs for a registered HDR effect which consumes resolved depth.
+/// The predicate is also consulted when the device cannot plan linear effects at all.
+pub struct DepthEffectDiagnostics {
+    pub demand: &'static str,
+    pub requested:
+        fn(&nara_ecs::World, &nara_render_core::RenderFramePacket, &ExtractedView) -> bool,
+    pub missing_inputs: fn(),
+}
+
+impl DepthEffectDiagnostics {
+    /// Check the candidate before shared-resource resolution can discard it.
+    pub fn inputs_available(&self, hdr: bool, depth: bool) -> bool {
+        if !hdr || !depth {
+            (self.missing_inputs)();
+            return false;
+        }
+        true
+    }
+}
+
 /// Native metallic-roughness rendering for the host's ordered 3D views.
 #[derive(Default)]
 pub struct Gpu3dPass {
+    depth_effect_diagnostics: Vec<DepthEffectDiagnostics>,
+    has_hdr_format: bool,
     frame: u64,
     wind: crate::wind::ExtractedWind3d,
     wind_noise: Option<crate::wind::WindNoise>,
@@ -143,6 +165,11 @@ pub struct Gpu3dPass {
 }
 
 impl Gpu3dPass {
+    /// Register a diagnostic alongside its pipeline-specific post-process pass.
+    pub fn add_depth_effect_diagnostics(&mut self, check: DepthEffectDiagnostics) {
+        self.depth_effect_diagnostics.push(check);
+    }
+
     /// Returns a copy of the latest instance work counters.
     #[must_use]
     pub fn multi_mesh_update_metrics(&self) -> MultiMesh3dUpdateMetrics {
@@ -567,7 +594,7 @@ pub(super) struct FeatureViewBase<'a> {
     view: &'a ExtractedView,
     camera_origin_exempt: bool,
     frame_context: &'a nara_render_core::gpu::ViewFrameContext3d,
-    camera: scene::Camera,
+    camera: scene::ViewGeometry,
     raster_relative_world_to_clip: nara_core::Mat4,
     prev_raster_relative_world_to_clip: nara_core::Mat4,
     samples: MsaaSamples,

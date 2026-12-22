@@ -19,7 +19,7 @@ use nara_render_core::{
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::{
-    Camera3d, CameraShading3d, Gpu3dPass, Mesh3d, MsaaSamples, Outline3d, Projection3d,
+    Camera, CameraProjection, CameraShading3d, Gpu3dPass, Mesh3d, MsaaSamples, Outline3d,
     Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
     StandardMaterial,
 };
@@ -27,8 +27,9 @@ use nara_render_3d::{
 use self::common::{ImageReadback, wait_for_submission};
 
 const SAMPLE_MODES: [MsaaSamples; 2] = [MsaaSamples::Off, MsaaSamples::X4];
-const ORTHOGRAPHIC: Projection3d = Projection3d::Orthographic {
-    viewport_height: 2.0,
+const ORTHOGRAPHIC: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 2.0,
     near: 0.0,
     far: 8.0,
 };
@@ -71,6 +72,7 @@ fn full_view(image: RenderImagePacket, camera: Entity, pose: Mat4) -> ExtractedV
     ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(image.image()),
         viewport,
         ORTHOGRAPHIC.view_mapping(pose, viewport).unwrap(),

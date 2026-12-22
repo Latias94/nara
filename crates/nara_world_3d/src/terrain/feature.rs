@@ -680,10 +680,11 @@ fn cascade_revision_tracks_snow_displacement_and_terrain_geometry() {
             InheritedVisibility::VISIBLE,
         ))
         .id();
-    let frame = crate::gpu::test_frame([(
-        world.spawn_empty().id(),
-        ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
-    )]);
+    let camera = world.spawn_empty().id();
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+    );
     let view = &frame.views()[0];
     let mut feature = TerrainFeature3d::default();
     let mut metadata = nara_render_3d::ViewMetadata::default();

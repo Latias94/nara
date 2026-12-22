@@ -1,4 +1,4 @@
-use nara_render_3d::{Projection3d, RenderFeature3d};
+use nara_render_3d::{CameraProjection, RenderFeature3d};
 use nara_scene::spatial::GlobalTransform;
 
 use super::*;
@@ -83,7 +83,7 @@ fn unified_renderer_world_and_vfx_schedules_have_no_ambiguities() {
     let world = app.world_mut().unwrap();
     world.spawn((FloatingOrigin3d, Transform::from_xyz(48_000.0, 0.0, 0.0)));
     world.spawn(nara_render_3d::DayNightCycle3d::default());
-    world.spawn(Camera3d::default());
+    world.spawn(Camera::pbr_3d());
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     app.update().unwrap();
 }
@@ -159,7 +159,7 @@ fn primary_view(camera: Entity) -> ExtractedView {
         nara_core::Quat::from_rotation_x(-0.5_f32.atan()),
         Vec3::new(0.0, 3.0, 6.0),
     );
-    let mapping = Projection3d::Perspective {
+    let mapping = CameraProjection::Perspective {
         fov_y: 0.7,
         near: 0.1,
         far: None,
@@ -169,6 +169,7 @@ fn primary_view(camera: Entity) -> ExtractedView {
     ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         viewport,
         mapping,
@@ -181,9 +182,12 @@ fn primary_view(camera: Entity) -> ExtractedView {
 fn reflection_excludes_bound_entities_and_preserves_the_default_layer() {
     let mut world = World::new();
     let primary = world
-        .spawn((Camera3d::default(), RenderLayers::DEFAULT.with(5)))
+        .spawn(Camera::pbr_3d().with_render_layers(RenderLayers::DEFAULT.with(5)))
         .id();
-    let main = primary_view(primary);
+    let main = ExtractedView {
+        view_layers: world.get::<Camera>(primary).unwrap().render_layers.mask(),
+        ..primary_view(primary)
+    };
     let mut rig =
         WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
     let mut water = Water3d::default();
@@ -212,12 +216,18 @@ fn reflection_excludes_bound_entities_and_preserves_the_default_layer() {
         .prepare_reflection_view(&mut world, &main, generation, 1)
         .unwrap();
     assert_eq!(plan.layers, RenderLayers::DEFAULT);
+    assert_eq!(plan.view.view_layers, plan.layers.mask());
+    assert!(!world.get::<Camera>(camera).unwrap().enabled);
+    let parent = world
+        .get::<nara_render_3d::PbrViewInheritance>(camera)
+        .unwrap();
+    assert_eq!((parent.consumer, parent.camera), (main.id, primary));
     let excluded = &world.get::<CameraEntityExclusions3d>(camera).unwrap().0;
     assert_eq!(*excluded, HashSet::from([receiver]));
     assert!(!excluded.contains(&sibling));
 
     let mapping = main.mapping_3d().unwrap();
-    let frame = crate::gpu::test_frame([(primary, mapping), (camera, mapping)]);
+    let frame = crate::gpu::test_frame(&world, [(primary, mapping), (camera, mapping)]);
     let mut water_feature = crate::WaterFeature3d::default();
     water_feature.extract(&world, &[&frame]);
     for view in frame.views() {
@@ -266,7 +276,7 @@ fn extraction_retires_ecs_owned_rigs_and_preserves_manually_held_rigs() {
     extract_planar_reflections(&mut world);
     assert!(world.get_entity(early.camera_entity).is_err());
     assert!(world.get_entity(manual.camera_entity).is_ok());
-    let primary = world.spawn(Camera3d::default()).id();
+    let primary = world.spawn(Camera::pbr_3d()).id();
     manual
         .prepare_reflection_view(
             &mut world,
@@ -286,7 +296,7 @@ fn producer_inherits_procedural_sky_and_authored_environment_map() {
             "0193f990-1111-7000-8000-000000000001".parse().unwrap(),
         ),
     };
-    let main = primary_view(world.spawn((Camera3d::default(), sky, source)).id());
+    let main = primary_view(world.spawn((Camera::pbr_3d(), sky, source)).id());
     let rig =
         WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
     let camera = rig.camera_entity;
@@ -317,7 +327,7 @@ fn producer_inherits_procedural_sky_and_authored_environment_map() {
 #[test]
 fn producer_cuts_follow_the_primary_and_change_once_on_a_camera_swap() {
     let mut world = World::new();
-    let primary = world.spawn(Camera3d::default()).id();
+    let primary = world.spawn(Camera::pbr_3d()).id();
     let main = primary_view(primary);
     let rig =
         WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
@@ -344,7 +354,7 @@ fn producer_cuts_follow_the_primary_and_change_once_on_a_camera_swap() {
         .unwrap();
     assert_eq!(cuts(&world), (Some(geometry), Some(light)));
 
-    let secondary = world.spawn(Camera3d::default()).id();
+    let secondary = world.spawn(Camera::pbr_3d()).id();
     let replacement = ExtractedView {
         camera_entity: secondary,
         ..main
@@ -358,11 +368,13 @@ fn producer_cuts_follow_the_primary_and_change_once_on_a_camera_swap() {
         .unwrap();
     assert_eq!(cuts(&world), switched);
 
-    world
-        .get_mut::<Camera3d>(secondary)
+    world.get_mut::<Camera>(secondary).unwrap().reset_history();
+    let cut = world
+        .get::<Camera>(secondary)
         .unwrap()
-        .reset_history();
-    let cut = world.get::<Camera3d>(secondary).unwrap().history_cut;
+        .pbr()
+        .unwrap()
+        .history_cut;
     rig.prepare_reflection_view(&mut world, &replacement, generation, 5)
         .unwrap();
     assert_eq!(cuts(&world), (cut, switched.1));
@@ -371,7 +383,7 @@ fn producer_cuts_follow_the_primary_and_change_once_on_a_camera_swap() {
 #[test]
 fn disabled_planar_reflection_rig_preserves_producer_camera_and_reappears_on_enable() {
     use nara_ecs::Disabled;
-    use nara_render_3d::Projection3d;
+    use nara_render_3d::CameraProjection;
     use nara_scene::spatial::Transform;
 
     let mut world = World::new();
@@ -382,7 +394,9 @@ fn disabled_planar_reflection_rig_preserves_producer_camera_and_reappears_on_ena
     let binding = rig.bind_water(&mut water);
     world.spawn((water, binding));
     let owner = world.spawn(rig.clone()).id();
-    let camera = world.spawn((Camera3d::default(), RenderLayers::ALL)).id();
+    let camera = world
+        .spawn(Camera::pbr_3d().with_render_layers(RenderLayers::ALL))
+        .id();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let pose = Transform::from_translation(Vec3::new(0., 3., 6.))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
@@ -392,9 +406,10 @@ fn disabled_planar_reflection_rig_preserves_producer_camera_and_reappears_on_ena
     let main = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        world.get::<Camera>(camera).unwrap().render_layers.mask(),
         RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
         viewport,
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: 0.7,
             near: 0.1,
             far: None,
@@ -420,24 +435,24 @@ fn disabled_planar_reflection_rig_preserves_producer_camera_and_reappears_on_ena
     let first = extract_views(&mut world);
     world.entity_mut(owner).insert(Disabled);
     let disabled = extract_views(&mut world);
-    assert!(world.get::<Camera3d>(rig.camera_entity).is_some());
+    assert!(world.get::<Camera>(rig.camera_entity).is_some());
     world.entity_mut(owner).remove::<Disabled>();
     let reenabled = extract_views(&mut world);
     assert_eq!([first, disabled, reenabled], [2, 1, 2]);
-    assert!(world.get::<Camera3d>(rig.camera_entity).is_some());
+    assert!(world.get::<Camera>(rig.camera_entity).is_some());
 
     // Actual despawn permanently retires the managed camera.
     world.despawn(owner);
     let despawned = extract_views(&mut world);
     assert_eq!(despawned, 1);
-    assert!(world.get::<Camera3d>(rig.camera_entity).is_none());
+    assert!(world.get::<Camera>(rig.camera_entity).is_none());
 }
 
 #[test]
 fn replacement_retires_both_producers_and_preserves_the_manual_camera() {
     for (in_place, extract_before_despawn) in [(false, true), (true, true), (true, false)] {
         let mut world = World::new();
-        let main = primary_view(world.spawn(Camera3d::default()).id());
+        let main = primary_view(world.spawn(Camera::pbr_3d()).id());
         let extract = |world: &mut World| {
             let mut views = AdditionalViews::default();
             views.extend(ViewDimension::ThreeD, [main]);
@@ -461,8 +476,8 @@ fn replacement_retires_both_producers_and_preserves_the_manual_camera() {
         }
         if extract_before_despawn {
             extract(&mut world);
-            assert!(world.get::<Camera3d>(initial.camera_entity).is_none());
-            assert!(world.get::<Camera3d>(replacement.camera_entity).is_some());
+            assert!(world.get::<Camera>(initial.camera_entity).is_none());
+            assert!(world.get::<Camera>(replacement.camera_entity).is_some());
             let managed = world.resource::<ManagedPlanarReflections>();
             assert_eq!(
                 managed.owned_cameras.get(&replacement.target.image()),
@@ -477,7 +492,7 @@ fn replacement_retires_both_producers_and_preserves_the_manual_camera() {
         world.despawn(owner);
         extract(&mut world);
         for rig in [initial, replacement] {
-            assert!(world.get::<Camera3d>(rig.camera_entity).is_none());
+            assert!(world.get::<Camera>(rig.camera_entity).is_none());
             assert!(
                 !world
                     .resource::<WaterPlanarReflections>()
@@ -488,7 +503,7 @@ fn replacement_retires_both_producers_and_preserves_the_manual_camera() {
         let managed = world.resource::<ManagedPlanarReflections>();
         assert!(managed.owned_cameras.is_empty());
         assert!(managed.active_consumers.is_empty());
-        assert!(world.get::<Camera3d>(manual.camera_entity).is_some());
+        assert!(world.get::<Camera>(manual.camera_entity).is_some());
     }
 }
 
@@ -513,7 +528,7 @@ fn consecutive_in_place_writes_retire_even_the_unobserved_middle_camera() {
     for camera in cameras {
         assert!(world.get_entity(camera).is_err());
     }
-    assert!(world.get::<Camera3d>(manual.camera_entity).is_some());
+    assert!(world.get::<Camera>(manual.camera_entity).is_some());
 }
 
 #[test]
@@ -537,18 +552,18 @@ fn mismatched_rigs_never_claim_another_camera_or_keep_their_old_producer_alive()
         .camera_entity = a.camera_entity;
     extract_planar_reflections(&mut world);
     assert!(world.get_entity(a.camera_entity).is_err());
-    assert!(world.get::<Camera3d>(b.camera_entity).is_some());
+    assert!(world.get::<Camera>(b.camera_entity).is_some());
     world.despawn(first);
     world.despawn(second);
     extract_planar_reflections(&mut world);
-    assert!(world.get::<Camera3d>(b.camera_entity).is_some());
+    assert!(world.get::<Camera>(b.camera_entity).is_some());
     world
         .get_mut::<WaterPlanarReflectionRig3d>(shared)
         .unwrap()
         .view_id = manual.view_id;
     extract_planar_reflections(&mut world);
     assert!(world.get_entity(b.camera_entity).is_err());
-    assert!(world.get::<Camera3d>(manual.camera_entity).is_some());
+    assert!(world.get::<Camera>(manual.camera_entity).is_some());
 }
 
 #[test]
@@ -575,13 +590,13 @@ fn manually_held_rig_survives_automatic_extraction() {
     )
     .unwrap();
     extract_planar_reflections(&mut world);
-    assert!(world.get::<Camera3d>(rig.camera_entity).is_some());
+    assert!(world.get::<Camera>(rig.camera_entity).is_some());
 }
 
 #[test]
 fn automatic_reflection_follows_pond_visibility_and_external_consumers() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let main = primary_view(camera);
     let mut rig =
         WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
@@ -601,7 +616,7 @@ fn automatic_reflection_follows_pond_visibility_and_external_consumers() {
     let pose = nara_scene::spatial::Transform::from_xyz(0.0, 3.0, 6.0)
         .try_looking_at(Vec3::Z * 12.0, Vec3::Y)
         .unwrap();
-    away.mapping = Projection3d::Perspective {
+    away.mapping = CameraProjection::Perspective {
         fov_y: 0.7,
         near: 0.1,
         far: None,
@@ -639,7 +654,7 @@ fn view_at(camera: Entity, eye: Vec3, look_at: Vec3, fov_y: f32) -> ExtractedVie
         .unwrap()
         .affine()
         .into();
-    let mapping = Projection3d::Perspective {
+    let mapping = CameraProjection::Perspective {
         fov_y,
         near: 0.1,
         far: None,
@@ -649,6 +664,7 @@ fn view_at(camera: Entity, eye: Vec3, look_at: Vec3, fov_y: f32) -> ExtractedVie
     ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         viewport,
         mapping,
@@ -680,7 +696,7 @@ fn extract_with_mock_publish(
             .history_handle()
             .lock()
             .unwrap()
-            .insert_mock_live(image, extent);
+            .insert_mock_live(image, extent, view.id);
     }
     count
 }
@@ -709,7 +725,7 @@ fn refresh_policy_defaults_to_every_frame_and_clamps_zero_safely() {
     );
 
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let main = primary_view(camera);
 
     for policy in [
@@ -747,7 +763,7 @@ fn refresh_policy_defaults_to_every_frame_and_clamps_zero_safely() {
 fn every_n_frames_reuses_live_history_and_never_skips_when_history_is_missing() {
     for interval in [2_u32, 3_u32] {
         let mut world = World::new();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let main = primary_view(camera);
         let mut rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
             .unwrap()
@@ -794,7 +810,7 @@ fn every_n_frames_reuses_live_history_and_never_skips_when_history_is_missing() 
 #[test]
 fn every_n_frames_forces_immediate_refresh_on_plane_resize_camera_jump_cut_and_history_loss() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let main = view_at(camera, Vec3::new(0.0, 3.0, 6.0), Vec3::ZERO, 0.7);
     let mut rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
         .unwrap()
@@ -892,4 +908,220 @@ fn every_n_frames_forces_immediate_refresh_on_plane_resize_camera_jump_cut_and_h
         extract_with_mock_publish(&mut world, jumped, image, Some(resized)),
         2
     );
+}
+
+#[test]
+fn managed_reflection_inherits_resolved_consumer_fog_once_unless_overridden() {
+    use nara_render_core::{ExtractedViews, RenderFrameBuilder};
+    use nara_render_data::{
+        AtmosphereSet, AtmosphereSettings, FogVolumeSettings, ResolvedAtmosphere,
+        ViewVolumeWeights, VolumeObserver, VolumeWeight,
+    };
+    use nara_scene::spatial::Transform;
+    let mut app = App::new();
+    app.add_plugins(nara_render_3d::Render3dPlugins).unwrap();
+    install_planar_reflection_extraction(&mut app).unwrap();
+    let world = app.world_mut().unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent())
+        .unwrap()
+        .with_hdr();
+    world.resource_mut::<RenderImageTargets>().insert(image);
+    let pose = Transform::from_xyz(0., 3., 6.)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
+    let camera = world
+        .spawn((
+            Camera::pbr_3d().with_target(RenderTarget::Image(image.image())),
+            pose,
+            Fog3d {
+                base_height: 10.,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let rig = WaterPlanarReflectionRig3d::create(world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let (producer, target, id) = (rig.camera_entity, rig.target, rig.view_id);
+    use nara_render_data::VolumetricGodrays3d;
+    world.entity_mut(camera).insert(VolumetricGodrays3d {
+        enabled: true,
+        ..Default::default()
+    });
+    world.spawn((rig, AlwaysRenderPlanarReflection));
+    let payload = world
+        .spawn(AtmosphereSettings {
+            godrays: Some(nara_render_data::GodrayVolumeSettings {
+                intensity: 2.,
+                ..Default::default()
+            }),
+            fog: Some(FogVolumeSettings {
+                base_height: 30.,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .id();
+    app.add_systems(
+        CoreStage::Extract,
+        (move |views: Res<ExtractedViews>, mut weights: ResMut<ViewVolumeWeights>| {
+            let generation = weights.generation() + 1;
+            weights.begin(generation);
+            let main = views
+                .as_slice()
+                .iter()
+                .find(|v| v.camera_entity == camera)
+                .unwrap();
+            weights.insert(
+                main.id,
+                VolumeObserver::Eye {
+                    position: Vec3::ZERO,
+                    exempt: false,
+                },
+                vec![VolumeWeight {
+                    entity: payload,
+                    priority: 1,
+                    weight: 0.5,
+                }],
+            );
+        })
+        .in_set(AtmosphereSet::Weights),
+    )
+    .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for (index, height) in [(1, 20.), (2, 20.), (3, 70.)] {
+        if index == 2 {
+            app.world_mut()
+                .unwrap()
+                .entity_mut(producer)
+                .insert(VolumetricGodrays3d {
+                    enabled: false,
+                    ..Default::default()
+                });
+        }
+        if index == 3 {
+            app.world_mut().unwrap().entity_mut(producer).insert((
+                PlanarReflectionEnvironmentOverrides {
+                    fog: true,
+                    ..Default::default()
+                },
+                Fog3d {
+                    base_height: 70.,
+                    ..Default::default()
+                },
+            ));
+        }
+        app.update().unwrap();
+        let views = app.world().resource::<ExtractedViews>();
+        assert_eq!(views.as_slice().len(), 2);
+        assert_eq!(app.world().resource::<ViewVolumeWeights>().get(id).len(), 1);
+        assert_eq!(app.world().get::<Fog3d>(producer).is_some(), index == 3);
+        let mut builder = RenderFrameBuilder::new(generation, index, views);
+        builder.add_image(image);
+        builder.add_image(target);
+        let frame = builder.build().unwrap();
+        let packet = frame
+            .packets()
+            .iter()
+            .find(|p| p.logical_target() == RenderTarget::Image(target.image()))
+            .unwrap();
+        assert_eq!(packet.views().len(), 1);
+        assert_eq!(
+            packet
+                .view_override::<ResolvedAtmosphere>(id)
+                .unwrap()
+                .fog
+                .unwrap()
+                .settings
+                .base_height,
+            height
+        );
+        assert_eq!(
+            packet
+                .view_override::<ResolvedAtmosphere>(id)
+                .unwrap()
+                .godrays
+                .is_some_and(|r| r.enabled),
+            index == 1
+        );
+        packet.finish_submission(app.world_mut().unwrap(), index != 1);
+    }
+}
+
+#[test]
+fn every_two_frames_keeps_refresh_and_reuse_scoped_to_the_split_view_consumer() {
+    let mut world = World::new();
+    let a = primary_view(world.spawn(Camera::pbr_3d()).id());
+    let mut b = primary_view(world.spawn(Camera::pbr_3d()).id());
+    b.order = a.order + 1;
+    let rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
+        .unwrap()
+        .with_refresh_policy(PlanarReflectionRefreshPolicy::EveryNFrames(2));
+    let image = rig.target.image();
+    world.spawn((rig, AlwaysRenderPlanarReflection));
+    for (frame, refresh) in [true, false, true, true].into_iter().enumerate() {
+        let mut views = AdditionalViews::default();
+        let (owner, other) = if frame == 3 { (b, a) } else { (a, b) };
+        if frame != 3 {
+            views.extend(ViewDimension::ThreeD, [a]);
+        }
+        views.extend(ViewDimension::ThreeD, [b]);
+        world.insert_resource(views);
+        extract_planar_reflections(&mut world);
+        let reflections = world.resource::<WaterPlanarReflections>();
+        let output = &reflections.0[&image];
+        assert_eq!(output.caches_history(), refresh);
+        assert!(output.allows_view(owner.id));
+        assert!(!output.allows_view(other.id));
+        if refresh {
+            reflections
+                .history_handle()
+                .lock()
+                .unwrap()
+                .insert_mock_live(image, extent(), owner.id);
+        }
+    }
+}
+
+#[test]
+fn standalone_reflection_fog_override_can_suppress_the_scene_baseline() {
+    use nara_render_3d::{DayNightCycle3d, fog_for_view};
+    let mut app = App::new();
+    app.add_plugins(nara_render_3d::Render3dPlugins).unwrap();
+    let scene = Fog3d {
+        base_height: 45.,
+        ..Default::default()
+    };
+    app.world_mut().unwrap().spawn((
+        DayNightCycle3d {
+            drive_fog: false,
+            ..Default::default()
+        },
+        scene,
+        InheritedVisibility::VISIBLE,
+    ));
+    app.update().unwrap();
+    let world = app.world_mut().unwrap();
+    let main = primary_view(world.spawn(Camera::pbr_3d()).id());
+    let rig = WaterPlanarReflectionRig3d::create(world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let producer = rig.camera_entity;
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    rig.prepare_reflection_view(world, &main, generation, 1)
+        .unwrap();
+    assert_eq!(fog_for_view(world, producer), Some(scene));
+    world
+        .entity_mut(producer)
+        .insert(PlanarReflectionEnvironmentOverrides {
+            fog: true,
+            ..Default::default()
+        });
+    rig.prepare_reflection_view(world, &main, generation, 2)
+        .unwrap();
+    assert_eq!(fog_for_view(world, producer), None);
+    let explicit = Fog3d {
+        base_height: 20.,
+        ..Default::default()
+    };
+    world.entity_mut(producer).insert(explicit);
+    rig.prepare_reflection_view(world, &main, generation, 3)
+        .unwrap();
+    assert_eq!(fog_for_view(world, producer), Some(explicit));
 }

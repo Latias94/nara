@@ -40,6 +40,7 @@ fn mesh_snapshots_reject_stale_stamps_and_retired_producer_leases() {
         ),
     );
     let ray = PresentedRay3d {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         window: WindowId::PRIMARY,
         frame_index: stamp.frame_index,
         presentation: stamp,
@@ -71,7 +72,7 @@ fn mesh_snapshots_reject_stale_stamps_and_retired_producer_leases() {
 fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_draws() {
     use nara_core::{Color, Mat4};
     use nara_ecs::World;
-    use nara_render_3d::{Camera3d, Gpu3dPass, Mesh3d, Projection3d, RenderLayers, geometry};
+    use nara_render_3d::{Camera, CameraProjection, Gpu3dPass, Mesh3d, RenderLayers, geometry};
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, ViewLoadOp, ViewPipelineId,
         ViewportRect,
@@ -118,7 +119,10 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
     let views = [0, 1].map(|i| {
         let layers = RenderLayers::layer(i);
         let camera = world
-            .spawn((Camera3d::default(), layers, pipelines[usize::from(i)]))
+            .spawn((
+                Camera::pbr_3d().with_render_layers(layers),
+                pipelines[usize::from(i)],
+            ))
             .id();
         expected.push(
             world
@@ -136,9 +140,10 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
             ..ExtractedView::from_camera(
                 RenderViewId::try_acquire().unwrap(),
                 camera,
+                layers.mask(),
                 target,
                 viewport,
-                Projection3d::default()
+                CameraProjection::default()
                     .view_mapping(Mat4::IDENTITY, viewport)
                     .unwrap(),
                 i32::from(i),
@@ -192,6 +197,7 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
             let seen = |view: ExtractedView, stamp: RenderPresentationStamp| {
                 snapshots.with_view(
                     PresentedRay3d {
+                        view_layers: view.view_layers,
                         window: window.id,
                         frame_index: stamp.frame_index,
                         presentation: stamp,

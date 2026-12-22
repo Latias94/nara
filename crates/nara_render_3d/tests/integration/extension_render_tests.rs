@@ -62,7 +62,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         },
     ));
     let roll = Quat::from_rotation_z(0.9);
-    let perspective = Projection3d::Perspective {
+    let perspective = CameraProjection::Perspective {
         fov_y: 1.0,
         near: 0.7,
         far: None,
@@ -73,13 +73,12 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         (68, Mat4::from_translation(Vec3::X * 16.0), ORTHOGRAPHIC),
     ]
     .map(|(x, pose, projection)| {
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let viewport = ViewportRect::new(x, 4, 24, 32).unwrap();
         ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            nara_render_core::RenderLayerMask::DEFAULT,
             RenderTarget::Image(image.image()),
             viewport,
             projection.view_mapping(pose, viewport).unwrap(),
@@ -109,7 +108,12 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
             (right, right_samples),
             (empty, MsaaSamples::X4),
         ] {
-            world.get_mut::<Camera3d>(view.camera_entity).unwrap().msaa = samples;
+            world
+                .get_mut::<Camera>(view.camera_entity)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = samples;
         }
         let input = RenderInput::capture(&world, packet.clone());
         for frame in 0..10 {
@@ -185,9 +189,7 @@ fn no_shared_transient_for_unrequested_depth_and_normals() {
         Vec3::NEG_Z * 3.0,
         unlit(Color::WHITE, AlphaMode::Opaque),
     );
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     let view = full_view(image, camera, Mat4::IDENTITY);
     let input = RenderInput::capture(&world, single_target(image, [view]));
@@ -197,7 +199,12 @@ fn no_shared_transient_for_unrequested_depth_and_normals() {
     ] {
         world.insert_resource(nara_render_3d::GpuDrivenConfig::new(mode));
         for samples in SAMPLE_MODES {
-            world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+            world
+                .get_mut::<Camera>(camera)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = samples;
             let mut renderer = renderer(&gpu, Gpu3dPass::default());
             for frame in 0..10 {
                 let (output, report) = renderer.render_to_image(&world, &input).unwrap();
@@ -285,9 +292,7 @@ fn render_features_write_color_and_depth_before_and_after_transparent_vfx() {
         },
         Transform::from_translation(Vec3::new(0.0, 0.57, -3.0)),
     ));
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     let view = full_view(image, camera, Mat4::IDENTITY);
     let input = RenderInput::capture(&world, single_target(image, [view]));
@@ -320,7 +325,12 @@ fn render_features_write_color_and_depth_before_and_after_transparent_vfx() {
         ));
     }
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         for frame in 0..10 {
             let (output, report) = renderer.render_to_image(&world, &input).unwrap();
             if frame >= 2 {
@@ -357,7 +367,12 @@ fn render_features_write_color_and_depth_before_and_after_transparent_vfx() {
     }
     register_probe(&mut renderer);
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let (output, _) = renderer.render_to_image(&world, &input).unwrap();
         let pixels = readback.read(&gpu, &output);
         for (x, y, depth) in [(16, 16, 0.75), (32, 8, 0.6), (32, 16, 0.25)] {
@@ -412,16 +427,20 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
     let mut views = ExtractedViews::default();
     let local = world
         .spawn((
-            Camera3d {
-                msaa: MsaaSamples::X4,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::X4,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             HdrSettings::linear(),
         ))
         .id();
-    let remote = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let remote = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     propagate_scene(&mut world);
     views.push(full_view(consumer, local, Mat4::IDENTITY));
     views.push(full_view(
@@ -498,7 +517,12 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
     drop(rendered);
 
     // A wireframe material samples alpha only when its translucent outline is requested.
-    world.get_mut::<Camera3d>(local).unwrap().shading = CameraShading3d::Wireframe;
+    world
+        .get_mut::<Camera>(local)
+        .unwrap()
+        .pbr_mut()
+        .unwrap()
+        .shading = CameraShading3d::Wireframe;
     world.entity_mut(screen).insert((
         unlit(
             Color::WHITE,
@@ -600,9 +624,7 @@ fn shared_csm_publishes_offscreen_caster_with_no_visible_batches() {
         cascade_resolution: 128,
         ..Default::default()
     });
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let view = full_view(image, camera, Mat4::IDENTITY);
     world.spawn((
         DirectionalLight {

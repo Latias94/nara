@@ -719,8 +719,8 @@ mod gpu {
     use nara_core::{Color, Vec2, Vec3};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
-        AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, MsaaSamples,
-        NotShadowCaster, ProjectedLightMask, Projection3d, Render3dCorePlugin, RenderFeature3d,
+        AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass, Material3d, Mesh3d,
+        MsaaSamples, NotShadowCaster, ProjectedLightMask, Render3dCorePlugin, RenderFeature3d,
         RenderFeature3dPrepare, ShadowConfig3d, StandardMaterial,
     };
     use nara_render_core::{
@@ -928,12 +928,13 @@ mod gpu {
         viewport: ViewportRect,
         eye: Vec3,
         focus: Vec3,
-        projection: Projection3d,
+        projection: CameraProjection,
     ) -> ExtractedView {
         let pose = Transform::from_translation(eye)
             .try_looking_at(focus, Vec3::Y)
             .unwrap();
         ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),
@@ -947,9 +948,10 @@ mod gpu {
         }
     }
 
-    fn orthographic(viewport_height: f32) -> Projection3d {
-        Projection3d::Orthographic {
-            viewport_height,
+    fn orthographic(viewport_height: f32) -> CameraProjection {
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: viewport_height,
             near: 0.1,
             far: 100.0,
         }
@@ -1025,9 +1027,7 @@ mod gpu {
         let landscape = world
             .spawn((terrain, grass, transform, world_from_local))
             .id();
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = capture.image();
         let viewport = ViewportRect::from_extent(capture.extent).unwrap();
         let view = view(
@@ -1040,7 +1040,12 @@ mod gpu {
         );
 
         for samples in [MsaaSamples::Off, MsaaSamples::X4] {
-            world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+            world
+                .get_mut::<Camera>(camera)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = samples;
             world.resource_mut::<VirtualTime>().elapsed = Duration::ZERO;
             let (mut initial, _) = capture.draw(&world, &[image], &[view]);
             let initial = initial.pop().unwrap();
@@ -1131,11 +1136,7 @@ mod gpu {
         let field = Arc::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(20.0), 1.0).unwrap());
         let terrain = world.spawn(Terrain3d::new(field.clone())).id();
         let grass = world.spawn(FoliageField3d::new(field)).id();
-        let cameras = [(); 2].map(|_| {
-            world
-                .spawn((Camera3d::default(), HdrSettings::linear()))
-                .id()
-        });
+        let cameras = [(); 2].map(|_| world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id());
         let images = [capture.image(), capture.image()];
         let views = [0, 1].map(|i| {
             view(
@@ -1180,10 +1181,16 @@ mod gpu {
         world.spawn((original, green_layer));
         world.spawn((red_grass, red_layer));
         let green_camera = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), green_layer))
+            .spawn((
+                HdrSettings::linear(),
+                Camera::pbr_3d().with_render_layers(green_layer),
+            ))
             .id();
         let red_camera = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), red_layer))
+            .spawn((
+                HdrSettings::linear(),
+                Camera::pbr_3d().with_render_layers(red_layer),
+            ))
             .id();
         let split = capture.image();
         let other = capture.image();
@@ -1213,6 +1220,13 @@ mod gpu {
                 orthographic(14.0),
             ),
         ];
+        for v in &mut views {
+            v.view_layers = world
+                .get::<Camera>(v.camera_entity)
+                .unwrap()
+                .render_layers
+                .mask();
+        }
         views[1].order = 1;
         views[1].load = ViewLoadOp::ClearViewport(views[1].load.clear_color().unwrap());
         let (images, _) = capture.draw(&world, &[split, other], &views);
@@ -1271,7 +1285,7 @@ mod gpu {
         let camera = world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d::default(),
+                Camera::pbr_3d(),
                 GlobalTransform::from_transform(Transform::from_translation(Vec3::new(
                     1.25, 24.0, 5.25,
                 ))),
@@ -1330,9 +1344,7 @@ mod gpu {
         grass.settings.spacing = 0.15;
         grass.settings.blade_width = 0.13;
         let field = world.spawn(grass).id();
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = capture.image();
         let other = capture.image();
         let viewport = ViewportRect::from_extent(capture.extent).unwrap();
@@ -1398,9 +1410,7 @@ mod gpu {
         grass.settings.blade_height_min = 0.055;
         grass.settings.blade_height_max = 0.10;
         let field = world.spawn(grass).id();
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = capture.image();
         let viewport = ViewportRect::from_extent(capture.extent).unwrap();
         let counts = [0.0, 42_000.0].map(|x| {
@@ -1455,9 +1465,7 @@ mod gpu {
             .with_cast_shadows(false);
         grass.settings.wind_strength = 0.;
         let field = world.spawn(grass).id();
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = capture.image();
         let view = view(
             image,
@@ -1494,9 +1502,7 @@ mod gpu {
         let mut grass = FoliageField3d::new(field);
         grass.settings.max_blades = 4_096;
         let field = world.spawn(grass).id();
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = capture.image();
         let view = view(
             image,
@@ -1556,9 +1562,7 @@ mod gpu {
         let mut grass = FoliageField3d::new(field);
         grass.settings.max_blades = 1024;
         world.spawn(grass);
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = capture.image();
         let view = view(
             image,
@@ -1624,9 +1628,15 @@ mod gpu {
         let canopy = world.spawn((canopy_mesh, tree.canopy_material())).id();
         let camera = world
             .spawn((
-                Camera3d {
-                    msaa: MsaaSamples::X4,
-                    ..Default::default()
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: MsaaSamples::X4,
+                            ..Default::default()
+                        },
+                    ),
+
+                    ..Camera::pbr_3d()
                 },
                 HdrSettings::linear(),
             ))
@@ -1639,7 +1649,7 @@ mod gpu {
             viewport,
             Vec3::new(10.0, 6.5, 13.0),
             Vec3::new(0.0, 4.7, 0.0),
-            Projection3d::Perspective {
+            CameraProjection::Perspective {
                 fov_y: FRAC_PI_4,
                 near: 0.1,
                 far: Some(100.0),
@@ -1699,9 +1709,7 @@ mod gpu {
             let pose = GlobalTransform::from_transform(Transform::from_xyz(x, 0.0, 0.0));
             world.spawn((grass.clone(), pose)).id()
         });
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = capture.image();
         let view = view(
             image,
@@ -1828,9 +1836,7 @@ mod gpu {
         .unwrap();
         let world = app.world_mut().unwrap();
         populate_scene(world);
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let product =
             AssetProductRef::primary("0193f990-1111-7000-8000-000000000001".parse().unwrap());
         let handle = world
@@ -1975,7 +1981,7 @@ mod gpu {
         let camera = world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d::default(),
+                Camera::pbr_3d(),
                 Transform::from_translation(eye)
                     .try_looking_at(focus, Vec3::Y)
                     .unwrap(),
@@ -2177,9 +2183,7 @@ mod gpu {
         let mut grass = FoliageField3d::new(field);
         grass.settings.wind_strength = 0.0;
         world.spawn(grass);
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = clear.image();
         let view = view(
             image,
@@ -2318,9 +2322,7 @@ mod gpu {
             )),
             NotShadowCaster,
         ));
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = capture.image();
         let view = view(
             image,

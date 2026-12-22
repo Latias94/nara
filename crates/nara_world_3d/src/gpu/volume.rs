@@ -28,20 +28,23 @@ pub(crate) struct VolumeAtmospheres {
 }
 
 impl VolumeAtmospheres {
-    pub(crate) fn capture(&mut self, world: &World, frames: &[&RenderFramePacket], enabled: bool) {
+    pub(crate) fn capture(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        active: impl Fn(&ExtractedView) -> bool,
+    ) {
         self.skies.clear();
-        if enabled {
-            self.skies.extend(
-                frames
-                    .iter()
-                    .flat_map(|frame| frame.views())
-                    .filter(|view| view.dimension() == ViewDimension::ThreeD)
-                    .filter_map(|view| {
-                        let (_, sky) = atmospheric_sky_for_view(world, view.camera_entity)?;
-                        Some((view.id, AtmosphereParams::from(&sky).day_night_sample(1.0)))
-                    }),
-            );
-        }
+        self.skies.extend(
+            frames
+                .iter()
+                .flat_map(|frame| frame.views())
+                .filter(|view| view.dimension() == ViewDimension::ThreeD && active(view))
+                .filter_map(|view| {
+                    let (_, sky) = atmospheric_sky_for_view(world, view.camera_entity)?;
+                    Some((view.id, AtmosphereParams::from(&sky).day_night_sample(1.0)))
+                }),
+        );
     }
 
     pub(crate) fn get(&self, view: &RenderFeature3dView<'_>) -> Option<&DayNightSample> {

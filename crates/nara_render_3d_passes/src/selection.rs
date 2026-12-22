@@ -7,7 +7,7 @@ use nara_asset::{
     model::{AlphaMode, MeshAsset, MeshTopology, TextureUvSet},
 };
 use nara_ecs::{Entity, World};
-use nara_render_3d_extract::{camera::Camera3d, visibility::ViewVisibility};
+use nara_render_3d_extract::{camera::Camera, visibility::ViewVisibility};
 use nara_render_core::{
     Extent2d, ExtractedViews, FrozenFeatureFrame, RenderFramePacket, RenderImage2d, RenderTarget,
     ViewDimension, ViewMapping3d, ViewportRect,
@@ -29,10 +29,10 @@ fn selection_camera(
     world: &World,
     frame: &RenderFramePacket,
     entity: Entity,
-) -> Option<(ViewMapping3d, ViewportRect)> {
+) -> Option<(ViewMapping3d, ViewportRect, nara_render_data::RenderLayers)> {
     let target = ViewportRect::from_extent(frame.target().extent())?;
     // A separate mask image normally has no camera of its own. The extracted
-    // scene still carries the final shot after CameraShotOverrides3d is drained.
+    // scene still carries the final shot after CameraShotOverrides is drained.
     let scene = world.get_resource::<ExtractedViews>();
     let additional = world.get_resource::<AdditionalViews>();
     let view = frame
@@ -45,23 +45,44 @@ fn selection_camera(
                 .unwrap_or_default(),
         )
         .find(|view| view.camera_entity == entity && view.mapping_3d().is_some());
-    let camera = world.get::<Camera3d>(entity);
+    let camera = world.get::<Camera>(entity);
+    if let Some(camera) = camera {
+        camera.pbr()?;
+        if !camera.is_active(
+            world.get::<nara_render_data::CameraBinding>(entity),
+            world.get::<InheritedVisibility>(entity),
+            world.get::<nara_ecs::Disabled>(entity).is_some(),
+        ) {
+            return None;
+        }
+    }
     let Some(view) = view else {
-        // Manually constructed overlay-only frames may have no view extraction.
+        // Never reconstruct a camera omitted by the extractor or another packet view.
+        if !frame.views().is_empty() || scene.is_some() || additional.is_some() {
+            return None;
+        }
         let global = world.get::<GlobalTransform>(entity)?;
         let pose = world
-            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+            .get_resource::<nara_render_data::CameraPresentationPoses>()
             .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global))
             .into();
-        return Some((camera?.view_mapping(pose, target)?, target));
+        return Some((
+            camera?.mapping_3d(pose, target)?,
+            target,
+            camera?.render_layers,
+        ));
     };
     let mapping = view.mapping_3d()?;
+    let layers = nara_render_data::RenderLayers::from_mask(view.view_layers);
     if view.target == frame.logical_target() {
-        return Some((mapping, view.viewport));
+        return Some((mapping, view.viewport, layers));
     }
     let source_aspect = view.viewport.extent().aspect_ratio()?;
     let target_aspect = target.extent().aspect_ratio()?;
-    if camera.and_then(|c| c.aspect_ratio).is_none()
+    if camera
+        .and_then(Camera::pbr)
+        .and_then(|c| c.aspect_ratio)
+        .is_none()
         && source_aspect != target_aspect
         && let Some(mut projection) = mapping.view_to_clip_matrix()
         && let Some(normal) = mapping.world_to_view_normal_matrix()
@@ -72,9 +93,13 @@ fn selection_camera(
         projection.x_axis.x *= source_aspect / target_aspect;
         let mut pose = nara_core::Mat4::from_mat3(normal.transpose());
         pose.w_axis = origin.extend(1.0);
-        return Some((ViewMapping3d::from_camera(pose, projection)?, target));
+        return Some((
+            ViewMapping3d::from_camera(pose, projection)?,
+            target,
+            layers,
+        ));
     }
-    Some((mapping, target))
+    Some((mapping, target, layers))
 }
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -389,7 +414,8 @@ impl SelectionMask3dPass {
         self.snapshots.prune();
         self.materials.prune();
         self.images.prune();
-        let (camera, viewport) = selection_camera(world, frame, self.camera).unzip();
+        let selected = selection_camera(world, frame, self.camera);
+        let (camera, viewport) = selected.map(|(m, v, _)| (m, v)).unzip();
         let mut snapshot = SelectionSnapshot3d {
             frame: frame.clone(),
             camera_entity: self.camera,
@@ -403,14 +429,21 @@ impl SelectionMask3dPass {
             cutouts: Vec::new(),
             joints: Vec::new(),
         };
-        if camera.is_some() && frame.logical_target() == RenderTarget::Image(self.image) {
-            self.extract_meshes(world, &mut snapshot);
+        if let Some((_, _, layers)) = selected
+            && frame.logical_target() == RenderTarget::Image(self.image)
+        {
+            self.extract_meshes(world, &mut snapshot, layers);
         }
         frame.freeze_feature(snapshot, gpu_epoch)
     }
 
-    fn extract_meshes(&mut self, world: &World, snapshot: &mut SelectionSnapshot3d) {
-        let visibility = ViewVisibility::capture(world, self.camera);
+    fn extract_meshes(
+        &mut self,
+        world: &World,
+        snapshot: &mut SelectionSnapshot3d,
+        layers: nara_render_data::RenderLayers,
+    ) {
+        let visibility = ViewVisibility::with_layers(world, self.camera, layers);
         let Some(mut query) =
             world.try_query::<(Entity, &Mesh3d, &GlobalTransform, &InheritedVisibility)>()
         else {
@@ -423,7 +456,7 @@ impl SelectionMask3dPass {
         for (entity, mesh, pose, visible) in query.iter(world) {
             let pose = GlobalTransform::from_affine(
                 world
-                    .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                    .get_resource::<nara_render_data::CameraPresentationPoses>()
                     .map_or_else(|| pose.affine(), |poses| poses.resolve(entity, pose)),
             );
             if !visible.get()
@@ -660,4 +693,59 @@ impl RenderPass for SelectionMask3dPass {
         self.masked = CutoutBindings::default();
         self.pipeline = None;
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn selection_fallback_requires_a_manual_overlay_and_an_active_pbr_camera() {
+    use nara_render_core::{RenderFrameBuilder, RenderFrameSourceGeneration, RenderImagePacket};
+    use nara_scene::components::CameraSource;
+    let mut app = nara_app::App::new();
+    nara_render_data::install_camera_sources(&mut app).unwrap();
+    let world = app.world_mut().unwrap();
+    let entity = world
+        .spawn((Camera::pbr_3d(), GlobalTransform::IDENTITY))
+        .id();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let empty = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(source, 1, &empty);
+    builder.add_image(
+        RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(8, 8).unwrap(),
+        )
+        .unwrap(),
+    );
+    let frame = builder.build().unwrap();
+    let selected = |world: &World| selection_camera(world, &frame.packets()[0], entity).is_some();
+    assert!(selected(world));
+    world.entity_mut(entity).insert(nara_ecs::Disabled);
+    assert!(!selected(world));
+    world
+        .entity_mut(entity)
+        .remove::<nara_ecs::Disabled>()
+        .insert(InheritedVisibility::HIDDEN);
+    assert!(!selected(world));
+    world
+        .entity_mut(entity)
+        .insert((InheritedVisibility::VISIBLE, Camera::flat_2d()));
+    assert!(!selected(world));
+    world.entity_mut(entity).insert(Camera::pbr_3d());
+    world.insert_resource(ExtractedViews::default());
+    assert!(!selected(world));
+    world.remove_resource::<ExtractedViews>();
+    world.entity_mut(entity).insert(CameraSource {
+        enabled: false,
+        ..CameraSource::pbr_3d()
+    });
+    app.update().unwrap();
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Camera>(entity).unwrap().enabled = true;
+    assert!(
+        !world
+            .get::<nara_render_data::CameraBinding>(entity)
+            .unwrap()
+            .accepted_enabled()
+    );
+    assert!(!selected(world));
 }

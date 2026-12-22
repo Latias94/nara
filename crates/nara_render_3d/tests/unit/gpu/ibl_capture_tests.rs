@@ -11,7 +11,8 @@ use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use crate::{
-    EnvironmentMap, Gpu3dPass, Mesh3d, Projection3d, ReflectionProbe3d, StandardMaterial, geometry,
+    CameraProjection, EnvironmentMap, Gpu3dPass, Mesh3d, ReflectionProbe3d, StandardMaterial,
+    geometry,
 };
 use nara_ibl_3d::{FILTERED_CUBE_BYTES, IblCache};
 
@@ -72,13 +73,15 @@ fn completed_capture_releases_faces_and_offscreen_lru_captures_again() {
     let render = |renderer: &mut Renderer, world: &World, sequence, x| {
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: view,
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),
             order: 0,
             viewport,
-            mapping: Projection3d::Orthographic {
-                viewport_height: 4.0,
+            mapping: CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 4.0,
                 near: 0.1,
                 far: 10.0,
             }

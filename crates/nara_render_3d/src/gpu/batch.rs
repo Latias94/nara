@@ -23,7 +23,7 @@ use super::{
     instances::{Draw, Material},
     local_shadows::LocalShadows,
     pipeline::{FrameMaterial, MeshPipeline},
-    scene::{Camera, Scene, ViewVisibility},
+    scene::{Scene, ViewGeometry, ViewVisibility},
     shadows::{CascadeProjection, Cascades},
 };
 
@@ -86,7 +86,7 @@ pub(super) struct CullAdmission<'a> {
 struct ViewInput<'a, 'pool> {
     target: RenderTarget,
     view: &'a ExtractedView,
-    camera: Camera,
+    camera: ViewGeometry,
     frustum: Frustum,
     min_screen_pixels: f32,
     visibility: &'a ViewVisibility,
@@ -164,7 +164,7 @@ impl ViewDraws {
             return Err(error);
         }
         for (index, view) in frame.views().iter().enumerate() {
-            let Some(camera) = view.mapping_3d().and_then(Camera::new) else {
+            let Some(camera) = view.mapping_3d().and_then(ViewGeometry::new) else {
                 continue;
             };
             let settings = scene.views.get(&view.id);
@@ -402,6 +402,19 @@ impl ViewDraws {
                 });
             if cascades.is_some() {
                 flags |= demand.conditional;
+            } else if demand.conditional.contains(F::REQUIRE_SHADOW_CASCADES) {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+                        severity: nara_core::DiagnosticSeverity::Warning,
+                        code: Some("missing_shadow_cascades".into()),
+                        message: format!(
+                            "Skipping features requiring unavailable shadow cascades for view {:?}",
+                            view.id
+                        ),
+                        location: None,
+                    })
+                });
             }
             let feature_lighting = flags.contains(F::SCENE_LIGHTING);
             let feature_local = flags.contains(F::CAST_LOCAL_SHADOWS);
@@ -593,7 +606,7 @@ pub(super) struct ViewBatches {
     pub(super) outline_materials: HashMap<(Entity, MeshPipeline), usize>,
     pub(super) viewport: nara_render_core::ViewportRect,
     pub(super) min_screen_pixels: f32,
-    pub(super) camera: Camera,
+    pub(super) camera: ViewGeometry,
     pub(super) frustum: Frustum,
     pub(super) shading: CameraShading3d,
     pub(super) visibility: ViewVisibility,

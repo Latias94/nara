@@ -124,7 +124,7 @@ impl RenderFeature3d for HydrologyFeature3d {
                 let origin = frame.world_origin_offset();
                 Some(HydrologyView {
                     id: view.id,
-                    visibility: ViewVisibility::capture(world, view.camera_entity),
+                    visibility: ViewVisibility::capture(world, view),
                     position: std::array::from_fn(|i| origin[i] + f64::from(position[i])),
                 })
             })
@@ -207,7 +207,7 @@ impl RenderFeature3d for HydrologyFeature3d {
                 .filter(|(e, w, ..)| visibility.sees(*e, w.render_layers))
                 .map(|(entity, water, global, _)| {
                     let pose = world
-                        .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                        .get_resource::<nara_render_data::CameraPresentationPoses>()
                         .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global));
                     (entity, water, GlobalTransform::from_affine(pose))
                 })

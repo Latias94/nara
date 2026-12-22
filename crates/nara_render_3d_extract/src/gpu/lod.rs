@@ -11,7 +11,7 @@ use nara_ecs::{
 use nara_ibl_3d::CaptureRequest;
 use nara_render_core::{RenderFramePacket, RenderTarget, RenderViewId};
 use nara_render_data::{
-    CameraPresentationPoses3d, NotShadowCaster, RenderLayers,
+    CameraPresentationPoses, NotShadowCaster, RenderLayers,
     view_geometry::CameraGeometry3d as Camera,
 };
 use nara_scene::spatial::GlobalTransform;
@@ -65,7 +65,7 @@ impl LodViews {
                                 .get::<GlobalTransform>(view.camera_entity)
                                 .map(|global| -> Vec3 {
                                     world
-                                        .get_resource::<CameraPresentationPoses3d>()
+                                        .get_resource::<CameraPresentationPoses>()
                                         .map_or_else(
                                             || global.affine(),
                                             |poses| poses.resolve(view.camera_entity, global),
@@ -89,10 +89,7 @@ impl LodViews {
                             view.order,
                         ),
                         eye,
-                        layers: world
-                            .get::<RenderLayers>(view.camera_entity)
-                            .copied()
-                            .unwrap_or_default(),
+                        layers: RenderLayers::from_mask(view.view_layers),
                     })
                 }),
         );
@@ -285,12 +282,10 @@ impl LodFrame {
         let assets = self.resident.as_deref().unwrap_or(&self.assets);
         let resident = |index| assets.get(index).is_some_and(Option::is_some);
         let settings = entity.get::<LodSettings3d>().copied().unwrap_or_default();
-        let transform = world
-            .get_resource::<CameraPresentationPoses3d>()
-            .map_or_else(
-                || transform.affine(),
-                |poses| poses.resolve(entity.id(), transform),
-            );
+        let transform = world.get_resource::<CameraPresentationPoses>().map_or_else(
+            || transform.affine(),
+            |poses| poses.resolve(entity.id(), transform),
+        );
         let transition_width = if settings.transition_width.is_finite() {
             settings.transition_width.max(0.0)
         } else {

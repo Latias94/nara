@@ -147,7 +147,7 @@ impl RenderFeature3d for FoliageFeature3d {
                     }
                     (
                         view.id,
-                        nara_render_3d::ViewVisibility::capture(world, view.camera_entity),
+                        nara_render_3d::ViewVisibility::capture(world, view),
                     )
                 }),
         );
@@ -179,7 +179,7 @@ impl RenderFeature3d for FoliageFeature3d {
                             return None;
                         }
                         let pose = world
-                            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                            .get_resource::<nara_render_data::CameraPresentationPoses>()
                             .map_or_else(
                                 || pose.affine(),
                                 |poses| poses.resolve(field.terrain.unwrap_or(entity), pose),
@@ -194,7 +194,7 @@ impl RenderFeature3d for FoliageFeature3d {
                                 entity,
                                 field.clone(),
                                 world
-                                    .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                                    .get_resource::<nara_render_data::CameraPresentationPoses>()
                                     .map_or_else(
                                         || transform.affine(),
                                         |poses| poses.resolve(entity, transform),

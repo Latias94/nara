@@ -16,12 +16,16 @@ pub struct ViewVisibility {
 }
 
 impl ViewVisibility {
-    pub fn capture(world: &World, camera: Entity) -> Self {
+    pub fn capture(world: &World, view: &nara_render_core::ExtractedView) -> Self {
+        Self::with_layers(
+            world,
+            view.camera_entity,
+            RenderLayers::from_mask(view.view_layers),
+        )
+    }
+    pub fn with_layers(world: &World, camera: Entity, layers: RenderLayers) -> Self {
         Self {
-            layers: world
-                .get::<RenderLayers>(camera)
-                .copied()
-                .unwrap_or_default(),
+            layers,
             excluded_entities: world
                 .get::<CameraEntityExclusions3d>(camera)
                 .filter(|entities| !entities.0.is_empty())

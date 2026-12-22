@@ -17,8 +17,8 @@ use nara_asset::{
 use nara_core::{Affine3A, Color, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    Camera3d, EnvironmentMap, LodGroup3d, LodLevel3d, Mesh3d, MultiMesh3d, MultiMesh3dInstance,
-    MultiMesh3dInstances, NotShadowCaster, Projection3d, ReflectionCapture3d,
+    Camera, CameraProjection, EnvironmentMap, LodGroup3d, LodLevel3d, Mesh3d, MultiMesh3d,
+    MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, ReflectionCapture3d,
     ReflectionCaptureMode, ReflectionProbe3d, Render3dCorePlugin, RenderLayers, SsrSettings,
     StandardMaterial, TaaSettings, geometry,
 };
@@ -137,15 +137,16 @@ fn check_dynamic_probe_rebases(origin_exempt: bool) {
         world.spawn((
             ChildOf(scene_root),
             HdrSettings::linear(),
-            Camera3d {
+            Camera {
                 target: RenderTarget::Image(image.image()),
-                projection: Projection3d::Orthographic {
-                    viewport_height: 4.0,
+                projection: CameraProjection::Orthographic {
+                    zoom: 1.0,
+                    height: 4.0,
                     near: 0.1,
                     far: 12.0,
                 },
                 clear_color: Some(Color::rgba(0.015, 0.025, 0.045, 1.0)),
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             Transform::from_translation(base + Vec3::Z * 5.0),
         ));
@@ -369,15 +370,16 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
         world.resource_mut::<RenderImageTargets>().insert(image);
         let mut camera = world.spawn((
             HdrSettings::linear(),
-            Camera3d {
+            Camera {
                 target: RenderTarget::Image(image.image()),
-                projection: Projection3d::Orthographic {
-                    viewport_height: 4.0,
+                projection: CameraProjection::Orthographic {
+                    zoom: 1.0,
+                    height: 4.0,
                     near: 0.1,
                     far: 12.0,
                 },
                 clear_color: Some(Color::BLACK),
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             Transform::from_translation(Vec3::new(if index == 1 { 20.0 } else { 0.0 }, 0.0, 5.0)),
         ));
@@ -474,15 +476,16 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
     let world = builder.app_mut().world_mut().unwrap();
     world.spawn((
         HdrSettings::linear(),
-        Camera3d {
+        Camera {
             target: RenderTarget::Image(image.image()),
-            projection: Projection3d::Orthographic {
-                viewport_height: 4.0,
+            projection: CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 4.0,
                 near: 0.1,
                 far: 15.0,
             },
             clear_color: Some(Color::BLACK),
-            ..Default::default()
+            ..Camera::pbr_3d()
         },
         Transform::from_translation(Vec3::Z * 5.0),
     ));
@@ -614,15 +617,16 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
     let world = builder.app_mut().world_mut().unwrap();
     world.spawn((
         HdrSettings::linear(),
-        Camera3d {
+        Camera {
             target: RenderTarget::Image(image.image()),
-            projection: Projection3d::Orthographic {
-                viewport_height: 4.0,
+            projection: CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 4.0,
                 near: 0.1,
                 far: 15.0,
             },
             clear_color: Some(Color::BLACK),
-            ..Default::default()
+            ..Camera::pbr_3d()
         },
         Transform::from_translation(Vec3::Z * 5.0),
     ));

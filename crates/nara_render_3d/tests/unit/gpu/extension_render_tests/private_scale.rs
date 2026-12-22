@@ -17,7 +17,7 @@ fn inactive_or_empty_3d_releases_instance_residency() {
         .spawn_batch((0..128).map(|_| (mesh.clone(), transform)))
         .collect();
     drop(mesh);
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     propagate_scene(&mut world);
     let view = full_view(image, camera, Mat4::IDENTITY);
     let three_d = RenderInput::capture(&world, single_target(image, [view]));

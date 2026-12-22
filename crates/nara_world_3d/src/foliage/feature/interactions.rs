@@ -203,6 +203,7 @@ mod tests {
 
     fn view(clip: Mat4) -> ExtractedView {
         ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: Entity::PLACEHOLDER,
             target: RenderTarget::PrimaryWindow,

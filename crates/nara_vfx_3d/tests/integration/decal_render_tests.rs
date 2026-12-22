@@ -21,7 +21,7 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::{
-    Camera3d, DirectionalLight, Fog3d, FogMode3d, Material3d, Mesh3d, MsaaSamples, Projection3d,
+    Camera, CameraProjection, DirectionalLight, Fog3d, FogMode3d, Material3d, Mesh3d, MsaaSamples,
     StandardMaterial,
 };
 
@@ -66,9 +66,7 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
             )),
         ))
         .id();
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let decal = world
         .spawn(Decal3d {
             half_extents: Vec3::new(0.68, 0.35, 0.04),
@@ -84,14 +82,20 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
     let mut probe = Probe::new(
         camera,
         Mat4::from_translation(Vec3::Z * 2.0),
-        Projection3d::Orthographic {
-            viewport_height: 2.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         },
     );
     for (frame, msaa) in [(1, MsaaSamples::Off), (2, MsaaSamples::X4)] {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = msaa;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = msaa;
         let (output, _) = probe.render(&world, frame);
         let pixels = read_image(&probe.gpu, &output);
         let at = |x, y| probe.pixel(&pixels, Vec3::new(x, y, 0.0));
@@ -160,8 +164,7 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
     let layer = RenderLayers::layer(5);
     let camera = world
         .spawn((
-            Camera3d::default(),
-            RenderLayers::DEFAULT.union(layer),
+            Camera::pbr_3d().with_render_layers(RenderLayers::DEFAULT.union(layer)),
             HdrSettings::linear(),
         ))
         .id();
@@ -233,15 +236,21 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
     let mut probe = Probe::new(
         camera,
         Mat4::from_translation(Vec3::Z * 2.0),
-        Projection3d::Orthographic {
-            viewport_height: 2.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         },
     );
     let bare = [124, 124, 124, 255];
     for (frame, samples) in [(1, MsaaSamples::Off), (2, MsaaSamples::X4)] {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let (output, _) = probe.render(&world, frame);
         let pixels = read_image(&probe.gpu, &output);
         let at = |x, y| probe.pixel(&pixels, Vec3::new(x, y, 0.0));
@@ -257,7 +266,7 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
         capture_pixels("textured-decals", samples, probe.image.extent(), &pixels);
     }
 
-    *world.get_mut::<RenderLayers>(camera).unwrap() = RenderLayers::DEFAULT;
+    world.get_mut::<Camera>(camera).unwrap().render_layers = RenderLayers::DEFAULT;
     let (output, _) = probe.render(&world, 3);
     let pixels = read_image(&probe.gpu, &output);
     assert_pixel_near(
@@ -272,9 +281,7 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
 #[ignore = "requires a native WGPU adapter"]
 fn decals_reject_perpendicular_walls_and_feather_projector_depth() {
     let mut world = World::new();
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let gray = unlit(Color::rgb(0.2, 0.2, 0.2));
     let floor_rotation = Quat::from_rotation_x(-FRAC_PI_2);
     world.spawn((
@@ -309,7 +316,12 @@ fn decals_reject_perpendicular_walls_and_feather_projector_depth() {
         look_at_mat4(Vec3::new(0.0, 2.7, 4.0), Vec3::new(0.0, 0.5, 0.15), Vec3::Y).inverse();
     let mut probe = Probe::new(camera, camera_pose, TEST_PROJECTION);
     for (frame, samples) in [(1, MsaaSamples::Off), (2, MsaaSamples::X4)] {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let (output, _) = probe.render(&world, frame);
         let pixels = read_image(&probe.gpu, &output);
         let at = |point| probe.pixel(&pixels, point);
@@ -332,7 +344,7 @@ fn decals_and_billboards_match_opaque_fog_without_steady_allocations() {
     let mut world = World::new();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             HdrSettings::linear(),
             Fog3d {
                 mode: FogMode3d::Linear {
@@ -386,7 +398,12 @@ fn decals_and_billboards_match_opaque_fog_without_steady_allocations() {
     prepare_world(&mut world);
     let mut probe = Probe::new(camera, Mat4::IDENTITY, TEST_PROJECTION);
     for (frame, samples) in [(1, MsaaSamples::Off), (2, MsaaSamples::X4)] {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let (output, report) = probe.render(&world, frame);
         assert_eq!(
             report.world_instances(RenderFrameTarget::Image(probe.image)),
@@ -442,8 +459,9 @@ fn unlit(base_color: Color) -> StandardMaterial {
     ))
 }
 
-const TEST_PROJECTION: Projection3d = Projection3d::Orthographic {
-    viewport_height: 3.0,
+const TEST_PROJECTION: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 3.0,
     near: 0.0,
     far: 20.0,
 };
@@ -458,7 +476,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn new(camera_entity: Entity, camera_pose: Mat4, projection: Projection3d) -> Self {
+    fn new(camera_entity: Entity, camera_pose: Mat4, projection: CameraProjection) -> Self {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
@@ -471,13 +489,14 @@ impl Probe {
         gpu: GpuContext,
         camera_entity: Entity,
         camera_pose: Mat4,
-        projection: Projection3d,
+        projection: CameraProjection,
     ) -> Self {
         let extent = Extent2d::new(88, 80).unwrap();
         let viewport = ViewportRect::new(7, 9, 64, 64).unwrap();
         let image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
         let view = ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             target: RenderTarget::Image(image.image()),
@@ -507,6 +526,13 @@ impl Probe {
     }
 
     fn render(&mut self, world: &World, frame: u64) -> (WgpuImageOutput, RenderReport) {
+        self.views.clear();
+        self.view.view_layers = world
+            .get::<Camera>(self.view.camera_entity)
+            .unwrap()
+            .render_layers
+            .mask();
+        self.views.push(self.view);
         let packet =
             build_image_render_frame_packet(self.generation, frame, &self.views, self.image)
                 .unwrap()
@@ -539,9 +565,15 @@ fn projected_decal_excludes_only_the_marked_foreground() {
     let mut world = World::new();
     let camera = world
         .spawn((
-            Camera3d {
-                msaa: MsaaSamples::Off,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::Off,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             HdrSettings::linear(),
         ))
@@ -560,8 +592,9 @@ fn projected_decal_excludes_only_the_marked_foreground() {
         gpu,
         camera,
         Mat4::from_translation(Vec3::Z * 2.0),
-        Projection3d::Orthographic {
-            viewport_height: 2.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         },
@@ -667,11 +700,8 @@ fn view_visibility_decals_follow_camera_exclusions_on_same_layer() {
         })
         .id();
     world.spawn((rect(Vec2::splat(-1.0), Vec2::ONE, 0.0), unlit(Color::WHITE)));
-    let [first, second] = [(); 2].map(|_| {
-        world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id()
-    });
+    let [first, second] =
+        [(); 2].map(|_| world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id());
     world
         .entity_mut(second)
         .insert(nara_render_3d::CameraEntityExclusions3d([decal].into()));
@@ -679,8 +709,9 @@ fn view_visibility_decals_follow_camera_exclusions_on_same_layer() {
     let mut probe = Probe::new(
         first,
         Mat4::from_translation(Vec3::Z * 2.0),
-        Projection3d::Orthographic {
-            viewport_height: 2.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         },
@@ -688,6 +719,7 @@ fn view_visibility_decals_follow_camera_exclusions_on_same_layer() {
     probe.views = ExtractedViews::default();
     for (i, camera_entity) in [first, second].into_iter().enumerate() {
         probe.views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             order: i as i32,
@@ -710,9 +742,7 @@ fn view_visibility_decals_follow_camera_exclusions_on_same_layer() {
 #[ignore = "requires a native Vulkan adapter"]
 fn decal_512_composites_over_all_earlier_projectors() {
     let mut world = World::new();
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     world.spawn((rect(Vec2::splat(-1.0), Vec2::ONE, 0.0), unlit(Color::WHITE)));
     for order in (0..512).rev() {
         world.spawn(Decal3d {
@@ -729,8 +759,9 @@ fn decal_512_composites_over_all_earlier_projectors() {
     let mut probe = Probe::new(
         camera,
         Mat4::from_translation(Vec3::Z * 2.0),
-        Projection3d::Orthographic {
-            viewport_height: 2.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         },
@@ -748,11 +779,7 @@ fn decal_512_composites_over_all_earlier_projectors() {
 #[ignore = "requires a native Vulkan adapter"]
 fn two_views_reuse_4096_alternating_decal_bindings() {
     let mut world = World::new();
-    let cameras = [(); 2].map(|_| {
-        world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id()
-    });
+    let cameras = [(); 2].map(|_| world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id());
     world.spawn((rect(Vec2::splat(-1.0), Vec2::ONE, 0.0), unlit(Color::WHITE)));
     let image = allocate_anonymous_handle::<ImageAsset>().unwrap();
     world.get_resource_or_init::<Assets<ImageAsset>>().insert(
@@ -779,8 +806,9 @@ fn two_views_reuse_4096_alternating_decal_bindings() {
     let mut probe = Probe::new(
         cameras[0],
         Mat4::from_translation(Vec3::Z * 2.0),
-        Projection3d::Orthographic {
-            viewport_height: 2.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         },
@@ -788,6 +816,7 @@ fn two_views_reuse_4096_alternating_decal_bindings() {
     probe.views = ExtractedViews::default();
     for (i, camera_entity) in cameras.into_iter().enumerate() {
         probe.views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             order: i as i32,

@@ -65,7 +65,7 @@ impl DecalScene {
                 .copied()
                 .unwrap_or_default();
             let pose = world
-                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                .get_resource::<nara_render_data::CameraPresentationPoses>()
                 .map_or_else(
                     || transform.affine(),
                     |poses| poses.resolve(entity, transform),

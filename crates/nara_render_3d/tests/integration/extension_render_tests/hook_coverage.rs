@@ -50,9 +50,7 @@ fn check_mask_coverage(tier: MaterialLayoutTier) {
     );
     world.entity_mut(receiver).insert(NotShadowCaster);
 
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let view = full_view(image, camera, Mat4::IDENTITY);
     let probe_packet = single_target(image, [view]);
     let color_packet = single_target(
@@ -123,7 +121,12 @@ fn check_mask_coverage(tier: MaterialLayoutTier) {
         )
         .unwrap();
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let mut render = |world: &World, packet: &RenderFramePacket, label: &str| {
             let input = RenderInput::capture(world, packet.clone());
             let (output, _) = renderer.render_to_image(world, &input).unwrap();
@@ -319,9 +322,7 @@ fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
         StandardMaterial::default(),
     );
     world.entity_mut(receiver).insert(NotShadowCaster);
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let shader = Material3d::from_wgsl_with_options(
         r"

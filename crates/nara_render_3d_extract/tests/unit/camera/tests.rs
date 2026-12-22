@@ -18,35 +18,47 @@ use super::*;
 #[test]
 fn camera_builders_chain_and_preserve_other_settings() {
     let viewport = ViewportRect::new(8, 12, 64, 48);
-    let original = Camera3d {
-        msaa: MsaaSamples::X4,
-        viewport,
-        ..Default::default()
-    };
-    assert_eq!(original.exposure, 0.0);
+    let original = Camera {
+        pipeline: nara_render_data::CameraPipeline::Pbr3d(nara_render_data::Pbr3dCameraConfig {
+            msaa: MsaaSamples::X4,
+            ..Default::default()
+        }),
 
-    let projection = Projection3d::Orthographic {
-        viewport_height: 5.0,
+        viewport,
+        ..Camera::pbr_3d()
+    };
+    assert_eq!(original.pbr().unwrap().exposure, 0.0);
+
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 5.0,
         near: 0.1,
         far: 10.0,
     };
     let target = RenderTarget::Window(WindowId::new(25));
-    let camera = original
-        .with_projection(projection)
+    let mut camera = original
+        .try_with_projection(projection)
+        .unwrap()
         .with_clear_color(Color::BLACK)
         .with_order(3)
         .with_target(target)
-        .with_enabled(false)
-        .with_exposure(-2.0);
+        .with_enabled(false);
+    camera.pbr_mut().unwrap().exposure = -2.0;
     assert_eq!(
         camera,
-        Camera3d {
+        Camera {
+            pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                nara_render_data::Pbr3dCameraConfig {
+                    exposure: -2.0,
+                    ..*original.pbr().unwrap()
+                }
+            ),
             projection,
             clear_color: Some(Color::BLACK),
             order: 3,
             target,
             enabled: false,
-            exposure: -2.0,
+
             ..original
         }
     );
@@ -58,18 +70,19 @@ fn reverse_z_depth_and_offset_viewport_rays_agree() {
     let viewport = ViewportRect::new(11, 29, 200, 100).unwrap();
     let camera_to_world = Mat4::from_translation(Vec3::new(3.0, 4.0, 5.0));
     let projections = [
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: PI * 0.5,
             near: 0.5,
             far: Some(64.0),
         },
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: PI * 0.5,
             near: 0.5,
             far: None,
         },
-        Projection3d::Orthographic {
-            viewport_height: 6.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 6.0,
             near: 0.5,
             far: 64.0,
         },
@@ -77,9 +90,9 @@ fn reverse_z_depth_and_offset_viewport_rays_agree() {
     let translation = camera_to_world.w_axis.truncate();
     let center = Vec2::new(111.0, 79.0);
     for projection in projections {
-        let camera = Camera3d {
+        let camera = Camera {
             projection,
-            ..Default::default()
+            ..Camera::pbr_3d()
         };
         let mapping = projection.view_mapping(camera_to_world, viewport).unwrap();
         let near = translation + Vec3::NEG_Z * projection.near();
@@ -96,14 +109,14 @@ fn reverse_z_depth_and_offset_viewport_rays_agree() {
             .viewport_to_ray(camera_to_world, viewport, Vec2::new(211.0, 29.0))
             .unwrap();
         let near_offset = match projection {
-            Projection3d::Perspective { .. } => Vec2::new(1.0, 0.5),
-            Projection3d::Orthographic { .. } => Vec2::new(6.0, 3.0),
+            CameraProjection::Perspective { .. } => Vec2::new(1.0, 0.5),
+            CameraProjection::Orthographic { .. } => Vec2::new(6.0, 3.0),
         };
         assert!(
             ray.origin()
                 .abs_diff_eq(near + near_offset.extend(0.0), 1e-5)
         );
-        if matches!(projection, Projection3d::Orthographic { .. }) {
+        if matches!(projection, CameraProjection::Orthographic { .. }) {
             assert!(ray.direction().abs_diff_eq(Vec3::NEG_Z, 1e-5));
         } else {
             assert!(
@@ -118,28 +131,30 @@ fn reverse_z_depth_and_offset_viewport_rays_agree() {
 fn invalid_clip_distances_viewport_and_pose_are_rejected() {
     let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
     for projection in [
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: PI,
             near: 1.0,
             far: None,
         },
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: 1.0,
             near: 0.0,
             far: None,
         },
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: 1.0,
             near: 1.0,
             far: Some(f32::INFINITY),
         },
-        Projection3d::Orthographic {
-            viewport_height: 0.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 0.0,
             near: 0.0,
             far: 4.0,
         },
-        Projection3d::Orthographic {
-            viewport_height: 5.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 5.0,
             near: 2.0,
             far: 1.0,
         },
@@ -147,7 +162,7 @@ fn invalid_clip_distances_viewport_and_pose_are_rejected() {
         assert!(projection.projection_matrix(viewport).is_none());
     }
     assert!(
-        Projection3d::default()
+        CameraProjection::default()
             .view_mapping(Mat4::ZERO, viewport)
             .is_none()
     );
@@ -155,7 +170,11 @@ fn invalid_clip_distances_viewport_and_pose_are_rejected() {
         physical_height: 0,
         ..viewport
     };
-    assert!(Projection3d::default().projection_matrix(empty).is_none());
+    assert!(
+        CameraProjection::default()
+            .projection_matrix(empty)
+            .is_none()
+    );
 }
 
 #[test]
@@ -166,9 +185,9 @@ fn window_camera_uses_completed_visibility_and_keeps_its_id_across_changes() {
     let world = app.world_mut().unwrap();
     world.spawn(Window::new("Fixture", WindowResolution::new(100, 80)).with_id(window_id));
     let parent = world.spawn(Transform::default()).id();
-    let camera = Camera3d {
+    let camera = Camera {
         viewport: ViewportRect::new(80, 68, 40, 40),
-        ..Default::default()
+        ..Camera::pbr_3d()
     };
     let entity = world.spawn((camera, ChildOf(parent))).id();
     app.add_systems(
@@ -200,7 +219,7 @@ fn window_camera_uses_completed_visibility_and_keeps_its_id_across_changes() {
 
     let world = app.world_mut().unwrap();
     world.entity_mut(parent).insert(Visibility::Inherited);
-    world.entity_mut(entity).insert(Camera3d {
+    world.entity_mut(entity).insert(Camera {
         target: RenderTarget::Window(window_id),
         clear_color: Some(Color::WHITE),
         order: 5,
@@ -217,7 +236,7 @@ fn window_camera_uses_completed_visibility_and_keeps_its_id_across_changes() {
     app.world_mut()
         .unwrap()
         .entity_mut(entity)
-        .remove::<Camera3d>()
+        .remove::<Camera>()
         .insert(camera);
     app.update().unwrap();
     assert_ne!(views(&app)[0].id, id);
@@ -227,10 +246,10 @@ fn window_camera_uses_completed_visibility_and_keeps_its_id_across_changes() {
 fn offscreen_camera_uses_registered_extent_and_accepts_manual_viewport_fallback() {
     let mut app = fixture();
     let image = RenderImage2d::allocate_handle().unwrap();
-    let camera = Camera3d {
+    let camera = Camera {
         target: RenderTarget::Image(image),
         viewport: ViewportRect::new(10, 12, 64, 48),
-        ..Default::default()
+        ..Camera::pbr_3d()
     };
     let entity = app.world_mut().unwrap().spawn(camera).id();
     app.update().unwrap();
@@ -254,7 +273,7 @@ fn offscreen_camera_uses_registered_extent_and_accepts_manual_viewport_fallback(
 
     app.world_mut()
         .unwrap()
-        .get_mut::<Camera3d>(entity)
+        .get_mut::<Camera>(entity)
         .unwrap()
         .viewport = None;
     app.update().unwrap();
@@ -275,7 +294,7 @@ fn fixture() -> App {
         },
     )
     .unwrap();
-    install_camera3d_extraction(&mut app).unwrap();
+    install_pbr_view_extraction(&mut app).unwrap();
     app
 }
 
@@ -293,7 +312,7 @@ fn publish_views_reads_the_current_merged_camera() {
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default().with_target(RenderTarget::Image(image)),
+            Camera::pbr_3d().with_target(RenderTarget::Image(image)),
             Transform::from_xyz(3.0, 0.0, 0.0),
         ))
         .id();
@@ -309,7 +328,8 @@ fn publish_views_reads_the_current_merged_camera() {
                 Some(Vec3::X * 3.0)
             );
         })
-        .in_set(SpatialExtractSet::PublishViews),
+        .in_set(SpatialExtractSet::PublishViews)
+        .before(nara_render_data::AtmosphereSet::Pbr),
     )
     .unwrap();
     app.update().unwrap();
@@ -344,9 +364,15 @@ fn normalized_layouts_track_window_resize_and_keep_x4_clears_local() {
     ];
     let cameras = layouts.map(|layout| {
         world
-            .spawn(Camera3d {
-                msaa: MsaaSamples::X4,
-                ..Camera3d::default()
+            .spawn(Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::X4,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
                     .with_normalized_viewport(layout)
                     .with_clear_color(Color::WHITE)
                     .with_viewport_clear(true)
@@ -392,11 +418,15 @@ fn normalized_layouts_track_window_resize_and_keep_x4_clears_local() {
         assert_eq!(captured.load, ViewLoadOp::ClearViewport(Color::WHITE));
     }
     let manual = ViewportRect::new(10, 5, 80, 60).unwrap();
-    app.world_mut()
+    let mut camera = app
+        .world_mut()
         .unwrap()
-        .get_mut::<Camera3d>(cameras[0])
-        .unwrap()
-        .viewport = Some(manual);
+        .get_mut::<Camera>(cameras[0])
+        .unwrap();
+    let mut invalid = *camera;
+    invalid.viewport = Some(manual);
+    assert!(invalid.validate(cameras[0]).is_err());
+    *camera = camera.with_viewport(manual);
     app.insert_resource(WorldCanvas::new(320, 180).unwrap())
         .unwrap();
     app.update().unwrap();
@@ -422,7 +452,7 @@ fn normalized_image_viewport_waits_for_and_tracks_registered_extent() {
     let mut app = fixture();
     let image = RenderImage2d::allocate_handle().unwrap();
     app.world_mut().unwrap().spawn(
-        Camera3d::default()
+        Camera::pbr_3d()
             .with_target(RenderTarget::Image(image))
             .with_normalized_viewport(NormalizedViewport::quadrant(3).unwrap())
             .with_viewport_clear(true),
@@ -469,26 +499,26 @@ fn shot_overrides_clear_before_prepare_even_when_extract_views_was_skipped() {
     .unwrap();
     let world = app.world_mut().unwrap();
     world.spawn(Window::new("Gate", WindowResolution::new(100, 100)).with_id(window_id));
-    let camera = world.spawn((Camera3d::default(), Transform::IDENTITY)).id();
+    let camera = world.spawn((Camera::pbr_3d(), Transform::IDENTITY)).id();
 
     app.configure_sets(
         CoreStage::Extract,
-        Camera3dExtractSet::ExtractViews.run_if(|gate: Res<Gate>| gate.run_extract),
+        PbrViewSet::ExtractViews.run_if(|gate: Res<Gate>| gate.run_extract),
     )
     .unwrap();
     app.add_systems(
         CoreStage::Extract,
-        (move |mut overrides: ResMut<CameraShotOverrides3d>| {
+        (move |mut overrides: ResMut<CameraShotOverrides>| {
             overrides.insert(
                 camera,
-                CameraShotOverride3d {
+                ShotOverride::Pbr {
                     world_from_camera: Mat4::from_translation(Vec3::new(9.0, 0.0, 0.0)),
-                    projection: Projection3d::default(),
+                    projection: CameraProjection::default(),
                     local_offset: None,
                 },
             );
         })
-        .in_set(Camera3dExtractSet::PrepareOverrides)
+        .in_set(PbrViewSet::PrepareOverrides)
         .run_if(|gate: Res<Gate>| gate.run_producer),
     )
     .unwrap();
@@ -511,4 +541,85 @@ fn shot_overrides_clear_before_prepare_even_when_extract_views_was_skipped() {
         "expected un-overridden camera at x=0, got {:?}",
         ray.origin()
     );
+}
+
+#[test]
+fn pbr_dispatch_freezes_layers_and_ignores_flat_or_disabled_entities() {
+    use nara_render_data::RenderLayers;
+    let mut app = fixture();
+    let target = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let rect = ViewportRect::new(0, 0, 64, 64).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<CameraPipelines>()
+        .register(CameraKind::Flat2d);
+    world.spawn(Camera::flat_2d().with_target(target).with_viewport(rect));
+    let camera = Camera::pbr_3d()
+        .with_target(target)
+        .with_viewport(rect)
+        .with_render_layers(RenderLayers::layer(3));
+    world.spawn((camera, Disabled));
+    world.spawn(camera.with_enabled(false));
+    let entity = world.spawn((camera, RenderLayers::ALL)).id();
+    app.update().unwrap();
+    let [view] = views(&app) else {
+        panic!("expected only the active PBR camera")
+    };
+    let frozen = *view;
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Camera>(entity).unwrap().render_layers = RenderLayers::NONE;
+    assert_eq!(
+        crate::visibility::ViewVisibility::capture(world, &frozen).layers(),
+        RenderLayers::layer(3)
+    );
+    app.update().unwrap();
+    assert_eq!(views(&app)[0].id, frozen.id);
+    assert_eq!(views(&app)[0].view_layers, RenderLayers::NONE.mask());
+}
+
+#[test]
+fn pose_and_projection_follow_the_first_valid_mapping() {
+    let camera = Camera::pbr_3d();
+    let fallback = Mat4::from_translation(Vec3::Z);
+    let directed = Mat4::from_translation(Vec3::Y);
+    let shift = Mat4::from_translation(Vec3::X);
+    let ortho = CameraProjection::Orthographic {
+        height: 10.,
+        zoom: 2.,
+        near: 0.,
+        far: 50.,
+    };
+    let viewport = ViewportRect::new(0, 0, 64, 48).unwrap();
+    for (pose, offset, expected, projection, eye) in [
+        (directed, shift, directed * shift, ortho, directed),
+        (directed, Mat4::ZERO, directed, ortho, directed),
+        (
+            Mat4::ZERO,
+            shift,
+            fallback * shift,
+            camera.projection,
+            fallback,
+        ),
+        (
+            Mat4::ZERO,
+            Mat4::ZERO,
+            fallback,
+            camera.projection,
+            fallback,
+        ),
+    ] {
+        let shot = ShotOverride::Pbr {
+            world_from_camera: pose,
+            projection: ortho,
+            local_offset: Some(offset),
+        };
+        let (mapping, actual) = resolve_shot(&camera, fallback, viewport, Some(&shot)).unwrap();
+        assert_eq!(actual.projection, projection);
+        assert_eq!(actual.world_from_camera, expected);
+        assert_eq!(actual.unshaken, eye);
+        assert_eq!(
+            mapping,
+            projection.view_mapping(expected, viewport).unwrap()
+        );
+    }
 }

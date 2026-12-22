@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    Camera3d, CameraShading3d, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureWrite,
+    Camera, CameraShading3d, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureWrite,
     Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
     RenderFeature3dView, ScreenLightingFallbacks, ViewBlackboard,
 };
@@ -168,7 +168,8 @@ impl RenderFeature3d for DiffuseProbes {
                 .filter_map(|view| {
                     if view.mapping_3d().is_none()
                         || world
-                            .get::<Camera3d>(view.camera_entity)
+                            .get::<Camera>(view.camera_entity)
+                            .and_then(Camera::pbr)
                             .is_some_and(|camera| camera.shading != CameraShading3d::Lit)
                     {
                         return None;
@@ -185,10 +186,7 @@ impl RenderFeature3d for DiffuseProbes {
                             ..Default::default()
                         },
                     };
-                    let layers = world
-                        .get::<RenderLayers>(view.camera_entity)
-                        .copied()
-                        .unwrap_or_default();
+                    let layers = RenderLayers::from_mask(view.view_layers);
                     Some((
                         view.id,
                         ViewSettings {
@@ -504,7 +502,7 @@ fn scene_history(
 #[test]
 fn committed_probes_prune_destroyed_cameras_across_image_targets() {
     use nara_core::Color;
-    use nara_render_3d::Projection3d;
+    use nara_render_3d::CameraProjection;
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
         ViewportRect, build_image_render_frame_packet,
@@ -523,7 +521,7 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
         if let Some(camera) = last_camera {
             world.despawn(camera);
         }
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let id = RenderViewId::try_acquire().unwrap();
         let image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -532,9 +530,10 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
         views.push(ExtractedView::from_camera(
             id,
             camera,
+            nara_render_core::RenderLayerMask::DEFAULT,
             target,
             viewport,
-            Projection3d::default()
+            CameraProjection::default()
                 .view_mapping(Mat4::IDENTITY, viewport)
                 .unwrap(),
             0,

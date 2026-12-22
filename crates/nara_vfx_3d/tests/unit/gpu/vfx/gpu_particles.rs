@@ -26,7 +26,7 @@ use crate::{
     gpu::readback::{capture_pixels, pass_with_vfx, read_image},
     vfx,
 };
-use nara_render_3d::{Camera3d, Mesh3d, MsaaSamples, Projection3d, StandardMaterial};
+use nara_render_3d::{Camera, CameraProjection, Mesh3d, MsaaSamples, StandardMaterial};
 
 fn spawn_clock(elapsed: f64, delta: f32) -> GpuParticleSpawnClock {
     let mut clock = GpuParticleSpawnClock::default();
@@ -205,18 +205,23 @@ impl BounceScene {
         let camera = world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d {
-                    msaa: samples,
-                    ..Default::default()
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: samples,
+                            ..Default::default()
+                        },
+                    ),
+
+                    ..Camera::pbr_3d().with_render_layers(RenderLayers::DEFAULT.with(1))
                 },
                 Transform::from_translation(base),
-                RenderLayers::DEFAULT.with(1),
             ))
             .id();
         let auxiliary_camera = world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d::default(),
+                Camera::pbr_3d(),
                 Transform::from_translation(base),
             ))
             .id();
@@ -291,12 +296,14 @@ impl BounceScene {
         let auxiliary_image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
         let main_view = ExtractedView {
+            view_layers: world.get::<Camera>(camera).unwrap().render_layers.mask(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),
             viewport,
-            mapping: Projection3d::Orthographic {
-                viewport_height: 2.0,
+            mapping: CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 2.0,
                 near: 0.1,
                 far: 10.0,
             }
@@ -311,6 +318,7 @@ impl BounceScene {
         views.push(ExtractedView {
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: auxiliary_camera,
+            view_layers: RenderLayers::DEFAULT.mask(),
             target: RenderTarget::Image(auxiliary_image.image()),
             order: 1,
             ..main_view
@@ -336,8 +344,9 @@ impl BounceScene {
         for view in self.views.as_slice() {
             let camera = world.get::<GlobalTransform>(view.camera_entity).unwrap();
             views.push(ExtractedView {
-                mapping: Projection3d::Orthographic {
-                    viewport_height: 2.0,
+                mapping: CameraProjection::Orthographic {
+                    zoom: 1.0,
+                    height: 2.0,
                     near: 0.1,
                     far: 10.0,
                 }
@@ -966,9 +975,15 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
     let camera = world
         .spawn((
             HdrSettings::linear(),
-            Camera3d {
-                msaa: samples,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: samples,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             Transform::from_translation(base),
         ))
@@ -1046,8 +1061,9 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let view_id = RenderViewId::try_acquire().unwrap();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 2.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
         near: 0.1,
         far: 10.0,
     };
@@ -1071,6 +1087,7 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
         let position = world.get::<GlobalTransform>(camera).unwrap().translation();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: view_id,
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),

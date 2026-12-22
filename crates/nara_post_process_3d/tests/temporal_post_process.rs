@@ -12,9 +12,10 @@ use nara_asset::{
 use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    AmbientLight, Camera3d, CameraLightingCut3d, DepthOfFieldSettings, Mesh3d, MotionBlurSettings,
-    MotionVectors3d, MsaaSamples, Projection3d, Render3dCorePlugin, Render3dShared, RenderLayers,
-    SsrSettings, StandardMaterial, TaaSettings, TemporalJitter3d, ViewJitters3d, geometry,
+    AmbientLight, Camera, CameraLightingCut3d, CameraProjection, DepthOfFieldSettings, Mesh3d,
+    MotionBlurSettings, MotionVectors3d, MsaaSamples, Render3dCorePlugin, Render3dShared,
+    RenderLayers, SsrSettings, StandardMaterial, TaaSettings, TemporalJitter3d, ViewJitters3d,
+    geometry,
 };
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
@@ -31,21 +32,26 @@ const EXTENT: Extent2d = Extent2d {
     width: 192,
     height: 144,
 };
-const ORTHOGRAPHIC: Projection3d = Projection3d::Orthographic {
-    viewport_height: 4.0,
+const ORTHOGRAPHIC: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 4.0,
     near: 0.1,
     far: 40.0,
 };
-const PERSPECTIVE: Projection3d = Projection3d::Perspective {
+const PERSPECTIVE: CameraProjection = CameraProjection::Perspective {
     fov_y: 0.95,
     near: 0.1,
     far: Some(60.0),
 };
 
 fn fixture() -> OffscreenRunnerBuilder {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let (backends, expected) = match std::env::var("WGPU_BACKEND").as_deref() {
+        Ok("dx12") => (wgpu::Backends::DX12, wgpu::Backend::Dx12),
+        _ => (wgpu::Backends::VULKAN, wgpu::Backend::Vulkan),
+    };
+    let gpu = OffscreenRunner::request_gpu(Some(backends), None).unwrap();
     let adapter = gpu.adapter().get_info();
-    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+    assert_eq!(adapter.backend, expected);
     eprintln!(
         "Temporal post-processing on {} ({:?})",
         adapter.name, adapter.backend
@@ -63,13 +69,13 @@ fn fixture() -> OffscreenRunnerBuilder {
     OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap()
 }
 
-fn camera(image: RenderImagePacket, projection: Projection3d) -> Camera3d {
-    Camera3d {
+fn camera(image: RenderImagePacket, projection: CameraProjection) -> Camera {
+    Camera {
         target: RenderTarget::Image(image.image()),
         projection,
         clear_color: Some(Color::BLACK),
         viewport_clear: true,
-        ..Default::default()
+        ..Camera::pbr_3d()
     }
 }
 
@@ -155,7 +161,7 @@ impl Pixels {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn mirrored_camera_preserves_single_sided_draws_and_publishes_its_origin_domain() {
     use std::sync::{Arc, Mutex};
 
@@ -205,8 +211,14 @@ fn mirrored_camera_preserves_single_sided_draws_and_publishes_its_origin_domain(
     let [plain_camera, mirrored_camera] = [primary, mirrored].map(|target| {
         world
             .spawn((
-                Camera3d {
-                    msaa: MsaaSamples::X4,
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: MsaaSamples::X4,
+                            ..Default::default()
+                        },
+                    ),
+
                     ..camera(target, ORTHOGRAPHIC)
                 },
                 HdrSettings::linear(),
@@ -303,7 +315,7 @@ fn mirrored_camera_preserves_single_sided_draws_and_publishes_its_origin_domain(
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -447,7 +459,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
             .unwrap()
             .sharpen_strength = 0.25;
         for camera in [filtered, raw] {
-            world.get_mut::<Camera3d>(camera).unwrap().reset_history();
+            world.get_mut::<Camera>(camera).unwrap().reset_history();
         }
     });
     let cut = frame(&mut runner);
@@ -489,7 +501,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -586,7 +598,7 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn removing_and_reinserting_temporal_effects_preserves_explicit_motion_controls() {
     use nara_render_core::ViewPipelineId;
 
@@ -723,7 +735,7 @@ fn camera_effect_registration_requires_the_selected_3d_pipeline() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn disabled_and_zero_radius_camera_effects_skip_the_render_graph() {
     use nara_render_3d::AutoExposure3d;
 
@@ -795,7 +807,7 @@ fn disabled_and_zero_radius_camera_effects_skip_the_render_graph() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn fullscreen_velocity_binding_enables_motion_vectors_on_its_camera() {
     use nara_post_process::{
         CustomPostProcess, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
@@ -895,7 +907,7 @@ impl nara_post_process::FullscreenMaterial for BloomHighlight {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn taa_resolved_bloom_keeps_a_static_highlight_stable_through_eight_jitter_samples() {
     use nara_post_process::FullscreenMaterialAppExt;
 
@@ -949,7 +961,7 @@ fn taa_resolved_bloom_keeps_a_static_highlight_stable_through_eight_jitter_sampl
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn bloom_recovers_from_nan_and_signed_infinity_and_preserves_finite_hdr() {
     use nara_post_process::FullscreenMaterialAppExt;
 
@@ -1001,7 +1013,7 @@ fn bloom_recovers_from_nan_and_signed_infinity_and_preserves_finite_hdr() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn bloom_reprojects_velocity_and_discards_history_for_both_camera_resets() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -1037,9 +1049,9 @@ fn bloom_reprojects_velocity_and_discards_history_for_both_camera_resets() {
     let mut runner = builder.start().unwrap();
     for step in 0..7 {
         change(&mut runner, |world| {
-            world.get_mut::<Camera3d>(fresh).unwrap().reset_history();
+            world.get_mut::<Camera>(fresh).unwrap().reset_history();
             if step == 3 {
-                world.get_mut::<Camera3d>(active).unwrap().reset_history();
+                world.get_mut::<Camera>(active).unwrap().reset_history();
             }
             if step == 5 {
                 world
@@ -1081,7 +1093,7 @@ fn bloom_reprojects_velocity_and_discards_history_for_both_camera_resets() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -1180,7 +1192,7 @@ fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
     change(&mut runner, |world| {
         world.get_mut::<Transform>(cube).unwrap().translation.x = -0.4;
         *world.get_mut::<MotionBlurSettings>(camera).unwrap() = motion;
-        world.get_mut::<Camera3d>(camera).unwrap().reset_history();
+        world.get_mut::<Camera>(camera).unwrap().reset_history();
     });
     let cut = frame(&mut runner);
     let cut_pixels = Pixels::read(&runner, &cut, primary);
@@ -1194,11 +1206,43 @@ fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn depth_of_field_separates_near_focus_and_far_layers() {
+    use nara_ecs::{IntoScheduleConfigs, Res, ResMut};
+    use nara_render_data::{
+        AtmosphereSet, AtmosphereSettings, DofVolumeSettings, TiltShiftHook, ViewVolumeWeights,
+        VolumeObserver, VolumeWeight,
+    };
     let mut builder = fixture();
     let primary = builder.primary_image();
-    let world = builder.app_mut().world_mut().unwrap();
+    let app = builder.app_mut();
+    let payload = app.world_mut().unwrap().spawn_empty().id();
+    // Supply the same per-view weights as the rig, independently of the rig dependency.
+    app.add_systems(
+        nara_app::CoreStage::Extract,
+        (move |views: Res<nara_render_core::ExtractedViews>,
+               mut weights: ResMut<ViewVolumeWeights>| {
+            let generation = weights.generation() + 1;
+            weights.begin(generation);
+            for view in views.as_slice() {
+                weights.insert(
+                    view.id,
+                    VolumeObserver::Eye {
+                        position: Vec3::ZERO,
+                        exempt: false,
+                    },
+                    vec![VolumeWeight {
+                        entity: payload,
+                        priority: 0,
+                        weight: 0.5,
+                    }],
+                );
+            }
+        })
+        .in_set(AtmosphereSet::Weights),
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
     let camera = world
         .spawn((camera(primary, ORTHOGRAPHIC), HdrSettings::linear()))
         .id();
@@ -1259,6 +1303,35 @@ fn depth_of_field_separates_near_focus_and_far_layers() {
     assert!(near_spread > 80 && far_spread > 80 && far_softened > 80 && focus_preserved > 200);
     assert_eq!(sharp_foreground_halo, 0);
     assert_eq!(bokeh.at(92, 72), sharp.at(92, 72), "focused face");
+
+    // With no authored baseline, half of a 28px volume must match the 14px reference.
+    change(&mut runner, |world| {
+        world.entity_mut(camera).remove::<DepthOfFieldSettings>();
+        world.entity_mut(payload).insert(AtmosphereSettings {
+            dof: Some(DofVolumeSettings {
+                focus_distance: 4.,
+                aperture_f_stop: 0.7,
+                focal_length_mm: 250.,
+                max_blur_px: 28.,
+            }),
+            tilt_shift: Some(TiltShiftHook::default()),
+            ..Default::default()
+        });
+    });
+    let volume = frame(&mut runner);
+    assert_eq!(
+        bokeh.rgb_difference(&Pixels::read(&runner, &volume, primary)),
+        0
+    );
+    change(&mut runner, |world| {
+        assert!(world.get::<DepthOfFieldSettings>(camera).is_none());
+        world.get_mut::<AtmosphereSettings>(payload).unwrap().dof = None;
+    });
+    let tilt_only = frame(&mut runner);
+    assert_eq!(
+        sharp.rgb_difference(&Pixels::read(&runner, &tilt_only, primary)),
+        0
+    );
 }
 
 fn ssr_camera_pose() -> Transform {
@@ -1285,7 +1358,7 @@ fn ssr_settings() -> SsrSettings {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn ssr_behind_transparent_foreground_scales_with_transmittance() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -1377,7 +1450,7 @@ fn ssr_behind_transparent_foreground_scales_with_transmittance() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn ssr_reflects_hdr_emission_on_glossy_pbr_and_rejects_matte() {
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut builder = fixture();
@@ -1390,8 +1463,14 @@ fn ssr_reflects_hdr_emission_on_glossy_pbr_and_rejects_matte() {
         let camera = world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d {
-                    msaa: samples,
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: samples,
+                            ..Default::default()
+                        },
+                    ),
+
                     ..camera(primary, PERSPECTIVE)
                 },
                 ssr_camera_pose(),
@@ -1469,7 +1548,7 @@ fn ssr_reflects_hdr_emission_on_glossy_pbr_and_rejects_matte() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn ssr_history_reprojects_glossy_hits_and_resets_without_touching_empty_tiles() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -1479,7 +1558,7 @@ fn ssr_history_reprojects_glossy_hits_and_resets_without_touching_empty_tiles() 
     let [active, fresh] = [primary, reference].map(|target| {
         world
             .spawn((
-                Camera3d {
+                Camera {
                     viewport: Some(viewport),
                     ..camera(target, PERSPECTIVE)
                 },
@@ -1507,9 +1586,9 @@ fn ssr_history_reprojects_glossy_hits_and_resets_without_touching_empty_tiles() 
     let mut runner = builder.start().unwrap();
     for step in 0..7 {
         change(&mut runner, |world| {
-            world.get_mut::<Camera3d>(fresh).unwrap().reset_history();
+            world.get_mut::<Camera>(fresh).unwrap().reset_history();
             if step == 3 {
-                world.get_mut::<Camera3d>(active).unwrap().reset_history();
+                world.get_mut::<Camera>(active).unwrap().reset_history();
             }
             if step == 5 {
                 world
@@ -1562,7 +1641,7 @@ fn ssr_history_reprojects_glossy_hits_and_resets_without_touching_empty_tiles() 
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn ssr_uses_the_metal_tint_and_normal_map() {
     let mut builder = fixture();
     let target = builder.primary_image();
@@ -1654,7 +1733,7 @@ fn ssr_uses_the_metal_tint_and_normal_map() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn ssr_uses_the_anisotropic_reflection_axes() {
     let mut builder = fixture();
     let target = builder.primary_image();
@@ -1707,7 +1786,7 @@ fn ssr_uses_the_anisotropic_reflection_axes() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut builder = fixture();
@@ -1734,9 +1813,15 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
             ] {
                 world.spawn((
                     HdrSettings::linear(),
-                    Camera3d {
+                    Camera {
+                        pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                            nara_render_data::Pbr3dCameraConfig {
+                                msaa: samples,
+                                ..Default::default()
+                            },
+                        ),
                         viewport,
-                        msaa: samples,
+
                         order: i32::from(index),
                         ..camera(target, PERSPECTIVE)
                     },
@@ -1842,7 +1927,7 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native Vulkan or DX12 adapter"]
 fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -1855,8 +1940,7 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
     for target in [primary, reference] {
         world.spawn((
             HdrSettings::linear(),
-            camera(target, PERSPECTIVE),
-            fullscreen_layer,
+            camera(target, PERSPECTIVE).with_render_layers(fullscreen_layer),
             DepthOfFieldSettings {
                 enabled: true,
                 focus_distance: 4.0,
@@ -1871,12 +1955,12 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
         world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d {
+                Camera {
                     viewport,
                     order: 1,
+                    render_layers: pip_layer,
                     ..camera(target, PERSPECTIVE)
                 },
-                pip_layer,
             ))
             .id()
     };

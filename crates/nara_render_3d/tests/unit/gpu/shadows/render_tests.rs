@@ -21,14 +21,14 @@ use nara_scene::{
 };
 
 use crate::{
-    DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance,
-    MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, PointLight, Projection3d,
+    CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d,
+    MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, PointLight,
     RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, ShadowConfig3d,
     SpotLight, StandardMaterial, geometry,
     gpu::{
         lod::LodViews,
         readback::{capture_pixels, read_image},
-        scene::{Camera, Scene, ViewVisibility},
+        scene::{Scene, ViewGeometry, ViewVisibility},
     },
 };
 
@@ -36,8 +36,9 @@ use super::{CASCADE_COUNT, Cascades};
 use nara_render_data::view_geometry::rebase_projection;
 
 const CASCADE_RESOLUTION: u32 = 128;
-const CASCADE_PROJECTION: Projection3d = Projection3d::Orthographic {
-    viewport_height: 3.2,
+const CASCADE_PROJECTION: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 3.2,
     near: 0.25,
     far: 16.0,
 };
@@ -64,6 +65,7 @@ fn oblique_cascade_scene() -> (World, RenderImagePacket, ExtractedView) {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         world.spawn(HdrSettings::linear()).id(),
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(image.image()),
         viewport,
         CASCADE_PROJECTION
@@ -101,7 +103,7 @@ fn cascade_frame(
 
 fn fit_scene(scene: &mut Scene, world: &World, packet: &RenderFramePacket) -> Cascades {
     scene.capture(world, packet, false, &LodViews::default());
-    let camera = Camera::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
+    let camera = ViewGeometry::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
     Cascades::new(
         scene,
         camera,
@@ -178,7 +180,7 @@ fn bucket_overflow_preserves_cold_cascade_depth_for_normal_and_proxy_bounds() {
             1,
             eye,
         );
-        let camera = Camera::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
+        let camera = ViewGeometry::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
         let fit = |scene: &mut Scene, world: &World| fit_scene(scene, world, &packet);
         let mut scene = Scene::default();
         let empty = fit(&mut scene, &world);
@@ -256,7 +258,7 @@ fn cascade_texel_phase_survives_an_oblique_non_texel_rebase() {
         world.insert_resource(origin);
         let packet = cascade_frame(image, view, generation, frame, eye);
         scene.capture(&world, &packet, false, &LodViews::default());
-        let camera = Camera::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
+        let camera = ViewGeometry::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
         Cascades::new(
             &scene,
             camera,
@@ -422,13 +424,15 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
     let pose = look_to_mat4(eye, -eye.normalize(), Vec3::Y).inverse();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: world.spawn(HdrSettings::linear()).id(),
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
-        mapping: Projection3d::Orthographic {
-            viewport_height: 3.2,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 3.2,
             near: 0.1,
             far: 18.0,
         }
@@ -690,7 +694,10 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
         (1, RenderLayers::layer(4), 0.5, Color::rgb(0.0, 1.0, 0.0)),
     ] {
         let camera = world
-            .spawn((crate::Camera3d::default(), HdrSettings::linear()))
+            .spawn((
+                crate::Camera::pbr_3d().with_render_layers(layers),
+                HdrSettings::linear(),
+            ))
             .id();
         let receiver = world
             .spawn((
@@ -706,7 +713,7 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
             })
             .id();
         if side != 0 {
-            for entity in [camera, receiver, sun] {
+            for entity in [receiver, sun] {
                 world.entity_mut(entity).insert(layers);
             }
         }
@@ -723,14 +730,16 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
             ));
         }
         let viewport = ViewportRect::new(side * 64, 0, 64, 64).unwrap();
-        let mapping = Projection3d::Orthographic {
-            viewport_height: 2.0,
+        let mapping = CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 10.0,
         }
         .view_mapping(Mat4::from_translation(Vec3::Z * 3.0), viewport)
         .unwrap();
         views.push(ExtractedView {
+            view_layers: layers.mask(),
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),
@@ -1004,7 +1013,7 @@ fn csm_idle_asset_plugin_preserves_textured_rows_and_retires_removed_camera() {
     ));
     let (_, image, mut view) = oblique_cascade_scene();
     view.camera_entity = world
-        .spawn((crate::Camera3d::default(), HdrSettings::linear()))
+        .spawn((crate::Camera::pbr_3d(), HdrSettings::linear()))
         .id();
     world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
@@ -1078,7 +1087,7 @@ fn csm_idle_asset_plugin_preserves_textured_rows_and_retires_removed_camera() {
     let world = app.world_mut().unwrap();
     world
         .entity_mut(view.camera_entity)
-        .remove::<crate::Camera3d>();
+        .remove::<crate::Camera>();
     assert!(world.get_entity(view.camera_entity).is_ok());
     let pass = renderer
         .passes_mut()
@@ -1368,7 +1377,7 @@ fn directional_filter_round_trips_through_view_padding() {
         1,
         Vec3::ZERO,
     );
-    let camera = Camera::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
+    let camera = ViewGeometry::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
     let mut scene = Scene::default();
     let mut data = super::ViewData::zeroed();
     assert_eq!(ShadowFilterMode::default(), ShadowFilterMode::Pcf);

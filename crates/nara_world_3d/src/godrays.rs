@@ -1,4 +1,4 @@
-use std::sync::Once;
+use std::{collections::HashMap, sync::Once};
 
 use crate::shader::builtin::GODRAYS_3D;
 use bytemuck::{Pod, Zeroable};
@@ -9,13 +9,12 @@ use nara_render_3d::{DirectionalLight, RenderFeature3d, RenderFeature3dPrepare};
 use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension, gpu::WgpuRenderError};
 
 use crate::gpu::{
-    CascadeUniform, ComponentQuery, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
-    VolumeWind, bounded_celestial_radiance, repeat_linear_sampler, rgb, sampler_layout,
-    shader_module, texture_layout, volume_extent, volume_texture, volume_wind,
+    CascadeUniform, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView, VolumeWind,
+    bounded_celestial_radiance, repeat_linear_sampler, rgb, sampler_layout, shader_module,
+    texture_layout, volume_extent, volume_texture, volume_wind,
 };
 
-/// Directional light scattering through drifting atmospheric dust. The first enabled component in ECS
-/// query order supplies the settings for all views with a directional shadow map.
+/// Directional light scattering through drifting atmospheric dust, resolved per view.
 pub use nara_render_data::VolumetricGodrays3d;
 
 #[repr(C)]
@@ -100,9 +99,8 @@ impl GodrayGpu {
 /// Raymarches the active directional shadow cascades and adds light after transparent draws.
 #[derive(Default)]
 pub struct VolumetricGodraysFeature3d {
-    query: ComponentQuery<VolumetricGodrays3d>,
-    lights: ComponentQuery<DirectionalLight>,
-    config: Option<VolumetricGodrays3d>,
+    configs: HashMap<nara_render_core::RenderViewId, VolumetricGodrays3d>,
+    prepared: Option<nara_render_core::RenderViewId>,
     atmospheres: VolumeAtmospheres,
     gpu: Option<GodrayGpu>,
 }
@@ -118,15 +116,22 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         }
     }
 
-    fn is_active_for_view(&self, _: &ExtractedView) -> bool {
-        self.config.is_some()
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.configs.contains_key(&view.id)
+    }
+
+    fn lighting_history_key(&self, view: &ExtractedView) -> Option<u64> {
+        self.configs
+            .get(&view.id)
+            .map(|config| u64::from(config.resolution_scale.to_bits()))
     }
 
     fn scratch_texture(
         &self,
         view: &ExtractedView,
     ) -> Option<nara_render_core::gpu::PooledTextureDescriptor> {
-        self.config
+        self.configs
+            .get(&view.id)
             .map(|config| volume_texture(view, config.resolution_scale))
     }
 
@@ -140,43 +145,70 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         }
     }
 
-    fn inspect_demand(&mut self, world: &World, _frames: &[&RenderFramePacket]) {
-        self.config = self
-            .query
-            .first_enabled(world, |rays| rays.enabled)
-            .map(|(_, settings)| settings)
-            .map(VolumetricGodrays3d::sanitized)
-            .filter(|rays| rays.intensity > 0.0 && rays.density > 0.0 && rays.max_distance > 0.0);
+    fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.configs.clear();
+        self.prepared = None;
+        let mut global = None;
+        let lights = world.try_query::<(nara_ecs::Entity, &DirectionalLight)>();
+        for frame in frames {
+            for view in frame
+                .views()
+                .iter()
+                .filter(|v| v.dimension() == ViewDimension::ThreeD)
+            {
+                let config = frame
+                    .view_override::<nara_render_data::ResolvedAtmosphere>(view.id)
+                    .map_or_else(
+                        || {
+                            world
+                                .get::<VolumetricGodrays3d>(view.camera_entity)
+                                .copied()
+                                .or_else(|| {
+                                    *global.get_or_insert_with(|| {
+                                        nara_render_3d::global_godrays(world)
+                                    })
+                                })
+                        },
+                        |value| value.godrays,
+                    );
+                let Some(config) = config.map(VolumetricGodrays3d::sanitized).filter(|r| {
+                    r.enabled && r.intensity > 0. && r.density > 0. && r.max_distance > 0.
+                }) else {
+                    continue;
+                };
+                let mask = nara_render_data::RenderLayers::from_mask(view.view_layers);
+                if !lights.as_ref().is_some_and(|lights| {
+                    lights.iter_manual(world).any(|(entity, light)| {
+                        light.shadows_enabled
+                            && light.intensity.is_finite()
+                            && light.intensity > 0.
+                            && world
+                                .get::<nara_scene::spatial::InheritedVisibility>(entity)
+                                .is_none_or(|visible| visible.get())
+                            && mask.intersects(
+                                world
+                                    .get::<nara_render_data::RenderLayers>(entity)
+                                    .copied()
+                                    .unwrap_or_default(),
+                            )
+                    })
+                }) {
+                    warn_unavailable();
+                    continue;
+                }
+                self.configs.insert(view.id, config);
+            }
+        }
     }
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.inspect_demand(world, frames);
         self.extract_inspected(world, frames);
     }
     fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        if self.config.is_some()
-            && frames
-                .iter()
-                .flat_map(|frame| frame.views())
-                .any(|view| view.dimension() == ViewDimension::ThreeD)
-            && self
-                .lights
-                .first_enabled(world, |light| {
-                    light.shadows_enabled && light.intensity > 0.0
-                })
-                .is_none()
-        {
-            static WARN: Once = Once::new();
-            WARN.call_once(|| emit_diagnostic_to_tracing(&Diagnostic {
-                severity: DiagnosticSeverity::Warning,
-                code: Some("godrays_missing_directional_shadows".into()),
-                message: "VolumetricGodrays3d needs a DirectionalLight with shadows_enabled and positive intensity.".into(),
-                location: None,
-            }));
-        }
         self.atmospheres
-            .capture(world, frames, self.config.is_some());
+            .capture(world, frames, |view| self.configs.contains_key(&view.id));
         if let Some(state) = &mut self.gpu {
-            state.pass.prune_bindings(self.config.is_some());
+            state.pass.prune_bindings(!self.configs.is_empty());
         }
     }
 
@@ -186,17 +218,20 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        let wind_field = board
-            .get::<nara_render_3d::WindField3d>()
-            .expect("view wind field");
+        self.prepared = None;
         if let Some(state) = &mut self.gpu {
             state.pass.clear_draw();
         }
-        let (Some(rays), Some(depth), Some(cascades)) =
-            (self.config, view.opaque_depth, view.shadow_cascades)
-        else {
+        let Some(rays) = self.configs.get(&view.view.id) else {
             return Ok(());
         };
+        let (Some(depth), Some(cascades)) = (view.opaque_depth, view.shadow_cascades) else {
+            warn_unavailable();
+            return Ok(());
+        };
+        let wind_field = board
+            .get::<nara_render_3d::WindField3d>()
+            .expect("view wind field");
         let toward_caster = -cascades.light_direction;
         let direct = if cascades.is_dominant {
             view.lighting.sun_radiance
@@ -216,7 +251,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             bounded_celestial_radiance(celestial, direct)
         });
         let radiance = rgb(rays.tint) * incident * rays.intensity;
-        if radiance.max_element() <= 0.0 {
+        if !radiance.is_finite() || radiance.max_element() <= 0.0 {
             return Ok(());
         }
         let extent = volume_extent(view.view, rays.resolution_scale);
@@ -265,21 +300,40 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 uniform.view = uniform.view.with_history(valid);
                 uniform
             },
-        )
+        )?;
+        self.prepared = Some(view.view.id);
+        Ok(())
     }
 
     fn draw(
         &mut self,
         pass: &mut wgpu::RenderPass<'_>,
-        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        if let Some(state) = &self.gpu {
+        let id = board.attachments().view.id;
+        if self.prepared == Some(id)
+            && self.configs.contains_key(&id)
+            && let Some(state) = &self.gpu
+        {
             state.pass.record(pass);
         }
         Ok(())
     }
 
     fn clear_caches(&mut self) {
+        self.prepared = None;
         self.gpu = None;
     }
+}
+
+fn warn_unavailable() {
+    static WARN: Once = Once::new();
+    WARN.call_once(|| {
+        emit_diagnostic_to_tracing(&Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: Some("godrays_missing_directional_shadows".into()),
+            message: "VolumetricGodrays3d requires this view's opaque depth, shadow cascades and a positive shadowed directional light.".into(),
+            location: None,
+        })
+    });
 }

@@ -16,8 +16,8 @@ use nara_core::{Color, Mat4, Vec3};
 use nara_ecs::{Schedule, World};
 use nara_pbr_shader::{Material3dShaderAssetError, ShaderCompileError, compile_material_3d};
 use nara_render_3d::{
-    Camera3d, Gpu3dPass, Material3d, Material3dOptions, Material3dShaderAsset, MaterialLayoutTier,
-    Mesh3d, Projection3d, StandardMaterial,
+    Camera, CameraProjection, Gpu3dPass, Material3d, Material3dOptions, Material3dShaderAsset,
+    MaterialLayoutTier, Mesh3d, StandardMaterial,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -125,7 +125,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         })
         .unwrap(),
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let mesh = world
         .spawn((
             mesh,
@@ -144,8 +144,9 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         .unwrap()
         .with_post_process_mode(PostProcessMode::Disabled);
     let viewport = ViewportRect::from_extent(extent).unwrap();
-    let ortho = Projection3d::Orthographic {
-        viewport_height: 2.0,
+    let ortho = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
         near: 0.0,
         far: 8.0,
     };
@@ -153,6 +154,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     views.push(ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(image.image()),
         viewport,
         ortho.view_mapping(Mat4::IDENTITY, viewport).unwrap(),

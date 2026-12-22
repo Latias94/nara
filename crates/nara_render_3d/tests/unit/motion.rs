@@ -5,7 +5,7 @@ use nara_render_core::{
 };
 use nara_window::{Window, WindowId, WindowResolution};
 
-use crate::{Camera3d, Gpu3dPass};
+use crate::{Camera, Gpu3dPass};
 
 use super::*;
 use nara_ecs::{Entity, World};
@@ -17,7 +17,7 @@ fn taa_required_components_preserve_explicit_camera_overrides() {
     use nara_render_core::prelude::{HdrSettings, ToneMapping};
 
     let mut world = World::new();
-    let required = world.spawn((Camera3d::default(), TaaSettings::default()));
+    let required = world.spawn((Camera::pbr_3d(), TaaSettings::default()));
     let jitter = required.get::<TemporalJitter3d>().unwrap();
     assert!(jitter.enabled && jitter.taa_only);
     assert_eq!(jitter.sample_count, 8);
@@ -49,6 +49,7 @@ fn view(camera: Entity, target: RenderTarget) -> ExtractedView {
     ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         target,
         ViewportRect::new(0, 0, 64, 64).unwrap(),
         ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
@@ -91,7 +92,7 @@ fn window_packet(view: ExtractedView, source: RenderFrameSourceGeneration) -> Re
 fn second_disabled_frame_publishes_zero_during_recording() {
     let world = &mut World::new();
     let target = RenderTarget::Window(WindowId::PRIMARY);
-    let view = view(world.spawn(Camera3d::default()).id(), target);
+    let view = view(world.spawn(Camera::pbr_3d()).id(), target);
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let packet = window_packet(view, source);
     let jitters = ViewJitters3d::default();
@@ -129,13 +130,13 @@ fn second_disabled_frame_publishes_zero_during_recording() {
 fn view_retirement_during_extraction_requires_a_commit() {
     let world = &mut World::new();
     let target = RenderTarget::Window(WindowId::PRIMARY);
-    let view = view(world.spawn(Camera3d::default()).id(), target);
+    let view = view(world.spawn(Camera::pbr_3d()).id(), target);
     let packet = window_packet(view, RenderFrameSourceGeneration::try_acquire().unwrap());
     let mut history = ViewHistory::default();
     history.stage(&packet, &view, temporal(target, 0), 42);
     history.finish(&packet, true);
 
-    history.stage_retirements(|camera| world.get::<Camera3d>(camera).is_some(), &[], true);
+    history.stage_retirements(|camera| world.get::<Camera>(camera).is_some(), &[], true);
     assert_eq!(
         history.previous(&packet, &view, temporal(target, 1)),
         Some(&42)
@@ -146,7 +147,7 @@ fn view_retirement_during_extraction_requires_a_commit() {
         Some(&42)
     );
 
-    history.stage_retirements(|camera| world.get::<Camera3d>(camera).is_some(), &[], true);
+    history.stage_retirements(|camera| world.get::<Camera>(camera).is_some(), &[], true);
     history.finish_retirements(true);
     assert_eq!(history.previous(&packet, &view, temporal(target, 1)), None);
 }
@@ -154,7 +155,7 @@ fn view_retirement_during_extraction_requires_a_commit() {
 #[test]
 fn detaching_surfaces_and_removing_the_pass_clear_published_jitter() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let window = view(camera, RenderTarget::Window(WindowId::PRIMARY));
     let image = RenderImagePacket::new(
         RenderImage2d::allocate_handle().unwrap(),

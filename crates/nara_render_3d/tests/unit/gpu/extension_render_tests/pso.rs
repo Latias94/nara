@@ -98,7 +98,7 @@ fn stock_scene_color_manifest_prewarms_the_first_transmissive_draw() {
     let mut renderer = renderer(&gpu, pass);
     let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     spawn_quad(
         &mut world,
         Vec2::ONE,
@@ -113,7 +113,12 @@ fn stock_scene_color_manifest_prewarms_the_first_transmissive_draw() {
     );
     propagate_scene(&mut world);
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
         renderer
             .render_to_image(&world, &RenderInput::capture(&world, packet))
@@ -543,7 +548,7 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
     let image = image_target(64, 64).with_post_process_mode(PostProcessMode::Disabled);
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     world.spawn((
         DirectionalLight {
             shadows_enabled: true,
@@ -712,7 +717,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
     let before_draw = pass.gpu.as_ref().unwrap().pipelines.creations.get();
     let mut renderer = renderer(&gpu, pass);
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     world.spawn(DirectionalLight::default());
     world.spawn(crate::AmbientLight {
         intensity: 1.0,
@@ -767,7 +772,12 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
     ));
     propagate_scene(&mut world);
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
         let (output, _) = renderer
             .render_to_image(&world, &RenderInput::capture(&world, packet))
@@ -930,7 +940,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
     let readback = ImageReadback::new(&gpu, image.extent());
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let entity = spawn_quad(
         &mut world,
         Vec2::splat(0.6),
@@ -972,7 +982,12 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
         (bad, Vec3::X, true, MsaaSamples::X4),
         (valid([0.0, 1.0, 0.0, 1.0]), Vec3::Y, false, MsaaSamples::X4),
     ] {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         world.entity_mut(entity).insert(material);
         let input = RenderInput::capture(&world, packet.clone());
         for _ in 0..2 {
@@ -1004,7 +1019,7 @@ fn pso_shares_one_validation_and_custom_bind_group_for_instanced_materials() {
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
     let mut world = World::new();
-    let first = world.spawn(Camera3d::default()).id();
+    let first = world.spawn(Camera::pbr_3d()).id();
     let mesh = quad(Vec2::splat(0.3));
     let texel = rgba_texel([255, 0, 0, 255]);
     let mut material = array_material();
@@ -1089,7 +1104,7 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
     .unwrap();
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let mesh = quad(Vec2::splat(0.3));
     let entities = [-0.5, 0.5].map(|position| {
         world
@@ -1179,7 +1194,7 @@ fn new_live_material_entities_wait_for_reloaded_pass_variants() {
     let readback = ImageReadback::new(&gpu, image.extent());
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let handle = allocate_anonymous_handle().unwrap();
     let shader = |color| {
         Material3dShaderAsset::from_compiled(
@@ -1254,7 +1269,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
     let readback = ImageReadback::new(&gpu, image.extent());
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let entity = spawn_quad(
         &mut world,
         Vec2::splat(0.6),
@@ -1393,7 +1408,7 @@ fn pso_candidate_waits_for_bc_array_upload_and_keeps_last_good_on_resource_rejec
         staging_bytes_per_frame: Some(4 * 1024 * 1024),
         ..Default::default()
     });
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let green = rgba_texel([0, 255, 0, 255]);
     let mut good = array_material();
     good.set_custom_image_array(4, vec![green.clone(), green])
@@ -1606,9 +1621,15 @@ fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
     let mut world = scene_world();
     let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
     let camera = world
-        .spawn(Camera3d {
-            msaa: MsaaSamples::Off,
-            ..Default::default()
+        .spawn(Camera {
+            pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                nara_render_data::Pbr3dCameraConfig {
+                    msaa: MsaaSamples::Off,
+                    ..Default::default()
+                },
+            ),
+
+            ..Camera::pbr_3d()
         })
         .id();
     let entity = spawn_quad(

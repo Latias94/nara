@@ -77,7 +77,7 @@ impl RenderFeature3d for HydrologyObserver {
 #[ignore = "requires a native Vulkan adapter"]
 fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let pose = Transform::from_xyz(8.0, 19.0, 16.0)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
@@ -147,8 +147,9 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
         pass.register_feature(HydrologyObserver(generation.clone()));
     })
     .without_post_processing();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 26.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 26.0,
         near: 0.1,
         far: 90.0,
     };
@@ -227,7 +228,7 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
 #[ignore = "requires a native Vulkan adapter"]
 fn gerstner_water_with_zero_wave_amplitude_animates_caustics() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     world.spawn((
         DirectionalLight {
             intensity: 3.0,
@@ -252,8 +253,9 @@ fn gerstner_water_with_zero_wave_amplitude_animates_caustics() {
     ));
     world.insert_resource(WaterPhase3d::default());
     let mut renderer = Offscreen::new(128, 128).without_post_processing();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 8.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 8.0,
         near: 0.1,
         far: 30.0,
     };
@@ -360,7 +362,7 @@ fn foliage_receives_warm_point_light_and_feature_atlas_shadow() {
         local_shadow_resolution: 512,
         ..Default::default()
     });
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let pose = Transform::from_xyz(3.2, 7.5, 9.0)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
@@ -400,8 +402,9 @@ fn foliage_receives_warm_point_light_and_feature_atlas_shadow() {
         })
     })
     .without_post_processing();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 9.5,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 9.5,
         near: 0.1,
         far: 45.0,
     };
@@ -461,7 +464,7 @@ fn terrain_receives_local_lights_and_casts_local_shadows() {
         local_shadow_resolution: 512,
         ..Default::default()
     });
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let pose = Transform::from_xyz(0.0, 12.5, 11.5)
         .try_looking_at(Vec3::new(0.0, 0.5, 0.0), Vec3::Y)
         .unwrap();
@@ -509,8 +512,9 @@ fn terrain_receives_local_lights_and_casts_local_shadows() {
         .id();
 
     let mut renderer = Offscreen::new(640, 480).without_post_processing();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 15.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 15.0,
         near: 0.1,
         far: 60.0,
     };

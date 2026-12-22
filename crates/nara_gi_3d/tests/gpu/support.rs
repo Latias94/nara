@@ -8,7 +8,7 @@ use nara_core::{Color, Mat4, Vec3, camera::rh::view::look_to_mat4};
 use nara_ecs::{Entity, World};
 use nara_gi_3d::install_gi_3d;
 use nara_render_3d::{
-    Camera3d, Gi3dViewStatus, Gpu3dPass, Mesh3d, Projection3d, StandardMaterial, geometry,
+    Camera, CameraProjection, Gi3dViewStatus, Gpu3dPass, Mesh3d, StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
@@ -63,7 +63,7 @@ pub(super) struct RenderTest {
     pub(super) world: World,
     pub(super) camera: Entity,
     pub(super) pose: Mat4,
-    pub(super) projection: Projection3d,
+    pub(super) projection: CameraProjection,
     gpu: GpuContext,
     renderer: Renderer,
     image: RenderImagePacket,
@@ -90,9 +90,7 @@ impl RenderTest {
             .register_view_pass(ViewPipelineId::RENDER_3D, pass)
             .unwrap();
         let mut world = World::new();
-        let camera = world
-            .spawn((Camera3d::default(), HdrSettings::linear()))
-            .id();
+        let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = RenderImagePacket::new(
             RenderImage2d::allocate_handle().unwrap(),
             Extent2d::new(320, 216).unwrap(),
@@ -102,7 +100,7 @@ impl RenderTest {
             world,
             camera,
             pose: looking_at(Vec3::new(2.3, 3.7, 6.5), Vec3::new(0.0, 0.45, -0.5)),
-            projection: Projection3d::default(),
+            projection: CameraProjection::default(),
             gpu,
             renderer,
             image,
@@ -115,6 +113,7 @@ impl RenderTest {
     pub(super) fn view(&self) -> ExtractedView {
         let viewport = ViewportRect::from_extent(self.image.extent()).unwrap();
         ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: self.view,
             camera_entity: self.camera,
             target: RenderTarget::Image(self.image.image()),

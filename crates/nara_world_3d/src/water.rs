@@ -404,7 +404,7 @@ impl RenderFeature3d for WaterFeature3d {
                 query.update_archetypes(world);
                 self.exclusions.capture(
                     query.iter_manual(world),
-                    world.get_resource::<nara_render_data::CameraPresentationPoses3d>(),
+                    world.get_resource::<nara_render_data::CameraPresentationPoses>(),
                 );
             }
             for ExtractedWater { surface, .. } in &self.surfaces {
@@ -656,6 +656,7 @@ impl RenderFeature3d for WaterFeature3d {
                         stage_reflection = Some((
                             *handle,
                             CachedReflectionOutput::new(
+                                view.view.id,
                                 gpu.device().clone(),
                                 output.clone(),
                                 exposure,
@@ -1193,14 +1194,14 @@ fn water_visible(
 #[cfg(test)]
 mod culling_tests {
     use nara_core::{Affine3A, Color};
-    use nara_render_3d::Projection3d;
+    use nara_render_3d::CameraProjection;
     use nara_render_core::{RenderViewId, ViewLoadOp, ViewportRect};
 
     use super::*;
 
     #[test]
     fn directed_water_exclusions_move_only_in_render_capture() {
-        use nara_render_data::CameraPresentationPoses3d;
+        use nara_render_data::CameraPresentationPoses;
         use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
 
         let mut world = World::new();
@@ -1217,13 +1218,16 @@ mod culling_tests {
                 InheritedVisibility::VISIBLE,
             ))
             .id();
-        let mut poses = CameraPresentationPoses3d::default();
+        let mut poses = CameraPresentationPoses::default();
         poses.insert_pose(volume, Affine3A::from_translation(Vec3::X * 20.0));
         world.insert_resource(poses);
-        let frame = crate::gpu::test_frame([(
-            camera,
-            nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
-        )]);
+        let frame = crate::gpu::test_frame(
+            &world,
+            [(
+                camera,
+                nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+            )],
+        );
         let mut feature = WaterFeature3d::default();
         for expected in [20.0, 100.0] {
             feature.extract(&world, &[&frame]);
@@ -1242,7 +1246,7 @@ mod culling_tests {
                 100.0
             );
             world
-                .resource_mut::<CameraPresentationPoses3d>()
+                .resource_mut::<CameraPresentationPoses>()
                 .clear_poses();
         }
     }
@@ -1251,12 +1255,14 @@ mod culling_tests {
     fn finite_water_culling_includes_wave_displacement_and_keeps_infinite_oceans() {
         let viewport = ViewportRect::new(0, 0, 64, 64).unwrap();
         let view = ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: Entity::PLACEHOLDER,
             target: RenderTarget::PrimaryWindow,
             viewport,
-            mapping: Projection3d::Orthographic {
-                viewport_height: 2.0,
+            mapping: CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 2.0,
                 near: 0.1,
                 far: 40.0,
             }
@@ -1323,8 +1329,9 @@ mod culling_tests {
         let mut world = World::new();
         let camera = world.spawn_empty().id();
         let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
-        let mapping = Projection3d::Orthographic {
-            viewport_height: 24.0,
+        let mapping = CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 24.0,
             near: 0.1,
             far: 50.0,
         }
@@ -1334,7 +1341,7 @@ mod culling_tests {
             viewport,
         )
         .unwrap();
-        let frame = crate::gpu::test_frame([(camera, mapping)]);
+        let frame = crate::gpu::test_frame(&world, [(camera, mapping)]);
         let entity = world
             .spawn((
                 Water3d::default(),

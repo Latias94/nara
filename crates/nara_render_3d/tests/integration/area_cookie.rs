@@ -8,9 +8,10 @@ use nara_asset::{
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, Schedule, World};
 use nara_render_3d::{
-    AreaLight3d, Camera3d, DirectionalLight, EnvironmentMap, Gpu3dPass, LightCookie3d, Lightmap3d,
-    LightmapAtlas3d, Mesh3d, MsaaSamples, PointLight, Projection3d, ReflectionCapture3d,
-    ReflectionCaptureMode, ReflectionProbe3d, RenderLayers, SpotLight, StandardMaterial, geometry,
+    AreaLight3d, Camera, CameraProjection, DirectionalLight, EnvironmentMap, Gpu3dPass,
+    LightCookie3d, Lightmap3d, LightmapAtlas3d, Mesh3d, MsaaSamples, PointLight,
+    ReflectionCapture3d, ReflectionCaptureMode, ReflectionProbe3d, RenderLayers, SpotLight,
+    StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -76,8 +77,9 @@ impl Fixture {
         let image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
         let mut world = World::new();
-        let projection = Projection3d::Orthographic {
-            viewport_height: VIEW_HEIGHT,
+        let projection = CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: VIEW_HEIGHT,
             near: 0.1,
             far: 20.0,
         };
@@ -85,15 +87,22 @@ impl Fixture {
         let camera = world
             .spawn((
                 HdrSettings::linear(),
-                Camera3d {
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: MsaaSamples::Off,
+                            ..Default::default()
+                        },
+                    ),
                     projection,
-                    msaa: MsaaSamples::Off,
-                    ..Default::default()
+
+                    ..Camera::pbr_3d()
                 },
             ))
             .id();
         let viewport = ViewportRect::from_extent(extent).unwrap();
         let view = ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),

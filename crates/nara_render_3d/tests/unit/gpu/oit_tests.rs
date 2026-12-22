@@ -47,7 +47,15 @@ fn frame(world: &mut World, samples: MsaaSamples) -> RenderFramePacket {
     let image = image_target(32, 32);
     let camera = world
         .spawn((
-            Camera3d::default().with_msaa(samples),
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: samples,
+                        ..Default::default()
+                    },
+                ),
+                ..Camera::pbr_3d()
+            },
             HdrSettings::linear(),
         ))
         .id();
@@ -316,16 +324,15 @@ fn weighted_oit_distant_thin_white_layers_preserve_radiance() {
     for _ in 0..100 {
         spawn_quad(&mut world, Vec2::ONE, Vec3::NEG_Z * 100.0, material.clone());
     }
-    let projection = Projection3d::Orthographic {
-        viewport_height: 2.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
         near: 0.0,
         far: 200.0,
     };
     let camera = world
         .spawn((
-            Camera3d::default()
-                .with_projection(projection)
-                .with_msaa(MsaaSamples::Off),
+            Camera::pbr_3d().try_with_projection(projection).unwrap(),
             HdrSettings::linear(),
         ))
         .id();

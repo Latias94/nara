@@ -23,8 +23,8 @@ use nara_scene::{
 use wgpu::util::DrawIndexedIndirectArgs;
 
 use crate::{
-    Camera3d, DirectionalLight, FeatureDescriptor, FeatureFlags, Gpu3dPass, Mesh3d, MsaaSamples,
-    MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, Projection3d,
+    Camera, CameraProjection, DirectionalLight, FeatureDescriptor, FeatureFlags, Gpu3dPass, Mesh3d,
+    MsaaSamples, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d,
     RenderFeature3d, RenderFeature3dStage, RenderLayers, ShadowConfig3d, SpotLight,
     StandardMaterial, geometry,
     gpu::readback::{ImageReadback, capture_pixels, wait_for_submission},
@@ -35,8 +35,9 @@ use super::{GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
 #[path = "appearance.rs"]
 mod appearance;
 
-const PROJECTION: Projection3d = Projection3d::Orthographic {
-    viewport_height: 6.0,
+const PROJECTION: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 6.0,
     near: 0.1,
     far: 50.0,
 };
@@ -178,7 +179,12 @@ fn gpu_driven_opaque_and_masked_match_cpu_direct_at_1x_and_4x() {
     propagate_scene(&mut world);
 
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
-        world.get_mut::<Camera3d>(view.camera_entity).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(view.camera_entity)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
         let direct = probe.render_pixels(&world, image, view, &readback);
         capture_pixels("gpu-driven-parity-direct", samples, image.extent(), &direct);
@@ -361,9 +367,15 @@ fn gpu_driven_hiz_isolates_main_and_secondary_rtt() {
     let secondary_view = spawn_view(&mut world, secondary);
     let occluder_layer = RenderLayers::layer(1);
     world.entity_mut(occluder).insert(occluder_layer);
+    let layers = RenderLayers::DEFAULT.union(occluder_layer);
     world
-        .entity_mut(main_view.camera_entity)
-        .insert(RenderLayers::DEFAULT.union(occluder_layer));
+        .get_mut::<Camera>(main_view.camera_entity)
+        .unwrap()
+        .render_layers = layers;
+    let main_view = ExtractedView {
+        view_layers: layers.mask(),
+        ..main_view
+    };
     propagate_scene(&mut world);
 
     let warmup = probe.render(&world, [(main, main_view), (secondary, secondary_view)]);
@@ -766,8 +778,12 @@ fn gpu_driven_hiz_seed_groups_reuse_alternating_depth_attachments() {
     let mut render = |probe: &mut Probe, frame| {
         let modes = [MsaaSamples::Off, MsaaSamples::X4];
         for (index, view) in views.iter().enumerate() {
-            world.get_mut::<Camera3d>(view.camera_entity).unwrap().msaa =
-                modes[(index + frame) % 2];
+            world
+                .get_mut::<Camera>(view.camera_entity)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = modes[(index + frame) % 2];
         }
         let output = probe.render(&world, [(a, views[0]), (b, views[1])]);
         probe.finish(output);
@@ -994,15 +1010,16 @@ fn spawn_view(world: &mut World, image: RenderImagePacket) -> ExtractedView {
     let viewport = ViewportRect::from_extent(image.extent()).unwrap();
     let target = RenderTarget::Image(image.image());
     let camera = world
-        .spawn(Camera3d {
+        .spawn(Camera {
             target,
             projection: PROJECTION,
-            ..Default::default()
+            ..Camera::pbr_3d()
         })
         .id();
     ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         target,
         viewport,
         PROJECTION.view_mapping(Mat4::IDENTITY, viewport).unwrap(),

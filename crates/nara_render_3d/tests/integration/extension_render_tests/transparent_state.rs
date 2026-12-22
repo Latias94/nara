@@ -85,9 +85,15 @@ fn transparent_batches_restore_bindings_after_zero_draw_effect() {
     }
     let camera = world
         .spawn((
-            Camera3d {
-                msaa: MsaaSamples::Off,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::Off,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             HdrSettings::linear(),
         ))

@@ -65,12 +65,14 @@ fn orthographic_view(
     transform: Transform,
     viewport_height: f32,
 ) -> ExtractedView {
-    let projection = nara_render_data::Projection3d::Orthographic {
-        viewport_height,
+    let projection = nara_render_data::CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: viewport_height,
         near: 0.1,
         far: 100.0,
     };
     ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera,
         target: RenderTarget::PrimaryWindow,
@@ -153,7 +155,7 @@ mod native {
 
     use nara_core::{Color, Vec2};
     use nara_ecs::World;
-    use nara_render_3d::{AmbientLight, Camera3d, Gpu3dPass, Render3dCorePlugin};
+    use nara_render_3d::{AmbientLight, Camera, Gpu3dPass, Render3dCorePlugin};
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
         build_image_render_frame_packet,
@@ -243,10 +245,13 @@ mod native {
             let pose = Transform::from_translation(Vec3::new(x, 2.7, 7.0))
                 .try_looking_at(Vec3::new(x, 1.45, 0.0), Vec3::Y)
                 .unwrap();
-            let camera = world.spawn((Camera3d::default(), pose, layers)).id();
+            let camera = world
+                .spawn((Camera::pbr_3d().with_render_layers(layers), pose))
+                .id();
             let viewport =
                 ViewportRect::new(panel as u32 * PANEL_WIDTH, 0, PANEL_WIDTH, HEIGHT).unwrap();
             let mut view = orthographic_view(camera, viewport, pose, 3.6);
+            view.view_layers = layers.mask();
             view.target = RenderTarget::Image(image.image());
             view.order = panel as i32;
             view.load = if panel == 0 {

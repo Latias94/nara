@@ -134,9 +134,8 @@ mod gpu_tests {
     use nara_core::Mat4;
     use nara_ecs::World;
     use nara_render_3d::{
-        Camera3d, DirectionalLight, EnvironmentMap, Gpu3dPass, IrradianceProbe3d,
-        LightAtlasFallback, LightAtlasSource, Lightmap3d, LightmapUvSet, Mesh3d, Projection3d,
-        StandardMaterial,
+        Camera, CameraProjection, DirectionalLight, EnvironmentMap, Gpu3dPass, IrradianceProbe3d,
+        LightAtlasFallback, LightAtlasSource, Lightmap3d, LightmapUvSet, Mesh3d, StandardMaterial,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -206,12 +205,14 @@ mod gpu_tests {
     ) -> (Vec<[u8; 4]>, nara_render_core::gpu::RenderReport) {
         let extent = req.image.extent();
         let viewport = ViewportRect::from_extent(extent).unwrap();
-        let projection = Projection3d::Orthographic {
-            viewport_height: 2.0,
+        let projection = CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 2.0,
             near: 0.1,
             far: 20.0,
         };
         let view = ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: req.view_id,
             camera_entity: req.camera,
             target: RenderTarget::Image(req.image.image()),
@@ -404,7 +405,7 @@ mod gpu_tests {
         ));
         let env = EnvironmentMap::try_equirectangular(2, 1, vec![[0.6, 0.6, 0.6]; 2]).unwrap();
         let camera = world
-            .spawn((HdrSettings::linear(), Camera3d::default(), env))
+            .spawn((HdrSettings::linear(), Camera::pbr_3d(), env))
             .id();
 
         let extent = Extent2d::new(96, 32).unwrap();

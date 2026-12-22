@@ -710,7 +710,7 @@ fn vulkan_renders_all_procedural_meshes() {
     use nara_app::App;
     use nara_asset::AssetPlugin;
     use nara_core::Color;
-    use nara_render_3d::{Camera3d, Mesh3d, Projection3d, Render3dCorePlugin, StandardMaterial};
+    use nara_render_3d::{Camera, CameraProjection, Mesh3d, Render3dCorePlugin, StandardMaterial};
     use nara_render_core::{
         Extent2d, RenderFrameTarget, RenderPlugin, RenderTarget,
         gpu::{post_process::HdrSettings, wgpu},
@@ -738,14 +738,15 @@ fn vulkan_renders_all_procedural_meshes() {
     let world = builder.app_mut().world_mut().unwrap();
     world.spawn((
         HdrSettings::linear(),
-        Camera3d {
+        Camera {
             target: RenderTarget::Image(image.image()),
-            projection: Projection3d::Orthographic {
-                viewport_height: 2.0,
+            projection: CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 2.0,
                 near: 0.1,
                 far: 10.0,
             },
-            ..Default::default()
+            ..Camera::pbr_3d()
         },
         Transform::from_translation(4.0 * Vec3::Z),
     ));

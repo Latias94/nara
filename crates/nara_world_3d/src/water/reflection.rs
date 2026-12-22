@@ -10,7 +10,7 @@ use nara_ecs::{
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 use nara_render_3d::{
-    AtmosphericSky3d, AutoExposure3d, Camera3d, CameraCut3d, CameraEntityExclusions3d,
+    AtmosphericSky3d, AutoExposure3d, Camera, CameraCut3d, CameraEntityExclusions3d,
     CameraLightingCut3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, ProceduralSky, Skybox,
 };
 use nara_render_core::RenderFramePacketExt;
@@ -288,6 +288,25 @@ pub fn plan_planar_reflection_view(
     let plane = (world_from_camera.transpose() * normal)
         .truncate()
         .extend(-height as f32);
+    // A far corner can cross the plane even if the original orthographic center ray
+    // points away from it. Validate the ray before replacing the depth row.
+    if projection.row(3).truncate() == Vec3::ZERO {
+        let inverse = projection.inverse();
+        let near = inverse.project_point3(Vec3::Z);
+        let far = inverse.project_point3(Vec3::ZERO);
+        let direction = (far - near).normalize_or_zero();
+        let denominator = plane.truncate().dot(direction);
+        let distance = -plane.dot(near.extend(1.0)) / denominator;
+        let hit = near.dot(direction) + distance;
+        if !(denominator > 1e-6
+            && hit.is_finite()
+            && hit > 1e-5
+            && distance >= 0.0
+            && distance < (far - near).length())
+        {
+            return Err(PlanarReflectionError::InvalidPlane);
+        }
+    }
     let clip_plane = projection.inverse().transpose() * plane;
     let intersection = clip_plane.dot(Vec4::new(
         clip_plane.x.signum(),
@@ -325,17 +344,17 @@ pub fn plan_planar_reflection_view(
         .ok_or(PlanarReflectionError::InvalidPlane)?;
     let viewport =
         ViewportRect::from_extent(rig.target.extent()).ok_or(PlanarReflectionError::InvalidView)?;
-    let layers = world
-        .get::<RenderLayers>(main.camera_entity)
-        .copied()
-        .unwrap_or_default();
+    let layers = RenderLayers::from_mask(main.view_layers);
+    let layers = RenderLayers::from_bits(layers.bits() & !rig.reflection_layer_exclude.bits());
     let exposure_ev = world
-        .get::<Camera3d>(main.camera_entity)
+        .get::<Camera>(main.camera_entity)
+        .and_then(Camera::pbr)
         .map_or(0.0, |camera| camera.exposure);
     Ok(PlanarReflectionView3d {
         view: ExtractedView::from_camera(
             rig.view_id,
             rig.camera_entity,
+            layers.mask(),
             target,
             viewport,
             mapping,
@@ -350,7 +369,7 @@ pub fn plan_planar_reflection_view(
             producer: rig.target.image(),
             consumer: main.target,
         },
-        layers: RenderLayers::from_bits(layers.bits() & !rig.reflection_layer_exclude.bits()),
+        layers,
         world_from_camera,
         projection,
         exposure_ev: if exposure_ev.is_finite() {
@@ -381,9 +400,9 @@ impl WaterPlanarReflectionRig3d {
         let view_id = RenderViewId::try_acquire().ok_or(PlanarReflectionError::TargetAllocation)?;
         let camera_entity = world
             .spawn((
-                Camera3d {
+                Camera {
                     enabled: false,
-                    ..Default::default()
+                    ..Camera::pbr_3d()
                 },
                 PlanarReflectionGuard,
                 OwnedPlanarReflectionCamera {
@@ -514,7 +533,18 @@ impl WaterPlanarReflectionRig3d {
         world: &mut World,
         main: &ExtractedView,
     ) -> Result<PlanarReflectionView3d, PlanarReflectionError> {
-        self.configure_producer_camera_with(world, main, None)
+        let plan = self.configure_producer_camera_with(world, main, None)?;
+        // Standalone packets bypass PublishViews. Only this manual path needs a component copy.
+        let explicit = world
+            .get::<PlanarReflectionEnvironmentOverrides>(self.camera_entity)
+            .is_some_and(|overrides| overrides.fog);
+        EnvironmentInheritance {
+            world,
+            main: main.camera_entity,
+            producer: self.camera_entity,
+        }
+        .component::<Fog3d>(explicit);
+        Ok(plan)
     }
 
     fn configure_producer_camera_with(
@@ -530,10 +560,12 @@ impl WaterPlanarReflectionRig3d {
             .remove(self.target.image());
         let plan = plan_planar_reflection_view(world, main, self)?;
         let main_camera = world
-            .get::<Camera3d>(main.camera_entity)
+            .get::<Camera>(main.camera_entity)
+            .filter(|c| c.pbr().is_some())
             .copied()
-            .unwrap_or_default();
-        let geometry_cut = main_camera
+            .unwrap_or_else(Camera::pbr_3d);
+        let config = main_camera.pbr().copied().unwrap_or_default();
+        let geometry_cut = config
             .history_cut
             .into_iter()
             .chain(world.get::<CameraCut3d>(main.camera_entity).copied())
@@ -574,16 +606,21 @@ impl WaterPlanarReflectionRig3d {
             .get::<ReflectionConsumer>()
             .is_some_and(|previous| *previous != consumer);
         producer.insert((
-            Camera3d {
+            Camera {
                 enabled: false,
                 target: plan.view.target,
-                exposure: plan.exposure_ev,
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        exposure: plan.exposure_ev,
+                        history_cut: None,
+                        ..config
+                    },
+                ),
                 viewport: None,
                 normalized_viewport: None,
-                history_cut: None,
+                render_layers: plan.layers,
                 ..main_camera
             },
-            plan.layers,
             PlanarReflectionGuard,
             consumer,
             exclusions,
@@ -612,6 +649,11 @@ impl WaterPlanarReflectionRig3d {
             .get::<PlanarReflectionEnvironmentOverrides>()
             .copied()
             .unwrap_or_default();
+        producer.insert(nara_render_3d::PbrViewInheritance {
+            consumer: main.id,
+            camera: main.camera_entity,
+            override_fog: overrides.fog,
+        });
         let mut inherit = EnvironmentInheritance {
             world,
             main: main.camera_entity,
@@ -623,7 +665,6 @@ impl WaterPlanarReflectionRig3d {
         inherit.component::<EnvironmentMap>(overrides.environment_map);
         inherit.component::<EnvironmentMapSource>(overrides.environment_map);
         inherit.component::<EnvironmentSettings3d>(overrides.environment_settings);
-        inherit.component::<Fog3d>(overrides.fog);
         Ok(plan)
     }
 }
@@ -749,13 +790,11 @@ fn capture_cadence_snapshot(
     let camera_forward = (-basis.z_axis).try_normalize()?;
     let camera_up = basis.y_axis.try_normalize()?;
     let main_camera = world
-        .get::<Camera3d>(main.camera_entity)
+        .get::<Camera>(main.camera_entity)
+        .and_then(Camera::pbr)
         .copied()
         .unwrap_or_default();
-    let main_layers = world
-        .get::<RenderLayers>(main.camera_entity)
-        .copied()
-        .unwrap_or_default();
+    let main_layers = RenderLayers::from_mask(main.view_layers);
     let exposure_ev = if main_camera.exposure.is_finite() {
         main_camera.exposure.clamp(-32.0, 32.0)
     } else {
@@ -959,7 +998,7 @@ fn extract_planar_reflections(world: &mut World) {
             continue;
         }
         let pose = world
-            .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+            .get_resource::<nara_render_data::CameraPresentationPoses>()
             .map_or_else(|| pose.affine(), |poses| poses.resolve(entity, pose));
         if let Some(surface) = Surface::new(entity, *water, pose) {
             managed.receivers.push((binding.0, surface));
@@ -997,7 +1036,7 @@ fn extract_planar_reflections(world: &mut World) {
             {
                 continue;
             }
-            let visibility = nara_render_3d::ViewVisibility::capture(world, view.camera_entity);
+            let visibility = nara_render_3d::ViewVisibility::capture(world, view);
             let frustum = SurfaceFrustum::new(view);
             if !forced
                 && !managed.receivers.iter().any(|(target, surface)| {
@@ -1018,9 +1057,12 @@ fn extract_planar_reflections(world: &mut World) {
                 && let Some(snapshot) = snapshot
                 && let Some(previous) = managed.cadence.get(&image)
                 && previous.can_skip(snapshot, interval)
-                && let Some(reused) = world
-                    .get_resource::<WaterPlanarReflections>()
-                    .and_then(|reflections| reflections.live_history(image, rig.target.extent()))
+                && let Some(reused) =
+                    world
+                        .get_resource::<WaterPlanarReflections>()
+                        .and_then(|reflections| {
+                            reflections.live_history(image, rig.target.extent(), view.id)
+                        })
             {
                 outcome = Some(ExtractedRigOutcome::Reused(reused));
                 break;
@@ -1159,6 +1201,7 @@ impl EnvironmentInheritance<'_> {
 
 #[derive(Clone)]
 pub(super) struct CachedReflectionOutput {
+    consumer: RenderViewId,
     pub(super) device: wgpu::Device,
     pub(super) output: WgpuImageOutput,
     pub(super) extent: Extent2d,
@@ -1166,9 +1209,15 @@ pub(super) struct CachedReflectionOutput {
 }
 
 impl CachedReflectionOutput {
-    pub(super) fn new(device: wgpu::Device, output: WgpuImageOutput, exposure: f32) -> Self {
+    pub(super) fn new(
+        consumer: RenderViewId,
+        device: wgpu::Device,
+        output: WgpuImageOutput,
+        exposure: f32,
+    ) -> Self {
         let extent = output.extent();
         Self {
+            consumer,
             device,
             output,
             extent,
@@ -1186,6 +1235,7 @@ enum ReflectionHistoryEntry {
     Gpu(CachedReflectionOutput),
     #[cfg(test)]
     MockLive {
+        consumer: RenderViewId,
         extent: Extent2d,
     },
 }
@@ -1223,19 +1273,26 @@ impl ReflectionHistoryCache {
     }
 
     #[cfg(test)]
-    pub(super) fn insert_mock_live(&mut self, image: Handle<RenderImage2d>, extent: Extent2d) {
+    pub(super) fn insert_mock_live(
+        &mut self,
+        image: Handle<RenderImage2d>,
+        extent: Extent2d,
+        consumer: RenderViewId,
+    ) {
         self.entries
-            .insert(image, ReflectionHistoryEntry::MockLive { extent });
+            .insert(image, ReflectionHistoryEntry::MockLive { extent, consumer });
     }
 
     fn live_reflection(
         &mut self,
         image: Handle<RenderImage2d>,
         expected_extent: Extent2d,
+        consumer: RenderViewId,
     ) -> Option<PlanarReflection> {
         let valid = match self.entries.get(&image) {
             Some(ReflectionHistoryEntry::Gpu(entry)) => {
-                entry.extent == expected_extent
+                entry.consumer == consumer
+                    && entry.extent == expected_extent
                     && entry.output.extent() == expected_extent
                     && reflection_is_live(&entry.output)
                     && entry
@@ -1244,7 +1301,10 @@ impl ReflectionHistoryCache {
                         .is_some_and(|texture| texture.format() == WgpuImageOutput::HDR_FORMAT)
             }
             #[cfg(test)]
-            Some(ReflectionHistoryEntry::MockLive { extent }) => *extent == expected_extent,
+            Some(ReflectionHistoryEntry::MockLive {
+                extent,
+                consumer: owner,
+            }) => *owner == consumer && *extent == expected_extent,
             None => false,
         };
         if !valid {
@@ -1252,13 +1312,9 @@ impl ReflectionHistoryCache {
             return None;
         }
         match self.entries.get(&image)? {
-            ReflectionHistoryEntry::Gpu(entry) => Some(PlanarReflection::Published {
-                device: entry.device.clone(),
-                output: entry.output.clone(),
-                exposure: entry.exposure,
-            }),
+            ReflectionHistoryEntry::Gpu(entry) => Some(PlanarReflection::Cached(entry.clone())),
             #[cfg(test)]
-            ReflectionHistoryEntry::MockLive { .. } => Some(PlanarReflection::MockReused),
+            ReflectionHistoryEntry::MockLive { .. } => Some(PlanarReflection::MockReused(consumer)),
         }
     }
 }
@@ -1282,10 +1338,21 @@ pub(super) enum PlanarReflection {
         exposure: f32,
     },
     #[cfg(test)]
-    MockReused,
+    MockReused(RenderViewId),
+    Cached(CachedReflectionOutput),
 }
 
 impl PlanarReflection {
+    pub(super) fn allows_view(&self, view: RenderViewId) -> bool {
+        match self {
+            Self::Frame { consumer, .. } | Self::Extracted { consumer, .. } => *consumer == view,
+            Self::Cached(entry) => entry.consumer == view,
+            Self::Published { .. } => true,
+            #[cfg(test)]
+            Self::MockReused(consumer) => *consumer == view,
+        }
+    }
+
     pub(super) fn sample<'a>(
         &'a self,
         packet: &'a RenderFramePacket,
@@ -1293,20 +1360,26 @@ impl PlanarReflection {
         view: RenderViewId,
         gpu: &wgpu::Device,
     ) -> Option<(&'a WgpuImageOutput, f32)> {
+        if !self.allows_view(view) {
+            return None;
+        }
         match self {
+            Self::Cached(entry) if &entry.device == gpu && reflection_is_live(&entry.output) => {
+                Some((&entry.output, entry.exposure))
+            }
             Self::Frame {
-                consumer,
+                consumer: _,
                 generation,
                 frame_index,
                 exposure,
-            } if (*consumer, *generation, *frame_index)
-                == (view, packet.source_generation(), packet.frame_index()) =>
+            } if (*generation, *frame_index)
+                == (packet.source_generation(), packet.frame_index()) =>
             {
                 Some((packet.frame_image_output(image)?, *exposure))
             }
-            Self::Extracted {
-                consumer, exposure, ..
-            } if *consumer == view => Some((packet.frame_image_output(image)?, *exposure)),
+            Self::Extracted { exposure, .. } => {
+                Some((packet.frame_image_output(image)?, *exposure))
+            }
             Self::Published {
                 device,
                 output,
@@ -1327,7 +1400,7 @@ impl PlanarReflection {
     }
 
     pub(super) fn retains_published_output(&self) -> bool {
-        matches!(self, Self::Published { .. })
+        matches!(self, Self::Published { .. } | Self::Cached(_))
     }
 }
 
@@ -1348,11 +1421,12 @@ impl WaterPlanarReflections {
         &self,
         image: Handle<RenderImage2d>,
         expected_extent: Extent2d,
+        consumer: RenderViewId,
     ) -> Option<PlanarReflection> {
         self.1
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .live_reflection(image, expected_extent)
+            .live_reflection(image, expected_extent, consumer)
     }
 
     pub fn publish(
@@ -1408,9 +1482,10 @@ impl WaterPlanarReflections {
             .remove(image);
         match self.0.remove(&image)? {
             PlanarReflection::Published { output, .. } => Some(output),
+            PlanarReflection::Cached(entry) => Some(entry.output),
             PlanarReflection::Frame { .. } | PlanarReflection::Extracted { .. } => None,
             #[cfg(test)]
-            PlanarReflection::MockReused => None,
+            PlanarReflection::MockReused(_) => None,
         }
     }
 }

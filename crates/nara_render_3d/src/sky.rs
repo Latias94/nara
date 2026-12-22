@@ -1,5 +1,5 @@
 use crate::{
-    AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d,
+    AmbientLight, Camera, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d,
     ProceduralSky, Skybox,
 };
 use nara_app::VirtualTime;
@@ -71,7 +71,8 @@ type Cycles<'w, 's> = Query<
     (
         Entity,
         &'static DayNightCycle3d,
-        Option<&'static Camera3d>,
+        Option<&'static Camera>,
+        Option<&'static nara_render_data::CameraBinding>,
         &'static InheritedVisibility,
         Option<&'static mut AtmosphericSky3d>,
         Option<&'static mut Fog3d>,
@@ -109,12 +110,23 @@ pub(crate) fn update_day_night(
     mut cycles: Cycles,
     mut lights: CelestialLights,
     mut ambient: Query<&mut AmbientLight>,
-    mut camera_fog: Query<(&Camera3d, &InheritedVisibility, &mut Fog3d), Without<DayNightCycle3d>>,
+    mut camera_fog: Query<
+        (
+            &Camera,
+            Option<&nara_render_data::CameraBinding>,
+            &InheritedVisibility,
+            &mut Fog3d,
+        ),
+        Without<DayNightCycle3d>,
+    >,
     transforms: Query<&GlobalTransform>,
     mut scene: ResMut<SceneDayNight3d>,
 ) {
     let mut scene_cycle: Option<DrivenEnvironment> = None;
-    for (entity, cycle, camera, visibility, sky, fog, environment) in &mut cycles {
+    for (entity, cycle, camera, binding, visibility, sky, fog, environment) in &mut cycles {
+        if camera.is_some_and(|c| c.pbr().is_none()) {
+            continue;
+        }
         let mut snapshot = sky.as_deref().copied().unwrap_or(AtmosphericSky3d::CLEAR);
         cycle.apply_to_sky(&mut snapshot);
         if let Some(mut sky) = sky {
@@ -134,7 +146,7 @@ pub(crate) fn update_day_night(
             fog.set_if_neq(updated);
         }
         let key = (camera.is_some(), entity.index());
-        if camera.is_none_or(|camera| camera.enabled)
+        if camera.is_none_or(|camera| camera.is_active(binding, Some(visibility), false))
             && visibility.get()
             && scene_cycle
                 .as_ref()
@@ -163,9 +175,12 @@ pub(crate) fn update_day_night(
         return;
     };
     if drive_camera_fog {
-        for (_, _, mut fog) in camera_fog
-            .iter_mut()
-            .filter(|(camera, visibility, _)| camera.enabled && visibility.get())
+        for (_, _, _, mut fog) in
+            camera_fog
+                .iter_mut()
+                .filter(|(camera, binding, visibility, _)| {
+                    camera.pbr().is_some() && camera.is_active(*binding, Some(visibility), false)
+                })
         {
             let updated = Fog3d {
                 color: sample.horizon_fog_color,

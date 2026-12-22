@@ -293,6 +293,7 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::Image(image.image()),

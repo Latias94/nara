@@ -9,7 +9,7 @@ use nara_render_core::{
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::{
-    AmbientLight, Camera3d, Gpu3dPass, GtaoSettings, Mesh3d, MsaaSamples, Projection3d, geometry,
+    AmbientLight, Camera, CameraProjection, Gpu3dPass, GtaoSettings, Mesh3d, MsaaSamples, geometry,
 };
 
 use crate::common::{read_image, wait_for_submission};
@@ -44,12 +44,11 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
     ];
     let mut extracted = Vec::new();
     for (order, viewport) in viewports.into_iter().enumerate() {
-        let projection = Projection3d::default();
+        let projection = CameraProjection::default();
         let view = ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
-            camera_entity: world
-                .spawn((Camera3d::default(), HdrSettings::linear()))
-                .id(),
+            camera_entity: world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id(),
             target: RenderTarget::Image(image.image()),
             order: order as i32,
             viewport,
@@ -114,7 +113,9 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
             intensity: 1.0,
         });
         world
-            .get_mut::<Camera3d>(active.camera_entity)
+            .get_mut::<Camera>(active.camera_entity)
+            .unwrap()
+            .pbr_mut()
             .unwrap()
             .msaa = msaa;
         // Settle temporal Hi-Z history and cached cull parameters for this MSAA mode before

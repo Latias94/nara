@@ -9,8 +9,8 @@ use nara_asset::{
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3, Vec4, camera::rh::view::look_at_mat4};
 use nara_ecs::Entity;
 use nara_render_3d::{
-    AmbientLight, Camera3d, DirectionalLight, FeatureDescriptor, FeatureFlags, Mesh3d, MsaaSamples,
-    Projection3d, RenderFeature3d, RenderFeature3dStage, StandardMaterial, ViewMetadata,
+    AmbientLight, Camera, CameraProjection, DirectionalLight, FeatureDescriptor, FeatureFlags,
+    Mesh3d, MsaaSamples, RenderFeature3d, RenderFeature3dStage, StandardMaterial, ViewMetadata,
     WorldAccumulationFieldMetadata, WorldFieldBounds3d, WorldFieldShared,
     WorldHydrologyFieldMetadata, WorldTerrainHeightFieldMetadata,
 };
@@ -243,9 +243,15 @@ impl Probe {
         let world = app.world_mut().unwrap();
         let camera = world
             .spawn((
-                Camera3d {
-                    msaa: samples,
-                    ..Default::default()
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: samples,
+                            ..Default::default()
+                        },
+                    ),
+
+                    ..Camera::pbr_3d()
                 },
                 HdrSettings::linear(),
             ))
@@ -339,6 +345,7 @@ impl Probe {
         let viewport = ViewportRect::from_extent(extent).unwrap();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: self.view,
             camera_entity: self.camera,
             target: RenderTarget::Image(self.image.image()),
@@ -385,9 +392,10 @@ fn camera(focus: f32) -> Mat4 {
     .inverse()
 }
 
-fn projection() -> Projection3d {
-    Projection3d::Orthographic {
-        viewport_height: 6.5,
+fn projection() -> CameraProjection {
+    CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 6.5,
         near: 0.01,
         far: 40.0,
     }
@@ -1113,7 +1121,7 @@ fn view_visibility_particles_excluded_only_from_second_camera() {
         .world_mut()
         .unwrap()
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             HdrSettings::linear(),
             nara_render_3d::CameraEntityExclusions3d([emitter].into()),
         ))
@@ -1126,6 +1134,7 @@ fn view_visibility_particles_excluded_only_from_second_camera() {
     for (i, camera_entity) in [probe.camera, other].into_iter().enumerate() {
         let viewport = ViewportRect::new(i as u32 * WIDTH / 2, 0, WIDTH / 2, HEIGHT).unwrap();
         views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             target: RenderTarget::Image(probe.image.image()),

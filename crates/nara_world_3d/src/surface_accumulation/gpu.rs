@@ -760,9 +760,11 @@ mod scope_tests {
         let mut extract = |app: &App| {
             let world = app.world();
             let offset = world.resource::<WorldOriginOffset3d>().accumulated_offset;
-            let packet =
-                crate::gpu::test_frame([(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())])
-                    .with_world_origin_offset(offset);
+            let packet = crate::gpu::test_frame(
+                world,
+                [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+            )
+            .with_world_origin_offset(offset);
             producer.extract(world, &[&packet]);
             let field = producer.scopes.values().next().unwrap();
             let frame = field.accumulation.unwrap();
@@ -876,10 +878,13 @@ mod scope_tests {
         let mut world = nara_ecs::World::new();
         let camera = world.spawn_empty().id();
         world.spawn(super::super::SurfaceAccumulation3d::default());
-        let packet = crate::gpu::test_frame([(
-            camera,
-            nara_render_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
-        )]);
+        let packet = crate::gpu::test_frame(
+            &world,
+            [(
+                camera,
+                nara_render_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+            )],
+        );
         let mut producer = super::super::SurfaceAccumulationFeature3d::default();
         producer.extract(&world, &[&packet]);
         let mut frame = producer

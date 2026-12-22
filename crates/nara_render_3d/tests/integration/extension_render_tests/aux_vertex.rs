@@ -15,7 +15,7 @@ fn custom_material_displaces_aux_vertices_and_keeps_plain_meshes_unchanged() {
     let mut world = scene_world();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             HdrSettings::linear(),
             MotionVectors3d::default(),
         ))

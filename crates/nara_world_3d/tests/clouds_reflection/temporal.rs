@@ -1,7 +1,7 @@
 use nara_asset::model::Material3dDescriptor;
 use nara_core::{LinearRgb, Vec2, Vec3};
 use nara_ecs::World;
-use nara_render_3d::{Camera3d, Mesh3d, geometry};
+use nara_render_3d::{Camera, Mesh3d, geometry};
 use nara_render_core::{
     Extent2d, RenderTarget, RenderViewId,
     gpu::{
@@ -62,17 +62,17 @@ pub(super) fn run(capture_name: &str, register_taa: impl FnOnce(&mut RenderPassR
     let mut world = World::new();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d().with_render_layers(RenderLayers::DEFAULT.with(3)),
             TaaSettings::default(),
-            RenderLayers::DEFAULT.with(3),
         ))
         .id();
-    let main = view(
+    let mut main = view(
         camera,
         scene.destination,
         pose(Vec3::new(0.0, 4.0, 12.0), Vec3::new(0.0, 0.0, -4.0)),
         perspective(0.7),
     );
+    main.view_layers = world.get::<Camera>(camera).unwrap().render_layers.mask();
     let mut rig = WaterPlanarReflectionRig3d {
         plane_origin: Vec3::ZERO,
         plane_normal: Vec3::Y,

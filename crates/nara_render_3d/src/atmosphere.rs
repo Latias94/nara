@@ -1,0 +1,238 @@
+//! Resolve live PBR baselines into the same pending generation as common grading.
+use crate::{Fog3d, FogMode3d, camera::ActiveCameraLenses};
+use nara_app::{App, CoreStage, PluginError};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, World};
+use nara_render_core::{ExtractedViews, RenderViewId, ViewOverrides};
+use nara_render_data::{
+    AtmosphereSet, AtmosphereSettings, Camera, DepthOfFieldSettings, FogVolumeSettings,
+    ResolvedAtmosphere, ResolvedFog, ResolvedFogMode, ViewVolumeWeights, VolumeDiagnostics,
+    VolumeObserver, VolumetricGodrays3d, blend_atmosphere,
+};
+use nara_scene::{EntityIdentity, EntityOrderKey, spatial::SpatialExtractSet};
+
+/// A managed producer samples its consumer's atmosphere, never its reflected eye.
+#[derive(Clone, Copy, Component)]
+pub struct PbrViewInheritance {
+    pub consumer: RenderViewId,
+    pub camera: Entity,
+    pub override_fog: bool,
+}
+
+pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(
+        CoreStage::Extract,
+        (
+            inherit_weights
+                .after(AtmosphereSet::Weights)
+                .before(AtmosphereSet::Grading)
+                .in_set(SpatialExtractSet::PublishViews),
+            compose.in_set(AtmosphereSet::Pbr),
+        ),
+    )?;
+    Ok(())
+}
+
+fn inherit_weights(
+    views: Option<Res<ExtractedViews>>,
+    parents: Query<&PbrViewInheritance>,
+    mut weights: ResMut<ViewVolumeWeights>,
+) {
+    let Some(views) = views else { return };
+    for view in views.as_slice() {
+        if let Ok(parent) = parents.get(view.camera_entity) {
+            weights.insert(
+                view.id,
+                VolumeObserver::Inherit(parent.consumer),
+                Vec::new(),
+            );
+        }
+    }
+}
+
+/// Camera fog before volume composition. An explicit reflection override with no
+/// component suppresses the scene environment, including for standalone packets.
+pub fn fog_for_view(world: &World, camera: Entity) -> Option<Fog3d> {
+    let local = world.get::<Fog3d>(camera).copied();
+    if world
+        .get::<PbrViewInheritance>(camera)
+        .is_some_and(|parent| parent.override_fog)
+    {
+        return local;
+    }
+    local.or_else(|| {
+        world
+            .get::<Fog3d>(crate::sky::scene_environment(world)?)
+            .copied()
+    })
+}
+
+/// Shared fallback for standalone frame packets and normal Extract publication.
+pub fn global_godrays(world: &World) -> Option<VolumetricGodrays3d> {
+    let query = world.try_query::<(Entity, &VolumetricGodrays3d)>()?;
+    query
+        .iter_manual(world)
+        .filter(|(e, v)| v.enabled && world.get::<Camera>(*e).is_none())
+        .min_by_key(|(e, _)| {
+            (
+                EntityOrderKey::new(*e, world.get::<EntityIdentity>(*e)),
+                e.to_bits(),
+            )
+        })
+        .map(|(_, v)| *v)
+}
+
+fn compose(world: &mut World) {
+    let Some(generation) = world
+        .resource::<ViewOverrides<ResolvedAtmosphere>>()
+        .pending_generation()
+    else {
+        return;
+    };
+    let Some(views) = world.get_resource::<ExtractedViews>() else {
+        return;
+    };
+    let weights = world.resource::<ViewVolumeWeights>();
+    let lenses = world.resource::<ActiveCameraLenses>();
+    let fallback = global_godrays(world);
+    let mut diagnostics = VolumeDiagnostics::default();
+    let mut results = Vec::new();
+    let mut inputs = Vec::new();
+    let views = views.as_slice();
+    for view in views.iter().filter(|v| v.mapping_3d().is_some()) {
+        let camera = view.camera_entity;
+        let producer = world.get::<PbrViewInheritance>(camera).is_some();
+        let godrays = world.get::<VolumetricGodrays3d>(camera).copied();
+        let dof = world.get::<DepthOfFieldSettings>(camera).copied();
+        if producer && godrays.is_none() && dof.is_none() {
+            continue;
+        }
+        // Only producer-authored channels are composed locally. Inherited channels
+        // already include the consumer's weights, including any fog diagnostics.
+        let base = ResolvedAtmosphere {
+            fog: if producer {
+                None
+            } else {
+                fog_for_view(world, camera).map(Into::into)
+            },
+            godrays: if producer {
+                godrays
+            } else {
+                godrays.or(fallback)
+            },
+            dof,
+            tilt_shift: None,
+        };
+        inputs.clear();
+        if weights.generation() == generation {
+            inputs.extend(
+                weights
+                    .get(view.id)
+                    .iter()
+                    .filter_map(|w| Some((w.weight, world.get::<AtmosphereSettings>(w.entity)?))),
+            );
+        }
+        let lens = lenses.0.get(&camera);
+        let mut resolved = blend_atmosphere(&base, &inputs, lens.is_some(), &mut diagnostics);
+        // A volume can supply a blur radius even when the camera has no authored DoF.
+        if let (Some(lens), Some(dof)) = (lens, resolved.dof.as_mut())
+            && dof.enabled
+        {
+            dof.focus_distance = lens.focus_distance;
+            dof.aperture_f_stop = lens.aperture_f_stop;
+            dof.focal_length_mm = lens.focal_length_mm;
+        }
+        results.push((view.id, resolved));
+    }
+    world
+        .resource_mut::<VolumeDiagnostics>()
+        .fog_mode_mismatches += diagnostics.fog_mode_mismatches;
+    world.resource_scope(
+        |world, mut table: nara_ecs::Mut<ViewOverrides<ResolvedAtmosphere>>| {
+            for (id, value) in results {
+                table.insert(id, value);
+            }
+            // Producers can sort before their consumers. Only a direct, same-frame parent is valid.
+            let views = world.resource::<ExtractedViews>().as_slice();
+            for view in views {
+                let Some(parent) = world.get::<PbrViewInheritance>(view.camera_entity) else {
+                    continue;
+                };
+                if !views
+                    .iter()
+                    .any(|v| v.id == parent.consumer && v.camera_entity == parent.camera)
+                    || world.get::<PbrViewInheritance>(parent.camera).is_some()
+                {
+                    continue;
+                }
+                if let Some(mut value) = table.pending(parent.consumer).cloned() {
+                    if let Some(local) = table.pending(view.id) {
+                        if world
+                            .get::<VolumetricGodrays3d>(view.camera_entity)
+                            .is_some()
+                        {
+                            value.godrays = local.godrays;
+                        }
+                        if world
+                            .get::<DepthOfFieldSettings>(view.camera_entity)
+                            .is_some()
+                        {
+                            value.dof = local.dof;
+                        }
+                    }
+                    if parent.override_fog {
+                        value.fog = world
+                            .get::<Fog3d>(view.camera_entity)
+                            .copied()
+                            .map(Into::into);
+                    }
+                    table.insert(view.id, value);
+                }
+            }
+        },
+    );
+}
+
+impl From<Fog3d> for ResolvedFog {
+    fn from(fog: Fog3d) -> Self {
+        let (mode, density) = match fog.mode {
+            FogMode3d::Linear { start, end } => (ResolvedFogMode::Linear { start, end }, 0.),
+            FogMode3d::Exponential { density } => (ResolvedFogMode::Exponential, density),
+            FogMode3d::ExponentialSquared { density } => {
+                (ResolvedFogMode::ExponentialSquared, density)
+            }
+        };
+        Self {
+            mode,
+            settings: FogVolumeSettings {
+                density,
+                color: fog.color,
+                base_height: fog.base_height,
+                height_falloff: fog.height_falloff,
+                sun_scattering: fog.sun_scattering,
+            },
+        }
+    }
+}
+impl From<ResolvedFog> for Fog3d {
+    fn from(fog: ResolvedFog) -> Self {
+        let FogVolumeSettings {
+            density,
+            color,
+            base_height,
+            height_falloff,
+            sun_scattering,
+        } = fog.settings;
+        let mode = match fog.mode {
+            ResolvedFogMode::Linear { start, end } => FogMode3d::Linear { start, end },
+            ResolvedFogMode::Exponential => FogMode3d::Exponential { density },
+            ResolvedFogMode::ExponentialSquared => FogMode3d::ExponentialSquared { density },
+        };
+        Self {
+            mode,
+            color,
+            base_height,
+            height_falloff,
+            sun_scattering,
+        }
+    }
+}

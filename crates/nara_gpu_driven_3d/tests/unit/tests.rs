@@ -72,6 +72,7 @@ fn cull_frame(
     let extent = Extent2d::new(7, 9).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id,
         camera_entity: Entity::PLACEHOLDER,
         target,

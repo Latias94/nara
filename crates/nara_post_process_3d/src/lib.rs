@@ -146,5 +146,9 @@ pub fn register_camera_post_process(
         )
         .map_err(WgpuRenderError::from)?;
     registry.append(&mut effects)?;
+    registry
+        .view_pass_mut::<Gpu3dPass>(pipeline)
+        .expect("validated 3D pipeline")
+        .add_depth_effect_diagnostics(camera::DOF_DIAGNOSTICS);
     Ok(())
 }

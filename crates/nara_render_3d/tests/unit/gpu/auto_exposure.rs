@@ -14,7 +14,7 @@ use crate::gpu::{
     Gpu3dPass,
     readback::{read_image, wait_for_submission},
 };
-use crate::{Camera3d, CameraCut3d, Mesh3d, PointLight, StandardMaterial};
+use crate::{Camera, CameraCut3d, Mesh3d, PointLight, StandardMaterial};
 
 #[test]
 #[ignore = "requires native Vulkan WGPU"]
@@ -70,7 +70,7 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
     let extent = nara_render_core::Extent2d::new(256, 256).unwrap();
     let viewport = nara_render_core::ViewportRect::from_extent(extent).unwrap();
     let image_packet = RenderImagePacket::new(image, extent).unwrap();
-    let camera = Camera3d::default();
+    let camera = Camera::pbr_3d();
     let mut render = |origin: Vec3, lateral: f32| {
         let mut world = World::new();
         register_spatial(&mut world);
@@ -105,6 +105,7 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
         schedule.run(&mut world);
         let mut views = ExtractedViews::default();
         views.push(nara_render_core::ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity,
             target: RenderTarget::Image(image),
@@ -159,7 +160,7 @@ fn histogram_adapts_and_snaps_in_hdr_composite_without_steady_state_allocations(
         .unwrap();
     let mut world = World::new();
     let camera = world
-        .spawn((Camera3d::default(), crate::AutoExposure3d::default()))
+        .spawn((Camera::pbr_3d(), crate::AutoExposure3d::default()))
         .id();
     let image = RenderImage2d::allocate_handle().unwrap();
     let extent = nara_render_core::Extent2d::new(16, 8).unwrap();
@@ -171,6 +172,7 @@ fn histogram_adapts_and_snaps_in_hdr_composite_without_steady_state_allocations(
     let mut render = |world: &World, luminance| {
         frames += 1;
         let mut candidate = vec![nara_render_core::ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id,
             camera_entity: camera,
             target: RenderTarget::Image(image),

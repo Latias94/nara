@@ -7,8 +7,9 @@ use super::*;
 const VIEW_SIDE: u32 = 96;
 const NEAR_COLOR: Color = Color::rgb(0.9, 0.06, 0.03);
 const FAR_COLOR: Color = Color::rgb(0.04, 0.8, 0.08);
-const LOD_PROJECTION: Projection3d = Projection3d::Orthographic {
-    viewport_height: 4.0,
+const LOD_PROJECTION: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 4.0,
     near: 0.1,
     far: 24.0,
 };
@@ -52,12 +53,17 @@ fn band(
 
 fn lod_view(world: &mut World, image: RenderImagePacket, x: u32, distance: f32) -> ExtractedView {
     let camera = world
-        .spawn(Camera3d::default().with_projection(LOD_PROJECTION))
+        .spawn(
+            Camera::pbr_3d()
+                .try_with_projection(LOD_PROJECTION)
+                .unwrap(),
+        )
         .id();
     let viewport = ViewportRect::new(x, 0, VIEW_SIDE, VIEW_SIDE).unwrap();
     ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(image.image()),
         viewport,
         LOD_PROJECTION
@@ -94,8 +100,13 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
     );
     let image_view = lod_view(&mut world, image, 0, 4.0);
     world
-        .entity_mut(image_view.camera_entity)
-        .insert(RenderLayers::ALL);
+        .get_mut::<Camera>(image_view.camera_entity)
+        .unwrap()
+        .render_layers = RenderLayers::ALL;
+    let image_view = ExtractedView {
+        view_layers: RenderLayers::ALL.mask(),
+        ..image_view
+    };
     let window_view = ExtractedView {
         target: RenderTarget::Window(window.id),
         ..image_view

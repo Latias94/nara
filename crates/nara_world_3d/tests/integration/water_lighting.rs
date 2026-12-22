@@ -13,10 +13,10 @@ use nara_asset::{
 use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    AmbientLight, AtmosphericSky3d, Camera3d, DayNightCycle3d, DayNightMoonLight, DayNightSunLight,
-    DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, Gpu3dPass, LightCookie3d, Mesh3d,
-    NotShadowCaster, PointLight, Projection3d, ReflectionProbe3d, Render3dCorePlugin,
-    ShadowConfig3d, Skybox, SpotLight, StandardMaterial, geometry,
+    AmbientLight, AtmosphericSky3d, Camera, CameraProjection, DayNightCycle3d, DayNightMoonLight,
+    DayNightSunLight, DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, Gpu3dPass, LightCookie3d,
+    Mesh3d, NotShadowCaster, PointLight, ReflectionProbe3d, Render3dCorePlugin, ShadowConfig3d,
+    Skybox, SpotLight, StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, MAX_VIEWS_PER_TARGET, PostProcessMode,
@@ -92,7 +92,7 @@ impl Offscreen {
         world: &World,
         camera: Entity,
         pose: Transform,
-        projection: Projection3d,
+        projection: CameraProjection,
     ) -> (Vec<[u8; 4]>, WgpuNativeWorkStats) {
         self.render_views(world, [(camera, pose)], projection)
     }
@@ -101,7 +101,7 @@ impl Offscreen {
         &mut self,
         world: &World,
         cameras: [(Entity, Transform); N],
-        projection: Projection3d,
+        projection: CameraProjection,
     ) -> (Vec<[u8; 4]>, WgpuNativeWorkStats) {
         let (output, work) = self.submit_views(world, self.image, cameras, projection);
         let bytes = readback_rgba8(&self.gpu, output.native_texture().unwrap()).unwrap();
@@ -114,7 +114,7 @@ impl Offscreen {
         world: &World,
         image: RenderImagePacket,
         cameras: [(Entity, Transform); N],
-        projection: Projection3d,
+        projection: CameraProjection,
     ) -> (WgpuImageOutput, WgpuNativeWorkStats) {
         let extent = image.extent();
         let width = extent.width / N as u32;
@@ -123,6 +123,7 @@ impl Offscreen {
             let viewport =
                 ViewportRect::new(index as u32 * width, 0, width, extent.height).unwrap();
             views.push(ExtractedView {
+                view_layers: world.get::<Camera>(camera).unwrap().render_layers.mask(),
                 id: self.views[index],
                 camera_entity: camera,
                 target: RenderTarget::Image(image.image()),
@@ -180,10 +181,11 @@ fn infinite_ocean_exclusion_and_custom_surface_reuse_pipelines() {
     const EDGE: usize = 320;
     let mut render = Offscreen::new(EDGE as u32, EDGE as u32).without_post_processing();
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let pose = overhead_camera();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 8.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 8.0,
         near: 0.1,
         far: 40.0,
     };
@@ -352,7 +354,7 @@ fn water_body_reflectance_follows_day_night_cycle() {
         .unwrap();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             pose,
             AtmosphericSky3d::noon(),
             DayNightCycle3d {
@@ -376,7 +378,7 @@ fn water_body_reflectance_follows_day_night_cycle() {
             .unwrap()
             .time_of_day_hours = hour;
         app.update_with_delta(Duration::ZERO).unwrap();
-        let (pixels, _) = render.render(app.world(), camera, pose, Projection3d::default());
+        let (pixels, _) = render.render(app.world(), camera, pose, CameraProjection::default());
         pixels[40 * 112 + 56]
     });
     assert_eq!(app.world().get::<Water3d>(entity), Some(&water));
@@ -456,7 +458,7 @@ fn water_refraction_preserves_the_fogged_background_at_unit_transmittance() {
     let mut world = World::new();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             Fog3d {
                 color: Color::rgb(0.12, 0.43, 0.72),
                 mode: FogMode3d::Exponential { density: 0.13 },
@@ -476,8 +478,9 @@ fn water_refraction_preserves_the_fogged_background_at_unit_transmittance() {
         ));
     }
     let pose = overhead_camera();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 6.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 6.0,
         near: 0.1,
         far: 40.0,
     };
@@ -521,7 +524,7 @@ fn water_refraction_preserves_the_fogged_background_at_unit_transmittance() {
 fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
     const SIDE: u32 = 96;
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let projector = Transform::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
     let texture = ImageAsset::new(
         ImageExtent::new(2, 1),
@@ -549,8 +552,9 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
     let pose = Transform::from_translation(Vec3::new(0.0, 6.0, 5.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 6.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 6.0,
         near: 0.1,
         far: 24.0,
     };
@@ -615,7 +619,7 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
 #[ignore = "requires a native Vulkan adapter"]
 fn black_spot_cookie_blocks_light_on_mesh_water_and_froxel() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let projector = Transform::from_looking_to(Vec3::Y * 4.0, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
     let light = world
         .spawn((
@@ -652,10 +656,19 @@ fn black_spot_cookie_blocks_light_on_mesh_water_and_froxel() {
             _ => unreachable!(),
         }
         .id();
-        let (lit, _) = render.render(&world, camera, overhead_camera(), Projection3d::default());
+        let (lit, _) = render.render(
+            &world,
+            camera,
+            overhead_camera(),
+            CameraProjection::default(),
+        );
         world.entity_mut(light).insert(black.clone());
-        let (blocked, _) =
-            render.render(&world, camera, overhead_camera(), Projection3d::default());
+        let (blocked, _) = render.render(
+            &world,
+            camera,
+            overhead_camera(),
+            CameraProjection::default(),
+        );
         render.capture(&format!("spot-{surface}-lit"), &lit);
         render.capture(&format!("spot-{surface}-blocked"), &blocked);
         let (lit, blocked) = (render.center_pixel(&lit), render.center_pixel(&blocked));
@@ -672,7 +685,7 @@ fn black_spot_cookie_blocks_light_on_mesh_water_and_froxel() {
 #[ignore = "requires a native Vulkan adapter"]
 fn distant_water_keeps_its_cluster_light_after_64_nearby_lights() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let target = Vec3::new(0.0, 0.0, -45.0);
     let pose = Transform::from_translation(Vec3::new(0.0, 20.0, 30.0))
         .try_looking_at(target, Vec3::Y)
@@ -695,7 +708,7 @@ fn distant_water_keeps_its_cluster_light_after_64_nearby_lights() {
             )),
         ));
     }
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: 0.8,
         near: 0.1,
         far: Some(128.0),
@@ -728,7 +741,7 @@ fn a_wall_shadows_the_water_specular_highlight_of_a_spotlight() {
         local_shadow_resolution: 256,
         ..Default::default()
     });
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let pose = Transform::from_translation(Vec3::new(0.0, 4.0, 7.0))
         .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap();
@@ -752,7 +765,7 @@ fn a_wall_shadows_the_water_specular_highlight_of_a_spotlight() {
         Color::BLACK,
     );
     let mut render = Offscreen::new(112, 96).without_post_processing();
-    let projection = Projection3d::default();
+    let projection = CameraProjection::default();
     let (dark, _) = render.render(&world, camera, pose, projection);
     world.spawn((
         SpotLight {
@@ -781,7 +794,7 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
     let mut world = World::new();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             Skybox {
                 color: Color::rgb(0.02, 0.20, 0.02),
                 ..Default::default()
@@ -790,7 +803,7 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
         .id();
     let water = world.spawn((flat_water(), GlobalTransform::IDENTITY)).id();
     let pose = overhead_camera();
-    let projection = Projection3d::default();
+    let projection = CameraProjection::default();
     let mut render = Offscreen::new(80, 80).without_post_processing();
     let maps = [[1.6, 0.0, 0.0], [0.0, 0.0, 1.6]]
         .map(|rgb| EnvironmentMap::try_equirectangular(2, 1, vec![rgb; 2]).unwrap());
@@ -834,7 +847,7 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
 #[ignore = "requires a native Vulkan adapter"]
 fn two_unshadowed_directional_lights_both_illuminate_water() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     world.spawn((flat_water(), GlobalTransform::IDENTITY));
     let [red, blue] = [
         (-0.6, Color::rgb(1.0, 0.0, 0.0)),
@@ -856,7 +869,7 @@ fn two_unshadowed_directional_lights_both_illuminate_water() {
     });
     let mut render = Offscreen::new(80, 80).without_post_processing();
     let pose = overhead_camera();
-    let projection = Projection3d::default();
+    let projection = CameraProjection::default();
     let (both, _) = render.render(&world, camera, pose, projection);
     world.entity_mut(blue).insert(InheritedVisibility::HIDDEN);
     let (only_red, _) = render.render(&world, camera, pose, projection);
@@ -900,11 +913,12 @@ fn nine_water_views_pack_two_surfaces_without_steady_gpu_buffer_allocations() {
         ));
     }
     let cameras: [_; VIEW_COUNT] =
-        std::array::from_fn(|_| (world.spawn(Camera3d::default()).id(), overhead_camera()));
+        std::array::from_fn(|_| (world.spawn(Camera::pbr_3d()).id(), overhead_camera()));
     let mut render =
         Offscreen::new((EDGE * VIEW_COUNT) as u32, EDGE as u32).without_post_processing();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 8.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 8.0,
         near: 0.1,
         far: 40.0,
     };
@@ -933,11 +947,11 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
         color: Color::WHITE,
         intensity: 0.10,
     });
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let pose = Transform::from_translation(Vec3::new(0.0, 4.0, 8.0))
         .try_looking_at(Vec3::new(0.0, 0.5, -2.0), Vec3::Y)
         .unwrap();
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: 0.92,
         near: 0.1,
         far: Some(120.0),
@@ -1103,7 +1117,7 @@ fn wake_camera(rotation: Quat) -> Transform {
         .unwrap()
 }
 
-const WAKE_PROJECTION: Projection3d = Projection3d::Perspective {
+const WAKE_PROJECTION: CameraProjection = CameraProjection::Perspective {
     fov_y: 0.8,
     near: 0.1,
     far: Some(80.0),
@@ -1129,7 +1143,7 @@ fn water_optics_and_wakes_preserve_detail_at_large_coordinates() {
     let mut draw = |offset: Vec3, projection| {
         let mut world = World::new();
         wake_lighting(&mut world);
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let mut pose = Transform::from_translation(Vec3::new(0.0, 4.0, 8.0))
             .try_looking_at(Vec3::new(0.0, 0.5, -2.0), Vec3::Y)
             .unwrap();
@@ -1184,8 +1198,9 @@ fn water_optics_and_wakes_preserve_detail_at_large_coordinates() {
 
     for projection in [
         WAKE_PROJECTION,
-        Projection3d::Orthographic {
-            viewport_height: 15.0,
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 15.0,
             near: 0.1,
             far: 80.0,
         },
@@ -1220,7 +1235,12 @@ fn overlapping_split_screen_wakes_keep_their_layer_budget() {
     let pose = wake_camera(Quat::IDENTITY);
     let cameras = layers.map(|layer| {
         world.spawn(wake_water(layer));
-        (world.spawn((Camera3d::default(), pose, layer)).id(), pose)
+        (
+            world
+                .spawn((Camera::pbr_3d().with_render_layers(layer), pose))
+                .id(),
+            pose,
+        )
     });
     let mut render = Offscreen::new((WIDTH * 2) as u32, HEIGHT as u32);
     let boat = wake_boat();
@@ -1297,7 +1317,7 @@ fn tilted_water_reserves_the_wake_budget_for_moving_contacts() {
         Transform::from_rotation(rotation),
     ));
     let pose = wake_camera(rotation);
-    let camera = world.spawn((Camera3d::default(), pose)).id();
+    let camera = world.spawn((Camera::pbr_3d(), pose)).id();
     let mut render = Offscreen::new(192, 144).without_post_processing();
     let boat = wake_boat();
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -1346,11 +1366,10 @@ fn tilted_water_reserves_the_wake_budget_for_moving_contacts() {
 #[ignore = "requires a native Vulkan adapter"]
 fn planar_reflection_removes_the_producer_exposure_before_blending() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let producer = world
         .spawn((
-            Camera3d::default(),
-            RenderLayers::layer(1),
+            Camera::pbr_3d().with_render_layers(RenderLayers::layer(1)),
             Skybox {
                 color: Color::rgb(0.18, 0.02, 0.12),
                 ..Default::default()
@@ -1373,9 +1392,14 @@ fn planar_reflection_removes_the_producer_exposure_before_blending() {
         WaterPlanarReflection(reflection.image()),
     ));
     let pose = overhead_camera();
-    let projection = Projection3d::default();
+    let projection = CameraProjection::default();
     let [neutral, boosted] = [0.0_f32, 1.0].map(|exposure| {
-        world.get_mut::<Camera3d>(producer).unwrap().exposure = exposure;
+        world
+            .get_mut::<Camera>(producer)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .exposure = exposure;
         let (output, _) = render.submit_views(&world, reflection, [(producer, pose)], projection);
         world
             .get_resource_or_init::<WaterPlanarReflections>()
@@ -1463,7 +1487,7 @@ fn textured_cliff_reflects_in_physically_lit_water() {
     let sun = Vec3::new(-0.45, 0.80, 0.41).normalize();
     let camera = world
         .spawn((
-            Camera3d::default(),
+            Camera::pbr_3d(),
             AtmosphericSky3d {
                 sun_direction: sun,
                 ..AtmosphericSky3d::noon()
@@ -1529,7 +1553,7 @@ fn textured_cliff_reflects_in_physically_lit_water() {
     let pose = Transform::from_translation(Vec3::new(4.0, 4.8, 14.0))
         .try_looking_at(Vec3::new(0.0, 1.7, -9.0), Vec3::Y)
         .unwrap();
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: 0.77,
         near: 0.1,
         far: Some(180.0),

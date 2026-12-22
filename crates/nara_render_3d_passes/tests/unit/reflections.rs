@@ -2,7 +2,7 @@ use bytemuck::Zeroable;
 use nara_core::{BoundingSphere, Mat4, Vec3};
 use nara_ecs::{Disabled, Entity, Schedule, World};
 use nara_ibl_3d::{EnvironmentMap, IblCache};
-use nara_render_3d_extract::camera::Projection3d;
+use nara_render_3d_extract::camera::CameraProjection;
 use nara_render_core::ViewportRect;
 use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode, RenderLayers};
 use nara_scene::{
@@ -72,7 +72,7 @@ fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
     spatial.add_systems(propagate_spatial);
     spatial.run(&mut world);
 
-    let mapping = Projection3d::default()
+    let mapping = CameraProjection::default()
         .view_mapping(
             Mat4::from_translation(Vec3::Z * 6.0),
             ViewportRect::new(0, 0, 64, 64).unwrap(),
@@ -155,7 +155,7 @@ fn admitted_probes_keep_their_sources_and_captures_after_extraction_changes() {
 
 fn extracted_probe(extractor: &mut ReflectionExtractor, world: &World, entity: Entity) -> Probe {
     let origin = world.get::<GlobalTransform>(entity).unwrap().translation();
-    let mapping = Projection3d::default()
+    let mapping = CameraProjection::default()
         .view_mapping(
             Mat4::from_translation(origin + Vec3::Z * 6.0),
             ViewportRect::new(0, 0, 64, 64).unwrap(),
@@ -261,12 +261,13 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
     let target = RenderTarget::Image(image);
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target,
         order: 0,
         viewport,
-        mapping: Projection3d::default()
+        mapping: CameraProjection::default()
             .view_mapping(Mat4::IDENTITY, viewport)
             .unwrap()
             .into(),

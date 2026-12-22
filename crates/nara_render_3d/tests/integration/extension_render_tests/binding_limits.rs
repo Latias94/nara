@@ -121,7 +121,7 @@ fn webgpu_default_limits_fullest_binding_combinations() {
     let camera = world
         .spawn((
             HdrSettings::linear(),
-            Camera3d::default(),
+            Camera::pbr_3d(),
             environment.clone(),
             ao,
         ))
@@ -150,7 +150,12 @@ fn webgpu_default_limits_fullest_binding_combinations() {
             .entity_mut(surface)
             .insert((stock_material(tier, maps.clone()), custom));
         for samples in SAMPLE_MODES {
-            world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+            world
+                .get_mut::<Camera>(camera)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = samples;
             let mut render = |world: &World, name: &str| {
                 let input = RenderInput::capture(world, packet.clone());
                 let (output, _) = renderer.render_to_image(world, &input).unwrap();

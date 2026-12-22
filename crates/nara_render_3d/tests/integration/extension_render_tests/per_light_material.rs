@@ -51,11 +51,17 @@ fn custom_per_light_material_tints_csm_shadows_and_preserves_local_light() {
         ..Default::default()
     });
     world.spawn((
-        Camera3d {
+        Camera {
+            pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                nara_render_data::Pbr3dCameraConfig {
+                    msaa: MsaaSamples::Off,
+                    ..Default::default()
+                },
+            ),
             projection: ORTHOGRAPHIC,
-            msaa: MsaaSamples::Off,
+
             target: RenderTarget::Image(image.image()),
-            ..Default::default()
+            ..Camera::pbr_3d()
         },
         HdrSettings::linear(),
     ));

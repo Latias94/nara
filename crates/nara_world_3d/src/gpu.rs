@@ -68,7 +68,7 @@ mod celestial_radiance_tests {
 #[cfg(test)]
 mod volume_view_tests {
     use nara_core::{Mat4, Vec3};
-    use nara_render_3d::Projection3d;
+    use nara_render_3d::CameraProjection;
     use nara_render_core::ViewportRect;
 
     use super::rebase_previous_raster_clip;
@@ -81,9 +81,10 @@ mod volume_view_tests {
         let point = Vec3::new(2.0, -3.0, -32.0);
         let jitter = Vec3::new(0.003, -0.004, 0.0);
         for projection in [
-            Projection3d::default(),
-            Projection3d::Orthographic {
-                viewport_height: 64.0,
+            CameraProjection::default(),
+            CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 64.0,
                 near: 0.1,
                 far: 100.0,
             },
@@ -118,14 +119,15 @@ fn scene_lighting_demand_is_available_before_world_feature_extraction() {
     };
     use nara_core::{Mat4, Vec2, Vec3};
     use nara_ecs::World;
-    use nara_render_3d::{FeatureFlags, Projection3d, RenderFeature3d};
+    use nara_render_3d::{CameraProjection, FeatureFlags, RenderFeature3d};
     use nara_render_data::{RenderLayers, VolumetricFog3d};
     use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
     let mut world = World::new();
     let active = world.spawn(RenderLayers::DEFAULT).id();
     let excluded = world.spawn(RenderLayers::layer(5)).id();
-    let mapping = Projection3d::Orthographic {
-        viewport_height: 24.,
+    let mapping = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 24.,
         near: 0.1,
         far: 50.,
     }
@@ -158,7 +160,7 @@ fn scene_lighting_demand_is_available_before_world_feature_extraction() {
         Box::new(VolumetricFogFeature3d::default()),
     ];
     for cameras in [[active, excluded], [excluded, active]] {
-        let frame = test_frame(cameras.map(|camera| (camera, mapping)));
+        let frame = test_frame(&world, cameras.map(|camera| (camera, mapping)));
         for (index, feature) in features.iter_mut().enumerate() {
             feature.inspect_demand(&world, &[&frame]);
             assert!(

@@ -3,7 +3,7 @@ use nara_core::{Color, Quat, Vec3};
 use nara_ecs::{Entity, World};
 use nara_gi_3d::{SscsSettings, SsilSettings};
 use nara_render_3d::{
-    AmbientLight, Camera3d, CameraLightingCut3d, DirectionalLight, GtaoSettings, MsaaSamples,
+    AmbientLight, Camera, CameraLightingCut3d, DirectionalLight, GtaoSettings, MsaaSamples,
     NotShadowCaster, PointLight, ShadowConfig3d, StandardMaterial,
 };
 use nara_scene::spatial::{GlobalTransform, Transform};
@@ -99,7 +99,13 @@ fn sscs_matches_the_second_directional_caster_without_gtao() {
     let mut scene = RenderTest::new(|_| {});
     contacts(&mut scene.world);
     for msaa in [MsaaSamples::Off, MsaaSamples::X4] {
-        scene.world.get_mut::<Camera3d>(scene.camera).unwrap().msaa = msaa;
+        scene
+            .world
+            .get_mut::<Camera>(scene.camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = msaa;
         scene
             .world
             .entity_mut(scene.camera)

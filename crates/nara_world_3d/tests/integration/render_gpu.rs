@@ -5,8 +5,8 @@ use nara_asset::model::{AlphaMode, Material3dAsset, Material3dDescriptor, Shadin
 use nara_core::{Color, Mat4, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, GtaoSettings, Mesh3d, MsaaSamples,
-    NotShadowCaster, Projection3d, ShadowConfig3d, Skybox, StandardMaterial, geometry,
+    AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass, GtaoSettings, Mesh3d,
+    MsaaSamples, NotShadowCaster, ShadowConfig3d, Skybox, StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -45,7 +45,7 @@ struct FrameView {
     frame_index: u64,
     camera_entity: nara_ecs::Entity,
     camera_pose: Mat4,
-    projection: Projection3d,
+    projection: CameraProjection,
     clear: Color,
 }
 
@@ -58,6 +58,7 @@ fn render_readback(
     let extent = req.image.extent();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let view = ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: req.camera_entity,
         target: RenderTarget::Image(req.image.image()),
@@ -198,9 +199,7 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
         ),
     ));
 
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -211,7 +210,7 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
         .unwrap()
         .affine()
         .into();
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: FRAC_PI_4,
         near: 0.1,
         far: Some(120.0),
@@ -223,7 +222,12 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
         (MsaaSamples::X4, 0.0),
     ];
     for (frame, (samples, skirt_depth)) in cases.into_iter().enumerate() {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         world
             .get_mut::<Terrain3d>(terrain_entity)
             .unwrap()
@@ -359,9 +363,7 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
         ))
         .id();
 
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -371,7 +373,7 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
         .unwrap()
         .affine()
         .into();
-    let projection = Projection3d::Perspective {
+    let projection = CameraProjection::Perspective {
         fov_y: FRAC_PI_4,
         near: 0.1,
         far: Some(120.0),
@@ -425,7 +427,7 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
     let refl_camera = world
         .spawn((
             HdrSettings::linear(),
-            Camera3d::default(),
+            Camera::pbr_3d(),
             Skybox {
                 color: Color::rgb(1.0, 0.0, 1.0),
                 ..Default::default()
@@ -583,9 +585,7 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
         GlobalTransform::from_transform(bg_tf),
     ));
 
-    let camera = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
-        .id();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -594,14 +594,20 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
         .unwrap()
         .affine()
         .into();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 10.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 10.0,
         near: 0.1,
         far: 40.0,
     };
 
     for (frame, samples) in [MsaaSamples::Off, MsaaSamples::X4].into_iter().enumerate() {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let (pixels, _) = render_readback(
             &gpu,
             &mut renderer,
@@ -680,7 +686,7 @@ fn terrain_casts_directional_shadow_onto_a_stock_receiver() {
     terrain.settings.skirt_depth = 0.0;
     world.spawn((terrain, Transform::IDENTITY, GlobalTransform::IDENTITY));
     let camera = world
-        .spawn((Camera3d::default(), GtaoSettings::default()))
+        .spawn((Camera::pbr_3d(), GtaoSettings::default()))
         .id();
     let extent = Extent2d::new(96, 96).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -690,8 +696,9 @@ fn terrain_casts_directional_shadow_onto_a_stock_receiver() {
         .unwrap()
         .affine()
         .into();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 12.0,
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 12.0,
         near: 0.1,
         far: 25.0,
     };
@@ -766,7 +773,7 @@ fn underwater_refraction_applies_camera_exposure_once() {
         refraction_strength: 0.0,
         ..Default::default()
     };
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let image = RenderImagePacket::new(
         RenderImage2d::allocate_handle().unwrap(),
         Extent2d::new(64, 64).unwrap(),
@@ -785,8 +792,9 @@ fn underwater_refraction_applies_camera_exposure_once() {
         frame_index,
         camera_entity: camera,
         camera_pose: pose,
-        projection: Projection3d::Orthographic {
-            viewport_height: 6.0,
+        projection: CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 6.0,
             near: 0.1,
             far: 25.0,
         },
@@ -796,7 +804,12 @@ fn underwater_refraction_applies_camera_exposure_once() {
     world.spawn((water, GlobalTransform::IDENTITY));
     let center = 32 * 64 + 32;
     let refracted = [0.0, 1.0].map(|ev| {
-        world.get_mut::<Camera3d>(camera).unwrap().exposure = ev;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .exposure = ev;
         let (pixels, _) = render_readback(&gpu, &mut renderer, &world, frame(ev as u64 + 1));
         pixels[center]
     });

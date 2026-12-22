@@ -123,7 +123,7 @@ fn scene_color_snapshot_is_physical_and_reads_opaque_at_both_sample_counts() {
         Vec3::NEG_Z * 3.0,
         unlit(Color::rgb(0.0, 0.0, 1.0), AlphaMode::Opaque),
     );
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     propagate_scene(&mut world);
     let view = full_view(image, camera, Mat4::IDENTITY);
     let packet = single_target(image, [view]);
@@ -143,7 +143,12 @@ fn scene_color_snapshot_is_physical_and_reads_opaque_at_both_sample_counts() {
         ),
     ];
     for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()

@@ -10,15 +10,15 @@ use nara_ecs::{
 use nara_render_data::render_assets3d::image_slot;
 use nara_scene::{
     components::{
-        Camera3dSource, EnvironmentMapSource, ModelScene3dSource, Projection3dSource,
-        ReflectionProbe3dSource, SceneAssetLinks, SkyboxSource,
+        EnvironmentMapSource, ModelScene3dSource, ReflectionProbe3dSource, SceneAssetLinks,
+        SkyboxSource,
     },
     register_scene_dependency_kinds,
 };
 
 use crate::{
-    Camera3d, DetailLayer3d, EnvironmentMap, Fog3d, LightCookie3d, Mesh3d, MsaaSamples,
-    MultiMesh3d, ProceduralSky, Projection3d, ReflectionProbe3d, Skybox, StandardMaterial,
+    DetailLayer3d, EnvironmentMap, Fog3d, LightCookie3d, Mesh3d, MultiMesh3d, ProceduralSky,
+    ReflectionProbe3d, Skybox, StandardMaterial,
 };
 
 pub(super) fn register_dependency_kinds(app: &mut App) -> Result<(), PluginError> {
@@ -38,7 +38,6 @@ struct Hydrated<S: Component, R: Send + Sync + 'static> {
 }
 
 pub(crate) fn hydrate(world: &mut World) {
-    hydrate_cameras(world);
     sync_source(world, |_, _| (), |source, (), _| Fog3d::from_source(source));
     sync_source(
         world,
@@ -192,43 +191,6 @@ fn request_slots<T: Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {
             let _ = AssetResolver::request(world, &slot);
         }
     }
-}
-
-fn hydrate_cameras(world: &mut World) {
-    sync_source(
-        world,
-        |world, entity| world.get::<Projection3dSource>(entity).copied(),
-        |source: &Camera3dSource, projection, live: Option<&Camera3d>| {
-            source.validate().ok()?;
-            let projection = projection.unwrap_or_default();
-            projection.validate().ok()?;
-            let projection = match projection.orthographic_height {
-                Some(viewport_height) => Projection3d::Orthographic {
-                    viewport_height,
-                    near: projection.near,
-                    far: projection.far.unwrap_or(1_000.0),
-                },
-                None => Projection3d::Perspective {
-                    fov_y: projection.fov_y,
-                    near: projection.near,
-                    far: projection.far,
-                },
-            };
-            Some(Camera3d {
-                enabled: source.enabled,
-                order: source.order,
-                clear_color: source.clear_color,
-                aspect_ratio: source.aspect_ratio,
-                msaa: if source.msaa_4x {
-                    MsaaSamples::X4
-                } else {
-                    MsaaSamples::Off
-                },
-                projection,
-                ..live.copied().unwrap_or_default()
-            })
-        },
-    );
 }
 
 fn sync_source<S, T, R>(

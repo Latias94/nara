@@ -11,7 +11,8 @@ use nara_render_core::{
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use crate::{
-    DirectionalLight, Gpu3dPass, Material3d, Mesh3d, PointLight, Projection3d, SpotLight, geometry,
+    CameraProjection, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, PointLight, SpotLight,
+    geometry,
     gpu::readback::{read_image, wait_for_submission},
 };
 
@@ -46,13 +47,14 @@ fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
     let mut views = ExtractedViews::default();
     let cameras = [
         (
-            Projection3d::default(),
+            CameraProjection::default(),
             Vec3::new(0.0, 9.0, 12.0),
             ViewportRect::new(3, 4, 41, 41).unwrap(),
         ),
         (
-            Projection3d::Orthographic {
-                viewport_height: 13.0,
+            CameraProjection::Orthographic {
+                zoom: 1.0,
+                height: 13.0,
                 near: 0.2,
                 far: 42.0,
             },
@@ -63,6 +65,7 @@ fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
     for (order, (projection, eye, viewport)) in cameras.into_iter().enumerate() {
         let pose = look_to_mat4(eye, -eye.normalize(), Vec3::Y).inverse();
         views.push(ExtractedView {
+            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: world.spawn(HdrSettings::linear()).id(),
             target: RenderTarget::Image(image.image()),

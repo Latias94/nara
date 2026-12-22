@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use nara_core::{Vec2, Vec3};
 use nara_gi_3d::SsilSettings;
 use nara_render_3d::{
-    Camera3d, CameraLightingCut3d, FeatureDescriptor, FeatureFlags, MsaaSamples, Render3dShared,
+    Camera, CameraLightingCut3d, FeatureDescriptor, FeatureFlags, MsaaSamples, Render3dShared,
     RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, ViewBlackboard,
 };
 use nara_render_core::gpu::{RasterPipeline, WgpuRenderError};
@@ -33,9 +33,15 @@ fn opaque_history_captures_after_opaque_depth_with_terrain_foliage_and_gi() {
             pass.register_feature(HistorySample(readback.clone()));
         });
         scene.world.entity_mut(scene.camera).insert((
-            Camera3d {
-                msaa,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             SsilSettings::default(),
             volume(),

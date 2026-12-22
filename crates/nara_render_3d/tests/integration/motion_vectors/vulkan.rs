@@ -12,8 +12,8 @@ use nara_asset::{
 use nara_core::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    Camera3d, CameraLightingCut3d, Gpu3dPass, Mesh3d, MotionVectors3d, MsaaSamples, MultiMesh3d,
-    MultiMesh3dInstance, MultiMesh3dInstances, Projection3d, Render3dCorePlugin, Render3dShared,
+    Camera, CameraLightingCut3d, CameraProjection, Gpu3dPass, Mesh3d, MotionVectors3d, MsaaSamples,
+    MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, Render3dCorePlugin, Render3dShared,
     RenderFeature3d, RenderFeature3dPrepare, RenderLayers, SkinnedMesh, StandardMaterial,
     TemporalJitter3d, ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
 };
@@ -66,12 +66,13 @@ const EXTENT: Extent2d = Extent2d {
     height: 96,
 };
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
-const ORTHO: Projection3d = Projection3d::Orthographic {
-    viewport_height: 4.0,
+const ORTHO: CameraProjection = CameraProjection::Orthographic {
+    zoom: 1.0,
+    height: 4.0,
     near: 0.1,
     far: 60.0,
 };
-const PERSPECTIVE: Projection3d = Projection3d::Perspective {
+const PERSPECTIVE: CameraProjection = CameraProjection::Perspective {
     fov_y: 1.0,
     near: 0.1,
     far: Some(150.0),
@@ -312,14 +313,20 @@ impl Fixture {
     fn camera(
         &mut self,
         samples: MsaaSamples,
-        projection: Projection3d,
+        projection: CameraProjection,
         pose: Transform,
     ) -> Entity {
-        let camera = Camera3d {
-            msaa: samples,
+        let camera = Camera {
+            pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                nara_render_data::Pbr3dCameraConfig {
+                    msaa: samples,
+                    ..Default::default()
+                },
+            ),
+
             projection,
             target: RenderTarget::Image(self.image.image()),
-            ..Default::default()
+            ..Camera::pbr_3d()
         };
         self.world()
             .spawn((camera, pose, MotionVectors3d { enabled: true }))
@@ -1079,7 +1086,7 @@ fn empty_view_sky_ignores_camera_translation_and_tracks_rotation() {
     let mut fixture = Fixture::new();
     let camera = fixture.camera(
         MsaaSamples::X4,
-        Projection3d::default(),
+        CameraProjection::default(),
         Transform::default(),
     );
     let mut harness = fixture.start();
@@ -1474,13 +1481,13 @@ fn geometry_cuts_zero_velocity_but_lighting_cuts_preserve_it() {
     );
     harness.frame();
     assert!(!harness.observe(camera).metadata.temporal.reset_lighting);
-    harness.change(|world| world.get_mut::<Camera3d>(camera).unwrap().projection = ORTHO);
+    harness.change(|world| world.get_mut::<Camera>(camera).unwrap().projection = ORTHO);
     harness.frame();
     assert!(harness.observe(camera).metadata.temporal.reset_geometry);
     harness.readback().assert_all_zero();
 
     harness.change(|world| {
-        world.get_mut::<Camera3d>(camera).unwrap().viewport = ViewportRect::new(16, 12, 96, 72);
+        world.get_mut::<Camera>(camera).unwrap().viewport = ViewportRect::new(16, 12, 96, 72);
     });
     harness.frame();
     let resized = harness.observe(camera);
@@ -1573,8 +1580,8 @@ fn split_screen_only_writes_velocity_for_enabled_views() {
     let width = EXTENT.width / 2;
     let [left, right] = [0, width].map(|x| ViewportRect::new(x, 0, width, EXTENT.height).unwrap());
     let world = fixture.world();
-    world.get_mut::<Camera3d>(a).unwrap().viewport = Some(left);
-    let mut camera_b = world.get_mut::<Camera3d>(b).unwrap();
+    world.get_mut::<Camera>(a).unwrap().viewport = Some(left);
+    let mut camera_b = world.get_mut::<Camera>(b).unwrap();
     camera_b.viewport = Some(right);
     camera_b.order = 1;
     world.entity_mut(a).insert(TemporalJitter3d::default());
@@ -1656,8 +1663,8 @@ fn empty_load_overlay_preserves_underlying_velocity() {
     let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform::default());
     let overlay = fixture.camera(MsaaSamples::Off, ORTHO, Transform::default());
     let world = fixture.world();
-    world.get_mut::<Camera3d>(overlay).unwrap().order = 1;
-    world.entity_mut(overlay).insert(RenderLayers::layer(1));
+    world.get_mut::<Camera>(overlay).unwrap().order = 1;
+    world.get_mut::<Camera>(overlay).unwrap().render_layers = RenderLayers::layer(1);
     let wall = spawn_mesh(
         world,
         geometry::quad(Vec2::splat(2.0)).unwrap(),
@@ -1715,7 +1722,7 @@ fn temporal_slot_gaps_preserve_motion_and_jitter_continuity() {
         let x = if index.is_multiple_of(2) { 0.0 } else { 0.25 };
         harness.observations.borrow_mut().write_history = write;
         harness.change(|world| {
-            let mut camera = world.get_mut::<Camera3d>(camera).unwrap();
+            let mut camera = world.get_mut::<Camera>(camera).unwrap();
             camera.target = target;
             camera.enabled = enabled;
             world.get_mut::<Transform>(wall).unwrap().translation.x = x;

@@ -53,8 +53,8 @@ mod native {
     use nara_core::{Color, Quat};
     use nara_ecs::{ChildOf, Entity, World};
     use nara_render_3d::{
-        Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass, Mesh3d, MsaaSamples,
-        Projection3d, Render3dCorePlugin, RenderFeature3d, RenderFeature3dPrepare,
+        Camera, CameraCut3d, CameraProjection, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
+        Mesh3d, MsaaSamples, Render3dCorePlugin, RenderFeature3d, RenderFeature3dPrepare,
         StandardMaterial, geometry,
     };
     use nara_render_core::{
@@ -289,7 +289,7 @@ mod native {
     struct Shot {
         eye: Vec3,
         target: Vec3,
-        projection: Projection3d,
+        projection: CameraProjection,
         clear: Color,
     }
 
@@ -298,7 +298,7 @@ mod native {
             Self {
                 eye,
                 target,
-                projection: Projection3d::Perspective {
+                projection: CameraProjection::Perspective {
                     fov_y: FRAC_PI_4,
                     near: 0.1,
                     far: None,
@@ -423,6 +423,7 @@ mod native {
                 .insert(GlobalTransform::from_transform(pose));
             let viewport = self.viewport();
             let mut views = vec![ExtractedView {
+                view_layers: nara_render_core::RenderLayerMask::DEFAULT,
                 id: self.id,
                 camera_entity: camera,
                 target: RenderTarget::Image(self.image.image()),
@@ -605,8 +606,9 @@ mod native {
         let mut views = ExtractedViews::default();
         for image in [test.image, sibling] {
             views.push(ExtractedView {
+                view_layers: nara_render_core::RenderLayerMask::DEFAULT,
                 id: RenderViewId::try_acquire().unwrap(),
-                camera_entity: world.spawn(Camera3d::default()).id(),
+                camera_entity: world.spawn(Camera::pbr_3d()).id(),
                 target: RenderTarget::Image(image.image()),
                 viewport,
                 mapping: shot.mapping(viewport).into(),
@@ -650,7 +652,7 @@ mod native {
     fn water_ocean_culls_finite_surfaces_and_caps_foam_without_dropping_draws() {
         let mut test = Harness::new();
         let mut world = World::new();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let shot = Shot::new(Vec3::new(0.0, 11.0, 20.0), Vec3::ZERO);
         let config = Water3d {
             size: Vec2::splat(4.0),
@@ -750,7 +752,7 @@ mod native {
             .id();
         let parent = world.spawn(Transform::from_translation(base)).id();
         let node = world.spawn(ChildOf(parent)).id();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let water = world
             .spawn((
                 Water3d {
@@ -875,7 +877,7 @@ mod native {
         let mover = world.spawn(FloatingOrigin3d).id();
         let root = world.spawn((OriginExempt, nara_ecs::Disabled)).id();
         let relay = world.spawn(ChildOf(root)).id();
-        let camera = world.spawn((Camera3d::default(), ChildOf(relay))).id();
+        let camera = world.spawn((Camera::pbr_3d(), ChildOf(relay))).id();
         let water = world
             .spawn((
                 Water3d {
@@ -970,7 +972,7 @@ mod native {
     fn three_cascades_displace_and_evolve_without_steady_allocations() {
         let mut test = Harness::new();
         let mut world = World::new();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         sun(&mut world, Vec3::new(5.0, 9.0, -8.0), 1.4);
         let wind = WorldWind3d {
             speed: 0.0,
@@ -1053,9 +1055,15 @@ mod native {
         let mut world = World::new();
         let camera = world
             .spawn((
-                Camera3d {
-                    msaa: MsaaSamples::X4,
-                    ..Default::default()
+                Camera {
+                    pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                        nara_render_data::Pbr3dCameraConfig {
+                            msaa: MsaaSamples::X4,
+                            ..Default::default()
+                        },
+                    ),
+
+                    ..Camera::pbr_3d()
                 },
                 Fog3d {
                     mode: FogMode3d::Linear {
@@ -1125,7 +1133,7 @@ mod native {
     fn crest_history_accumulates_decays_and_resets_on_camera_cut() {
         let mut test = Harness::new();
         let mut world = World::new();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let spectrum = OceanSpectrumConfig {
             resolution: 64,
             amplitude_scale: 3.0,
@@ -1203,7 +1211,7 @@ mod native {
         let mut world = World::new();
         // Hold caustics still while measuring the independent contact foam animation.
         world.insert_resource(nara_world_3d::WaterPhase3d::default());
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         let shot = Shot::new(Vec3::new(0.0, 3.5, 15.0), Vec3::ZERO);
         let light = sun(&mut world, Vec3::new(0.0, 6.0, -24.0), 1.5);
         let water = world
@@ -1281,7 +1289,7 @@ mod native {
         let mut test = Harness::new();
         let mut app = app();
         let world = app.world_mut().unwrap();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world.spawn(Camera::pbr_3d()).id();
         // Foam visibility depends on incident light just like the rest of the water surface.
         sun(world, Vec3::new(-4.0, 12.0, 8.0), 2.8);
         let water_settings = Water3d {

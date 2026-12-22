@@ -7,7 +7,7 @@ use nara_asset::{
 use nara_core::{UVec3, Vec3};
 use nara_gi_3d::{DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
 use nara_render_3d::{
-    Camera3d, CameraLightingCut3d, CameraShading3d, GtaoSettings, Material3d, MsaaSamples,
+    Camera, CameraLightingCut3d, CameraShading3d, GtaoSettings, Material3d, MsaaSamples,
 };
 use nara_scene::WorldWind3d;
 use nara_world_3d::{
@@ -160,7 +160,9 @@ fn ddgi_starts_fresh_after_normals_debug_shading() {
 
     scene
         .world
-        .get_mut::<Camera3d>(scene.camera)
+        .get_mut::<Camera>(scene.camera)
+        .unwrap()
+        .pbr_mut()
         .unwrap()
         .shading = CameraShading3d::Normals;
     let debug = scene.draw();
@@ -169,7 +171,9 @@ fn ddgi_starts_fresh_after_normals_debug_shading() {
     assert!(!scene.gi_status().diffuse_probes_active);
     scene
         .world
-        .get_mut::<Camera3d>(scene.camera)
+        .get_mut::<Camera>(scene.camera)
+        .unwrap()
+        .pbr_mut()
         .unwrap()
         .shading = CameraShading3d::Lit;
     let lit = scene.draw();
@@ -183,9 +187,15 @@ fn webgpu_core_stress_with_gi_froxels_cloud_shadow_wind_and_transmission() {
     let mut scene = RenderTest::new(install_world_3d_features);
     contacts(&mut scene.world);
     scene.world.entity_mut(scene.camera).insert((
-        Camera3d {
-            msaa: MsaaSamples::X4,
-            ..Default::default()
+        Camera {
+            pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                nara_render_data::Pbr3dCameraConfig {
+                    msaa: MsaaSamples::X4,
+                    ..Default::default()
+                },
+            ),
+
+            ..Camera::pbr_3d()
         },
         SsilSettings::default(),
         SscsSettings::default(),

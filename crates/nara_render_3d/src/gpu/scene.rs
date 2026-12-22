@@ -19,7 +19,7 @@ use nara_scene::{
 };
 
 use crate::{
-    Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, GtaoSettings,
+    Camera, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, GtaoSettings,
     ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, RadianceMap, ShadowConfig3d,
     Skybox, resolve_image_product,
     sky::{environment_intensity, scale_atmosphere_radiance},
@@ -182,7 +182,7 @@ pub(super) struct ViewSettings {
     pub(super) outline: crate::OutlineSettings3d,
     pub(super) taa: bool,
     pub(super) auto_exposure: Option<crate::AutoExposure3d>,
-    fog: Option<Fog3d>,
+    pub(super) fog: Option<Fog3d>,
     exposure: f32,
     environment: EnvironmentSettings3d,
 }
@@ -263,6 +263,60 @@ impl Background {
     }
 }
 
+// The renderer compares this key only against the last successful submission for this view.
+// Keep continuous weights and fog parameters out of both geometry and lighting cuts.
+pub(super) fn lighting_revision(
+    world: &World,
+    frame: &RenderFramePacket,
+    view: &ExtractedView,
+    fog: Option<Fog3d>,
+    admitted_features: impl Iterator<Item = (&'static str, u64)>,
+) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = DefaultHasher::new();
+    world
+        .get::<crate::CameraLightingCut3d>(view.camera_entity)
+        .map(|cut| cut.revision())
+        .hash(&mut key);
+    world
+        .get::<crate::PbrViewInheritance>(view.camera_entity)
+        .map(|parent| parent.consumer)
+        .hash(&mut key);
+    fog.map(|fog| std::mem::discriminant(&fog.mode))
+        .hash(&mut key);
+    for (feature, revision) in admitted_features {
+        (feature, revision).hash(&mut key);
+    }
+    let grading = frame
+        .view_override::<nara_render_data::ColorGradingSettings>(view.id)
+        .or_else(|| world.get(view.camera_entity))
+        .filter(|g| g.enabled);
+    // Grading ranks the same two LUTs differently as their continuous weights cross.
+    let mut luts = [
+        grading.and_then(|g| g.lut.as_ref()),
+        grading.and_then(|g| g.secondary_lut.as_ref()),
+    ]
+    .map(|lut| {
+        let lut = lut?;
+        let resolved = nara_asset::AssetResolver::resolve(world, Some(lut.image()));
+        let image = resolved.value?;
+        if !lut.accepts(image) {
+            return None;
+        }
+        let mut identity = DefaultHasher::new();
+        resolved.handle.hash(&mut identity);
+        std::mem::discriminant(&lut.domain).hash(&mut identity);
+        image.content_hash().hash(&mut identity);
+        Some(identity.finish())
+    });
+    luts.sort_unstable();
+    luts[1].hash(&mut key);
+    if luts[0].is_some() && luts[0] != luts[1] {
+        luts[0].hash(&mut key);
+    }
+    key.finish()
+}
+
 impl Scene {
     pub(super) fn reset(&mut self, instances: InstanceTable) {
         let reflection_extractor = std::mem::take(&mut self.reflection_extractor);
@@ -284,15 +338,28 @@ impl Scene {
             .get_resource::<WorldOriginOffset3d>()
             .copied()
             .unwrap_or_default();
+        if frame.override_generation() != 0
+            || world.contains_resource::<nara_render_core::view::RenderWorldOrigin>()
+        {
+            self.target.world_origin.accumulated_offset = frame.resolve_world_origin(world);
+        }
         for view in frame
             .views()
             .iter()
             .filter(|view| view.mapping_3d().is_some())
         {
-            let camera = world.get::<Camera3d>(view.camera_entity);
+            let camera = world
+                .get::<Camera>(view.camera_entity)
+                .and_then(Camera::pbr);
             let samples = camera.map_or(MsaaSamples::Off, |camera| camera.msaa);
             let shading = camera.map_or(CameraShading3d::Lit, |camera| camera.shading);
             let background = Background::capture(world, view.camera_entity);
+            let fog = frame
+                .view_override::<nara_render_data::ResolvedAtmosphere>(view.id)
+                .map_or_else(
+                    || crate::fog_for_view(world, view.camera_entity),
+                    |value| value.fog.map(Into::into),
+                );
             self.target.view_order.push(view.id);
             self.target.views.insert(
                 view.id,
@@ -303,19 +370,25 @@ impl Scene {
                     samples,
                     shading,
                     background,
-                    camera_position: world.get::<GlobalTransform>(view.camera_entity).map(
-                        |global| {
-                            world
-                                .get_resource::<nara_render_data::CameraPresentationPoses3d>()
+                    camera_position: view
+                        .mapping_3d()
+                        .and_then(|mapping| mapping.camera_world_position())
+                        .or_else(|| {
+                            let global = world.get::<GlobalTransform>(view.camera_entity)?;
+                            let pose = world
+                                .get_resource::<nara_render_data::CameraPresentationPoses>()
                                 .map_or_else(
                                     || global.affine(),
                                     |poses| poses.resolve(view.camera_entity, global),
-                                )
-                                .translation
-                                .into()
-                        },
+                                );
+                            Some(pose.translation.into())
+                        }),
+                    camera_origin_exempt: is_origin_exempt(
+                        world,
+                        world
+                            .get::<crate::PbrViewInheritance>(view.camera_entity)
+                            .map_or(view.camera_entity, |parent| parent.camera),
                     ),
-                    camera_origin_exempt: is_origin_exempt(world, view.camera_entity),
                     gtao: world
                         .get::<GtaoSettings>(view.camera_entity)
                         .copied()
@@ -325,21 +398,15 @@ impl Scene {
                         .copied()
                         .map(nara_render_data::SsilSettings::sanitized)
                         .filter(|settings| shading == CameraShading3d::Lit && settings.is_active()),
-                    fog: world.get::<Fog3d>(view.camera_entity).copied().or_else(|| {
-                        world
-                            .get::<Fog3d>(crate::sky::scene_environment(world)?)
-                            .copied()
-                    }),
-                    visibility: ViewVisibility::capture(world, view.camera_entity),
+                    fog,
+                    visibility: ViewVisibility::capture(world, view),
                     cut: camera
                         .and_then(|camera| camera.history_cut)
                         .into_iter()
                         .chain(world.get::<crate::CameraCut3d>(view.camera_entity).copied())
                         .map(crate::CameraCut3d::revision)
                         .max(),
-                    lighting_cut: world
-                        .get::<crate::CameraLightingCut3d>(view.camera_entity)
-                        .map(|cut| cut.revision()),
+                    lighting_cut: None,
                     jitter: world
                         .get::<crate::TemporalJitter3d>(view.camera_entity)
                         .copied()
@@ -584,7 +651,7 @@ impl Scene {
         environments.sources(|id| self.camera_environment(id))
     }
 
-    pub(super) fn view_fog(&self, id: RenderViewId, camera: Camera) -> ViewFog {
+    pub(super) fn view_fog(&self, id: RenderViewId, camera: ViewGeometry) -> ViewFog {
         let Some(settings) = self.views.get(&id) else {
             return ViewFog::default();
         };
@@ -593,8 +660,11 @@ impl Scene {
             && let Some(mut source) = settings.fog
         {
             let toward_sun = self.lighting(settings.visibility.layers).sun_direction();
-            source.base_height =
-                (f64::from(source.base_height) - self.world_origin.accumulated_offset[1]) as f32;
+            if !settings.camera_origin_exempt {
+                source.base_height = (f64::from(source.base_height)
+                    - self.world_origin.accumulated_offset[1])
+                    as f32;
+            }
             fog = ViewFog::new(source, camera.near_center, toward_sun);
         }
         fog.with_exposure(if settings.auto_exposure.is_some() {
@@ -648,7 +718,7 @@ impl Scene {
         }
     }
 
-    pub(super) fn view_data(&self, view: &ExtractedView, camera: Camera) -> ViewData {
+    pub(super) fn view_data(&self, view: &ExtractedView, camera: ViewGeometry) -> ViewData {
         let settings = self.views.get(&view.id);
         let lights =
             self.lighting(settings.map_or(RenderLayers::DEFAULT, |view| view.visibility.layers));
@@ -765,7 +835,7 @@ fn sky_color(color: Color) -> [f32; 4] {
     [r, g, b, a.min(1.0)]
 }
 
-pub(super) fn post_projection(camera: Camera, settings: Option<&ViewSettings>) -> Mat4 {
+pub(super) fn post_projection(camera: ViewGeometry, settings: Option<&ViewSettings>) -> Mat4 {
     camera.mapping.view_to_clip_matrix().unwrap_or_else(|| {
         let origin = camera.relative_origin(settings.and_then(|settings| settings.camera_position));
         camera.relative_clip(origin) * Mat4::from_mat3(camera.world_to_view_normal().transpose())
@@ -773,7 +843,7 @@ pub(super) fn post_projection(camera: Camera, settings: Option<&ViewSettings>) -
 }
 
 pub(super) fn prepare_temporal(
-    camera: Camera,
+    camera: ViewGeometry,
     context: &mut nara_render_core::gpu::RenderPassContext<'_>,
     view: &ExtractedView,
     extent: Extent2d,
@@ -800,13 +870,19 @@ pub(super) fn prepare_temporal(
         },
         settings.is_some_and(|s| s.camera_origin_exempt),
         nara_render_core::gpu::ViewTemporalCuts {
-            geometry: settings.and_then(|settings| settings.cut),
+            // Even Off must publish a key so a return from multisampling resets history.
+            geometry: settings.map(|settings| {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut key = DefaultHasher::new();
+                (settings.cut, settings.samples).hash(&mut key);
+                key.finish()
+            }),
             lighting: settings.and_then(|settings| settings.lighting_cut),
         },
     )
 }
 
-pub(super) use CameraGeometry3d as Camera;
+pub(super) use CameraGeometry3d as ViewGeometry;
 
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/scene/inline_tests.rs"]

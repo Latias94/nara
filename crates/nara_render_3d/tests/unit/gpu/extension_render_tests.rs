@@ -25,7 +25,7 @@ fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
 
     let mut world = scene_world();
     let image = image_target(32, 32);
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let entity = spawn_quad(
         &mut world,
         Vec2::ONE,
@@ -108,9 +108,15 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     let mut meshes = Assets::<MeshAsset>::default();
     let cam_close = world
         .spawn((
-            Camera3d {
-                msaa: MsaaSamples::Off,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::Off,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             Transform::from_translation(Vec3::new(0.0, 0.0, 2.0)),
             HdrSettings::linear(),
@@ -118,9 +124,15 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
         .id();
     let cam_far = world
         .spawn((
-            Camera3d {
-                msaa: MsaaSamples::X4,
-                ..Default::default()
+            Camera {
+                pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                    nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::X4,
+                        ..Default::default()
+                    },
+                ),
+
+                ..Camera::pbr_3d()
             },
             Transform::from_translation(Vec3::new(0.0, 0.0, 12.0)),
             HdrSettings::linear(),
@@ -176,7 +188,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
 
     let img_a = image_target(32, 32);
     let img_b = image_target(32, 32);
-    let perspective = Projection3d::Perspective {
+    let perspective = CameraProjection::Perspective {
         fov_y: std::f32::consts::FRAC_PI_2,
         near: 0.1,
         far: Some(100.0),
@@ -185,6 +197,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     views.push(ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         cam_close,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(img_a.image()),
         ViewportRect::from_extent(img_a.extent()).unwrap(),
         perspective
@@ -199,6 +212,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     views.push(ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         cam_far,
+        nara_render_core::RenderLayerMask::DEFAULT,
         RenderTarget::Image(img_b.image()),
         ViewportRect::from_extent(img_b.extent()).unwrap(),
         perspective
@@ -251,7 +265,7 @@ fn lod_readback_survives_device_replacement_and_missing_tiers() {
     app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(Camera::pbr_3d()).id();
     let base = quad(Vec2::splat(0.75));
     let coarse = allocate_anonymous_handle::<MeshAsset>().unwrap();
     world.spawn((

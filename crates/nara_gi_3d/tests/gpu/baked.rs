@@ -7,8 +7,8 @@ use nara_asset::{
 use nara_core::{Color, EntityUuid, UVec3, Vec3};
 use nara_gi_3d::{AmbientCubeGrid3d, DdgiVolume3d, GiDebugViewMode};
 use nara_render_3d::{
-    IrradianceProbe3d, IrradianceSh3d, Lightmap3d, LightmapAtlas3d, LightmapUvSet, Mesh3d,
-    Projection3d, geometry,
+    CameraProjection, IrradianceProbe3d, IrradianceSh3d, Lightmap3d, LightmapAtlas3d,
+    LightmapUvSet, Mesh3d, geometry,
 };
 use nara_render_data::LightmapPageLayout;
 use nara_scene::{
@@ -27,8 +27,9 @@ use super::{
 fn facade() -> RenderTest {
     let mut scene = RenderTest::new(|_| {});
     scene.pose = looking_at(Vec3::new(0.0, 0.65, 5.5), Vec3::new(0.0, 0.65, 0.0));
-    scene.projection = Projection3d::Orthographic {
-        viewport_height: 3.25,
+    scene.projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 3.25,
         near: 0.1,
         far: 32.0,
     };
