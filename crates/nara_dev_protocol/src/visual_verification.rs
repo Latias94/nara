@@ -1201,6 +1201,40 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn camera_selector_limit_round_trip_and_exclusive_overrides() {
+        let mut settings = CaptureSettings::default();
+        let add = |settings: &mut CaptureSettings, flag: &str, value: &str| {
+            settings.parse_option(flag, &mut [OsString::from(value)].into_iter())
+        };
+        for selector in [
+            "name:Main",
+            "0513a100-1111-7000-8000-000000000006",
+            "2d:1,2:3",
+            "3d:0,1,4:0,0,0:55",
+        ] {
+            add(&mut settings, "--camera", selector).unwrap();
+        }
+        assert!(matches!(settings.cameras[1], CameraTarget::Uuid(_)));
+        for i in 4..16 {
+            add(&mut settings, "--camera", &format!("Cam{i}")).unwrap();
+        }
+        assert!(settings.validate().is_ok());
+        assert!(add(&mut settings, "--camera", "extra").is_err());
+        assert_eq!(settings.view_count(), 16);
+        for target in &settings.cameras {
+            let arg = target.argument();
+            assert_eq!(parse_camera_target(&arg).unwrap().argument(), arg);
+        }
+        for (flag, spec) in [("--camera-2d", "0,0"), ("--camera-3d", "0,1,4:0,0,0")] {
+            let mut single = CaptureSettings::default();
+            add(&mut single, flag, spec).unwrap();
+            assert!(add(&mut single, flag, spec).is_err());
+            add(&mut single, "--camera", "Main").unwrap();
+            assert!(single.validate().is_err());
+        }
+    }
+
+    #[test]
     fn invalid_cameras_are_rejected_for_single_and_multi_view_requests() {
         for camera in [
             CameraOverride::TwoD {

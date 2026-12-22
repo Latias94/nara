@@ -23,7 +23,7 @@ use nara_scene::{
         builtin_component_schemas, prefab::expand_prefabs_for_editor,
     },
     components::{
-        Camera3dSource, Collider3dSource, ColliderSource, RigidBody3d, SpriteSource, TilemapSource,
+        CameraSource, Collider3dSource, ColliderSource, RigidBody3d, SpriteSource, TilemapSource,
     },
     spatial::{OriginExempt, RenderOrder2d, Transform},
 };
@@ -79,6 +79,26 @@ fn query(root: &Path, spec: serde_json::Value) -> SpatialQueryResult {
 }
 
 #[test]
+fn camera_only_digest_uses_the_pipeline_even_for_orthographic_pbr() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    project(root);
+    let id = entity(1, "Camera").id;
+    for (pipeline, expected) in [
+        ("Flat2d", SpatialCoordinateSystem::RightHandedXy),
+        ("Pbr3d", SpatialCoordinateSystem::RightHandedYUp),
+    ] {
+        let scene = format!(
+            r#"Scene(version: 1, id: "{DOCUMENT}", entities: [(id: "{id}", name: "Camera", components: {{"nara.Camera": (pipeline: {{"{pipeline}": ()}}, orthographic_height: 10.0)}})])"#
+        );
+        asset(root, SCENE_FILE, SCENE, "nara.scene", &scene);
+        let digest = inspect_spatial_digest(root, Some(SCENE_FILE)).unwrap();
+        assert!(digest.ok, "{:?}", digest.diagnostics);
+        assert_eq!(digest.coord_system, expected);
+    }
+}
+
+#[test]
 fn mesh_only_planar_scenes_use_xy_coordinates() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -111,6 +131,13 @@ fn mesh_only_planar_scenes_use_xy_coordinates() {
             SpatialCoordinateSystem::RightHandedXy,
             "{draw}"
         );
+        let lens = entity(11, "Lens").id;
+        let mixed=scene.replace("])" , &format!(r#"(id:"{lens}",name:"Lens",components:{{"nara.Camera":(pipeline:{{"Pbr3d":()}},orthographic_height:10.)}})])"#));
+        asset(root, SCENE_FILE, SCENE, "nara.scene", &mixed);
+        let digest = inspect_spatial_digest(root, Some(SCENE_FILE)).unwrap();
+        assert!(digest.ok, "{:?}", digest.diagnostics);
+        assert_eq!(digest.entities.len(), 2);
+        assert_eq!(digest.coord_system, SpatialCoordinateSystem::RightHandedYUp);
     }
 }
 
@@ -318,7 +345,7 @@ fn planar_inspection_projects_the_composed_spatial_frame_through_a_relay() {
                 .with_translation(Vec3::X * 10.0),
         )
         .unwrap();
-    parent.set(&Camera3dSource::default()).unwrap();
+    parent.set(&CameraSource::pbr_3d()).unwrap();
     parent.set(&OriginExempt).unwrap();
     parent
         .set(&RenderOrder2d {

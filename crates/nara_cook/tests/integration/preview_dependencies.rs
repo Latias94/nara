@@ -26,8 +26,8 @@ use nara_cook::{
 use nara_core::{AssetId, DocumentId, IVec3, Vec3, vfs::DirAssetSource};
 use nara_reflect::ComponentSchema;
 use nara_render_data::{
-    CloudWeatherMap3d, ColorGradingLut, ColorGradingSettings, GpuParticleEmitter2d,
-    GpuParticleEmitter3d, MeshSkin2d,
+    AtmosphereSettings, CloudWeatherMap3d, ColorGradingLut, ColorGradingSettings,
+    GpuParticleEmitter2d, GpuParticleEmitter3d, MeshSkin2d,
 };
 use nara_scene::{
     PrefabAssetLoader, SceneAsset, SceneAssetLoader, StreamingVolume3d, WorldPartitionCellSource,
@@ -44,6 +44,58 @@ const VOLUME: u8 = 5;
 const IMAGES: u8 = 6;
 const RAW: u8 = 7;
 const IMAGE_BUNDLE_IMPORTER: &str = "fixture.preview-images";
+
+#[test]
+fn atmosphere_lut_is_a_hard_image_dependency_on_cold_and_warm_cook() {
+    for prefab in [false, true] {
+        let project = Project::new();
+        project.images();
+        let entry = |target| {
+            project.entry(
+                prefab,
+                row_with("Volume", |row| {
+                    row.set(&nara_camera_rig::AtmosphereVolume::default())
+                        .unwrap();
+                    row.set(&AtmosphereSettings {
+                        lut: Some(ColorGradingLut::try_from_image(2, target).unwrap()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                }),
+            )
+        };
+        let lut = image_product("particles");
+        let kind = entry(lut);
+        for _ in 0..2 {
+            let archive = NpakArchive::open(&project.cook().unwrap().archive).unwrap();
+            let bytes = archive.read_product_kind(product(ENTRY), kind).unwrap();
+            assert_eq!(wire_dependencies(kind, &bytes), (vec![lut], vec![]));
+        }
+        let preview = project
+            .preview()
+            .backend()
+            .read_product(product(ENTRY), Some(kind))
+            .unwrap();
+        assert!(
+            preview
+                .dependency_edges
+                .iter()
+                .any(|edge| edge.target == lut
+                    && edge.expected_kind == Some(NpakEntryKind::Image)
+                    && edge.kind == AssetDependencyKind::Hard)
+        );
+        let wrong = image_product("not-an-image");
+        entry(wrong);
+        assert!(
+            matches!(project.cook(),Err(DeliveryError::WrongProductKind {reference,expected:NpakEntryKind::Image,actual:NpakEntryKind::Raw,..}) if reference==wrong)
+        );
+        let missing = image_product("missing");
+        entry(missing);
+        assert!(
+            matches!(project.cook(),Err(DeliveryError::MissingProduct{reference,..}) if reference==missing)
+        );
+    }
+}
 
 #[test]
 fn cook_and_preview_require_weather_map_and_secondary_lut_images() {
@@ -811,5 +863,62 @@ fn wire_dependencies(
             prefab.asset_dependencies().to_vec(),
             prefab.deferred_asset_dependencies().to_vec(),
         )
+    }
+}
+
+#[test]
+fn old_camera_receipt_requires_recook_with_identical_inputs() {
+    use nara_cook::delivery::verify_bake_archive;
+    let project = Project::new();
+    project.entry(
+        false,
+        row_with("Music", |row| {
+            row.set(&nara_camera_rig::AtmosphereVolume::default())
+                .unwrap()
+        }),
+    );
+    let archive = project.cook().unwrap().archive;
+    let verify = || verify_bake_archive(project.path(), &project.path().join("assets"));
+    verify().unwrap();
+    let receipt = archive.with_file_name("game.npak.receipt.json");
+    let text = fs::read_to_string(&receipt).unwrap();
+    assert!(text.contains("nara.cook.unified-camera.v1"));
+    fs::write(
+        receipt,
+        text.replace(
+            "nara.cook.unified-camera.v1",
+            "nara.cook.unified-spatial.v1",
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(verify(), Err(DeliveryError::RecookRequired(reason)) if reason.to_string().contains("ABI"))
+    );
+}
+
+#[test]
+fn atmosphere_settings_require_a_volume_on_the_same_entity() {
+    for prefab in [false, true] {
+        let project = Project::new();
+        let row = row_with("Orphan", |row| {
+            row.set(&AtmosphereSettings::default()).unwrap()
+        });
+        let id = row.id;
+        project.entry(prefab, row);
+        let error = project.cook().unwrap_err().to_string();
+        assert!(
+            error.contains("entry.")
+                && error.contains(&id.to_string())
+                && error.contains("AtmosphereVolume"),
+            "{error}"
+        );
+        project.entry(
+            prefab,
+            row_with("Music", |row| {
+                row.set(&nara_camera_rig::AtmosphereVolume::default())
+                    .unwrap()
+            }),
+        );
+        project.cook().unwrap();
     }
 }

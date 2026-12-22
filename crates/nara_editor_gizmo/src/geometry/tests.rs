@@ -9,6 +9,7 @@ fn view(extent: Extent2d, camera: Mat3, height: f32) -> ExtractedView {
     ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
+        view_layers: Default::default(),
         target: RenderTarget::PrimaryWindow,
         viewport,
         mapping: ViewMapping2d::orthographic(camera, height, viewport)

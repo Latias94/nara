@@ -9,7 +9,7 @@ use nara_render_data::{
     Lighting2d, LightingRaster2d, LocalLightOptics2d, PointLight2d, SpotLight2d,
     TilemapOccluderSource2d, Unlit2d,
 };
-use nara_scene::{components::Camera2dSource, spatial::InheritedVisibility};
+use nara_scene::{components::CameraSource, spatial::InheritedVisibility};
 
 use super::{PreviewError, SceneEntity, SceneRow, set_optional, typed};
 
@@ -29,7 +29,7 @@ pub(super) struct Lighting2dRow {
     transmittance: Option<LightTransmittance2d>,
     raster: Option<LightingRaster2d>,
     tilemap_occluder: Option<TilemapOccluderSource2d>,
-    pub(super) camera: Option<Camera2dSource>,
+    pub(super) camera: Option<CameraSource>,
     unlit: Option<Unlit2d>,
     ambient: Option<Lighting2d>,
 }
@@ -97,7 +97,7 @@ impl Lighting2dRow {
 #[derive(Default)]
 pub(super) struct PreviewCameraLighting2d {
     ambient: BTreeMap<EntityUuid, Lighting2d>,
-    cameras: BTreeMap<EntityUuid, (Camera2dSource, Option<LightingRaster2d>)>,
+    cameras: BTreeMap<EntityUuid, (CameraSource, Option<LightingRaster2d>)>,
 }
 
 impl PreviewCameraLighting2d {
@@ -141,7 +141,11 @@ impl PreviewCameraLighting2d {
         let selected = self
             .cameras
             .iter()
-            .filter(|(id, (source, _))| source.active && visible(id))
+            .filter(|(id, (source, _))| {
+                source.enabled
+                    && source.pipeline == nara_scene::components::CameraKind::Flat2d
+                    && visible(id)
+            })
             .min_by_key(|(id, (source, _))| (source.order, **id));
         let (ambient, raster) = match selected {
             Some((id, (_, raster))) => (self.ambient.get(id).copied(), *raster),

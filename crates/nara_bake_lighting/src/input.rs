@@ -283,12 +283,12 @@ impl LightingInput {
             if stop() {
                 return Err(BakeError::Interrupted);
             }
-            if !frame.visible || frame.layers.is_empty() {
+            if !frame.visible {
                 continue;
             }
             let row = &document.entities[frame.row];
             input.views.add(row, frame.layers)?;
-            if frame.moving {
+            if frame.layers.is_empty() || frame.moving {
                 continue;
             }
             let position = frame.world.translation.into();

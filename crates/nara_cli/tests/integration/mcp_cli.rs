@@ -481,7 +481,7 @@ fn scene_digest_query_and_schema_share_headless_workflows() {
             r#"
         Scene(version: 1, id: "{document}", entities: [
             (id: "{entity}", name: "Camera", components: {{
-                "nara.Transform": (), "nara.Camera2dSource": (),
+                "nara.Transform": (), "nara.Camera": (),
             }}),
         ])"#
         ),

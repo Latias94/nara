@@ -1019,6 +1019,15 @@ impl EditorViewport {
         if self.mode == ViewportMode::ThreeD {
             return self.spatial_start(workspace, point);
         }
+        if self.presented_snapshot.as_ref().is_none_or(|frame| {
+            frame.stamp != workspace.preview_revision()
+                || Some(frame.stamp) != self.last_revision
+                || frame.selection != workspace.session().selection().entities()
+                || frame.tool != self.tool
+        }) {
+            self.request_frames(1);
+            return Start::Rejected;
+        }
         let Some(gizmo) = self.active_gizmo(workspace.session()) else {
             return Start::Miss;
         };
@@ -1226,7 +1235,7 @@ impl EditorViewport {
                 button: PointerButton::Primary,
                 point,
             } if !response.suppressed => {
-                if let Some([lx, ly]) = hit {
+                if hit.is_some() {
                     if self.mode == ViewportMode::ThreeD
                         && let Some(frame) = self
                             .presented_snapshot
@@ -1238,19 +1247,16 @@ impl EditorViewport {
                         response.consumed = true;
                         return (changed, None);
                     }
-                    let panel_pt =
-                        if self.mode == ViewportMode::ThreeD {
-                            let Some(frame) = self.presented_snapshot.as_ref().filter(|s| {
-                                Some(s.layout) == read_layout(tree, viewport_node, scale)
-                            }) else {
-                                self.request_frames(1);
-                                response.consumed = true;
-                                return (true, None);
-                            };
-                            frame.layout.local(*point)
-                        } else {
-                            PanelPoint(Vec2::new(lx, ly))
-                        };
+                    let Some(frame) = self
+                        .presented_snapshot
+                        .as_ref()
+                        .filter(|s| Some(s.layout) == read_layout(tree, viewport_node, scale))
+                    else {
+                        self.request_frames(1);
+                        response.consumed = true;
+                        return (true, None);
+                    };
+                    let panel_pt = frame.layout.local(*point);
                     let modifiers = tree.input_modifiers();
                     let action = match self.begin_transform(workspace, panel_pt) {
                         Start::Rejected => {

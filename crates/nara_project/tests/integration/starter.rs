@@ -238,6 +238,15 @@ fn assert_starter_2d_cook(project: &Path, scene: AssetId) {
         .unwrap()
         .instantiate(&mut world, &registry)
         .unwrap();
+    use nara_scene::components::CameraSource;
+    let camera = world.query::<&CameraSource>().single(&world).unwrap();
+    assert_eq!(
+        *camera,
+        CameraSource {
+            clear_color: Some(nara_core::Color::rgb(0.04, 0.06, 0.1)),
+            ..CameraSource::flat_2d()
+        }
+    );
     let (transform, spin) = world.query::<(&Transform, &Spin)>().single(&world).unwrap();
     assert_eq!(*transform, Transform::IDENTITY);
     assert_eq!(spin.radians_per_second, 0.8);
@@ -591,7 +600,7 @@ fn assert_starter_3d_cook(
     use nara_scene::{
         Name, RegisterSceneComponent, SceneAssetLoader, SceneManager, ScenePlugin,
         components::{
-            AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, PointLight, Transform,
+            AmbientLight, CameraSource, Collider3dSource, DirectionalLight, PointLight, Transform,
         },
         switch_scene_path_sync,
     };
@@ -642,12 +651,28 @@ fn assert_starter_3d_cook(
                 row.name
             );
         }
-        let mut cameras = entities
-            .values()
-            .copied()
-            .filter(|&entity| world.get::<Camera3dSource>(entity).is_some());
+        let mut cameras = entities.values().copied().filter(|&entity| {
+            world
+                .get::<CameraSource>(entity)
+                .is_some_and(|source| source.pipeline == nara_scene::components::CameraKind::Pbr3d)
+        });
         assert_eq!(cameras.next(), Some(entity("Camera")));
         assert_eq!(cameras.next(), None);
+        assert_eq!(
+            entities
+                .values()
+                .filter(|&&id| world.get::<CameraSource>(id).is_some())
+                .count(),
+            1
+        );
+        let camera = world.get::<CameraSource>(entity("Camera")).unwrap();
+        assert_eq!(
+            *camera,
+            CameraSource {
+                clear_color: Some(nara_core::Color::rgb(0.025, 0.04, 0.07)),
+                ..CameraSource::pbr_3d()
+            }
+        );
         assert_eq!(
             world
                 .get::<Transform>(entity("Camera"))

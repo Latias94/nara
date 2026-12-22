@@ -1,4 +1,5 @@
-//! Stages the Wave 98 source rewrite from a project's authored asset inventory.
+//! Stages spatial and camera source rewrites from a project's authored asset inventory.
+mod camera;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,6 +48,28 @@ pub fn stage_spatial_migration(
     output: &Path,
     depth_targets: &BTreeSet<EntityUuid>,
 ) -> Result<Vec<String>, InspectError> {
+    stage(project, output, Some(depth_targets)).map(|report| report.files)
+}
+
+#[derive(Debug)]
+pub struct MigrationReport {
+    pub files: Vec<String>,
+    pub unchanged: usize,
+}
+
+/// Stage unified camera sources outside the scanned tree without modifying the project.
+pub fn stage_camera_migration(
+    project: &Path,
+    output: &Path,
+) -> Result<MigrationReport, InspectError> {
+    stage(project, output, None)
+}
+
+fn stage(
+    project: &Path,
+    output: &Path,
+    depth_targets: Option<&BTreeSet<EntityUuid>>,
+) -> Result<MigrationReport, InspectError> {
     let session =
         AuthoringSession::open_source_only(project).map_err(|error| Diagnostic::from(&error))?;
     let index = session.inspect()?;
@@ -56,21 +79,35 @@ pub fn stage_spatial_migration(
         }
     }
     let staged = plan(&index, session.project(), depth_targets)?;
-    let output = staging_path(&index, output, &staged).map_err(|error| {
+    let scope = if depth_targets.is_none() {
+        "camera"
+    } else {
+        "spatial"
+    };
+    let failure = |action: &str, error: io::Error| {
         Diagnostic::error(
-            "nara.spatial.migration_output",
-            "spatial",
+            &format!("nara.{scope}.migration_{action}"),
+            scope,
             error.to_string(),
         )
         .at_path(output.to_string_lossy())
-    })?;
+    };
+    let output = staging_path(&index, output, &staged, depth_targets.is_none())
+        .map_err(|e| failure("output", e))?;
     if !staged.is_empty() {
-        publish(&output, &staged).map_err(|error| {
-            Diagnostic::error("nara.spatial.migration_write", "spatial", error.to_string())
-                .at_path(output.to_string_lossy())
-        })?;
+        publish(&output, &staged).map_err(|e| failure("write", e))?;
     }
-    Ok(staged.into_keys().collect())
+    let total = index
+        .scan_report()
+        .database
+        .records()
+        .filter_map(IndexedAsset::new)
+        .filter(|a| migration_importer(a.meta().importer()))
+        .count();
+    Ok(MigrationReport {
+        unchanged: total - staged.len(),
+        files: staged.into_keys().collect(),
+    })
 }
 
 fn migration_importer(importer: &str) -> bool {
@@ -118,8 +155,17 @@ fn blocks_migration(error: &AssetScanError) -> bool {
 fn plan(
     index: &Inspection,
     project: &Path,
-    depth_targets: &BTreeSet<EntityUuid>,
+    depth_targets: Option<&BTreeSet<EntityUuid>>,
 ) -> Result<BTreeMap<String, String>, InspectError> {
+    let locate = |asset: IndexedAsset<'_>, message: String| -> InspectError {
+        if depth_targets.is_some() {
+            at_asset(asset, message)
+        } else {
+            asset
+                .locate(camera::error(format!("{}: {message}", asset.path())))
+                .into()
+        }
+    };
     let cache = read_schema_cache(project).map_err(|error| Diagnostic::from(&error))?;
     let catalog = inspection_catalog_with_cache(cache.as_ref())?;
     let source = index.source();
@@ -139,8 +185,8 @@ fn plan(
         let read = |limit| {
             let bytes = asset
                 .read(&source, limit)
-                .map_err(|error| at_asset(asset, error))?;
-            String::from_utf8(bytes).map_err(|error| at_asset(asset, error))
+                .map_err(|error| locate(asset, error.to_string()))?;
+            String::from_utf8(bytes).map_err(|error| locate(asset, error.to_string()))
         };
         match asset.meta().importer() {
             SCENE_IMPORTER => {
@@ -159,7 +205,7 @@ fn plan(
                 let clip = PropertyAnimationClip::from_ron(&read(
                     MAX_PROPERTY_ANIMATION_SOURCE_BYTES as u64,
                 )?)
-                .map_err(|error| at_asset(asset, error))?;
+                .map_err(|error| locate(asset, error.to_string()))?;
                 let key = AssetProductRef::primary(asset.id());
                 clips.insert(key, clip);
                 clip_files.insert(key, asset);
@@ -167,51 +213,130 @@ fn plan(
             ANIMATION_GRAPH_IMPORTER => {
                 let graph =
                     AnimationGraphSource::from_ron(&read(MAX_ANIMATION_GRAPH_SOURCE_BYTES as u64)?)
-                        .map_err(|error| at_asset(asset, error))?;
+                        .map_err(|error| locate(asset, error.to_string()))?;
                 graphs.push((asset, graph));
             }
             TIMELINE_IMPORTER => {
                 let timeline = TimelineSource::from_ron(&read(MAX_TIMELINE_SOURCE_BYTES as u64)?)
-                    .map_err(|error| at_asset(asset, error))?;
+                    .map_err(|error| locate(asset, error.to_string()))?;
                 timelines.push((asset, timeline));
             }
             _ => {}
         }
     }
 
-    let changed_clips: Vec<_> = clips
-        .iter()
-        .filter(|(_, clip)| {
-            clip.tracks()
+    let mut migrated = original.clone();
+    let mut staged = BTreeMap::new();
+    if let Some(depth_targets) = depth_targets {
+        let changed_clips: Vec<_> = clips
+            .iter()
+            .filter(|(_, clip)| {
+                clip.tracks()
+                    .iter()
+                    .any(|track| is_spatial_track(&track.component, &track.path))
+            })
+            .collect();
+        for (asset, graph) in graphs {
+            if !changed_clips.is_empty() {
+                graph
+                    .validate_spatial_migration(&clips)
+                    .map_err(|error| locate(asset, error.to_string()))?;
+            }
+        }
+        migrate_documents(
+            &mut migrated,
+            &catalog,
+            depth_targets,
+            clips.iter().map(|(id, clip)| (clip_files[id], clip)),
+            &timelines,
+        )?;
+        for (&key, clip) in changed_clips {
+            let asset = clip_files[&key];
+            let migrated = clip
+                .migrate_spatial_tracks()
+                .and_then(|clip| clip.to_ron())
+                .map_err(|error| locate(asset, error.to_string()))?;
+            staged.insert(asset.path().to_owned(), migrated);
+        }
+    } else {
+        nara_scene::authoring::migrate_camera_sources(&mut migrated, &catalog).map_err(|e| {
+            // The scene migrator reports document IDs. Sidecar asset IDs may differ.
+            let mut diagnostic = camera::error(e.to_string());
+            let mut documents = original.documents.iter().zip(&scene_files).chain(
+                original
+                    .prefabs
+                    .iter()
+                    .map(|(id, doc)| (doc, &prefab_files[id])),
+            );
+            if let Some((_, asset)) = documents.find(|(doc, asset)| {
+                e.location.starts_with(&doc.id.to_string())
+                    || e.location.starts_with(&asset.id().to_string())
+            }) {
+                diagnostic = asset.locate(diagnostic);
+            }
+            diagnostic
+        })?;
+        let bindings = std::cell::OnceCell::new();
+        let resolve = |asset| {
+            bindings
+                .get_or_init(|| {
+                    camera::Bindings::new(&original, &catalog).and_then(|before| {
+                        camera::Bindings::new(&migrated, &catalog).map(|after| (before, after))
+                    })
+                })
+                .as_ref()
+                .map_err(|e| locate(asset, e.clone()))
+        };
+        for (key, clip) in &clips {
+            if !clip
+                .tracks()
                 .iter()
-                .any(|track| is_retired_track(&track.component, &track.path))
-        })
-        .collect();
-    for (asset, graph) in graphs {
-        if !changed_clips.is_empty() {
-            graph
-                .validate_spatial_migration(&clips)
-                .map_err(|error| at_asset(asset, error))?;
+                .any(|track| camera::retired(&track.component, &track.path))
+            {
+                continue;
+            }
+            let asset = clip_files[key];
+            let (targets, after) = resolve(asset)?;
+            for (graph_asset, graph) in &graphs {
+                if graph.clip_dependencies().contains(key) {
+                    return Err(locate(
+                        *graph_asset,
+                        format!(
+                            "cannot establish runtime animation owner for migrated clip {}",
+                            asset.path()
+                        ),
+                    ));
+                }
+            }
+            let updated = clip
+                .migrate_camera_tracks_with_bindings(|child| targets.clip(asset.id(), child))
+                .map_err(|e| locate(asset, e.to_string()))?;
+            targets
+                .validate_clip(after, asset.id(), clip, &updated, &catalog)
+                .map_err(|e| locate(asset, e))?;
+            staged.insert(
+                asset.path().to_owned(),
+                updated.to_ron().map_err(|e| locate(asset, e.to_string()))?,
+            );
+        }
+        for (asset, timeline) in timelines {
+            if !has_retired_timeline_tracks(&timeline.tracks).map_err(|e| locate(asset, e))? {
+                continue;
+            }
+            let (targets, after) = resolve(asset)?;
+            let updated = timeline
+                .clone()
+                .migrate_camera_tracks_with_bindings(|target| targets.timeline(target))
+                .map_err(|e| locate(asset, e.to_string()))?;
+            after
+                .validate_timeline(&timeline, &updated, &catalog)
+                .map_err(|e| locate(asset, e))?;
+            staged.insert(
+                asset.path().to_owned(),
+                camera::timeline_text(&updated).map_err(|e| locate(asset, e))?,
+            );
         }
     }
-    let mut migrated = original.clone();
-    migrate_documents(
-        &mut migrated,
-        &catalog,
-        depth_targets,
-        clips.iter().map(|(id, clip)| (clip_files[id], clip)),
-        &timelines,
-    )?;
-    let mut staged = BTreeMap::new();
-    for (&key, clip) in changed_clips {
-        let asset = clip_files[&key];
-        let migrated = clip
-            .migrate_spatial_tracks()
-            .and_then(|clip| clip.to_ron())
-            .map_err(|error| at_asset(asset, error))?;
-        staged.insert(asset.path().to_owned(), migrated);
-    }
-
     let scenes = migrated
         .documents
         .iter()
@@ -225,7 +350,7 @@ fn plan(
         if document != before {
             let text = document
                 .to_ron_for_path(Path::new(asset.path()), catalog.components())
-                .map_err(|error| at_asset(asset, error))?;
+                .map_err(|error| locate(asset, error.to_string()))?;
             staged.insert(asset.path().to_owned(), text);
         }
     }
@@ -273,7 +398,7 @@ fn migrate_documents<'a>(
             }
             bindings.targets.insert(track.target_child);
             bindings.legacy_owner |=
-                track.target_child.is_none() && is_retired_track(&track.component, &track.path);
+                track.target_child.is_none() && is_spatial_track(&track.component, &track.path);
         }
         if !bindings.targets.is_empty() {
             depth_clips.insert(asset.id(), bindings);
@@ -290,7 +415,7 @@ fn migrate_documents<'a>(
                 }
                 targets.insert(*uuid);
             }
-            if is_retired_track(&component, &path) {
+            if is_spatial_track(&component, &path) {
                 return Err(at_asset(
                     *asset,
                     format!(
@@ -444,6 +569,10 @@ fn is_depth_track(component: &ComponentTypeId, path: &ComponentFieldPath) -> boo
 }
 
 pub(crate) fn is_retired_track(component: &ComponentTypeId, path: &ComponentFieldPath) -> bool {
+    is_spatial_track(component, path) || camera::retired(component, path)
+}
+
+fn is_spatial_track(component: &ComponentTypeId, path: &ComponentFieldPath) -> bool {
     spatial_track_destinations(component, path)
         .iter()
         .any(|(destination, _)| destination != component)
@@ -495,6 +624,7 @@ fn staging_path(
     index: &Inspection,
     output: &Path,
     files: &BTreeMap<String, String>,
+    require_new: bool,
 ) -> io::Result<PathBuf> {
     let name = output.file_name().ok_or_else(|| {
         io::Error::new(
@@ -502,14 +632,42 @@ fn staging_path(
             "expected a new staging directory",
         )
     })?;
+    if require_new {
+        let absolute = std::env::current_dir()?.join(output);
+        for ancestor in absolute.ancestors().skip(1) {
+            let meta = fs::symlink_metadata(ancestor)?;
+            #[cfg(windows)]
+            let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+            #[cfg(not(windows))]
+            let linked = meta.is_symlink();
+            if linked || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe staging ancestor {}", ancestor.display()),
+                ));
+            }
+        }
+    }
     let output = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
         .canonicalize()?
         .join(name);
+    if require_new && (output.try_exists()? || output.is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "migration output already exists",
+        ));
+    }
     let project = index.directory().root();
     let asset_root = project.join(index.asset_root().as_str());
+    if require_new && output.starts_with(asset_root.canonicalize()?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "camera staging directory is inside the scanned asset root",
+        ));
+    }
     if !output.starts_with(&asset_root) {
         return Ok(output);
     }

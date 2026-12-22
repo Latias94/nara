@@ -149,6 +149,7 @@ fn spatial_diff_packets_use_reverse_z_and_stay_in_their_own_views() {
     let first = ExtractedView {
         id: root.subview(0),
         camera_entity: Entity::PLACEHOLDER,
+        view_layers: Default::default(),
         target: RenderTarget::Image(image.image()),
         viewport: ViewportRect::new(8, 8, 128, 96).unwrap(),
         mapping: wall_mapping().into(),
@@ -723,6 +724,7 @@ fn scene_input(
     let view = ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity,
+        view_layers: Default::default(),
         target: RenderTarget::Image(image.image()),
         viewport,
         mapping: mapping.into(),

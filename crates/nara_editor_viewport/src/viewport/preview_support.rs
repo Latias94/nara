@@ -17,7 +17,7 @@ use nara_render_data::{
 };
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SpriteSource},
-    components::{AnimationSource, Camera2dSource, Spline2d, SpriteAnimatorSource, TilemapSource},
+    components::{AnimationSource, CameraSource, Spline2d, SpriteAnimatorSource, TilemapSource},
     spatial::{RenderOrder2d, Transform, Visibility},
 };
 
@@ -100,7 +100,7 @@ const PREVIEW_2D_CAPABILITIES: &[Preview2dCapability] = preview_2d_table! {
         AnimationSource::COMPONENT_ID => "Scrubbed through the Animation timeline preview; runtime playback runs in Play",
     ],
     PlayOnly => [
-        Camera2dSource::COMPONENT_ID => "2D preview uses the editor viewport camera; runtime camera routing runs in Play",
+        CameraSource::COMPONENT_ID => "2D preview uses the editor viewport camera; runtime camera routing runs in Play",
         SpriteAnimatorSource::COMPONENT_ID => "Flipbook clip playback is not ticked in the static 2D scene viewport; preview in Flipbook editor or Play",
         ParticleEmitter2d::COMPONENT_ID => "CPU 2D particle simulation is paused in the static 2D viewport; runs in Play",
         GpuParticleEmitter2d::COMPONENT_ID => "GPU 2D particle simulation is paused in the static 2D viewport; runs in Play",
@@ -132,12 +132,16 @@ const PREVIEW_2D_CAPABILITIES: &[Preview2dCapability] = preview_2d_table! {
         "nara.MassProperties2d" => "2D physics mass properties run in Play",
         "nara.Dominance2d" => "2D physics dominance groups run in Play",
         "nara.Ccd2d" => "2D continuous collision detection runs in Play",
-        "nara.CameraRig2d" => "2D camera rig follow and damping run in Play",
-        "nara.VirtualCamera2d" => "Virtual 2D camera blending runs in Play",
-        "nara.CameraBrain2d" => "2D camera brain switching runs in Play",
-        "nara.CameraBounds2d" => "2D camera bounds clamping runs in Play",
-        "nara.CameraFraming2d" => "2D camera framing runs in Play",
-        "nara.CameraShake2d" => "2D camera shake runs in Play",
+        "nara.CameraFollow" => "Camera follow runs in Play",
+        "nara.CameraFraming" => "Group framing runs in Play",
+        "nara.CameraConfiner" => "Camera confinement runs in Play",
+        "nara.CameraShake" => "Camera shake runs in Play",
+        "nara.VirtualCamera" => "Virtual camera blending runs in Play",
+        "nara.CameraBrain" => "Camera switching runs in Play",
+        "nara.CameraLens" => "Lens control runs in Play",
+        "nara.TelephotoRig" => "Telephoto framing runs in Play",
+        "nara.AtmosphereVolume" => "Atmosphere weighting runs in Play",
+        "nara.AtmosphereSettings" => "Atmosphere blending runs in Play",
     ],
 };
 
@@ -176,6 +180,15 @@ impl Preview2dSupportReport {
         for entity in &document.entities {
             for component_id in entity.components.keys() {
                 let id = component_id.as_str();
+                if id == CameraSource::COMPONENT_ID
+                    && entity
+                        .typed::<CameraSource>()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| c.pipeline == nara_scene::components::CameraKind::Pbr3d)
+                {
+                    continue;
+                }
                 let play_only = match preview_2d_capability(id) {
                     Some(cap) => match cap.support {
                         Preview2dSupportLevel::Supported => {

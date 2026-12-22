@@ -3,9 +3,7 @@ use nara_editor_viewport::viewport::{GizmoDelta2D, GizmoSelection2D, Preview3dVi
 use nara_editor_viewport::viewport3d::GizmoSpace;
 use nara_reflect::ComponentTypeId;
 use nara_render_2d::sprite_render::batching::ExtractedSprites;
-use nara_render_data::{
-    CameraPresentationPoses3d, LightInfluence2d, LightReceiver2d, LightZRange2d,
-};
+use nara_render_data::{CameraPresentationPoses, LightInfluence2d, LightReceiver2d, LightZRange2d};
 use nara_scene::authoring::builtin_component_schemas;
 use nara_scene::spatial::{FloatingOrigin3d, WorldOriginOffset3d, has_valid_origin_domain};
 
@@ -534,7 +532,7 @@ fn directed_game_camera_uses_presentation_affine_without_mutating_authored_pose(
     let mut camera_row = SceneEntity::new(id, "Directed camera");
     camera_row.parent = Some(domain_id);
     camera_row.set(&authored).unwrap();
-    camera_row.set(&Camera3dSource::default()).unwrap();
+    camera_row.set(&CameraSource::pbr_3d()).unwrap();
     let doc = document(vec![domain, camera_row]);
     let mut scene = PreviewScene::new().unwrap();
     scene
@@ -555,7 +553,7 @@ fn directed_game_camera_uses_presentation_affine_without_mutating_authored_pose(
         .runtime
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                let mut poses = CameraPresentationPoses3d::default();
+                let mut poses = CameraPresentationPoses::default();
                 poses.insert_pose(source_entity, directed);
                 world.insert_resource(poses);
             })
@@ -585,9 +583,9 @@ fn directed_game_camera_uses_presentation_affine_without_mutating_authored_pose(
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let expected = scene
         .world()
-        .get::<Camera3d>(preview_camera)
+        .get::<Camera>(preview_camera)
         .unwrap()
-        .view_mapping(directed.into(), viewport)
+        .mapping_3d(directed.into(), viewport)
         .unwrap();
     for point in [Vec2::new(320.0, 180.0), Vec2::new(100.0, 90.0)] {
         let actual = view.viewport_to_ray(point).unwrap();
@@ -641,7 +639,7 @@ fn singular_game_camera_cannot_fault_the_shared_runtime() {
         .unwrap();
     let mut camera = SceneEntity::new(id, "Game Camera");
     camera.parent = Some(parent);
-    camera.set(&Camera3dSource::default()).unwrap();
+    camera.set(&CameraSource::pbr_3d()).unwrap();
     camera
         .set(&Transform::from_rotation_z(std::f32::consts::FRAC_PI_4))
         .unwrap();
@@ -656,10 +654,31 @@ fn singular_game_camera_cannot_fault_the_shared_runtime() {
     scene
         .set_view_mode_3d(Preview3dViewMode::GameCamera)
         .unwrap();
+    let flat = ViewportCamera2D::new(size, WorldPoint(Vec2::ZERO), 1.).unwrap();
+    let first = scene.render_input(flat, extent).unwrap();
+    let [initial] = first.packet().views() else {
+        panic!("expected one Flat view")
+    };
     assert!(matches!(
         scene.render_input_3d(studio, extent, CameraShading3d::Lit, &[]),
-        Ok(_) | Err(PreviewError::InvalidCamera)
+        Err(PreviewError::InvalidCamera)
     ));
+    scene.propagate_scene().unwrap();
+    let restored = scene.render_input(flat, extent).unwrap();
+    let [view] = restored.packet().views() else {
+        panic!("expected one restored Flat view")
+    };
+    assert_eq!(view.camera_entity, scene.camera);
+    assert_eq!(view.id, initial.id);
+    assert!(view.mapping_2d().is_some());
+    assert!(scene.world().get::<Camera>(scene.camera).unwrap().enabled);
+    assert!(
+        !scene
+            .world()
+            .get::<Camera>(scene.shaded.camera)
+            .unwrap()
+            .enabled
+    );
     assert!(
         scene
             .world()
@@ -701,4 +720,249 @@ fn planar_sprite_has_no_studio_pick_or_framing_bounds_until_hybrid() {
         .unwrap();
     assert!(scene.marker(id).is_some());
     assert!(scene.bounds_3d(&[id]).is_some());
+}
+
+#[test]
+fn sampled_camera_selection_layers_pose_and_projection_restore_across_bindings() {
+    use nara_render_data::CameraProjection;
+    let [first, second] = [560, 561].map(entity_id);
+    let mut a = SceneEntity::new(first, "A");
+    a.set(&CameraSource {
+        enabled: false,
+        order: 4,
+        ..CameraSource::pbr_3d()
+    })
+    .unwrap();
+    let mut b = SceneEntity::new(second, "B");
+    b.set(&CameraSource {
+        orthographic_height: Some(15.),
+        ..CameraSource::pbr_3d()
+    })
+    .unwrap();
+    let session = EditorSession::new(
+        EditorDocument::new(document(vec![a, b])).unwrap(),
+        EditorRegistry::default(),
+    );
+    let doc = session.preview_scene();
+    let stamp = PreviewStamp {
+        document: session.stamp(),
+        assets: crate::AssetRevision::default(),
+    };
+    let mut scene = PreviewScene::new().unwrap();
+    scene
+        .install_document(doc, Some(&PreviewAssets::default()))
+        .unwrap();
+    scene
+        .set_view_mode_3d(Preview3dViewMode::GameCamera)
+        .unwrap();
+    let size = PanelSize::new(640., 360.).unwrap();
+    let studio =
+        ViewportCamera3D::new(size, Vec3::Z * 10., Vec3::ZERO, Default::default()).unwrap();
+    let frame = |scene: &mut PreviewScene| {
+        scene
+            .render_input_3d(
+                studio,
+                Extent2d::new(640, 360).unwrap(),
+                CameraShading3d::Lit,
+                &[],
+            )
+            .unwrap();
+        *scene.world().get::<Camera>(scene.shaded.camera).unwrap()
+    };
+    let perspective = PropertyAnimationClip::from_ron(
+        r#"(duration_ns:10,tracks:[
+        (component:"nara.Camera",path:"enabled",keyframes:[(time_ns:0,value:Bool(true))]),
+        (component:"nara.Camera",path:"order",keyframes:[(time_ns:0,value:I64(-3))]),
+        (component:"nara.Camera",path:"render_layers",keyframes:[(time_ns:0,value:I64(4))]),
+        (component:"nara.Camera",path:"fov_y",keyframes:[(time_ns:0,value:F32(0.7))]),
+        (component:"nara.Transform",path:"translation.x",keyframes:[(time_ns:0,value:F32(8.))])])"#,
+    )
+    .unwrap();
+    scene
+        .preview_animation(doc, stamp, Some((first, &perspective, Duration::ZERO)))
+        .unwrap();
+    let sampled = frame(&mut scene);
+    assert_eq!((sampled.order, sampled.render_layers.bits()), (-3, 4));
+    assert!(matches!(
+        sampled.projection,
+        CameraProjection::Perspective { fov_y: 0.7, .. }
+    ));
+    assert_eq!(
+        scene
+            .world()
+            .get::<Transform>(scene.shaded.camera)
+            .unwrap()
+            .translation
+            .x,
+        8.
+    );
+    let ortho=PropertyAnimationClip::from_ron(r#"(duration_ns:10,tracks:[(component:"nara.Camera",path:"orthographic_height",keyframes:[(time_ns:0,value:F32(9.))])])"#).unwrap();
+    scene
+        .preview_animation(doc, stamp, Some((second, &ortho, Duration::ZERO)))
+        .unwrap();
+    assert!(matches!(
+        frame(&mut scene).projection,
+        CameraProjection::Orthographic { height: 9., .. }
+    ));
+    assert_eq!(
+        *scene
+            .world()
+            .get::<Transform>(scene.entities[&first])
+            .unwrap(),
+        Transform::IDENTITY
+    );
+    scene.preview_animation(doc, stamp, None).unwrap();
+    let restored = frame(&mut scene);
+    assert!(matches!(
+        restored.projection,
+        CameraProjection::Orthographic { height: 15., .. }
+    ));
+    assert_eq!((restored.order, restored.render_layers.bits()), (0, 1));
+    assert!(doc.entities[0].typed::<Transform>().unwrap().is_none());
+}
+
+#[test]
+fn game_camera_preserves_viewport_and_gtao_and_uses_only_matching_global_skies() {
+    use nara_render_data::{GtaoSettings, ProceduralSky, RenderLayers};
+    use nara_scene::components::{RasterRect, UnitRect};
+    let [private, mismatch, global, active] = [570, 571, 572, 573].map(entity_id);
+    let mut a = SceneEntity::new(private, "Private");
+    a.set(&CameraSource {
+        order: 2,
+        viewport: Some(RasterRect {
+            x: 20,
+            y: 10,
+            width: 200,
+            height: 100,
+        }),
+        ..CameraSource::pbr_3d()
+    })
+    .unwrap();
+    a.set(&ProceduralSky::default()).unwrap();
+    let mut b = SceneEntity::new(mismatch, "Other layer");
+    b.set(&ProceduralSky::default()).unwrap();
+    let mut c = SceneEntity::new(global, "Layer 4");
+    let sky = ProceduralSky {
+        zenith: Color::rgb(0.3, 0.1, 0.8),
+        ..Default::default()
+    };
+    c.set(&sky).unwrap();
+    c.set(&RenderLayers::from_bits(4)).unwrap();
+    let mut d = SceneEntity::new(active, "Active");
+    let gtao = GtaoSettings {
+        radius: 2.5,
+        ..Default::default()
+    };
+    d.set(&gtao).unwrap();
+    d.set(&CameraSource {
+        render_layers: Some(4),
+        normalized_viewport: Some(UnitRect {
+            left: 0.5,
+            top: 0.,
+            right: 1.,
+            bottom: 1.,
+        }),
+        ..CameraSource::pbr_3d()
+    })
+    .unwrap();
+    let mut doc = document(vec![a, b, c, d]);
+    let mut scene = PreviewScene::new().unwrap();
+    let studio = ViewportCamera3D::new(
+        PanelSize::new(800., 400.).unwrap(),
+        Vec3::Z * 10.,
+        Vec3::ZERO,
+        Default::default(),
+    )
+    .unwrap();
+    let render = |scene: &mut PreviewScene, mode| {
+        scene.set_view_mode_3d(mode).unwrap();
+        scene
+            .render_input_3d(
+                studio,
+                Extent2d::new(800, 400).unwrap(),
+                CameraShading3d::Lit,
+                &[],
+            )
+            .unwrap();
+        *scene.world().get::<Camera>(scene.shaded.camera).unwrap()
+    };
+    scene
+        .install_document(&doc, Some(&PreviewAssets::default()))
+        .unwrap();
+    let view = render(&mut scene, Preview3dViewMode::GameCamera);
+    assert_eq!(view.viewport, ViewportRect::new(400, 0, 400, 400));
+    assert_eq!(view.pbr().unwrap().aspect_ratio, Some(1.));
+    assert_eq!(
+        scene.world().get::<ProceduralSky>(scene.shaded.camera),
+        Some(&sky)
+    );
+    assert_eq!(
+        scene.world().get::<GtaoSettings>(scene.shaded.camera),
+        Some(&gtao)
+    );
+    let last = doc.entities.pop().unwrap();
+    scene
+        .install_document(&doc, Some(&PreviewAssets::default()))
+        .unwrap();
+    let other = render(&mut scene, Preview3dViewMode::GameCamera);
+    assert_eq!(other.viewport, ViewportRect::new(20, 10, 200, 100));
+    assert_eq!(other.pbr().unwrap().aspect_ratio, Some(2.));
+    assert!(
+        scene
+            .world()
+            .get::<GtaoSettings>(scene.shaded.camera)
+            .is_none()
+    );
+    doc.entities.push(last);
+    scene
+        .install_document(&doc, Some(&PreviewAssets::default()))
+        .unwrap();
+    render(&mut scene, Preview3dViewMode::GameCamera);
+    assert_eq!(
+        scene.world().get::<GtaoSettings>(scene.shaded.camera),
+        Some(&gtao)
+    );
+    render(&mut scene, Preview3dViewMode::Studio);
+    assert!(
+        scene
+            .world()
+            .get::<GtaoSettings>(scene.shaded.camera)
+            .is_none()
+    );
+}
+
+#[test]
+fn virtual_pbr_camera_suggests_spatial_mode_but_needs_a_physical_camera() {
+    use nara_editor_viewport::viewport::{SceneIssue, SceneReadinessReport};
+    let registry =
+        EditorRegistry::new(builtin_component_schemas().unwrap(), Default::default()).unwrap();
+    let schemas = registry.schemas().cloned().collect::<Vec<_>>();
+    for (kind, spatial) in [("Pbr3d", true), ("Flat2d", false)] {
+        let id = entity_id(600);
+        let mut doc=SceneDocument::parse_with(&format!(r#"Scene(version:1,id:"3a66a71f-f13a-4d5b-8c0c-b561f7838373",entities:[
+            (id:"{id}",name:"Virtual",components:{{"nara.VirtualCamera":(kind:{{"{kind}":()}})}})])"#),&schemas).unwrap();
+        let mut scene = PreviewScene::new().unwrap();
+        scene
+            .install_document(&doc, Some(&PreviewAssets::default()))
+            .unwrap();
+        assert_eq!(scene.has_3d(), spatial);
+        let report = SceneReadinessReport::inspect(&doc, scene.has_3d());
+        let missing = if spatial {
+            SceneIssue::MissingCamera3d
+        } else {
+            SceneIssue::MissingCamera2d
+        };
+        assert!(report.issues.contains(&missing));
+        let nara_editor_core::EditorCommand::Create(camera) =
+            missing.quick_fix(entity_id(601)).unwrap()
+        else {
+            panic!("expected a physical camera")
+        };
+        doc.entities.push(camera);
+        assert!(
+            !SceneReadinessReport::inspect(&doc, spatial)
+                .issues
+                .contains(&missing)
+        );
+    }
 }

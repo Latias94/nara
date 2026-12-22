@@ -12,8 +12,8 @@ use nara_render_data::{Lightmap3dSource, NotShadowCaster, NotShadowReceiver, Ren
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     components::{
-        Camera3dSource, Collider3dSource, DirectionalLight, Mesh3d, ModelScene3dSource, PointLight,
-        Projection3dSource, SpotLight, StandardMaterial,
+        CameraSource, Collider3dSource, DirectionalLight, Mesh3d, ModelScene3dSource, PointLight,
+        SpotLight, StandardMaterial,
     },
     spatial::{MorphWeights3d, Transform},
 };
@@ -236,43 +236,37 @@ fn attach_camera(
     camera: &ModelCamera,
     enabled: bool,
 ) -> Result<(), BakeError> {
-    let (aspect_ratio, projection) = match camera.projection {
+    let source = match camera.projection {
         ModelCameraProjection::Perspective {
             vertical_fov,
             aspect_ratio,
             near,
             far,
-        } => (
+        } => CameraSource {
+            enabled,
             aspect_ratio,
-            Projection3dSource {
-                fov_y: vertical_fov,
-                near,
-                far,
-                ..Default::default()
-            },
-        ),
+            fov_y: vertical_fov,
+            near,
+            far,
+            ..CameraSource::pbr_3d()
+        },
         ModelCameraProjection::Orthographic {
             half_width,
             half_height,
             near,
             far,
-        } => (
-            Some(half_width / half_height),
-            Projection3dSource {
-                orthographic_height: Some(half_height * 2.0),
-                near,
-                far: Some(far),
-                ..Default::default()
-            },
-        ),
+        } => CameraSource {
+            enabled,
+            aspect_ratio: Some(half_width / half_height),
+            zoom: 1.,
+            orthographic_height: Some(half_height * 2.0),
+            near,
+            far: Some(far),
+            ..CameraSource::pbr_3d()
+        },
     };
     attachment_pose(row, camera.local_axes)?;
-    row.set(&Camera3dSource {
-        enabled,
-        aspect_ratio,
-        ..Default::default()
-    })?;
-    row.set(&projection)?;
+    row.set(&source)?;
     Ok(())
 }
 
@@ -306,4 +300,72 @@ fn attach_light(row: &mut SceneEntity, light: &ModelLight, shadows: bool) -> Res
         })?,
     }
     Ok(())
+}
+
+#[test]
+fn embedded_cameras_keep_axes_frustum_and_enable_gate() {
+    use nara_core::Vec3;
+    let axes = ModelLocalAxes {
+        right: Vec3::Z,
+        up: Vec3::Y,
+        forward: Vec3::X,
+    };
+    for (projection, enabled, height, aspect) in [
+        (
+            ModelCameraProjection::Perspective {
+                vertical_fov: 0.8,
+                aspect_ratio: Some(1.2),
+                near: 0.3,
+                far: Some(200.),
+            },
+            false,
+            None,
+            1.2,
+        ),
+        (
+            ModelCameraProjection::Orthographic {
+                half_width: 6.,
+                half_height: 3.,
+                near: 0.3,
+                far: 200.,
+            },
+            true,
+            Some(6.),
+            2.,
+        ),
+    ] {
+        let mut row = SceneEntity::new(
+            "0513a100-1111-7000-8000-000000000006".parse().unwrap(),
+            "Camera",
+        );
+        attach_camera(
+            &mut row,
+            &ModelCamera {
+                name: None,
+                local_axes: axes,
+                projection,
+            },
+            enabled,
+        )
+        .unwrap();
+        let camera = row.typed::<CameraSource>().unwrap().unwrap();
+        assert_eq!(camera.pipeline, nara_scene::components::CameraKind::Pbr3d);
+        assert_eq!(
+            (
+                camera.enabled,
+                camera.orthographic_height,
+                camera.aspect_ratio,
+                camera.zoom
+            ),
+            (enabled, height, Some(aspect), 1.)
+        );
+        assert_eq!((camera.near, camera.far), (0.3, Some(200.)));
+        if height.is_none() {
+            assert_eq!(camera.fov_y, 0.8);
+        }
+        assert_eq!(
+            row.typed::<Transform>().unwrap().unwrap().rotation,
+            axes.try_decompose_trs().unwrap().1
+        );
+    }
 }

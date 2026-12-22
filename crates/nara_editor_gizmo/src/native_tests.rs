@@ -362,6 +362,7 @@ fn view(target: RenderTarget, viewport: ViewportRect, load: ViewLoadOp) -> Extra
     ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
+        view_layers: Default::default(),
         target,
         viewport,
         mapping: ViewMapping2d::orthographic(

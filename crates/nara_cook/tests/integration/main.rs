@@ -1,20 +1,27 @@
 #![cfg(all(
-    feature = "2d",
-    feature = "3d",
+    any(feature = "2d", feature = "3d"),
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 
+#[cfg(all(feature = "2d", feature = "3d"))]
 mod authored_hot_reload;
 #[cfg(feature = "baozi-importer")]
+#[cfg(all(feature = "2d", feature = "3d"))]
 mod baozi_delivery;
+#[cfg(all(feature = "2d", feature = "3d"))]
 mod delivery_material_uv;
 #[cfg(feature = "baozi-importer")]
+#[cfg(all(feature = "2d", feature = "3d"))]
 mod geometry_cook;
+#[cfg(all(feature = "2d", feature = "3d"))]
 mod heightfield_delivery;
 #[cfg(feature = "baozi-importer")]
+#[cfg(all(feature = "2d", feature = "3d"))]
 mod import_cache_sharing;
+#[cfg(all(feature = "2d", feature = "3d"))]
 mod mobile_textures;
 mod preview_dependencies;
+#[cfg(all(feature = "2d", feature = "3d"))]
 mod tier2_material_delivery;
 
 use std::{

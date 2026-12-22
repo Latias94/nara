@@ -64,13 +64,13 @@ fn all_presets_use_one_transform_schema_and_independent_painter_order() {
         EntityPreset::Empty2d,
         EntityPreset::Sprite,
         EntityPreset::PointLight2d,
-        EntityPreset::Camera2d,
+        EntityPreset::FlatCamera,
         EntityPreset::Empty3d,
         EntityPreset::Cube,
         EntityPreset::Sphere,
         EntityPreset::DirectionalLight,
         EntityPreset::PointLight,
-        EntityPreset::Camera3d,
+        EntityPreset::PbrCamera,
     ] {
         let mut session = session([]);
         let command =
@@ -92,6 +92,24 @@ fn all_presets_use_one_transform_schema_and_independent_painter_order() {
         assert!(session.document().scene().entities.is_empty());
         assert!(session.redo().unwrap());
         assert_eq!(session.authoring_snapshot(), snapshot);
+        if matches!(preset, EntityPreset::FlatCamera | EntityPreset::PbrCamera) {
+            use nara_scene::components::CameraSource;
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("camera.scene.ron");
+            session.save_as(&path).unwrap();
+            let reopened = EditorDocument::open(&path).unwrap();
+            let expected = if preset.is_spatial() {
+                CameraSource::pbr_3d()
+            } else {
+                CameraSource::flat_2d()
+            };
+            assert_eq!(
+                reopened.scene().entities[0]
+                    .typed::<CameraSource>()
+                    .unwrap(),
+                Some(expected)
+            );
+        }
     }
 }
 
@@ -357,9 +375,9 @@ fn v2_snapshots_keep_shear_and_invalidate_ancestor_pose_order_and_relation_reads
 
 #[test]
 fn required_and_explicit_poses_cannot_shift_an_exempt_descendant() {
-    use nara_scene::components::{Camera3dSource, SpriteSource};
+    use nara_scene::components::{CameraSource, SpriteSource};
     let mut camera = row(1, None, None);
-    camera.set(&Camera3dSource::default()).unwrap();
+    camera.set(&CameraSource::pbr_3d()).unwrap();
     let relay = row(2, None, None);
     let mut exempt = row(3, Some(2), None);
     exempt.set(&OriginExempt).unwrap();
@@ -371,7 +389,7 @@ fn required_and_explicit_poses_cannot_shift_an_exempt_descendant() {
             parent: Some(id(1)),
         },
         set_component(2, &Transform::IDENTITY),
-        set_component(2, &Camera3dSource::default()),
+        set_component(2, &CameraSource::pbr_3d()),
         set_component(2, &SpriteSource::default()),
         EditorCommand::Batch(vec![
             set_component(2, &Transform::IDENTITY),
@@ -444,7 +462,7 @@ fn candidate_prefab_consumer_is_checked_before_publication() {
 #[test]
 fn implicit_pose_in_open_prefab_blocks_invalid_consumer_without_advancing_either_history() {
     use nara_editor_core::DocumentWorkspace;
-    use nara_scene::{authoring::PrefabInstance, components::Camera3dSource};
+    use nara_scene::{authoring::PrefabInstance, components::CameraSource};
     let mut source = SceneDocument::new("984b4fef-996d-4cfc-b84a-3cd00a0a8209".parse().unwrap());
     let asset = nara_core::AssetId::try_from_uuid(source.id.as_uuid()).unwrap();
     source.entities.push(row(1, None, None));
@@ -465,7 +483,7 @@ fn implicit_pose_in_open_prefab_blocks_invalid_consumer_without_advancing_either
     };
     let before = revisions(&tabs);
     assert!(
-        matches!(tabs.apply(prefab,set_component(1,&Camera3dSource::default())),Err(EditorError::PrefabApplyDocument{document,..}) if document==consumer)
+        matches!(tabs.apply(prefab,set_component(1,&CameraSource::pbr_3d())),Err(EditorError::PrefabApplyDocument{document,..}) if document==consumer)
     );
     assert_eq!(revisions(&tabs), before);
     for id in [prefab, consumer] {

@@ -8,7 +8,7 @@ use nara_scene::spatial::Transform;
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     components::{
-        AmbientLight, Camera2dSource, Camera3dSource, Collider3dSource, DirectionalLight,
+        AmbientLight, CameraKind, CameraSource, Collider3dSource, DirectionalLight,
         ModelScene3dSource, PointLight, RigidBody3d, Sensor3d, SpotLight, TilemapSource,
         TilemapTerrainIntent,
     },
@@ -57,10 +57,10 @@ impl SceneReadinessReport {
             }
             if spatial {
                 camera |= row
-                    .typed::<Camera3dSource>()
+                    .typed::<CameraSource>()
                     .ok()
                     .flatten()
-                    .is_some_and(|c| c.enabled)
+                    .is_some_and(|c| c.enabled && c.pipeline == CameraKind::Pbr3d)
                     || (resolved_model == Some(row.id)
                         && row
                             .typed::<ModelScene3dSource>()
@@ -70,10 +70,10 @@ impl SceneReadinessReport {
                 light |= emits_light(row);
             } else {
                 camera |= row
-                    .typed::<Camera2dSource>()
+                    .typed::<CameraSource>()
                     .ok()
                     .flatten()
-                    .is_some_and(|c| c.active);
+                    .is_some_and(|c| c.enabled && c.pipeline == CameraKind::Flat2d);
                 content |= row
                     .components
                     .keys()
@@ -179,7 +179,7 @@ impl SceneIssue {
                 return EditorCommand::create_preset(
                     id,
                     "Camera",
-                    EntityPreset::Camera2d,
+                    EntityPreset::FlatCamera,
                     Vec2::ZERO,
                     Vec3::ZERO,
                 );
@@ -199,7 +199,7 @@ impl SceneIssue {
                     &Transform::from_translation(Vec3::new(0., 4., 8.))
                         .looking_at(Vec3::ZERO, Vec3::Y),
                 )?;
-                row.set(&Camera3dSource::default())?;
+                row.set(&CameraSource::pbr_3d())?;
             }
             Self::MissingLighting => {
                 row.name = "Sun Light".into();
@@ -398,12 +398,22 @@ mod tests {
                     issues[i + 1..]
                 );
             }
+            let opposite = if spatial {
+                SceneIssue::MissingCamera2d
+            } else {
+                SceneIssue::MissingCamera3d
+            };
+            assert!(
+                SceneReadinessReport::inspect(&scene, !spatial)
+                    .issues
+                    .contains(&opposite)
+            );
             if spatial {
                 scene.entities[0].set(&Visibility::Hidden).unwrap();
             } else {
                 scene.entities[0]
-                    .set(&Camera2dSource {
-                        active: false,
+                    .set(&CameraSource {
+                        enabled: false,
                         ..Default::default()
                     })
                     .unwrap();

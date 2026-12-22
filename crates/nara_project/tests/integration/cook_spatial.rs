@@ -325,6 +325,29 @@ fn source_asset(project: &Path, name: &str, id: &str, importer: &str, text: &str
 }
 
 #[test]
+fn camera_migration_requires_spatial_sources_and_a_fresh_output() {
+    use nara_project::workflow::stage_camera_migration;
+    let folder = migration_project();
+    let project = folder.path();
+    let out = project.join("camera");
+    let error = stage_camera_migration(project, &out).unwrap_err();
+    assert!(error.to_string().contains("migrate-spatial"), "{error}");
+    assert!(!out.exists());
+    let path = project.join("assets/main.scene.ron");
+    let scene = format!(
+        r#"Scene(version: 1, id: "{ENTRY}", entities: [(id: "{OWNER}",name: "Camera",components: {{"nara.Camera": ()}})])"#
+    );
+    fs::write(&path, &scene).unwrap();
+    let report = stage_camera_migration(project, &out).unwrap();
+    assert!(report.files.is_empty());
+    assert_eq!(report.unchanged, 1);
+    assert!(!out.exists());
+    fs::create_dir(&out).unwrap();
+    assert!(stage_camera_migration(project, &out).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), scene);
+}
+
+#[test]
 fn spatial_migration_rejects_unknown_depth_target_uuids() {
     let folder = migration_project();
     let project = folder.path();
@@ -583,4 +606,351 @@ max_stderr_bytes = 8192
     let output = project.join("converted");
     let files = stage_spatial_migration(project, &output, &Default::default()).unwrap();
     assert_eq!(files, ["assets/main.scene.ron"]);
+}
+
+fn planar_camera_id() -> String {
+    format!("nara.Camera{}Source", "2d")
+}
+
+fn camera_fixture() -> tempfile::TempDir {
+    let folder = migration_project();
+    source_asset(
+        folder.path(),
+        "main.scene.ron",
+        ENTRY,
+        "nara.scene",
+        &format!(
+            r#"Scene(version:1,id:"{ENTRY}",entities:[(id:"{OWNER}",name:"Lens",components:{{"{}":(viewport_height:360.,order:3),"nara.AnimationSource":(clip:"{CLIP}")}})])"#,
+            planar_camera_id()
+        ),
+    );
+    folder
+}
+
+fn camera_clip(project: &Path, path: &str, value: &str) {
+    source_asset(
+        project,
+        "lens.anim.ron",
+        CLIP,
+        "nara.property-animation",
+        &format!(
+            r#"(duration_ns:1000000000,tracks:[(component:"{}",path:"{path}",keyframes:[(time_ns:0,value:{value})])])"#,
+            planar_camera_id()
+        ),
+    );
+}
+
+#[test]
+fn camera_migration_reparses_applies_and_converges() {
+    use nara_scene::components::{CameraKind, CameraSource};
+    let folder = camera_fixture();
+    let root = folder.path();
+    camera_clip(root, "viewport_height", "F32(120.)");
+    let out = root.join("converted");
+    let report = nara_project::workflow::stage_camera_migration(root, &out).unwrap();
+    assert_eq!(
+        report.files,
+        ["assets/lens.anim.ron", "assets/main.scene.ron"]
+    );
+    let catalog = inspection_catalog(root, &mut Vec::new()).unwrap();
+    let scene = SceneDocument::parse_with(
+        &fs::read_to_string(out.join("assets/main.scene.ron")).unwrap(),
+        catalog.components(),
+    )
+    .unwrap();
+    let camera = scene.entities[0].typed::<CameraSource>().unwrap().unwrap();
+    assert_eq!(
+        (
+            camera.pipeline,
+            camera.enabled,
+            camera.order,
+            camera.orthographic_height
+        ),
+        (CameraKind::Flat2d, true, 3, Some(360.))
+    );
+    let clip = fs::read_to_string(out.join("assets/lens.anim.ron")).unwrap();
+    assert!(clip.contains("orthographic_height") && clip.contains("120.0"));
+    for path in report.files {
+        fs::copy(out.join(&path), root.join(path)).unwrap();
+    }
+    let second = root.join("second");
+    let report = nara_project::workflow::stage_camera_migration(root, &second).unwrap();
+    assert!(report.files.is_empty() && !second.exists());
+    assert_eq!(report.unchanged, 2);
+}
+
+#[test]
+fn camera_migration_checks_sampled_values_before_publish() {
+    let folder = camera_fixture();
+    let root = folder.path();
+    let out = root.join("converted");
+    let reject = |file: &str| {
+        let error = nara_project::workflow::stage_camera_migration(root, &out).unwrap_err();
+        assert!(
+            error.to_string().contains(file) && error.to_string().contains("track 0"),
+            "{error}"
+        );
+        assert!(!out.exists());
+    };
+    for (path, value) in [
+        ("active", "F32(1.)"),
+        ("viewport_height", "F32(0.)"),
+        ("viewport_height", "F32(-1.)"),
+    ] {
+        camera_clip(root, path, value);
+        reject("lens.anim.ron");
+    }
+    camera_clip(root, "active", "Bool(true)");
+    source_asset(
+        root,
+        "lens.timeline.ron",
+        TIMELINE,
+        "nara.timeline",
+        &format!(
+            r#"(version:1,duration:1.,tracks:[
+        Property(target:EntityUuid("{OWNER}"),component_type:"{}",field_path:"viewport_height",keyframes:[
+        (time_secs:0.,value:F32(1.),interpolation:Hermite((incoming:F32(0.),outgoing:F32(-16.)))),
+        (time_secs:1.,value:F32(1.))])])"#,
+            planar_camera_id()
+        ),
+    );
+    reject("lens.timeline.ron");
+}
+
+#[test]
+fn camera_migration_proves_delegated_root_instances_and_requires_clip_owners() {
+    let folder = migration_project();
+    let root = folder.path();
+    let out = root.join("converted");
+    let flat = planar_camera_id();
+    let pbr = format!("nara.Camera{}Source", "3d");
+    source_asset(
+        root,
+        "lens.prefab.ron",
+        INNER,
+        "nara.prefab",
+        &format!(
+            r#"Prefab(version:1,id:"{INNER}",entities:[(id:"{CHILD}",name:"Lens",components:{{"{flat}":()}})])"#
+        ),
+    );
+    source_asset(
+        root,
+        "outer.prefab.ron",
+        PREFAB,
+        "nara.prefab",
+        &format!(
+            r#"Prefab(version:1,id:"{PREFAB}",entities:[(id:"{ABSENT}",name:"Delegate",prefab:"{INNER}")])"#
+        ),
+    );
+    source_asset(
+        root,
+        "main.scene.ron",
+        ENTRY,
+        "nara.scene",
+        &format!(
+            r#"Scene(version:1,id:"{ENTRY}",entities:[(id:"{OWNER}",name:"Mount",prefab:"{PREFAB}",removed_components:["{flat}"],added_components:{{"{pbr}":()}})])"#
+        ),
+    );
+    source_asset(
+        root,
+        "lens.timeline.ron",
+        TIMELINE,
+        "nara.timeline",
+        &format!(
+            r#"(version:1,duration:1.,tracks:[Property(target:EntityUuid("{CHILD}"),component_type:"{flat}",field_path:"active",keyframes:[(time_secs:0.,value:Bool(true))])])"#
+        ),
+    );
+    let error = nara_project::workflow::stage_camera_migration(root, &out).unwrap_err();
+    assert!(
+        error.to_string().contains("unverified instance") && error.to_string().contains(OWNER),
+        "{error}"
+    );
+    assert!(!out.exists());
+    source_asset(
+        root,
+        "main.scene.ron",
+        ENTRY,
+        "nara.scene",
+        &format!(
+            r#"Scene(version:1,id:"{ENTRY}",entities:[(id:"{OWNER}",name:"Mount",prefab:"{PREFAB}")])"#
+        ),
+    );
+    source_asset(
+        root,
+        "orphan.anim.ron",
+        CLIP,
+        "nara.property-animation",
+        &format!(
+            r#"(duration_ns:10,tracks:[(target_child:Some("{CHILD}"),component:"{flat}",path:"active",keyframes:[(time_ns:0,value:Bool(true))])])"#
+        ),
+    );
+    let error = nara_project::workflow::stage_camera_migration(root, &out).unwrap_err();
+    assert!(error.to_string().contains("unresolved binding"), "{error}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn camera_clip_can_bind_through_the_enclosing_scene_only_when_all_mounts_resolve() {
+    let folder = migration_project();
+    let root = folder.path();
+    let out = root.join("converted");
+    let flat = planar_camera_id();
+    source_asset(
+        root,
+        "player.prefab.ron",
+        PREFAB,
+        "nara.prefab",
+        &format!(
+            r#"Prefab(version:1,id:"{PREFAB}",entities:[(id:"{ABSENT}",name:"Player",components:{{"nara.AnimationSource":(clip:"{CLIP}")}})])"#
+        ),
+    );
+    source_asset(
+        root,
+        "lens.anim.ron",
+        CLIP,
+        "nara.property-animation",
+        &format!(
+            r#"(duration_ns:10,tracks:[(target_child:Some("{CHILD}"),component:"{flat}",path:"active",keyframes:[(time_ns:0,value:Bool(true))])])"#
+        ),
+    );
+    source_asset(
+        root,
+        "main.scene.ron",
+        ENTRY,
+        "nara.scene",
+        &format!(
+            r#"Scene(version:1,id:"{ENTRY}",entities:[(id:"{OWNER}",name:"Player",prefab:"{PREFAB}"),(id:"{CHILD}",name:"Lens",components:{{"{flat}":()}})])"#
+        ),
+    );
+    assert_eq!(
+        nara_project::workflow::stage_camera_migration(root, &out)
+            .unwrap()
+            .files
+            .len(),
+        2
+    );
+    source_asset(
+        root,
+        "missing.scene.ron",
+        INNER,
+        "nara.scene",
+        &format!(
+            r#"Scene(version:1,id:"{INNER}",entities:[(id:"{OWNER}",name:"Player",prefab:"{PREFAB}")])"#
+        ),
+    );
+    let error =
+        nara_project::workflow::stage_camera_migration(root, &root.join("second")).unwrap_err();
+    assert!(error.to_string().contains("unresolved binding"), "{error}");
+}
+
+#[test]
+fn camera_migration_preserves_external_animation_products_and_rejects_unsafe_output() {
+    let folder = migration_project();
+    let root = folder.path();
+    source_asset(
+        root,
+        "main.scene.ron",
+        ENTRY,
+        "nara.scene",
+        &format!(r#"Scene(version:1,id:"{ENTRY}",entities:[])"#),
+    );
+    let graph = format!(
+        r#"AnimationGraph(root:Clip((clip:Product((source:"{INNER}",product:(kind:"subproduct",id:"{CLIP}"))))))"#
+    );
+    source_asset(
+        root,
+        "import.animgraph.ron",
+        PREFAB,
+        "nara.animation-graph",
+        &graph,
+    );
+    let run = |out: &Path| nara_project::workflow::stage_camera_migration(root, out);
+    for _ in 0..2 {
+        let report = run(&root.join("safe")).unwrap();
+        assert!(report.files.is_empty());
+        assert_eq!(report.unchanged, 2);
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("assets/import.animgraph.ron")).unwrap(),
+        graph
+    );
+    fs::write(root.join(".naraignore"), "staged/\n").unwrap();
+    assert!(run(&root.join("assets/staged")).is_err());
+    fs::create_dir_all(root.join("real/sub")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(root.join("real"), root.join("link")).is_err() {
+        assert!(
+            std::process::Command::new("cmd")
+                .current_dir(root)
+                .args(["/c", "mklink", "/J", "link", "real"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(run(&root.join("link/sub/output")).is_err());
+    assert!(!root.join("real/sub/output").exists());
+}
+
+#[test]
+fn camera_migration_checks_variant_root_scope_and_joint_projection_samples() {
+    let folder = migration_project();
+    let root = folder.path();
+    let out = root.join("converted");
+    let camera = format!("nara.Camera{}Source", "3d");
+    let lens = format!("nara.Projection{}Source", "3d");
+    source_asset(
+        root,
+        "camera.prefab.ron",
+        PREFAB,
+        "nara.prefab",
+        &format!(
+            r#"Prefab(version:1,id:"{PREFAB}",entities:[(id:"{CHILD}",name:"Camera",components:{{"{camera}":(),"{lens}":(far:10.)}})])"#
+        ),
+    );
+    source_asset(
+        root,
+        "variant.prefab.ron",
+        INNER,
+        "nara.prefab",
+        &format!(r#"Prefab(version:1,id:"{INNER}",variant:(base_prefab:"{PREFAB}"))"#),
+    );
+    source_asset(
+        root,
+        "main.scene.ron",
+        ENTRY,
+        "nara.scene",
+        &format!(
+            r#"Scene(version:1,id:"{ENTRY}",entities:[(id:"{OWNER}",name:"Mount",prefab:"{INNER}")])"#
+        ),
+    );
+    let timeline = |far: f32| {
+        source_asset(
+            root,
+            "lens.timeline.ron",
+            TIMELINE,
+            "nara.timeline",
+            &format!(
+                r#"(version:1,duration:1.,tracks:[
+        Property(target:EntityUuid("{CHILD}"),component_type:"{lens}",field_path:"near",keyframes:[(time_secs:0.,value:F32(8.))]),
+        Property(target:EntityUuid("{CHILD}"),component_type:"{lens}",field_path:"far",keyframes:[(time_secs:0.,value:F32({far:?}))])])"#
+            ),
+        )
+    };
+    timeline(6.);
+    let error = nara_project::workflow::stage_camera_migration(root, &out).unwrap_err();
+    assert!(
+        error.to_string().contains("track 1 far") && error.to_string().contains(OWNER),
+        "{error}"
+    );
+    assert!(!out.exists());
+    timeline(12.);
+    let report = nara_project::workflow::stage_camera_migration(root, &out).unwrap();
+    assert!(
+        report
+            .files
+            .contains(&"assets/lens.timeline.ron".to_owned())
+    );
 }

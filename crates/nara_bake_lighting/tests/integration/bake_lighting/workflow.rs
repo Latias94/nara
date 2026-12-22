@@ -247,7 +247,7 @@ fn unsupported_environment_keeps_runtime_diffuse_ibl() {
     fixture(root);
     edit_scene(&root.join("assets/box.scene.ron"), |scene| {
         let mut camera = SceneEntity::new(entity(21), "Camera with panorama");
-        camera.set(&Camera3dSource::default()).unwrap();
+        camera.set(&CameraSource::pbr_3d()).unwrap();
         camera.set(&AtmosphericSky3d::default()).unwrap();
         scene.entities.push(camera);
     });
@@ -786,4 +786,47 @@ fn parallel_tiles_match_serial_cooked_bytes() {
     let parallel = bake(4);
     assert_eq!(serial.0, parallel.0);
     assert_eq!(serial.1, parallel.1);
+}
+
+#[test]
+fn standalone_sky_lights_probes_outside_the_camera_mask() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+        let mut sky = SceneEntity::new(entity(21), "Standalone sky");
+        sky.set(&nara_render_data::ProceduralSky::default())
+            .unwrap();
+        let mut camera = SceneEntity::new(entity(22), "Other layer");
+        camera
+            .set(&CameraSource {
+                render_layers: Some(4),
+                ..CameraSource::pbr_3d()
+            })
+            .unwrap();
+        scene.entities.extend([sky, camera]);
+    });
+    cook(root);
+    let report = json(run(
+        root,
+        BakeLightingOptions {
+            samples: 16,
+            atlas_size: 64,
+            ..Default::default()
+        },
+    ));
+    let bytes = read_output(root, &report);
+    let (_, probe) = decode(&bytes);
+    assert!(probe.enabled && probe.sh.evaluate(Vec3::Y).max_element() > 0.0);
+    let scene = CookedScene::parse(&bytes).unwrap();
+    let registry = registry();
+    let prepared = scene.prepare(&registry).unwrap();
+    assert!(
+        prepared
+            .row(entity(1))
+            .unwrap()
+            .get::<Lightmap3dSource>()
+            .unwrap()
+            .replaces_diffuse_ibl
+    );
 }

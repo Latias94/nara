@@ -59,6 +59,41 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
     .unwrap();
     assert_eq!(migration["files"], serde_json::json!([]));
     assert!(!project.join("migration").exists());
+    let report: Value = serde_json::from_str(&nara(
+        root,
+        &target,
+        &[
+            "migrate-camera",
+            "--project",
+            "Beacon Relay",
+            "--out",
+            "camera-migration",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(report["changed"], 0);
+    assert_eq!(report["blocked"], 0);
+    assert!(report["unchanged"].as_u64().unwrap() >= 2);
+    assert!(!root.join("camera-migration").exists());
+    for (out, blocked) in [("assets/inside", 0), ("outside", 1)] {
+        if blocked == 1 {
+            fs::write(project.join("assets/main.scene.ron"), "bad scene").unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_nara"))
+            .current_dir(&project)
+            .env("CARGO_TARGET_DIR", &target)
+            .args(["migrate-camera", "--out", out, "--json"])
+            .output()
+            .unwrap();
+        let failed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{failed}");
+        assert_eq!(failed["failure_kind"], "domain", "{failed}");
+        assert_eq!(failed["blocked"], blocked, "{failed}");
+        assert_eq!(failed["changed"], 0);
+        assert!(failed["unchanged"].is_null());
+        assert!(!project.join(out).exists());
+    }
     for command in [
         "new",
         "check",
@@ -69,6 +104,7 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
         "mcp",
         "export",
         "bake-lighting",
+        "migrate-camera",
     ] {
         assert!(nara(root, &target, &[command, "--help"]).contains("Example: nara"));
     }

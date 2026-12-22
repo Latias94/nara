@@ -70,12 +70,12 @@ actions! {
     CMD_RESET: ResetCamera = 42, "View", "Reset Camera", "", ["Home"], "";
     CMD_SPRITE: Sprite = 43, "Scene", "Sprite", "", [], "";
     CMD_POINTLIGHT2D: PointLight2d = 44, "Scene", "Point Light 2D", "", [], "";
-    CMD_CAMERA2D: Camera2d = 45, "Scene", "Camera 2D", "", [], "";
+    CMD_CAMERA2D: FlatCamera = 45, "Scene", "Camera 2D", "", [], "";
     CMD_CUBE: Cube = 46, "Scene", "Cube Mesh", "", [], "";
     CMD_SPHERE: Sphere = 47, "Scene", "Sphere Mesh", "", [], "";
     CMD_DIRECTIONALLIGHT: DirectionalLight = 48, "Scene", "Directional Light", "", [], "";
     CMD_POINTLIGHT: PointLight = 49, "Scene", "Point Light", "", [], "";
-    CMD_CAMERA3D: Camera3d = 50, "Scene", "Camera 3D", "", [], "";
+    CMD_CAMERA3D: PbrCamera = 50, "Scene", "Camera 3D", "", [], "";
     CMD_CREATE_CHILD: CreateChild = 33, "Edit", "Create Child Entity", "", [], "hierarchy_create_child";
     CMD_DUPLICATE: Duplicate = 34, "Edit", "Duplicate", "", ["Primary+D"], "editor_duplicate";
     CMD_RENAME: Rename = 35, "Edit", "Rename", "", ["F2"], "editor_rename";
@@ -143,12 +143,12 @@ impl ActionDescriptor {
             }
             Command::Sprite => EntityPreset::Sprite,
             Command::PointLight2d => EntityPreset::PointLight2d,
-            Command::Camera2d => EntityPreset::Camera2d,
+            Command::FlatCamera => EntityPreset::FlatCamera,
             Command::Cube => EntityPreset::Cube,
             Command::Sphere => EntityPreset::Sphere,
             Command::DirectionalLight => EntityPreset::DirectionalLight,
             Command::PointLight => EntityPreset::PointLight,
-            Command::Camera3d => EntityPreset::Camera3d,
+            Command::PbrCamera => EntityPreset::PbrCamera,
             _ => return None,
         })
     }

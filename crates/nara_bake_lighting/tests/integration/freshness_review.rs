@@ -580,9 +580,9 @@ fn participating_material_texture_and_sidecar_changes_are_stale() {
     edit_scene(&root.join(SOURCE), |scene| {
         let mut camera = SceneEntity::new(entity(32), "Environment camera");
         camera
-            .set(&Camera3dSource {
+            .set(&CameraSource {
                 enabled: true,
-                ..Default::default()
+                ..CameraSource::pbr_3d()
             })
             .unwrap();
         camera

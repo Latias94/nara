@@ -553,6 +553,41 @@ fn an_unchanged_scene_tracks_a_moved_image_without_losing_the_last_good_preview(
 }
 
 #[test]
+fn switching_preview_pipelines_keeps_view_ids_separate_and_cuts_pbr_history() {
+    let mut scene = PreviewScene::new().unwrap();
+    let size = PanelSize::new(640., 360.).unwrap();
+    let extent = Extent2d::new(640, 360).unwrap();
+    let flat = ViewportCamera2D::new(size, WorldPoint(Vec2::ZERO), 1.).unwrap();
+    let pbr = ViewportCamera3D::new(size, Vec3::Z * 5., Vec3::ZERO, Default::default()).unwrap();
+    let mut last_cut = None;
+    for _ in 0..2 {
+        let input = scene.render_input(flat, extent).unwrap();
+        let [view] = input.packet().views() else {
+            panic!("expected one flat preview")
+        };
+        assert!(view.mapping_2d().is_some());
+        let flat_id = view.id;
+        let input = scene
+            .render_input_3d(pbr, extent, CameraShading3d::Lit, &[])
+            .unwrap();
+        let [view] = input.packet().views() else {
+            panic!("expected one PBR preview")
+        };
+        assert!(view.mapping_3d().is_some());
+        assert_ne!(view.id, flat_id);
+        let cut = scene
+            .world()
+            .get::<Camera>(scene.shaded.camera)
+            .unwrap()
+            .pbr()
+            .unwrap()
+            .history_cut;
+        assert_ne!(last_cut, cut);
+        last_cut = cut;
+    }
+}
+
+#[test]
 fn extracted_camera_matches_logical_picking_after_dpi_rounding() {
     let camera = ViewportCamera2D::new(
         PanelSize::new(501.25, 263.75).unwrap(),
@@ -724,7 +759,7 @@ fn spatial_only_components_select_3d_mode() {
 fn bare_camera_retains_pick_bounds_without_a_clay_mesh() {
     let id = entity_id(1);
     let mut camera = SceneEntity::new(id, "Camera");
-    camera.set(&Camera3dSource::default()).unwrap();
+    camera.set(&CameraSource::pbr_3d()).unwrap();
     let mut scene = PreviewScene::new().unwrap();
     scene
         .install_document(&document(vec![camera]), None)
@@ -2166,7 +2201,7 @@ fn game_camera_mode_disables_studio_fill_and_never_mutates_scene_document() {
     assert_eq!(
         scene
             .world()
-            .get::<Camera3d>(scene.shaded.camera)
+            .get::<Camera>(scene.shaded.camera)
             .unwrap()
             .clear_color,
         Some(Color::BLACK)
@@ -2213,7 +2248,7 @@ fn game_camera_mode_disables_studio_fill_and_never_mutates_scene_document() {
 #[test]
 fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
     use nara_editor_viewport::viewport::{Preview3dCameraStatus, Preview3dViewMode};
-    use nara_render_3d::{MsaaSamples, Projection3d, RenderQualityTier, ShadowConfig3d};
+    use nara_render_3d::{CameraProjection, MsaaSamples, RenderQualityTier, ShadowConfig3d};
     use nara_render_data::{BloomSettings, DdgiVolume3d};
     use nara_scene::components::ParticleEmitter3dSource;
 
@@ -2225,19 +2260,18 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
 
     let mut cam = SceneEntity::new(cam_id, "Hero Cam");
     cam.set(&cam_pose).unwrap();
-    cam.set(&Camera3dSource {
+    cam.set(&CameraSource {
         enabled: true,
         order: 0,
         clear_color: Some(custom_clear),
         aspect_ratio: Some(16.0 / 9.0),
         msaa_4x: true,
-    })
-    .unwrap();
-    cam.set(&Projection3dSource {
+
         orthographic_height: None,
         fov_y: authored_fov,
         near: 0.25,
         far: Some(120.0),
+        ..CameraSource::pbr_3d()
     })
     .unwrap();
     cam.set(&RenderLayers::layer(2)).unwrap();
@@ -2293,23 +2327,20 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
         .unwrap();
 
     let camera_entity = scene.shaded.camera;
-    let camera_comp = scene.world().get::<Camera3d>(camera_entity).unwrap();
+    let camera_comp = scene.world().get::<Camera>(camera_entity).unwrap();
     assert_eq!(
         camera_comp.projection,
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: authored_fov,
             near: 0.25,
             far: Some(120.0),
         }
     );
-    assert_eq!(camera_comp.aspect_ratio, Some(16.0 / 9.0));
+    assert_eq!(camera_comp.pbr().unwrap().aspect_ratio, Some(16.0 / 9.0));
     assert_eq!(camera_comp.clear_color, Some(custom_clear));
-    assert_eq!(camera_comp.msaa, MsaaSamples::X4);
-    assert_eq!(camera_comp.shading, CameraShading3d::Lit);
-    assert_eq!(
-        scene.world().get::<RenderLayers>(camera_entity),
-        Some(&RenderLayers::layer(2))
-    );
+    assert_eq!(camera_comp.pbr().unwrap().msaa, MsaaSamples::X4);
+    assert_eq!(camera_comp.pbr().unwrap().shading, CameraShading3d::Lit);
+    assert_eq!(camera_comp.render_layers, RenderLayers::layer(2));
     let actual_pose = scene.world().get::<Transform>(camera_entity).unwrap();
     assert!(
         actual_pose
@@ -2364,10 +2395,10 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
     scene
         .render_input_3d(studio_cam, extent, CameraShading3d::Wireframe, &[proxy_id])
         .unwrap();
-    let restored = scene.world().get::<Camera3d>(camera_entity).unwrap();
-    assert_eq!(restored.shading, CameraShading3d::Wireframe);
-    assert_eq!(restored.msaa, MsaaSamples::Off);
-    assert!(scene.world().get::<RenderLayers>(camera_entity).is_none());
+    let restored = scene.world().get::<Camera>(camera_entity).unwrap();
+    assert_eq!(restored.pbr().unwrap().shading, CameraShading3d::Wireframe);
+    assert_eq!(restored.pbr().unwrap().msaa, MsaaSamples::Off);
+    assert_eq!(restored.render_layers, RenderLayers::DEFAULT);
     let restored_pose = scene.world().get::<Transform>(camera_entity).unwrap();
     assert!(
         restored_pose
@@ -2383,7 +2414,7 @@ fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
         ModelNode, ModelPrimitive,
     };
     use nara_editor_viewport::viewport::{Preview3dCameraStatus, Preview3dViewMode};
-    use nara_render_3d::Projection3d;
+    use nara_render_3d::CameraProjection;
 
     let model_id = asset_id(420);
     let model_ref = AssetProductRef::primary(model_id);
@@ -2501,10 +2532,10 @@ fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
     scene
         .render_input_3d(studio_cam, extent, CameraShading3d::Lit, &[])
         .unwrap();
-    let active_cam = scene.world().get::<Camera3d>(scene.shaded.camera).unwrap();
+    let active_cam = scene.world().get::<Camera>(scene.shaded.camera).unwrap();
     assert_eq!(
         active_cam.projection,
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y: embedded_fov,
             near: 0.2,
             far: Some(80.0),
@@ -2516,6 +2547,41 @@ fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
             .translation
             .abs_diff_eq(Vec3::new(1.0, 1.5, 4.0), 1e-4)
     );
+    let authored = entity_id(423);
+    doc.entities.push(SceneEntity::new(authored, "Authored"));
+    for (order, enabled, spatial, wins) in [
+        (1, true, true, false),
+        (0, true, true, true),
+        (-1, false, true, false),
+        (-1, true, false, false),
+        (-1, true, true, true),
+    ] {
+        let mut source = if spatial {
+            CameraSource::pbr_3d()
+        } else {
+            CameraSource::flat_2d()
+        };
+        source.enabled = enabled;
+        source.order = order;
+        doc.entities[1].set(&source).unwrap();
+        scene.install_document(&doc, Some(&assets)).unwrap();
+        let status = &scene.parity_3d().camera;
+        if wins {
+            assert!(
+                matches!(status,Preview3dCameraStatus::AuthoredEntity{entity,..} if *entity==authored)
+            );
+        } else {
+            assert!(matches!(
+                status,
+                Preview3dCameraStatus::ModelEmbedded { .. }
+            ));
+        }
+    }
+    scene.sync_hidden(&[authored].into()).unwrap();
+    assert!(matches!(
+        scene.parity_3d().camera,
+        Preview3dCameraStatus::ModelEmbedded { .. }
+    ));
 }
 
 #[test]
@@ -3060,4 +3126,72 @@ fn tilemap_pick_occupancy_reuses_arc_across_camera_redraws_and_updates_on_edit()
         .clone();
     assert!(!Arc::ptr_eq(&cells_a, &cells_edited));
     assert_eq!(cells_edited[0], 0);
+}
+
+#[test]
+fn lut_only_images_reload_recover_and_retire_for_each_slot() {
+    use nara_render_data::{AtmosphereSettings, ColorGradingLut, ColorGradingSettings};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = DirAssetSource::new(root).unwrap();
+    fs::create_dir(root.join("assets")).unwrap();
+    let ids = [800, 801, 802].map(asset_id);
+    let products = ids.map(nara_asset::AssetProductRef::primary);
+    let [volume, primary, secondary] =
+        products.map(|product| Some(ColorGradingLut::try_from_image(2, product).unwrap()));
+    let mut row = SceneEntity::new(entity_id(810), "LUTs");
+    row.set(&AtmosphereSettings {
+        lut: volume,
+        ..Default::default()
+    })
+    .unwrap();
+    row.set(&ColorGradingSettings {
+        lut: primary,
+        secondary_lut: secondary,
+        ..Default::default()
+    })
+    .unwrap();
+    let doc = document(vec![row]);
+    let load = |previous: &PreviewAssets| {
+        PreviewAssets::load(&doc, &source, &scan(root), previous).unwrap()
+    };
+    let missing = load(&PreviewAssets::default());
+    assert_eq!(missing.diagnostics().count(), 3);
+    for id in ids {
+        let path = format!("assets/{id}.png");
+        write_image(root, &path, id, PNG);
+        write_sidecar(root, &path, id, "nara.raw");
+    }
+    let wrong = load(&missing);
+    assert_eq!(wrong.diagnostics().count(), 3);
+    assert!(wrong.surfaces.images.is_empty());
+    for id in ids {
+        write_image(root, &format!("assets/{id}.png"), id, PNG);
+    }
+    let valid = load(&wrong);
+    assert_eq!(valid.diagnostics().count(), 0);
+    assert_eq!(valid.surfaces.images.len(), 3);
+    for id in ids {
+        fs::write(root.join(format!("assets/{id}.png")), b"broken").unwrap();
+    }
+    let corrupt = load(&valid);
+    assert_eq!(corrupt.diagnostics().count(), 3);
+    for product in products {
+        assert!(corrupt.surfaces.unchanged(&valid.surfaces, &product));
+        assert!(corrupt.surfaces.images.contains_key(&product));
+    }
+    for id in ids {
+        write_image(root, &format!("assets/{id}.png"), id, PNG);
+    }
+    let recovered = load(&corrupt);
+    assert_eq!(recovered.diagnostics().count(), 0);
+    assert!(valid.surfaces.same_content(&recovered.surfaces));
+    for id in ids {
+        for suffix in ["png", "png.meta"] {
+            fs::remove_file(root.join(format!("assets/{id}.{suffix}"))).unwrap();
+        }
+    }
+    let deleted = load(&recovered);
+    assert_eq!(deleted.diagnostics().count(), 3);
+    assert!(deleted.surfaces.images.is_empty());
 }

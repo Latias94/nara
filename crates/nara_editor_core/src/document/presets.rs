@@ -2,7 +2,7 @@ use super::EditorCommand;
 use nara_core::{EntityUuid, Vec2, Vec3};
 use nara_scene::{
     authoring::{SceneComponentError, SceneEntity, SpriteSource},
-    components::{Camera2dSource, Camera3dSource, Collider3dSource, DirectionalLight, PointLight},
+    components::{CameraSource, Collider3dSource, DirectionalLight, PointLight},
     spatial::Transform,
 };
 
@@ -11,20 +11,20 @@ pub enum EntityPreset {
     Empty2d,
     Sprite,
     PointLight2d,
-    Camera2d,
+    FlatCamera,
     Empty3d,
     Cube,
     Sphere,
     DirectionalLight,
     PointLight,
-    Camera3d,
+    PbrCamera,
 }
 
 impl EntityPreset {
     pub fn is_spatial(self) -> bool {
         !matches!(
             self,
-            Self::Empty2d | Self::Sprite | Self::PointLight2d | Self::Camera2d
+            Self::Empty2d | Self::Sprite | Self::PointLight2d | Self::FlatCamera
         )
     }
 }
@@ -52,7 +52,7 @@ impl EditorCommand {
                 ..Default::default()
             })?,
             EntityPreset::PointLight2d => row.set(&nara_render_data::PointLight2d::default())?,
-            EntityPreset::Camera2d => row.set(&Camera2dSource::default())?,
+            EntityPreset::FlatCamera => row.set(&CameraSource::flat_2d())?,
             // Mesh3d and StandardMaterial require asset products. The shaded
             // viewport derives procedural preview meshes from collider shapes.
             EntityPreset::Cube | EntityPreset::Sphere => row.set(&Collider3dSource {
@@ -66,7 +66,7 @@ impl EditorCommand {
             })?,
             EntityPreset::DirectionalLight => row.set(&DirectionalLight::default())?,
             EntityPreset::PointLight => row.set(&PointLight::default())?,
-            EntityPreset::Camera3d => row.set(&Camera3dSource::default())?,
+            EntityPreset::PbrCamera => row.set(&CameraSource::pbr_3d())?,
         }
         Ok(Self::Create(row))
     }

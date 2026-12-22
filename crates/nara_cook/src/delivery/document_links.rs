@@ -6,10 +6,11 @@ use nara_asset::{
 };
 use nara_audio::{AudioClipSource, AudioStreamPlayer};
 use nara_render_data::{
-    CloudWeatherMap3d, ColorGradingSettings, DetailLayer3d, FoliageField3dSource,
-    GpuParticleEmitter2d, GpuParticleEmitter3d, IrradianceProbe3d, LightCookie3d, LightSurface2d,
-    LightmapAtlas3d, LocalLightOptics2d, LodGroup3d, Mesh2dSource, MeshSkin2d, MultiMesh2d,
-    MultiMesh3d, ParticleEmitter2d, Terrain3dSource, WorldUi3d, WorldUiSource,
+    AtmosphereSettings, CloudWeatherMap3d, ColorGradingSettings, DetailLayer3d,
+    FoliageField3dSource, GpuParticleEmitter2d, GpuParticleEmitter3d, IrradianceProbe3d,
+    LightCookie3d, LightSurface2d, LightmapAtlas3d, LocalLightOptics2d, LodGroup3d, Mesh2dSource,
+    MeshSkin2d, MultiMesh2d, MultiMesh3d, ParticleEmitter2d, Terrain3dSource, WorldUi3d,
+    WorldUiSource,
 };
 use nara_scene::{
     StreamingVolume3d, WorldPartitionGridSource,
@@ -23,6 +24,9 @@ use nara_scene::{
     },
 };
 
+// Dependency edges are cached independently of the component schema fingerprint.
+pub(crate) const LINK_VERSION: &str = "links2";
+
 static LINK_REGISTRY: OnceLock<CookedRegistry> = OnceLock::new();
 
 /// Returns the shared process-wide [`CookedRegistry`] covering every built-in and
@@ -32,12 +36,15 @@ pub(crate) fn registry() -> Result<&'static CookedRegistry, CookedSceneError> {
         return Ok(cached);
     }
     let mut built = CookedRegistry::new();
+    #[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
+    built.register::<nara_camera_rig::AtmosphereVolume>()?;
     built
         .register_builtins()?
         .register::<AudioClipSource>()?
         .register::<AudioStreamPlayer>()?
         .register::<CloudWeatherMap3d>()?
         .register::<ColorGradingSettings>()?
+        .register::<AtmosphereSettings>()?
         .register::<DetailLayer3d>()?
         .register::<MeshSkin2d>()?
         .register::<GpuParticleEmitter2d>()?
@@ -113,6 +120,8 @@ pub(crate) fn visit_component_links(
         surface.visit_asset_links(&mut immediate);
     }
     for image in [
+        row.get::<AtmosphereSettings>()
+            .and_then(|settings| settings.lut.as_ref()?.image().product_ref()),
         row.get::<CloudWeatherMap3d>()
             .and_then(|map| map.image.as_ref()?.product_ref()),
         row.get::<MeshSkin2d>()

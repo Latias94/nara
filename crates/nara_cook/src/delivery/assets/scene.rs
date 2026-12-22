@@ -148,6 +148,7 @@ impl Cooker {
         prefab_inputs: BTreeMap<AssetId, blake3::Hash>,
     ) -> String {
         let mut fingerprint = blake3::Hasher::new();
+        fingerprint.update(document_links::LINK_VERSION.as_bytes());
         fingerprint.update(self.catalog_fingerprint.as_bytes());
         for (id, hash) in prefab_inputs {
             fingerprint.update(id.as_uuid().as_bytes());
@@ -191,6 +192,15 @@ pub(super) fn record_component_links(
 ) -> Result<(), DeliveryError> {
     for row in prepared.rows() {
         crate::delivery::check_stop(stop)?;
+        #[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
+        if row.get::<nara_render_data::AtmosphereSettings>().is_some()
+            && row.get::<nara_camera_rig::AtmosphereVolume>().is_none()
+        {
+            return Err(asset.error(format!(
+                "entity {} has AtmosphereSettings without AtmosphereVolume on the same entity",
+                row.id()
+            )));
+        }
         document_links::visit_component_links(&row, |reference, kind, demand| {
             links.product_kinds.push((
                 owner,
