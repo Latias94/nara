@@ -121,8 +121,11 @@ fn strict_render_schedules_publish_affine_and_optional_order_before_extraction()
     app.add_plugin(nara_render_2d::particles::ParticlePlugin)
         .unwrap();
     #[cfg(feature = "animation")]
-    app.add_plugin(nara_render_2d::animation::SpriteAnimationPlugin)
-        .unwrap();
+    app.add_plugins((
+        nara_render_2d::animation::SpriteAnimationPlugin,
+        nara_render_2d::animation::SpriteAnimation2dProjectionPlugin,
+    ))
+    .unwrap();
     let schedules = [
         StartupStage::Scene.intern(),
         CoreStage::FixedUpdate.intern(),

@@ -20,12 +20,12 @@ use nara_cook::{
     process::ProjectTrust,
 };
 use nara_core::Vec2;
-use nara_render_data::animation::SpriteAnimationSet;
 use nara_scene::{
     Name, Tags, Visibility,
     components::{ColliderSource, TilemapSource, Transform},
     cooked::{CookedRegistry, CookedScene},
 };
+use nara_sprite_anim::SpriteAnimationSet;
 use serde_json::{Value, json};
 
 fn project() -> tempfile::TempDir {

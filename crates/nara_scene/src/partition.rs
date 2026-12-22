@@ -68,6 +68,7 @@ impl Plugin for WorldPartitionPlugin {
                 (propagate_spatial, stream_chunks, maintain_residency)
                     .chain()
                     .after(SceneUpdateSet)
+                    .in_set(crate::spatial::SpatialTaskSet::Partition)
                     .run_if(|time: Res<FixedTime>| time.is_exact_frame()),
             )?;
         Ok(())

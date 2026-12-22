@@ -250,3 +250,51 @@ fn tilemap_cook_links_and_caches_the_atlas_and_rejects_missing_tiles() {
     );
     assert_eq!(fs::read(&repeat.archive).unwrap(), bytes);
 }
+
+#[test]
+fn export_includes_indexed_flipbooks_without_admitting_new_sources() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let assets = root.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname='Sprites'\nversion='0.1.0'\n[delivery]\n",
+    )
+    .unwrap();
+    let source = r#"(clips: [(name: "idle", mode: ping_pong, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_nanos: 2)])])"#;
+    fs::write(assets.join("old.flipbook.ron"), source).unwrap();
+    let sidecar = format!(
+        r#"AssetMeta(id: "{ENTRY}", importer: "{}", settings: ())"#,
+        nara_asset::SPRITE_ANIMATION_IMPORTER
+    );
+    fs::write(assets.join("old.flipbook.ron.meta"), &sidecar).unwrap();
+    fs::write(assets.join("new.flipbook.ron"), source).unwrap();
+    let report = cook_with_policy(
+        root,
+        CookPolicy {
+            schema_publication: SchemaPublication::Delivery,
+            ..ProjectTrust::Untrusted.into()
+        },
+        default_importers().unwrap().into(),
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.assets, 1);
+    let archive = NpakArchive::open(report.archive).unwrap();
+    let bytes = archive
+        .read_kind(ENTRY.parse().unwrap(), NpakEntryKind::SpriteAnimation)
+        .unwrap();
+    assert!(
+        nara_sprite_anim::SpriteAnimationSet::from_cooked(&bytes)
+            .unwrap()
+            .get("idle")
+            .is_some()
+    );
+    assert_eq!(
+        fs::read_to_string(assets.join("old.flipbook.ron.meta")).unwrap(),
+        sidecar
+    );
+    assert!(!assets.join("new.flipbook.ron.meta").exists());
+}

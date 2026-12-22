@@ -13,7 +13,59 @@ use nara_scene::spatial::SpatialFixedSet;
 use thiserror::Error;
 
 use super::{Clip, FrameSample, SpriteAnimationLoader, SpriteAnimationSet};
-use crate::sprite::Sprite;
+use crate::{FrameLayout, TextureRegion};
+use nara_core::Vec2;
+use std::sync::Arc;
+
+/// The last sampled frame, shared by presentation systems in any dimension.
+#[derive(Component, Debug, Clone, Default, PartialEq)]
+pub struct SpriteFrameState {
+    pub region: Option<TextureRegion>,
+    pub layout: Option<Arc<FrameLayout>>,
+    pub frame_index: u32,
+}
+impl SpriteFrameState {
+    /// Local Y-up point for a named socket, using the full canvas size and normalized anchor.
+    #[must_use]
+    pub fn socket_local_point(
+        &self,
+        name: &str,
+        size: Vec2,
+        anchor: Vec2,
+        flip_x: bool,
+        flip_y: bool,
+    ) -> Option<Vec2> {
+        let layout = self.layout.as_ref()?;
+        Some(layout.local_point(
+            Vec2::from_array(*layout.sockets.get(name)?),
+            size,
+            anchor,
+            flip_x,
+            flip_y,
+        ))
+    }
+}
+
+/// Entities sampled in this stage, including resident sets with a missing clip.
+#[derive(nara_ecs::Resource, Default)]
+pub struct SampledSpriteFrames(Vec<Entity>);
+
+impl SampledSpriteFrames {
+    pub fn entities(&self) -> &[Entity] {
+        &self.0
+    }
+}
+
+/// Presentation fields coupled to fixed rollback and authored animator removal.
+#[derive(nara_ecs::Resource)]
+pub struct SpriteProjectionHooks {
+    pub capture: fn(&nara_ecs::World, &[Entity]) -> nara_app::FixedComponentRestore,
+    pub reset: fn(&mut nara_ecs::EntityWorldMut<'_>),
+}
+
+/// Publishes CPU samples before presentation in TaskUpdate, Update and FixedUpdate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub struct SpriteFrameSampleSet;
 
 /// Time source and schedule for a [`SpriteAnimator`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -33,13 +85,14 @@ enum PlaybackState {
     Completed,
 }
 
-/// Samples a named sprite animation and applies its region to the same entity's [`Sprite`].
+/// Samples a named sprite animation and publishes a local frame state.
 ///
-/// Playback waits for the sprite and its animation set to be available. If a resident set
+/// Playback waits for the animation set to be available. If a resident set
 /// lacks the selected clip, the region is cleared and active playback waits for its return.
 /// A paused or completed animator holds its elapsed time. Looping and ping-pong elapsed time
 /// accumulates across cycles up to [`Duration::MAX`].
 #[derive(Debug, Clone, Component)]
+#[require(SpriteFrameState)]
 pub struct SpriteAnimator {
     set: Handle<SpriteAnimationSet>,
     clip: String,
@@ -48,7 +101,7 @@ pub struct SpriteAnimator {
     fractional_nanos: f64,
     state: PlaybackState,
     clock: SpriteAnimationClock,
-    #[cfg(feature = "animation-scene")]
+    #[cfg(feature = "scene")]
     pub(super) generated_by_source: bool,
 }
 
@@ -64,7 +117,7 @@ impl SpriteAnimator {
             fractional_nanos: 0.0,
             state: PlaybackState::Playing,
             clock: SpriteAnimationClock::Virtual,
-            #[cfg(feature = "animation-scene")]
+            #[cfg(feature = "scene")]
             generated_by_source: false,
         }
     }
@@ -153,7 +206,7 @@ impl SpriteAnimator {
         Ok(())
     }
 
-    #[cfg(feature = "animation-scene")]
+    #[cfg(feature = "scene")]
     pub(super) fn apply_source(&mut self, set: Handle<SpriteAnimationSet>, clip: &str) {
         if self.set != set {
             self.set = set;
@@ -268,6 +321,7 @@ impl Plugin for SpriteAnimationPlugin {
         app.register_asset_loader(SpriteAnimationLoader)?
             .add_rollback_message::<nara_app::FixedMessage<SpriteAnimationEvent>>()?
             .init_resource::<Messages<SpriteAnimationEvent>>()?
+            .init_resource::<SampledSpriteFrames>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
@@ -277,24 +331,29 @@ impl Plugin for SpriteAnimationPlugin {
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
-                advance_fixed.in_set(SpriteAnimationUpdateSet),
+                advance_fixed
+                    .in_set(SpriteFrameSampleSet)
+                    .in_set(SpriteAnimationUpdateSet),
             )?
             .add_systems(
                 CoreStage::Update,
-                advance_virtual.in_set(SpriteAnimationUpdateSet),
+                advance_virtual
+                    .in_set(SpriteFrameSampleSet)
+                    .in_set(SpriteAnimationUpdateSet),
             )?
             .add_systems(
                 FrameCleanup,
                 |mut events: ResMut<Messages<SpriteAnimationEvent>>| events.update(),
             )?;
-        let resample = resample_animations.after(AssetLoadSet::Publish);
-        #[cfg(feature = "animation-scene")]
+        let resample = resample_animations
+            .in_set(nara_scene::spatial::SpatialTaskSet::SpriteSample)
+            .in_set(SpriteFrameSampleSet)
+            .after(AssetLoadSet::Publish);
+        #[cfg(feature = "scene")]
         let resample = {
             super::hydration::install(app)?;
             resample.after(super::hydration::SpriteAnimationHydrationSet)
         };
-        #[cfg(feature = "sprite-source-hydration")]
-        let resample = resample.after(crate::sprite::SpriteSourceHydrationSet);
         app.add_systems(CoreStage::TaskUpdate, resample)?;
         Ok(())
     }
@@ -311,54 +370,67 @@ fn sync_clip_state(animator: &mut Mut<'_, SpriteAnimator>, available: bool) {
     }
 }
 
-type AnimatedSprites<'w, 's> =
-    Query<'w, 's, (Entity, &'static mut SpriteAnimator, &'static mut Sprite)>;
+type AnimatedFrames<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut SpriteAnimator,
+        &'static mut SpriteFrameState,
+    ),
+>;
 
-fn apply_frame(mut sprite: Mut<'_, Sprite>, frame: Option<&super::Frame>) {
+fn apply_frame(mut state: Mut<'_, SpriteFrameState>, sample: Option<(&Clip, usize)>) {
+    let frame = sample.map(|(clip, index)| &clip.frames()[index]);
     let region = frame.map(super::Frame::region);
     let layout = frame.and_then(super::Frame::layout);
-    if sprite.texture_region != region {
-        sprite.texture_region = region;
-    }
-    let changed = match (sprite.frame_layout.as_ref(), layout) {
-        (Some(old), Some(next)) => !std::sync::Arc::ptr_eq(old, next),
+    let frame_index = sample.map_or(0, |(_, index)| index as u32);
+    let changed = match (state.layout.as_ref(), layout) {
+        (Some(old), Some(next)) => !Arc::ptr_eq(old, next),
         (None, None) => false,
         _ => true,
     };
-    if changed {
-        sprite.frame_layout = layout.cloned();
+    if changed || state.region != region || state.frame_index != frame_index {
+        *state = SpriteFrameState {
+            region,
+            layout: layout.cloned(),
+            frame_index,
+        };
     }
 }
 
 fn resample_animations(
     assets: Res<Assets<SpriteAnimationSet>>,
-    mut animators: Query<(&mut SpriteAnimator, Option<&mut Sprite>)>,
+    mut animators: AnimatedFrames,
+    mut sampled: ResMut<SampledSpriteFrames>,
 ) {
-    for (mut animator, sprite) in &mut animators {
+    sampled.0.clear();
+    for (entity, mut animator, state) in &mut animators {
         // A resident set can remove a clip. An evicted set can still be reloading.
         let Some(set) = assets.get(animator.set) else {
             continue;
         };
         let clip = set.get(&animator.clip);
         sync_clip_state(&mut animator, clip.is_some());
-        if let Some(sprite) = sprite {
-            let frame = clip.map(|clip| &clip.frames()[clip.sample(animator.elapsed()).index]);
-            apply_frame(sprite, frame);
-        }
+        let frame = clip.map(|clip| (clip, clip.sample(animator.elapsed()).index));
+        apply_frame(state, frame);
+        sampled.0.push(entity);
     }
 }
 
 fn advance_virtual(
     time: Res<VirtualTime>,
     assets: Res<Assets<SpriteAnimationSet>>,
-    sprites: AnimatedSprites,
+    frames: AnimatedFrames,
+    mut sampled: ResMut<SampledSpriteFrames>,
     mut events: ResMut<Messages<SpriteAnimationEvent>>,
 ) {
     advance_animations(
         SpriteAnimationClock::Virtual,
         time.delta,
         &assets,
-        sprites,
+        frames,
+        &mut sampled,
         &mut |event| {
             events.write(event);
         },
@@ -370,14 +442,16 @@ fn advance_fixed(
     simulation: Option<Res<nara_app::FixedSimulation>>,
     mut fixed: ResMut<Messages<nara_app::FixedMessage<SpriteAnimationEvent>>>,
     assets: Res<Assets<SpriteAnimationSet>>,
-    sprites: AnimatedSprites,
+    frames: AnimatedFrames,
+    mut sampled: ResMut<SampledSpriteFrames>,
     mut events: ResMut<Messages<SpriteAnimationEvent>>,
 ) {
     advance_animations(
         SpriteAnimationClock::Fixed,
         time.delta(),
         &assets,
-        sprites,
+        frames,
+        &mut sampled,
         &mut |event| {
             if simulation.is_none() {
                 events.write(event.clone());
@@ -391,10 +465,12 @@ fn advance_animations(
     clock: SpriteAnimationClock,
     delta: Duration,
     assets: &Assets<SpriteAnimationSet>,
-    mut sprites: AnimatedSprites,
+    mut frames: AnimatedFrames,
+    sampled: &mut SampledSpriteFrames,
     events: &mut impl FnMut(SpriteAnimationEvent),
 ) {
-    for (entity, mut animator, sprite) in &mut sprites {
+    sampled.0.clear();
+    for (entity, mut animator, state) in &mut frames {
         if animator.clock != clock {
             continue;
         }
@@ -409,16 +485,17 @@ fn advance_animations(
             } else {
                 clip.sample(animator.elapsed())
             };
-            &clip.frames()[sample.index]
+            (clip, sample.index)
         });
-        apply_frame(sprite, frame);
+        apply_frame(state, frame);
+        sampled.0.push(entity);
     }
 }
 
 impl nara_app::FixedCheckpoint for SpriteAnimator {
     const KEY: &'static str = "nara.sprite-animator.v1";
     fn same_fixed_state(&self, saved: &Self) -> bool {
-        #[cfg(feature = "animation-scene")]
+        #[cfg(feature = "scene")]
         if self.generated_by_source != saved.generated_by_source {
             return false;
         }
@@ -434,8 +511,26 @@ impl nara_app::FixedCheckpoint for SpriteAnimator {
         self.clock == SpriteAnimationClock::Fixed
     }
     fn encode(&self, w: &nara_ecs::World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
-        out.option(w.get::<Sprite>(e), |o, sprite| {
-            o.option(sprite.texture_region, |o, region| {
+        out.option(w.get::<SpriteFrameState>(e), |o, sprite| {
+            o.u64(sprite.frame_index.into());
+            o.option(sprite.layout.as_deref(), |o, layout| {
+                for pair in [
+                    layout.source_size,
+                    layout.sprite_source_offset,
+                    layout.trimmed_size,
+                ] {
+                    for v in pair {
+                        o.u64(v.into());
+                    }
+                }
+                o.option(layout.pivot, |o, pivot| o.floats(pivot));
+                o.len_prefix(layout.sockets.len());
+                for (name, point) in &layout.sockets {
+                    o.text(name);
+                    o.floats(*point);
+                }
+            });
+            o.option(sprite.region, |o, region| {
                 o.floats(region.min.to_array());
                 o.floats(region.size.to_array());
             });
@@ -464,26 +559,46 @@ impl nara_app::FixedCheckpoint for SpriteAnimator {
         out.f32(self.speed);
         out.f64(self.fractional_nanos);
         out.tag(self.state as u8);
-        #[cfg(feature = "animation-scene")]
+        #[cfg(feature = "scene")]
         out.flag(self.generated_by_source);
     }
-    fn capture_related(w: &nara_ecs::World, owners: &[Entity]) -> nara_app::FixedRestore {
-        let regions: Vec<_> = owners
-            .iter()
-            .filter_map(|&e| {
-                let sprite = w.get::<Sprite>(e)?;
-                Some((e, sprite.texture_region, sprite.frame_layout.clone()))
-            })
-            .collect();
-        Box::new(move |w| {
-            for &(e, region, ref layout) in &regions {
-                if let Some(mut sprite) = w.get_mut::<Sprite>(e)
-                    && (sprite.texture_region != region || sprite.frame_layout != *layout)
-                {
-                    sprite.texture_region = region;
-                    sprite.frame_layout.clone_from(layout);
+    fn capture_related_restore(
+        w: &nara_ecs::World,
+        owners: &[Entity],
+    ) -> nara_app::FixedComponentRestore {
+        // An entity may gain a fixed animator after capture. Preserve any frame it
+        // already owned, including on disabled entities, without rewinding other clocks.
+        let mut frames = std::collections::HashMap::new();
+        if let Some(mut query) = w
+            .try_query_filtered::<(Entity, &SpriteFrameState), nara_ecs::Allow<nara_ecs::Disabled>>(
+            )
+        {
+            frames.extend(query.iter(w).map(|(e, state)| (e, state.clone())));
+        }
+        let projected = w
+            .get_resource::<SpriteProjectionHooks>()
+            .map(|hook| (hook.capture)(w, owners));
+        let owners = owners.to_vec();
+        Box::new(move |w, phase, extra| {
+            if phase == nara_app::FixedRestorePhase::Finalize {
+                for &e in owners.iter().chain(extra) {
+                    let Some(saved) = frames.get(&e) else {
+                        if let Ok(mut row) = w.get_entity_mut(e) {
+                            row.remove::<SpriteFrameState>();
+                        }
+                        continue;
+                    };
+                    if w.get::<SpriteFrameState>(e) != Some(saved)
+                        && let Ok(mut row) = w.get_entity_mut(e)
+                    {
+                        row.insert(saved.clone());
+                    }
                 }
             }
+            if let Some(restore) = &projected {
+                restore(w, phase, extra)?;
+            }
+            Ok(())
         })
     }
 }

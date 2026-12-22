@@ -12,6 +12,7 @@ bytemuck.workspace = true
 nara_animation = { workspace = true, features = ["runtime"], optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, features = ["reflect"] }
+nara_sprite_anim.workspace = true
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false }
@@ -32,6 +33,7 @@ model-scene = ["runtime", "nara_animation/skeletal-3d", "nara_asset/cooked"]
 serde = [
     "dep:serde",
     "nara_core/serde",
+    "nara_sprite_anim/serde",
     "nara_render_settings/serde",
     "nara_asset/serde",
     "nara_reflect/serde",

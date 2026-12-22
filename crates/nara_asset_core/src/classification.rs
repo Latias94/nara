@@ -2,6 +2,9 @@
 
 use crate::{AssetSourcePath, NpakEntryKind, NpakEntryKind::*};
 
+/// Maximum size of a direct flipbook source read.
+pub const MAX_SPRITE_ANIMATION_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Maximum size of a direct `.animgraph.ron` source read.
 pub const MAX_ANIMATION_GRAPH_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 

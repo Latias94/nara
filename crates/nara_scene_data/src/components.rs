@@ -55,6 +55,7 @@ pub struct SpriteSource {
     pub layer: i32,
     #[schema(alias = "PNG Image")]
     pub image: Option<AssetId>,
+    /// Sprite material for the 2D renderer. Animation sources carry no material binding.
     #[schema(alias = "Material")]
     pub material: Option<AssetId>,
     /// Linear tangent-space normal texture using the sprite's UVs, with green pointing up.

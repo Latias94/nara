@@ -31,6 +31,28 @@ pub enum SpatialSet {
     PlanarReflectionViews,
 }
 
+/// Ordered scene hydration in TaskUpdate. These phases share the asset server
+/// or require exclusive world access when instantiating authored components.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
+pub enum SpatialTaskSet {
+    Partition,
+    Tiles,
+    Tilemaps,
+    Cameras,
+    Meshes,
+    Sprites,
+    DrawImages,
+    Animation,
+    SpriteAnimation,
+    SpriteSample,
+    SpriteProjection,
+    Render3d,
+    Models,
+    Colliders,
+    Terrain,
+    Effects,
+}
+
 /// Fixed-step handoffs between spatial producers and consumers.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
 pub enum SpatialFixedSet {
@@ -145,6 +167,29 @@ impl Plugin for SpatialPlugin {
         register_schemas(app)?;
         install_publication(app)?;
         super::origin::install(app)?;
+        use SpatialTaskSet::*;
+        app.configure_sets(
+            CoreStage::TaskUpdate,
+            (
+                Partition,
+                Tiles,
+                Tilemaps,
+                Cameras,
+                Meshes,
+                Sprites,
+                DrawImages,
+                Animation,
+                SpriteAnimation,
+                SpriteSample,
+                SpriteProjection,
+                Render3d,
+                Models,
+                Colliders,
+                Terrain,
+                Effects,
+            )
+                .chain(),
+        )?;
         install_fixed_handoffs(app)?;
         install_frame_handoffs(app)
     }

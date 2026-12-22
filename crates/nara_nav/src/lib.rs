@@ -167,7 +167,9 @@ impl Plugin for Nav3dPlugin {
             .init_resource::<NavMesh3dQuery>()?
             .add_systems(
                 CoreStage::TaskUpdate,
-                query::refresh_bound_mesh.after(origin::sync_navigation),
+                query::refresh_bound_mesh
+                    .after(origin::sync_navigation)
+                    .in_set(AssetLoadSet::Refresh),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
@@ -228,7 +230,7 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         )?
         .add_systems(
             CoreStage::TaskUpdate,
-            origin::sync_navigation.after(AssetLoadSet::Publish),
+            origin::sync_navigation.in_set(AssetLoadSet::Refresh),
         )?
         .add_systems(
             FrameIntent,
@@ -313,7 +315,7 @@ impl Plugin for Nav2dPlugin {
             )?
             .add_systems(
                 CoreStage::TaskUpdate,
-                query2d::refresh_bound_mesh.after(AssetLoadSet::Publish),
+                query2d::refresh_bound_mesh.in_set(AssetLoadSet::Refresh),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,

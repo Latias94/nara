@@ -3277,12 +3277,14 @@ dependencies = [
  "nara_render_host",
  "nara_save",
  "nara_scene",
+ "nara_sprite_anim",
  "nara_test_support",
  "nara_ui",
  "nara_vfx_3d",
  "nara_window",
  "nara_world_3d",
  "raw-window-handle",
+ "serde",
  "tempfile",
 ]
 
@@ -3547,10 +3549,13 @@ dependencies = [
  "nara_render_data",
  "nara_render_frame",
  "nara_scene",
+ "nara_sprite_anim",
  "nara_ui",
  "serde",
  "serde_json",
  "tempfile",
+ "tex-packer-core",
+ "tex-packer-layout",
  "thiserror 2.0.21",
  "toml",
  "wasmparser",
@@ -3643,6 +3648,7 @@ dependencies = [
  "nara_render_data",
  "nara_render_host",
  "nara_scene",
+ "nara_sprite_anim",
  "tempfile",
  "uuid",
  "wgpu",
@@ -3656,7 +3662,7 @@ dependencies = [
  "nara_animation",
  "nara_asset",
  "nara_core",
- "nara_render_data",
+ "nara_sprite_anim",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -3674,6 +3680,7 @@ dependencies = [
  "nara_reflect",
  "nara_render_data",
  "nara_scene",
+ "nara_sprite_anim",
  "ron",
  "serde",
  "tempfile",
@@ -4166,6 +4173,7 @@ dependencies = [
  "nara_render_shaders",
  "nara_scene",
  "nara_shader_build",
+ "nara_sprite_anim",
  "nara_window",
  "serde",
  "tempfile",
@@ -4301,6 +4309,7 @@ dependencies = [
  "nara_reflect",
  "nara_render_settings",
  "nara_scene",
+ "nara_sprite_anim",
  "ron",
  "serde",
  "thiserror 2.0.21",
@@ -4443,6 +4452,22 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "nara_sprite_anim"
+version = "0.1.0"
+dependencies = [
+ "nara_app",
+ "nara_asset",
+ "nara_asset_core",
+ "nara_core",
+ "nara_ecs",
+ "nara_reflect",
+ "nara_scene",
+ "ron",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6617,6 +6642,23 @@ checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
 ]
+
+[[package]]
+name = "tex-packer-core"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ea587b9527689c3a06533c35533161484ffe4efa6d28c447588251dc7ea8841"
+dependencies = [
+ "tex-packer-layout",
+ "thiserror 2.0.21",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "tex-packer-layout"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94cb0e802cf021769757128a7ac530ef730b73ba61896a30413b6dba1ddff940"
 
 [[package]]
 name = "thiserror"

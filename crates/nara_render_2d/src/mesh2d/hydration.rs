@@ -39,6 +39,7 @@ impl Plugin for Mesh2dSourceHydrationPlugin {
             CoreStage::TaskUpdate,
             hydrate
                 .in_set(Mesh2dSourceHydrationSet)
+                .in_set(nara_scene::spatial::SpatialTaskSet::Meshes)
                 .after(AssetLoadSet::Publish)
                 .after(SceneUpdateSet),
         )?;

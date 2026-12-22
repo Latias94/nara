@@ -56,6 +56,7 @@ impl Plugin for SpriteSourceHydrationPlugin {
             CoreStage::TaskUpdate,
             hydrate_sprite_sources
                 .in_set(SpriteSourceHydrationSet)
+                .in_set(nara_scene::spatial::SpatialTaskSet::Sprites)
                 .after(AssetLoadSet::Publish)
                 .after(SceneUpdateSet),
         )?;

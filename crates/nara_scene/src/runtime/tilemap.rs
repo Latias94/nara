@@ -92,6 +92,7 @@ pub fn install_tilemap_resolution(app: &mut App) -> Result<(), PluginError> {
                 .in_set(ResolveTilemapAssets)
                 .after(AssetLoadSet::Publish)
                 .after(SceneUpdateSet)
+                .in_set(crate::spatial::SpatialTaskSet::Tiles)
                 .run_if(resource_exists::<Assets<TileSetAsset>>),
         )?;
     Ok(())

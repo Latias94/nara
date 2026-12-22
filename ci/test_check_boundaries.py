@@ -412,10 +412,23 @@ class FretLockfileTests(unittest.TestCase):
                 self.assert_rejects_source("Cargo.lock", source)
 
 
+class SpriteDependencyTests(unittest.TestCase):
+    def test_atlas_tools_are_excluded_from_shipping_and_playback(self):
+        for name in ("tex-packer-core", "tex-packer-layout", "jagua-rs"):
+            for bans in (check_boundaries.SHIPPING_BANS, check_boundaries.SHIPPING_ASSET_BANS,
+                         check_boundaries.SPRITE_ANIM_BANS):
+                self.assertRegex(name, bans)
+
+    def test_playback_cannot_import_renderers(self):
+        for name in ("wgpu", "winit", "nara_render_core", "nara_render_2d", "nara_render_3d", "image"):
+            self.assertRegex(name, check_boundaries.SPRITE_ANIM_BANS)
+        self.assertNotRegex("nara_scene", check_boundaries.SPRITE_ANIM_BANS)
+
+
 class EditorDependencyTests(unittest.TestCase):
     def test_headless_layers_check_all_edges_and_feature_configurations(self):
         dependencies = {
-            "nara_editor_animation": {"nara_animation", "nara_render_data", "dopesheet"},
+            "nara_editor_animation": {"nara_animation", "nara_sprite_anim", "dopesheet"},
             "nara_editor_core": {"nara_editor_animation"},
             "nara_editor_viewport": {"nara_editor_animation", "nara_editor_core"},
             "nara_editor_play": {"nara_editor_animation", "nara_editor_core"},

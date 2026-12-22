@@ -40,7 +40,9 @@ DEPENDENCY_BANS = re.compile(
     r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
 )
 FRET_SOURCE_BANS = r"^fret[-_](?:compiler|syntax)$"
-SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|rerecast)$")
+ATLAS_TOOLS = r"^(?:tex-packer-core|tex-packer-layout|jagua-rs)$"
+SPRITE_ANIM_BANS = re.compile(rf"{ATLAS_TOOLS}|^(?:wgpu|winit|nara_render_core|nara_render_2d|nara_render_3d|image)$")
+SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|rerecast)$")
 ASSET_CRATES = ("nara_asset", "nara_asset_core", "nara_asset_npak", "nara_asset_formats", "nara_asset_authoring")
 ASSET_CLASSIFICATION = Path("crates/nara_asset_core/src/classification.rs")
 SHIPPING_ASSET_BANS = re.compile(
@@ -151,10 +153,10 @@ def check_headless_editor_boundaries():
     all_configurations = ("--all-features", "--target", "all")
     check_dependencies(
         "nara_editor_animation", headless, *all_configurations, edges="normal,build,dev",
-        required=("nara_animation", "nara_render_data", "dopesheet"),
+        required=("nara_animation", "nara_sprite_anim", "dopesheet"),
     )
     check_dependencies(
-        "nara_editor_animation", re.compile(r"^nara_render_data$"),
+        "nara_editor_animation", re.compile(r"^(?:nara_render_data|nara_sprite_anim)$"),
         "--no-default-features", "--target", "all",
     )
     core = ("nara_editor_core", "nara_editor_animation")
@@ -750,7 +752,7 @@ def check_workspace_manifests(root=Path(".")):
 
 DATA_CRATES = {
     *ASSET_CRATES,
-    "nara_core", "nara_ecs", "nara_reflect", "nara_scene_data", "nara_render_data",
+    "nara_core", "nara_ecs", "nara_reflect", "nara_scene_data", "nara_render_data", "nara_sprite_anim",
     "nara_render_settings", "nara_manifest", "nara_dev_protocol", "nara_import_baozi", "nara_project",
 }
 HEAVY_DEPENDENCIES = {
@@ -1642,6 +1644,8 @@ def main(argv=None):
         profile_bans[f"full-{profile}"] = opposite
     for target in ((), wasm):
         check_runtime_wesl("nara", *target)
+        check_dependencies("nara_sprite_anim", re.compile(rf"{SPRITE_ANIM_BANS.pattern}|^ron$"), *target,
+                           "--no-default-features", "--features", "scene")
         check_dependencies("nara_animation", re.compile(r"^(?:ron|spade)$"), *target,
                            "--no-default-features", "--features", "runtime")
         check_dependencies("nara_scene", re.compile(r"^(?:nara_animation|spade)$"), *target,
@@ -1709,6 +1713,8 @@ def main(argv=None):
         required=("nara_ui",),
     )
     check_dependencies("nara_ui", SHIPPING_BANS, "--no-default-features", "--features", "runtime", "--target", "all")
+    check_dependencies("nara_sprite_anim", SPRITE_ANIM_BANS, "--all-features", "--target", "all")
+    check_dependencies("nara_cook", re.compile(r"^jagua-rs$"), "--all-features", "--target", "all")
     check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit|nara_render_data)$"), "--all-features", "--target", "all")
     check_dependencies("nara_scene_data", re.compile(r"^(?:nara_animation|spade|wgpu|winit)$"), "--all-features", "--target", "all")
     check_dependencies("nara_shader_build", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs)$"), "--all-features")

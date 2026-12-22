@@ -35,7 +35,8 @@ pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
         CoreStage::TaskUpdate,
         sync_effects
             .after(AssetLoadSet::Publish)
-            .after(SceneUpdateSet),
+            .after(SceneUpdateSet)
+            .in_set(nara_scene::spatial::SpatialTaskSet::Effects),
     )?;
     Ok(())
 }

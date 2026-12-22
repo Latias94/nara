@@ -1,19 +1,19 @@
-//! Deterministic, non-rotating MaxRects sprite packing in top-left pixel coordinates.
+//! Deterministic, non-rotating sprite packing in top-left pixel coordinates.
 
 use nara_asset::image::{
     ImageAsset, ImageColorSpace, ImageDecodeError, ImageEncodeError, encode_rgba8_png,
 };
 use nara_core::Vec2;
-use nara_render_data::{
+use nara_sprite_anim::{
+    Clip, ClipError, Frame, MAX_CLIPS, MAX_FRAMES_PER_CLIP, PlaybackMode, SpriteAnimationSet,
     TextureRegion,
-    animation::{
-        Clip, ClipError, Frame, MAX_CLIPS, MAX_FRAMES_PER_CLIP, PlaybackMode, SpriteAnimationSet,
-    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
+use tex_packer_core as pack;
+use tex_packer_layout::LayoutError;
 
 const MAX_SIDE: u32 = 8192;
 const MAX_SPRITES: usize = 16_384;
@@ -21,6 +21,8 @@ const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpriteAtlasError {
+    #[error("atlas packing failed: {0}")]
+    Packing(String),
     #[error("invalid page dimensions, page count, padding or extrusion")]
     InvalidConfig,
     #[error("atlas exceeds {MAX_SPRITES} sprites")]
@@ -31,6 +33,8 @@ pub enum SpriteAtlasError {
     DuplicateName(String),
     #[error("sprite {0:?} with border exceeds page dimensions")]
     TooLarge(String),
+    #[error("sprite group {0} cannot fit on a single page")]
+    GroupTooLarge(u32),
     #[error("atlas would exceed the page limit")]
     PageLimit,
     #[error("atlas pages exceed the {MAX_OUTPUT_BYTES}-byte RGBA budget")]
@@ -96,23 +100,6 @@ impl SpriteAtlasInput {
             return Err(SpriteAtlasError::InvalidSprite(self.name.clone()));
         }
         Ok(())
-    }
-
-    fn bounds(&self, config: SpriteAtlasPackConfig) -> Option<Rect> {
-        if !config.trim_alpha {
-            return Some(Rect::new(0, 0, self.width, self.height));
-        }
-        let (mut left, mut top, mut right, mut bottom) = (self.width, self.height, 0, 0);
-        for (i, pixel) in self.rgba.as_chunks::<4>().0.iter().enumerate() {
-            if pixel[3] > config.alpha_threshold {
-                let (x, y) = (i as u32 % self.width, i as u32 / self.width);
-                left = left.min(x);
-                top = top.min(y);
-                right = right.max(x + 1);
-                bottom = bottom.max(y + 1);
-            }
-        }
-        (right > 0).then(|| Rect::new(left, top, right - left, bottom - top))
     }
 }
 
@@ -208,7 +195,17 @@ impl PackedSpriteAtlas {
                 if *page.get_or_insert(entry.page_index) != entry.page_index {
                     return Err(SpriteAtlasError::MixedPages);
                 }
-                frames.push(Frame::new(entry.uv_region, *duration)?);
+                let offset = Vec2::from_array(entry.trimmed_offset.map(|v| v as f32));
+                let extent = Vec2::from_array(entry.trimmed_size.map(|v| v as f32));
+                frames.push(Frame::new(entry.uv_region, *duration)?.with_layout(
+                    nara_sprite_anim::FrameLayout {
+                        source_size: entry.original_size,
+                        sprite_source_offset: entry.trimmed_offset,
+                        trimmed_size: entry.trimmed_size,
+                        pivot: Some((offset + entry.pivot * extent).to_array()),
+                        ..Default::default()
+                    },
+                )?);
             }
             result.push((clip.name.clone(), Clip::new(clip.mode, frames)?));
         }
@@ -216,152 +213,122 @@ impl PackedSpriteAtlas {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Rect {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+/// Secondary maps are linear RGBA8 for normal and ORM, sRGB RGBA8 for emissive.
+/// All maps use the dimensions of the albedo canvas.
+#[derive(Debug, Clone)]
+pub struct PbrSpriteAtlasInput {
+    pub albedo: SpriteAtlasInput,
+    pub normal: Option<Vec<u8>>,
+    pub orm: Option<Vec<u8>>,
+    pub emissive: Option<Vec<u8>>,
+    pub page_group: Option<u32>,
 }
-
-impl Rect {
-    fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
-        Self { x, y, w, h }
-    }
-    fn right(self) -> u32 {
-        self.x + self.w
-    }
-    fn bottom(self) -> u32 {
-        self.y + self.h
-    }
-    fn contains(self, other: Self) -> bool {
-        self.x <= other.x
-            && self.y <= other.y
-            && self.right() >= other.right()
-            && self.bottom() >= other.bottom()
-    }
-}
-
-struct Layout {
-    free: Vec<Rect>,
-    width: u32,
-    height: u32,
-}
-
-impl Layout {
-    // Free rectangles may overlap. Split every intersection and retain only maximal rectangles.
-    fn occupy(&mut self, used: Rect) {
-        self.width = self.width.max(used.right());
-        self.height = self.height.max(used.bottom());
-        let mut splits = Vec::new();
-        self.free.retain(|&r| {
-            if used.x >= r.right()
-                || used.y >= r.bottom()
-                || used.right() <= r.x
-                || used.bottom() <= r.y
-            {
-                return true;
-            }
-            if used.x > r.x {
-                splits.push(Rect {
-                    w: used.x - r.x,
-                    ..r
-                })
-            }
-            if used.y > r.y {
-                splits.push(Rect {
-                    h: used.y - r.y,
-                    ..r
-                })
-            }
-            if used.right() < r.right() {
-                splits.push(Rect {
-                    x: used.right(),
-                    w: r.right() - used.right(),
-                    ..r
-                })
-            }
-            if used.bottom() < r.bottom() {
-                splits.push(Rect {
-                    y: used.bottom(),
-                    h: r.bottom() - used.bottom(),
-                    ..r
-                })
-            }
-            false
-        });
-        for candidate in splits {
-            if !self.free.iter().any(|r| r.contains(candidate)) {
-                self.free.retain(|&r| !candidate.contains(r));
-                self.free.push(candidate);
-            }
+impl PbrSpriteAtlasInput {
+    pub fn new(albedo: SpriteAtlasInput) -> Self {
+        Self {
+            albedo,
+            normal: None,
+            orm: None,
+            emissive: None,
+            page_group: None,
         }
     }
 }
 
-fn place(
-    layouts: &mut Vec<Layout>,
-    page: Rect,
-    max_pages: usize,
-    w: u32,
-    h: u32,
-) -> Result<(usize, Rect), SpriteAtlasError> {
-    // Best short side fit, then long side, page and reading order for stable ties.
-    let best = layouts
-        .iter()
-        .enumerate()
-        .flat_map(|(i, layout)| {
-            layout.free.iter().filter_map(move |r| {
-                let dx = r.w.checked_sub(w)?;
-                let dy = r.h.checked_sub(h)?;
-                Some((dx.min(dy), dx.max(dy), i, r.y, r.x))
-            })
-        })
-        .min();
-    let (index, x, y) = if let Some((_, _, i, y, x)) = best {
-        (i, x, y)
-    } else {
-        if layouts.len() == max_pages {
-            return Err(SpriteAtlasError::PageLimit);
-        }
-        layouts.push(Layout {
-            free: vec![page],
-            width: 0,
-            height: 0,
-        });
-        (layouts.len() - 1, 0, 0)
-    };
-    let used = Rect::new(x, y, w, h);
-    layouts[index].occupy(used);
-    Ok((index, used))
+#[derive(Debug, Clone, Copy)]
+pub struct PbrSpriteAtlasConfig {
+    pub packing: SpriteAtlasPackConfig,
+    pub alpha_bleed: bool,
+    pub bleed_threshold: Option<u8>,
+    pub block_align_4: bool,
+    /// Enable tight convex hulls with a vertex budget of 4 to 64.
+    pub polygon_vertices: Option<usize>,
 }
-
-fn blit(
-    page: &mut PackedAtlasPage,
-    input: &SpriteAtlasInput,
-    src: Rect,
-    x: u32,
-    y: u32,
-    extrude: u32,
-) {
-    for row in 0..src.h + 2 * extrude {
-        let sy = src.y + row.saturating_sub(extrude).min(src.h - 1);
-        let dest = ((y - extrude + row) * page.width + x - extrude) as usize * 4;
-        for col in 0..src.w + 2 * extrude {
-            let sx = src.x + col.saturating_sub(extrude).min(src.w - 1);
-            let from = ((sy * input.width + sx) * 4) as usize;
-            let to = dest + col as usize * 4;
-            page.rgba[to..to + 4].copy_from_slice(&input.rgba[from..from + 4]);
+impl Default for PbrSpriteAtlasConfig {
+    fn default() -> Self {
+        Self {
+            packing: Default::default(),
+            alpha_bleed: true,
+            bleed_threshold: None,
+            block_align_4: false,
+            polygon_vertices: None,
         }
     }
 }
 
-/// Packs sprites without rotation. Pages are cropped to their used extents and limited
-/// to 512 MiB of RGBA8 data in total. Empty input produces no pages.
+#[derive(Debug, PartialEq)]
+pub struct PackedPbrSpriteAtlas {
+    pub albedo: PackedSpriteAtlas,
+    pub normal: Vec<PackedAtlasPage>,
+    pub orm: Vec<PackedAtlasPage>,
+    pub emissive: Vec<PackedAtlasPage>,
+    pub geometry: BTreeMap<String, SpriteGeometry>,
+}
+#[derive(Debug, PartialEq)]
+pub struct SpriteGeometry {
+    /// Upright top-left, top-right, bottom-right and bottom-left UVs.
+    pub uv_quad: [[f32; 2]; 4],
+    /// Hull in crop-local pixels, with positive Y down.
+    pub polygon: Option<Vec<[f32; 2]>>,
+    pub polygon_mesh: Option<SpritePolygonMesh>,
+}
+#[derive(Debug, PartialEq)]
+pub struct SpritePolygonMesh {
+    /// Pivot-relative source pixels (Y down) and top-left UV pairs.
+    pub vertices: Vec<([f32; 2], [f32; 2])>,
+    pub indices: Vec<u16>,
+}
+
+/// Packs without rotation or aliasing, with at most 512 MiB across all pages.
 pub fn pack_sprite_atlas(
     inputs: &[SpriteAtlasInput],
     config: SpriteAtlasPackConfig,
 ) -> Result<PackedSpriteAtlas, SpriteAtlasError> {
+    pack_grouped_sprite_atlas(inputs, config, &BTreeMap::new())
+}
+
+/// Sprites assigned the same group must fit on one page.
+pub fn pack_grouped_sprite_atlas(
+    inputs: &[SpriteAtlasInput],
+    config: SpriteAtlasPackConfig,
+    groups: &BTreeMap<String, u32>,
+) -> Result<PackedSpriteAtlas, SpriteAtlasError> {
+    let items = inputs
+        .iter()
+        .map(|a| (a, None, groups.get(&a.name).copied()));
+    Ok(pack_channels(items, config, None)?.albedo)
+}
+
+/// Packs synchronized albedo, normal, ORM and emissive pages with joint deduplication.
+pub fn pack_pbr_sprite_atlas(
+    inputs: &[PbrSpriteAtlasInput],
+    config: PbrSpriteAtlasConfig,
+) -> Result<PackedPbrSpriteAtlas, SpriteAtlasError> {
+    pack_channels(
+        inputs.iter().map(|a| (&a.albedo, Some(a), a.page_group)),
+        config.packing,
+        Some(config),
+    )
+}
+
+fn packing_error(error: pack::TexPackerError) -> SpriteAtlasError {
+    match error {
+        pack::TexPackerError::AllocationLimitExceeded { .. } => SpriteAtlasError::OutputLimit,
+        other => SpriteAtlasError::Packing(other.to_string()),
+    }
+}
+
+fn pack_channels<'a>(
+    inputs: impl ExactSizeIterator<
+        Item = (
+            &'a SpriteAtlasInput,
+            Option<&'a PbrSpriteAtlasInput>,
+            Option<u32>,
+        ),
+    >,
+    config: SpriteAtlasPackConfig,
+    pbr: Option<PbrSpriteAtlasConfig>,
+) -> Result<PackedPbrSpriteAtlas, SpriteAtlasError> {
     if inputs.len() > MAX_SPRITES {
         return Err(SpriteAtlasError::TooManySprites);
     }
@@ -380,95 +347,241 @@ pub fn pack_sprite_atlas(
             v
         }
     };
-    let page = Rect::new(
-        0,
-        0,
-        limit(config.max_page_width),
-        limit(config.max_page_height),
-    );
+
+    let width = limit(config.max_page_width);
+    let height = limit(config.max_page_height);
     let border = config.padding + config.extrude;
-    if border * 2 >= page.w.min(page.h) {
+    if border * 2 >= width.min(height) {
         return Err(SpriteAtlasError::InvalidConfig);
     }
-    let mut names = BTreeSet::new();
-    let mut sprites = Vec::new();
-    for input in inputs {
-        input.validate()?;
-        if !names.insert(&input.name) {
-            return Err(SpriteAtlasError::DuplicateName(input.name.clone()));
-        }
-        let bounds = input.bounds(config);
-        let rect = bounds.unwrap_or(Rect::new(0, 0, 1, 1));
-        if rect.w + 2 * border > page.w || rect.h + 2 * border > page.h {
-            return Err(SpriteAtlasError::TooLarge(input.name.clone()));
-        }
-        sprites.push((input, rect, bounds.is_some()));
-    }
-    sprites.sort_unstable_by_key(|(input, r, _)| {
-        (std::cmp::Reverse(r.h), std::cmp::Reverse(r.w), &input.name)
-    });
-    let mut layouts = Vec::new();
-    let mut placements = Vec::new();
-    for (input, src, visible) in sprites {
-        let (index, used) = place(
-            &mut layouts,
-            page,
-            config.max_pages,
-            src.w + 2 * border,
-            src.h + 2 * border,
-        )?;
-        placements.push((input, src, visible, index, used.x + border, used.y + border));
-    }
-    let extent = |v: u32| {
-        if config.power_of_two {
-            v.next_power_of_two()
+    let extent = pack::Extent::new(width, height).map_err(|_| SpriteAtlasError::InvalidConfig)?;
+    let page = pack::PageConstraint::fit_within(extent);
+    let mut options = pack::Options {
+        page: if config.power_of_two {
+            page.power_of_two()
         } else {
-            v
-        }
+            page
+        },
+        spacing: pack::Spacing {
+            border: 0,
+            gap: 2 * config.padding,
+            extrude: config.extrude,
+            align: 1,
+        },
+        rotation: pack::RotationPolicy::Disallowed,
+        trim: if config.trim_alpha {
+            pack::TrimMode::Alpha {
+                threshold: config.alpha_threshold,
+                empty: pack::EmptySpritePolicy::TransparentPixel,
+            }
+        } else {
+            pack::TrimMode::None
+        },
+        max_pages: Some(config.max_pages as u32),
+        max_buffer_bytes: MAX_OUTPUT_BYTES as usize,
+        deduplicate: pbr.is_some(),
+        ..Default::default()
     };
-    let bytes: u64 = layouts
-        .iter()
-        .map(|p| u64::from(extent(p.width) * extent(p.height) * 4))
-        .sum();
-    if bytes > MAX_OUTPUT_BYTES {
+    if let Some(settings) = pbr {
+        options.channels.extend([
+            pack::ChannelSpec::normal(pack::NormalRotation::Disallow),
+            pack::ChannelSpec::orm(),
+            pack::ChannelSpec::emissive(),
+        ]);
+        options.sampling = pack::SamplingOptions {
+            alpha_bleed: settings.alpha_bleed,
+            bleed_threshold: settings.bleed_threshold,
+            mask_secondary_channels: true,
+            block_align: if settings.block_align_4 { 4 } else { 1 },
+            ..Default::default()
+        };
+        if let Some(max_vertices) = settings.polygon_vertices {
+            if !(4..=64).contains(&max_vertices) {
+                return Err(SpriteAtlasError::InvalidConfig);
+            }
+            options.extract_polygons = Some(pack::PolygonOptions {
+                max_vertices,
+                alpha_threshold: config.alpha_threshold,
+                inflate_px: 0.,
+            });
+        }
+    }
+    let mut result = PackedPbrSpriteAtlas {
+        albedo: PackedSpriteAtlas {
+            pages: vec![],
+            entries: BTreeMap::new(),
+        },
+        normal: vec![],
+        orm: vec![],
+        emissive: vec![],
+        geometry: BTreeMap::new(),
+    };
+    if inputs.len() == 0 {
+        return Ok(result);
+    }
+    let mut names = BTreeSet::new();
+    let mut sprites = Vec::with_capacity(inputs.len());
+    let mut ordered: Vec<_> = inputs.collect();
+    ordered.sort_unstable_by_key(|(a, _, _)| {
+        (
+            std::cmp::Reverse(a.height),
+            std::cmp::Reverse(a.width),
+            &a.name,
+        )
+    });
+    // The single-channel contract places full-height strips first, left to right.
+    // Singleton groups give those strips priority without restricting page choice.
+    let prioritize_strips =
+        pbr.is_none() && !config.trim_alpha && ordered.iter().all(|(_, _, group)| group.is_none());
+    for (a, maps, group) in ordered {
+        a.validate()?;
+        if !names.insert(&a.name) {
+            return Err(SpriteAtlasError::DuplicateName(a.name.clone()));
+        }
+        if !config.trim_alpha && (a.width + 2 * border > width || a.height + 2 * border > height) {
+            return Err(SpriteAtlasError::TooLarge(a.name.clone()));
+        }
+        let view = |rgba: &'a [u8]| {
+            pack::PixelView::from_rgba8(a.width, a.height, rgba)
+                .map_err(|_| SpriteAtlasError::InvalidSprite(a.name.clone()))
+        };
+        let mut input =
+            pack::SpriteInput::single(&a.name, view(&a.rgba)?).pivot(a.pivot.x, a.pivot.y);
+        if let Some(m) = maps {
+            for (name, pixels) in [
+                ("normal", &m.normal),
+                ("orm", &m.orm),
+                ("emissive", &m.emissive),
+            ] {
+                if let Some(pixels) = pixels {
+                    if pixels.len() != a.rgba.len() {
+                        return Err(SpriteAtlasError::InvalidSprite(a.name.clone()));
+                    }
+                    input = input.channel(name, view(pixels)?);
+                }
+            }
+        }
+        if let Some(group) = group {
+            input = input.page_group(group);
+        } else if prioritize_strips && a.height + 2 * border == height {
+            input = input.page_group(sprites.len() as u32);
+        }
+        sprites.push(input);
+    }
+
+    let prepared = pack::Atlas::prepare(&sprites, &options).map_err(packing_error)?;
+    let atlas = prepared.layout().map_err(|error| match error {
+        pack::TexPackerError::Layout(LayoutError::ItemTooLarge { id, .. }) => {
+            // Physical item IDs index deduplicated groups. On this error path only,
+            // repeat layout without deduplication to recover the logical sprite name.
+            let index = if options.deduplicate {
+                let mut logical = options.clone();
+                logical.deduplicate = false;
+                match pack::Atlas::prepare(&sprites, &logical).and_then(|p| p.layout()) {
+                    Err(pack::TexPackerError::Layout(LayoutError::ItemTooLarge { id, .. })) => id,
+                    _ => return packing_error(error),
+                }
+            } else {
+                id
+            };
+            SpriteAtlasError::TooLarge(sprites[index as usize].key.clone())
+        }
+        pack::TexPackerError::Layout(LayoutError::PageLimitExceeded { .. }) => {
+            SpriteAtlasError::PageLimit
+        }
+        pack::TexPackerError::Layout(LayoutError::GroupTooLarge { group, .. }) => {
+            SpriteAtlasError::GroupTooLarge(group)
+        }
+        other => packing_error(other),
+    })?;
+    if atlas.stats().estimated_gpu_bytes > u128::from(MAX_OUTPUT_BYTES) {
         return Err(SpriteAtlasError::OutputLimit);
     }
-    let mut pages: Vec<_> = layouts
-        .into_iter()
-        .map(|layout| {
-            let width = extent(layout.width);
-            let height = extent(layout.height);
-            PackedAtlasPage {
-                width,
-                height,
-                rgba: vec![0; (width * height * 4) as usize],
-            }
-        })
-        .collect();
-    let mut entries = BTreeMap::new();
-    for (input, src, visible, page_index, x, y) in placements {
-        let page = &mut pages[page_index];
-        if visible {
-            blit(page, input, src, x, y, config.extrude);
-        }
+    for sprite in atlas.sprites() {
+        let r = sprite.content();
+        let source = sprite.source();
+        let crop = source.crop;
         let vec = |x: u32, y: u32| Vec2::new(x as f32, y as f32);
-        let size = vec(src.w, src.h);
-        let uv_region = TextureRegion::from_pixels(vec(x, y), size, vec(page.width, page.height))
-            .ok_or(ClipError::InvalidRegion)?;
-        entries.insert(
-            input.name.clone(),
-            PackedSpriteEntry {
-                page_index,
-                pixel_rect: [x, y, src.w, src.h],
-                uv_region,
-                original_size: [input.width, input.height],
-                trimmed_offset: [src.x, src.y],
-                trimmed_size: [src.w, src.h],
-                pivot: (input.pivot * vec(input.width, input.height) - vec(src.x, src.y)) / size,
-            },
-        );
+        let size = sprite.page_size();
+        let entry = PackedSpriteEntry {
+            page_index: sprite.page_index() as usize,
+            pixel_rect: [r.x, r.y, r.w, r.h],
+            original_size: [source.original.width(), source.original.height()],
+            trimmed_offset: [crop.x, crop.y],
+            trimmed_size: [crop.w, crop.h],
+            pivot: Vec2::from_array(sprite.trimmed_pivot([0.5; 2])),
+            uv_region: TextureRegion::from_pixels(
+                vec(r.x, r.y),
+                vec(r.w, r.h),
+                vec(size.width(), size.height()),
+            )
+            .ok_or(ClipError::InvalidRegion)?,
+        };
+        result.albedo.entries.insert(sprite.key().into(), entry);
+        if pbr.is_some() {
+            let polygon_mesh = options.extract_polygons.map(|_| {
+                let mesh = sprite.polygon_mesh(pack::UvOrigin::TopLeft, [0.5; 2]);
+                SpritePolygonMesh {
+                    vertices: mesh
+                        .vertices
+                        .into_iter()
+                        .map(|v| (v.pos_px, v.uv))
+                        .collect(),
+                    indices: mesh.indices,
+                }
+            });
+            if let Some(budget) = &options.extract_polygons
+                && (sprite
+                    .polygon()
+                    .is_some_and(|p| p.vertices.len() > budget.max_vertices)
+                    || polygon_mesh
+                        .as_ref()
+                        .is_some_and(|m| m.vertices.len() > budget.max_vertices))
+            {
+                return Err(SpriteAtlasError::Packing(format!(
+                    "polygon for {:?} exceeds its vertex budget",
+                    sprite.key()
+                )));
+            }
+            result.geometry.insert(
+                sprite.key().into(),
+                SpriteGeometry {
+                    uv_quad: sprite.uv_quad(pack::UvOrigin::TopLeft),
+                    polygon: sprite.polygon().map(|p| p.vertices.clone()),
+                    polygon_mesh,
+                },
+            );
+        }
     }
-    Ok(PackedSpriteAtlas { pages, entries })
+    let plan = prepared.bind(&atlas).map_err(packing_error)?;
+    for page in atlas.pages() {
+        for (channel, pages) in [
+            &mut result.albedo.pages,
+            &mut result.normal,
+            &mut result.orm,
+            &mut result.emissive,
+        ]
+        .into_iter()
+        .take(options.channels.len())
+        .enumerate()
+        {
+            let rendered = plan
+                .render_page(page.index, channel)
+                .map_err(packing_error)?;
+            let rgba = rendered
+                .mips
+                .into_iter()
+                .next()
+                .expect("base mip")
+                .into_bytes();
+            pages.push(PackedAtlasPage {
+                width: page.size.width(),
+                height: page.size.height(),
+                rgba,
+            });
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

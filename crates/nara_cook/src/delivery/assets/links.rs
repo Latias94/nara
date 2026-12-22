@@ -12,8 +12,8 @@ use nara_asset::{
 };
 use nara_audio::AudioCodec;
 use nara_core::{AssetId, EntityUuid};
-use nara_render_data::animation::{SpriteAnimationSet, validate_sprite_animation_clip};
 use nara_scene::components::{TilemapSource, TilemapTerrainIntent};
+use nara_sprite_anim::{SpriteAnimationSet, validate_sprite_animation_clip};
 
 #[cfg(feature = "3d")]
 use super::pso;

@@ -95,7 +95,8 @@ impl Plugin for Render3dCorePlugin {
                 .chain()
                 .after(AssetLoadSet::Publish)
                 .after(SceneUpdateSet)
-                .before(model_scene::ModelSceneUpdateSet),
+                .before(model_scene::ModelSceneUpdateSet)
+                .in_set(nara_scene::spatial::SpatialTaskSet::Render3d),
         )?;
         crate::camera::install_camera3d_extraction(app)?;
         lod::install(app)?;

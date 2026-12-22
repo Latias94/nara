@@ -48,7 +48,9 @@ case-sensitive. Omit `event` on frames that have no marker.
 )
 ```
 
-Cook packages animation sets as NSAN v1. Install `SpriteAnimationPlugin` with `AssetPlugin`, then
+The `nara_sprite_anim` crate owns NSAN. Cook writes v1 for plain clips and v2 for sets
+with frame layouts, preserving the source canvas, trim, pivot and sockets. Install
+`AssetPlugin`, `SpriteAnimationPlugin` and `SpriteAnimation2dProjectionPlugin` in order, then
 attach `SpriteAnimator::new(handle, "walk")` alongside a `Sprite`. The animator advances in
 `Update` using virtual time by default. Use `.with_clock(SpriteAnimationClock::Fixed)` to advance
 in `FixedUpdate`. Game systems can order their writes or message reads against

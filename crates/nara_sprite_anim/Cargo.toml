@@ -1,0 +1,27 @@
+[package]
+name = "nara_sprite_anim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dimension-independent sprite frames, codecs and ECS playback for Nara."
+repository.workspace = true
+
+[features]
+default = ["runtime"]
+runtime = ["dep:nara_app", "dep:nara_asset", "dep:nara_ecs", "dep:nara_scene", "nara_asset/runtime"]
+scene = ["runtime", "nara_scene/runtime"]
+authoring = ["dep:ron", "dep:serde"]
+serde = ["dep:serde", "nara_core/serde", "nara_reflect/serde"]
+
+[dependencies]
+nara_app = { workspace = true, optional = true }
+nara_asset = { workspace = true, optional = true }
+nara_asset_core.workspace = true
+nara_core.workspace = true
+nara_ecs = { workspace = true, optional = true }
+nara_reflect.workspace = true
+nara_scene = { workspace = true, optional = true }
+ron = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror.workspace = true

@@ -15,7 +15,6 @@ macro_rules! render_setters {
     )+};
 }
 
-pub mod animation;
 pub mod atmosphere3d;
 mod auto_exposure3d;
 mod camera_presentation;
@@ -215,13 +214,14 @@ pub use lighting3d::{
 pub use material::{SpriteMaterialCodecError, SpriteMaterialData};
 pub use mesh2d::Mesh2dSource;
 pub use nara_core::RenderLayerMask;
+pub use nara_sprite_anim::TextureRegion;
 pub use particles::{
     EmissionBatch, EmissionShape2d, EmissionState, LifetimeRamp, MAX_PARTICLES_PER_EMITTER_2D,
     ParticleClock2d, ParticleColorRamp2d, ParticleColorStop2d, ParticleEmitter2d,
     ParticleEmitterConfig, ParticleEmitterError, ParticleRange2d, ParticleSizeRamp2d,
     ParticleSizeStop2d, RampLerp,
 };
-pub use sprite::{SpriteAnchor, TextureRegion};
+pub use sprite::SpriteAnchor;
 mod global_shader_params;
 pub use geometry::MeshBuilder3d;
 pub use global_shader_params::GlobalShaderParams;

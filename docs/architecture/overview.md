@@ -44,6 +44,23 @@ preserves earlier results.
 | Editor interactions and automation | `nara_editor_viewport` owns 2D and 3D cameras, picking, gizmo math, and viewport gestures. `nara_editor_play` owns Supervised Play, snapshot preparation, and Live Edit. `nara_editor_ipc` owns Editor Control IPC, Spatial AI queries, and the proposal queue. |
 | Editor rendering and shell | `nara_editor_viewport_wgpu` owns offscreen rendering, preview scene and asset preparation, GPU telemetry, and readback. `nara_editor_gizmo` draws world-space overlays. `nara_editor` owns the Fret and Dockspace workbench, native input, shared-device recovery, zero-copy texture presentation, and `--verify`. |
 
+## Sprite animation and atlases
+
+The facade exposes CPU sprite playback through `nara::sprite_anim`. Both dimensions share
+`nara_sprite_anim` clips, texture regions, frame layouts, sockets and the NSAN codec. Its
+runtime samples virtual and fixed clocks into `SpriteFrameState`. Scene hydration also works
+without a renderer. `SpriteAnimationPlugin` has one identity across profiles. The optional
+`SpriteAnimation2dProjectionPlugin` projects only entities sampled in the current stage and
+restores projected fields on rollback. Only authoring enables the RON codec.
+
+Cook creates missing sidecars for flipbooks, Aseprite sheets and their companion images.
+Both Cook and Export include indexed sprite and map sources as automatic delivery roots.
+Export leaves source sidecars untouched. Capture follows only its requested roots.
+Aseprite sheets emit NSAN and a named atlas.
+Only 2D Cook registers Tiled and LDtk maps. The native Cook crate alone uses `tex-packer-core` and `tex-packer-layout`
+with default features disabled for upright, synchronized sprite pages and optional convex hulls.
+UVs start at the top left. Mesh positions use pivot-relative source pixels with Y down.
+
 Dependencies point inward toward the headless core. `nara_render_data` sits above `nara_scene` and
 stays excluded from `headless`. `nara_scene_data` owns the shared prefab target bindings.
 `nara_camera_rig` reads timeline cuts from `nara_animation`. Cook can use Spade to bake animation
@@ -60,7 +77,7 @@ shell keeps each offscreen output leased while Fret can sample it.
 
 `nara_editor_animation` edits property timelines with Dopesheet and previews animation graphs
 through `nara_animation`. Its default `flipbook` feature adds sprite clip editing through
-`nara_render_data`. On Unix and Windows, scene and animation saves share its advisory
+`nara_sprite_anim`. On Unix and Windows, scene and animation saves share its advisory
 `DocumentLock` across atomic file replacement. Scene validation stays in `nara_editor_core`.
 See the [integration notes](baozi-and-fret-integration.md) for Baozi and Fret.
 

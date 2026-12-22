@@ -18,11 +18,12 @@ use nara_asset::{
 #[cfg(feature = "2d")]
 use nara_asset::{SHADER_EXTENSIONS, SHADER_IMPORTER};
 use nara_audio::register_audio_importer;
-use nara_render_data::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
+use nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 
 use nara_asset::cooked::NpakEntryKind;
-use nara_render_data::{SpriteMaterialData, animation::SpriteAnimationSet};
+use nara_render_data::SpriteMaterialData;
 use nara_scene::cooked::CookedScene;
+use nara_sprite_anim::SpriteAnimationSet;
 #[cfg(feature = "2d")]
 use {nara_core::Vec4, nara_render_2d::material::SpriteMaterialAsset};
 
@@ -33,7 +34,6 @@ mod tabular;
 pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
     register_png_importer(&mut importers)?;
-    #[cfg(feature = "2d")]
     crate::import_2d::cook::register(&mut importers)?;
     register(
         &mut importers,
@@ -131,7 +131,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         &mut importers,
         SPRITE_ANIMATION_IMPORTER,
         SPRITE_ANIMATION_EXTENSIONS,
-        "nara.sprite-animation.nsan.v1",
+        "nara.sprite-animation.nsan.v2",
         MAX_SPRITE_ANIMATION_SOURCE_BYTES,
         NpakEntryKind::SpriteAnimation,
         |bytes, _| {

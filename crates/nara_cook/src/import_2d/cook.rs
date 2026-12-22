@@ -6,16 +6,22 @@ use std::borrow::Cow;
 use nara_asset::{
     ASEPRITE_EXTENSIONS, ASEPRITE_IMPORTER, AssetImporter, AssetProductRef, AssetSourcePath,
     IMAGE_IMPORTER, ImportContext, ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,
-    LDTK_EXTENSIONS, LDTK_IMPORTER, NpakEntryKind, TILED_EXTENSIONS, TILED_IMPORTER,
+    NpakEntryKind,
     fret::{FretAtlasAsset, FretAtlasPage, FretAtlasSprite},
     image::ImageExtent,
 };
+#[cfg(feature = "2d")]
+use nara_asset::{LDTK_EXTENSIONS, LDTK_IMPORTER, TILED_EXTENSIONS, TILED_IMPORTER};
 use nara_core::{AssetId, vfs::VfsPath};
+#[cfg(feature = "2d")]
 use nara_reflect::ComponentSchema;
 
 use super::{
-    Import2dError, ImportedAsepriteSheet, ImportedLdtkProject, ImportedTiledMap, Invalid,
-    MAX_SOURCE_BYTES, MapImportSemanticConfig, aseprite::parse_sheet, import_ldtk_json,
+    Import2dError, ImportedAsepriteSheet, Invalid, MAX_SOURCE_BYTES, aseprite::parse_sheet,
+};
+#[cfg(feature = "2d")]
+use super::{
+    ImportedLdtkProject, ImportedTiledMap, MapImportSemanticConfig, import_ldtk_json,
     import_tiled_json, tile_scene,
 };
 
@@ -27,11 +33,11 @@ pub(crate) struct Format {
     parse: fn(&[u8]) -> Result<Source, Import2dError>,
 }
 
-const FORMATS: [Format; 3] = [
+const FORMATS: &[Format] = &[
     Format {
         id: ASEPRITE_IMPORTER,
         extensions: ASEPRITE_EXTENSIONS,
-        version: Cow::Borrowed("nara.aseprite.nsan-nuia.v2"),
+        version: Cow::Borrowed("nara.aseprite.nsan-nuia.v3"),
         parse: |bytes| {
             let (sheet, image) = parse_sheet(bytes)?;
             Ok(Source::Aseprite(
@@ -40,12 +46,14 @@ const FORMATS: [Format; 3] = [
             ))
         },
     },
+    #[cfg(feature = "2d")]
     Format {
         id: TILED_IMPORTER,
         extensions: TILED_EXTENSIONS,
         version: Cow::Borrowed("nara.tiled.ntls-nscn.v6"),
         parse: |bytes| import_tiled_json(bytes).map(Source::Tiled),
     },
+    #[cfg(feature = "2d")]
     Format {
         id: LDTK_IMPORTER,
         extensions: LDTK_EXTENSIONS,
@@ -55,14 +63,19 @@ const FORMATS: [Format; 3] = [
 ];
 
 pub(crate) fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
+    #[cfg(feature = "2d")]
     let columns = tile_scene::scene_column_schemas().map_err(ImportError::adapter)?;
+    #[cfg(feature = "2d")]
     let fingerprint = scene_column_fingerprint(&columns);
-    for format in FORMATS {
-        registry.register(format.with_scene_columns(fingerprint))?;
+    for format in FORMATS.iter().cloned() {
+        #[cfg(feature = "2d")]
+        let format = format.with_scene_columns(fingerprint);
+        registry.register(format)?;
     }
     Ok(())
 }
 
+#[cfg(feature = "2d")]
 fn scene_column_fingerprint(columns: &[ComponentSchema]) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
     hash.update(b"nara.map-scene.columns.v1\0");
@@ -73,6 +86,7 @@ fn scene_column_fingerprint(columns: &[ComponentSchema]) -> blake3::Hash {
 }
 
 impl Format {
+    #[cfg(feature = "2d")]
     fn with_scene_columns(mut self, fingerprint: blake3::Hash) -> Self {
         if self.id != ASEPRITE_IMPORTER {
             self.version = format!("{}.{fingerprint}", self.version).into();
@@ -81,7 +95,7 @@ impl Format {
     }
 
     pub(crate) fn for_id(id: &str) -> Option<Self> {
-        FORMATS.into_iter().find(|format| format.id == id)
+        FORMATS.iter().find(|format| format.id == id).cloned()
     }
 
     pub(crate) fn companion(
@@ -106,7 +120,11 @@ impl AssetImporter for Format {
         &self.version
     }
     fn source_limit(&self) -> usize {
-        MAX_SOURCE_BYTES
+        if self.id == ASEPRITE_IMPORTER {
+            nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES
+        } else {
+            MAX_SOURCE_BYTES
+        }
     }
 
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
@@ -128,47 +146,65 @@ impl AssetImporter for Format {
         }
         let id = ctx.source_id();
         let image = meta.id();
-        let (set, scene) = match source {
-            Source::Aseprite(sheet, _) => return animation(id, image, sheet),
+        match source {
+            Source::Aseprite(sheet, _) => animation(id, image, sheet),
+            #[cfg(feature = "2d")]
             Source::Tiled(map) => {
                 let config = MapImportSemanticConfig::from_meta(ctx.meta())?;
-                (
-                    map.tilesets[0].to_tileset_asset(image),
+                map_bundle(
+                    id,
+                    image,
+                    map.tilesets[0]
+                        .to_tileset_asset(image)
+                        .map_err(ImportError::adapter)?,
                     tile_scene::lower_tiled_scene(id, &map, &config)?.scene,
                 )
             }
+            #[cfg(feature = "2d")]
             Source::Ldtk(project) => {
                 let config = MapImportSemanticConfig::from_meta(ctx.meta())?;
-                (
-                    project.tilesets[0].to_tileset_asset(image),
+                map_bundle(
+                    id,
+                    image,
+                    project.tilesets[0]
+                        .to_tileset_asset(image)
+                        .map_err(ImportError::adapter)?,
                     tile_scene::lower_ldtk_scene(id, &project, &config)?.scene,
                 )
             }
-        };
-        let bytes = set
-            .map_err(ImportError::adapter)?
-            .encode_cooked()
-            .map_err(ImportError::adapter)?;
-        ImportedBundle::new(
-            ImportedProduct::new(
-                AssetProductRef::primary(id),
-                NpakEntryKind::TileSet,
-                bytes,
-                vec![AssetProductRef::primary(image)],
-            ),
-            vec![ImportedProduct::new(
-                AssetProductRef::named(id, "tilemap").ok_or(ImportError::EmptyProductName)?,
-                NpakEntryKind::Scene,
-                scene.bytes,
-                scene.asset_dependencies,
-            )],
-        )
+        }
     }
+}
+
+#[cfg(feature = "2d")]
+fn map_bundle(
+    id: AssetId,
+    image: AssetId,
+    set: nara_asset::tilemap::TileSetAsset,
+    scene: nara_scene::cook::CookedSceneOutput,
+) -> Result<ImportedBundle, ImportError> {
+    let bytes = set.encode_cooked().map_err(ImportError::adapter)?;
+    ImportedBundle::new(
+        ImportedProduct::new(
+            AssetProductRef::primary(id),
+            NpakEntryKind::TileSet,
+            bytes,
+            vec![AssetProductRef::primary(image)],
+        ),
+        vec![ImportedProduct::new(
+            AssetProductRef::named(id, "tilemap").ok_or(ImportError::EmptyProductName)?,
+            NpakEntryKind::Scene,
+            scene.bytes,
+            scene.asset_dependencies,
+        )],
+    )
 }
 
 enum Source {
     Aseprite(ImportedAsepriteSheet, String),
+    #[cfg(feature = "2d")]
     Tiled(ImportedTiledMap),
+    #[cfg(feature = "2d")]
     Ldtk(ImportedLdtkProject),
 }
 
@@ -178,6 +214,7 @@ impl Source {
         // remap GIDs from unrelated atlases into the first tileset.
         let image = match self {
             Self::Aseprite(_, image) => image.as_str(),
+            #[cfg(feature = "2d")]
             Self::Tiled(map) => {
                 let [set] = map.tilesets.as_slice() else {
                     return Err(ImportError::adapter(
@@ -188,6 +225,7 @@ impl Source {
                     .as_deref()
                     .ok_or_else(|| ImportError::adapter("missing Tiled tileset image"))?
             }
+            #[cfg(feature = "2d")]
             Self::Ldtk(project) => {
                 let [set] = project.tilesets.as_slice() else {
                     return Err(ImportError::adapter("LDtk Cook requires one atlas tileset"));
@@ -267,7 +305,7 @@ fn animation(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "2d"))]
 mod tests {
     use nara_asset::cook::ImportCacheKey;
     use nara_reflect::{ComponentSchemaVersion, Schema};
@@ -293,7 +331,7 @@ mod tests {
         .with_fields(transform.fields().iter().cloned())
         .with_postcard_codec();
         let changed = scene_column_fingerprint(&columns);
-        for format in FORMATS {
+        for format in FORMATS.iter().cloned() {
             let importer = registry.get(format.id).unwrap();
             let original = format.clone().with_scene_columns(current);
             assert_eq!(importer.version(), original.version());

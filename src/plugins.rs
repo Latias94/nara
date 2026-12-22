@@ -2,7 +2,7 @@ use nara_app::{Plugin, PluginGroup, PluginGroupBuilder};
 #[cfg(any(
     feature = "debug-hud",
     all(feature = "scene-3d", feature = "scene-cooked"),
-    all(feature = "runtime-2d", feature = "scene-cooked"),
+    feature = "runtime-2d",
     feature = "ragdoll",
     feature = "audio-occlusion-3d"
 ))]
@@ -332,10 +332,14 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_animation::AnimationPlugin>()
             .add_default::<nara_animation::TweenPlugin>()
             .add_default::<nara_animation::timeline::TimelinePlugin>();
+        #[cfg(feature = "sprite-anim")]
+        let plugins = plugins.add_default::<nara_sprite_anim::SpriteAnimationPlugin>();
         #[cfg(feature = "runtime-2d")]
         let plugins = plugins
             .add_default::<nara_render_2d::Camera2dPlugin>()
-            .add_default::<nara_render_2d::animation::SpriteAnimationPlugin>()
+            .add_definition(optional_default::<
+                nara_render_2d::animation::SpriteAnimation2dProjectionPlugin,
+            >())
             .add_default::<nara_render_2d::mesh2d::Mesh2dPlugin>()
             .add_default::<nara_render_2d::particles::ParticlePlugin>();
         #[cfg(feature = "camera-rig-2d")]
@@ -484,7 +488,7 @@ impl PluginGroup for DefaultPlugins {
 #[cfg(any(
     feature = "debug-hud",
     all(feature = "scene-3d", feature = "scene-cooked"),
-    all(feature = "runtime-2d", feature = "scene-cooked"),
+    feature = "runtime-2d",
     feature = "ragdoll",
     feature = "audio-occlusion-3d"
 ))]

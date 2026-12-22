@@ -59,6 +59,7 @@ fn install(planar: bool, volume: bool, optional: bool) -> App {
             nara::render2d::mesh2d::Mesh2dPlugin,
             nara::render2d::particles::ParticlePlugin,
             nara::render2d::animation::SpriteAnimationPlugin,
+            nara::render2d::animation::SpriteAnimation2dProjectionPlugin,
         ))
         .unwrap();
         #[cfg(all(feature = "presentation-2d", feature = "render-wgpu"))]
@@ -341,4 +342,42 @@ fn strict_headless_defaults_build_and_run_every_spatial_schedule() {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::headless()).unwrap();
     exercise(app, true, true);
+}
+
+#[cfg(all(feature = "sprite-anim", feature = "serde"))]
+#[test]
+fn standalone_sprite_serde_traits() {
+    fn check<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+    check::<nara::sprite_anim::TextureRegion>();
+    check::<nara::sprite_anim::PlaybackMode>();
+}
+
+#[cfg(all(feature = "sprite-anim", feature = "render-wgpu"))]
+#[test]
+fn default_sprite_task_update_is_strict() {
+    let mut app = App::new();
+    app.add_plugins(nara::DefaultPlugins::offscreen()).unwrap();
+    assert_strict_schedule(&mut app, CoreStage::TaskUpdate);
+    app.update_with_delta(Duration::ZERO).unwrap();
+}
+
+#[cfg(feature = "sprite-anim")]
+#[test]
+fn default_sprite_plugin_has_one_identity() {
+    use nara::sprite_anim::SpriteAnimationPlugin as Cpu;
+    #[cfg(feature = "runtime-2d")]
+    let _: Cpu = nara::render2d::animation::SpriteAnimationPlugin;
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::headless().set(SpriteAnimationPlugin))
+        .unwrap();
+    assert!(app.has_plugin(Cpu::declaration().id));
+    #[cfg(feature = "runtime-2d")]
+    assert!(app.has_plugin(SpriteAnimation2dProjectionPlugin::declaration().id));
+    let mut disabled = App::new();
+    disabled
+        .add_plugins(DefaultPlugins::headless().disable::<Cpu>())
+        .unwrap();
+    assert!(!disabled.has_plugin(Cpu::declaration().id));
+    #[cfg(feature = "runtime-2d")]
+    assert!(!disabled.has_plugin(SpriteAnimation2dProjectionPlugin::declaration().id));
 }

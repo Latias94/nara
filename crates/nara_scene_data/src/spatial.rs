@@ -32,7 +32,7 @@ pub use origin::{
 };
 pub use plugin::{
     OriginRebaseHandlerSet, SPATIAL_PLUGIN_ID, SpatialConsumerSet, SpatialExtractSet,
-    SpatialFixedSet, SpatialPlugin, SpatialRestoreSet, SpatialSet,
+    SpatialFixedSet, SpatialPlugin, SpatialRestoreSet, SpatialSet, SpatialTaskSet,
 };
 pub use propagation::{
     SpatialPropagation, effective_sub_order_2d, has_valid_spatial_ancestry, hierarchy_into,

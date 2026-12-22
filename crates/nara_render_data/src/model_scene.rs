@@ -381,6 +381,7 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
         (source::hydrate, refresh, sync_render_properties)
             .chain()
             .in_set(ModelSceneUpdateSet)
+            .in_set(nara_scene::spatial::SpatialTaskSet::Models)
             .after(AssetLoadSet::Publish)
             .after(SceneUpdateSet),
     )?;

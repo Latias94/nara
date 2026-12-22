@@ -76,7 +76,7 @@ for incompatible additions. Most products use a four-byte magic and u16 version.
 | `NMS2` | nara_render_data | 2D vertices, indices and optional skin data |
 | `NTLS` | nara_asset | Tileset sampler, image UUID, grid, tiles and terrain rules |
 | `NTER` | nara_asset | Heightfield dimensions, scale, samples and optional splat map |
-| `NSAN` | nara_render_data | Sprite clips, UV frames, durations and markers |
+| `NSAN` | nara_sprite_anim | Sprite clips, UV frames, durations and markers (v1), optional canvas, trim, pivot and sockets (v2) |
 | `NSMT` | nara_render_data | 40-byte sprite material with shader UUID and linear RGBA |
 | `NS2S` | nara_render_2d | Pre-reflected 2D sprite shader envelope (hook WGSL, stock base fingerprint, variant digests) |
 | `NPPS` | nara_render_frame | Pre-reflected fullscreen post-process shader (WGSL, vertex/scene flags, uniform layout, digest) |

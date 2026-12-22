@@ -18,17 +18,19 @@ use nara_scene::{
 use super::{SpriteAnimationSet, SpriteAnimator, validate_sprite_animation_clip};
 
 /// Hydrates authored sprite animators and samples their regions in `TaskUpdate`.
-/// Runs after asset publication, scene switches, and authored sprite hydration when installed.
+/// Runs after asset publication, and scene switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub struct SpriteAnimationHydrationSet;
 
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
+    app.configure_sets(
+        CoreStage::TaskUpdate,
+        SpriteAnimationHydrationSet.in_set(nara_scene::spatial::SpatialTaskSet::SpriteAnimation),
+    )?;
     let hydration = hydrate_animators
         .in_set(SpriteAnimationHydrationSet)
         .after(AssetLoadSet::Publish)
         .after(SceneUpdateSet);
-    #[cfg(feature = "sprite-source-hydration")]
-    let hydration = hydration.after(crate::sprite::SpriteSourceHydrationSet);
     app.add_systems(CoreStage::TaskUpdate, hydration)?;
     register_scene_dependency_kinds(app, SpriteAnimatorSource::visit_asset_links)?;
     register_scene_dependency_validator(app, validate_resident_clip)
@@ -91,13 +93,13 @@ fn hydrate_animators(
                         .get::<SpriteAnimator>()
                         .is_some_and(|animator| animator.generated_by_source)
                     {
-                        entity.remove::<SpriteAnimator>();
-                        let authored = entity
-                            .get::<nara_scene::components::SpriteSource>()
-                            .and_then(crate::sprite::Sprite::source_region);
-                        if let Some(mut sprite) = entity.get_mut::<crate::sprite::Sprite>() {
-                            sprite.frame_layout = None;
-                            sprite.texture_region = authored;
+                        entity.remove::<(SpriteAnimator, super::SpriteFrameState)>();
+                        if let Some(reset) = entity
+                            .world()
+                            .get_resource::<super::SpriteProjectionHooks>()
+                            .map(|hooks| hooks.reset)
+                        {
+                            reset(&mut entity);
                         }
                     }
                     entity.remove::<AnimatorRequest>();

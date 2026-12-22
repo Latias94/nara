@@ -12,9 +12,9 @@ use nara_core::{AssetId, Color, Vec2};
 use nara_ecs::{Entity, Query, ResMut, Resource, bevy_ecs::message::Messages};
 use nara_render_2d::{
     animation::{
-        Clip, Frame, MAX_MARKERS_PER_STEP, PlaybackMode, SpriteAnimationAssetError,
-        SpriteAnimationClock, SpriteAnimationEvent, SpriteAnimationLoader, SpriteAnimationPlugin,
-        SpriteAnimationSet, SpriteAnimator,
+        Clip, Frame, MAX_MARKERS_PER_STEP, PlaybackMode, SpriteAnimation2dProjectionPlugin,
+        SpriteAnimationAssetError, SpriteAnimationClock, SpriteAnimationEvent,
+        SpriteAnimationLoader, SpriteAnimationPlugin, SpriteAnimationSet, SpriteAnimator,
     },
     sprite::{Sprite, TextureRegion},
 };
@@ -58,8 +58,12 @@ fn animation_set() -> SpriteAnimationSet {
 
 fn animation_app() -> App {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, SpriteAnimationPlugin))
-        .unwrap();
+    app.add_plugins((
+        AssetPlugin,
+        SpriteAnimationPlugin,
+        SpriteAnimation2dProjectionPlugin,
+    ))
+    .unwrap();
     app
 }
 
@@ -86,20 +90,23 @@ fn standalone_fixed_animation_runs_after_simulate_under_strict_scheduling() {
         .in_set(FixedUpdateSet::Simulate),
     )
     .unwrap();
-    app.set_schedule_build_settings(
+    for stage in [
+        CoreStage::TaskUpdate,
         CoreStage::FixedUpdate,
-        ScheduleBuildSettings {
-            ambiguity_detection: LogLevel::Error,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        app.inspect_schedule(CoreStage::FixedUpdate)
-            .unwrap()
-            .ambiguities
-            .is_empty()
-    );
+        CoreStage::Update,
+        CoreStage::PostUpdate,
+        CoreStage::Extract,
+    ] {
+        app.set_schedule_build_settings(
+            stage,
+            ScheduleBuildSettings {
+                ambiguity_detection: LogLevel::Error,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(app.inspect_schedule(stage).unwrap().ambiguities.is_empty());
+    }
     app.step_fixed(Duration::from_nanos(3)).unwrap();
     let world = app.world_mut().unwrap();
     assert_eq!(
@@ -1217,5 +1224,105 @@ fn variable_trim_keeps_foot_and_mirrors_sockets_during_playback() {
                 assert_eq!(mirrored.socket("missing"), None);
             }
         }
+    }
+}
+
+fn authored_sprite() -> Sprite {
+    Sprite {
+        texture_region: Some(region(3)),
+        frame_layout: Some(Arc::new(nara_sprite_anim::FrameLayout::default())),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn unloaded_set_preserves_authored_fields_but_missing_clip_clears_them() {
+    let mut app = animation_app();
+    let w = app.world_mut().unwrap();
+    let unloaded = add_asset(w, animation_set()).unwrap();
+    let resident = add_asset(w, animation_set()).unwrap();
+    w.resource_mut::<Assets<SpriteAnimationSet>>()
+        .remove(unloaded)
+        .unwrap();
+    let pending = w
+        .spawn((authored_sprite(), SpriteAnimator::new(unloaded, "walk")))
+        .id();
+    let missing = w
+        .spawn((authored_sprite(), SpriteAnimator::new(resident, "missing")))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let sprite = app.world().get::<Sprite>(pending).unwrap();
+    assert_eq!(sprite.texture_region, Some(region(3)));
+    assert_eq!(sprite.frame_layout, authored_sprite().frame_layout);
+    let sprite = app.world().get::<Sprite>(missing).unwrap();
+    assert_eq!(sprite.texture_region, None);
+    assert_eq!(sprite.frame_layout, None);
+}
+
+#[test]
+fn virtual_projection_does_not_overwrite_fixed_stage_edits() {
+    use nara_ecs::IntoScheduleConfigs;
+    let mut app = animation_app();
+    let entity = spawn_animator(&mut app, "walk", SpriteAnimationClock::Virtual);
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |mut sprites: Query<&mut Sprite>| {
+            *sprites.get_mut(entity).unwrap() = authored_sprite();
+        })
+        .in_set(nara_app::FixedUpdateSet::Simulate),
+    )
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<Sprite>(entity).unwrap().texture_region,
+        Some(region(0))
+    );
+    app.step_fixed_simulation(Duration::from_nanos(3)).unwrap();
+    let sprite = app.world().get::<Sprite>(entity).unwrap();
+    assert_eq!(sprite.texture_region, Some(region(3)));
+    assert_eq!(sprite.frame_layout, authored_sprite().frame_layout);
+}
+
+#[test]
+fn rollback_prunes_new_fixed_frames_and_restores_user_owned_fields() {
+    use nara_sprite_anim::SpriteFrameState;
+    let mut app = animation_app();
+    let w = app.world_mut().unwrap();
+    let set = add_asset(w, animation_set()).unwrap();
+    let owned = SpriteFrameState {
+        region: Some(region(2)),
+        layout: authored_sprite().frame_layout,
+        frame_index: 9,
+    };
+    let a = w.spawn(authored_sprite()).id();
+    let b = w.spawn((authored_sprite(), owned.clone())).id();
+    app.step_fixed_simulation(Duration::from_nanos(1)).unwrap();
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    for e in [a, b] {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(e)
+            .insert(SpriteAnimator::new(set, "walk").with_clock(SpriteAnimationClock::Fixed));
+    }
+    app.step_fixed_simulation(Duration::from_nanos(3)).unwrap();
+    for e in [a, b] {
+        assert_eq!(
+            app.world().get::<Sprite>(e).unwrap().texture_region,
+            Some(region(1))
+        );
+    }
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    for after_task in [false, true] {
+        if after_task {
+            app.update_with_delta(Duration::ZERO).unwrap();
+        }
+        for e in [a, b] {
+            assert!(app.world().get::<SpriteAnimator>(e).is_none());
+            let sprite = app.world().get::<Sprite>(e).unwrap();
+            assert_eq!(sprite.texture_region, Some(region(3)));
+            assert_eq!(sprite.frame_layout, authored_sprite().frame_layout);
+        }
+        assert!(app.world().get::<SpriteFrameState>(a).is_none());
+        assert_eq!(app.world().get::<SpriteFrameState>(b), Some(&owned));
     }
 }

@@ -147,3 +147,49 @@ fn preview_import_bypasses_contended_disk_cache_before_lock_release() {
     worker.join().unwrap();
     assert_eq!(result.unwrap().unwrap(), b"fresh");
 }
+
+#[test]
+fn project_raw_animation_limits_apply_to_typed_and_untyped_reads() {
+    const MIB: usize = 1024 * 1024;
+    for (path, importer, kind, limit) in [
+        (
+            "walk.flipbook.ron",
+            crate::SPRITE_ANIMATION_IMPORTER,
+            NpakEntryKind::SpriteAnimation,
+            32 * MIB,
+        ),
+        (
+            "walk.anim.ron",
+            crate::PROPERTY_ANIMATION_IMPORTER,
+            NpakEntryKind::PropertyAnimation,
+            8 * MIB,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let file = fs::File::create(assets.join(path)).unwrap();
+        fs::write(
+            assets.join(format!("{path}.meta")),
+            format!(r#"(id: "{ENTRY}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+        let source = RuntimeAssetSource::from_project_dir(dir.path(), "assets").unwrap();
+        for size in [8 * MIB, 8 * MIB + 1, 32 * MIB, 32 * MIB + 1] {
+            file.set_len(size as u64).unwrap();
+            for expected in [None, Some(kind)] {
+                let read = source
+                    .backend()
+                    .read_asset(ENTRY.parse().unwrap(), expected);
+                if size <= limit {
+                    read.unwrap();
+                } else {
+                    assert!(
+                        matches!(read, Err(crate::AssetLoadError::Read { .. })),
+                        "{path} {size}"
+                    );
+                }
+            }
+        }
+    }
+}

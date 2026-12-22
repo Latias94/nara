@@ -604,6 +604,12 @@ impl Plugin for ScenePlugin {
             .world()
             .resource::<SceneManager>()
             .transition_controller();
+        app.configure_sets(
+            CoreStage::TaskUpdate,
+            SceneUpdateSet
+                .after(AssetLoadSet::Refresh)
+                .before(crate::spatial::SpatialTaskSet::Partition),
+        )?;
         app.insert_resource(transitions)?
             .add_message::<PrefabSpawnFailed>()?
             .add_message::<SceneEvent>()?

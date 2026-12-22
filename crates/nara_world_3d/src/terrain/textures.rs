@@ -44,7 +44,9 @@ pub(crate) fn install_images(app: &mut App) -> Result<(), PluginError> {
     )?;
     app.add_systems(
         CoreStage::TaskUpdate,
-        request_images.after(authored::hydrate),
+        request_images
+            .after(authored::hydrate)
+            .in_set(nara_scene::spatial::SpatialTaskSet::Terrain),
     )?;
     Ok(())
 }

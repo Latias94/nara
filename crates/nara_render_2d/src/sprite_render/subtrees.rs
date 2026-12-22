@@ -29,7 +29,8 @@ pub(super) fn install(app: &mut nara_app::App) -> Result<(), nara_app::PluginErr
         request_draw_images
             .after(AssetLoadSet::Publish)
             .after(SceneUpdateSet)
-            .after(Mesh2dSourceHydrationSet),
+            .after(Mesh2dSourceHydrationSet)
+            .in_set(nara_scene::spatial::SpatialTaskSet::DrawImages),
     )?;
     Ok(())
 }

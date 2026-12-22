@@ -13,9 +13,10 @@ use nara_audio::{AudioCodec, cooked_audio_fits_static_limit, validate_cooked_aud
 use nara_pbr_shader::Material3dShaderAsset;
 #[cfg(feature = "2d")]
 use nara_render_2d::material::encode_cooked_sprite_shader;
-use nara_render_data::{SpriteMaterialData, animation::SpriteAnimationSet};
+use nara_render_data::SpriteMaterialData;
 use nara_render_frame::shader::PostProcessShaderAsset;
 use nara_scene::cooked::{CookedPrefab, CookedScene, UnknownComponentPolicy};
+use nara_sprite_anim::SpriteAnimationSet;
 
 use crate::spatial_migration::{has_retired_timeline_tracks, is_retired_track};
 

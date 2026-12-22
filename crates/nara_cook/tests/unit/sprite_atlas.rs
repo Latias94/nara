@@ -269,3 +269,142 @@ fn rejects_invalid_inputs_before_allocating_pages() {
         Err(SpriteAtlasError::OutputLimit)
     ));
 }
+
+#[test]
+fn groups_are_atomic_and_trim_is_preserved_in_nsan() {
+    let groups = [("a".into(), 3), ("b".into(), 3)].into();
+    let mut inputs = [sprite("a", 8, 8), sprite("b", 8, 8)];
+    assert!(matches!(
+        pack_grouped_sprite_atlas(&inputs, compact(), &groups),
+        Err(SpriteAtlasError::GroupTooLarge(3))
+    ));
+    inputs[0].rgba[..4 * 8 * 5].fill(0);
+    inputs[1].rgba[..4 * 8 * 4].fill(0);
+    let atlas = pack_grouped_sprite_atlas(
+        &inputs,
+        SpriteAtlasPackConfig {
+            trim_alpha: true,
+            ..compact()
+        },
+        &groups,
+    )
+    .unwrap();
+    let set = atlas.build_flipbook(&[clip()]).unwrap();
+    let loaded = SpriteAnimationSet::from_cooked(&set.encode_cooked().unwrap()).unwrap();
+    let layout = loaded.get("walk").unwrap().frames()[0].layout().unwrap();
+    assert_eq!(layout.pivot, Some([4., 4.]));
+    assert_eq!(layout.source_size, [8, 8]);
+    assert_eq!(layout.trimmed_size, [8, 3]);
+    assert_eq!(layout.sprite_source_offset, [0, 5]);
+}
+
+fn pixel(pages: &[PackedAtlasPage], entry: PackedSpriteEntry, x: u32, y: u32) -> [u8; 4] {
+    let page = &pages[entry.page_index];
+    let i = ((entry.pixel_rect[1] + y) * page.width + entry.pixel_rect[0] + x) as usize;
+    page.rgba.as_chunks::<4>().0[i]
+}
+
+#[test]
+fn synchronized_pbr_defaults_mask_and_linear_bleed() {
+    let mut painted = PbrSpriteAtlasInput::new(SpriteAtlasInput::new(
+        "a",
+        3,
+        1,
+        vec![0, 0, 0, 255, 0, 0, 0, 1, 255, 255, 255, 255],
+    ));
+    painted.normal = Some([128, 255, 128, 255].repeat(3));
+    painted.orm = Some(vec![15, 30, 45, 255, 255, 0, 255, 255, 15, 30, 45, 255]);
+    painted.emissive = Some([15, 45, 75, 255].repeat(3));
+    let mut plain = painted.clone();
+    plain.albedo.name = "b".into();
+    plain.normal = None;
+    plain.orm = None;
+    plain.emissive = None;
+    let atlas = pack_pbr_sprite_atlas(
+        &[painted, plain],
+        PbrSpriteAtlasConfig {
+            packing: compact(),
+            block_align_4: true,
+            bleed_threshold: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a = atlas.albedo.entries["a"];
+    let b = atlas.albedo.entries["b"];
+    assert_ne!(a.pixel_rect, b.pixel_rect);
+    assert_eq!(pixel(&atlas.normal, b, 0, 0), [128, 128, 255, 255]);
+    assert_eq!(pixel(&atlas.orm, b, 0, 0), [255, 255, 0, 255]);
+    assert_eq!(pixel(&atlas.emissive, a, 0, 0), [15, 45, 75, 255]);
+    assert_eq!(pixel(&atlas.orm, a, 1, 0), [15, 30, 45, 255]);
+    let blended = pixel(&atlas.albedo.pages, a, 1, 0);
+    assert!((187..=188).contains(&blended[0]), "{blended:?}");
+    assert_eq!(blended[3], 1);
+    for entry in [a, b] {
+        assert_eq!(entry.pixel_rect[0] % 4, 0);
+        assert_eq!(entry.pixel_rect[1] % 4, 0);
+    }
+}
+
+#[test]
+fn hull_mesh_uses_top_left_uvs() {
+    let mut a = sprite("hull", 8, 8);
+    for i in 0..64 {
+        if i % 8 + i / 8 > 7 {
+            a.rgba[i * 4 + 3] = 0;
+        }
+    }
+    let atlas = pack_pbr_sprite_atlas(
+        &[PbrSpriteAtlasInput::new(a)],
+        PbrSpriteAtlasConfig {
+            packing: compact(),
+            polygon_vertices: Some(8),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let geo = &atlas.geometry["hull"];
+    let hull = geo.polygon.as_ref().unwrap();
+    assert!((3..=8).contains(&hull.len()));
+    assert!(!hull.contains(&[8., 8.]));
+    let mesh = geo.polygon_mesh.as_ref().unwrap();
+    assert_eq!(mesh.indices.len(), 3 * (hull.len() - 2));
+    assert_eq!(geo.uv_quad[0], [0., 0.]);
+    assert_eq!(geo.uv_quad[2], [1., 1.]);
+}
+
+#[test]
+fn oversized_trimmed_item_names_the_sprite_even_after_deduplication() {
+    let config = SpriteAtlasPackConfig {
+        trim_alpha: true,
+        ..compact()
+    };
+    let inputs = [sprite("a", 2, 3), sprite("b", 2, 3), sprite("wide", 9, 1)];
+    assert!(
+        matches!(pack_sprite_atlas(&inputs, config),Err(SpriteAtlasError::TooLarge(name)) if name == "wide")
+    );
+    let maps = inputs.map(PbrSpriteAtlasInput::new);
+    assert!(
+        matches!(pack_pbr_sprite_atlas(&maps, PbrSpriteAtlasConfig {packing:config,..Default::default()}),Err(SpriteAtlasError::TooLarge(name)) if name == "wide")
+    );
+}
+
+#[test]
+fn rectangular_hulls_require_four_vertices() {
+    let input = [PbrSpriteAtlasInput::new(sprite("box", 6, 4))];
+    let pack = |count| {
+        pack_pbr_sprite_atlas(
+            &input,
+            PbrSpriteAtlasConfig {
+                packing: compact(),
+                polygon_vertices: Some(count),
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(pack(3), Err(SpriteAtlasError::InvalidConfig)));
+    let atlas = pack(4).unwrap();
+    let geo = &atlas.geometry["box"];
+    assert_eq!(geo.polygon.as_ref().unwrap().len(), 4);
+    assert_eq!(geo.polygon_mesh.as_ref().unwrap().vertices.len(), 4);
+}

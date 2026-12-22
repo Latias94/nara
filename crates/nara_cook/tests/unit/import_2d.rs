@@ -1,5 +1,5 @@
 use super::*;
-use nara_render_data::animation::PlaybackMode;
+use nara_sprite_anim::PlaybackMode;
 use serde_json::json;
 use std::time::Duration;
 
@@ -194,7 +194,10 @@ fn limits_bytes_collection_lengths_and_nested_element_totals() {
     assert!(parse::<serde_json::Value>(nested.as_bytes()).is_err());
     let huge = vec![b' '; MAX_SOURCE_BYTES + 1];
     assert!(matches!(
-        import_aseprite_json(&huge),
+        import_aseprite_json(&vec![
+            b' ';
+            nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES + 1
+        ]),
         Err(Import2dError::SourceTooLarge)
     ));
     assert!(matches!(
@@ -227,4 +230,22 @@ fn limits_bytes_collection_lengths_and_nested_element_totals() {
             .to_string()
             .contains("element budget")
     );
+}
+
+#[test]
+fn aseprite_accepts_256_clips_and_rejects_aggregate_expansion() {
+    let mut doc = aseprite();
+    let tags: Vec<_> = (0..256)
+        .map(|i| json!({"name":format!("state{i}"),"from":0,"to":0}))
+        .collect();
+    doc["meta"]["frameTags"] = json!(tags);
+    let parse_doc =
+        |doc: &serde_json::Value| import_aseprite_json(&serde_json::to_vec(doc).unwrap());
+    assert_eq!(parse_doc(&doc).unwrap().animation.clips().len(), 256);
+    let frames:Vec<_>=(0..65).map(|i|json!({"filename":format!("frame{i}"),"frame":{"x":0,"y":0,"w":1,"h":1},"duration":10})).collect();
+    doc["frames"] = json!(frames);
+    for tag in doc["meta"]["frameTags"].as_array_mut().unwrap() {
+        tag["to"] = json!(64);
+    }
+    assert!(parse_doc(&doc).is_err());
 }

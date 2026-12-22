@@ -626,12 +626,18 @@ fn loader_for_handle(world: &World, id: AssetHandleId) -> Option<&RegisteredLoad
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub enum AssetLoadSet {
     Publish,
+    /// Refresh resident bindings before scene switches and new load requests.
+    Refresh,
 }
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     app.init_resource::<pending::PendingLoads>()?;
     app.init_resource::<AssetRequests>()?;
+    app.configure_sets(
+        CoreStage::TaskUpdate,
+        AssetLoadSet::Refresh.after(AssetLoadSet::Publish),
+    )?;
     app.add_systems(
         CoreStage::TaskUpdate,
         update_loads.in_set(AssetLoadSet::Publish),

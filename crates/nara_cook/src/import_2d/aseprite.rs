@@ -1,10 +1,8 @@
-use super::{Import2dError, Invalid, dimensions, parse};
+use super::{Import2dError, Invalid, dimensions, parse_bounded};
 use nara_core::Vec2;
-use nara_render_data::{
+use nara_sprite_anim::{
+    Clip, ClipError, Frame, FrameLayout, MAX_FRAMES_PER_CLIP, PlaybackMode, SpriteAnimationSet,
     TextureRegion,
-    animation::{
-        Clip, ClipError, Frame, FrameLayout, MAX_FRAMES_PER_CLIP, PlaybackMode, SpriteAnimationSet,
-    },
 };
 use serde::{
     Deserialize,
@@ -148,7 +146,11 @@ pub fn import_aseprite_json(bytes: &[u8]) -> Result<ImportedAsepriteSheet, Impor
 pub(super) fn parse_sheet(
     bytes: &[u8],
 ) -> Result<(ImportedAsepriteSheet, Option<String>), Import2dError> {
-    let Sheet { frames: raw, meta } = parse(bytes)?;
+    let Sheet { frames: raw, meta } = parse_bounded(
+        bytes,
+        nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES,
+        super::MAX_ELEMENTS * 4,
+    )?;
     let Size { w, h } = meta.size;
     dimensions(w, h)?;
     let sheet_size = [w, h];
@@ -223,6 +225,7 @@ pub(super) fn parse_sheet(
     }
     let mut slices = Vec::new();
     let mut slice_names = BTreeSet::new();
+    let mut remaining = nara_sprite_anim::MAX_TOTAL_SOCKETS;
     for mut slice in meta.slices {
         if slice.name.is_empty() || slice.name.len() > 256 || slice.keys.is_empty() {
             return Err(Invalid("slice name or keys"));
@@ -257,6 +260,9 @@ pub(super) fn parse_sheet(
                     [p.x as f32, p.y as f32]
                 });
             let point = [r.x as f32 + offset[0], r.y as f32 + offset[1]];
+            remaining = remaining
+                .checked_sub(range.len())
+                .ok_or(Invalid("too many expanded sockets"))?;
             for (_, layout) in &mut layouts[range] {
                 if layout.sockets.len() >= 128 {
                     return Err(Invalid("too many sockets in one frame"));
@@ -289,6 +295,7 @@ pub(super) fn parse_sheet(
     if meta.tags.is_empty() {
         clips.push(("default".into(), Clip::new(PlaybackMode::Loop, timed)?));
     } else {
+        let mut remaining = super::MAX_TOTAL_FRAMES;
         for tag in meta.tags {
             if tag.from > tag.to || tag.to >= frames.len() {
                 return Err(Invalid("frame tag range"));
@@ -296,6 +303,9 @@ pub(super) fn parse_sheet(
             if tag.to - tag.from >= MAX_FRAMES_PER_CLIP {
                 return Err(ClipError::TooManyFrames.into());
             }
+            remaining = remaining
+                .checked_sub(tag.to - tag.from + 1)
+                .ok_or(ClipError::TooManyTotalFrames)?;
             let mut sequence = timed[tag.from..=tag.to].to_vec();
             let mode = match tag.direction.as_deref().unwrap_or("forward") {
                 "forward" => PlaybackMode::Loop,

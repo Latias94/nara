@@ -218,6 +218,7 @@ impl Plugin for Physics3dPlugin {
         app.add_systems(
             CoreStage::TaskUpdate,
             authored::hydrate_model_mesh_colliders
+                .in_set(nara_scene::spatial::SpatialTaskSet::Colliders)
                 .after(nara_asset::AssetLoadSet::Publish)
                 .after(nara_scene::SceneUpdateSet),
         )?;

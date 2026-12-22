@@ -48,6 +48,7 @@ impl Plugin for TilemapSourceHydrationPlugin {
             CoreStage::TaskUpdate,
             hydrate_tilemaps
                 .in_set(TilemapSourceHydrationSet)
+                .in_set(nara_scene::spatial::SpatialTaskSet::Tilemaps)
                 .after(ResolveTilemapAssets),
         )?;
         #[cfg(feature = "sprite-render")]
@@ -55,6 +56,7 @@ impl Plugin for TilemapSourceHydrationPlugin {
             CoreStage::TaskUpdate,
             crate::lighting::hydrate_tilemap_occluders
                 .in_set(TilemapSourceHydrationSet)
+                .in_set(nara_scene::spatial::SpatialTaskSet::Tilemaps)
                 .after(hydrate_tilemaps),
         )?;
         Ok(())

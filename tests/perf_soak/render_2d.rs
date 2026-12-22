@@ -5,8 +5,8 @@ use nara_core::{Color, Vec2};
 use nara_render_2d::{
     Camera2d, Camera2dPlugin, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances,
     animation::{
-        Clip, Frame, PlaybackMode, SpriteAnimationClock, SpriteAnimationPlugin, SpriteAnimationSet,
-        SpriteAnimator,
+        Clip, Frame, PlaybackMode, SpriteAnimation2dProjectionPlugin, SpriteAnimationClock,
+        SpriteAnimationPlugin, SpriteAnimationSet, SpriteAnimator,
     },
     sprite::{Sprite, TextureRegion},
     tilemap::{TileCell, TileCoord, TileIndex, TileRect, Tilemap},
@@ -110,8 +110,12 @@ fn sprite_animator_2d() {
     benchmark(|bench| {
         const COUNT: usize = 256;
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, SpriteAnimationPlugin))
-            .unwrap();
+        app.add_plugins((
+            AssetPlugin,
+            SpriteAnimationPlugin,
+            SpriteAnimation2dProjectionPlugin,
+        ))
+        .unwrap();
         let regions = [0.0, 0.25, 0.5, 0.75]
             .map(|x| TextureRegion::new(Vec2::new(x, 0.0), Vec2::new(0.25, 1.0)));
         let clip = Clip::new(

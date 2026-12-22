@@ -1,7 +1,7 @@
 //! Bounded import of embedded 2D authoring data. The standalone parsers never open paths.
 //! Project Cook resolves image references through the scoped project catalogue.
 //!
-//! With the 2d feature, project Cook discovers these exports even without explicit
+//! Project Cook discovers Aseprite and, with 2d enabled, maps without explicit
 //! delivery roots. Aseprite publishes a sprite animation and a named `atlas`
 //! product (NUIA). A map publishes its tileset and a named `tilemap` scene (NSCN).
 //! Use `AssetProductRef::named` with the source UUID to select either auxiliary product.
@@ -11,7 +11,7 @@
 //! [`MapImportSemanticConfig`]. Default `.meta` `settings: ()` keeps visual-only output
 //! while reporting unmapped gameplay items.
 //!
-//! Inputs are limited to 8 MiB and 524,288 JSON values. Each grid admits at most
+//! Maps admit 8 MiB and 524,288 values. Aseprite admits four times these limits. Each grid admits at most
 //! 262,144 cells and dimensions up to 16,384. No allocation is sized from declared
 //! dimensions or tile counts until their geometry has been validated.
 
@@ -20,7 +20,7 @@ use nara_asset::{
     tilemap::{MAX_TILESET_TILES, TileAtlasLayout, TileDefinition, TileSetAsset},
 };
 use nara_core::{AssetId, Vec2};
-use nara_render_data::animation::{ClipError, MAX_CLIPS, MAX_TOTAL_FRAMES};
+use nara_sprite_anim::{ClipError, MAX_CLIPS, MAX_TOTAL_FRAMES};
 use serde::{
     Deserialize,
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
@@ -28,7 +28,7 @@ use serde::{
 use std::fmt;
 
 mod aseprite;
-#[cfg(feature = "2d")]
+#[cfg(feature = "delivery")]
 pub(crate) mod cook;
 mod ldtk;
 mod semantic;
@@ -49,7 +49,7 @@ const MAX_SIDE: u32 = 16_384;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Import2dError {
-    #[error("JSON source exceeds {MAX_SOURCE_BYTES} bytes")]
+    #[error("JSON source exceeds the format byte limit")]
     SourceTooLarge,
     #[error("invalid authoring JSON: {0}")]
     Json(#[from] serde_json::Error),
@@ -189,10 +189,17 @@ impl<'de> Visitor<'de> for Budget<'_> {
 }
 
 fn parse<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, Import2dError> {
-    if bytes.len() > MAX_SOURCE_BYTES {
+    parse_bounded(bytes, MAX_SOURCE_BYTES, MAX_ELEMENTS)
+}
+fn parse_bounded<'de, T: Deserialize<'de>>(
+    bytes: &'de [u8],
+    limit: usize,
+    mut remaining: usize,
+) -> Result<T, Import2dError> {
+    if bytes.len() > limit {
         return Err(Import2dError::SourceTooLarge);
     }
-    let mut remaining = MAX_ELEMENTS;
+
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     Budget {
         remaining: &mut remaining,

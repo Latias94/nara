@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 nara_animation = { workspace = true, features = ["authoring", "runtime"] }
 nara_asset.workspace = true
+nara_sprite_anim = { workspace = true, features = ["authoring"] }
 nara_core = { workspace = true, features = ["serde"] }
 nara_editor_animation.workspace = true
 nara_manifest = { workspace = true, features = ["asset-scan"] }

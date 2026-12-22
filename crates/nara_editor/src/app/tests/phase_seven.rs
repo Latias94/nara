@@ -4,10 +4,7 @@ use std::{fs, time::Duration};
 
 use nara_core::DocumentId;
 use nara_editor_core::{FlipbookCommand, FlipbookEditorSession, PrefabStageStack};
-use nara_render_data::{
-    TextureRegion,
-    animation::{Clip, Frame, PlaybackMode, SpriteAnimationSet},
-};
+use nara_sprite_anim::{Clip, Frame, PlaybackMode, SpriteAnimationSet, TextureRegion};
 
 #[test]
 fn phase_seven_flipbook_edit_history_and_source_round_trip() {

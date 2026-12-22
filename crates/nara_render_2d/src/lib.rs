@@ -54,8 +54,9 @@ pub mod prelude {
     pub use crate::GpuParticlePlayback;
     #[cfg(feature = "animation")]
     pub use crate::animation::{
-        Clip, Frame, PlaybackMode, SpriteAnimationClock, SpriteAnimationEvent,
-        SpriteAnimationPlugin, SpriteAnimationSet, SpriteAnimator,
+        Clip, Frame, PlaybackMode, SpriteAnimation2dProjectionPlugin, SpriteAnimationClock,
+        SpriteAnimationEvent, SpriteAnimationPlugin, SpriteAnimationSet, SpriteAnimator,
+        SpriteFrameState,
     };
     #[cfg(feature = "runtime")]
     pub use crate::camera::{Camera2d, Camera2dPlugin, ParallaxLayer2d};

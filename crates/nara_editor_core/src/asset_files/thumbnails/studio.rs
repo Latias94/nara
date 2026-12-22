@@ -1,6 +1,6 @@
 use nara_animation::{KeyframeValue, PropertyAnimationClip};
 use nara_core::{Color, Vec2, Vec3};
-use nara_render_data::animation::SpriteAnimationSet;
+use nara_sprite_anim::SpriteAnimationSet;
 use serde::Deserialize;
 
 use super::{AssetThumbnail, ImageAsset, ImageExtent, ImageFormat};

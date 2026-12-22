@@ -3,8 +3,8 @@ use std::{
     time::Duration,
 };
 
-use nara_render_data::TextureRegion;
-use nara_render_data::animation::{
+use nara_sprite_anim::TextureRegion;
+use nara_sprite_anim::{
     Clip, ClipError, Frame, PlaybackMode, SpriteAnimationAssetError, SpriteAnimationSet,
 };
 use thiserror::Error;
@@ -132,7 +132,7 @@ impl FlipbookEditorSession {
         let path = path.as_ref();
         let (baseline, bytes) = crate::asset_baseline::AssetBaseline::read(
             path,
-            nara_render_data::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES,
+            nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES,
         )?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -332,8 +332,9 @@ impl FlipbookEditorSession {
                 frame,
                 duration_ms,
             } => self.edit_frame(&clip, frame, |value| {
-                Frame::new(value.region(), Duration::from_millis(duration_ms))?
-                    .with_optional_event(value.event())
+                value
+                    .clone()
+                    .with_duration(Duration::from_millis(duration_ms))
             }),
             FlipbookCommand::ReorderFrame {
                 clip,
@@ -358,9 +359,7 @@ impl FlipbookEditorSession {
                 })
             }
             FlipbookCommand::SetFrameEvent { clip, frame, event } => {
-                self.edit_frame(&clip, frame, |value| {
-                    Frame::new(value.region(), value.duration())?.with_event(event)
-                })
+                self.edit_frame(&clip, frame, |value| value.clone().with_event(event))
             }
             FlipbookCommand::MoveFrameEvent {
                 clip,
@@ -388,17 +387,14 @@ impl FlipbookEditorSession {
                 };
                 self.edit_frames(&clip, from_frame, to_frame, |frames| {
                     let source = frames[from_frame].clone();
-                    frames[from_frame] = Frame::new(source.region(), source.duration())?;
+                    frames[from_frame] = source.clear_event();
                     let target = frames[to_frame].clone();
-                    frames[to_frame] =
-                        Frame::new(target.region(), target.duration())?.with_event(event)?;
+                    frames[to_frame] = target.with_event(event)?;
                     Ok(())
                 })
             }
             FlipbookCommand::ClearFrameEvent { clip, frame } => {
-                self.edit_frame(&clip, frame, |value| {
-                    Frame::new(value.region(), value.duration())
-                })
+                self.edit_frame(&clip, frame, |value| Ok(value.clone().clear_event()))
             }
             FlipbookCommand::SelectClip(_) => unreachable!("selection is handled before mutation"),
         }
@@ -473,15 +469,71 @@ impl FlipbookEditorSession {
     }
 }
 
-trait OptionalFrameEvent {
-    fn with_optional_event(self, event: Option<&str>) -> Result<Frame, ClipError>;
-}
-
-impl OptionalFrameEvent for Frame {
-    fn with_optional_event(self, event: Option<&str>) -> Result<Frame, ClipError> {
-        match event {
-            Some(value) => self.with_event(value),
-            None => Ok(self),
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn frame_commands_preserve_layout_through_history_and_disk() {
+    use nara_sprite_anim::FrameLayout;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("walk.flipbook.ron");
+    let frames = [1, 2].map(|x| {
+        Frame::new(TextureRegion::FULL, Duration::from_millis(30))
+            .unwrap()
+            .with_layout(FrameLayout {
+                source_size: [16, 20],
+                sprite_source_offset: [x, 3],
+                trimmed_size: [9, 12],
+                pivot: Some([8., 15.]),
+                sockets: [("hand".into(), [x as f32, 4.])].into(),
+            })
+            .unwrap()
+    });
+    let clip = Clip::new(PlaybackMode::Loop, frames.clone()).unwrap();
+    let mut session = FlipbookEditorSession::new(
+        &path,
+        SpriteAnimationSet::new([("walk".into(), clip)]).unwrap(),
+    );
+    use FlipbookCommand::*;
+    for command in [
+        SetFrameDurationMs {
+            clip: "walk".into(),
+            frame: 0,
+            duration_ms: 55,
+        },
+        SetFrameEvent {
+            clip: "walk".into(),
+            frame: 0,
+            event: "step".into(),
+        },
+        MoveFrameEvent {
+            clip: "walk".into(),
+            from_frame: 0,
+            to_frame: 1,
+        },
+        ClearFrameEvent {
+            clip: "walk".into(),
+            frame: 1,
+        },
+    ] {
+        let before = session.animation_set().clone();
+        assert!(session.apply(command).unwrap());
+        let after = session.animation_set().clone();
+        for (old, new) in frames.iter().zip(after.get("walk").unwrap().frames()) {
+            assert!(std::sync::Arc::ptr_eq(
+                old.layout().unwrap(),
+                new.layout().unwrap()
+            ));
         }
+        assert!(session.undo());
+        assert_eq!(session.animation_set(), &before);
+        assert!(session.redo());
+        assert_eq!(session.animation_set(), &after);
+        session.save().unwrap();
+        let loaded = FlipbookEditorSession::open(&path).unwrap();
+        assert_eq!(loaded.animation_set(), &after);
+        assert_eq!(
+            SpriteAnimationSet::from_cooked(&loaded.animation_set().encode_cooked().unwrap())
+                .unwrap(),
+            after
+        );
     }
 }

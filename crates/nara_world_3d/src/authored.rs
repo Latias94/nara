@@ -88,9 +88,11 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<Heightfields>()?
         .add_systems(
             CoreStage::TaskUpdate,
-            (hydrate, request_cloud_weather_maps)
+            (request_cloud_weather_maps, hydrate)
+                .chain()
                 .after(AssetLoadSet::Publish)
-                .after(SceneUpdateSet),
+                .after(SceneUpdateSet)
+                .in_set(nara_scene::spatial::SpatialTaskSet::Terrain),
         )?
         .add_systems(
             CoreStage::FixedUpdate,

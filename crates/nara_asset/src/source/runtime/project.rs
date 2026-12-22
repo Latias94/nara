@@ -405,10 +405,12 @@ impl ProjectBackend {
             | (None, Some(NpakEntryKind::AnimationGraph)) => {
                 crate::MAX_ANIMATION_GRAPH_SOURCE_BYTES
             }
-            (Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation), _)
-            | (_, Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation)) => {
-                8 * 1024 * 1024
+            (Some(NpakEntryKind::SpriteAnimation), _)
+            | (None, Some(NpakEntryKind::SpriteAnimation)) => {
+                crate::MAX_SPRITE_ANIMATION_SOURCE_BYTES
             }
+            (Some(NpakEntryKind::PropertyAnimation), _)
+            | (None, Some(NpakEntryKind::PropertyAnimation)) => 8 * 1024 * 1024,
             _ => crate::importer::DEFAULT_SOURCE_LIMIT,
         };
         let bytes = nara_core::vfs::read_bounded(&mut file, limit)

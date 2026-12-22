@@ -335,6 +335,10 @@ impl Plugin for AnimationPlugin {
         AnimationGraphAssetLoader::register(app)?
             .init_resource::<PropertyAppliers>()?
             .init_resource::<crate::AnimationIds>()?
+            .configure_sets(
+                CoreStage::TaskUpdate,
+                AnimationHydrationSet.in_set(nara_scene::spatial::SpatialTaskSet::Animation),
+            )?
             .add_systems(
                 CoreStage::TaskUpdate,
                 hydrate_players

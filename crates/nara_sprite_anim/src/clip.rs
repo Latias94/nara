@@ -2,16 +2,18 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use nara_core::Vec2;
 
-use crate::sprite::TextureRegion;
+use crate::TextureRegion;
 use nara_reflect::SchemaValue;
 use thiserror::Error;
 
 /// Maximum number of named clips in one animation set.
-pub const MAX_CLIPS: usize = 32;
+pub const MAX_CLIPS: usize = 256;
 /// Maximum number of frames in one clip.
 pub const MAX_FRAMES_PER_CLIP: usize = 256;
 /// Maximum aggregate number of frames in one animation set.
-pub const MAX_TOTAL_FRAMES: usize = 4096;
+pub const MAX_TOTAL_FRAMES: usize = 16_384;
+/// Bound socket expansion even when many frames share a layout or Aseprite slice.
+pub const MAX_TOTAL_SOCKETS: usize = MAX_TOTAL_FRAMES * 8;
 /// Maximum byte length of a UTF-8 clip name.
 pub const MAX_CLIP_NAME_BYTES: usize = 64;
 /// Maximum UTF-8 byte length of an optional frame marker.
@@ -89,6 +91,10 @@ pub struct FrameLayout {
     pub sprite_source_offset: [u32; 2],
     pub trimmed_size: [u32; 2],
     pub pivot: Option<[f32; 2]>,
+    #[cfg_attr(
+        feature = "authoring",
+        serde(deserialize_with = "crate::source::read_sockets")
+    )]
     pub sockets: BTreeMap<String, [f32; 2]>,
 }
 
@@ -165,11 +171,7 @@ impl Frame {
         if !region.is_valid_uv() {
             return Err(ClipError::InvalidRegion);
         }
-        if duration.is_zero() {
-            return Err(ClipError::ZeroFrameDuration);
-        }
-        let duration_ns =
-            u64::try_from(duration.as_nanos()).map_err(|_| ClipError::DurationOverflow)?;
+        let duration_ns = Self::checked_duration(duration)?;
         Ok(Self {
             region,
             duration_ns,
@@ -178,9 +180,46 @@ impl Frame {
         })
     }
 
-    pub fn with_layout(mut self, layout: FrameLayout) -> Result<Self, ClipError> {
-        layout.validate()?;
-        self.layout = Some(Arc::new(layout));
+    fn checked_duration(duration: Duration) -> Result<u64, ClipError> {
+        if duration.is_zero() {
+            return Err(ClipError::ZeroFrameDuration);
+        }
+        u64::try_from(duration.as_nanos()).map_err(|_| ClipError::DurationOverflow)
+    }
+
+    pub fn with_duration(mut self, duration: Duration) -> Result<Self, ClipError> {
+        self.duration_ns = Self::checked_duration(duration)?;
+        Ok(self)
+    }
+    pub fn with_region(mut self, region: TextureRegion) -> Result<Self, ClipError> {
+        if !region.is_valid_uv() {
+            return Err(ClipError::InvalidRegion);
+        }
+        self.region = region;
+        Ok(self)
+    }
+    pub fn with_optional_event(self, event: Option<&str>) -> Result<Self, ClipError> {
+        match event {
+            Some(value) => self.with_event(value),
+            None => Ok(self.clear_event()),
+        }
+    }
+    #[must_use]
+    pub fn clear_event(mut self) -> Self {
+        self.event = None;
+        self
+    }
+    pub fn with_layout(self, layout: FrameLayout) -> Result<Self, ClipError> {
+        self.with_shared_layout(Some(Arc::new(layout)))
+    }
+    pub fn with_shared_layout(
+        mut self,
+        layout: Option<Arc<FrameLayout>>,
+    ) -> Result<Self, ClipError> {
+        if let Some(layout) = &layout {
+            layout.validate()?;
+        }
+        self.layout = layout;
         Ok(self)
     }
 
@@ -393,6 +432,7 @@ impl SpriteAnimationSet {
     pub fn new(clips: impl IntoIterator<Item = (String, Clip)>) -> Result<Self, ClipError> {
         let mut admitted = Vec::new();
         let mut total_frames = 0;
+        let mut sockets = 0;
         for (name, clip) in clips {
             if admitted.len() == MAX_CLIPS {
                 return Err(ClipError::TooManyClips);
@@ -412,6 +452,15 @@ impl SpriteAnimationSet {
             total_frames += clip.frames.len();
             if total_frames > MAX_TOTAL_FRAMES {
                 return Err(ClipError::TooManyTotalFrames);
+            }
+            sockets += clip
+                .frames()
+                .iter()
+                .filter_map(Frame::layout)
+                .map(|l| l.sockets.len())
+                .sum::<usize>();
+            if sockets > MAX_TOTAL_SOCKETS {
+                return Err(ClipError::InvalidLayout);
             }
             admitted.push((name.into_boxed_str(), clip));
         }

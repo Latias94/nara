@@ -1,4 +1,4 @@
-//! Targeted sidecar creation for dropped 2D exports. General discovery belongs
+//! Targeted sidecar creation for dropped sprites and maps. General discovery belongs
 //! to check --fix-sidecars. Inspection and capture must remain read-only.
 
 use std::{
@@ -7,16 +7,17 @@ use std::{
 };
 
 use nara_asset::{
-    AssetPathScope, AssetScanError, AssetScanReport, AssetSourcePath, IMAGE_IMPORTER,
-    source::SourceDirectory,
+    AssetImporter, AssetPathScope, AssetScanError, AssetScanReport, AssetSourcePath,
+    IMAGE_IMPORTER, source::SourceDirectory,
 };
 use nara_core::{identity::try_uuid_v7, vfs::read_bounded};
 
 use super::DeliveryError;
-use crate::{
-    import_2d::{MAX_SOURCE_BYTES, cook::Format},
-    project::AuthoringSession,
-};
+use crate::{import_2d::cook::Format, project::AuthoringSession};
+
+pub(super) fn automatic(id: &str) -> bool {
+    id == nara_asset::SPRITE_ANIMATION_IMPORTER || Format::for_id(id).is_some()
+}
 
 pub(super) fn admit(
     session: &AuthoringSession,
@@ -37,7 +38,7 @@ pub(super) fn admit(
         }
         if id == IMAGE_IMPORTER {
             images.insert(path.clone());
-        } else if Format::for_id(id).is_some() {
+        } else if automatic(id) {
             pending.insert(path.clone(), id);
         }
     }
@@ -59,7 +60,7 @@ pub(super) fn admit(
             let read = || -> io::Result<_> {
                 let (parent, name) = location(session, path)?;
                 let mut file = parent.open_file(name)?;
-                let bytes = read_bounded(&mut file, MAX_SOURCE_BYTES)?;
+                let bytes = read_bounded(&mut file, format.source_limit())?;
                 format.companion(&bytes, entry).map_err(io::Error::other)
             };
             let relative = read().map_err(|source| AssetScanError::Io {
@@ -79,7 +80,7 @@ pub(super) fn admit(
     }
     for (path, importer) in pending {
         publish(session, &path, importer).map_err(|source| AssetScanError::Io {
-            operation: "create 2D asset sidecar",
+            operation: "create sprite or map sidecar",
             path: path.meta_path().into(),
             source,
         })?;

@@ -20,6 +20,7 @@ exclude = [
 ]
 members = [
     "crates/nara_animation",
+    "crates/nara_sprite_anim",
     "crates/nara_app",
     "crates/nara_asset",
     "crates/nara_asset_authoring",
@@ -95,6 +96,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/nara"
 
 [workspace.dependencies]
+nara_sprite_anim = { version = "0.1.0", path = "crates/nara_sprite_anim", default-features = false }
 nara_animation = { version = "0.1.0", path = "crates/nara_animation" }
 nara_app = { version = "0.1.0", path = "crates/nara_app" }
 nara_asset = { version = "0.1.0", path = "crates/nara_asset" }
@@ -203,6 +205,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 spade = "2.15.1"
 skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 tempfile = "3.27"
+tex-packer-core = { version = "0.6", default-features = false }
+tex-packer-layout = { version = "0.6", default-features = false }
 thiserror = "2"
 toml = "1.2"
 tracing = "0.1"
@@ -227,6 +231,7 @@ windows-sys = "0.101.0"
 winit = { path = "vendor/winit" }
 
 [dependencies]
+nara_sprite_anim = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
@@ -263,6 +268,7 @@ nara_world_3d = { workspace = true, optional = true }
 blake3.workspace = true
 bytemuck.workspace = true
 raw-window-handle.workspace = true
+serde.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_test_support = { path = "tests/support", default-features = false }
@@ -300,14 +306,16 @@ replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input"]
 runtime-window = ["runtime-core", "dep:nara_window"]
 scene-authoring = ["runtime-core", "nara_scene/authoring", "nara_animation/authoring", "nara_content?/authoring"]
-scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_animation/runtime", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime", "nara_physics3d?/scene-runtime"]
+scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_animation/runtime", "nara_sprite_anim?/scene", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime", "nara_physics3d?/scene-runtime"]
 scene-3d = ["runtime-core"]
 scene-hot-reload = ["scene-cook", "asset-watch", "nara_scene/hot-reload"]
-scene-cook = ["nara_test_support/scene-cook", "scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
+scene-cook = ["nara_test_support/scene-cook", "scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_sprite_anim?/authoring", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
 content = ["runtime-core", "dep:nara_content", "nara_content/runtime"]
 save = ["runtime-core", "dep:nara_save"]
 web-save = ["save", "nara_save/web-save"]
+sprite-anim = ["runtime-core", "nara_sprite_anim/runtime"]
 runtime-2d = [
+    "sprite-anim",
     "runtime-input",
     "runtime-window",
     "dep:nara_render_2d",
@@ -328,7 +336,7 @@ picking-3d = ["runtime-input", "runtime-window", "scene-3d", "dep:nara_render_co
 ragdoll = ["physics-3d", "animation-3d", "nara_physics3d/ragdoll"]
 audio-occlusion-3d = ["audio", "physics-3d", "nara_audio/occlusion-3d"]
 world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_world_3d"]
-render-3d = ["animation-3d", "render-wgpu", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu"]
+render-3d = ["sprite-anim", "animation-3d", "render-wgpu", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu"]
 world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
 gi-3d = ["render-3d", "dep:nara_gi_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
@@ -374,6 +382,7 @@ serde = [
     "nara_render_2d?/serde",
     "nara_render_core?/serde",
     "nara_render_data?/serde",
+    "nara_sprite_anim?/serde",
     "nara_window?/serde",
 ]
 

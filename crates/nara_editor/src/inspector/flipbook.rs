@@ -115,14 +115,14 @@ impl FlipbookInspector {
                     && let Some(value) = editor.selected_clip()
                 {
                     let mode = match value.mode() {
-                        nara_render_data::animation::PlaybackMode::Loop => {
-                            nara_render_data::animation::PlaybackMode::Once
+                        nara_sprite_anim::PlaybackMode::Loop => {
+                            nara_sprite_anim::PlaybackMode::Once
                         }
-                        nara_render_data::animation::PlaybackMode::Once => {
-                            nara_render_data::animation::PlaybackMode::PingPong
+                        nara_sprite_anim::PlaybackMode::Once => {
+                            nara_sprite_anim::PlaybackMode::PingPong
                         }
-                        nara_render_data::animation::PlaybackMode::PingPong => {
-                            nara_render_data::animation::PlaybackMode::Loop
+                        nara_sprite_anim::PlaybackMode::PingPong => {
+                            nara_sprite_anim::PlaybackMode::Loop
                         }
                     };
                     let _ = editor.apply(FlipbookCommand::SetPlaybackMode { clip, mode });

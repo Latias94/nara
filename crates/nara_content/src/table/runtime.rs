@@ -378,7 +378,7 @@ impl Plugin for DataTablePlugin {
             .add_message::<DataTableReloaded>()?
             .add_systems(
                 CoreStage::TaskUpdate,
-                sync_tables.after(AssetLoadSet::Publish),
+                sync_tables.in_set(AssetLoadSet::Refresh),
             )?;
         Ok(())
     }

@@ -7,10 +7,9 @@ use super::{
     Clip, ClipError, Frame, MAX_CLIP_NAME_BYTES, MAX_CLIPS, MAX_FRAME_MARKER_BYTES,
     MAX_FRAMES_PER_CLIP, MAX_TOTAL_FRAMES, PlaybackMode, SpriteAnimationSet,
 };
-use crate::sprite::TextureRegion;
+use crate::TextureRegion;
 
-/// Maximum byte length of a `.flipbook.ron` document.
-pub const MAX_SPRITE_ANIMATION_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+pub use nara_asset_core::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 
 /// Validates a scene entity's clip reference against its loaded or staged animation set.
 pub fn validate_sprite_animation_clip(
@@ -65,6 +64,13 @@ const LAYOUT_VERSION: u16 = 2;
 const HEADER_BYTES: usize = 8;
 const CLIP_HEADER_BYTES: usize = 4;
 const FRAME_BYTES: usize = 25;
+// Six u32 dimensions, pivot flag, socket count, optional pivot and length-prefixed sockets.
+const LAYOUT_BYTES: usize = 26;
+const POINT_BYTES: usize = 8;
+const MAX_COOKED_BYTES: usize = HEADER_BYTES
+    + MAX_CLIPS * (CLIP_HEADER_BYTES + MAX_CLIP_NAME_BYTES)
+    + MAX_TOTAL_FRAMES * (FRAME_BYTES + MAX_FRAME_MARKER_BYTES + 1 + LAYOUT_BYTES + POINT_BYTES)
+    + super::MAX_TOTAL_SOCKETS * (2 + 256 + POINT_BYTES);
 
 impl SpriteAnimationSet {
     /// Emits v1 unchanged for ordinary clips. NSAN v2 adds a layout flag to every
@@ -78,6 +84,9 @@ impl SpriteAnimationSet {
     /// followed by UTF-8 bytes. A zero marker length represents an absent marker. Numbers
     /// use little-endian encoding.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, SpriteAnimationAssetError> {
+        let has_layouts = self
+            .clips()
+            .any(|(_, clip)| clip.frames().iter().any(|f| f.layout().is_some()));
         let clip_bytes = self
             .clips()
             .map(|(name, clip)| {
@@ -86,16 +95,27 @@ impl SpriteAnimationSet {
                     + clip
                         .frames()
                         .iter()
-                        .map(|frame| FRAME_BYTES + frame.event().map_or(0, str::len))
+                        .map(|frame| {
+                            let layout_bytes = frame.layout().map_or(0, |layout| {
+                                LAYOUT_BYTES
+                                    + usize::from(layout.pivot.is_some()) * POINT_BYTES
+                                    + layout
+                                        .sockets
+                                        .keys()
+                                        .map(|key| 2 + key.len() + POINT_BYTES)
+                                        .sum::<usize>()
+                            });
+                            FRAME_BYTES
+                                + frame.event().map_or(0, str::len)
+                                + usize::from(has_layouts)
+                                + layout_bytes
+                        })
                         .sum::<usize>()
             })
             .sum::<usize>();
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HEADER_BYTES + clip_bytes)?;
         bytes.extend_from_slice(MAGIC);
-        let has_layouts = self
-            .clips()
-            .any(|(_, clip)| clip.frames().iter().any(|f| f.layout().is_some()));
         let version = if has_layouts { LAYOUT_VERSION } else { VERSION };
         bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&(self.clips().len() as u16).to_le_bytes());
@@ -122,11 +142,18 @@ impl SpriteAnimationSet {
                 }
             }
         }
+        debug_assert_eq!(bytes.len(), HEADER_BYTES + clip_bytes);
         Ok(bytes)
     }
 
     /// Decodes NSAN v1 and v2 with bounded record counts and validates the complete payload.
     pub fn from_cooked(mut bytes: &[u8]) -> Result<Self, SpriteAnimationAssetError> {
+        if bytes.len() > MAX_COOKED_BYTES {
+            return Err(SpriteAnimationAssetError::InvalidCooked(
+                "oversized payload",
+            ));
+        }
+        let mut remaining_sockets = super::MAX_TOTAL_SOCKETS;
         if read_field::<4>(&mut bytes)? != *MAGIC {
             return Err(SpriteAnimationAssetError::InvalidCooked("incorrect magic"));
         }
@@ -168,7 +195,11 @@ impl SpriteAnimationSet {
             for _ in 0..frame_count {
                 let mut frame = read_frame(&mut bytes)?;
                 if version == LAYOUT_VERSION && read_flag(&mut bytes)? {
-                    frame = frame.with_layout(read_layout(&mut bytes)?)?;
+                    let layout = read_layout(&mut bytes)?;
+                    remaining_sockets = remaining_sockets
+                        .checked_sub(layout.sockets.len())
+                        .ok_or(ClipError::InvalidLayout)?;
+                    frame = frame.with_layout(layout)?;
                 }
                 frames.push(frame);
             }

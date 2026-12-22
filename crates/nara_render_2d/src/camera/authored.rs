@@ -16,6 +16,7 @@ pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
         CoreStage::TaskUpdate,
         hydrate_cameras
             .in_set(CameraSourceHydrationSet)
+            .in_set(nara_scene::spatial::SpatialTaskSet::Cameras)
             .after(SceneUpdateSet),
     )?;
     Ok(())

@@ -230,7 +230,7 @@ impl Plugin for LocalizationPlugin {
             .add_message::<LocaleChanged>()?
             .add_systems(
                 CoreStage::TaskUpdate,
-                sync_localization.after(AssetLoadSet::Publish),
+                sync_localization.in_set(AssetLoadSet::Refresh),
             )?;
         app.world_mut()?
             .resource_mut::<Localization>()

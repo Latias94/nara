@@ -40,7 +40,7 @@ pub struct Sprite {
     pub normal_scale: f32,
     pub texture_region: Option<TextureRegion>,
     /// Active animation frame. The authored size always refers to the untrimmed canvas.
-    pub frame_layout: Option<std::sync::Arc<nara_render_data::animation::FrameLayout>>,
+    pub frame_layout: Option<std::sync::Arc<nara_sprite_anim::FrameLayout>>,
     pub size: Vec2,
     pub anchor: SpriteAnchor,
     /// Mirrors the texture from left to right.

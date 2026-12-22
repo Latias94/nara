@@ -22,7 +22,7 @@ impl AssetLoader for SpriteAnimationLoader {
     ) -> Result<SpriteAnimationSet, Self::Error> {
         match context.mode() {
             RuntimeAssetMode::Cooked => Ok(SpriteAnimationSet::from_cooked(bytes)?),
-            #[cfg(feature = "animation-authoring")]
+            #[cfg(feature = "authoring")]
             RuntimeAssetMode::Source => {
                 SpriteAnimationSet::from_ron_bytes(bytes).map_err(|error| match error {
                     SpriteAnimationAssetError::SourceUtf8(error) => {
@@ -31,7 +31,7 @@ impl AssetLoader for SpriteAnimationLoader {
                     error => error.into(),
                 })
             }
-            #[cfg(not(feature = "animation-authoring"))]
+            #[cfg(not(feature = "authoring"))]
             RuntimeAssetMode::Source => Err(SpriteAnimationLoaderError::SourceDisabled),
         }
     }
@@ -41,10 +41,10 @@ impl AssetLoader for SpriteAnimationLoader {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SpriteAnimationLoaderError {
-    #[cfg(not(feature = "animation-authoring"))]
-    #[error("loading source sprite animations requires the 'animation-authoring' feature")]
+    #[cfg(not(feature = "authoring"))]
+    #[error("loading source sprite animations requires the 'authoring' feature")]
     SourceDisabled,
-    #[cfg(feature = "animation-authoring")]
+    #[cfg(feature = "authoring")]
     #[error("sprite animation source is not UTF-8")]
     SourceUtf8(#[source] std::str::Utf8Error),
     #[error(transparent)]
