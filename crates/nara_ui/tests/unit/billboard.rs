@@ -14,7 +14,7 @@ fn perspective_billboards_use_the_captured_eye_and_roll() {
         ViewMapping3d::from_camera(camera, projection).unwrap(),
         ViewMapping3d::new(projection * camera.inverse()).unwrap(),
     ] {
-        let pose = BillboardCamera::from_mapping(mapping, Some(&GlobalTransform::IDENTITY));
+        let pose = BillboardCamera::from_mapping(mapping);
         let spherical = billboard_transform(authored, WorldUiBillboard::Spherical, pose);
         let back = (eye - Vec3::X).normalize();
         let right = (roll * Vec3::Y).cross(back).normalize();
@@ -43,7 +43,7 @@ fn orthographic_billboards_use_a_parallel_facing_direction() {
     let camera = Mat4::from_rotation_translation(Quat::from_rotation_y(0.8), Vec3::Z * 6.0);
     let projection = directx::orthographic(-2.0, 2.0, -2.0, 2.0, 10.0, 0.1);
     let mapping = ViewMapping3d::from_camera(camera, projection).unwrap();
-    let pose = BillboardCamera::from_mapping(mapping, None);
+    let pose = BillboardCamera::from_mapping(mapping);
     for position in [Vec3::X, Vec3::Y * 2.0] {
         let authored = Mat4::from_translation(position);
         let billboard = billboard_transform(authored, WorldUiBillboard::Spherical, pose);
@@ -64,7 +64,7 @@ fn billboards_preserve_reflection_and_shear_by_rotating_the_affine() {
         directx::perspective_infinite_reverse(1.0, 1.0, 0.1),
     )
     .unwrap();
-    let camera = BillboardCamera::from_mapping(mapping, None);
+    let camera = BillboardCamera::from_mapping(mapping);
     let reflected = Mat4::from_scale_rotation_translation(
         Vec3::new(-2.0, 3.0, 1.0),
         Quat::from_rotation_y(0.7),
@@ -108,7 +108,7 @@ fn billboards_never_inflate_collapsed_or_nonfinite_panels() {
         directx::perspective_infinite_reverse(1.0, 1.0, 0.1),
     )
     .unwrap();
-    let camera = BillboardCamera::from_mapping(mapping, None);
+    let camera = BillboardCamera::from_mapping(mapping);
     let collinear = Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0))
         * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4);
     assert!(collinear.x_axis.length() > 0.0 && collinear.y_axis.length() > 0.0);

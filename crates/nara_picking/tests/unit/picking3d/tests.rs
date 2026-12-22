@@ -42,7 +42,11 @@ impl Fixture {
         Self::with_app(App::new(), projection)
     }
 
-    fn with_app(mut app: App, projection: Mat4) -> Self {
+    fn with_app(app: App, projection: Mat4) -> Self {
+        Self::with_layers(app, projection, RenderLayers::DEFAULT)
+    }
+
+    fn with_layers(mut app: App, projection: Mat4, layers: RenderLayers) -> Self {
         let runtime = RuntimeInstance::start(App::new()).unwrap();
         let generation = runtime.generation();
         runtime.finish().unwrap();
@@ -69,10 +73,16 @@ impl Fixture {
                 Transform::from_translation(Vec3::Z * 0.5),
             ))
             .id();
-        let camera = world.spawn(RayPick3d::default()).id();
+        let camera = world
+            .spawn((
+                nara_render_data::Camera::pbr_3d().with_render_layers(layers),
+                RayPick3d::default(),
+            ))
+            .id();
         let view = RenderViewId::try_acquire().unwrap();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
+            view_layers: layers.mask(),
             id: view,
             camera_entity: camera,
             target: RenderTarget::PrimaryWindow,
@@ -684,6 +694,7 @@ fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
 
     let ray = PresentedRay3d {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         window: WindowId::PRIMARY,
         frame_index: presentation.frame_index,
         presentation,
@@ -782,6 +793,7 @@ fn presented_50k_instances_match_direct_ties_layers_and_reject_stale_ordinals() 
         ),
     );
     let ray = PresentedRay3d {
+        view_layers: layer.mask(),
         window: WindowId::PRIMARY,
         frame_index: presentation.frame_index,
         presentation,
@@ -890,6 +902,7 @@ fn submitted_mesh_eligibility_is_frozen_but_despawn_reveals_the_next_hit() {
         ),
     );
     let ray = PresentedRay3d {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         window: WindowId::PRIMARY,
         frame_index: presentation.frame_index,
         presentation,
@@ -1182,7 +1195,7 @@ fn panel_clicks_use_the_nearest_visible_solid_on_the_camera_layers() {
     use nara_physics3d::Collider3d;
     use nara_scene::spatial::Visibility;
 
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_layers(App::new(), Mat4::IDENTITY, RenderLayers::layer(3));
     fixture.present_depth_panel();
     let camera_layers = RenderLayers::layer(3);
     let shape = Collider3d::Cuboid {
@@ -1190,10 +1203,11 @@ fn panel_clicks_use_the_nearest_visible_solid_on_the_camera_layers() {
     };
     let world = fixture.app.world_mut().unwrap();
     world.despawn(fixture.mesh);
+    world.entity_mut(fixture.camera).remove::<RayPick3d>();
     world
-        .entity_mut(fixture.camera)
-        .remove::<RayPick3d>()
-        .insert(camera_layers);
+        .get_mut::<nara_render_data::Camera>(fixture.camera)
+        .unwrap()
+        .render_layers = RenderLayers::DEFAULT;
     world.spawn((shape.clone(), Transform::from_translation(Vec3::Z * 0.875)));
     world.spawn((
         shape.clone(),
@@ -1229,11 +1243,14 @@ fn collider_pick_skips_hidden_hierarchy_and_other_layers_before_choosing_the_nea
     use nara_physics3d::Collider3d;
     use nara_scene::spatial::{ChildOf, Visibility};
 
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_layers(App::new(), Mat4::IDENTITY, RenderLayers::layer(3));
     let layers = RenderLayers::layer(3);
     let world = fixture.app.world_mut().unwrap();
     world.despawn(fixture.mesh);
-    world.entity_mut(fixture.camera).insert(layers);
+    world
+        .get_mut::<nara_render_data::Camera>(fixture.camera)
+        .unwrap()
+        .render_layers = RenderLayers::DEFAULT;
     let parent = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();
     let shape = Collider3d::Cuboid {
         half_extents: Vec3::splat(0.03125),
@@ -1490,5 +1507,50 @@ fn stale_multimesh_press_and_drag_cancel_before_release() {
                     | PointerPickEvent3d::DragEnd { .. }
             )));
         }
+    }
+}
+
+#[test]
+fn cached_hit_rechecks_camera_after_ui_routing() {
+    for mutation in 0..3 {
+        let mut app = App::new();
+        app.add_systems(
+            FrameIntent,
+            (move |world: &mut nara_ecs::World| {
+                if world.resource::<InputFrame>().edges().is_empty() {
+                    return;
+                }
+                let camera = world
+                    .resource::<WorldPointerHits3d>()
+                    .get(0)
+                    .unwrap()
+                    .0
+                    .camera;
+                let mut camera = world.entity_mut(camera);
+                match mutation {
+                    0 => {
+                        camera.remove::<RayPick3d>();
+                    }
+                    1 => {
+                        camera.insert(nara_render_data::Camera::flat_2d());
+                    }
+                    _ => camera.despawn(),
+                }
+            })
+            .after(InputSet::QueryWorldPointer)
+            .before(InputSet::PickWorld),
+        )
+        .unwrap();
+        let mut fixture = Fixture::with_app(app, Mat4::IDENTITY);
+        let events = fixture.send(true, [button(ButtonTransitionPhase::Pressed, CENTER)]);
+        assert_eq!(
+            fixture.hits().get(0).unwrap().1.unwrap().entity,
+            fixture.mesh
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, PointerPickEvent3d::Down { .. }))
+        );
     }
 }

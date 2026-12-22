@@ -12,7 +12,7 @@ use nara_asset::{
 use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{Entity, Mut, World};
 use nara_render_2d::{
-    Camera2d, Camera2dPlugin,
+    Camera, FlatViewPlugin,
     gpu::SpriteTilePass,
     lighting::{
         LightOccluder2d, LightShadow2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d,
@@ -521,7 +521,7 @@ fn subtexel_motion_reuses_shadow_seeds_and_a_long_pan_refreshes_them() {
     let (mut app, image) = fixture();
     let world = app.world_mut().unwrap();
     let camera = world
-        .query::<(nara_ecs::Entity, &Camera2d)>()
+        .query::<(nara_ecs::Entity, &Camera)>()
         .iter(world)
         .next()
         .unwrap()
@@ -726,7 +726,7 @@ fn fixture_for(packet: RenderImagePacket, view_height: f32) -> (App, Entity) {
         AssetPlugin,
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -738,9 +738,15 @@ fn fixture_for(packet: RenderImagePacket, view_height: f32) -> (App, Entity) {
     }));
     let camera = world
         .spawn(
-            Camera2d::default()
+            Camera::default()
                 .with_target(RenderTarget::Image(packet.image()))
-                .with_viewport_height(view_height)
+                .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                    height: view_height,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                })
+                .unwrap()
                 .with_clear_color(Some(Color::rgb(0.009, 0.013, 0.021))),
         )
         .id();

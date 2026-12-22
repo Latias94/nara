@@ -773,7 +773,7 @@ impl RenderViewPass for SpriteTilePass {
                     target.set_producer_live(Arc::downgrade(live));
                     target
                 });
-            if let Some(picks) = target.pick_list(view.id, self.auxiliary.layers(index)) {
+            if let Some(picks) = target.pick_list(view.id) {
                 let append = |draws: &[Draw], picks: &mut Vec<PresentedPick2d>| {
                     capture_draw_picks(draws, &self.sprites, &self.auxiliary, index, picks);
                 };

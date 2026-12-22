@@ -166,6 +166,7 @@ mod tests {
 
             let mut views = ExtractedViews::default();
             let view_2d = ExtractedView {
+                view_layers: nara_core::RenderLayerMask::DEFAULT,
                 id: RenderViewId::try_acquire().unwrap(),
                 camera_entity: cam_2d,
                 target: RenderTarget::PrimaryWindow,
@@ -179,6 +180,7 @@ mod tests {
                 },
             };
             let view_3d = ExtractedView {
+                view_layers: nara_core::RenderLayerMask::DEFAULT,
                 id: RenderViewId::try_acquire().unwrap(),
                 camera_entity: cam_3d,
                 target: RenderTarget::PrimaryWindow,

@@ -576,11 +576,16 @@ fn publish_image_snapshot(
 fn spawn_camera(world: &mut World) -> Entity {
     world
         .spawn((
-            Camera2d {
+            Camera {
                 target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
                 viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-                viewport_height: 100.0,
-                ..Camera2d::default()
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: 100.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                },
+                ..Camera::default()
             },
             Transform::default(),
         ))

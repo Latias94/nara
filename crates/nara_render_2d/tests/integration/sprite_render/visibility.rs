@@ -29,12 +29,17 @@ fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
     let cameras = [(7, Vec2::ZERO), (-2, Vec2::new(10.0, 0.0))].map(|(order, translation)| {
         world
             .spawn((
-                Camera2d {
+                Camera {
                     order,
                     target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
                     viewport: Some(clip_view().viewport),
-                    viewport_height: 2.0,
-                    ..Camera2d::default()
+                    projection: nara_render_data::CameraProjection::Orthographic {
+                        height: 2.0,
+                        zoom: 1.0,
+                        near: 0.1,
+                        far: 1000.0,
+                    },
+                    ..Camera::default()
                 },
                 Transform::from_translation(translation.extend(0.0)),
             ))
@@ -89,7 +94,7 @@ fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
     app.add_systems(CoreStage::Update, move |world: &mut World| {
         if world.resource::<nara_app::RealTime>().frame == 2 {
             for camera in cameras {
-                world.entity_mut(camera).remove::<Camera2d>();
+                world.entity_mut(camera).remove::<Camera>();
             }
         }
     })

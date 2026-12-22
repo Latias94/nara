@@ -121,7 +121,7 @@ impl CanvasViews {
         }
         if !effects.copies.is_empty() {
             for (index, view) in frame.views().iter().enumerate() {
-                let layers = scene.view(view).layers;
+                let layers = RenderLayers::from(view.view_layers);
                 let canvas = &mut self.views[index];
                 canvas.copies.extend(
                     effects
@@ -197,7 +197,7 @@ impl CanvasViews {
             scene,
             view,
             mapping: view.mapping_2d()?,
-            layers: scene.view(view).layers,
+            layers: RenderLayers::from(view.view_layers),
             canvas: &mut self.views[index],
             ancestry: &mut self.ancestry,
         })
@@ -500,7 +500,9 @@ impl ViewCapture<'_> {
     }
 
     fn pixel_transform(&self, entity: Entity, mut affine: Affine2) -> Option<Affine2> {
-        if let Some(pose) = self.scene.placement(entity, self.mapping) {
+        if !self.scene.view(self.view).disable_parallax
+            && let Some(pose) = self.scene.placement(entity, self.mapping)
+        {
             affine.translation = pose.presented;
         }
         let scale = Vec2::new(

@@ -76,7 +76,7 @@ mod loader {
             AssetPlugin,
             SpatialPlugin,
             RenderPlugin::default(),
-            nara_render_2d::Camera2dPlugin,
+            nara_render_2d::FlatViewPlugin,
             ImagePreparePlugin,
             SpriteRenderPlugin,
         ))

@@ -10,8 +10,8 @@ use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
 use nara_picking::RayPickQuery2d;
 use nara_render_2d::{
-    BackBufferCopy2d, BackBufferSprite2d, Camera2d, Camera2dPlugin, CanvasBlendMode2d,
-    CanvasGroup2d, ClipMask2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d,
+    BackBufferCopy2d, BackBufferSprite2d, Camera, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
+    FlatViewPlugin, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d,
     RenderLayers, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
     lighting::{LightOccluder2d, LightShadow2d, Lighting2d, PointLight2d, Unlit2d},
     material::AlphaMode,
@@ -69,7 +69,7 @@ fn fixture() -> (App, RenderImagePacket) {
         AssetPlugin,
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -83,10 +83,16 @@ fn fixture() -> (App, RenderImagePacket) {
     (app, packet)
 }
 
-fn camera(image: RenderImagePacket, clear: Color) -> Camera2d {
-    Camera2d::default()
+fn camera(image: RenderImagePacket, clear: Color) -> Camera {
+    Camera::default()
         .with_target(RenderTarget::Image(image.image()))
-        .with_viewport_height(VIEW_HEIGHT)
+        .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+            height: VIEW_HEIGHT,
+            zoom: 1.0,
+            near: 0.1,
+            far: 1000.0,
+        })
+        .unwrap()
         .with_clear_color(clear)
 }
 
@@ -228,7 +234,7 @@ fn translucent_render_target_preserves_coverage_for_all_stock_2d_geometry() {
     let world = app.world_mut().unwrap();
     world.resource_mut::<RenderImageTargets>().insert(source);
     let source_layer = RenderLayers::layer(1);
-    world.spawn((camera(source, Color::TRANSPARENT), source_layer));
+    world.spawn(camera(source, Color::TRANSPARENT).with_render_layers(source_layer));
     world.spawn((
         Sprite::from_color(Vec2::splat(32.0), Color::rgba(1.0, 0.0, 0.0, 0.5)),
         source_layer,
@@ -279,7 +285,16 @@ fn text_and_animated_tiles_reuse_steady_gpu_resources() {
     };
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
-    world.spawn(camera(packet, Color::BLACK).with_viewport_height(HEIGHT as f32));
+    world.spawn(
+        camera(packet, Color::BLACK)
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: HEIGHT as f32,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
+    );
     world.spawn((
         Text2d {
             anchor: Text2dAnchor::Center,
@@ -357,7 +372,16 @@ fn child_sprite(
 fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
-    world.spawn(camera(packet, Color::BLACK).with_viewport_height(HEIGHT as f32));
+    world.spawn(
+        camera(packet, Color::BLACK)
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: HEIGHT as f32,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
+    );
     let mut instances: Vec<_> = (0..50_000)
         .map(|i| MultiMesh2dInstance {
             translation: Vec2::new(i as f32 % 250.0 - 124.5, (i / 250) as f32 * 0.8 - 79.6),
@@ -784,7 +808,14 @@ fn multimesh_normals_match_sprites_when_both_f32_orientation_products_overflow()
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
     world.spawn((
-        camera(packet, Color::BLACK).with_viewport_height(6e20),
+        camera(packet, Color::BLACK)
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 6e20,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
         Lighting2d {
             ambient: Color::rgb(0.04, 0.04, 0.04),
         },
@@ -985,7 +1016,7 @@ fn canvas_opacity_applies_once_and_preserves_premultiplied_alpha() {
     capture(&runner, &output, "single-opacity.png");
     drop(output);
     edit(&mut runner, |world| {
-        world.get_mut::<Camera2d>(camera_id).unwrap().clear_color = Some(Color::TRANSPARENT)
+        world.get_mut::<Camera>(camera_id).unwrap().clear_color = Some(Color::TRANSPARENT)
     });
     let output = runner.step(STEP).unwrap();
     let pixels = runner.readback_primary(&output).unwrap();
@@ -1347,8 +1378,14 @@ fn split_screen_keeps_canvas_masks_and_parallax_instancing_local_to_each_view() 
     for (index, x, color) in [(0u8, -5.0, GREEN), (1, 5.0, BLUE)] {
         let layers = RenderLayers::layer(index);
         world.spawn((
-            Camera2d {
-                zoom: 1.5,
+            Camera {
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: VIEW_HEIGHT,
+                    zoom: 1.5,
+                    near: 0.1,
+                    far: 1000.0,
+                },
+                render_layers: layers,
                 ..camera(packet, Color::BLACK)
             }
             .with_order(i32::from(index))
@@ -1357,7 +1394,6 @@ fn split_screen_keeps_canvas_masks_and_parallax_instancing_local_to_each_view() 
                 NormalizedViewport::horizontal_split(u32::from(index), 2).unwrap(),
             ),
             Transform::from_xy(x, 0.0).with_rotation_z(FRAC_PI_4),
-            layers,
         ));
         let group = world
             .spawn((

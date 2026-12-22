@@ -68,7 +68,6 @@ pub(super) struct QueuedGeometry {
 #[derive(Default)]
 struct MeshView {
     draws: Vec<QueuedGeometry>,
-    layers: RenderLayers,
     placed: usize,
 }
 
@@ -163,12 +162,6 @@ impl GeometryQueue {
         })
     }
 
-    pub(super) fn layers(&self, index: usize) -> RenderLayers {
-        self.views
-            .get(index)
-            .map_or(RenderLayers::default(), |view| view.layers)
-    }
-
     pub(super) fn pick(&self, view: usize, draw: usize) -> Option<PickMesh2d> {
         let Geometry::Mesh { source, .. } = self.for_view(view).get(draw)?.geometry else {
             return None;
@@ -207,13 +200,15 @@ impl GeometryQueue {
             let Some(mapping) = view.mapping_2d() else {
                 continue;
             };
-            let layers = scene.view(view).layers;
+            let layers = RenderLayers::from(view.view_layers);
+            let parallax = !scene.view(view).disable_parallax;
             let queued = &mut self.views[index];
-            queued.layers = layers;
             let mut canvas = canvas.view_capture(scene, index, view);
             for mesh in meshes.iter().filter(|mesh| layers.intersects(mesh.layers)) {
                 let mut affine = mesh.affine;
-                let origin = scene.placement(mesh.entity, mapping);
+                let origin = parallax
+                    .then(|| scene.placement(mesh.entity, mapping))
+                    .flatten();
                 if let Some(pose) = origin {
                     affine.translation = pose.presented;
                 }
@@ -258,7 +253,9 @@ impl GeometryQueue {
                 .filter(|mesh| layers.intersects(mesh.layers))
             {
                 let mut affine = mesh.affine;
-                let origin = scene.placement(mesh.entity, mapping);
+                let origin = parallax
+                    .then(|| scene.placement(mesh.entity, mapping))
+                    .flatten();
                 if let Some(pose) = origin {
                     affine.translation = pose.presented;
                 }
@@ -300,7 +297,7 @@ impl GeometryQueue {
                 .enumerate()
                 .filter(|(_, emitter)| layers.intersects(emitter.layers) && emitter.image.is_some())
             {
-                let presented_origin = if emitter.settings.local_space {
+                let presented_origin = if parallax && emitter.settings.local_space {
                     scene
                         .placement(emitter.entity, mapping)
                         .map(|pose| pose.presented)

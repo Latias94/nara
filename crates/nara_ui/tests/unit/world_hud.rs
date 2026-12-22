@@ -32,6 +32,7 @@ fn app_with_view(mapping: impl Into<ViewMapping>) -> App {
     views.push(ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        nara_core::RenderLayerMask::DEFAULT,
         RenderTarget::PrimaryWindow,
         ViewportRect::new(10, 20, 200, 100).unwrap(),
         mapping,
@@ -49,7 +50,7 @@ fn mapping_2d() -> ViewMapping2d {
 #[test]
 fn world_hud_3d_resolves_directed_anchor_and_restores_canonical_fallback() {
     use nara_core::Affine3A;
-    use nara_render_data::CameraPresentationPoses3d;
+    use nara_render_data::CameraPresentationPoses;
     let mapping = ViewMapping3d::from_camera(
         Mat4::from_translation(Vec3::X * 20.0),
         directx::perspective_infinite_reverse(1.0, 2.0, 0.1),
@@ -66,7 +67,7 @@ fn world_hud_3d_resolves_directed_anchor_and_restores_canonical_fallback() {
             },
         ))
         .id();
-    let mut poses = CameraPresentationPoses3d::default();
+    let mut poses = CameraPresentationPoses::default();
     poses.insert_pose(host, Affine3A::from_translation(Vec3::new(20.0, 0.0, -3.0)));
     world.insert_resource(poses);
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -79,7 +80,7 @@ fn world_hud_3d_resolves_directed_anchor_and_restores_canonical_fallback() {
     );
     app.world_mut()
         .unwrap()
-        .resource_mut::<CameraPresentationPoses3d>()
+        .resource_mut::<CameraPresentationPoses>()
         .clear_poses();
     app.update_with_delta(Duration::ZERO).unwrap();
     let items = app.world().resource::<ProjectedWorldHud>().items();
@@ -103,6 +104,12 @@ fn world_hud_3d_resolves_directed_anchor_and_restores_canonical_fallback() {
 fn two_dimensional_batch_clamps_anchors_filters_visibility_and_clears_stale_rows() {
     let mut app = app_with_view(mapping_2d());
     let world = app.world_mut().unwrap();
+    // The live camera has already moved to the next frame's mask.
+    let camera = world.resource::<ExtractedViews>().as_slice()[0].camera_entity;
+    world.entity_mut(camera).insert((
+        nara_render_data::Camera::flat_2d().with_render_layers(RenderLayers::layer(1)),
+        RenderLayers::layer(1),
+    ));
     let mut label = WorldLabel::new("Name");
     label.offset = Vec3::new(1.0, 2.0, 0.0);
     label.max_distance = 4.0;
@@ -317,6 +324,7 @@ fn mixed_views_publish_hud_from_late_spatial_changes_before_bindings() {
         ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            nara_core::RenderLayerMask::DEFAULT,
             RenderTarget::PrimaryWindow,
             ViewportRect::new(10, 20, 200, 100).unwrap(),
             mapping,
@@ -548,7 +556,7 @@ fn hud_uses_per_view_parallax_anchors_across_rebases_with_world_unit_offsets() {
                 views.push(view);
             }
         })
-        .in_set(SpatialExtractSet::Camera2d),
+        .in_set(SpatialExtractSet::FlatViews),
     )
     .unwrap();
     let mut initial = Vec::new();

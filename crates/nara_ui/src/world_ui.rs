@@ -15,7 +15,7 @@ use nara_ecs::{
     },
 };
 use nara_render_core::Extent2d;
-use nara_render_data::CameraPresentationPoses3d;
+use nara_render_data::CameraPresentationPoses;
 #[cfg(feature = "wgpu")]
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialExtractSet};
@@ -250,7 +250,7 @@ fn sync_world_ui(
     assets: (Res<Assets<UiDocumentAsset>>, Res<AssetStates>),
     mut server: ResMut<AssetServer>,
     mut discarded: ResMut<DiscardedMounts>,
-    presentation: Option<Res<CameraPresentationPoses3d>>,
+    presentation: Option<Res<CameraPresentationPoses>>,
 ) {
     #[cfg(feature = "wgpu")]
     ui.retire_expired_world_images();

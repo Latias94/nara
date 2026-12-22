@@ -6,7 +6,7 @@ use nara_render_frame::ExtractedView;
 use nara_scene::spatial::{GlobalRenderOrder2d, GlobalTransform, InheritedVisibility};
 
 use nara_render_2d::{
-    camera::{CameraLayers2d, parallax},
+    camera::parallax,
     mesh2d::{
         Mesh2d, Mesh2dAsset, mesh_contains_point,
         skin::{SkinPalette, world_palette},
@@ -38,9 +38,13 @@ pub fn pick_mesh_2d(world: &World, position: Vec2, layers: RenderLayers) -> Opti
 pub fn pick_mesh_pointer_2d(world: &World, view: &ExtractedView, position: Vec2) -> Option<Entity> {
     in_viewport(view, position)?;
     let mapping = view.mapping_2d()?;
-    let layers = CameraLayers2d::for_view(world.get_resource(), view, |entity| {
-        world.get::<RenderLayers>(entity).copied()
-    });
+    let parallax = parallax::enabled(world, view);
+    let placement = |entity| {
+        parallax
+            .then(|| parallax::world_placement(world, entity, mapping))
+            .flatten()
+    };
+    let layers = RenderLayers::from(view.view_layers);
     let world_position = view.viewport_to_world(position)?;
     let policy = world
         .get_resource::<super::Pick2dPolicy>()
@@ -50,18 +54,8 @@ pub fn pick_mesh_pointer_2d(world: &World, view: &ExtractedView, position: Vec2)
         world,
         world_position,
         layers,
-        |entity| {
-            parallax::world_placement(world, entity, mapping).map(|placement| placement.presented)
-        },
-        |entity| {
-            super::entity_passes_policy(
-                world,
-                entity,
-                world_position,
-                |ancestor| parallax::world_placement(world, ancestor, mapping),
-                policy,
-            )
-        },
+        |entity| placement(entity).map(|placement| placement.presented),
+        |entity| super::entity_passes_policy(world, entity, world_position, placement, policy),
     )
     .map(|(entity, _)| entity)
 }

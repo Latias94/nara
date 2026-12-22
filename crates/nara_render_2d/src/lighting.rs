@@ -24,7 +24,7 @@ use nara_render_data::{ParallaxLayer2d, RenderLayers};
 use nara_scene::spatial::Transform;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
-use crate::camera::{CameraLayers2d, parallax};
+use crate::camera::parallax;
 
 mod metadata;
 mod selection;
@@ -565,7 +565,7 @@ impl Default for LightingSources {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LightingView2d {
-    pub(crate) layers: RenderLayers,
+    pub(crate) disable_parallax: bool,
     pub(crate) raster: LightingRaster2d,
     ambient: Option<Vec3>,
 }
@@ -573,9 +573,7 @@ pub(crate) struct LightingView2d {
 impl LightingView2d {
     pub(crate) fn capture(world: &World, view: &ExtractedView) -> Self {
         Self {
-            layers: CameraLayers2d::for_view(world.get_resource(), view, |entity| {
-                world.get::<RenderLayers>(entity).copied()
-            }),
+            disable_parallax: !parallax::enabled(world, view),
             ambient: world
                 .get::<Lighting2d>(view.camera_entity)
                 .and_then(|settings| ambient_radiance(settings.ambient)),
@@ -666,10 +664,13 @@ impl LightingSources {
         let mapping = view.mapping_2d()?;
         self.select(
             Some((mapping, view.viewport.extent())),
-            settings.layers,
+            view.view_layers.into(),
             settings.ambient.unwrap_or(self.ambient),
             settings.raster,
             |entity, point| {
+                if settings.disable_parallax {
+                    return point;
+                }
                 self.anchors
                     .get(&entity)
                     .and_then(|anchor| anchor.placement(mapping))

@@ -209,9 +209,11 @@ pub(crate) struct TrailVertex {
 }
 
 impl TrailVertex {
-    pub(crate) fn place(self, camera: Vec2) -> (Vec2, Vec2) {
-        let center = self.parallax_anchor.place(self.center, camera);
-        let place = |(position, anchor): (Vec2, ParallaxAnchor2d)| anchor.place(position, camera);
+    pub(crate) fn place(self, camera: Option<Vec2>) -> (Vec2, Vec2) {
+        let place = |(position, anchor): (Vec2, ParallaxAnchor2d)| {
+            camera.map_or(position, |center| anchor.place(position, center))
+        };
+        let center = place((self.center, self.parallax_anchor));
         let previous = self
             .previous
             .map(|point| segment_normal(place(point), center));

@@ -4,7 +4,7 @@ use nara_app::{
 };
 use nara_core::{Color, Mat3, Vec2};
 use nara_ecs::{Component, Entity, Query, Resource, With, World, schedule::IntoScheduleConfigs};
-use nara_render_2d::Camera2d;
+use nara_render_2d::Camera;
 use nara_render_2d::sprite::Sprite;
 use nara_render_2d::sprite_render::{SpriteRenderPlugin, batching::ExtractedSprites};
 use nara_render_core::{
@@ -56,7 +56,7 @@ fn presentation_app() -> App {
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
-        nara_render_2d::Camera2dPlugin,
+        nara_render_2d::FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -69,11 +69,16 @@ fn presentation_app() -> App {
     app
 }
 
-fn camera() -> Camera2d {
-    Camera2d {
+fn camera() -> Camera {
+    Camera {
         target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
         viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
-        viewport_height: 100.0,
+        projection: nara_render_data::CameraProjection::Orthographic {
+            height: 100.0,
+            zoom: 1.0,
+            near: 0.1,
+            far: 1000.0,
+        },
         ..Default::default()
     }
 }

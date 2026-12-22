@@ -1,5 +1,6 @@
 use nara_core::{Color, Vec2};
 use nara_ecs::Entity;
+use nara_render_core::RenderViewId;
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
     ViewLoadOp, ViewMapping3d, frame::build_render_frame_packet_for_source,
@@ -57,6 +58,7 @@ fn panel_facing_agrees_with_world_ray_under_orthographic_and_reflected_projectio
 
 fn view(projection: Mat4) -> ExtractedView {
     ExtractedView {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,
         target: RenderTarget::PrimaryWindow,
@@ -139,12 +141,7 @@ fn screen_draws_low_z_first_and_breaks_ties_by_mount_order() {
     assert!(ui.set_overlay_z_order(top, 5));
     assert!(ui.set_overlay_z_order(bottom, -5));
     let mut order = Vec::new();
-    OverlayKind::Screen.draw_order(
-        &ui.surfaces.borrow(),
-        None,
-        RenderLayers::DEFAULT,
-        &mut order,
-    );
+    OverlayKind::Screen.draw_order(&ui.surfaces.borrow(), None, &mut order);
     assert_eq!(
         order.iter().map(|entry| entry.ui).collect::<Vec<_>>(),
         [bottom, first_tie, second_tie, top]
@@ -639,12 +636,7 @@ fn draw_order_uses_view_depth_then_mount_order_with_overlays_on_top() {
         nara_core::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.0, 0.1),
         nara_core::camera::rh::proj::directx::orthographic(-50.0, 50.0, -50.0, 50.0, 10.0, 0.1),
     ] {
-        OverlayKind::World.draw_order(
-            &ui.surfaces.borrow(),
-            Some(&view(projection)),
-            RenderLayers::DEFAULT,
-            &mut order,
-        );
+        OverlayKind::World.draw_order(&ui.surfaces.borrow(), Some(&view(projection)), &mut order);
         assert_eq!(
             order.iter().map(|entry| entry.ui).collect::<Vec<_>>(),
             [far, near, tie, overlay_far, overlay_near]
@@ -681,8 +673,10 @@ fn world_draw_order_respects_visibility_and_camera_layers() {
     ] {
         OverlayKind::World.draw_order(
             &ui.surfaces.borrow(),
-            Some(&view(Mat4::IDENTITY)),
-            camera,
+            Some(&ExtractedView {
+                view_layers: camera.mask(),
+                ..view(Mat4::IDENTITY)
+            }),
             &mut order,
         );
         assert_eq!(
@@ -718,6 +712,7 @@ fn invalidating_one_window_preserves_focus_until_the_last_presentation_is_gone()
             RenderTarget::Window(window),
             stamp,
             WorldUiPresentation {
+                painter_depth: 0.,
                 layout_revision: surface.document.layout_revision(),
                 mode,
                 work: UiFrameWork::default(),
@@ -734,6 +729,7 @@ fn invalidating_one_window_preserves_focus_until_the_last_presentation_is_gone()
             RenderTarget::Image(image),
             stamp,
             WorldUiPresentation {
+                painter_depth: 0.,
                 layout_revision: surface.document.layout_revision(),
                 mode,
                 work: UiFrameWork::default(),
@@ -809,6 +805,7 @@ fn presented_hooks_preserve_world_cursor_and_publish_only_current_depth_views() 
             stamp: frame(1).presentation_stamp(),
             work: UiFrameWork::default(),
             world: Some(WorldUiPresentation {
+                painter_depth: 0.,
                 view,
                 mode,
                 work: UiFrameWork::default(),
@@ -900,6 +897,7 @@ fn adapted_image_publication_uses_the_physical_target_and_exact_source_generatio
             stamp: recorded.presentation_stamp(),
             work: UiFrameWork::default(),
             world: Some(WorldUiPresentation {
+                painter_depth: 0.,
                 view,
                 mode,
                 work: UiFrameWork::default(),
@@ -997,4 +995,111 @@ fn set_ime_honors_synthetic_window_focus_when_native_window_is_unfocused() {
         world.get::<WindowImeState>(entity),
         Some(&WindowImeState::default())
     );
+}
+
+#[test]
+fn hud_publication_tracks_successful_targets_across_failed_and_delayed_submissions() {
+    use crate::{ProjectedWorldHud, UiPlugin, WorldLabel};
+    use nara_render_core::{
+        WorldInputMapping2d, runtime_integration::publish_presented_world_frame,
+    };
+    use nara_scene::spatial::{GlobalTransform, Transform};
+    let mut app = nara_app::App::new();
+    app.add_plugins((nara_asset::AssetPlugin, nara_input::InputPlugin, UiPlugin))
+        .unwrap();
+    let window = Window {
+        resolution: WindowResolution::new(100, 100),
+        ..Default::default()
+    };
+    let target = RenderTarget::Window(window.id);
+    let view = view(Mat4::IDENTITY);
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let packet = |index| {
+        build_render_frame_packet_for_source(
+            source,
+            index,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    app.insert_resource(views.clone()).unwrap();
+    let pose = |x| GlobalTransform::from_transform(Transform::from_xyz(x, 0., 0.5));
+    let id = app
+        .world_mut()
+        .unwrap()
+        .spawn((WorldLabel::new("marker"), pose(0.)))
+        .id();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let mut overlay = FretOverlay::new(app.world().non_send::<Ui>(), OverlayKind::Screen);
+    let first = packet(1);
+    let display =
+        |app: &mut nara_app::App, overlay: &mut FretOverlay, packet: &RenderFramePacket| {
+            let world = app.world_mut().unwrap();
+            overlay.on_presented(world, packet).unwrap();
+            publish_presented_world_frame(world, packet, Some(WorldInputMapping2d::identity()));
+        };
+    let read = |app: &nara_app::App, target, stamp| {
+        app.world()
+            .resource::<ProjectedWorldHud>()
+            .presented_items(target, view.id, stamp)
+    };
+    overlay.on_window_submitted(app.world(), &first);
+    assert!(read(&app, target, first.presentation_stamp()).is_none());
+    display(&mut app, &mut overlay, &first);
+    let old = read(&app, target, first.presentation_stamp()).unwrap();
+    assert_eq!(old[0].target, target);
+    app.world_mut().unwrap().entity_mut(id).insert(pose(0.5));
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let candidate = app.world().resource::<ProjectedWorldHud>().items()[0].position;
+    assert_ne!(candidate, old[0].position);
+    overlay.abort_frame();
+    let discarded = packet(2);
+    overlay.on_window_submitted(app.world(), &discarded);
+    overlay.on_window_discarded(window.id, discarded.presentation_stamp());
+    assert_eq!(read(&app, target, first.presentation_stamp()).unwrap(), old);
+    assert!(read(&app, target, discarded.presentation_stamp()).is_none());
+    let delayed = packet(3);
+    overlay.on_window_submitted(app.world(), &delayed);
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(100, 100).unwrap(),
+    )
+    .unwrap();
+    let adapted = packet(4).with_image_target(image).unwrap();
+    overlay.on_image_submitted(app.world(), &adapted);
+    let physical = RenderTarget::Image(image.image());
+    assert_eq!(
+        read(&app, physical, adapted.presentation_stamp()).unwrap()[0].target,
+        physical
+    );
+    assert_eq!(read(&app, target, first.presentation_stamp()).unwrap(), old);
+    app.world_mut().unwrap().despawn(id);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    display(&mut app, &mut overlay, &delayed);
+    assert_eq!(
+        read(&app, target, delayed.presentation_stamp()).unwrap()[0].position,
+        candidate
+    );
+    assert!(read(&app, target, first.presentation_stamp()).is_none());
+    let empty = packet(5);
+    overlay.on_window_submitted(app.world(), &empty);
+    display(&mut app, &mut overlay, &empty);
+    assert!(
+        read(&app, target, empty.presentation_stamp())
+            .unwrap()
+            .is_empty()
+    );
+    overlay.on_surface_invalidated(app.world_mut().unwrap(), window.id);
+    assert!(read(&app, target, empty.presentation_stamp()).is_none());
+    overlay.on_image_invalidated(app.world(), image.image(), Some(first.presentation_stamp()));
+    assert!(read(&app, physical, adapted.presentation_stamp()).is_some());
+    overlay.on_image_invalidated(app.world(), image.image(), None);
+    assert!(read(&app, physical, adapted.presentation_stamp()).is_none());
 }

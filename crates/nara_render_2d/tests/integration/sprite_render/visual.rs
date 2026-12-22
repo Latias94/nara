@@ -24,10 +24,15 @@ fn visual_app(extent: ImageExtent) -> (App, Handle<ImageAsset>) {
     world.insert_resource(assets);
     world.insert_resource(states);
     world.spawn((
-        Camera2d {
+        Camera {
             viewport: Some(ViewportRect::new(0, 0, 200, 200).unwrap()),
-            viewport_height: 200.0,
-            ..Camera2d::default()
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 200.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            },
+            ..Camera::default()
         },
         Transform::default(),
     ));

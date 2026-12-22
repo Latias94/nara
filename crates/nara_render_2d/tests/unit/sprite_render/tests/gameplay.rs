@@ -8,14 +8,20 @@ use crate::{
 
 use super::*;
 
-fn offscreen_camera() -> Camera2d {
-    Camera2d {
+fn offscreen_camera() -> Camera {
+    Camera {
         viewport: Some(ViewportRect::new(20, 10, 100, 100).unwrap()),
-        ..Camera2d::default()
+        ..Camera::default()
             .with_target(RenderTarget::Image(
                 RenderImage2d::allocate_handle().unwrap(),
             ))
-            .with_viewport_height(20.0)
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 20.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap()
     }
 }
 
@@ -226,7 +232,7 @@ fn equal_length_pickable_toggle_preserves_retained_hits_and_order() {
     let hit = |world: &World, batches: &SpriteBatches| {
         let mut presented = PresentedTarget2d::capture(&frame.packets()[0]);
         presented
-            .pick_list(view.id, RenderLayers::default())
+            .pick_list(view.id)
             .unwrap()
             .geometry
             .extend(batches.picks.iter().cloned().map(PresentedPick2d::Quad));
@@ -330,8 +336,8 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
     let join = tail.trail.unwrap()[1];
     assert_eq!(join.center, head.world_center);
     assert_eq!(
-        join.place(Vec2::ZERO),
-        head.trail.unwrap()[0].place(Vec2::ZERO)
+        join.place(Some(Vec2::ZERO)),
+        head.trail.unwrap()[0].place(Some(Vec2::ZERO))
     );
     assert_eq!(join.color, head.color);
     assert_eq!(tail.world_center, Vec2::ZERO);
@@ -403,7 +409,12 @@ fn tile_centers_round_trip_and_cell_flags_reorient_atlas_uvs_in_place() {
     );
     app.insert_resource(tilesets).unwrap();
     let mut camera = offscreen_camera();
-    camera.viewport_height = 100.0;
+    camera.projection = nara_render_data::CameraProjection::Orthographic {
+        height: 100.0,
+        zoom: 1.0,
+        near: 0.1,
+        far: 1000.0,
+    };
     let world = app.world_mut().unwrap();
     world.spawn(camera);
     let cell = TileCell::new(TileIndex::new(1));

@@ -4,7 +4,7 @@ use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, RealTime, RuntimeControl,
     RuntimeControlRequestResult, RuntimeInstance, RuntimeTimeSettings,
 };
-use nara_camera_rig::CameraBrain2d;
+use nara_camera_rig::CameraBrain;
 use nara_core::{Mat4, Vec2};
 use nara_ecs::{
     Commands, Entity, IntoScheduleConfigs, Query, ResMut, World,
@@ -14,7 +14,7 @@ use nara_ecs::{
         schedule::{LogLevel, ScheduleBuildSettings},
     },
 };
-use nara_render_2d::{Camera2d, Camera2dPlugin};
+use nara_render_2d::{Camera, FlatViewPlugin};
 use nara_render_core::{
     ClearColor, Color, Extent2d, ExtractedView, ExtractedViews, RenderFramePacket,
     RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget, RenderViewId,
@@ -33,7 +33,7 @@ fn app(window: bool) -> App {
     if window {
         app.add_plugin(WindowPlugin::default()).unwrap();
     }
-    app.add_plugins((RenderPlugin::default(), Camera2dPlugin))
+    app.add_plugins((RenderPlugin::default(), FlatViewPlugin))
         .unwrap();
     app
 }
@@ -76,26 +76,27 @@ fn camera_extraction_keeps_other_dimensions_and_clears_each_target_once() {
     let world = app.world_mut().unwrap();
     let right = world
         .spawn((
-            Camera2d {
+            Camera {
                 target: RenderTarget::Window(WindowId::PRIMARY),
                 viewport: ViewportRect::new(640, 0, 640, 720),
                 order: 4,
-                ..Camera2d::default()
+                ..Camera::default()
             },
             Transform::IDENTITY,
         ))
         .id();
     let left = world
         .spawn((
-            Camera2d {
+            Camera {
                 viewport: ViewportRect::new(0, 0, 640, 720),
-                ..Camera2d::default()
+                ..Camera::default()
             },
             Transform::IDENTITY,
         ))
         .id();
     let camera_3d = world.spawn_empty().id();
     let view_3d = ExtractedView {
+        view_layers: nara_core::RenderLayerMask::DEFAULT,
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: camera_3d,
         target: RenderTarget::Window(WindowId::PRIMARY),
@@ -113,7 +114,7 @@ fn camera_extraction_keeps_other_dimensions_and_clears_each_target_once() {
             })
         })
         .in_set(RenderExtractSet::AdditionalViews)
-        .in_set(RenderExtractSet::Camera3d),
+        .in_set(RenderExtractSet::PbrViews),
     )
     .unwrap();
     let mut runtime = RuntimeInstance::start(app).unwrap();
@@ -141,7 +142,7 @@ fn camera_extraction_keeps_other_dimensions_and_clears_each_target_once() {
 #[test]
 fn standalone_camera_extracts_completed_affine_projection_after_deferred_edits() {
     let mut app = App::new();
-    app.add_plugins((SpatialPlugin, WindowPlugin::default(), Camera2dPlugin))
+    app.add_plugins((SpatialPlugin, WindowPlugin::default(), FlatViewPlugin))
         .unwrap();
     strict_extract(&mut app);
     app.add_systems(
@@ -155,10 +156,15 @@ fn standalone_camera_extracts_completed_affine_projection_after_deferred_edits()
                 })
                 .id();
             commands.spawn((
-                Camera2d {
+                Camera {
                     viewport: ViewportRect::new(40, 20, 320, 180),
-                    viewport_height: 180.0,
-                    ..Camera2d::default()
+                    projection: nara_render_data::CameraProjection::Orthographic {
+                        height: 180.0,
+                        zoom: 1.0,
+                        near: 0.1,
+                        far: 1000.0,
+                    },
+                    ..Camera::default()
                 },
                 Transform {
                     translation: Vec2::new(10.0, -5.0).extend(0.0),
@@ -216,7 +222,7 @@ fn camera_identity_survives_visibility_and_resize_but_changes_on_reinsertion() {
         .unwrap();
     let parent = world.spawn(Visibility::Inherited).id();
     let camera = world
-        .spawn((Camera2d::default(), Transform::IDENTITY, ChildOf(parent)))
+        .spawn((Camera::default(), Transform::IDENTITY, ChildOf(parent)))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     extract(&mut runtime);
@@ -246,8 +252,8 @@ fn camera_identity_survives_visibility_and_resize_but_changes_on_reinsertion() {
     edit(&mut runtime, |world| {
         world
             .entity_mut(camera)
-            .remove::<Camera2d>()
-            .insert(Camera2d::default());
+            .remove::<Camera>()
+            .insert(Camera::default());
     });
     extract(&mut runtime);
     assert_ne!(views(&runtime).as_slice()[0].id, original);
@@ -265,9 +271,9 @@ fn canvas_capture_uses_the_raster_that_produced_the_views() {
         .single(world)
         .unwrap();
     world.spawn((
-        Camera2d {
+        Camera {
             viewport: ViewportRect::new(200, 100, 200, 120),
-            ..Camera2d::default()
+            ..Camera::default()
         },
         Transform::IDENTITY,
     ));
@@ -307,7 +313,7 @@ fn captured_time_and_pose_survive_exact_step_and_image_adaptation() {
         .unwrap();
     app.world_mut()
         .unwrap()
-        .spawn((Camera2d::default(), Transform::IDENTITY));
+        .spawn((Camera::default(), Transform::IDENTITY));
     app.add_systems(
         CoreStage::FixedUpdate,
         (|mut camera: Query<&mut Transform>| {
@@ -373,7 +379,7 @@ fn invalid_camera_extraction_preserves_the_previous_views_and_clock() {
     let camera = app
         .world_mut()
         .unwrap()
-        .spawn((Camera2d::default(), Transform::IDENTITY))
+        .spawn((Camera::default(), Transform::IDENTITY))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     extract(&mut runtime);
@@ -389,13 +395,18 @@ fn invalid_camera_extraction_preserves_the_previous_views_and_clock() {
 #[test]
 fn non_finite_camera_settings_preserve_the_previous_capture() {
     let invalid_cameras = [
-        Camera2d {
-            viewport_height: f32::INFINITY,
-            ..Camera2d::default()
+        Camera {
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: f32::INFINITY,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            },
+            ..Camera::default()
         },
-        Camera2d {
+        Camera {
             clear_color: Some(Color::rgba(0.0, f32::NAN, 0.0, 1.0)),
-            ..Camera2d::default()
+            ..Camera::default()
         },
     ];
     for invalid in invalid_cameras {
@@ -403,13 +414,13 @@ fn non_finite_camera_settings_preserve_the_previous_capture() {
         let camera = app
             .world_mut()
             .unwrap()
-            .spawn((Camera2d::default(), Transform::IDENTITY))
+            .spawn((Camera::default(), Transform::IDENTITY))
             .id();
         let mut runtime = RuntimeInstance::start(app).unwrap();
         extract(&mut runtime);
         let previous = views(&runtime).clone();
         edit(&mut runtime, |world| {
-            *world.get_mut::<Camera2d>(camera).unwrap() = invalid;
+            *world.get_mut::<Camera>(camera).unwrap() = invalid;
         });
         assert!(runtime.drive(Duration::ZERO).is_err());
         assert_eq!(views(&runtime), &previous);
@@ -426,11 +437,11 @@ fn offscreen_extraction_uses_explicit_viewport_and_target() {
         .world_mut()
         .unwrap()
         .spawn((
-            Camera2d {
+            Camera {
                 target: RenderTarget::Image(image),
                 viewport: ViewportRect::from_extent(extent),
                 clear_color: Some(Color::WHITE),
-                ..Camera2d::default()
+                ..Camera::default()
             },
             Transform::IDENTITY,
         ))
@@ -455,12 +466,17 @@ fn zoomed_projection_round_trips_physical_pixels_and_disabled_cameras_keep_their
     let mut app = app(false);
     let target = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
     let viewport = ViewportRect::new(10, 20, 200, 100).unwrap();
-    let camera = Camera2d {
+    let camera = Camera {
         viewport: Some(viewport),
-        ..Camera2d::default()
+        ..Camera::default()
             .with_target(target)
-            .with_viewport_height(40.0)
-            .with_zoom(2.0)
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 40.0,
+                zoom: 2.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap()
             .with_clear_color(Color::WHITE)
             .with_order(7)
     };
@@ -497,20 +513,33 @@ fn zoomed_projection_round_trips_physical_pixels_and_disabled_cameras_keep_their
     );
 
     for zoom in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-        let invalid = Camera2d { zoom, ..camera };
+        let invalid = Camera {
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 40.0,
+                zoom,
+                near: 0.1,
+                far: 1000.0,
+            },
+            ..camera
+        };
         assert!(invalid.screen_to_world(center, global, viewport).is_none());
     }
     edit(&mut runtime, |world| {
-        *world.get_mut::<Camera2d>(entity).unwrap() = Camera2d {
+        *world.get_mut::<Camera>(entity).unwrap() = Camera {
             enabled: false,
-            zoom: f32::NAN,
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 40.0,
+                zoom: f32::NAN,
+                near: 0.1,
+                far: 1000.0,
+            },
             ..camera
         };
     });
     extract(&mut runtime);
     assert!(views(&runtime).is_empty());
     edit(&mut runtime, |world| {
-        *world.get_mut::<Camera2d>(entity).unwrap() = camera
+        *world.get_mut::<Camera>(entity).unwrap() = camera
     });
     extract(&mut runtime);
     assert_eq!(views(&runtime).as_slice(), &[view]);
@@ -542,7 +571,7 @@ fn normalized_layouts_follow_window_raster_and_clear_only_their_viewports() {
     let cameras = layouts.map(|layout| {
         world
             .spawn(
-                Camera2d::default()
+                Camera::default()
                     .with_normalized_viewport(layout)
                     .with_clear_color(Color::WHITE)
                     .with_viewport_clear(true),
@@ -550,16 +579,21 @@ fn normalized_layouts_follow_window_raster_and_clear_only_their_viewports() {
             .id()
     });
     let manual_rect = ViewportRect::new(32, 12, 25, 40).unwrap();
+    let normalized = Camera::flat_2d().with_normalized_viewport(NormalizedViewport::FULL);
+    let conflicting = Camera {
+        viewport: Some(manual_rect),
+        ..normalized
+    };
+    assert!(conflicting.validate(Entity::PLACEHOLDER).is_err());
     let manual = world
-        .spawn(Camera2d {
-            viewport: Some(manual_rect),
-            ..Camera2d::default()
-                .with_normalized_viewport(NormalizedViewport::FULL)
-                .with_clear_color(Color::BLACK)
-        })
+        .spawn(
+            normalized
+                .with_viewport(manual_rect)
+                .with_clear_color(Color::BLACK),
+        )
         .id();
     let no_clear = world
-        .spawn(Camera2d::default().with_order(1).with_viewport_clear(true))
+        .spawn(Camera::default().with_order(1).with_viewport_clear(true))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
     let lookup = |runtime: &RuntimeInstance, entity| {
@@ -622,11 +656,12 @@ fn normalized_layouts_follow_window_raster_and_clear_only_their_viewports() {
 #[test]
 fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
     use nara_camera_rig::{
-        CameraBounds2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin, CameraTargetGroup2d,
+        CameraConfiner, CameraFollow, CameraFraming, CameraRigPlugin, CameraTargetGroup,
     };
 
     let mut app = app(false);
-    app.add_plugin(CameraRig2dPlugin).unwrap();
+    app.add_plugin(nara_input::InputPlugin).unwrap();
+    app.add_plugin(CameraRigPlugin).unwrap();
     let image = RenderImage2d::allocate_handle().unwrap();
     let world = app.world_mut().unwrap();
     let left = world.spawn(Transform::from_xy(-70.0, 0.0)).id();
@@ -636,21 +671,27 @@ fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
         .id();
     let camera = world
         .spawn((
-            Camera2d {
+            Camera {
                 viewport: ViewportRect::new(0, 0, 100, 100),
-                ..Camera2d::default()
+                ..Camera::default()
                     .with_target(RenderTarget::Image(image))
-                    .with_viewport_height(100.0)
+                    .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                        height: 100.0,
+                        zoom: 1.0,
+                        near: 0.1,
+                        far: 1000.0,
+                    })
+                    .unwrap()
             },
-            CameraRig2d::default().with_smooth_time(0.25),
-            CameraFraming2d {
+            CameraFollow::default().with_smooth_time(0.25),
+            CameraFraming {
                 margin: Vec2::splat(10.0),
                 min_zoom: 0.5,
                 max_zoom: 2.0,
                 ..Default::default()
             },
-            CameraBounds2d::new(Vec2::splat(-100.0), Vec2::splat(100.0)),
-            CameraTargetGroup2d(vec![left, right, hidden]),
+            CameraConfiner::new(Vec2::splat(-100.0), Vec2::splat(100.0)),
+            CameraTargetGroup(vec![left, right, hidden]),
         ))
         .id();
     let sample = |app: &App| {
@@ -686,24 +727,39 @@ fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
         app.world().get::<Transform>(camera),
         Some(&Transform::IDENTITY)
     );
-    assert_eq!(app.world().get::<Camera2d>(camera).unwrap().zoom, 1.0);
+    assert_eq!(
+        app.world().get::<Camera>(camera).unwrap().projection,
+        nara_render_data::CameraProjection::Orthographic {
+            height: 100.0,
+            zoom: 1.0,
+            near: 0.1,
+            far: 1000.0
+        }
+    );
 }
 
 fn virtual_camera_fixture() -> App {
     let mut app = app(false);
-    app.add_plugin(nara_camera_rig::CameraRig2dPlugin).unwrap();
+    app.add_plugin(nara_input::InputPlugin).unwrap();
+    app.add_plugin(nara_camera_rig::CameraRigPlugin).unwrap();
     strict_extract(&mut app);
     app
 }
 
-fn virtual_camera_image() -> Camera2d {
-    Camera2d {
+fn virtual_camera_image() -> Camera {
+    Camera {
         viewport: ViewportRect::new(0, 0, 100, 100),
-        ..Camera2d::default()
+        ..Camera::default()
             .with_target(RenderTarget::Image(
                 RenderImage2d::allocate_handle().unwrap(),
             ))
-            .with_viewport_height(100.0)
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 100.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap()
     }
 }
 
@@ -721,27 +777,27 @@ fn virtual_camera_view(app: &App, entity: Entity) -> ViewMapping2d {
 #[test]
 fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot() {
     use nara_animation::Easing;
-    use nara_camera_rig::VirtualCamera2d;
+    use nara_camera_rig::VirtualCamera;
 
     let mut app = virtual_camera_fixture();
     let world = app.world_mut().unwrap();
     let camera = world
         .spawn((
             virtual_camera_image(),
-            CameraBrain2d::default().with_default_blend(0.5, Easing::Linear),
+            CameraBrain::default().with_default_blend(0.5, Easing::Linear),
         ))
         .id();
     let other = world
-        .spawn((virtual_camera_image(), CameraBrain2d::new(9)))
+        .spawn((virtual_camera_image(), CameraBrain::new(9)))
         .id();
     let tied = [0.0, 4.0].map(|x| {
         world
-            .spawn((VirtualCamera2d::default(), Transform::from_xy(x, 0.0)))
+            .spawn((VirtualCamera::default(), Transform::from_xy(x, 0.0)))
             .id()
     });
     let other_shot = world
         .spawn((
-            VirtualCamera2d {
+            VirtualCamera {
                 channel: 9,
                 ..Default::default()
             },
@@ -750,13 +806,13 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
         .id();
     let hidden = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();
     world.spawn((
-        VirtualCamera2d {
+        VirtualCamera {
             priority: i32::MAX,
             ..Default::default()
         },
         ChildOf(hidden),
     ));
-    world.spawn(VirtualCamera2d {
+    world.spawn(VirtualCamera {
         priority: i32::MAX,
         enabled: false,
         ..Default::default()
@@ -765,10 +821,10 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
         app.update_with_delta(Duration::from_millis(millis))
             .unwrap()
     };
-    let active = |app: &App, entity| app.world().get::<CameraBrain2d>(entity).unwrap().active();
+    let active = |app: &App, entity| app.world().get::<CameraBrain>(entity).unwrap().active();
     let progress = |app: &App| {
         app.world()
-            .get::<CameraBrain2d>(camera)
+            .get::<CameraBrain>(camera)
             .unwrap()
             .blend_progress()
     };
@@ -785,9 +841,9 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
     let world = app.world_mut().unwrap();
     let first = world
         .spawn((
-            VirtualCamera2d {
+            VirtualCamera {
                 priority: 2,
-                viewport_height: Some(200.0),
+                height: Some(200.0),
                 zoom: Some(3.0),
                 ..Default::default()
             },
@@ -813,9 +869,9 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
     let world = app.world_mut().unwrap();
     let next = world
         .spawn((
-            VirtualCamera2d {
+            VirtualCamera {
                 priority: 1,
-                viewport_height: Some(250.0),
+                height: Some(250.0),
                 zoom: Some(4.0),
                 blend_duration: 0.5,
                 blend_easing: Easing::QuadIn,
@@ -824,7 +880,7 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
             Transform::from_xy(80.0, 0.0),
         ))
         .id();
-    world.get_mut::<VirtualCamera2d>(first).unwrap().enabled = false;
+    world.get_mut::<VirtualCamera>(first).unwrap().enabled = false;
     advance(&mut app, 125);
     assert_eq!(active(&app, camera), Some(next));
     assert_eq!(virtual_camera_view(&app, camera), midpoint);
@@ -856,7 +912,15 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
         app.world().get::<Transform>(camera),
         Some(&Transform::IDENTITY)
     );
-    assert_eq!(app.world().get::<Camera2d>(camera).unwrap().zoom, 1.0);
+    assert_eq!(
+        app.world().get::<Camera>(camera).unwrap().projection,
+        nara_render_data::CameraProjection::Orthographic {
+            height: 100.0,
+            zoom: 1.0,
+            near: 0.1,
+            far: 1000.0
+        }
+    );
 }
 
 #[test]
@@ -867,7 +931,7 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
         TimelineTarget, TimelineTrack,
     };
     use nara_asset::{AssetPlugin, add_asset};
-    use nara_camera_rig::VirtualCamera2d;
+    use nara_camera_rig::VirtualCamera;
     use nara_scene::Name;
 
     let mut app = virtual_camera_fixture();
@@ -875,11 +939,11 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
         .unwrap();
     let world = app.world_mut().unwrap();
     let camera = world
-        .spawn((virtual_camera_image(), CameraBrain2d::default()))
+        .spawn((virtual_camera_image(), CameraBrain::default()))
         .id();
     let high = world
         .spawn((
-            VirtualCamera2d {
+            VirtualCamera {
                 priority: 2,
                 ..Default::default()
             },
@@ -888,13 +952,13 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
         .id();
     let cut = world
         .spawn((
-            VirtualCamera2d::default(),
+            VirtualCamera::default(),
             Transform::from_xy(10.0, 0.0),
             Name::new("cut"),
         ))
         .id();
     let blend = world
-        .spawn((VirtualCamera2d::default(), Transform::from_xy(30.0, 0.0)))
+        .spawn((VirtualCamera::default(), Transform::from_xy(30.0, 0.0)))
         .id();
     let timeline = add_asset(
         world,
@@ -929,7 +993,7 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
         app.update_with_delta(Duration::from_millis(millis))
             .unwrap()
     };
-    let active = |app: &App| app.world().get::<CameraBrain2d>(camera).unwrap().active();
+    let active = |app: &App| app.world().get::<CameraBrain>(camera).unwrap().active();
     let center = |app: &App| virtual_camera_view(app, camera).clip_to_world(Vec2::ZERO).x;
     advance(&mut app, 0);
     assert_eq!(active(&app), Some(high));
@@ -945,7 +1009,7 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
     assert!((center(&app) - 30.0).abs() < 1e-5);
     app.world_mut()
         .unwrap()
-        .get_mut::<VirtualCamera2d>(blend)
+        .get_mut::<VirtualCamera>(blend)
         .unwrap()
         .enabled = false;
     advance(&mut app, 125);
@@ -957,14 +1021,15 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
 
 #[test]
 fn extreme_valid_v1_framing_zoom_preserves_validated_camera_shot() {
-    use nara_camera_rig::{CameraFraming2d, CameraRig2d, CameraRig2dPlugin, CameraTargetGroup2d};
+    use nara_camera_rig::{CameraFollow, CameraFraming, CameraRigPlugin, CameraTargetGroup};
 
     let mut app = App::new();
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
-        CameraRig2dPlugin,
+        FlatViewPlugin,
+        nara_input::InputPlugin,
+        CameraRigPlugin,
     ))
     .unwrap();
     let world = app.world_mut().unwrap();
@@ -977,18 +1042,23 @@ fn extreme_valid_v1_framing_zoom_preserves_validated_camera_shot() {
         .id();
     let camera = world
         .spawn((
-            Camera2d {
-                viewport_height: 100.0,
+            Camera {
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: 100.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                },
                 ..Default::default()
             },
             Transform::default(),
-            CameraRig2d::default(),
-            CameraFraming2d {
+            CameraFollow::default(),
+            CameraFraming {
                 min_zoom: f32::MIN_POSITIVE,
                 max_zoom: f32::MIN_POSITIVE,
                 ..Default::default()
             },
-            CameraTargetGroup2d(vec![target]),
+            CameraTargetGroup(vec![target]),
         ))
         .id();
     app.update_with_delta(Duration::from_millis(16)).unwrap();

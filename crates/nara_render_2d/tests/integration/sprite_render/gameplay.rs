@@ -22,10 +22,15 @@ fn nested_parallax_picks_follow_each_view_and_the_latest_scene() {
     let world = app.world_mut().unwrap();
     for center in [10.0, -20.0] {
         world.spawn((
-            Camera2d {
+            Camera {
                 target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
                 viewport: ViewportRect::new(0, 0, 100, 100),
-                viewport_height: 100.0,
+                projection: nara_render_data::CameraProjection::Orthographic {
+                    height: 100.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                },
                 ..Default::default()
             },
             Transform::from_xy(center, 0.0),
@@ -93,21 +98,27 @@ fn nested_parallax_picks_follow_each_view_and_the_latest_scene() {
     }
 }
 
-fn offscreen_camera() -> Camera2d {
-    Camera2d {
+fn offscreen_camera() -> Camera {
+    Camera {
         viewport: Some(ViewportRect::new(20, 10, 100, 100).unwrap()),
-        ..Camera2d::default()
+        ..Camera::default()
             .with_target(RenderTarget::Image(
                 RenderImage2d::allocate_handle().unwrap(),
             ))
-            .with_viewport_height(20.0)
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 20.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap()
     }
 }
 
 #[test]
 fn bare_draw_components_spawn_with_a_complete_spatial_bundle() {
     let mut world = World::new();
-    let camera = world.spawn(Camera2d::default()).id();
+    let camera = world.spawn(Camera::default()).id();
     let sprite = world
         .spawn(Sprite::from_color(Vec2::ONE, Color::WHITE))
         .id();
@@ -133,7 +144,9 @@ fn views_isolate_sprites_tiles_particles_trails_and_lights_by_render_layer() {
     let camera = offscreen_camera();
     let layer = RenderLayers::layer(1);
     let camera0 = world.spawn(camera).id();
-    let camera1 = world.spawn((camera.with_order(1), layer)).id();
+    let camera1 = world
+        .spawn(camera.with_order(1).with_render_layers(layer))
+        .id();
     let sprite0 = world
         .spawn(Sprite::from_color(Vec2::ONE, Color::WHITE))
         .id();
@@ -170,9 +183,9 @@ fn views_isolate_sprites_tiles_particles_trails_and_lights_by_render_layer() {
 
     app.add_systems(
         CoreStage::Extract,
-        (move |mut layers: nara_ecs::Query<&mut RenderLayers>| {
+        (move |mut cameras: nara_ecs::Query<&mut Camera>| {
             // Downstream preparation uses the camera mask captured alongside the view.
-            *layers.get_mut(camera1).unwrap() = RenderLayers::DEFAULT;
+            cameras.get_mut(camera1).unwrap().render_layers = RenderLayers::DEFAULT;
         })
         .after(RenderExtractSet::Views),
     )
@@ -186,7 +199,7 @@ fn views_isolate_sprites_tiles_particles_trails_and_lights_by_render_layer() {
                     .get_mut::<Transform>(trail)
                     .unwrap()
                     .set_xy(Vec2::X * 5.0);
-                *world.get_mut::<RenderLayers>(camera1).unwrap() = layer;
+                world.get_mut::<Camera>(camera1).unwrap().render_layers = layer;
             })
         })
         .unwrap();
@@ -201,8 +214,8 @@ fn views_isolate_sprites_tiles_particles_trails_and_lights_by_render_layer() {
         (camera0, camera1)
     );
     assert_eq!(
-        world.get::<RenderLayers>(camera1),
-        Some(&RenderLayers::DEFAULT)
+        world.get::<Camera>(camera1).unwrap().render_layers,
+        RenderLayers::DEFAULT
     );
     let queued = world.resource::<QueuedSpriteItems>();
     for (index, expected) in [
@@ -316,7 +329,9 @@ fn picking_uses_anchored_transformed_quads_layers_and_painter_order() {
     let camera = offscreen_camera();
     let layer1 = RenderLayers::layer(1);
     let camera0 = world.spawn(camera).id();
-    let camera1 = world.spawn((camera.with_order(1), layer1)).id();
+    let camera1 = world
+        .spawn(camera.with_order(1).with_render_layers(layer1))
+        .id();
     let quad = Sprite::from_color(Vec2::splat(4.0), Color::WHITE);
     let default = world.spawn((quad.clone(), Pickable2d)).id();
     let hidden_parent = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();

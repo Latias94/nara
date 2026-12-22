@@ -12,7 +12,7 @@ use nara_render_core::{
 use nara_scene::spatial::{SpatialPlugin, Transform};
 
 use crate::{
-    Camera2d, Camera2dPlugin, RenderLayers, Trail2d,
+    Camera, FlatViewPlugin, RenderLayers, Trail2d,
     lighting::{
         LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, LightingDefaults2d,
         LightingDiagnostics2d, MAX_LIGHTS_2D, PointLight2d, SpotLight2d, Unlit2d,
@@ -34,7 +34,7 @@ fn scene_lights_cast_shadows_and_reuse_gpu_resources() {
         AssetPlugin,
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -45,9 +45,14 @@ fn scene_lights_cast_shadows_and_reuse_gpu_resources() {
         ambient: Color::rgb(0.08, 0.08, 0.08),
     }));
     world.spawn((
-        Camera2d {
+        Camera {
             target: RenderTarget::Image(image.image()),
-            viewport_height: 6.0,
+            projection: nara_render_data::CameraProjection::Orthographic {
+                height: 6.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            },
             ..Default::default()
         },
         Transform::default(),
@@ -117,7 +122,7 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -128,9 +133,15 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
         ambient: Color::rgb(0.1, 0.1, 0.1),
     }));
     world.spawn(
-        Camera2d::default()
+        Camera::default()
             .with_target(RenderTarget::Image(image.image()))
-            .with_viewport_height(10.0),
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 10.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
     );
     world.spawn(Sprite::from_color(
         Vec2::new(16.0, 10.0),
@@ -348,7 +359,7 @@ fn lighting_fixture(width: u32, height: u32, ambient: Color) -> (App, RenderImag
         AssetPlugin,
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -400,17 +411,21 @@ fn tiled_1024_lights_match_analytic_pixels_and_isolate_views() {
     let intensity = 1.0 / (MAX_LIGHTS_2D / 2) as f32;
     for (index, ((origin, width), lights)) in viewport_data.into_iter().zip(groups).enumerate() {
         let layer = RenderLayers::layer(index as u8);
-        world.spawn((
-            Camera2d {
-                viewport: ViewportRect::new(origin, 0, width, 33),
-                ..Camera2d::default()
-                    .with_target(RenderTarget::Image(image.image()))
-                    .with_viewport_height(33.0)
-                    .with_order(index as i32)
-                    .with_clear_color((index == 0).then_some(Color::BLACK))
-            },
-            layer,
-        ));
+        world.spawn(Camera {
+            viewport: ViewportRect::new(origin, 0, width, 33),
+            ..Camera::default()
+                .with_target(RenderTarget::Image(image.image()))
+                .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                    height: 33.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                })
+                .unwrap()
+                .with_order(index as i32)
+                .with_render_layers(layer)
+                .with_clear_color((index == 0).then_some(Color::BLACK))
+        });
         world.spawn((Sprite::from_color(Vec2::splat(60.0), Color::WHITE), layer));
         for (x, y, radius, color) in lights {
             for _ in 0..MAX_LIGHTS_2D / 2 {
@@ -473,9 +488,15 @@ fn shadow_scene() -> (App, RenderImagePacket, [nara_ecs::Entity; 2]) {
     let (mut app, image) = lighting_fixture(128, 96, Color::BLACK);
     let world = app.world_mut().unwrap();
     world.spawn(
-        Camera2d::default()
+        Camera::default()
             .with_target(RenderTarget::Image(image.image()))
-            .with_viewport_height(9.6),
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 9.6,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
     );
     world.spawn(Sprite::from_color(Vec2::new(13.0, 10.0), Color::WHITE));
     let red = world
@@ -651,15 +672,23 @@ fn lit_additive_preserves_blue_with_clear_load_and_mixed_layers() {
     for (load, mixed) in [(false, false), (true, false), (true, true), (false, true)] {
         let (mut app, image) = lighting_fixture(40, 32, Color::rgb(0.5, 0.5, 0.5));
         let world = app.world_mut().unwrap();
-        let camera = Camera2d::default()
+        let camera = Camera::default()
             .with_target(RenderTarget::Image(image.image()))
-            .with_viewport_height(32.0);
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 32.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap();
         if load {
             // Establish the destination color in an earlier, disjoint view of this target.
-            world.spawn((
-                camera.with_clear_color(blue).with_order(-1),
-                RenderLayers::layer(1),
-            ));
+            world.spawn(
+                camera
+                    .with_clear_color(blue)
+                    .with_order(-1)
+                    .with_render_layers(RenderLayers::layer(1)),
+            );
         }
         world.spawn(camera.with_clear_color((!load).then_some(blue)));
         if mixed {
@@ -698,11 +727,17 @@ fn differently_sized_shadow_views_reuse_one_target_scratch_trio() {
     let (mut app, image) = lighting_fixture(160, 64, Color::BLACK);
     let world = app.world_mut().unwrap();
     for (index, (width, height)) in (12..20).zip(32..40).enumerate() {
-        world.spawn(Camera2d {
+        world.spawn(Camera {
             viewport: ViewportRect::new(20 * index as u32, 0, width, height),
-            ..Camera2d::default()
+            ..Camera::default()
                 .with_target(RenderTarget::Image(image.image()))
-                .with_viewport_height(height as f32)
+                .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                    height: height as f32,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                })
+                .unwrap()
                 .with_order(index as i32)
                 .with_clear_color((index == 0).then_some(Color::BLACK))
         });
@@ -746,9 +781,15 @@ fn hard_shadow_checks_for_a_blocker_beyond_a_long_grazing_wall() {
     let (mut app, image) = lighting_fixture(960, 48, Color::BLACK);
     let world = app.world_mut().unwrap();
     world.spawn(
-        Camera2d::default()
+        Camera::default()
             .with_target(RenderTarget::Image(image.image()))
-            .with_viewport_height(48.0),
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 48.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
     );
     world.spawn(Sprite::from_color(Vec2::new(960.0, 48.0), Color::WHITE));
     world.spawn((
@@ -795,9 +836,15 @@ fn full_budget_overlapping_occluder_polygons_preserve_the_silhouette() {
     let (mut app, image) = lighting_fixture(864, 864, Color::BLACK);
     let world = app.world_mut().unwrap();
     world.spawn(
-        Camera2d::default()
+        Camera::default()
             .with_target(RenderTarget::Image(image.image()))
-            .with_viewport_height(864.0),
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 864.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
     );
     world.spawn(Sprite::from_color(Vec2::splat(864.0), Color::WHITE));
     world.spawn((
@@ -836,9 +883,15 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
     let (mut app, image) = lighting_fixture(48, 32, Color::BLACK);
     let world = app.world_mut().unwrap();
     world.spawn(
-        Camera2d::default()
+        Camera::default()
             .with_target(RenderTarget::Image(image.image()))
-            .with_viewport_height(32.0),
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 32.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
     );
     world.spawn(Sprite::from_color(Vec2::new(48.0, 32.0), Color::WHITE));
     for _ in 0..MAX_LIGHTS_2D - 1 {
@@ -978,9 +1031,15 @@ fn rtt_picking_is_revoked_by_the_device_loss_callback_before_cache_clear() {
     let target = RenderTarget::Image(image.image());
     let world = app.world_mut().unwrap();
     world.spawn(
-        Camera2d::default()
+        Camera::default()
             .with_target(target)
-            .with_viewport_height(16.0),
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 16.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
     );
     let entity = world
         .spawn((
@@ -1028,7 +1087,7 @@ fn split_screen_viewport_clear_renders_unlit_and_lit_hdr_without_overwriting_oth
             AssetPlugin,
             SpatialPlugin,
             RenderPlugin::default(),
-            Camera2dPlugin,
+            FlatViewPlugin,
             ImagePreparePlugin,
             SpriteRenderPlugin,
         ))
@@ -1044,7 +1103,7 @@ fn split_screen_viewport_clear_renders_unlit_and_lit_hdr_without_overwriting_oth
         // First view clears only the left half to red via ClearViewport (must initialize
         // transient HDR / offscreen attachments cleanly without MissingProducer).
         world.spawn((
-            Camera2d::default()
+            Camera::default()
                 .with_target(target)
                 .with_normalized_viewport(NormalizedViewport::new(0.0, 0.0, 0.5, 1.0).unwrap())
                 .with_clear_color(Color::rgb(1.0, 0.0, 0.0))
@@ -1054,7 +1113,7 @@ fn split_screen_viewport_clear_renders_unlit_and_lit_hdr_without_overwriting_oth
         ));
         // Second view clears only the right half to blue via ClearViewport (must preserve red left).
         world.spawn((
-            Camera2d::default()
+            Camera::default()
                 .with_target(target)
                 .with_normalized_viewport(NormalizedViewport::new(0.5, 0.0, 0.5, 1.0).unwrap())
                 .with_clear_color(Color::rgb(0.0, 0.0, 1.0))

@@ -1,6 +1,6 @@
 use nara_core::{Affine2, Vec2};
 use nara_ecs::{
-    Entity, Has, Query, Res, SystemParam, With, Without, World,
+    Entity, Has, Query, Res, SystemParam, With, World,
     bevy_ecs::{entity::Entities, entity_disabling::DefaultQueryFilters},
 };
 use nara_render_core::{ExtractedView, ViewMapping2d};
@@ -10,7 +10,7 @@ use nara_scene::spatial::{
     WorldOriginOffset3d,
 };
 
-use super::{Camera2d, CameraLayers2d};
+use super::{Camera, PreparedFlatViews};
 use crate::inclusive_query::InclusiveQuery;
 
 pub(crate) fn is_disabled(world: &World, node: nara_ecs::bevy_ecs::world::EntityRef<'_>) -> bool {
@@ -26,9 +26,7 @@ pub(crate) fn entity_transform(
 ) -> Option<Affine2> {
     let mapping = view.mapping_2d()?;
     let node = world.get_entity(entity).ok()?;
-    let layers = CameraLayers2d::for_view(world.get_resource(), view, |camera| {
-        world.get::<RenderLayers>(camera).copied()
-    });
+    let layers = RenderLayers::from(view.view_layers);
     if is_disabled(world, node)
         || node
             .get::<InheritedVisibility>()
@@ -38,7 +36,9 @@ pub(crate) fn entity_transform(
         return None;
     }
     let mut transform = crate::projected_affine(node.get::<GlobalTransform>()?)?;
-    if let Some(placement) = world_placement(world, entity, mapping) {
+    if enabled(world, view)
+        && let Some(placement) = world_placement(world, entity, mapping)
+    {
         transform.translation = placement.presented;
     }
     Some(transform)
@@ -136,6 +136,13 @@ fn local_origin(
         .or_else(|| local.map(|transform| transform.translation.to_array().map(f64::from)))
 }
 
+/// Manual views without a physical flat camera use the default parallax policy.
+pub fn enabled(world: &World, view: &ExtractedView) -> bool {
+    world
+        .get_resource::<PreparedFlatViews>()
+        .is_none_or(|views| views.parallax_enabled(view.id))
+}
+
 pub fn world_placement(
     world: &World,
     entity: Entity,
@@ -175,10 +182,10 @@ impl ParallaxScratch {
                         node.get::<Transform>(),
                         node.get::<SpatialAffineOverride>(),
                     ),
-                    layer: node
-                        .get::<ParallaxLayer2d>()
-                        .copied()
-                        .filter(|_| !node.contains::<Camera2d>() && !is_disabled(world, node)),
+                    layer: node.get::<ParallaxLayer2d>().copied().filter(|_| {
+                        node.get::<Camera>().and_then(Camera::flat).is_none()
+                            && !is_disabled(world, node)
+                    }),
                     exempt: node.contains::<OriginExempt>(),
                 })
             },
@@ -278,15 +285,24 @@ type ParallaxNodes<'w, 's> = InclusiveQuery<
 
 #[derive(SystemParam)]
 pub struct ParallaxScene<'w, 's> {
-    layers: Query<'w, 's, (), (With<ParallaxLayer2d>, Without<Camera2d>)>,
+    layers: Query<'w, 's, Option<&'static Camera>, With<ParallaxLayer2d>>,
+    views: Option<Res<'w, PreparedFlatViews>>,
     nodes: ParallaxNodes<'w, 's>,
     entities: &'w Entities,
     origin: Option<Res<'w, WorldOriginOffset3d>>,
 }
 
 impl ParallaxScene<'_, '_> {
+    pub fn enabled(&self, view: &ExtractedView) -> bool {
+        self.views
+            .as_deref()
+            .is_none_or(|views| views.parallax_enabled(view.id))
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.layers.is_empty()
+        self.layers
+            .iter()
+            .all(|camera| camera.and_then(Camera::flat).is_some())
     }
 
     pub fn placement(&self, entity: Entity, mapping: ViewMapping2d) -> Option<ParallaxPlacement> {
@@ -313,7 +329,13 @@ impl ParallaxScene<'_, '_> {
                     parent: parent.map(ChildOf::parent),
                     global: global.copied(),
                     local: local_origin(local, exact),
-                    layer: layer.filter(|_| self.layers.contains(entity)).copied(),
+                    layer: layer
+                        .filter(|_| {
+                            self.layers
+                                .get(entity)
+                                .is_ok_and(|camera| camera.and_then(Camera::flat).is_none())
+                        })
+                        .copied(),
                     exempt,
                 })
             },

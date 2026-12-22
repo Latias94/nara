@@ -14,7 +14,7 @@ use nara_scene::spatial::{
 };
 
 use nara_render_2d::{
-    camera::{CameraLayers2d, parallax},
+    camera::parallax,
     sprite::{PainterOrder, Sprite, painter_hierarchy_root},
 };
 pub use nara_render_frame::PresentedSpriteHit2d as RayPickHit2d;
@@ -293,14 +293,17 @@ impl RayPickQuery2d {
         let mapping = view.mapping_2d()?;
         in_viewport(view, screen_position)?;
         let world_position = view.viewport_to_world(screen_position)?;
-        let layers = CameraLayers2d::for_view(world.get_resource(), view, |entity| {
-            world.get::<RenderLayers>(entity).copied()
-        });
+        let layers = RenderLayers::from(view.view_layers);
+        let parallax = parallax::enabled(world, view);
         let entity = pick_with_translation(
             world,
             world_position,
             layers,
-            |entity| parallax::world_placement(world, entity, mapping),
+            |entity| {
+                parallax
+                    .then(|| parallax::world_placement(world, entity, mapping))
+                    .flatten()
+            },
             policy,
         )?;
         Some(RayPickHit2d {
@@ -371,7 +374,7 @@ mod plugin {
     use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputSet, InputWindowEvent};
     use nara_render_data::{CanvasGroup2d, ClipMask2d, RenderLayers};
     use nara_render_frame::{
-        PresentedPoint2d, RenderPresentationStamp, ViewMapping2d, WorldPointer,
+        PresentedPoint2d, RenderPresentationStamp, RenderViewId, ViewMapping2d, WorldPointer,
         view::{AdditionalViews, RenderExtractSet, ViewDimension},
     };
     use nara_scene::{
@@ -384,7 +387,7 @@ mod plugin {
     use nara_window::{Window, WindowId};
 
     use nara_render_2d::{
-        camera::{CameraLayers2d, parallax::ParallaxScene},
+        camera::parallax::ParallaxScene,
         mesh2d::{Mesh2dAsset, skin::SkinScene},
         sprite::Sprite,
     };
@@ -436,8 +439,9 @@ mod plugin {
                 )?
                 .add_systems(
                     Extract,
-                    publish_pick_origin
-                        .after(SpatialExtractSet::Camera2d)
+                    (capture_parallax, publish_pick_origin)
+                        .chain()
+                        .after(SpatialExtractSet::FlatViews)
                         .before(SpatialExtractSet::MergeViews)
                         .in_set(RenderExtractSet::AdditionalViews),
                 )?
@@ -466,6 +470,9 @@ mod plugin {
         focus: WindowFocus,
         stale: BTreeMap<WindowId, RenderPresentationStamp>,
         captured: BTreeMap<u64, PickOrigin>,
+        // CPU-only packets have no submitted geometry. Keep policy changes until
+        // the displayed windows have advanced past the corresponding extraction.
+        without_parallax: BTreeMap<u64, Vec<RenderViewId>>,
         retained: BTreeMap<WindowId, (RenderPresentationStamp, PickOrigin)>,
     }
 
@@ -473,6 +480,37 @@ mod plugin {
     struct PickOrigin {
         offset: [f64; 3],
         cursor: usize,
+    }
+
+    fn capture_parallax(
+        prepared: Option<Res<nara_render_2d::PreparedFlatViews>>,
+        pointer: WorldPointer,
+        windows: Query<&Window>,
+        now: Res<RealTime>,
+        mut state: ResMut<PickWindows2d>,
+    ) {
+        if let Some(prepared) = prepared {
+            let fixed = prepared.views_without_parallax();
+            let previous = state
+                .without_parallax
+                .last_key_value()
+                .map_or(&[][..], |(_, ids)| ids.as_slice());
+            if fixed != previous {
+                state.without_parallax.insert(now.frame, fixed.to_vec());
+            }
+            if state.without_parallax.len() > 1 {
+                let oldest = windows
+                    .iter()
+                    .filter_map(|window| pointer.presentation_stamp(window.id))
+                    .filter(|stamp| stamp.submission_id.is_none())
+                    .map(|stamp| stamp.frame_index)
+                    .min()
+                    .unwrap_or(now.frame);
+                if let Some((&keep, _)) = state.without_parallax.range(..=oldest).next_back() {
+                    state.without_parallax.retain(|&frame, _| frame >= keep);
+                }
+            }
+        }
     }
 
     fn publish_pick_origin(
@@ -636,9 +674,14 @@ mod plugin {
 
     #[derive(SystemParam)]
     struct PickSources<'w, 's> {
-        camera_layers: Option<Res<'w, CameraLayers2d>>,
-        cameras: Query<'w, 's, &'static RayPick2d>,
-        render_layers: Query<'w, 's, &'static RenderLayers>,
+        cameras: Query<
+            'w,
+            's,
+            (
+                &'static RayPick2d,
+                Option<&'static nara_render_data::Camera>,
+            ),
+        >,
         sprites: PickableSpriteQuery<'w, 's>,
         sprite_parents: Query<'w, 's, (&'static Sprite, &'static GlobalTransform)>,
         locked: Query<'w, 's, (), (With<PickLocked2d>, Allow<Disabled>)>,
@@ -694,7 +737,9 @@ mod plugin {
                 sources
                     .cameras
                     .get(camera)
-                    .map_or(4.0, |camera| camera.drag_threshold)
+                    .ok()
+                    .filter(|(_, camera)| camera.is_none_or(|c| c.flat().is_some()))
+                    .map_or(4.0, |(pick, _)| pick.drag_threshold)
             },
             &mut events,
         );
@@ -745,7 +790,15 @@ mod plugin {
             seat,
             pointer: source,
             logical_position,
-            hit: sources.pick(projected, shift)?,
+            hit: sources.pick(
+                projected,
+                shift,
+                state
+                    .without_parallax
+                    .range(..=projected.frame_index)
+                    .next_back()
+                    .is_none_or(|(_, fixed)| !fixed.contains(&projected.view)),
+            )?,
         })
     }
 
@@ -805,6 +858,7 @@ mod plugin {
             &self,
             projected: PresentedPoint2d,
             shift: PresentationShift,
+            parallax_enabled: bool,
         ) -> Option<RayPickHit2d> {
             let policy = self.assets.policy.as_deref().copied().unwrap_or_default();
             let displacement = |entity| shift.for_entity(entity, &self.origins);
@@ -826,16 +880,11 @@ mod plugin {
                 hit.world_position = shift_point(hit.world_position, displacement(hit.entity));
                 return hit.world_position.is_finite().then_some(hit);
             }
-            let layers = CameraLayers2d::for_view_id(
-                self.camera_layers.as_deref(),
-                projected.view,
-                projected.camera,
-                |entity| self.render_layers.get(entity).ok().copied(),
-            );
+            let layers = RenderLayers::from(projected.view_layers);
             if !projected.world_position.is_finite() || layers.is_empty() {
                 return None;
             }
-            let has_parallax = !self.parallax.is_empty();
+            let has_parallax = parallax_enabled && !self.parallax.is_empty();
             let projection_for = |entity| {
                 let shift = displacement(entity);
                 if shift[0] == 0.0 && shift[1] == 0.0 {
@@ -959,8 +1008,9 @@ mod plugin {
                         -displacement(entity)[1],
                     ),
                     |entity| {
-                        self.parallax
-                            .placement(entity, projected.mapping)
+                        has_parallax
+                            .then(|| self.parallax.placement(entity, projected.mapping))
+                            .flatten()
                             .map(|pose| pose.presented)
                     },
                     |entity, host, mesh| self.skin_scene.palette(entity, host, mesh).ok(),

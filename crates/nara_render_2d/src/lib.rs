@@ -30,7 +30,7 @@ pub mod tilemap;
 pub mod trail;
 
 #[cfg(feature = "runtime")]
-pub use camera::{CAMERA_2D_PLUGIN_ID, Camera2d, Camera2dPlugin};
+pub use camera::{Camera, FLAT_VIEW_PLUGIN_ID, FlatViewPlugin, FlatViewSet, PreparedFlatViews};
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub use gpu::GpuParticlePlayback;
 pub use nara_render_data::{
@@ -59,7 +59,7 @@ pub mod prelude {
         SpriteFrameState,
     };
     #[cfg(feature = "runtime")]
-    pub use crate::camera::{Camera2d, Camera2dPlugin, ParallaxLayer2d};
+    pub use crate::camera::{Camera, FlatViewPlugin, ParallaxLayer2d};
     #[cfg(any(feature = "sprites", feature = "tiles"))]
     pub use crate::material::SpriteMaterial;
     #[cfg(feature = "material")]

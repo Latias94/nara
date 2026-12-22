@@ -339,7 +339,7 @@ fn extra_mesh_target_uses_current_producers_and_reports_missing_bindings() {
     );
     check(Require);
     edit(&mut runner, |world| {
-        world.spawn((camera(extra, Color::GREEN), RenderLayers::NONE));
+        world.spawn(camera(extra, Color::GREEN).with_render_layers(RenderLayers::NONE));
     });
     let output = runner.step(STEP).unwrap();
     let pixels = runner.readback_primary(&output).unwrap();

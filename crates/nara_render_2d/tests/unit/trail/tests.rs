@@ -40,8 +40,8 @@ fn moving_only_parallax_offset_records_a_non_degenerate_ribbon() {
         .next()
         .unwrap();
     assert_eq!(start.center, end.center);
-    let (first, first_offset) = start.place(Vec2::ZERO);
-    let (second, second_offset) = end.place(Vec2::ZERO);
+    let (first, first_offset) = start.place(Some(Vec2::ZERO));
+    let (second, second_offset) = end.place(Some(Vec2::ZERO));
     assert!((second - first).perp_dot(first_offset + second_offset) > 0.0);
 }
 

@@ -3,7 +3,7 @@ use nara_render_core::runtime_integration::PresentedDepthPanels;
 use nara_render_core::{RenderImage2d, ViewLoadOp};
 
 use super::*;
-use crate::UiPresentation;
+use crate::{ProjectedWorldHud, UiPresentation};
 
 impl FretOverlay {
     fn publish(&mut self, frame: &RenderFramePacket) {
@@ -81,12 +81,20 @@ impl FretOverlay {
 }
 
 impl RenderPresentationHook for FretOverlay {
-    fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
+    fn on_window_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
         self.retire_unused_pass_states(Some(frame.target().logical_id()));
         let RenderFrameTarget::Window(window) = frame.target() else {
             return;
         };
         let stamp = frame.presentation_stamp();
+        // Recording and submission borrow the same immutable World. The host may
+        // run another extraction before it actually displays this window.
+        if matches!(self.kind, OverlayKind::Screen)
+            && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
+        {
+            self.pending_hud
+                .insert((window.id, stamp), hud.capture(frame));
+        }
         let records: Vec<_> = self
             .recorded
             .extract_if(.., |record| {
@@ -100,6 +108,7 @@ impl RenderPresentationHook for FretOverlay {
 
     fn on_window_discarded(&mut self, window: WindowId, stamp: RenderPresentationStamp) {
         self.pending.remove(&(window, stamp));
+        self.pending_hud.remove(&(window, stamp));
     }
 
     fn on_presented(
@@ -110,6 +119,13 @@ impl RenderPresentationHook for FretOverlay {
         let RenderFrameTarget::Window(window) = frame.target() else {
             return Ok(());
         };
+        if let Some(snapshot) = self
+            .pending_hud
+            .remove(&(window.id, frame.presentation_stamp()))
+            && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
+        {
+            hud.present(RenderTarget::Window(window.id), snapshot);
+        }
         self.windows.insert(window.id);
         self.publish(frame);
         let stamp = frame.presentation_stamp();
@@ -156,20 +172,27 @@ impl RenderPresentationHook for FretOverlay {
         Ok(())
     }
 
-    fn on_image_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
+    fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
         self.retire_unused_pass_states(Some(frame.target().logical_id()));
         if matches!(self.kind, OverlayKind::World) {
             self.publish(frame);
+        } else if let Some(hud) = world.get_resource::<ProjectedWorldHud>() {
+            hud.present(frame.target().logical_id(), hud.capture(frame));
         }
     }
 
     fn on_image_invalidated(
         &mut self,
-        _world: &World,
+        world: &World,
         image: Handle<RenderImage2d>,
         stamp: Option<RenderPresentationStamp>,
     ) {
         self.retire_target_pass_states(RenderTarget::Image(image));
+        if matches!(self.kind, OverlayKind::Screen)
+            && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
+        {
+            hud.retire(RenderTarget::Image(image), stamp);
+        }
         if matches!(self.kind, OverlayKind::World) {
             for surface in self.surfaces.borrow_mut().values_mut() {
                 if stamp.is_none_or(|stamp| {
@@ -187,6 +210,12 @@ impl RenderPresentationHook for FretOverlay {
     fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
         self.retire_target_pass_states(RenderTarget::Window(window));
         self.pending.retain(|(target, _), _| *target != window);
+        self.pending_hud.retain(|(target, _), _| *target != window);
+        if matches!(self.kind, OverlayKind::Screen)
+            && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
+        {
+            hud.retire(RenderTarget::Window(window), None);
+        }
         for surface in self
             .surfaces
             .borrow_mut()
@@ -209,6 +238,12 @@ impl RenderPresentationHook for FretOverlay {
 
     fn on_surface_detached(&mut self, world: &mut World) {
         self.pending.clear();
+        self.pending_hud.clear();
+        if matches!(self.kind, OverlayKind::Screen)
+            && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
+        {
+            hud.clear_presentations();
+        }
         for window in std::mem::take(&mut self.windows) {
             self.on_surface_invalidated(world, window);
             if matches!(self.kind, OverlayKind::Screen) {

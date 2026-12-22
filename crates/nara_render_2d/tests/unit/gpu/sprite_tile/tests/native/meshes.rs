@@ -144,7 +144,7 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn native_meshes_read_each_render_target_before_the_window_draw() {
-    use crate::{Camera2d, Camera2dPlugin, sprite_render::SpriteRenderPlugin};
+    use crate::{Camera, FlatViewPlugin, sprite_render::SpriteRenderPlugin};
     use nara_app::App;
     use nara_render_core::{
         RenderFrameBuilder, RenderImageTargets, RenderPlugin, image::ImagePreparePlugin,
@@ -160,7 +160,7 @@ fn native_meshes_read_each_render_target_before_the_window_draw() {
         AssetPlugin,
         ImagePlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         Mesh2dPlugin,
         SpriteRenderPlugin,
@@ -171,7 +171,14 @@ fn native_meshes_read_each_render_target_before_the_window_draw() {
     world.spawn(window.clone());
     world.insert_resource(PrimaryWindowId(window.id));
     world.spawn((
-        Camera2d::default().with_viewport_height(4.0),
+        Camera::default()
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: 4.0,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap(),
         Transform::IDENTITY,
     ));
     let extent = harness.packet_target.extent();
@@ -179,10 +186,10 @@ fn native_meshes_read_each_render_target_before_the_window_draw() {
     for (packet, color) in [(harness.packet_target, Color::RED), (image, Color::GREEN)] {
         world.resource_mut::<RenderImageTargets>().insert(packet);
         world.spawn((
-            Camera2d::default()
+            Camera::default()
                 .with_target(RenderTarget::Image(packet.image()))
-                .with_clear_color(color),
-            RenderLayers::NONE,
+                .with_clear_color(color)
+                .with_render_layers(RenderLayers::NONE),
             Transform::IDENTITY,
         ));
     }
@@ -230,7 +237,7 @@ fn native_meshes_read_each_render_target_before_the_window_draw() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
-    use crate::{Camera2d, Camera2dPlugin, sprite_render::SpriteRenderPlugin};
+    use crate::{Camera, FlatViewPlugin, sprite_render::SpriteRenderPlugin};
     use nara_app::App;
     use nara_ecs::bevy_ecs::message::Messages;
     use nara_input::{
@@ -258,7 +265,7 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
         ImagePlugin,
         Mesh2dPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -272,9 +279,14 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
     let world = app.world_mut().unwrap();
     world.insert_resource(PrimaryWindowId(window.id));
     world.spawn(window.clone());
-    world.spawn(Camera2d {
+    world.spawn(Camera {
         target,
-        viewport_height: 4.0,
+        projection: nara_render_data::CameraProjection::Orthographic {
+            height: 4.0,
+            zoom: 1.0,
+            near: 0.1,
+            far: 1000.0,
+        },
         clear_color: Some(Color::BLACK),
         ..Default::default()
     });
@@ -581,4 +593,69 @@ fn downlevel_skinning_stops_stock_and_custom_before_pipeline_creation() {
         assert_eq!(promotion::scene(&mut harness).pipelines.counts(), [0; 4]);
         harness.renderer.check_errors().unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mesh_pixels_follow_the_extracted_parallax_switch_after_live_camera_edits() {
+    use crate::Camera;
+    use nara_render_data::{ParallaxLayer2d, Pickable2d};
+    let mut harness = NativeSceneTest::new();
+    let mut app = visual::sprite_scene(&harness, Color::BLACK);
+    app.add_plugins((AssetPlugin, ImagePlugin, Mesh2dPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let camera = world
+        .query::<(nara_ecs::Entity, &Camera)>()
+        .single(world)
+        .unwrap()
+        .0;
+    world.entity_mut(camera).insert(Transform::from_xy(2., 0.));
+    let rect = Mesh2dAsset::try_rect(Vec2::splat(2.), [0., 1., 0., 1.]).unwrap();
+    let handle = nara_asset::add_asset(world, rect).unwrap();
+    let mesh = world
+        .spawn((
+            Mesh2d::new(handle),
+            Transform::IDENTITY,
+            Pickable2d,
+            ParallaxLayer2d {
+                factor: Vec2::ONE,
+                offset: Vec2::ZERO,
+            },
+        ))
+        .id();
+    for enabled in [true, false] {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .get_mut::<Camera>(camera)
+            .unwrap()
+            .flat_mut()
+            .unwrap()
+            .parallax = !enabled;
+        let views = world.resource::<ExtractedViews>();
+        let frame = harness.capture(world, views);
+        harness
+            .renderer
+            .render_to_view(
+                world,
+                &frame.input,
+                RenderTargetView {
+                    view: &harness.view,
+                    format: NativeSceneTest::FORMAT,
+                    extent: harness.packet_target.extent(),
+                },
+            )
+            .unwrap();
+        let pixels = harness.read_pixels(&harness.target);
+        for column in [2, 4] {
+            let covered = column == if enabled { 4 } else { 2 };
+            assert_eq!(pixels[2][column], if covered { GREEN } else { BLACK });
+            let view = &views.as_slice()[0];
+            let pose = crate::camera::parallax::entity_transform(world, mesh, view).unwrap();
+            let center = view.world_to_viewport(pose.translation).unwrap();
+            assert_eq!(center.x == column as f32, covered);
+        }
+    }
+    harness.renderer.check_errors().unwrap();
 }

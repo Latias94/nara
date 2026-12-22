@@ -17,7 +17,7 @@ use nara_window::{PrimaryWindowId, Window, WindowId, WindowResolution};
 
 #[cfg(feature = "shader-reflect")]
 use crate::{
-    Camera2d, Camera2dPlugin, material::Material2dBinding, sprite::Sprite,
+    Camera, FlatViewPlugin, material::Material2dBinding, sprite::Sprite,
     sprite_render::SpriteRenderPlugin,
 };
 
@@ -58,7 +58,7 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
         app.add_plugins((
             SpatialPlugin,
             RenderPlugin::default(),
-            Camera2dPlugin,
+            FlatViewPlugin,
             ImagePreparePlugin,
             SpriteRenderPlugin,
         ))
@@ -70,9 +70,15 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
             .resource_mut::<RenderImageTargets>()
             .insert(harness.packet_target);
         world.spawn(
-            Camera2d::default()
+            Camera::default()
                 .with_target(target)
-                .with_viewport_height(4.0)
+                .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                    height: 4.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                })
+                .unwrap()
                 .with_clear_color(Color::BLACK),
         );
         let mut images = Assets::default();
@@ -231,7 +237,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     app.add_plugins((
         SpatialPlugin,
         RenderPlugin::default(),
-        Camera2dPlugin,
+        FlatViewPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))
@@ -243,12 +249,18 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     ] {
         world.resource_mut::<RenderImageTargets>().insert(image);
         world.spawn((
-            Camera2d::default()
+            Camera::default()
                 .with_target(RenderTarget::Image(image.image()))
-                .with_viewport_height(4.0)
-                .with_clear_color(Color::BLACK),
+                .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                    height: 4.0,
+                    zoom: 1.0,
+                    near: 0.1,
+                    far: 1000.0,
+                })
+                .unwrap()
+                .with_clear_color(Color::BLACK)
+                .with_render_layers(layers),
             Transform::default(),
-            layers,
         ));
     }
     world.spawn((
