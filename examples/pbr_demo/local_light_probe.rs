@@ -13,9 +13,9 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let position = Vec3::new(3.5, 3.2, 5.0);
     let view = Quat::from_rotation_arc(Vec3::NEG_Z, -position.normalize());
     world.spawn((
-        Camera3d {
+        Camera {
             target,
-            ..Default::default()
+            ..Camera::pbr_3d()
         },
         Transform {
             translation: position,

@@ -187,7 +187,7 @@ fn setup(
             rotation,
             ..Default::default()
         },
-        Projection3d::Perspective {
+        CameraProjection::Perspective {
             fov_y,
             near: clearance * 0.05,
             far: None,

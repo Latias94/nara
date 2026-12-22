@@ -18,6 +18,7 @@ pub fn plugin(world_canvas: Option<WorldCanvas>) -> PluginDefinition {
         bytes.push(1);
         bytes.extend_from_slice(&canvas.extent().width.to_le_bytes());
         bytes.extend_from_slice(&canvas.extent().height.to_le_bytes());
+        bytes.extend([canvas.scale() as u8, canvas.sampling() as u8]);
         let color = canvas.bar_color();
         for value in [color.r, color.g, color.b, color.a] {
             bytes.extend_from_slice(&value.to_bits().to_le_bytes());

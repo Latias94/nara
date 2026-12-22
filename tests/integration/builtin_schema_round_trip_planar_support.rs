@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use nara_asset::model::{Material3dAsset, Material3dDescriptor};
 use nara_core::{Color, Mat4, Vec3};
 use nara_ecs::{Entity, World};
-use nara_render_3d::{DirectionalLight, Gpu3dPass, Mesh3d, Projection3d, StandardMaterial};
+use nara_render_3d::{CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, StandardMaterial};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewPipelineId, ViewportRect,
@@ -42,8 +42,8 @@ pub(super) fn image(extent: Extent2d) -> RenderImagePacket {
     RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap()
 }
 
-pub(super) fn perspective(fov_y: f32) -> Projection3d {
-    Projection3d::Perspective {
+pub(super) fn perspective(fov_y: f32) -> CameraProjection {
+    CameraProjection::Perspective {
         fov_y,
         near: 0.1,
         far: None,
@@ -54,12 +54,13 @@ pub(super) fn view(
     camera: Entity,
     image: RenderImagePacket,
     world_from_camera: Mat4,
-    projection: Projection3d,
+    projection: CameraProjection,
 ) -> ExtractedView {
     let viewport = ViewportRect::from_extent(image.extent()).unwrap();
     ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        Default::default(),
         RenderTarget::Image(image.image()),
         viewport,
         projection

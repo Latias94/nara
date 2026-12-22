@@ -435,7 +435,7 @@ fn verify_live_transitions(
     // 3. Fixed-camera live Noon -> Night transition (isolating lighting + auto-exposure delta).
     runner.runtime_mut().with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
-            let mut query = world.query::<(&mut Camera3d, &mut DayNightCycle3d)>();
+            let mut query = world.query::<(&mut Camera, &mut DayNightCycle3d)>();
             for (mut camera, mut cycle) in query.iter_mut(world) {
                 cycle.time_of_day_hours = Preset::Night.hour();
                 camera.reset_history();
@@ -454,7 +454,7 @@ fn verify_live_transitions(
     // Restore Noon before proceeding to the 25 s physics circuit.
     runner.runtime_mut().with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
-            let mut query = world.query::<(&mut Camera3d, &mut DayNightCycle3d)>();
+            let mut query = world.query::<(&mut Camera, &mut DayNightCycle3d)>();
             for (mut camera, mut cycle) in query.iter_mut(world) {
                 cycle.time_of_day_hours = Preset::Noon.hour();
                 camera.reset_history();

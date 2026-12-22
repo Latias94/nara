@@ -208,7 +208,7 @@ pub(super) fn observe(
     (animations, tweens, shakes): (
         Query<(&AnimationPlayer, &Transform)>,
         Query<&Tween2d>,
-        Query<&CameraShake2dState>,
+        Query<&CameraShakeState>,
     ),
     maps: Query<(Ref<TilemapSource>, &TilemapAsset, &TilemapColliders2d)>,
     (tilesets, compounds): (Res<Assets<TileSetAsset>>, Query<&CompoundCollider2d>),

@@ -1,6 +1,7 @@
 use nara_app::{Plugin, PluginGroup, PluginGroupBuilder};
 #[cfg(any(
     feature = "debug-hud",
+    all(feature = "runtime-ui", feature = "render-3d"),
     all(feature = "scene-3d", feature = "scene-cooked"),
     feature = "runtime-2d",
     feature = "ragdoll",
@@ -34,6 +35,8 @@ impl PluginGroup for MinimalPlugins {
             feature = "runtime-ui"
         ))]
         let plugins = plugins.add_default::<nara_render_data::RenderDataPlugin>();
+        #[cfg(any(feature = "render-wgpu", feature = "runtime-2d"))]
+        let plugins = plugins.add_default::<SpatialRenderSchedulePlugin>();
         #[cfg(feature = "runtime-input")]
         let plugins = plugins.add_default::<nara_input::InputPlugin>();
         #[cfg(feature = "replay")]
@@ -89,11 +92,81 @@ impl Plugin for TilemapSchedulePlugin {
     }
 }
 
-#[cfg(feature = "render-wgpu")]
+#[cfg(all(
+    feature = "runtime-ui",
+    any(feature = "runtime-2d", feature = "render-3d")
+))]
+/// Orders UI mount asset requests after per-view atmosphere composition.
+/// Included in DefaultPlugins. Install after UiPlugin in custom plugin groups.
+#[derive(Default)]
+pub struct AtmosphereUiSchedulePlugin;
+
+#[cfg(all(
+    feature = "runtime-ui",
+    any(feature = "runtime-2d", feature = "render-3d")
+))]
+impl Plugin for AtmosphereUiSchedulePlugin {
+    fn declaration() -> &'static nara_app::PluginDeclaration {
+        use nara_app::{PluginCategory, PluginDeclaration, PluginId, RollbackCompatibility};
+        const DECLARATION: PluginDeclaration = PluginDeclaration::new(
+            PluginId::new("nara.atmosphere.ui-schedule"),
+            PluginCategory::Runtime,
+        )
+        .requires_plugins(&[nara_ui::UI_PLUGIN_ID])
+        .with_rollback_compatibility(RollbackCompatibility::PresentationOnly);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        use nara_ecs::{IntoScheduleConfigs, SystemSet, bevy_ecs::schedule::NodeId};
+        use nara_render_data::AtmosphereSet;
+        use nara_scene::spatial::SpatialExtractSet;
+        // UI mount and HUD publication both depend directly on merged views.
+        // Complete composition first, before mount requests mutate AssetServer.
+        let label = nara_app::CoreStage::Extract;
+        let graph = app
+            .get_schedule(label)
+            .expect("UiPlugin installs Extract")
+            .graph();
+        let publish = graph
+            .system_sets
+            .get_key(SpatialExtractSet::PublishViews.intern())
+            .expect("UiPlugin publishes views");
+        let views = graph
+            .system_sets
+            .get_key(nara_render_core::view::RenderExtractSet::Views.intern())
+            .expect("UiPlugin consumes merged views");
+        let members = graph.hierarchy().graph();
+        let mounts: Vec<_> = graph
+            .systems
+            .iter()
+            .filter(|(key, _, _)| {
+                graph
+                    .dependency()
+                    .graph()
+                    .contains_edge(NodeId::Set(views), NodeId::System(*key))
+                    && members.contains_edge(NodeId::Set(publish), NodeId::System(*key))
+            })
+            .flat_map(|(_, system, _)| system.default_system_sets())
+            .collect();
+        if mounts.is_empty() {
+            return Err(nara_app::PluginError::SetupFailed {
+                plugin: Self::declaration().id,
+                message: "UI publication must be installed before atmosphere scheduling".into(),
+            });
+        }
+        for mount in mounts {
+            app.configure_sets(label, AtmosphereSet::Pbr.before(mount))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "render-wgpu", feature = "runtime-2d"))]
 #[derive(Default)]
 struct SpatialRenderSchedulePlugin;
 
-#[cfg(feature = "render-wgpu")]
+#[cfg(any(feature = "render-wgpu", feature = "runtime-2d"))]
 impl Plugin for SpatialRenderSchedulePlugin {
     fn declaration() -> &'static nara_app::PluginDeclaration {
         use nara_app::{PluginCategory, PluginDeclaration, PluginId, RollbackCompatibility};
@@ -107,11 +180,21 @@ impl Plugin for SpatialRenderSchedulePlugin {
 
     fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
         use nara_ecs::IntoScheduleConfigs;
-        use nara_render_core::runtime_integration::RenderExtractSet;
+        use nara_render_core::view::RenderExtractSet;
         use nara_scene::spatial::SpatialExtractSet;
         app.configure_sets(
             nara_app::CoreStage::Extract,
-            RenderExtractSet::Views.in_set(SpatialExtractSet::MergeViews),
+            // The merge set is empty in a headless app. Keep downstream readers
+            // ordered even without the frame host's merge system.
+            RenderExtractSet::Views
+                .in_set(SpatialExtractSet::MergeViews)
+                .after(SpatialExtractSet::FlatViews),
+        )?;
+        // A mixed build can run the rig with just the PBR backend installed.
+        #[cfg(feature = "runtime-2d")]
+        app.configure_sets(
+            nara_app::CoreStage::Extract,
+            nara_render_2d::FlatViewSet::PrepareOverrides.in_set(SpatialExtractSet::FlatViews),
         )?;
         Ok(())
     }
@@ -308,7 +391,6 @@ impl PluginGroup for DefaultPlugins {
             if windowed || self.render_offscreen {
                 plugins
                     .add_default::<nara_render_core::RenderPlugin>()
-                    .add_default::<SpatialRenderSchedulePlugin>()
                     .add_default::<nara_post_process::PostProcessPlugin>()
             } else {
                 plugins
@@ -336,14 +418,14 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins.add_default::<nara_sprite_anim::SpriteAnimationPlugin>();
         #[cfg(feature = "runtime-2d")]
         let plugins = plugins
-            .add_default::<nara_render_2d::Camera2dPlugin>()
+            .add_default::<nara_render_2d::FlatViewPlugin>()
             .add_definition(optional_default::<
                 nara_render_2d::animation::SpriteAnimation2dProjectionPlugin,
             >())
             .add_default::<nara_render_2d::mesh2d::Mesh2dPlugin>()
             .add_default::<nara_render_2d::particles::ParticlePlugin>();
-        #[cfg(feature = "camera-rig-2d")]
-        let plugins = plugins.add_default::<nara_camera_rig::CameraRig2dPlugin>();
+        #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
+        let plugins = plugins.add_default::<nara_camera_rig::CameraRigPlugin>();
         #[cfg(feature = "picking-2d")]
         let plugins = plugins.add_default::<nara_picking::RayPick2dPlugin>();
         #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
@@ -362,6 +444,11 @@ impl PluginGroup for DefaultPlugins {
         };
         #[cfg(feature = "runtime-ui")]
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
+        #[cfg(all(
+            feature = "runtime-ui",
+            any(feature = "runtime-2d", feature = "render-3d")
+        ))]
+        let plugins = plugins.add_definition(optional_default::<AtmosphereUiSchedulePlugin>());
         #[cfg(feature = "debug-draw")]
         let plugins = if wants_render {
             plugins.add_default::<crate::debug_draw::DeveloperGeometryPlugin>()
@@ -403,8 +490,6 @@ impl PluginGroup for DefaultPlugins {
         } else {
             plugins
         };
-        #[cfg(feature = "camera-rig-3d")]
-        let plugins = plugins.add_default::<nara_camera_rig::CameraRig3dPlugin>();
         #[cfg(feature = "picking-3d")]
         let plugins = plugins.add_default::<nara_picking::RayPick3dPlugin>();
         #[cfg(feature = "physics-2d")]
@@ -487,6 +572,7 @@ impl PluginGroup for DefaultPlugins {
 
 #[cfg(any(
     feature = "debug-hud",
+    all(feature = "runtime-ui", feature = "render-3d"),
     all(feature = "scene-3d", feature = "scene-cooked"),
     feature = "runtime-2d",
     feature = "ragdoll",

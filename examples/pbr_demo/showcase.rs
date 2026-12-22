@@ -18,8 +18,9 @@ pub(super) fn setup(world: &mut World, target: RenderTarget) -> Result<(), Box<d
         world,
         target,
         Transform::from_translation(5.0 * Vec3::Z),
-        Projection3d::Orthographic {
-            viewport_height: 3.4,
+        CameraProjection::Orthographic {
+            height: 3.4,
+            zoom: 1.,
             near: 0.1,
             far: 10.0,
         },
@@ -54,7 +55,7 @@ pub(super) fn studio_camera(
     world: &mut World,
     target: RenderTarget,
     transform: Transform,
-    projection: Projection3d,
+    projection: CameraProjection,
 ) -> Result<Entity, Box<dyn Error>> {
     const SIDE: usize = 64;
     let mut faces = std::array::from_fn(|_| vec![[0.028, 0.036, 0.052]; SIDE * SIDE]);
@@ -82,11 +83,14 @@ pub(super) fn studio_camera(
     }
     let camera = world
         .spawn((
-            Camera3d {
+            Camera {
                 target,
                 projection,
-                msaa: MsaaSamples::X4,
-                ..Default::default()
+                pipeline: CameraPipeline::Pbr3d(Pbr3dCameraConfig {
+                    msaa: MsaaSamples::X4,
+                    ..Default::default()
+                }),
+                ..Camera::pbr_3d()
             },
             transform,
             EnvironmentMap::try_cubemap(SIDE as u32, faces)?,
@@ -166,9 +170,9 @@ pub(super) fn capture(mut app: App, dir: &std::path::Path) -> Result<(), Box<dyn
                     }
                 }
                 let (mut camera, mut pose) = world
-                    .query::<(&mut Camera3d, &mut Transform)>()
+                    .query::<(&mut Camera, &mut Transform)>()
                     .single_mut(world)?;
-                camera.projection = Projection3d::Perspective {
+                camera.projection = CameraProjection::Perspective {
                     fov_y: 35.0_f32.to_radians(),
                     near: 0.1,
                     far: Some(12.0),

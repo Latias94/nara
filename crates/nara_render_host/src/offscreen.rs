@@ -55,13 +55,98 @@ impl OffscreenFrame {
     pub fn submit(
         self,
         renderer: &mut Renderer,
-        world: &World,
+        world: &mut World,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        renderer.render_frame(world, &self.0, &[])
+        let output = renderer.render_frame(world, &self.0, &[]);
+        self.finish(world, self.complete(&output));
+        output
+    }
+
+    fn complete(&self, output: &Result<RenderFrameOutput, WgpuRenderError>) -> bool {
+        output.as_ref().is_ok_and(|out| {
+            self.0
+                .packets()
+                .iter()
+                .all(|packet| out.report.presented_packet(packet.target()).is_some())
+        })
+    }
+
+    // All targets captured together share the same immutable override snapshot.
+    fn finish(&self, world: &mut World, success: bool) {
+        if let Some(packet) = self.0.packets().first() {
+            packet.finish_submission(world, success);
+            if !success
+                && world
+                    .get_resource::<nara_render_core::OverrideSnapshot>()
+                    .is_some_and(|s| s.generation() == packet.override_generation())
+            {
+                discard_candidate(world);
+            }
+        }
     }
 }
 
-/// Submits the current extraction snapshot for callers that drive their own app and GPU polling.
+fn discard_candidate(world: &mut World) {
+    if let Some(mut candidate) = world.get_resource_mut::<nara_render_core::CanvasCandidate>() {
+        *candidate = Default::default();
+    }
+}
+
+#[test]
+fn failed_offscreen_submission_keeps_committed_overrides_and_canvas() {
+    use nara_render_core::{CameraCanvasInputs, CanvasCandidate, PixelArtPreset2d, RenderTarget};
+    use nara_render_core::{OverrideSnapshot, RenderViewId, ViewOverrides, WorldCanvas};
+    let mut app = App::new();
+    CanvasCandidate::install(&mut app).unwrap();
+    let entity = app.world_mut().unwrap().spawn_empty().id();
+    app.insert_resource(CameraCanvasInputs {
+        declarations: vec![(
+            entity,
+            RenderTarget::PrimaryWindow,
+            PixelArtPreset2d::default(),
+        )],
+        failed: false,
+    })
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(world.resource::<CanvasCandidate>().canvas().is_some());
+    let canvas = WorldCanvas::new(640, 360).unwrap();
+    world.insert_resource(canvas);
+    let id = RenderViewId::try_acquire().unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut values = ViewOverrides::<u64>::default();
+    for (generation, success, expected) in [(1, true, 1), (2, false, 1), (3, true, 3)] {
+        values.begin(generation);
+        values.insert(id, generation);
+        let mut snapshot = OverrideSnapshot::new(generation);
+        snapshot.capture(&values);
+        world.insert_resource(values);
+        world.insert_resource(snapshot.clone());
+        let mut views = ExtractedViews::default();
+        views.set_overrides(snapshot);
+        let mut builder = RenderFrameBuilder::new(source, generation, &views);
+        for _ in 0..2 {
+            builder.add_image(
+                RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), canvas.extent())
+                    .unwrap(),
+            );
+        }
+        let frame = OffscreenFrame(builder.build().unwrap());
+        frame.finish(world, success);
+        frame.0.packets()[1].finish_submission(world, !success);
+        if !success {
+            assert!(world.resource::<CanvasCandidate>().canvas().is_none());
+        }
+        values = world.remove_resource::<ViewOverrides<u64>>().unwrap();
+        assert_eq!(values.get(id), Some(&expected));
+        assert_eq!(values.pending_generation(), None);
+        assert_eq!(world.resource::<WorldCanvas>(), &canvas);
+    }
+}
+
+/// Low-level read-only submission for callers that manage their own presentation and polling.
+/// Use [`OffscreenFrame::submit`] to confirm the extraction in the world at queue submission.
 pub fn render_offscreen_frame(
     renderer: &mut Renderer,
     world: &World,
@@ -73,7 +158,8 @@ pub fn render_offscreen_frame(
         .ok_or(WgpuRenderError::InvalidTarget(
             "missing offscreen view extraction",
         ))?;
-    OffscreenFrame::capture(views, frame_index, generation)?.submit(renderer, world)
+    let frame = OffscreenFrame::capture(views, frame_index, generation)?;
+    renderer.render_frame(world, &frame.0, &[])
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -468,8 +554,36 @@ impl OffscreenRunner {
             .checked_add(1)
             .ok_or(WgpuRenderError::Capacity("offscreen frame index"))?;
         let generation = self.runtime.generation().into();
-        let output =
-            render_offscreen_frame(&mut self.renderer, self.runtime.world(), index, generation);
+        let captured = self
+            .runtime
+            .world()
+            .get_resource::<ExtractedViews>()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "missing offscreen view extraction",
+            ))
+            .and_then(|views| {
+                OffscreenFrame::capture(views, index, generation).map_err(Into::into)
+            });
+        let frame = match captured {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.runtime.with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| {
+                        if let Some(snapshot) = world
+                            .get_resource::<nara_render_core::OverrideSnapshot>()
+                            .cloned()
+                        {
+                            snapshot.finish(world, false);
+                        }
+                        discard_candidate(world);
+                    })
+                })?;
+                return Err(error.into());
+            }
+        };
+        let output = self
+            .renderer
+            .render_frame(self.runtime.world(), &frame.0, &[]);
         let elapsed = start.elapsed();
         let completion = if let Ok(output) = &output {
             self.frame_index = index;
@@ -483,7 +597,10 @@ impl OffscreenRunner {
             Ok(())
         };
         let observation = self.runtime.with_driver_scope(|scope| {
-            scope.with_world_mut(|world| self.renderer.publish_telemetry(world))
+            scope.with_world_mut(|world| {
+                frame.finish(world, completion.is_ok() && frame.complete(&output));
+                self.renderer.publish_telemetry(world)
+            })
         })?;
         if let Some(fault) = observation.post_operation_fault {
             return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());

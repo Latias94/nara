@@ -1,6 +1,6 @@
 use nara_animation::prelude::*;
 use nara_asset::{AssetProductRef, image::ImageExtent};
-use nara_camera_rig::{CameraBrain3d, OrbitCamera3d, SpringArm3d, VirtualCamera3d};
+use nara_camera_rig::{CameraBrain, OrbitCamera3d, SpringArm3d, VirtualCamera};
 use nara_core::{AssetId, Color, EntityUuid, Quat, Vec2, Vec3};
 use nara_ecs::{Component, World};
 use nara_reflect::{
@@ -303,8 +303,8 @@ fn registers_all_wave10d_components_with_native_and_reflection_catalogs() {
         GpuParticleEmitter3d,
         LightmapAtlas3d,
         IrradianceProbe3d,
-        VirtualCamera3d,
-        CameraBrain3d,
+        VirtualCamera,
+        CameraBrain,
         TwoBoneIk3d,
         LookAtIk3d,
         BoneSocket,
@@ -345,7 +345,7 @@ fn registers_all_wave10d_components_with_native_and_reflection_catalogs() {
         .resource::<nara_scene::SceneManager>()
         .entities(outcome.instance)
         .unwrap()[&entity(1)];
-    assert!(world.get::<CameraBrain3d>(live).is_some());
+    assert!(world.get::<CameraBrain>(live).is_some());
     assert!(world.get::<WaterFloater3d>(live).is_some());
     assert!(world.get::<VolumetricFog3d>(live).is_some());
     assert!(world.get::<FogVolume3d>(live).is_some());
@@ -456,22 +456,23 @@ schema_test!(
 );
 schema_test!(
     virtual_camera,
-    VirtualCamera3d {
+    VirtualCamera {
         priority: 4,
         channel: 3,
-        projection: Some(Projection3d::Orthographic {
-            viewport_height: 8.0,
+        projection: Some(CameraProjection::Orthographic {
+            height: 8.0,
+            zoom: 1.,
             near: 0.0,
             far: 50.0
         }),
         blend_duration: 0.75,
         blend_easing: Easing::QuadInOut,
-        ..Default::default()
+        ..VirtualCamera::pbr_3d()
     }
 );
 schema_test!(
     camera_brain,
-    CameraBrain3d::new(3).with_default_blend(0.8, Easing::SineOut)
+    CameraBrain::new(3).with_default_blend(0.8, Easing::SineOut)
 );
 schema_test!(
     two_bone,

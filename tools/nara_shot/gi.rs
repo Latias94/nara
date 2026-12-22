@@ -13,8 +13,8 @@ use nara::{
     render_data::LightCookie3d,
     render_wgpu::Renderer,
     render3d::{
-        Camera3d, CameraShading3d, DdgiVolume3d, Gi3dIssue, Gi3dViewStatus, Gpu3dPass,
-        LightAtlasFallback, Lightmap3d, Lightmap3dSource, SscsSettings,
+        CameraShading3d, DdgiVolume3d, Gi3dIssue, Gi3dViewStatus, Gpu3dPass, LightAtlasFallback,
+        Lightmap3d, Lightmap3dSource, SscsSettings,
     },
 };
 
@@ -36,6 +36,7 @@ pub(super) fn view_status(
     options: &Options,
     world: &World,
     view: &ExtractedView,
+    shot: Option<&crate::camera::PbrShot>,
     index: usize,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Option<CaptureGiStatus> {
@@ -43,9 +44,7 @@ pub(super) fn view_status(
         return None;
     }
     let camera = view.camera_entity;
-    let lit = world
-        .get::<Camera3d>(camera)
-        .is_none_or(|camera| camera.shading == CameraShading3d::Lit);
+    let lit = shot?.config.shading == CameraShading3d::Lit;
     let requested = [
         lit && world
             .get::<SscsSettings>(camera)

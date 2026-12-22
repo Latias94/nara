@@ -64,7 +64,7 @@ fn controls_and_swept_motion() -> DemoResult {
     let world = app.world();
     assert!(
         world.resource::<Game>().lit
-            && world.try_query::<&Camera2d>().unwrap().single(world)?.zoom > 1.
+            && matches!(world.try_query::<&Camera>().unwrap().single(world)?.projection, CameraProjection::Orthographic {zoom,..} if zoom > 1.)
     );
     tap(&mut app, &[Digit2])?;
     app.world_mut()?

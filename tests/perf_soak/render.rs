@@ -2,7 +2,7 @@ use super::*;
 use nara_core::{Affine3A, Vec2, Vec3};
 use nara_render_2d::{MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances};
 use nara_render_3d::{
-    Camera3d, MultiMesh3dInstance, MultiMesh3dInstances, camera::install_camera3d_extraction,
+    Camera, MultiMesh3dInstance, MultiMesh3dInstances, camera::install_pbr_view_extraction,
 };
 use nara_render_core::{
     Extent2d, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderTarget, ViewDimension,
@@ -19,7 +19,7 @@ fn render() {
 fn workload(bench: &mut Bench) {
     let mut app = App::new();
     app.add_plugin(SpatialPlugin).unwrap();
-    install_camera3d_extraction(&mut app).unwrap();
+    install_pbr_view_extraction(&mut app).unwrap();
     let image = RenderImage2d::allocate_handle().unwrap();
     let mut targets = RenderImageTargets::default();
     targets.insert(RenderImagePacket::new(image, Extent2d::new(800, 600).unwrap()).unwrap());
@@ -47,7 +47,7 @@ fn workload(bench: &mut Bench) {
         let camera = app
             .world_mut()
             .unwrap()
-            .spawn(Camera3d::default().with_target(RenderTarget::Image(image)))
+            .spawn(Camera::pbr_3d().with_target(RenderTarget::Image(image)))
             .id();
         let mut mesh = MultiMesh2d::default().with_instances(
             MultiMesh2dInstances::new(
@@ -63,7 +63,7 @@ fn workload(bench: &mut Bench) {
         let mut slots =
             MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 1000]).unwrap();
         let mut frame = 0u32;
-        let camera2d = nara_render_2d::Camera2d::default();
+        let camera2d = nara_render_2d::Camera::flat_2d();
         let pose = nara_scene::spatial::GlobalTransform::default();
         let mut tick = || {
             app.update_with_delta(Duration::ZERO).unwrap();

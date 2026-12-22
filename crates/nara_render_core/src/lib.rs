@@ -68,6 +68,11 @@ pub mod shader;
 pub use nara_render_frame::view;
 #[cfg(feature = "runtime")]
 pub use nara_render_frame::world_pointer;
+#[cfg(feature = "runtime")]
+pub use nara_render_frame::{
+    PixelArtPreset2d,
+    view_values::{CameraCanvasInputs, CameraCanvasSet, OverrideSnapshot},
+};
 
 /// Headless rendering, submission reports and native readback helpers.
 #[cfg(feature = "wgpu")]

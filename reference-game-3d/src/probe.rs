@@ -166,12 +166,19 @@ pub(crate) fn verify_gallery(source: RuntimeAssetSource, dir: &std::path::Path) 
             scope.with_world_mut(|world| {
                 world.resource_mut::<Run>().phase = Phase::ChargeGate;
                 let camera = world
-                    .query_filtered::<Entity, With<Camera3d>>()
-                    .single(world)?;
+                    .query::<(Entity, &Camera)>()
+                    .iter(world)
+                    .filter(|(_, camera)| camera.pbr().is_some())
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>();
+                let [camera] = camera.as_slice() else {
+                    return Err("expected one PBR camera".into());
+                };
+                let camera = *camera;
                 let offset = Vec3::new(-0.72, 0.33, 2.55);
                 world
                     .entity_mut(camera)
-                    .remove::<(SpringArm3d, CameraTarget3d)>()
+                    .remove::<(SpringArm3d, CameraFollowTarget)>()
                     .insert(Transform {
                         translation: TERMINAL_POSITION + offset,
                         rotation: look_rotation(-offset),

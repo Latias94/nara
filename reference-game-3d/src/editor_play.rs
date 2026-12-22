@@ -218,7 +218,7 @@ mod tests {
                 r#"{prefix}components: {{
             "nara.Damping3d": (linear: 0.25, angular: 0.5),
             "nara.AudioOcclusion": (factor: 0.3),
-            "nara.CameraShake3d": (),
+            "nara.CameraShake": (max_translation: (0.1,0.1,0.1), max_rotation: (0.03,0.03,0.03), frequency: 10.0),
             "nara.AnimationRetargetMap": (),
             {rest}"#
             ),

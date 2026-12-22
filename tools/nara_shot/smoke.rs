@@ -25,10 +25,7 @@ use nara::{
     scene::{
         SceneError,
         authoring::{SceneDocument, SceneEntity},
-        components::{
-            Camera2dSource, Camera3dSource, Mesh3d, Projection3dSource, ReflectionProbe3dSource,
-            StandardMaterial,
-        },
+        components::{CameraSource, Mesh3d, ReflectionProbe3dSource, StandardMaterial},
         cook::cook_flattened_scene,
         spatial::Transform,
     },
@@ -111,8 +108,8 @@ fn write_nms2_scene(path: &Path) {
     let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
     let mut camera = SceneEntity::new(MAIN_CAMERA.parse().unwrap(), "2D camera");
     camera
-        .set(&Camera2dSource {
-            viewport_height: 64.0,
+        .set(&CameraSource {
+            orthographic_height: Some(64.0),
             clear_color: Some(Color::BLACK),
             ..Default::default()
         })
@@ -270,8 +267,7 @@ fn captures_authored_lightmaps_on_meshes_and_model_ancestors() {
         r#"Scene(version: 1, id: "{SCENE_ID}", entities: [
         (id: "{MAIN_CAMERA}", name: "Main", components: {{
             "nara.Transform": (translation: (0.0, 0.0, 4.0)),
-            "nara.Camera3dSource": (),
-            "nara.Projection3dSource": (orthographic_height: 2.0),
+            "nara.Camera": (pipeline: {{ "Pbr3d": () }}, orthographic_height: 2.0),
         }}),
         (id: "{ATLAS}", name: "Baked pages", components: {{
             "nara.LightmapAtlas3d": (data: (width: 1, height: 1, pages: [[16384, 0, 0, 15360], [0, 0, 16384, 15360]])),
@@ -378,9 +374,9 @@ fn write_archive(path: &Path) {
         (DETAIL_CAMERA, "Detail", Vec3::new(2.6, 0.0, 4.0), false),
     ] {
         let mut row = SceneEntity::new(id.parse().unwrap(), name);
-        row.set(&Camera3dSource {
+        row.set(&CameraSource {
             msaa_4x,
-            ..Default::default()
+            ..CameraSource::pbr_3d()
         })
         .unwrap();
         row.set(
@@ -658,17 +654,12 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
 fn taa_camera(id: &str, name: &str, msaa_4x: bool, height: f32) -> SceneEntity {
     let mut camera = SceneEntity::new(id.parse().unwrap(), name);
     camera
-        .set(&Camera3dSource {
+        .set(&CameraSource {
             msaa_4x,
             clear_color: Some(Color::BLACK),
-            ..Default::default()
-        })
-        .unwrap();
-    camera
-        .set(&Projection3dSource {
             orthographic_height: Some(height),
             far: Some(15.0),
-            ..Default::default()
+            ..CameraSource::pbr_3d()
         })
         .unwrap();
     camera

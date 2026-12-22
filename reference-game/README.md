@@ -108,7 +108,7 @@ to a sprite material and its shader.
 The courier's `idle` and `thrust` clips use `courier.flipbook.ron` and `courier.png`.
 `cell-breathe.anim.ron` animates the shared prefab's `Transform.scale.x` and `Transform.scale.y`.
 Sector 2's `TilemapSource` and `relay-deck.tileset.ron` describe the floor and outer wall colliders.
-Each sector declares its camera through `Camera2dSource`. The desktop game adds the follow rig,
+Each sector declares its camera through `CameraSource`. The desktop game adds the follow rig,
 shield impact shake, courier tail and pickup particles, gate tween, bloom, and sector fade.
 
 With `hot-reload`, the game watches the project `assets` directory and validates the active scene

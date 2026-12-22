@@ -15,7 +15,7 @@ use nara::{
     },
     scene::{
         authoring::{SceneDocument, SceneEntity},
-        components::{AmbientLight, Camera3dSource, DirectionalLight, Mesh3d, StandardMaterial},
+        components::{AmbientLight, CameraSource, DirectionalLight, Mesh3d, StandardMaterial},
         spatial::Transform,
     },
 };
@@ -29,7 +29,7 @@ const EMISSIVE: &str = "0193f300-657f-7000-8000-000000000011";
 
 fn write_archive(path: &Path, gi_enabled: bool, casts_shadows: bool) {
     let mut camera = SceneEntity::new(MAIN_CAMERA.parse().unwrap(), "Main");
-    camera.set(&Camera3dSource::default()).unwrap();
+    camera.set(&CameraSource::pbr_3d()).unwrap();
     camera.set(&HdrSettings::linear()).unwrap();
     camera
         .set(&Transform::from_xyz(2.3, 3.7, 6.5).looking_at(Vec3::new(0.0, 0.45, -0.5), Vec3::Y))
@@ -293,7 +293,7 @@ fn strict_capture_distinguishes_ssil_history_exhaustion_from_warmup() {
     for (index, name) in names.iter().enumerate() {
         let id = format!("0193f300-657f-7000-8000-{:012x}", index + 0x100);
         let mut camera = SceneEntity::new(id.parse().unwrap(), name.as_str());
-        camera.set(&Camera3dSource::default()).unwrap();
+        camera.set(&CameraSource::pbr_3d()).unwrap();
         camera.set(&Transform::from_xyz(0.0, 0.0, 4.0)).unwrap();
         camera.set(&SsilSettings::default()).unwrap();
         camera.set(&TaaSettings::default()).unwrap();
@@ -374,7 +374,7 @@ fn reports_unresolved_explicit_lightmaps_only_on_visible_meshes() {
     let archive = folder.join("scene.npak");
     let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
     let mut camera = SceneEntity::new(MAIN_CAMERA.parse().unwrap(), "Main");
-    camera.set(&Camera3dSource::default()).unwrap();
+    camera.set(&CameraSource::pbr_3d()).unwrap();
     camera.set(&Transform::from_xyz(0.0, 0.0, 4.0)).unwrap();
     let without_atlas = camera.id;
     scene.entities.push(camera);

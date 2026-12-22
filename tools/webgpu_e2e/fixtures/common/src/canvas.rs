@@ -5,8 +5,8 @@ use nara::{
     prelude::*,
     render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget},
     render_wgpu::{
-        CustomPostProcess, GpuContext, GpuDeviceRequirements, GpuSubmission, GpuWorkStatus, RenderReport,
-        RenderTargetView, Renderer, wgpu,
+        CustomPostProcess, GpuContext, GpuDeviceRequirements, GpuSubmission, GpuWorkStatus,
+        RenderReport, RenderTargetView, Renderer, wgpu,
     },
     window::PrimaryWindowId,
 };
@@ -245,7 +245,11 @@ impl CanvasHost {
         self.renderer.context().queue().present(texture);
         let passes = self.renderer.passes_mut();
         let presented = self.runtime.with_driver_scope(|scope| {
-            scope.with_world_mut(|world| passes.on_presented(world, packet))
+            scope.with_world_mut(|world| {
+                let result = passes.on_presented(world, packet);
+                packet.finish_submission(world, result.is_ok());
+                result
+            })
         })?;
         presented.output?;
         if let Some(fault) = presented.post_operation_fault {

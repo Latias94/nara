@@ -38,21 +38,20 @@ use nara::{
         set_runtime_asset_source,
         source::asset_product_path,
     },
-    camera_rig::{CameraRig2dPlugin, CameraRig3dPlugin},
+    camera_rig::CameraRigPlugin,
     ecs::{Entity, IntoScheduleConfigs, World, bevy_ecs::query::With},
     render_core::{
         Extent2d, ExtractedViews, RenderFramePacketError, RenderFrameSourceGeneration,
         RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderPlugin,
         ViewPipelineId,
         image::{ImagePlugin, ImagePreparePlugin},
-        runtime_integration::RenderExtractSet,
     },
     render_wgpu::{
         GpuDeviceRequirements, OffscreenFrame, OffscreenRunner, PostProcessStage,
         RenderFrameOutput, Renderer, WgpuRenderError, wgpu,
     },
     render2d::{
-        Camera2dPlugin,
+        FlatViewPlugin,
         animation::{SpriteAnimation2dProjectionPlugin, SpriteAnimationPlugin},
         mesh2d::{Mesh2dPlugin, Mesh2dSourceHydrationPlugin},
         particles::ParticlePlugin,
@@ -215,6 +214,7 @@ pub(crate) fn run_with_setup(
     let adapter = adapter_info(&renderer);
     let CapturedFrames {
         mut last,
+        shots,
         metrics,
         meshes,
     } = render_frames(&mut app, &mut renderer, &images, options)?;
@@ -274,6 +274,7 @@ pub(crate) fn run_with_setup(
             &mut renderer,
             SubmittedView {
                 packet,
+                shots: &shots,
                 binding,
                 image: &image,
                 draw_calls: last.report.draw_calls(target) as u64,
@@ -405,6 +406,47 @@ pub(super) fn prepare_preview(
         },
     )
     .map_err(Box::new)?;
+    // Unknown game logic may be omitted, but never silently drop capture inputs.
+    for component in &spawned.skipped_components {
+        for id in [
+            "Camera",
+            "CameraBrain",
+            "VirtualCamera",
+            "CameraFollow",
+            "CameraFraming",
+            "CameraShake",
+            "CameraConfiner",
+            "CameraLens",
+            "TelephotoRig",
+            "FlyCamera3d",
+            "OrbitCamera3d",
+            "SpringArm3d",
+            "AtmosphereVolume",
+            "AtmosphereSettings",
+            "ColorGradingSettings",
+            "BloomSettings",
+            "HdrSettings",
+            "VignetteSettings",
+            "ScreenFadeSettings",
+            "SharpenSettings",
+            "FxaaSettings",
+            "DepthOfFieldSettings",
+            "VolumetricGodrays3d",
+            "Fog3d",
+            "TaaSettings",
+        ] {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"nara.nscn.component-id.v1\0nara.");
+            hash.update(id.as_bytes());
+            if component.type_hash
+                == u64::from_le_bytes(*hash.finalize().as_bytes().first_chunk().unwrap())
+            {
+                return Err(CaptureError::InvalidCamera(format!(
+                    "missing capture component nara.{id}"
+                )));
+            }
+        }
+    }
     validate_scene_budget(world)?;
     prepare_models_and_textures(world)?;
     let bindings = bind_preview_cameras(&mut app, &images, options)?;
@@ -458,6 +500,7 @@ pub(super) fn preview_renderer(app: &mut App, backend: Backend) -> Result<Render
 
 struct CapturedFrames {
     last: RenderFrameOutput,
+    shots: std::collections::HashMap<nara::render_core::RenderViewId, camera::PbrShot>,
     metrics: Vec<CaptureFrameMetrics>,
     meshes: Option<Arc<SceneMeshes>>,
 }
@@ -500,9 +543,17 @@ fn render_frames(
                 .register_post_process(aov::PASS, PostProcessStage::BeforeToneMapping, pass)
                 .map_err(WgpuRenderError::from)?;
         }
-        let world = app.world();
+        let world = app.world_mut()?;
         let views = world.resource::<ExtractedViews>();
         let frame = OffscreenFrame::capture(views, u64::from(index), generation)?;
+        let mut shots = std::collections::HashMap::new();
+        if final_frame {
+            for view in views.as_slice() {
+                if let Some(shot) = camera::PbrShot::freeze(world, view) {
+                    shots.insert(view.id, shot);
+                }
+            }
+        }
         let start = Instant::now();
         let output = frame.submit(renderer, world)?;
         readback::poll_gpu(
@@ -541,6 +592,7 @@ fn render_frames(
         if final_frame {
             return Ok(CapturedFrames {
                 last: output,
+                shots,
                 metrics,
                 meshes,
             });
@@ -638,7 +690,7 @@ fn prepare_models_and_textures(world: &mut World) -> Result<(), CaptureError> {
 
 fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, CaptureError> {
     let mut app = App::new();
-    // MinimalPlugins supplies the input and spatial plugins required by CameraRig3dPlugin.
+    // MinimalPlugins supplies the input and spatial plugins required by CameraRigPlugin.
     app.add_plugins(MinimalPlugins)?
         .add_plugins((
             ImagePlugin,
@@ -656,12 +708,11 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
         .add_plugins((
             RenderPlugin::default(),
             nara::post_process::PostProcessPlugin,
-            Camera2dPlugin,
-            CameraRig2dPlugin,
+            FlatViewPlugin,
             ImagePreparePlugin,
             SpriteRenderPlugin,
             Render3dPlugin,
-            CameraRig3dPlugin,
+            CameraRigPlugin,
             PosePostProcessPlugin,
             World3dPlugin,
             UiPlugin,
@@ -689,7 +740,7 @@ fn bind_preview_cameras(
         CoreStage::Extract,
         (move |world: &mut World| camera::route(world, &camera_routes))
             .after(propagate_spatial)
-            .before(RenderExtractSet::AdditionalViews),
+            .before(nara::render_core::CameraCanvasSet::Collect),
     )?;
     Ok(bindings)
 }
@@ -749,12 +800,12 @@ mod tests {
     use nara::{
         animation::{BoneSocket, BoneSocketTarget},
         app::Plugin,
-        camera_rig::{CameraBrain3d, VirtualCamera3d},
+        camera_rig::{CameraBrain, VirtualCamera},
         core::{Quat, Vec3},
         render3d::Gi3dPlugin,
         scene::{
             Name,
-            components::Camera3dSource,
+            components::CameraSource,
             spatial::{GlobalTransform, Transform},
         },
     };
@@ -788,11 +839,11 @@ mod tests {
         let physical_camera = world
             .spawn((
                 Name("Capture".into()),
-                Camera3dSource {
+                CameraSource {
                     enabled: false,
-                    ..Default::default()
+                    ..CameraSource::pbr_3d()
                 },
-                CameraBrain3d::default(),
+                CameraBrain::default(),
                 Transform::from_translation(physical_eye),
             ))
             .id();
@@ -804,7 +855,15 @@ mod tests {
             .id();
         let shot = world
             .spawn((
-                VirtualCamera3d::default(),
+                VirtualCamera {
+                    projection: Some(nara::render3d::CameraProjection::Orthographic {
+                        height: 6.,
+                        zoom: 2.,
+                        near: 0.25,
+                        far: 50.,
+                    }),
+                    ..VirtualCamera::pbr_3d()
+                },
                 BoneSocket {
                     local_offset: Transform::from_translation(2.0 * Vec3::X),
                     ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
@@ -826,7 +885,7 @@ mod tests {
                 .translation()
                 .abs_diff_eq(physical_eye, 1e-5)
         );
-        let presentation = world.resource::<nara::render_data::CameraPresentationPoses3d>();
+        let presentation = world.resource::<nara::render_data::CameraPresentationPoses>();
         assert!(
             Vec3::from(presentation.get(physical_camera).unwrap().translation)
                 .abs_diff_eq(expected_eye, 1e-5)
@@ -838,13 +897,31 @@ mod tests {
             .find(|view| view.target == bindings[0].target)
             .unwrap();
         assert_eq!(view.camera_entity, physical_camera);
-        let CaptureCameraPose::ThreeD { eye, forward, .. } =
-            camera::describe(world, view, bindings[0].override_pose)
-                .unwrap()
-                .pose
+        let view = *view;
+        let frozen = camera::PbrShot::freeze(world, &view).unwrap();
+        app.world_mut()
+            .unwrap()
+            .entity_mut(physical_camera)
+            .remove::<nara::render3d::Camera>();
+        let CaptureCameraPose::ThreeD {
+            eye,
+            forward,
+            projection,
+            ..
+        } = camera::describe(app.world(), &view, Some(&frozen), bindings[0].override_pose)
+            .unwrap()
+            .pose
         else {
             panic!("expected a 3D capture view");
         };
+        assert!(matches!(
+            projection,
+            crate::wire::CaptureProjection::Orthographic {
+                viewport_height: 3.,
+                near: 0.25,
+                far: 50.
+            }
+        ));
         assert!(Vec3::from_array(eye).abs_diff_eq(expected_eye, 1e-5));
         assert!(Vec3::from_array(forward).abs_diff_eq(Vec3::NEG_X, 1e-5));
     }

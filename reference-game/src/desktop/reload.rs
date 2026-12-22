@@ -253,7 +253,7 @@ mod tests {
     use nara::{
         app::{RuntimeControl, RuntimeControlRequestResult},
         asset::AssetStates,
-        camera_rig::CameraTarget2d,
+        camera_rig::CameraFollowTarget,
         render2d::{material::SamplerDescriptor, sprite::SpriteSourceHydrationSet},
         scene::TilemapAsset,
     };
@@ -638,7 +638,11 @@ mod tests {
                 "\"nara.SpriteSource\": (size: (32.0, 32.0)",
                 "\"nara.SpriteSource\": (size: (34.0, 34.0)",
             )
-            .replacen("viewport_height: 390.0", "viewport_height: 404.0", 1);
+            .replacen(
+                "orthographic_height: 390.0",
+                "orthographic_height: 404.0",
+                1,
+            );
         fs::write(scene, edited)?;
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -688,12 +692,17 @@ mod tests {
         let camera = effects.camera.ok_or("missing dressed camera")?;
         assert_eq!(
             world
-                .get::<Camera2d>(camera)
-                .map(|camera| camera.viewport_height),
+                .get::<Camera>(camera)
+                .and_then(|camera| match camera.projection {
+                    CameraProjection::Orthographic { height, .. } => Some(height),
+                    _ => None,
+                }),
             Some(404.0)
         );
         assert_eq!(
-            world.get::<CameraTarget2d>(camera).map(|target| target.0),
+            world
+                .get::<CameraFollowTarget>(camera)
+                .map(|target| target.0),
             Some(pilot)
         );
 

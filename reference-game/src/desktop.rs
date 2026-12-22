@@ -499,9 +499,11 @@ pub fn verify_gallery(dir: &Path) -> Result<(), Box<dyn Error>> {
         fonts::install(app.world_mut()?)?;
         app.add_systems(
             CoreStage::TaskUpdate,
-            (move |mut cameras: Query<&mut Camera2d>| {
+            (move |mut cameras: Query<&mut Camera>| {
                 for mut camera in &mut cameras {
-                    camera.target = target;
+                    if camera.flat().is_some() {
+                        camera.target = target;
+                    }
                 }
             })
             .after(world::dress_arena),

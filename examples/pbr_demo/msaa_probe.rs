@@ -25,22 +25,22 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "render-2d")]
     for (order, clear_color) in [(-1, Some(Color::rgb(0.0, 0.0, 0.32))), (1, None)] {
         world.spawn((
-            Camera2d {
+            Camera {
                 target,
                 clear_color,
                 order,
-                ..Default::default()
+                ..Camera::flat_2d()
             },
             Transform::default(),
         ));
     }
     #[cfg(not(feature = "render-2d"))]
     world.spawn((
-        Camera3d {
+        Camera {
             target,
             clear_color: Some(Color::rgb(0.0, 0.0, 0.32)),
             order: -1,
-            ..Default::default()
+            ..Camera::pbr_3d()
         },
         Transform::from_translation(Vec3::Z * -2.0),
     ));
@@ -48,15 +48,16 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let viewport = ViewportRect::new(12, 10, 40, 40).unwrap();
     let camera = world
         .spawn((
-            Camera3d {
+            Camera {
                 target,
                 viewport: Some(viewport),
-                projection: Projection3d::Orthographic {
-                    viewport_height: 2.0,
+                projection: CameraProjection::Orthographic {
+                    height: 2.0,
+                    zoom: 1.,
                     near: 0.1,
                     far: 10.0,
                 },
-                ..Default::default()
+                ..Camera::pbr_3d()
             },
             Transform::from_translation(Vec3::Z * 2.0),
         ))
@@ -113,7 +114,12 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let reference = read_pixels(&runner, output, extent)?;
     runner.runtime_mut().with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
-            world.get_mut::<Camera3d>(camera).unwrap().msaa = MsaaSamples::X4;
+            world
+                .get_mut::<Camera>(camera)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .msaa = MsaaSamples::X4;
         })
     })?;
     runner.warm_up_again(2);

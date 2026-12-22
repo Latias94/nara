@@ -10,7 +10,7 @@ use nara::{
 };
 #[cfg(feature = "desktop")]
 use nara::{
-    camera_rig::{CameraShake2d, CameraShake2dState},
+    camera_rig::{CameraShake, CameraShakeState},
     ecs::bevy_ecs::query::With,
     prelude::{Entity, RealTime},
     render_wgpu::BloomSettings,
@@ -252,7 +252,7 @@ fn apply_camera_settings(world: &mut World, settings: &Settings) {
 
     if !settings.shake {
         for (settings, mut state) in world
-            .query::<(&CameraShake2d, &mut CameraShake2dState)>()
+            .query::<(&CameraShake, &mut CameraShakeState)>()
             .iter_mut(world)
         {
             state.clear(settings);

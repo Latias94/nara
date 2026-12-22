@@ -18,7 +18,7 @@ impl Plugin for DeveloperGeometryPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        // Camera3d republishes directed descendants even while paused. Finish before
+        // PBR extraction republishes directed descendants even while paused. Finish before
         // reflection and planar views so sprite and UI extraction see complete geometry.
         app.configure_sets(
             CoreStage::Extract,
@@ -27,7 +27,7 @@ impl Plugin for DeveloperGeometryPlugin {
                 DebugDrawDeveloperSet::Populate,
             )
                 .chain()
-                .after(SpatialExtractSet::Camera3d)
+                .after(SpatialExtractSet::PbrViews)
                 .before(SpatialSet::PlanarReflectionViews),
         )?;
         #[cfg(all(feature = "debug-hud", any(feature = "render-3d", feature = "nav-3d")))]

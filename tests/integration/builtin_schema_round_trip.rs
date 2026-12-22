@@ -214,13 +214,14 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         TilemapOccluderSource2d,
         ParallaxLayer2d,
         Trail2d,
-        CameraBounds2d,
-        CameraFraming2d,
-        CameraRig2d,
-        CameraShake2d,
-        CameraBrain2d,
-        VirtualCamera2d,
-        CameraShake3d,
+        CameraConfiner,
+        CameraFraming,
+        CameraFollow,
+        CameraShake,
+        CameraBrain,
+        VirtualCamera,
+        AtmosphereVolume,
+        AtmosphereSettings,
         ParticleEmitter2d,
         GpuParticleEmitter2d,
         Skeleton2d,
@@ -272,9 +273,8 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         WaterFloater3d,
         Terrain3dSource,
         FoliageField3dSource,
-        VirtualCamera3d,
-        CameraBrain3d,
-        CameraLens3d,
+        TelephotoRig,
+        CameraLens,
         TwoBoneIk3d,
         LookAtIk3d,
         BoneSocket,
@@ -791,8 +791,8 @@ export component Status() {
             .particle_count(),
         0
     );
-    assert!(world.get::<CameraTracking2d>(root).is_some());
-    assert!(world.get::<CameraShake2dState>(root).is_some());
+    assert!(world.get::<CameraTracking>(root).is_some());
+    assert!(world.get::<CameraShakeState>(root).is_some());
     assert!(world.get::<OrbitCameraState3d>(root).is_some());
     assert!(world.get::<SpringArmState3d>(root).is_some());
     assert!(world.get::<LodState>(root).is_some());
@@ -1421,7 +1421,7 @@ fn cooked_lod_fixture() -> (App, Entity, Arc<MeshAsset>) {
         .entity_mut(root)
         .insert(Mesh3d::from_mesh(Arc::clone(&original)));
     world.spawn((
-        Camera3d::default(),
+        Camera::pbr_3d(),
         Transform::from_translation(Vec3::X * 10_000.0),
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1472,8 +1472,9 @@ fn cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view() {
         .unwrap()
         .with_post_process_mode(PostProcessMode::Disabled);
     let viewport = ViewportRect::from_extent(extent).unwrap();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 4.0,
+    let projection = CameraProjection::Orthographic {
+        height: 4.0,
+        zoom: 1.,
         near: 0.1,
         far: 20_000.0,
     };
@@ -1483,6 +1484,7 @@ fn cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view() {
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
+        Default::default(),
         RenderTarget::Image(image.image()),
         viewport,
         mapping,
@@ -1662,8 +1664,9 @@ export component Panel() {
         ))
         .id();
     let mut views = ExtractedViews::default();
-    let projection = Projection3d::Orthographic {
-        viewport_height,
+    let projection = CameraProjection::Orthographic {
+        height: viewport_height,
+        zoom: 1.,
         near: 0.1,
         far: 30.0,
     };
@@ -1680,6 +1683,7 @@ export component Panel() {
         views.push(ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
             camera,
+            Default::default(),
             target,
             viewport,
             projection
@@ -2162,8 +2166,8 @@ fn component_validators_apply_to_set_field_batched_animation_and_invalid_geometr
             ComponentValue::f64(0.0).unwrap(),
         ),
         (
-            CameraBounds2d::COMPONENT_ID,
-            "min.x",
+            CameraConfiner::COMPONENT_ID,
+            "bounds.Rect.min.x",
             ComponentValue::f64(5.0).unwrap(),
         ),
         (

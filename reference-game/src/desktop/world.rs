@@ -1,7 +1,7 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara::{
-    camera_rig::{CameraBounds2d, CameraRig2d, CameraShake2d, CameraShake2dState, CameraTarget2d},
+    camera_rig::{CameraConfiner, CameraFollow, CameraFollowTarget, CameraShake, CameraShakeState},
     ecs::bevy_ecs::{error::Result as SystemResult, message::MessageWriter, query::Without},
     prelude::*,
     render_wgpu::{BloomSettings, ScreenFadeSettings},
@@ -12,7 +12,7 @@ use nara::{
         material::{AlphaMode, SamplerDescriptor},
         particles::{ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d},
     },
-    scene::components::{Camera2dSource, ColliderSource, SpriteSource},
+    scene::components::{CameraKind, CameraSource, ColliderSource, SpriteSource},
 };
 
 use super::settings::Settings;
@@ -150,36 +150,38 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
     attach_wall_occluders(world, owner)?;
 
     effects.camera = world
-        .query::<(Entity, &SceneMember, &Camera2dSource)>()
+        .query::<(Entity, &SceneMember, &CameraSource)>()
         .iter(world)
-        .filter(|(_, member, camera)| **member == owner && camera.active)
+        .filter(|(_, member, camera)| {
+            **member == owner && camera.enabled && camera.pipeline == CameraKind::Flat2d
+        })
         .min_by_key(|(entity, _, camera)| (camera.order, entity.to_bits()))
         .map(|(entity, _, _)| entity);
     if let Some(camera) = effects.camera {
         let bloom = world
             .get_resource::<Settings>()
             .is_none_or(|settings| settings.bloom);
-        let rig = CameraRig2d {
+        let rig = CameraFollow {
             deadzone: Vec2::new(110.0, 68.0),
             smooth_time: 0.18,
             ..Default::default()
         };
-        let bounds = CameraBounds2d::new(Vec2::new(-354.0, -212.0), Vec2::new(354.0, 212.0));
+        let bounds = CameraConfiner::new(Vec2::new(-354.0, -212.0), Vec2::new(354.0, 212.0));
         let mut camera = world.entity_mut(camera);
         camera.insert((
             ArenaCamera,
             rig,
             bounds,
-            CameraShake2d::default(),
-            CameraShake2dState::default(),
+            CameraShake::default(),
+            CameraShakeState::default(),
             Lighting2d {
                 ambient: Color::rgb(0.62, 0.68, 0.78),
             },
         ));
         if let Some(pilot) = effects.pilot {
-            camera.insert(CameraTarget2d(pilot));
+            camera.insert(CameraFollowTarget(pilot));
         } else {
-            camera.remove::<CameraTarget2d>();
+            camera.remove::<CameraFollowTarget>();
         }
         if bloom {
             camera.insert(arena_bloom());
@@ -440,7 +442,7 @@ pub(super) fn update_appearance(
         Query<&mut SpriteAnimator>,
         Query<&mut ParticleEmitter2d>,
         Query<&mut ParticleEmitterState2d>,
-        Query<&mut CameraShake2dState>,
+        Query<&mut CameraShakeState>,
     ),
     mut gates: Query<(&SpriteSource, &mut Sprite, &mut Transform)>,
     (settings, device): (Option<Res<Settings>>, Option<Res<ActiveInputDevice>>),

@@ -560,7 +560,8 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
         core::{Mat4, Ray3d, Vec2, Vec3},
         render_core::{ViewPipelineId, gpu::post_process::HdrSettings},
         render3d::{
-            Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, StandardMaterial, geometry,
+            Camera, CameraPipeline, CameraProjection, Gpu3dPass, Mesh3d, MsaaSamples,
+            Pbr3dCameraConfig, StandardMaterial, geometry,
         },
         scene::spatial::{GlobalTransform, InheritedVisibility},
         ui::core::{ChangeSource, PointerButton, PointerId, UiAction, input::PointerPhase},
@@ -585,17 +586,21 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     let target = RenderTarget::Window(window.id);
     let image = image_packet();
     let viewport = ViewportRect::from_extent(EXTENT).unwrap();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 4.0,
+    let projection = CameraProjection::Orthographic {
+        height: 4.0,
+        zoom: 1.,
         near: 0.1,
         far: 12.0,
     };
     let camera_entity = world
-        .spawn(Camera3d {
+        .spawn(Camera {
             target,
             projection,
-            msaa: MsaaSamples::X4,
-            ..Default::default()
+            pipeline: CameraPipeline::Pbr3d(Pbr3dCameraConfig {
+                msaa: MsaaSamples::X4,
+                ..Default::default()
+            }),
+            ..Camera::pbr_3d()
         })
         .id();
     world
@@ -603,6 +608,7 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
         .insert(HdrSettings::linear());
     let mut views = ExtractedViews::default();
     let view = ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity,
         target,
@@ -834,6 +840,7 @@ fn image_frame(
     let viewport = ViewportRect::from_extent(EXTENT).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
+        view_layers: Default::default(),
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity,
         target: RenderTarget::Image(target.image()),

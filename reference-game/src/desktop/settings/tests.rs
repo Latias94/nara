@@ -333,9 +333,9 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     let other_window = world
         .spawn(Window::default().with_id(WindowId::new(2)))
         .id();
-    let mut shake_state = CameraShake2dState::default();
+    let mut shake_state = CameraShakeState::default();
     shake_state.add_trauma(0.8);
-    let shake = world.spawn((CameraShake2d::default(), shake_state)).id();
+    let shake = world.spawn((CameraShake::default(), shake_state)).id();
     let fade = ScreenFadeSettings {
         enabled: true,
         color: Color::BLACK,
@@ -393,10 +393,7 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     );
     assert_eq!(world.get::<BloomSettings>(camera), None);
     assert_eq!(world.get::<ScreenFadeSettings>(camera), Some(&fade));
-    assert_eq!(
-        world.get::<CameraShake2dState>(shake).unwrap().trauma(),
-        0.0
-    );
+    assert_eq!(world.get::<CameraShakeState>(shake).unwrap().trauma(), 0.0);
     assert!(
         rumble
             .read(world.resource::<Messages<GamepadRumble>>())

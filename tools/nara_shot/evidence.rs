@@ -5,7 +5,6 @@ use nara::{
     ecs::World,
     render_core::{ExtractedView, RenderFramePacket, ViewDimension},
     render_wgpu::{Renderer, WgpuImageOutput},
-    render3d::Camera3d,
 };
 use nara_dev_protocol::visual_verification::{
     Aov, CameraTarget, CaptureViewOutput, VisualProbe, validate_png_output,
@@ -28,6 +27,7 @@ use crate::{
 
 pub struct SubmittedView<'a> {
     pub packet: &'a RenderFramePacket,
+    pub shots: &'a std::collections::HashMap<nara::render_core::RenderViewId, camera::PbrShot>,
     pub binding: &'a CameraBinding,
     pub image: &'a WgpuImageOutput,
     pub draw_calls: u64,
@@ -65,13 +65,15 @@ impl ViewWriter<'_> {
         let [view] = submitted.packet.views() else {
             return Err(CaptureError::NoCamera(view_index));
         };
-        let camera = camera::describe(self.world, view, submitted.binding.override_pose)
+        let shot = submitted.shots.get(&view.id);
+        let camera = camera::describe(self.world, view, shot, submitted.binding.override_pose)
             .ok_or(CaptureError::NoCamera(view_index))?;
         let gi_status = gi::view_status(
             renderer,
             self.options,
             self.world,
             view,
+            shot,
             view_index,
             self.diagnostics,
         );
@@ -125,7 +127,7 @@ impl ViewWriter<'_> {
                 .options
                 .probes
                 .contains(&VisualProbe::Zfight)
-                .then(|| self.zfight(view, depth.as_deref())),
+                .then(|| self.zfight(view, shot, depth.as_deref())),
             missing_mat: self
                 .options
                 .probes
@@ -233,11 +235,13 @@ impl ViewWriter<'_> {
         })
     }
 
-    fn zfight(&self, view: &ExtractedView, depth: Option<&[f32]>) -> CaptureZfightProbe {
-        let camera = self
-            .world
-            .get::<Camera3d>(view.camera_entity)
-            .filter(|_| view.dimension() == ViewDimension::ThreeD);
+    fn zfight(
+        &self,
+        view: &ExtractedView,
+        shot: Option<&camera::PbrShot>,
+        depth: Option<&[f32]>,
+    ) -> CaptureZfightProbe {
+        let camera = shot.map(|shot| &shot.config);
         let geometry = self
             .meshes
             .and_then(|meshes| probes::coplanar(meshes, self.world, view));

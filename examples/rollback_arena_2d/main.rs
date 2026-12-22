@@ -73,12 +73,11 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
     let world = app.world_mut()?;
     world.insert_non_send(Match::new()?);
     world.spawn((
-        Camera2d {
+        Camera {
             target,
             clear_color: Some(Color::rgb(0.004, 0.007, 0.024)),
-            ..Default::default()
-        }
-        .with_viewport_height(720.),
+            ..Camera::flat_2d()
+        },
         Transform::default(),
         HdrSettings::linear(),
         BloomSettings {
@@ -168,7 +167,7 @@ fn controls(
     keys: Res<ButtonInput<KeyCode>>,
     input_frame: Option<Res<InputFrame>>,
     pointer: WorldPointer,
-    cameras: Query<Entity, With<Camera2d>>,
+    cameras: Query<(Entity, &Camera)>,
     mut duel: NonSendMut<Match>,
     mut controls: ResMut<Controls>,
 ) -> SystemResult {
@@ -194,7 +193,10 @@ fn controls(
         controls.apply(&mut duel, Diagnostics)?;
     }
     if let Some(frame) = input_frame.as_deref() {
-        let camera = cameras.iter().next();
+        let camera = cameras
+            .iter()
+            .find(|(_, c)| c.flat().is_some())
+            .map(|(id, _)| id);
         let mut clicked_pos = None;
         for (index, edge) in frame.edges().iter().enumerate() {
             if frame.is_consumed(index) {

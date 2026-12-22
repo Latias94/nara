@@ -23,10 +23,10 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
 
     #[cfg(feature = "presentation-2d")]
     {
-        use nara::prelude::Camera2d;
+        use nara::prelude::Camera;
 
         world.spawn((
-            Camera2d::default()
+            Camera::flat_2d()
                 .with_target(RenderTarget::Image(primary.image()))
                 .with_clear_color(Color::WHITE),
             BloomSettings::default(),
@@ -41,7 +41,7 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
 
     #[cfg(feature = "render-3d")]
     {
-        use nara::prelude::{Camera3d, Mesh3d, StandardMaterial, TaaSettings, Transform, Vec3};
+        use nara::prelude::{Camera, Mesh3d, StandardMaterial, TaaSettings, Transform, Vec3};
 
         #[cfg(feature = "presentation-2d")]
         let primary = {
@@ -52,7 +52,7 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
             image
         };
         world.spawn((
-            Camera3d::default().with_target(RenderTarget::Image(primary.image())),
+            Camera::pbr_3d().with_target(RenderTarget::Image(primary.image())),
             BloomSettings::default(),
             ScreenFadeSettings {
                 enabled: true,

@@ -6,7 +6,7 @@ use nara::{
     ecs::World,
     render_core::ExtractedView,
     render_wgpu::{RenderPassContext, begin_color_pass, wgpu},
-    render3d::{Camera3d, MsaaSamples},
+    render3d::{Camera, MsaaSamples},
 };
 
 use crate::{
@@ -62,7 +62,8 @@ impl SomCapture {
             }
         }
         let multisampled = world
-            .get::<Camera3d>(view.camera_entity)
+            .get::<Camera>(view.camera_entity)
+            .and_then(Camera::pbr)
             .is_some_and(|camera| camera.msaa == MsaaSamples::X4);
         self.prepared = Some(SomView {
             view,
@@ -311,7 +312,7 @@ mod tests {
     fn directed_camera_child_is_visible_in_the_entity_id_pass() {
         use nara::{
             app::App,
-            camera_rig::{CameraBrain3d, VirtualCamera3d},
+            camera_rig::{CameraBrain, VirtualCamera},
             core::Vec3,
             reflect::ComponentSchemaCatalog,
             render_core::{ExtractedViews, RenderImage2d, RenderTarget, ViewportRect},
@@ -345,20 +346,17 @@ mod tests {
         let child = world.resource::<SceneManager>().entities(instance).unwrap()[&uuid];
         let camera = world
             .spawn((
-                Camera3d {
+                Camera {
                     viewport: ViewportRect::new(0, 0, 100, 100),
-                    ..Camera3d::default().with_target(RenderTarget::Image(
+                    ..Camera::pbr_3d().with_target(RenderTarget::Image(
                         RenderImage2d::allocate_handle().unwrap(),
                     ))
                 },
-                CameraBrain3d::default(),
+                CameraBrain::default(),
                 Transform::from_xyz(100.0, 0.0, 0.0),
             ))
             .id();
-        world.spawn((
-            VirtualCamera3d::default(),
-            Transform::from_xyz(20.0, 0.0, 0.0),
-        ));
+        world.spawn((VirtualCamera::pbr_3d(), Transform::from_xyz(20.0, 0.0, 0.0)));
         world.entity_mut(child).insert((
             ChildOf(camera),
             Transform::from_xyz(0.0, 0.0, -3.0),

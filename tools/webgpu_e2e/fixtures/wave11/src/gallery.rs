@@ -38,17 +38,17 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
     let origin = Vec3::X * ORIGIN_X;
     let root = world.spawn(Transform::from_translation(origin)).id();
     world.spawn((
-        Camera3d::default()
+        Camera::pbr_3d()
             .with_normalized_viewport(
                 NormalizedViewport::from_edges(0.0, 0.0, 0.75, 1.0)
                     .ok_or("invalid gallery viewport")?,
             )
             .with_clear_color(Color::rgb(0.008, 0.016, 0.034))
-            .with_projection(Projection3d::Perspective {
+            .try_with_projection(CameraProjection::Perspective {
                 fov_y: 42.0_f32.to_radians(),
                 near: 0.1,
                 far: None,
-            }),
+            })?,
         Transform::from_translation(origin + Vec3::new(0.0, 3.4, 11.5))
             .try_looking_at(origin + Vec3::new(0.0, 2.25, 0.0), Vec3::Y)
             .ok_or("invalid gallery camera")?,

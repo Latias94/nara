@@ -22,7 +22,7 @@ use nara::{
         ViewPassResources, ViewStepId, WgpuRenderError, wgpu,
     },
     render3d::{
-        Camera3d, CameraShading3d, Gpu3dPass, LodGroup3d, Material3d, MaterialBindingError, Mesh3d,
+        Camera, CameraShading3d, Gpu3dPass, LodGroup3d, Material3d, MaterialBindingError, Mesh3d,
         ModelScene3d, RenderLayers, StandardMaterial,
     },
     scene::{
@@ -62,7 +62,7 @@ impl SceneMeshes {
         let mut query = world.query_filtered::<EntityRef, Or<(With<Mesh3d>, With<LodGroup3d>)>>();
         let unassigned = model_primitives_using_default(world);
         let manager = world.resource::<SceneManager>();
-        let presentation = world.get_resource::<nara::render_data::CameraPresentationPoses3d>();
+        let presentation = world.get_resource::<nara::render_data::CameraPresentationPoses>();
         let mut snapshots = AssetSnapshots::default();
         let mut meshes: Vec<_> = query
             .iter(world)
@@ -139,13 +139,10 @@ impl SceneMeshes {
     /// coverage diagnostics without guessing its animated or per-view bounds.
     pub fn visible<'a>(
         &'a self,
-        world: &World,
+        _world: &World,
         view: &ExtractedView,
     ) -> impl Iterator<Item = &'a SceneMesh> + use<'a> {
-        let layers = world
-            .get::<RenderLayers>(view.camera_entity)
-            .copied()
-            .unwrap_or_default();
+        let layers = RenderLayers(view.view_layers);
         let frustum = view
             .mapping_3d()
             .and_then(|mapping| Frustum::from_clip_matrix(mapping.world_to_clip_matrix()));
@@ -466,7 +463,8 @@ fn model_primitives_using_default(world: &mut World) -> BTreeSet<Entity> {
 
 pub fn wireframe(world: &World, view: &ExtractedView) -> bool {
     world
-        .get::<Camera3d>(view.camera_entity)
+        .get::<Camera>(view.camera_entity)
+        .and_then(Camera::pbr)
         .is_some_and(|camera| camera.shading == CameraShading3d::Wireframe)
 }
 

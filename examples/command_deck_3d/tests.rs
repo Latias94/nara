@@ -30,7 +30,7 @@ fn switches_views_and_stencils_while_frozen() -> DemoResult {
     for (i, key) in [Digit1, Digit2, Digit3, Digit4].into_iter().enumerate() {
         tap(&mut app, key)?;
         let w = app.world();
-        for (view, cam) in w.try_query::<(&View, &Camera3d)>().unwrap().iter(w) {
+        for (view, cam) in w.try_query::<(&View, &Camera)>().unwrap().iter(w) {
             assert_eq!(cam.enabled, view.0 == i || view.0 == 4);
             assert!(cam.normalized_viewport.is_none());
         }
@@ -42,7 +42,7 @@ fn switches_views_and_stencils_while_frozen() -> DemoResult {
         let w = app.world();
         assert!(w.resource::<Hud>().quad);
         assert_eq!(
-            w.try_query::<&Camera3d>()
+            w.try_query::<&Camera>()
                 .unwrap()
                 .iter(w)
                 .filter(|c| c.enabled && c.normalized_viewport.is_some())

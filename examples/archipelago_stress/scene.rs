@@ -353,14 +353,14 @@ fn spawn_atmosphere(
             Name::new(name),
             shot,
             pose,
-            VirtualCamera3d {
+            VirtualCamera {
                 enabled: shot == active,
-                projection: Some(Projection3d::Perspective {
+                projection: Some(CameraProjection::Perspective {
                     fov_y: fov.to_radians(),
                     near: 0.12,
                     far: None,
                 }),
-                ..Default::default()
+                ..VirtualCamera::pbr_3d()
             },
         ));
     }
@@ -369,8 +369,8 @@ fn spawn_atmosphere(
             Name::new("Archipelago camera"),
             eye,
             preset,
-            Camera3d::default().with_target(target),
-            CameraBrain3d::default(),
+            Camera::pbr_3d().with_target(target),
+            CameraBrain::default(),
             FloatingOrigin3d,
             MotionVectors3d { enabled: true },
             TemporalJitter3d {
@@ -439,8 +439,8 @@ fn spawn_atmosphere(
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
 
-    mut camera: Query<(&mut Camera3d, &mut DayNightCycle3d, &mut Preset)>,
-    mut shots: Query<(&Shot, &mut VirtualCamera3d)>,
+    mut camera: Query<(&mut Camera, &mut DayNightCycle3d, &mut Preset)>,
+    mut shots: Query<(&Shot, &mut VirtualCamera)>,
     mut waters: Query<&mut Water3d>,
 ) {
     let Ok((mut camera, mut cycle, mut current)) = camera.single_mut() else {

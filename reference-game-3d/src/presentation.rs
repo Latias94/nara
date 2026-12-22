@@ -76,15 +76,18 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
                 radius: 5.0,
                 mode: BloomMode::MipChain,
             },
-            Camera3d {
+            Camera {
                 target,
-                projection: Projection3d::Perspective {
+                projection: CameraProjection::Perspective {
                     fov_y: 46.0_f32.to_radians(),
                     near: 0.2,
                     far: Some(60.0),
                 },
-                msaa: MsaaSamples::X4,
-                ..Default::default()
+                pipeline: CameraPipeline::Pbr3d(Pbr3dCameraConfig {
+                    msaa: MsaaSamples::X4,
+                    ..Default::default()
+                }),
+                ..Camera::pbr_3d()
             },
             Transform {
                 translation: camera_position,
@@ -92,7 +95,7 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
                 ..Default::default()
             },
             arm,
-            CameraTarget3d(player),
+            CameraFollowTarget(player),
             RayPick3d {
                 max_distance: 60.0,
                 ..Default::default()

@@ -248,7 +248,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
                 yaw: -0.16,
                 pitch: -0.58,
             },
-            Camera3d::default().with_target(target),
+            Camera::pbr_3d().with_target(target),
             MotionVectors3d { enabled: true },
         ))
         .id();

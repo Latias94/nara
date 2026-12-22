@@ -900,6 +900,16 @@ impl DesktopPresentationDriver {
                     observation.windows.insert(id, frame);
                     published = true;
                 }
+                // Image-only submissions have no window presentation callback.
+                if !published
+                    && packets.is_empty()
+                    && let Some((image, _)) = output.images.first()
+                    && let Some(packet) = output
+                        .report
+                        .presented_packet(RenderFrameTarget::Image(*image))
+                {
+                    packet.finish_submission(world, true);
+                }
                 if published {
                     retry_first_frame = self.first_frame.observe(
                         Some(&output.report.ticket),
@@ -928,6 +938,9 @@ impl DesktopPresentationDriver {
             (Some(Err(error)), acquired) => {
                 reconfigure.extend(acquired.into_iter().map(|(id, _, _)| id));
                 images.clear();
+                if let Some(packet) = frame.packets().first() {
+                    packet.finish_submission(world, false);
+                }
                 record_error(world, error);
             }
             (None, acquired) => {
