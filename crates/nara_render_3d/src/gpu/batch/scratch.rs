@@ -83,6 +83,7 @@ impl BatchScratch {
             visibility,
             culling,
             samples,
+            stock_shadows,
             sample_shadows,
             shadow_samples,
         }: ViewInput<'_, '_>,
@@ -141,9 +142,10 @@ impl BatchScratch {
                 let variant = 1u8 << draw.winding_variant();
                 if shadow_sampled & variant == 0 {
                     shadow_sampled |= variant;
-                    if (!shadow_casters || material.custom.is_some()) && casts_shadow(scene, draw) {
+                    let sample = stock_shadows || material.custom.is_some();
+                    if (!shadow_casters || sample) && casts_shadow(scene, draw) {
                         shadow_casters = true;
-                        if material.custom.is_some() {
+                        if sample {
                             shadow_samples
                                 .try_reserve(1)
                                 .map_err(|_| "3D shadow materials")?;

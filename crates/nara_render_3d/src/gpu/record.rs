@@ -177,18 +177,23 @@ impl Gpu3dPass {
             return Ok(());
         }
         if !self.selected_for_target {
-            self.prewarm_incremental(context.gpu_context())?;
             self.device_data(context.gpu_context());
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let mut requests = self.target_captures.requests().borrow_mut();
+            gpu.pipelines.probe_demands(requests.probes.drain());
             requests.finish(&self.scene);
-            gpu.pipelines.select_groups(
+            let fallback = gpu.pipelines.select_groups(
                 &requests,
                 &self.scene,
                 context,
                 &mut gpu.images,
                 self.frame,
             );
+            drop(requests);
+            if !fallback.is_empty() {
+                self.prepare_fallbacks(context.gpu_context(), fallback)?;
+            }
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
             self.draws
                 .select_materials(&self.scene, |entity, material| {
                     gpu.pipelines.frame_material(entity, material)

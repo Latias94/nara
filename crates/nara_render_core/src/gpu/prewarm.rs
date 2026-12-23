@@ -7,13 +7,21 @@ pub enum PsoPrewarmOutcome {
     Unsupported,
 }
 
-/// Snapshot of one prewarm inventory. Pending includes queued and validating keys.
+/// Snapshot of one prewarm inventory. Pending includes queued keys, validation and missing assets.
 /// Compiled counts newly resident keys, including validation completed in a later slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PsoPrewarmReport {
     pub planned: usize,
     pub resident: usize,
     pub pending: usize,
+    pub queued: usize,
+    pub validating: usize,
+    pub waiting_assets: usize,
+    /// Cold attempts and terminal transitions in the latest scheduler step.
+    pub dispatched: usize,
+    pub settled: usize,
+    /// Unfinished work required before recording. A drawable fallback can unblock startup.
+    pub blocking: usize,
     pub failed: usize,
     pub unsupported: usize,
     pub cache_hits: usize,
@@ -22,6 +30,19 @@ pub struct PsoPrewarmReport {
 }
 
 impl PsoPrewarmReport {
+    pub fn wait_for_asset(&mut self) {
+        self.planned += 1;
+        self.pending += 1;
+        self.waiting_assets += 1;
+    }
+
+    pub fn enqueue(&mut self, count: usize) {
+        self.queued += count;
+        self.planned += count;
+        self.pending += count;
+        self.blocking += count;
+    }
+
     /// Add disjoint keys after deduplication by the owning pipeline cache.
     pub fn record(&mut self, outcome: PsoPrewarmOutcome, count: usize) {
         self.planned += count;
@@ -34,7 +55,11 @@ impl PsoPrewarmReport {
                     self.compiled += count;
                 }
             }
-            PsoPrewarmOutcome::Pending => self.pending += count,
+            PsoPrewarmOutcome::Pending => {
+                self.pending += count;
+                self.validating += count;
+                self.blocking += count;
+            }
             PsoPrewarmOutcome::Failed => self.failed += count,
             PsoPrewarmOutcome::Unsupported => self.unsupported += count,
         }
@@ -68,6 +93,18 @@ impl<K> PsoPrewarmQueue<K> {
         &mut self.queued
     }
 
+    /// Replace one previously settled resident after its device cache entry was evicted.
+    pub fn requeue_resident(&mut self, key: K, cache_hit: bool) {
+        self.settled.planned -= 1;
+        self.settled.resident -= 1;
+        if cache_hit {
+            self.settled.cache_hits -= 1;
+        } else {
+            self.settled.compiled -= 1;
+        }
+        self.begin().push_back(key);
+    }
+
     pub fn is_idle(&self) -> bool {
         self.queued.is_empty() && self.validating.is_empty()
     }
@@ -78,6 +115,8 @@ impl<K> PsoPrewarmQueue<K> {
         mut attempt: impl FnMut(&K) -> PsoPrewarmOutcome,
     ) -> PsoPrewarmReport {
         use PsoPrewarmOutcome::*;
+        let before = self.settled.planned;
+        let mut dispatched = 0;
         self.validating.retain(|key| {
             let outcome = match attempt(key) {
                 Pending => return true,
@@ -94,6 +133,7 @@ impl<K> PsoPrewarmQueue<K> {
             let outcome = attempt(&key);
             if !matches!(outcome, Resident { cache_hit: true }) {
                 remaining -= 1;
+                dispatched += 1;
             }
             if outcome == Pending {
                 self.validating.push(key);
@@ -102,7 +142,10 @@ impl<K> PsoPrewarmQueue<K> {
             }
         }
         let mut report = self.settled;
-        report.record(Pending, self.queued.len() + self.validating.len());
+        report.dispatched = dispatched;
+        report.settled = report.planned - before;
+        report.record(Pending, self.validating.len());
+        report.enqueue(self.queued.len());
         if let Some(started) = self.started {
             report.elapsed_ms += started.elapsed().as_millis() as u64;
             if self.is_idle() {
@@ -114,9 +157,97 @@ impl<K> PsoPrewarmQueue<K> {
     }
 }
 
+/// Dispatch can advance without changing residency.
+pub(super) fn run_slice<E>(
+    budget: super::PrewarmBudget<'_>,
+    mut step: impl FnMut() -> Result<Option<PsoPrewarmReport>, E>,
+) -> Result<Option<PsoPrewarmReport>, E> {
+    let mut progress = None;
+    for _ in 0..budget.max_steps.max(1) {
+        let Some(state) = step()? else { break };
+        progress = Some(state);
+        if state.blocking == 0
+            || state.queued == 0
+            || (state.dispatched == 0 && state.settled == 0)
+            || (budget.expired)()
+        {
+            break;
+        }
+    }
+    Ok(progress)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prewarm_slice_dispatches_pending_work_without_spinning_or_charging_hits() {
+        use PsoPrewarmOutcome::*;
+        for (limit, expected) in [(3, 3), (20, 16)] {
+            let mut queue = PsoPrewarmQueue::default();
+            queue.begin().extend(0..32);
+            let calls = std::cell::Cell::new(0);
+            let state = run_slice(
+                super::super::PrewarmBudget {
+                    max_steps: 16,
+                    expired: &mut || calls.get() >= limit,
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    Ok::<_, ()>(Some(queue.step(Some(1), |k| {
+                        if *k < 16 {
+                            Resident { cache_hit: true }
+                        } else {
+                            Pending
+                        }
+                    })))
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(calls.get(), expected);
+            assert_eq!(
+                (state.cache_hits, state.validating, state.queued),
+                (16, expected, 16 - expected)
+            );
+            assert_eq!(
+                (state.resident, state.blocking, state.pending),
+                (16, 16, 16)
+            );
+        }
+        let mut queue = PsoPrewarmQueue::default();
+        queue.begin().extend(0..24);
+        let hits = queue.step(Some(1), |_| Resident { cache_hit: true });
+        assert_eq!((hits.settled, hits.dispatched, hits.blocking), (24, 0, 0));
+        queue.begin().push_back(24);
+        let mut polls = 0;
+        let mut state = run_slice(
+            super::super::PrewarmBudget {
+                max_steps: 16,
+                expired: &mut || false,
+            },
+            || {
+                polls += 1;
+                Ok::<_, ()>(Some(queue.step(Some(1), |_| Pending)))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        state.wait_for_asset();
+        assert_eq!(
+            (
+                polls,
+                state.queued,
+                state.validating,
+                state.waiting_assets,
+                state.blocking
+            ),
+            (1, 0, 1, 1, 1)
+        );
+        assert_eq!(state.planned, state.resident + state.pending);
+    }
+
     #[test]
     fn prewarm_queue_counts_deferred_validation_once_across_slices() {
         use PsoPrewarmOutcome::*;
@@ -157,10 +288,18 @@ mod tests {
                 cache_hits: 1,
                 failed: 1,
                 unsupported: 1,
-                elapsed_ms: settled.elapsed_ms
+                elapsed_ms: settled.elapsed_ms,
+                settled: 1,
+                ..Default::default()
             }
         );
-        assert_eq!(queue.step(None, |_| unreachable!()), settled);
+        assert_eq!(
+            queue.step(None, |_| unreachable!()),
+            PsoPrewarmReport {
+                settled: 0,
+                ..settled
+            }
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use nara_render_core::gpu::{
     GpuContext, GpuEpoch, PsoPrewarmQueue, RenderPassRegistry, WgpuRenderError,
 };
 
-use super::pipeline::{MaterialPipelineKey, PassPipeline, WarmCapacity};
+use super::pipeline::{MaterialPipelineKey, PassPipeline, PipelineKey, WarmCapacity};
 use super::{
     Gpu3dPass, MsaaSamples, PsoPrewarmDemand, PsoPrewarmOutcome as Outcome, PsoPrewarmReport,
     PsoPrewarmTarget,
@@ -50,6 +50,43 @@ impl From<PsoManifestEntry> for WarmMaterial {
 
 type WarmKey = (MaterialPipelineKey, PassPipeline);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Priority {
+    StartupCritical,
+    BackgroundLazy,
+    DrawRequired,
+}
+
+#[derive(Default)]
+struct Lane {
+    target: RefCell<Planned>,
+    capacity: WarmCapacity,
+    queue: PsoPrewarmQueue<WarmKey>,
+    validating: HashSet<PipelineKey>,
+    report: PsoPrewarmReport,
+}
+
+impl Lane {
+    fn recover(&mut self) -> usize {
+        let mut recovered = std::collections::VecDeque::new();
+        self.capacity.recover(&mut recovered);
+        let count = recovered.len();
+        if count != 0 {
+            self.queue.begin().append(&mut recovered);
+        }
+        count
+    }
+
+    fn reset_epoch(&mut self) {
+        self.capacity = Default::default();
+        self.queue = Default::default();
+        self.validating.clear();
+        self.report = Default::default();
+        let target = self.target.get_mut();
+        target.pending.clone_from(&target.seen);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct StartupPrewarm {
     inventory: HashMap<WarmMaterial, Vec<PsoManifestEntry>>,
@@ -57,11 +94,11 @@ pub(super) struct StartupPrewarm {
     unresolved: HashSet<(AssetProductRef, [u8; 32])>,
     failed: HashSet<(AssetProductRef, [u8; 32])>,
     shaders: HashMap<[u8; 32], Shader3dAsset>,
-    target: RefCell<Planned>,
+    critical: Lane,
+    background: Lane,
+    pub(super) submitted: bool,
     epoch: Option<GpuEpoch>,
-    capacity: WarmCapacity,
-    queue: PsoPrewarmQueue<WarmKey>,
-    report: PsoPrewarmReport,
+
     #[cfg(test)]
     pub(super) runs: usize,
     #[cfg(test)]
@@ -69,6 +106,11 @@ pub(super) struct StartupPrewarm {
 }
 
 impl StartupPrewarm {
+    pub(super) fn invalidate_epoch(&mut self) {
+        self.epoch = None;
+        self.submitted = false;
+    }
+
     pub(super) fn plan(
         &self,
         format: wgpu::TextureFormat,
@@ -76,9 +118,20 @@ impl StartupPrewarm {
         demand: PsoPrewarmDemand,
         material: WarmMaterial,
     ) {
+        self.plan_for(&self.critical, format, samples, demand, material);
+    }
+
+    fn plan_for(
+        &self,
+        lane: &Lane,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        demand: PsoPrewarmDemand,
+        material: WarmMaterial,
+    ) {
         if let Some(rows) = self.inventory.get(&material) {
             let view = (format, samples, demand);
-            let mut planned = self.target.borrow_mut();
+            let mut planned = lane.target.borrow_mut();
             for &row in rows {
                 if planned.seen.entry(view).or_default().insert(row) {
                     planned.pending.entry(view).or_default().insert(row);
@@ -92,12 +145,25 @@ impl StartupPrewarm {
         (self.shaders.len(), self.unresolved.len())
     }
 
+    #[cfg(all(test, feature = "shader-reflect", not(target_family = "wasm")))]
+    pub(super) fn stock_mesh_count(&self) -> usize {
+        self.critical
+            .capacity
+            .resident
+            .keys()
+            .filter(|key| key.1.digest().is_none() && matches!(key.0, PassPipeline::Mesh(..)))
+            .count()
+    }
+
     fn resolve_resident(&mut self) {
-        let Some(source) = &self.source else {
-            return;
-        };
-        let backend = source.backend();
         let mut changed = HashSet::new();
+        self.resolve_products(&mut changed);
+        self.replan(&changed);
+    }
+
+    fn resolve_products(&mut self, changed: &mut HashSet<[u8; 32]>) {
+        let Some(source) = &self.source else { return };
+        let backend = source.backend();
         self.unresolved.retain(|&(reference, digest)| {
             if self.shaders.contains_key(&digest) {
                 return false;
@@ -115,19 +181,24 @@ impl StartupPrewarm {
             changed.insert(digest);
             false
         });
+    }
+
+    fn replan(&mut self, changed: &HashSet<[u8; 32]>) {
         if changed.is_empty() {
             return;
         }
         self.unresolved
             .retain(|(_, digest)| !self.shaders.contains_key(digest));
         // One verified product can supply all aliases, including rows from earlier views.
-        let target = self.target.get_mut();
-        for (&view, rows) in &target.seen {
-            for &row in rows {
-                if row.custom_shader.is_some()
-                    && row.shader_digest.is_some_and(|id| changed.contains(&id))
-                {
-                    target.pending.entry(view).or_default().insert(row);
+        for lane in [&mut self.critical, &mut self.background] {
+            let target = lane.target.get_mut();
+            for (&view, rows) in &target.seen {
+                for &row in rows {
+                    if row.custom_shader.is_some()
+                        && row.shader_digest.is_some_and(|id| changed.contains(&id))
+                    {
+                        target.pending.entry(view).or_default().insert(row);
+                    }
                 }
             }
         }
@@ -184,11 +255,113 @@ impl Gpu3dPass {
 
     /// Latest inventory for the active GPU epoch, including keys awaiting validation.
     pub fn startup_prewarm_report(&self) -> Option<PsoPrewarmReport> {
-        self.startup_prewarm.as_ref().map(|warm| warm.report)
+        self.startup_prewarm
+            .as_ref()
+            .map(|warm| warm.critical.report)
+    }
+
+    pub(super) fn starting_pso(&self) -> bool {
+        self.startup_prewarm
+            .as_ref()
+            .is_some_and(|warm| !warm.submitted)
+    }
+
+    // Resource preparation needs the recording context. Never expose an unvalidated
+    // startup stock handle when this is the first point at which fallback is known.
+    pub(super) fn prepare_fallbacks(
+        &mut self,
+        gpu: &GpuContext,
+        keys: HashSet<PipelineKey>,
+    ) -> Result<(), WgpuRenderError> {
+        let frame = self.frame;
+        if !self.starting_pso() {
+            let pipelines = &mut self.device_data(gpu).pipelines;
+            pipelines.reserve_keys(&keys);
+            for key in keys {
+                pipelines.prewarm_one(key.1, None, key.0, frame, false);
+            }
+            return Ok(());
+        }
+        let lane = &mut self
+            .startup_prewarm
+            .as_mut()
+            .expect("startup inventory")
+            .critical;
+        for key in &keys {
+            if lane.capacity.insert(key.clone()) {
+                lane.queue.begin().push_back((key.1.clone(), key.0));
+            }
+        }
+        // WebGPU scopes resolve asynchronously. Resume on the next host slice, before
+        // surface acquisition. GpuBoundaryBusy aborts the entire submission, including RTTs.
+        #[cfg(target_family = "wasm")]
+        if !lane.queue.is_idle() {
+            return Err(WgpuRenderError::GpuBoundaryBusy);
+        }
+        self.step_startup_prewarm(gpu, None)?;
+        let pipelines = &mut self.device_data(gpu).pipelines;
+        for key in keys {
+            if let Some(error) = pipelines.failed_singleton(&key) {
+                return Err(error);
+            }
+            if !pipelines.is_resident(&key, frame) {
+                return Err(WgpuRenderError::GpuBoundaryBusy);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn prewarm_incremental(&mut self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
-        self.step_startup_prewarm(gpu, None).map(|_| ())
+        self.advance_prewarm(
+            gpu,
+            if self.starting_pso() {
+                Priority::StartupCritical
+            } else {
+                Priority::DrawRequired
+            },
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Declare a specific first-frame product before its shader is resident. Graph capture
+    /// independently contributes the drawable passes, including any replay requirements.
+    pub fn queue_startup_pso_material(
+        &self,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        demand: PsoPrewarmDemand,
+        entry: PsoManifestEntry,
+    ) {
+        if let Some(warm) = &self.startup_prewarm {
+            warm.plan(format, samples, demand, entry.into());
+        }
+    }
+
+    /// Declare an unconsumed future view. Only explicit background slices dispatch this work.
+    pub fn queue_background_pso_view(
+        &self,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        demand: PsoPrewarmDemand,
+    ) {
+        if let Some(warm) = &self.startup_prewarm {
+            for &material in warm.inventory.keys() {
+                warm.plan_for(&warm.background, format, samples, demand, material);
+            }
+        }
+    }
+
+    /// Called outside recording by hosts with spare time. Background stock still uses validation.
+    pub fn step_background_prewarm(
+        &mut self,
+        gpu: &GpuContext,
+        budget: usize,
+    ) -> Result<Option<PsoPrewarmReport>, WgpuRenderError> {
+        if budget == 0 {
+            return Ok(None);
+        }
+        self.advance_prewarm(gpu, Priority::BackgroundLazy, Some(budget))
     }
 
     pub(super) fn step_startup_prewarm(
@@ -196,25 +369,85 @@ impl Gpu3dPass {
         gpu: &GpuContext,
         budget: Option<usize>,
     ) -> Result<Option<PsoPrewarmReport>, WgpuRenderError> {
-        let Some(prewarm) = &mut self.startup_prewarm else {
+        self.advance_prewarm(gpu, Priority::StartupCritical, budget)
+    }
+
+    fn advance_prewarm(
+        &mut self,
+        gpu: &GpuContext,
+        priority: Priority,
+        budget: Option<usize>,
+    ) -> Result<Option<PsoPrewarmReport>, WgpuRenderError> {
+        if self.startup_prewarm.is_none() {
             return Ok(None);
-        };
+        }
         if gpu.is_lost() {
             return Err(WgpuRenderError::DeviceLost);
         }
-        prewarm.resolve_resident();
-        let target = prewarm.target.get_mut();
+
+        self.device_data(gpu);
+        let prewarm = self
+            .startup_prewarm
+            .as_mut()
+            .expect("startup prewarm configured");
         if prewarm.epoch != Some(gpu.epoch()) {
             prewarm.epoch = Some(gpu.epoch());
-            prewarm.capacity = Default::default();
-            prewarm.queue = Default::default();
-            prewarm.report = PsoPrewarmReport::default();
-            target.pending.clone_from(&target.seen);
+            prewarm.critical.reset_epoch();
+            prewarm.background.reset_epoch();
+            prewarm.submitted = false;
         }
-        if target.pending.is_empty() && prewarm.queue.is_idle() {
-            if let Some(device) = self.gpu.as_mut() {
-                device.pipelines.poll_groups(self.frame);
+        // An extracted product is also a verified alias for matching cooked rows. Keep
+        // only compiled shader data, never its instance resources, across scheduler slices.
+        let mut changed = HashSet::new();
+        for requests in self.target_captures.concrete() {
+            for (digest, material) in requests.shaders.drain() {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    prewarm.shaders.entry(digest)
+                    && material.shader().digest() == digest
+                {
+                    slot.insert(Shader3dAsset::from_compiled(material.shader().clone()));
+                    changed.insert(digest);
+                }
             }
+        }
+        prewarm.replan(&changed);
+        prewarm.resolve_resident();
+        // PipelineValidation owns the same-frame guard and clears it on explicit wake.
+        if let Some(device) = self.gpu.as_mut() {
+            device.pipelines.poll_groups(self.frame);
+        }
+        let background = priority == Priority::BackgroundLazy;
+        let lane = if background {
+            &mut prewarm.background
+        } else {
+            &mut prewarm.critical
+        };
+        if !background {
+            if let Some(device) = &mut self.gpu {
+                device
+                    .pipelines
+                    .probe_demands(self.target_captures.probe_demands());
+            }
+            for requests in self.target_captures.concrete() {
+                requests.enqueue_for(
+                    self.gpu.as_ref().map(|gpu| &gpu.pipelines),
+                    &mut lane.capacity,
+                    &mut lane.queue,
+                );
+            }
+        }
+        if let Some(device) = self.gpu.as_mut()
+            && (!prewarm.submitted || priority != Priority::DrawRequired)
+        {
+            lane.capacity.resident.retain(|key, &mut hit| {
+                if device.pipelines.is_resident(key, self.frame) {
+                    return true;
+                }
+                lane.queue.requeue_resident((key.1.clone(), key.0), hit);
+                false
+            });
+        }
+        if lane.target.get_mut().pending.is_empty() && lane.queue.is_idle() && lane.recover() == 0 {
             return Ok(None);
         }
 
@@ -224,13 +457,18 @@ impl Gpu3dPass {
             .expect("startup prewarm configured");
         let frame = self.frame;
         let result = (|| {
-            let target = prewarm.target.get_mut();
+            let lane = if background {
+                &mut prewarm.background
+            } else {
+                &mut prewarm.critical
+            };
+            let target = lane.target.get_mut();
             if !target.pending.is_empty() {
                 #[cfg(test)]
                 {
                     prewarm.runs += 1;
                 }
-                let queue = prewarm.queue.begin();
+                let queue = lane.queue.begin();
                 let mut plan = super::pipeline::WarmPlan::default();
                 for (&view, rows) in &target.pending {
                     let (format, samples, demand) = view;
@@ -265,22 +503,50 @@ impl Gpu3dPass {
                 }
                 self.device_data(gpu)
                     .pipelines
-                    .enqueue_prewarm(plan, &mut prewarm.capacity, queue);
+                    .enqueue_prewarm(plan, &mut lane.capacity, queue);
                 target.pending.clear();
             }
             let pipelines = &mut self.device_data(gpu).pipelines;
-            pipelines.poll_groups(frame);
-            let mut report = prewarm.queue.step(budget, |(key, pass)| {
+            lane.recover();
+            pipelines.ensure_prewarm_capacity(&lane.capacity);
+            let mut validating = HashSet::new();
+            let mut report = lane.queue.step(budget, |(key, pass)| {
+                let physical = PipelineKey(*pass, key.clone());
+                // A newly published validation belongs to the original cold dispatch.
+                if lane.validating.contains(&physical) && pipelines.is_resident(&physical, frame) {
+                    lane.capacity.resident.insert(physical, false);
+                    return Outcome::Resident { cache_hit: false };
+                }
                 let shader = key
                     .digest()
-                    .and_then(|id| prewarm.shaders.get(&id))
-                    .map(Shader3dAsset::compiled)
+                    .and_then(|id| prewarm.shaders.get(&id).map(Shader3dAsset::compiled))
                     .filter(|shader| key.matches_custom(shader));
-                pipelines.prewarm_one(key.clone(), shader, *pass, frame, budget.is_some())
+                let result = pipelines.prewarm_one(
+                    key.clone(),
+                    shader,
+                    *pass,
+                    frame,
+                    priority != Priority::DrawRequired,
+                );
+                match result {
+                    Outcome::Failed | Outcome::Unsupported => lane.capacity.reject(physical),
+                    Outcome::Pending => {
+                        validating.insert(physical);
+                    }
+                    Outcome::Resident { cache_hit } => {
+                        lane.capacity.resident.insert(physical, cache_hit);
+                    }
+                }
+                result
             });
-            prewarm.capacity.add_unavailable(&mut report);
-            prewarm.report = report;
-            Ok((budget.is_some() && report.planned > 0).then_some(report))
+            lane.validating = validating;
+            report.enqueue(lane.recover());
+            lane.capacity.add_unavailable(&mut report);
+            if background {
+                report.blocking = 0;
+            }
+            lane.report = report;
+            Ok((priority != Priority::DrawRequired && report.planned > 0).then_some(report))
         })();
         self.startup_prewarm = Some(prewarm);
         result

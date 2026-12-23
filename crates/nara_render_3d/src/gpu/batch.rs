@@ -93,6 +93,7 @@ struct ViewInput<'a, 'pool> {
     culling: Option<&'a mut CullAdmission<'pool>>,
     samples: &'a mut Vec<MaterialSample>,
     sample_shadows: bool,
+    stock_shadows: bool,
     shadow_samples: &'a mut Vec<usize>,
 }
 
@@ -130,6 +131,7 @@ pub(super) struct ViewDraws {
     shared_atlas: OnceCell<Option<RenderViewId>>,
     pub(super) inspected_image_reads: Option<HashSet<Handle<RenderImage2d>>>,
     pub(super) shadow_image_reads_changed: bool,
+    pub(super) stock_shadows: bool,
 }
 
 impl ViewDraws {
@@ -225,6 +227,7 @@ impl ViewDraws {
                 .sun_shadow()
                 .and_then(|_| CascadeProjection::new(camera, scene.shadow_config));
             let inputs = ViewInput {
+                stock_shadows: self.stock_shadows,
                 sample_shadows: batches.projection.is_some()
                     || !lighting.local_shadow_candidates().is_empty(),
                 target: frame.target().logical_id(),
@@ -824,7 +827,7 @@ pub(super) struct DrawBatch {
     pub(super) instances: Range<u32>,
     /// Offsets of this batch’s submesh commands and compacted instance stream.
     pub(super) indirect: Option<IndirectBatch>,
-    layer: DrawLayer,
+    pub(super) layer: DrawLayer,
 }
 
 impl DrawBatch {

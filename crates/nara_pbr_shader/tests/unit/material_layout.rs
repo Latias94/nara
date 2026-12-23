@@ -2,8 +2,8 @@ use naga::{AddressSpace, Binding, BuiltIn, ImageClass, TypeInner};
 
 use super::*;
 use crate::builtin::{
-    PBR, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT, PBR_NO_CLOUD,
-    PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
+    PBR, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_NO_CLOUD, PBR_TRANSMISSION,
+    PBR_TRANSMISSION_NO_CLOUD,
 };
 
 #[test]
@@ -16,13 +16,6 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
         (PBR_TRANSMISSION_NO_CLOUD(), FullPbr, false, true),
         (PBR_FALLBACK_FULL(), FullPbr, true, false),
         (PBR_FALLBACK_FULL_NO_CLOUD(), FullPbr, false, false),
-        (PBR_FALLBACK_LEAN(), LeanPbr, true, false),
-        (
-            crate::builtin::PBR_FALLBACK_LEAN_NO_CLOUD(),
-            LeanPbr,
-            false,
-            false,
-        ),
         (crate::builtin::PBR_LEAN(), LeanPbr, true, false),
         (crate::builtin::PBR_LEAN_NO_CLOUD(), LeanPbr, false, false),
         (PBR_FALLBACK_UNLIT(), UnlitCustom, false, false),

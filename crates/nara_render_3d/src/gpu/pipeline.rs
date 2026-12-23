@@ -10,9 +10,8 @@ use std::{
 use crate::shader::builtin::ATMOSPHERIC_SKY;
 use nara_ecs::Entity;
 use nara_pbr_shader::builtin::{
-    PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_LEAN,
-    PBR_FALLBACK_LEAN_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN, PBR_LEAN_NO_CLOUD, PBR_NO_CLOUD,
-    PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
+    PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN,
+    PBR_LEAN_NO_CLOUD, PBR_NO_CLOUD, PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
 };
 use nara_pbr_shader::{
     CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
@@ -126,7 +125,7 @@ pub(super) struct MaterialPipelineKey {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct PipelineKey(PassPipeline, MaterialPipelineKey);
+pub(super) struct PipelineKey(pub(super) PassPipeline, pub(super) MaterialPipelineKey);
 
 /// Pipeline constants for one lit mesh fragment stage.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -210,6 +209,11 @@ pub(super) enum PassPipeline {
     Outline(MeshPipeline, MsaaSamples, bool),
     Shadow(MeshPipeline),
 }
+
+// Diagnostic provenance is separate from physical pipeline identity.
+pub(super) type ProbeDemand = (PassPipeline, Option<[u8; 32]>);
+mod telemetry;
+use telemetry::FramePsoStats;
 
 impl PassPipeline {
     pub(super) fn new(pass: DrawPass, key: MeshPipeline, occluded: bool, layer: DrawLayer) -> Self {
@@ -413,7 +417,7 @@ mod view;
 use compiler::ReplayShaders;
 pub(super) use groups::{DrawPipeline, FrameMaterial};
 use groups::{GroupKey, MaterialState, TrackedGroup, ValidatedMaterial};
-pub(super) use prewarm::{OutlineDemand, ShadowDemand, WarmCapacity, WarmPlan};
+pub(super) use prewarm::{Concrete, WarmCapacity, WarmPlan};
 pub use prewarm::{PsoPrewarmDemand, PsoPrewarmTarget};
 pub(super) use requests::MaterialRequests;
 pub use view::scene_lighting_layout_entries;
@@ -445,6 +449,10 @@ pub(super) struct Pipelines {
     material_unlit_layout: wgpu::BindGroupLayout,
     custom_layouts: HashMap<Material3dResourceLayout, (wgpu::BindGroupLayout, u64)>,
     pub(super) shadow_sampler: wgpu::Sampler,
+    stats: FramePsoStats,
+    telemetry: telemetry::Telemetry,
+    reserved: prewarm::Reservations,
+    starting: bool,
     pub(super) stock_draw_misses: usize,
     entries: PipelineCache,
     depth_entries: PipelineCache,
@@ -453,6 +461,8 @@ pub(super) struct Pipelines {
     groups: HashMap<GroupKey, TrackedGroup>,
     pending_groups: Vec<GroupKey>,
     pub(super) redraw_waker: Option<Waker>,
+    #[cfg(test)]
+    pub(super) test_stock_validation: Option<promotion::Validation>,
     #[cfg(test)]
     pub(super) test_validation: Option<promotion::Validation>,
     #[cfg(test)]
@@ -504,6 +514,10 @@ impl Pipelines {
             material_unlit_layout,
             custom_layouts: HashMap::new(),
             shadow_sampler,
+            stats: Default::default(),
+            telemetry: Default::default(),
+            reserved: Default::default(),
+            starting: false,
             stock_draw_misses: 0,
             entries: RenderPipelineCache::new(device, 256),
             depth_entries: RenderPipelineCache::new(device, 48),
@@ -515,6 +529,8 @@ impl Pipelines {
             #[cfg(test)]
             test_validation: None,
             #[cfg(test)]
+            test_stock_validation: None,
+            #[cfg(test)]
             creations: Cell::default(),
         }
     }
@@ -523,7 +539,13 @@ impl Pipelines {
         self.pipeline_cache = cache;
     }
 
+    pub(super) fn begin_recording(&mut self, starting: bool) {
+        self.starting = starting;
+    }
+
     pub(super) fn begin_frame(&mut self, frame: u64) {
+        self.stats = Default::default();
+        self.telemetry.begin_frame();
         self.view_group_frame = frame;
         self.view_groups.get_mut().retain(|(_, _, ids), (_, used)| {
             frame.saturating_sub(*used) <= 4 && ids.iter().flatten().all(|id| id.is_live())
@@ -609,16 +631,20 @@ impl Pipelines {
         transmission: bool,
         frame: u64,
     ) -> Result<PreparedPipeline, WgpuRenderError> {
-        let kind = kind.for_tier(tier);
-        let material = MaterialPipelineKey {
+        let key = MaterialPipelineKey {
             tier,
             custom: None,
             fallback,
             transmission,
-        };
-        let key = PipelineKey(kind, material.clone());
+        }
+        .physical(kind);
+        let kind = key.0;
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
+            self.telemetry.hit(kind, None);
             return Ok(pipeline);
+        }
+        if let Some(error) = self.failed_singleton(&key) {
+            return Err(error);
         }
         if matches!(
             kind,
@@ -626,7 +652,21 @@ impl Pipelines {
         ) {
             self.stock_draw_misses += 1;
         }
-        let prepared = self.create_stock_pipeline(kind, &material);
+        self.stats.stock_draw_misses += 1;
+        self.stats.replay_missing_keys +=
+            usize::from(matches!(kind, PassPipeline::SurfaceReplay(..)));
+        if self.starting {
+            // A stale cache or a late pass must still validate before the first submit.
+            self.prewarm_one(key.1.clone(), None, kind, frame, true);
+            if let Some(error) = self.failed_singleton(&key) {
+                return Err(error);
+            }
+            return self
+                .cache(kind)
+                .resident(&key, frame)
+                .ok_or(WgpuRenderError::GpuBoundaryBusy);
+        }
+        let prepared = self.create_stock_pipeline(kind, &key.1, &self.telemetry.batch(false, None));
         self.cache(kind)
             .get_or_try_create(key, frame, |_| Ok(prepared))
     }
@@ -635,12 +675,13 @@ impl Pipelines {
         &mut self,
         kind: PassPipeline,
         material: &MaterialPipelineKey,
+        batch: &telemetry::Batch,
     ) -> PreparedPipeline {
         let tier = material.tier;
         let view = kind.view_key(tier, Default::default(), material.transmission);
         let cloud = view.cloud_shadow;
         let source = stock_source(tier, material.fallback, material.transmission, cloud);
-        let compiler = self.pipeline_compiler(tier);
+        let compiler = self.pipeline_compiler(tier, batch);
         let view_layout = self.view_layout(view).clone();
         let StockShaderEntry { module, replays } = self
             .stock_shaders
@@ -782,10 +823,8 @@ fn stock_source(
     cloud: bool,
 ) -> &'static str {
     match (tier, fallback, transmission, cloud) {
-        (MaterialLayoutTier::LeanPbr, false, _, true) => PBR_LEAN(),
-        (MaterialLayoutTier::LeanPbr, false, _, false) => PBR_LEAN_NO_CLOUD(),
-        (MaterialLayoutTier::LeanPbr, true, _, true) => PBR_FALLBACK_LEAN(),
-        (MaterialLayoutTier::LeanPbr, true, _, false) => PBR_FALLBACK_LEAN_NO_CLOUD(),
+        (MaterialLayoutTier::LeanPbr, _, _, true) => PBR_LEAN(),
+        (MaterialLayoutTier::LeanPbr, _, _, false) => PBR_LEAN_NO_CLOUD(),
         (MaterialLayoutTier::UnlitCustom, ..) => PBR_FALLBACK_UNLIT(),
         (_, _, true, false) => PBR_TRANSMISSION_NO_CLOUD(),
         (_, _, true, true) => PBR_TRANSMISSION(),

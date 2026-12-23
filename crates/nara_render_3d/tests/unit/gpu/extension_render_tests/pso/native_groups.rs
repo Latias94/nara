@@ -126,10 +126,7 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
         pipelines.submit_prewarm(plan, frame, &mut Default::default())
     };
     let report = prewarm(&mut pipelines, 0);
-    assert_eq!(
-        (report.compiled, report.pending, report.failed),
-        (32, 32, 0)
-    );
+    assert_eq!((report.compiled, report.pending, report.failed), (0, 32, 0));
 
     pipelines.clear_material_groups();
     let first_passes = HashSet::from([first]);
@@ -167,7 +164,7 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
                     report.pending,
                     report.failed
                 ),
-                (0, 64, 0, 0)
+                (0, 32, 0, 0)
             );
             break;
         }
@@ -385,4 +382,217 @@ fn incremental_stock_prewarm_populates_the_same_frame_draw_cache() {
         .unwrap();
     assert_eq!(pipelines.creations.get(), 1);
     assert_eq!(pipelines.stock_draw_misses, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn prewarm_missing_replay_blocks_custom_promotion_until_validation_and_live_mrt_are_complete() {
+    use crate::gpu::reflectance::SurfaceReplay;
+    use std::{cell::Cell, future::poll_fn, rc::Rc};
+    let gpu = request_gpu();
+    let shader = compiled_shader();
+    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let color = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
+    let PassPipeline::Mesh(mesh, ..) = color else {
+        unreachable!()
+    };
+    let mut passes = HashSet::from([color]);
+    let Poll::Ready(Ok(active)) =
+        pipelines.material_group(GroupShader::Live(&shader), &passes, None, 1)
+    else {
+        panic!()
+    };
+    assert!(
+        color
+            .mrt_variants()
+            .all(|pass| active.passes.contains_key(&pass))
+    );
+    let ready = Rc::new(Cell::new(false));
+    let gate = ready.clone();
+    pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
+        if gate.get() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })));
+    for output in [SurfaceReplay::Reflectance, SurfaceReplay::Normals] {
+        passes.insert(PassPipeline::SurfaceReplay(
+            mesh,
+            MsaaSamples::X4,
+            output,
+            false,
+        ));
+    }
+    assert!(!active.covers(&shader, &passes, true));
+    assert!(
+        pipelines
+            .material_group(GroupShader::Live(&shader), &passes, Some(&active), 2)
+            .is_pending()
+    );
+    assert_eq!(pipelines.stats.replay_missing_keys, 2);
+    ready.set(true);
+    pipelines.poll_groups(3);
+    let Poll::Ready(Ok(next)) =
+        pipelines.material_group(GroupShader::Live(&shader), &passes, Some(&active), 3)
+    else {
+        panic!()
+    };
+    assert!(next.covers(&shader, &passes, true));
+    assert_eq!(next.passes.len(), 6);
+    assert_eq!(pipelines.creations.get(), 6);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn prewarm_mixed_format_failure_does_not_reject_valid_stock_or_custom_siblings() {
+    let gpu = request_gpu();
+    let shader = compiled_shader();
+    let valid = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
+    let invalid = mesh_variant(wgpu::TextureFormat::Depth32Float, false);
+    for (material, source) in [
+        (
+            MaterialPipelineKey::stock(MaterialLayoutTier::LeanPbr, false, false),
+            GroupShader::Stock,
+        ),
+        (
+            MaterialPipelineKey::custom(&shader),
+            GroupShader::Custom(&shader),
+        ),
+    ] {
+        let mut pipelines = Pipelines::new(gpu.device(), None);
+        assert!(matches!(
+            pipelines.ensure_group(
+                material.clone(),
+                source,
+                HashSet::from([valid, invalid]),
+                None,
+                (1, true)
+            ),
+            Poll::Ready(Err(_))
+        ));
+        let key = material.clone().physical(valid);
+        assert!(pipelines.failed_singleton(&key).is_none());
+        assert!(!pipelines.is_resident(&key, 1));
+        let draw = pipelines.ensure_group(
+            material.clone(),
+            source,
+            HashSet::from([valid]),
+            None,
+            (2, false),
+        );
+        assert!(matches!(draw, Poll::Ready(Ok(_))));
+        assert!(pipelines.is_resident(&key, 2));
+        assert!(!pipelines.is_resident(&material.physical(invalid), 2));
+    }
+}
+
+fn stock_row() -> PsoManifestEntry {
+    PsoManifestEntry {
+        tier: MaterialLayoutTier::LeanPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+        passes: PsoPassMask::MESH,
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn prewarm_resource_fallback_waits_for_stock_validation_and_never_publishes_rejection() {
+    use std::{cell::Cell, future::poll_fn, rc::Rc};
+    let gpu = request_gpu();
+    let mut pass = crate::Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(PsoManifest::new([]).unwrap(), []);
+    pass.step_startup_prewarm(&gpu, None).unwrap();
+    let key = MaterialPipelineKey::stock(MaterialLayoutTier::LeanPbr, true, false)
+        .physical(mesh_variant(wgpu::TextureFormat::Rgba16Float, false));
+    let ready = Rc::new(Cell::new(false));
+    let release = ready.clone();
+    pass.device_data(&gpu).pipelines.test_stock_validation = Some(Box::pin(poll_fn(move |_| {
+        if release.get() {
+            Poll::Ready(Err(WgpuRenderError::Validation("rejected fallback".into())))
+        } else {
+            Poll::Pending
+        }
+    })));
+    assert!(matches!(
+        pass.prepare_fallbacks(&gpu, HashSet::from([key.clone()])),
+        Err(WgpuRenderError::GpuBoundaryBusy)
+    ));
+    assert!(!pass.device_data(&gpu).pipelines.is_resident(&key, 0));
+    assert_eq!(pass.startup_prewarm_report().unwrap().validating, 1);
+    ready.set(true);
+    pass.frame += 1;
+    assert!(matches!(
+        pass.prepare_fallbacks(&gpu, HashSet::from([key.clone()])),
+        Err(WgpuRenderError::Validation(_))
+    ));
+    let report = pass.startup_prewarm_report().unwrap();
+    assert_eq!((report.failed, report.resident, report.pending), (1, 0, 0));
+    let pipelines = &mut pass.device_data(&gpu).pipelines;
+    assert!(
+        pipelines
+            .stock_pipeline(key.0, key.1.tier, false, false, 1)
+            .is_err()
+    );
+    assert!(!pipelines.is_resident(&key, 1));
+    let stats = pass.frame_pso_stats();
+    let mesh = &stats.epoch["mesh"];
+    assert_eq!((mesh.attempts, mesh.validated, mesh.failed), (1, 0, 1));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn prewarm_critical_background_and_resource_fallback_share_capacity_and_repair_evictions() {
+    let gpu = request_gpu();
+    let row = stock_row();
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let mut pass = crate::Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(PsoManifest::new([row]).unwrap(), []);
+    pass.device_data(&gpu).pipelines.entries =
+        nara_render_core::gpu::RenderPipelineCache::new(gpu.device(), 1);
+    pass.queue_startup_pso_material(format, MsaaSamples::Off, Default::default(), row);
+    pass.queue_background_pso_view(format, MsaaSamples::X4, Default::default());
+    assert_eq!(
+        pass.step_startup_prewarm(&gpu, Some(1))
+            .unwrap()
+            .unwrap()
+            .compiled,
+        1
+    );
+    assert_eq!(
+        pass.step_background_prewarm(&gpu, 1)
+            .unwrap()
+            .unwrap()
+            .compiled,
+        1
+    );
+    let stock = MaterialPipelineKey::stock(row.tier, false, false);
+    let fallback = stock.clone().physical(mesh_variant(format, true));
+    pass.prepare_fallbacks(&gpu, HashSet::from([fallback.clone()]))
+        .unwrap();
+    let pipelines = &mut pass.device_data(&gpu).pipelines;
+    pipelines
+        .stock_pipeline(mesh_variant(format, false), row.tier, false, false, 1)
+        .unwrap();
+    assert_eq!(pipelines.stats.stock_draw_misses, 0);
+    assert!(pipelines.is_resident(&fallback, 1));
+    assert_eq!(pipelines.creations.get(), 3);
+    pipelines.entries.clear();
+    let repaired = pass.step_startup_prewarm(&gpu, None).unwrap().unwrap();
+    assert_eq!(
+        (repaired.planned, repaired.resident, repaired.dispatched),
+        (2, 2, 2)
+    );
+    assert_eq!(
+        pass.step_background_prewarm(&gpu, 1)
+            .unwrap()
+            .unwrap()
+            .dispatched,
+        1
+    );
 }

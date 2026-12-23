@@ -1345,3 +1345,56 @@ fn mesh_pool_tracks_world_budget_and_restores_indirect_draws() {
     assert!(probe.driven().pool.stats().0 > 0);
     assert_pixel_parity(&reference, &restored, "pool restored");
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn pso_off_frustum_masked_caster_is_warmed_for_the_local_shadow_atlas() {
+    let mut probe = Probe::new();
+    probe
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .set_pso_manifest_with_shaders(nara_pbr_shader::PsoManifest::new([]).unwrap(), []);
+    let image = image_target(32, 32);
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
+    let view = spawn_view(&mut world, image);
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+        Transform::from_translation(Vec3::NEG_Z * 3.),
+        StandardMaterial::default(),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+        Transform::from_translation(Vec3::new(5., 0., -4.)),
+        unlit([255; 3])
+            .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
+            .unwrap(),
+    ));
+    world.spawn((
+        SpotLight {
+            shadows_enabled: true,
+            range: 12.,
+            ..Default::default()
+        },
+        Transform::from_translation(Vec3::X * 5.),
+    ));
+    propagate_scene(&mut world);
+    let output = probe.render(&world, [(image, view)]);
+    let renderer = &mut probe.renderer;
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap();
+    let stats = pass.frame_pso_stats();
+    assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
+    assert_eq!(
+        stats.stock_draw_misses + stats.custom_missing_keys + stats.unexpected_fallback_draws,
+        0
+    );
+    assert!(pass.startup_prewarm_report().unwrap().resident > 0);
+    assert!(stats.prewarm_creations_by_pass["shadow"] >= 2);
+    assert_eq!(stats.prewarm_creations_by_pass["mesh"], 1);
+    probe.finish(output);
+}

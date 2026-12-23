@@ -460,7 +460,7 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
-fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
+fn pso_capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
     let mut app = App::new();
     app.add_plugins((
@@ -542,7 +542,27 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
     ));
 
     let mut runner = builder.start().unwrap();
+    use nara_render_3d::Gpu3dPass;
+    runner
+        .renderer_mut()
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .set_pso_manifest_with_shaders(nara_pbr_shader::PsoManifest::new([]).unwrap(), []);
     let output = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let renderer = runner.renderer_mut();
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap();
+    let stats = pass.frame_pso_stats();
+    assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
+    assert_eq!(
+        stats.stock_draw_misses + stats.custom_missing_keys + stats.unexpected_fallback_draws,
+        0
+    );
+    assert!(pass.startup_prewarm_report().unwrap().resident > 0);
+    assert!(stats.prewarm_creations_by_pass["probe"] > 0);
     let pixels = read(&runner, &output, image);
     assert_color(pixel(&pixels, 48, 48), 0);
     let green = pixel(&pixels, 78, 48);

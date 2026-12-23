@@ -387,3 +387,123 @@ fn delayed_shared_digest_only_resolves_the_requested_concrete_pass() {
         assert_eq!(queue.len(), 4 - remaining);
     }
 }
+
+fn resolved_keys(
+    passes: PsoPassMask,
+    layers: &[bool],
+) -> VecDeque<(MaterialPipelineKey, PassPipeline)> {
+    let shader = Shader3dAsset::from_cooked(include_bytes!("../../../fixtures/tint.nm3s")).unwrap();
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let mut plan = WarmPlan::default();
+    for (index, &tier2) in layers.iter().enumerate() {
+        let row = PsoManifestEntry {
+            tier: MaterialLayoutTier::FullPbr,
+            alpha: PsoAlphaMode::Opaque,
+            topology: MeshTopology::TriangleList,
+            double_sided: false,
+            uses_scene_color: false,
+            custom_shader: AssetProductRef::named(
+                "77777777-0000-4000-a000-000000000001".parse().unwrap(),
+                &format!("alias{index}"),
+            ),
+            shader_digest: Some(shader.compiled().digest()),
+            passes,
+        };
+        plan.collect(
+            &[row],
+            &target,
+            |_, _| {
+                if index + 1 == layers.len() {
+                    Ok(&shader)
+                } else {
+                    Err(Outcome::Pending)
+                }
+            },
+            false,
+            Some(target.view().tier2(tier2)),
+        );
+    }
+    let mut queue = VecDeque::new();
+    let mut capacity = WarmCapacity::default();
+    plan.enqueue_into(&mut capacity, &mut queue);
+    assert!(capacity.unavailable.is_empty());
+    queue
+}
+
+#[test]
+fn resident_custom_mesh_has_no_redundant_stock_key() {
+    let keys = resolved_keys(PsoPassMask::MESH, &[false]);
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].0.custom.is_some());
+}
+
+#[test]
+fn pending_alias_then_resident_does_not_duplicate_stock() {
+    let keys = resolved_keys(PsoPassMask::MESH | PsoPassMask::DEPTH, &[false, false]);
+    assert_eq!(keys.len(), 2);
+    assert_eq!(
+        keys.iter().filter(|(key, _)| key.custom.is_none()).count(),
+        1
+    );
+}
+
+#[test]
+fn hookless_full_without_layers_uses_lean_stock() {
+    let keys = resolved_keys(PsoPassMask::DEPTH | PsoPassMask::SHADOW, &[false]);
+    assert_eq!(keys.len(), 2);
+    assert!(
+        keys.iter().all(|(key, _)| *key
+            == MaterialPipelineKey::stock(MaterialLayoutTier::LeanPbr, false, false))
+    );
+}
+
+#[test]
+fn hookless_full_preserves_both_physical_tiers() {
+    for layers in [[false, true], [true, false]] {
+        let keys = resolved_keys(PsoPassMask::DEPTH | PsoPassMask::SHADOW, &layers);
+        assert_eq!(keys.len(), 4);
+        for tier2 in layers {
+            let stock = MaterialPipelineKey::stock(MaterialLayoutTier::FullPbr, true, tier2);
+            assert_eq!(keys.iter().filter(|(key, _)| *key == stock).count(), 2);
+        }
+    }
+}
+
+#[test]
+fn lean_fallback_and_stock_share_non_sky_keys() {
+    use MaterialLayoutTier::*;
+    for cloud in [false, true] {
+        let normal = MaterialPipelineKey::stock(LeanPbr, false, false);
+        let fallback = MaterialPipelineKey::stock(LeanPbr, true, false);
+        assert!(normal == fallback && !fallback.fallback);
+        assert_eq!(
+            super::super::stock_source(LeanPbr, true, false, cloud),
+            super::super::stock_source(LeanPbr, false, false, cloud)
+        );
+        assert!(MaterialPipelineKey::stock(UnlitCustom, true, false).fallback);
+    }
+}
+
+#[test]
+fn full_transmission_shadow_keeps_distinct_coverage() {
+    let full = MaterialLayoutTier::FullPbr;
+    let stock = MaterialPipelineKey::stock(full, false, true);
+    let fallback = MaterialPipelineKey::stock(full, true, true);
+    assert!(!stock.fallback && fallback.fallback);
+    for cloud in [false, true] {
+        let source = |fallback| super::super::stock_source(full, fallback, false, cloud);
+        let shadow = |src: &'static str| {
+            src.split_once("fn fs_shadow_mask")
+                .unwrap()
+                .1
+                .split_once("fn ")
+                .unwrap()
+                .0
+        };
+        assert!(shadow(source(false)).contains("transmission"));
+        assert!(!shadow(source(true)).contains("transmission"));
+    }
+}

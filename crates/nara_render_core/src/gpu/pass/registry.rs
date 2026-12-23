@@ -541,6 +541,16 @@ impl RenderPassRegistry {
             .any(|(_, pass)| pass.has_startup_prewarm())
     }
 
+    pub(in crate::gpu) fn prepare_draw_pipelines(
+        &mut self,
+        gpu: &GpuContext,
+    ) -> Result<(), WgpuRenderError> {
+        for (_, pass) in &mut self.views {
+            pass.prepare_draw_pipelines(gpu)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::gpu) fn step_startup_prewarm(
         &mut self,
         gpu: &GpuContext,

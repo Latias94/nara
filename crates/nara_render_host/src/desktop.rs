@@ -84,6 +84,23 @@ impl StartupTimeline {
         self.publish(phase, 0, None);
     }
 
+    fn prewarm(&self, report: nara_render_core::gpu::PsoPrewarmReport) {
+        debug_assert_eq!(
+            report.pending,
+            report.queued + report.validating + report.waiting_assets
+        );
+        debug_assert_eq!(
+            report.planned,
+            report.pending + report.resident + report.failed + report.unsupported
+        );
+        debug_assert_eq!(report.resident, report.compiled + report.cache_hits);
+        self.publish(
+            StartupPhase::PipelinePrewarm,
+            report.resident as u64,
+            Some(report.planned as u64),
+        );
+    }
+
     fn publish(&self, phase: StartupPhase, completed: u64, total: Option<u64>) {
         let progress = StartupProgress {
             phase,
@@ -855,11 +872,7 @@ impl DesktopPresentationDriver {
         if let Some(report) = prewarm {
             debug_assert!(acquired.is_empty());
             drop((rendered, acquired));
-            self.startup.publish(
-                StartupPhase::PipelinePrewarm,
-                report.resident as u64,
-                Some(report.planned as u64),
-            );
+            self.startup.prewarm(report);
             self.defer_frame(&eligible, &images, &image_packets, Instant::now());
             return Ok(false);
         }
@@ -1731,4 +1744,31 @@ fn surface_unwind_reports_failure_once_and_releases_the_retirement_gate() {
     assert!(result.is_err());
     assert!(driver.retirement_pending().is_err());
     assert!(!driver.retirement_pending().unwrap());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn prewarm_bootstrap_publishes_only_validated_keys_and_waits_for_gpu_completion() {
+    use nara_render_core::gpu::{PsoPrewarmOutcome, PsoPrewarmQueue};
+    let timeline = StartupTimeline::default();
+    let mut queue = PsoPrewarmQueue::default();
+    queue.begin().extend(0..2);
+    let dispatched = queue.step(Some(2), |_| PsoPrewarmOutcome::Pending);
+    timeline.prewarm(dispatched);
+    assert_eq!(timeline.latest().unwrap().completed, 0);
+    let verified = queue.step(Some(1), |_| PsoPrewarmOutcome::Resident { cache_hit: true });
+    timeline.prewarm(verified);
+    timeline.prewarm(dispatched);
+    let progress = timeline.latest().unwrap();
+    assert_eq!(
+        (progress.phase, progress.completed, progress.total),
+        (StartupPhase::PipelinePrewarm, 2, Some(2))
+    );
+    timeline.enter(StartupPhase::FirstFrame);
+    let mut first = FirstFrame::default();
+    first.observe(Some(&1), |_| GpuWorkStatus::Pending, &timeline);
+    timeline.prewarm(verified);
+    assert_eq!(timeline.latest().unwrap().phase, StartupPhase::FirstFrame);
+    first.observe(None, |_| GpuWorkStatus::Complete, &timeline);
+    assert_eq!(timeline.latest().unwrap().phase, StartupPhase::Interactive);
 }

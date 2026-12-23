@@ -127,20 +127,52 @@ fn run_offscreen_session(
     let check_first = matches!(mode, Mode::Verify(_)) && handles.prewarm.is_some();
     if check_first {
         let first = runner.step_frames(1, delta)?;
-        let misses = runner
+        let pass = runner
             .renderer_mut()
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
-            .ok_or("missing stock 3D view pass")?
-            .stock_draw_pipeline_misses();
+            .ok_or("missing stock 3D view pass")?;
+        let stats = pass.frame_pso_stats();
+        let graph = pass
+            .startup_prewarm_report()
+            .ok_or("missing graph PSO inventory")?;
         println!(
-            "PSO first draw: pipeline_creations={} stock_draw_misses={misses}",
-            first.report.work.created_pipeline_calls
+            "PSO first draw: pipeline_creations={} first_frame_stock_draw_misses={} first_frame_custom_missing_keys={} first_frame_replay_missing_keys={} first_frame_unexpected_fallback_draws={} first_frame_pipeline_creations_by_pass={:?} graph_prewarm_by_pass={:?} graph_planned={} graph_compiled={} graph_cache_hits={}",
+            first.report.work.created_pipeline_calls,
+            stats.stock_draw_misses,
+            stats.custom_missing_keys,
+            stats.replay_missing_keys,
+            stats.unexpected_fallback_draws,
+            stats.creations_by_pass,
+            stats.prewarm_creations_by_pass,
+            graph.planned,
+            graph.compiled,
+            graph.cache_hits,
         );
-        if misses != 0 {
-            return Err(
-                format!("Foundry compiled {misses} stock draw pipelines after prewarm").into(),
-            );
+        println!(
+            "PSO by pass frame={:?} epoch={:?}",
+            stats.frame, stats.epoch
+        );
+        if stats.stock_draw_misses
+            + stats.custom_missing_keys
+            + stats.replay_missing_keys
+            + stats.unexpected_fallback_draws
+            != 0
+            || stats
+                .frame
+                .values()
+                .any(|s| s.attempts != s.validated || s.failed != 0)
+            || stats.frame.values().map(|s| s.validated).sum::<usize>() != graph.compiled
+            || stats.frame.values().map(|s| s.cache_hits).sum::<usize>() < graph.cache_hits
+            || graph.planned == 0
+            || graph.resident != graph.planned
+            || !stats.creations_by_pass.is_empty()
+            || stats.prewarm_creations_by_pass.values().sum::<usize>() != graph.compiled
+        {
+            return Err(format!(
+                "Foundry first-frame material coverage failed {stats:?} {graph:?}"
+            )
+            .into());
         }
     }
     let mut output = runner.step_frames(total_frames - u64::from(check_first), delta)?;

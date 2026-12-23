@@ -1340,3 +1340,80 @@ fn indirect_presentation_selects_each_instances_silhouette_by_distance_and_cover
         assert_eq!(widths, if indirect { [1., 0.5, 0.125] } else { [1.; 3] });
     }
 }
+
+#[test]
+fn prewarm_concrete_replays_motion_probe_oit_and_direct_exclusion_keys() {
+    use crate::{
+        MsaaSamples,
+        gpu::{
+            DrawPass, MaterialRequests,
+            pipeline::{OpaqueMrt, PassPipeline, WarmCapacity},
+            reflectance::SurfaceReplay,
+        },
+    };
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    world.spawn(multi_quads(&[nara_core::Affine3A::IDENTITY; 2]));
+    let mut scene = Scene::default();
+    scene.instances.begin_extraction();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &frame, None, 0.);
+    let view = draws.view(frame.views()[0].id).unwrap();
+    let index = view.opaque()[0].draw;
+    let mut requests = MaterialRequests::default();
+    requests.concrete = Some(Default::default());
+    let samples = MsaaSamples::X4;
+    requests.capture(
+        &scene,
+        view,
+        (wgpu::TextureFormat::Rgba16Float, samples, OpaqueMrt::COLOR),
+        (false, false),
+    );
+    for output in [SurfaceReplay::Normals, SurfaceReplay::Reflectance] {
+        requests.capture_opaque_replay(
+            &scene,
+            view,
+            DrawPass::SurfaceReplay(samples, output),
+            true,
+        );
+    }
+    requests.capture_opaque_replay(&scene, view, DrawPass::Motion(samples, false), false);
+    for pass in [
+        DrawPass::Probe,
+        DrawPass::Oit,
+        DrawPass::Shadow,
+        DrawPass::Depth(samples, false),
+    ] {
+        requests.add(&scene, index, pass, (false, false, false), true);
+    }
+    let mut queue = nara_render_core::gpu::PsoPrewarmQueue::default();
+    requests
+        .concrete
+        .unwrap()
+        .enqueue(&mut WarmCapacity::default(), &mut queue);
+    let passes: Vec<_> = queue.begin().drain(..).map(|(_, kind)| kind).collect();
+    for output in [SurfaceReplay::Normals, SurfaceReplay::Reflectance] {
+        assert!(passes.iter().any(|pass| matches!(pass, PassPipeline::SurfaceReplay(_, MsaaSamples::X4, mode, true) if *mode == output)));
+    }
+    assert!(
+        passes
+            .iter()
+            .any(|pass| matches!(pass, PassPipeline::Motion(_, MsaaSamples::X4, false)))
+    );
+    assert!(passes.iter().any(|pass| matches!(
+        pass,
+        PassPipeline::Mesh(_, _, MsaaSamples::Off, DrawLayer::Oit, ..)
+    )));
+    assert!(passes.iter().any(|pass| matches!(pass, PassPipeline::Mesh(mesh, wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off, DrawLayer::SceneColorOpaque, ..) if !mesh.dithered)));
+    for indirect in [false, true] {
+        assert!(passes.iter().any(
+            |pass| matches!(pass, PassPipeline::Depth(mesh, ..) if mesh.indirect == indirect)
+        ));
+        assert!(
+            passes.iter().any(
+                |pass| matches!(pass, PassPipeline::Shadow(mesh) if mesh.indirect == indirect)
+            )
+        );
+    }
+}

@@ -103,7 +103,111 @@ struct WarmGroup<'a> {
 pub(in crate::gpu) struct WarmPlan<'a> {
     groups: HashMap<MaterialPipelineKey, WarmGroup<'a>>,
     shaders: HashMap<ShaderId, Result<&'a CompiledMaterial3d, Outcome>>,
-    requested: HashSet<Variant>,
+    requested: HashMap<Variant, HashSet<PipelineKey>>,
+}
+
+/// Concrete requests from one compiled target, including graph-only passes absent from NPSO v1.
+#[derive(Default)]
+pub(in crate::gpu) struct Concrete {
+    keys: HashSet<PipelineKey>,
+    draws: HashMap<nara_ecs::Entity, DrawRequirements>,
+    pub(in crate::gpu) shaders: HashMap<[u8; 32], crate::ShaderMaterial3d>,
+}
+
+#[derive(Default)]
+struct DrawRequirements {
+    required: HashSet<PipelineKey>,
+    stock: HashSet<PipelineKey>,
+    recorded: HashSet<PassPipeline>,
+    scene_color: bool,
+}
+
+impl Concrete {
+    pub(super) fn capture(
+        &mut self,
+        entity: nara_ecs::Entity,
+        material: &crate::gpu::instances::Material,
+        pass: PassPipeline,
+        transmission: bool,
+    ) {
+        let mut stock = MaterialPipelineKey::stock(
+            material.tier(),
+            material.custom.is_some(),
+            material.uses_tier2,
+        );
+        stock.transmission = transmission && matches!(pass, PassPipeline::Mesh(..));
+        let stock = stock.physical(pass);
+        if let Some(custom) = &material.custom {
+            self.shaders
+                .entry(custom.digest())
+                .or_insert_with(|| custom.clone());
+            let draw = self.draws.entry(entity).or_default();
+            draw.recorded.insert(pass);
+            draw.scene_color = custom.options().uses_scene_color;
+        }
+        let Some(custom) = material
+            .custom
+            .as_ref()
+            .filter(|m| pass.uses_hooks(m.shader()))
+        else {
+            self.keys.insert(stock);
+            return;
+        };
+        let draw = self.draws.entry(entity).or_default();
+        draw.stock.insert(stock);
+        let key = MaterialPipelineKey::custom(custom.shader());
+        let pass = pass.for_tier(key.tier);
+        if custom.shader_asset().is_some() {
+            draw.required
+                .extend(pass.mrt_variants().map(|p| key.clone().physical(p)));
+        } else {
+            draw.required.insert(key.physical(pass));
+        }
+    }
+
+    pub(in crate::gpu) fn sky(
+        &mut self,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        atmosphere: bool,
+    ) {
+        self.keys.insert(
+            MaterialPipelineKey::stock(super::MaterialLayoutTier::FullPbr, false, true)
+                .physical(PassPipeline::Sky(format, samples, atmosphere)),
+        );
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn enqueue(
+        &mut self,
+        capacity: &mut WarmCapacity,
+        queue: &mut nara_render_core::gpu::PsoPrewarmQueue<(MaterialPipelineKey, PassPipeline)>,
+    ) {
+        self.enqueue_for(None, capacity, queue);
+    }
+
+    pub(in crate::gpu) fn enqueue_for(
+        &mut self,
+        pipelines: Option<&Pipelines>,
+        capacity: &mut WarmCapacity,
+        queue: &mut nara_render_core::gpu::PsoPrewarmQueue<(MaterialPipelineKey, PassPipeline)>,
+    ) {
+        for (entity, draw) in self.draws.drain() {
+            // Promotion is atomic within one entity on one target. Another entity using
+            // this shader may have a smaller, already drawable group.
+            if !pipelines.is_some_and(|p| p.covers_draw(entity, draw.scene_color, &draw.recorded)) {
+                for required in &draw.required {
+                    capacity.depend(required.clone(), &draw.stock);
+                }
+            }
+            self.keys.extend(draw.required);
+        }
+        for key in self.keys.drain() {
+            if capacity.insert(key.clone()) {
+                queue.begin().push_back((key.1, key.0));
+            }
+        }
+    }
 }
 
 /// Keys accumulated across incremental startup submissions in this GPU epoch.
@@ -111,18 +215,53 @@ pub(in crate::gpu) struct WarmPlan<'a> {
 pub(in crate::gpu) struct WarmCapacity {
     keys: HashSet<PipelineKey>,
     unavailable: HashMap<Variant, Outcome>,
+    // A rejected pass prevents promotion of the whole material group.
+    fallbacks: HashMap<PipelineKey, HashSet<PipelineKey>>,
+    failed: HashSet<PipelineKey>,
+    pub(in crate::gpu) resident: HashMap<PipelineKey, bool>,
     depth: usize,
 }
 
 impl WarmCapacity {
     pub(in crate::gpu) fn add_unavailable(&self, report: &mut PsoPrewarmReport) {
         for &outcome in self.unavailable.values() {
-            report.record(outcome, 1);
+            if outcome == Outcome::Pending {
+                report.wait_for_asset();
+            } else {
+                report.record(outcome, 1);
+            }
         }
     }
 
-    pub(super) fn insert(&mut self, key: PipelineKey) -> bool {
-        let is_depth = matches!(key.0, PassPipeline::Depth(..) | PassPipeline::Motion(..));
+    fn depend(&mut self, key: PipelineKey, stock: &HashSet<PipelineKey>) {
+        self.fallbacks
+            .entry(key)
+            .or_default()
+            .extend(stock.iter().cloned());
+    }
+
+    pub(in crate::gpu) fn reject(&mut self, key: PipelineKey) {
+        self.failed.insert(key);
+    }
+
+    pub(in crate::gpu) fn recover(
+        &mut self,
+        queue: &mut VecDeque<(MaterialPipelineKey, PassPipeline)>,
+    ) {
+        for failed in &self.failed {
+            if let Some(stock) = self.fallbacks.get(failed) {
+                for key in stock {
+                    if self.keys.insert(key.clone()) {
+                        self.depth += usize::from(is_depth(key));
+                        queue.push_back((key.1.clone(), key.0));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::gpu) fn insert(&mut self, key: PipelineKey) -> bool {
+        let is_depth = is_depth(&key);
         if self.keys.insert(key) {
             self.depth += usize::from(is_depth);
             true
@@ -174,8 +313,9 @@ impl<'a> WarmPlan<'a> {
                         .is_some_and(|digest| digest != stock_shader_digest(entry.tier)))
             {
                 self.shaders.insert(id, Err(Outcome::Failed));
-                self.requested
-                    .extend(passes.into_iter().map(|pass| (id, pass)));
+                for pass in passes {
+                    self.requested.entry((id, pass)).or_default();
+                }
                 continue;
             }
             if let Some(reference) = entry.custom_shader {
@@ -211,23 +351,25 @@ impl<'a> WarmPlan<'a> {
                     )
                 });
                 for pass in specialized {
-                    if custom {
-                        self.requested.insert((id, pass));
-                    }
                     let key = MaterialPipelineKey {
                         transmission: !custom
                             && transmission
                             && matches!(pass, PassPipeline::Mesh(..)),
                         ..stock.clone()
                     };
-                    self.groups
-                        .entry(key)
-                        .or_default()
-                        .passes
-                        .insert(pass.for_tier(stock.tier));
+                    let stock = key.physical(pass);
+                    if custom {
+                        self.requested.entry((id, pass)).or_default().insert(stock);
+                    } else {
+                        self.stock(stock);
+                    }
                 }
             }
         }
+    }
+
+    fn stock(&mut self, PipelineKey(pass, key): PipelineKey) {
+        self.groups.entry(key).or_default().passes.insert(pass);
     }
 
     // Resolve after all views have supplied their aliases. Only replace exact requested
@@ -236,22 +378,25 @@ impl<'a> WarmPlan<'a> {
         mut self,
         capacity: &mut WarmCapacity,
     ) -> HashMap<MaterialPipelineKey, WarmGroup<'a>> {
-        for (id, pass) in self.requested {
+        for ((id, pass), stock) in std::mem::take(&mut self.requested) {
             match self.shaders[&id] {
                 Ok(shader) => {
                     capacity.unavailable.remove(&(id, pass));
                     if pass.uses_hooks(shader) {
-                        let group = self
-                            .groups
-                            .entry(MaterialPipelineKey::custom(shader))
-                            .or_default();
+                        let key = MaterialPipelineKey::custom(shader);
+                        capacity.depend(key.clone().physical(pass), &stock);
+                        let group = self.groups.entry(key).or_default();
                         group.shader = Some(shader);
-                        group.passes.insert(pass);
+                        group.passes.insert(pass.for_tier(shader.options().tier));
+                        continue;
                     }
                 }
                 Err(reason) => {
                     capacity.unavailable.insert((id, pass), reason);
                 }
+            }
+            for key in stock {
+                self.stock(key);
             }
         }
         self.groups
@@ -275,11 +420,44 @@ impl<'a> WarmPlan<'a> {
     }
 }
 
+fn is_depth(key: &PipelineKey) -> bool {
+    matches!(key.0, PassPipeline::Depth(..) | PassPipeline::Motion(..))
+}
+
+// Every scheduling lane and offline plan publishes to the same two device caches.
+#[derive(Default)]
+pub(super) struct Reservations {
+    keys: HashSet<PipelineKey>,
+    depth: usize,
+}
+
 impl Pipelines {
-    fn ensure_prewarm_capacity(&mut self, capacity: &WarmCapacity) {
-        self.depth_entries.ensure_capacity(capacity.depth);
+    pub(in crate::gpu) fn ensure_prewarm_capacity(&mut self, capacity: &WarmCapacity) {
+        self.reserve_keys(
+            capacity
+                .keys
+                .iter()
+                .chain(capacity.fallbacks.values().flatten()),
+        );
+    }
+
+    pub(in crate::gpu) fn reserve_keys<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a PipelineKey>,
+    ) {
+        for key in keys {
+            if !self.reserved.keys.contains(key) {
+                self.reserved.keys.insert(key.clone());
+                self.reserved.depth += usize::from(is_depth(key));
+            }
+        }
+        self.depth_entries.ensure_capacity(self.reserved.depth);
         self.entries
-            .ensure_capacity(capacity.keys.len() - capacity.depth);
+            .ensure_capacity(self.reserved.keys.len() - self.reserved.depth);
+    }
+
+    pub(in crate::gpu) fn is_resident(&mut self, key: &PipelineKey, frame: u64) -> bool {
+        self.cache(key.0).resident(key, frame).is_some()
     }
 
     pub(in crate::gpu) fn submit_prewarm(
@@ -297,8 +475,23 @@ impl Pipelines {
             }
         }
         self.ensure_prewarm_capacity(capacity);
+        let mut recovery = VecDeque::new();
         for (key, group) in groups {
-            self.prewarm_group(key, group, frame, &mut report);
+            let passes = group.passes.clone();
+            let failed = report.failed;
+            self.prewarm_group(key.clone(), group, frame, &mut report);
+            if report.failed != failed {
+                for pass in passes {
+                    let physical = key.clone().physical(pass);
+                    if self.failed_singleton(&physical).is_some() {
+                        capacity.reject(physical);
+                    }
+                }
+            }
+        }
+        capacity.recover(&mut recovery);
+        for (key, pass) in recovery {
+            report.record(self.prewarm_one(key, None, pass, frame, true), 1);
         }
         report
     }
@@ -327,6 +520,7 @@ impl Pipelines {
             .resident(&PipelineKey(pass, key.clone()), frame)
             .is_some()
         {
+            self.telemetry.hit(pass, key.digest());
             return Outcome::Resident { cache_hit: true };
         }
         if key.digest().is_some() && shader.is_none() {
@@ -358,9 +552,14 @@ impl Pipelines {
     ) {
         let count = group.passes.len();
         group.passes.retain(|&pass| {
-            self.cache(pass)
+            let hit = self
+                .cache(pass)
                 .resident(&PipelineKey(pass, key.clone()), frame)
-                .is_none()
+                .is_some();
+            if hit {
+                self.telemetry.hit(pass, key.digest());
+            }
+            !hit
         });
         report.record(
             Outcome::Resident { cache_hit: true },
