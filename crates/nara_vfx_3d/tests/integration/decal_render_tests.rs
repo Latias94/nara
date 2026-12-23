@@ -526,13 +526,25 @@ impl Probe {
     }
 
     fn render(&mut self, world: &World, frame: u64) -> (WgpuImageOutput, RenderReport) {
+        let updated: Vec<_> = self
+            .views
+            .as_slice()
+            .iter()
+            .copied()
+            .map(|mut view| {
+                if let Some(camera) = world.get::<Camera>(view.camera_entity) {
+                    view.view_layers = camera.render_layers.mask();
+                }
+                view
+            })
+            .collect();
         self.views.clear();
-        self.view.view_layers = world
-            .get::<Camera>(self.view.camera_entity)
-            .unwrap()
-            .render_layers
-            .mask();
-        self.views.push(self.view);
+        for view in updated {
+            self.views.push(view);
+        }
+        if let Some(first) = self.views.as_slice().first() {
+            self.view.view_layers = first.view_layers;
+        }
         let packet =
             build_image_render_frame_packet(self.generation, frame, &self.views, self.image)
                 .unwrap()

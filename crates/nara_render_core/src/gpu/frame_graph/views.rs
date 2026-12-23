@@ -189,7 +189,10 @@ pub(super) fn declare_views(
                     false,
                 ));
             }
-            let direct_output = (canvas.is_none() && replaces_raster && packet.views().len() == 1)
+            let direct_output = (canvas.is_none_or(|canvas| {
+                canvas.canvas().sampling() == crate::DisplaySampling::Nearest
+            }) && replaces_raster
+                && packet.views().len() == 1)
                 .then_some(output);
             chain.camera(
                 settings,

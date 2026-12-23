@@ -316,10 +316,15 @@ fn multi_mesh_motion_replays_interior_edits_across_layered_targets() {
     let mut world = World::new();
     let targets = [RenderLayers::DEFAULT, RenderLayers::layer(1)].map(|layers| {
         let image = image_target(48, 48);
-        let view = spawn_view(&mut world, image);
+        let mut view = spawn_view(&mut world, image);
+        view.view_layers = layers.mask();
+        world
+            .get_mut::<Camera>(view.camera_entity)
+            .unwrap()
+            .render_layers = layers;
         world
             .entity_mut(view.camera_entity)
-            .insert((MotionVectors3d::default(), layers));
+            .insert(MotionVectors3d::default());
         (image, view)
     });
     let hosts = [RenderLayers::DEFAULT, RenderLayers::layer(1)].map(|layers| {

@@ -345,7 +345,13 @@ impl Probe {
         let viewport = ViewportRect::from_extent(extent).unwrap();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView {
-            view_layers: nara_render_core::RenderLayerMask::DEFAULT,
+            view_layers: self
+                .app
+                .world()
+                .get::<Camera>(self.camera)
+                .unwrap()
+                .render_layers
+                .mask(),
             id: self.view,
             camera_entity: self.camera,
             target: RenderTarget::Image(self.image.image()),
@@ -909,10 +915,9 @@ fn mesh_particles_use_snow_lift_and_only_fields_on_matching_layers() {
         .app
         .world_mut()
         .unwrap()
-        .entity_mut(probe.camera)
-        .insert(RenderLayers::from_bits(
-            matching.bits() | RenderLayers::DEFAULT.bits(),
-        ));
+        .get_mut::<Camera>(probe.camera)
+        .unwrap()
+        .render_layers = RenderLayers::from_bits(matching.bits() | RenderLayers::DEFAULT.bits());
     let origin = Vec3::new(2.1, 1.25, 0.0);
     let orange = Color::rgb(1.0, 0.27, 0.064);
     let green = Color::rgb(0.24, 0.96, 0.048);

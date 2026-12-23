@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use nara_core::Mat4;
 use nara_ecs::{Entity, World};
@@ -188,27 +188,33 @@ impl CollisionCameras {
         let frames = depths.0.entry(entity).or_default();
         let input = depth.texture();
         let extent = input.size();
-        let texture = frames
-            .spare
-            .take()
-            .map(|sample| sample.texture)
-            .filter(|depth| depth.view.texture().size() == extent)
-            .unwrap_or_else(|| {
-                let texture = context.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("nara_particle_collision_depth"),
-                    size: extent,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: input.format(),
-                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
-                CollisionTexture {
-                    view: texture.create_view(&Default::default()),
-                    allocation: GpuAllocation::default(),
+        let texture = loop {
+            match frames.spares.pop_front() {
+                Some(sample)
+                    if sample.texture.view.texture().size() == extent
+                        && sample.texture.view.texture().format() == input.format() =>
+                {
+                    break sample.texture;
                 }
-            });
+                Some(_) => continue,
+                None => {
+                    let texture = context.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("nara_particle_collision_depth"),
+                        size: extent,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: input.format(),
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    });
+                    break CollisionTexture {
+                        view: texture.create_view(&Default::default()),
+                        allocation: GpuAllocation::default(),
+                    };
+                }
+            }
+        };
         context.encoder().copy_texture_to_texture(
             input.as_image_copy(),
             texture.view.texture().as_image_copy(),
@@ -243,7 +249,16 @@ pub(super) struct CollisionSample {
 struct CollisionFrames {
     committed: Option<CollisionSample>,
     pending: Option<CollisionSample>,
-    spare: Option<CollisionSample>,
+    spares: VecDeque<CollisionSample>,
+}
+
+impl CollisionFrames {
+    fn push_spare(&mut self, sample: CollisionSample) {
+        while self.spares.len() >= 2 {
+            self.spares.pop_front();
+        }
+        self.spares.push_back(sample);
+    }
 }
 
 #[derive(Default)]
@@ -259,8 +274,9 @@ impl CollisionDepths {
                 .committed
                 .as_ref()
                 .is_some_and(|sample| !camera.accepts(sample.identity, sample.source))
+                && let Some(stale) = frames.committed.take()
             {
-                frames.committed = None;
+                frames.push_spare(stale);
             }
             true
         });
@@ -273,23 +289,20 @@ impl CollisionDepths {
                 .as_ref()
                 .is_some_and(|sample| target.is_none_or(|target| sample.source.target == target));
             if matches && let Some(pending) = frames.pending.take() {
-                frames.spare = if submitted {
-                    frames.committed.replace(pending)
+                if submitted {
+                    if let Some(previous) = frames.committed.replace(pending) {
+                        frames.push_spare(previous);
+                    }
                 } else {
-                    Some(pending)
-                };
+                    frames.push_spare(pending);
+                }
             }
         }
     }
 
     pub fn retire(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
         self.0.retain(|_, frames| {
-            let samples = [
-                &mut frames.committed,
-                &mut frames.pending,
-                &mut frames.spare,
-            ];
-            for slot in samples {
+            for slot in [&mut frames.committed, &mut frames.pending] {
                 if slot
                     .as_ref()
                     .is_some_and(|sample| retired(sample.source.target, sample.stamp))
@@ -297,7 +310,10 @@ impl CollisionDepths {
                     *slot = None;
                 }
             }
-            frames.committed.is_some() || frames.pending.is_some() || frames.spare.is_some()
+            frames
+                .spares
+                .retain(|sample| !retired(sample.source.target, sample.stamp));
+            frames.committed.is_some() || frames.pending.is_some() || !frames.spares.is_empty()
         });
     }
 }
