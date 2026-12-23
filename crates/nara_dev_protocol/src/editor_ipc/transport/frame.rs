@@ -263,20 +263,42 @@ fn oversized() -> EditorIpcError {
     )
 }
 
+// An advance can drain many fragments. Refresh the socket budget at the syscall
+// boundary, including retries and the transition from prefix to body.
+struct DeadlineStream<'a> {
+    stream: &'a mut Stream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(budget(self.deadline)?)?;
+        self.stream.read(bytes)
+    }
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(budget(self.deadline)?)?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.set_write_timeout(budget(self.deadline)?)?;
+        self.stream.flush()
+    }
+}
+
 pub(super) fn transmit(
     stream: &mut Stream,
     frame: &mut FrameWriter,
     deadline: Instant,
 ) -> Result<(), EditorIpcError> {
-    loop {
-        stream
-            .set_write_timeout(remaining(deadline)?)
-            .map_err(|error| io_error("set control write timeout", error))?;
+    let mut stream = DeadlineStream { stream, deadline };
+    while !frame.advance(&mut stream)? {
         check_deadline(Instant::now(), deadline)?;
-        if frame.advance(stream)? {
-            return Ok(());
-        }
     }
+    check_deadline(Instant::now(), deadline)
 }
 
 pub(super) fn receive<T: DeserializeOwned>(
@@ -284,22 +306,26 @@ pub(super) fn receive<T: DeserializeOwned>(
     limit: usize,
     deadline: Instant,
 ) -> Result<T, EditorIpcError> {
+    let mut stream = DeadlineStream { stream, deadline };
     let mut reader = FrameReader::default();
     loop {
-        stream
-            .set_read_timeout(remaining(deadline)?)
-            .map_err(|error| io_error("set control read timeout", error))?;
+        let result = reader.advance(&mut stream, limit)?;
         check_deadline(Instant::now(), deadline)?;
-        if let Some(value) = reader.advance(stream, limit)? {
+        if let Some(value) = result {
             return Ok(value);
         }
     }
 }
 
+fn budget(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
 pub(super) fn remaining(deadline: Instant) -> Result<Duration, EditorIpcError> {
-    let now = Instant::now();
-    check_deadline(now, deadline)?;
-    Ok(deadline - now)
+    budget(deadline).map_err(|error| io_error("control deadline expired", error))
 }
 
 pub(super) fn check_deadline(now: Instant, deadline: Instant) -> Result<(), EditorIpcError> {
@@ -315,6 +341,48 @@ pub(super) fn check_deadline(now: Instant, deadline: Instant) -> Result<(), Edit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragmented_prefix_and_body_share_one_deadline() {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = Stream::Tcp(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nodelay(true).unwrap();
+        let sender = std::thread::spawn(move || {
+            let frame = FrameWriter::encode(&"slow response", 128).unwrap();
+            for byte in &frame.bytes {
+                if peer.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        });
+        let start = Instant::now();
+        let result = receive::<String>(&mut client, 128, start + Duration::from_millis(180));
+        let elapsed = start.elapsed();
+        drop(client);
+        sender.join().unwrap();
+        assert!(result.unwrap_err().is_timeout());
+        assert!(elapsed < Duration::from_millis(450), "elapsed {elapsed:?}");
+    }
+
+    #[test]
+    fn expired_write_never_touches_the_socket() {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = Stream::Tcp(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        let mut frame = FrameWriter::encode(&"payload", 128).unwrap();
+        assert!(
+            transmit(&mut client, &mut frame, Instant::now())
+                .unwrap_err()
+                .is_timeout()
+        );
+        assert_eq!(frame.bytes_written(), 0);
+        drop(client);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
 
     struct FlakyTimeoutIo {
         data: Vec<u8>,

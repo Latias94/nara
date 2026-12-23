@@ -33,14 +33,16 @@ impl SafeDir {
 
     /// Make a private child reachable after a crash, even on retries following a failed sync.
     pub fn ensure_durable_dir(&self, name: &str) -> io::Result<Self> {
-        let child = self.ensure_dir(name)?;
-        self.sync_entries()?;
-        Ok(child)
+        self.ensure_durable_child(name, false)
     }
 
     /// As above, with ordinary directory permissions for authored content.
     pub fn ensure_durable_authored_dir(&self, name: &str) -> io::Result<Self> {
-        let child = self.ensure_authored_dir(name)?;
+        self.ensure_durable_child(name, true)
+    }
+
+    fn ensure_durable_child(&self, name: &str, authored: bool) -> io::Result<Self> {
+        let child = self.ensure_child_dir(name, authored)?;
         self.sync_entries()?;
         Ok(child)
     }
@@ -204,4 +206,76 @@ impl Drop for StagedFile<'_> {
 /// Checks whether the open file has exactly one hard link.
 pub fn single_link(file: &File) -> io::Result<bool> {
     native::single_link(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn durable_children_can_be_reopened_and_reject_non_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = SafeDir::open_root(temp.path()).unwrap();
+        let child = root.ensure_durable_dir("state").unwrap();
+        let leaf = child.ensure_durable_authored_dir("data").unwrap();
+        let reopened = root
+            .ensure_durable_dir("state")
+            .unwrap()
+            .ensure_durable_authored_dir("data")
+            .unwrap();
+        assert!(leaf.is_same_directory(&reopened).unwrap());
+        fs::write(temp.path().join("file"), b"data").unwrap();
+        assert!(root.ensure_durable_dir("file").is_err());
+        assert!(root.ensure_durable_authored_dir("../data").is_err());
+    }
+
+    #[test]
+    fn no_replace_preserves_both_files_on_collision_and_moves_on_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = SafeDir::open_root(temp.path()).unwrap();
+        let path = temp.path();
+        fs::write(path.join("src"), b"source").unwrap();
+        fs::write(path.join("dst"), b"existing").unwrap();
+        let mut source = root.open_publish_file("src").unwrap();
+        assert_eq!(
+            source.publish("dst", false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(path.join("dst")).unwrap(), b"existing");
+        assert_eq!(fs::read(path.join("src")).unwrap(), b"source");
+        source.publish("moved", false).unwrap();
+        drop(source);
+        assert!(!path.join("src").exists());
+        assert_eq!(fs::read(path.join("moved")).unwrap(), b"source");
+        let mut stage = root.stage_file(false).unwrap();
+        let staging_path = path.join(&stage.name);
+        assert_eq!(
+            stage.publish("dst", false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(stage);
+        assert!(!staging_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn displaced_staging_name_fails_publication_and_identity_checked_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = SafeDir::open_root(temp.path()).unwrap();
+        let mut stage = root.stage_file(false).unwrap();
+        let name = temp.path().join(&stage.name);
+        fs::remove_file(&name).unwrap();
+        fs::write(&name, b"other").unwrap();
+        assert_eq!(
+            stage.publish("dst", false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            stage.remove().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(name).unwrap(), b"other");
+        assert!(!temp.path().join("dst").exists());
+    }
 }

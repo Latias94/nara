@@ -178,3 +178,40 @@ fn blend_space_face_and_hull_hints_follow_each_players_queries() {
     assert_eq!(hints(&app, a), (second.0, Some(b_edge)));
     assert_eq!(hints(&app, b), (first.0, Some(a_edge)));
 }
+
+#[test]
+fn releasing_one_track_restores_its_rest_and_keeps_the_live_track_held() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let rest = 7.0 * Vec3::Y;
+    let target = world.spawn(Transform::from_translation(rest)).id();
+    let base = once(world, 100, [translation(None, [(0, Vec3::X)])]);
+    let layer = once(world, 100, [translation(Some(id), [(0, Vec3::Z)])]);
+    let handle = graph(
+        world,
+        AnimationNode::AddLayer(AddLayerNode {
+            base: Box::new(base),
+            layer: Box::new(layer),
+            mask: None,
+            mode: LayerMode::Override,
+            weight: LayerWeight::Parameter("weight".into()),
+        }),
+        [AnimParameter::new("weight", AnimParam::Float(1.0))],
+    );
+    let owner = world
+        .spawn((
+            Transform::IDENTITY,
+            AnimationGraphPlayer::new(handle),
+            AnimationTargetEntities::new([(id, target)].into()),
+        ))
+        .id();
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(pose(&app, target).translation, Vec3::Z);
+    assert_eq!(player(&app, owner).held_fields.len(), 2);
+    set_parameter(&mut app, owner, "weight", AnimParam::Float(0.0));
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(pose(&app, target).translation, rest);
+    assert_eq!(pose(&app, owner).translation, Vec3::X);
+    assert_eq!(player(&app, owner).held_fields.len(), 1);
+}

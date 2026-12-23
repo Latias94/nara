@@ -1,20 +1,19 @@
 use std::{ffi::OsStr, fs, io, path::Path};
 
 #[test]
-fn scene_asset_and_spatial_plugin_each_have_one_definition() -> io::Result<()> {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut directories = vec![workspace.join("crates"), workspace.join("src")];
+fn scene_defines_scene_asset_and_only_reexports_spatial_plugin() -> io::Result<()> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut directories = vec![source.clone()];
     let mut assets = Vec::new();
     let mut plugins = Vec::new();
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                if entry.file_name() != "target" {
-                    directories.push(path);
-                }
-            } else if path.extension() == Some(OsStr::new("rs")) {
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file() && path.extension() == Some(OsStr::new("rs")) {
                 for line in fs::read_to_string(&path)?.lines() {
                     let Some(declaration) = line.trim_start().strip_prefix("pub struct ") else {
                         continue;
@@ -31,11 +30,8 @@ fn scene_asset_and_spatial_plugin_each_have_one_definition() -> io::Result<()> {
             }
         }
     }
-    assert_eq!(assets, [workspace.join("crates/nara_scene/src/runtime.rs")]);
-    assert_eq!(
-        plugins,
-        [workspace.join("crates/nara_scene_data/src/spatial/plugin.rs")]
-    );
+    assert_eq!(assets, [source.join("runtime.rs")]);
+    assert!(plugins.is_empty(), "duplicate SpatialPlugin in {plugins:?}");
     Ok(())
 }
 

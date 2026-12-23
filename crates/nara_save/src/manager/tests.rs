@@ -1278,6 +1278,24 @@ mod native {
     }
 
     #[test]
+    fn async_flush_drains_queued_writes_and_retries_without_a_frame_poll() {
+        let backend = MemorySaveBackend::default();
+        let mut slot =
+            DesktopSaveSlot::with_store(config(), SaveStore::with_backend(backend.clone()));
+        backend.fail_next_commit(MemorySaveFault::Blocked).unwrap();
+        let value = Progress::new(8, 2);
+        slot.checkpoint(value.clone()).unwrap();
+        assert!(matches!(block_on(slot.flush()), Err(SaveError::Blocked)));
+        assert!(slot.has_pending_write());
+        block_on(slot.flush()).unwrap();
+        assert_eq!(slot.snapshot(), Some(&value));
+        slot.delete().unwrap();
+        block_on(slot.flush()).unwrap();
+        assert_eq!(slot.snapshot(), None);
+        assert!(!slot.has_pending_write());
+    }
+
+    #[test]
     fn explicit_flush_retries_pending_writes_during_frame_backoff() {
         let backend = MemorySaveBackend::default();
         let mut slot = DesktopSaveSlot::with_store_blocking(

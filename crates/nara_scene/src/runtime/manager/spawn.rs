@@ -163,12 +163,12 @@ pub(super) fn validate_parent(
     let retiring = &manager.retiring;
     if (!retiring.entities.is_empty()
         || !retiring.instances.is_empty()
-        || !manager.unfinished_unloads.is_empty())
+        || !manager.unfinished_retirements.is_empty())
         && ancestor_chain(world, parent).any(|entity| {
             retiring.entities.contains(&entity)
                 || world.get::<SceneMember>(entity).is_some_and(|member| {
                     retiring.instances.contains(&member.0)
-                        || manager.unfinished_unloads.contains_key(&member.0)
+                        || manager.unfinished_retirements.contains_key(&member.0)
                 })
         })
     {

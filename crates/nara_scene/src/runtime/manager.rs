@@ -404,6 +404,27 @@ pub(super) struct ReloadScene {
     pub(super) include_published_root: bool,
 }
 
+impl Instance {
+    fn loading(scene_id: AssetId) -> Self {
+        Self {
+            scene_id,
+            #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+            reload: None,
+            state: SceneLoadState::LoadingScene,
+            entities: BTreeMap::new(),
+            prefab_targets: None,
+            lease: None,
+            failed_inputs: None,
+        }
+    }
+}
+
+struct RetirementJob {
+    entry: Instance,
+    // Rollbacks were never published and must not emit Unloaded.
+    notify_unloaded: bool,
+}
+
 #[derive(Default)]
 struct Retirement {
     entities: EntityHashSet,
@@ -442,7 +463,7 @@ pub struct SceneManager {
     preloads: BTreeMap<ScenePreloadId, Preload>,
     unload: BTreeSet<SceneInstanceId>,
     retiring: Retirement,
-    unfinished_unloads: BTreeMap<SceneInstanceId, Instance>,
+    unfinished_retirements: BTreeMap<SceneInstanceId, RetirementJob>,
     main: Option<SceneInstanceId>,
     switching: Option<SceneInstanceId>,
 }
@@ -551,19 +572,7 @@ impl SceneManager {
 
     fn reserve_instance(&mut self, scene_id: AssetId) -> SceneInstanceId {
         let instance = SceneInstanceId(self.next_id());
-        self.instances.insert(
-            instance,
-            Instance {
-                scene_id,
-                #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-                reload: None,
-                state: SceneLoadState::LoadingScene,
-                entities: BTreeMap::new(),
-                prefab_targets: None,
-                lease: None,
-                failed_inputs: None,
-            },
-        );
+        self.instances.insert(instance, Instance::loading(scene_id));
         instance
     }
 
@@ -866,7 +875,18 @@ pub(super) fn refresh_scene_leases(server: Res<AssetServer>, mut manager: ResMut
 
 pub(super) fn update_scenes(world: &mut World) {
     transition::start_or_cancel(world);
-    let retiring = std::mem::take(&mut world.resource_mut::<SceneManager>().unload);
+    let mut manager = world.resource_mut::<SceneManager>();
+    let retiring = std::mem::take(&mut manager.unload);
+    let retries: Vec<_> = manager.unfinished_retirements.keys().copied().collect();
+    for instance in retries {
+        let job = world
+            .resource_mut::<SceneManager>()
+            .unfinished_retirements
+            .remove(&instance);
+        if let Some(job) = job {
+            retire(world, instance, Some(job));
+        }
+    }
     for instance in retiring {
         unload(world, instance);
     }
@@ -1278,35 +1298,45 @@ fn fail(
 }
 
 fn rollback_staging(world: &mut World, instance: SceneInstanceId, retain_on_failure: bool) {
-    let Some(mut entry) = world
+    let Some(entry) = world
         .resource_mut::<SceneManager>()
         .instances
         .remove(&instance)
     else {
         return;
     };
-    let mut retirement = Retirement::default();
-    let (_, complete) = despawn_members(world, instance, &entry, &mut retirement);
-    if !complete {
-        eprintln!("staged scene {instance:?} still has members after rollback cleanup");
-    }
-    let mut manager = world.resource_mut::<SceneManager>();
-    manager.remove_uuid_candidates(&entry.entities);
-    manager.clear_retirement(retirement);
-    if retain_on_failure {
-        entry.entities.clear();
-        entry.prefab_targets = None;
-        manager.instances.insert(instance, entry);
+    // Keep the failed request visible to fail() independently of cleanup progress.
+    let retained = retain_on_failure.then(|| Instance::loading(entry.scene_id));
+    retire(
+        world,
+        instance,
+        Some(RetirementJob {
+            entry,
+            notify_unloaded: false,
+        }),
+    );
+    if let Some(entry) = retained {
+        world
+            .resource_mut::<SceneManager>()
+            .instances
+            .insert(instance, entry);
     }
 }
 
 fn unload(world: &mut World, instance: SceneInstanceId) {
+    retire(world, instance, None);
+}
+
+fn retire(world: &mut World, instance: SceneInstanceId, mut initial: Option<RetirementJob>) {
     let mut pending = vec![instance];
     let mut newly_retiring = Retirement::default();
     while let Some(instance) = pending.pop() {
         let mut manager = world.resource_mut::<SceneManager>();
-        manager.unload.remove(&instance);
-        let entry = if let Some(entry) = manager.instances.remove(&instance) {
+        let job = if let Some(job) = initial.take() {
+            job
+        } else if let Some(entry) = manager.instances.remove(&instance) {
+            manager.unload.remove(&instance);
+            manager.unfinished_retirements.remove(&instance);
             if entry.state == SceneLoadState::Ready {
                 manager.world_revision = manager.world_revision.saturating_add(1);
             }
@@ -1317,30 +1347,31 @@ fn unload(world: &mut World, instance: SceneInstanceId) {
             if manager.switching == Some(instance) {
                 manager.switching = None;
             }
-            entry
-        } else if let Some(entry) = manager.unfinished_unloads.remove(&instance) {
-            entry
+            #[cfg(feature = "serde")]
+            super::bridge::live::retire_instance(world, instance);
+            RetirementJob {
+                entry,
+                notify_unloaded: true,
+            }
         } else {
             continue;
         };
-        #[cfg(feature = "serde")]
-        super::bridge::live::retire_instance(world, instance);
-        let (dependents, complete) = despawn_members(world, instance, &entry, &mut newly_retiring);
+        let (dependents, complete) =
+            despawn_members(world, instance, &job.entry, &mut newly_retiring);
         pending.extend(dependents.into_iter().rev());
         let mut manager = world.resource_mut::<SceneManager>();
-        manager.remove_uuid_candidates(&entry.entities);
+        manager.remove_uuid_candidates(&job.entry.entities);
         if !complete {
-            manager.unfinished_unloads.insert(instance, entry);
-            manager.unload.insert(instance);
-            continue;
+            manager.unfinished_retirements.insert(instance, job);
+        } else if job.notify_unloaded {
+            emit(
+                world,
+                SceneEvent::Unloaded {
+                    instance,
+                    scene_id: job.entry.scene_id,
+                },
+            );
         }
-        emit(
-            world,
-            SceneEvent::Unloaded {
-                instance,
-                scene_id: entry.scene_id,
-            },
-        );
     }
     world
         .resource_mut::<SceneManager>()

@@ -57,7 +57,7 @@ pub fn discovery_path(
 ) -> Result<PathBuf, EditorIpcError> {
     Ok(runtime_dir
         .join(DIRECTORY_NAME)
-        .join(record_name(&workspace_hash(workspace_root)?)))
+        .join(DiscoveryNames::new(&workspace_hash(workspace_root)?).record))
 }
 
 pub(super) fn open_directory(
@@ -211,8 +211,47 @@ fn private_access_error(action: &str, error: io::Error) -> EditorIpcError {
     EditorIpcError::new(EditorIpcErrorCode::AuthFailed, format!("{action}: {error}"))
 }
 
-fn record_name(workspace_hash: &str) -> String {
-    format!("{workspace_hash}.v2.json")
+struct DiscoveryNames {
+    record: String,
+    epoch: String,
+}
+
+impl DiscoveryNames {
+    fn new(hash: &str) -> Self {
+        let stem = format!("{hash}.v{EDITOR_IPC_PROTOCOL_VERSION}");
+        Self {
+            record: format!("{stem}.json"),
+            epoch: format!("{stem}.epoch"),
+        }
+    }
+
+    fn write_epoch(
+        &self,
+        directory: &PrivateDirectory,
+        temporary: &str,
+        mut file: File,
+        epoch: u64,
+    ) -> io::Result<()> {
+        file.write_all(&epoch.to_le_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        directory.replace(temporary, &self.epoch)
+    }
+
+    // The durable counter survives orderly shutdown and a lost publication guard.
+    fn last_epoch(&self, directory: &PrivateDirectory) -> io::Result<u64> {
+        let mut file = match directory.open_file(&self.epoch) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = [0; size_of::<u64>()];
+        file.read_exact(&mut bytes)?;
+        if file.read(&mut [0])? != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(u64::from_le_bytes(bytes))
+    }
 }
 
 fn read_record(directory: &PrivateDirectory, name: &str) -> Result<Discovery, EditorIpcError> {
@@ -241,35 +280,9 @@ pub(super) fn read(
     directory: &PrivateDirectory,
     workspace_hash: &str,
 ) -> Result<Discovery, EditorIpcError> {
-    let info = match read_record(directory, &record_name(workspace_hash)) {
-        Ok(info) => info,
-        Err(error) if error.code == EditorIpcErrorCode::NotFound => {
-            // Only diagnose an older publisher. Never connect through an unversioned path.
-            if let Ok(legacy) = read_record(directory, &format!("{workspace_hash}.json"))
-                && legacy.endpoint.workspace_hash == workspace_hash
-                && legacy.endpoint.protocol_version != EDITOR_IPC_PROTOCOL_VERSION
-            {
-                legacy.verify(workspace_hash)?;
-            }
-            return Err(error);
-        }
-        Err(error) => return Err(error),
-    };
+    let info = read_record(directory, &DiscoveryNames::new(workspace_hash).record)?;
     info.verify(workspace_hash)?;
     Ok(info)
-}
-
-// The durable counter survives both orderly shutdown and a lost Publication guard.
-fn last_epoch(directory: &PrivateDirectory, hash: &str) -> io::Result<u64> {
-    match directory.open_file(&format!("{hash}.v2.epoch")) {
-        Ok(mut file) => {
-            let mut bytes = [0; 8];
-            file.read_exact(&mut bytes)?;
-            Ok(u64::from_le_bytes(bytes))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error),
-    }
 }
 
 fn remove_matching(directory: &PrivateDirectory, name: &str, endpoint: &EditorIpcEndpointRecord) {
@@ -312,14 +325,10 @@ impl Publication {
         directory: PrivateDirectory,
         info: Discovery,
     ) -> Result<Self, EditorIpcError> {
-        let hash = &info.endpoint.workspace_hash;
-        info.verify(hash)?;
-        let name = record_name(hash);
         Self::publish_record(
             runtime_dir,
             directory,
             info,
-            name,
             false,
             PrivateDirectory::sync_entries,
         )
@@ -330,13 +339,10 @@ impl Publication {
         directory: PrivateDirectory,
         info: Discovery,
     ) -> Result<Self, EditorIpcError> {
-        info.verify(&info.endpoint.workspace_hash)?;
-        let name = record_name(&info.endpoint.workspace_hash);
         Self::publish_record(
             runtime_dir,
             directory,
             info,
-            name,
             true,
             PrivateDirectory::sync_entries,
         )
@@ -346,24 +352,22 @@ impl Publication {
         runtime_dir: &Path,
         directory: PrivateDirectory,
         mut info: Discovery,
-        name: String,
         allocate: bool,
         sync: impl FnOnce(&PrivateDirectory) -> io::Result<()>,
     ) -> Result<Self, EditorIpcError> {
         let hash = &info.endpoint.workspace_hash;
-        let path = runtime_dir.join(DIRECTORY_NAME).join(&name);
+        info.verify(hash)?;
+        let names = DiscoveryNames::new(hash);
+        let name = &names.record;
+        let path = runtime_dir.join(DIRECTORY_NAME).join(name);
         let publish_error = |error| io_error("publish control discovery record", error);
         let _lock = lock_workspace(&directory, hash).map_err(publish_error)?;
-        let current = match read_record(&directory, &name) {
+        let current = match read_record(&directory, name) {
             Ok(record) if record.endpoint.workspace_hash == *hash => record.endpoint.boot_epoch,
             Err(error) if error.code != EditorIpcErrorCode::NotFound => return Err(error),
             _ => 0,
         };
-        let last = if info.endpoint.protocol_version == EDITOR_IPC_PROTOCOL_VERSION {
-            current.max(last_epoch(&directory, hash).map_err(publish_error)?)
-        } else {
-            current
-        };
+        let last = current.max(names.last_epoch(&directory).map_err(publish_error)?);
         if allocate {
             info.endpoint.boot_epoch = last.checked_add(1).ok_or_else(|| {
                 EditorIpcError::new(EditorIpcErrorCode::Conflict, "editor boot epoch exhausted")
@@ -389,12 +393,8 @@ impl Publication {
             committed: false,
         };
         if allocate {
-            file.write_all(&info.endpoint.boot_epoch.to_le_bytes())
-                .map_err(publish_error)?;
-            file.sync_all().map_err(publish_error)?;
-            drop(file);
-            directory
-                .replace(&stage.temporary, &format!("{hash}.v2.epoch"))
+            names
+                .write_epoch(&directory, &stage.temporary, file, info.endpoint.boot_epoch)
                 .map_err(publish_error)?;
             file = directory
                 .create_file(&stage.temporary)
@@ -404,16 +404,16 @@ impl Publication {
         file.sync_all().map_err(publish_error)?;
         drop(file);
         directory
-            .replace(&stage.temporary, &name)
+            .replace(&stage.temporary, name)
             .map_err(publish_error)?;
-        stage.published = Some((&name, &info.endpoint));
+        stage.published = Some((name, &info.endpoint));
         sync(&directory).map_err(publish_error)?;
         stage.committed = true;
         drop(stage);
         Ok(Self {
             info,
             path,
-            name,
+            name: names.record,
             directory,
         })
     }
@@ -424,33 +424,14 @@ impl Publication {
         directory: PrivateDirectory,
         info: Discovery,
     ) -> Result<Self, EditorIpcError> {
-        let name = record_name(&info.endpoint.workspace_hash);
         let expected = info.endpoint.clone();
-        Self::publish_record(runtime_dir, directory, info, name, false, |directory| {
+        Self::publish_record(runtime_dir, directory, info, false, |directory| {
             assert_eq!(
                 read(directory, &expected.workspace_hash).unwrap().endpoint,
                 expected
             );
             Err(io::Error::other("injected directory sync failure"))
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn publish_v1(
-        runtime_dir: &Path,
-        directory: PrivateDirectory,
-        mut info: Discovery,
-    ) -> Result<Self, EditorIpcError> {
-        info.endpoint.protocol_version = 1;
-        let name = format!("{}.json", info.endpoint.workspace_hash);
-        Self::publish_record(
-            runtime_dir,
-            directory,
-            info,
-            name,
-            false,
-            PrivateDirectory::sync_entries,
-        )
     }
 
     pub(super) fn path(&self) -> &Path {

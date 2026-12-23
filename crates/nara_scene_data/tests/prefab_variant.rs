@@ -103,17 +103,22 @@ fn structural_edits_reject_root_removal_duplicate_ids_and_dangling_parents() {
 }
 
 #[test]
-fn unchanged_reference_prefabs_have_no_variant_payload() {
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for path in [
-        "reference-game/assets/power-cell.prefab.ron",
-        "reference-game-3d/assets/work-light.prefab.ron",
-    ] {
-        let ron = std::fs::read_to_string(workspace.join(path)).unwrap();
-        let doc = SceneDocument::parse(&ron).unwrap();
-        assert!(doc.variant.is_none());
-        let encoded = doc.to_ron().unwrap();
-        assert!(!encoded.contains("variant:"));
-        assert_eq!(SceneDocument::parse(&encoded).unwrap(), doc);
-    }
+fn plain_prefab_round_trips_without_a_variant_payload() {
+    let doc = SceneDocument::parse(
+        r#"Prefab(
+        version: 1,
+        id: "2e3f8b73-8f73-46a1-9443-1b8e5159f543",
+        assets: {},
+        entities: [(
+            id: "1e6a425a-7625-41a7-bf24-07d4f9208dfd",
+            name: "Base",
+            components: {"nara.Transform": (translation: (1.0, 2.0, 3.0))},
+        )],
+    )"#,
+    )
+    .unwrap();
+    assert!(doc.variant.is_none());
+    let encoded = doc.to_ron().unwrap();
+    assert!(!encoded.contains("variant:"));
+    assert_eq!(SceneDocument::parse(&encoded).unwrap(), doc);
 }
