@@ -206,8 +206,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 spade = "2.15.1"
 skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 tempfile = "3.27"
-tex-packer-core = { version = "0.6", default-features = false }
-tex-packer-layout = { version = "0.6", default-features = false }
+tex-packer-core = { version = "0.7", default-features = false }
+tex-packer-layout = { version = "0.7", default-features = false }
 thiserror = "2"
 toml = "1.2"
 tracing = "0.1"

@@ -6647,9 +6647,9 @@ dependencies = [
 
 [[package]]
 name = "tex-packer-core"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ea587b9527689c3a06533c35533161484ffe4efa6d28c447588251dc7ea8841"
+checksum = "2574351578f64c70daf58f1f082a9f91fb41f571f72d5f917e80ba0e4a0c6a24"
 dependencies = [
  "tex-packer-layout",
  "thiserror 2.0.21",
@@ -6658,9 +6658,9 @@ dependencies = [
 
 [[package]]
 name = "tex-packer-layout"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94cb0e802cf021769757128a7ac530ef730b73ba61896a30413b6dba1ddff940"
+checksum = "a1891f26abccc29027bf786fd768239d44582b3d24ed18d3123da5cd1d293b9c"
 
 [[package]]
 name = "thiserror"
