@@ -38,6 +38,8 @@ pub(super) struct TargetCaptures {
     active: Option<usize>,
     used: usize,
     targets: Vec<CapturedTarget>,
+    indices: HashMap<RenderTarget, usize>,
+    available: HashMap<RenderTarget, usize>,
 }
 
 #[derive(Default)]
@@ -70,6 +72,8 @@ impl TargetCaptures {
 
     pub(super) fn clear(&mut self) {
         self.targets.truncate(self.used);
+        self.available.clear();
+        std::mem::swap(&mut self.available, &mut self.indices);
         for target in &mut self.targets {
             target.views = None;
             target.scene.clear();
@@ -89,26 +93,32 @@ impl TargetCaptures {
         outlines: bool,
     ) -> (usize, bool) {
         // Resolving target dependencies clones packets and keeps their shared view slices.
-        let found = self.targets[..self.used].iter().position(|target| {
-            target.target == Some(frame.target())
-                && target
-                    .views
-                    .as_deref()
-                    .is_some_and(|views| views == frame.views())
+        let key = frame.target().logical_id();
+        let found = self.indices.get(&key).copied().filter(|&index| {
+            let target = &self.targets[index];
+            target.target == Some(frame.target()) && target.views.as_deref() == Some(frame.views())
         });
         let index = found.unwrap_or_else(|| {
             let index = self.used;
             self.used += 1;
+            self.indices.insert(key, index);
             if index == self.targets.len() {
                 self.targets.push(CapturedTarget::default());
-            } else if let Some(offset) = self.targets[index..].iter().position(|capture| {
-                capture
-                    .target
-                    .is_some_and(|target| target.logical_id() == frame.target().logical_id())
-            }) {
-                self.targets.swap(index, index + offset);
             } else {
-                self.targets[index].material_requests.get_mut().invalidate();
+                let previous = self.targets[index].target.map(|target| target.logical_id());
+                if let Some(slot) = self.available.remove(&key) {
+                    self.targets.swap(index, slot);
+                    if slot != index
+                        && let Some(displaced) = previous
+                    {
+                        self.available.insert(displaced, slot);
+                    }
+                } else {
+                    if let Some(previous) = previous {
+                        self.available.remove(&previous);
+                    }
+                    self.targets[index].material_requests.get_mut().invalidate();
+                }
             }
             self.targets[index].target = Some(frame.target());
             self.targets[index].views = Some(frame.shared_views());
@@ -342,7 +352,18 @@ impl Gpu3dPass {
                     .then_some((batches.visibility.layers, batches.frustum))
             });
             let target = frame.target().logical_id();
-            effects.extract(world, target, layers, &mut receivers);
+            let eligible = |entity, layers, bounds: Option<nara_core::BoundingSphere>| {
+                frame.composited_views().iter().any(|view| {
+                    self.draws.view(view.id).is_ok_and(|batch| {
+                        batch.visibility.sees_sphere(
+                            entity,
+                            layers,
+                            bounds.map(|sphere| (&batch.frustum, sphere)),
+                        )
+                    })
+                })
+            };
+            effects.extract(world, target, layers, &eligible, &mut receivers);
             effects.select_target(target);
         }
     }
@@ -500,9 +521,8 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn begin_target(&mut self, target: RenderFrameTarget) {
-        if let Some(index) = self.target_captures.targets[..self.target_captures.used]
-            .iter()
-            .position(|capture| capture.target == Some(target))
+        if let Some(&index) = self.target_captures.indices.get(&target.logical_id())
+            && self.target_captures.targets[index].target == Some(target)
         {
             self.select_capture(index);
         }

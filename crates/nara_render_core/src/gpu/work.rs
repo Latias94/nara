@@ -485,21 +485,74 @@ impl CallbackIngress {
 mod native_retirement {
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::{LazyLock, mpsc},
+        sync::{Arc, LazyLock, Mutex, mpsc},
     };
 
     type Retirement = Box<dyn FnOnce() + Send>;
 
-    struct RetirementWorker(mpsc::SyncSender<Retirement>);
+    // One wake covers the whole pending batch. The receiver never holds the
+    // queue lock during destruction, including reentrant retirements.
+    struct RetirementWorker {
+        pending: Arc<Mutex<Vec<Retirement>>>,
+        wake: mpsc::SyncSender<()>,
+    }
 
     impl RetirementWorker {
         fn start() -> Option<Self> {
-            let (sender, receiver) = mpsc::sync_channel(64);
+            let (wake, receiver) = mpsc::sync_channel(1);
+            let pending = Arc::new(Mutex::new(Vec::new()));
+            let queue = Arc::clone(&pending);
             std::thread::Builder::new()
                 .name("nara-gpu-retirement".into())
-                .spawn(move || receiver.into_iter().for_each(run))
+                .spawn(move || {
+                    let mut batch = Vec::new();
+                    for () in receiver {
+                        std::mem::swap(&mut batch, &mut *super::lock(&queue));
+                        batch.drain(..).for_each(run);
+                    }
+                })
                 .ok()?;
-            Some(Self(sender))
+            Some(Self { pending, wake })
+        }
+
+        fn submit(&self, job: Retirement) {
+            let notify = {
+                let mut pending = super::lock(&self.pending);
+                let notify = pending.is_empty();
+                pending.push(job);
+                notify
+            };
+            if notify && let Err(mpsc::TrySendError::Disconnected(())) = self.wake.try_send(()) {
+                let batch = std::mem::take(&mut *super::lock(&self.pending));
+                batch.into_iter().for_each(run);
+            }
+        }
+    }
+
+    #[test]
+    fn burst_coalesces_and_drains_after_sender_shutdown() {
+        use std::time::Duration;
+        let worker = RetirementWorker::start().unwrap();
+        let (release, gate) = mpsc::channel();
+        let (done, results) = mpsc::channel();
+        worker.submit(Box::new(move || {
+            gate.recv_timeout(Duration::from_secs(10)).unwrap()
+        }));
+        let caller = std::thread::current().id();
+        for i in 0..256 {
+            let done = done.clone();
+            worker.submit(Box::new(move || {
+                done.send((i, std::thread::current().id())).unwrap()
+            }));
+        }
+        drop(done);
+        drop(worker);
+        assert!(results.try_recv().is_err());
+        release.send(()).unwrap();
+        for i in 0..256 {
+            let (index, thread) = results.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(index, i);
+            assert_ne!(thread, caller);
         }
     }
 
@@ -533,7 +586,7 @@ mod native_retirement {
             Box::new(move || drop(second)),
         ];
         for job in jobs {
-            assert!(worker.0.send(job).is_ok());
+            worker.submit(job);
         }
         for expected in [true, false] {
             assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Ok(expected));
@@ -544,12 +597,7 @@ mod native_retirement {
         static WORKER: LazyLock<Option<RetirementWorker>> = LazyLock::new(RetirementWorker::start);
         let retire = Box::new(retire);
         if let Some(worker) = WORKER.as_ref() {
-            match worker.0.try_send(retire) {
-                Ok(()) => (),
-                Err(
-                    mpsc::TrySendError::Full(retire) | mpsc::TrySendError::Disconnected(retire),
-                ) => run(retire),
-            }
+            worker.submit(retire);
         } else {
             run(retire);
         }

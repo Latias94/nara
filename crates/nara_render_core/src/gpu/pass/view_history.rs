@@ -133,16 +133,22 @@ impl<T> ViewHistory<T> {
         complete: bool,
         mut retained_target: impl FnMut(RenderTarget) -> bool,
     ) {
+        let mut active = std::collections::HashSet::new();
+        if complete && !self.submitted.is_empty() {
+            active.extend(frames.iter().flat_map(|frame| {
+                frame
+                    .views()
+                    .iter()
+                    .map(|view| (frame.temporal_target(), view.id))
+            }));
+        }
         self.retired.clear();
         self.retired
             .extend(self.submitted.iter().filter_map(|(&id, sample)| {
                 let missing = !camera_exists(sample.camera)
                     || (complete
                         && !retained_target(sample.target)
-                        && !frames.iter().any(|frame| {
-                            frame.temporal_target() == sample.target
-                                && frame.views().iter().any(|view| view.id == id)
-                        }));
+                        && !active.contains(&(sample.target, id)));
                 missing.then_some(id)
             }));
     }

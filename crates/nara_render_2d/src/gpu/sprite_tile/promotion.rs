@@ -196,11 +196,20 @@ impl LastGoodMaterials {
         complete: bool,
         frame: u64,
     ) {
+        if self.0.is_empty() {
+            return;
+        }
+        let packets: HashMap<_, _> = frames
+            .iter()
+            .map(|&packet| {
+                (
+                    (packet.source_generation(), packet.target().logical_id()),
+                    packet,
+                )
+            })
+            .collect();
         self.0.retain(|slot, (active, used)| {
-            let packet = frames.iter().find(|packet| {
-                packet.source_generation() == slot.source
-                    && packet.target().logical_id() == slot.target
-            });
+            let packet = packets.get(&(slot.source, slot.target));
             match (slot.owner, packet) {
                 (Owner::Entity(entity), Some(packet)) => {
                     packet.views().iter().any(|view| view.id == slot.view)

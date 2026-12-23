@@ -259,16 +259,28 @@ impl<T: Clone> FirstFrame<T> {
 /// A retry can submit only the targets which were busy on the previous draw.
 #[derive(Default)]
 struct TargetPublication {
+    epoch: Option<nara_render_core::gpu::GpuEpoch>,
     generation: Option<(nara_render_core::RenderFrameSourceGeneration, u64, u64)>,
     submitted: HashSet<RenderTarget>,
 }
 impl TargetPublication {
+    fn revoke(&mut self) {
+        self.epoch = None;
+        self.generation = None;
+        self.submitted.clear();
+    }
+
     fn observe(
         &mut self,
         world: &mut World,
+        epoch: nara_render_core::gpu::GpuEpoch,
         packets: &[nara_render_core::RenderFramePacket],
         successes: impl IntoIterator<Item = RenderTarget>,
     ) {
+        if self.epoch != Some(epoch) {
+            self.revoke();
+            self.epoch = Some(epoch);
+        }
         let Some(first) = packets.first() else { return };
         let generation = (
             first.source_generation(),
@@ -571,7 +583,7 @@ impl DesktopPresentationDriver {
         let no_packet: Vec<_> = self
             .surfaces
             .keys()
-            .filter(|id| !packets.contains_key(id))
+            .filter(|id| frame.packet(RenderTarget::Window(**id)).is_none())
             .copied()
             .collect();
         for id in no_packet {
@@ -940,7 +952,12 @@ impl DesktopPresentationDriver {
                         .presented_packet(RenderFrameTarget::Image(*image))
                         .map(|_| RenderTarget::Image(image.image()))
                 }));
-                self.publication.observe(world, frame.packets(), successes);
+                self.publication.observe(
+                    world,
+                    output.report.ticket.ticket().epoch,
+                    frame.packets(),
+                    successes,
+                );
                 if published {
                     retry_first_frame = self.first_frame.observe(
                         Some(&output.report.ticket),
@@ -1162,6 +1179,9 @@ impl DesktopPresentationDriver {
         handles: &BackendWindowHandles,
         window: WindowId,
     ) {
+        self.publication
+            .submitted
+            .remove(&RenderTarget::Window(window));
         #[cfg(not(target_family = "wasm"))]
         if let Some(stats) = &mut self.stats
             && stats
@@ -1195,6 +1215,7 @@ impl DesktopPresentationDriver {
     }
 
     fn detach_display(&mut self, world: &mut World, handles: &BackendWindowHandles) {
+        self.publication.revoke();
         #[cfg(not(target_family = "wasm"))]
         if let Some(stats) = &mut self.stats {
             stats.pacing = PresentPacing::default();
@@ -1281,6 +1302,7 @@ impl DesktopPresentationDriver {
         world: &mut World,
         handles: &BackendWindowHandles,
     ) -> Result<(), AppRunError> {
+        self.publication.revoke();
         let Some(context) = self
             .renderer
             .as_ref()

@@ -614,6 +614,11 @@ impl Renderer {
                     .iter()
                     .map(|pass| pass.id)
                     .collect(),
+                target_indices: targets
+                    .iter()
+                    .enumerate()
+                    .map(|(index, report)| (report.packet.target().logical_id(), index))
+                    .collect(),
                 targets,
                 needs_fresh_extraction,
             })

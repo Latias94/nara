@@ -841,3 +841,41 @@ fn authored_effect_edits_keep_live_particles_and_points_and_reload_the_mesh() {
     assert!(world.get::<ParticleEmitter3d>(authored).is_none());
     assert!(world.get::<Trail3d>(authored).is_none());
 }
+
+#[test]
+fn budget_filters_before_selecting_priority_then_entity() {
+    let mut world = World::new();
+    let entities: Vec<_> = [9, 0, 4, 4, 6]
+        .into_iter()
+        .map(|priority| {
+            world
+                .spawn((Billboard3d::default(), VfxPriority(priority)))
+                .id()
+        })
+        .collect();
+    let mut scene = VfxScene::default();
+    let mut queries = VfxQueries::default();
+    for _ in 0..2 {
+        scene.capture_eligible(
+            &world,
+            RenderLayers::DEFAULT,
+            &mut queries,
+            2,
+            &|id, _, bounds| id != entities[0] && bounds.is_some(),
+        );
+        assert_eq!(
+            scene.styles.iter().map(|s| s.entity).collect::<Vec<_>>(),
+            [entities[4], entities[2].min(entities[3])]
+        );
+        assert_eq!(
+            scene.stats,
+            VfxBudgetStats {
+                filtered: 1,
+                captured: 2,
+                capture_dropped: 2,
+                ..Default::default()
+            }
+        );
+        world.entity_mut(entities[2]).insert(VfxBlend3d::default());
+    }
+}

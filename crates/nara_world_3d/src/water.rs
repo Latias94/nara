@@ -54,8 +54,8 @@ pub(crate) use reflection::install_planar_reflection_extraction;
 pub use reflection::{
     AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
     PlanarReflectionGuard, PlanarReflectionRefreshPolicy, PlanarReflectionView3d,
-    WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections,
-    plan_planar_reflection_view,
+    WaterPlanarReflection, WaterPlanarReflectionBundle, WaterPlanarReflectionRig3d,
+    WaterPlanarReflections, plan_planar_reflection_view,
 };
 
 const CLIPMAP_RINGS: u32 = 10;

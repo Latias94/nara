@@ -1210,3 +1210,37 @@ fn nine_slice_alpha_picks_keep_two_pixel_borders_on_a_stretched_quad() {
     let uv = atlas.texture_uv_at(Vec2::splat(-0.96), ImageExtent::new(20, 20));
     assert!(uv.distance(Vec2::splat(0.65)) < 1e-5);
 }
+
+#[test]
+fn tied_sprites_follow_renderer_sibling_order_at_scale() {
+    let mut app = App::new();
+    app.add_plugins(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn(Transform::IDENTITY).id();
+    let sprites: Vec<_> = (0..1024)
+        .map(|_| {
+            world
+                .spawn((
+                    Sprite::from_color(Vec2::splat(10.0), Color::WHITE),
+                    Transform::IDENTITY,
+                    Pickable2d,
+                ))
+                .id()
+        })
+        .collect();
+    for &entity in sprites.iter().rev() {
+        world.entity_mut(entity).insert(ChildOf(parent));
+    }
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let world = app.world();
+    let mut index = PainterHierarchyIndex::default();
+    let mut path = Vec::new();
+    for (i, &entity) in sprites.iter().rev().enumerate() {
+        assert_eq!(index.root(world, entity, &mut path), parent.index_u32());
+        assert_eq!(path, [i]);
+    }
+    assert_eq!(
+        pick_2d(world, Vec2::ZERO, RenderLayers::default()),
+        Some(sprites[0])
+    );
+}

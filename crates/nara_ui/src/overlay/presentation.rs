@@ -1,6 +1,6 @@
 use nara_asset::Handle;
+use nara_render_core::RenderImage2d;
 use nara_render_core::runtime_integration::PresentedDepthPanels;
-use nara_render_core::{RenderImage2d, ViewLoadOp};
 
 use super::*;
 use crate::{ProjectedWorldHud, UiPresentation};
@@ -32,13 +32,7 @@ impl FretOverlay {
             }
         }
 
-        // A later clear overwrites every earlier viewport on this attachment.
-        let views = frame.views();
-        let first_visible = views
-            .iter()
-            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
-            .unwrap_or(0);
-        let visible_views = &views[first_visible..];
+        let visible_views = frame.composited_views();
         let records = if let Some(window) = window {
             self.pending.remove(&(window, stamp)).unwrap_or_default()
         } else {

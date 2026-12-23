@@ -3,27 +3,50 @@ use nara_scene::spatial::{ChildOf, Children};
 
 /// Returns the root index and fills the painter order path within the hierarchy.
 pub fn painter_hierarchy_root(world: &World, entity: Entity, path: &mut Vec<usize>) -> u32 {
-    hierarchy_root(world, entity, path, |parent, child| {
-        world
-            .get::<Children>(parent)?
-            .iter()
-            .position(|item| *item == child)
-    })
+    hierarchy_root(
+        entity,
+        path,
+        world.entities().len() as usize,
+        |e| world.get::<ChildOf>(e).map(ChildOf::parent),
+        |parent, child| {
+            world
+                .get::<Children>(parent)?
+                .iter()
+                .position(|item| *item == child)
+        },
+    )
 }
 
-#[cfg(all(feature = "wgpu", feature = "sprite-render"))]
 use std::collections::HashMap;
-#[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+/// Lazily indexes each sibling group once per immutable scene snapshot.
+/// Clear the index after changing any parent or sibling order.
 #[derive(Default)]
-pub(crate) struct SiblingIndices(HashMap<Entity, HashMap<Entity, usize>>);
-#[cfg(all(feature = "wgpu", feature = "sprite-render"))]
-impl SiblingIndices {
-    pub(crate) fn clear(&mut self) {
+pub struct PainterHierarchyIndex(HashMap<Entity, HashMap<Entity, usize>>);
+impl PainterHierarchyIndex {
+    pub fn clear(&mut self) {
         self.0.clear();
     }
-    pub(crate) fn root(&mut self, world: &World, entity: Entity, path: &mut Vec<usize>) -> u32 {
-        hierarchy_root(world, entity, path, |parent, child| {
-            let children = world.get::<Children>(parent)?;
+    pub fn root(&mut self, world: &World, entity: Entity, path: &mut Vec<usize>) -> u32 {
+        self.root_with(
+            entity,
+            path,
+            world.entities().len() as usize,
+            |e| world.get::<ChildOf>(e).map(ChildOf::parent),
+            |e| world.get::<Children>(e),
+        )
+    }
+
+    /// Query-backed equivalent of root for systems without direct World access.
+    pub fn root_with<'a>(
+        &mut self,
+        entity: Entity,
+        path: &mut Vec<usize>,
+        max_depth: usize,
+        parent_of: impl Fn(Entity) -> Option<Entity>,
+        children_of: impl Fn(Entity) -> Option<&'a Children>,
+    ) -> u32 {
+        hierarchy_root(entity, path, max_depth, parent_of, |parent, child| {
+            let children = children_of(parent)?;
             self.0
                 .entry(parent)
                 .or_insert_with(|| {
@@ -39,20 +62,21 @@ impl SiblingIndices {
     }
 }
 fn hierarchy_root(
-    world: &World,
     mut entity: Entity,
     path: &mut Vec<usize>,
+    max_depth: usize,
+    parent_of: impl Fn(Entity) -> Option<Entity>,
     mut sibling: impl FnMut(Entity, Entity) -> Option<usize>,
 ) -> u32 {
     let initial = entity.index_u32();
     path.clear();
-    while let Some(parent) = world.get::<ChildOf>(entity).map(ChildOf::parent) {
+    while let Some(parent) = parent_of(entity) {
         let Some(index) = sibling(parent, entity) else {
             break;
         };
         path.push(index);
         entity = parent;
-        if path.len() >= world.entities().len() as usize {
+        if path.len() >= max_depth {
             path.clear();
             return initial;
         }
@@ -75,7 +99,7 @@ pub(crate) struct RenderOrderScene<'w, 's> {
 
 #[cfg(feature = "sprite-render")]
 impl RenderOrderScene<'_, '_> {
-    pub(crate) fn get(&self, entity: Entity) -> nara_scene::spatial::GlobalRenderOrder2d {
+    pub fn get(&self, entity: Entity) -> nara_scene::spatial::GlobalRenderOrder2d {
         if self.orders.0.is_empty() {
             return Default::default();
         }

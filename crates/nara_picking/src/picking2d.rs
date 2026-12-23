@@ -15,7 +15,7 @@ use nara_scene::spatial::{
 
 use nara_render_2d::{
     camera::parallax,
-    sprite::{PainterOrder, Sprite, painter_hierarchy_root},
+    sprite::{PainterHierarchyIndex, PainterOrder, Sprite},
 };
 pub use nara_render_frame::PresentedSpriteHit2d as RayPickHit2d;
 use nara_render_frame::PresentedSpritePicks2d;
@@ -899,13 +899,17 @@ mod plugin {
                 })
             };
             let max_depth = self.entities.len() as usize;
-            let hierarchy = |entity| {
-                hierarchy_order_queries(
-                    &self.hierarchy.parents,
-                    &self.hierarchy.children,
-                    max_depth,
+            let mut index = super::PainterHierarchyIndex::default();
+            let mut hierarchy = |entity| {
+                let mut path = Vec::new();
+                let root = index.root_with(
                     entity,
-                )
+                    &mut path,
+                    max_depth,
+                    |child| self.hierarchy.parents.get(child).ok().map(ChildOf::parent),
+                    |parent| self.hierarchy.children.get(parent).ok(),
+                );
+                (root, path)
             };
             let images = self.assets.images.as_deref();
             let server = self.assets.server.as_deref();
@@ -1037,32 +1041,6 @@ mod plugin {
                 })
         }
     }
-
-    fn hierarchy_order_queries(
-        parents: &Query<&ChildOf, Allow<Disabled>>,
-        children: &Query<&Children, Allow<Disabled>>,
-        max_depth: usize,
-        mut entity: Entity,
-    ) -> (u32, Vec<usize>) {
-        let initial = entity.index_u32();
-        let mut path = Vec::new();
-        while let Ok(parent) = parents.get(entity).map(ChildOf::parent) {
-            let Some(index) = children
-                .get(parent)
-                .ok()
-                .and_then(|kids| kids.iter().position(|child| *child == entity))
-            else {
-                break;
-            };
-            path.push(index);
-            entity = parent;
-            if path.len() >= max_depth {
-                return (initial, Vec::new());
-            }
-        }
-        path.reverse();
-        (entity.index_u32(), path)
-    }
 }
 
 pub use plugin::{RAY_PICK_2D_PLUGIN_ID, RayPick2dPlugin};
@@ -1151,11 +1129,12 @@ fn pick_with_translation(
     if !world_position.is_finite() || layers.is_empty() {
         return None;
     }
-    let compare = |(left, left_order): &(Entity, PainterOrder),
-                   (right, right_order): &(Entity, PainterOrder)| {
+    let mut index = PainterHierarchyIndex::default();
+    let mut compare = |(left, left_order): &(Entity, PainterOrder),
+                       (right, right_order): &(Entity, PainterOrder)| {
         left_order.compare(right_order).then_with(|| {
-            hierarchy_order(world, *left)
-                .cmp(&hierarchy_order(world, *right))
+            hierarchy_order(&mut index, world, *left)
+                .cmp(&hierarchy_order(&mut index, world, *right))
                 .then_with(|| left.index_u32().cmp(&right.index_u32()))
         })
     };
@@ -1213,7 +1192,7 @@ fn pick_with_translation(
                     )?;
                     Some((entity, order))
                 })
-                .max_by(compare)
+                .max_by(&mut compare)
         });
     let tile_layer = world
         .try_query_filtered::<(
@@ -1246,7 +1225,7 @@ fn pick_with_translation(
                     )?;
                     Some((entity, order))
                 })
-                .max_by(compare)
+                .max_by(&mut compare)
         });
     let mesh = mesh::pick_mesh(
         world,
@@ -1259,7 +1238,7 @@ fn pick_with_translation(
         .into_iter()
         .chain(tile_layer)
         .chain(mesh)
-        .max_by(compare)
+        .max_by(&mut compare)
         .map(|(entity, _)| entity)
 }
 
@@ -1472,8 +1451,12 @@ fn mask_contains_point(
     (distance <= 0.0) != clip.inverted
 }
 
-pub(crate) fn hierarchy_order(world: &World, entity: Entity) -> (u32, Vec<usize>) {
+pub(crate) fn hierarchy_order(
+    index: &mut PainterHierarchyIndex,
+    world: &World,
+    entity: Entity,
+) -> (u32, Vec<usize>) {
     let mut path = Vec::new();
-    let root = painter_hierarchy_root(world, entity, &mut path);
+    let root = index.root(world, entity, &mut path);
     (root, path)
 }

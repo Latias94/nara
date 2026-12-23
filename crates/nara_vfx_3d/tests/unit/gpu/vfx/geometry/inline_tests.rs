@@ -56,6 +56,7 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
         uv_rect: FULL_UV_RECT,
     };
     let scene = VfxScene {
+        stats: Default::default(),
         items: vec![
             quad(-2.0, 0),
             quad(1.0, 0),

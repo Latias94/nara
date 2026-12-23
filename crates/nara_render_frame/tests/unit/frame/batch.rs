@@ -222,3 +222,37 @@ fn retained_image_targets_skip_empty_packets_until_released() {
     targets.remove(reflection);
     assert!(!targets.is_retained_target(RenderTarget::Image(reflection)));
 }
+
+#[test]
+fn packet_index_tracks_skipped_targets_and_reactivation() {
+    let mut targets = RenderImageTargets::default();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let handles: Vec<_> = (0..128)
+        .map(|i| {
+            let image = RenderImage2d::allocate_handle().unwrap();
+            targets.insert(RenderImagePacket::new(image, extent).unwrap());
+            if i % 2 == 0 {
+                targets.set_state(image, ImageTargetState::Dormant);
+            }
+            image
+        })
+        .collect();
+    let views = ExtractedViews::default();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for count in [64, 128] {
+        let mut builder = RenderFrameBuilder::new(source, 1, &views);
+        builder.add_image_targets(&targets);
+        let frame = builder.build().unwrap();
+        assert_eq!(frame.packets().len(), count);
+        for &image in &handles {
+            let target = RenderTarget::Image(image);
+            assert_eq!(
+                frame
+                    .packet(target)
+                    .map(|packet| packet.target().logical_id()),
+                (targets.state(image) == ImageTargetState::Active).then_some(target)
+            );
+            targets.set_state(image, ImageTargetState::Active);
+        }
+    }
+}

@@ -623,3 +623,39 @@ fn pose_and_projection_follow_the_first_valid_mapping() {
         );
     }
 }
+
+#[test]
+fn missing_global_transform_fails_camera_capture() {
+    use nara_ecs::bevy_ecs::system::RunSystemOnce;
+    let mut app = fixture();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(Camera::pbr_3d().with_viewport(ViewportRect::new(0, 0, 64, 32).unwrap()))
+        .id();
+    app.update().unwrap();
+    let world = app.world_mut().unwrap();
+    let dimension = nara_render_core::ViewDimension::ThreeD;
+    assert_eq!(
+        world
+            .resource::<super::AdditionalViews>()
+            .views(dimension)
+            .unwrap()
+            .len(),
+        1
+    );
+    world.entity_mut(entity).remove::<super::GlobalTransform>();
+    let error = world
+        .run_system_once::<_, (), _>(super::extract_views)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("has no GlobalTransform"),
+        "{error}"
+    );
+    assert!(
+        world
+            .resource::<super::AdditionalViews>()
+            .views(dimension)
+            .is_none()
+    );
+}

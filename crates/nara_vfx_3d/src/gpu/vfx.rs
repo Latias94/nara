@@ -36,6 +36,7 @@ use super::active_groups::MAX_GROUPS as MAX_IMAGES;
 
 #[derive(Default)]
 pub(super) struct GpuVfx {
+    pub(super) diagnostics: Option<super::VfxBudgetDiagnostics>,
     gpu: Option<DeviceVfx>,
     view: ViewInstances,
     bytes: Vec<u8>,
@@ -82,6 +83,17 @@ impl GpuVfx {
         } = view;
         let samples = validate_target(view, color, depth)?;
         let uniform = self.view.prepare(scene, (view, visibility, jitter), fog)?;
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.records().views.insert(
+                (context.frame.target().logical_id(), view.id),
+                crate::VfxBudgetStats {
+                    view_culled: self.view.culled,
+                    view_dropped: self.view.dropped,
+                    selected: self.view.items.len(),
+                    ..scene.stats
+                },
+            );
+        }
         if self.view.items.is_empty() {
             return Ok(None);
         }

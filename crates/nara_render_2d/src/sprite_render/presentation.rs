@@ -4,8 +4,8 @@ use nara_core::{Affine2, Vec2};
 use nara_ecs::Entity;
 use nara_render_core::{
     ExtractedView, PresentedSpriteGeometry2d, PresentedSpriteHit2d, RenderFramePacket,
-    RenderImageRegistration, RenderViewId, SpritePickPosition2d, ViewLoadOp, ViewMapping2d,
-    WorldCanvasFrame, view::viewport_contains_pixel, viewport_physical_to_clip,
+    RenderImageRegistration, RenderViewId, SpritePickPosition2d, ViewMapping2d, WorldCanvasFrame,
+    view::viewport_contains_pixel, viewport_physical_to_clip,
 };
 
 use crate::mesh2d::{Mesh2dAsset, mesh_contains_point, skin::SkinPalette};
@@ -135,12 +135,8 @@ pub(crate) struct PresentedTarget2d {
 
 impl PresentedTarget2d {
     pub(crate) fn capture(frame: &RenderFramePacket) -> Self {
-        let first = frame
-            .views()
-            .iter()
-            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
-            .unwrap_or(0);
-        let views = frame.views()[first..]
+        let views = frame
+            .composited_views()
             .iter()
             .filter(|view| view.mapping_2d().is_some())
             .map(|&view| {

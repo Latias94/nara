@@ -11,7 +11,7 @@ use nara_window::{
 
 use crate::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderPresentationStamp, RenderTarget,
-    RenderViewId, RenderWindowPacket, ViewLoadOp, ViewMapping2d, WorldCanvas, WorldCanvasFrame,
+    RenderViewId, RenderWindowPacket, ViewMapping2d, WorldCanvas, WorldCanvasFrame,
 };
 
 /// A frozen affine inverse from final-target physical pixels to original-target physical pixels.
@@ -340,12 +340,8 @@ impl PresentedRay3d {
     ) -> Option<Self> {
         let stamp = packet.presentation_stamp();
         stamp.submission_id?;
-        let views = packet.views();
-        let start = views
-            .iter()
-            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
-            .unwrap_or(0);
-        let view = views[start..]
+        let view = packet
+            .composited_views()
             .iter()
             .find(|candidate| candidate.id == view)?;
         let raster_position = if let Some(canvas) = packet.world_canvas() {
@@ -554,13 +550,7 @@ struct PresentedWorldFrame {
 
 impl PresentedWorldFrame {
     fn pickable_views(&self) -> std::slice::Iter<'_, ExtractedView> {
-        // A later clear erases the entire color target, including earlier viewport regions.
-        let first = self
-            .views
-            .iter()
-            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
-            .unwrap_or(0);
-        self.views[first..].iter()
+        crate::composited_views(&self.views).iter()
     }
 
     fn matches_geometry(&self, windows: &Query<&Window>, canvas: Option<WorldCanvas>) -> bool {

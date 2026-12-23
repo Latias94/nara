@@ -78,17 +78,17 @@ fn runner(app: App, target: RenderImagePacket) -> OffscreenRunner {
     let adapter = gpu.adapter().get_info();
     assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
     eprintln!("Vulkan adapter: {} ({})", adapter.name, adapter.driver_info);
-    OffscreenRunner::new(
-        gpu,
-        app,
-        Some(target),
-        OffscreenRunnerConfig {
-            warmup_frames: 3,
-            assert_zero_steady_allocations: true,
-            ..Default::default()
-        },
-    )
-    .unwrap()
+    let mut config = OffscreenRunnerConfig {
+        warmup_frames: 3,
+        assert_zero_steady_allocations: true,
+        ..Default::default()
+    };
+    // Software Vulkan compiles the whole static/skinned pipeline matrix on frame one.
+    if adapter.device_type == wgpu::DeviceType::Cpu {
+        config.gpu_timeout = Duration::from_secs(120);
+        config.readback_timeout = Duration::from_secs(120);
+    }
+    OffscreenRunner::new(gpu, app, Some(target), config).unwrap()
 }
 
 fn edit(runner: &mut OffscreenRunner, edit: impl FnOnce(&mut World)) {

@@ -35,6 +35,7 @@ impl RenderEffects3d for EmptyEffect {
         _: &World,
         _: RenderTarget,
         _: RenderLayers,
+        _: &dyn Fn(nara_ecs::Entity, RenderLayers, Option<nara_core::BoundingSphere>) -> bool,
         _: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
     ) {
     }
