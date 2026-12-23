@@ -116,25 +116,26 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
 
 /// Compare canonical components, treating ordinary and verbatim drive/UNC prefixes alike.
 /// macOS volumes may be case sensitive, so retain exact spelling for containment there.
+#[cfg(windows)]
 pub fn same_path(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }
-    #[cfg(windows)]
-    {
-        let left = strip_verbatim_prefix(left);
-        let right = strip_verbatim_prefix(right);
-        let mut other = right.components();
-        left.components().all(|part| {
-            other
-                .next()
-                .is_some_and(|b| part.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
-        }) && other.next().is_none()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    let left = strip_verbatim_prefix(left);
+    let right = strip_verbatim_prefix(right);
+    let mut other = right.components();
+    left.components().all(|part| {
+        other
+            .next()
+            .is_some_and(|b| part.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+    }) && other.next().is_none()
+}
+
+/// Compare canonical components, treating ordinary and verbatim drive/UNC prefixes alike.
+/// macOS volumes may be case sensitive, so retain exact spelling for containment there.
+#[cfg(not(windows))]
+pub fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
 }
 
 /// Reject existing link components, including dangling links and NTFS junctions.
