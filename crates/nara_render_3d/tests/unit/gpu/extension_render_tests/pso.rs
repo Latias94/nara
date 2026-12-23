@@ -51,7 +51,7 @@ use crate::{
 
 use super::*;
 
-fn stock() -> PsoManifestEntry {
+pub(super) fn stock() -> PsoManifestEntry {
     PsoManifestEntry {
         tier: MaterialLayoutTier::FullPbr,
         alpha: PsoAlphaMode::Opaque,

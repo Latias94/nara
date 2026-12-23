@@ -235,6 +235,8 @@ pub fn setup_world(
 
     let camera_entity = {
         let world = app.world_mut()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        pbr_policy::configure(&mut world.non_send_mut::<nara::render_wgpu::RenderPassRegistry>())?;
         materials::build_material_palette(world, &climate)?;
         if quality.skip_water
             || quality.skip_reflection
@@ -723,3 +725,7 @@ fn ghibli_seasons_schedules_have_no_ambiguities() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../shared/pbr_policy.rs"]
+mod pbr_policy;

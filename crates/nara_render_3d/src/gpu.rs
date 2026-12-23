@@ -91,7 +91,9 @@ use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex};
 pub use nara_render_core::gpu::{GpuDrivenMode, GpuDrivenStats};
 pub use nara_render_core::gpu::{PsoPrewarmOutcome, PsoPrewarmReport};
 use pipeline::{DEPTH_FORMAT, MaterialRequests, Pipelines};
-pub use pipeline::{PsoPrewarmDemand, PsoPrewarmTarget};
+pub use pipeline::{
+    PbrSpecialization, PbrSpecializationPolicy, PsoPrewarmDemand, PsoPrewarmTarget,
+};
 use pso_delivery::StartupPrewarm;
 pub use pso_delivery::configure_pso_prewarm;
 #[cfg(any(unix, windows))]
@@ -128,6 +130,7 @@ impl DepthEffectDiagnostics {
 /// Native metallic-roughness rendering for the host's ordered 3D views.
 #[derive(Default)]
 pub struct Gpu3dPass {
+    specialization_policy: PbrSpecializationPolicy,
     depth_effect_diagnostics: Vec<DepthEffectDiagnostics>,
     has_hdr_format: bool,
     frame: u64,
@@ -202,6 +205,28 @@ impl Gpu3dPass {
         &self.view_jitters
     }
 
+    pub fn specialization_policy(&self) -> PbrSpecializationPolicy {
+        self.specialization_policy
+    }
+
+    /// Change between frames. A new policy starts a fresh pipeline epoch and
+    /// replays explicit prewarm requests from their original view requirements.
+    pub fn set_specialization_policy(&mut self, policy: PbrSpecializationPolicy) {
+        if self.specialization_policy == policy {
+            return;
+        }
+        self.specialization_policy = policy;
+        if let Some(warm) = &mut self.startup_prewarm {
+            warm.set_policy(policy);
+        }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.pipelines.reset_for_specialization_policy();
+        }
+        self.target_captures.invalidate_materials(|_| true);
+        self.shared_plans.get_mut().clear();
+        self.scene.instances.last_good.clear();
+    }
+
     /// Supplies the persistent driver cache used by subsequent pipeline creation on its device.
     pub fn set_pipeline_cache(&mut self, cache: Option<PersistentPipelineCache>) {
         if let Some(gpu) = &mut self.gpu {
@@ -215,15 +240,16 @@ impl Gpu3dPass {
         self.pipeline_cache = cache;
     }
 
-    /// Stock mesh, depth and shadow pipelines created on demand since device initialization.
+    /// Stock draw misses since device initialization or the last policy change.
     pub fn stock_draw_pipeline_misses(&self) -> usize {
         self.gpu
             .as_ref()
             .map_or(0, |device| device.pipelines.stock_draw_misses)
     }
 
-    /// Warms the same pipeline cache used to draw a view. Pending browser validation is
-    /// serviced at frame boundaries and can also be polled by calling this method again.
+    /// Warms mesh variants with the base lighting specialization resolved by the active policy.
+    /// For dynamic lighting, pass `Some(demand)` to [`Self::prewarm_pso_view`]. Pending browser
+    /// validation is serviced at frame boundaries or by calling this method again.
     pub fn prewarm_pso_manifest<'a>(
         &mut self,
         context: &GpuContext,
@@ -234,7 +260,8 @@ impl Gpu3dPass {
         self.prewarm_pso_view(context, manifest, target, None, resolve_shader)
     }
 
-    /// Prewarm a single planned view, or enumerate all supported mesh variants with None.
+    /// Prewarm one planned view. `None` enumerates mesh variants at the active policy's base
+    /// lighting specialization. Pass `Some(demand)` for views with dynamic lighting features.
     pub fn prewarm_pso_view<'a>(
         &mut self,
         context: &GpuContext,
@@ -258,7 +285,7 @@ impl Gpu3dPass {
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Shader3dAsset>,
     ) -> Result<PsoPrewarmReport, WgpuRenderError> {
         let start = nara_app::profiling::TraceInstant::now();
-        let mut plan = pipeline::WarmPlan::default();
+        let mut plan = pipeline::WarmPlan::new(self.specialization_policy);
         for (manifest, target, demand) in views {
             let indirect = self.prepare_prewarm(context, manifest.entries(), &target, demand)?;
             plan.collect(
@@ -412,6 +439,10 @@ impl Gpu3dPass {
             .as_ref()
             .is_some_and(|gpu| gpu.epoch != context.epoch())
         {
+            // Collect concrete demands during graph extraction on the first new-device frame.
+            if let Some(warm) = &mut self.startup_prewarm {
+                warm.invalidate_epoch();
+            }
             // Keep graph inputs, but rebuild material groups for the new device.
             self.target_captures.invalidate_materials(|_| true);
             self.gpu = None;

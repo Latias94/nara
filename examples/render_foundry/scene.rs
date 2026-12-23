@@ -222,6 +222,8 @@ pub fn setup_foundry(
                 .insert(rtt_packet);
         }
         let mut registry = world.non_send_mut::<RenderPassRegistry>();
+        #[cfg(not(target_arch = "wasm32"))]
+        pbr_policy::configure(&mut registry)?;
         if custom_pipeline {
             registry.register_view_pass(TOON_PIPELINE, ToonCustomPipeline::default())?;
         } else {
@@ -1263,3 +1265,7 @@ fn render_foundry_schedules_have_no_ambiguities() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../shared/pbr_policy.rs"]
+mod pbr_policy;

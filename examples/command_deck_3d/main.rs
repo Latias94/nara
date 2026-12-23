@@ -85,6 +85,8 @@ fn interactive() -> DemoResult {
 
 fn configure(app: &mut App, target: RenderTarget) -> DemoResult<RenderImagePacket> {
     let world = app.world_mut()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    pbr_policy::configure(&mut world.non_send_mut::<nara::render_wgpu::RenderPassRegistry>())?;
     let feed = RenderImagePacket::new(
         RenderImage2d::allocate_handle()?,
         Extent2d::new(480, 270).unwrap(),
@@ -278,3 +280,7 @@ fn command_deck_3d_schedules_have_no_ambiguities() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../shared/pbr_policy.rs"]
+mod pbr_policy;

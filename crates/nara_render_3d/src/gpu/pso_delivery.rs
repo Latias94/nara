@@ -21,8 +21,32 @@ type WarmedTarget = HashMap<ViewDemand, BTreeSet<PsoManifestEntry>>;
 
 #[derive(Default)]
 struct Planned {
+    // A coarse key cannot reconstruct which views originally requested a bit.
+    requested: WarmedTarget,
     seen: WarmedTarget,
     pending: WarmedTarget,
+}
+
+impl Planned {
+    fn schedule(
+        &mut self,
+        policy: super::PbrSpecializationPolicy,
+        mut view: ViewDemand,
+        row: PsoManifestEntry,
+    ) {
+        let mut demand = view.2;
+        if !demand.wireframe && row.passes.contains(nara_pbr_shader::PsoPassMask::MESH) {
+            demand.specialization = policy.resolve(demand.specialization);
+        } else {
+            demand.specialization = demand
+                .specialization
+                .with(super::PbrSpecialization::LIGHTING_BITS, false);
+        }
+        view.2 = demand.for_row(&row);
+        if self.seen.entry(view).or_default().insert(row) {
+            self.pending.entry(view).or_default().insert(row);
+        }
+    }
 }
 
 // Both automatic tiers can share a cooked stock row. The actual draw selects
@@ -89,6 +113,7 @@ impl Lane {
 
 #[derive(Default)]
 pub(super) struct StartupPrewarm {
+    policy: super::PbrSpecializationPolicy,
     inventory: HashMap<WarmMaterial, Vec<PsoManifestEntry>>,
     source: Option<RuntimeAssetSource>,
     unresolved: HashSet<(AssetProductRef, [u8; 32])>,
@@ -128,6 +153,22 @@ impl StartupPrewarm {
         })
     }
 
+    pub(super) fn set_policy(&mut self, policy: super::PbrSpecializationPolicy) {
+        self.policy = policy;
+        self.invalidate_epoch();
+        for lane in [&mut self.critical, &mut self.background] {
+            let requested = std::mem::take(&mut lane.target.get_mut().requested);
+            *lane = Lane::default();
+            let planned = lane.target.get_mut();
+            for (&view, rows) in &requested {
+                for &row in rows {
+                    planned.schedule(policy, view, row);
+                }
+            }
+            planned.requested = requested;
+        }
+    }
+
     pub(super) fn invalidate_epoch(&mut self) {
         self.epoch = None;
         self.submitted = false;
@@ -155,8 +196,8 @@ impl StartupPrewarm {
             let view = (format, samples, demand);
             let mut planned = lane.target.borrow_mut();
             for &row in rows {
-                if planned.seen.entry(view).or_default().insert(row) {
-                    planned.pending.entry(view).or_default().insert(row);
+                if planned.requested.entry(view).or_default().insert(row) {
+                    planned.schedule(self.policy, view, row);
                 }
             }
         }
@@ -252,6 +293,7 @@ impl Gpu3dPass {
     ) {
         self.clear_prewarming();
         let mut warm = StartupPrewarm {
+            policy: self.specialization_policy,
             source,
             ..Default::default()
         };
@@ -491,7 +533,7 @@ impl Gpu3dPass {
                     prewarm.runs += 1;
                 }
                 let queue = lane.queue.begin();
-                let mut plan = super::pipeline::WarmPlan::default();
+                let mut plan = super::pipeline::WarmPlan::new(self.specialization_policy);
                 for (&view, rows) in &target.pending {
                     let (format, samples, demand) = view;
                     let prewarm_target = PsoPrewarmTarget {

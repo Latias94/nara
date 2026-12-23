@@ -30,7 +30,7 @@ struct RequestShape {
     wireframe: bool,
     cloud: bool,
     indirect: bool,
-    spec: super::PbrSpecialization,
+    spec: super::ResolvedLighting,
     occluded: bool,
 }
 
@@ -45,7 +45,8 @@ pub(in crate::gpu) struct MaterialRequests {
     views: Vec<(CameraShading3d, bool, bool, bool)>,
     previous_views: Vec<(CameraShading3d, bool, bool, bool)>,
     spare: Vec<(HashSet<PassPipeline>, HashSet<PassPipeline>)>,
-    pub(in crate::gpu) specialization: super::PbrSpecialization,
+    pub(in crate::gpu) specialization: super::ResolvedLighting,
+    pub(in crate::gpu) probe_specialization: super::ResolvedLighting,
     pub(super) by_entity: HashMap<Entity, MaterialRequest>,
     #[cfg(test)]
     pub(in crate::gpu) insertions: usize,
@@ -238,7 +239,7 @@ impl MaterialRequests {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
         let spec = if matches!(pass, DrawPass::Probe) {
-            scene.probe_specialization
+            self.probe_specialization
         } else {
             self.specialization
         };
@@ -387,7 +388,7 @@ impl RequestShape {
         if !matches!(pass, DrawPass::Depth(..)) || layer == DrawLayer::Opaque {
             let pipeline = PassPipeline::new(pass, mesh, occluded, layer)
                 .with_cloud(cloud)
-                .specialized(spec.with(super::PbrSpecialization::TIER2, self.uses_tier2));
+                .specialized(spec.for_mesh(self.uses_tier2));
             if indirect && let Some(variant) = pipeline.indirect_variant() {
                 emit(variant);
                 if !matches!(pass, DrawPass::Shadow) {

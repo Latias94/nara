@@ -127,6 +127,46 @@ pub(super) struct MaterialPipelineKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct PipelineKey(pub(super) PassPipeline, pub(super) MaterialPipelineKey);
 
+/// Lighting overrides shared by lit mesh draws within a GPU epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PbrSpecializationPolicy {
+    /// Compile exactly the features requested by the view.
+    #[default]
+    FineGrained,
+    /// Compile all lighting paths, relying on neutral resources when inactive.
+    CoarseLighting,
+    /// Force only these lighting paths. The material always controls Tier 2.
+    SelectiveLighting(PbrSpecialization),
+}
+
+impl PbrSpecializationPolicy {
+    // Resolve before deduplication. PassPipeline::specialized ignores non-mesh
+    // passes and for_tier removes overrides absent from the actual shader.
+    pub(super) fn resolve(self, spec: PbrSpecialization) -> PbrSpecialization {
+        let mask = match self {
+            Self::FineGrained => return spec,
+            Self::CoarseLighting => PbrSpecialization::LIGHTING_BITS,
+            Self::SelectiveLighting(mask) => mask,
+        };
+        PbrSpecialization(spec.0 | (mask.0 & PbrSpecialization::LIGHTING_BITS.0))
+    }
+}
+
+// Store the resolved view separately from extraction data. Requests and recording
+// must use the same policy before the actual material selects its layer bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ResolvedLighting(PbrSpecialization);
+
+impl ResolvedLighting {
+    pub(super) fn new(policy: PbrSpecializationPolicy, spec: PbrSpecialization) -> Self {
+        Self(policy.resolve(spec))
+    }
+
+    pub(super) fn for_mesh(self, tier2: bool) -> PbrSpecialization {
+        self.0.with(PbrSpecialization::TIER2, tier2)
+    }
+}
+
 /// Pipeline constants for one lit mesh fragment stage.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub struct PbrSpecialization(u8);
@@ -140,6 +180,8 @@ impl PbrSpecialization {
     pub const GI: Self = Self(1 << 5);
     pub const PROBES: Self = Self(1 << 6);
     pub const FOG: Self = Self(1 << 7);
+    /// View lighting overrides (IDs 1–7), excluding the material layer override.
+    pub const LIGHTING_BITS: Self = Self(!Self::TIER2.0);
 
     #[must_use]
     pub fn with(self, flag: Self, enabled: bool) -> Self {
@@ -434,7 +476,7 @@ pub(super) struct Pipelines {
     pipeline_cache: Option<wgpu::PipelineCache>,
     stock_shaders: HashMap<(MaterialLayoutTier, bool, bool, bool), StockShaderEntry>,
     custom_shaders: HashMap<([u8; 32], bool), groups::CustomShaderEntry>,
-    pub(super) view_specialization: PbrSpecialization,
+    pub(super) view_specialization: ResolvedLighting,
     atmospheric_shader: Option<wgpu::ShaderModule>,
     transmission_layout: Option<wgpu::BindGroupLayout>,
     pub(super) scene_color_mips: nara_render_core::gpu::SceneColorMips,
@@ -533,6 +575,24 @@ impl Pipelines {
             #[cfg(test)]
             creations: Cell::default(),
         }
+    }
+
+    // Shader modules, layouts and device resources are independent of override values.
+    pub(super) fn reset_for_specialization_policy(&mut self) {
+        self.entries.clear();
+        self.depth_entries.clear();
+        self.promotions.clear();
+        self.material_selection.clear();
+        self.groups.clear();
+        self.pending_groups.clear();
+        self.reserved = Default::default();
+        self.view_specialization = Default::default();
+        self.starting = false;
+        self.stats = Default::default();
+        self.telemetry = Default::default();
+        self.stock_draw_misses = 0;
+        #[cfg(test)]
+        self.creations.set(0);
     }
 
     pub(super) fn set_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
@@ -893,6 +953,9 @@ fn storage_entry<T>(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindG
     )
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/gpu/pipeline/specialization.rs"]
+mod specialization;
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/pipeline/inline_tests.rs"]
 mod tests;

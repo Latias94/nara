@@ -196,7 +196,10 @@ pub(super) fn plan(
         let scratch = graph.transient(texture::ENVIRONMENT_BAKE, ibl::radiance_descriptor());
         graph.add_pass(PassId("3d.ibl_bake"), IBL_BAKE, &[], &[scratch]);
     }
-    let spec = renderer.scene.specialization(view.id, batches);
+    let spec = super::pipeline::ResolvedLighting::new(
+        renderer.specialization_policy,
+        renderer.scene.specialization(view.id, batches),
+    );
     shared_plan.metadata.insert(spec);
     renderer.plan_probe_capture(graph, view.id, PROBE_CAPTURE)?;
     if batches.is_empty()

@@ -42,7 +42,7 @@ pub enum OutlineDemand {
     Both,
 }
 
-/// One exact mesh and lighting configuration. A bare target enumerates all mesh variants.
+/// One exact mesh and lighting configuration. A bare target uses policy-resolved base lighting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PsoPrewarmDemand {
     pub mrt: super::OpaqueMrt,
@@ -71,6 +71,20 @@ macro_rules! lighting_option {
 }
 
 impl PsoPrewarmDemand {
+    // Non-mesh passes can still depend on the tier of a stock fallback.
+    pub(in crate::gpu) fn for_row(mut self, row: &PsoManifestEntry) -> Self {
+        use super::MaterialLayoutTier::*;
+        match row.tier {
+            UnlitCustom => {
+                self.specialization = Default::default();
+                self
+            }
+            LeanPbr => self.tier2(false),
+            FullPbr if row.custom_shader.is_none() && row.uses_scene_color => self.tier2(true),
+            FullPbr => self,
+        }
+    }
+
     lighting_option!(tier2, TIER2);
     lighting_option!(area_lights, AREA_LIGHTS);
     lighting_option!(local_shadows, LOCAL_SHADOWS);
@@ -101,6 +115,7 @@ struct WarmGroup<'a> {
 
 #[derive(Default)]
 pub(in crate::gpu) struct WarmPlan<'a> {
+    policy: super::PbrSpecializationPolicy,
     groups: HashMap<MaterialPipelineKey, WarmGroup<'a>>,
     shaders: HashMap<ShaderId, Result<&'a CompiledMaterial3d, Outcome>>,
     requested: HashMap<Variant, HashSet<PipelineKey>>,
@@ -272,6 +287,13 @@ impl WarmCapacity {
 }
 
 impl<'a> WarmPlan<'a> {
+    pub(in crate::gpu) fn new(policy: super::PbrSpecializationPolicy) -> Self {
+        Self {
+            policy,
+            ..Default::default()
+        }
+    }
+
     pub(in crate::gpu) fn collect(
         &mut self,
         entries: &[PsoManifestEntry],
@@ -293,14 +315,13 @@ impl<'a> WarmPlan<'a> {
                 custom,
             );
             let transmission = entry.uses_scene_color && (!custom || full);
-            let passes = expand(entry, target, indirect, transmission, demand);
+            let passes = expand(entry, target, indirect, transmission, demand, self.policy);
             // Cook records the authored tier. Only a concrete view identifies the base layers.
-            let layered = full
-                && ((!custom && transmission)
-                    || demand.is_some_and(|view| {
-                        view.specialization
-                            .contains(super::PbrSpecialization::TIER2)
-                    }));
+            let layered = demand
+                .unwrap_or_default()
+                .for_row(entry)
+                .specialization
+                .contains(super::PbrSpecialization::TIER2);
             let tiers = if demand.is_none() && full && (custom || !transmission) {
                 &[false, true][..]
             } else {
@@ -593,6 +614,7 @@ fn expand(
     indirect: bool,
     transmission: bool,
     demand: Option<PsoPrewarmDemand>,
+    policy: super::PbrSpecializationPolicy,
 ) -> HashSet<PassPipeline> {
     let mesh = MeshPipeline {
         topology: nara_render_core::gpu::mesh_asset::primitive_topology(entry.topology),
@@ -609,7 +631,7 @@ fn expand(
         Some(true) => &[true],
         Some(false) => &[false],
     };
-    let spec = demand.unwrap_or_default().specialization;
+    let spec = policy.resolve(demand.unwrap_or_default().specialization);
     for &reflected in choices(demand.map(|d| d.reflected)) {
         for &dithered in choices(demand.map(|d| d.dithered)) {
             let mesh = MeshPipeline {

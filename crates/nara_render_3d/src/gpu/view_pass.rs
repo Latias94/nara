@@ -306,11 +306,6 @@ impl Gpu3dPass {
                 }
             }
         }
-        {
-            let mut requests = self.target_captures.requests().borrow_mut();
-            requests.begin();
-            requests.concrete = self.starting_pso().then(Default::default);
-        }
         self.shared_plans.get_mut().clear();
         self.wind = crate::wind::ExtractedWind3d::capture(world);
         self.normal_views.clear();
@@ -359,6 +354,17 @@ impl Gpu3dPass {
             })
         });
         self.scene.capture_probes(world, &self.draws);
+        {
+            let mut requests = self.target_captures.requests().borrow_mut();
+            requests.begin();
+            // Capture lights and lightmaps are known only after capture_probes.
+            // Freeze the same lighting for request deduplication and face recording.
+            requests.probe_specialization = super::pipeline::ResolvedLighting::new(
+                self.specialization_policy,
+                self.scene.probe_specialization,
+            );
+            requests.concrete = self.starting_pso().then(Default::default);
+        }
         self.prepare_gi_status(world, frame);
         if let Some(effects) = &mut self.effects {
             let layers = self

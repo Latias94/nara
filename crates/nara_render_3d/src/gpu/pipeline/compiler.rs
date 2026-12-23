@@ -306,11 +306,7 @@ impl PipelineCompiler {
             immediate_size: 0,
         });
         let constants = kind.specialization().constants();
-        let fragment_constants = match (kind, self.tier) {
-            (PassPipeline::Mesh(..), MaterialLayoutTier::FullPbr) => &constants[..],
-            (PassPipeline::Mesh(..), MaterialLayoutTier::LeanPbr) => &constants[1..],
-            _ => &[],
-        };
+        let fragment_constants = kind.fragment_constants(self.tier, &constants);
         self.batch.create(kind, || {
             RasterPipeline {
                 label: "nara_3d_pbr",
@@ -522,6 +518,20 @@ impl ReplayShader {
             source: wgpu::ShaderSource::Wgsl(source),
         });
         Self { module, prefix }
+    }
+}
+
+impl PassPipeline {
+    pub(super) fn fragment_constants<'a>(
+        self,
+        tier: MaterialLayoutTier,
+        constants: &'a [(&'static str, f64); 8],
+    ) -> &'a [(&'static str, f64)] {
+        match (self, tier) {
+            (Self::Mesh(..), MaterialLayoutTier::FullPbr) => &constants[..],
+            (Self::Mesh(..), MaterialLayoutTier::LeanPbr) => &constants[1..],
+            _ => &[],
+        }
     }
 }
 

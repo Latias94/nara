@@ -610,10 +610,7 @@ impl Pipelines {
         } else {
             tier == MaterialLayoutTier::FullPbr
         };
-        let kind = kind.specialized(
-            self.view_specialization
-                .with(super::PbrSpecialization::TIER2, uses_tier2),
-        );
+        let kind = kind.specialized(self.view_specialization.for_mesh(uses_tier2));
         if custom && let Some(active) = self.material_selection.get(&entity) {
             tier = active.material.options().tier;
             if kind.uses_hooks(active.material.shader()) {
@@ -659,10 +656,7 @@ impl Pipelines {
         frame: u64,
     ) -> Result<DrawPipeline, WgpuRenderError> {
         let tier = MaterialLayoutTier::FullPbr;
-        let kind = kind.specialized(
-            self.view_specialization
-                .with(super::PbrSpecialization::TIER2, true),
-        );
+        let kind = kind.specialized(self.view_specialization.for_mesh(true));
         let (pipeline, layout) = self.stock_pipeline(kind, tier, false, true, frame)?;
         Ok(DrawPipeline {
             pipeline,

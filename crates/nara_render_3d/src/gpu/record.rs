@@ -211,7 +211,11 @@ impl Gpu3dPass {
                 .as_mut()
                 .expect("3D device data initialized")
                 .pipelines
-                .view_specialization = self.scene.probe_specialization;
+                .view_specialization = self
+                .target_captures
+                .requests()
+                .borrow()
+                .probe_specialization;
             return self.record_probe_capture(context, pass, temporal.time_seconds);
         }
         let batches = self.draws.view(view.id)?;
@@ -231,7 +235,7 @@ impl Gpu3dPass {
             .pipelines
             .view_specialization = *shared_plan
             .metadata
-            .get::<super::pipeline::PbrSpecialization>()
+            .get::<super::pipeline::ResolvedLighting>()
             .expect("planned mesh lighting");
         let has_decals = batches.has_decal_receivers(opaque.active)
             && self

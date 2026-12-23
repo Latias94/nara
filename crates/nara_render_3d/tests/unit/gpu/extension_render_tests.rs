@@ -16,6 +16,9 @@ mod pso;
 #[cfg(feature = "shader-reflect")]
 #[path = "extension_render_tests/scene_color_graph.rs"]
 mod scene_color_graph;
+#[cfg(feature = "shader-reflect")]
+#[path = "extension_render_tests/specialization.rs"]
+mod specialization;
 
 #[cfg(feature = "shader-reflect")]
 pub(super) fn renderer_with_promoted_material(gpu: &GpuContext) -> Renderer {

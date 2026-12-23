@@ -28,6 +28,7 @@ fn expands_auxiliary_variants_for_direct_and_indirect_draws() {
         true,
         false,
         None,
+        Default::default(),
     );
     let mut aux = [0; 5];
     let mut indirect = 0;
@@ -74,7 +75,14 @@ fn view_scoped_prewarm_keeps_only_the_requested_mesh_variant() {
             cloud_shadow: enabled,
             ..Default::default()
         };
-        let passes = expand(&entry, &target, true, false, Some(demand));
+        let passes = expand(
+            &entry,
+            &target,
+            true,
+            false,
+            Some(demand),
+            Default::default(),
+        );
         assert_eq!(passes.len(), 1);
         let pass = *passes.iter().next().unwrap();
         let PassPipeline::Mesh(key, ..) = pass else {
@@ -84,6 +92,42 @@ fn view_scoped_prewarm_keeps_only_the_requested_mesh_variant() {
         assert_eq!(key.indirect, enabled);
         assert_eq!(pass.has_cloud(), enabled);
         assert_eq!(pass.mrt(), demand.mrt);
+    }
+}
+
+#[test]
+fn selective_prewarm_requires_explicit_unforced_gi() {
+    use crate::{PbrSpecialization as Spec, PbrSpecializationPolicy::SelectiveLighting};
+    let row = PsoManifestEntry {
+        tier: MaterialLayoutTier::FullPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+        passes: PsoPassMask::MESH,
+    };
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    for (demand, expected) in [
+        (None, Spec::FOG),
+        (Some(target.view().gi(true)), Spec::FOG.with(Spec::GI, true)),
+    ] {
+        let passes = expand(
+            &row,
+            &target,
+            false,
+            false,
+            demand,
+            SelectiveLighting(Spec::FOG),
+        );
+        assert!(!passes.is_empty());
+        for pass in passes {
+            assert_eq!(pass.specialization(), expected);
+        }
     }
 }
 
@@ -118,6 +162,7 @@ fn shadow_admission_is_independent_of_main_view_indirect_draws() {
                 shadows,
                 ..Default::default()
             }),
+            Default::default(),
         );
         assert_eq!(
             passes
@@ -138,6 +183,7 @@ fn shadow_admission_is_independent_of_main_view_indirect_draws() {
                     indirect,
                     ..Default::default()
                 }),
+                Default::default(),
             );
             assert_eq!(passes.len(), 2 + usize::from(supported));
             assert!(
@@ -252,7 +298,7 @@ fn outline_demand_filters_occlusion_variants() {
         sample_counts: vec![MsaaSamples::Off],
     };
     let modes = |demand| {
-        let mut out: Vec<bool> = expand(&entry, &target, false, false, demand)
+        let mut out: Vec<bool> = expand(&entry, &target, false, false, demand, Default::default())
             .into_iter()
             .filter_map(|pass| match pass {
                 PassPipeline::Outline(_, _, occluded) => Some(occluded),
