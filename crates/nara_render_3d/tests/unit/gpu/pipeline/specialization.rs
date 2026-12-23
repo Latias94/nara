@@ -202,3 +202,24 @@ fn coarse_keeps_structural_pipeline_dimensions() {
         }
     }
 }
+
+#[test]
+fn web_default_policy_unifies_fog_without_forcing_heavy_lighting_or_tier2() {
+    let policy = PbrSpecializationPolicy::WEB_DEFAULT;
+    assert_eq!(policy, SelectiveLighting(PbrSpecialization::FOG));
+    let main_view = PbrSpecialization::AREA_LIGHTS
+        .with(PbrSpecialization::LOCAL_SHADOWS, true)
+        .with(PbrSpecialization::COOKIES, true)
+        .with(PbrSpecialization::DIRECTIONAL_SHADOW, true)
+        .with(PbrSpecialization::PROBES, true)
+        .with(PbrSpecialization::FOG, true);
+    let rtt_view = main_view.with(PbrSpecialization::FOG, false);
+    assert_eq!(policy.resolve(main_view), policy.resolve(rtt_view));
+    assert!(!policy.resolve(rtt_view).contains(PbrSpecialization::GI));
+    assert!(!policy.resolve(rtt_view).contains(PbrSpecialization::TIER2));
+    assert!(
+        policy
+            .resolve(rtt_view.with(PbrSpecialization::TIER2, true))
+            .contains(PbrSpecialization::TIER2)
+    );
+}

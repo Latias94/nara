@@ -7,13 +7,14 @@ use nara::{
 pub fn configure(registry: &mut RenderPassRegistry) -> Result<(), &'static str> {
     let policy = match std::env::var("NARA_PBR_SPEC_POLICY").as_deref() {
         Ok("coarse") => Policy::CoarseLighting,
+        Ok("fog") => Policy::WEB_DEFAULT,
         Ok("selective") => Policy::SelectiveLighting(
             Spec::FOG
                 .with(Spec::COOKIES, true)
                 .with(Spec::AREA_LIGHTS, true),
         ),
         Ok("fine") | Err(std::env::VarError::NotPresent) => Policy::FineGrained,
-        _ => return Err("invalid NARA_PBR_SPEC_POLICY, expected fine, coarse or selective"),
+        _ => return Err("invalid NARA_PBR_SPEC_POLICY, expected fine, fog, selective or coarse"),
     };
     registry
         .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)

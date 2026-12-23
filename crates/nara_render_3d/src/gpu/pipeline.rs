@@ -128,10 +128,9 @@ pub(super) struct MaterialPipelineKey {
 pub(super) struct PipelineKey(pub(super) PassPipeline, pub(super) MaterialPipelineKey);
 
 /// Lighting overrides shared by lit mesh draws within a GPU epoch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PbrSpecializationPolicy {
     /// Compile exactly the features requested by the view.
-    #[default]
     FineGrained,
     /// Compile all lighting paths, relying on neutral resources when inactive.
     CoarseLighting,
@@ -139,7 +138,31 @@ pub enum PbrSpecializationPolicy {
     SelectiveLighting(PbrSpecialization),
 }
 
+impl Default for PbrSpecializationPolicy {
+    fn default() -> Self {
+        Self::default_for_target()
+    }
+}
+
 impl PbrSpecializationPolicy {
+    /// Default browser WebGPU policy: unify `FOG` (`@id(7)`) across main and RTT/reflection
+    /// views so Dawn reuses per-stage DXIL shader compilations without forcing heavy `GI`,
+    /// `PROBES`, or shadow paths onto scenes that do not use them.
+    pub const WEB_DEFAULT: Self = Self::SelectiveLighting(PbrSpecialization::FOG);
+
+    /// Target-default specialization policy (`WEB_DEFAULT` on `wasm32`, `FineGrained` on native).
+    #[must_use]
+    pub const fn default_for_target() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::WEB_DEFAULT
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::FineGrained
+        }
+    }
+
     // Resolve before deduplication. PassPipeline::specialized ignores non-mesh
     // passes and for_tier removes overrides absent from the actual shader.
     pub(super) fn resolve(self, spec: PbrSpecialization) -> PbrSpecialization {
