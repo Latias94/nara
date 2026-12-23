@@ -54,7 +54,13 @@ fn crown_alpha(uv0: vec2f, uv1: vec2f, tree: vec4f, base_alpha: f32, w: vec4f) -
     let density = select(1.0 - w.w - select(0.0, w.x * 0.84, tree.z < 0.5), 1.0, evergreen);
     let coverage = select(density, w.x, flower);
     let shape_alpha = select(base_alpha, blossom_coverage(uv0, cluster), flower);
-    return select(0.0, shape_alpha, coverage > cluster);
+    if coverage <= 0.0 { return 0.0; }
+    if coverage >= 1.0 { return shape_alpha; }
+    // The same UV cells erode in the camera and shadow passes.
+    let micro = blossom_noise(floor(uv0 * 88.0) + cluster * 29.0);
+    let threshold = clamp(cluster + (micro - 0.5) * 0.22, 0.002, 0.998);
+    let fade = smoothstep(threshold - 0.08, threshold + 0.08, coverage);
+    return shape_alpha * fade;
 }
 
 fn shadow_coverage(input: ShadowCoverageInput) -> f32 {

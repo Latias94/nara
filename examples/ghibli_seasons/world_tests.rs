@@ -4,6 +4,32 @@ use crate::{ecosystem, materials, seasons::TimeOfDay, terrain_river};
 use nara::render_wgpu::OffscreenRunnerConfig;
 use std::time::{Duration, Instant};
 
+#[test]
+fn canopy_shadow_coverage_validates_in_nonuniform_fragment_flow() -> DemoResult<()> {
+    use nara::render_core::shader::wgsl::{parse_wgsl, validate_wgsl};
+
+    let mut world = World::new();
+    materials::build_material_palette(&mut world, &SeasonController::default().climate())?;
+    let canopy = world.spawn_empty().id();
+    materials::dress(&mut world, canopy, materials::Finish::Canopy);
+    let shader = world.get::<ShaderMaterial3d>(canopy).unwrap().shader();
+    // Call the real hook after divergence so implicit derivatives fail uniformity validation.
+    let mut source = shader.source().to_owned();
+    source.push_str(
+        r#"
+        @fragment fn check_canopy(@location(0) uv: vec2f) -> @location(0) f32 {
+            var input: ShadowCoverageInput;
+            input.uv0 = uv;
+            input.instance_custom.w = 1.0;
+            if uv.x > 0.0 { return shadow_coverage(input); }
+            return 0.0;
+        }
+        "#,
+    );
+    validate_wgsl(&parse_wgsl(&source)?, &source)?;
+    Ok(())
+}
+
 fn build(world: &mut World) -> DemoResult<()> {
     let start = Instant::now();
     let c = SeasonController::default().climate();
@@ -185,7 +211,9 @@ fn world_portraits() -> DemoResult<()> {
                 };
             })
         })?;
-        let output = runner.step_frames(20, Duration::from_millis(48))?;
+        // Settle at the scrub cadence after accelerating surface accumulation, as in --verify.
+        runner.step_frames(20, Duration::from_millis(48))?;
+        let output = runner.step_frames(3, FixedTime::DEFAULT_TIMESTEP)?;
         let work = output.report.work;
         eprintln!(
             "{shot:?} steady buffers {} textures {} bind groups {}",
@@ -210,7 +238,7 @@ fn world_portraits() -> DemoResult<()> {
                 ecosystem::sync_ecosystem(world, &ctrl, &climate);
             })
         })?;
-        let output = runner.step(Duration::from_millis(16))?;
+        let output = runner.step(FixedTime::DEFAULT_TIMESTEP)?;
         let work = output.report.work;
         assert_eq!(
             (work.created_buffer_calls, work.created_texture_calls),

@@ -58,6 +58,7 @@ fn tree_lods_keep_original_cluster_ids_and_seasonal_parts() {
             expected.iter().any(|(_, part)| *part == PART_BLOSSOM),
             species == TreeSpecies3d::Yamazakura
         );
+        let mut near_cards = HashSet::new();
         for (level, mesh) in tree.canopy().iter().enumerate() {
             let aux = mesh.aux().unwrap();
             assert_eq!(aux.len(), mesh.positions().len());
@@ -73,14 +74,17 @@ fn tree_lods_keep_original_cluster_ids_and_seasonal_parts() {
                     .zip(mesh.attributes().normals.as_ref().unwrap())
                     .any(|(vertex, &normal)| Vec3::from_array(vertex.geo_normal).dot(normal) < 0.7)
             );
-            let actual: HashSet<_> = aux
+            let cards: HashSet<_> = aux
                 .iter()
                 .map(|row| (row.cluster_id, row.part_flags))
                 .collect();
+            // The first card retains its skeleton ID. Every coarser card must also exist at LOD0.
+            let actual: HashSet<_> = cards.intersection(&expected).copied().collect();
             if level == 0 {
                 assert_eq!(actual, expected);
+                near_cards = cards;
             } else {
-                assert!(actual.is_subset(&expected));
+                assert!(cards.is_subset(&near_cards));
                 assert_eq!(
                     actual.len(),
                     expected.len().min([usize::MAX, 120, 60][level])

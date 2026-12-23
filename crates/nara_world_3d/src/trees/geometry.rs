@@ -617,6 +617,9 @@ impl MeshBuilder {
         let mut rng = DeterministicRng::from_seed(seed);
         let start = rng.next_f32_unit();
         for frond in 0..fronds {
+            // Spread successive cards over the high 12 coverage bits. Card zero keeps the
+            // parent ID and shared cards keep their thresholds across LODs and shadow proxies.
+            let frond_cluster_id = cluster.cluster_id ^ frond.reverse_bits();
             let mut rng = rng.fork_u64(u64::from(frond));
             let along = radial(start + frond as f32 * 0.381_966);
             let spread =
@@ -630,6 +633,7 @@ impl MeshBuilder {
                 let horizontal = radial(start + frond as f32 * (0.5 / fronds as f32));
                 self.frond(
                     Frond {
+                        cluster_id: frond_cluster_id,
                         center: center + horizontal * (radius * 0.1),
                         outward: Vec3::Y,
                         normal: (horizontal + Vec3::Y * if frond == 0 { 1.1 } else { 0.18 })
@@ -646,6 +650,7 @@ impl MeshBuilder {
             }
             self.frond(
                 Frond {
+                    cluster_id: frond_cluster_id,
                     center: center + spread * (radius * rng.range_f32(0.12, 0.79)),
                     outward: spread,
                     normal,
@@ -662,6 +667,7 @@ impl MeshBuilder {
 }
 
 struct Frond {
+    cluster_id: u32,
     center: Vec3,
     outward: Vec3,
     normal: Vec3,
@@ -709,6 +715,7 @@ impl MeshBuilder {
     }
 
     fn frond(&mut self, leaf: Frond, cluster: &CanopyCluster, height: f32, flat: bool) {
+        let wind_phase = (cluster.cluster_id >> 8) as f32 * (1.0 / 16_777_216.0);
         let down = (leaf.outward * -1.0 + leaf.normal * leaf.outward.dot(leaf.normal))
             .normalize_or(perpendicular(leaf.normal));
         let across = down.cross(leaf.normal);
@@ -728,7 +735,6 @@ impl MeshBuilder {
                     Vec2::new(edge, length) * 0.5 + 0.5,
                     leaf.color,
                 );
-                let threshold = (cluster.cluster_id >> 8) as f32 * (1.0 / 16_777_216.0);
                 let accumulation = normal.y.max(0.0);
                 let thickness = 0.33 + 0.14 * (1.0 - edge.abs());
                 self.aux.push(MeshAuxVertex {
@@ -740,9 +746,9 @@ impl MeshBuilder {
                     } else {
                         0.45 + 0.55 * edge.abs()
                     },
-                    wind_phase: threshold,
+                    wind_phase,
                     accumulation_weight: accumulation,
-                    cluster_id: cluster.cluster_id,
+                    cluster_id: leaf.cluster_id,
                     part_flags: cluster.part_flags,
                 });
             }

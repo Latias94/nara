@@ -4,6 +4,33 @@ use nara_pbr_shader::{
 };
 
 #[test]
+fn merged_canopy_cards_have_distinct_thresholds_and_shared_wind() {
+    let params = TreeParams::from_species(TreeSpecies3d::Yamazakura, 141);
+    let tree = ProceduralTree3d::generate(&params).unwrap();
+    assert!(tree.skeleton.clusters.len() > 120);
+    for (mesh, (count, cards)) in tree.canopy()[1..].iter().zip([(120, 4), (60, 3)]) {
+        let uv = mesh.attributes().tex_coords_1.as_ref().unwrap();
+        let aux = mesh.aux().unwrap();
+        let mut groups = std::collections::HashMap::new();
+        for triangle in mesh.draw_triangles() {
+            let [a, b, c] = triangle.map(|i| i as usize);
+            let threshold = uv[a].x.floor() as u32;
+            assert!(threshold < 4096);
+            for i in [b, c] {
+                assert_eq!(uv[i].x.floor() as u32, threshold);
+                assert_eq!(aux[i].wind_phase, aux[a].wind_phase);
+            }
+            groups
+                .entry((aux[a].part_flags, aux[a].wind_phase.to_bits()))
+                .or_insert_with(std::collections::HashSet::new)
+                .insert(threshold);
+        }
+        assert_eq!(groups.len(), count);
+        assert!(groups.values().all(|thresholds| thresholds.len() == cards));
+    }
+}
+
+#[test]
 fn builtin_tree_wind_shader_loads_with_typed_phenology() {
     let asset = ProceduralTree3d::wind_sway_shader().unwrap();
     assert!(Arc::ptr_eq(
