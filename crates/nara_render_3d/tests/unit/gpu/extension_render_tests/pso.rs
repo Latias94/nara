@@ -245,11 +245,11 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
     let first = pass
         .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
         .unwrap();
-    assert_eq!((first.planned, first.resident), (2, 1));
+    assert_eq!((first.planned, first.resident), (1, 0));
     let per_group = 1;
     assert_eq!(
         (first.compiled, first.pending, first.failed),
-        (per_group, per_group, 0)
+        (0, per_group, 0)
     );
     ready.set(true);
     let world = World::new();
@@ -266,7 +266,7 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
             settled.pending,
             settled.failed
         ),
-        (0, per_group, 0, per_group),
+        (per_group, 0, 0, per_group),
         "{settled:?}"
     );
     assert_eq!(
@@ -278,10 +278,7 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
         .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
         .unwrap();
     assert_eq!(retried.resident, retried.planned, "{retried:?}");
-    assert_eq!(
-        (retried.compiled, retried.cache_hits),
-        (per_group, per_group)
-    );
+    assert_eq!((retried.compiled, retried.cache_hits), (per_group, 0));
 }
 
 #[test]
@@ -313,7 +310,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
         .unwrap();
     let msaa = 1;
     let single = 1;
-    assert_eq!((first.compiled, first.pending), (single, single));
+    assert_eq!((first.compiled, first.pending), (0, single));
     target.sample_counts.push(MsaaSamples::X4);
     let expanded = pass
         .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
@@ -325,7 +322,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
             expanded.pending,
             expanded.failed
         ),
-        (msaa * 2, single, single, 0),
+        (msaa, 0, single, 0),
         "{expanded:?}"
     );
     ready.set(true);
@@ -345,7 +342,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
             complete.pending,
             complete.failed
         ),
-        (0, (msaa + single) * 2, 0, 0),
+        (0, msaa + single, 0, 0),
         "{complete:?}"
     );
 }
@@ -480,6 +477,63 @@ fn startup_prewarm_reacts_to_late_residency_once() {
         resident: Arc::clone(&resident),
         bytes: shader.encode_cooked().unwrap(),
     });
+    // The scene can supply a verified alias even when the archive still reports
+    // NotResident. Resolve both an earlier pending inventory and a fresh one.
+    for pending_first in [false, true] {
+        let mut mixed = Gpu3dPass::default();
+        mixed.set_pso_manifest(manifest.clone(), &source);
+        mixed.queue_startup_pso_material(
+            wgpu::TextureFormat::Rgba16Float,
+            MsaaSamples::Off,
+            Default::default(),
+            late,
+        );
+        if pending_first {
+            let waiting = mixed.step_startup_prewarm(&gpu, None).unwrap().unwrap();
+            assert_eq!((waiting.waiting_assets, waiting.compiled), (1, 1));
+        }
+        let mut renderer = renderer(&gpu, mixed);
+        let mut world = World::new();
+        world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
+        let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        world.spawn((
+            quad(Vec2::ONE),
+            ShaderMaterial3d::from_cooked(&shader),
+            Transform::from_translation(Vec3::NEG_Z * 3.0),
+        ));
+        propagate_scene(&mut world);
+        let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+        renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        let pass = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap();
+        let report = pass.startup_prewarm_report().unwrap();
+        assert_eq!(
+            (
+                report.waiting_assets,
+                report.pending,
+                report.failed,
+                report.unsupported
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(report.planned, report.resident);
+        assert_eq!(
+            pass.startup_prewarm.as_ref().unwrap().shader_counts(),
+            (1, 0)
+        );
+        let stats = pass.frame_pso_stats();
+        assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
+        assert_eq!(
+            pass.startup_prewarm.as_ref().unwrap().stock_mesh_count(),
+            usize::from(pending_first),
+            "{stats:?}"
+        );
+    }
     let mut pass = Gpu3dPass::default();
     let planned = manifest.entries()[0].into();
     pass.set_pso_manifest(manifest.clone(), &source);
@@ -506,6 +560,9 @@ fn startup_prewarm_reacts_to_late_residency_once() {
             pending: 1,
             compiled: 1,
             elapsed_ms: pending.elapsed_ms,
+            waiting_assets: 1,
+            dispatched: 1,
+            settled: 1,
             ..Default::default()
         }
     );
@@ -524,6 +581,8 @@ fn startup_prewarm_reacts_to_late_residency_once() {
             resident: 2,
             compiled: 2,
             elapsed_ms: settled.elapsed_ms,
+            dispatched: 1,
+            settled: 1,
             ..Default::default()
         }
     );
@@ -684,7 +743,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
     assert_eq!(first.resident, first.planned, "{first:?}");
     assert_eq!(
         first.compiled,
-        472 + 200 * usize::from(pass.driven.supports_indirect())
+        392 + 200 * usize::from(pass.driven.supports_indirect())
     );
     assert_eq!((first.cache_hits, first.pending, first.failed), (0, 0, 0));
     let second = pass
@@ -710,7 +769,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
             unavailable.unsupported,
             unavailable.failed
         ),
-        (0, first.compiled - 80, 80, 0)
+        (80, first.compiled - 80, 80, 0)
     );
 
     let before_draw = pass.gpu.as_ref().unwrap().pipelines.creations.get();
@@ -937,7 +996,9 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
     );
     let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
     let readback = ImageReadback::new(&gpu, image.extent());
-    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut startup = Gpu3dPass::default();
+    startup.set_pso_manifest_with_shaders(PsoManifest::new([]).unwrap(), []);
+    let mut renderer = renderer(&gpu, startup);
     let mut world = World::new();
     let camera = world.spawn(Camera::pbr_3d()).id();
     let entity = spawn_quad(
@@ -997,6 +1058,13 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
                 .passes_mut()
                 .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
                 .unwrap();
+            if rejected && samples == MsaaSamples::Off {
+                let report = pass.startup_prewarm_report().unwrap();
+                assert!(report.failed > 0 && report.resident > 0);
+                let stats = pass.frame_pso_stats();
+                assert_eq!(stats.stock_draw_misses, 0);
+                assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
+            }
             let error = pass.material_pipeline_error(entity);
             assert_eq!(error.is_some(), rejected, "{error:?}");
             if rejected {
@@ -1266,7 +1334,9 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
     let gpu = request_gpu();
     let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
     let readback = ImageReadback::new(&gpu, image.extent());
-    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(PsoManifest::new([]).unwrap(), []);
+    let mut renderer = renderer(&gpu, pass);
     let mut world = World::new();
     let camera = world.spawn(Camera::pbr_3d()).id();
     let entity = spawn_quad(
@@ -1329,6 +1399,11 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
     };
 
     let (red, original, _) = draw(&mut renderer, &world);
+    let before_reload = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .frame_pso_stats();
     assert_srgb(red, Vec3::X, 2);
     world
         .resource_mut::<Assets<Shader3dAsset>>()
@@ -1336,11 +1411,25 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
     let (pending_pixel, pending_resources, pending_work) = draw(&mut renderer, &world);
     assert_eq!(pending_pixel, red);
     assert_eq!(pending_resources, original);
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap();
+    assert!(pass.gpu.as_ref().unwrap().pipelines.replacement_pending());
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let (pixel, resources, work) = draw(&mut renderer, &world);
         if pixel != red {
             assert_srgb(pixel, Vec3::Z, 2);
+            let after = renderer
+                .passes_mut()
+                .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+                .unwrap()
+                .frame_pso_stats();
+            let mesh = &after.epoch["mesh"];
+            assert!(mesh.attempts > before_reload.epoch["mesh"].attempts);
+            assert_eq!(mesh.attempts, mesh.validated);
+            assert!(mesh.compile_ns > before_reload.epoch["mesh"].compile_ns);
             assert_eq!(resources, original);
             assert_eq!(work.created_buffer_calls, pending_work.created_buffer_calls);
             assert_eq!(
@@ -1434,6 +1523,48 @@ fn pso_candidate_waits_for_bc_array_upload_and_keeps_last_good_on_resource_rejec
     staged
         .set_custom_image_array(4, vec![layer.clone(), layer])
         .unwrap();
+    // A first-frame upload has no active group to retain. Exercise the exact fallback
+    // on a separate renderer so its staging cache cannot satisfy the reload test below.
+    {
+        let mut first_pass = Gpu3dPass::default();
+        first_pass.set_pso_manifest_with_shaders(PsoManifest::new([stock()]).unwrap(), []);
+        let mut first = super::renderer(&gpu, first_pass);
+        world.entity_mut(entity).insert(staged.clone());
+        for ready in [false, true] {
+            let (output, _) = first
+                .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
+                .unwrap();
+            let pixels = readback.read(&gpu, &output);
+            let pass = first
+                .passes_mut()
+                .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+                .unwrap();
+            let stats = pass.frame_pso_stats();
+            assert_eq!(stats.stock_draw_misses, 0);
+            assert_eq!(stats.unexpected_fallback_draws, 0);
+            assert_eq!(
+                pass.gpu
+                    .as_ref()
+                    .unwrap()
+                    .pipelines
+                    .selected_resources(entity)
+                    .is_some(),
+                ready
+            );
+            assert!(pass.material_pipeline_error(entity).is_none());
+            if ready {
+                assert_srgb(raster_pixel(&pixels, image.extent(), 16, 16), Vec3::X, 2);
+            } else {
+                assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
+                let report = pass.startup_prewarm_report().unwrap();
+                assert_eq!(report.resident, report.planned);
+                let mesh = &stats.frame["mesh"];
+                assert_eq!((mesh.attempts, mesh.validated), (2, 2));
+                let pixel = raster_pixel(&pixels, image.extent(), 16, 16);
+                assert_srgb(pixel, Vec3::ONE, 2);
+            }
+        }
+    }
     let mut rejected = good.clone();
     rejected
         .set_custom_image_array(
@@ -1584,7 +1715,7 @@ fn startup_prewarm_reserves_all_custom_depth_keys_across_msaa_demands() {
                 report.pending,
                 report.failed
             ),
-            (0, 10, 0, 0)
+            (0, 8, 0, 0)
         );
     }
 }
@@ -1809,8 +1940,8 @@ fn material_shader_prewarm_compiles_resident_nm3s_once() {
         (1, 0)
     );
     let compiled = pass.gpu.as_ref().unwrap().pipelines.creations.get();
-    // This demand selects one stock fallback and one custom mesh pipeline.
-    assert_eq!(compiled, 2);
+    // The resolved mesh only needs its custom pipeline.
+    assert_eq!(compiled, 1);
     pass.prewarm_incremental(&gpu).unwrap();
     assert_eq!(
         pass.gpu.as_ref().unwrap().pipelines.creations.get(),
@@ -1843,7 +1974,7 @@ fn shared_digest_prewarm_reuses_either_alias_for_cold_and_warm_views() {
     };
     for available in aliases {
         let mut pass = Gpu3dPass::default();
-        for hits in [0, 2] {
+        for hits in [0, 1] {
             let report = pass
                 .prewarm_pso_view(&gpu, &manifest, &target, Some(target.view()), |id| {
                     (id == available).then_some(&shader)
@@ -1852,10 +1983,10 @@ fn shared_digest_prewarm_reuses_either_alias_for_cold_and_warm_views() {
             assert_eq!(
                 report,
                 PsoPrewarmReport {
-                    planned: 2,
-                    resident: 2,
+                    planned: 1,
+                    resident: 1,
                     cache_hits: hits,
-                    compiled: 2 - hits,
+                    compiled: 1 - hits,
                     elapsed_ms: report.elapsed_ms,
                     ..Default::default()
                 }
@@ -1872,9 +2003,10 @@ fn shared_digest_prewarm_reuses_either_alias_for_cold_and_warm_views() {
         assert_eq!(
             report,
             PsoPrewarmReport {
-                planned: 2,
-                resident: 2,
-                cache_hits: 2,
+                planned: 1,
+                resident: 1,
+                cache_hits: 1,
+                settled: 1,
                 elapsed_ms: report.elapsed_ms,
                 ..Default::default()
             }
@@ -1942,6 +2074,8 @@ fn startup_shader_prewarm_separates_permanent_failures_from_unsupported() {
                 resident: 1,
                 compiled: 1,
                 failed: usize::from(case != "unsupported"),
+                dispatched: 1,
+                settled: 1,
                 unsupported: usize::from(case == "unsupported"),
                 elapsed_ms: report.elapsed_ms,
                 ..Default::default()
@@ -1955,4 +2089,344 @@ fn startup_shader_prewarm_separates_permanent_failures_from_unsupported() {
         assert_eq!(pass.step_startup_prewarm(&gpu, Some(1)).unwrap(), None);
         assert_eq!(pass.startup_prewarm_report(), Some(report));
     }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn startup_critical_rtt_is_isolated_from_background_lazy_and_rebuilt_per_gpu_epoch() {
+    let row = PsoManifestEntry {
+        passes: PsoPassMask::MESH,
+        ..stock()
+    };
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(PsoManifest::new([row]).unwrap(), []);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+        pass.startup_prewarm.as_ref().unwrap().plan(
+            format,
+            samples,
+            Default::default(),
+            row.into(),
+        );
+        pass.queue_background_pso_view(
+            format,
+            samples,
+            crate::gpu::PsoPrewarmDemand::default().fog(true),
+        );
+    }
+    for _ in 0..2 {
+        let gpu = request_gpu();
+        let critical = pass.step_startup_prewarm(&gpu, Some(2)).unwrap().unwrap();
+        assert_eq!(
+            (critical.planned, critical.compiled, critical.blocking),
+            (2, 2, 0)
+        );
+        pass.prewarm_incremental(&gpu).unwrap();
+        assert_eq!(pass.gpu.as_ref().unwrap().pipelines.creations.get(), 2);
+        let lazy = pass.step_background_prewarm(&gpu, 1).unwrap().unwrap();
+        assert_eq!((lazy.compiled, lazy.queued, lazy.blocking), (1, 1, 0));
+        pass.prewarm_incremental(&gpu).unwrap();
+        assert_eq!(pass.gpu.as_ref().unwrap().pipelines.creations.get(), 3);
+        assert_eq!(pass.startup_prewarm_report(), Some(critical));
+        assert_eq!(
+            pass.step_background_prewarm(&gpu, 1)
+                .unwrap()
+                .unwrap()
+                .compiled,
+            2
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
+fn gpu_epoch_change_rebuilds_required_inventory_during_async_prewarm() {
+    let (manifest, shader) = custom_inventory();
+    let row = manifest.entries()[0];
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(manifest, [(row.custom_shader.unwrap(), shader)]);
+    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+        pass.queue_startup_pso_material(
+            wgpu::TextureFormat::Rgba16Float,
+            samples,
+            Default::default(),
+            row,
+        );
+    }
+    let first = request_gpu();
+    pass.device_data(&first).pipelines.test_validation = Some(Box::pin(std::future::pending()));
+    let old = pass.step_startup_prewarm(&first, Some(2)).unwrap().unwrap();
+    assert_eq!((old.validating, old.resident, old.blocking), (1, 1, 1));
+
+    // Neither the resident key nor the unfinished validation belongs to the new device.
+    let next = request_gpu();
+    let delta = pass.step_startup_prewarm(&next, Some(1)).unwrap().unwrap();
+    assert_eq!((delta.compiled, delta.queued, delta.validating), (1, 1, 0));
+    let ready = pass.step_startup_prewarm(&next, Some(1)).unwrap().unwrap();
+    assert_eq!((ready.planned, ready.compiled, ready.blocking), (2, 2, 0));
+    assert_eq!(pass.device_data(&next).pipelines.creations.get(), 2);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
+fn invalid_custom_without_last_good_prepares_fallback_after_async_validation() {
+    let gpu = request_gpu();
+    let (manifest, shader) = custom_inventory();
+    let row = manifest.entries()[0];
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(manifest, [(row.custom_shader.unwrap(), shader)]);
+    pass.startup_prewarm.as_ref().unwrap().plan(
+        wgpu::TextureFormat::Rgba16Float,
+        MsaaSamples::Off,
+        Default::default(),
+        row.into(),
+    );
+    let polls = Rc::new(Cell::new(0));
+    let count = Rc::clone(&polls);
+    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
+        count.set(count.get() + 1);
+        if count.get() == 1 {
+            Poll::Pending
+        } else {
+            Poll::Ready(Err(WgpuRenderError::Validation(
+                "rejected candidate".into(),
+            )))
+        }
+    })));
+    for _ in 0..3 {
+        let step = pass.step_startup_prewarm(&gpu, Some(1)).unwrap().unwrap();
+        assert_eq!((step.validating, step.resident, step.planned), (1, 0, 1));
+    }
+    assert_eq!(polls.get(), 1);
+    pass.begin_frame(&World::new(), &[]);
+    let rejected = pass.step_startup_prewarm(&gpu, Some(1)).unwrap().unwrap();
+    assert_eq!(
+        (
+            rejected.failed,
+            rejected.queued,
+            rejected.blocking,
+            rejected.resident
+        ),
+        (1, 1, 1, 0)
+    );
+    let recovered = pass.step_startup_prewarm(&gpu, Some(1)).unwrap().unwrap();
+    assert_eq!(
+        (
+            recovered.compiled,
+            recovered.failed,
+            recovered.blocking,
+            recovered.planned
+        ),
+        (1, 1, 0, 2)
+    );
+    assert_eq!(polls.get(), 2);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
+fn prewarm_lanes_suppress_duplicate_polls_but_honor_explicit_same_frame_wake() {
+    let gpu = request_gpu();
+    for background in [false, true] {
+        let mut pass = Gpu3dPass::default();
+        let (manifest, shader) = custom_inventory();
+        let row = manifest.entries()[0];
+        pass.set_pso_manifest_with_shaders(manifest, [(row.custom_shader.unwrap(), shader)]);
+        let format = wgpu::TextureFormat::Rgba16Float;
+        if background {
+            pass.queue_background_pso_view(format, MsaaSamples::Off, Default::default());
+        } else {
+            pass.queue_startup_pso_material(format, MsaaSamples::Off, Default::default(), row);
+        }
+        let polls = Rc::new(Cell::new(0));
+        let count = polls.clone();
+        let waker = Rc::new(std::cell::RefCell::new(None));
+        let signal = waker.clone();
+        pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |cx| {
+            count.set(count.get() + 1);
+            if count.get() == 1 {
+                *signal.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        })));
+        let mut step = || {
+            if background {
+                pass.step_background_prewarm(&gpu, 1)
+            } else {
+                pass.step_startup_prewarm(&gpu, Some(1))
+            }
+            .unwrap()
+            .unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(step().validating, 1);
+        }
+        assert_eq!(polls.get(), 1);
+        waker.borrow_mut().take().unwrap().wake();
+        let done = step();
+        assert_eq!(
+            (done.resident, done.pending, done.compiled, polls.get()),
+            (1, 0, 1, 2)
+        );
+        let stats = pass.frame_pso_stats();
+        let mesh = &stats.epoch["mesh"];
+        assert_eq!((mesh.attempts, mesh.validated, mesh.cache_hits), (1, 1, 0));
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
+fn prewarm_failed_depth_recovers_new_tier_without_warming_an_independent_ready_target() {
+    let gpu = request_gpu();
+    let shader = Shader3dAsset::from_compiled(compile_material_3d(
+        "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement { return VertexDisplacement(vec3f(0.1), input.world_normal, input.world_tangent); }",
+        None, Default::default()).unwrap());
+    let reference =
+        AssetProductRef::primary("77777777-0000-4000-a000-000000000003".parse().unwrap());
+    let depth = PsoManifestEntry {
+        custom_shader: Some(reference),
+        shader_digest: Some(shader.compiled().digest()),
+        passes: PsoPassMask::DEPTH,
+        ..stock()
+    };
+    let mesh = PsoManifestEntry {
+        double_sided: true,
+        passes: PsoPassMask::MESH,
+        ..depth
+    };
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(
+        PsoManifest::new([mesh, depth]).unwrap(),
+        [(reference, shader)],
+    );
+    let format = wgpu::TextureFormat::Rgba16Float;
+    pass.queue_startup_pso_material(format, MsaaSamples::X4, Default::default(), mesh);
+    let ready = pass.step_startup_prewarm(&gpu, None).unwrap().unwrap();
+    assert_eq!(ready.compiled, 1);
+    let released = Rc::new(Cell::new(false));
+    let signal = released.clone();
+    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
+        if signal.get() {
+            Poll::Ready(Err(WgpuRenderError::Validation("depth rejected".into())))
+        } else {
+            Poll::Pending
+        }
+    })));
+    pass.queue_startup_pso_material(format, MsaaSamples::Off, Default::default(), depth);
+    assert_eq!(
+        pass.step_startup_prewarm(&gpu, None)
+            .unwrap()
+            .unwrap()
+            .validating,
+        1
+    );
+    released.set(true);
+    pass.begin_frame(&World::new(), &[]);
+    let failed = pass.step_startup_prewarm(&gpu, None).unwrap().unwrap();
+    assert_eq!((failed.queued, failed.failed, failed.resident), (1, 1, 1));
+    let recovered = pass.step_startup_prewarm(&gpu, None).unwrap().unwrap();
+    assert_eq!((recovered.compiled, recovered.failed), (2, 1));
+    // Non-mesh specialization drops TIER2. The same rejected custom depth now
+    // requires a different stock key for the second view.
+    pass.queue_startup_pso_material(
+        wgpu::TextureFormat::Rgba8Unorm,
+        MsaaSamples::Off,
+        crate::gpu::PsoPrewarmDemand::default().tier2(true),
+        depth,
+    );
+    let expanded = pass.step_startup_prewarm(&gpu, None).unwrap().unwrap();
+    assert_eq!(
+        (
+            expanded.planned,
+            expanded.compiled,
+            expanded.failed,
+            expanded.blocking
+        ),
+        (4, 3, 1, 0)
+    );
+    let stats = pass.frame_pso_stats();
+    assert_eq!(stats.epoch["mesh"].attempts, 1);
+    assert_eq!(stats.epoch["depth"].attempts, 3);
+    assert_eq!(stats.epoch["depth"].validated, 2);
+    assert_eq!(stats.epoch["depth"].failed, 1);
+    assert_eq!(stats.frame["depth"].attempts, 2);
+    assert!(stats.epoch["depth"].compile_ns >= stats.epoch["depth"].longest_compile_ns);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
+fn pso_two_targets_sharing_one_shader_recover_only_the_rejected_entity() {
+    let gpu = request_gpu();
+    let (_, shader) = custom_inventory();
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(PsoManifest::new([]).unwrap(), []);
+    // The lighting-only hook runs for mesh, not depth. Reject exactly one mesh key,
+    // independent of target order, and verify its sibling still uses the shader.
+    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(std::future::ready(Err(
+        WgpuRenderError::Validation("one target".into()),
+    ))));
+    let mut renderer = renderer(&gpu, pass);
+    let mut world = World::new();
+    world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
+    let mut views = ExtractedViews::default();
+    let mut entities = Vec::new();
+    let images = SAMPLE_MODES.map(|samples| {
+        let x = if samples == MsaaSamples::Off { 0. } else { 10. };
+        let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
+        let mut camera = Camera::pbr_3d();
+        camera.pbr_mut().unwrap().msaa = samples;
+        let camera = world.spawn(camera).id();
+        views.push(full_view(
+            image,
+            camera,
+            Mat4::from_translation(Vec3::X * x),
+        ));
+        entities.push(
+            world
+                .spawn((
+                    quad(Vec2::ONE),
+                    ShaderMaterial3d::from_cooked(&shader),
+                    Transform::from_translation(Vec3::new(x, 0., -3.)),
+                ))
+                .id(),
+        );
+        image
+    });
+    propagate_scene(&mut world);
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+    );
+    for image in images {
+        builder.add_image(image);
+    }
+    let output = renderer
+        .render_frame(&world, &builder.build().unwrap(), &[])
+        .unwrap();
+    assert_eq!(output.images.len(), 2);
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap();
+    assert_eq!(
+        entities
+            .iter()
+            .filter(|&&e| pass.material_pipeline_error(e).is_some())
+            .count(),
+        1
+    );
+    let stats = pass.frame_pso_stats();
+    let mesh = &stats.epoch["mesh"];
+    assert_eq!((mesh.attempts, mesh.validated, mesh.failed), (3, 2, 1));
+    assert_eq!(pass.startup_prewarm.as_ref().unwrap().stock_mesh_count(), 1);
+    assert_eq!(stats.stock_draw_misses, 0);
+    assert!(stats.creations_by_pass.is_empty());
+    renderer.check_errors().unwrap();
 }

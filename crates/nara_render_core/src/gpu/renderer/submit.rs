@@ -274,31 +274,24 @@ impl Renderer {
             }
         };
         if let Some(budget) = prewarm_budget {
-            let mut progress = None;
-            for _ in 0..budget.max_steps.max(1) {
-                match self.passes.step_startup_prewarm(context, Some(1)) {
-                    Ok(None) => break,
-                    Ok(Some(state)) => {
-                        let unchanged =
-                            progress.is_some_and(|last: crate::gpu::PsoPrewarmReport| {
-                                last.pending == state.pending && last.planned == state.planned
-                            });
-                        progress = Some(state);
-                        if unchanged || state.pending == 0 || (budget.expired)() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        self.passes.abort_frame();
-                        return Ok((Some(Err(err)), A::default()));
-                    }
+            let progress = match crate::gpu::prewarm::run_slice(budget, || {
+                self.passes.step_startup_prewarm(context, Some(1))
+            }) {
+                Ok(progress) => progress,
+                Err(err) => {
+                    self.passes.abort_frame();
+                    return Ok((Some(Err(err)), A::default()));
                 }
-            }
+            };
             if let Some(state) = progress {
                 *prewarm = Some(state);
                 self.passes.abort_frame();
                 return Ok((None, A::default()));
             }
+        }
+        if let Err(error) = self.passes.prepare_draw_pipelines(context) {
+            self.passes.abort_frame();
+            return Ok((Some(Err(error)), A::default()));
         }
         let needed: Vec<WindowId> = jobs
             .iter()

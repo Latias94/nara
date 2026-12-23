@@ -66,6 +66,7 @@ pub(super) struct ValidatedMaterial {
 pub(super) struct MaterialState {
     uses_tier2: bool,
     promotion: Promotion<ValidatedMaterial>,
+    waiting_resources: bool,
     resource_error: Option<((u64, bool), WgpuRenderError)>,
 }
 
@@ -95,6 +96,7 @@ impl Hash for PassSet {
 }
 
 pub(super) struct TrackedGroup {
+    batch: super::telemetry::Batch,
     validation: ValidationState<Arc<PipelineGroup>>,
     #[cfg(not(target_family = "wasm"))]
     native_replacement: bool,
@@ -132,6 +134,16 @@ impl PipelineGroup {
 }
 
 impl MaterialPipelineKey {
+    pub(super) fn physical(mut self, pass: PassPipeline) -> PipelineKey {
+        if self.tier == MaterialLayoutTier::LeanPbr
+            && !self.transmission
+            && !matches!(pass, PassPipeline::Sky(..))
+        {
+            self.fallback = false;
+        }
+        PipelineKey(pass.for_tier(self.tier), self)
+    }
+
     // Hookless passes and pending materials use the same stock pipeline as prewarming.
     pub(super) fn stock(tier: MaterialLayoutTier, custom: bool, tier2: bool) -> Self {
         let lean = tier == MaterialLayoutTier::FullPbr && !tier2;
@@ -142,7 +154,7 @@ impl MaterialPipelineKey {
                 tier
             },
             custom: None,
-            fallback: custom && !lean,
+            fallback: custom && !lean && tier != MaterialLayoutTier::LeanPbr,
             transmission: false,
         }
     }
@@ -200,7 +212,7 @@ impl<'a> GroupShader<'a> {
         }
     }
 
-    // Incremental warmup runs during recording. Its stock key must be drawable immediately.
+    // Incremental warmup runs before drawing. Its stock key must be drawable immediately.
     fn synchronous_web_stock(self, prewarm: bool) -> bool {
         matches!(self, Self::IncrementalStock) || (!prewarm && matches!(self, Self::Stock))
     }
@@ -244,6 +256,32 @@ impl Pipelines {
         });
     }
 
+    #[cfg(all(test, feature = "shader-reflect", not(target_family = "wasm")))]
+    pub(in crate::gpu) fn replacement_pending(&self) -> bool {
+        self.groups
+            .values()
+            .any(|group| group.native_replacement && group.validation.is_pending())
+    }
+
+    pub(super) fn covers_draw(
+        &self,
+        entity: Entity,
+        scene_color: bool,
+        recorded: &HashSet<PassPipeline>,
+    ) -> bool {
+        self.promotions
+            .get(&entity)
+            .and_then(|s| s.promotion.active.as_ref())
+            .is_some_and(|active| {
+                active.material.options().uses_scene_color == scene_color
+                    && active.pipelines.covers(
+                        active.material.shader(),
+                        recorded,
+                        active.material.shader_asset().is_some(),
+                    )
+            })
+    }
+
     pub(in crate::gpu) fn select_groups(
         &mut self,
         requests: &MaterialRequests,
@@ -251,7 +289,8 @@ impl Pipelines {
         context: &mut RenderPassContext<'_>,
         images: &mut ImageBindings,
         frame: u64,
-    ) {
+    ) -> HashSet<PipelineKey> {
+        let mut fallback = HashSet::new();
         let mut resources = ResourceResults::new();
         for (&entity, request) in &requests.by_entity {
             self.material_selection.remove(&entity);
@@ -267,6 +306,7 @@ impl Pipelines {
                     })
                     .clone()
             };
+            state.waiting_resources = false;
             let candidate = self.candidate(request, &mut state, &mut prepared, frame);
             let mut previous_route = None;
             if let Poll::Ready(Ok(next)) = &candidate
@@ -314,8 +354,22 @@ impl Pipelines {
                     Poll::Pending => {}
                 }
             }
+            if !self.material_selection.contains_key(&entity) {
+                // Resource uploads and live parameter validation can still reject an otherwise
+                // resident group. Only prepare the recorded route when no last-good covers it.
+                let stock = MaterialPipelineKey::stock(
+                    request.material.options().tier,
+                    true,
+                    request.uses_tier2,
+                );
+                for &pass in &request.recorded {
+                    let key = stock.clone().physical(pass);
+                    fallback.insert(key);
+                }
+            }
             self.promotions.insert(entity, state);
         }
+        fallback
     }
 
     fn candidate(
@@ -400,6 +454,7 @@ impl Pipelines {
                     return Poll::Ready(Err(error));
                 }
                 Poll::Pending => {
+                    state.waiting_resources = true;
                     self.wake_redraw();
                     return Poll::Pending;
                 }
@@ -513,6 +568,16 @@ impl Pipelines {
                 });
             }
         }
+        if custom
+            && !self.material_selection.contains_key(&entity)
+            && self.rejection(entity).is_none()
+            && !self
+                .promotions
+                .get(&entity)
+                .is_some_and(|s| s.waiting_resources)
+        {
+            self.stats.unexpected_fallback_draws += 1;
+        }
         let stock = MaterialPipelineKey::stock(tier, custom, uses_tier2);
         let tier = stock.tier;
         let (pipeline, layout) = self.fallback(kind, tier, stock.fallback, frame)?;
@@ -577,6 +642,20 @@ impl Pipelines {
         )
     }
 
+    pub(in crate::gpu) fn failed_singleton(&self, key: &PipelineKey) -> Option<WgpuRenderError> {
+        self.groups.iter().find_map(|(group, state)| {
+            if state.prewarm
+                && group.passes.0.len() == 1
+                && group.material == key.1
+                && group.passes.0.contains(&key.0)
+                && let ValidationState::Ready(Err(error)) = &state.validation
+            {
+                return Some(error.clone());
+            }
+            None
+        })
+    }
+
     pub(super) fn tracked_prewarm_passes(
         &mut self,
         material: &MaterialPipelineKey,
@@ -586,7 +665,10 @@ impl Pipelines {
         let mut remove_passes = |matches: fn(&TrackedGroup) -> bool| {
             let before = remaining.len();
             for (key, group) in &mut self.groups {
-                if key.material != *material || !matches(group) {
+                if key.material != *material
+                    || (!group.validation.is_pending() && key.passes.0.len() != 1)
+                    || !matches(group)
+                {
                     continue;
                 }
                 let unclaimed = remaining.len();
@@ -640,14 +722,26 @@ impl Pipelines {
                 .filter(|active| active.material == key.material)
                 .and_then(|active| active.passes.get(&pass).cloned())
                 .or_else(|| {
-                    self.cache(pass)
-                        .resident(&PipelineKey(pass, key.material.clone()), frame)
+                    let pipeline = self
+                        .cache(pass)
+                        .resident(&PipelineKey(pass, key.material.clone()), frame);
+                    if pipeline.is_some() {
+                        self.telemetry.hit(pass, key.material.digest());
+                    }
+                    pipeline
                 });
             if let Some(pipeline) = resident {
                 group.passes.insert(pass, pipeline);
             } else {
                 missing.push(pass);
             }
+        }
+        if !prewarm && key.material.custom.is_some() {
+            self.stats.custom_missing_keys += missing.len();
+            self.stats.replay_missing_keys += missing
+                .iter()
+                .filter(|pass| matches!(pass, PassPipeline::SurfaceReplay(..)))
+                .count();
         }
         if missing.is_empty() {
             return Poll::Ready(Ok(Arc::new(group)));
@@ -665,6 +759,15 @@ impl Pipelines {
                 native_replacement |= group.native_replacement;
             }
             if !prewarm
+                && group.prewarm
+                && other.passes.0.len() == 1
+                && let ValidationState::Ready(Err(error)) = &group.validation
+                && missing.iter().any(|pass| other.passes.0.contains(pass))
+            {
+                // A failed singleton prewarm also rejects larger draw groups containing it.
+                return Poll::Ready(Err(error.clone()));
+            }
+            if !prewarm
                 && group.validation.is_pending()
                 // A changed MRT demand must not promote a candidate while the
                 // previous draw request for the same shader is still validating.
@@ -678,6 +781,10 @@ impl Pipelines {
         if waiting {
             return Poll::Pending;
         }
+        let batch = self.telemetry.batch(
+            prewarm && !matches!(shader, GroupShader::IncrementalStock),
+            key.material.digest(),
+        );
         #[cfg(not(target_family = "wasm"))]
         if let Some(shader) = match shader {
             GroupShader::NativeReplacement(shader) => Some(Arc::clone(shader)),
@@ -686,7 +793,8 @@ impl Pipelines {
             }
             _ => None,
         } {
-            let Some(validation) = self.compile_replacement(group, shader, missing, frame) else {
+            let Some(validation) = self.compile_replacement(group, shader, missing, frame, &batch)
+            else {
                 return Poll::Pending;
             };
             if let ValidationState::Ready(Err(err)) = validation {
@@ -695,6 +803,7 @@ impl Pipelines {
             self.groups.insert(
                 key,
                 TrackedGroup {
+                    batch,
                     validation,
                     native_replacement: true,
                     used: frame,
@@ -708,7 +817,7 @@ impl Pipelines {
         let shader = shader.compiled();
         let device = self.device.clone();
         let create = || {
-            self.compile_group(&mut group, shader, missing, frame)?;
+            self.compile_group(&mut group, shader, missing, frame, &batch)?;
             Ok(Arc::new(group))
         };
         let state = if synchronous {
@@ -718,8 +827,13 @@ impl Pipelines {
         };
         #[cfg(test)]
         let state = match state {
-            ValidationState::Ready(Ok(group)) if shader.is_some() => {
-                match self.test_validation.take() {
+            ValidationState::Ready(Ok(group)) => {
+                let validation = if shader.is_some() {
+                    self.test_validation.take()
+                } else {
+                    self.test_stock_validation.take()
+                };
+                match validation {
                     Some(validation) => ValidationState::pending(group, validation),
                     None => ValidationState::Ready(Ok(group)),
                 }
@@ -729,6 +843,9 @@ impl Pipelines {
         let mut validation = state;
         let _ = validation.poll(frame, self.redraw_waker.as_ref());
         let result = validation.result();
+        if !synchronous && let Poll::Ready(outcome) = &result {
+            batch.settle(outcome.is_ok());
+        }
         if let Poll::Ready(Ok(group)) = &result {
             self.publish_group(group, frame);
         }
@@ -736,6 +853,7 @@ impl Pipelines {
             self.groups.insert(
                 key,
                 TrackedGroup {
+                    batch,
                     validation,
                     #[cfg(not(target_family = "wasm"))]
                     native_replacement: false,
@@ -761,7 +879,9 @@ impl Pipelines {
             let Some(mut group) = self.groups.remove(&key) else {
                 continue;
             };
-            let _ = group.validation.poll(frame, self.redraw_waker.as_ref());
+            if let Poll::Ready(outcome) = group.validation.poll(frame, self.redraw_waker.as_ref()) {
+                group.batch.settle(outcome.is_ok());
+            }
             #[cfg(not(target_family = "wasm"))]
             if group.native_replacement && !group.validation.is_pending() {
                 group.prewarm = false;
@@ -792,23 +912,26 @@ impl Pipelines {
         shader: Option<&CompiledMaterial3d>,
         missing: Vec<PassPipeline>,
         frame: u64,
+        batch: &super::telemetry::Batch,
     ) -> Result<(), WgpuRenderError> {
         if let Some(shader) = shader {
             let layout = self.custom_layout(shader.resource_layout(), frame)?;
             let views = self.custom_views(&missing, shader);
+
             #[cfg(test)]
             self.creations.set(self.creations.get() + missing.len());
-            self.pipeline_compiler(group.material.tier).compile_custom(
-                group,
-                shader,
-                views,
-                layout,
-                &mut self.custom_shaders,
-                frame,
-            )?;
+            self.pipeline_compiler(group.material.tier, batch)
+                .compile_custom(
+                    group,
+                    shader,
+                    views,
+                    layout,
+                    &mut self.custom_shaders,
+                    frame,
+                )?;
         } else {
             for pass in missing {
-                let prepared = self.create_stock_pipeline(pass, &group.material);
+                let prepared = self.create_stock_pipeline(pass, &group.material, batch);
                 group.passes.insert(pass, prepared);
             }
         }
@@ -836,9 +959,10 @@ impl Pipelines {
         shader: Arc<CompiledMaterial3d>,
         missing: Vec<PassPipeline>,
         frame: u64,
+        batch: &super::telemetry::Batch,
     ) -> Option<ValidationState<Arc<PipelineGroup>>> {
         let views = self.custom_views(&missing, &shader);
-        let compiler = self.pipeline_compiler(group.material.tier);
+        let compiler = self.pipeline_compiler(group.material.tier, batch);
         let cached_layout = self.cached_custom_layout(shader.resource_layout(), frame);
         ValidationState::queue(frame, self.redraw_waker.as_ref(), move || {
             validate_custom_pipeline(&compiler.device, || {

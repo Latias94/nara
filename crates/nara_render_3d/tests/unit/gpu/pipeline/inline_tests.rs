@@ -149,13 +149,13 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
         PBR(),
         PBR_NO_CLOUD(),
         nara_pbr_shader::builtin::PBR_FALLBACK_FULL(),
-        PBR_FALLBACK_LEAN(),
+        PBR_LEAN(),
         PBR_FALLBACK_UNLIT(),
     ] {
         let module = parse_wgsl(source).unwrap();
         let info = validate_wgsl(&module, source).unwrap();
         let mut expected = expected.to_vec();
-        if source == PBR() || source == PBR_NO_CLOUD() {
+        if source == PBR() || source == PBR_NO_CLOUD() || source == PBR_LEAN() {
             expected.extend([
                 ("vs_sky", ShaderStage::Vertex),
                 ("fs_sky", ShaderStage::Fragment),

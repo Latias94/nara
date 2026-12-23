@@ -559,7 +559,7 @@ fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 #[cfg(feature = "shader-reflect")]
-fn decal_exclusions_skip_indirect_displaced_multimesh_depth() {
+fn pso_decal_exclusions_skip_indirect_displaced_multimesh_depth() {
     use nara_render_3d::{GpuDrivenConfig, GpuDrivenMode, ShaderMaterial3d};
     use nara_render_data::{
         MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, NotDecalReceiver,
@@ -606,8 +606,21 @@ fn decal_exclusions_skip_indirect_displaced_multimesh_depth() {
     let input = RenderInput::capture(&world, single_target(image, [view]));
     let mut pass = Gpu3dPass::default();
     install_vfx_3d(&mut pass);
+    pass.set_pso_manifest_with_shaders(nara_pbr_shader::PsoManifest::new([]).unwrap(), []);
     let mut renderer = renderer(&gpu, pass);
     let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap();
+    let stats = pass.frame_pso_stats();
+    assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
+    assert_eq!(
+        stats.stock_draw_misses + stats.custom_missing_keys + stats.unexpected_fallback_draws,
+        0
+    );
+    assert!(pass.startup_prewarm_report().unwrap().resident > 0);
+    assert!(stats.prewarm_creations_by_pass["depth"] >= 2);
     let stats = renderer
         .passes_mut()
         .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)

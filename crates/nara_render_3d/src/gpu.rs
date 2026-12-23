@@ -344,12 +344,11 @@ impl Gpu3dPass {
     #[must_use]
     pub fn pso_shader_fingerprint(manifest: &PsoManifest) -> blake3::Hash {
         use nara_pbr_shader::builtin::{
-            PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_LEAN,
-            PBR_FALLBACK_LEAN_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN, PBR_LEAN_NO_CLOUD,
-            PBR_NO_CLOUD, PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD, PBR_VIEW_FULL,
-            PBR_VIEW_FULL_CLOUD, PBR_VIEW_FULL_CLOUD_WIND, PBR_VIEW_FULL_WIND, PBR_VIEW_LEAN,
-            PBR_VIEW_LEAN_CLOUD, PBR_VIEW_LEAN_CLOUD_WIND, PBR_VIEW_LEAN_WIND, PBR_VIEW_UNLIT,
-            PBR_VIEW_UNLIT_WIND,
+            PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN,
+            PBR_LEAN_NO_CLOUD, PBR_NO_CLOUD, PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
+            PBR_VIEW_FULL, PBR_VIEW_FULL_CLOUD, PBR_VIEW_FULL_CLOUD_WIND, PBR_VIEW_FULL_WIND,
+            PBR_VIEW_LEAN, PBR_VIEW_LEAN_CLOUD, PBR_VIEW_LEAN_CLOUD_WIND, PBR_VIEW_LEAN_WIND,
+            PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
         };
         let mut fingerprint = blake3::Hasher::new();
         fingerprint.update(b"nara.pso.3d.v1");
@@ -358,8 +357,6 @@ impl Gpu3dPass {
             PBR_NO_CLOUD(),
             PBR_FALLBACK_FULL(),
             PBR_FALLBACK_FULL_NO_CLOUD(),
-            PBR_FALLBACK_LEAN(),
-            PBR_FALLBACK_LEAN_NO_CLOUD(),
             PBR_LEAN(),
             PBR_LEAN_NO_CLOUD(),
             PBR_VIEW_LEAN_CLOUD(),

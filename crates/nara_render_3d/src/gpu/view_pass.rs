@@ -55,6 +55,19 @@ struct CapturedTarget {
 }
 
 impl TargetCaptures {
+    // Only targets actually planned for this submission contribute, including RTT producers.
+    pub(super) fn probe_demands(&mut self) -> impl Iterator<Item = super::pipeline::ProbeDemand> {
+        self.targets[..self.used]
+            .iter_mut()
+            .flat_map(|target| target.material_requests.get_mut().probes.drain())
+    }
+
+    pub(super) fn concrete(&mut self) -> impl Iterator<Item = &mut super::pipeline::Concrete> {
+        self.targets[..self.used]
+            .iter_mut()
+            .filter_map(|target| target.material_requests.get_mut().concrete.as_mut())
+    }
+
     pub(super) fn requests(&self) -> &RefCell<MaterialRequests> {
         &self.targets[self.active.expect("active 3D target")].material_requests
     }
@@ -185,6 +198,14 @@ impl Gpu3dPass {
     }
 
     fn publish_submitted_target(&mut self, frame: &RenderFramePacket) {
+        if self
+            .target_captures
+            .indices
+            .contains_key(&frame.target().logical_id())
+            && let Some(warm) = &mut self.startup_prewarm
+        {
+            warm.submitted = true;
+        }
         self.finish_target(frame, true, true);
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.submitted(frame);
@@ -240,6 +261,7 @@ impl Gpu3dPass {
                 self.upload_bytes = Vec::new();
             }
             let min_screen_pixels = self.driven.config.resolved_min_screen_pixels();
+            self.draws.stock_shadows = self.starting_pso();
             let culling = self.driven.cull_limits().map(|limits| CullAdmission {
                 limits,
                 pool: &mut self.driven.pool,
@@ -284,7 +306,11 @@ impl Gpu3dPass {
                 }
             }
         }
-        self.target_captures.requests().borrow_mut().begin();
+        {
+            let mut requests = self.target_captures.requests().borrow_mut();
+            requests.begin();
+            requests.concrete = self.starting_pso().then(Default::default);
+        }
         self.shared_plans.get_mut().clear();
         self.wind = crate::wind::ExtractedWind3d::capture(world);
         self.normal_views.clear();
@@ -700,6 +726,22 @@ impl RenderViewPass for Gpu3dPass {
         self.startup_prewarm.is_some()
     }
 
+    fn prepare_draw_pipelines(&mut self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
+        self.prewarm_incremental(gpu)?;
+        let starting = self.starting_pso();
+        if starting
+            && self
+                .startup_prewarm_report()
+                .is_some_and(|r| r.validating != 0)
+        {
+            return Err(WgpuRenderError::GpuBoundaryBusy);
+        }
+        if let Some(device) = &mut self.gpu {
+            device.pipelines.begin_recording(starting);
+        }
+        Ok(())
+    }
+
     fn step_startup_prewarm(
         &mut self,
         gpu: &GpuContext,
@@ -730,6 +772,9 @@ impl RenderViewPass for Gpu3dPass {
         self.wind_noise = None;
         self.mesh_presentation = presentation::MeshPresentation::default();
         self.target_captures = TargetCaptures::default();
+        if let Some(warm) = &mut self.startup_prewarm {
+            warm.invalidate_epoch();
+        }
         self.scene.instances.last_good.clear();
         self.gpu = None;
         self.pipeline_cache = None;

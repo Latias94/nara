@@ -15,8 +15,13 @@ use crate::gpu::{
 };
 
 impl Pipelines {
-    pub(super) fn pipeline_compiler(&self, tier: MaterialLayoutTier) -> PipelineCompiler {
+    pub(super) fn pipeline_compiler(
+        &self,
+        tier: MaterialLayoutTier,
+        batch: &super::telemetry::Batch,
+    ) -> PipelineCompiler {
         PipelineCompiler {
+            batch: batch.clone(),
             tier,
             device: self.device.clone(),
             pipeline_cache: self.pipeline_cache.clone(),
@@ -29,6 +34,7 @@ impl Pipelines {
 }
 
 pub(super) struct PipelineCompiler {
+    batch: super::telemetry::Batch,
     tier: MaterialLayoutTier,
     pub(super) device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
@@ -305,49 +311,51 @@ impl PipelineCompiler {
             (PassPipeline::Mesh(..), MaterialLayoutTier::LeanPbr) => &constants[1..],
             _ => &[],
         };
-        RasterPipeline {
-            label: "nara_3d_pbr",
-            vertex: (shader, vertex),
-            fragment: fragment.map(|entry| (shader, entry)),
-            layout: Some(&layout),
-            buffers: &mesh_buffers[..vertex_count],
-            primitive,
-            depth: Some(wgpu::DepthStencilState {
-                bias: match kind {
-                    PassPipeline::Shadow(key)
-                        if key.topology == wgpu::PrimitiveTopology::TriangleList =>
-                    {
-                        wgpu::DepthBiasState {
-                            constant: -1,
-                            slope_scale: -1.5,
-                            clamp: 0.0,
+        self.batch.create(kind, || {
+            RasterPipeline {
+                label: "nara_3d_pbr",
+                vertex: (shader, vertex),
+                fragment: fragment.map(|entry| (shader, entry)),
+                layout: Some(&layout),
+                buffers: &mesh_buffers[..vertex_count],
+                primitive,
+                depth: Some(wgpu::DepthStencilState {
+                    bias: match kind {
+                        PassPipeline::Shadow(key)
+                            if key.topology == wgpu::PrimitiveTopology::TriangleList =>
+                        {
+                            wgpu::DepthBiasState {
+                                constant: -1,
+                                slope_scale: -1.5,
+                                clamp: 0.0,
+                            }
                         }
-                    }
-                    // Push wireframe prepass triangles slightly away in reverse-Z so
-                    // exact-vertex wireframe lines win GreaterEqual even on sloped planes.
-                    // WebGPU forbids non-zero depth bias on non-triangle topologies.
-                    PassPipeline::Depth(key, _, true)
-                        if key.topology == wgpu::PrimitiveTopology::TriangleList =>
-                    {
-                        wgpu::DepthBiasState {
-                            constant: -2,
-                            slope_scale: -1.5,
-                            clamp: 0.0,
+                        // Push wireframe prepass triangles slightly away in reverse-Z so
+                        // exact-vertex wireframe lines win GreaterEqual even on sloped planes.
+                        // WebGPU forbids non-zero depth bias on non-triangle topologies.
+                        PassPipeline::Depth(key, _, true)
+                            if key.topology == wgpu::PrimitiveTopology::TriangleList =>
+                        {
+                            wgpu::DepthBiasState {
+                                constant: -2,
+                                slope_scale: -1.5,
+                                clamp: 0.0,
+                            }
                         }
-                    }
-                    _ => Default::default(),
+                        _ => Default::default(),
+                    },
+                    ..depth_state(DEPTH_FORMAT, write, compare)
+                }),
+                samples: samples.count(),
+                colors: if has_color {
+                    &targets[..target_count]
+                } else {
+                    &[]
                 },
-                ..depth_state(DEPTH_FORMAT, write, compare)
-            }),
-            samples: samples.count(),
-            colors: if has_color {
-                &targets[..target_count]
-            } else {
-                &[]
-            },
-            cache: self.pipeline_cache.as_ref(),
-        }
-        .create_with_fragment_constants(device, fragment_constants)
+                cache: self.pipeline_cache.as_ref(),
+            }
+            .create_with_fragment_constants(device, fragment_constants)
+        })
     }
 }
 

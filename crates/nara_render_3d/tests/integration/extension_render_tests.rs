@@ -398,7 +398,7 @@ fn render_features_write_color_and_depth_before_and_after_transparent_vfx() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
+fn pso_material_rtt_samples_live_pixels_and_rejects_target_feedback() {
     let gpu = request_gpu();
     let (producer, consumer) = (image_target(48, 32), image_target(48, 32));
     let readback = ImageReadback::new(&gpu, producer.extent());
@@ -449,7 +449,9 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         Mat4::from_translation(producer_position),
     ));
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(nara_pbr_shader::PsoManifest::new([]).unwrap(), []);
+    let mut renderer = renderer(&gpu, pass);
     let colors = [
         (Color::rgb(0.25, 1.0, 0.0), Vec3::new(0.25, 1.0, 0.0)),
         (Color::rgb(1.0, 0.0, 0.35), Vec3::new(1.0, 0.0, 0.35)),
@@ -471,6 +473,22 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
             RenderTarget::Image(consumer.image())
         );
         let rendered = renderer.render_frame(&world, &frame_packet, &[]).unwrap();
+        if frame == 0 {
+            let pass = renderer
+                .passes_mut()
+                .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+                .unwrap();
+            let stats = pass.frame_pso_stats();
+            assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
+            assert_eq!(
+                stats.stock_draw_misses
+                    + stats.custom_missing_keys
+                    + stats.unexpected_fallback_draws,
+                0
+            );
+            assert!(pass.startup_prewarm_report().unwrap().resident > 0);
+            assert!(stats.prewarm_creations_by_pass["mesh"] >= 2);
+        }
         let slots = if frame == 0 { 3 } else { 0 };
         assert_eq!(rendered.report.work.dirty_draw_slots, slots);
         assert_eq!(

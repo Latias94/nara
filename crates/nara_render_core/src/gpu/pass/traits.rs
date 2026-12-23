@@ -154,6 +154,12 @@ pub trait RenderViewPass: Any {
         false
     }
 
+    /// Prepare the current submission after all target graphs are known. Future views must
+    /// remain on their own budget. Hosts with a startup budget use step_startup_prewarm first.
+    fn prepare_draw_pipelines(&mut self, _gpu: &GpuContext) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
     /// Advances startup pipeline prewarming by up to `budget` compilations before surface acquire.
     fn step_startup_prewarm(
         &mut self,

@@ -637,6 +637,8 @@ pub(super) fn plan(
         outlines(graph, raster_depth)?;
     }
     let mut materials = renderer.target_captures.requests().borrow_mut();
+    materials.specialization = spec;
+    materials.indirect_shadows = renderer.driven.shadow_limits().is_some();
     let cloud = shared_plan
         .metadata
         .get::<crate::ProjectedLightMask>()
@@ -962,90 +964,11 @@ pub(super) fn plan(
             plan_surface(graph, final_depth, output)?;
         }
     }
-    materials.specialization = spec;
-    if let Some(prewarm) = &renderer.startup_prewarm {
-        let shadows = if !has_csm && batches.shadows.local.is_none() {
-            super::pipeline::ShadowDemand::Disabled
-        } else if renderer.driven.shadow_limits().is_none() {
-            super::pipeline::ShadowDemand::Direct
-        } else {
-            super::pipeline::ShadowDemand::Both
-        };
-        let outlines_active = graph.has_shared_transient_consumer(Outline3d::MASK_LABEL)
-            && !batches.outlines.is_empty();
-        for batch in batches.all() {
-            let draw = &renderer.scene.instances.draws[batch.draw];
-            let material = renderer.scene.instances.materials.get(draw.material);
-            let outline = if outlines_active {
-                use super::pipeline::OutlineDemand;
-                let slice = &renderer.draws.instances
-                    [batch.instances.start as usize..batch.instances.end as usize];
-                let mut visible = false;
-                let mut occluded = false;
-                if renderer
-                    .scene
-                    .instances
-                    .dense_run(batch.draw as u32, slice)
-                    .is_some_and(|run| run.len() == slice.len())
-                {
-                    match renderer.scene.outline(batch.draw) {
-                        Some(false) => visible = true,
-                        Some(true) => occluded = true,
-                        None => {}
-                    }
-                } else {
-                    for &index in slice {
-                        match renderer.scene.outline(index as usize) {
-                            Some(false) => visible = true,
-                            Some(true) => occluded = true,
-                            None => {}
-                        }
-                        if visible && occluded {
-                            break;
-                        }
-                    }
-                }
-                match (visible, occluded) {
-                    (true, true) => OutlineDemand::Both,
-                    (true, false) => OutlineDemand::Visible,
-                    (false, true) => OutlineDemand::Occluded,
-                    (false, false) => OutlineDemand::None,
-                }
-            } else {
-                super::pipeline::OutlineDemand::None
-            };
-            prewarm.plan(
-                graph.format(),
-                samples,
-                super::PsoPrewarmDemand {
-                    mrt,
-                    reflected: draw.reflected,
-                    view_reflected: batches.view_reflected,
-                    dithered: draw.dithered,
-                    has_aux: draw.mesh.0.aux().is_some(),
-                    indirect: batch.indirect.is_some(),
-                    shadows,
-                    outline,
-                    cloud_shadow: cloud,
-                    wireframe: batches.shading == crate::CameraShading3d::Wireframe,
-                    specialization: spec.with(
-                        super::pipeline::PbrSpecialization::TIER2,
-                        material.uses_tier2,
-                    ),
-                },
-                super::pso_delivery::WarmMaterial {
-                    shader: material
-                        .custom
-                        .as_ref()
-                        .map(crate::ShaderMaterial3d::digest),
-                    alpha: material.alpha,
-                    topology: nara_render_core::gpu::mesh_asset::primitive_topology(
-                        draw.mesh.0.topology(),
-                    ),
-                    double_sided: draw.double_sided,
-                    scene_color: draw.route.scene_color,
-                },
-            );
+    if let Some(warm) = &mut materials.concrete {
+        match background {
+            Some(Background::Skybox { .. }) => warm.sky(graph.format(), samples, false),
+            Some(Background::Atmosphere(_)) => warm.sky(graph.format(), samples, true),
+            _ => {}
         }
     }
     if needs_decals && batches.has_decal_exclusions {

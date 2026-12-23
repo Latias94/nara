@@ -18,6 +18,11 @@ struct RequestInput {
     #[cfg(not(target_family = "wasm"))]
     shader_reloaded: bool,
     scene_color: bool,
+    shape: RequestShape,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RequestShape {
     uses_tier2: bool,
     transmission: bool,
     mesh: MeshPipeline,
@@ -31,6 +36,10 @@ struct RequestInput {
 
 #[derive(Default)]
 pub(in crate::gpu) struct MaterialRequests {
+    pub(in crate::gpu) probes: HashSet<super::ProbeDemand>,
+    pub(in crate::gpu) concrete: Option<super::Concrete>,
+    pub(in crate::gpu) indirect_shadows: bool,
+    lit: bool,
     inputs: Vec<RequestInput>,
     previous: Vec<RequestInput>,
     views: Vec<(CameraShading3d, bool, bool, bool)>,
@@ -73,6 +82,11 @@ impl MaterialRequests {
         cloud: bool,
     ) {
         let wireframe = view.shading == CameraShading3d::Wireframe;
+        if self.concrete.is_some() {
+            for batch in view.all_opaque() {
+                self.add_stock(scene, batch, pass, (wireframe, cloud, view.view_reflected));
+            }
+        }
         for sample in &view.materials {
             if sample.layer < DrawLayer::Transparent {
                 self.add(
@@ -107,6 +121,25 @@ impl MaterialRequests {
         }
     }
 
+    fn add_stock(
+        &mut self,
+        scene: &Scene,
+        batch: &crate::gpu::batch::DrawBatch,
+        pass: DrawPass,
+        flags: (bool, bool, bool),
+    ) {
+        let draw = &scene.instances.draws[batch.draw];
+        if scene
+            .instances
+            .materials
+            .get(draw.material)
+            .custom
+            .is_none()
+        {
+            self.add(scene, batch.draw, pass, flags, batch.indirect.is_some());
+        }
+    }
+
     pub(in crate::gpu) fn capture(
         &mut self,
         scene: &Scene,
@@ -114,6 +147,7 @@ impl MaterialRequests {
         (format, samples, mrt): (wgpu::TextureFormat, crate::MsaaSamples, super::OpaqueMrt),
         (outlines, cloud): (bool, bool),
     ) {
+        self.lit = view.shading == CameraShading3d::Lit;
         self.views.push((
             view.shading,
             outlines,
@@ -121,6 +155,37 @@ impl MaterialRequests {
             view.shadows.local.is_some(),
         ));
         let wireframe = view.shading == CameraShading3d::Wireframe;
+        let color_pass = |layer| {
+            if wireframe {
+                DrawPass::Wireframe(format, samples)
+            } else if layer == DrawLayer::Oit {
+                DrawPass::Oit
+            } else if layer == DrawLayer::Transparent {
+                DrawPass::Scene(format, samples, super::OpaqueMrt::COLOR)
+            } else {
+                DrawPass::Scene(format, samples, mrt)
+            }
+        };
+        if self.concrete.is_some() {
+            for batch in view.all() {
+                let flags = (wireframe, cloud, view.view_reflected);
+                if batch.layer == DrawLayer::Opaque {
+                    self.add_stock(scene, batch, DrawPass::Depth(samples, wireframe), flags);
+                }
+                let pass = color_pass(batch.layer);
+                self.add_stock(scene, batch, pass, flags);
+            }
+            if outlines {
+                for batch in &view.outlines {
+                    self.add_stock(
+                        scene,
+                        batch,
+                        DrawPass::Outline(samples),
+                        (wireframe, false, view.view_reflected),
+                    );
+                }
+            }
+        }
         for sample in &view.materials {
             let index = sample.index;
             self.add(
@@ -133,13 +198,7 @@ impl MaterialRequests {
             self.add(
                 scene,
                 index,
-                if wireframe {
-                    DrawPass::Wireframe(format, samples)
-                } else if sample.layer == DrawLayer::Transparent {
-                    DrawPass::Scene(format, samples, super::OpaqueMrt::COLOR)
-                } else {
-                    DrawPass::Scene(format, samples, mrt)
-                },
+                color_pass(sample.layer),
                 (wireframe, cloud, view.view_reflected),
                 sample.mesh.indirect,
             );
@@ -162,7 +221,7 @@ impl MaterialRequests {
                     index,
                     DrawPass::Shadow,
                     (wireframe, false, false),
-                    true,
+                    self.indirect_shadows,
                 );
             }
         }
@@ -178,6 +237,56 @@ impl MaterialRequests {
     ) {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
+        let spec = if matches!(pass, DrawPass::Probe) {
+            scene.probe_specialization
+        } else {
+            self.specialization
+        };
+        let mesh = MeshPipeline::for_draw(draw, material.alpha).for_view(view_reflected);
+        let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
+        let shape = RequestShape {
+            mesh,
+            pass,
+            wireframe,
+            cloud,
+            indirect,
+            spec,
+            occluded,
+            uses_tier2: material.uses_tier2,
+            transmission: draw.route.stock_transmission,
+        };
+        if matches!(pass, DrawPass::Probe) {
+            // Capture provenance without splitting a physical pipeline shared with a camera.
+            shape.visit(draw.route.scene_color, |kind| {
+                let stock = super::MaterialPipelineKey::stock(
+                    material.tier(),
+                    material.custom.is_some(),
+                    material.uses_tier2,
+                );
+                self.probes.insert((stock.physical(kind).0, None));
+                if let Some(custom) = &material.custom {
+                    let kind = kind.for_tier(material.tier());
+                    self.probes.insert((kind, Some(custom.digest())));
+                    if custom.shader_asset().is_some() {
+                        self.probes
+                            .extend(kind.mrt_variants().map(|p| (p, Some(custom.digest()))));
+                    }
+                }
+            });
+        }
+        if let Some(warm) = &mut self.concrete {
+            shape.visit(draw.route.scene_color, |kind| {
+                warm.capture(
+                    draw.entity,
+                    material,
+                    kind,
+                    self.lit
+                        && material.custom.is_none()
+                        && shape.transmission
+                        && matches!(pass, DrawPass::Scene(..)),
+                );
+            });
+        }
         if let Some(custom) = &material.custom {
             #[cfg(test)]
             {
@@ -192,26 +301,14 @@ impl MaterialRequests {
                 #[cfg(not(target_family = "wasm"))]
                 shader_reloaded: live.shader_reloaded(custom),
                 scene_color: draw.route.scene_color,
-                uses_tier2: material.uses_tier2,
-                transmission: draw.route.stock_transmission,
-                mesh: MeshPipeline::for_draw(draw, material.alpha).for_view(view_reflected),
-                pass,
-                wireframe,
-                cloud,
-                indirect,
-                spec: if matches!(pass, DrawPass::Probe) {
-                    scene.probe_specialization
-                } else {
-                    self.specialization
-                },
-                occluded: matches!(pass, DrawPass::Outline(_))
-                    && scene.outline(index) == Some(true),
+                shape,
             });
         }
     }
 
     pub(in crate::gpu) fn begin(&mut self) {
         self.specialization = Default::default();
+        self.probes.clear();
         self.inputs.clear();
         self.views.clear();
     }
@@ -235,23 +332,13 @@ impl MaterialRequests {
             self.spare.push((old.recorded, old.candidate));
         }
         for input in &self.inputs {
-            let RequestInput {
-                mesh,
-                pass,
-                wireframe,
-                cloud,
-                indirect,
-                spec,
-                occluded,
-                ..
-            } = *input;
             let request = self.by_entity.entry(input.entity).or_insert_with(|| {
                 let (recorded, candidate) = self.spare.pop().unwrap_or_default();
                 let draw = &scene.instances.draws[input.index];
                 let material = scene.instances.materials.get(draw.material);
                 MaterialRequest {
                     index: input.index,
-                    uses_tier2: input.uses_tier2,
+                    uses_tier2: input.shape.uses_tier2,
                     material: material
                         .custom
                         .as_ref()
@@ -266,23 +353,9 @@ impl MaterialRequests {
                 }
             });
             let add = |passes: &mut HashSet<PassPipeline>, scene_color| {
-                let layer = DrawLayer::new(mesh.alpha, scene_color, wireframe);
-                let mut mesh = mesh;
-                if matches!(pass, DrawPass::Shadow) {
-                    mesh.alpha = shadows::coverage_alpha(mesh.alpha, input.transmission);
-                }
-                if !matches!(pass, DrawPass::Depth(..)) || layer == DrawLayer::Opaque {
-                    let pipeline = PassPipeline::new(pass, mesh, occluded, layer)
-                        .with_cloud(cloud)
-                        .specialized(spec.with(super::PbrSpecialization::TIER2, input.uses_tier2));
-                    if indirect && let Some(variant) = pipeline.indirect_variant() {
-                        passes.insert(variant);
-                        if !matches!(pass, DrawPass::Shadow) {
-                            return;
-                        }
-                    }
-                    passes.insert(pipeline);
-                }
+                input.shape.visit(scene_color, |pass| {
+                    passes.insert(pass);
+                });
             };
             add(&mut request.recorded, input.scene_color);
             add(
@@ -291,5 +364,37 @@ impl MaterialRequests {
             );
         }
         true
+    }
+}
+
+impl RequestShape {
+    fn visit(self, scene_color: bool, mut emit: impl FnMut(PassPipeline)) {
+        let Self {
+            mesh,
+            pass,
+            wireframe,
+            cloud,
+            indirect,
+            spec,
+            occluded,
+            ..
+        } = self;
+        let layer = DrawLayer::new(mesh.alpha, scene_color, wireframe);
+        let mut mesh = mesh;
+        if matches!(pass, DrawPass::Shadow) {
+            mesh.alpha = shadows::coverage_alpha(mesh.alpha, self.transmission);
+        }
+        if !matches!(pass, DrawPass::Depth(..)) || layer == DrawLayer::Opaque {
+            let pipeline = PassPipeline::new(pass, mesh, occluded, layer)
+                .with_cloud(cloud)
+                .specialized(spec.with(super::PbrSpecialization::TIER2, self.uses_tier2));
+            if indirect && let Some(variant) = pipeline.indirect_variant() {
+                emit(variant);
+                if !matches!(pass, DrawPass::Shadow) {
+                    return;
+                }
+            }
+            emit(pipeline);
+        }
     }
 }

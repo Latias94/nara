@@ -98,11 +98,6 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
         None,
     ),
     mesh(
-        "PBR_FALLBACK_LEAN_NO_CLOUD",
-        &features(LEAN, FALLBACK, false, sparse(false, false)),
-        None,
-    ),
-    mesh(
         "PBR",
         &features(FULL, STOCK, false, sparse(true, false)),
         None,
@@ -155,11 +150,6 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
     mesh(
         "PBR_FALLBACK_FULL",
         &features(FULL, FALLBACK, false, sparse(true, false)),
-        None,
-    ),
-    mesh(
-        "PBR_FALLBACK_LEAN",
-        &features(LEAN, FALLBACK, false, sparse(true, false)),
         None,
     ),
     mesh(

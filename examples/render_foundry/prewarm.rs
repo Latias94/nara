@@ -146,6 +146,8 @@ impl FoundryPrewarm {
         {
             return Err("Foundry startup PSO inventory did not become fully resident".into());
         }
+        // The offline rows do not encode graph-dependent replays or capture views.
+        pass.set_pso_manifest_with_shaders(self.manifest.clone(), self.shaders.clone());
         Ok(PsoCounts {
             compiled: cold.compiled,
             cache_hits: warm.cache_hits,

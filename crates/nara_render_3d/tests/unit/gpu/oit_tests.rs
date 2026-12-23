@@ -202,10 +202,12 @@ fn oit_graph_skips_sorted_and_ineligible_views_and_precedes_refraction() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn weighted_oit_is_order_independent_with_single_sample_and_msaa_depth() {
+fn pso_weighted_oit_is_order_independent_with_single_sample_and_msaa_depth() {
     let gpu = request_gpu();
-    let mut renderer = renderer(&gpu, Gpu3dPass::default());
     for samples in SAMPLE_MODES {
+        let mut pass = Gpu3dPass::default();
+        pass.set_pso_manifest_with_shaders(nara_pbr_shader::PsoManifest::new([]).unwrap(), []);
+        let mut renderer = renderer(&gpu, pass);
         let mut render = |red_first| {
             let mut world = scene_world();
             world.insert_resource(TransparencyMode::WeightedBlendedOit);
@@ -220,6 +222,22 @@ fn weighted_oit_is_order_independent_with_single_sample_and_msaa_depth() {
             let packet = frame(&mut world, samples);
             let input = RenderInput::capture(&world, packet);
             let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+            let pass = renderer
+                .passes_mut()
+                .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+                .unwrap();
+            let stats = pass.frame_pso_stats();
+            assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
+            assert_eq!(
+                stats.stock_draw_misses
+                    + stats.custom_missing_keys
+                    + stats.unexpected_fallback_draws,
+                0
+            );
+            assert!(pass.startup_prewarm_report().unwrap().resident > 0);
+            if red_first {
+                assert!(stats.prewarm_creations_by_pass["oit"] > 0);
+            }
             let graph = report.graph_inspection(input.packet().target()).unwrap();
             assert_oit_graph(graph, true);
             assert!(graph.passes.iter().all(|p| p.name != "3d.transparent"));
@@ -250,8 +268,8 @@ fn weighted_oit_is_order_independent_with_single_sample_and_msaa_depth() {
             Extent2d::new(32, 32).unwrap(),
             &first,
         );
+        renderer.check_errors().unwrap();
     }
-    renderer.check_errors().unwrap();
 }
 
 #[test]
