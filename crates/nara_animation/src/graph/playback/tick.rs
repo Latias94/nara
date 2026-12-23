@@ -544,6 +544,13 @@ fn stage_pose(
             }
         }
     }
+    // Only release samples can be deferred. A live sample never needs a membership lookup.
+    debug_assert!(
+        scratch
+            .deferred_restores
+            .iter()
+            .all(|index| pose.fields[index].restore_native)
+    );
     scratch.samples.clear();
     scratch.samples.extend(
         scratch
@@ -552,7 +559,6 @@ fn stage_pose(
             .filter(|&&index| {
                 let field = fields.field(index);
                 !pose.fields[&index].restore_native
-                    && !scratch.deferred_restores.contains(&index)
                     && !nara_scene::cooked::skipped_component(world, field.target, &field.component)
             })
             .map(|&index| (index, pose.fields[&index].value.clone())),

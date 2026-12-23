@@ -207,7 +207,7 @@ impl FileSaveBackend {
         };
         let application = open(path)?;
         let directory = if create {
-            application.ensure_dir("saves")
+            application.ensure_durable_dir("saves")
         } else {
             application.open_dir("saves")
         }
@@ -599,15 +599,12 @@ fn open_or_create_directory(
             )?;
             verify_opened(parent, &parent_dir)?;
             let directory = parent_dir
-                .ensure_dir(entry_name(path)?)
+                .ensure_durable_dir(entry_name(path)?)
                 .map_err(|error| path_error(path, error))?;
             #[cfg(all(test, unix))]
             if let Some(pause) = pause {
                 pause.pause_at(path);
             }
-            parent_dir
-                .sync_entries()
-                .map_err(|error| path_error(parent, error))?;
             verify_opened(path, &directory)?;
             Ok(directory)
         }

@@ -224,3 +224,16 @@ fn sharing_and_lock_violations_are_retryable_but_access_denial_is_terminal() {
         "sharing violation"
     )));
 }
+
+#[test]
+fn pending_predicate_can_query_and_update_the_watcher() {
+    let root = tempfile::tempdir().unwrap();
+    let watcher = AssetWatcher::under(root.path(), &root.path().join("assets")).unwrap();
+    watcher.record_change(Instant::now(), ChangeKind::Content.into());
+    assert!(watcher.pending_matches(|snapshot| {
+        assert!(watcher.changes.try_lock().is_ok());
+        watcher.record_change(Instant::now(), ChangeKind::Catalogue.into());
+        assert!(watcher.pending_matches(|next| next.kind == ChangeKind::Catalogue));
+        snapshot.kind == ChangeKind::Content
+    }));
+}

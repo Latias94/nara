@@ -1,7 +1,7 @@
 use glam::Vec2;
-use nara_asset::tilemap::{TileRect, TilemapConsumer, TilemapMutationLog};
+use nara_asset::tilemap::{SYNC_CHUNK_SIDE, TileRect, TilemapConsumer, TilemapMutationLog};
 
-use super::{GridCell, GridNav2d, GridNavError};
+use super::{GridNav2d, GridNavError};
 
 impl GridNav2d {
     /// Apply one map's pending edits to its dedicated local navigation grid.
@@ -34,12 +34,10 @@ fn patch_tilemap(
     if !agent_radius.is_finite() || agent_radius < 0.0 {
         return Err(GridNavError::InvalidAgentRadius);
     }
-    let mut state = log.snapshot();
     let size = grid.cell_size();
     let origin = grid.origin() / size;
     let rounded = origin.round();
-    if state.tile_size() != Vec2::splat(size)
-        || !origin.abs_diff_eq(rounded, 1e-4)
+    if !origin.abs_diff_eq(rounded, 1e-4)
         || rounded.min_element() < i32::MIN as f32
         || rounded.max_element() >= i32::MAX as f32
     {
@@ -58,37 +56,312 @@ fn patch_tilemap(
     let radius = f64::from(agent_radius) / f64::from(size);
     // Distance from a candidate cell center to the nearest edge of a solid square.
     let margin = (radius - 0.5).ceil().max(0.0) as i32;
-    let region = if rebuild {
-        bounds
-    } else if let Some(dirty) = state.pending(TilemapConsumer::Nav) {
-        dirty.expanded(margin)
-    } else {
-        return Ok(0);
-    };
-    let mut scanned = 0;
-    for y in region.min.1.max(oy)..=region.max.1.min(bounds.max.1) {
-        for x in region.min.0.max(ox)..=region.max.0.min(bounds.max.0) {
-            let near = TileRect::cell(x, y).expanded(margin);
-            let blocked = (near.min.1.max(oy)..=near.max.1.min(bounds.max.1)).any(|sy| {
-                (near.min.0.max(ox)..=near.max.0.min(bounds.max.0)).any(|sx| {
-                    let dx = (f64::from(x.abs_diff(sx)) - 0.5).max(0.0);
-                    let dy = (f64::from(y.abs_diff(sy)) - 0.5).max(0.0);
-                    ((sx, sy) == (x, y) || dx * dx + dy * dy < radius * radius)
-                        && state.solid((sx, sy))
-                })
-            });
-            grid.set_blocked(GridCell::new((x - ox) as u32, (y - oy) as u32), blocked);
-            scanned += 1;
+    loop {
+        let Some(mut patch) = TilePatch::capture(log, bounds, size, margin, rebuild)? else {
+            return Ok(0);
+        };
+        patch.inflate(radius)?;
+        if let Some(scanned) = patch.publish(grid, log, bounds) {
+            return Ok(scanned);
         }
     }
-    state.commit(TilemapConsumer::Nav, scanned);
-    Ok(scanned)
+}
+
+fn intersect(a: TileRect, b: TileRect) -> Option<TileRect> {
+    let min = (a.min.0.max(b.min.0), a.min.1.max(b.min.1));
+    let max = (a.max.0.min(b.max.0), a.max.1.min(b.max.1));
+    (min.0 <= max.0 && min.1 <= max.1).then_some(TileRect { min, max })
+}
+
+fn width(rect: TileRect) -> usize {
+    (rect.max.0 - rect.min.0 + 1) as usize
+}
+
+fn area(rect: TileRect) -> usize {
+    width(rect) * (rect.max.1 - rect.min.1 + 1) as usize
+}
+
+struct TilePatch {
+    revision: u64,
+    output: TileRect,
+    // Include the halo of unchanged obstacles that can reach the output.
+    input: TileRect,
+    blocked: Vec<bool>,
+}
+
+impl TilePatch {
+    fn capture(
+        log: &TilemapMutationLog,
+        bounds: TileRect,
+        size: f32,
+        margin: i32,
+        rebuild: bool,
+    ) -> Result<Option<Self>, GridNavError> {
+        let mut state = log.snapshot();
+        if state.tile_size() != Vec2::splat(size) {
+            return Err(GridNavError::InvalidTilemapGrid);
+        }
+        let output = if rebuild {
+            bounds
+        } else {
+            let Some(dirty) = state.pending(TilemapConsumer::Nav) else {
+                return Ok(None);
+            };
+            let Some(output) = intersect(dirty.expanded(margin), bounds) else {
+                state.commit(TilemapConsumer::Nav, 0);
+                return Ok(None);
+            };
+            output
+        };
+        let input = intersect(output.expanded(margin), bounds).expect("output lies in grid");
+        let mut blocked = Vec::new();
+        blocked.try_reserve_exact(area(input))?;
+        blocked.resize(area(input), false);
+        let mut patch = Self {
+            revision: state.revisions().edit_revision,
+            output,
+            input,
+            blocked,
+        };
+        // For small edits probe only the halo, independent of the size of the map.
+        if area(input) <= (SYNC_CHUNK_SIDE as usize).pow(2) {
+            for y in input.min.1..=input.max.1 {
+                for x in input.min.0..=input.max.0 {
+                    let index = patch.index(x, y);
+                    patch.blocked[index] = state.solid((x, y));
+                }
+            }
+        } else {
+            let chunks = input.chunks();
+            for (chunk, cells) in state.collision_chunks() {
+                if !chunks.contains(chunk) {
+                    continue;
+                }
+                for (&(x, y), tile) in cells {
+                    if tile.solid && !tile.one_way && input.contains((x, y)) {
+                        let index = patch.index(x, y);
+                        patch.blocked[index] = true;
+                    }
+                }
+            }
+        }
+        Ok(Some(patch))
+    }
+
+    fn index(&self, x: i32, y: i32) -> usize {
+        (y - self.input.min.1) as usize * width(self.input) + (x - self.input.min.0) as usize
+    }
+
+    fn inflate(&mut self, radius: f64) -> Result<(), GridNavError> {
+        if radius <= 0.5 {
+            return Ok(());
+        }
+        // In half-cell units the squared distance to a closed tile is integral.
+        // ceil(r²) - 1 preserves strict contact even at an exact tangent.
+        let limit = ((radius * radius * 4.0).ceil() as u64).saturating_sub(1);
+        let w = width(self.input);
+        let mut spans = Vec::new();
+        spans.try_reserve_exact(self.blocked.len())?;
+        spans.extend(
+            self.blocked
+                .iter()
+                .map(|&solid| if solid { 0 } else { u32::MAX }),
+        );
+        // At each column the nearest solid in a row covers every shorter interval
+        // from that row. Store the vertical reach including the source row.
+        for row in spans.chunks_exact_mut(w) {
+            let mut distance = u32::MAX;
+            for d in row.iter_mut() {
+                distance = (*d).min(distance.saturating_add(1));
+                *d = distance;
+            }
+            distance = u32::MAX;
+            for d in row.iter_mut().rev() {
+                distance = (*d).min(distance.saturating_add(1));
+                *d = if distance == u32::MAX {
+                    0
+                } else {
+                    let dx = (2 * u64::from(distance)).saturating_sub(1);
+                    limit
+                        .checked_sub(dx * dx)
+                        .map_or(0, |rest| 1 + rest.isqrt().div_ceil(2) as u32)
+                };
+            }
+        }
+        // Sweep each interval in both directions, once per cell regardless of radius.
+        for x in 0..w {
+            let column = (x..spans.len()).step_by(w);
+            let mut remaining = 0_u32;
+            for i in column.clone() {
+                remaining = spans[i].max(remaining.saturating_sub(1));
+                self.blocked[i] = remaining > 0;
+            }
+            remaining = 0;
+            for i in column.rev() {
+                remaining = spans[i].max(remaining.saturating_sub(1));
+                self.blocked[i] |= remaining > 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(
+        self,
+        grid: &mut GridNav2d,
+        log: &TilemapMutationLog,
+        bounds: TileRect,
+    ) -> Option<usize> {
+        grid.apply_blocks();
+        let scanned = area(self.output);
+        let mut state = log.snapshot();
+        if state.revisions().edit_revision != self.revision
+            || state.tile_size() != Vec2::splat(grid.cell_size())
+        {
+            return None;
+        }
+        // Publish only the validated output rows. All dilation, allocation and
+        // pending rectangle work is complete before taking this second lock.
+        let row_len = width(self.output);
+        let x = self.output.min.0;
+        for y in self.output.min.1..=self.output.max.1 {
+            let src = self.index(x, y);
+            let dst = (y - bounds.min.1) as usize * width(bounds) + (x - bounds.min.0) as usize;
+            for (cell, &blocked) in grid.cells[dst..dst + row_len]
+                .iter_mut()
+                .zip(&self.blocked[src..src + row_len])
+            {
+                *cell.blocked.get_mut() = blocked;
+            }
+        }
+        grid.revision = grid.revision.wrapping_add(scanned as u64);
+        state.commit(TilemapConsumer::Nav, scanned);
+        Some(scanned)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::GridCell;
     use super::*;
     use nara_asset::tilemap::TileDefinition;
+
+    #[test]
+    fn interval_dilation_matches_square_distance_on_sparse_and_dense_maps() {
+        let log = TilemapMutationLog::new(Vec2::ONE);
+        let mut grid = GridNav2d::new(49, 25, 1., Vec2::new(-20., -9.)).unwrap();
+        let mut solids = Vec::new();
+        for y in 0..25 {
+            for x in 0..49 {
+                if (x * 73 + y * 19) % 89 == 0 || (x > 42 && y > 18) {
+                    log.record(
+                        (x - 20, y - 9),
+                        TileDefinition {
+                            solid: true,
+                            ..Default::default()
+                        },
+                    );
+                    solids.push((x, y));
+                }
+            }
+        }
+        log.record(
+            (-19, -8),
+            TileDefinition {
+                solid: true,
+                one_way: true,
+                ..Default::default()
+            },
+        );
+        log.record(
+            (-21, 2),
+            TileDefinition {
+                solid: true,
+                ..Default::default()
+            },
+        );
+        let diagonal = 0.5_f32.sqrt();
+        for r in [
+            0.,
+            0.5,
+            0.5_f32.next_up(),
+            diagonal,
+            diagonal.next_up(),
+            1.5,
+            2.25,
+            8.,
+            f32::MAX,
+        ] {
+            assert_eq!(grid.rebuild_tilemap(&log, r).unwrap(), 49 * 25);
+            for y in 0_i32..25 {
+                for x in 0_i32..49 {
+                    let blocked = solids.iter().any(|&(sx, sy)| {
+                        let dx = (f64::from(x.abs_diff(sx)) - 0.5).max(0.);
+                        let dy = (f64::from(y.abs_diff(sy)) - 0.5).max(0.);
+                        (sx, sy) == (x, y) || dx * dx + dy * dy < f64::from(r).powi(2)
+                    });
+                    assert_eq!(
+                        grid.is_walkable(GridCell::new(x as u32, y as u32), 1),
+                        !blocked,
+                        "{x},{y} r={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_edit_invalidates_patch_without_consuming_either_edit() {
+        let log = TilemapMutationLog::new(Vec2::ONE);
+        let mut grid = GridNav2d::new(10, 1, 1., Vec2::ZERO).unwrap();
+        let solid = TileDefinition {
+            solid: true,
+            ..Default::default()
+        };
+        log.record((1, 0), solid);
+        let bounds = TileRect::cell(0, 0).union(TileRect::cell(9, 0));
+        let mut patch = TilePatch::capture(&log, bounds, 1., 1, false)
+            .unwrap()
+            .unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| log.record((8, 0), solid));
+            patch.inflate(1.).unwrap();
+        });
+        assert_eq!(patch.publish(&mut grid, &log, bounds), None);
+        assert_eq!(grid.revision(), 0);
+        assert_eq!(log.revisions().nav_rev, 0);
+        assert_eq!(grid.update_tilemap_region(&log, 1.).unwrap(), 10);
+        for x in 0..10 {
+            assert_eq!(
+                grid.is_walkable(GridCell::new(x, 0), 1),
+                (3..7).contains(&x)
+            );
+        }
+        assert_eq!(log.revisions().nav_rev, 2);
+    }
+
+    #[test]
+    fn dirty_halo_keeps_unchanged_obstacles_and_leaves_disjoint_cells_alone() {
+        let log = TilemapMutationLog::new(Vec2::ONE);
+        let mut grid = GridNav2d::new(16, 2, 1., Vec2::ZERO).unwrap();
+        let solid = TileDefinition {
+            solid: true,
+            ..Default::default()
+        };
+        log.record((0, 0), solid);
+        log.record((2, 0), solid);
+        grid.rebuild_tilemap(&log, 1.).unwrap();
+        grid.set_rect_blocked(GridCell::new(0, 0), GridCell::new(15, 1), true);
+        log.record((2, 0), TileDefinition::default());
+        let before = grid.revision();
+        assert_eq!(grid.update_tilemap_region(&log, 1.).unwrap(), 6);
+        assert_eq!(grid.revision(), before + 6);
+        assert!(!grid.is_walkable(GridCell::new(1, 0), 1));
+        assert!(grid.is_walkable(GridCell::new(2, 0), 1));
+        assert!(!grid.is_walkable(GridCell::new(15, 1), 1));
+        log.record((-30, 0), solid);
+        assert_eq!(grid.update_tilemap_region(&log, 1.).unwrap(), 0);
+        assert_eq!(log.revisions().nav_rev, log.revisions().edit_revision);
+    }
 
     #[test]
     fn invalid_tilemap_updates_leave_the_edits_pending() {

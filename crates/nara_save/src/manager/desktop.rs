@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use nara_app::tasks::{Task, block_on, io_pool, poll_once};
 use nara_ecs::Resource;
@@ -13,8 +16,13 @@ use crate::{
     SaveStore,
 };
 
+type Completed<T, B> = (Session<T, B>, Result<(), SaveError>);
+
 struct DesktopWork<T, B> {
-    task: Task<(Session<T, B>, Result<(), SaveError>)>,
+    // Either the worker or a blocking caller takes the session. Once claimed, the
+    // worker runs the blocking backend to completion in the same executor poll.
+    pending: Arc<Mutex<Option<Session<T, B>>>>,
+    task: Task<Option<Completed<T, B>>>,
     may_write: bool,
 }
 
@@ -61,9 +69,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         store: SaveStore<B>,
     ) -> Result<Self, SaveError> {
         let mut slot = Self::idle(config, store);
-        let mut session = slot.idle.take().expect("new slot owns the idle session");
-        block_on(session.advance(|_| SaveOperationId::generate(), false))?;
-        slot.finish_work(session);
+        slot.run_inline()?;
         Ok(slot)
     }
 
@@ -92,8 +98,8 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     /// Creates the slot and blocks until the initial load/migration pass settles.
     /// Prefer [`Self::with_store`] on live game loops to keep startup non-blocking.
     pub fn with_store_blocking(config: SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
-        let mut slot = Self::with_store(config, store);
-        let _ = slot.flush_blocking();
+        let mut slot = Self::idle(config, store);
+        let _ = slot.run_inline();
         slot
     }
 
@@ -102,10 +108,10 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     pub fn poll(&mut self, real_delta: Duration) {
         self.retry_in = self.retry_in.saturating_sub(real_delta);
         if let Some(work) = &mut self.task {
-            let Some((session, _result)) = block_on(poll_once(&mut work.task)) else {
+            let Some(completed) = block_on(poll_once(&mut work.task)) else {
                 return;
             };
-            self.finish_work(session);
+            self.finish_work(completed.expect("worker owns session").0);
         }
         self.start_work(false);
     }
@@ -113,29 +119,36 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     /// Explicitly blocks until any active background task and queued checkpoint settle.
     /// Intended for graceful shutdown hooks, offline CLI tools, and deterministic tests.
     pub fn flush_blocking(&mut self) -> Result<(), SaveError> {
-        let mut last_result = Ok(());
-        if let Some(work) = self.task.take() {
-            let (session, result) = block_on(work.task);
-            self.finish_work(session);
-            last_result = result;
-        }
-        // One forced pass bypasses frame backoff when a newer outer checkpoint is queued
-        // or no in-flight task just failed. Session::advance reconciles any unresolved
-        // receipt before draining the latest queued checkpoint.
-        if self.queued.is_some() || (last_result.is_ok() && self.has_pending_write()) {
-            self.start_work(true);
-            if let Some(work) = self.task.take() {
-                let (session, result) = block_on(work.task);
+        block_on(self.settle(true))
+    }
+
+    /// Waits for background persistence without blocking the executor. Cancelling this
+    /// future leaves any active job attached to the slot for the next poll or flush.
+    pub async fn flush(&mut self) -> Result<(), SaveError> {
+        self.settle(false).await
+    }
+
+    async fn settle(&mut self, blocking: bool) -> Result<(), SaveError> {
+        let mut last_result = self.complete_work(blocking).await;
+        // One forced pass bypasses frame backoff and reconciles any unresolved receipt.
+        if (self.queued.is_some() || (last_result.is_ok() && self.has_pending_write()))
+            && let Some(session) = self.prepare_work(true)
+        {
+            let result = if blocking {
+                let (session, result) = Self::advance(session);
                 self.finish_work(session);
-                // Keep the original decode error when the retry confirms quarantine.
-                last_result = match (last_result, result) {
-                    (
-                        Err(error @ SaveError::Corrupt { .. }),
-                        Err(SaveError::Quarantined { .. }),
-                    ) => Err(error),
-                    (_, result) => result,
-                };
-            }
+                result
+            } else {
+                self.dispatch(session);
+                self.complete_work(false).await
+            };
+            // Keep the original decode error when the retry confirms quarantine.
+            last_result = match (last_result, result) {
+                (Err(error @ SaveError::Corrupt { .. }), Err(SaveError::Quarantined { .. })) => {
+                    Err(error)
+                }
+                (_, result) => result,
+            };
         }
         last_result?;
         if self.has_pending_write() {
@@ -202,23 +215,27 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     /// Enqueues a complete snapshot for non-blocking background persistence.
     /// Observe completion via [`Self::request_state`], [`Self::last_receipt`], or [`Self::poll`].
     pub fn checkpoint(&mut self, value: T) -> Result<(), SaveError> {
-        self.enqueue(Some(value))
+        self.enqueue(Some(value))?;
+        self.start_work(true);
+        Ok(())
     }
 
     /// Enqueues a tombstone against the observed slot revision without blocking.
     pub fn delete(&mut self) -> Result<(), SaveError> {
-        self.enqueue(None)
+        self.enqueue(None)?;
+        self.start_work(true);
+        Ok(())
     }
 
     /// Enqueues a checkpoint and blocks until this persistence pass settles.
     pub fn checkpoint_blocking(&mut self, value: T) -> Result<(), SaveError> {
-        self.checkpoint(value)?;
+        self.enqueue(Some(value))?;
         self.flush_blocking()
     }
 
     /// Enqueues a tombstone and blocks until this persistence pass settles.
     pub fn delete_blocking(&mut self) -> Result<(), SaveError> {
-        self.delete()?;
+        self.enqueue(None)?;
         self.flush_blocking()
     }
 
@@ -230,7 +247,6 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         }
         self.queued = Some((value, self.view.reload_generation));
         self.view.request_state = SaveRequestState::Accepted;
-        self.start_work(true);
         Ok(())
     }
 
@@ -244,18 +260,49 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         self.idle = Some(session);
     }
 
-    fn start_work(&mut self, force_retry: bool) {
-        let Some(session) = &self.idle else {
-            return;
+    fn advance(mut session: Session<T, B>) -> Completed<T, B> {
+        let result = block_on(session.advance(|_| SaveOperationId::generate(), false));
+        (session, result)
+    }
+
+    fn run_inline(&mut self) -> Result<(), SaveError> {
+        let session = self.idle.take().expect("new slot owns the idle session");
+        let (session, result) = Self::advance(session);
+        self.finish_work(session);
+        result
+    }
+
+    async fn complete_work(&mut self, blocking: bool) -> Result<(), SaveError> {
+        let Some(work) = &mut self.task else {
+            return Ok(());
         };
+        let claimed = if blocking {
+            work.pending.lock().unwrap().take()
+        } else {
+            None
+        };
+        let (session, result) = match claimed {
+            Some(session) => Self::advance(session),
+            None => (&mut work.task).await.expect("worker owns session"),
+        };
+        self.finish_work(session);
+        result
+    }
+
+    fn start_work(&mut self, force_retry: bool) {
+        if let Some(session) = self.prepare_work(force_retry) {
+            self.dispatch(session);
+        }
+    }
+
+    fn prepare_work(&mut self, force_retry: bool) -> Option<Session<T, B>> {
+        let session = self.idle.as_ref()?;
         let has_queued = self.queued.is_some();
         let needs_retry = session.needs_retry();
         if !has_queued && (!needs_retry || (!force_retry && !self.retry_in.is_zero())) {
-            return;
+            return None;
         }
-        let Some(mut session) = self.idle.take() else {
-            return;
-        };
+        let mut session = self.idle.take()?;
         match self.queued.take() {
             Some((Some(value), generation)) => {
                 session.queue(value, generation != self.view.reload_generation)
@@ -272,12 +319,21 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             }
             self.view.request_state = SaveRequestState::Writing;
         }
+        Some(session)
+    }
+
+    fn dispatch(&mut self, session: Session<T, B>) {
+        let may_write = session.has_pending_write() || self.has_migration;
+        let pending = Arc::new(Mutex::new(Some(session)));
+        let worker = Arc::clone(&pending);
         let task = io_pool().spawn(async move {
-            let result = session
-                .advance(|_| SaveOperationId::generate(), false)
-                .await;
-            (session, result)
+            let session = worker.lock().unwrap().take();
+            session.map(Self::advance)
         });
-        self.task = Some(DesktopWork { task, may_write });
+        self.task = Some(DesktopWork {
+            pending,
+            task,
+            may_write,
+        });
     }
 }

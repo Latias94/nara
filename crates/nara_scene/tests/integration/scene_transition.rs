@@ -1145,8 +1145,21 @@ fn transitions_report_preload_and_commit_failures_and_release_all_incoming_pins(
 }
 
 #[test]
-fn a_staging_hook_can_cancel_the_transition_before_it_publishes() {
+fn cancelled_staging_retires_twelve_rounds_of_follow_on_members_without_unloading() {
+    #[derive(Component, Clone, Copy)]
+    struct FollowOn(SceneMember, u8);
+
     let mut app = app(memory_source(), |world| {
+        world
+            .register_component_hooks::<FollowOn>()
+            .on_remove(|mut world, hook| {
+                let FollowOn(member, remaining) = *world.get::<FollowOn>(hook.entity).unwrap();
+                if remaining > 0 {
+                    world
+                        .commands()
+                        .spawn((member, FollowOn(member, remaining - 1)));
+                }
+            });
         world
             .register_component_hooks::<Sector>()
             .on_add(|mut world, hook| {
@@ -1155,6 +1168,8 @@ fn a_staging_hook_can_cancel_the_transition_before_it_publishes() {
                         world.resource::<SceneManager>().ready_instances().count(),
                         1
                     );
+                    let member = *world.get::<SceneMember>(hook.entity).unwrap();
+                    world.commands().spawn((member, FollowOn(member, 12)));
                     assert!(world.resource_mut::<SceneTransition>().cancel_transition());
                 }
             });
@@ -1166,6 +1181,9 @@ fn a_staging_hook_can_cancel_the_transition_before_it_publishes() {
     let snapshot = manager.entities(original).unwrap().clone();
     let revision = manager.revision();
     let entity_count = world.iter_entities().count();
+    let mut scene_events = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
     let mut cursor = begin(
         world,
         SceneTransitionRequest::new(asset(B), SceneTransitionKind::Immediate),
@@ -1181,6 +1199,19 @@ fn a_staging_hook_can_cancel_the_transition_before_it_publishes() {
         event,
         SceneTransitionEvent::Committed { .. } | SceneTransitionEvent::Failed { .. }
     )));
+    assert!(
+        app.world()
+            .iter_entities()
+            .any(|e| e.contains::<FollowOn>())
+    );
+    assert_eq!(scene_events.read(app.world().resource()).count(), 0);
+    step(&mut app, 0, &mut cursor, &mut events);
+    assert_eq!(scene_events.read(app.world().resource()).count(), 0);
+    assert!(
+        app.world()
+            .iter_entities()
+            .all(|e| e.get::<SceneMember>().is_none_or(|m| m.0 == original))
+    );
     assert_original(app.world(), original, &snapshot, revision, entity_count);
 }
 

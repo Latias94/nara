@@ -179,12 +179,8 @@ impl AssetWatcher {
     }
 
     pub fn pending_matches(&self, matches: impl FnOnce(&AssetChange) -> bool) -> bool {
-        self.changes
-            .lock()
-            .unwrap()
-            .batch
-            .as_ref()
-            .is_some_and(|batch| matches(&batch.change))
+        let batch = self.changes.lock().unwrap().batch.clone();
+        batch.is_some_and(|batch| matches(&batch.change))
     }
 
     pub fn take_change(&self) -> notify::Result<Option<AssetChange>> {
@@ -204,16 +200,18 @@ impl AssetWatcher {
 
 #[derive(Default)]
 struct PendingChange {
-    batch: Option<ChangeBatch>,
+    batch: Option<Arc<ChangeBatch>>,
     retry_at: Option<Instant>,
 }
 
+#[derive(Clone)]
 struct ChangeBatch {
     started: Instant,
     deadline: Instant,
     change: AssetChange,
 }
 
+#[derive(Clone)]
 pub struct AssetChange {
     pub kind: ChangeKind,
     pub paths: BTreeSet<PathBuf>,
@@ -243,6 +241,7 @@ impl PendingChange {
         }
         let batch = match &mut self.batch {
             Some(batch) => {
+                let batch = Arc::make_mut(batch);
                 batch.change.kind = batch.change.kind.max(change.kind);
                 // An empty path set requests a full scan. Once requested, a full scan
                 // supersedes every partial path list in this batch.
@@ -253,11 +252,11 @@ impl PendingChange {
                 }
                 batch
             }
-            None => self.batch.insert(ChangeBatch {
+            None => Arc::make_mut(self.batch.insert(Arc::new(ChangeBatch {
                 started: now,
                 deadline: now,
                 change,
-            }),
+            }))),
         };
         batch.deadline = (now + QUIET_INTERVAL).min(batch.started + MAX_BATCH_INTERVAL);
         if batch.change.paths.len() > 4096 {
@@ -282,7 +281,9 @@ impl PendingChange {
             return None;
         }
         self.retry_at = None;
-        self.batch.take().map(|batch| batch.change)
+        self.batch
+            .take()
+            .map(|batch| Arc::unwrap_or_clone(batch).change)
     }
 }
 

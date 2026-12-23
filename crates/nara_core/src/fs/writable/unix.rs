@@ -6,8 +6,8 @@ use std::{
 };
 
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, Stat, fstat, linkat, mkdirat, openat, renameat, statat,
-    unlinkat,
+    AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fstat, mkdirat, openat, renameat,
+    renameat_with, statat, unlinkat,
 };
 
 use super::{READ_FLAGS, open_dir, open_error};
@@ -116,8 +116,9 @@ pub(in crate::fs) fn publish_staging(
     if replace {
         renameat(parent, staging, parent, name)?;
     } else {
-        linkat(parent, staging, parent, name, AtFlags::empty())?;
-        let _ = remove_staging(parent, file, staging);
+        // An existing source must move atomically too. Linking then unlinking can
+        // publish two names and report success despite failing to remove the source.
+        renameat_with(parent, staging, parent, name, RenameFlags::NOREPLACE)?;
     }
     Ok(())
 }
