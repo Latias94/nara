@@ -625,7 +625,7 @@ impl RenderPassRegistry {
         world: &mut World,
         frame: &RenderFramePacket,
     ) -> Result<(), WgpuRenderError> {
-        let RenderFrameTarget::Window(window) = frame.target() else {
+        let Some(window) = frame.presentation_window() else {
             return Ok(());
         };
         let Some(presentation) = self.take_window_submission(window.id, frame.presentation_stamp())
@@ -675,8 +675,8 @@ impl RenderPassRegistry {
         frame: &RenderFramePacket,
         output: Option<&WgpuImageOutput>,
     ) {
-        match frame.target() {
-            RenderFrameTarget::Window(window) => {
+        match (frame.presentation_window(), frame.target()) {
+            (Some(window), _) => {
                 let mut snapshots = super::TargetPresentations::default();
                 for hook in self.hooks() {
                     hook.on_window_submitted(world, frame);
@@ -693,7 +693,7 @@ impl RenderPassRegistry {
                     self.notify_window_discarded(window.id, discarded.stamp);
                 }
             }
-            RenderFrameTarget::Image(image) => {
+            (None, RenderFrameTarget::Image(image)) => {
                 let registration = frame.image_registration();
                 if registration.is_some_and(|registration| !registration.is_live()) {
                     self.finish_unpresented_target(frame, true);
@@ -720,6 +720,9 @@ impl RenderPassRegistry {
                     hook.collect_target_presentation(frame, &mut snapshots);
                 }
                 snapshots.publish(world, frame);
+            }
+            (None, RenderFrameTarget::Window(_)) => {
+                unreachable!("window packet has window metadata")
             }
         }
     }

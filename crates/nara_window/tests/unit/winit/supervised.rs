@@ -187,7 +187,7 @@ fn installed_bridge_receives_authoritative_pause_and_step_boundaries_over_loopba
     let (value, epoch, pause_gen, paused_tick) = decode(&round_trip(read()).payload);
     assert_eq!(value, 3);
     assert_ne!(epoch, 0);
-    let step = round_trip(DevControlCommand::Step.into_frame());
+    let step = round_trip(DevControlCommand::StepFixed { ticks: 1 }.into_frame());
     assert_eq!(
         DevControlEvent::from_frame(&step).unwrap(),
         DevControlEvent::Stepped
@@ -331,7 +331,7 @@ fn framed_controls_follow_runtime_tickets_alongside_plugin_and_telemetry_frames(
             RuntimeState::Paused,
         ),
         (
-            DevControlCommand::Step,
+            DevControlCommand::StepFixed { ticks: 1 },
             DevControlEvent::Stepped,
             RuntimeState::Paused,
         ),
@@ -341,7 +341,7 @@ fn framed_controls_follow_runtime_tickets_alongside_plugin_and_telemetry_frames(
             RuntimeState::Running,
         ),
         (
-            DevControlCommand::Shutdown,
+            DevControlCommand::Stop,
             DevControlEvent::Stopped,
             RuntimeState::Stopped,
         ),
@@ -382,7 +382,7 @@ fn framed_controls_follow_runtime_tickets_alongside_plugin_and_telemetry_frames(
                 |frame| frame == &echo,
             );
         }
-        if command == DevControlCommand::Step {
+        if matches!(command, DevControlCommand::StepFixed { ticks: 1 }) {
             let sample = receive(
                 &mut host,
                 &mut session,
@@ -463,7 +463,10 @@ fn saturated_telemetry_and_plugin_lanes_leave_runtime_controls_available() {
 
     for (command, event) in [
         (DevControlCommand::Pause, DevControlEvent::Paused),
-        (DevControlCommand::Step, DevControlEvent::Stepped),
+        (
+            DevControlCommand::StepFixed { ticks: 1 },
+            DevControlEvent::Stepped,
+        ),
         (DevControlCommand::Resume, DevControlEvent::Running),
     ] {
         for _ in 0..16 {

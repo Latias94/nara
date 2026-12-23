@@ -11,8 +11,7 @@ use fret_wgpu::{BackdropSource, PassTargetKey, UiPassState, UiRenderPass, WgpuUi
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderFrameTarget, RenderPresentationStamp, RenderTarget,
-    ViewportRect,
+    ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, ViewportRect,
     gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
 };
 use nara_render_data::RenderLayers;
@@ -213,7 +212,7 @@ impl RenderPass for FretOverlay {
     }
 
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-        let target = context.frame.target();
+        let window = context.frame.presentation_window();
         let stamp = context.frame.presentation_stamp();
         let view = context.active_view().copied();
         let camera = view.and_then(|view| BillboardCamera::from_mapping(view.mapping_3d()?));
@@ -413,10 +412,13 @@ impl RenderPass for FretOverlay {
                 draw_calls: stats.draw_calls,
                 glyphs: surface.document.draw_list().glyphs().len(),
             };
-            if view.is_some() || matches!(target, RenderFrameTarget::Window(_)) {
+            if view.is_some() || window.is_some() {
                 self.recorded.push(RecordedSurface {
                     id,
-                    target: target.logical_id(),
+                    target: window.map_or_else(
+                        || context.frame.target().logical_id(),
+                        |window| RenderTarget::Window(window.id),
+                    ),
                     stamp,
                     work: surface.work,
                     world: view.map(|view| WorldUiPresentation {
@@ -563,7 +565,7 @@ impl OverlayKind {
         if !self.owns(mode) {
             return Ok(None);
         }
-        let target = context.frame.target();
+        let window = context.frame.presentation_window();
         if let UiSurfaceMode::WorldSpace3d {
             transform,
             size_meters,
@@ -610,12 +612,12 @@ impl OverlayKind {
         if requested != normalize(context.frame.logical_target()) {
             return Ok(None);
         }
-        let (scale, safe_area) = match target {
-            RenderFrameTarget::Window(window) => (
+        let (scale, safe_area) = match window {
+            Some(window) => (
                 window.resolution.scale_factor as f32,
                 window.resolution.safe_area_insets,
             ),
-            RenderFrameTarget::Image(_) => (1.0, WindowSafeAreaInsets::default()),
+            None => (1.0, WindowSafeAreaInsets::default()),
         };
         if !scale.is_finite() || scale <= 0.0 {
             return Err(WgpuRenderError::InvalidTarget(
@@ -624,13 +626,13 @@ impl OverlayKind {
         }
         let width = context.target.extent.width as f32 / scale;
         let height = context.target.extent.height as f32 / scale;
-        let surface = match target {
-            RenderFrameTarget::Window(_) => UiSurface::ScreenOverlay {
+        let surface = match window {
+            Some(_) => UiSurface::ScreenOverlay {
                 width,
                 height,
                 scale_factor: scale,
             },
-            RenderFrameTarget::Image(_) => UiSurface::Offscreen {
+            None => UiSurface::Offscreen {
                 width,
                 height,
                 scale_factor: scale,

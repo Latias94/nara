@@ -10,7 +10,7 @@ impl TargetPresentation for MeshSnapshot {
             return;
         };
         presented.publish(
-            frame.target().logical_id(),
+            frame.presentation_target(),
             nara_render_3d_extract::visibility::presented_meshes(frame, self.0),
         );
     }

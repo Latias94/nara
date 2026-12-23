@@ -18,6 +18,11 @@ pub use startup::{StartupPhase, StartupProgress};
 ))]
 pub mod desktop;
 
+#[cfg(all(
+    feature = "dev-runtime",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub mod dev_launch;
 #[cfg(all(feature = "offscreen", not(target_family = "wasm")))]
 pub mod offscreen;
 #[cfg(all(feature = "offscreen", not(target_family = "wasm")))]

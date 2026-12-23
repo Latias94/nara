@@ -12,6 +12,15 @@ use crate::Round;
 use super::{hud_presentation, presented_game};
 
 pub(super) fn run(app: App) -> Result<(), Box<dyn Error>> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if app
+        .world()
+        .contains_resource::<nara::dev_runtime::DevLaunchConfig>()
+    {
+        let mut app = app;
+        app.run()?;
+        return Ok(());
+    }
     run_supervised_play(
         app,
         Box::new(DesktopPresentationDriver::default()),

@@ -3257,6 +3257,7 @@ dependencies = [
  "nara_camera_rig",
  "nara_content",
  "nara_core",
+ "nara_dev_runtime",
  "nara_ecs",
  "nara_gi_3d",
  "nara_input",
@@ -3592,6 +3593,31 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "nara_dev_runtime"
+version = "0.1.0"
+dependencies = [
+ "nara_app",
+ "nara_core",
+ "nara_dev_protocol",
+ "nara_ecs",
+ "nara_input",
+ "nara_window",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_dev_session"
+version = "0.1.0"
+dependencies = [
+ "nara_app",
+ "nara_cook",
+ "nara_dev_protocol",
+ "nara_dev_runtime",
+ "nara_ecs",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4098,6 +4124,7 @@ dependencies = [
  "nara_cook",
  "nara_core",
  "nara_dev_protocol",
+ "nara_dev_session",
  "nara_ecs",
  "nara_import_baozi",
  "nara_input",
@@ -4350,6 +4377,7 @@ dependencies = [
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_dev_runtime",
  "nara_ecs",
  "nara_render_core",
  "nara_render_settings",

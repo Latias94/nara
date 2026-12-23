@@ -1,0 +1,169 @@
+use std::thread;
+
+use nara_app::{AppExit, RuntimeFrameKind, RuntimeState};
+use nara_dev_runtime::{DevLaunchMode, DevRuntimeHost, DevRuntimeProviders};
+use nara_render_core::gpu::GpuWorkStatus;
+
+use super::*;
+
+/// Pumps simulation and presentation without using a native event loop or blocking on the GPU.
+pub struct SupervisedOffscreenRunner {
+    runner: OffscreenRunner,
+    host: DevRuntimeHost,
+    latest: Option<RenderFrameOutput>,
+    pending: Option<PendingFrame>,
+    last_frame: Instant,
+}
+
+struct PendingFrame {
+    frame: OffscreenFrame,
+    output: RenderFrameOutput,
+    submitted_at: Instant,
+    encode_time: Duration,
+}
+
+impl SupervisedOffscreenRunner {
+    pub fn run_app(app: App) -> Result<AppExit, AppRunError> {
+        let run = || -> Result<AppExit, OffscreenRunnerError> {
+            let host = DevRuntimeHost::connect_from_env(DevLaunchMode::Offscreen)?;
+            let gpu = OffscreenRunner::request_gpu(None, None)?;
+            Self::start(gpu, app, host)?.run()
+        };
+        run().map_err(|error| AppRunError::runner(error.to_string()))
+    }
+
+    pub fn start(
+        gpu: GpuContext,
+        mut app: App,
+        host: DevRuntimeHost,
+    ) -> Result<Self, OffscreenRunnerError> {
+        app.init_resource::<DevRuntimeProviders>()?
+            .world_mut()?
+            .resource_mut::<DevRuntimeProviders>()
+            .set_output(|world: &World| world.contains_resource::<OffscreenWindowPresentation>());
+        let runner = OffscreenRunner::new_window(
+            gpu,
+            app,
+            OffscreenRunnerConfig::default().with_collect_timings(false),
+        )?;
+        Ok(Self {
+            runner,
+            host,
+            latest: None,
+            pending: None,
+            last_frame: Instant::now(),
+        })
+    }
+
+    pub const fn runtime(&self) -> &RuntimeInstance {
+        self.runner.runtime()
+    }
+    pub fn runtime_mut(&mut self) -> &mut RuntimeInstance {
+        self.runner.runtime_mut()
+    }
+
+    pub fn latest_frame(&self) -> Option<&RenderFrameOutput> {
+        self.latest.as_ref()
+    }
+
+    pub fn finish(self) -> Result<(), OffscreenRunnerError> {
+        self.runner.finish()
+    }
+
+    /// Reads the last committed primary frame. The GPU wait belongs to the caller of this API.
+    pub fn readback_latest(&self) -> Result<Option<Vec<u8>>, OffscreenRunnerError> {
+        self.latest
+            .as_ref()
+            .map(|output| self.runner.readback_primary(output))
+            .transpose()
+    }
+
+    pub fn run(mut self) -> Result<AppExit, OffscreenRunnerError> {
+        let result = loop {
+            match self.poll() {
+                Ok(None) => thread::sleep(Duration::from_millis(4)),
+                Ok(Some(exit)) => break Ok(exit),
+                Err(error) => break Err(error),
+            }
+        };
+        let retirement = self.runner.finish();
+        let exit = result?;
+        retirement?;
+        Ok(exit)
+    }
+
+    /// Services a bounded amount of work and yields while a frame is in flight.
+    pub fn poll(&mut self) -> Result<Option<AppExit>, OffscreenRunnerError> {
+        self.poll_output()?;
+        self.host.poll_commands(self.runner.runtime_mut())?;
+        let state = self.runner.runtime().state();
+        if matches!(state, RuntimeState::Stopped | RuntimeState::CloseIncomplete) {
+            self.host.flush(Duration::from_secs(1))?;
+            return Ok(Some(AppExit::Requested));
+        }
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_frame);
+        self.last_frame = now;
+        let frame = self.runner.runtime_mut().drive_elapsed(elapsed)?;
+        if let Some(exit) = frame.frame().and_then(|frame| frame.exit) {
+            return Ok(Some(exit));
+        }
+        if frame.frame_kind() != Some(RuntimeFrameKind::FullFrame) {
+            return Ok(None);
+        }
+        match self.runner.submit() {
+            Ok((frame, output)) => {
+                self.pending = Some(PendingFrame {
+                    frame,
+                    output,
+                    submitted_at: Instant::now(),
+                    encode_time: now.elapsed(),
+                })
+            }
+            Err(
+                OffscreenRunnerError::WindowSuspended
+                | OffscreenRunnerError::Gpu(
+                    WgpuRenderError::TargetsBusy | WgpuRenderError::GpuBoundaryBusy,
+                ),
+            ) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(None)
+    }
+
+    fn poll_output(&mut self) -> Result<(), OffscreenRunnerError> {
+        let Some(pending) = self.pending.as_ref() else {
+            return Ok(());
+        };
+        let gpu = self.runner.renderer.poll_gpu().map(drop);
+        let complete = match gpu {
+            Ok(())
+                if pending.output.report.ticket.status() == GpuWorkStatus::Pending
+                    && pending.submitted_at.elapsed() < self.runner.config.gpu_timeout =>
+            {
+                return Ok(());
+            }
+            Ok(()) if pending.output.report.ticket.status() == GpuWorkStatus::Complete => Ok(()),
+            Ok(()) => Err(WgpuRenderError::Device(
+                "offscreen frame did not complete".into(),
+            )),
+            Err(error) => Err(error),
+        };
+        let pending = self.pending.take().expect("submission was pending");
+        match self
+            .runner
+            .complete(pending.frame, pending.output, pending.encode_time, complete)
+        {
+            Ok(output) => self.latest = Some(output),
+            Err(
+                OffscreenRunnerError::MissingImage(_)
+                | OffscreenRunnerError::Gpu(WgpuRenderError::IncompleteImage(_)),
+            ) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}

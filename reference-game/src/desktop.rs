@@ -142,6 +142,13 @@ fn run_smoke(probe: probe::Smoke) -> Result<(), Box<dyn Error>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn persistent_title_app() -> Result<App, Box<dyn Error>> {
+    #[cfg(all(
+        feature = "editor-play",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    if nara::dev_runtime::launch_mode()? != nara::dev_runtime::DevLaunchMode::Windowed {
+        return title_app(Campaign::default(), None);
+    }
     let open = |slot| {
         SaveStore::for_app("night-relay")
             .map_err(|error| {
@@ -314,6 +321,12 @@ fn desktop_app(
         plugins
     };
     app.add_plugins(plugins)?;
+    #[cfg(all(
+        feature = "editor-play",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    let process_owned_gamepad = process_owned_gamepad
+        && nara::dev_runtime::launch_mode()? == nara::dev_runtime::DevLaunchMode::Windowed;
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if process_owned_gamepad {
         app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;

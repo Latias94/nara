@@ -230,17 +230,20 @@ impl<'channel> PlayProtocol<'channel> {
             Err(error) => error.to_string(),
             Ok(_) if !self.ready => "the game is not ready".into(),
             Ok(_) if self.pending.is_some() => "another control is pending".into(),
-            Ok(command) => match session.request_control(runtime_control(command)) {
-                RuntimeControlRequestResult::Accepted(ticket) => {
-                    self.pending = Some(PendingControl {
-                        command,
-                        sequence: frame.sequence,
-                        ticket,
-                    });
-                    return;
+            Ok(command) => {
+                match runtime_control(&command).map(|control| session.request_control(control)) {
+                    Some(RuntimeControlRequestResult::Accepted(ticket)) => {
+                        self.pending = Some(PendingControl {
+                            command,
+                            sequence: frame.sequence,
+                            ticket,
+                        });
+                        return;
+                    }
+                    Some(RuntimeControlRequestResult::Rejected(reason)) => format!("{reason:?}"),
+                    None => "this Play runner does not support dev-session takeover".into(),
                 }
-                RuntimeControlRequestResult::Rejected(reason) => format!("{reason:?}"),
-            },
+            }
         };
         self.reply = Some((
             frame.sequence,
@@ -261,7 +264,7 @@ impl<'channel> PlayProtocol<'channel> {
         }
         let event = match session.control_status(pending.ticket) {
             Some(RuntimeControlStatus::Pending) => return Ok(()),
-            Some(RuntimeControlStatus::Applied) => match pending.command {
+            Some(RuntimeControlStatus::Applied) => match &pending.command {
                 DevControlCommand::Pause => {
                     if progress == WinitRunProgress::Running {
                         session.set_control_flow(WinitControlFlow::Wait)?;
@@ -274,8 +277,9 @@ impl<'channel> PlayProtocol<'channel> {
                     }
                     DevControlEvent::Running
                 }
-                DevControlCommand::Step => DevControlEvent::Stepped,
-                DevControlCommand::Shutdown => DevControlEvent::Stopped,
+                DevControlCommand::StepFixed { ticks: 1 } => DevControlEvent::Stepped,
+                DevControlCommand::Stop => DevControlEvent::Stopped,
+                _ => unreachable!("only admitted Play controls have tickets"),
             },
             status => DevControlEvent::Rejected {
                 reason: format!("runtime control did not complete: {status:?}"),
@@ -327,13 +331,14 @@ fn send_pending_reply(
     }
 }
 
-fn runtime_control(command: DevControlCommand) -> RuntimeControl {
-    match command {
+fn runtime_control(command: &DevControlCommand) -> Option<RuntimeControl> {
+    Some(match command {
         DevControlCommand::Pause => RuntimeControl::Pause,
         DevControlCommand::Resume => RuntimeControl::Resume,
-        DevControlCommand::Step => RuntimeControl::StepFixedTick,
-        DevControlCommand::Shutdown => RuntimeControl::Stop,
-    }
+        DevControlCommand::StepFixed { ticks: 1 } => RuntimeControl::StepFixedTick,
+        DevControlCommand::Stop => RuntimeControl::Stop,
+        _ => return None,
+    })
 }
 
 fn report_telemetry(runtime: &RuntimeInstance, sender: &DevChannelSender) -> io::Result<()> {

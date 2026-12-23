@@ -25,7 +25,7 @@ source = [
     "nara/asset-image-import",
 ]
 hot-reload = ["source", "nara_asset/hot-reload", "nara_scene/hot-reload"]
-editor-play = ["desktop", "hot-reload", "nara/supervised-play"]
+editor-play = ["desktop", "hot-reload", "nara/dev-agent"]
 simulation = ["nara/physics-2d", "nara/audio", "nara/save", "nara/replay"]
 replay-probe = ["desktop", "nara/serde"]
 desktop = [

@@ -19,6 +19,9 @@ nara_window = { workspace = true, optional = true, features = ["runtime"] }
 thiserror.workspace = true
 wgpu = { workspace = true, optional = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_dev_runtime = { workspace = true, optional = true }
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 crc32fast = { version = "1.5", optional = true }
 flate2 = { workspace = true, optional = true }
@@ -59,6 +62,7 @@ wgpu = [
     "dep:wgpu",
 ]
 offscreen = ["wgpu", "png"]
+dev-runtime = ["offscreen", "dep:nara_dev_runtime"]
 timestamp-support = ["wgpu", "nara_render_core/timestamp-support"]
 gpu-timestamps = ["timestamp-support", "nara_render_core/gpu-timestamps"]
 render-diagnostics = ["gpu-timestamps", "nara_render_core/render-diagnostics"]

@@ -7,7 +7,7 @@ use crate::{ProjectedWorldHud, UiPresentation};
 
 impl FretOverlay {
     fn publish(&mut self, frame: &RenderFramePacket) {
-        let target = frame.target().logical_id();
+        let target = frame.presentation_target();
         let stamp = frame.presentation_stamp();
         let window = target.window_id(None);
         let world_overlay = matches!(self.kind, OverlayKind::World);
@@ -76,10 +76,10 @@ impl FretOverlay {
 
 impl RenderPresentationHook for FretOverlay {
     fn on_window_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.retire_unused_pass_states(Some(frame.target().logical_id()));
-        let RenderFrameTarget::Window(window) = frame.target() else {
+        let Some(window) = frame.presentation_window() else {
             return;
         };
+        self.retire_unused_pass_states(Some(RenderTarget::Window(window.id)));
         let stamp = frame.presentation_stamp();
         // Recording and submission borrow the same immutable World. The host may
         // run another extraction before it actually displays this window.
@@ -110,7 +110,7 @@ impl RenderPresentationHook for FretOverlay {
         world: &mut World,
         frame: &RenderFramePacket,
     ) -> Result<(), WgpuRenderError> {
-        let RenderFrameTarget::Window(window) = frame.target() else {
+        let Some(window) = frame.presentation_window() else {
             return Ok(());
         };
         if let Some(snapshot) = self

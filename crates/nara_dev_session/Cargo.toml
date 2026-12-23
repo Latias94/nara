@@ -1,0 +1,18 @@
+[package]
+name = "nara_dev_session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native supervisor for authenticated Nara development sessions."
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_cook.workspace = true
+nara_dev_protocol.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_app.workspace = true
+nara_dev_runtime.workspace = true
+nara_ecs.workspace = true

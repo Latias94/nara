@@ -58,6 +58,17 @@ pub struct WindowSurfaceStamp {
     pub geometry: WindowGeometryGen,
 }
 
+impl WindowSurfaceStamp {
+    /// Identifies a logical window backed by an offscreen image owned by a runtime.
+    pub const fn offscreen(window: WindowId, runtime: u64, geometry: u64) -> Self {
+        Self {
+            window,
+            binding: SurfaceBindingGen(runtime),
+            geometry: WindowGeometryGen(geometry),
+        }
+    }
+}
+
 /// Identity of the presented geometry used by picking and the platform IME.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowPresentationStamp {

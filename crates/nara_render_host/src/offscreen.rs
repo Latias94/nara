@@ -30,10 +30,25 @@ use nara_render_core::{
     gpu::{GpuScopeKind, SubmissionTicket},
     graph::PassId,
 };
+use nara_window::{PrimaryWindow, Window};
 #[cfg(feature = "timestamp-support")]
 use std::collections::BTreeMap;
 
 use crate::png::{ReadbackError, unpremultiply_srgb_rgba8, write_rgba8_png};
+
+mod window;
+pub use window::OffscreenWindowPresentation;
+use window::WindowBacking;
+#[cfg(all(
+    feature = "dev-runtime",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+mod supervised;
+#[cfg(all(
+    feature = "dev-runtime",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub use supervised::SupervisedOffscreenRunner;
 
 /// An image-only frame built from one extraction snapshot, including its target dependencies.
 pub struct OffscreenFrame(RenderFrame);
@@ -49,6 +64,23 @@ impl OffscreenFrame {
         let mut builder = RenderFrameBuilder::new(generation, frame_index, views);
         builder.add_image_targets(views.image_targets());
         builder.build().map(Self)
+    }
+
+    fn capture_window(
+        views: &ExtractedViews,
+        frame_index: u64,
+        generation: RenderFrameSourceGeneration,
+        window: &Window,
+        image: RenderImagePacket,
+    ) -> Result<Self, RenderFramePacketError> {
+        let mut builder = RenderFrameBuilder::new(generation, frame_index, views);
+        builder.primary_window(Some(window.id));
+        builder.add_window(window, true);
+        builder.add_image_targets(views.image_targets());
+        builder
+            .build()?
+            .with_window_backing(window.id, image)
+            .map(Self)
     }
 
     /// Submits the frame and returns its image leases. The caller owns GPU completion waits.
@@ -320,6 +352,12 @@ pub enum OffscreenRunnerError {
     ZeroFrames,
     #[error("offscreen runner has no primary image")]
     NoPrimaryImage,
+    #[error(transparent)]
+    Channel(#[from] std::io::Error),
+    #[error("offscreen primary window is suspended")]
+    WindowSuspended,
+    #[error("offscreen runner requires a nonzero primary window")]
+    MissingPrimaryWindow,
     #[error("offscreen frame did not produce image {0:?}")]
     MissingImage(Handle<RenderImage2d>),
     #[error("steady frame {frame_index} allocated GPU resources: {work:?}")]
@@ -381,6 +419,7 @@ pub struct OffscreenRunner {
     config: OffscreenRunnerConfig,
     frame_index: u64,
     samples: TimingSamples,
+    window: Option<WindowBacking>,
 }
 
 impl OffscreenRunner {
@@ -410,6 +449,34 @@ impl OffscreenRunner {
         config: OffscreenRunnerConfig,
     ) -> Result<Self, OffscreenRunnerError> {
         Self::start_with_renderer(Renderer::new(gpu), app, primary_image, config)
+    }
+
+    /// Starts an app whose logical primary window is backed by an offscreen image.
+    pub fn new_window(
+        gpu: GpuContext,
+        mut app: App,
+        config: OffscreenRunnerConfig,
+    ) -> Result<Self, OffscreenRunnerError> {
+        Self::prepare(&mut app, None, config)?;
+        let image = RenderImage2d::allocate_handle()?;
+        let mut runner = Self::start::<OffscreenRunnerError>(
+            Renderer::new(gpu),
+            app,
+            Some(image),
+            config,
+            |_, _| Ok(()),
+        )?;
+        runner.window = Some(WindowBacking::default());
+        runner.refresh_window()?;
+        if runner
+            .window
+            .as_ref()
+            .and_then(|backing| backing.window.as_ref())
+            .is_none()
+        {
+            return Err(OffscreenRunnerError::MissingPrimaryWindow);
+        }
+        Ok(runner)
     }
 
     /// Starts a new runtime on an existing renderer, adopting any nonconflicting app passes.
@@ -483,6 +550,7 @@ impl OffscreenRunner {
             config,
             frame_index: 0,
             samples: TimingSamples::default(),
+            window: None,
         };
         runner.adopt_pending_passes()?;
         let outcome = runner
@@ -538,6 +606,7 @@ impl OffscreenRunner {
     /// Advances the runtime, renders, and waits for the submission to complete.
     pub fn step(&mut self, delta: Duration) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         let start = Instant::now();
+        self.refresh_window()?;
         let frame = self.runtime.drive(delta)?.frame();
         let exit = frame.and_then(|frame| frame.exit);
         if frame.is_none() || exit.is_some() {
@@ -561,12 +630,33 @@ impl OffscreenRunner {
     }
 
     fn render(&mut self, start: Instant) -> Result<RenderFrameOutput, OffscreenRunnerError> {
+        let (frame, output) = self.submit()?;
+        let elapsed = start.elapsed();
+        let completion = poll_gpu(
+            self.renderer.context(),
+            Some(output.report.submission.clone()),
+            self.config.gpu_timeout,
+        )
+        .and_then(|_| self.renderer.poll_gpu().map(drop));
+        self.complete(frame, output, elapsed, completion)
+    }
+
+    fn submit(&mut self) -> Result<(OffscreenFrame, RenderFrameOutput), OffscreenRunnerError> {
         self.adopt_pending_passes()?;
+        self.refresh_window()?;
         let index = self
             .frame_index
             .checked_add(1)
             .ok_or(WgpuRenderError::Capacity("offscreen frame index"))?;
         let generation = self.runtime.generation().into();
+        if let Some(backing) = &self.window
+            && backing
+                .window
+                .as_ref()
+                .is_none_or(|window| window.resolution.is_zero_sized())
+        {
+            return Err(OffscreenRunnerError::WindowSuspended);
+        }
         let captured = self
             .runtime
             .world()
@@ -575,7 +665,26 @@ impl OffscreenRunner {
                 "missing offscreen view extraction",
             ))
             .and_then(|views| {
-                OffscreenFrame::capture(views, index, generation).map_err(Into::into)
+                if let Some(backing) = &self.window {
+                    let window = backing
+                        .window
+                        .as_ref()
+                        .filter(|window| !window.resolution.is_zero_sized())
+                        .ok_or(WgpuRenderError::InvalidTarget(
+                            "offscreen primary window is suspended",
+                        ))?;
+                    let image = RenderImagePacket::new(
+                        self.primary.expect("window backing owns an image"),
+                        Extent2d {
+                            width: window.resolution.physical_width,
+                            height: window.resolution.physical_height,
+                        },
+                    )?;
+                    OffscreenFrame::capture_window(views, index, generation, window, image)
+                        .map_err(Into::into)
+                } else {
+                    OffscreenFrame::capture(views, index, generation).map_err(Into::into)
+                }
             });
         let frame = match captured {
             Ok(frame) => frame,
@@ -594,39 +703,56 @@ impl OffscreenRunner {
                 return Err(error.into());
             }
         };
-        let output = self
+        match self
             .renderer
-            .render_frame(self.runtime.world(), &frame.0, &[]);
-        let elapsed = start.elapsed();
-        let completion = if let Ok(output) = &output {
-            self.frame_index = index;
-            poll_gpu(
-                self.renderer.context(),
-                Some(output.report.submission.clone()),
-                self.config.gpu_timeout,
-            )
-            .and_then(|_| self.renderer.poll_gpu().map(drop))
-        } else {
-            Ok(())
-        };
-        let validated = output
-            .map_err(OffscreenRunnerError::from)
-            .and_then(|output| {
-                completion?;
-                let primary = self
-                    .primary
-                    .map(|primary| {
-                        let (packet, _) = Self::image(&output, primary)?;
-                        output
-                            .report
-                            .presented_packet(RenderFrameTarget::Image(*packet))
-                            .map(|_| *packet)
-                            .ok_or(OffscreenRunnerError::MissingImage(primary))
-                    })
-                    .transpose()?;
-                frame.validate(&output)?;
-                Ok((output, primary))
-            });
+            .render_frame(self.runtime.world(), &frame.0, &[])
+        {
+            Ok(output) => {
+                self.frame_index = index;
+                Ok((frame, output))
+            }
+            Err(error) => {
+                self.runtime.with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| frame.finish(world, false))
+                })?;
+                Err(error.into())
+            }
+        }
+    }
+
+    fn complete(
+        &mut self,
+        frame: OffscreenFrame,
+        output: RenderFrameOutput,
+        elapsed: Duration,
+        completion: Result<(), WgpuRenderError>,
+    ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
+        let index = self.frame_index;
+        let validated = (|| {
+            completion?;
+            let primary = self
+                .primary
+                .map(|primary| {
+                    let (packet, _) = Self::image(&output, primary)?;
+                    output
+                        .report
+                        .presented_packet(RenderFrameTarget::Image(*packet))
+                        .map(|_| *packet)
+                        .ok_or(OffscreenRunnerError::MissingImage(primary))
+                })
+                .transpose()?;
+            frame.validate(&output)?;
+            Ok::<_, OffscreenRunnerError>(primary)
+        })();
+        if let Some(backing) = &self.window {
+            backing.commit(
+                &mut self.runtime,
+                &mut self.renderer,
+                &frame.0,
+                &output,
+                validated.is_ok(),
+            )?;
+        }
         let observation = self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 frame.finish(world, validated.is_ok());
@@ -636,7 +762,7 @@ impl OffscreenRunner {
         if let Some(fault) = observation.post_operation_fault {
             return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
         }
-        let (output, _primary) = validated?;
+        let _primary = validated?;
         let steady = index > self.config.warmup_frames;
         let work = output.report.work;
         if steady
@@ -667,6 +793,25 @@ impl OffscreenRunner {
                 .record_gpu(&self.renderer, output.report.ticket.ticket());
         }
         Ok(output)
+    }
+
+    fn refresh_window(&mut self) -> Result<(), OffscreenRunnerError> {
+        if let Some(backing) = &mut self.window {
+            let window = self
+                .runtime
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| {
+                        world
+                            .query_filtered::<&Window, nara_ecs::With<PrimaryWindow>>()
+                            .single(world)
+                            .ok()
+                            .cloned()
+                    })
+                })?
+                .output;
+            backing.refresh(&mut self.runtime, &mut self.renderer, window)?;
+        }
+        Ok(())
     }
 
     fn adopt_pending_passes(&mut self) -> Result<(), OffscreenRunnerError> {

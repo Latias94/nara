@@ -693,7 +693,7 @@ fn snapshot_game_helper() {
                 DevControlEvent::Paused
             }
             DevControlCommand::Resume => DevControlEvent::Running,
-            DevControlCommand::Step => {
+            DevControlCommand::StepFixed { ticks: 1 } => {
                 if let Some(game) = &mut runtime {
                     game.step();
                 } else {
@@ -702,7 +702,7 @@ fn snapshot_game_helper() {
                 }
                 DevControlEvent::Stepped
             }
-            DevControlCommand::Shutdown => {
+            DevControlCommand::Stop => {
                 sender
                     .send_frame(DevControlEvent::Stopped.into_frame(frame.sequence))
                     .unwrap();
@@ -727,6 +727,7 @@ fn snapshot_game_helper() {
                 }
                 return;
             }
+            command => panic!("unexpected Snapshot Play command: {command:?}"),
         };
         sender.send_frame(event.into_frame(frame.sequence)).unwrap();
     }

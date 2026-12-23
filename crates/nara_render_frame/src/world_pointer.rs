@@ -356,7 +356,7 @@ impl PresentedRay3d {
         let window = packet.source_window().unwrap_or(WindowId::PRIMARY);
         Self::project(
             window,
-            packet.target().logical_id(),
+            packet.presentation_target(),
             stamp,
             view,
             raster_position,
@@ -654,8 +654,8 @@ fn contains(point: Vec2, min: Vec2, max: Vec2) -> bool {
 /// Publishes the camera mapping after the host successfully presents this window packet.
 ///
 /// Pass `None` when the rendered output has no declared inverse mapping. This and a successful
-/// overlay with no world views clear picking for this window. Offscreen image packets leave
-/// window picking alone.
+/// overlay with no world views clear picking for this window. Image packets without a logical
+/// window backing leave window picking alone.
 pub fn publish_presented_world_frame(
     world: &mut World,
     packet: &RenderFramePacket,
@@ -685,7 +685,7 @@ fn publish_world_frame(
     mapping: Option<WorldInputMapping2d>,
     authority: Option<(BackendWindowHandles, WindowPresentationStamp)>,
 ) {
-    let RenderFrameTarget::Window(window) = packet.target() else {
+    let Some(window) = packet.presentation_window() else {
         return;
     };
     if authority.is_none() {

@@ -361,6 +361,14 @@ export component Hud() {
     renderer.check_errors().unwrap();
 }
 
+#[cfg(all(
+    feature = "dev-agent",
+    feature = "presentation-2d",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+#[path = "ordered_hierarchy/offscreen_session.rs"]
+mod offscreen_session;
+
 const SLICED_HUD: &str = r#"@fret(1)
 
 export component Hud() {

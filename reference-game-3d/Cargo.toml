@@ -37,7 +37,7 @@ editor-play = [
     "nara/nav-bake-3d",
     "nara/scene-cook",
     "nara/shader-authoring",
-    "nara/supervised-play",
+    "nara/dev-agent",
     "nara/ui-authoring",
 ]
 

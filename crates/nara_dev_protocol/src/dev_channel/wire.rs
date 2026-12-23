@@ -227,35 +227,128 @@ fn valid_topic(topic: &[u8]) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DevControlCommand {
-    Pause = 0,
-    Resume = 1,
-    Step = 2,
-    Shutdown = 3,
+    Pause,
+    Resume,
+    StepFixed { ticks: u32 },
+    Stop,
+    StepHostFrame,
+    QueryReadiness,
+    AcquireLease { client_id: String },
+    ReleaseLease { lease_id: u64 },
 }
 
 impl DevControlCommand {
     pub fn into_frame(self) -> DevChannelFrame {
-        DevChannelFrame::request(TOPIC_CONTROL, DevFrameEncoding::Binary, vec![self as u8])
+        DevControlRequest {
+            command: self,
+            lease_id: None,
+        }
+        .into_frame()
+    }
+
+    pub fn from_frame(frame: &DevChannelFrame) -> io::Result<Self> {
+        let request = DevControlRequest::from_frame(frame)?;
+        if request.lease_id.is_some() {
+            return Err(invalid("unexpected mutation lease"));
+        }
+        Ok(request.command)
+    }
+}
+
+/// Session mutations carry the lease of the caller that issued the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevControlRequest {
+    pub command: DevControlCommand,
+    pub lease_id: Option<u64>,
+}
+
+impl DevControlRequest {
+    pub fn into_frame(self) -> DevChannelFrame {
+        let mut payload = Vec::new();
+        if let Some(lease_id) = self.lease_id {
+            payload.push(0xff);
+            payload.extend(lease_id.to_le_bytes());
+        }
+        match self.command {
+            DevControlCommand::Pause => payload.push(0),
+            DevControlCommand::Resume => payload.push(1),
+            DevControlCommand::StepFixed { ticks: 1 } => payload.push(2),
+            DevControlCommand::Stop => payload.push(3),
+            DevControlCommand::StepFixed { ticks } => {
+                payload.push(4);
+                payload.extend(ticks.to_le_bytes());
+            }
+            DevControlCommand::StepHostFrame => payload.push(5),
+            DevControlCommand::QueryReadiness => payload.push(6),
+            DevControlCommand::AcquireLease { client_id } => {
+                payload.push(7);
+                payload.extend(client_id.into_bytes());
+            }
+            DevControlCommand::ReleaseLease { lease_id } => {
+                payload.push(8);
+                payload.extend(lease_id.to_le_bytes());
+            }
+        }
+        DevChannelFrame::request(TOPIC_CONTROL, DevFrameEncoding::Binary, payload)
     }
 
     pub fn from_frame(frame: &DevChannelFrame) -> io::Result<Self> {
         if !matches_frame(frame, TOPIC_CONTROL, DevFrameKind::Request) {
             return Err(invalid("expected a development control request"));
         }
-        match frame.payload.as_slice() {
-            [0] => Ok(Self::Pause),
-            [1] => Ok(Self::Resume),
-            [2] => Ok(Self::Step),
-            [3] => Ok(Self::Shutdown),
-            _ => Err(invalid("invalid development control command")),
-        }
+        let payload = frame.payload.as_slice();
+        let (lease_id, payload) = if let Some(leased) = payload.strip_prefix(&[0xff]) {
+            let (id, command) = leased
+                .split_at_checked(8)
+                .ok_or_else(|| invalid("missing mutation lease identifier"))?;
+            (Some(decode_lease(id)?), command)
+        } else {
+            (None, payload)
+        };
+        let command = match payload {
+            [0] => DevControlCommand::Pause,
+            [1] => DevControlCommand::Resume,
+            [2] => DevControlCommand::StepFixed { ticks: 1 },
+            [3] => DevControlCommand::Stop,
+            [4, a, b, c, d] if u32::from_le_bytes([*a, *b, *c, *d]) > 0 => {
+                DevControlCommand::StepFixed {
+                    ticks: u32::from_le_bytes([*a, *b, *c, *d]),
+                }
+            }
+            [5] => DevControlCommand::StepHostFrame,
+            [6] => DevControlCommand::QueryReadiness,
+            [7, client_id @ ..] if !client_id.is_empty() && client_id.len() <= 128 => {
+                DevControlCommand::AcquireLease {
+                    client_id: control_text(client_id)?,
+                }
+            }
+            [8, id @ ..] => DevControlCommand::ReleaseLease {
+                lease_id: decode_lease(id)?,
+            },
+            _ => return Err(invalid("invalid development control command")),
+        };
+        Ok(Self { command, lease_id })
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+fn decode_lease(bytes: &[u8]) -> io::Result<u64> {
+    match <[u8; 8]>::try_from(bytes).map(u64::from_le_bytes) {
+        Ok(id) if id != 0 => Ok(id),
+        _ => Err(invalid("invalid mutation lease identifier")),
+    }
+}
+
+fn control_text(bytes: &[u8]) -> io::Result<String> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| invalid("invalid development control text"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DevControlEvent {
     Ready,
     Paused,
@@ -263,10 +356,14 @@ pub enum DevControlEvent {
     Stepped,
     Stopped,
     Rejected { reason: String },
+    Readiness(super::SessionReadiness),
+    LeaseGranted { lease_id: u64 },
+    LeaseRevoked { reason: String },
+    UnsupportedTakeover { reason: String },
 }
 
 impl DevControlEvent {
-    /// Ready starts a new event. Other variants acknowledge the supplied request sequence.
+    /// A zero sequence publishes readiness or lease revocation as an event.
     pub fn into_frame(self, sequence: u64) -> DevChannelFrame {
         let payload = match self {
             Self::Ready => {
@@ -276,35 +373,91 @@ impl DevControlEvent {
             Self::Running => vec![2],
             Self::Stepped => vec![3],
             Self::Stopped => vec![4],
-            Self::Rejected { reason } => {
-                let mut payload = vec![5];
-                payload.extend(reason.into_bytes());
+            Self::Rejected { reason } => text_payload(5, reason),
+            Self::Readiness(readiness) => vec![
+                6,
+                u8::from(readiness.simulation_ready)
+                    | (u8::from(readiness.content_ready) << 1)
+                    | (u8::from(readiness.first_output_ready) << 2)
+                    | (u8::from(readiness.output_applicable) << 3),
+            ],
+            Self::LeaseGranted { lease_id } => {
+                let mut payload = vec![7];
+                payload.extend(lease_id.to_le_bytes());
                 payload
             }
+            Self::LeaseRevoked { reason } => text_payload(8, reason),
+            Self::UnsupportedTakeover { reason } => text_payload(9, reason),
         };
-        DevChannelFrame::ack(sequence, TOPIC_CONTROL, DevFrameEncoding::Binary, payload)
+        if sequence == 0 && matches!(payload.first(), Some(6 | 8 | 9)) {
+            DevChannelFrame::event(TOPIC_CONTROL, DevFrameEncoding::Binary, payload)
+        } else {
+            DevChannelFrame::ack(sequence, TOPIC_CONTROL, DevFrameEncoding::Binary, payload)
+        }
     }
 
     pub fn from_frame(frame: &DevChannelFrame) -> io::Result<Self> {
-        if matches_frame(frame, TOPIC_CONTROL, DevFrameKind::Event) && frame.payload == [0] {
-            return Ok(Self::Ready);
-        }
-        if !matches_frame(frame, TOPIC_CONTROL, DevFrameKind::Ack) {
-            return Err(invalid("expected a development control acknowledgment"));
-        }
+        let ack = matches_frame(frame, TOPIC_CONTROL, DevFrameKind::Ack);
+        let event = matches_frame(frame, TOPIC_CONTROL, DevFrameKind::Event);
         match frame.payload.as_slice() {
-            [1] => Ok(Self::Paused),
-            [2] => Ok(Self::Running),
-            [3] => Ok(Self::Stepped),
-            [4] => Ok(Self::Stopped),
-            [5, reason @ ..] => Ok(Self::Rejected {
-                reason: std::str::from_utf8(reason)
-                    .map_err(|_| invalid("development control rejection is not UTF-8"))?
-                    .to_owned(),
+            [0] if event => Ok(Self::Ready),
+            [1] if ack => Ok(Self::Paused),
+            [2] if ack => Ok(Self::Running),
+            [3] if ack => Ok(Self::Stepped),
+            [4] if ack => Ok(Self::Stopped),
+            [5, reason @ ..] if ack => Ok(Self::Rejected {
+                reason: control_text(reason)?,
+            }),
+            [6, bits] if (ack || event) && bits & 0xf0 == 0 && (bits & 4 == 0 || bits & 8 != 0) => {
+                Ok(Self::Readiness(super::SessionReadiness {
+                    simulation_ready: bits & 1 != 0,
+                    content_ready: bits & 2 != 0,
+                    first_output_ready: bits & 4 != 0,
+                    output_applicable: bits & 8 != 0,
+                }))
+            }
+            [7, id @ ..] if ack => Ok(Self::LeaseGranted {
+                lease_id: decode_lease(id)?,
+            }),
+            [8, reason @ ..] if ack || event => Ok(Self::LeaseRevoked {
+                reason: control_text(reason)?,
+            }),
+            [9, reason @ ..] if ack || event => Ok(Self::UnsupportedTakeover {
+                reason: control_text(reason)?,
             }),
             _ => Err(invalid("invalid development control event")),
         }
     }
+}
+
+fn text_payload(opcode: u8, text: String) -> Vec<u8> {
+    let mut payload = vec![opcode];
+    payload.extend(text.into_bytes());
+    payload
+}
+
+#[test]
+fn leased_controls_round_trip_and_preserve_editor_opcodes() {
+    assert_eq!(
+        DevControlCommand::StepFixed { ticks: 1 }
+            .into_frame()
+            .payload,
+        [2]
+    );
+    assert_eq!(DevControlCommand::Stop.into_frame().payload, [3]);
+    let request = DevControlRequest {
+        command: DevControlCommand::StepFixed { ticks: 3 },
+        lease_id: Some(42),
+    };
+    let mut frame = request.clone().into_frame();
+    assert_eq!(DevControlRequest::from_frame(&frame).unwrap(), request);
+    assert!(DevControlCommand::from_frame(&frame).is_err());
+    frame.payload[1] = 0;
+    assert!(DevControlRequest::from_frame(&frame).is_err());
+    assert!(
+        DevControlCommand::from_frame(&DevControlCommand::StepFixed { ticks: 0 }.into_frame())
+            .is_err()
+    );
 }
 
 /// The compact v1 telemetry sample has fixed-width little-endian fields.

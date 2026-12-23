@@ -173,11 +173,27 @@ impl Plugin for DesktopPresentationPlugin {
     }
 }
 
+#[cfg(all(
+    feature = "dev-runtime",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+mod dev_session;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn run(app: App) -> Result<AppExit, AppRunError> {
     app.world()
         .resource::<StartupTimeline>()
         .enter(StartupPhase::SceneBuild);
+    #[cfg(all(
+        feature = "dev-runtime",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    if app
+        .world()
+        .contains_resource::<nara_dev_runtime::DevLaunchConfig>()
+    {
+        return dev_session::run(app);
+    }
     let runtime = RuntimeInstance::start(app)?;
     let mut session = WinitRunner::default().start_with_presentation_on(
         runtime,

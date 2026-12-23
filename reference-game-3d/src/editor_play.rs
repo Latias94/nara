@@ -34,6 +34,14 @@ pub(super) fn run(mut app: App, document: DocumentId) -> GameResult<()> {
     })?;
     app.add_plugin(nara::LiveBridgePlugin)?;
     app.register_runtime_access::<Transform>(RuntimeComponentPermissions::read_write())?;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if app
+        .world()
+        .contains_resource::<nara::dev_runtime::DevLaunchConfig>()
+    {
+        app.run()?;
+        return Ok(());
+    }
     run_supervised_play(
         app,
         Box::new(DesktopPresentationDriver::default()),

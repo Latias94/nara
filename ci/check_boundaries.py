@@ -33,7 +33,7 @@ EDITOR_CRATES = (
 )
 UI_PACKAGE_PATTERN = r"^(?:dockspace|fret|egui|iced|slint|gtk4?|imgui)(?:[-_]|$)"
 TOOLING_PACKAGES = (
-    "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot",
+    "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot", "nara_dev_session",
 )
 PROJECT_SOURCE_LIMIT = 15_000
 TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
@@ -41,10 +41,11 @@ DEPENDENCY_BANS = re.compile(
     rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
     r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
 )
+DEV_SESSION_PACKAGES = {"nara_dev_runtime", "nara_dev_session"}
 FRET_SOURCE_BANS = r"^fret[-_](?:compiler|syntax)$"
 ATLAS_TOOLS = r"^(?:tex-packer-core|tex-packer-layout|jagua-rs)$"
 SPRITE_ANIM_BANS = re.compile(rf"{ATLAS_TOOLS}|^(?:wgpu|winit|nara_render_core|nara_render_2d|nara_render_3d|image)$")
-SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|rerecast)$")
+SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|rerecast|nara_dev_protocol|nara_dev_runtime)$")
 ASSET_CRATES = ("nara_asset", "nara_asset_core", "nara_asset_npak", "nara_asset_formats", "nara_asset_authoring")
 ASSET_CLASSIFICATION = Path("crates/nara_asset_core/src/classification.rs")
 SHIPPING_ASSET_BANS = re.compile(
@@ -336,7 +337,7 @@ def check_vfx_3d_runtime():
 def check_tooling_boundaries():
     all_configurations = ("--all-features", "--target", "all")
     headless = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
-    for package in ("nara_bake_lighting", "nara_nav_bake", "nara_cook", "nara_project", "nara_cli"):
+    for package in ("nara_bake_lighting", "nara_nav_bake", "nara_cook", "nara_project", "nara_cli", *sorted(DEV_SESSION_PACKAGES)):
         check_dependencies(package, headless, *all_configurations)
     check_dependencies(
         "nara_manifest",
@@ -398,7 +399,7 @@ def check_shipping_profile_features(features):
         visited = set()
         while pending:
             feature = pending.pop()
-            if feature in DEV_PROFILES:
+            if feature in (*DEV_PROFILES, "dev-agent", "supervised-play", "dep:nara_dev_runtime"):
                 raise SystemExit(f"Shipping profile {profile} enables {feature}")
             if feature not in visited:
                 visited.add(feature)
@@ -678,10 +679,13 @@ def check_play_graph(graph, arguments, *, development=False):
                 raise SystemExit(f"Unexpected 3D material shaders for {' '.join(arguments)}")
             if "nara_vfx_3d" in graph:
                 raise SystemExit(f"Unexpected 3D VFX for {' '.join(arguments)}")
-    play = found & {"nara_window/supervised-play"}
+    play = found & {"nara_window/supervised-play", "nara/dev-agent", "nara_render_host/dev-runtime"}
+    play.update(DEV_SESSION_PACKAGES & graph.keys())
     if "nara_dev_protocol" in graph:
         play.add("nara_dev_protocol")
     expected = {"nara_dev_protocol", "nara_window/supervised-play"} if development else set()
+    if development and "editor-play" in arguments:
+        expected |= {"nara_dev_runtime", "nara/dev-agent", "nara_render_host/dev-runtime"}
     if play != expected:
         raise SystemExit(f"Unexpected Play feature graph for {' '.join(arguments)}: {sorted(play)}")
 
@@ -812,16 +816,25 @@ def check_workspace_dag_health(root=Path(".")):
     config = tomllib.loads(workspace.read_text(encoding="utf-8")) if workspace.exists() else {}
     inherited = config.get("workspace", {}).get("dependencies", {})
     manifests = {}
-    for path in sorted((root / "crates").glob("*/Cargo.toml")):
+    crate_paths = sorted((root / "crates").glob("*/Cargo.toml"))
+    if not crate_paths:
+        raise SystemExit(f"No crate manifests found under {root / 'crates'}")
+    for path in (*crate_paths, root / "tools/nara_shot/Cargo.toml"):
+        if not path.is_file():
+            continue
         manifest = tomllib.loads(path.read_text(encoding="utf-8"))
         manifests[manifest["package"]["name"]] = manifest
-    if not manifests:
-        raise SystemExit(f"No crate manifests found under {root / 'crates'}")
+    if "package" in config:
+        manifests[config["package"]["name"]] = config
+    if "nara_dev_session" in manifests:
+        check_dev_session_declaration(manifests.get("nara_project", {}), inherited)
 
     full = {name: set() for name in manifests}
     required = {name: set() for name in manifests}
     for name, manifest in manifests.items():
         for dep, optional in manifest_dependencies(manifest, inherited):
+            if dep == "nara_dev_session" and name != "nara_project":
+                raise SystemExit(f"Only nara_project may depend on nara_dev_session: {name} -> {dep}")
             if name in DATA_CRATES and (dep in HEAVY_DEPENDENCIES or re.match(EDITOR_PACKAGE_PATTERN, dep)):
                 raise SystemExit(f"Forbidden pure-data dependency: {name} -> {dep}")
             if (name in CRATES_2D and dep in CRATES_3D) or (name in CRATES_3D and dep in CRATES_2D):
@@ -843,6 +856,31 @@ def check_workspace_dag_health(root=Path(".")):
             f"Required DAG depth {depth} exceeds {MAX_REQUIRED_DEPTH}: {' -> '.join(path)}"
         )
     return depth, len(longest_dependency_path(full, order)) - 1
+
+
+NATIVE_DEV_TARGET = 'cfg(any(target_os = "linux", target_os = "macos", windows))'
+
+
+def check_dev_session_declaration(project, inherited):
+    edges = list(manifest_dependencies(project, inherited))
+    native = project.get("target", {}).get(NATIVE_DEV_TARGET, {}).get("dependencies", {})
+    spec = native.get("nara_dev_session", {})
+    if not isinstance(spec, dict) or not spec.get("optional") or edges.count(("nara_dev_session", True)) != 1 or ("nara_dev_session", False) in edges:
+        raise SystemExit("nara_dev_session must be an optional native-only nara_project dependency")
+    activators = {
+        feature for feature, items in project.get("features", {}).items()
+        if any(item in ("dep:nara_dev_session", "nara_dev_session") or item.startswith("nara_dev_session/") for item in items)
+    }
+    if activators != {"workflow"} or "dep:nara_dev_session" not in project["features"]["workflow"]:
+        raise SystemExit("Only nara_project/workflow may directly activate nara_dev_session")
+
+
+def check_dev_session_profiles():
+    selected = ("--no-default-features", "--features", "workflow")
+    forbidden = re.compile(r"^(?:nara_dev_runtime|nara_dev_session)$")
+    check_dependencies("nara_project", forbidden, "--no-default-features")
+    check_dependencies("nara_project", forbidden, *selected, "--target", "wasm32-unknown-unknown")
+    check_dependencies("nara_project", re.compile(r"^(?:winit|wgpu)$"), *selected, required=("nara_dev_session",))
 
 
 def check_tool_targets(root, packages):
@@ -1966,6 +2004,7 @@ def main(argv=None):
     check_asset_watch_boundaries()
     check_network_boundaries()
     check_tooling_boundaries()
+    check_dev_session_profiles()
     check_navigation_boundaries()
     check_headless_physics_2d()
     check_headless_3d_simulation()

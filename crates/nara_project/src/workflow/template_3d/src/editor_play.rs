@@ -13,8 +13,13 @@ use super::build_app;
 pub(super) fn run(snapshot: &Path) -> Result<(), Box<dyn Error>> {
     let project = snapshot_project_root(snapshot)?;
     let (source, entry) = mount_scene_snapshot(&project, snapshot, &game_component_schemas()?)?;
+    let mut app = build_app(source, entry, None)?;
+    if app.world().contains_resource::<nara::dev_runtime::DevLaunchConfig>() {
+        app.run()?;
+        return Ok(());
+    }
     run_supervised_play(
-        build_app(source, entry, None)?,
+        app,
         Box::new(DesktopPresentationDriver::default()),
         Presented,
     )

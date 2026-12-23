@@ -695,6 +695,17 @@ impl SceneManager {
         self.instances.get_mut(&instance)?.failed_inputs.take()
     }
 
+    /// Whether all currently requested scene instances have finished activation.
+    pub fn content_ready(world: &World) -> bool {
+        world.get_resource::<Self>().is_none_or(|manager| {
+            manager.pending.is_empty()
+                && manager
+                    .instances
+                    .values()
+                    .all(|instance| instance.state.is_ready())
+        })
+    }
+
     /// Returns the residency pins held by a committed scene or prefab instance.
     #[must_use]
     pub fn asset_lease(&self, instance: SceneInstanceId) -> Option<&AssetLease> {

@@ -2243,6 +2243,7 @@ dependencies = [
  "nara_camera_rig",
  "nara_content",
  "nara_core",
+ "nara_dev_runtime",
  "nara_ecs",
  "nara_input",
  "nara_net",
@@ -2499,6 +2500,19 @@ dependencies = [
  "libc",
  "nara_core",
  "serde",
+]
+
+[[package]]
+name = "nara_dev_runtime"
+version = "0.1.0"
+dependencies = [
+ "nara_app",
+ "nara_core",
+ "nara_dev_protocol",
+ "nara_ecs",
+ "nara_input",
+ "nara_window",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2934,6 +2948,7 @@ dependencies = [
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_dev_runtime",
  "nara_ecs",
  "nara_render_core",
  "nara_render_settings",

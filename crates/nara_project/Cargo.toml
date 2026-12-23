@@ -31,6 +31,7 @@ blake3 = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 nara_bake_lighting = { workspace = true, optional = true }
 nara_cook = { workspace = true, optional = true, features = ["schema-2d", "schema-3d"] }
+nara_dev_session = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
 nara_nav = { workspace = true, optional = true, features = ["3d"] }
 nara_nav_bake = { workspace = true, optional = true, features = ["physics-3d"] }
@@ -73,6 +74,7 @@ workflow = [
     "dep:nara_cook",
     "nara_cook/private-tempdir",
     "dep:nara_dev_protocol",
+    "dep:nara_dev_session",
     "nara_dev_protocol/editor-ipc-transport",
     "dep:nara_physics",
     "dep:nara_physics2d",

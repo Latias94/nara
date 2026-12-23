@@ -13,7 +13,7 @@ use nara_input::{
     InputWindowId, MouseButton,
 };
 use nara_render_core::{
-    RenderFrameBuilder, RenderImageTargets, WorldInputMapping2d,
+    RenderFrameBuilder, RenderFrameTarget, RenderImageTargets, WorldInputMapping2d,
     gpu::{PooledTextureDescriptor, RenderTargetView, RenderViewPass, Renderer, ViewGraph},
     graph::PassId,
     runtime_integration::publish_presented_world_frame,

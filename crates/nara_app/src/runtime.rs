@@ -75,6 +75,7 @@ pub enum RuntimeControl {
     Pause,
     Resume,
     StepFixedTick,
+    StepHostFrame,
     Stop,
     RetryClose,
 }
@@ -491,7 +492,10 @@ impl RuntimeInstance {
                 RuntimeControl::Pause | RuntimeControl::Stop
             ) | (
                 RuntimeState::Paused,
-                RuntimeControl::Resume | RuntimeControl::StepFixedTick | RuntimeControl::Stop
+                RuntimeControl::Resume
+                    | RuntimeControl::StepFixedTick
+                    | RuntimeControl::StepHostFrame
+                    | RuntimeControl::Stop
             ) | (RuntimeState::Faulted, RuntimeControl::Stop)
                 | (RuntimeState::CloseIncomplete, RuntimeControl::RetryClose)
         ) {
@@ -621,6 +625,18 @@ impl RuntimeInstance {
                         .map(|mut settings| settings.set_paused(paused))
                         .map_err(AppRunError::from);
                     self.finish_control(ticket, result)?;
+                }
+                RuntimeControl::StepHostFrame => {
+                    let result = self.app.run_frame(
+                        delta,
+                        time::FrameDrive::DisplayBoundary { paused: false },
+                        true,
+                    );
+                    let frame = self.finish_control(ticket, result)?;
+                    return Ok(RuntimeDriveOutcome {
+                        state: self.state,
+                        frame: Some((RuntimeFrameKind::FullFrame, frame)),
+                    });
                 }
                 RuntimeControl::StepFixedTick => {
                     let result = time::get::<FixedTime>(&self.app.world)

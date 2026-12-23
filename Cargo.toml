@@ -35,6 +35,8 @@ members = [
     "crates/nara_cook",
     "crates/nara_core",
     "crates/nara_dev_protocol",
+    "crates/nara_dev_runtime",
+    "crates/nara_dev_session",
     "crates/nara_ecs",
     "crates/nara_ecs_derive",
     "crates/nara_editor",
@@ -110,6 +112,8 @@ nara_content = { version = "0.1.0", path = "crates/nara_content" }
 nara_cook = { version = "0.1.0", path = "crates/nara_cook", default-features = false }
 nara_core = { version = "0.1.0", path = "crates/nara_core" }
 nara_dev_protocol = { version = "0.1.0", path = "crates/nara_dev_protocol" }
+nara_dev_runtime = { version = "0.1.0", path = "crates/nara_dev_runtime" }
+nara_dev_session = { version = "0.1.0", path = "crates/nara_dev_session" }
 nara_ecs = { version = "0.1.0", path = "crates/nara_ecs" }
 nara_ecs_derive = { version = "0.1.0", path = "crates/nara_ecs_derive" }
 nara_editor_animation = { version = "0.1.0", path = "crates/nara_editor_animation" }
@@ -276,6 +280,9 @@ nara_test_support = { path = "tests/support", default-features = false }
 nara_render_3d = { workspace = true, features = ["shader-reflect"] }
 tempfile.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_dev_runtime = { workspace = true, optional = true }
+
 [features]
 default = ["runtime-core", "runtime-input", "runtime-window"]
 headless = ["runtime-core"]
@@ -362,6 +369,7 @@ shader-reflect = [
 shader-wesl = ["shader-reflect", "nara_render_core/shader-wesl", "nara_post_process?/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
 shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material", "nara_render_2d?/material-authoring", "nara_pbr_shader?/authoring"]
 desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_host?/winit"]
+dev-agent = ["dep:nara_dev_runtime", "supervised-play", "render-wgpu", "nara_render_host/dev-runtime"]
 supervised-play = ["desktop-winit", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]
 audio = ["runtime-core", "dep:nara_audio", "nara_ui?/audio"]
 audio-authoring = ["audio", "nara_audio/authoring"]

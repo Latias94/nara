@@ -2,6 +2,7 @@
 
 mod handshake;
 mod lanes;
+mod launch;
 mod wire;
 
 use std::{
@@ -22,10 +23,14 @@ use handshake::{
 };
 use lanes::{Lane, Lanes, ORDER_CAPACITY};
 
+pub use launch::{
+    DEV_LAUNCH_CONFIG_ENV, DevAudioMode, DevLaunchConfig, DevLaunchMode, DevSafeAreaInsets,
+    SessionReadiness,
+};
 pub use wire::{
-    DevChannelFrame, DevControlCommand, DevControlEvent, DevFrameEncoding, DevFrameKind,
-    DevTelemetrySample, MAX_DEV_FRAME_BYTES, MAX_DEV_PAYLOAD_BYTES, TOPIC_BRIDGE, TOPIC_CONTROL,
-    TOPIC_TELEMETRY,
+    DevChannelFrame, DevControlCommand, DevControlEvent, DevControlRequest, DevFrameEncoding,
+    DevFrameKind, DevTelemetrySample, MAX_DEV_FRAME_BYTES, MAX_DEV_PAYLOAD_BYTES, TOPIC_BRIDGE,
+    TOPIC_CONTROL, TOPIC_TELEMETRY,
 };
 
 pub const DEV_CHANNEL_ADDR_ENV: &str = "NARA_DEV_CHANNEL_ADDR";

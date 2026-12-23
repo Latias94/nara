@@ -15,6 +15,12 @@ pub mod play;
     feature = "workflow",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
+pub use nara_dev_session as dev_session;
+
+#[cfg(all(
+    feature = "workflow",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod workflow;
 
 #[cfg(all(

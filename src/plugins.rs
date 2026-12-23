@@ -296,34 +296,39 @@ impl DefaultPlugins {
 }
 
 impl PluginGroup for DefaultPlugins {
-    fn build(self) -> PluginGroupBuilder {
-        #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
-        let has_window = self.window.is_some();
-        #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
-        let has_window = false;
-        let wants_render = has_window || self.render_offscreen;
-
+    #[allow(unused_mut)]
+    fn build(mut self) -> PluginGroupBuilder {
         let plugins = PluginGroupBuilder::new().add_group(MinimalPlugins);
+        let _mock_audio = false;
+        #[cfg(all(
+            feature = "dev-agent",
+            any(target_os = "linux", target_os = "macos", windows)
+        ))]
+        let (plugins, _mock_audio) = nara_render_host::dev_launch::configure(
+            plugins,
+            &mut self.window,
+            &mut self.render_offscreen,
+            |world| {
+                #[cfg(feature = "scene-cooked")]
+                if !nara_scene::SceneManager::content_ready(world) {
+                    return false;
+                }
+                nara_asset::runtime_assets_ready(world)
+            },
+        );
+        let _has_window = false;
+        cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
+            #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
+            let _has_window = self.window.is_some();
+        }
+        let wants_render = _has_window || self.render_offscreen;
         #[cfg(feature = "render-wgpu")]
-        let plugins = {
-            let windowed = has_window
-                && cfg!(any(
-                    windows,
-                    target_os = "macos",
-                    target_os = "linux",
-                    target_os = "freebsd",
-                    target_os = "dragonfly",
-                    target_os = "netbsd",
-                    target_os = "openbsd",
-                    all(target_arch = "wasm32", target_os = "unknown")
-                ));
-            if windowed || self.render_offscreen {
-                plugins
-                    .add_default::<nara_render_core::RenderPlugin>()
-                    .add_default::<nara_post_process::PostProcessPlugin>()
-            } else {
-                plugins
-            }
+        let plugins = if wants_render {
+            plugins
+                .add_default::<nara_render_core::RenderPlugin>()
+                .add_default::<nara_post_process::PostProcessPlugin>()
+        } else {
+            plugins
         };
         #[cfg(any(
             feature = "runtime-2d",
@@ -468,14 +473,8 @@ impl PluginGroup for DefaultPlugins {
                     GamepadMode::ProcessOwned { _force_feedback: feedback } => plugins.add(nara_input::GamepadPlugin::process_owned(feedback)),
                     _ => plugins,
                 };
-                #[cfg(all(feature = "audio", not(feature = "audio-device")))]
-                let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
-                #[cfg(feature = "audio-device")]
-                let plugins = plugins.add_definition(nara_app::PluginDefinition::infallible(
-                    nara_app::PluginDefinitionId::new("nara.audio.default-device", 1),
-                    [],
-                    nara_audio::AudioPlugin::device,
-                ));
+                #[cfg(feature = "audio")]
+                let plugins = plugins.add(nara_audio::AudioPlugin::with_device(cfg!(feature = "audio-device") && !_mock_audio));
                 let plugins = plugins
                     .add_definition(nara_window::plugin(Some(window)))
                     .add_default::<nara_render_host::desktop::DesktopPresentationPlugin>();
@@ -493,17 +492,15 @@ impl PluginGroup for DefaultPlugins {
 
         #[cfg(feature = "audio")]
         let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
+        #[cfg(not(feature = "render-wgpu"))]
         if self.render_offscreen {
-            #[cfg(not(feature = "render-wgpu"))]
             return plugins.add_default::<MissingOffscreenRendererPlugin>();
-            #[cfg(feature = "render-wgpu")]
-            {
-                #[cfg(feature = "presentation-2d")]
-                let plugins = plugins
-                    .add_default::<nara_render_core::image::ImagePreparePlugin>()
-                    .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
-                return plugins;
-            }
+        }
+        #[cfg(feature = "presentation-2d")]
+        if self.render_offscreen {
+            return plugins
+                .add_default::<nara_render_core::image::ImagePreparePlugin>()
+                .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
         }
         plugins
     }

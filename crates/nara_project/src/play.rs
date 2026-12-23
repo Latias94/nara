@@ -39,7 +39,7 @@ impl From<PlayControl> for DevControlCommand {
         match control {
             PlayControl::Pause => Self::Pause,
             PlayControl::Resume => Self::Resume,
-            PlayControl::Step => Self::Step,
+            PlayControl::Step => Self::StepFixed { ticks: 1 },
         }
     }
 }

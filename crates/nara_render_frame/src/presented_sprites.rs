@@ -63,7 +63,7 @@ impl PresentedSpritePicks2d {
         geometry: Option<Box<dyn PresentedSpriteGeometry2d>>,
     ) {
         self.0.publish(
-            frame.target().logical_id(),
+            frame.presentation_target(),
             geometry.map(|geometry| SpriteSnapshot {
                 stamp: frame.presentation_stamp(),
                 geometry,

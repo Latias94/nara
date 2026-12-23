@@ -891,6 +891,19 @@ class WorkspaceDagTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "cycle: a -> b -> a"):
             check_boundaries.check_workspace_dag_health(self.root)
 
+    def test_cycle_through_root_and_shot_manifests(self):
+        self.crate("game", '[dependencies]\nnara_shot = { version = "1", optional = true }')
+        (self.root / "Cargo.toml").write_text(
+            '[package]\nname = "nara"\n[dependencies]\ngame = { version = "1", optional = true }', encoding="utf-8",
+        )
+        shot = self.root / "tools/nara_shot/Cargo.toml"
+        shot.parent.mkdir(parents=True)
+        shot.write_text('[package]\nname = "nara_shot"\n[dependencies]\nnara = "1"', encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "cycle: (?:game|nara|nara_shot) ->") as raised:
+            check_boundaries.check_workspace_dag_health(self.root)
+        for package in ("game", "nara", "nara_shot"):
+            self.assertIn(package, str(raised.exception))
+
     def test_required_depth_counts_edges_and_excludes_optional_and_dev(self):
         self.crate("p0", '[dev-dependencies]\np8 = "1"')
         for i in range(1, 8):
@@ -1321,6 +1334,16 @@ class ShippingProfileSelectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, name):
                     check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_BANS)
 
+    def test_dev_session_packages_are_rejected_on_native_and_wasm(self):
+        for package in check_boundaries.DEV_SESSION_PACKAGES:
+            for profile in check_boundaries.SHIPPING_PROFILES:
+                for target in ((), ("--target", "wasm32-unknown-unknown")):
+                    with self.subTest(package=package, profile=profile, target=target), patch.object(
+                        check_boundaries, "resolved_features", return_value=self.graph | {package: set()},
+                    ):
+                        with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {package}$"):
+                            check_boundaries.check_shipping_profile_selection(profile, check_boundaries.SHIPPING_BANS, *target)
+
     def test_rejects_leaks_even_if_both_selections_agree(self):
         for package in ("nara_cli", "nara_project", *check_boundaries.EDITOR_CRATES, "image", "ron", "fret-compiler", "fret-syntax"):
             with self.subTest(package=package), patch.object(
@@ -1582,7 +1605,7 @@ class ProfileFeatureTests(unittest.TestCase):
         self.assertNotIn("debug-hud", features["default"])
 
     def test_rejects_direct_and_transitive_inclusions_in_each_shipping_profile(self):
-        for dev_profile in ("dev-2d", "dev-3d"):
+        for dev_profile in ("dev-2d", "dev-3d", "dev-agent", "supervised-play"):
             for profile in ("default", "headless", "2d", "3d", "full-2d", "full-3d"):
                 for feature in (dev_profile, "alias"):
                     with self.subTest(dev_profile=dev_profile, profile=profile, feature=feature):

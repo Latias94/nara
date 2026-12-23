@@ -290,7 +290,9 @@ fn window_app(source: &RuntimeAssetSource, manifest: Option<PsoManifest>) -> Gam
             .with_process_owned_gamepad(true),
     )?;
     install_game(&mut app, RenderTarget::PrimaryWindow, source, true)?;
-    configure_pso_prewarm(app.world_mut()?, manifest, source)?;
+    if app.has_plugin(nara::render_core::RENDER_PLUGIN_ID) {
+        configure_pso_prewarm(app.world_mut()?, manifest, source)?;
+    }
     Ok(app)
 }
 

@@ -129,7 +129,7 @@ pub struct RenderFramePacket {
     pub(crate) image_registration: Option<RenderImageRegistration>,
     pub(crate) presentation_epoch: Option<PresentationEpoch>,
     logical_target: RenderTarget,
-    adapted_from_window: Option<WindowId>,
+    adapted_from_window: Option<WindowImage>,
     views: Arc<[ExtractedView]>,
     // Multi-target capture keeps the original extraction indices for queued geometry.
     extraction_indices: Option<Arc<[usize]>>,
@@ -141,6 +141,12 @@ pub struct RenderFramePacket {
     captured_time: Option<CapturedRenderTime>,
     pub(crate) fallback_virtual_time: Option<nara_app::VirtualTime>,
     pub(crate) world_origin_offset: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WindowImage {
+    Capture(WindowId),
+    Presentation(RenderWindowPacket),
 }
 
 /// Opaque renderer-attached image outputs recorded for consuming targets in a submission.
@@ -311,9 +317,32 @@ impl RenderFramePacket {
     pub const fn source_window(&self) -> Option<WindowId> {
         match self.target {
             RenderFrameTarget::Window(window) => Some(window.id),
-            RenderFrameTarget::Image(_) => self.adapted_from_window,
+            RenderFrameTarget::Image(_) => match self.adapted_from_window {
+                Some(WindowImage::Capture(id)) => Some(id),
+                Some(WindowImage::Presentation(window)) => Some(window.id),
+                None => None,
+            },
         }
     }
+    /// Returns the window whose geometry this packet can present.
+    #[must_use]
+    pub const fn presentation_window(&self) -> Option<RenderWindowPacket> {
+        match (self.target, self.adapted_from_window) {
+            (RenderFrameTarget::Window(window), _)
+            | (_, Some(WindowImage::Presentation(window))) => Some(window),
+            _ => None,
+        }
+    }
+
+    /// Destination used by presented input and picking data.
+    #[must_use]
+    pub const fn presentation_target(&self) -> RenderTarget {
+        match self.presentation_window() {
+            Some(window) => RenderTarget::Window(window.id),
+            None => self.target.logical_id(),
+        }
+    }
+
     #[must_use]
     pub fn views(&self) -> &[ExtractedView] {
         &self.views
@@ -506,10 +535,22 @@ impl RenderFramePacket {
             target: RenderFrameTarget::Image(target),
             image_registration: None,
             presentation_epoch: None,
-            adapted_from_window: Some(window.id),
+            adapted_from_window: Some(WindowImage::Capture(window.id)),
             submission_id: None,
             ..self.clone()
         })
+    }
+    /// Uses a same-sized image lease to present a logical window without an OS surface.
+    pub fn with_window_backing(
+        &self,
+        image: RenderImagePacket,
+    ) -> Result<Self, RenderFramePacketError> {
+        let RenderFrameTarget::Window(window) = self.target else {
+            return Err(RenderFramePacketError::ImageAdaptationRequiresWindowTarget);
+        };
+        let mut packet = self.with_image_target(image)?;
+        packet.adapted_from_window = Some(WindowImage::Presentation(window));
+        Ok(packet)
     }
 }
 

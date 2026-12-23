@@ -141,7 +141,7 @@ fn bridge_process() {
         } else {
             assert_eq!(
                 DevControlCommand::from_frame(&frame).unwrap(),
-                DevControlCommand::Shutdown
+                DevControlCommand::Stop
             );
             sender
                 .send_frame(DevControlEvent::Stopped.into_frame(frame.sequence))

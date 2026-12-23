@@ -14,6 +14,11 @@ mod shaders_and_rendering_guide {}
 
 #[cfg(feature = "debug-draw")]
 pub mod debug_draw;
+#[cfg(all(
+    feature = "dev-agent",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub use nara_dev_runtime as dev_runtime;
 
 macro_rules! cfg_desktop_os {
     ([$($extra:meta),*] $($body:tt)+) => {

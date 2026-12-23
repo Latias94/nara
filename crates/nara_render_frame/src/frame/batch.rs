@@ -239,6 +239,24 @@ impl RenderFrame {
     pub fn packet_index(&self, target: RenderTarget) -> Option<usize> {
         self.indices.get(&target).copied()
     }
+    /// Replaces the physical destination after resolving window cameras and dependencies.
+    pub fn with_window_backing(
+        mut self,
+        window: WindowId,
+        image: RenderImagePacket,
+    ) -> Result<Self, RenderFramePacketError> {
+        let target = RenderTarget::Window(window);
+        let index = self
+            .indices
+            .remove(&target)
+            .ok_or(RenderFramePacketError::MissingTarget { target })?;
+        let target = RenderTarget::Image(image.image());
+        if self.indices.insert(target, index).is_some() {
+            return Err(RenderFramePacketError::DuplicateTarget { target });
+        }
+        self.packets[index] = self.packets[index].with_window_backing(image)?;
+        Ok(self)
+    }
 }
 
 /// Routes a shared extraction to explicit physical targets and checks texture dependencies.

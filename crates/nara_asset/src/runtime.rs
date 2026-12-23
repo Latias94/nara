@@ -622,6 +622,22 @@ fn loader_for_handle(world: &World, id: AssetHandleId) -> Option<&RegisteredLoad
         .get(&server.claimed_type(id)?)
 }
 
+/// Whether runtime content has finished loading and has usable published values.
+pub fn runtime_assets_ready(world: &World) -> bool {
+    world
+        .get_resource::<AssetServer>()
+        .is_none_or(|server| server.runtime.requests.is_empty())
+        && world
+            .get_resource::<AssetRequests>()
+            .is_none_or(|requests| !requests.has_pending())
+        && world.get_resource::<AssetStates>().is_none_or(|states| {
+            states.iter().all(|(_, state)| {
+                state.usable_version().is_some()
+                    || matches!(state.load_state(), crate::LoadState::Removed)
+            })
+        })
+}
+
 /// Asset publication in `CoreStage::TaskUpdate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub enum AssetLoadSet {

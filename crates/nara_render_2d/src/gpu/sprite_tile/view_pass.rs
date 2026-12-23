@@ -832,7 +832,8 @@ impl RenderPresentationHook for SpriteTilePass {
         let key = pick_key(frame);
         self.lighting.finish_target(key.0);
         if let Some(picks) = self.recorded_picks.remove(&key) {
-            self.pending_picks.insert(key, picks);
+            self.pending_picks
+                .insert((frame.presentation_target(), key.1), picks);
         }
     }
 
@@ -846,7 +847,9 @@ impl RenderPresentationHook for SpriteTilePass {
         world: &mut World,
         frame: &RenderFramePacket,
     ) -> Result<(), WgpuRenderError> {
-        let picks = self.pending_picks.remove(&pick_key(frame));
+        let picks = self
+            .pending_picks
+            .remove(&(frame.presentation_target(), frame.presentation_stamp()));
         Self::publish_picks(world, frame, picks);
         Ok(())
     }

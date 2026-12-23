@@ -106,6 +106,10 @@ pub struct AssetRequests {
 }
 
 impl AssetRequests {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub fn request<T: Asset>(&mut self, id: AssetId) -> AssetRequest<T> {
         self.request_product(AssetProductRef::primary(id))
     }

@@ -382,8 +382,8 @@ impl PlayModeSession {
             SnapshotReply::Control { control, .. } => match control {
                 DevControlCommand::Pause => Some(PlayControl::Pause),
                 DevControlCommand::Resume => Some(PlayControl::Resume),
-                DevControlCommand::Step => Some(PlayControl::Step),
-                DevControlCommand::Shutdown => None,
+                DevControlCommand::StepFixed { ticks: 1 } => Some(PlayControl::Step),
+                _ => None,
             },
             _ => None,
         }
@@ -426,7 +426,7 @@ impl PlayModeSession {
         if !matches!(snapshot.reply, SnapshotReply::Idle) {
             return Err(PlayError::ShutdownUnavailable);
         }
-        let control = DevControlCommand::Shutdown;
+        let control = DevControlCommand::Stop;
         let sequence = self.process.send_channel_frame(control.into_frame())?;
         snapshot.stop.shutdown_sequence = Some(sequence);
         snapshot.reply = SnapshotReply::Control {
@@ -687,7 +687,7 @@ impl Snapshot {
                 (DevControlCommand::Resume, DevControlEvent::Running) => {
                     *state = PlayState::Running
                 }
-                (DevControlCommand::Step, DevControlEvent::Stepped) => {
+                (DevControlCommand::StepFixed { ticks: 1 }, DevControlEvent::Stepped) => {
                     *completed_steps = completed_steps.saturating_add(1);
                 }
                 (_, DevControlEvent::Rejected { reason }) => {

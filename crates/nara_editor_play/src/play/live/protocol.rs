@@ -514,7 +514,7 @@ impl PlayModeSession {
                     | SnapshotReply::Control {
                         control: DevControlCommand::Pause
                             | DevControlCommand::Resume
-                            | DevControlCommand::Step,
+                            | DevControlCommand::StepFixed { ticks: 1 },
                         ..
                     }
             )
