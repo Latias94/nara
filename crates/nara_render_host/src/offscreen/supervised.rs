@@ -1,6 +1,6 @@
 use std::thread;
 
-use nara_app::{AppExit, RuntimeFrameKind, RuntimeState};
+use nara_app::{AppExit, RuntimeControl, RuntimeFrameKind, RuntimeState};
 use nara_dev_runtime::{DevLaunchMode, DevRuntimeHost, DevRuntimeProviders};
 use nara_render_core::gpu::GpuWorkStatus;
 
@@ -26,7 +26,8 @@ impl SupervisedOffscreenRunner {
     pub fn run_app(app: App) -> Result<AppExit, AppRunError> {
         let run = || -> Result<AppExit, OffscreenRunnerError> {
             let host = DevRuntimeHost::connect_from_env(DevLaunchMode::Offscreen)?;
-            let gpu = OffscreenRunner::request_gpu(None, None)?;
+            let requirements = app.world().get_resource::<GpuDeviceRequirements>().cloned();
+            let gpu = OffscreenRunner::request_gpu(None, requirements)?;
             Self::start(gpu, app, host)?.run()
         };
         run().map_err(|error| AppRunError::runner(error.to_string()))
@@ -40,7 +41,11 @@ impl SupervisedOffscreenRunner {
         app.init_resource::<DevRuntimeProviders>()?
             .world_mut()?
             .resource_mut::<DevRuntimeProviders>()
-            .set_output(|world: &World| world.contains_resource::<OffscreenWindowPresentation>());
+            .set_output(|world: &World| {
+                world
+                    .get_resource::<OffscreenWindowPresentation>()
+                    .map(|stamp| stamp.render.frame_index)
+            });
         let runner = OffscreenRunner::new_window(
             gpu,
             app,
@@ -62,6 +67,10 @@ impl SupervisedOffscreenRunner {
         self.runner.runtime_mut()
     }
 
+    pub fn readiness(&self) -> nara_dev_runtime::SessionReadiness {
+        self.host.readiness()
+    }
+
     pub fn latest_frame(&self) -> Option<&RenderFrameOutput> {
         self.latest.as_ref()
     }
@@ -81,6 +90,7 @@ impl SupervisedOffscreenRunner {
     pub fn run(mut self) -> Result<AppExit, OffscreenRunnerError> {
         let result = loop {
             match self.poll() {
+                Ok(None) if self.host.stepping_fixed() => {}
                 Ok(None) => thread::sleep(Duration::from_millis(4)),
                 Ok(Some(exit)) => break Ok(exit),
                 Err(error) => break Err(error),
@@ -94,14 +104,36 @@ impl SupervisedOffscreenRunner {
 
     /// Services a bounded amount of work and yields while a frame is in flight.
     pub fn poll(&mut self) -> Result<Option<AppExit>, OffscreenRunnerError> {
-        self.poll_output()?;
+        if matches!(
+            self.runner.runtime().state(),
+            RuntimeState::Running | RuntimeState::Paused
+        ) && self.runner.runtime().pending_control() != Some(RuntimeControl::Stop)
+        {
+            self.runner.refresh_window()?;
+            if !self
+                .runner
+                .runtime()
+                .world()
+                .contains_resource::<OffscreenWindowPresentation>()
+            {
+                self.latest = None;
+            }
+            // Observe the completed presentation before another drive can change content readiness.
+            self.poll_output()?;
+        }
         self.host.poll_commands(self.runner.runtime_mut())?;
         let state = self.runner.runtime().state();
         if matches!(state, RuntimeState::Stopped | RuntimeState::CloseIncomplete) {
             self.host.flush(Duration::from_secs(1))?;
             return Ok(Some(AppExit::Requested));
         }
-        if self.pending.is_some() {
+        let control = self.runner.runtime().pending_control();
+        // Keep the existing extraction in flight. Controls that need no new
+        // submission can still cross the drive boundary.
+        if self.pending.is_some()
+            && state != RuntimeState::Stopping
+            && matches!(control, None | Some(RuntimeControl::StepHostFrame))
+        {
             return Ok(None);
         }
         let now = Instant::now();
@@ -111,7 +143,7 @@ impl SupervisedOffscreenRunner {
         if let Some(exit) = frame.frame().and_then(|frame| frame.exit) {
             return Ok(Some(exit));
         }
-        if frame.frame_kind() != Some(RuntimeFrameKind::FullFrame) {
+        if self.pending.is_some() || frame.frame_kind() != Some(RuntimeFrameKind::FullFrame) {
             return Ok(None);
         }
         match self.runner.submit() {
@@ -158,6 +190,7 @@ impl SupervisedOffscreenRunner {
             .complete(pending.frame, pending.output, pending.encode_time, complete)
         {
             Ok(output) => self.latest = Some(output),
+            Err(OffscreenRunnerError::WindowSuspended) => self.latest = None,
             Err(
                 OffscreenRunnerError::MissingImage(_)
                 | OffscreenRunnerError::Gpu(WgpuRenderError::IncompleteImage(_)),

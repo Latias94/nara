@@ -5,6 +5,8 @@ use std::{
     os::{fd::AsRawFd, unix::process::CommandExt as _},
     path::Path,
     process::{Child, Command, ExitStatus},
+    thread,
+    time::{Duration, Instant},
 };
 
 use libc::{SIGKILL, SIGTERM, pid_t};
@@ -106,11 +108,29 @@ impl Drop for Process {
         }
         let exited = self.leader_exited();
         let killed = self.terminate(true).is_ok();
-        if let Some(mut child) = self.child.take()
-            && (killed || matches!(exited, Ok(true)) || child.kill().is_ok())
-        {
-            let _ = child.wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if !killed && !matches!(exited, Ok(true)) {
+            let _ = child.kill();
         }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
+                _ if Instant::now() >= deadline => break,
+                _ => thread::sleep(
+                    super::POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                ),
+            }
+        }
+        // SIGKILL can remain pending during uninterruptible kernel I/O.
+        let _ = thread::Builder::new()
+            .name("nara-child-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
 }
 

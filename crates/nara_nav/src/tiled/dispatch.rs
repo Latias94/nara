@@ -153,6 +153,19 @@ impl Default for TiledNavMesh3dPlugin {
 }
 
 impl TiledNavMesh3dPlugin {
+    /// Identifies the default grid scheduler used by a game plugin group.
+    pub fn definition(deterministic: bool) -> nara_app::PluginDefinition {
+        if deterministic {
+            nara_app::PluginDefinition::infallible(
+                nara_app::PluginDefinitionId::new("nara.nav.tiled.deterministic", 1),
+                [],
+                || Self::default().with_deterministic_bakes(true),
+            )
+        } else {
+            nara_app::PluginDefinition::for_default::<Self>()
+        }
+    }
+
     /// Binds a baker to the grid installed during plugin setup. A later grid can supply its own
     /// source with [`TiledNavMesh3d::with_baker`].
     #[must_use]

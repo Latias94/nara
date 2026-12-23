@@ -30,7 +30,7 @@ use nara_render_core::{
     gpu::{GpuScopeKind, SubmissionTicket},
     graph::PassId,
 };
-use nara_window::{PrimaryWindow, Window};
+use nara_window::Window;
 #[cfg(feature = "timestamp-support")]
 use std::collections::BTreeMap;
 
@@ -728,7 +728,7 @@ impl OffscreenRunner {
         completion: Result<(), WgpuRenderError>,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         let index = self.frame_index;
-        let validated = (|| {
+        let mut validated = (|| {
             completion?;
             let primary = self
                 .primary
@@ -744,14 +744,17 @@ impl OffscreenRunner {
             frame.validate(&output)?;
             Ok::<_, OffscreenRunnerError>(primary)
         })();
-        if let Some(backing) = &self.window {
-            backing.commit(
+        if let Some(backing) = &mut self.window {
+            let current = backing.commit(
                 &mut self.runtime,
                 &mut self.renderer,
                 &frame.0,
                 &output,
                 validated.is_ok(),
             )?;
+            if !current && validated.is_ok() {
+                validated = Err(OffscreenRunnerError::WindowSuspended);
+            }
         }
         let observation = self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
@@ -797,19 +800,7 @@ impl OffscreenRunner {
 
     fn refresh_window(&mut self) -> Result<(), OffscreenRunnerError> {
         if let Some(backing) = &mut self.window {
-            let window = self
-                .runtime
-                .with_driver_scope(|scope| {
-                    scope.with_world_mut(|world| {
-                        world
-                            .query_filtered::<&Window, nara_ecs::With<PrimaryWindow>>()
-                            .single(world)
-                            .ok()
-                            .cloned()
-                    })
-                })?
-                .output;
-            backing.refresh(&mut self.runtime, &mut self.renderer, window)?;
+            backing.refresh(&mut self.runtime, &mut self.renderer)?;
         }
         Ok(())
     }

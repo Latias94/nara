@@ -347,8 +347,8 @@ fn framed_controls_follow_runtime_tickets_alongside_plugin_and_telemetry_frames(
         ),
     ] {
         let tick_before = session.runtime().world().resource::<FixedTime>().tick();
-        let sequence = host.send_frame(command.into_frame()).unwrap();
-        let echo_topic = match command {
+        let sequence = host.send_frame(command.clone().into_frame()).unwrap();
+        let echo_topic = match &command {
             DevControlCommand::Pause => Some(TOPIC_BRIDGE),
             DevControlCommand::Resume => Some("test.echo"),
             _ => None,

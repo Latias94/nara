@@ -276,3 +276,110 @@ fn offscreen_primary_window_presents_dpi_hud_and_routes_synthetic_input() {
         runner.finish().unwrap();
     }
 }
+
+fn window_app() -> App {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen()).unwrap();
+    app.add_plugin(nara::window::WindowPlugin {
+        primary_window: Some(Window::new("In flight", WindowResolution::new(SIZE, SIZE))),
+    })
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .spawn((Camera::flat_2d(), Transform::IDENTITY));
+    app
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn stale_window_submissions_cannot_publish_or_satisfy_readiness() {
+    let context = gpu();
+    for change in ["resize", "zero", "scale", "insets", "remove"] {
+        let mut runner = SupervisedOffscreenRunner::start(
+            context.clone(),
+            window_app(),
+            DevRuntimeHost::new(DevLaunchMode::Offscreen, None),
+        )
+        .unwrap();
+        runner.poll().unwrap();
+        runner
+            .runtime_mut()
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let (entity, mut window) = world
+                        .query::<(Entity, &mut Window)>()
+                        .single_mut(world)
+                        .unwrap();
+                    match change {
+                        "resize" => window.resolution.physical_width *= 2,
+                        "zero" => window.resolution.physical_height = 0,
+                        "scale" => window.resolution.scale_factor = 2.0,
+                        "insets" => window.resolution.safe_area_insets.top = 5.0,
+                        _ => {
+                            world.despawn(entity);
+                        }
+                    }
+                })
+            })
+            .unwrap();
+        nara::render_core::gpu::poll_gpu(&context, None, Duration::from_secs(10)).unwrap();
+        runner.poll().unwrap();
+        assert!(runner.latest_frame().is_none(), "{change}");
+        assert!(
+            !runner
+                .runtime()
+                .world()
+                .contains_resource::<OffscreenWindowPresentation>(),
+            "{change}"
+        );
+        assert!(!runner.readiness().first_output_ready, "{change}");
+        if !matches!(change, "remove" | "zero") {
+            assert!(presented(&mut runner).render.frame_index > 1);
+        }
+        runner.finish().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn stop_retires_without_committing_the_outstanding_submission() {
+    use nara::app::{AppExit, RuntimeControl, RuntimeState};
+    let mut runner = SupervisedOffscreenRunner::start(
+        gpu(),
+        window_app(),
+        DevRuntimeHost::new(DevLaunchMode::Offscreen, None),
+    )
+    .unwrap();
+    runner.poll().unwrap();
+    let _ = runner.runtime_mut().request_control(RuntimeControl::Stop);
+    runner.poll().unwrap();
+    assert_eq!(runner.runtime().state(), RuntimeState::Stopping);
+    assert!(runner.latest_frame().is_none());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while runner.poll().unwrap() != Some(AppExit::Requested) {
+        assert!(Instant::now() < deadline);
+    }
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn supervised_gpu_request_honors_the_apps_required_limits() {
+    use nara::render_core::gpu::GpuDeviceRequirements;
+    let mut app = window_app();
+    let mut requirements = GpuDeviceRequirements::default();
+    requirements.required_limits.max_texture_dimension_2d = u32::MAX;
+    app.insert_resource(requirements).unwrap();
+    app.add_systems(
+        CoreStage::Update,
+        |mut exit: ResMut<nara::app::AppExitRequests>| exit.request_success(),
+    )
+    .unwrap();
+    let error = SupervisedOffscreenRunner::run_app(app)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("max_texture_dimension_2d") || error.contains("4294967295"),
+        "{error}"
+    );
+}

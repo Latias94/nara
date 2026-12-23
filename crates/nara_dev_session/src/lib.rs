@@ -7,6 +7,10 @@ use std::{
     io,
     path::PathBuf,
     process::ExitStatus,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,7 +21,8 @@ use nara_dev_protocol::dev_channel::{
     DevControlEvent, DevControlRequest, DevFrameKind, TOPIC_CONTROL,
 };
 pub use nara_dev_protocol::dev_channel::{
-    DevAudioMode, DevLaunchConfig, DevLaunchMode, DevSafeAreaInsets, SessionReadiness,
+    DevAudioMode, DevLaunchConfig, DevLaunchMode, DevSafeAreaInsets, MAX_STEP_FIXED_TICKS,
+    SessionReadiness,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -63,9 +68,35 @@ pub enum DevSessionStop {
     AlreadyStopped,
 }
 
+// The process owner drains both bounded line pipes even when the client is idle.
+// Output has no subscriber in this API, so no backlog needs to be retained.
+struct ProcessPump {
+    stop: Arc<AtomicBool>,
+    worker: thread::JoinHandle<io::Result<ExitStatus>>,
+}
+
+impl ProcessPump {
+    fn start(mut process: SupervisedProcess) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let requested = stop.clone();
+        let worker = thread::Builder::new()
+            .name("nara-session-output".into())
+            .spawn(move || process.wait(|| requested.load(Ordering::Relaxed), &mut |_| {}))?;
+        Ok(Self { stop, worker })
+    }
+
+    fn join(self) -> io::Result<ExitStatus> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.worker
+            .join()
+            .map_err(|_| io::Error::other("session process worker failed"))?
+    }
+}
+
 /// Owns the child and the authenticated channel throughout its lifecycle.
 pub struct DevSession {
-    process: Option<SupervisedProcess>,
+    process: Option<ProcessPump>,
+    pending_lease: Option<u64>,
     channel: DevChannelHost,
     readiness: SessionReadiness,
     lease_id: Option<u64>,
@@ -112,7 +143,8 @@ impl DevSession {
             },
         )?;
         let mut session = Self {
-            process: Some(process),
+            process: Some(ProcessPump::start(process)?),
+            pending_lease: None,
             channel,
             readiness: SessionReadiness::starting(spec.launch.mode),
             lease_id: None,
@@ -165,6 +197,7 @@ impl DevSession {
         &mut self,
         client_id: impl Into<String>,
     ) -> Result<u64, DevSessionError> {
+        self.reconcile_lease(CONTROL_TIMEOUT)?;
         match self.request(
             DevControlCommand::AcquireLease {
                 client_id: client_id.into(),
@@ -172,24 +205,19 @@ impl DevSession {
             None,
             CONTROL_TIMEOUT,
         )? {
-            DevControlEvent::LeaseGranted { lease_id } => {
-                self.lease_id = Some(lease_id);
-                Ok(lease_id)
-            }
+            DevControlEvent::LeaseGranted { lease_id } => Ok(lease_id),
             event => Err(unexpected(event)),
         }
     }
 
     pub fn release_mutation_lease(&mut self, lease_id: u64) -> Result<(), DevSessionError> {
+        self.reconcile_lease(CONTROL_TIMEOUT)?;
         match self.request(
             DevControlCommand::ReleaseLease { lease_id },
             None,
             CONTROL_TIMEOUT,
         )? {
-            DevControlEvent::LeaseRevoked { .. } => {
-                self.lease_id = None;
-                Ok(())
-            }
+            DevControlEvent::LeaseRevoked { .. } => Ok(()),
             event => Err(unexpected(event)),
         }
     }
@@ -203,10 +231,40 @@ impl DevSession {
     }
 
     pub fn step_fixed(&mut self, ticks: u32) -> Result<(), DevSessionError> {
-        self.mutate(
+        self.step_fixed_with_timeout(ticks, CONTROL_TIMEOUT)
+    }
+
+    /// On timeout, retire the session before returning. Already applied ticks cannot be undone.
+    pub fn step_fixed_with_timeout(
+        &mut self,
+        ticks: u32,
+        timeout: Duration,
+    ) -> Result<(), DevSessionError> {
+        if !(1..=MAX_STEP_FIXED_TICKS).contains(&ticks) || timeout.is_zero() {
+            return Err(DevSessionError::InvalidSpec(format!(
+                "fixed steps require 1..={MAX_STEP_FIXED_TICKS} ticks and a positive timeout"
+            )));
+        }
+        let started = Instant::now();
+        self.reconcile_lease(timeout)?;
+        let lease = self.lease_id.ok_or(DevSessionError::LeaseRequired)?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(DevSessionError::ControlTimedOut);
+        }
+        match self.request(
             DevControlCommand::StepFixed { ticks },
-            DevControlEvent::Stepped,
-        )
+            Some(lease),
+            remaining,
+        ) {
+            Ok(DevControlEvent::Stepped) => Ok(()),
+            Ok(event) => Err(unexpected(event)),
+            Err(error @ DevSessionError::Rejected(_)) => Err(error),
+            Err(error) => {
+                self.stop()?;
+                Err(error)
+            }
+        }
     }
 
     pub fn step_host_frame(&mut self) -> Result<(), DevSessionError> {
@@ -218,6 +276,7 @@ impl DevSession {
         command: DevControlCommand,
         expected: DevControlEvent,
     ) -> Result<(), DevSessionError> {
+        self.reconcile_lease(CONTROL_TIMEOUT)?;
         let lease = self.lease_id.ok_or(DevSessionError::LeaseRequired)?;
         let event = self.request(command, Some(lease), CONTROL_TIMEOUT)?;
         if event == expected {
@@ -233,14 +292,18 @@ impl DevSession {
             return Ok(DevSessionStop::AlreadyStopped);
         }
         let started = Instant::now();
+        let reconciled = self.reconcile_lease(STOP_TIMEOUT).is_ok();
         let lease = self.lease_id.or_else(|| {
+            if !reconciled {
+                return None;
+            }
             match self
                 .request(
                     DevControlCommand::AcquireLease {
                         client_id: "supervisor".into(),
                     },
                     None,
-                    STOP_TIMEOUT,
+                    STOP_TIMEOUT.saturating_sub(started.elapsed()),
                 )
                 .ok()?
             {
@@ -266,11 +329,24 @@ impl DevSession {
                 }
             }
         }
-        if let Some(mut process) = self.process.take() {
-            process.wait(|| true, &mut |_| {})?;
+        if let Some(process) = self.process.take() {
+            process.join()?;
         }
         self.lease_id = None;
         Ok(DevSessionStop::Forced)
+    }
+
+    // Serialize lease transitions even across a timeout. Readiness queries may also consume
+    // the late acknowledgement, but must never attribute it to the new request.
+    fn reconcile_lease(&mut self, timeout: Duration) -> Result<(), DevSessionError> {
+        let started = Instant::now();
+        while self.pending_lease.is_some() {
+            self.receive(None)?;
+            if self.pending_lease.is_some() {
+                self.wait_control(started, timeout)?;
+            }
+        }
+        Ok(())
     }
 
     fn request(
@@ -283,6 +359,10 @@ impl DevSession {
             return Err(DevSessionError::Closed);
         }
         let started = Instant::now();
+        let lease_transition = matches!(
+            command,
+            DevControlCommand::AcquireLease { .. } | DevControlCommand::ReleaseLease { .. }
+        );
         let frame = DevControlRequest { command, lease_id }.into_frame();
         let sequence = loop {
             match self.channel.send_frame(frame.clone()) {
@@ -292,6 +372,9 @@ impl DevSession {
             }
             self.wait_control(started, timeout)?;
         };
+        if lease_transition {
+            self.pending_lease = Some(sequence);
+        }
         loop {
             let received = self.receive(Some(sequence));
             match received {
@@ -314,7 +397,7 @@ impl DevSession {
         if started.elapsed() >= timeout {
             return Err(DevSessionError::ControlTimedOut);
         }
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
         Ok(())
     }
 
@@ -329,16 +412,28 @@ impl DevSession {
             if frame.topic != TOPIC_CONTROL {
                 continue;
             }
-            if frame.kind == DevFrameKind::Ack && sequence != Some(frame.sequence) {
+            let ack = frame.kind == DevFrameKind::Ack;
+            let lease_ack = ack && self.pending_lease == Some(frame.sequence);
+            if ack && !lease_ack && sequence != Some(frame.sequence) {
                 continue;
             }
             let event = DevControlEvent::from_frame(&frame)?;
+            if lease_ack {
+                self.pending_lease = None;
+                match &event {
+                    DevControlEvent::LeaseGranted { lease_id } => self.lease_id = Some(*lease_id),
+                    DevControlEvent::LeaseRevoked { .. } => self.lease_id = None,
+                    DevControlEvent::Rejected { .. } => {}
+                    _ => return Err(unexpected(event)),
+                }
+                if sequence != Some(frame.sequence) {
+                    continue;
+                }
+            }
             match &event {
                 DevControlEvent::Readiness(readiness) => {
-                    if readiness.output_applicable != self.readiness.output_applicable {
-                        return Err(unsupported(
-                            "runtime reported output for a different launch mode",
-                        ));
+                    if readiness.active_mode != self.readiness.active_mode {
+                        return Err(unsupported("runtime reported a different launch mode"));
                     }
                     self.readiness = *readiness;
                 }
@@ -363,22 +458,23 @@ impl DevSession {
     }
 
     fn poll_process(&mut self) -> io::Result<Option<ExitStatus>> {
-        let Some(process) = self.process.as_mut() else {
-            return Ok(None);
-        };
-        let exit = process.poll(&mut |_| {})?;
-        if exit.is_some() {
-            self.process = None;
+        if self
+            .process
+            .as_ref()
+            .is_some_and(|process| process.worker.is_finished())
+        {
             self.lease_id = None;
+            self.pending_lease = None;
+            return self.process.take().map(ProcessPump::join).transpose();
         }
-        Ok(exit)
+        Ok(None)
     }
 }
 
 impl Drop for DevSession {
     fn drop(&mut self) {
-        if let Some(mut process) = self.process.take() {
-            let _ = process.wait(|| true, &mut |_| {});
+        if let Some(process) = self.process.take() {
+            let _ = process.join();
         }
     }
 }

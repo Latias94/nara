@@ -41,6 +41,19 @@ fn wait_for<T>(mut poll: impl FnMut() -> Option<T>) -> T {
 #[test]
 fn launch_configuration_round_trips_and_checks_geometry() {
     let mut dto = LaunchDto::new(DevLaunchMode::Offscreen);
+    for extent in [16_384, 16_385, u32::MAX] {
+        for width in [true, false] {
+            let mut config = dto;
+            if width {
+                config.logical_width = extent;
+                config.physical_width = extent;
+            } else {
+                config.logical_height = extent;
+                config.physical_height = extent;
+            }
+            assert_eq!(config.encode_env().is_ok(), extent == 16_384);
+        }
+    }
     assert_eq!(dto.audio_mode(), DevAudioMode::Mock);
     dto.scale_factor = 2.0;
     assert!(DevLaunchConfig::try_from(dto).is_err());
@@ -63,6 +76,25 @@ fn launch_configuration_round_trips_and_checks_geometry() {
         LaunchDto::new(DevLaunchMode::Windowed).audio_mode(),
         DevAudioMode::Device
     );
+}
+
+#[test]
+fn window_only_verification_rejects_non_desktop_launch_modes() {
+    for flag in [
+        "--verify-first-present",
+        "--verify-gameplay",
+        "--verify-window",
+    ] {
+        DevLaunchMode::Windowed.require_windowed(flag).unwrap();
+        for mode in [DevLaunchMode::Headless, DevLaunchMode::Offscreen] {
+            let message = mode.require_windowed(flag).unwrap_err().to_string();
+            assert!(
+                message.contains(flag)
+                    && message.contains("windowed")
+                    && message.contains("NARA_DEV_LAUNCH_CONFIG")
+            );
+        }
+    }
 }
 
 #[derive(Default, Resource)]
@@ -196,7 +228,7 @@ fn readiness_requires_registered_content_and_output_evidence() {
     #[derive(Default, Resource)]
     struct Facts {
         content: bool,
-        output: bool,
+        output: Option<u64>,
     }
     let mut app = App::new();
     app.init_resource::<Facts>()
@@ -218,6 +250,15 @@ fn readiness_requires_registered_content_and_output_evidence() {
     runtime.drive(Duration::ZERO).unwrap();
     runtime
         .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| world.resource_mut::<Facts>().output = Some(1))
+        })
+        .unwrap();
+    host.poll_commands(&mut runtime).unwrap();
+    assert!(!host.readiness().first_output_ready);
+    // The renderer skipped the next submission, leaving the last successful frame intact.
+    runtime.drive(Duration::ZERO).unwrap();
+    runtime
+        .with_driver_scope(|scope| {
             scope.with_world_mut(|world| world.resource_mut::<Facts>().content = true)
         })
         .unwrap();
@@ -226,10 +267,24 @@ fn readiness_requires_registered_content_and_output_evidence() {
     assert!(!host.readiness().first_output_ready);
     runtime
         .with_driver_scope(|scope| {
-            scope.with_world_mut(|world| world.resource_mut::<Facts>().output = true)
+            scope.with_world_mut(|world| world.resource_mut::<Facts>().output = Some(2))
         })
         .unwrap();
     host.poll_commands(&mut runtime).unwrap();
     assert!(host.readiness().is_ready());
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| world.resource_mut::<Facts>().output = None)
+        })
+        .unwrap();
+    host.poll_commands(&mut runtime).unwrap();
+    assert!(!host.readiness().is_ready());
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| world.resource_mut::<Facts>().content = false)
+        })
+        .unwrap();
+    host.poll_commands(&mut runtime).unwrap();
+    assert!(!host.readiness().content_ready);
     runtime.finish().unwrap();
 }

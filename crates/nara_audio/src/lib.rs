@@ -73,7 +73,7 @@ pub use player::{
     PlaybackState, VoiceVirtualization, reconcile_audio_voices, setup_audio, update_audio_players,
 };
 pub use plugin::{
-    AUDIO_PLUGIN_ID, AudioPlugin, AudioSpatialSet, MusicDeckSet, builtin_audio_schemas,
+    AUDIO_PLUGIN_ID, AudioPlugin, AudioSpatialSet, MusicDeckSet, builtin_audio_schemas, plugin,
 };
 pub use source::AudioClipSource;
 pub use spatial::{

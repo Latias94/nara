@@ -45,8 +45,10 @@ pub fn configure(
         }
     };
     let mock = config.audio_mode() == DevAudioMode::Mock;
-    (
-        plugins.add(DevLaunchPlugin::new(Ok(config), runner, content_ready)),
-        mock,
-    )
+    let definition = nara_app::PluginDefinition::infallible(
+        nara_app::PluginDefinitionId::new("nara.dev-launch.default", 1),
+        config.encode_env().expect("validated launch configuration"),
+        move || DevLaunchPlugin::new(Ok(config), runner, content_ready),
+    );
+    (plugins.add_definition(definition), mock)
 }

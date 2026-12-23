@@ -29,8 +29,8 @@ pub use launch::{
 };
 pub use wire::{
     DevChannelFrame, DevControlCommand, DevControlEvent, DevControlRequest, DevFrameEncoding,
-    DevFrameKind, DevTelemetrySample, MAX_DEV_FRAME_BYTES, MAX_DEV_PAYLOAD_BYTES, TOPIC_BRIDGE,
-    TOPIC_CONTROL, TOPIC_TELEMETRY,
+    DevFrameKind, DevTelemetrySample, MAX_DEV_FRAME_BYTES, MAX_DEV_PAYLOAD_BYTES,
+    MAX_STEP_FIXED_TICKS, TOPIC_BRIDGE, TOPIC_CONTROL, TOPIC_TELEMETRY,
 };
 
 pub const DEV_CHANNEL_ADDR_ENV: &str = "NARA_DEV_CHANNEL_ADDR";

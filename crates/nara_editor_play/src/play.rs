@@ -168,7 +168,7 @@ struct Snapshot {
     stop: StopFacts,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum SnapshotReply {
     Ready(Instant),
     Control {
@@ -379,7 +379,7 @@ impl PlayModeSession {
 
     pub fn pending_control(&self) -> Option<PlayControl> {
         match self.snapshot.as_ref()?.reply {
-            SnapshotReply::Control { control, .. } => match control {
+            SnapshotReply::Control { ref control, .. } => match control {
                 DevControlCommand::Pause => Some(PlayControl::Pause),
                 DevControlCommand::Resume => Some(PlayControl::Resume),
                 DevControlCommand::StepFixed { ticks: 1 } => Some(PlayControl::Step),
@@ -427,7 +427,9 @@ impl PlayModeSession {
             return Err(PlayError::ShutdownUnavailable);
         }
         let control = DevControlCommand::Stop;
-        let sequence = self.process.send_channel_frame(control.into_frame())?;
+        let sequence = self
+            .process
+            .send_channel_frame(control.clone().into_frame())?;
         snapshot.stop.shutdown_sequence = Some(sequence);
         snapshot.reply = SnapshotReply::Control {
             control,
@@ -675,14 +677,14 @@ impl Snapshot {
         ) {
             return Ok(());
         }
-        match (self.reply, DevControlEvent::from_frame(frame)?) {
+        match (&self.reply, DevControlEvent::from_frame(frame)?) {
             (SnapshotReply::Ready(_), DevControlEvent::Ready) => *state = PlayState::Running,
             (
                 SnapshotReply::Control {
                     sequence, control, ..
                 },
                 event,
-            ) if frame.sequence == sequence => match (control, event) {
+            ) if frame.sequence == *sequence => match (control, event) {
                 (DevControlCommand::Pause, DevControlEvent::Paused) => *state = PlayState::Paused,
                 (DevControlCommand::Resume, DevControlEvent::Running) => {
                     *state = PlayState::Running

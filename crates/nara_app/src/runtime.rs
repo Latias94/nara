@@ -530,6 +530,11 @@ impl RuntimeInstance {
         Accepted(ticket)
     }
 
+    /// The next control to be applied at the drive boundary, if any.
+    pub fn pending_control(&self) -> Option<RuntimeControl> {
+        self.pending.map(|(_, control)| control)
+    }
+
     pub fn control_status(&self, ticket: RuntimeControlTicket) -> Option<RuntimeControlStatus> {
         self.stop
             .iter()

@@ -134,6 +134,14 @@ fn verify_campaign(save_dir: &Path, run: probe::CampaignRun) -> Result<(), Box<d
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_smoke(probe: probe::Smoke) -> Result<(), Box<dyn Error>> {
+    #[cfg(all(
+        feature = "editor-play",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    nara::dev_runtime::launch_mode()?.require_windowed(match probe {
+        probe::Smoke::FirstPresent => "--verify-first-present",
+        probe::Smoke::Pickup => "--verify-gameplay",
+    })?;
     let mut app = desktop_app(true, None)?;
     app.insert_resource(Campaign::default())?;
     install_current_runtime(&mut app, Sector::One)?;

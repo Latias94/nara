@@ -457,10 +457,9 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "nav-3d")]
         let plugins = plugins.add_default::<nara_nav::Nav3dPlugin>();
         #[cfg(feature = "nav-3d")]
-        let plugins = plugins.add(
-            nara_nav::TiledNavMesh3dPlugin::default()
-                .with_deterministic_bakes(self.deterministic_rollback),
-        );
+        let plugins = plugins.add_definition(nara_nav::TiledNavMesh3dPlugin::definition(
+            self.deterministic_rollback,
+        ));
         let _ = (self.deterministic_rollback, wants_render);
 
         cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
@@ -469,12 +468,12 @@ impl PluginGroup for DefaultPlugins {
                 #[cfg(all(feature = "gamepad", any(windows, target_os = "macos", target_os = "linux",
                     all(target_arch = "wasm32", target_os = "unknown"))))]
                 let plugins = match self.gamepad {
-                    GamepadMode::PlatformDefault if !cfg!(target_os = "linux") => plugins.add(nara_input::GamepadPlugin::default()),
+                    GamepadMode::PlatformDefault if !cfg!(target_os = "linux") => plugins.add_default::<nara_input::GamepadPlugin>(),
                     GamepadMode::ProcessOwned { _force_feedback: feedback } => plugins.add(nara_input::GamepadPlugin::process_owned(feedback)),
                     _ => plugins,
                 };
                 #[cfg(feature = "audio")]
-                let plugins = plugins.add(nara_audio::AudioPlugin::with_device(cfg!(feature = "audio-device") && !_mock_audio));
+                let plugins = plugins.add_definition(nara_audio::plugin(cfg!(feature = "audio-device") && !_mock_audio));
                 let plugins = plugins
                     .add_definition(nara_window::plugin(Some(window)))
                     .add_default::<nara_render_host::desktop::DesktopPresentationPlugin>();

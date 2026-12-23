@@ -16,6 +16,19 @@ pub enum DevLaunchMode {
 }
 
 impl DevLaunchMode {
+    /// Rejects desktop-only verification before installing presentation systems.
+    pub fn require_windowed(self, flag: &str) -> io::Result<()> {
+        if self != Self::Windowed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{flag} requires a desktop window, but {DEV_LAUNCH_CONFIG_ENV} selected {self:?}. Select windowed mode or omit {flag}."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub const fn output_applicable(self) -> bool {
         !matches!(self, Self::Headless)
     }
@@ -94,10 +107,10 @@ impl DevLaunchConfig {
             (self.logical_width, self.physical_width),
             (self.logical_height, self.physical_height),
         ] {
-            if logical == 0
-                || physical == 0
-                || (f64::from(logical) * scale).round() != f64::from(physical)
-            {
+            if !(1..=16_384).contains(&physical) {
+                return Err(invalid("physical dimensions must be in 1..=16384 pixels"));
+            }
+            if logical == 0 || (f64::from(logical) * scale).round() != f64::from(physical) {
                 return Err(invalid(
                     "logical and physical extents must agree with the scale factor",
                 ));
@@ -230,6 +243,7 @@ fn field<T: FromStr>(value: &str) -> io::Result<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionReadiness {
+    pub active_mode: DevLaunchMode,
     pub simulation_ready: bool,
     pub content_ready: bool,
     pub first_output_ready: bool,
@@ -239,6 +253,7 @@ pub struct SessionReadiness {
 impl SessionReadiness {
     pub const fn starting(mode: DevLaunchMode) -> Self {
         Self {
+            active_mode: mode,
             simulation_ready: false,
             content_ready: false,
             first_output_ready: false,

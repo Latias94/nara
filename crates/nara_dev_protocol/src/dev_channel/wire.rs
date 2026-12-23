@@ -240,6 +240,8 @@ pub enum DevControlCommand {
     ReleaseLease { lease_id: u64 },
 }
 
+pub const MAX_STEP_FIXED_TICKS: u32 = 1_024;
+
 impl DevControlCommand {
     pub fn into_frame(self) -> DevChannelFrame {
         DevControlRequest {
@@ -313,7 +315,9 @@ impl DevControlRequest {
             [1] => DevControlCommand::Resume,
             [2] => DevControlCommand::StepFixed { ticks: 1 },
             [3] => DevControlCommand::Stop,
-            [4, a, b, c, d] if u32::from_le_bytes([*a, *b, *c, *d]) > 0 => {
+            [4, a, b, c, d]
+                if (1..=MAX_STEP_FIXED_TICKS).contains(&u32::from_le_bytes([*a, *b, *c, *d])) =>
+            {
                 DevControlCommand::StepFixed {
                     ticks: u32::from_le_bytes([*a, *b, *c, *d]),
                 }
@@ -380,6 +384,11 @@ impl DevControlEvent {
                     | (u8::from(readiness.content_ready) << 1)
                     | (u8::from(readiness.first_output_ready) << 2)
                     | (u8::from(readiness.output_applicable) << 3),
+                match readiness.active_mode {
+                    super::DevLaunchMode::Headless => 0,
+                    super::DevLaunchMode::Offscreen => 1,
+                    super::DevLaunchMode::Windowed => 2,
+                },
             ],
             Self::LeaseGranted { lease_id } => {
                 let mut payload = vec![7];
@@ -408,13 +417,28 @@ impl DevControlEvent {
             [5, reason @ ..] if ack => Ok(Self::Rejected {
                 reason: control_text(reason)?,
             }),
-            [6, bits] if (ack || event) && bits & 0xf0 == 0 && (bits & 4 == 0 || bits & 8 != 0) => {
-                Ok(Self::Readiness(super::SessionReadiness {
+            [6, bits, mode] if (ack || event) && bits & 0xf0 == 0 => {
+                let active_mode = match mode {
+                    0 => super::DevLaunchMode::Headless,
+                    1 => super::DevLaunchMode::Offscreen,
+                    2 => super::DevLaunchMode::Windowed,
+                    _ => return Err(invalid("invalid active launch mode")),
+                };
+                let readiness = super::SessionReadiness {
+                    active_mode,
                     simulation_ready: bits & 1 != 0,
                     content_ready: bits & 2 != 0,
                     first_output_ready: bits & 4 != 0,
                     output_applicable: bits & 8 != 0,
-                }))
+                };
+                if active_mode.output_applicable() != readiness.output_applicable
+                    || (readiness.first_output_ready
+                        && (!readiness.output_applicable || !readiness.content_ready))
+                    || (readiness.content_ready && !readiness.simulation_ready)
+                {
+                    return Err(invalid("inconsistent readiness stages"));
+                }
+                Ok(Self::Readiness(readiness))
             }
             [7, id @ ..] if ack => Ok(Self::LeaseGranted {
                 lease_id: decode_lease(id)?,
@@ -454,10 +478,13 @@ fn leased_controls_round_trip_and_preserve_editor_opcodes() {
     assert!(DevControlCommand::from_frame(&frame).is_err());
     frame.payload[1] = 0;
     assert!(DevControlRequest::from_frame(&frame).is_err());
-    assert!(
-        DevControlCommand::from_frame(&DevControlCommand::StepFixed { ticks: 0 }.into_frame())
-            .is_err()
-    );
+    for ticks in [0, MAX_STEP_FIXED_TICKS, MAX_STEP_FIXED_TICKS + 1, u32::MAX] {
+        let frame = DevControlCommand::StepFixed { ticks }.into_frame();
+        assert_eq!(
+            DevControlCommand::from_frame(&frame).is_ok(),
+            ticks == MAX_STEP_FIXED_TICKS
+        );
+    }
 }
 
 /// The compact v1 telemetry sample has fixed-width little-endian fields.

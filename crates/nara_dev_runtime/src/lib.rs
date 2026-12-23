@@ -41,13 +41,13 @@ impl<F: Fn(&mut World) + Send + Sync + 'static> DevRuntimeControlProvider for F 
     }
 }
 
-/// Supplies presentation evidence from the owning output host.
+/// Returns a unique frame index for the currently valid primary presentation.
 pub trait DevRuntimeOutputDriver: Send + Sync + 'static {
-    fn first_output_ready(&self, world: &World) -> bool;
+    fn presented_frame(&self, world: &World) -> Option<u64>;
 }
 
-impl<F: Fn(&World) -> bool + Send + Sync + 'static> DevRuntimeOutputDriver for F {
-    fn first_output_ready(&self, world: &World) -> bool {
+impl<F: Fn(&World) -> Option<u64> + Send + Sync + 'static> DevRuntimeOutputDriver for F {
+    fn presented_frame(&self, world: &World) -> Option<u64> {
         self(world)
     }
 }

@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, io, time::Duration};
+use std::{
+    collections::VecDeque,
+    io,
+    time::{Duration, Instant},
+};
 
 use nara_app::{
     RuntimeControl, RuntimeControlRequestResult, RuntimeControlStatus, RuntimeControlTicket,
@@ -41,7 +45,6 @@ struct PendingControl {
     ticket: RuntimeControlTicket,
     action: RuntimeControl,
     remaining_ticks: u32,
-    revoked: bool,
 }
 
 /// Drives NDC1 at host boundaries. Only the authenticated supervisor can request a lease.
@@ -49,6 +52,7 @@ pub struct DevRuntimeHost {
     channel: Option<DevChannelClient>,
     readiness: SessionReadiness,
     last_reported: Option<SessionReadiness>,
+    pre_content_frame: Option<u64>,
     lease: Option<MutationLease>,
     next_lease: u64,
     pending: Option<PendingControl>,
@@ -65,6 +69,7 @@ impl DevRuntimeHost {
             channel,
             readiness: SessionReadiness::starting(mode),
             last_reported: None,
+            pre_content_frame: None,
             lease: None,
             next_lease: 1,
             pending: None,
@@ -77,6 +82,12 @@ impl DevRuntimeHost {
     }
     pub const fn mutation_lease(&self) -> Option<&MutationLease> {
         self.lease.as_ref()
+    }
+
+    pub fn stepping_fixed(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.action == RuntimeControl::StepFixedTick)
     }
 
     /// Observes the initialized app and polls bounded batches without waiting for network I/O.
@@ -107,6 +118,9 @@ impl DevRuntimeHost {
     }
 
     fn poll_connected(&mut self, runtime: &mut impl DevRuntimeDriver) -> io::Result<()> {
+        // Queue final outcomes even under backpressure. A stopped runner only flushes
+        // after this poll, and a later release cannot invalidate an applied ticket.
+        self.complete_control(runtime);
         if !self.send_replies()? {
             return Ok(());
         }
@@ -129,7 +143,6 @@ impl DevRuntimeHost {
                 }
             }
         }
-        self.complete_control(runtime);
         self.send_replies()?;
         Ok(())
     }
@@ -140,17 +153,23 @@ impl DevRuntimeHost {
         let ran_frame = world
             .get_resource::<RuntimeFrameStatus>()
             .is_some_and(|status| status.frame > 0);
-        self.readiness.content_ready |= ran_frame
+        self.readiness.content_ready = ran_frame
             && providers.is_none_or(|providers| {
                 providers
                     .observations
                     .iter()
                     .all(|provider| provider.content_ready(world))
             });
-        self.readiness.first_output_ready |= self.readiness.output_applicable
-            && providers
-                .and_then(|providers| providers.output.as_ref())
-                .is_some_and(|driver| driver.first_output_ready(world));
+        let presented = providers
+            .and_then(|providers| providers.output.as_ref())
+            .and_then(|driver| driver.presented_frame(world));
+        if !self.readiness.content_ready && presented.is_some() {
+            self.pre_content_frame = presented;
+        }
+        self.readiness.first_output_ready = self.readiness.content_ready
+            && self.readiness.output_applicable
+            && presented.is_some()
+            && presented != self.pre_content_frame;
     }
 
     fn handle(
@@ -189,7 +208,6 @@ impl DevRuntimeHost {
                     ticket,
                     action,
                     remaining_ticks,
-                    revoked: false,
                 }) {
                     self.replies
                         .push_back((prior.sequence, rejection("superseded by stop")));
@@ -201,7 +219,10 @@ impl DevRuntimeHost {
     }
 
     fn acquire(&mut self, client_id: String) -> DevControlEvent {
-        if self.lease.is_some() {
+        if let Some(lease) = &self.lease {
+            if lease.client_id == client_id {
+                return DevControlEvent::LeaseGranted { lease_id: lease.id };
+            }
             return rejection("mutation lease is already held");
         }
         let lease_id = self.next_lease;
@@ -220,12 +241,10 @@ impl DevRuntimeHost {
         if self.lease.as_ref().is_none_or(|lease| lease.id != lease_id) {
             return rejection("mutation lease has been revoked or does not belong to the caller");
         }
-        self.lease = None;
-        if let Some(pending) = self.pending.as_mut()
-            && pending.action != RuntimeControl::Stop
-        {
-            pending.revoked = true;
+        if self.pending.is_some() {
+            return rejection("cannot release a mutation lease while a control is pending");
         }
+        self.lease = None;
         DevControlEvent::LeaseRevoked {
             reason: "released by client".into(),
         }
@@ -240,7 +259,6 @@ impl DevRuntimeHost {
                 self.pending = Some(pending);
                 return;
             }
-            _ if pending.revoked => rejection("mutation lease was revoked"),
             Some(RuntimeControlStatus::Applied) if pending.remaining_ticks > 0 => {
                 match runtime.request_control(pending.action) {
                     RuntimeControlRequestResult::Accepted(ticket) => {
@@ -299,19 +317,126 @@ impl DevRuntimeHost {
 
     /// Makes a bounded attempt to deliver the final control reply before dropping the connection.
     pub fn flush(&mut self, timeout: Duration) -> io::Result<()> {
-        if let Some(channel) = &self.channel {
-            channel.flush(timeout)?;
-            self.send_replies()?;
-            if let Some(channel) = &self.channel {
-                channel.flush(timeout)?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        loop {
+            if !self.replies.is_empty() && Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let drained = self.send_replies()?;
+            let Some(channel) = &self.channel else {
+                return Ok(());
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            channel.flush(remaining)?;
+            if drained {
+                return Ok(());
             }
         }
-        Ok(())
     }
 }
 
 fn rejection(reason: impl Into<String>) -> DevControlEvent {
     DevControlEvent::Rejected {
         reason: reason.into(),
+    }
+}
+
+#[test]
+fn pending_step_owns_lease_until_its_actual_outcome_is_reported() {
+    use nara_app::{App, CoreStage, RuntimeTimeSettings};
+    use nara_dev_protocol::dev_channel::DevControlCommand as Command;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut app = App::new();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
+    let count = Arc::new(AtomicUsize::new(0));
+    let ticks = count.clone();
+    app.add_systems(CoreStage::FixedUpdate, move || {
+        ticks.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let mut host = DevRuntimeHost::new(DevLaunchMode::Headless, None);
+    let acquire = |client: &str| DevControlRequest {
+        command: Command::AcquireLease {
+            client_id: client.into(),
+        },
+        lease_id: None,
+    };
+    let Some(DevControlEvent::LeaseGranted { lease_id }) =
+        host.handle(&mut runtime, 1, acquire("A"))
+    else {
+        panic!("missing lease")
+    };
+    let release = DevControlRequest {
+        command: Command::ReleaseLease { lease_id },
+        lease_id: None,
+    };
+    let step = DevControlRequest {
+        command: Command::StepFixed { ticks: 1 },
+        lease_id: Some(lease_id),
+    };
+    assert_eq!(host.handle(&mut runtime, 2, step), None);
+    assert!(matches!(
+        host.handle(&mut runtime, 3, release.clone()),
+        Some(DevControlEvent::Rejected { .. })
+    ));
+    assert!(matches!(
+        host.handle(&mut runtime, 4, acquire("B")),
+        Some(DevControlEvent::Rejected { .. })
+    ));
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    runtime.drive(Duration::ZERO).unwrap();
+    host.complete_control(&mut runtime);
+    assert_eq!(
+        host.replies.pop_front(),
+        Some((2, DevControlEvent::Stepped))
+    );
+    assert!(matches!(
+        host.handle(&mut runtime, 5, release),
+        Some(DevControlEvent::LeaseRevoked { .. })
+    ));
+    assert!(matches!(
+        host.handle(&mut runtime, 6, acquire("B")),
+        Some(DevControlEvent::LeaseGranted { .. })
+    ));
+    runtime.drive(Duration::ZERO).unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    runtime.finish().unwrap();
+}
+
+#[test]
+fn flush_reports_undelivered_replies_and_drains_multiple_control_queues() {
+    use nara_dev_protocol::dev_channel::DevChannelHost;
+    let mut peer = DevChannelHost::bind().unwrap();
+    let mut bootstrap = Vec::new();
+    peer.write_bootstrap(&mut bootstrap).unwrap();
+    let client = DevChannelClient::connect(peer.address(), bootstrap.as_slice()).unwrap();
+    let mut host = DevRuntimeHost::new(DevLaunchMode::Headless, Some(client));
+    host.replies
+        .extend((1..=32).map(|id| (id, DevControlEvent::Stepped)));
+    assert_eq!(
+        host.flush(Duration::ZERO).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    host.flush(Duration::from_secs(2)).unwrap();
+    assert!(host.replies.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for id in 1..=32 {
+        loop {
+            if let Some(frame) = peer.try_recv().unwrap() {
+                assert_eq!(frame.sequence, id);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

@@ -141,6 +141,13 @@ pub fn run() -> GameResult<()> {
             _ => return Err(USAGE.into()),
         }
     }
+    #[cfg(all(
+        feature = "editor-play",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    if mode.as_deref() == Some(OsStr::new("--verify-window")) {
+        nara::dev_runtime::launch_mode()?.require_windowed("--verify-window")?;
+    }
     if archive.is_some() && project.is_some() {
         return Err(USAGE.into());
     }

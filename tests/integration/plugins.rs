@@ -346,3 +346,108 @@ fn offscreen_debug_geometry_accepts_strict_rollback() {
     assert!(app.has_plugin(PluginId::new("nara.debug-geometry")));
     RollbackWorldRunner::new_with_policy(app, RollbackAdmissionPolicy::Strict).unwrap();
 }
+
+#[cfg(all(
+    feature = "dev-agent",
+    feature = "audio-device",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn default_plugins_take_over_from_env_and_deduplicate_windowed_audio() {
+    use nara::{
+        DefaultPlugins,
+        app::{
+            App, AppExit, AppExitRequests, CoreStage, PluginError, PluginGroup, PluginPlanError,
+        },
+        audio,
+        dev_runtime::{DevAudioMode, DevLaunchConfig, DevLaunchMode, DevLaunchSettings},
+        ecs::ResMut,
+        window::Window,
+    };
+    const CHILD: &str = "NARA_TEST_DEFAULT_LAUNCH";
+    if std::env::var_os(CHILD).is_none() {
+        for (mode, audio) in [
+            (DevLaunchMode::Headless, None),
+            (DevLaunchMode::Offscreen, None),
+            (DevLaunchMode::Windowed, Some(DevAudioMode::Mock)),
+            (DevLaunchMode::Windowed, Some(DevAudioMode::Device)),
+        ] {
+            let mut config = DevLaunchSettings::new(mode);
+            config.audio = audio;
+            config.logical_width = 321;
+            config.physical_width = 321;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("NARA_DEV_LAUNCH_CONFIG", config.encode_env().unwrap())
+                .env_remove("NARA_DEV_CHANNEL_ADDR")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+        }
+        return;
+    }
+    let mut app = App::new();
+    let defaults = DefaultPlugins::new("Takeover");
+    let config = DevLaunchConfig::from_env().unwrap().unwrap();
+    if config.mode == DevLaunchMode::Windowed {
+        let plan = app
+            .plan_plugins((defaults.clone(), defaults.clone()))
+            .unwrap();
+        assert_eq!(
+            plan.report()
+                .ordered_plugins
+                .iter()
+                .filter(|entry| entry.id == audio::AUDIO_PLUGIN_ID)
+                .count(),
+            1
+        );
+        assert!(
+            plan.report()
+                .reused_definitions
+                .contains(&audio::AUDIO_PLUGIN_ID)
+        );
+        let device = config.audio_mode() == DevAudioMode::Device;
+        let same = app
+            .plan_plugins(
+                defaults
+                    .clone()
+                    .build()
+                    .add_definition(audio::plugin(device)),
+            )
+            .unwrap();
+        assert!(
+            same.report()
+                .reused_definitions
+                .contains(&audio::AUDIO_PLUGIN_ID)
+        );
+        assert!(
+            matches!(app.plan_plugins(defaults.build().add_definition(audio::plugin(!device))),
+            Err(PluginError::Plan(PluginPlanError::Duplicate { plugin })) if plugin == audio::AUDIO_PLUGIN_ID)
+        );
+        return;
+    }
+    app.add_plugins(defaults).unwrap();
+    assert_eq!(**app.world().resource::<DevLaunchConfig>(), *config);
+    let world = app.world_mut().unwrap();
+    if config.mode == DevLaunchMode::Offscreen {
+        let window = world.query::<&Window>().single(world).unwrap();
+        assert_eq!(window.resolution.physical_width, 321);
+        assert!(!window.focused);
+    } else {
+        assert_eq!(world.query::<&Window>().iter(world).count(), 0);
+        app.add_systems(CoreStage::Update, |mut exit: ResMut<AppExitRequests>| {
+            exit.request_success()
+        })
+        .unwrap();
+        assert_eq!(app.run().unwrap(), AppExit::Success);
+    }
+}

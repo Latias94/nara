@@ -6,7 +6,7 @@ use nara_render_core::{
     world_pointer::{clear_presented_window_frame, publish_presented_world_frame},
 };
 use nara_window::{
-    Window,
+    PrimaryWindow, Window,
     backend::{WindowPresentationStamp, WindowSurfaceStamp},
 };
 
@@ -30,8 +30,19 @@ impl WindowBacking {
         &mut self,
         runtime: &mut RuntimeInstance,
         renderer: &mut Renderer,
-        window: Option<Window>,
     ) -> Result<(), OffscreenRunnerError> {
+        let window = runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    world
+                        .query_filtered::<&Window, nara_ecs::With<PrimaryWindow>>()
+                        .single(world)
+                        .ok()
+                        .cloned()
+                })
+            })?
+            .output;
+
         let geometry = |window: &Window| (window.id, window.resolution);
         if self.window.as_ref().map(geometry) != window.as_ref().map(geometry) {
             self.geometry = self
@@ -53,31 +64,37 @@ impl WindowBacking {
     }
 
     pub(super) fn commit(
-        &self,
+        &mut self,
         runtime: &mut RuntimeInstance,
         renderer: &mut Renderer,
         frame: &RenderFrame,
         output: &RenderFrameOutput,
         valid: bool,
-    ) -> Result<(), OffscreenRunnerError> {
+    ) -> Result<bool, OffscreenRunnerError> {
+        self.refresh(runtime, renderer)?;
         let Some(packet) = frame
             .packets()
             .iter()
             .find(|packet| packet.presentation_window().is_some())
         else {
-            return Ok(());
+            return Ok(false);
         };
         let window = packet
             .presentation_window()
             .expect("window packet has geometry");
+        let current = self.window.as_ref().is_some_and(|live| {
+            live.id == window.id
+                && !live.resolution.is_zero_sized()
+                && live.resolution == window.resolution
+        });
         let Some(presented) = output.report.presented_packet(packet.target()) else {
-            return Ok(());
+            return Ok(false);
         };
-        if !valid || output.report.ticket.status() != GpuWorkStatus::Complete {
+        if !current || !valid || output.report.ticket.status() != GpuWorkStatus::Complete {
             renderer
                 .passes_mut()
                 .discard_window_submission(window.id, presented.presentation_stamp());
-            return Ok(());
+            return Ok(false);
         }
         let RenderFrameTarget::Image(_) = presented.target() else {
             unreachable!("offscreen packet has an image backing")
@@ -110,6 +127,6 @@ impl WindowBacking {
         if let Some(fault) = outcome.post_operation_fault {
             return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
         }
-        Ok(())
+        Ok(true)
     }
 }

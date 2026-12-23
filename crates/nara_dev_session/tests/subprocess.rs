@@ -9,8 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_app::App;
+use nara_app::{App, CoreStage};
+use nara_dev_protocol::dev_channel::{DevChannelClient, DevControlEvent, SessionReadiness};
+use nara_dev_runtime::DevRuntimeHost;
 use nara_dev_runtime::{DevLaunchConfig as RuntimeConfig, DevLaunchPlugin, SimulationRunner};
+use nara_dev_session::MAX_STEP_FIXED_TICKS;
 use nara_dev_session::{
     DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec, DevSessionStop,
 };
@@ -39,10 +42,52 @@ fn game_child() {
             .args(["--exact", "game_child"])
             .env(CHILD_MODE, "descendant");
         // The supervisor's process tree owns the descendant even when the game exits first.
+        #[allow(clippy::zombie_processes)]
         let _descendant = descendant.spawn().unwrap();
     }
     let launch = RuntimeConfig::from_env().unwrap().unwrap();
     let mut app = App::new();
+    if mode == "slow-step" {
+        app.add_systems(CoreStage::FixedUpdate, || {
+            thread::sleep(Duration::from_millis(20))
+        })
+        .unwrap();
+    }
+    if matches!(mode.as_str(), "logs" | "late" | "wrong-mode") {
+        let peer = DevChannelClient::connect_from_env().unwrap().unwrap();
+        let active = match (mode.as_str(), launch.mode) {
+            ("wrong-mode", DevLaunchMode::Windowed) => DevLaunchMode::Offscreen,
+            ("wrong-mode", _) => DevLaunchMode::Windowed,
+            _ => DevLaunchMode::Headless,
+        };
+        let ready = SessionReadiness {
+            simulation_ready: true,
+            content_ready: true,
+            first_output_ready: active.output_applicable(),
+            ..SessionReadiness::starting(active)
+        };
+        let signal = (mode == "logs")
+            .then(|| TcpStream::connect(env::var("NARA_TEST_LOG_ADDR").unwrap()).unwrap());
+        peer.sender()
+            .send_frame(DevControlEvent::Readiness(ready).into_frame(0))
+            .unwrap();
+        peer.flush(Duration::from_secs(1)).unwrap();
+        if let Some(mut signal) = signal {
+            signal.read_exact(&mut [0]).unwrap();
+            let log = vec![b'x'; 512 * 1024];
+            io::stdout().write_all(&log).unwrap();
+            io::stdout().flush().unwrap();
+            io::stderr().write_all(&log).unwrap();
+            signal.write_all(b"!").unwrap();
+        } else if mode == "late" {
+            thread::sleep(Duration::from_millis(5_400));
+        }
+        SimulationRunner::start(app, DevRuntimeHost::new(active, Some(peer)))
+            .unwrap()
+            .run()
+            .unwrap();
+        return;
+    }
     app.add_plugin(DevLaunchPlugin::new(
         Ok(launch),
         Some(SimulationRunner::run_app),
@@ -140,4 +185,84 @@ fn authenticated_child_rejects_a_mismatched_output_mode() {
         DevSession::spawn(spec),
         Err(DevSessionError::UnsupportedTakeover { .. })
     ));
+}
+
+#[test]
+fn idle_supervisor_drains_both_pipes_after_readiness() {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut spec = spec("logs");
+    spec.extra_env.push((
+        "NARA_TEST_LOG_ADDR".into(),
+        listener.local_addr().unwrap().to_string().into(),
+    ));
+    let mut session = DevSession::spawn(spec).unwrap();
+    let (mut signal, _) = listener.accept().unwrap();
+    signal
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    signal.write_all(b"!").unwrap();
+    // Neither a control call nor a session poll may be needed to unblock the writer.
+    let mut done = [0];
+    signal.read_exact(&mut done).unwrap();
+    assert_eq!(done, *b"!");
+    session.acquire_mutation_lease("logs").unwrap();
+    session.pause().unwrap();
+    assert_eq!(session.stop().unwrap(), DevSessionStop::Graceful);
+}
+
+#[test]
+fn late_lease_ack_recovers_and_can_stop() {
+    let mut session = DevSession::spawn(spec("late")).unwrap();
+    assert!(matches!(
+        session.acquire_mutation_lease("late"),
+        Err(DevSessionError::ControlTimedOut)
+    ));
+    session.readiness().unwrap();
+    session.pause().unwrap();
+    let lease = session.acquire_mutation_lease("late").unwrap();
+    assert_eq!(session.acquire_mutation_lease("late").unwrap(), lease);
+    assert_eq!(session.stop().unwrap(), DevSessionStop::Graceful);
+}
+
+#[test]
+fn fixed_batches_are_bounded_and_run_without_per_tick_delays() {
+    let mut session = DevSession::spawn(spec("game")).unwrap();
+    session.acquire_mutation_lease("fixed").unwrap();
+    session.pause().unwrap();
+    for ticks in [0, MAX_STEP_FIXED_TICKS + 1] {
+        assert!(matches!(
+            session.step_fixed(ticks),
+            Err(DevSessionError::InvalidSpec(_))
+        ));
+    }
+    let started = Instant::now();
+    session
+        .step_fixed_with_timeout(MAX_STEP_FIXED_TICKS, Duration::from_secs(3))
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(session.stop().unwrap(), DevSessionStop::Graceful);
+}
+
+#[test]
+fn step_timeout_retires_the_session_before_returning() {
+    let mut session = DevSession::spawn(spec("slow-step")).unwrap();
+    session.acquire_mutation_lease("fixed").unwrap();
+    session.pause().unwrap();
+    assert!(matches!(
+        session.step_fixed_with_timeout(MAX_STEP_FIXED_TICKS, Duration::from_millis(80)),
+        Err(DevSessionError::ControlTimedOut)
+    ));
+    assert_eq!(session.stop().unwrap(), DevSessionStop::AlreadyStopped);
+}
+
+#[test]
+fn output_modes_are_not_interchangeable() {
+    for mode in [DevLaunchMode::Windowed, DevLaunchMode::Offscreen] {
+        let mut spec = spec("wrong-mode");
+        spec.launch.mode = mode;
+        assert!(matches!(
+            DevSession::spawn(spec),
+            Err(DevSessionError::UnsupportedTakeover { .. })
+        ));
+    }
 }

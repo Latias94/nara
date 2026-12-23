@@ -13,10 +13,11 @@ pub(super) fn run(mut app: App) -> Result<AppExit, AppRunError> {
         .world_mut()?
         .resource_mut::<DevRuntimeProviders>()
         .set_output(|world: &World| {
+            let primary = world.get_resource::<nara_window::PrimaryWindowId>()?.0;
             world
-                .get_resource::<DesktopPresentation>()
-                .and_then(DesktopPresentation::latest)
-                .is_some()
+                .get_resource::<DesktopPresentation>()?
+                .presented_in(primary)
+                .map(|frame| frame.frame_index)
         });
     let runtime = RuntimeInstance::start(app)?;
     let mut session = WinitRunner::default().start_with_presentation_on(

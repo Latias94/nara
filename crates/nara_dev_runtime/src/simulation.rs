@@ -70,7 +70,9 @@ impl SimulationRunner {
             if let Some(exit) = frame.frame().and_then(|frame| frame.exit) {
                 return Ok(exit);
             }
-            thread::sleep(Duration::from_millis(4));
+            if !self.host.stepping_fixed() {
+                thread::sleep(Duration::from_millis(4));
+            }
         }
     }
 }

@@ -52,6 +52,20 @@ pub struct AudioPlugin {
     device: bool,
 }
 
+/// Stable definitions let identical plugin groups share the same mixer.
+pub fn plugin(device: bool) -> nara_app::PluginDefinition {
+    use nara_app::{PluginDefinition, PluginDefinitionId};
+    if device {
+        PluginDefinition::infallible(
+            PluginDefinitionId::new("nara.audio.default-device", 1),
+            [],
+            AudioPlugin::device,
+        )
+    } else {
+        PluginDefinition::for_default::<AudioPlugin>()
+    }
+}
+
 impl AudioPlugin {
     pub const fn new() -> Self {
         Self::mock()
