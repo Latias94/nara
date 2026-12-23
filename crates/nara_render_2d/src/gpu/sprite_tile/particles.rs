@@ -582,7 +582,12 @@ impl ParticleViewUniform {
                 nonnegative(settings.start_size),
                 nonnegative(settings.end_size),
             ],
-            camera_origin: [camera.x, camera.y, 0.0, 0.0],
+            camera_origin: [
+                camera.x,
+                camera.y,
+                super::pipeline::cutoff(settings.alpha_mode),
+                0.0,
+            ],
             start_color: rgba(settings.start_color),
             end_color: rgba(settings.end_color),
             uv_rect: [uv.min.x, uv.min.y, uv_max.x, uv_max.y],
@@ -656,6 +661,7 @@ impl NativeScene {
                 nara_render_core::gpu::BindGroupKind::Geometry,
             );
         Ok(Draw {
+            cutoff_offset: 0,
             source: DrawSource::Aux(index),
             pipeline: pipelines.color,
             coverage_pipeline: pipelines.coverage,

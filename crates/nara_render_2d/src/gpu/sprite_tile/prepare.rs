@@ -19,7 +19,7 @@ use super::{
     geometry::{BatchGeometry, FrameGeometry, TileBuffers, normal_encoding},
     meshes::MeshBuffers2d,
     multi_mesh::MultiMeshBuffers,
-    pipeline::{Pipelines, UniformBindings},
+    pipeline::{CutoffMode, Pipelines, UniformBindings},
     promotion::{BoundMaterial, LastGoodMaterials},
     skin,
     textures::SpriteTextureCache,
@@ -32,6 +32,8 @@ pub(super) struct PreparedView {
     pub(super) draw_usage: crate::sprite_render::capacity::Usage,
     pub(super) canvas_commands: CanvasCommands,
     pub(super) view_binding: Option<wgpu::BindGroup>,
+    pub(super) cutoffs: Option<wgpu::Buffer>,
+    pub(super) cutoff_mode: CutoffMode,
     pub(super) canvas_uniforms: Option<wgpu::Buffer>,
     pub(super) lighting_uniforms: Option<wgpu::Buffer>,
     pub(super) immediates: Option<WgpuTileView>,
@@ -46,6 +48,10 @@ pub(super) struct NativeScene {
     pub(super) diagnostics: MaterialDrawDiagnostics2d,
     pub(super) tiles: TileBuffers,
     pub(super) staging: FrameGeometry,
+    pub(super) cutoff_values: Vec<f32>,
+    pub(super) cutoff_mode: CutoffMode,
+    pub(super) cutoff_usage: crate::sprite_render::capacity::Usage,
+    default_cutoff: wgpu::Buffer,
     pub(super) meshes: MeshBuffers2d,
     pub(super) palettes: skin::PaletteBuffers,
     pub(super) skinning: skin::SkinningLimits,
@@ -323,6 +329,7 @@ impl SpriteTilePass {
         let staging = &mut geometry;
 
         let mesh_transforms = self.auxiliary.prepare_transforms(ctx)?;
+        native.reset_cutoffs();
         let mut mesh_instance = 0u32;
         for (index, ((view, geometry), lighting)) in views
             .iter()
@@ -474,6 +481,20 @@ impl SpriteTilePass {
             prepared.draw_usage.observe(prepared.draws.len());
             prepared.immediates = immediates;
         }
+        native.cutoff_usage.observe(native.cutoff_values.len());
+        let cutoffs = if native.cutoff_values.len() > native.cutoff_mode.span(Projection::Clip) {
+            ctx.upload_buffer(
+                "nara_2d_mask_cutoffs",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(&native.cutoff_values),
+            )?
+        } else {
+            native.default_cutoff.clone()
+        };
+        for prepared in &mut self.prepared[..views.len()] {
+            prepared.cutoffs = Some(cutoffs.clone());
+            prepared.cutoff_mode = native.cutoff_mode;
+        }
         staging.finish_target();
         native.staging = geometry;
         Ok(())
@@ -529,29 +550,43 @@ impl NativeScene {
         {
             *scene = None;
         }
-        scene.get_or_insert_with(|| Self {
-            gpu: gpu.clone(),
-            frame,
-            textures: SpriteTextureCache::new(device, gpu.queue()),
-            pipelines: Pipelines::default(),
-            materials: LastGoodMaterials::default(),
-            diagnostics: MaterialDrawDiagnostics2d::default(),
-            tiles: TileBuffers::default(),
-            staging: FrameGeometry::default(),
-            meshes: MeshBuffers2d::default(),
-            palettes: skin::PaletteBuffers::default(),
-            skinning: skin::SkinningLimits::new(
-                gpu.adapter().get_downlevel_capabilities().flags,
-                &device.limits(),
-            ),
-            multi_meshes: MultiMeshBuffers::default(),
-            multi_mesh_uniforms: UniformBindings::default(),
-            tile_projection: Projection::for_tiles(device),
-            uniforms: UniformBindings::default(),
-            canvas: None,
-            clear_shader: None,
-            clear_pipelines: RenderPipelineCache::new(device, 8),
-            clear_groups: ResidencyBindGroupCache::default(),
+        scene.get_or_insert_with(|| {
+            let cutoff_mode = CutoffMode::for_backend(device.adapter_info().backend);
+            let default_span = cutoff_mode.span(Projection::Clip);
+            Self {
+                gpu: gpu.clone(),
+                frame,
+                textures: SpriteTextureCache::new(device, gpu.queue()),
+                pipelines: Pipelines::default(),
+                materials: LastGoodMaterials::default(),
+                diagnostics: MaterialDrawDiagnostics2d::default(),
+                tiles: TileBuffers::default(),
+                staging: FrameGeometry::default(),
+                cutoff_mode,
+                cutoff_values: vec![0.0; default_span],
+                cutoff_usage: Default::default(),
+                // WebGPU initializes new buffers to zero. Unmasked frames need no upload.
+                default_cutoff: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nara_2d_default_cutoff"),
+                    size: default_span as u64 * 4,
+                    usage: wgpu::BufferUsages::VERTEX,
+                    mapped_at_creation: false,
+                }),
+                meshes: MeshBuffers2d::default(),
+                palettes: skin::PaletteBuffers::default(),
+                skinning: skin::SkinningLimits::new(
+                    gpu.adapter().get_downlevel_capabilities().flags,
+                    &device.limits(),
+                ),
+                multi_meshes: MultiMeshBuffers::default(),
+                multi_mesh_uniforms: UniformBindings::default(),
+                tile_projection: Projection::for_tiles(device),
+                uniforms: UniformBindings::default(),
+                canvas: None,
+                clear_shader: None,
+                clear_pipelines: RenderPipelineCache::new(device, 8),
+                clear_groups: ResidencyBindGroupCache::default(),
+            }
         })
     }
 
@@ -597,6 +632,16 @@ impl NativeScene {
         key.use_view_lighting(lighting);
         key.stencil = lighting.stencil;
         key
+    }
+
+    // The zero prefix also serves unmasked draws and sprite stencil writers.
+    pub(super) fn reset_cutoffs(&mut self) {
+        self.cutoff_values
+            .truncate(self.cutoff_mode.span(Projection::Clip));
+    }
+
+    pub(super) fn push_cutoff(&mut self, key: DrawPipelineKey) -> u64 {
+        self.cutoff_mode.push(&mut self.cutoff_values, key)
     }
 
     fn prepare_draw(
@@ -652,6 +697,7 @@ impl NativeScene {
             geometry.lighting_offset,
         )?;
         Ok(Draw {
+            cutoff_offset: self.push_cutoff(key),
             source: DrawSource::Sprite(geometry.position),
             pipeline: color,
             coverage_pipeline: coverage,

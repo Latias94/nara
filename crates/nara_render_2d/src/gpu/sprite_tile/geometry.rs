@@ -81,7 +81,7 @@ pub(super) struct NormalQuadInstance {
 }
 
 impl NormalQuadInstance {
-    fn capture(instance: &SpriteInstance, encoding: u32) -> Self {
+    pub(super) fn capture(instance: &SpriteInstance, encoding: u32) -> Self {
         let region = instance.normal_region();
         let min = region.min.min(region.min + region.size);
         let max = region.max();

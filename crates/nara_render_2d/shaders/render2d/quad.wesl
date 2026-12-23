@@ -17,7 +17,7 @@ var sprite_sampler: sampler;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(9) var nara_specular_roughness_map: texture_2d<f32>;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(12) var nara_light_mask_map: texture_2d<f32>;
 
-override nara_alpha_cutoff: f32 = -1.0;
+override nara_alpha_masked: bool = false;
 @if(STOCK_TEXTURE_ALPHA) override nara_premultiplied_texture: bool = false;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) override nara_surface_premultiplied: bool = false;
 
@@ -71,6 +71,7 @@ fn vs_main(
     @if(NORMAL_LIGHTING) @location(6) normal_basis: vec4<f32>,
     @if(NORMAL_LIGHTING) @location(7) normal_encoding: u32,
     @if(NORMAL_LIGHTING) @location(8) normal_uv_bounds: vec4<f32>,
+    @location(9) cutoff: f32,
 ) -> VertexOutput {
     let corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
@@ -82,6 +83,7 @@ fn vs_main(
     );
 
     var output: VertexOutput;
+    output.cutoff = cutoff;
     let corner = corners[vertex_index];
     let local_uv = vec2<f32>((corner.x + 1.0) * 0.5, (1.0 - corner.y) * 0.5);
     output.position = vec4<f32>(center + x_axis * corner.x + y_axis * corner.y, 0.0, 1.0);
@@ -245,13 +247,13 @@ fn fs_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    @if(NORMAL_LIGHTING || FORWARD_LIGHTING) return nara_apply_coverage(nara_surface_lit_color(input, nara_alpha_cutoff >= 0.0));
-    @else return nara_apply_coverage(nara_material_color(input, nara_alpha_cutoff >= 0.0));
+    @if(NORMAL_LIGHTING || FORWARD_LIGHTING) return nara_apply_coverage(nara_surface_lit_color(input, nara_alpha_masked), input.cutoff);
+    @else return nara_apply_coverage(nara_material_color(input, nara_alpha_masked), input.cutoff);
 }
 
-fn nara_apply_coverage(color: vec4<f32>) -> vec4<f32> {
-    if nara_alpha_cutoff >= 0.0 {
-        if color.a < nara_alpha_cutoff {
+fn nara_apply_coverage(color: vec4<f32>, cutoff: f32) -> vec4<f32> {
+    if nara_alpha_masked {
+        if color.a < cutoff {
             discard;
         }
         return vec4(color.rgb, 1.0);
@@ -266,7 +268,7 @@ fn fs_coverage_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
 
 @if(NORMAL_LIGHTING) @fragment
 fn fs_coverage_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return nara_apply_coverage(nara_material_color(input, nara_alpha_cutoff >= 0.0));
+    return nara_apply_coverage(nara_material_color(input, nara_alpha_masked), input.cutoff);
 }
 
 fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {

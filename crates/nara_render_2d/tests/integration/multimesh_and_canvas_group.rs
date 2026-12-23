@@ -266,14 +266,45 @@ fn translucent_render_target_preserves_coverage_for_all_stock_2d_geometry() {
         Transform::from_xy(4.0, 0.0),
     ));
 
+    for (y, cutoff) in [(3.5, 0.2), (-3.5, 0.3)] {
+        let mask = AlphaMode::Mask { cutoff };
+        world.spawn((
+            Sprite::from_image(source.image(), size)
+                .with_tint(tint)
+                .with_alpha_mode(mask),
+            Transform::from_xy(-4.0, y),
+        ));
+        world.spawn((
+            Mesh2d::new(geometry)
+                .with_texture(source.image())
+                .with_tint(tint)
+                .with_alpha_mode(mask),
+            Transform::from_xy(0.0, y),
+        ));
+        world.spawn((
+            MultiMesh2d {
+                instances: MultiMesh2dInstances::new(vec![MultiMesh2dInstance {
+                    color: tint,
+                    ..Default::default()
+                }])
+                .unwrap(),
+                texture: Some(source.image().into()),
+                alpha_mode: mask,
+                ..MultiMesh2d::default().rect(size)
+            },
+            Transform::from_xy(4.0, y),
+        ));
+    }
     let mut runner = start(app, output);
     let frame = runner.step_frames(4, STEP).unwrap();
     capture(&runner, &frame, "translucent-target-stock-geometry.png");
     let pixels = runner.readback_primary(&frame).unwrap();
     for x in [-4.0, 0.0, 4.0] {
         rgba_eq(at(&pixels, x, 0.0), [srgb(0.25), 0, 0, 64], 2);
+        rgba_eq(at(&pixels, x, 3.5), [255, 0, 0, 255], 2);
+        assert_eq!(at(&pixels, x, -3.5), [0; 4]);
     }
-    assert_eq!(at(&pixels, 0.0, 3.0), [0; 4]);
+    assert_eq!(at(&pixels, 0.0, 1.75), [0; 4]);
 }
 
 #[test]
@@ -1703,7 +1734,8 @@ fn sprite_mask_alpha_inversion_and_unmasked_runs_on_both_tiers() {
         world.spawn(camera(packet, Color::BLACK));
         let alpha = texture(world, &[[255, 255, 255, 204], [255, 255, 255, 153]]);
         world.spawn((
-            Sprite::from_image(alpha, Vec2::new(8., 10.)),
+            Sprite::from_image(alpha, Vec2::new(8., 10.))
+                .with_alpha_mode(AlphaMode::Mask { cutoff: 0.9 }),
             SpriteMask2d {
                 channel: 255,
                 alpha_threshold: 0.75,

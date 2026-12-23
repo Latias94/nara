@@ -21,6 +21,7 @@ fn vs_multi_mesh(
     @location(4) uv_min: vec2<f32>,
     @location(5) uv_size: vec2<f32>,
     @location(6) custom_data: vec4<f32>,
+    @location(9) cutoff: f32,
 ) -> VertexOutput {
     let corners = array<vec2<f32>, 6>(
         vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0),
@@ -32,6 +33,7 @@ fn vs_multi_mesh(
     let clip = mat2x2(mesh_view.clip_axes.xy, mesh_view.clip_axes.zw);
     let position = mesh_view.clip_center_and_half_size.xy + clip * center + (clip * x) * corner.x + (clip * y) * corner.y;
     var output: VertexOutput;
+    output.cutoff = cutoff;
     output.position = vec4(position, 0.0, 1.0);
     output.color = color;
     output.uv = uv_min + vec2((corner.x + 1.0) * 0.5, (1.0 - corner.y) * 0.5) * uv_size;

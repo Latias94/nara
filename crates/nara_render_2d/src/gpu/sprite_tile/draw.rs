@@ -44,6 +44,7 @@ pub(super) struct Draw {
     pub(super) unlit: bool,
     pub(super) projection: Projection,
     pub(super) geometry: DrawGeometry,
+    pub(super) cutoff_offset: u64,
     pub(super) instances: Range<u32>,
     pub(super) texture: wgpu::BindGroup,
     pub(super) material: Option<wgpu::BindGroup>,
@@ -74,9 +75,9 @@ pub(super) fn draw_list(
     draws: &[Draw],
     unlit_layer: Option<bool>,
     clip: RasterClip<'_>,
-) {
+) -> Result<(), WgpuRenderError> {
     if draws.is_empty() && view.load == ViewLoadOp::Load {
-        return;
+        return Ok(());
     }
     let mut load = view.load;
     let mut remaining = draws;
@@ -99,9 +100,9 @@ pub(super) fn draw_list(
             run,
             unlit_layer,
             clip,
-        );
+        )?;
         if next.is_empty() {
-            break;
+            return Ok(());
         }
         load = ViewLoadOp::Load;
         remaining = next;
@@ -116,7 +117,7 @@ fn draw_run(
     draws: &[Draw],
     unlit_layer: Option<bool>,
     clip: RasterClip<'_>,
-) {
+) -> Result<(), WgpuRenderError> {
     let load = match view.load {
         ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
         ViewLoadOp::Load | ViewLoadOp::ClearViewport(_) => wgpu::LoadOp::Load,
@@ -163,6 +164,7 @@ fn draw_run(
         pass.set_stencil_reference(1);
     }
     let mut pipeline = None;
+    let mut bound_cutoff = None;
     let mut immediates = None;
     for draw in draws {
         let selected = draw
@@ -209,6 +211,24 @@ fn draw_run(
         {
             pass.set_bind_group(3, binding, &[lighting.offset]);
         }
+        let cutoff_slot = match draw.geometry {
+            DrawGeometry::Quads(_) => Some(1),
+            DrawGeometry::Indexed { .. } => Some(2),
+            DrawGeometry::MultiMesh(_) => Some(3),
+            DrawGeometry::Indirect { .. } => None,
+        };
+        if let Some(slot) = cutoff_slot {
+            let offset = draw.cutoff_offset;
+            if bound_cutoff != Some((slot, offset)) {
+                let buffer = prepared
+                    .cutoffs
+                    .as_ref()
+                    .ok_or(WgpuRenderError::InvalidTarget("missing 2D cutoff stream"))?;
+                let bytes = prepared.cutoff_mode.span(draw.projection) as u64 * 4;
+                pass.set_vertex_buffer(slot, buffer.slice(offset..offset + bytes));
+                bound_cutoff = Some((slot, offset));
+            }
+        }
         match &draw.geometry {
             DrawGeometry::MultiMesh(buffer) => {
                 super::multi_mesh::bind_instances(&mut pass, buffer);
@@ -220,9 +240,10 @@ fn draw_run(
             }
             DrawGeometry::Indexed { vertices, indices } => {
                 pass.set_vertex_buffer(0, vertices.slice(..));
-                pass.set_vertex_buffer(1, indices.transforms.slice(..));
+                let (offset, instances) = prepared.cutoff_mode.mesh_instance(draw.instances.start);
+                pass.set_vertex_buffer(1, indices.transforms.slice(offset..));
                 pass.set_index_buffer(indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..indices.count, 0, draw.instances.clone());
+                pass.draw_indexed(0..indices.count, 0, instances);
             }
             DrawGeometry::Indirect { args, .. } => {
                 nara_render_core::gpu::insert_render_pass_marker(
@@ -233,6 +254,7 @@ fn draw_run(
             }
         }
     }
+    Ok(())
 }
 
 impl NativeScene {

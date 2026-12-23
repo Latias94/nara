@@ -25,6 +25,7 @@ struct MeshInput {
     @location(6) tint: vec4f,
     @if(SKINNED) @location(7) joint_indices: vec4u,
     @if(SKINNED) @location(8) weights: vec4f,
+    @location(9) cutoff: f32,
     @if(NORMAL_LIGHTING) @location(10) world_axes: vec4f,
     @if(NORMAL_LIGHTING) @location(11) normal_scale: f32,
     @if(NORMAL_LIGHTING) @location(12) normal_encoding: u32,
@@ -57,6 +58,7 @@ fn project_mesh(input: MeshInput) -> VertexOutput {
     // derivatives and conservative CPU bounds both follow the final position.
     @if(DISPLACED) { local += mesh_vertex_displace(local, input.uv); }
     var output: VertexOutput;
+    output.cutoff = input.cutoff;
     output.position = vec4f(input.x * local.x + input.y * local.y + input.origin, 0.0, 1.0);
     output.color = input.color * input.tint;
     output.uv = input.uv;

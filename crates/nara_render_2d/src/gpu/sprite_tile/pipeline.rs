@@ -1,7 +1,7 @@
 use super::super::frame_cache::FrameCache;
 use super::super::lighting::LightingTier;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     task::{Poll, Waker},
 };
 
@@ -90,13 +90,13 @@ pub(super) struct DrawTarget {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct DrawPipelineKey {
+pub(super) struct DrawPipelineKey<A = AlphaMode> {
     pub(super) format: wgpu::TextureFormat,
     pub(super) mixed: bool,
     // For additive draws in a lit view, identifies whether the alpha-preserving
     // RGB-coverage replay uses the color pipeline or the coverage-only pipeline.
     pub(super) preserve_additive_alpha: Option<bool>,
-    pub(super) alpha: AlphaMode,
+    pub(super) alpha: A,
     pub(super) projection: Projection,
     pub(super) mesh_displacement: bool,
     pub(super) normal_mapped: bool,
@@ -161,6 +161,38 @@ impl DrawPipelineKey {
     }
 }
 
+// Only pipeline residency ignores the threshold. Promotion and diagnostics use
+// the full, sanitized raster key, including the exact material cutoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PipelineAlpha {
+    Opaque,
+    Mask,
+    Blend(nara_asset::BlendMode),
+}
+
+impl From<AlphaMode> for PipelineAlpha {
+    fn from(alpha: AlphaMode) -> Self {
+        match alpha {
+            AlphaMode::Opaque => Self::Opaque,
+            AlphaMode::Mask { .. } => Self::Mask,
+            AlphaMode::Blend(mode) => Self::Blend(mode),
+        }
+    }
+}
+
+impl PipelineAlpha {
+    fn is_blended(self) -> bool {
+        matches!(self, Self::Blend(_))
+    }
+}
+
+pub(super) fn cutoff(alpha: AlphaMode) -> f32 {
+    match sanitize_alpha_cutoff(alpha) {
+        AlphaMode::Mask { cutoff } => cutoff,
+        _ => 0.0,
+    }
+}
+
 fn sanitize_alpha_cutoff(alpha: AlphaMode) -> AlphaMode {
     let AlphaMode::Mask { cutoff } = alpha else {
         return alpha;
@@ -189,7 +221,7 @@ fn sanitize_alpha_cutoff(alpha: AlphaMode) -> AlphaMode {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
     target: DrawTarget,
-    alpha: AlphaMode,
+    alpha: PipelineAlpha,
     projection: Projection,
     normal_mapped: bool,
     stencil: bool,
@@ -199,13 +231,37 @@ struct PipelineKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct CustomPipelineKey {
-    draw: DrawPipelineKey,
+pub(super) struct CustomPipelineKey<A = AlphaMode> {
+    draw: DrawPipelineKey<A>,
     shader: [u8; 32],
     bindings: [u8; 32],
 }
 
+type CustomPsoKey = CustomPipelineKey<PipelineAlpha>;
+
 impl CustomPipelineKey {
+    fn physical(self) -> CustomPsoKey {
+        let draw = self.draw;
+        CustomPipelineKey {
+            draw: DrawPipelineKey {
+                format: draw.format,
+                mixed: draw.mixed,
+                preserve_additive_alpha: draw.preserve_additive_alpha,
+                alpha: draw.alpha.into(),
+                projection: draw.projection,
+                mesh_displacement: draw.mesh_displacement,
+                normal_mapped: draw.normal_mapped,
+                flat_lit: draw.flat_lit,
+                stencil: draw.stencil,
+                premultiplied_texture: draw.premultiplied_texture,
+                lighting_tier: draw.lighting_tier,
+                sample_count: draw.sample_count,
+            },
+            shader: self.shader,
+            bindings: self.bindings,
+        }
+    }
+
     pub(super) fn new(draw: DrawPipelineKey, material: &Material2dGeneration) -> Self {
         Self {
             draw: DrawPipelineKey {
@@ -232,8 +288,40 @@ pub(super) struct CustomPipelines {
 
 struct CustomPipelineEntry {
     validation: ValidationState<CustomPipelines>,
-    // The digest-keyed cache owns rejection deduplication for the entry's residency.
-    reported_epoch: Option<GpuEpoch>,
+    reported: FailureReports,
+}
+
+#[derive(Default)]
+struct FailureReports {
+    resident: FrameCache<(GpuEpoch, AlphaMode), (), 0, MAX_CACHED_PIPELINES>,
+    overflow: VecDeque<(GpuEpoch, AlphaMode)>,
+    overflow_frame: u64,
+}
+
+impl FailureReports {
+    fn first(&mut self, raster: (GpuEpoch, AlphaMode), frame: u64) -> bool {
+        if self.resident.get_mut(&raster, frame).is_some() {
+            return false;
+        }
+        if self.resident.has_room(frame) {
+            self.resident.insert(raster, (), frame);
+            return true;
+        }
+        // Keep one diagnostic queue's worth of recent overflow rasters only for
+        // this submission. Re-admission replaces the whole failed entry.
+        if self.overflow_frame != frame {
+            self.overflow.clear();
+            self.overflow_frame = frame;
+        }
+        if self.overflow.contains(&raster) {
+            return false;
+        }
+        if self.overflow.len() == super::promotion::MAX_DIAGNOSTICS {
+            self.overflow.pop_front();
+        }
+        self.overflow.push_back(raster);
+        true
+    }
 }
 
 // Admission limits retention only. Every key in a submission has one shared PSO.
@@ -286,12 +374,12 @@ pub(super) struct Pipelines {
     mesh_normal_shader: [Option<wgpu::ShaderModule>; 2],
     forward_shader: [Option<wgpu::ShaderModule>; 2],
     stock: PipelineTable<(PipelineKey, bool), wgpu::RenderPipeline>,
-    custom: PipelineTable<CustomPipelineKey, CustomPipelineEntry>,
+    custom: PipelineTable<CustomPsoKey, CustomPipelineEntry>,
     // Keep a small working set above the residency ceiling for this GPU epoch.
-    validated_overflow: FrameCache<CustomPipelineKey, CustomPipelineEntry, 0, 16>,
+    validated_overflow: FrameCache<CustomPsoKey, CustomPipelineEntry, 0, 16>,
     // Native reload jobs and browser error scopes must survive a change in
     // submission order. Only pending work lives here, never a validated PSO.
-    validating: HashMap<CustomPipelineKey, (ValidationState<CustomPipelines>, u64)>,
+    validating: HashMap<CustomPsoKey, (ValidationState<CustomPipelines>, u64)>,
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) next_custom_shader: Option<&'static str>,
 }
@@ -330,7 +418,7 @@ impl Pipelines {
         frame: u64,
         replaces_active: impl FnOnce() -> bool,
     ) {
-        let key = CustomPipelineKey::new(draw, material);
+        let key = CustomPipelineKey::new(draw, material).physical();
         if self.custom_entry(&key, frame).is_some() {
             return;
         }
@@ -387,7 +475,7 @@ impl Pipelines {
                         device,
                         PipelineKey {
                             target,
-                            alpha: draw.alpha,
+                            alpha: draw.alpha.into(),
                             projection: draw.projection,
                             normal_mapped: draw.normal_mapped,
                             stencil: draw.stencil,
@@ -441,13 +529,13 @@ impl Pipelines {
 
     fn admit(
         &mut self,
-        key: CustomPipelineKey,
+        key: CustomPsoKey,
         validation: ValidationState<CustomPipelines>,
         frame: u64,
     ) {
         let entry = CustomPipelineEntry {
             validation,
-            reported_epoch: None,
+            reported: FailureReports::default(),
         };
         if matches!(entry.validation, ValidationState::Ready(Ok(_)))
             && !self.custom.resident.has_room(frame)
@@ -459,11 +547,7 @@ impl Pipelines {
         }
     }
 
-    fn custom_entry(
-        &mut self,
-        key: &CustomPipelineKey,
-        frame: u64,
-    ) -> Option<&mut CustomPipelineEntry> {
+    fn custom_entry(&mut self, key: &CustomPsoKey, frame: u64) -> Option<&mut CustomPipelineEntry> {
         self.custom
             .get_mut(key, frame)
             .or_else(|| self.validated_overflow.get_mut(key, frame))
@@ -478,7 +562,7 @@ impl Pipelines {
         waker: Option<&Waker>,
         required: bool,
     ) -> Result<Option<&CustomPipelines>, &WgpuRenderError> {
-        let key = CustomPipelineKey::new(draw, material);
+        let key = CustomPipelineKey::new(draw, material).physical();
         if let Some((validation, _)) = self.validating.get_mut(&key) {
             if validation.poll(frame, waker).is_pending() {
                 return Ok(None);
@@ -496,9 +580,13 @@ impl Pipelines {
         match entry.validation.poll(frame, waker) {
             Poll::Ready(Ok(pipelines)) => Ok(Some(pipelines)),
             Poll::Ready(Err(error)) if required => Err(error),
-            Poll::Ready(Err(error)) if entry.reported_epoch != Some(epoch) => {
-                entry.reported_epoch = Some(epoch);
-                Err(error)
+            Poll::Ready(Err(error)) => {
+                // A shared failed compilation still belongs to distinct material rasters.
+                if entry.reported.first((epoch, draw.alpha), frame) {
+                    Err(error)
+                } else {
+                    Ok(None)
+                }
             }
             _ => Ok(None),
         }
@@ -561,7 +649,7 @@ impl Pipelines {
         let mut get = |target| {
             let key = PipelineKey {
                 target,
-                alpha: draw.alpha,
+                alpha: draw.alpha.into(),
                 projection: draw.projection,
                 normal_mapped: draw.normal_mapped,
                 stencil: draw.stencil,
@@ -792,6 +880,66 @@ fn create_layout(
     })
 }
 
+// Legacy glVertexAttribPointer treats stride zero as tightly packed. Quads
+// always issue six vertices, while indexed meshes issue one instance.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum CutoffMode {
+    #[default]
+    Constant,
+    Gl,
+}
+
+impl CutoffMode {
+    pub(super) fn for_backend(backend: wgpu::Backend) -> Self {
+        if backend == wgpu::Backend::Gl {
+            Self::Gl
+        } else {
+            Self::Constant
+        }
+    }
+
+    pub(super) fn layout(self, projection: Projection) -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: if self == Self::Gl { 4 } else { 0 },
+            step_mode: if self == Self::Gl && projection.is_mesh() {
+                wgpu::VertexStepMode::Instance
+            } else {
+                wgpu::VertexStepMode::Vertex
+            },
+            attributes: &wgpu::vertex_attr_array![9 => Float32],
+        }
+    }
+
+    pub(super) fn span(self, projection: Projection) -> usize {
+        if self == Self::Gl && !projection.is_mesh() {
+            6
+        } else {
+            1
+        }
+    }
+
+    pub(super) fn push(self, values: &mut Vec<f32>, key: DrawPipelineKey) -> u64 {
+        let AlphaMode::Mask { cutoff } = key.alpha else {
+            return 0;
+        };
+        let offset = values.len() as u64 * 4;
+        values.resize(values.len() + self.span(key.projection), cutoff);
+        offset
+    }
+
+    // Rebase the transform stream so the GL cutoff always sees instance zero.
+    pub(super) fn mesh_instance(self, index: u32) -> (u64, std::ops::Range<u32>) {
+        if self == Self::Gl {
+            (
+                u64::from(index) * size_of::<super::meshes::MeshInstance>() as u64,
+                0..1,
+            )
+        } else {
+            (0, index..index + 1)
+        }
+    }
+}
+
 fn create_pipeline(
     device: &wgpu::Device,
     key: PipelineKey,
@@ -799,13 +947,10 @@ fn create_pipeline(
     shader: &wgpu::ShaderModule,
     vertex: Option<&wgpu::ShaderModule>,
 ) -> wgpu::RenderPipeline {
-    let mask = match key.alpha {
-        AlphaMode::Mask { cutoff } => Some(("nara_alpha_cutoff", f64::from(cutoff))),
-        _ => None,
-    };
+    let mask = (key.alpha == PipelineAlpha::Mask).then_some(("nara_alpha_masked", 1.0));
     let surface_premultiplied = key.lighting_tier != LightingTier::Unlit
         && (key.premultiplied_texture
-            || key.alpha == AlphaMode::Blend(nara_asset::BlendMode::Premultiplied))
+            || key.alpha == PipelineAlpha::Blend(nara_asset::BlendMode::Premultiplied))
         && key.alpha.is_blended();
     let mut constants = [("", 0.0); 3];
     let mut constant_count = 0;
@@ -821,12 +966,39 @@ fn create_pipeline(
         constants[constant_count] = constant;
         constant_count += 1;
     }
-    let quad_buffer = [Some(if key.normal_mapped {
-        normal_vertex_layout()
-    } else {
-        vertex_layout()
-    })];
-    let trail_buffer = [Some(trail_vertex_layout())];
+    let cutoff =
+        Some(CutoffMode::for_backend(device.adapter_info().backend).layout(key.projection));
+    let quad;
+    let mesh;
+    let multi;
+    let buffers: &[_] = match key.projection {
+        Projection::Mesh | Projection::SkinnedMesh => {
+            let [vertex, transform] = if key.projection == Projection::Mesh {
+                super::meshes::VERTEX_BUFFERS
+            } else {
+                super::skin::VERTEX_BUFFERS
+            };
+            mesh = [vertex, transform, cutoff];
+            &mesh
+        }
+        Projection::Particles => &[],
+        Projection::MultiMesh => {
+            let [transform, tint, attributes] = MULTI_MESH_VERTEX_BUFFERS;
+            multi = [transform, tint, attributes, cutoff];
+            &multi
+        }
+        _ => {
+            let layout = if key.projection == Projection::Trail {
+                trail_vertex_layout()
+            } else if key.normal_mapped {
+                normal_vertex_layout()
+            } else {
+                vertex_layout()
+            };
+            quad = [Some(layout), cutoff];
+            &quad
+        }
+    };
     nara_render_core::gpu::GpuContext::create_render_pipeline(
         device,
         &wgpu::RenderPipelineDescriptor {
@@ -842,14 +1014,7 @@ fn create_pipeline(
                     Projection::Particles => "vs_particle",
                 }),
                 compilation_options: Default::default(),
-                buffers: match key.projection {
-                    Projection::Mesh => &super::meshes::VERTEX_BUFFERS,
-                    Projection::SkinnedMesh => &super::skin::VERTEX_BUFFERS,
-                    Projection::Particles => &[],
-                    Projection::MultiMesh => &MULTI_MESH_VERTEX_BUFFERS,
-                    Projection::Trail => &trail_buffer,
-                    _ => &quad_buffer,
-                },
+                buffers,
             },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: key.stencil.then(|| super::canvas::stencil_state(false)),
@@ -861,9 +1026,9 @@ fn create_pipeline(
                 module: shader,
                 entry_point: Some(
                     match (key.normal_mapped && key.target.coverage_only, key.alpha) {
-                        (true, AlphaMode::Opaque) => "fs_coverage_opaque",
+                        (true, PipelineAlpha::Opaque) => "fs_coverage_opaque",
                         (true, _) => "fs_coverage_main",
-                        (false, AlphaMode::Opaque) => "fs_opaque",
+                        (false, PipelineAlpha::Opaque) => "fs_opaque",
                         (false, _) => "fs_main",
                     },
                 ),
@@ -884,15 +1049,15 @@ fn create_pipeline(
 }
 
 fn blend_state(
-    alpha: AlphaMode,
+    alpha: PipelineAlpha,
     target: DrawTarget,
     premultiplied_texture: bool,
 ) -> Option<wgpu::BlendState> {
     use wgpu::{BlendFactor, BlendState};
 
     let mut blend = match alpha {
-        AlphaMode::Opaque | AlphaMode::Mask { .. } => BlendState::REPLACE,
-        AlphaMode::Blend(mode) => nara_render_core::gpu::material_blend_state(mode),
+        PipelineAlpha::Opaque | PipelineAlpha::Mask => BlendState::REPLACE,
+        PipelineAlpha::Blend(mode) => nara_render_core::gpu::material_blend_state(mode),
     };
     if premultiplied_texture && alpha.is_blended() {
         blend.color.src_factor = BlendFactor::One;
@@ -1055,6 +1220,10 @@ impl UniformBindings {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../../tests/unit/gpu/sprite_tile/pipeline_cutoff.rs"]
+mod cutoff_tests;
+
 #[test]
 fn webgpu_core_sprite_tile_mesh_skin_back_buffer_and_particle_layouts() {
     use crate::gpu::{
@@ -1145,6 +1314,11 @@ fn webgpu_core_mesh_material_alpha_and_device_limits() {
             );
             assert_eq!(draw.alpha, alpha);
             let mut constrained = limits.clone();
+            constrained.max_inter_stage_shader_variables = 7;
+            assert!(matches!(validate_device(&declaration, &constrained, draw),
+                Err(WgpuRenderError::Validation(message)) if message.contains("max_inter_stage_shader_variables >= 8")));
+            constrained.max_inter_stage_shader_variables = 8;
+            validate_device(&declaration, &constrained, draw).unwrap();
             constrained.max_storage_buffers_per_shader_stage = 0;
             assert_eq!(
                 validate_device(&declaration, &constrained, draw).is_err(),
@@ -1169,7 +1343,11 @@ fn webgpu_core_mesh_material_alpha_and_device_limits() {
                     };
                     check_lighting_layout("mesh custom", &[&main, &material, &view, &normal], tier);
                     let mut constrained = limits.clone();
-                    constrained.max_bind_groups_plus_vertex_buffers = 5;
+                    constrained.max_vertex_buffers = 2;
+                    assert!(matches!(validate_device(&declaration, &constrained, draw),
+                        Err(WgpuRenderError::Validation(message)) if message.contains("max_vertex_buffers")));
+                    constrained = limits.clone();
+                    constrained.max_bind_groups_plus_vertex_buffers = 6;
                     assert!(matches!(validate_device(&declaration, &constrained, draw),
                         Err(WgpuRenderError::Validation(message)) if message.contains("max_bind_groups_plus_vertex_buffers")));
                     constrained = limits.clone();

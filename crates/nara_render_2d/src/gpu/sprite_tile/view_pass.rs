@@ -94,6 +94,8 @@ impl RenderViewPass for SpriteTilePass {
         if let Some(native) = self.native.get_mut() {
             native.pipelines.finish_submission();
             native.staging.finish_frame();
+            native.reset_cutoffs();
+            native.cutoff_usage.trim_vec(&mut native.cutoff_values);
             native.tiles.finish_frame();
         }
         self.uniform_bytes.clear();
@@ -742,7 +744,7 @@ impl RenderViewPass for SpriteTilePass {
                 &view_draws.draws,
                 unlit_layer,
                 clip,
-            );
+            )?;
             ctx.record_draw_calls(view_draws.draws.len());
             ctx.record_world_instances(
                 view_draws

@@ -531,27 +531,27 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
 
 #[cfg(feature = "shader-reflect")]
 fn masked_candidate() -> Arc<PreparedMaterial2d> {
+    masked_shader(0.5, "material_parameters.rgba")
+}
+
+#[cfg(feature = "shader-reflect")]
+fn masked_shader(cutoff: f32, expression: &str) -> Arc<PreparedMaterial2d> {
+    masked_tint(cutoff, expression, Vec4::new(0.0, 1.0, 0.0, 1.0))
+}
+
+#[cfg(feature = "shader-reflect")]
+fn masked_tint(cutoff: f32, expression: &str, rgba: Vec4) -> Arc<PreparedMaterial2d> {
     let declaration = Material2dDeclaration::from_parameters::<Tint>(
         "test.overflow",
         1,
-        AlphaMode::Mask { cutoff: 0.5 },
+        AlphaMode::Mask { cutoff },
         vec![],
     )
     .unwrap();
-    let generation = Material2dGeneration::from_shader_source(
-        declaration,
-        &tint_shader("material_parameters.rgba"),
-    )
-    .unwrap();
+    let generation =
+        Material2dGeneration::from_shader_source(declaration, &tint_shader(expression)).unwrap();
     Arc::new(PreparedMaterial2d {
-        binding: generation
-            .bind(
-                &Tint {
-                    rgba: Vec4::new(0.0, 1.0, 0.0, 1.0),
-                },
-                BTreeMap::new(),
-            )
-            .unwrap(),
+        binding: generation.bind(&Tint { rgba }, BTreeMap::new()).unwrap(),
         textures: Vec::new(),
     })
 }
@@ -571,6 +571,75 @@ pub(super) fn scene(harness: &mut NativeSceneTest) -> &mut NativeScene {
 #[cfg(feature = "shader-reflect")]
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn gate_hook_shares_mask_pipeline_across_distinct_declarations() {
+    let mut harness = NativeSceneTest::new();
+    let view = view(
+        harness.logical_target(),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLUE),
+    );
+    let draw = |cutoff, x| {
+        let mut sprite = batch(&view, 0, Color::WHITE, None);
+        let material = masked_shader(cutoff, "sampled * tint * material_parameters.rgba");
+        sprite.material.alpha_mode = material.binding.generation().declaration().alpha_mode();
+        sprite.material_extension = Some(material);
+        sprite.instances[0] = SpriteInstance::axis_aligned(
+            Vec2::new(x, 0.0),
+            Vec2::new(0.5, 1.0),
+            Color::rgba(1.0, 1.0, 1.0, 0.5),
+        );
+        sprite
+    };
+    let left = draw(0.25, -0.5);
+    let right = draw(0.75, 0.5);
+    let a = left
+        .material_extension
+        .as_ref()
+        .unwrap()
+        .binding
+        .generation();
+    let b = right
+        .material_extension
+        .as_ref()
+        .unwrap()
+        .binding
+        .generation();
+    assert_eq!(a.shader().digest(), b.shader().digest());
+    assert_ne!(
+        a.declaration().semantic_digest(),
+        b.declaration().semantic_digest()
+    );
+    assert_ne!(
+        a.declaration().proof_digest(a.shader().interface_digest()),
+        b.declaration().proof_digest(b.shader().interface_digest())
+    );
+    let input = harness.input(&[view], vec![left.clone(), right.clone()]);
+    assert_eq!(harness.draw(&input).0[0], [GREEN, GREEN, BLUE, BLUE]);
+    assert_eq!(scene(&mut harness).pipelines.counts()[2..], [1, 0]);
+
+    // Animate the hook parameter, keeping both declarations and their PSO fixed.
+    let mut faded = left.clone();
+    faded.material_extension = Some(Arc::new(PreparedMaterial2d {
+        binding: a
+            .bind(
+                &Tint {
+                    rgba: Vec4::new(0.0, 1.0, 0.0, 0.25),
+                },
+                BTreeMap::new(),
+            )
+            .unwrap(),
+        textures: Vec::new(),
+    }));
+    let input = harness.input(&[view], vec![faded, right]);
+    let (pixels, work) = harness.draw(&input);
+    assert_eq!(pixels[0], [BLUE; 4]);
+    assert_eq!(work.created_pipeline_calls, 0);
+}
+
+#[cfg(feature = "shader-reflect")]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn custom_pipeline_513_renders_across_views_and_recovers_residency() {
     let mut harness = NativeSceneTest::new();
     let views = [
@@ -582,15 +651,16 @@ fn custom_pipeline_513_renders_across_views_and_recovers_residency() {
         ),
         view(harness.logical_target(), 1, 4, ViewLoadOp::Load),
     ];
-    let material = masked_candidate();
     let batches: Vec<_> = (0..513)
         .map(|i| {
             let v = usize::from(i == 512);
             let mut draw = batch(&views[v], v, Color::rgb(1.0, 0.0, 0.0), None);
-            draw.material.alpha_mode = AlphaMode::Mask {
-                cutoff: i as f32 / 1024.0,
-            };
-            draw.material_extension = Some(material.clone());
+            draw.material.alpha_mode = AlphaMode::Mask { cutoff: 0.5 };
+            // Each hook has a distinct response to UVs outside the sampled quad.
+            draw.material_extension = Some(masked_shader(
+                0.5,
+                &format!("select(tint, material_parameters.rgba, uv.x < {}.0)", i + 1),
+            ));
             draw
         })
         .collect();
@@ -631,24 +701,66 @@ fn stock_pipeline_513_is_created_once_per_submission() {
         0,
         ViewLoadOp::Clear(Color::BLACK),
     );
-    let mut draws: Vec<_> = (0..513)
-        .map(|i| {
-            let mut draw = batch(&first, 0, Color::rgb(1.0, 0.0, 0.0), None);
-            draw.material.alpha_mode = AlphaMode::Mask {
-                cutoff: i as f32 / 1024.0,
-            };
-            draw
-        })
-        .collect();
-    draws.extend(std::iter::repeat_n(draws[512].clone(), 32));
+    use nara_asset::BlendMode;
+    use wgpu::TextureFormat as Format;
+
+    let mut sprite = batch(&first, 0, Color::rgb(1.0, 0.0, 0.0), None);
+    let warm = harness.input(&[first], vec![sprite.clone()]);
+    harness.draw(&warm);
+    sprite.material.alpha_mode = AlphaMode::Mask { cutoff: 0.5 };
+    let draws = vec![sprite; 33];
     for round in 0..3 {
+        // Refresh 4 formats x 4 projections x 4 alpha modes x stencil x RTT x
+        // (color + coverage). The masked sprite is the 513th physical key.
+        let native = scene(&mut harness);
+        for format in [
+            Format::Rgba8Unorm,
+            Format::Bgra8Unorm,
+            Format::Rgba8UnormSrgb,
+            Format::Bgra8UnormSrgb,
+        ] {
+            for projection in [
+                Projection::Clip,
+                Projection::Mesh,
+                Projection::MultiMesh,
+                Projection::TileUniform,
+            ] {
+                for alpha in [
+                    AlphaMode::Opaque,
+                    AlphaMode::Blend(BlendMode::Straight),
+                    AlphaMode::Blend(BlendMode::Premultiplied),
+                    AlphaMode::Blend(BlendMode::Additive),
+                ] {
+                    for stencil in [false, true] {
+                        for premultiplied in [false, true] {
+                            let mut key = DrawPipelineKey::new(
+                                (format, true, false),
+                                alpha,
+                                projection,
+                                false,
+                            );
+                            key.stencil = stencil;
+                            key.premultiplied_texture = premultiplied;
+                            native
+                                .pipelines
+                                .stock(
+                                    native.gpu.device(),
+                                    &native.textures.layout,
+                                    key,
+                                    native.frame + 1,
+                                )
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(&native.pipelines.counts()[..2], &[512, 0]);
         let input = harness.input(&[first], draws.clone());
         let (pixels, work) = harness.draw(&input);
         assert_eq!(pixels[0], [RED; 4]);
         assert_eq!(&scene(&mut harness).pipelines.counts()[..2], &[512, 0]);
-        if round > 0 {
-            assert_eq!(work.created_pipeline_calls, 1);
-        }
+        assert_eq!(work.created_pipeline_calls, 1, "round {round}");
     }
 }
 
@@ -738,4 +850,165 @@ fn capacity_diagnostics_are_bounded_and_reset_after_admission() {
     reject(301, 10);
     assert_eq!(diagnostics.dropped(), 300);
     assert_eq!(diagnostics.take().len(), 1);
+}
+
+#[cfg(feature = "shader-reflect")]
+const MISSING_FRAGMENT: &str =
+    "@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }";
+
+#[cfg(feature = "shader-reflect")]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn shared_mask_failure_deduplicates_overflow_per_submission_and_recovers() {
+    let mut harness = NativeSceneTest::new();
+    let view = view(
+        harness.logical_target(),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLUE),
+    );
+    let stock = batch(&view, 0, Color::WHITE, None);
+    let warm = harness.input(&[view], vec![stock.clone()]);
+    harness.draw(&warm);
+    let diagnostics = MaterialDrawDiagnostics2d::default();
+    let render = |harness: &mut NativeSceneTest, batches| {
+        let mut input = harness.input(&[view], batches);
+        input.world.insert_resource(diagnostics.clone());
+        harness.draw(&input).0[0]
+    };
+    let mut draws: Vec<_> = (0..=512)
+        .map(|i| {
+            let cutoff = i as f32 / 1024.0;
+            let mut draw = stock.clone();
+            draw.material.alpha_mode = AlphaMode::Mask { cutoff };
+            draw.material_extension = Some(masked_shader(cutoff, "material_parameters.rgba"));
+            draw
+        })
+        .collect();
+    let overflow = draws[512].clone();
+    draws.extend(std::iter::repeat_n(overflow.clone(), 300));
+    scene(&mut harness).pipelines.next_custom_shader = Some(MISSING_FRAGMENT);
+    assert_eq!(render(&mut harness, draws.clone()), [[255; 4]; 4]);
+    assert_eq!(&scene(&mut harness).pipelines.counts()[2..], &[1, 0]);
+    let failures = diagnostics.take();
+    assert_eq!(diagnostics.dropped(), 513 - 256);
+    assert_eq!(failures.len(), 256);
+    for (failure, draw) in failures.iter().zip(&draws[257..513]) {
+        assert_eq!(failure.alpha, draw.material.alpha_mode);
+        assert_eq!(failure.stage, MaterialDrawStage2d::Pipeline);
+        assert!(matches!(failure.error, WgpuRenderError::Validation(_)));
+    }
+    render(&mut harness, draws);
+    let [failure]: [_; 1] = diagnostics.take().try_into().unwrap();
+    assert_eq!(failure.alpha, overflow.material.alpha_mode);
+    assert_eq!(diagnostics.dropped(), 513 - 256);
+
+    // Age out the rejected PSO, then admit the exact same key without injection.
+    let evict = |harness: &mut NativeSceneTest| {
+        for _ in 0..4 {
+            render(harness, vec![stock.clone()]);
+        }
+        assert_eq!(&scene(harness).pipelines.counts()[2..], &[0, 0]);
+    };
+    evict(&mut harness);
+    assert_eq!(render(&mut harness, vec![overflow.clone()]), [GREEN; 4]);
+    assert!(diagnostics.take().is_empty());
+    evict(&mut harness);
+    scene(&mut harness).pipelines.next_custom_shader = Some(MISSING_FRAGMENT);
+    render(&mut harness, vec![overflow.clone()]);
+    let [failure]: [_; 1] = diagnostics.take().try_into().unwrap();
+    assert_eq!(failure.alpha, overflow.material.alpha_mode);
+}
+
+#[cfg(feature = "shader-reflect")]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn shared_mask_failure_keeps_last_good_isolated_by_owner_and_cutoff() {
+    let mut harness = NativeSceneTest::new();
+    let view = view(
+        harness.logical_target(),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLUE),
+    );
+    let pair = |cutoffs: [f32; 2], expression: &str, colors: [Vec4; 2]| {
+        cutoffs
+            .into_iter()
+            .enumerate()
+            .map(|(i, cutoff)| {
+                let mut draw = batch(&view, 0, Color::WHITE, None);
+                draw.material.alpha_mode = AlphaMode::Mask { cutoff };
+                draw.material_extension = Some(masked_tint(cutoff, expression, colors[i]));
+                draw.instances[0] = SpriteInstance::axis_aligned(
+                    Vec2::new(i as f32 - 0.5, 0.0),
+                    Vec2::new(0.5, 1.0),
+                    Color::WHITE,
+                );
+                draw
+            })
+            .collect::<Vec<_>>()
+    };
+    let diagnostics = MaterialDrawDiagnostics2d::default();
+    let render = |harness: &mut NativeSceneTest, batches| {
+        let mut input = harness.input(&[view], batches);
+        input.world.insert_resource(diagnostics.clone());
+        harness.draw(&input).0[0]
+    };
+    let cutoffs = [0.25, 0.75];
+    let previous = pair(
+        cutoffs,
+        "material_parameters.rgba",
+        [Vec4::new(1.0, 0.0, 0.0, 1.0), Vec4::new(0.0, 1.0, 0.0, 1.0)],
+    );
+    let expected = [RED, RED, GREEN, GREEN];
+    assert_eq!(render(&mut harness, previous), expected);
+    assert_eq!(scene(&mut harness).materials.len(), 2);
+    assert_eq!(&scene(&mut harness).pipelines.counts()[2..], &[1, 0]);
+    scene(&mut harness).pipelines.next_custom_shader = Some(MISSING_FRAGMENT);
+    let replacement = |cutoffs| {
+        pair(
+            cutoffs,
+            "sampled * material_parameters.rgba",
+            [Vec4::ONE; 2],
+        )
+    };
+    let rejected = replacement(cutoffs);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let failures = loop {
+        assert_eq!(render(&mut harness, rejected.clone()), expected);
+        let failures = diagnostics.take();
+        if !failures.is_empty() {
+            break failures;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shared pipeline rejection did not complete"
+        );
+    };
+    assert_eq!(&scene(&mut harness).pipelines.counts()[2..], &[2, 0]);
+    assert_eq!(failures.len(), 2);
+    for (failure, draw) in failures.iter().zip(&rejected) {
+        assert_eq!(failure.stage, MaterialDrawStage2d::Pipeline);
+        assert!(matches!(failure.error, WgpuRenderError::Validation(_)));
+        assert_eq!(failure.alpha, draw.material.alpha_mode);
+        assert_eq!(
+            &failure.generation,
+            draw.material_extension
+                .as_ref()
+                .unwrap()
+                .binding
+                .generation()
+        );
+        assert_eq!(failure.alpha, failure.generation.declaration().alpha_mode());
+    }
+    assert_eq!(render(&mut harness, replacement(cutoffs)), expected);
+    assert!(diagnostics.take().is_empty());
+    // Swapping cutoffs cannot borrow either owner's previous material. Stock is white.
+    assert_eq!(
+        render(&mut harness, replacement([0.75, 0.25])),
+        [[255; 4]; 4]
+    );
+    assert!(diagnostics.take().is_empty());
+    assert_eq!(render(&mut harness, rejected), expected);
+    assert!(diagnostics.take().is_empty());
 }

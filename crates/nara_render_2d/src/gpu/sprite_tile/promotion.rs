@@ -72,7 +72,7 @@ pub enum MeshMaterialFailure2d {
 #[derive(Clone, Default, nara_ecs::Resource)]
 pub struct MaterialDrawDiagnostics2d(Arc<Mutex<DiagnosticQueue>>);
 
-const MAX_DIAGNOSTICS: usize = 256;
+pub(super) const MAX_DIAGNOSTICS: usize = 256;
 type Rejection = (GpuEpoch, CustomPipelineKey, MaterialDrawStage2d);
 
 #[derive(Default)]

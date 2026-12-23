@@ -439,7 +439,7 @@ fn validate_interface(
     if module
         .overrides
         .iter()
-        .any(|(_, value)| value.name.as_deref() != Some("nara_alpha_cutoff") || value.id.is_some())
+        .any(|(_, value)| value.name.as_deref() != Some("nara_alpha_masked") || value.id.is_some())
     {
         return Err(ShaderCompileError::Interface(
             "pipeline override constants are not declared material inputs".to_owned(),

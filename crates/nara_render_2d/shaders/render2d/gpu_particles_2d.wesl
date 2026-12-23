@@ -1,7 +1,7 @@
 import package::core::particle_math::{PARTICLE_GROUP_SIZE, particle_prefix_sum, particle_random};
 import package::render2d::atlas::atlas_texel_centers;
 
-override nara_alpha_cutoff: f32 = -1.0;
+override nara_alpha_masked: bool = false;
 
 struct Particle {
     displacement: vec2f,
@@ -224,6 +224,7 @@ struct ParticleOutput {
     @location(0) color: vec4f,
     @location(1) uv: vec2f,
     @location(2) @interpolate(flat) uv_rect: vec4f,
+    @location(7) @interpolate(flat) cutoff: f32,
 };
 
 @group(0) @binding(0) var particle_texture: texture_2d<f32>;
@@ -252,6 +253,7 @@ fn vs_particle(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     let local_uv = vec2f(corner.x + 1.0, 1.0 - corner.y) * 0.5;
     output.uv = mix(uv_rect.xy, uv_rect.zw, local_uv);
     output.uv_rect = uv_rect;
+    output.cutoff = particle_view.camera_origin.z;
     return output;
 }
 
@@ -275,8 +277,8 @@ fn fs_opaque(input: ParticleOutput) -> @location(0) vec4f {
 @fragment
 fn fs_main(input: ParticleOutput) -> @location(0) vec4f {
     let color = sample_particle(input) * input.color;
-    if nara_alpha_cutoff >= 0.0 {
-        if color.a < nara_alpha_cutoff {
+    if nara_alpha_masked {
+        if color.a < input.cutoff {
             discard;
         }
         return vec4f(color.rgb, 1.0);
