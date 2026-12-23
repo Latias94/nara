@@ -2435,7 +2435,6 @@ dependencies = [
 name = "nara-reference-game-3d"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "nara",
  "nara_asset",
  "nara_cook",

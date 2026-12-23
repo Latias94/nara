@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["runtime"]
-runtime = ["dep:nara_app", "dep:nara_asset", "dep:nara_ecs", "dep:nara_scene", "nara_asset/runtime"]
+runtime = ["nara_reflect/runtime", "dep:nara_app", "dep:nara_asset", "dep:nara_ecs", "dep:nara_scene", "nara_asset/runtime"]
 scene = ["runtime", "nara_scene/runtime"]
 authoring = ["dep:ron", "dep:serde"]
 serde = ["dep:serde", "nara_core/serde", "nara_reflect/serde"]

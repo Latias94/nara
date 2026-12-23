@@ -13,6 +13,7 @@ blake3 = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true, features = ["runtime"] }
 nara_app.workspace = true
 nara_asset = { workspace = true, optional = true, features = ["authoring", "image-import"] }
+nara_cook = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true, features = ["native-fs"] }
 nara_ecs.workspace = true
 nara_editor_core = { workspace = true, optional = true }
@@ -42,6 +43,7 @@ scene-preview = [
     "dep:blake3",
     "dep:nara_animation",
     "dep:nara_asset",
+    "dep:nara_cook",
     "dep:nara_core",
     "dep:nara_editor_core",
     "dep:nara_editor_gizmo",

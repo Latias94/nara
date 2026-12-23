@@ -9,8 +9,6 @@ mod cook_spatial;
 #[cfg(feature = "delivery")]
 mod external_tools;
 #[cfg(feature = "workflow")]
-mod fixture_target;
-#[cfg(feature = "workflow")]
 mod generated_play;
 #[cfg(feature = "workflow")]
 mod inspection;

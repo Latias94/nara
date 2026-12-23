@@ -13,7 +13,7 @@ nara_dev_protocol.workspace = true
 nara_core = { workspace = true, optional = true }
 nara_editor_core = { workspace = true, optional = true }
 nara_editor_viewport = { workspace = true, optional = true, default-features = false }
-nara_reflect = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true, features = ["runtime"] }
 nara_scene = { workspace = true, optional = true, features = ["authoring", "runtime"] }
 ron = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }

@@ -1,6 +1,6 @@
 use std::{
     io::{self, Write},
-    sync::atomic::AtomicU8,
+    sync::atomic::{AtomicBool, AtomicU8},
 };
 
 use nara_core::{
@@ -60,8 +60,10 @@ pub struct AutosaveSnapshot {
 }
 
 impl AutosaveSnapshot {
-    pub fn write(self, cancelled: impl Fn() -> bool) -> Result<bool, EditorError> {
-        if cancelled() || *self.publication.epoch.lock().unwrap() != self.epoch {
+    pub fn write(self, cancelled: &AtomicBool) -> Result<bool, EditorError> {
+        if cancelled.load(Ordering::Acquire)
+            || *self.publication.epoch.lock().unwrap() != self.epoch
+        {
             return Ok(false);
         }
         let scene = self.scene;
@@ -80,15 +82,15 @@ impl AutosaveSnapshot {
             return Err(invalid("autosave header too large").into());
         }
         let dir = SafeDir::open_root(&self.root)?
-            .ensure_dir(".nara")?
-            .ensure_dir("autosave")?;
+            .ensure_durable_dir(".nara")?
+            .ensure_durable_dir("autosave")?;
         let mut stage = dir.stage_file(false)?;
         writeln!(stage.file(), "{HEADER}{header}")?;
         stage.file().write_all(body.as_bytes())?;
         stage.file().sync_all()?;
         // Serialize only the rename with invalidation. Never hold this lock for fsync.
         let epoch = self.publication.epoch.lock().unwrap();
-        if *epoch != self.epoch || cancelled() {
+        if *epoch != self.epoch || cancelled.load(Ordering::Acquire) {
             return Ok(false);
         }
         let replace = self.publication.state.load(Ordering::Acquire) == OWNED;
@@ -249,7 +251,7 @@ impl EditorSession {
 
     pub fn write_autosave(&self) -> Result<bool, EditorError> {
         match self.autosave_snapshot()? {
-            Some(snapshot) => snapshot.write(|| false),
+            Some(snapshot) => snapshot.write(&AtomicBool::new(false)),
             None => Ok(false),
         }
     }
@@ -409,6 +411,15 @@ mod tests {
         let mut session = open(root);
         assert!(!session.write_autosave().unwrap());
         add(&mut session);
+        assert!(
+            !session
+                .autosave_snapshot()
+                .unwrap()
+                .unwrap()
+                .write(&AtomicBool::new(true))
+                .unwrap()
+        );
+        assert!(detect_autosave_recovery(root, SCENE).is_none());
         assert!(session.write_autosave().unwrap());
         add(&mut session);
         assert!(session.write_autosave().unwrap());

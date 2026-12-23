@@ -12,7 +12,7 @@ use nara_asset::{
 };
 #[cfg(feature = "2d")]
 use nara_asset::{LDTK_EXTENSIONS, LDTK_IMPORTER, TILED_EXTENSIONS, TILED_IMPORTER};
-use nara_core::{AssetId, vfs::VfsPath};
+use nara_core::AssetId;
 #[cfg(feature = "2d")]
 use nara_reflect::ComponentSchema;
 
@@ -37,7 +37,7 @@ const FORMATS: &[Format] = &[
     Format {
         id: ASEPRITE_IMPORTER,
         extensions: ASEPRITE_EXTENSIONS,
-        version: Cow::Borrowed("nara.aseprite.nsan-nuia.v3"),
+        version: Cow::Borrowed("nara.aseprite.nsan-nuia.v4"),
         parse: |bytes| {
             let (sheet, image) = parse_sheet(bytes)?;
             Ok(Source::Aseprite(
@@ -215,43 +215,11 @@ impl Source {
         let image = match self {
             Self::Aseprite(_, image) => image.as_str(),
             #[cfg(feature = "2d")]
-            Self::Tiled(map) => {
-                let [set] = map.tilesets.as_slice() else {
-                    return Err(ImportError::adapter(
-                        "Tiled Cook requires one embedded atlas tileset",
-                    ));
-                };
-                set.image
-                    .as_deref()
-                    .ok_or_else(|| ImportError::adapter("missing Tiled tileset image"))?
-            }
+            Self::Tiled(map) => map.atlas().map_err(ImportError::adapter)?.1,
             #[cfg(feature = "2d")]
-            Self::Ldtk(project) => {
-                let [set] = project.tilesets.as_slice() else {
-                    return Err(ImportError::adapter("LDtk Cook requires one atlas tileset"));
-                };
-                set.rel_path
-                    .as_deref()
-                    .ok_or_else(|| ImportError::adapter("missing LDtk tileset relPath"))?
-            }
+            Self::Ldtk(project) => project.atlas().map_err(ImportError::adapter)?.1,
         };
-        let invalid =
-            || ImportError::adapter(format!("invalid or out-of-root image path '{image}'"));
-        let parent = entry.rsplit_once('/').map_or("", |(parent, _)| parent);
-        let mut parts: Vec<_> = parent.split_terminator('/').collect();
-        for part in image.split('/') {
-            match part {
-                "." => {}
-                ".." => {
-                    parts.pop().ok_or_else(invalid)?;
-                }
-                _ => {
-                    VfsPath::new(part).map_err(|_| invalid())?;
-                    parts.push(part);
-                }
-            }
-        }
-        AssetSourcePath::new(parts.join("/")).map_err(|_| invalid())
+        super::resolve_image_path(entry, image).map_err(ImportError::adapter)
     }
 }
 

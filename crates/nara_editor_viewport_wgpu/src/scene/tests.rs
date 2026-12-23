@@ -2035,6 +2035,7 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
     layout: (tile_size: (16.0, 16.0), columns: 2, rows: 1),
     sampler: (min_filter: nearest, mag_filter: nearest, mipmap_filter: nearest, address_mode_u: clamp_to_edge, address_mode_v: clamp_to_edge),
     tiles: [(), ()],
+    animations: [(tile_id: 0, frames: [(tile_id: 0, duration_ms: 100), (tile_id: 1, duration_ms: 100)])],
 )"#
         ),
     )
@@ -2061,6 +2062,7 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
             "tileheight": 16,
             "columns": 2,
             "tilecount": 2,
+            "tiles": [{"id":0,"animation":[{"tileid":0,"duration":100},{"tileid":1,"duration":100}]}],
             "imagewidth": 32,
             "imageheight": 16
         }],
@@ -2133,10 +2135,18 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
     let assets = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
     assert!(assets.errors.is_empty(), "{:?}", assets.errors);
     assert_eq!(assets.tilesets[&native_id], assets.tilesets[&tiled_id]);
-    assert_eq!(assets.tilesets[&tiled_id], assets.tilesets[&ldtk_id]);
+    let mut static_set = assets.tilesets[&tiled_id].clone();
+    static_set.animations.clear();
+    assert_eq!(static_set, assets.tilesets[&ldtk_id]);
 
     let mut scene = PreviewScene::new().unwrap();
     scene.install_document(&doc, Some(&assets)).unwrap();
+    for id in [native_id, tiled_id] {
+        let visual = &scene.tilesets[&id].visual;
+        assert_eq!(visual.resolve_animated_tile(0, 0), 0);
+        assert_eq!(visual.resolve_animated_tile(0, 100), 1);
+        assert_eq!(visual.resolve_animated_tile(0, 200), 0);
+    }
     for entity_uuid in [e_native, e_tiled, e_ldtk] {
         let tilemap = scene
             .world()
@@ -3295,4 +3305,38 @@ fn lut_only_images_reload_recover_and_retire_for_each_slot() {
     let deleted = load(&recovered);
     assert_eq!(deleted.diagnostics().count(), 3);
     assert!(deleted.surfaces.images.is_empty());
+}
+
+#[test]
+fn shared_sprite_and_sky_png_policy_is_independent_of_entity_ids() {
+    use nara_scene::components::SkyboxSource;
+    let dir = tempfile::tempdir().unwrap();
+    let image = asset_id(37);
+    write_image(dir.path(), "assets/shared.png", image, PNG);
+    let db = scan(dir.path());
+    let source = DirAssetSource::new(dir.path()).unwrap();
+    let make = |sprite, sky| {
+        let mut row = SceneEntity::new(entity_id(sky), "Sky");
+        row.set(&SkyboxSource {
+            image: Some(nara_asset::AssetProductRef::primary(image)),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut rows = vec![sprite_entity(entity_id(sprite), 0, Some(image)), row];
+        rows.sort_by_key(|row| row.id);
+        document(rows)
+    };
+    let docs = [make(1, 2), make(2, 1)];
+    let previous = PreviewAssets::load(&docs[0], &source, &db, &PreviewAssets::default()).unwrap();
+    let reversed = PreviewAssets::load(&docs[1], &source, &db, &previous).unwrap();
+    assert_eq!(previous.image_hash(image), reversed.image_hash(image));
+    assert!(reversed.errors.is_empty());
+    fs::write(dir.path().join("assets/shared.png"), b"broken").unwrap();
+    for doc in docs {
+        for cache in [&previous, &PreviewAssets::default()] {
+            assert!(
+                matches!(PreviewAssets::load(&doc, &source, &db, cache), Err(PreviewError::DecodeImage(details)) if details.path == "assets/shared.png")
+            );
+        }
+    }
 }

@@ -69,7 +69,7 @@ fn open_parent(path: &Path, create: bool) -> io::Result<Option<(SafeDir, &str)>>
         Err(error) => return Err(error),
     };
     let dir = if create {
-        root.ensure_dir(directory_name)?
+        root.ensure_durable_dir(directory_name)?
     } else {
         match root.open_dir(directory_name) {
             Ok(dir) => dir,

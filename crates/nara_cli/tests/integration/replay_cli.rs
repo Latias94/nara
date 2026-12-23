@@ -8,7 +8,7 @@ use std::{
 use nara_input::replay::REPLAY_REPORT_SCHEMA_VERSION;
 use serde_json::{Value, json};
 
-use super::fixture_target::fixture_target;
+use nara_cook::test_fixtures::fixture_target;
 
 fn log() -> Value {
     let ticks: Vec<_> = (1..=4)

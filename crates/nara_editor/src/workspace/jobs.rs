@@ -155,12 +155,11 @@ pub struct Job {
     controls: Sender<PlayControl>,
     cancel: Arc<AtomicBool>,
     thread: Arc<std::sync::OnceLock<Thread>>,
-    done: Receiver<()>,
 }
 
 impl Job {
     pub(super) fn refresh(
-        scheduler: &super::Scheduler,
+        scheduler: &super::Submitter,
         project: PathBuf,
         trust: ProjectTrust,
         wake: Option<WakeCallback>,
@@ -174,7 +173,7 @@ impl Job {
     }
 
     pub(super) fn play(
-        scheduler: &super::Scheduler,
+        scheduler: &super::Submitter,
         project: PathBuf,
         document: SceneDocument,
         prefabs: BTreeMap<AssetId, SceneDocument>,
@@ -287,7 +286,7 @@ impl Job {
     }
 
     fn spawn(
-        scheduler: &super::Scheduler,
+        scheduler: &super::Submitter,
         label: &str,
         wake: Option<WakeCallback>,
         work: impl FnOnce(&AtomicBool, Receiver<PlayControl>, &MessageSink) -> anyhow::Result<()>
@@ -296,7 +295,6 @@ impl Job {
     ) -> io::Result<Self> {
         let (messages, output) = mpsc::channel();
         let (controls, input) = mpsc::channel();
-        let (finished, done) = mpsc::channel();
         let shared = Arc::new(Output::default());
         let sink = MessageSink {
             tx: messages,
@@ -310,7 +308,6 @@ impl Job {
             None,
             label,
             move |context| {
-                let _finished = finished;
                 let _ = worker.set(thread::current());
                 let result =
                     work(&context.cancellation, input, &sink).map_err(|error| format!("{error:#}"));
@@ -324,7 +321,6 @@ impl Job {
             controls,
             cancel: task.cancellation,
             thread,
-            done,
         })
     }
 
@@ -429,7 +425,6 @@ fn discover_schema(
 impl Drop for Job {
     fn drop(&mut self) {
         self.stop();
-        let _ = self.done.recv();
     }
 }
 
@@ -467,6 +462,17 @@ fn process_line(messages: &MessageSink, line: OutputLine) {
         code: None,
         location: None,
     });
+}
+
+/// Ownership moves into the retirement thread. If spawning fails, dropping the
+/// join handles detaches already-cancelled workers without blocking the host.
+pub(super) fn reap(finish: impl FnOnce() + Send + 'static) {
+    if let Err(error) = thread::Builder::new()
+        .name("nara-editor-retire".into())
+        .spawn(finish)
+    {
+        eprintln!("Could not start editor retirement thread: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -515,7 +521,7 @@ mod tests {
             let lines = if kept == 0 { 3 } else { 10000 };
             let scheduler = super::super::Scheduler::new().unwrap();
             let job = Job::spawn(
-                &scheduler,
+                &scheduler.submitter(),
                 "test",
                 Some(Arc::new(move || {
                     count.fetch_add(1, Ordering::Relaxed);
@@ -556,7 +562,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let scheduler = super::super::Scheduler::new().unwrap();
             let job = Job::spawn(
-                &scheduler,
+                &scheduler.submitter(),
                 "test",
                 Some(Arc::new(move || tx.send(()).unwrap())),
                 |cancel, controls, sink| {
@@ -588,7 +594,7 @@ mod tests {
                 job.stop();
             }
             drop(job);
-            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            scheduler.wait_for_lane(nara_editor_core::JobLane::ExclusiveProcess);
         }
     }
 
@@ -606,8 +612,12 @@ mod tests {
             let project = root.path().to_owned();
             let (tx, rx) = mpsc::channel();
             let scheduler = super::super::Scheduler::new().unwrap();
-            let job = Job::spawn(&scheduler, "test", None, move |cancel, controls, sink| {
-                let play = PlayModeSession::launch_external(
+            let job = Job::spawn(
+                &scheduler.submitter(),
+                "test",
+                None,
+                move |cancel, controls, sink| {
+                    let play = PlayModeSession::launch_external(
                     &project,
                     &std::env::current_exe()?,
                     &[
@@ -617,10 +627,11 @@ mod tests {
                     ],
                     ProjectTrust::Trusted,
                 )?;
-                let result = Job::supervise(play, cancel, controls, sink);
-                tx.send(result.is_ok()).unwrap();
-                result
-            })
+                    let result = Job::supervise(play, cancel, controls, sink);
+                    tx.send(result.is_ok()).unwrap();
+                    result
+                },
+            )
             .unwrap();
             let timeout = Duration::from_secs(5);
             assert!(matches!(

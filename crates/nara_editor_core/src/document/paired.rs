@@ -286,12 +286,14 @@ impl DocumentWorkspace {
     ) -> Result<bool, EditorError> {
         self.require_idle_for_edit()?;
         let mut staged = BTreeMap::new();
-        let mut locks = Vec::with_capacity(disks.len());
+        let locks = super::disk::lock_documents(
+            disks.values().filter_map(super::EditorDocument::path),
+            DocumentLock::deadline(),
+        )?;
         let mut saved_changes = BTreeSet::new();
         for (id, disk) in disks {
             let local = self.session(id)?;
-            let (next, lock) = local.stage_disk_source(disk)?;
-            locks.push(lock);
+            let next = local.stage_disk_source(disk, &locks)?;
             if let Some(next) = next {
                 if next.document.saved_scene != local.document.saved_scene {
                     saved_changes.insert(id);
@@ -938,8 +940,14 @@ impl DocumentWorkspace {
 
     fn check_baselines(&self) -> Result<(), EditorError> {
         #[cfg(any(unix, windows))]
-        for session in self.sessions.values() {
-            session.document.check_baseline()?;
+        {
+            let locks = super::disk::lock_documents(
+                self.sessions.values().filter_map(|s| s.document.path()),
+                DocumentLock::deadline(),
+            )?;
+            for session in self.sessions.values() {
+                session.document.check_locked_baseline(&locks)?;
+            }
         }
         Ok(())
     }

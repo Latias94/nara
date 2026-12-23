@@ -44,7 +44,7 @@ impl Workspace {
     fn start_job(
         &mut self,
         kind: JobKind,
-        start: impl FnOnce(&Scheduler, &Path, ProjectTrust) -> std::io::Result<Job>,
+        start: impl FnOnce(&Submitter, &Path, ProjectTrust) -> std::io::Result<Job>,
     ) {
         if self.status != JobStatus::Idle {
             return;
@@ -54,7 +54,7 @@ impl Workspace {
             return;
         }
         let directory = self.project.directory();
-        match start(&self.scheduler, directory, self.trust) {
+        match start(&self.scheduler.submitter(), directory, self.trust) {
             Ok(worker) => {
                 let origin = Rc::new(JobOrigin {
                     directory: directory.to_path_buf(),
@@ -316,13 +316,10 @@ fn review_gate_schema_preserves_tools() {
         origin,
         catalog: ComponentSchemaCatalog::default(),
     });
+    ws.pending_reload_flags = 0;
     ws.publish_deferred_schema();
-    assert!(
-        ws.console
-            .entries()
-            .iter()
-            .any(|e| e.message.contains("Schema refreshed"))
-    );
+    assert!(ws.deferred_schema.is_none());
+    assert_ne!(ws.pending_reload_flags & super::hot_reload::PREVIEW, 0);
     let refreshed = ws.session().stamp();
     ws.deferred_schema = Some(DeferredSchema {
         origin: Rc::new(JobOrigin {

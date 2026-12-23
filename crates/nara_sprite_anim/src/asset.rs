@@ -60,7 +60,6 @@ pub enum SpriteAnimationReferenceError {
 
 const MAGIC: &[u8; 4] = b"NSAN";
 const VERSION: u16 = 1;
-const LAYOUT_VERSION: u16 = 2;
 const HEADER_BYTES: usize = 8;
 const CLIP_HEADER_BYTES: usize = 4;
 const FRAME_BYTES: usize = 25;
@@ -73,8 +72,6 @@ const MAX_COOKED_BYTES: usize = HEADER_BYTES
     + super::MAX_TOTAL_SOCKETS * (2 + 256 + POINT_BYTES);
 
 impl SpriteAnimationSet {
-    /// Emits v1 unchanged for ordinary clips. NSAN v2 adds a layout flag to every
-    /// frame, followed when present by canvas, trim, pivot and sorted sockets.
     /// Encodes deterministic NSAN bytes with clips in ascending name order.
     ///
     /// The header is `NSAN`, version `u16`, and clip count `u16`. Each clip contains a
@@ -82,11 +79,9 @@ impl SpriteAnimationSet {
     /// count. Each frame contains four `f32` values (UV min x/y and size x/y), a `u64`
     /// duration in nanoseconds, and a length-prefixed marker. Text uses a `u8` byte length
     /// followed by UTF-8 bytes. A zero marker length represents an absent marker. Numbers
-    /// use little-endian encoding.
+    /// use little-endian encoding. A byte after each marker indicates whether canvas,
+    /// trim, optional pivot and sorted sockets follow (0 absent, 1 present).
     pub fn encode_cooked(&self) -> Result<Vec<u8>, SpriteAnimationAssetError> {
-        let has_layouts = self
-            .clips()
-            .any(|(_, clip)| clip.frames().iter().any(|f| f.layout().is_some()));
         let clip_bytes = self
             .clips()
             .map(|(name, clip)| {
@@ -105,10 +100,7 @@ impl SpriteAnimationSet {
                                         .map(|key| 2 + key.len() + POINT_BYTES)
                                         .sum::<usize>()
                             });
-                            FRAME_BYTES
-                                + frame.event().map_or(0, str::len)
-                                + usize::from(has_layouts)
-                                + layout_bytes
+                            FRAME_BYTES + frame.event().map_or(0, str::len) + 1 + layout_bytes
                         })
                         .sum::<usize>()
             })
@@ -116,8 +108,7 @@ impl SpriteAnimationSet {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HEADER_BYTES + clip_bytes)?;
         bytes.extend_from_slice(MAGIC);
-        let version = if has_layouts { LAYOUT_VERSION } else { VERSION };
-        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.extend_from_slice(&(self.clips().len() as u16).to_le_bytes());
         for (name, clip) in self.clips() {
             write_text(&mut bytes, name);
@@ -134,11 +125,9 @@ impl SpriteAnimationSet {
                 }
                 bytes.extend_from_slice(&(frame.duration().as_nanos() as u64).to_le_bytes());
                 write_text(&mut bytes, frame.event().unwrap_or_default());
-                if has_layouts {
-                    bytes.push(u8::from(frame.layout().is_some()));
-                    if let Some(layout) = frame.layout() {
-                        write_layout(&mut bytes, layout);
-                    }
+                bytes.push(u8::from(frame.layout().is_some()));
+                if let Some(layout) = frame.layout() {
+                    write_layout(&mut bytes, layout);
                 }
             }
         }
@@ -146,7 +135,7 @@ impl SpriteAnimationSet {
         Ok(bytes)
     }
 
-    /// Decodes NSAN v1 and v2 with bounded record counts and validates the complete payload.
+    /// Decodes NSAN v1 with bounded record counts and validates the complete payload.
     pub fn from_cooked(mut bytes: &[u8]) -> Result<Self, SpriteAnimationAssetError> {
         if bytes.len() > MAX_COOKED_BYTES {
             return Err(SpriteAnimationAssetError::InvalidCooked(
@@ -158,7 +147,7 @@ impl SpriteAnimationSet {
             return Err(SpriteAnimationAssetError::InvalidCooked("incorrect magic"));
         }
         let version = u16::from_le_bytes(read_field(&mut bytes)?);
-        if !matches!(version, VERSION | LAYOUT_VERSION) {
+        if version != VERSION {
             return Err(SpriteAnimationAssetError::UnsupportedVersion(version));
         }
         let count = usize::from(u16::from_le_bytes(read_field(&mut bytes)?));
@@ -194,7 +183,7 @@ impl SpriteAnimationSet {
             let mut frames = Vec::with_capacity(frame_count);
             for _ in 0..frame_count {
                 let mut frame = read_frame(&mut bytes)?;
-                if version == LAYOUT_VERSION && read_flag(&mut bytes)? {
+                if read_flag(&mut bytes)? {
                     let layout = read_layout(&mut bytes)?;
                     remaining_sockets = remaining_sockets
                         .checked_sub(layout.sockets.len())

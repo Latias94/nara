@@ -2,7 +2,7 @@ use std::{fs, path::Path, process::Command};
 
 use serde_json::Value;
 
-use super::fixture_target::fixture_target;
+use nara_cook::test_fixtures::fixture_target;
 
 fn nara(project: &Path, target: &Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_nara"))

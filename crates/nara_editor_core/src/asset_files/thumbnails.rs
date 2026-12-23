@@ -37,6 +37,7 @@ pub struct AssetThumbnailEntry {
 }
 
 /// An owned snapshot for validating or producing a preview off the UI thread.
+#[derive(Clone)]
 pub struct AssetThumbnailRequest {
     path: String,
     extent: u32,

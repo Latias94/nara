@@ -364,8 +364,8 @@ impl PreviewScene {
                     let Some(atlas_image) = images.get(&source.image) else {
                         continue;
                     };
-                    let visual = TileSet::from_image(atlas_image.handle, source.layout.clone())
-                        .with_sampler(source.sampler);
+                    let visual = TileSet::from_asset(atlas_image.handle, source)
+                        .map_err(|error| PreviewError::Tilemap(error.to_string()))?;
                     let previous = self.tilesets.get(&map.tileset);
                     let handle = match previous {
                         Some(previous) => previous.handle,

@@ -37,6 +37,7 @@ struct Tile {
 pub(super) struct Thumbnails {
     cache: AssetThumbnailCache,
     worker: Option<Worker>,
+    retries: u8,
     generation: Arc<AtomicU64>,
     wake: Arc<OnceLock<WakeCallback>>,
     pending: VecDeque<ThumbJob>,
@@ -52,6 +53,7 @@ pub(super) struct Thumbnails {
 impl Thumbnails {
     pub(super) fn cancel(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.retries = 0;
         self.pending.clear();
         self.tiles.clear();
         self.changed = true;
@@ -138,7 +140,6 @@ impl Thumbnails {
                 preview,
                 generation: self.generation.load(Ordering::Acquire),
                 slot: index,
-                wake: Arc::clone(&self.wake),
             });
         }
         tile.image
@@ -147,25 +148,57 @@ impl Thumbnails {
             .unwrap_or_default()
     }
 
-    pub(super) fn submit(&mut self) {
-        if self.pending.is_empty() {
-            return;
+    fn disconnected(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.retry_unfinished(&mut self.pending, self.generation.load(Ordering::Acquire));
         }
-        if self.worker.is_none() {
-            match Worker::spawn(Arc::clone(&self.generation)) {
-                Ok(worker) => self.worker = Some(worker),
-                Err(error) => {
-                    eprintln!("Cannot start asset previews: {error}");
-                    for job in self.pending.drain(..) {
-                        self.tiles[job.slot].loading = false;
+        self.retries = self.retries.saturating_add(1);
+    }
+
+    pub(super) fn submit(&mut self) {
+        const MAX_RETRIES: u8 = 3;
+        while !self.pending.is_empty() {
+            if self.retries > MAX_RETRIES {
+                for job in self.pending.drain(..) {
+                    self.tiles[job.slot].loading = false;
+                }
+                return;
+            }
+            if self.worker.is_none() {
+                match Worker::spawn(self.generation.clone(), self.wake.clone(), self.retries) {
+                    Ok(worker) => self.worker = Some(worker),
+                    Err(error) => {
+                        eprintln!("Cannot start asset previews: {error}");
+                        self.disconnected();
+                        continue;
                     }
-                    return;
                 }
             }
+            if self
+                .worker
+                .as_mut()
+                .expect("spawned worker")
+                .submit(&mut self.pending)
+            {
+                return;
+            }
+            self.disconnected();
         }
-        if let Some(worker) = &mut self.worker {
-            worker.submit(&mut self.pending);
+    }
+
+    fn poll(&mut self, store: &mut DataStore) -> bool {
+        let Some(worker) = &mut self.worker else {
+            return false;
+        };
+        let (completed, connected) = worker.poll();
+        if !connected {
+            self.disconnected();
         }
+        if completed.is_empty() {
+            self.submit();
+            return false;
+        }
+        self.publish(store, completed)
     }
 
     fn publish(&mut self, store: &mut DataStore, completed: Vec<Completion>) -> bool {
@@ -243,7 +276,17 @@ impl AssetsPanel {
     ) -> Result<(), std::sync::mpsc::RecvError> {
         self.poll_thumbnails(store, ws);
         while let Some(worker) = &mut self.thumbnails.worker {
-            let batch = worker.wait_for_batch()?;
+            let batch = match worker.wait_for_batch() {
+                Ok(batch) => batch,
+                Err(error) => {
+                    self.thumbnails.disconnected();
+                    self.thumbnails.submit();
+                    if self.thumbnails.worker.is_none() {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
             if batch.is_empty() {
                 break;
             }
@@ -299,11 +342,7 @@ impl AssetsPanel {
         {
             return false;
         }
-        let Some(worker) = &mut self.thumbnails.worker else {
-            return false;
-        };
-        let completed = worker.poll();
-        let changed = !completed.is_empty() && self.thumbnails.publish(store, completed);
+        let changed = self.thumbnails.poll(store);
         if changed {
             self.sync_sorted(store);
         }
@@ -403,5 +442,73 @@ impl AssetsPanel {
                 let _ = viewport.set_viewport_content_size(preview.map(|(_, size)| size));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn queued(root: &std::path::Path, preview: Preview) -> Thumbnails {
+        let mut state = Thumbnails::default();
+        let path = "example.png";
+        state.tiles.push(Tile {
+            path: path.into(),
+            row: 0,
+            image: None,
+            loading: true,
+        });
+        state.pending.push_back(ThumbJob {
+            root: root.into(),
+            request: state.cache.request(path),
+            preview,
+            generation: 0,
+            slot: 0,
+        });
+        state.submit();
+        state
+    }
+
+    #[test]
+    fn render_panic_releases_slot_without_losing_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = queued(dir.path(), Preview::Panic);
+        let completed = state.worker.as_mut().unwrap().wait_for_batch().unwrap();
+        assert!(matches!(
+            completed.as_slice(),
+            [Completion { entry: None, .. }]
+        ));
+        state.publish(&mut DataStore::new(), completed);
+        assert!(!state.tiles[0].loading);
+        assert!(state.worker.as_mut().unwrap().poll().1);
+    }
+
+    #[test]
+    fn replacement_worker_completes_the_lost_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = queued(dir.path(), Preview::Image);
+        let mut store = DataStore::new();
+        state.worker.as_mut().unwrap().disconnect();
+        state.poll(&mut store);
+        assert_eq!(state.retries, 1);
+        let batch = state.worker.as_mut().unwrap().wait_for_batch().unwrap();
+        assert_eq!(batch.len(), 1);
+        state.publish(&mut store, batch);
+        assert!(!state.tiles[0].loading);
+    }
+
+    #[test]
+    fn disconnect_replays_in_flight_work_with_a_per_generation_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = queued(dir.path(), Preview::Image);
+        let mut store = DataStore::new();
+        for _ in 0..4 {
+            state.worker.as_mut().unwrap().disconnect();
+            state.poll(&mut store);
+        }
+        assert!(state.worker.is_none() && state.pending.is_empty());
+        assert!(!state.tiles[0].loading);
+        state.cancel();
+        assert_eq!(state.retries, 0);
     }
 }

@@ -42,7 +42,6 @@ editor-play = [
 ]
 
 [dependencies]
-bytemuck = "1"
 nara = { path = "..", default-features = false }
 
 [target.'cfg(any(unix, windows))'.dependencies]

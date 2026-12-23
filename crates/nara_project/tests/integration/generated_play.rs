@@ -8,7 +8,7 @@ use std::{
 use nara_asset::{AssetSourcePath, SuffixClassification, classify_authoring_suffix};
 use nara_project::workflow::{StarterTemplate, create_project_with_template};
 
-use super::fixture_target::fixture_target;
+use nara_cook::test_fixtures::fixture_target;
 
 const PROBE: &str = include_str!("../fixtures/generated_play_probe.rs");
 const CLIP_ID: &str = "0193a102-1111-7000-8000-000000000001";

@@ -245,7 +245,9 @@ impl EditorApp {
                 self.context_open = false;
                 self.blurred_pane = None;
                 self.pending_dialog = None;
-                drop(self.workspace.take());
+                if let Some(old) = self.workspace.take() {
+                    ws.replace_previous(old);
+                }
                 ws.bind_control();
                 self.inspector_panel.reset_project();
                 self.assets_panel.reset_project();

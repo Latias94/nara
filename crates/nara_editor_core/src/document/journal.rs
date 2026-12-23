@@ -5,7 +5,7 @@ use std::{
     fs::File,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::Instant,
 };
 
 use nara_core::{
@@ -16,7 +16,8 @@ use nara_scene::authoring::document_digest;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DocumentLock, DocumentWorkspace, EditorError, SceneDocumentLock, disk::DOCUMENT_BYTE_LIMIT,
+    DocumentLock, DocumentWorkspace, EditorError,
+    disk::{DOCUMENT_BYTE_LIMIT, lock_documents},
 };
 use crate::{AssetKind, EditorProject};
 
@@ -45,6 +46,7 @@ struct Entry {
 pub(crate) struct Journal {
     dir: SafeDir,
     _lock: File,
+    pub(super) deadline: Instant,
     staged: BTreeMap<nara_core::DocumentId, super::disk::StagedDocument>,
 }
 
@@ -74,11 +76,17 @@ fn destination(assets: &Path, target: &str) -> io::Result<(SafeDir, String)> {
 
 impl Journal {
     fn lock(dir: SafeDir) -> io::Result<Self> {
+        let deadline = DocumentLock::deadline();
         let file = dir.lock_file("transaction.lock")?;
-        lock_file_exclusive_with_timeout(&file, Duration::from_secs(10), || false)?;
+        lock_file_exclusive_with_timeout(
+            &file,
+            deadline.saturating_duration_since(Instant::now()),
+            || false,
+        )?;
         Ok(Self {
             dir,
             _lock: file,
+            deadline,
             staged: Default::default(),
         })
     }
@@ -224,8 +232,14 @@ impl Journal {
         let entries: Vec<Entry> =
             ron::de::from_bytes(&read_stream_bounded(manifest, MANIFEST_LIMIT)?)
                 .map_err(io::Error::other)?;
-        let mut locks = Vec::new();
-        let mut targets = Vec::new();
+        // Validate confined destinations before creating any adjacent lock files.
+        let mut targets = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            destination(assets, &entry.target)?;
+            targets.push(nara_core::vfs::join_native_path(assets, &entry.target));
+        }
+        let _locks = lock_documents(targets.iter().map(PathBuf::as_path), self.deadline)
+            .map_err(io::Error::other)?;
         let mut rollback = Vec::new();
         let mut complete = true;
         for (index, entry) in entries.iter().enumerate() {
@@ -233,9 +247,6 @@ impl Journal {
                 return Err(io::Error::other("Invalid save backup name"));
             }
             let (dir, name) = destination(assets, &entry.target)?;
-            let path = nara_core::vfs::join_native_path(assets, &entry.target);
-            locks.push(DocumentLock::acquire(&path).map_err(io::Error::other)?);
-            targets.push(path);
             let current = document_digest(&read_stream_bounded(
                 dir.open_file(&name)?,
                 DOCUMENT_BYTE_LIMIT as usize,

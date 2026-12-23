@@ -74,7 +74,9 @@ impl Workspace {
         let assets = self.hot_reload.take().map(|mut old| {
             self.pending_reload_flags |= old.finish_in_flight();
             self.warn("Asset worker exited unexpectedly. Restarting hot reload.");
-            old.preview_assets_arc()
+            let assets = old.preview_assets_arc();
+            old.retire();
+            assets
         });
         match HotReload::start(
             self.project.directory().to_owned(),

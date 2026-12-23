@@ -137,3 +137,25 @@ fn fixed_digest_covers_frame_index_and_canonical_layout() {
     assert_ne!(original, digest(1, 0.));
     assert_ne!(original, digest(0, 1.));
 }
+
+#[test]
+fn every_frame_including_plain_frames_requires_a_layout_flag() {
+    let clip = Clip::new(
+        PlaybackMode::Once,
+        [Frame::new(TextureRegion::FULL, Duration::from_millis(10)).unwrap()],
+    )
+    .unwrap();
+    let set = SpriteAnimationSet::new([("idle".into(), clip)]).unwrap();
+    let mut bytes = set.encode_cooked().unwrap();
+    assert_eq!(&bytes[4..6], &1u16.to_le_bytes());
+    bytes[4] = 2;
+    assert!(matches!(
+        SpriteAnimationSet::from_cooked(&bytes),
+        Err(SpriteAnimationAssetError::UnsupportedVersion(2))
+    ));
+    bytes[4] = 1;
+    assert_eq!(bytes.pop(), Some(0));
+    assert!(SpriteAnimationSet::from_cooked(&bytes).is_err());
+    bytes.push(2);
+    assert!(SpriteAnimationSet::from_cooked(&bytes).is_err());
+}

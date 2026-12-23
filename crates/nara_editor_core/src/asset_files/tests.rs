@@ -201,3 +201,24 @@ fn recycle_bin_preserves_bytes_identity_and_refuses_overwrites() {
     );
     assert!(trashed_assets(root).unwrap().is_empty());
 }
+
+#[test]
+fn failed_destination_sync_precedes_any_source_removal() {
+    let temp = project();
+    let assets = temp.path().join("assets");
+    fs::write(assets.join("sprites/a.png.meta"), b"meta").unwrap();
+    let mut checked = false;
+    let result = rename_with_sync(temp.path(), "sprites/a.png", "b.png", |target| {
+        for suffix in ["", ".meta"] {
+            target.file_entry(&format!("b.png{suffix}"))?;
+            assert!(assets.join(format!("sprites/a.png{suffix}")).exists());
+        }
+        checked = true;
+        Err(io::Error::other("sync failed"))
+    });
+    assert!(checked && result.is_err());
+    for suffix in ["", ".meta"] {
+        assert!(!assets.join(format!("b.png{suffix}")).exists());
+        assert!(assets.join(format!("sprites/a.png{suffix}")).exists());
+    }
+}
