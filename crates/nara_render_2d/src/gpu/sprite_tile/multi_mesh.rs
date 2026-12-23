@@ -567,6 +567,7 @@ impl NativeScene {
             nara_render_core::gpu::BindGroupKind::Geometry,
         );
         Ok(Draw {
+            cutoff_offset: self.push_cutoff(key),
             source: DrawSource::Aux(index),
             pipeline: color,
             coverage_pipeline: coverage,

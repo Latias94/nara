@@ -80,13 +80,23 @@ pub(super) fn validate_device(
             u64::from(limits.max_bind_groups),
         ),
         (
+            "max_inter_stage_shader_variables",
+            8,
+            u64::from(limits.max_inter_stage_shader_variables),
+        ),
+        (
+            "max_vertex_attributes",
+            if mesh != 0 { 13 } else { 10 },
+            u64::from(limits.max_vertex_attributes),
+        ),
+        (
             "max_vertex_buffers",
-            1 + mesh,
+            2 + mesh,
             u64::from(limits.max_vertex_buffers),
         ),
         (
             "max_bind_groups_plus_vertex_buffers",
-            4 + extra + mesh,
+            5 + extra + mesh,
             u64::from(limits.max_bind_groups_plus_vertex_buffers),
         ),
         (

@@ -38,6 +38,7 @@ fn vs_tile(
     @if(NORMAL_LIGHTING) @location(6) normal_basis: vec4f,
     @if(NORMAL_LIGHTING) @location(7) normal_encoding: u32,
     @if(NORMAL_LIGHTING) @location(8) normal_uv_bounds: vec4f,
+    @location(9) cutoff: f32,
 ) -> VertexOutput {
     let corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
@@ -55,6 +56,7 @@ fn vs_tile(
     let clip_y = linear * y_axis;
 
     var output: VertexOutput;
+    output.cutoff = cutoff;
     output.position = vec4<f32>(clip_center + clip_x * corner.x + clip_y * corner.y, 0.0, 1.0);
     output.color = color;
     output.uv = uv_min + vec2<f32>((corner.x + 1.0) * 0.5, (1.0 - corner.y) * 0.5) * uv_size;

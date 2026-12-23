@@ -369,6 +369,7 @@ impl NativeScene {
         let draw_lighting =
             self.prepare_surface(ctx, key, &mesh.normal, &mesh.surface, lighting_offset)?;
         Ok(Draw {
+            cutoff_offset: self.push_cutoff(key),
             source: DrawSource::Aux(mesh_index),
             pipeline: color,
             coverage_pipeline: coverage,

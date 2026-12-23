@@ -14,6 +14,30 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
 "#;
 
 #[test]
+fn stock_opaque_entries_never_kill_fragments() {
+    use crate::shader::builtin::*;
+    for (source, coverage) in [
+        (SPRITE_QUAD(), false),
+        (SPRITE_QUAD_FORWARD(), false),
+        (SPRITE_QUAD_NORMAL(), true),
+        (SPRITE_QUAD_SKIN_NORMAL(), true),
+        (GPU_PARTICLES_2D(), false),
+    ] {
+        let (module, info) = compile_wgsl(source).unwrap();
+        for name in ["fs_opaque", "fs_coverage_opaque"] {
+            let index = module
+                .entry_points
+                .iter()
+                .position(|entry| entry.name == name);
+            assert_eq!(index.is_some(), name == "fs_opaque" || coverage);
+            if let Some(index) = index {
+                assert!(!info.get_entry_point(index).may_kill, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
 fn only_blended_and_additive_material_hooks_can_discard_fragments() {
     let source = r"
 fn cutout(uv: vec2f) {

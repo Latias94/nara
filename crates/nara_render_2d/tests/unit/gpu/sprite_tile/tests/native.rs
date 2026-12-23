@@ -22,6 +22,7 @@ use nara_render_core::{
 
 use super::*;
 
+mod cutoff;
 mod meshes;
 mod parallax;
 mod promotion;
@@ -447,10 +448,14 @@ impl NativeSceneTest {
     }
 
     fn with_context(context: GpuContext) -> Self {
+        Self::with_width(context, 8)
+    }
+
+    fn with_width(context: GpuContext, width: u32) -> Self {
         let target = context.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("sprite_tile_readback"),
             size: wgpu::Extent3d {
-                width: 8,
+                width,
                 height: 4,
                 depth_or_array_layers: 1,
             },
@@ -464,7 +469,7 @@ impl NativeSceneTest {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let packet_target = RenderImagePacket::new(
             RenderImage2d::allocate_handle().unwrap(),
-            Extent2d::new(8, 4).unwrap(),
+            Extent2d::new(width, 4).unwrap(),
         )
         .unwrap();
         let mut renderer = Renderer::new(context);
@@ -514,8 +519,12 @@ impl NativeSceneTest {
     }
 
     fn draw_pixels(&mut self, input: &TestFrame) -> ([[[u8; 4]; 8]; 4], WgpuNativeWorkStats) {
-        let report = self
-            .renderer
+        let report = self.render(input);
+        (self.read_pixels(&self.target), report.work)
+    }
+
+    fn render(&mut self, input: &TestFrame) -> nara_render_core::gpu::RenderReport {
+        self.renderer
             .render_to_view(
                 &input.world,
                 &input.input,
@@ -525,8 +534,7 @@ impl NativeSceneTest {
                     extent: self.packet_target.extent(),
                 },
             )
-            .unwrap();
-        (self.read_pixels(&self.target), report.work)
+            .unwrap()
     }
 
     fn read_pixels(&self, target: &wgpu::Texture) -> [[[u8; 4]; 8]; 4] {

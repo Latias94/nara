@@ -173,6 +173,7 @@ impl SpriteTilePass {
             view.draws.clear();
             view.canvas_commands.clear();
             view.view_binding = None;
+            view.cutoffs = None;
             view.canvas_uniforms = None;
             view.lighting_uniforms = None;
             view.immediates = None;

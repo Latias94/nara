@@ -8,4 +8,5 @@ struct VertexOutput {
     @if(NORMAL_LIGHTING) @location(4) @interpolate(flat) normal_uv_bounds: vec4<f32>,
     @if(NORMAL_LIGHTING && (SKINNED || DISPLACED || MESH_NORMALS)) @location(5) tangent_uv: vec2f,
     @location(6) @interpolate(flat) surface_atlas_bounds: vec4f,
+    @location(7) @interpolate(flat) cutoff: f32,
 };

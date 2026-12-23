@@ -188,7 +188,7 @@ impl CanvasComposite {
                         draws,
                         None,
                         clip,
-                    );
+                    )?;
                     recorder.ctx.record_draw_calls(draws.len());
                     recorder.ctx.record_world_instances(
                         draws.iter().map(|draw| draw.instances.len()).sum(),
@@ -422,7 +422,18 @@ impl StencilWriter {
             && let Some(receiver) = clip.receiver
         {
             pass.set_stencil_reference(u32::from(inside));
-            writers = sprites.draw(&mut pass, &recorder.commands.writers, receiver.channel);
+            writers = sprites.draw(
+                &mut pass,
+                &recorder.commands.writers,
+                receiver.channel,
+                recorder
+                    .prepared
+                    .cutoffs
+                    .as_ref()
+                    .ok_or(WgpuRenderError::Capacity(
+                        "missing sprite mask cutoff stream",
+                    ))?,
+            );
         }
         pass.set_pipeline(&self.pipeline);
         for group in &self.groups {

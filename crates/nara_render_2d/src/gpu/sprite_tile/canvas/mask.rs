@@ -1,4 +1,7 @@
-use super::super::{DrawGeometry, geometry, pipeline::UniformBindings};
+use super::super::{
+    DrawGeometry, Projection, geometry,
+    pipeline::{CutoffMode, UniformBindings},
+};
 use super::{MaskDraw, PreparedView, stencil_state};
 use crate::shader::builtin::{SPRITE_MASK_2D, SPRITE_QUAD};
 use nara_render_core::gpu::{GpuContext, WgpuRenderError};
@@ -9,6 +12,7 @@ pub(super) struct SpriteStencil {
     pipelines: [wgpu::RenderPipeline; 2],
     layout: wgpu::BindGroupLayout,
     thresholds: Vec<wgpu::BindGroup>,
+    cutoff_bytes: u64,
 }
 
 impl SpriteStencil {
@@ -34,6 +38,8 @@ impl SpriteStencil {
         let mut stencil = stencil_state(true);
         stencil.stencil.front.pass_op = wgpu::StencilOperation::Replace;
         stencil.stencil.back = stencil.stencil.front;
+        let mode = CutoffMode::for_backend(device.adapter_info().backend);
+        let cutoff = mode.layout(Projection::Clip);
         let pipelines =
             [geometry::vertex_layout(), geometry::normal_vertex_layout()].map(|buffer| {
                 GpuContext::create_render_pipeline(
@@ -45,7 +51,7 @@ impl SpriteStencil {
                             module: &vertex,
                             entry_point: Some("vs_main"),
                             compilation_options: Default::default(),
-                            buffers: &[Some(buffer)],
+                            buffers: &[Some(buffer), Some(cutoff.clone())],
                         },
                         fragment: Some(wgpu::FragmentState {
                             module: &fragment,
@@ -65,6 +71,7 @@ impl SpriteStencil {
             pipelines,
             layout,
             thresholds: Vec::new(),
+            cutoff_bytes: mode.span(Projection::Clip) as u64 * 4,
         }
     }
 
@@ -103,7 +110,9 @@ impl SpriteStencil {
         pass: &mut wgpu::RenderPass<'_>,
         writers: &[MaskDraw],
         channel: u8,
+        cutoffs: &wgpu::Buffer,
     ) -> usize {
+        pass.set_vertex_buffer(1, cutoffs.slice(..self.cutoff_bytes));
         nara_render_core::gpu::insert_render_pass_marker(pass, "nara.2d.sprite_mask.write");
         for (writer, threshold) in writers
             .iter()

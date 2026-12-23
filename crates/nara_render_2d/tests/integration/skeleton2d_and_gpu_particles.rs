@@ -1042,6 +1042,57 @@ fn single_particle() -> GpuParticleEmitter2d {
     }
 }
 
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn indirect_particles_use_independent_animated_mask_cutoffs() {
+    let (mut app, target) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(target, Color::TRANSPARENT));
+    let color = Color::rgba(1.0, 0.0, 0.0, 0.5);
+    let emitters = [(-2.0, 0.25), (2.0, 0.75)].map(|(x, cutoff)| {
+        world
+            .spawn((
+                GpuParticleEmitter2d {
+                    speed_min: 0.0,
+                    speed_max: 0.0,
+                    start_size: 2.0,
+                    end_size: 2.0,
+                    start_color: color,
+                    end_color: color,
+                    alpha_mode: AlphaMode::Mask { cutoff },
+                    ..single_particle()
+                },
+                Transform::from_xy(x, 0.0),
+            ))
+            .id()
+    });
+    let mut runner = runner(app, target);
+    let red = [255, 0, 0, 255];
+    let sample = |pixels: &[u8]| [-2.0, 2.0].map(|x| at(pixels, Vec2::new(x, 0.0)));
+    let frame = runner.step_frames(4, STEP).unwrap();
+    assert_eq!(
+        sample(&runner.readback_primary(&frame).unwrap()),
+        [red, [0; 4]]
+    );
+    drop(frame);
+    edit(&mut runner, |world| {
+        for (entity, cutoff) in emitters.into_iter().zip([0.75, 0.5]) {
+            world
+                .get_mut::<GpuParticleEmitter2d>(entity)
+                .unwrap()
+                .alpha_mode = AlphaMode::Mask { cutoff };
+        }
+    });
+    let frame = runner.step(STEP).unwrap();
+    assert_eq!(
+        sample(&runner.readback_primary(&frame).unwrap()),
+        [[0; 4], red]
+    );
+    assert_eq!(frame.report.work.created_pipeline_calls, 0);
+    drop(frame);
+    runner.finish().unwrap();
+}
+
 const REJECT_PARTICLES: PassId = PassId("audit.reject_particle_submission");
 
 struct RejectParticleSubmission(Handle<RenderImage2d>);
