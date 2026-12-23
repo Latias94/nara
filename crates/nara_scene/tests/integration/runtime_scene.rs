@@ -993,7 +993,7 @@ fn wrong_sprite_asset_kind_keeps_the_main_instance() {
         type Error = Infallible;
 
         fn cooked_kind(&self) -> Option<NpakEntryKind> {
-            Some(NpakEntryKind::Material)
+            Some(NpakEntryKind::Material2d)
         }
 
         fn load(&self, _: &[u8], _: &mut AssetLoadContext<'_>) -> Result<(), Infallible> {
@@ -1009,13 +1009,13 @@ fn wrong_sprite_asset_kind_keeps_the_main_instance() {
             "0193f100-2222-7000-8000-000000000016".parse().unwrap(),
             "image",
             NpakEntryKind::Image,
-            NpakEntryKind::Material,
+            NpakEntryKind::Material2d,
         ),
         (
             RuntimeAssetMode::Source,
             IMAGE.parse().unwrap(),
             "material",
-            NpakEntryKind::Material,
+            NpakEntryKind::Material2d,
             NpakEntryKind::Image,
         ),
     ] {
@@ -1024,7 +1024,7 @@ fn wrong_sprite_asset_kind_keeps_the_main_instance() {
         invalid.entities[0]
             .set(&SpriteSource {
                 image: (expected == NpakEntryKind::Image).then_some(id),
-                material: (expected == NpakEntryKind::Material).then_some(id),
+                material: (expected == NpakEntryKind::Material2d).then_some(id),
                 ..Default::default()
             })
             .unwrap();

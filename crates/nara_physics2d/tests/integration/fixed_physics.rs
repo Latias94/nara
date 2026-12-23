@@ -9,7 +9,7 @@ use nara_ecs::{
 use nara_physics2d::{
     Ccd2d, Collider2d, CollisionEvent2d, CollisionGroups2d, Damping2d, ExternalForce2d,
     ExternalImpulse2d, GravityScale2d, Joint2d, JointKind2d, LockedAxes2d, Physics2dPlugin,
-    Physics2dSet, PhysicsError2d, PhysicsMaterial2d, PhysicsPose2d, PhysicsQueryFilter2d,
+    Physics2dSet, PhysicsError2d, PhysicsMaterial, PhysicsPose2d, PhysicsQueryFilter2d,
     PhysicsWorld2d, RigidBody2d, Sensor2d, SensorEvent2d, Teleport2d, TopDownCharacter, Velocity2d,
 };
 use nara_reflect::{ComponentValue, Schema};
@@ -1273,7 +1273,7 @@ fn restitution_changes_take_effect_on_existing_colliders() {
     }
     assert!(app.world().get::<Velocity2d>(body).unwrap().linear.x.abs() < 0.1);
 
-    let elastic = PhysicsMaterial2d {
+    let elastic = PhysicsMaterial {
         restitution: 1.0,
         ..Default::default()
     };
@@ -1333,7 +1333,7 @@ fn invalid_dynamic_and_material_inputs_are_reported_before_stepping() {
             world
                 .spawn((
                     UNIT_BOX,
-                    PhysicsMaterial2d {
+                    PhysicsMaterial {
                         friction: -0.5,
                         restitution: 0.0,
                     },

@@ -45,8 +45,8 @@ use nara_pbr_shader::{
 use nara_render_core::gpu::{PersistentPipelineCache, PsoPrewarmReport, RenderViewPass};
 
 use crate::{
-    DirectionalLight, LodGroup3d, LodLevel3d, LodSettings3d, Material3d, Material3dOptions,
-    Material3dShaderAsset, MaterialLayoutTier, PsoPrewarmTarget,
+    DirectionalLight, LodGroup3d, LodLevel3d, LodSettings3d, Material3dOptions, MaterialLayoutTier,
+    PsoPrewarmTarget, Shader3dAsset, ShaderMaterial3d,
 };
 
 use super::*;
@@ -137,8 +137,8 @@ fn stock_scene_color_manifest_prewarms_the_first_transmissive_draw() {
 }
 
 #[cfg(feature = "shader-reflect")]
-fn custom_inventory() -> (PsoManifest, Material3dShaderAsset) {
-    let shader = Material3dShaderAsset::from_compiled(
+fn custom_inventory() -> (PsoManifest, Shader3dAsset) {
+    let shader = Shader3dAsset::from_compiled(
         compile_material_3d(
             "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
             None,
@@ -362,7 +362,7 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
         .with_product_overrides(
             [(
                 manifest.entries()[0].custom_shader.unwrap(),
-                NpakEntryKind::Material3dShader,
+                NpakEntryKind::Shader3d,
                 shader.encode_cooked().unwrap(),
             )],
             None,
@@ -455,7 +455,7 @@ fn startup_prewarm_reacts_to_late_residency_once() {
             reference: AssetProductRef,
             kind: Option<NpakEntryKind>,
         ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-            assert_eq!(kind, Some(NpakEntryKind::Material3dShader));
+            assert_eq!(kind, Some(NpakEntryKind::Shader3d));
             if reference == self.reference && self.resident.load(Ordering::Relaxed) {
                 Ok(RuntimeAssetPayload::new(self.bytes.clone(), self.mode()))
             } else {
@@ -560,12 +560,12 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
         tier: MaterialLayoutTier::UnlitCustom,
         ..Default::default()
     };
-    let unlit = Material3d::from_wgsl_with_options(
+    let unlit = ShaderMaterial3d::from_wgsl_with_options(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(1.0, 0.0, 0.0); }",
         unlit_options,
     )
     .unwrap();
-    let pbr = Material3d::from_wgsl(
+    let pbr = ShaderMaterial3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, 0.75, 0.0); }",
     )
     .unwrap();
@@ -588,7 +588,7 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
     renderer
         .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
         .unwrap();
-    let candidate = Material3d::from_wgsl_with_options(
+    let candidate = ShaderMaterial3d::from_wgsl_with_options(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, 0.0, 1.0); }",
         unlit_options,
     )
@@ -659,11 +659,10 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput {
             return IndirectLightingOutput(input.diffuse_irradiance * vec3f(0.0, 0.25, 0.25), vec3f(0.0));
         }";
-    let encoded =
-        Material3dShaderAsset::from_compiled(compile_material_3d(source, None, options).unwrap())
-            .encode_cooked()
-            .unwrap();
-    let shader = Material3dShaderAsset::from_cooked(&encoded).unwrap();
+    let encoded = Shader3dAsset::from_compiled(compile_material_3d(source, None, options).unwrap())
+        .encode_cooked()
+        .unwrap();
+    let shader = Shader3dAsset::from_cooked(&encoded).unwrap();
     let reference =
         AssetProductRef::primary("77777777-0000-4000-a000-000000000001".parse().unwrap());
     let custom = PsoManifestEntry {
@@ -749,7 +748,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         .resource_mut::<Assets<MeshAsset>>()
         .insert(handle, mesh);
     world.entity_mut(foreground).insert((
-        Material3d::from_cooked(&shader),
+        ShaderMaterial3d::from_cooked(&shader),
         Transform {
             translation: Vec3::NEG_Z * 3.0,
             scale: Vec3::new(-1.0, 1.0, 1.0),
@@ -949,7 +948,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
     );
     propagate_scene(&mut world);
     let valid = |color: [f32; 4]| {
-        let mut material = Material3d::from_wgsl_with_options(
+        let mut material = ShaderMaterial3d::from_wgsl_with_options(
             "struct MaterialParameters { color: vec4f };\n\
              @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;\n\
              fn lighting_custom(input: LightingCustomInput) -> vec3f { return material_parameters.color.xyz; }",
@@ -960,7 +959,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
             .unwrap();
         material
     };
-    let bad = Material3d::from_wgsl(
+    let bad = ShaderMaterial3d::from_wgsl(
         "@group(3) @binding(4) var extra_image: texture_2d<f32>;\n\
          fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {\n\
              return VertexDisplacement(vec3f(1.0, 0.0, 0.0), input.world_normal, input.world_tangent);\n\
@@ -1091,12 +1090,12 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
         tier: MaterialLayoutTier::UnlitCustom,
         ..Default::default()
     };
-    let last_good = Material3d::from_wgsl_with_options(
+    let last_good = ShaderMaterial3d::from_wgsl_with_options(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(1.0, 0.0, 0.0); }",
         options,
     )
     .unwrap();
-    let mut candidate = Material3d::from_parameters_with_options(
+    let mut candidate = ShaderMaterial3d::from_parameters_with_options(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, material_parameters.gain, 0.0); }",
         &Parameters { gain: 0.0 },
         options,
@@ -1197,7 +1196,7 @@ fn new_live_material_entities_wait_for_reloaded_pass_variants() {
     let camera = world.spawn(Camera::pbr_3d()).id();
     let handle = allocate_anonymous_handle().unwrap();
     let shader = |color| {
-        Material3dShaderAsset::from_compiled(
+        Shader3dAsset::from_compiled(
             compile_material_3d(
                 &format!(
                     "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return {color}; }}"
@@ -1215,7 +1214,7 @@ fn new_live_material_entities_wait_for_reloaded_pass_variants() {
     for color in ["vec3f(1.0, 0.0, 0.0)", "vec3f(0.0, 0.0, 1.0)"] {
         assets.insert(handle, shader(color));
     }
-    let after = Material3d::from_live_asset(handle, &assets).unwrap();
+    let after = ShaderMaterial3d::from_live_asset(handle, &assets).unwrap();
     world.insert_resource(assets);
     for (translation, scale) in [(-0.5, 1.0), (0.5, -1.0)] {
         let entity = spawn_quad(
@@ -1282,7 +1281,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
         ..Default::default()
     };
     let shader = |channels| {
-        Material3dShaderAsset::from_compiled(
+        Shader3dAsset::from_compiled(
             compile_material_3d(
                 &format!(
                     "struct MaterialParameters {{ color: vec4f }};
@@ -1299,7 +1298,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
     };
     let mut assets = Assets::default();
     assets.insert(handle, shader("xyz"));
-    let mut material = Material3d::from_live_asset(handle, &assets).unwrap();
+    let mut material = ShaderMaterial3d::from_live_asset(handle, &assets).unwrap();
     material
         .set_uniform_bytes(bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 1.0]))
         .unwrap();
@@ -1332,7 +1331,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
     let (red, original, _) = draw(&mut renderer, &world);
     assert_srgb(red, Vec3::X, 2);
     world
-        .resource_mut::<Assets<Material3dShaderAsset>>()
+        .resource_mut::<Assets<Shader3dAsset>>()
         .insert(handle, shader("zyx"));
     let (pending_pixel, pending_resources, pending_work) = draw(&mut renderer, &world);
     assert_eq!(pending_pixel, red);
@@ -1489,8 +1488,8 @@ fn rgba_texel(bytes: [u8; 4]) -> nara_asset::image::ImageAsset {
 }
 
 #[cfg(feature = "shader-reflect")]
-fn array_material() -> Material3d {
-    let mut material = Material3d::from_wgsl_with_options(
+fn array_material() -> ShaderMaterial3d {
+    let mut material = ShaderMaterial3d::from_wgsl_with_options(
         r#"
 @group(3) @binding(4) var layers: texture_2d_array<f32>;
 @group(3) @binding(5) var layer_sampler: sampler;
@@ -1531,17 +1530,13 @@ fn startup_prewarm_reserves_all_custom_depth_keys_across_msaa_demands() {
             passes: PsoPassMask::DEPTH,
             ..stock()
         });
-        shaders.insert(reference, Material3dShaderAsset::from_compiled(shader));
+        shaders.insert(reference, Shader3dAsset::from_compiled(shader));
     }
     let manifest = PsoManifest::new(rows).unwrap();
     let source = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
         .with_product_overrides(
             shaders.iter().map(|(&id, shader)| {
-                (
-                    id,
-                    NpakEntryKind::Material3dShader,
-                    shader.encode_cooked().unwrap(),
-                )
+                (id, NpakEntryKind::Shader3d, shader.encode_cooked().unwrap())
             }),
             None,
         );
@@ -1640,7 +1635,7 @@ fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
     );
     world
         .entity_mut(entity)
-        .insert(Material3d::from_cooked(&shader));
+        .insert(ShaderMaterial3d::from_cooked(&shader));
     propagate_scene(&mut world);
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let mut renderer = renderer(&gpu, pass);
@@ -1694,7 +1689,7 @@ fn step_startup_prewarm_slices_queue_and_skips_cache_hits() {
         .with_product_overrides(
             [(
                 custom_ref,
-                NpakEntryKind::Material3dShader,
+                NpakEntryKind::Shader3d,
                 shader.encode_cooked().unwrap(),
             )],
             None,
@@ -1788,7 +1783,7 @@ fn set_pso_manifest_with_shaders_resolves_matching_digest_only() {
 fn material_shader_prewarm_compiles_resident_nm3s_once() {
     use nara_asset::{NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource};
     let bytes = include_bytes!("../../../fixtures/tint.nm3s");
-    let shader = Material3dShaderAsset::from_cooked(bytes).unwrap();
+    let shader = Shader3dAsset::from_cooked(bytes).unwrap();
     let reference =
         AssetProductRef::primary("77777777-0000-4000-a000-000000000001".parse().unwrap());
     let row = PsoManifestEntry {
@@ -1798,10 +1793,7 @@ fn material_shader_prewarm_compiles_resident_nm3s_once() {
         ..stock()
     };
     let source = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
-        .with_product_overrides(
-            [(reference, NpakEntryKind::Material3dShader, bytes.to_vec())],
-            None,
-        );
+        .with_product_overrides([(reference, NpakEntryKind::Shader3d, bytes.to_vec())], None);
     let gpu = request_gpu();
     let mut pass = Gpu3dPass::default();
     pass.set_pso_manifest(PsoManifest::new([row]).unwrap(), &source);
@@ -1830,8 +1822,7 @@ fn material_shader_prewarm_compiles_resident_nm3s_once() {
 #[ignore = "requires a native WGPU adapter"]
 fn shared_digest_prewarm_reuses_either_alias_for_cold_and_warm_views() {
     let gpu = request_gpu();
-    let shader =
-        Material3dShaderAsset::from_cooked(include_bytes!("../../../fixtures/tint.nm3s")).unwrap();
+    let shader = Shader3dAsset::from_cooked(include_bytes!("../../../fixtures/tint.nm3s")).unwrap();
     let aliases = ["first", "second"].map(|name| {
         AssetProductRef::named(
             "77777777-0000-4000-a000-000000000001".parse().unwrap(),
@@ -1897,7 +1888,7 @@ fn startup_shader_prewarm_separates_permanent_failures_from_unsupported() {
     use nara_asset::{NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource};
     let gpu = request_gpu();
     let bytes = include_bytes!("../../../fixtures/tint.nm3s");
-    let shader = Material3dShaderAsset::from_cooked(bytes).unwrap();
+    let shader = Shader3dAsset::from_cooked(bytes).unwrap();
     let reference =
         AssetProductRef::primary("77777777-0000-4000-a000-000000000001".parse().unwrap());
     for case in [
@@ -1932,10 +1923,8 @@ fn startup_shader_prewarm_separates_permanent_failures_from_unsupported() {
                 } else {
                     bytes.to_vec()
                 };
-                let source = source.with_product_overrides(
-                    [(reference, NpakEntryKind::Material3dShader, payload)],
-                    None,
-                );
+                let source = source
+                    .with_product_overrides([(reference, NpakEntryKind::Shader3d, payload)], None);
                 pass.set_pso_manifest(manifest, &source);
             }
         }

@@ -33,7 +33,7 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
         .split_once('.')
         .unwrap();
     assert_eq!((library.len(), bases.len()), (64, 64));
-    assert_eq!(NpakEntryKind::Material3dShader.to_wire(), 22);
+    assert_eq!(NpakEntryKind::Shader3d.to_wire(), 22);
     let database = ProjectAssetDatabase::scan_with_importers(
         project,
         &[AssetSourcePath::new("assets").unwrap()],
@@ -54,14 +54,12 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     let archive = NpakArchive::from_bytes(first_bytes.clone()).unwrap();
     assert!(archive.entry(SHARED_MODULE.parse().unwrap()).is_none());
     let decoded = |archive: &NpakArchive, id| {
-        let bytes = archive
-            .read_kind(id, NpakEntryKind::Material3dShader)
-            .unwrap();
+        let bytes = archive.read_kind(id, NpakEntryKind::Shader3d).unwrap();
         assert_eq!(&bytes[..12], b"NM3S\x02\0\0\0\x01\0\0\0");
         let mut unsupported_abi = bytes.clone();
         unsupported_abi[8] = 2;
-        assert!(Material3dShaderAsset::from_cooked(&unsupported_abi).is_err());
-        Material3dShaderAsset::from_cooked(&bytes).unwrap()
+        assert!(Shader3dAsset::from_cooked(&unsupported_abi).is_err());
+        Shader3dAsset::from_cooked(&bytes).unwrap()
     };
     assert_eq!(
         decoded(&archive, raw_id).compiled().options(),
@@ -212,7 +210,7 @@ fn cook_rejects_3d_uniformity_errors_and_corrupt_products_before_publication() {
 
     let archive = NpakArchive::from_bytes(published[0].clone()).unwrap();
     let mut invalid = archive
-        .read_kind(SHADER_3D.parse().unwrap(), NpakEntryKind::Material3dShader)
+        .read_kind(SHADER_3D.parse().unwrap(), NpakEntryKind::Shader3d)
         .unwrap();
     *invalid.last_mut().unwrap() ^= 1;
     let mut importers = default_importers().unwrap();
@@ -220,7 +218,7 @@ fn cook_rejects_3d_uniformity_errors_and_corrupt_products_before_publication() {
         .register_adapter("fixture.corrupt_nm3s", "1", move |_, context| {
             Ok(ImportedBundle::primary_only(
                 context.source_id(),
-                NpakEntryKind::Material3dShader,
+                NpakEntryKind::Shader3d,
                 invalid.clone(),
                 Vec::new(),
             ))
@@ -392,9 +390,9 @@ fn cook_synthesizes_canonical_pso_manifests_from_model_draws_and_shader_products
     );
     let archive = NpakArchive::open(&report.archive).unwrap();
     let shader_bytes = archive
-        .read_product_kind(shader_ref, NpakEntryKind::Material3dShader)
+        .read_product_kind(shader_ref, NpakEntryKind::Shader3d)
         .unwrap();
-    let shader = Material3dShaderAsset::from_cooked(&shader_bytes).unwrap();
+    let shader = Shader3dAsset::from_cooked(&shader_bytes).unwrap();
     drop(archive);
 
     let json = fs::read(report.pso_manifest.as_ref().unwrap()).unwrap();

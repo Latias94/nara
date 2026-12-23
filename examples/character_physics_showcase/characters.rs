@@ -496,7 +496,7 @@ const DUMMY_DAMPING: Damping3d = Damping3d {
     linear: 0.85,
     angular: 2.9,
 };
-const DUMMY_MATERIAL: PhysicsMaterial3d = PhysicsMaterial3d {
+const DUMMY_MATERIAL: PhysicsMaterial = PhysicsMaterial {
     friction: 0.86,
     restitution: 0.0,
 };
@@ -873,7 +873,7 @@ mod tests {
             let world = app.world();
             assert_eq!(world.get::<RigidBody3d>(body), Some(&RigidBody3d::Dynamic));
             assert_eq!(world.get::<Damping3d>(body), Some(&DUMMY_DAMPING));
-            assert_eq!(world.get::<PhysicsMaterial3d>(body), Some(&DUMMY_MATERIAL));
+            assert_eq!(world.get::<PhysicsMaterial>(body), Some(&DUMMY_MATERIAL));
         }
 
         app.step_fixed(STEP)?;
@@ -882,7 +882,7 @@ mod tests {
             let world = app.world();
             assert_eq!(world.get::<RigidBody3d>(body), Some(&RigidBody3d::Dynamic));
             assert_eq!(world.get::<Damping3d>(body), Some(&DUMMY_DAMPING));
-            assert_eq!(world.get::<PhysicsMaterial3d>(body), Some(&DUMMY_MATERIAL));
+            assert_eq!(world.get::<PhysicsMaterial>(body), Some(&DUMMY_MATERIAL));
         }
         Ok(())
     }

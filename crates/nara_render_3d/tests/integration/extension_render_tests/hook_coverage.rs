@@ -2,8 +2,8 @@ use nara_core::{Affine3A, Vec4};
 use nara_scene::spatial::Frustum;
 
 use nara_render_3d::{
-    DirectionalLight, Material3d, Material3dOptions, MaterialInstanceData3d, MaterialLayoutTier,
-    NotShadowCaster, ShadowConfig3d,
+    DirectionalLight, Material3dOptions, MaterialInstanceData3d, MaterialLayoutTier,
+    NotShadowCaster, ShaderMaterial3d, ShadowConfig3d,
 };
 
 use super::*;
@@ -72,7 +72,7 @@ fn check_mask_coverage(tier: MaterialLayoutTier) {
         Frustum::from_clip_matrix(view.mapping_3d().unwrap().world_to_clip_matrix()).unwrap();
     assert!(!frustum.intersects_aabb(original_bounds));
     let material = |source: &str, vertex_bounds_padding| {
-        let mut material = Material3d::from_wgsl_with_options(
+        let mut material = ShaderMaterial3d::from_wgsl_with_options(
             source,
             Material3dOptions {
                 tier,
@@ -324,7 +324,7 @@ fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
     world.entity_mut(receiver).insert(NotShadowCaster);
     let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
-    let shader = Material3d::from_wgsl_with_options(
+    let shader = ShaderMaterial3d::from_wgsl_with_options(
         r"
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let offset = input.instance_custom.xyz * input.wind_direction_speed.z * 0.25;

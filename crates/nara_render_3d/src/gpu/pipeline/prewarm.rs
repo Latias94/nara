@@ -5,7 +5,7 @@ use std::{
 
 use nara_asset::AssetProductRef;
 use nara_pbr_shader::{
-    CompiledMaterial3d, Material3dShaderAsset, PsoManifestEntry, PsoPassMask, stock_shader_digest,
+    CompiledMaterial3d, PsoManifestEntry, PsoPassMask, Shader3dAsset, stock_shader_digest,
 };
 
 use nara_render_core::gpu::{PsoPrewarmOutcome as Outcome, PsoPrewarmReport};
@@ -137,7 +137,7 @@ impl<'a> WarmPlan<'a> {
         &mut self,
         entries: &[PsoManifestEntry],
         target: &PsoPrewarmTarget,
-        resolve_shader: impl Fn(AssetProductRef, [u8; 32]) -> Result<&'a Material3dShaderAsset, Outcome>,
+        resolve_shader: impl Fn(AssetProductRef, [u8; 32]) -> Result<&'a Shader3dAsset, Outcome>,
         indirect: bool,
         demand: Option<PsoPrewarmDemand>,
     ) {

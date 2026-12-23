@@ -75,7 +75,7 @@ impl ShaderGraphIr {
     /// scope and reads only resources reachable from that stage's output.
     pub fn emit_wesl(&self) -> Result<String, Error> {
         let plan = self.plan()?;
-        let mut source = String::from("// Nara Material3d hook ABI v1\n");
+        let mut source = String::from("// Nara ShaderMaterial3d hook ABI v1\n");
         let mut textures = BTreeSet::new();
         let mut params = BTreeSet::new();
         let mut hooks = String::new();

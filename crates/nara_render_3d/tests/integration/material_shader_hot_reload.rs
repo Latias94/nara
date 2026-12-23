@@ -14,10 +14,10 @@ use nara_asset::{
 };
 use nara_core::{Color, Mat4, Vec3};
 use nara_ecs::{Schedule, World};
-use nara_pbr_shader::{Material3dShaderAssetError, ShaderCompileError, compile_material_3d};
+use nara_pbr_shader::{Shader3dAssetError, ShaderCompileError, compile_material_3d};
 use nara_render_3d::{
-    Camera, CameraProjection, Gpu3dPass, Material3d, Material3dOptions, Material3dShaderAsset,
-    MaterialLayoutTier, Mesh3d, StandardMaterial,
+    Camera, CameraProjection, Gpu3dPass, Material3dOptions, MaterialLayoutTier, Mesh3d,
+    Shader3dAsset, ShaderMaterial3d, StandardMaterial,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -33,11 +33,11 @@ use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 struct HookSourceLoader;
 
 impl AssetLoader for HookSourceLoader {
-    type Asset = Material3dShaderAsset;
-    type Error = Material3dShaderAssetError;
+    type Asset = Shader3dAsset;
+    type Error = Shader3dAssetError;
 
     fn cooked_kind(&self) -> Option<NpakEntryKind> {
-        Some(NpakEntryKind::Material3dShader)
+        Some(NpakEntryKind::Shader3d)
     }
 
     fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Self::Asset, Self::Error> {
@@ -51,7 +51,7 @@ impl AssetLoader for HookSourceLoader {
                 ..Default::default()
             },
         )?;
-        Ok(Material3dShaderAsset::from_compiled(shader))
+        Ok(Shader3dAsset::from_compiled(shader))
     }
 }
 
@@ -79,11 +79,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         );
         RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
             .with_product_overrides(
-                [(
-                    reference,
-                    NpakEntryKind::Material3dShader,
-                    hooks.into_bytes(),
-                )],
+                [(reference, NpakEntryKind::Shader3d, hooks.into_bytes())],
                 None,
             )
     };
@@ -98,9 +94,9 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     app.set_asset_source(source(0.0, "return material_parameters.color.xyz;"))
         .unwrap();
     let world = app.world_mut().unwrap();
-    let handle = load_asset_product_sync::<Material3dShaderAsset>(world, reference).unwrap();
+    let handle = load_asset_product_sync::<Shader3dAsset>(world, reference).unwrap();
     let mut live =
-        Material3d::from_live_asset(handle, world.resource::<Assets<Material3dShaderAsset>>())
+        ShaderMaterial3d::from_live_asset(handle, world.resource::<Assets<Shader3dAsset>>())
             .unwrap();
     live.set_uniform_bytes(bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 1.0]))
         .unwrap();
@@ -184,20 +180,20 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         )
         .unwrap();
     let draw = |renderer: &mut Renderer, world: &World| {
-        let authored_generation = world.get::<Material3d>(mesh).unwrap().material_gen();
+        let authored_generation = world.get::<ShaderMaterial3d>(mesh).unwrap().material_gen();
         let input = RenderInput::capture(world, packet.clone());
         let (output, _) = renderer.render_to_image(world, &input).unwrap();
         let pixels = readback_rgba8(renderer.context(), output.native_texture().unwrap()).unwrap();
         renderer.check_errors().unwrap();
         assert_eq!(
-            world.get::<Material3d>(mesh).unwrap().material_gen(),
+            world.get::<ShaderMaterial3d>(mesh).unwrap().material_gen(),
             authored_generation
         );
         pixels
     };
     let reload = |world: &mut World, displacement, lighting| {
         set_runtime_asset_source(world, source(displacement, lighting)).unwrap();
-        reload_asset_product_sync::<Material3dShaderAsset>(world, reference)
+        reload_asset_product_sync::<Shader3dAsset>(world, reference)
     };
     let pixel = |pixels: &[u8], x: usize| -> [u8; 4] {
         let index = (16 * extent.width as usize + x) * 4;
@@ -209,10 +205,10 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     use nara_render_data::{
         MaterialAnimationTarget, MaterialParameterOverrides, MaterialParameterValue,
     };
-    let raw = world.get::<Material3d>(mesh).unwrap().clone();
-    let typed = Material3d::from_live_asset_with_values(
+    let raw = world.get::<ShaderMaterial3d>(mesh).unwrap().clone();
+    let typed = ShaderMaterial3d::from_live_asset_with_values(
         handle,
-        world.resource::<Assets<Material3dShaderAsset>>(),
+        world.resource::<Assets<Shader3dAsset>>(),
         [(
             "field.0".into(),
             nara_render_3d::material::MaterialParameterValue::Vec4([1.0, 0.0, 0.0, 1.0]),
@@ -266,7 +262,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         let error = reload(world, 1.0, source).unwrap_err();
         assert!(
             matches!(error, AssetLoadError::Decode { ref source, .. }
-            if matches!(source.downcast_ref::<Material3dShaderAssetError>(), Some(Material3dShaderAssetError::Shader(ShaderCompileError::Invalid(_))))),
+            if matches!(source.downcast_ref::<Shader3dAssetError>(), Some(Shader3dAssetError::Shader(ShaderCompileError::Invalid(_))))),
             "{error}"
         );
         let (_, event) = world.resource::<AssetEvents>().latest_reload().unwrap();
@@ -276,12 +272,12 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         );
         assert_eq!(
             &world
-                .resource::<Assets<Material3dShaderAsset>>()
+                .resource::<Assets<Shader3dAsset>>()
                 .slot_revision(handle),
             &revision
         );
         let failure = world
-            .get::<Material3d>(mesh)
+            .get::<ShaderMaterial3d>(mesh)
             .unwrap()
             .shader_asset_failure(world)
             .unwrap();
@@ -305,7 +301,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     // The resident green candidate has no uniform. While the import is failing, the red
     // shader still owns group 3 and can use the newly authored uniform bytes.
     world
-        .get_mut::<Material3d>(mesh)
+        .get_mut::<ShaderMaterial3d>(mesh)
         .unwrap()
         .set_uniform_bytes(bytemuck::bytes_of(&[1.0f32, 0.0, 1.0, 1.0]))
         .unwrap();
@@ -335,13 +331,13 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     assert_eq!(pixel(&blue, 8), [0, 0, 0, 255]);
     assert!(
         world
-            .get::<Material3d>(mesh)
+            .get::<ShaderMaterial3d>(mesh)
             .unwrap()
             .shader_asset_failure(world)
             .is_none()
     );
 
-    evict_runtime_asset::<Material3dShaderAsset>(world, reference)
+    evict_runtime_asset::<Shader3dAsset>(world, reference)
         .unwrap()
         .unwrap();
     let stock = draw(&mut renderer, world);

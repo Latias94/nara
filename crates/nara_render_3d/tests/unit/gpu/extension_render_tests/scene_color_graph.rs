@@ -1,7 +1,7 @@
 use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor};
 use nara_render_core::gpu::{RenderViewPass, ViewGraph};
 
-use crate::{Material3d, Material3dOptions, MaterialLayoutTier};
+use crate::{Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
 
 use super::*;
 use crate::gpu::{
@@ -201,7 +201,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 }
 "#
             };
-            let mut material = Material3d::from_wgsl_with_options(
+            let mut material = ShaderMaterial3d::from_wgsl_with_options(
                 shader,
                 Material3dOptions {
                     tier,

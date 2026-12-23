@@ -30,7 +30,7 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
         (asset::FONT_IMPORTER, asset::FONT_EXTENSIONS),
         (asset::HEIGHTFIELD_IMPORTER, asset::HEIGHTFIELD_EXTENSIONS),
         (asset::LOCALIZATION_IMPORTER, asset::LOCALIZATION_EXTENSIONS),
-        (asset::MATERIAL_IMPORTER, asset::MATERIAL_EXTENSIONS),
+        (asset::MATERIAL_2D_IMPORTER, asset::MATERIAL_2D_EXTENSIONS),
         (asset::MESH_2D_IMPORTER, asset::MESH_2D_EXTENSIONS),
         (asset::TILESET_IMPORTER, asset::TILESET_EXTENSIONS),
         (asset::TIMELINE_IMPORTER, asset::TIMELINE_EXTENSIONS),
@@ -44,8 +44,7 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
         ),
         (asset::NAV_MESH_2D_IMPORTER, asset::NAV_MESH_2D_EXTENSIONS),
         (asset::NAV_MESH_3D_IMPORTER, asset::NAV_MESH_3D_EXTENSIONS),
-        (asset::SHADER_IMPORTER, asset::SHADER_EXTENSIONS),
-        (asset::WESL_SHADER_IMPORTER, asset::WESL_SHADER_EXTENSIONS),
+        (asset::SHADER_2D_IMPORTER, asset::SHADER_2D_EXTENSIONS),
         (
             asset::POST_PROCESS_SHADER_IMPORTER,
             asset::POST_PROCESS_SHADER_EXTENSIONS,
@@ -113,8 +112,8 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
 #[test]
 fn scan_registry_and_cook_agree_on_suffixes_and_explicit_sidecars() {
     use nara_asset::{
-        AssetScanError, AssetSourcePath, MATERIAL_IMPORTER, ProjectAssetDatabase,
-        SPRITE_ANIMATION_IMPORTER, WESL_SHADER_IMPORTER,
+        AssetScanError, AssetSourcePath, MATERIAL_2D_IMPORTER, ProjectAssetDatabase,
+        SHADER_2D_IMPORTER, SPRITE_ANIMATION_IMPORTER,
     };
 
     let directory = tempfile::tempdir().unwrap();
@@ -130,8 +129,8 @@ fn scan_registry_and_cook_agree_on_suffixes_and_explicit_sidecars() {
         (
             "Hook.2D.WeSL",
             "2d.wesl",
-            WESL_SHADER_IMPORTER,
-            NpakEntryKind::Shader,
+            SHADER_2D_IMPORTER,
+            NpakEntryKind::Shader2d,
             VALID_SHADER,
         ),
         (
@@ -144,8 +143,8 @@ fn scan_registry_and_cook_agree_on_suffixes_and_explicit_sidecars() {
         (
             "Paint.Mat2D.RoN",
             "mat2d.ron",
-            MATERIAL_IMPORTER,
-            NpakEntryKind::Material,
+            MATERIAL_2D_IMPORTER,
+            NpakEntryKind::Material2d,
             "",
         ),
     ];
@@ -215,7 +214,9 @@ fn scan_registry_and_cook_agree_on_suffixes_and_explicit_sidecars() {
         .stable_id();
     fs::write(
         assets.join(automatic[2].0),
-        format!(r#"SpriteMaterial(shader: "{shader}")"#),
+        format!(
+            r#"Material2d(shader: "{shader}", parameters: {{"color": Vec4((1.0,1.0,1.0,1.0))}})"#
+        ),
     )
     .unwrap();
 

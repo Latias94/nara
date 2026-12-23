@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use crate::material::{AlphaMode, Material2dBinding, SamplerDescriptor};
+use crate::material::{AlphaMode, SamplerDescriptor, ShaderMaterial2d};
 use crate::sprite::{SpriteMaterial, TextureRegion};
 use crate::tilemap::{DirtyTileChunk, TileCoord, TileIndex};
 use crate::trail::{ProjectedTrailEnd, TrailVertex};
@@ -467,7 +467,7 @@ impl SpriteTileChunk {
 /// resolves its original texture handles against a later Image preparation cache.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedMaterial2d {
-    pub binding: Material2dBinding,
+    pub binding: ShaderMaterial2d,
     /// Additional textures sorted by their declared shader binding.
     pub textures: Vec<(u32, PreparedTexture2d)>,
 }

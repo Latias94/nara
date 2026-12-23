@@ -17,7 +17,7 @@ use nara_window::{PrimaryWindowId, Window, WindowId, WindowResolution};
 
 #[cfg(feature = "shader-reflect")]
 use crate::{
-    Camera, FlatViewPlugin, material::Material2dBinding, sprite::Sprite,
+    Camera, FlatViewPlugin, material::ShaderMaterial2d, sprite::Sprite,
     sprite_render::SpriteRenderPlugin,
 };
 
@@ -471,7 +471,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     world
         .entity_mut(left)
         .insert(binding(&identical, new_values));
-    world.entity_mut(right).remove::<Material2dBinding>();
+    world.entity_mut(right).remove::<ShaderMaterial2d>();
     assert_eq!(render(&mut harness, &mut app, 4, &[1, 1]), [RED, BLUE]);
     assert!(diagnostics.take().is_empty());
 

@@ -338,8 +338,7 @@ fn invalid_and_unavailable_variants_are_deduplicated_across_views() {
 
 #[test]
 fn delayed_shared_digest_only_resolves_the_requested_concrete_pass() {
-    let shader =
-        Material3dShaderAsset::from_cooked(include_bytes!("../../../fixtures/tint.nm3s")).unwrap();
+    let shader = Shader3dAsset::from_cooked(include_bytes!("../../../fixtures/tint.nm3s")).unwrap();
     let entry = PsoManifestEntry {
         tier: shader.compiled().options().tier,
         alpha: PsoAlphaMode::Opaque,

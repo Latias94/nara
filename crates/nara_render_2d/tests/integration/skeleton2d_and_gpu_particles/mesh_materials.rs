@@ -7,7 +7,7 @@ use nara_render_2d::{
         Material2dDeclaration, Material2dGeneration, MaterialParameters,
         MaterialTextureDeclaration, Vec4,
     },
-    mesh2d::{Mesh2dMaterial, Mesh2dMaterialExtension, WebGpuFallbackPolicy},
+    mesh2d::{Mesh2dMaterialExtension, ShaderMaterial2d, WebGpuFallbackPolicy},
 };
 
 #[derive(MaterialParameters)]
@@ -22,7 +22,7 @@ fn material(
     alpha: AlphaMode,
     policy: WebGpuFallbackPolicy,
     displaced: bool,
-) -> Mesh2dMaterial {
+) -> ShaderMaterial2d {
     let mut fields = Vec::new();
     let mut bindings = std::collections::BTreeMap::new();
     let mut samples = Vec::new();
@@ -68,7 +68,10 @@ fn material(
     } else {
         Mesh2dMaterialExtension::Fragment
     };
-    Mesh2dMaterial::new(binding, extension, policy).unwrap()
+    binding
+        .with_webgpu_fallback(policy)
+        .with_mesh_extension(extension)
+        .unwrap()
 }
 
 fn triangle(
@@ -269,12 +272,15 @@ fn missing_mesh_texture_reports_stock_and_require_then_recovers() {
 }
 
 fn replace_mask(
-    base: &Mesh2dMaterial,
+    base: &ShaderMaterial2d,
     mask: impl Into<TextureRef>,
     policy: WebGpuFallbackPolicy,
-) -> Mesh2dMaterial {
-    let binding = base.binding().clone().with_texture("map-8", mask).unwrap();
-    Mesh2dMaterial::new(binding, base.extension(), policy).unwrap()
+) -> ShaderMaterial2d {
+    let binding = base.clone().with_texture("map-8", mask).unwrap();
+    binding
+        .with_webgpu_fallback(policy)
+        .with_mesh_extension(base.extension())
+        .unwrap()
 }
 
 #[test]

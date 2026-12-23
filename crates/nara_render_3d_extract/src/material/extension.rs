@@ -7,7 +7,7 @@ use nara_ecs::Bundle;
 #[cfg(feature = "shader-reflect")]
 use nara_render_core::material::{validate_id, validate_name};
 
-use super::Material3d;
+use super::ShaderMaterial3d;
 #[cfg(feature = "shader-reflect")]
 use super::{Material3dOptions, MaterialBindingError, MaterialBindings, MaterialBuildError};
 use nara_render_data::StandardMaterial;
@@ -19,7 +19,7 @@ const FIRST_TEXTURE_BINDING: u32 = 4;
 #[derive(Bundle)]
 pub struct MaterialExtension {
     pub base: StandardMaterial,
-    pub extension: Material3d,
+    pub extension: ShaderMaterial3d,
 }
 
 #[cfg(feature = "shader-reflect")]
@@ -34,13 +34,13 @@ impl MaterialExtension {
     ) -> Result<Self, MaterialBuildError> {
         Ok(Self {
             base,
-            extension: Material3d::try_from_bindings(source, bindings, options)?,
+            extension: ShaderMaterial3d::try_from_bindings(source, bindings, options)?,
         })
     }
 }
 
 #[cfg(feature = "shader-reflect")]
-impl Material3d {
+impl ShaderMaterial3d {
     /// Compiles WGSL and binds the derived uniform and sampled textures.
     /// Texture samplers use linear filtering and clamp at the image edges.
     pub fn try_from_bindings<B: MaterialBindings>(

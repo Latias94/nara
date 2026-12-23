@@ -86,13 +86,16 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000003",
     put(
         "effect.mat2d.ron",
         MATERIAL,
-        "nara.material",
-        format!(r#"SpriteMaterial(shader: "{SHADER}")"#).as_bytes(),
+        "nara.material-2d",
+        format!(
+            r#"Material2d(shader: "{SHADER}", parameters: {{"color": Vec4((1.0,1.0,1.0,1.0))}})"#
+        )
+        .as_bytes(),
     );
     put(
         "effect.2d.wgsl",
         SHADER,
-        "nara.shader",
+        "nara.shader-2d",
         VALID_SHADER.as_bytes(),
     );
     put("unused.txt", UNUSED, "nara.raw", b"unused");

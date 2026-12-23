@@ -53,17 +53,25 @@ fn wind_mesh_uses_the_public_material_uniform_and_vertex_entry() {
     let mut assets = Default::default();
     let mut shape = CachedPolygon2d::new(vec![Vec2::ZERO, Vec2::X, Vec2::Y], [1.0; 4]);
     let mesh = Mesh2d::from_geometry(&mut assets, shape.mesh().unwrap().clone()).unwrap();
-    let material = Mesh2dMaterial::new(
-        binding,
-        Mesh2dMaterialExtension::VertexDisplacement {
+    assert_eq!(binding.extension(), Mesh2dMaterialExtension::Fragment);
+    for invalid in [
+        Vec2::NEG_X,
+        Vec2::splat(f32::INFINITY),
+        Vec2::splat(f32::NAN),
+    ] {
+        assert_eq!(
+            binding.clone().with_vertex_displacement(invalid),
+            Err(Mesh2dMaterialError::InvalidBounds)
+        );
+    }
+    let material = binding
+        .with_mesh_extension(Mesh2dMaterialExtension::VertexDisplacement {
             max_offset: Vec2::X * 0.5,
-        },
-        WebGpuFallbackPolicy::Stock,
-    )
-    .unwrap();
+        })
+        .unwrap();
     let (mesh, material) = mesh.into_material_bundle(material);
-    assert_eq!(material.binding().uniform_bytes().len(), 16);
-    assert!(material.binding().textures().is_empty());
+    assert_eq!(material.uniform_bytes().len(), 16);
+    assert!(material.textures().is_empty());
     assert_eq!(material.fallback(), WebGpuFallbackPolicy::Stock);
     assert_eq!(assets.get(mesh.mesh), Some(shape.mesh().unwrap()));
 }

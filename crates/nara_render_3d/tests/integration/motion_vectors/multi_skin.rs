@@ -199,7 +199,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let world = fixture.world();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
     world.entity_mut(camera).insert(FloatingOrigin3d);
-    let material = Material3d::from_wgsl_with_options(
+    let material = ShaderMaterial3d::from_wgsl_with_options(
         SHADER,
         Material3dOptions {
             vertex_bounds_padding: 0.75,
@@ -256,7 +256,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
         noise_scale: 1.0,
         ..Default::default()
     });
-    let material = Material3d::from_wgsl_with_options(
+    let material = ShaderMaterial3d::from_wgsl_with_options(
         SHADER,
         Material3dOptions {
             vertex_bounds_padding: 0.75,

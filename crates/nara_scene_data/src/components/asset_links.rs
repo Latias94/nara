@@ -28,13 +28,11 @@ macro_rules! asset_links {
     };
 }
 
-use NpakEntryKind::{
-    Image, Material, Material3d, Mesh, Model, PropertyAnimation, SpriteAnimation, TileSet,
-};
+use NpakEntryKind::{Image, Material2d, Mesh, Model, PropertyAnimation, SpriteAnimation, TileSet};
 
 asset_links!(SpriteSource, sprite,
     image: sprite.image.map(AssetProductRef::primary) => Image,
-    material: sprite.material.map(AssetProductRef::primary) => Material,
+    material: sprite.material.map(AssetProductRef::primary) => Material2d,
     normal_map: sprite.normal_map => Image,
 );
 asset_links!(TilemapSource, map, tileset: Some(AssetProductRef::primary(map.tileset)) => TileSet);
@@ -45,10 +43,10 @@ asset_links!(SkyboxSource, source, image: source.image => Image);
 asset_links!(EnvironmentMapSource, source, image: Some(source.image) => Image);
 asset_links!(ReflectionProbe3dSource, source, image: Some(source.image) => Image);
 asset_links!(Mesh3d, source, value: source.0.product_ref() => Mesh);
-asset_links!(StandardMaterial, source, value: source.0.product_ref() => Material3d);
+asset_links!(StandardMaterial, source, value: source.0.product_ref() => NpakEntryKind::Material3d);
 asset_links!(ModelScene3dSource, source,
     model: Some(source.model) => Model,
-    material: source.material => Material3d,
+    material: source.material => NpakEntryKind::Material3d,
 );
 asset_links!(Collider3dSource, source, mesh: source.mesh => {
     if source.convex_hull_product().is_some() { convex_collision_kind() } else { Mesh }

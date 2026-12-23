@@ -11,7 +11,7 @@ use nara_render_core::{
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use crate::{
-    CameraProjection, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, PointLight, SpotLight,
+    CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, PointLight, ShaderMaterial3d, SpotLight,
     geometry,
     gpu::readback::{read_image, wait_for_submission},
 };
@@ -95,7 +95,7 @@ fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
             Gpu3dPass::default(),
         )
         .unwrap();
-    let reference = Material3d::from_wgsl(
+    let reference = ShaderMaterial3d::from_wgsl(
         r#"
 fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let n = input.world_normal;
@@ -168,7 +168,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         let (reference, _) = render(&mut renderer, &world, frame + 1);
         let reference = read_image(&gpu, &reference);
         for entity in [ground, tower] {
-            world.entity_mut(entity).remove::<Material3d>();
+            world.entity_mut(entity).remove::<ShaderMaterial3d>();
         }
         for viewport in cameras.iter().map(|(_, _, viewport)| *viewport) {
             let pixels = (viewport.physical_y..viewport.physical_y + viewport.physical_height)

@@ -768,7 +768,7 @@ fn project_source_rejects_unmapped_importers_when_a_kind_is_expected() {
         (
             "0193a100-1111-7000-8000-000000000041",
             "hook.2d.wesl",
-            "nara.shader-wesl",
+            "nara.shader-2d",
         ),
         (
             "0193a100-1111-7000-8000-000000000042",

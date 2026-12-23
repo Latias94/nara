@@ -29,7 +29,7 @@ use nara_editor_viewport::viewport3d::ViewportCamera3D;
 use nara_reflect::Schema;
 use nara_render_2d::{
     FlatViewPlugin,
-    material::{AlphaMode, BlendMode, Material2dBinding},
+    material::{AlphaMode, BlendMode, ShaderMaterial2d},
     sprite::{NineSlice, PainterOrder, Sprite, SpriteScaleMode, painter_hierarchy_root},
     sprite_render::{SpriteRenderPlugin, SpriteRenderStats},
     tilemap::{TileCell, TileCoord, TileDefinition, TileIndex, TileLayer, TileSet, Tilemap},
@@ -102,7 +102,7 @@ pub struct PreviewScene {
     invalid_tilemaps: BTreeSet<EntityUuid>,
     images: HashMap<AssetId, PreviewImage>,
     image_alpha_by_handle: HashMap<Handle<ImageAsset>, AlphaPixels>,
-    materials: HashMap<AssetId, Material2dBinding>,
+    materials: HashMap<AssetId, ShaderMaterial2d>,
     pick_scene_revision: u64,
     #[cfg(test)]
     source_assets: PreviewAssets,
@@ -1610,7 +1610,7 @@ fn apply_rows(
     entities: &mut HashMap<EntityUuid, Entity>,
     rows: Vec<SceneRow>,
     images: &HashMap<AssetId, PreviewImage>,
-    materials: &HashMap<AssetId, Material2dBinding>,
+    materials: &HashMap<AssetId, ShaderMaterial2d>,
     removed: &[EntityUuid],
     shaded: &mut ShadedScene,
 ) {

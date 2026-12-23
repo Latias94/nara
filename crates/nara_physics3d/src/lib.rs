@@ -50,9 +50,7 @@ pub use authored::{
 pub use character::{
     CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterMovement3d,
 };
-pub use collider::{
-    Collider3d, ColliderMesh3d, ColliderOffset3d, CompoundCollider3d, PhysicsMaterial3d,
-};
+pub use collider::{Collider3d, ColliderMesh3d, ColliderOffset3d, CompoundCollider3d};
 #[cfg(feature = "debug-draw")]
 pub use debug_draw::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin, draw_physics_world_3d};
 pub use dynamics::{
@@ -69,7 +67,7 @@ pub use motor::{CharacterMotor3d, CharacterState3d};
 pub use nara_physics::{
     CharacterPosture, CharacterPush, CollisionGroups3d, CollisionLayerMask, ContactManifold,
     ContactPair, ContactPoint, CoyoteTimer, JumpBuffer, JumpTimers, PhysicsAreaOverrideMode,
-    PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode,
+    PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial, RigidBodyMode,
 };
 pub use nara_scene::components::{RigidBody3d, Sensor3d};
 pub use query::{PhysicsQueryFilter3d, PointProjection3d, PreparedShape3d, RayHit3d, ShapeHit3d};
@@ -98,7 +96,7 @@ pub mod prelude {
         MassProperties3d, ModelColliderFailure3d, ModelColliderProvider, Physics3dPlugin,
         Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
         PhysicsBodyOwner3d, PhysicsError3d, PhysicsInterpolation, PhysicsInterpolationSettings,
-        PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
+        PhysicsMaterial, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
         PointProjection3d, PreparedShape3d, RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode,
         Sensor3d, SensorEvent3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d,
         VehicleWheel3d, VehicleWheelState3d, Velocity3d,
@@ -264,7 +262,7 @@ macro_rules! physics_components {
         $visit!(
             PhysicsArea3d,
             CollisionGroups3d,
-            PhysicsMaterial3d,
+            PhysicsMaterial,
             Damping3d,
             GravityScale3d,
             LockedAxes3d,

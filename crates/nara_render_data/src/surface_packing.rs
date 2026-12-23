@@ -679,14 +679,17 @@ mod tests {
             ior: 1.25,
             ..Default::default()
         };
-        let procedural = crate::StandardMaterial3d {
+        let procedural = crate::DetailLayer3d {
             detail_uv_scale: 4.0,
             detail_roughness_strength: 0.25,
             ..Default::default()
         };
         let bound = |images: &MaterialImages| {
-            pack_surface(images.surface_data(&descriptor), procedural.key())
-                .transmission_lod_fraction()
+            pack_surface(
+                images.surface_data(&descriptor),
+                procedural.procedural_key(),
+            )
+            .transmission_lod_fraction()
         };
         let world = World::new();
         let mut layer = DetailLayer3d {

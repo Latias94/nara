@@ -549,16 +549,15 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
                 graded(&soft),
                 graded(&shadowed)
             );
-            world
-                .entity_mut(receiver)
-                .insert(crate::StandardMaterial3d {
-                    detail_uv_scale: 6.0,
-                    detail_albedo_strength: 0.8,
-                    detail_roughness_strength: 0.2,
-                    detail_normal_strength: 0.6,
-                    triplanar_scale: 1.0,
-                    triplanar_sharpness: 4.0,
-                });
+            world.entity_mut(receiver).insert(crate::DetailLayer3d {
+                detail_uv_scale: 6.0,
+                detail_albedo_strength: 0.8,
+                detail_roughness_strength: 0.2,
+                detail_normal_strength: 0.6,
+                triplanar_scale: 1.0,
+                triplanar_sharpness: 4.0,
+                ..Default::default()
+            });
             let detail = render(&mut world, kind, true);
             capture_pixels("pcss-detail", MsaaSamples::Off, extent, &detail);
             assert!(
@@ -568,9 +567,7 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
                     .count()
                     > 100
             );
-            world
-                .entity_mut(receiver)
-                .remove::<crate::StandardMaterial3d>();
+            world.entity_mut(receiver).remove::<crate::DetailLayer3d>();
             world.remove_resource::<crate::ShadowFilterMode>();
         }
         world.entity_mut(receiver).insert(NotShadowReceiver);
@@ -954,7 +951,7 @@ fn persistent_csm_reuses_far_depth_and_invalidates_on_cuts_sun_and_casters() {
         .unwrap();
     let after = render(&mut world, Some(Casters));
     assert!(before != after && after == render(&mut world, None));
-    world.entity_mut(blocker).insert(crate::Material3d::from_wgsl_with_options(
+    world.entity_mut(blocker).insert(crate::ShaderMaterial3d::from_wgsl_with_options(
         "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement { return VertexDisplacement(vec3f(0.1 * sin(input.time_seconds),0.0,0.0),input.world_normal,input.world_tangent); }",
         crate::Material3dOptions { vertex_bounds_padding: 0.1, ..Default::default() }).unwrap());
     render(&mut world, Some(Animated));

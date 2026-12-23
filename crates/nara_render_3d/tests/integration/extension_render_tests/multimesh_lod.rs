@@ -4,7 +4,7 @@ use nara_asset::{
 };
 use nara_core::{Affine3A, Vec4};
 use nara_render_3d::{
-    GpuDrivenConfig, GpuDrivenMode, Material3d, Material3dOptions, MaterialLayoutTier,
+    GpuDrivenConfig, GpuDrivenMode, Material3dOptions, MaterialLayoutTier, ShaderMaterial3d,
 };
 use nara_render_core::gpu::GpuDeviceRequirements;
 use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d};
@@ -165,7 +165,7 @@ fn custom_aux_multimesh_draws_three_gpu_lods_and_conservative_bounds() {
             max_screen_fraction: Some(0.75),
         },
     ];
-    let hook = Material3d::from_wgsl_with_options(r"
+    let hook = ShaderMaterial3d::from_wgsl_with_options(r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             let id = input.aux_cluster_flags.x;
             let valid = id == u32(round(input.color.x * 2.0)) + 1u;

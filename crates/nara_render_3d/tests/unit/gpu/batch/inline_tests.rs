@@ -68,7 +68,7 @@ fn static_groups_batch_across_gaps_and_other_draws_keep_their_order() {
 fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
     let mut world = World::new();
     let mesh = geometry::quad(Vec2::ONE).unwrap();
-    let material = Material3d::from_wgsl(
+    let material = ShaderMaterial3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
     )
     .unwrap();
@@ -454,8 +454,7 @@ fn batch_frame_for(world: &mut World, layers: RenderLayers) -> RenderFramePacket
 #[test]
 fn frozen_selection_keeps_material_mesh_and_camera_after_world_edits() {
     use crate::{
-        Material3dAsset, Material3dDescriptor, SelectionMask3dPass, StandardMaterial,
-        StandardMaterial3d,
+        DetailLayer3d, Material3dAsset, Material3dDescriptor, SelectionMask3dPass, StandardMaterial,
     };
     use nara_render_core::{FrozenTargetOutcome, TargetInvalidationReason};
 
@@ -482,7 +481,7 @@ fn frozen_selection_keeps_material_mesh_and_camera_after_world_edits() {
     };
     let color = Color::rgba(0.125, 0.375, 0.75, 1.0);
     let roughness = 0.4375_f32;
-    let surface = StandardMaterial3d {
+    let surface = DetailLayer3d {
         detail_uv_scale: 2.5,
         detail_roughness_strength: 0.625,
         ..Default::default()
@@ -494,7 +493,7 @@ fn frozen_selection_keeps_material_mesh_and_camera_after_world_edits() {
             Mesh3d::from_mesh(Arc::clone(&mesh)),
             transform,
             material(color, roughness),
-            surface,
+            surface.clone(),
         ))
         .id();
     let mut pass = SelectionMask3dPass::from_materials(image, view.camera_entity, |draw| {
@@ -506,7 +505,7 @@ fn frozen_selection_keeps_material_mesh_and_camera_after_world_edits() {
     let frozen = pass.extract(&world, &frame, 31);
     world.entity_mut(entity).insert((
         material(Color::BLACK, 0.95),
-        StandardMaterial3d::default(),
+        DetailLayer3d::default(),
         pose(Vec3::splat(10.0)),
     ));
     world
@@ -527,7 +526,7 @@ fn frozen_selection_keeps_material_mesh_and_camera_after_world_edits() {
     let channels = |color: Color| [color.r, color.g, color.b, color.a].map(f32::to_bits);
     assert_eq!(channels(base.base_color), channels(color));
     assert_eq!(base.roughness.to_bits(), roughness.to_bits());
-    assert_eq!(draw.surface.key(), surface.key());
+    assert_eq!(draw.surface.procedural_key(), surface.procedural_key());
     let bits = |matrix: Mat4| matrix.to_cols_array().map(f32::to_bits);
     assert_eq!(bits(draw.transform), bits(transform.matrix()));
     assert_eq!(snapshot.camera_entity, view.camera_entity);
@@ -576,7 +575,7 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
     let source = "fn lighting_custom(input: LightingCustomInput) -> vec3f {
         return vec3f(material_parameters.value);
     }";
-    let shader = Material3d::from_parameters(source, &Tint { value: 0.5 }).unwrap();
+    let shader = ShaderMaterial3d::from_parameters(source, &Tint { value: 0.5 }).unwrap();
     for count in [1, 5000] {
         let mut world = World::new();
         let frame = batch_frame(&mut world);
@@ -825,7 +824,7 @@ fn indirect_outline_requests_only_sample_visible_host_variants() {
     use nara_core::Affine3A;
     let mut world = World::new();
     let frame = batch_frame(&mut world);
-    let shader = Material3d::from_wgsl(
+    let shader = ShaderMaterial3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f {return vec3f(1.0);}",
     )
     .unwrap();
@@ -1087,7 +1086,7 @@ fn oblique_view_rejects_cascades_before_caster_collection() {
     });
     world.spawn((
         multi_quads(&[nara_core::Affine3A::IDENTITY; 2]),
-        Material3d::from_wgsl(
+        ShaderMaterial3d::from_wgsl(
             "fn lighting_custom(input: LightingCustomInput) -> vec3f {return vec3f(1.0);}",
         )
         .unwrap(),
@@ -1143,7 +1142,7 @@ fn oblique_view_rejects_cascades_before_caster_collection() {
 #[cfg(feature = "shader-reflect")]
 fn material_requests_reuse_sets_until_view_or_live_material_changes() {
     use crate::{
-        Material3dShaderAsset, MsaaSamples,
+        MsaaSamples, Shader3dAsset,
         gpu::{MaterialRequests, pipeline::OpaqueMrt},
     };
     use nara_asset::{Assets, allocate_anonymous_handle};
@@ -1157,7 +1156,7 @@ fn material_requests_reuse_sets_until_view_or_live_material_changes() {
         );
         let compiled =
             nara_pbr_shader::compile_material_3d(&source, None, Default::default()).unwrap();
-        Material3dShaderAsset::from_compiled(compiled)
+        Shader3dAsset::from_compiled(compiled)
     };
     let mut assets = Assets::default();
     let mut states = nara_asset::AssetStates::default();
@@ -1165,7 +1164,7 @@ fn material_requests_reuse_sets_until_view_or_live_material_changes() {
     assets
         .commit_loaded(handle, shader("1.0"), &mut states, &mut events)
         .unwrap();
-    let live = Material3d::from_live_asset(handle, &assets).unwrap();
+    let live = ShaderMaterial3d::from_live_asset(handle, &assets).unwrap();
     world.insert_resource(assets);
     let entity = world
         .spawn((
@@ -1210,7 +1209,7 @@ fn material_requests_reuse_sets_until_view_or_live_material_changes() {
     assert!(update(&world, true, true).0);
     assert!(!update(&world, true, true).0);
     world
-        .resource_mut::<Assets<Material3dShaderAsset>>()
+        .resource_mut::<Assets<Shader3dAsset>>()
         .record_reload_failure(handle, &mut states, &mut events, "rejected shader")
         .unwrap();
     world.insert_resource(states);
@@ -1218,7 +1217,7 @@ fn material_requests_reuse_sets_until_view_or_live_material_changes() {
     assert!(!update(&world, true, true).0);
     let mut states = world.remove_resource::<nara_asset::AssetStates>().unwrap();
     world
-        .resource_mut::<Assets<Material3dShaderAsset>>()
+        .resource_mut::<Assets<Shader3dAsset>>()
         .commit_loaded(handle, shader("0.5"), &mut states, &mut events)
         .unwrap();
     world.insert_resource(states);
@@ -1237,7 +1236,7 @@ fn material_request_cache_survives_frame_extraction_and_target_reordering() {
     let mut world = World::new();
     let primary = batch_frame(&mut world);
     let reflection = batch_frame(&mut world);
-    let shader = Material3d::from_wgsl(
+    let shader = ShaderMaterial3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f {return vec3f(1.0);}",
     )
     .unwrap();

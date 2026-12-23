@@ -55,7 +55,7 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
         .entity_mut(camera)
         .insert(HdrSettings::linear());
     let mesh = geometry::quad(Vec2::splat(0.6)).unwrap();
-    let material = Material3d::from_parameters_with_options(
+    let material = ShaderMaterial3d::from_parameters_with_options(
         ANIMATED,
         &Animation {
             shift: 0.0,
@@ -100,7 +100,7 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
         if index == 16 {
             harness.change(|world| {
                 world
-                    .get_mut::<Material3d>(entities[0])
+                    .get_mut::<ShaderMaterial3d>(entities[0])
                     .unwrap()
                     .set_parameters(&Animation {
                         shift: -0.40,
@@ -122,7 +122,7 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
         harness.change(|world| {
             for (&entity, direction) in entities.iter().zip([1.0, -1.0]) {
                 world
-                    .get_mut::<Material3d>(entity)
+                    .get_mut::<ShaderMaterial3d>(entity)
                     .unwrap()
                     .set_parameters(&Animation {
                         shift: direction * shift,

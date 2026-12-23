@@ -290,8 +290,12 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
         ("opus", "nara.audio", Some(Audio)),
         ("wav", "nara.audio", Some(Audio)),
         ("audiomix.ron", "nara.audio-mix", Some(AudioMix)),
-        ("mat2d.ron", "nara.material", Some(Material)),
-        ("mat3d.ron", "nara.material-3d", Some(Material3d)),
+        ("mat2d.ron", "nara.material-2d", Some(Material2d)),
+        (
+            "mat3d.ron",
+            "nara.material-3d",
+            Some(NpakEntryKind::Material3d),
+        ),
         ("mesh2d.ron", "nara.mesh2d", Some(Mesh2d)),
         (
             "flipbook.ron",
@@ -314,10 +318,10 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
         ("nav2d.ron", "nara.nav-mesh-2d", Some(NavMesh2d)),
         ("nav3d.ron", "nara.nav-mesh-3d", Some(NavMesh3d)),
         ("tileset.ron", "nara.tileset", Some(TileSet)),
-        ("2d.wesl", "nara.shader-wesl", Some(Shader)),
-        ("2d.wgsl", "nara.shader", Some(Shader)),
-        ("3d.wesl", "nara.shader-3d", Some(Material3dShader)),
-        ("3d.wgsl", "nara.shader-3d", Some(Material3dShader)),
+        ("2d.wesl", "nara.shader-2d", Some(Shader2d)),
+        ("2d.wgsl", "nara.shader-2d", Some(Shader2d)),
+        ("3d.wesl", "nara.shader-3d", Some(Shader3d)),
+        ("3d.wgsl", "nara.shader-3d", Some(Shader3d)),
         (
             "post.wesl",
             "nara.post-process-shader",
@@ -631,18 +635,18 @@ fn discovery_indexes_project_paths_and_moving_the_sidecar_preserves_identity() {
             ),
             (
                 "assets/paint.mat2d.ron",
-                "nara.material",
-                AssetSourceKind::Other("nara.material".into())
+                "nara.material-2d",
+                AssetSourceKind::Other("nara.material-2d".into())
             ),
             (
                 "assets/program.2D.WESL",
-                "nara.shader-wesl",
-                AssetSourceKind::Other("nara.shader-wesl".into())
+                "nara.shader-2d",
+                AssetSourceKind::Other("nara.shader-2d".into())
             ),
             (
                 "assets/program.2D.WGSL",
-                "nara.shader",
-                AssetSourceKind::Other("nara.shader".into())
+                "nara.shader-2d",
+                AssetSourceKind::Other("nara.shader-2d".into())
             ),
             ("shared/beep.ogg", "nara.audio", AssetSourceKind::Audio),
             ("shared/font.TTF", "nara.font", AssetSourceKind::Font),
@@ -767,7 +771,7 @@ fn discovery_prefers_the_longest_suffix_and_lets_registrations_claim_ambiguous_f
             .unwrap();
     }
     let cases = [
-        ("sample.mat2d.ron", "nara.material"),
+        ("sample.mat2d.ron", "nara.material-2d"),
         ("sample.ui.wesl", "nara.fret-shader"),
         ("sample.2d.wesl", "custom.sprite"),
         ("sample.HDR.post.WESL", "custom.effect"),

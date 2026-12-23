@@ -63,7 +63,7 @@ pub mod prelude {
     #[cfg(any(feature = "sprites", feature = "tiles"))]
     pub use crate::material::SpriteMaterial;
     #[cfg(feature = "material")]
-    pub use crate::material::{SpriteMaterialAsset, prelude::*};
+    pub use crate::material::{Material2dAsset, prelude::*};
     #[cfg(all(feature = "sprites", feature = "image-runtime"))]
     pub use crate::mesh2d::Mesh2dSourceHydrationPlugin;
     #[cfg(feature = "sprite-source-hydration")]
@@ -101,8 +101,8 @@ pub mod prelude {
     pub use crate::{
         mesh2d::{
             CacheStats, CachedPolygon2d, CachedPolyline2d, Mesh2d, Mesh2dAsset, Mesh2dError,
-            Mesh2dMaterial, Mesh2dMaterialError, Mesh2dMaterialExtension, Mesh2dPlugin,
-            Mesh2dSource, Mesh2dVertex, PolylineJoin2d, PolylineStyle2d, WebGpuFallbackPolicy,
+            Mesh2dMaterialError, Mesh2dMaterialExtension, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex,
+            PolylineJoin2d, PolylineStyle2d, WebGpuFallbackPolicy,
         },
         particles::{
             EmissionShape2d, Particle2dLimits, Particle2dPreview, Particle2dPreviewBudgetReport,

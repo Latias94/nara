@@ -67,8 +67,8 @@ impl Plugin for SpritePropertyAnimationPlugin {
     }
 }
 
-use crate::material::Material2dBinding;
-use crate::mesh2d::{Mesh2d, Mesh2dMaterial, Mesh2dSource};
+use crate::material::ShaderMaterial2d;
+use crate::mesh2d::{Mesh2d, Mesh2dSource};
 use nara_render_data::{
     MaterialAnimationTarget as Target, MaterialParameterValue as Value,
     material_animation::MaterialBinding,
@@ -90,11 +90,7 @@ fn read_material(world: &World, entity: Entity, target: &Target) -> MaterialBind
             }
         }
         Target::ShaderParameter(id) => {
-            let binding = world.get::<Material2dBinding>(entity).or_else(|| {
-                world
-                    .get::<Mesh2dMaterial>(entity)
-                    .map(Mesh2dMaterial::binding)
-            });
+            let binding = world.get::<ShaderMaterial2d>(entity);
             if let Some(binding) = binding {
                 return binding
                     .parameters()

@@ -21,8 +21,8 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use nara_render_3d::{
-    Camera, CameraProjection, DirectionalLight, Fog3d, FogMode3d, Material3d, Mesh3d, MsaaSamples,
-    StandardMaterial,
+    Camera, CameraProjection, DirectionalLight, Fog3d, FogMode3d, Mesh3d, MsaaSamples,
+    ShaderMaterial3d, StandardMaterial,
 };
 
 use crate::common::{capture_pixels, pass_with_vfx, read_image};
@@ -42,7 +42,7 @@ fn wait_for_submission(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
 fn decals_project_onto_visible_opaque_depth_before_translucency() {
     let mut world = World::new();
     let color = |rgb: &str| {
-        Material3d::from_wgsl(&format!(
+        ShaderMaterial3d::from_wgsl(&format!(
             "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return vec3f({rgb}); }}"
         ))
         .unwrap()

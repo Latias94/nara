@@ -13,6 +13,8 @@ pub use nara_asset_authoring::{AssetReferenceResolver, ProjectAssetDatabase};
 pub use nara_asset_authoring::{
     AssetScanError, AssetScanMode, AssetScanOptions, AssetScanReport, ImportDependencyIo,
 };
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+pub use nara_asset_formats::authoring::importer::project_dependencies::DependencyManifest;
 #[cfg(feature = "authoring")]
 pub use nara_asset_formats::authoring::{
     AssetImporter, AssetMeta, AssetMetaError, AssetRecord, ImportContext, ImportError,

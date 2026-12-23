@@ -7,12 +7,12 @@ use std::{
 use nara_asset::{AssetSlotRevision, image::ImageAsset, model::Material3dAsset};
 use nara_ecs::World;
 use nara_render_data::{
-    DetailLayer3d, MaterialParameterOverrides, StandardMaterial3d,
+    DetailLayer3d, MaterialParameterOverrides,
     material_animation::{ShaderOverrides, SurfaceOverrides},
     surface_packing::{DetailSnapshot, MaterialImages, SurfaceData, uses_stock_transmission},
 };
 
-use crate::material::{Material3d, Material3dOptions, MaterialLayoutTier};
+use crate::material::{Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct MaterialRoute {
@@ -27,7 +27,7 @@ impl MaterialRoute {
     pub(super) fn new(material: &MaterialInputs<'_>, last_good: Option<Material3dOptions>) -> Self {
         let requested = material
             .shader
-            .map_or_else(Material3dOptions::default, Material3d::options);
+            .map_or_else(Material3dOptions::default, ShaderMaterial3d::options);
         let last_good = last_good.unwrap_or(requested);
         let stock_transmission = last_good.tier == MaterialLayoutTier::FullPbr
             && (material.shader.is_none() || last_good.uses_scene_color)
@@ -71,13 +71,13 @@ pub(super) struct MaterialInputs<'a> {
     surface: [u32; 6],
     detail: Option<Arc<DetailSnapshot>>,
     base: Option<&'a Arc<Material3dAsset>>,
-    shader: Option<&'a Material3d>,
+    shader: Option<&'a ShaderMaterial3d>,
 }
 
 impl<'a> MaterialInputs<'a> {
     pub(super) fn new(
         base: Option<&'a Arc<Material3dAsset>>,
-        shader: Option<&'a Material3d>,
+        shader: Option<&'a ShaderMaterial3d>,
     ) -> Self {
         Self {
             base,
@@ -93,22 +93,18 @@ impl<'a> MaterialInputs<'a> {
         world: &World,
         entity: super::EntityRef<'_>,
         base: Option<&'a Arc<Material3dAsset>>,
-        shader: Option<&'a Material3d>,
+        shader: Option<&'a ShaderMaterial3d>,
     ) -> Self {
         let mut inputs = Self::new(base, shader);
         if let Some(overrides) = entity.get::<MaterialParameterOverrides>() {
             inputs.overrides = overrides.surface();
             inputs.parameters = overrides.shader_overrides();
         }
-        inputs.surface = entity
-            .get::<StandardMaterial3d>()
-            .copied()
-            .unwrap_or_default()
-            .key();
-        if shader.is_none_or(|shader| shader.options().tier == MaterialLayoutTier::FullPbr)
-            && let Some(layer) = entity.get::<DetailLayer3d>()
-        {
-            inputs.detail = DetailSnapshot::capture(world, layer).map(Arc::new);
+        if let Some(layer) = entity.get::<DetailLayer3d>() {
+            inputs.surface = layer.procedural_key();
+            if shader.is_none_or(|shader| shader.options().tier == MaterialLayoutTier::FullPbr) {
+                inputs.detail = DetailSnapshot::capture(world, layer).map(Arc::new);
+            }
         }
         inputs
     }
@@ -137,7 +133,7 @@ pub struct Material {
     pub uses_tier2: bool,
     pub images: MaterialImages,
     pub alpha: PsoAlphaMode,
-    pub custom: Option<Material3d>,
+    pub custom: Option<ShaderMaterial3d>,
     pub(super) double_sided: bool,
     pub(super) source: Option<Arc<Material3dAsset>>,
     pub(super) key: MaterialKey,
@@ -157,7 +153,7 @@ pub struct MaterialTable {
 }
 
 impl Material {
-    pub fn apply_parameters(&self, validated: &Material3d) -> Option<Material3d> {
+    pub fn apply_parameters(&self, validated: &ShaderMaterial3d) -> Option<ShaderMaterial3d> {
         validated.animated(&self.key.shader.as_ref()?.parameters)
     }
 

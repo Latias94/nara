@@ -18,7 +18,7 @@ use nara_render_3d::{
     TemporalJitter3d, ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
 };
 #[cfg(feature = "shader-reflect")]
-use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier};
+use nara_render_3d::{Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFrameTarget, RenderImage2d, RenderImagePacket,
     RenderImageTargets, RenderPlugin, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping3d,
@@ -716,7 +716,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
 fn multi_mesh_replays_submitted_tint_and_custom_without_pose_uploads() {
     let mut fixture = Fixture::new();
     let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
-    let shader = Material3d::from_wgsl(
+    let shader = ShaderMaterial3d::from_wgsl(
         r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             return VertexDisplacement(vec3f(input.instance_color.x, input.instance_custom.y, 0.0),
@@ -1319,7 +1319,7 @@ fn rotating_bones_use_the_previous_palette_for_both_skin_components() {
             // After switching to displacement, the history capture writes the palettes.
             // Replaying that buffer does not upload them a second time.
             harness.change(|world| {
-                world.entity_mut(direct).insert(Material3d::from_wgsl(
+                world.entity_mut(direct).insert(ShaderMaterial3d::from_wgsl(
                     "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
                         return VertexDisplacement(input.instance_color.xyz * 0.01, input.world_normal, input.world_tangent);
                     }",
@@ -1358,7 +1358,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             geometry::quad(Vec2::splat(1.6)).unwrap(),
             Vec3::NEG_Z * 4.0,
         );
-        let material = Material3d::from_wgsl_with_options(
+        let material = ShaderMaterial3d::from_wgsl_with_options(
             SHADER,
             Material3dOptions {
                 tier,
@@ -1397,7 +1397,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 ";
     let mut fixture = Fixture::new();
     let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform::default());
-    let mut material = Material3d::from_wgsl_with_options(
+    let mut material = ShaderMaterial3d::from_wgsl_with_options(
         SHADER,
         Material3dOptions {
             vertex_bounds_padding: 1.0,
@@ -1434,7 +1434,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     for change in ["storage", "unchanged", "uniform"] {
         harness.change(|world| {
             world.get_mut::<Transform>(camera).unwrap().translation.x += 0.25;
-            let mut material = world.get_mut::<Material3d>(wall).unwrap();
+            let mut material = world.get_mut::<ShaderMaterial3d>(wall).unwrap();
             match change {
                 "storage" => material.set_storage_bytes(storage_bytes(0.25)).unwrap(),
                 "uniform" => material

@@ -1,4 +1,4 @@
-//! Stock straight-alpha sprite effects. Insert the returned [`Material2dBinding`] on the
+//! Stock straight-alpha sprite effects. Insert the returned [`ShaderMaterial2d`] on the
 //! sprite entity. Rebinding with new parameters reuses the same immutable shader generation.
 //! All colors are linear. Use full-texture UVs for effects that sample neighboring texels.
 
@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, sync::OnceLock};
 use nara_core::{Color, Vec2};
 
 use super::{
-    AlphaMode, BlendMode, Material2dBinding, Material2dDeclaration, Material2dGeneration,
-    MaterialParameters, SpriteMaterialAssetError, shader::decode_with_interface,
+    AlphaMode, BlendMode, Material2dAssetError, Material2dDeclaration, Material2dGeneration,
+    MaterialParameters, ShaderMaterial2d, shader::decode_with_interface,
 };
 
 fn bind<T: MaterialParameters>(
@@ -17,7 +17,7 @@ fn bind<T: MaterialParameters>(
     product: &[u8],
     interface: &[u8; 32],
     parameters: &T,
-) -> Result<Material2dBinding, SpriteMaterialAssetError> {
+) -> Result<ShaderMaterial2d, Material2dAssetError> {
     let generation = if let Some(generation) = cache.get() {
         generation
     } else {
@@ -63,7 +63,7 @@ pub struct FlashWhite {
 }
 
 /// Mixes towards the flash color at a clamped intensity while preserving sprite coverage.
-pub fn flash_white(mut params: FlashWhite) -> Result<Material2dBinding, SpriteMaterialAssetError> {
+pub fn flash_white(mut params: FlashWhite) -> Result<ShaderMaterial2d, Material2dAssetError> {
     params.flash_amount = bounded(params.flash_amount, 0.0, 1.0);
     preset!("flash_white", params)
 }
@@ -77,7 +77,7 @@ pub struct Outline {
 }
 
 /// Draws a four-neighbor silhouette inside the sprite quad. Leave transparent padding.
-pub fn outline(mut params: Outline) -> Result<Material2dBinding, SpriteMaterialAssetError> {
+pub fn outline(mut params: Outline) -> Result<ShaderMaterial2d, Material2dAssetError> {
     params.thickness_uv.x = bounded(params.thickness_uv.x, 0.0, 1.0);
     params.thickness_uv.y = bounded(params.thickness_uv.y, 0.0, 1.0);
     preset!("outline", params)
@@ -92,7 +92,7 @@ pub struct Dissolve {
 }
 
 /// Dissolves from intact to invisible. A zero edge width disables the additive burn band.
-pub fn dissolve(mut params: Dissolve) -> Result<Material2dBinding, SpriteMaterialAssetError> {
+pub fn dissolve(mut params: Dissolve) -> Result<ShaderMaterial2d, Material2dAssetError> {
     params.progress = bounded(params.progress, 0.0, 1.0);
     params.edge_width = bounded(params.edge_width, 0.0, 1.0);
     preset!("dissolve", params)
@@ -108,7 +108,7 @@ pub struct HsvShift {
 }
 
 /// Rotates the sampled palette before sprite tinting. Both scales are nonnegative.
-pub fn hsv_shift(mut params: HsvShift) -> Result<Material2dBinding, SpriteMaterialAssetError> {
+pub fn hsv_shift(mut params: HsvShift) -> Result<ShaderMaterial2d, Material2dAssetError> {
     params.hue_shift = params.hue_shift.rem_euclid(1.0);
     params.saturation_scale = bounded(params.saturation_scale, 0.0, f32::MAX);
     params.value_scale = bounded(params.value_scale, 0.0, f32::MAX);
@@ -123,7 +123,7 @@ pub struct UvScroll {
 }
 
 /// Tiles the whole texture. Animate the offset in UV units and use negative scales to flip.
-pub fn uv_scroll(params: UvScroll) -> Result<Material2dBinding, SpriteMaterialAssetError> {
+pub fn uv_scroll(params: UvScroll) -> Result<ShaderMaterial2d, Material2dAssetError> {
     preset!("uv_scroll", params)
 }
 
@@ -143,13 +143,13 @@ pub struct BackBufferDistort {
 /// The copy replaces the sprite texture in group zero and contains premultiplied color.
 pub fn back_buffer_distort(
     mut params: BackBufferDistort,
-) -> Result<Material2dBinding, SpriteMaterialAssetError> {
+) -> Result<ShaderMaterial2d, Material2dAssetError> {
     params.strength = bounded(params.strength, -1.0, 1.0);
     preset!("back_buffer_distort", params)
 }
 
 #[cfg(test)]
-pub(crate) fn samples() -> [Material2dBinding; 6] {
+pub(crate) fn samples() -> [ShaderMaterial2d; 6] {
     [
         flash_white(FlashWhite {
             flash_color: Color::WHITE,

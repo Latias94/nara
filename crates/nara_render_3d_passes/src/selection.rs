@@ -18,7 +18,7 @@ use nara_render_core::{
     },
     view::AdditionalViews,
 };
-use nara_render_data::{Mesh3d, SkinnedMesh, StandardMaterial, StandardMaterial3d};
+use nara_render_data::{DetailLayer3d, Mesh3d, SkinnedMesh, StandardMaterial};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 use std::sync::Arc;
 
@@ -136,7 +136,7 @@ impl Cutout {
         world: &World,
         images: &mut AssetSnapshots<ImageAsset>,
         material: &Material3dAsset,
-        surface: StandardMaterial3d,
+        surface: &DetailLayer3d,
         model: nara_core::Mat4,
     ) -> Option<Self> {
         let desc = material.descriptor();
@@ -152,7 +152,7 @@ impl Cutout {
         let (sin, cos) = uv.rotation.sin_cos();
         let uv1 = map.is_some_and(|map| map.uv_set == TextureUvSet::Uv1);
         // Use the same finite scale and clamped/default exponent as stock PBR.
-        let [.., scale, sharpness] = surface.key().map(f32::from_bits);
+        let [.., scale, sharpness] = surface.procedural_key().map(f32::from_bits);
         Some(Self {
             image,
             target: map.and_then(|map| map.texture.target()),
@@ -188,7 +188,7 @@ pub struct SelectionMesh3d {
     pub mesh: Arc<MeshAsset>,
     pub transform: nara_core::Mat4,
     pub material: Option<Arc<Material3dAsset>>,
-    pub surface: StandardMaterial3d,
+    pub surface: DetailLayer3d,
     selected: bool,
     joint_offset: u32,
     joint_count: u32,
@@ -512,14 +512,13 @@ impl SelectionMask3dPass {
                 .get::<StandardMaterial>(entity)
                 .and_then(|base| self.materials.resolve(world, &base.0));
             let surface = world
-                .get::<StandardMaterial3d>(entity)
-                .copied()
+                .get::<DetailLayer3d>(entity)
+                .cloned()
                 .unwrap_or_default();
             let transform = pose.matrix();
-            let cutout = if let Some(mask) = material
-                .as_deref()
-                .and_then(|base| Cutout::capture(world, &mut self.images, base, surface, transform))
-            {
+            let cutout = if let Some(mask) = material.as_deref().and_then(|base| {
+                Cutout::capture(world, &mut self.images, base, &surface, transform)
+            }) {
                 let mut mask = mask;
                 if let Some(color) = world
                     .get::<nara_render_data::MaterialParameterOverrides>(entity)

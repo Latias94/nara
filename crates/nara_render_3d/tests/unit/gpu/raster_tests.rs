@@ -27,7 +27,7 @@ use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 use crate::{Camera, CameraProjection, Gpu3dPass, MsaaSamples};
 #[cfg(feature = "shader-reflect")]
 use crate::{
-    DirectionalLight, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d, PointLight,
+    DirectionalLight, Material3dOptions, MaterialLayoutTier, Mesh3d, PointLight, ShaderMaterial3d,
     SkinnedMesh, SpotLight, StandardMaterial, gpu::pipeline::DEPTH_FORMAT,
 };
 
@@ -375,7 +375,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         input.roughness, input.ao, input.emissive, material_parameters.cutoff);
 }
 "#;
-        let mut shader = Material3d::from_wgsl_with_options(
+        let mut shader = ShaderMaterial3d::from_wgsl_with_options(
             &format!("{hooks}{lighting}"),
             Material3dOptions {
                 tier: MaterialLayoutTier::LeanPbr,
@@ -392,7 +392,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
             .unwrap();
         shader
     } else {
-        Material3d::from_wgsl(&lighting).unwrap()
+        ShaderMaterial3d::from_wgsl(&lighting).unwrap()
     };
     let mut entity = world.spawn((
         Mesh3d::from_mesh(Arc::new(mesh)),

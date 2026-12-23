@@ -17,7 +17,7 @@ use nara_render_core::{
 use nara_scene::spatial::{GlobalTransform, Transform, propagate_spatial, register_spatial};
 
 #[cfg(feature = "shader-reflect")]
-use crate::Material3d;
+use crate::ShaderMaterial3d;
 use crate::{
     Camera, CameraProjection, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Gpu3dPass,
     Mesh3d, PointLight, StandardMaterial, geometry,
@@ -340,7 +340,7 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
             })
             .unwrap(),
         )),
-        Material3d::from_wgsl(
+        ShaderMaterial3d::from_wgsl(
             "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color * 0.5; }",
         )
         .unwrap(),
@@ -657,7 +657,7 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     let quad = world
         .spawn((
             Mesh3d::from_mesh(geometry::quad(Vec2::splat(2.0)).unwrap()),
-            Material3d::from_wgsl(
+            ShaderMaterial3d::from_wgsl(
                 "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0); }",
             )
             .unwrap(),
@@ -954,7 +954,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     );
     // With a +Z normal the projection is XY, independent of UV1. The masked
     // texel must be discarded by both depth and color passes.
-    world.entity_mut(quad).insert(crate::StandardMaterial3d {
+    world.entity_mut(quad).insert(crate::DetailLayer3d {
         triplanar_scale: 0.5,
         ..Default::default()
     });
@@ -983,7 +983,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     )
     .0;
     assert!(mapped[36][0].saturating_add(12) < flat[36][0]);
-    world.entity_mut(quad).remove::<crate::StandardMaterial3d>();
+    world.entity_mut(quad).remove::<crate::DetailLayer3d>();
     world.get_mut::<DirectionalLight>(sun).unwrap().intensity = 0.0;
     assert_eq!(render(&mut world, unlit).0, pixels);
     world.get_mut::<DirectionalLight>(sun).unwrap().intensity = 1.0;

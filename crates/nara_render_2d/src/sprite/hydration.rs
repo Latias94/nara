@@ -18,7 +18,7 @@ use nara_render_core::image::{IMAGE_PLUGIN_ID, ImageAsset};
 
 use crate::{
     material::{
-        AlphaMode, Material2dBinding, SpriteMaterialBindingAsset, register_sprite_material_loader,
+        AlphaMode, Material2dBindingAsset, ShaderMaterial2d, register_sprite_material_loader,
     },
     sprite::{NineSlice, Sprite, SpriteScaleMode},
 };
@@ -70,8 +70,8 @@ struct HydratedSprite {
     created_sprite: bool,
     image_request: Option<AssetRequest<ImageAsset>>,
     normal_map_request: Option<AssetRequest<ImageAsset>>,
-    material_request: Option<AssetRequest<SpriteMaterialBindingAsset>>,
-    binding: Option<(Handle<SpriteMaterialBindingAsset>, Material2dBinding)>,
+    material_request: Option<AssetRequest<Material2dBindingAsset>>,
+    binding: Option<(Handle<Material2dBindingAsset>, ShaderMaterial2d)>,
 }
 
 struct AssetRequest<T> {
@@ -198,18 +198,15 @@ impl HydratedSprite {
 
     fn apply_binding(
         &mut self,
-        current: Option<Mut<'_, Material2dBinding>>,
-        ready: Option<(
-            Handle<SpriteMaterialBindingAsset>,
-            &SpriteMaterialBindingAsset,
-        )>,
+        current: Option<Mut<'_, ShaderMaterial2d>>,
+        ready: Option<(Handle<Material2dBindingAsset>, &Material2dBindingAsset)>,
         commands: &mut EntityCommands<'_>,
     ) {
         if current.as_deref() != self.binding.as_ref().map(|(_, binding)| binding) {
             return;
         }
 
-        if let Some((handle, SpriteMaterialBindingAsset(binding))) = ready {
+        if let Some((handle, Material2dBindingAsset(binding))) = ready {
             if self
                 .binding
                 .as_ref()
@@ -261,7 +258,7 @@ type SourceSprites<'w, 's> = Query<
         Entity,
         Option<&'static SpriteSource>,
         Option<&'static mut Sprite>,
-        Option<&'static mut Material2dBinding>,
+        Option<&'static mut ShaderMaterial2d>,
         Option<&'static mut HydratedSprite>,
     ),
     Or<(With<SpriteSource>, With<HydratedSprite>)>,
@@ -273,7 +270,7 @@ fn hydrate_sprite_sources(
     mut server: ResMut<AssetServer>,
     states: Res<AssetStates>,
     images: Res<Assets<ImageAsset>>,
-    materials: Res<Assets<SpriteMaterialBindingAsset>>,
+    materials: Res<Assets<Material2dBindingAsset>>,
 ) {
     for (entity, source, sprite, binding, mut tracked) in &mut sources {
         let mut commands = commands.entity(entity);

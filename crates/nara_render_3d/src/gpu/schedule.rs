@@ -1034,7 +1034,10 @@ pub(super) fn plan(
                     ),
                 },
                 super::pso_delivery::WarmMaterial {
-                    shader: material.custom.as_ref().map(crate::Material3d::digest),
+                    shader: material
+                        .custom
+                        .as_ref()
+                        .map(crate::ShaderMaterial3d::digest),
                     alpha: material.alpha,
                     topology: nara_render_core::gpu::mesh_asset::primitive_topology(
                         draw.mesh.0.topology(),

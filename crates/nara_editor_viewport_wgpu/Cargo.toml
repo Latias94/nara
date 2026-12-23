@@ -24,7 +24,7 @@ nara_physics = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_post_process = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
-nara_render_2d = { workspace = true, optional = true, features = ["wgpu", "sprite-render", "material-authoring"] }
+nara_render_2d = { workspace = true, optional = true, features = ["wgpu", "sprite-render", "material-authoring", "shader-wesl"] }
 nara_render_3d = { workspace = true, optional = true, features = ["wgpu"] }
 nara_render_core = { workspace = true, features = ["wgpu", "gpu-timestamps"] }
 nara_render_data = { workspace = true, optional = true, features = ["runtime", "model-scene"] }

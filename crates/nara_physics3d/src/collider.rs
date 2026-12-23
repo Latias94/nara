@@ -4,7 +4,7 @@ use nara_asset::{convex_hull::ConvexHullSetAsset, model::MeshTopology};
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_ecs::Component;
 use nara_physics::CollisionGroups3d;
-use nara_reflect::Schema;
+
 use nara_scene::{
     components::{MeshCollider3d, MeshColliderMode},
     spatial::Transform,
@@ -15,7 +15,7 @@ use rapier3d::{
     prelude::{Group, InteractionGroups, InteractionTestMode, SharedShape},
 };
 
-use crate::{PhysicsError3d, PhysicsPose3d, native_vector, nonnegative_finite, positive_finite};
+use crate::{PhysicsError3d, PhysicsPose3d, native_vector, positive_finite};
 
 mod triangulate;
 
@@ -421,40 +421,4 @@ pub(super) fn native_groups(groups: CollisionGroups3d) -> InteractionGroups {
         Group::from_bits_retain(groups.filters.0),
         InteractionTestMode::And,
     )
-}
-
-/// Finite, nonnegative friction and restitution for a collider.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
-#[component(summary_tick)]
-#[schema(
-    id = "nara.PhysicsMaterial3d",
-    version = 1,
-    group = "Physics",
-    default,
-    authoring_initial
-)]
-pub struct PhysicsMaterial3d {
-    #[schema(range(min_inclusive = 0.0))]
-    pub friction: f32,
-    #[schema(range(min_inclusive = 0.0))]
-    pub restitution: f32,
-}
-
-impl Default for PhysicsMaterial3d {
-    fn default() -> Self {
-        Self {
-            friction: 0.5,
-            restitution: 0.0,
-        }
-    }
-}
-
-impl PhysicsMaterial3d {
-    pub(super) fn validate(self) -> Result<(), PhysicsError3d> {
-        if nonnegative_finite(self.friction) && nonnegative_finite(self.restitution) {
-            Ok(())
-        } else {
-            Err(PhysicsError3d::InvalidMaterial)
-        }
-    }
 }

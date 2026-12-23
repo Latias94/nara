@@ -277,6 +277,33 @@ impl RuntimeAssetSource {
             .read_raw(reference, expected, database)
     }
 
+    /// Fingerprint a watched direct image without allocating or decoding its payload.
+    pub(crate) fn project_image_fingerprint(
+        &self,
+        reference: AssetProductRef,
+        database: &crate::ProjectAssetDatabase,
+    ) -> Result<(blake3::Hash, blake3::Hash), AssetLoadError> {
+        use std::io::{self, Read};
+        let (file, meta) = self
+            .import_project
+            .as_ref()
+            .expect("project snapshot requires a project mount")
+            .open_raw(reference, Some(NpakEntryKind::Image), database)?;
+        let limit = crate::importer::DEFAULT_SOURCE_LIMIT as u64;
+        let mut hash = blake3::Hasher::new();
+        let read_error = |source| AssetLoadError::Read {
+            id: reference.source_id(),
+            source,
+        };
+        if io::copy(&mut file.take(limit + 1), &mut hash).map_err(read_error)? > limit {
+            return Err(read_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "image exceeds source limit",
+            )));
+        }
+        Ok((hash.finalize(), blake3::hash(meta.as_ron().as_bytes())))
+    }
+
     pub(crate) fn probe_project_raw(
         &self,
         reference: AssetProductRef,
@@ -398,7 +425,7 @@ impl ProjectBackend {
     ) -> Result<(RuntimeAssetPayload, crate::AssetMeta), AssetLoadError> {
         let id = reference.source_id();
         let (mut file, meta) = self.open_raw(reference, expected, database)?;
-        let actual = crate::builtin_importer_primary_kind(meta.importer());
+        let actual = Self::source_kind(database, id);
         let limit = match (expected, actual) {
             (Some(NpakEntryKind::TileSet), _) => crate::tilemap::MAX_TILESET_SOURCE_BYTES,
             (Some(NpakEntryKind::AnimationGraph), _)
@@ -441,13 +468,8 @@ impl ProjectBackend {
             });
         }
         if let Some(expected) = expected {
-            Self::validate_primary_kind(
-                database,
-                id,
-                expected,
-                crate::builtin_importer_primary_kind(meta.importer()),
-            )
-            .map_err(read_kind_error)?;
+            Self::validate_primary_kind(database, id, expected, Self::source_kind(database, id))
+                .map_err(read_kind_error)?;
         }
         Ok((file, meta))
     }
@@ -544,7 +566,7 @@ impl ProjectBackend {
 
     fn source_kind(database: &crate::ProjectAssetDatabase, id: AssetId) -> Option<NpakEntryKind> {
         let record = database.record_for_stable_id(id)?;
-        crate::builtin_importer_primary_kind(record.meta()?.importer())
+        crate::direct_source_kind(record.meta()?.importer(), record.path())
     }
 
     fn validate_primary_kind(

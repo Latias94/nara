@@ -53,7 +53,7 @@ fn opaque_mrt_preserves_mesh_and_late_layer_pixels_with_temporal_lighting() {
         SkinnedMesh::new(vec![Mat4::IDENTITY]).unwrap(),
         MorphWeights3d { weights: vec![0.0] },
     ));
-    world.entity_mut(objects[3]).insert(Material3d::from_wgsl_with_options(r"
+    world.entity_mut(objects[3]).insert(ShaderMaterial3d::from_wgsl_with_options(r"
         fn lighting_custom(input: LightingCustomInput) -> vec3f {
             return textureSampleLevel(scene_color_image, scene_color_sampler, input.screen_uv, 0.0).rgb;
         }

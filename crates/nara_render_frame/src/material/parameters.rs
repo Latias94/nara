@@ -182,6 +182,47 @@ pub struct MaterialParameterLayout {
 }
 
 impl MaterialParameterLayout {
+    /// No uniform binding. An explicitly declared uniform still requires at least one field.
+    pub const fn without_uniform() -> Self {
+        Self {
+            fields: Vec::new(),
+            byte_size: 0,
+        }
+    }
+
+    /// Build a naturally aligned WGSL struct using the same encase metadata as validation.
+    pub fn packed(values: &MaterialParameterValues) -> Result<Self, MaterialDeclarationError> {
+        if values.is_empty() {
+            return Ok(Self::without_uniform());
+        }
+        if values.len() > MAX_MATERIAL_PARAMETERS {
+            return Err(MaterialDeclarationError::InvalidParameterCount {
+                count: values.len(),
+                max: MAX_MATERIAL_PARAMETERS,
+            });
+        }
+        let mut fields = Vec::with_capacity(values.len());
+        let mut offset = 0u64;
+        let mut largest = 1;
+        for (name, value) in values {
+            let (alignment, size) = value.kind().metadata();
+            let alignment = alignment.get();
+            largest = largest.max(alignment);
+            offset = offset.next_multiple_of(alignment);
+            fields.push(MaterialUniformField::new(
+                name,
+                name,
+                value.kind(),
+                offset as u32,
+            )?);
+            offset += size;
+        }
+        Self::new(
+            fields,
+            material_uniform_size(offset.next_multiple_of(largest))?,
+        )
+    }
+
     /// Validates unique IDs/names, field bounds, nonoverlap and uniform size.
     pub fn new(
         fields: Vec<MaterialUniformField>,

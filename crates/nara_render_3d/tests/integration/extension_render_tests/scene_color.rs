@@ -2,7 +2,7 @@ use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, S
 use nara_render_data::RenderLayers;
 use nara_vfx_3d::{Decal3d, DecalCoverage3d};
 
-use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier};
+use nara_render_3d::{Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
 
 use super::*;
 use crate::common::capture_pixels;
@@ -102,7 +102,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 }
 "#
             };
-            let mut material = Material3d::from_wgsl_with_options(
+            let mut material = ShaderMaterial3d::from_wgsl_with_options(
                 shader,
                 Material3dOptions {
                     tier,
@@ -184,7 +184,7 @@ fn scene_color_includes_decals_and_clamps_to_the_active_viewport() {
         },
         Transform::from_translation(Vec3::new(-0.9, 0.0, -5.0)),
     ));
-    let material = Material3d::from_wgsl_with_options(
+    let material = ShaderMaterial3d::from_wgsl_with_options(
         r#"
 fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let across_boundary = input.screen_uv - vec2f(1.0, 0.0);
@@ -292,8 +292,8 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     return input.base_color + snapshot.rgb * 0.25;
 }
 "#;
-    let opaque = Material3d::from_wgsl_with_options(shader, options).unwrap();
-    let masked = Material3d::from_wgsl_with_options(
+    let opaque = ShaderMaterial3d::from_wgsl_with_options(shader, options).unwrap();
+    let masked = ShaderMaterial3d::from_wgsl_with_options(
         &format!(
             r#"
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {{

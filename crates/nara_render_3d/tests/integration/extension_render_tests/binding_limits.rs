@@ -10,8 +10,8 @@ use nara_asset::{
 use nara_render_core::gpu::GpuDeviceRequirements;
 
 use nara_render_3d::{
-    DirectionalLight, EnvironmentMap, GtaoSettings, Material3d, Material3dOptions,
-    MaterialLayoutTier, NotShadowCaster, ShadowConfig3d, SpotLight,
+    DirectionalLight, EnvironmentMap, GtaoSettings, Material3dOptions, MaterialLayoutTier,
+    NotShadowCaster, ShaderMaterial3d, ShadowConfig3d, SpotLight,
 };
 
 use super::*;
@@ -339,7 +339,7 @@ fn custom_material(
     extra_maps: usize,
     has_test_layers: bool,
     spare_samplers: bool,
-) -> Material3d {
+) -> ShaderMaterial3d {
     let mut shader = String::from(if has_test_layers {
         BINDING_HOOKS
     } else {
@@ -460,7 +460,7 @@ fn custom_material(
         shader.push_str("return vec3f(input.shaded_color.r, ao, input.shaded_color.b);\n}");
     }
 
-    let mut material = Material3d::from_wgsl_with_options(
+    let mut material = ShaderMaterial3d::from_wgsl_with_options(
         &shader,
         Material3dOptions {
             tier,

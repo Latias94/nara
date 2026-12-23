@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use nara_core::{Color, Mat3, Vec2};
 
-use crate::material::{AlphaMode, SamplerDescriptor, SpriteMaterialAsset, Vec4};
+use crate::material::{AlphaMode, Material2dAsset, SamplerDescriptor};
 #[cfg(all(feature = "shader-reflect", not(target_family = "wasm")))]
-use crate::material::{Material2dDeclaration, Material2dGeneration, MaterialParameters};
+use crate::material::{Material2dDeclaration, Material2dGeneration, MaterialParameters, Vec4};
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{
     PreparedMaterial2d, SpriteBatchKind, SpriteInstance, SpriteMaterialKey,
@@ -300,11 +300,11 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
         view(RenderTarget::PrimaryWindow, 1, 4, ViewLoadOp::Load),
     ];
     let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
-    let binding = SpriteMaterialAsset::new(id, Vec4::new(1.0, 0.25, 0.5, 0.75))
+    let binding = Material2dAsset::from_cooked(&fixture::color(id, [1.0, 0.25, 0.5, 0.75]))
         .unwrap()
         .bind_cooked_shader(include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/sprite_shader_fixture.ns2s"
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sprite_hook.txt"
         )))
         .unwrap();
     let material = Arc::new(PreparedMaterial2d {
@@ -518,3 +518,6 @@ fn material_fallback_reapplies_current_overrides_to_the_validated_sprite_layout(
     let restored = validated.fallback_binding(&incompatible).unwrap();
     assert_eq!(restored.uniform_bytes(), base.uniform_bytes());
 }
+
+#[path = "../../../../fixtures/material.rs"]
+mod fixture;

@@ -8,7 +8,7 @@ use std::{
 use crate::{
     CharacterController3d, CharacterMotor3d, Collider3d, ColliderOffset3d, CollisionGroups3d,
     Damping3d, Joint3d, JointKind3d, MassProperties3d, PHYSICS_3D_PLUGIN_ID, Physics3dSet,
-    PhysicsBodyOwner3d, PhysicsInterpolation, PhysicsMaterial3d, PhysicsPose3d, PhysicsWorld3d,
+    PhysicsBodyOwner3d, PhysicsInterpolation, PhysicsMaterial, PhysicsPose3d, PhysicsWorld3d,
     RigidBody3d, Teleport3d, Velocity3d,
 };
 use nara_animation::{AnimationSet, PosePostProcessSet};
@@ -137,7 +137,7 @@ pub struct PhysicalBone3d {
     pub collider_offset: PhysicsPose3d,
     pub mass: f32,
     pub damping: Option<Damping3d>,
-    pub material: Option<PhysicsMaterial3d>,
+    pub material: Option<PhysicsMaterial>,
     pub joint: Option<PhysicalBoneJoint3d>,
 }
 
@@ -163,7 +163,7 @@ impl PhysicalBone3d {
     }
 
     #[must_use]
-    pub const fn with_material(mut self, material: PhysicsMaterial3d) -> Self {
+    pub const fn with_material(mut self, material: PhysicsMaterial) -> Self {
         self.material = Some(material);
         self
     }
@@ -386,7 +386,7 @@ struct BoneProxy {
     entity: Entity,
     owner: Entity,
     damping: Option<Damping3d>,
-    material: Option<PhysicsMaterial3d>,
+    material: Option<PhysicsMaterial>,
     animated: AnimatedPose,
     discontinuity: u64,
     kinematic_velocity: Option<Velocity3d>,

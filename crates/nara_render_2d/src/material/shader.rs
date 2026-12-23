@@ -40,8 +40,8 @@ mod interface;
 
 pub use cooked::CookedSpriteShaderError;
 #[cfg(feature = "shader-reflect")]
-pub use cooked::encode_cooked_sprite_shader;
-pub(super) use cooked::{decode_cooked_sprite_shader, decode_with_interface};
+pub(super) use cooked::compile_proof;
+pub(super) use cooked::{decode_with_interface, verify_proof};
 #[cfg(feature = "shader-reflect")]
 use interface::{STOCK_ENTRY_POINTS, is_sampled_texture};
 
@@ -365,12 +365,14 @@ fn write_shader(
     source: &str,
 ) -> fmt::Result {
     writer.write_str(stock)?;
-    write_parameter_uniform(
-        writer,
-        declaration.parameters(),
-        MATERIAL_BIND_GROUP,
-        MATERIAL_UNIFORM_BINDING,
-    )?;
+    if !declaration.parameters().fields().is_empty() {
+        write_parameter_uniform(
+            writer,
+            declaration.parameters(),
+            MATERIAL_BIND_GROUP,
+            MATERIAL_UNIFORM_BINDING,
+        )?;
+    }
     for texture in declaration.textures() {
         writeln!(
             writer,
@@ -479,7 +481,11 @@ fn validate_interface(
                 .to_owned(),
         ));
     }
-    let mut expected_bindings = 0b1111_u16;
+    let mut expected_bindings = if declaration.parameters().fields().is_empty() {
+        0b1011_u16
+    } else {
+        0b1111_u16
+    };
     for texture in declaration.textures() {
         expected_bindings |= 1_u16 << (texture.binding() + 3);
     }

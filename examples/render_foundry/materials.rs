@@ -5,10 +5,10 @@ use std::error::Error;
 use nara::{
     asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     pbr_shader::{
-        Material3dOptions, Material3dShaderAsset, MaterialLayoutTier, PsoAlphaMode, PsoPassMask,
+        Material3dOptions, MaterialLayoutTier, PsoAlphaMode, PsoPassMask, Shader3dAsset,
         compile_material_3d,
     },
-    prelude::{Material3d, MaterialParameters, Vec3},
+    prelude::{MaterialParameters, ShaderMaterial3d, Vec3},
     render_core::material::MaterialParameterLayout,
 };
 
@@ -33,11 +33,11 @@ struct ReactorMaterialParams {
 }
 
 pub struct FoundryMaterials {
-    pub reactor: Material3d,
-    pub containment: Material3d,
-    pub prism: Material3d,
-    pub diagnostic: Material3d,
-    pub harmonics: Material3d,
+    pub reactor: ShaderMaterial3d,
+    pub containment: ShaderMaterial3d,
+    pub prism: ShaderMaterial3d,
+    pub diagnostic: ShaderMaterial3d,
+    pub harmonics: ShaderMaterial3d,
 }
 
 impl FoundryMaterials {
@@ -61,17 +61,17 @@ impl FoundryMaterials {
         let diagnostic = compile(DIAGNOSTIC_MATERIAL_WGSL, lean, None)?;
         let harmonics = compile(HARMONICS_MATERIAL_WGSL, harmonics_options(), None)?;
 
-        let mut diagnostic_material = Material3d::from_cooked(&diagnostic);
+        let mut diagnostic_material = ShaderMaterial3d::from_cooked(&diagnostic);
         diagnostic_material.set_custom_image_array(4, diagnostic_layers()?)?;
         diagnostic_material.set_custom_sampler(5, SamplerDescriptor::LINEAR_CLAMP)?;
 
-        let mut harmonic_material = Material3d::from_cooked(&harmonics);
+        let mut harmonic_material = ShaderMaterial3d::from_cooked(&harmonics);
         harmonic_material.set_storage_bytes(harmonic_coefficients())?;
 
         let materials = Self {
-            reactor: Material3d::from_cooked_parameters(&reactor, &params)?,
-            containment: Material3d::from_cooked(&containment),
-            prism: Material3d::from_cooked(&prism),
+            reactor: ShaderMaterial3d::from_cooked_parameters(&reactor, &params)?,
+            containment: ShaderMaterial3d::from_cooked(&containment),
+            prism: ShaderMaterial3d::from_cooked(&prism),
             diagnostic: diagnostic_material,
             harmonics: harmonic_material,
         };
@@ -145,9 +145,9 @@ fn compile(
     source: &str,
     options: Material3dOptions,
     layout: Option<&MaterialParameterLayout>,
-) -> Result<Material3dShaderAsset, nara::pbr_shader::ShaderCompileError> {
+) -> Result<Shader3dAsset, nara::pbr_shader::ShaderCompileError> {
     let shader = compile_material_3d(source, layout, options)?;
-    Ok(Material3dShaderAsset::from_compiled(shader))
+    Ok(Shader3dAsset::from_compiled(shader))
 }
 
 fn harmonic_coefficients() -> Vec<u8> {

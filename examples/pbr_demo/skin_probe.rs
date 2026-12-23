@@ -134,7 +134,7 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
     )?);
     mesh.validate_skin(&skeleton)?;
     blended_mesh.validate_skin(&skeleton)?;
-    let visualize = Material3d::from_wgsl(
+    let visualize = ShaderMaterial3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.world_normal * 0.5 + vec3f(0.5); }",
     )?;
     let sample = world

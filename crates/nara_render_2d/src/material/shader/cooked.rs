@@ -13,40 +13,47 @@ use crate::material::{
     Material2dDeclaration,
     sprite_shader_format::{HEADER_BYTES, MAGIC, VERSION, stock_base_fingerprint},
 };
-#[cfg(feature = "shader-reflect")]
-use crate::material::{
-    SpriteMaterialAssetError, sprite_asset::sprite_material_declaration,
-    sprite_shader_format::encode,
-};
 use nara_render_core::shader::MAX_SHADER_SOURCE_BYTES;
 
 static STOCK_BASE: LazyLock<[u8; 32]> =
     LazyLock::new(|| stock_base_fingerprint(stock_material_bases()));
 
-const SPRITE_INTERFACE: &[u8; 32] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/sprite_shader_fixture.blake3"));
+use nara_render_data::Material2dProof;
 
-/// Compiles a sprite hook WGSL source and encodes the validated NS2S product for Cook.
-///
-/// The flat, normal and forward programs are assembled and validated once each.
-/// The resulting bytes contain the hook and digests for the stock sprite ABI.
 #[cfg(feature = "shader-reflect")]
-pub fn encode_cooked_sprite_shader(source: &str) -> Result<Vec<u8>, SpriteMaterialAssetError> {
-    let declaration = sprite_material_declaration()?;
-    let programs = AssembledMaterialShaders::new(&declaration, source)?;
-    let interface = programs.validate(&declaration, compile_wgsl)?;
-    check_interface(&interface, SPRITE_INTERFACE)?;
-    Ok(encode(source, &STOCK_BASE, &interface, &programs.digests())
-        .ok_or(CookedSpriteShaderError::SourceLength)?)
-}
-
-pub(in crate::material) fn decode_cooked_sprite_shader(
+pub(in crate::material) fn compile_proof(
     declaration: &Material2dDeclaration,
-    bytes: &[u8],
-) -> Result<MaterialShaderArtifact, CookedSpriteShaderError> {
-    decode_with_interface(declaration, bytes, SPRITE_INTERFACE)
+    source: &str,
+) -> Result<Material2dProof, ShaderCompileError> {
+    let programs = AssembledMaterialShaders::new(declaration, source)?;
+    let interface_digest = programs.validate(declaration, compile_wgsl)?;
+    Ok(Material2dProof {
+        stock_base: *STOCK_BASE,
+        interface_digest,
+        programs: programs.digests(),
+        declaration_digest: declaration.proof_digest(interface_digest),
+    })
 }
 
+pub(in crate::material) fn verify_proof(
+    declaration: &Material2dDeclaration,
+    source: &str,
+    proof: &Material2dProof,
+) -> Result<MaterialShaderArtifact, CookedSpriteShaderError> {
+    check_interface(
+        &proof.declaration_digest,
+        &declaration.proof_digest(proof.interface_digest),
+    )?;
+    verify_programs(
+        declaration,
+        source,
+        &proof.stock_base,
+        &proof.interface_digest,
+        proof.programs,
+    )
+}
+
+/// Embedded combat presets carry the build-time proof alongside the hook.
 pub(in crate::material) fn decode_with_interface(
     declaration: &Material2dDeclaration,
     bytes: &[u8],
@@ -77,22 +84,37 @@ pub(in crate::material) fn decode_with_interface(
     else {
         return Err(CookedSpriteShaderError::Header);
     };
+    check_interface(interface, expected)?;
+    verify_programs(
+        declaration,
+        source,
+        stock_base,
+        interface,
+        [*flat, *normal, *forward],
+    )
+}
+fn verify_programs(
+    declaration: &Material2dDeclaration,
+    source: &str,
+    stock_base: &[u8; 32],
+    interface: &[u8; 32],
+    [flat, normal, forward]: [[u8; 32]; 3],
+) -> Result<MaterialShaderArtifact, CookedSpriteShaderError> {
     if stock_base != &*STOCK_BASE {
         return Err(CookedSpriteShaderError::StockBase);
     }
-    check_interface(interface, expected)?;
     let programs = AssembledMaterialShaders::new(declaration, source)?;
     let digests = programs.digests();
     for ((variant, stored), actual) in [("flat", flat), ("normal", normal), ("forward", forward)]
         .into_iter()
         .zip(digests)
     {
-        if *stored != actual {
+        if stored != actual {
             return Err(CookedSpriteShaderError::ProgramDigest(variant));
         }
     }
     #[cfg(feature = "shader-reflect")]
-    check_interface(&programs.validate(declaration, compile_wgsl)?, expected)?;
+    check_interface(&programs.validate(declaration, compile_wgsl)?, interface)?;
 
     Ok(programs.into_artifact(source, digests[0], *interface))
 }
@@ -108,21 +130,21 @@ fn check_interface(digest: &[u8; 32], expected: &[u8; 32]) -> Result<(), CookedS
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CookedSpriteShaderError {
-    #[error("invalid NS2S sprite shader header")]
+    #[error("invalid 2D shader header")]
     Header,
-    #[error("unsupported NS2S sprite shader version {0}")]
+    #[error("unsupported 2D shader version {0}")]
     Version(u16),
-    #[error("NS2S sprite shader reserved flags must be zero")]
+    #[error("2D shader reserved flags must be zero")]
     Reserved,
-    #[error("invalid NS2S sprite shader source length")]
+    #[error("invalid 2D shader source length")]
     SourceLength,
-    #[error("NS2S sprite shader source is not UTF-8")]
+    #[error("2D shader source is not UTF-8")]
     Utf8(#[from] std::str::Utf8Error),
-    #[error("NS2S sprite shader stock base differs from this renderer; recook the asset")]
+    #[error("2D shader stock base differs from this renderer; recook the asset")]
     StockBase,
-    #[error("NS2S sprite shader interface digest differs from the stock sprite ABI")]
+    #[error("2D shader interface digest differs from the stock sprite ABI")]
     InterfaceDigest,
-    #[error("NS2S sprite shader {0} program digest mismatch")]
+    #[error("2D shader {0} program digest mismatch")]
     ProgramDigest(&'static str),
     #[error(transparent)]
     Shader(#[from] ShaderCompileError),

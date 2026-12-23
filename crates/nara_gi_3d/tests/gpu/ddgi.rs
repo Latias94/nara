@@ -7,7 +7,7 @@ use nara_asset::{
 use nara_core::{UVec3, Vec3};
 use nara_gi_3d::{DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
 use nara_render_3d::{
-    Camera, CameraLightingCut3d, CameraShading3d, GtaoSettings, Material3d, MsaaSamples,
+    Camera, CameraLightingCut3d, CameraShading3d, GtaoSettings, MsaaSamples, ShaderMaterial3d,
 };
 use nara_scene::WorldWind3d;
 use nara_world_3d::{
@@ -255,7 +255,7 @@ fn assert_steady(frame: &Frame) {
     assert_eq!(work.created_texture_calls, 0, "{work:?}");
 }
 
-fn max_material() -> Material3d {
+fn max_material() -> ShaderMaterial3d {
     let mut shader = "
         struct MaterialParameters { tint: vec4f }
         @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
@@ -285,7 +285,7 @@ fn max_material() -> Material3d {
         .unwrap();
     }
     shader.push_str("return input.shaded_color * tint; }");
-    let mut material = Material3d::from_wgsl(&shader).unwrap();
+    let mut material = ShaderMaterial3d::from_wgsl(&shader).unwrap();
     material
         .set_uniform_bytes(rgba_bytes([0.78, 0.62, 0.43, 1.0]))
         .unwrap();

@@ -103,7 +103,7 @@ cargo run --locked --example platformer_demo --no-default-features --features 2d
   compute histogram `AutoExposure3d`, cascaded and local atlas shadows, fused GTAO/SSIL, optional
   `nara_gi_3d` (`SscsSettings`, toroidal `DdgiVolume3d`, `GiDirtyRegion3d`, `GiEmissiveProxy3d`),
   4× MSAA, GPU-driven Hi-Z culling, skinning, `MeshBuilder3d` procedural geometry, custom
-  `Material3d` hooks (including `vertex_displace`, `direct_light_custom`/`indirect_light_custom`,
+  `ShaderMaterial3d` hooks (including `vertex_displace`, `direct_light_custom`/`indirect_light_custom`,
   and `FullPbr` custom transmission), GPU compute mesh/atlas/billboard particles, `TaaSettings`,
   `SsrSettings`, `DepthOfFieldSettings` (`CameraLens`/`LensTrack`), `MotionBlurSettings`,
   `PainterlySettings3d`, `InkCreaseSettings3d`, multiscale bloom, dual-LUT `ColorGradingSettings`,

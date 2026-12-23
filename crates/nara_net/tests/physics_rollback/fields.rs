@@ -114,7 +114,7 @@ fn pending_2d_fields_change_the_digest_and_restore() {
     changes!(
         r,
         a,
-        PhysicsMaterial2d::default(),
+        PhysicsMaterial::default(),
         friction = 0.73,
         restitution = 0.73
     );
@@ -311,7 +311,7 @@ fn pending_3d_fields_change_the_digest_and_restore() {
     changes!(
         r,
         a,
-        PhysicsMaterial3d::default(),
+        PhysicsMaterial::default(),
         friction = 0.73,
         restitution = 0.73
     );
@@ -553,4 +553,19 @@ fn custom_gravity_policy_changes_digest_even_at_the_default_acceleration() {
     assert_ne!(before, runner.canonical_digest().unwrap());
     runner.restore_checkpoint(&checkpoint).unwrap();
     assert_eq!(before, runner.canonical_digest().unwrap());
+}
+
+#[cfg(all(feature = "physics-2d", feature = "physics-3d"))]
+#[test]
+fn both_plugins_checkpoint_the_same_contact_material() {
+    use nara_physics2d::{Physics2dPlugin, PhysicsMaterial};
+    use nara_physics3d::Physics3dPlugin;
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, Physics2dPlugin, Physics3dPlugin))
+        .unwrap();
+    let e = app.world_mut().unwrap().spawn(identity(1)).id();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    let base: nara_physics3d::PhysicsMaterial = PhysicsMaterial::default();
+    assert_eq!(base, PhysicsMaterial::new(0.5, 0.));
+    changes!(runner, e, base, friction = 0.7, restitution = 0.1);
 }

@@ -98,13 +98,13 @@ fn program_options(paper: bool) -> Material3dOptions {
     }
 }
 
-fn program(paper: bool, climate: &SeasonClimate) -> DemoResult<Material3d> {
+fn program(paper: bool, climate: &SeasonClimate) -> DemoResult<ShaderMaterial3d> {
     let src = if paper {
         include_str!("shaders/washi_transmission.3d.wgsl")
     } else {
         include_str!("shaders/ghibli_surface.3d.wgsl")
     };
-    Ok(Material3d::from_parameters_with_options(
+    Ok(ShaderMaterial3d::from_parameters_with_options(
         src,
         &Finish::Cedar.parameters(climate),
         program_options(paper),
@@ -113,7 +113,7 @@ fn program(paper: bool, climate: &SeasonClimate) -> DemoResult<Material3d> {
 
 struct Swatch {
     stock: StandardMaterial,
-    hook: Material3d,
+    hook: ShaderMaterial3d,
     last: Paint,
     draws: Vec<Entity>,
 }
@@ -207,7 +207,7 @@ pub fn sync_material_palette(world: &mut World, _ctrl: &SeasonController, climat
                 .expect("validated paint layout");
             swatch.last = next;
             for &id in &swatch.draws {
-                if let Some(mut material) = world.get_mut::<Material3d>(id) {
+                if let Some(mut material) = world.get_mut::<ShaderMaterial3d>(id) {
                     *material = swatch.hook.clone();
                 }
             }

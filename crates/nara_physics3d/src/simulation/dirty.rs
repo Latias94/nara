@@ -19,7 +19,7 @@ use nara_scene::{
 use crate::{
     Ccd3d, Collider3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d, Damping3d,
     Dominance3d, ExternalForce3d, ExternalForceAtPoint3d, ExternalImpulse3d,
-    ExternalImpulseAtPoint3d, GravityScale3d, LockedAxes3d, MassProperties3d, PhysicsMaterial3d,
+    ExternalImpulseAtPoint3d, GravityScale3d, LockedAxes3d, MassProperties3d, PhysicsMaterial,
     RigidBody3d, Sensor3d, Sleeping3d, StepForce3d, Teleport3d, Velocity3d,
 };
 
@@ -176,7 +176,7 @@ pub(crate) struct BodyEdits<'w, 's> {
     impulse: Edits<'w, 's, ExternalImpulse3d>,
     impulse_at_point: Edits<'w, 's, ExternalImpulseAtPoint3d>,
     teleport: Edits<'w, 's, Teleport3d>,
-    material: Edits<'w, 's, PhysicsMaterial3d>,
+    material: Edits<'w, 's, PhysicsMaterial>,
     groups: Edits<'w, 's, CollisionGroups3d>,
     sensor: Edits<'w, 's, Sensor3d>,
     ccd: Edits<'w, 's, Ccd3d>,

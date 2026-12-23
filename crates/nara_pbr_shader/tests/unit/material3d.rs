@@ -81,10 +81,10 @@ fn shadow_coverage_round_trips_and_skips_surface_maps_only_in_mask_passes() {
             assert!(shader.hooks().shadow_coverage);
             assert_ne!(shader.digest(), baseline.digest());
             assert_eq!(shader.resource_layout(), baseline.resource_layout());
-            let bytes = Material3dShaderAsset::from_compiled(shader.clone())
+            let bytes = Shader3dAsset::from_compiled(shader.clone())
                 .encode_cooked()
                 .unwrap();
-            let loaded = Material3dShaderAsset::from_cooked(&bytes).unwrap();
+            let loaded = Shader3dAsset::from_cooked(&bytes).unwrap();
             assert_eq!(loaded.compiled().hooks(), shader.hooks());
             assert_eq!(loaded.compiled().digest(), shader.digest());
             for source in [
@@ -356,11 +356,11 @@ fn wesl_lighting_hooks_and_parameter_layout_round_trip_cooked_abi_v1() {
     .unwrap();
     let hooks = compiled.hooks();
     let digest = compiled.digest();
-    let encoded = Material3dShaderAsset::from_compiled(compiled)
+    let encoded = Shader3dAsset::from_compiled(compiled)
         .encode_cooked()
         .unwrap();
     assert_eq!(&encoded[..12], b"NM3S\x02\0\0\0\x01\0\0\0");
-    let decoded = Material3dShaderAsset::from_cooked(&encoded).unwrap();
+    let decoded = Shader3dAsset::from_cooked(&encoded).unwrap();
     assert!(hooks.direct_light_custom && hooks.indirect_light_custom);
     assert_eq!(decoded.compiled().hooks(), hooks);
     assert_eq!(decoded.compiled().digest(), digest);
@@ -1016,8 +1016,8 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         compiled.parameter_layout().unwrap().fields()[0].name(),
         "tint"
     );
-    let asset = Material3dShaderAsset::from_compiled(compiled);
-    Material3dShaderAsset::from_cooked(&asset.encode_cooked().unwrap()).unwrap();
+    let asset = Shader3dAsset::from_compiled(compiled);
+    Shader3dAsset::from_cooked(&asset.encode_cooked().unwrap()).unwrap();
 }
 
 #[cfg(feature = "shader-wesl")]

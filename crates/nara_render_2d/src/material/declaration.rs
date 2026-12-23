@@ -217,6 +217,16 @@ impl Material2dDeclaration {
         self.binding_digest
     }
 
+    /// Bind the observed interface to the exact declaration, including coverage policy.
+    pub fn proof_digest(&self, interface: [u8; 32]) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"nara.material-2d.proof.v2");
+        hash.update(&self.semantic_digest);
+        hash.update(&self.binding_digest);
+        hash.update(&interface);
+        *hash.finalize().as_bytes()
+    }
+
     fn compute_semantic_digest(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nara.material.semantic.v1\0");

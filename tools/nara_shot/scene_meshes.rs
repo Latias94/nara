@@ -22,8 +22,8 @@ use nara::{
         ViewPassResources, ViewStepId, WgpuRenderError, wgpu,
     },
     render3d::{
-        Camera, CameraShading3d, Gpu3dPass, LodGroup3d, Material3d, MaterialBindingError, Mesh3d,
-        ModelScene3d, RenderLayers, StandardMaterial,
+        Camera, CameraShading3d, Gpu3dPass, LodGroup3d, MaterialBindingError, Mesh3d, ModelScene3d,
+        RenderLayers, ShaderMaterial3d, StandardMaterial,
     },
     scene::{
         SceneManager,
@@ -89,7 +89,7 @@ impl SceneMeshes {
                     .get::<StandardMaterial>()
                     .and_then(|material| AssetResolver::resolve(world, Some(&material.0)).value)
                     .map(|material| material.descriptor());
-                let custom = entity.get::<Material3d>();
+                let custom = entity.get::<ShaderMaterial3d>();
                 let uuid = std::iter::successors(Some(entity.id()), |&child| {
                     world.get::<ChildOf>(child).map(ChildOf::parent)
                 })

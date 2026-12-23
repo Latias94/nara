@@ -61,6 +61,8 @@ macro_rules! fields {
         });
     };
 }
+use nara_physics::PhysicsMaterial;
+fields!(PhysicsMaterial, friction, restitution);
 macro_rules! tag {($($ty:ty),+)=>{$(field!($ty,v,out,out.tag(*v as u8));)+};}
 tag!(
     nara_physics::PhysicsInterpolation,
@@ -202,7 +204,6 @@ mod planar {
     fields!(Velocity2d, linear, angular);
     fields!(ExternalForce2d, force, torque);
     fields!(ExternalImpulse2d, impulse, torque_impulse);
-    fields!(PhysicsMaterial2d, friction, restitution);
     fields!(Damping2d, linear, angular);
     fields!(
         LockedAxes2d,
@@ -413,7 +414,6 @@ mod spatial {
     fields!(Velocity3d, linear, angular);
     fields!(ExternalForce3d, force, torque);
     fields!(ExternalImpulse3d, impulse, torque_impulse);
-    fields!(PhysicsMaterial3d, friction, restitution);
     fields!(Damping3d, linear, angular);
     fields!(
         LockedAxes3d,

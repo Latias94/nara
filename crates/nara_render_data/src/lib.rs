@@ -106,7 +106,7 @@ pub use canvas_group_2d::{
     BackBufferCopy2d, BackBufferSprite2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
     SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
 };
-pub use detail_layer::{DetailLayer3d, StandardMaterial3d, SurfaceMapping3d};
+pub use detail_layer::{DetailLayer3d, SurfaceMapping3d};
 pub use dirty_revision::{DirtyRevisionStats, FullFallbackReason};
 pub use gi3d::{AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
 pub use gi3d::{GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d};
@@ -215,7 +215,7 @@ pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion,
     CookiePixels, LightCookie3d,
 };
-pub use material::{SpriteMaterialCodecError, SpriteMaterialData};
+pub use material::{Material2dCodecError, Material2dData, Material2dParameter, Material2dProof};
 pub use mesh2d::Mesh2dSource;
 pub use nara_core::RenderLayerMask;
 pub use nara_sprite_anim::TextureRegion;

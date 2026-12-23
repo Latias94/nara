@@ -97,7 +97,7 @@ type Dirty = Or<(
     Changed<StandardMaterial>,
     Changed<DetailLayer3d>,
     Changed<MultiMesh3d>,
-    Changed<crate::Material3d>,
+    Changed<crate::ShaderMaterial3d>,
 )>;
 type Removed<T> = RemovedComponents<'static, 'static, T>;
 type AuthoredChanges = SystemState<(
@@ -106,7 +106,7 @@ type AuthoredChanges = SystemState<(
     Removed<StandardMaterial>,
     Removed<DetailLayer3d>,
     Removed<MultiMesh3d>,
-    Removed<crate::Material3d>,
+    Removed<crate::ShaderMaterial3d>,
 )>;
 
 pub(super) fn request_mesh_products(
@@ -145,9 +145,9 @@ pub(super) fn request_mesh_products(
             )
         });
         let images = row
-            .get::<crate::Material3d>()
+            .get::<crate::ShaderMaterial3d>()
             .into_iter()
-            .flat_map(crate::Material3d::textures)
+            .flat_map(crate::ShaderMaterial3d::textures)
             .chain(
                 row.get::<DetailLayer3d>()
                     .into_iter()

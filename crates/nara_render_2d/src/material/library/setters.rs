@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nara_asset::TextureRef;
 use nara_core::{Color, Vec2, Vec3, Vec4};
 
-use super::{Material2dBinding, MaterialBindingError};
+use super::{MaterialBindingError, ShaderMaterial2d};
 use crate::material::{
     __macro_support::{
         MaterialParameterField,
@@ -35,7 +35,7 @@ macro_rules! parameter_accessors {
     )+};
 }
 
-impl Material2dBinding {
+impl ShaderMaterial2d {
     parameter_accessors! {
         set_f32, with_f32, get_f32: f32;
         set_float, with_float, get_float: f32;
@@ -165,12 +165,12 @@ mod tests {
         .unwrap();
         let mut world = World::new();
         let entity = world.spawn(binding).id();
-        let mut changed = world.query_filtered::<&Material2dBinding, Changed<Material2dBinding>>();
+        let mut changed = world.query_filtered::<&ShaderMaterial2d, Changed<ShaderMaterial2d>>();
         world.clear_trackers();
         assert_eq!(changed.iter(&world).count(), 0);
         assert!(
             world
-                .get_mut::<Material2dBinding>(entity)
+                .get_mut::<ShaderMaterial2d>(entity)
                 .unwrap()
                 .set_float("flash_amount", 0.75)
                 .unwrap()

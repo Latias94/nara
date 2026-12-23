@@ -262,7 +262,7 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
     );
 
     let image = RenderImage2d::allocate_handle().unwrap();
-    let shader = Material3d::from_parameters(
+    let shader = ShaderMaterial3d::from_parameters(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(material_parameters.value); }",
         &Tint { value: 0.5 },
     ).unwrap();
@@ -283,7 +283,7 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
         .uniform_data()
         .cloned();
     world
-        .get_mut::<Material3d>(second)
+        .get_mut::<ShaderMaterial3d>(second)
         .unwrap()
         .set_parameters(&Tint { value: 0.75 })
         .unwrap();
@@ -296,7 +296,7 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
     assert_eq!(retained.images.targets().collect::<Vec<_>>(), [image]);
     world
         .entity_mut(second)
-        .remove::<Material3d>()
+        .remove::<ShaderMaterial3d>()
         .insert(standard);
     assert!(refresh(&mut table, &world).is_empty());
     let retained = table.materials.get(table.draws[1].material);
@@ -594,7 +594,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let base = table.draws[0].bounds.unwrap();
     for amount in [0.25, 2.0, 0.0] {
         world.entity_mut(entity).insert(
-            Material3d::from_wgsl_with_options(
+            ShaderMaterial3d::from_wgsl_with_options(
                 HOOK,
                 Material3dOptions {
                     vertex_bounds_padding: amount,
@@ -916,7 +916,7 @@ fn static_mesh_parent_propagation_and_custom_material_fallback() {
     assert_eq!(table.mesh_calls, 1);
     assert_eq!(table.draws[1].transform.translation, Vec3::X.into());
     let shader = |value| {
-        Material3d::from_parameters("fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(material_parameters.value); }", &Tint { value }).unwrap()
+        ShaderMaterial3d::from_parameters("fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(material_parameters.value); }", &Tint { value }).unwrap()
     };
     for id in &ids {
         world.entity_mut(*id).insert(shader(0.2));
@@ -1046,7 +1046,7 @@ fn detail_tier_warnings_survive_empty_sync_and_skip_singular_draws() {
     let mut world = World::new();
     let mut table = InstanceTable::default();
     for tier in [MaterialLayoutTier::LeanPbr, MaterialLayoutTier::UnlitCustom] {
-        let shader = Material3d::from_wgsl_with_options(
+        let shader = ShaderMaterial3d::from_wgsl_with_options(
             "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
             Material3dOptions { tier, ..Default::default() }
         ).unwrap();
@@ -1457,7 +1457,7 @@ fn static_mesh_custom_parameter_and_instance_changes_refresh_only_dirty_rows() {
     let source = "fn lighting_custom(input: LightingCustomInput) -> vec3f {
         return vec3f(material_parameters.value);
     }";
-    let shader = Material3d::from_parameters(source, &Tint { value: 0.25 }).unwrap();
+    let shader = ShaderMaterial3d::from_parameters(source, &Tint { value: 0.25 }).unwrap();
     let ids: Vec<_> = world
         .spawn_batch((0..64).map(|_| {
             (
@@ -1475,7 +1475,7 @@ fn static_mesh_custom_parameter_and_instance_changes_refresh_only_dirty_rows() {
     assert!(refresh(&mut table, &world).is_empty());
     assert_eq!(table.mesh_calls, 0);
     world
-        .get_mut::<Material3d>(ids[3])
+        .get_mut::<ShaderMaterial3d>(ids[3])
         .unwrap()
         .set_parameters(&Tint { value: 0.8 })
         .unwrap();
@@ -1492,7 +1492,10 @@ fn static_mesh_custom_parameter_and_instance_changes_refresh_only_dirty_rows() {
             .as_ref()
             .unwrap()
             .uniform_data(),
-        world.get::<Material3d>(ids[3]).unwrap().uniform_data()
+        world
+            .get::<ShaderMaterial3d>(ids[3])
+            .unwrap()
+            .uniform_data()
     );
     assert!(refresh(&mut table, &world).is_empty());
     assert_eq!(table.mesh_calls, 0);
@@ -1607,7 +1610,7 @@ fn static_mesh_textured_custom_material_keeps_authored_generation() {
     world
         .get_resource_or_init::<Assets<ImageAsset>>()
         .insert(handle, image(255));
-    let shader = Material3d::from_wgsl(
+    let shader = ShaderMaterial3d::from_wgsl(
         "@group(3) @binding(4) var image: texture_2d<f32>;
         fn lighting_custom(input: LightingCustomInput) -> vec3f {
             return textureLoad(image, vec2i(0), 0).rgb;

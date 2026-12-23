@@ -147,7 +147,7 @@ fn peer() -> DemoResult<RollbackSession> {
                 identity((i * 2 + axis) as u8),
                 Transform::from_translation(center.extend(0.0)),
                 Collider2d::rect(size),
-                PhysicsMaterial2d::new(0., 1.),
+                PhysicsMaterial::new(0., 1.),
             ));
         }
         world.spawn((
@@ -158,7 +158,7 @@ fn peer() -> DemoResult<RollbackSession> {
             GravityScale2d(0.),
             Velocity2d::default(),
             Collider2d::circle(0.69),
-            PhysicsMaterial2d::new(0., 1.),
+            PhysicsMaterial::new(0., 1.),
         ));
     }
     let audit = RollbackPlan::default().audit(&app);

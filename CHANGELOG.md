@@ -13,7 +13,7 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   per seat. ECS window settings synchronize with Winit at runtime.
 - A shared compiled render graph, 2D lights and particles, and 3D metallic-roughness PBR. The 3D
   path includes HDR IBL, directional cascades and local shadow atlases, 4× MSAA, skinning, custom
-  `Material3d`, bloom, and ACES tone mapping.
+  `ShaderMaterial3d`, bloom, and ACES tone mapping.
 - `RenderLayers` in 2D and 3D, 2D spotlights and trails, and 3D shadow controls, trails, textured
   decals, and `LodGroup3d`.
 - Modular WESL shaders with shared math, color, BRDF, and fullscreen helpers. Cook lowers

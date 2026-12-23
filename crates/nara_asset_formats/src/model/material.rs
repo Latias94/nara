@@ -392,6 +392,8 @@ impl Material3dAsset {
 pub enum Material3dAssetError {
     #[error("material descriptor edits require an inline material")]
     ReferencedMaterial,
+    #[error("cannot clone an unresolved 3D material into an inline slot")]
+    UnresolvedMaterial,
     #[error("invalid 3D material factor: {0}")]
     InvalidFactor(&'static str),
     #[error("3D material texture slot '{slot}' has a nonfinite UV transform")]

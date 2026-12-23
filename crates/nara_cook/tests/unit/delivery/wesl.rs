@@ -4,17 +4,16 @@ use std::{fs, path::Path, sync::Arc};
 
 use nara_asset::{
     AssetProductRef, AssetScanMode, AssetSourcePath, ImportedBundle, POST_PROCESS_SHADER_IMPORTER,
-    ProjectAssetDatabase, RuntimeAssetSource, SHADER_3D_IMPORTER, SHADER_LIB_IMPORTER,
-    WESL_SHADER_IMPORTER,
+    ProjectAssetDatabase, RuntimeAssetSource, SHADER_2D_IMPORTER, SHADER_3D_IMPORTER,
+    SHADER_LIB_IMPORTER,
     cooked::{NpakArchive, NpakEntryKind},
     prepare_asset,
 };
 use nara_pbr_shader::{
-    Material3dOptions, Material3dShaderAsset, MaterialLayoutTier, PSO_MANIFEST,
-    PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
-    stock_shader_digest,
+    Material3dOptions, MaterialLayoutTier, PSO_MANIFEST, PSO_MANIFEST_COOKED, PsoAlphaMode,
+    PsoManifest, PsoManifestEntry, PsoPassMask, Shader3dAsset, stock_shader_digest,
 };
-use nara_render_2d::material::SpriteMaterialAsset;
+use nara_render_2d::material::Material2dAsset;
 use nara_render_frame::shader::{
     PostProcessShaderAsset, PostProcessShaderLoader, wesl_library_fingerprint,
 };
@@ -90,7 +89,7 @@ fn shader_fixture(project: &Path) {
     write_shader(
         "effect.2d.wesl",
         SHADER,
-        WESL_SHADER_IMPORTER,
+        SHADER_2D_IMPORTER,
         r#"(features: {"USE_LIBRARY": true})"#,
         SPRITE,
     );
@@ -118,13 +117,17 @@ fn read_shaders(bytes: Vec<u8>) -> [String; 2] {
     assert_eq!(archive.entries().len(), 6);
     assert!(archive.entry(SHARED_MODULE.parse().unwrap()).is_none());
     let shader = archive
-        .read_kind(SHADER.parse().unwrap(), NpakEntryKind::Shader)
+        .read_kind(SHADER.parse().unwrap(), NpakEntryKind::Shader2d)
         .unwrap();
-    assert!(shader.starts_with(b"NS2S"));
+    assert!(
+        std::str::from_utf8(&shader)
+            .unwrap()
+            .contains("material_fragment")
+    );
     let material = archive
-        .read_kind(MATERIAL.parse().unwrap(), NpakEntryKind::Material)
+        .read_kind(MATERIAL.parse().unwrap(), NpakEntryKind::Material2d)
         .unwrap();
-    let binding = SpriteMaterialAsset::from_cooked(&material)
+    let binding = Material2dAsset::from_cooked(&material)
         .unwrap()
         .bind_cooked_shader(&shader)
         .unwrap();
@@ -326,8 +329,8 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
         Some(POST_PROCESS_SHADER_IMPORTER)
     );
     assert_eq!(
-        registry.get(WESL_SHADER_IMPORTER).unwrap().version(),
-        format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint())
+        registry.get(SHADER_2D_IMPORTER).unwrap().version(),
+        format!("nara.shader-2d.wgsl.v3.{}", wesl_library_fingerprint())
     );
     assert_eq!(
         registry
@@ -388,6 +391,46 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
 }
 
 #[test]
+fn standalone_sprite_hooks_require_valid_syntax_without_assuming_a_uniform_layout() {
+    for extension in ["wgsl", "wesl"] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        fixture(project);
+        let path = project.join(format!("assets/solo.2d.{extension}"));
+        fs::write(
+            path.with_extension(format!("{extension}.meta")),
+            format!(
+                r#"AssetMeta(id: "{POST_SHADER}", importer: "{SHADER_2D_IMPORTER}", settings: ())"#
+            ),
+        )
+        .unwrap();
+        let manifest = project.join("nara.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(manifest, format!("{text}assets = ['{POST_SHADER}']")).unwrap();
+        let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+        let valid = super::VALID_SHADER
+            .replace("material_parameters.color", "material_parameters.strength");
+        fs::write(&path, &valid).unwrap();
+        let report = cook().unwrap();
+        let original = fs::read(&report.archive).unwrap();
+        for invalid in [
+            format!("{valid} fn broken( {{"),
+            format!("enable f16; {valid}"),
+            format!("/* fn material_fragment() {{}} */ {GAIN}"),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            let error = cook().unwrap_err();
+            assert!(
+                matches!(error.root_error(), DeliveryError::Asset { id, .. }
+                if *id == POST_SHADER.parse().unwrap()),
+                "{error}"
+            );
+            assert_eq!(fs::read(&report.archive).unwrap(), original);
+        }
+    }
+}
+
+#[test]
 fn cook_rejects_sprite_shader_colliding_with_the_normal_coverage_entry_point() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
@@ -401,7 +444,7 @@ fn cook_rejects_sprite_shader_colliding_with_the_normal_coverage_entry_point() {
     let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
     assert!(
         matches!(error.root_error(), DeliveryError::Asset { id, message, .. }
-        if *id == SHADER.parse().unwrap() && message.contains("fs_coverage_main")),
+        if *id == SHADER.parse().unwrap() && message.contains("fs_coverage_main") && message.contains(MATERIAL)),
         "{error}"
     );
 }
@@ -472,7 +515,7 @@ fn wesl_type_errors_keep_the_last_archive_and_abort_export_before_building() {
     let error = cook().unwrap_err();
     assert!(
         matches!(error.root_error(), DeliveryError::Asset { id, message, .. }
-        if *id == SHADER.parse().unwrap() && message.contains("shaders/tuning.wesl:2:")),
+        if *id == POST_SHADER.parse().unwrap() && message.contains("shaders/tuning.wesl:2:")),
         "{error}"
     );
     assert_eq!(fs::read(&report.archive).unwrap(), archive);
@@ -566,7 +609,7 @@ fn cook_resolves_wgsl_and_case_preserved_shader_libs_and_rejects_ambiguous_pairs
     let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
     assert!(
         matches!(error.root_error(), DeliveryError::Asset { id, message, .. }
-            if *id == SHADER.parse().unwrap() && message.contains("shaders/tuning.wgsl:2:")),
+            if *id == POST_SHADER.parse().unwrap() && message.contains("shaders/tuning.wgsl:2:")),
         "{error}"
     );
     fs::write(root.join("shaders/tuning.wgsl"), GAIN).unwrap();
@@ -695,4 +738,98 @@ fn default_importers_leave_ktx2_open_for_custom_decoders_and_report_clear_unsupp
             .contains("KTX2 image decoding is not supported by the built-in PNG importer"),
         "{error}"
     );
+}
+
+#[test]
+fn shared_dissolve_hook_proves_each_layout_and_loads_only_linked_images() {
+    use nara_asset::TextureRef;
+    use nara_render_2d::material::{Material2dLoader, MaterialParameterValue};
+    const OTHER: &str = "0193a100-1111-7000-8000-000000000011";
+    const SECOND_IMAGE: &str = "0193a100-1111-7000-8000-000000000012";
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    shader_fixture(project);
+    let assets = project.join("assets");
+    declare_assets(project, &[MATERIAL, OTHER]);
+    fs::write(assets.join("effect.2d.wesl"),r#"
+fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {
+    let noise_value = textureSample(noise, sprite_sampler, uv).r;
+    let edge = smoothstep(material_parameters.progress, material_parameters.progress + 0.1, noise_value);
+    return mix(material_parameters.edge_color, sampled * tint, edge);
+}"#).unwrap();
+    fs::copy(assets.join("pixel.png"), assets.join("noise.png")).unwrap();
+    fs::write(
+        assets.join("noise.png.meta"),
+        format!(r#"(id: "{SECOND_IMAGE}", importer: "nara.image", settings: ())"#),
+    )
+    .unwrap();
+    for (name, id, progress, image, extra) in [
+        ("effect.mat2d.ron", MATERIAL, 0.45, super::PNG, ""),
+        (
+            "second.mat2d.ron",
+            OTHER,
+            0.8,
+            SECOND_IMAGE,
+            r#", "phase": U32(4)"#,
+        ),
+    ] {
+        write_asset(
+            &assets,
+            name,
+            id,
+            "nara.material-2d",
+            "()",
+            &format!(
+                r#"Material2d(shader: "{SHADER}", parameters: {{"progress": F32({progress}),"edge_color": Color((1.0,0.0,0.0,1.0)){extra}}},textures: {{"noise": "{image}"}})"#
+            ),
+        );
+    }
+    let preview = RuntimeAssetSource::from_project_dir_with_importers(
+        project,
+        "assets",
+        crate::preview::project_preview_importers(
+            &nara_reflect::ComponentSchemaCatalog::from_components(vec![]).unwrap(),
+        )
+        .unwrap(),
+        "development",
+    )
+    .unwrap();
+    let live = prepare_asset(&preview, MATERIAL.parse().unwrap(), &Material2dLoader).unwrap();
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let report = cook().unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    assert_eq!(archive.entries().len(), 5);
+    let source = RuntimeAssetSource::from_npak_archive(Arc::new(archive));
+    let load = |id: &str| prepare_asset(&source, id.parse().unwrap(), &Material2dLoader).unwrap();
+    let first = load(MATERIAL);
+    let second = load(OTHER);
+    let product = |id: &str| AssetProductRef::primary(id.parse().unwrap());
+    for (material, image) in [(&first, super::PNG), (&second, SECOND_IMAGE)] {
+        assert_eq!(material.dependencies().len(), 2);
+        assert!(material.dependencies().contains(&product(SHADER)));
+        assert!(material.dependencies().contains(&product(image)));
+    }
+    let mut a = first.value().0.clone();
+    let b = &second.value().0;
+    assert_eq!(a.uniform_bytes(), live.value().0.uniform_bytes());
+    assert_eq!(a.textures(), live.value().0.textures());
+    assert_ne!(
+        a.generation().declaration().binding_digest(),
+        b.generation().declaration().binding_digest()
+    );
+    assert_eq!(
+        a.parameters()["progress"],
+        MaterialParameterValue::F32(0.45)
+    );
+    assert_eq!(b.parameters()["progress"], MaterialParameterValue::F32(0.8));
+    let texture = |id: &str| TextureRef::product(AssetProductRef::primary(id.parse().unwrap()));
+    assert_eq!(a.get_texture("noise"), Some(&texture(super::PNG)));
+    assert_eq!(b.get_texture("noise"), Some(&texture(SECOND_IMAGE)));
+    assert!(a.set_texture("noise", texture(SECOND_IMAGE)).unwrap());
+    assert_eq!(a.get_texture("noise"), b.get_texture("noise"));
+    assert_ne!(a.get_texture("noise"), first.value().0.get_texture("noise"));
+    drop(source);
+    // A cached descriptor must be re-proved against a changed hook.
+    fs::write(assets.join("effect.2d.wesl"), SPRITE).unwrap();
+    assert!(cook().is_err());
 }

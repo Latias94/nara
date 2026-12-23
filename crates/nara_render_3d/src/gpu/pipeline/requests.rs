@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use nara_ecs::Entity;
 
 use crate::{
-    CameraShading3d, Material3d,
+    CameraShading3d, ShaderMaterial3d,
     gpu::{batch::ViewBatches, scene::Scene, shadows},
 };
 
@@ -45,7 +45,7 @@ pub(in crate::gpu) struct MaterialRequests {
 pub(super) struct MaterialRequest {
     pub(super) index: usize,
     pub(super) uses_tier2: bool,
-    pub(super) material: Material3d,
+    pub(super) material: ShaderMaterial3d,
     pub(super) recorded: HashSet<PassPipeline>,
     pub(super) candidate: HashSet<PassPipeline>,
     pub(super) scene_color: bool,

@@ -2,41 +2,40 @@ use std::sync::LazyLock;
 
 use nara_asset::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
-    WESL_SHADER_EXTENSIONS, WESL_SHADER_IMPORTER,
+    SHADER_2D_EXTENSIONS, SHADER_2D_IMPORTER,
 };
 use nara_render_core::shader::{
     lower_project_wesl, register_post_process_wesl_importer, wesl_library_fingerprint,
 };
 
-use super::SpriteMaterialAsset;
+use super::Shader2dAsset;
 
 /// Registers the `.2d.wesl` sprite hook and full post-process shader importers.
 /// Imported modules are scoped to the asset root and the products contain plain WGSL.
 /// Sidecar settings may be `()` or a record such as `(features: {"FLAG": true})`.
 pub fn register_wesl_importers(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
     let mut staged = importers.clone();
-    staged.register(SpriteWeslImporter)?;
+    staged.register(Shader2dImporter)?;
     register_post_process_wesl_importer(&mut staged)?;
     *importers = staged;
     Ok(())
 }
 
-struct SpriteWeslImporter;
+struct Shader2dImporter;
 
-impl AssetImporter for SpriteWeslImporter {
+impl AssetImporter for Shader2dImporter {
     fn id(&self) -> &str {
-        WESL_SHADER_IMPORTER
+        SHADER_2D_IMPORTER
     }
 
     fn version(&self) -> &str {
-        // Invalidate sprite import caches for the NS2S cook path.
         static SPRITE: LazyLock<String> =
-            LazyLock::new(|| format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint()));
+            LazyLock::new(|| format!("nara.shader-2d.wgsl.v3.{}", wesl_library_fingerprint()));
         &SPRITE
     }
 
     fn extensions(&self) -> &[&str] {
-        WESL_SHADER_EXTENSIONS
+        SHADER_2D_EXTENSIONS
     }
 
     fn source_limit(&self) -> usize {
@@ -44,12 +43,27 @@ impl AssetImporter for SpriteWeslImporter {
     }
 
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
-        let shader = lower_project_wesl(bytes, ctx)?;
-        SpriteMaterialAsset::validate_lowered_shader(&shader).map_err(ImportError::adapter)?;
+        let wgsl = if ctx
+            .source_path()
+            .and_then(nara_asset::classify_authoring_suffix)
+            .is_some_and(|s| s.suffix().ends_with("wgsl"))
+        {
+            ctx.meta().settings::<()>().map_err(ImportError::adapter)?;
+            bytes.to_vec()
+        } else {
+            let shader = lower_project_wesl(bytes, ctx)?;
+            if shader.has_module_directives() {
+                return Err(ImportError::adapter(super::ShaderCompileError::Interface(
+                    "material hooks cannot add module-wide shader directives".into(),
+                )));
+            }
+            shader.into_wgsl().into_bytes()
+        };
+        Shader2dAsset::from_cooked(&wgsl).map_err(ImportError::adapter)?;
         Ok(ImportedBundle::primary_only(
             ctx.source_id(),
-            NpakEntryKind::Shader,
-            shader.into_wgsl().into_bytes(),
+            NpakEntryKind::Shader2d,
+            wgsl,
             Vec::new(),
         ))
     }

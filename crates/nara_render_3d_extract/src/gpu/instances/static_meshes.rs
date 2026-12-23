@@ -1,7 +1,7 @@
 use super::*;
 use nara_asset::{AssetProductRef, AssetVersion};
 use nara_ecs::{Component, QueryState, With, bevy_ecs::change_detection::ContiguousRef};
-use nara_render_data::{Lightmap3d, Lightmap3dSource, StandardMaterial3d};
+use nara_render_data::{DetailLayer3d, Lightmap3d, Lightmap3dSource};
 use nara_scene::spatial::{ChildOf, WorldOriginOffset3d};
 
 type MeshQuery = (
@@ -115,11 +115,10 @@ pub(super) struct StaticMeshes {
     presentation: bool,
     lightmaps: bool,
     material: Column<StandardMaterial>,
-    surface: Column<StandardMaterial3d>,
     overrides: Column<nara_render_data::MaterialParameterOverrides>,
     detail: Column<DetailLayer3d>,
     detail_images: Option<AssetSlotRevision>,
-    shader: Column<Material3d>,
+    shader: Column<ShaderMaterial3d>,
     instance: Column<MaterialInstanceData3d>,
     layers: Column<RenderLayers>,
     teleport: Column<nara_app::SpatialDiscontinuity>,
@@ -211,7 +210,6 @@ impl StaticMeshes {
                 && self.lightmaps == lightmaps
                 && self.origin == origin
                 && collect_changes(&mut self.material, world, since, now, cache)
-                && collect_changes(&mut self.surface, world, since, now, cache)
                 && collect_changes(&mut self.overrides, world, since, now, cache)
                 && collect_changes(&mut self.detail, world, since, now, cache)
                 && Self::collect_values(&mut self.instance, cache, world, |_, value, order| {
@@ -223,7 +221,7 @@ impl StaticMeshes {
                     let old = table.materials.get(draw.material);
                     let shader = table.live_materials.resolve(world, Some(authored));
                     let inputs = MaterialInputs::new(old.source.as_ref(), shader);
-                    old.authored_generation() != shader.map(Material3d::material_gen)
+                    old.authored_generation() != shader.map(ShaderMaterial3d::material_gen)
                         || MaterialRoute::new(&inputs, table.last_good.get(&entity).copied()) != draw.route
                 }, since, now)
                 && collect_changes(&mut self.outline, world, since, now, cache)

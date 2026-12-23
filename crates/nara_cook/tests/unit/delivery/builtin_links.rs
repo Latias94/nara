@@ -340,7 +340,7 @@ export component Hud() {
                 owner: actual_owner,
                 reference,
                 expected: NpakEntryKind::Image,
-                actual: NpakEntryKind::Material,
+                actual: NpakEntryKind::Material2d,
             }) if actual_owner == owner && reference == material2d_ref
         ));
 
@@ -371,7 +371,7 @@ export component Hud() {
                         owner: actual_owner,
                         reference,
                         expected: NpakEntryKind::Image,
-                        actual: NpakEntryKind::Material,
+                        actual: NpakEntryKind::Material2d,
                     }) if actual_owner == owner && reference == material2d_ref
                 ),
                 "{field}"

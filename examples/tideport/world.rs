@@ -443,13 +443,14 @@ struct Stonework {
 
 impl Stonework {
     fn spawn(self, world: &mut World, root: Entity) -> DemoResult {
-        let surface = StandardMaterial3d {
+        let surface = DetailLayer3d {
             triplanar_scale: 0.35,
             triplanar_sharpness: 6.0,
             detail_uv_scale: 4.0,
             detail_albedo_strength: 0.14,
             detail_roughness_strength: 0.18,
             detail_normal_strength: 0.22,
+            ..Default::default()
         };
         let dry = world.resource::<HarborPaint>().dry.clone();
         for (parts, mesh) in [
@@ -462,7 +463,7 @@ impl Stonework {
                     ChildOf(root),
                     MultiMesh3d::from_mesh(mesh, MultiMesh3dInstances::new(parts)?),
                     dry.clone(),
-                    surface,
+                    surface.clone(),
                 ))
                 .id();
             world.resource_mut::<HarborPaint>().batches.push(batch);

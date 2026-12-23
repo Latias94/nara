@@ -37,7 +37,12 @@ pub fn builtin_subsystem_schemas() -> Result<Vec<ComponentSchema>, ComponentCode
     #[cfg(feature = "schema-2d")]
     schemas.extend(nara_physics2d::builtin_physics2d_schemas()?);
     #[cfg(feature = "schema-3d")]
-    schemas.extend(nara_physics3d::builtin_physics3d_schemas()?);
+    for schema in nara_physics3d::builtin_physics3d_schemas()? {
+        // Both physics plugins publish the same contact material.
+        if !schemas.contains(&schema) {
+            schemas.push(schema);
+        }
+    }
     Ok(schemas)
 }
 

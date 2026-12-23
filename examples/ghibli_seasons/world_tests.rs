@@ -281,7 +281,7 @@ fn fixed_climate_keeps_static_components_clean_and_wind_live() -> DemoResult<()>
         GiEmissiveProxy3d,
         SurfaceAccumulationWarmSource3d,
         DepthOfFieldSettings,
-        Material3d,
+        ShaderMaterial3d,
         GpuParticleEmitter3d,
         FoliageField3d,
         Water3d

@@ -1,0 +1,5 @@
+fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {
+    let noise_value = textureSample(noise, sprite_sampler, uv).r;
+    let edge = smoothstep(material_parameters.progress, material_parameters.progress + 0.1, noise_value);
+    return mix(material_parameters.edge_color, sampled * tint, edge);
+}

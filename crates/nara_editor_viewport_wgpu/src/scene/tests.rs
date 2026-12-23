@@ -4,7 +4,7 @@ use nara_asset::{AssetScanMode, AssetSourcePath, image::ImageImportError};
 use nara_core::Quat;
 use nara_core::vfs::VfsPath;
 use nara_editor_viewport::viewport::{PanelPoint, PanelSize, WorldPoint};
-use nara_render_2d::material::SpriteMaterialAssetError;
+use nara_render_2d::material::Material2dAssetError;
 use nara_render_data::{
     LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d,
     Unlit2d,
@@ -395,24 +395,125 @@ fn image_ids_share_residency_and_bad_edits_leave_the_preview_intact() {
 }
 
 #[test]
+fn material_only_image_and_project_shader_refresh_in_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [texture, material, shader, module] = [1, 2, 3, 4].map(asset_id);
+    write_image(root, "assets/mask.png", texture, PNG);
+    let path = "assets/mask.mat2d.ron";
+    fs::write(
+        root.join(path),
+        format!(r#"Material2d(shader: "{shader}", textures: {{"mask": "{texture}"}})"#),
+    )
+    .unwrap();
+    write_sidecar(root, path, material, nara_asset::MATERIAL_2D_IMPORTER);
+    fs::write(
+        root.join("assets/tuning.wesl"),
+        "fn gain() -> f32 { return 0.25; }",
+    )
+    .unwrap();
+    write_sidecar(
+        root,
+        "assets/tuning.wesl",
+        module,
+        nara_asset::SHADER_LIB_IMPORTER,
+    );
+    fs::write(
+        root.join("assets/mask.2d.wesl"),
+        r#"import package::tuning::gain;
+        @if(BOOST) fn factor() -> f32 { return gain(); }
+        @else fn factor() -> f32 { return 1.0; }
+        fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {
+            return sampled * tint * textureSample(mask, sprite_sampler, uv) * factor();
+        }"#,
+    )
+    .unwrap();
+    let toggle = |enabled: bool| {
+        fs::write(root.join("assets/mask.2d.wesl.meta"), format!(
+        r#"AssetMeta(id: "{shader}", importer: "nara.shader-2d", settings: (features: {{"BOOST": {enabled}}}))"#)).unwrap()
+    };
+    toggle(true);
+    let mut sprite = sprite_entity(entity_id(1), 0, None);
+    sprite
+        .set(&SpriteSource {
+            material: Some(material),
+            ..Default::default()
+        })
+        .unwrap();
+    let doc = document(vec![sprite]);
+    let source = DirAssetSource::new(root).unwrap();
+    let load = |old: &PreviewAssets| PreviewAssets::load(&doc, &source, &scan(root), old).unwrap();
+    let first = load(&PreviewAssets::default());
+    let check = |assets: &PreviewAssets, expected: &str| {
+        let wgsl = assets
+            .material(material)
+            .unwrap()
+            .generation()
+            .shader()
+            .user_source();
+        assert!(!wgsl.contains("import package"));
+        assert!(wgsl.contains(expected), "{wgsl}");
+    };
+    check(&first, "0.25");
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&first)).unwrap();
+    let product = AssetProductRef::primary(texture);
+    let handle = scene
+        .world()
+        .resource::<AssetServer>()
+        .get_product_handle::<ImageAsset>(product)
+        .unwrap();
+    let hash = |scene: &PreviewScene| {
+        scene
+            .world()
+            .resource::<Assets<ImageAsset>>()
+            .get(handle)
+            .unwrap()
+            .content_hash()
+    };
+    let original = hash(&scene);
+    fs::write(
+        root.join("assets/mask.png.meta"),
+        format!(r#"AssetMeta(id: "{texture}", importer: "nara.image", settings: (srgb: false))"#),
+    )
+    .unwrap();
+    let updated = load(&first);
+    assert!(!first.same_content(&updated));
+    scene.install_document(&doc, Some(&updated)).unwrap();
+    assert_ne!(original, hash(&scene));
+    fs::write(
+        root.join("assets/tuning.wesl"),
+        "fn gain() -> f32 { return 0.75; }",
+    )
+    .unwrap();
+    let changed = load(&updated);
+    assert!(!updated.same_content(&changed));
+    check(&changed, "0.75");
+    toggle(false);
+    let disabled = load(&changed);
+    assert!(!disabled.same_content(&changed));
+    check(&disabled, "return 1.0;");
+}
+
+#[test]
 fn prepared_material_reloads_use_shader_identity_and_keep_the_last_good_binding() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let image_id = asset_id(1);
     let material_id = asset_id(2);
     let shader_id = asset_id(3);
-    let material = "assets/sprite.material.ron";
-    let shader = "assets/sprite.wgsl";
+    let material = "assets/sprite.mat2d.ron";
+    let shader = "assets/sprite.2d.wgsl";
     let shader_code = "fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> { return sampled * tint * material_parameters.color; }";
     write_image(root, "assets/sprite.png", image_id, PNG);
     fs::write(
         root.join(material),
-        format!("SpriteMaterial(shader: \"{shader_id}\")"),
+        format!("Material2d(shader: \"{shader_id}\", parameters: {{\"color\": Vec4((1.0,1.0,1.0,1.0))}})"),
     )
     .unwrap();
-    write_sidecar(root, material, material_id, "nara.material");
+    write_sidecar(root, material, material_id, "nara.material-2d");
     fs::write(root.join(shader), shader_code).unwrap();
-    write_sidecar(root, shader, shader_id, "nara.shader");
+    write_sidecar(root, shader, shader_id, "nara.shader-2d");
 
     let id = entity_id(1);
     let mut sprite = sprite_entity(id, 0, Some(image_id));
@@ -430,7 +531,7 @@ fn prepared_material_reloads_use_shader_identity_and_keep_the_last_good_binding(
     let binding = scene
         .runtime
         .world()
-        .get::<Material2dBinding>(entity)
+        .get::<ShaderMaterial2d>(entity)
         .unwrap()
         .clone();
 
@@ -439,14 +540,14 @@ fn prepared_material_reloads_use_shader_identity_and_keep_the_last_good_binding(
         panic!("invalid WGSL was accepted");
     };
     assert!(matches!(&error, PreviewError::Material(details) if details.path == shader));
-    assert!(error.source().unwrap().is::<SpriteMaterialAssetError>());
+    assert!(error.source().unwrap().is::<Material2dAssetError>());
     assert_eq!(
-        scene.runtime.world().get::<Material2dBinding>(entity),
+        scene.runtime.world().get::<ShaderMaterial2d>(entity),
         Some(&binding)
     );
     assert_eq!(scene.images[&image_id].handle, handle);
 
-    let moved = "assets/moved.wgsl";
+    let moved = "assets/moved.2d.wgsl";
     fs::rename(root.join(shader), root.join(moved)).unwrap();
     fs::rename(
         root.join(format!("{shader}.meta")),
@@ -459,7 +560,7 @@ fn prepared_material_reloads_use_shader_identity_and_keep_the_last_good_binding(
 
     fs::write(
         root.join(material),
-        format!("SpriteMaterial(shader: \"{shader_id}\", color: (0.4,1.0,1.0,1.0))"),
+        format!("Material2d(shader: \"{shader_id}\", parameters: {{\"color\": Vec4((0.4,1.0,1.0,1.0))}})"),
     )
     .unwrap();
     fs::write(
@@ -479,7 +580,7 @@ fn prepared_material_reloads_use_shader_identity_and_keep_the_last_good_binding(
     let installed = scene
         .runtime
         .world()
-        .get::<Material2dBinding>(entity)
+        .get::<ShaderMaterial2d>(entity)
         .unwrap();
     assert_ne!(
         installed.generation().shader().digest(),

@@ -6,8 +6,8 @@ fn built_in_wire_tags_remain_stable() {
     let builtin = [
         Scene,
         Image,
-        Shader,
-        Material,
+        Shader2d,
+        Material2d,
         Raw,
         Audio,
         Font,
@@ -16,7 +16,7 @@ fn built_in_wire_tags_remain_stable() {
         PropertyAnimation,
         Mesh,
         Skeleton,
-        Material3d,
+        NpakEntryKind::Material3d,
         Model,
         PostProcessShader,
         FretBundle,
@@ -25,7 +25,7 @@ fn built_in_wire_tags_remain_stable() {
         NavMesh3d,
         Prefab,
         AnimationGraph,
-        Material3dShader,
+        Shader3d,
         LocalizationCatalog,
         DataTable,
         Timeline,
@@ -45,6 +45,9 @@ fn built_in_wire_tags_remain_stable() {
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
     }
     for (kind, name) in [
+        (Shader2d, "shader2d"),
+        (Material2d, "material2d"),
+        (Shader3d, "shader3d"),
         (LocalizationCatalog, "localization_catalog"),
         (DataTable, "data_table"),
         (Timeline, "timeline"),

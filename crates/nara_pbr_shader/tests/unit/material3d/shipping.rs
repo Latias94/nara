@@ -4,7 +4,7 @@ const PRODUCT: &[u8] = include_bytes!("../../fixtures/tint.nm3s");
 
 #[test]
 fn material_shader_round_trips_real_wesl_product() {
-    let shader = Material3dShaderAsset::from_cooked(PRODUCT).unwrap();
+    let shader = Shader3dAsset::from_cooked(PRODUCT).unwrap();
     assert_eq!(shader.encode_cooked().unwrap(), PRODUCT);
     let compiled = shader.compiled();
     assert!(compiled.hooks().lighting_custom);
@@ -15,24 +15,24 @@ fn material_shader_round_trips_real_wesl_product() {
 
 #[test]
 fn material_shader_rejects_invalid_wire_and_limits() {
-    use Material3dShaderAssetError as Error;
+    use Shader3dAssetError as Error;
     for len in 0..PRODUCT.len() {
-        assert!(Material3dShaderAsset::from_cooked(&PRODUCT[..len]).is_err());
+        assert!(Shader3dAsset::from_cooked(&PRODUCT[..len]).is_err());
     }
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&vec![0; MAX_BYTES + 1]),
+        Shader3dAsset::from_cooked(&vec![0; MAX_BYTES + 1]),
         Err(Error::Limit)
     ));
     let mut bytes = PRODUCT.to_vec();
     bytes[8] = 0;
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&bytes),
+        Shader3dAsset::from_cooked(&bytes),
         Err(Error::HookAbi(0))
     ));
     bytes[8] = 1;
     bytes[4] = 1;
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&bytes),
+        Shader3dAsset::from_cooked(&bytes),
         Err(Error::Version(1))
     ));
     // Mutate each independent digest, recomputing the outer checksum. A valid
@@ -54,7 +54,7 @@ fn material_shader_rejects_invalid_wire_and_limits() {
         bytes[offset] ^= 0x80;
         let (body, digest) = bytes.split_last_chunk_mut::<32>().unwrap();
         digest.copy_from_slice(blake3::hash(body).as_bytes());
-        assert!(Material3dShaderAsset::from_cooked(&bytes).is_err());
+        assert!(Shader3dAsset::from_cooked(&bytes).is_err());
     }
 }
 

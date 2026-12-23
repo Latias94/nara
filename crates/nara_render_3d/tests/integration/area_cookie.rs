@@ -532,7 +532,7 @@ fn minified_repeat_cookie_keeps_linear_average_across_phase_and_atlas_neighbors(
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn vulkan_lean_pbr_samples_cookies_at_thirteen_texture_slots() {
-    use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier};
+    use nara_render_3d::{Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
     use nara_render_core::shader::WeslSource;
 
     let mut fixture = Fixture::new(13);
@@ -543,7 +543,7 @@ fn vulkan_lean_pbr_samples_cookies_at_thirteen_texture_slots() {
          }",
     )
     .with_features(&[("PASSTHROUGH", true)]);
-    let lean = Material3d::from_wesl_with_options(
+    let lean = ShaderMaterial3d::from_wesl_with_options(
         shader,
         Material3dOptions {
             tier: MaterialLayoutTier::LeanPbr,

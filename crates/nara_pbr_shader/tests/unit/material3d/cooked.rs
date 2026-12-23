@@ -17,8 +17,8 @@ const SOURCE_LENGTH_OFFSET: usize = 18;
 const AUTHORED_OFFSET: usize = 22;
 const PARAMETER_COUNT_OFFSET: usize = 26;
 
-fn material(source: &str) -> Material3dShaderAsset {
-    Material3dShaderAsset::from_compiled(
+fn material(source: &str) -> Shader3dAsset {
+    Shader3dAsset::from_compiled(
         compile_material_3d(source, None, Material3dOptions::default()).unwrap(),
     )
 }
@@ -62,10 +62,10 @@ fn round_trips_declared_and_reflected_parameters_and_resources() {
                 uses_scene_color: tier != MaterialLayoutTier::FullPbr,
             };
             let compiled = compile_material_3d(&source, declared, options).unwrap();
-            let shader = Material3dShaderAsset::from_compiled(compiled);
+            let shader = Shader3dAsset::from_compiled(compiled);
             let bytes = shader.encode_cooked().unwrap();
             assert_eq!(&bytes[..12], b"NM3S\x02\0\0\0\x01\0\0\0");
-            let cooked = Material3dShaderAsset::from_cooked(&bytes).unwrap();
+            let cooked = Shader3dAsset::from_cooked(&bytes).unwrap();
             assert_eq!(cooked.encode_cooked().unwrap(), bytes);
             let (original, decoded) = (shader.compiled(), cooked.compiled());
             assert_eq!(decoded.source(), original.source());
@@ -107,7 +107,7 @@ fn round_trips_raw_matrix_uniform_and_revalidates_binding_metadata() {
     );
     assert!(shader.compiled().parameter_layout().is_none());
     let bytes = shader.encode_cooked().unwrap();
-    let cooked = Material3dShaderAsset::from_cooked(&bytes).unwrap();
+    let cooked = Shader3dAsset::from_cooked(&bytes).unwrap();
     assert_eq!(cooked.encode_cooked().unwrap(), bytes);
     assert!(cooked.compiled().parameter_layout().is_none());
     assert_eq!(
@@ -122,8 +122,8 @@ fn round_trips_raw_matrix_uniform_and_revalidates_binding_metadata() {
     generated[FLAGS_OFFSET] |= GENERATED_PARAMETERS;
     sign(&mut generated);
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&generated),
-        Err(Material3dShaderAssetError::Format)
+        Shader3dAsset::from_cooked(&generated),
+        Err(Shader3dAssetError::Format)
     ));
 
     let mut wrong_size = bytes[..bytes.len() - DIGEST_BYTES].to_vec();
@@ -131,25 +131,25 @@ fn round_trips_raw_matrix_uniform_and_revalidates_binding_metadata() {
     wrong_size[size_offset..size_offset + 8].copy_from_slice(&16u64.to_le_bytes());
     sign(&mut wrong_size);
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&wrong_size),
-        Err(Material3dShaderAssetError::Metadata)
+        Shader3dAsset::from_cooked(&wrong_size),
+        Err(Shader3dAssetError::Metadata)
     ));
 }
 
 #[test]
 fn rejects_invalid_envelopes_and_resigned_metadata() {
-    use Material3dShaderAssetError as Error;
+    use Shader3dAssetError as Error;
 
     let shader = material(LIGHTING);
     let bytes = shader.encode_cooked().unwrap();
     for len in [0, 4, 12, 26, bytes.len() - 1] {
-        assert!(Material3dShaderAsset::from_cooked(&bytes[..len]).is_err());
+        assert!(Shader3dAsset::from_cooked(&bytes[..len]).is_err());
     }
     let mut extended = bytes.clone();
     extended.push(0);
-    assert!(Material3dShaderAsset::from_cooked(&extended).is_err());
+    assert!(Shader3dAsset::from_cooked(&extended).is_err());
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&vec![0; MAX_BYTES + 1]),
+        Shader3dAsset::from_cooked(&vec![0; MAX_BYTES + 1]),
         Err(Error::Limit)
     ));
     let (body, digest) = bytes.split_last_chunk::<DIGEST_BYTES>().unwrap();
@@ -160,7 +160,7 @@ fn rejects_invalid_envelopes_and_resigned_metadata() {
         digest
     );
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&corrupted),
+        Shader3dAsset::from_cooked(&corrupted),
         Err(Error::Digest)
     ));
 
@@ -169,7 +169,7 @@ fn rejects_invalid_envelopes_and_resigned_metadata() {
         invalid[8..12].copy_from_slice(&abi.to_le_bytes());
         sign(&mut invalid);
         assert!(matches!(
-            Material3dShaderAsset::from_cooked(&invalid),
+            Shader3dAsset::from_cooked(&invalid),
             Err(Error::HookAbi(version)) if version == abi
         ));
     }
@@ -189,7 +189,7 @@ fn rejects_invalid_envelopes_and_resigned_metadata() {
         invalid[offset..offset + replacement.len()].copy_from_slice(replacement);
         sign(&mut invalid);
         assert!(
-            Material3dShaderAsset::from_cooked(&invalid).is_err(),
+            Shader3dAsset::from_cooked(&invalid).is_err(),
             "offset {offset}"
         );
     }
@@ -199,12 +199,12 @@ fn rejects_invalid_envelopes_and_resigned_metadata() {
     altered_base[source_start] ^= 1;
     sign(&mut altered_base);
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&altered_base),
+        Shader3dAsset::from_cooked(&altered_base),
         Err(Error::Metadata)
     ));
 }
 
-fn replace_authored(shader: &Material3dShaderAsset, authored: &str) -> Vec<u8> {
+fn replace_authored(shader: &Shader3dAsset, authored: &str) -> Vec<u8> {
     let mut bytes = shader.encode_cooked().unwrap();
     let compiled = shader.compiled();
     bytes.truncate(
@@ -228,8 +228,8 @@ fn revalidates_uniformity_and_the_tier_budget_after_digest_verification() {
     );
     let bytes = replace_authored(&shader, &divergent);
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&bytes),
-        Err(Material3dShaderAssetError::Shader(ShaderCompileError::Invalid(message)))
+        Shader3dAsset::from_cooked(&bytes),
+        Err(Shader3dAssetError::Shader(ShaderCompileError::Invalid(message)))
             if message.contains("dpdx")
     ));
 
@@ -240,8 +240,8 @@ fn revalidates_uniformity_and_the_tier_budget_after_digest_verification() {
     );
     let bytes = replace_authored(&shader, &over_budget);
     assert!(matches!(
-        Material3dShaderAsset::from_cooked(&bytes),
-        Err(Material3dShaderAssetError::Shader(
+        Shader3dAsset::from_cooked(&bytes),
+        Err(Shader3dAssetError::Shader(
             ShaderCompileError::BindingBudget { .. }
         ))
     ));
@@ -257,7 +257,7 @@ fn material_shader_wesl_fixture_matches_cook() {
         |_, _| unreachable!(),
     )
     .unwrap();
-    let bytes = Material3dShaderAsset::from_compiled(shader)
+    let bytes = Shader3dAsset::from_compiled(shader)
         .encode_cooked()
         .unwrap();
     assert_eq!(bytes, include_bytes!("../../fixtures/tint.nm3s"));
@@ -277,7 +277,7 @@ fn restores_view_and_motion_bindings_for_vertex_displacement() {
     "#,
     );
     let bytes = shader.encode_cooked().unwrap();
-    let decoded = Material3dShaderAsset::from_cooked(&bytes).unwrap();
+    let decoded = Shader3dAsset::from_cooked(&bytes).unwrap();
     let compiled = decoded.compiled();
     assert!(compiled.view_resources().wind_field);
     assert!(compiled.hooks().vertex_displace);

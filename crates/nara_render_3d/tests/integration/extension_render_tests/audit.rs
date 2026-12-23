@@ -451,7 +451,7 @@ struct PostProcessView {
             world.spawn((
                 quad(Vec2::splat(0.9)),
                 unlit(Color::BLACK, AlphaMode::Opaque),
-                nara_render_3d::Material3d::from_wgsl(
+                nara_render_3d::ShaderMaterial3d::from_wgsl(
                     r"
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     let base = vec4f(0.0, 0.0, input.time_seconds, 1.0);
@@ -560,7 +560,7 @@ fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
 #[ignore = "requires a native WGPU adapter"]
 #[cfg(feature = "shader-reflect")]
 fn decal_exclusions_skip_indirect_displaced_multimesh_depth() {
-    use nara_render_3d::{GpuDrivenConfig, GpuDrivenMode, Material3d};
+    use nara_render_3d::{GpuDrivenConfig, GpuDrivenMode, ShaderMaterial3d};
     use nara_render_data::{
         MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, NotDecalReceiver,
     };
@@ -570,7 +570,7 @@ fn decal_exclusions_skip_indirect_displaced_multimesh_depth() {
     let image = image_target(32, 32);
     let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let view = full_view(image, camera, Mat4::IDENTITY);
-    let material = Material3d::from_wgsl(
+    let material = ShaderMaterial3d::from_wgsl(
         "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
         return VertexDisplacement(vec3f(0.01, 0.0, 0.0), input.world_normal, input.world_tangent);
     }",

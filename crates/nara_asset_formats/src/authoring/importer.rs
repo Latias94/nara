@@ -269,6 +269,12 @@ impl ImporterRegistry {
         Self::default()
     }
 
+    /// Remove the adapter and its suffix claims from this registry only.
+    pub fn unregister(&mut self, id: &str) {
+        self.importers.remove(id);
+        self.extensions.retain(|_, owner| owner != id);
+    }
+
     /// Adds an importer under its ID. A duplicate leaves the first registration in place.
     pub fn register(&mut self, importer: impl AssetImporter) -> Result<(), ImportError> {
         let id = importer.id();

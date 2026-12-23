@@ -4,7 +4,7 @@ use std::{
 };
 
 use nara_asset::{AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource};
-use nara_pbr_shader::{Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry};
+use nara_pbr_shader::{PsoAlphaMode, PsoManifest, PsoManifestEntry, Shader3dAsset};
 use nara_render_core::gpu::{
     GpuContext, GpuEpoch, PsoPrewarmQueue, RenderPassRegistry, WgpuRenderError,
 };
@@ -56,7 +56,7 @@ pub(super) struct StartupPrewarm {
     source: Option<RuntimeAssetSource>,
     unresolved: HashSet<(AssetProductRef, [u8; 32])>,
     failed: HashSet<(AssetProductRef, [u8; 32])>,
-    shaders: HashMap<[u8; 32], Material3dShaderAsset>,
+    shaders: HashMap<[u8; 32], Shader3dAsset>,
     target: RefCell<Planned>,
     epoch: Option<GpuEpoch>,
     capacity: WarmCapacity,
@@ -102,12 +102,11 @@ impl StartupPrewarm {
             if self.shaders.contains_key(&digest) {
                 return false;
             }
-            let shader =
-                match backend.read_resident(reference, Some(NpakEntryKind::Material3dShader)) {
-                    Ok(payload) => Material3dShaderAsset::from_cooked(&payload.bytes).ok(),
-                    Err(AssetLoadError::NotResident { .. }) => return true,
-                    Err(_) => None,
-                };
+            let shader = match backend.read_resident(reference, Some(NpakEntryKind::Shader3d)) {
+                Ok(payload) => Shader3dAsset::from_cooked(&payload.bytes).ok(),
+                Err(AssetLoadError::NotResident { .. }) => return true,
+                Err(_) => None,
+            };
             if let Some(shader) = shader.filter(|s| s.compiled().digest() == digest) {
                 self.shaders.insert(digest, shader);
             } else {
@@ -147,7 +146,7 @@ impl Gpu3dPass {
     pub fn set_pso_manifest_with_shaders(
         &mut self,
         manifest: PsoManifest,
-        shaders: impl IntoIterator<Item = (AssetProductRef, Material3dShaderAsset)>,
+        shaders: impl IntoIterator<Item = (AssetProductRef, Shader3dAsset)>,
     ) {
         self.install_pso_manifest(manifest, None, shaders.into_iter().collect());
     }
@@ -156,7 +155,7 @@ impl Gpu3dPass {
         &mut self,
         manifest: PsoManifest,
         source: Option<RuntimeAssetSource>,
-        preloaded: HashMap<AssetProductRef, Material3dShaderAsset>,
+        preloaded: HashMap<AssetProductRef, Shader3dAsset>,
     ) {
         self.clear_prewarming();
         let mut warm = StartupPrewarm {
@@ -275,7 +274,7 @@ impl Gpu3dPass {
                 let shader = key
                     .digest()
                     .and_then(|id| prewarm.shaders.get(&id))
-                    .map(Material3dShaderAsset::compiled)
+                    .map(Shader3dAsset::compiled)
                     .filter(|shader| key.matches_custom(shader));
                 pipelines.prewarm_one(key.clone(), shader, *pass, frame, budget.is_some())
             });

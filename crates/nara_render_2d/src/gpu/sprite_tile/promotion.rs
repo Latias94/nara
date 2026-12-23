@@ -1,5 +1,5 @@
 use crate::{
-    material::{Material2dBinding, Material2dGeneration},
+    material::{Material2dGeneration, ShaderMaterial2d},
     sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind, SpriteBatches},
 };
 use nara_ecs::{Entity, World};
@@ -205,7 +205,7 @@ impl LastGoodMaterials {
                 (Owner::Entity(entity), Some(packet)) => {
                     packet.views().iter().any(|view| view.id == slot.view)
                         && world
-                            .get::<Material2dBinding>(entity)
+                            .get::<ShaderMaterial2d>(entity)
                             .is_some_and(|binding| {
                                 family(binding) == family(&active.capture.binding)
                             })
@@ -287,7 +287,7 @@ impl DrawOwners {
         index: usize,
         view: &ExtractedView,
         raster: DrawPipelineKey,
-        binding: &Material2dBinding,
+        binding: &ShaderMaterial2d,
     ) -> bool {
         let count = self.entities.get(&index).map_or(1, Vec::len);
         (0..count).any(|instance| {
@@ -527,7 +527,7 @@ impl NativeScene {
     }
 }
 
-fn family(binding: &Material2dBinding) -> &str {
+fn family(binding: &ShaderMaterial2d) -> &str {
     binding.generation().declaration().id()
 }
 

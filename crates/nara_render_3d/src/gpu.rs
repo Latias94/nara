@@ -5,7 +5,7 @@ use crate::{
 };
 use nara_asset::AssetProductRef;
 use nara_ecs::{CachedQuery, Entity};
-use nara_pbr_shader::{Material3dShaderAsset, PsoManifest};
+use nara_pbr_shader::{PsoManifest, Shader3dAsset};
 use nara_render_core::{
     ExtractedView, RenderTarget, RenderViewId, ViewLoadOp,
     gpu::{
@@ -229,7 +229,7 @@ impl Gpu3dPass {
         context: &GpuContext,
         manifest: &PsoManifest,
         target: &PsoPrewarmTarget,
-        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
+        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Shader3dAsset>,
     ) -> Result<PsoPrewarmReport, WgpuRenderError> {
         self.prewarm_pso_view(context, manifest, target, None, resolve_shader)
     }
@@ -241,7 +241,7 @@ impl Gpu3dPass {
         manifest: &PsoManifest,
         target: &PsoPrewarmTarget,
         demand: Option<PsoPrewarmDemand>,
-        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
+        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Shader3dAsset>,
     ) -> Result<PsoPrewarmReport, WgpuRenderError> {
         self.prewarm_pso_views(
             context,
@@ -255,7 +255,7 @@ impl Gpu3dPass {
         &mut self,
         context: &GpuContext,
         views: impl IntoIterator<Item = (&'m PsoManifest, PsoPrewarmTarget, Option<PsoPrewarmDemand>)>,
-        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
+        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Shader3dAsset>,
     ) -> Result<PsoPrewarmReport, WgpuRenderError> {
         let start = nara_app::profiling::TraceInstant::now();
         let mut plan = pipeline::WarmPlan::default();

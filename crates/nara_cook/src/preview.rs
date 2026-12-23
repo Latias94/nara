@@ -41,6 +41,9 @@ fn preview_importers(
     mut importers: ImporterRegistry,
     project_schemas: &ComponentSchemaCatalog,
 ) -> Result<ImporterRegistry, ImportError> {
+    // The Cook adapter caches a descriptor awaiting the linked shader proof. Preview
+    // reads the source RON so the loader can validate the live shader and track images.
+    importers.unregister(nara_asset::MATERIAL_2D_IMPORTER);
     let schemas = Arc::new(project_scene_schemas(project_schemas).map_err(ImportError::adapter)?);
     let fingerprint = schemas.fingerprint();
     for (importer, kind, version) in [

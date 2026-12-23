@@ -11,10 +11,10 @@ use nara_core::{Color, Vec2};
 use nara_reflect::ComponentTypeId;
 use nara_render_2d::{
     material::{
-        Material2dBinding,
+        ShaderMaterial2d,
         combat_fx::{FlashWhite, flash_white},
     },
-    mesh2d::{Mesh2d, Mesh2dMaterial, Mesh2dMaterialExtension, WebGpuFallbackPolicy},
+    mesh2d::{Mesh2d, Mesh2dMaterialExtension, WebGpuFallbackPolicy},
     sprite::{Sprite, SpritePropertyAnimationPlugin},
 };
 use nara_render_data::{
@@ -40,7 +40,7 @@ fn app() -> App {
     app
 }
 
-fn flash(amount: f32) -> Material2dBinding {
+fn flash(amount: f32) -> ShaderMaterial2d {
     flash_white(FlashWhite {
         flash_color: Color::WHITE,
         flash_amount: amount,
@@ -70,12 +70,11 @@ fn material_tweens_isolate_sprite_and_mesh_bindings_across_cancel_reload_and_rol
         .spawn((Sprite::default(), binding.clone(), tween.clone()))
         .id();
     let sibling = world.spawn((Sprite::default(), binding.clone())).id();
-    let material = Mesh2dMaterial::new(
-        binding.clone(),
-        Mesh2dMaterialExtension::Fragment,
-        WebGpuFallbackPolicy::Stock,
-    )
-    .unwrap();
+    let material = binding
+        .clone()
+        .with_webgpu_fallback(WebGpuFallbackPolicy::Stock)
+        .with_mesh_extension(Mesh2dMaterialExtension::Fragment)
+        .unwrap();
     let mesh = Mesh2d::new(allocate_anonymous_handle().unwrap());
     let mesh_sibling = world.spawn((mesh.clone(), material.clone())).id();
     let mesh = world.spawn((mesh, material, tween)).id();
@@ -98,14 +97,7 @@ fn material_tweens_isolate_sprite_and_mesh_bindings_across_cancel_reload_and_rol
             overrides.base_color(),
             Some(Color::rgba(0.5, 0.5, 0.5, 1.0))
         );
-        let source = world
-            .get::<Material2dBinding>(entity)
-            .or_else(|| {
-                world
-                    .get::<Mesh2dMaterial>(entity)
-                    .map(Mesh2dMaterial::binding)
-            })
-            .unwrap();
+        let source = world.get::<ShaderMaterial2d>(entity).unwrap();
         assert_eq!(source.with_overrides(overrides), flash(0.5));
         assert_eq!(source, &binding);
         world.get_mut::<Tween2d>(entity).unwrap().cancel();
@@ -116,7 +108,7 @@ fn material_tweens_isolate_sprite_and_mesh_bindings_across_cancel_reload_and_rol
     world.entity_mut(sprite).insert(flash(0.375));
     assert_eq!(
         world
-            .get::<Material2dBinding>(sprite)
+            .get::<ShaderMaterial2d>(sprite)
             .unwrap()
             .with_overrides(world.get::<Overrides>(sprite).unwrap()),
         flash(0.5)
@@ -126,7 +118,7 @@ fn material_tweens_isolate_sprite_and_mesh_bindings_across_cancel_reload_and_rol
         assert!(app.world().get::<Overrides>(entity).is_none());
     }
     assert_eq!(
-        app.world().get::<Material2dBinding>(sprite),
+        app.world().get::<ShaderMaterial2d>(sprite),
         Some(&flash(0.375))
     );
 }

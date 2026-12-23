@@ -6,8 +6,7 @@ use std::{
 
 use nara_asset::{AssetProductRef, model::MeshTopology};
 use nara_pbr_shader::{
-    Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
-    compile_material_3d,
+    PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask, Shader3dAsset, compile_material_3d,
 };
 use nara_render_core::gpu::GpuContext;
 
@@ -60,7 +59,7 @@ fn mesh_variant(format: wgpu::TextureFormat, reflected: bool) -> PassPipeline {
 fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
     let gpu = request_gpu();
     let compiled = compiled_shader();
-    let shader = Material3dShaderAsset::from_compiled(compiled.as_ref().clone());
+    let shader = Shader3dAsset::from_compiled(compiled.as_ref().clone());
     let material = MaterialPipelineKey::custom(&compiled);
     let format = wgpu::TextureFormat::Rgba16Float;
     let first = mesh_variant(format, false);

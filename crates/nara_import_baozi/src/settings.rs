@@ -35,7 +35,7 @@ impl ImportCompatibilityPolicy {
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(crate = "serde", default, deny_unknown_fields)]
 pub struct BaoziImportSettings {
-    /// Material3d targets keyed by `material:name:<unique glTF name>`,
+    /// ShaderMaterial3d targets keyed by `material:name:<unique glTF name>`,
     /// `material:gltf:<source ordinal>`, `material:gltf:default`, `material:obj:<name>`,
     /// `material:stl:default`, or the generated default slots `material:obj-default:default`
     /// and `material:ply:default`. Replacing a material removes its embedded products.

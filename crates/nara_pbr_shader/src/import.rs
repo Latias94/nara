@@ -7,8 +7,8 @@ use nara_asset::{
 use nara_render_frame::shader::{lower_project_wesl_with, wesl_library_fingerprint_with};
 
 use crate::{
-    MATERIAL_3D_HOOK_ABI_VERSION, Material3dOptions, Material3dShaderAsset, MaterialLayoutTier,
-    NARA_MODULES, compile_material_3d, compile_material_3d_lowered,
+    MATERIAL_3D_HOOK_ABI_VERSION, Material3dOptions, MaterialLayoutTier, NARA_MODULES,
+    Shader3dAsset, compile_material_3d, compile_material_3d_lowered,
     material3d::{MAX_MATERIAL_3D_SOURCE_BYTES, material_3d_bases_fingerprint},
 };
 
@@ -22,10 +22,10 @@ mod tests;
 pub fn register_material_3d_wesl_importer(
     importers: &mut ImporterRegistry,
 ) -> Result<(), ImportError> {
-    importers.register(Material3dShaderImporter)
+    importers.register(Shader3dImporter)
 }
 
-struct Material3dShaderImporter;
+struct Shader3dImporter;
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -36,7 +36,7 @@ struct Material3dSettings {
     uses_scene_color: bool,
 }
 
-impl AssetImporter for Material3dShaderImporter {
+impl AssetImporter for Shader3dImporter {
     fn id(&self) -> &str {
         SHADER_3D_IMPORTER
     }
@@ -80,12 +80,12 @@ impl AssetImporter for Material3dShaderImporter {
             compile_material_3d_lowered(&lowered, None, options)
         }
         .map_err(ImportError::adapter)?;
-        let cooked = Material3dShaderAsset::from_compiled(compiled)
+        let cooked = Shader3dAsset::from_compiled(compiled)
             .encode_cooked()
             .map_err(ImportError::adapter)?;
         Ok(ImportedBundle::primary_only(
             context.source_id(),
-            NpakEntryKind::Material3dShader,
+            NpakEntryKind::Shader3d,
             cooked,
             Vec::new(),
         ))

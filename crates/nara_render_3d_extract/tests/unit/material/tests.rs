@@ -68,7 +68,7 @@ fn parameters(strength: f32) -> Tint {
 
 #[test]
 fn parameterless_extensions_keep_the_stock_interface() {
-    let mut material = Material3d::from_wgsl(PLAIN).unwrap();
+    let mut material = ShaderMaterial3d::from_wgsl(PLAIN).unwrap();
     assert!(material.uniform_data().is_none());
     assert!(material.parameter_values().is_none());
     assert!(matches!(
@@ -78,15 +78,15 @@ fn parameterless_extensions_keep_the_stock_interface() {
     let unresolved =
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.unknown; }";
     assert!(matches!(
-        Material3d::from_wgsl(unresolved),
+        ShaderMaterial3d::from_wgsl(unresolved),
         Err(ShaderCompileError::Invalid(_))
     ));
     assert!(matches!(
-        Material3d::from_wgsl(&" ".repeat(64 * 1024 + 1)),
+        ShaderMaterial3d::from_wgsl(&" ".repeat(64 * 1024 + 1)),
         Err(ShaderCompileError::TooLarge)
     ));
     let hook = format!("fn fullscreen_position() -> vec2f {{ return vec2f(0.0); }}\n{PLAIN}");
-    Material3d::from_wgsl(&hook).unwrap();
+    ShaderMaterial3d::from_wgsl(&hook).unwrap();
 }
 
 #[test]
@@ -98,18 +98,19 @@ fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
         Material3dOptions::default(),
     )
     .unwrap();
-    let cooked = Material3dShaderAsset::from_compiled(compiled)
+    let cooked = Shader3dAsset::from_compiled(compiled)
         .encode_cooked()
         .unwrap();
-    let shader = Material3dShaderAsset::from_cooked(&cooked).unwrap();
-    let typed = Material3d::from_cooked_parameters(&shader, &tint).unwrap();
+    let shader = Shader3dAsset::from_cooked(&cooked).unwrap();
+    let typed = ShaderMaterial3d::from_cooked_parameters(&shader, &tint).unwrap();
     let reflected =
-        Material3d::from_cooked_with_values(&shader, tint.parameter_values().unwrap()).unwrap();
+        ShaderMaterial3d::from_cooked_with_values(&shader, tint.parameter_values().unwrap())
+            .unwrap();
     assert_eq!(typed.digest(), shader.compiled().digest());
     assert_eq!(typed.read_parameters::<Tint>().unwrap(), tint);
     assert_eq!(typed.uniform_data(), reflected.uniform_data());
     assert!(matches!(
-        Material3d::from_cooked_parameters(&shader, &DifferentLayout { strength: 1.0 }),
+        ShaderMaterial3d::from_cooked_parameters(&shader, &DifferentLayout { strength: 1.0 }),
         Err(MaterialBindingError::ParameterLayout)
     ));
 
@@ -119,19 +120,19 @@ fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
         channel: tint.channel,
     };
     assert!(matches!(
-        Material3d::from_cooked_parameters(&shader, &different_ids),
+        ShaderMaterial3d::from_cooked_parameters(&shader, &different_ids),
         Err(MaterialBindingError::ParameterLayout)
     ));
     let source = format!(
         "struct MaterialParameters {{ strength: f32, tint: vec3f, channel: u32 }};\n\
         @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;\n{TYPED}"
     );
-    let authored = Material3dShaderAsset::from_compiled(
+    let authored = Shader3dAsset::from_compiled(
         compile_material_3d(&source, None, Material3dOptions::default()).unwrap(),
     );
-    let authored = Material3dShaderAsset::from_cooked(&authored.encode_cooked().unwrap()).unwrap();
-    let typed = Material3d::from_cooked_parameters(&authored, &tint).unwrap();
-    let rebound = Material3d::from_cooked_parameters(&authored, &different_ids).unwrap();
+    let authored = Shader3dAsset::from_cooked(&authored.encode_cooked().unwrap()).unwrap();
+    let typed = ShaderMaterial3d::from_cooked_parameters(&authored, &tint).unwrap();
+    let rebound = ShaderMaterial3d::from_cooked_parameters(&authored, &different_ids).unwrap();
     assert_eq!(typed.uniform_data(), rebound.uniform_data());
     let values = MaterialParameterValues::from([
         ("field.0".into(), MaterialParameterValue::F32(tint.strength)),
@@ -141,7 +142,7 @@ fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
         ),
         ("field.2".into(), MaterialParameterValue::U32(tint.channel)),
     ]);
-    let reflected = Material3d::from_cooked_with_values(&authored, values).unwrap();
+    let reflected = ShaderMaterial3d::from_cooked_with_values(&authored, values).unwrap();
     assert_eq!(typed.read_parameters::<Tint>().unwrap(), tint);
     assert_eq!(typed.uniform_data(), reflected.uniform_data());
 }
@@ -156,11 +157,11 @@ fn cooked_material_accepts_raw_matrix_bytes_without_a_typed_layout() {
         }
     ";
     let original = compile_material_3d(source, None, Material3dOptions::default()).unwrap();
-    let bytes = Material3dShaderAsset::from_compiled(original)
+    let bytes = Shader3dAsset::from_compiled(original)
         .encode_cooked()
         .unwrap();
-    let shader = Material3dShaderAsset::from_cooked(&bytes).unwrap();
-    let mut material = Material3d::from_cooked(&shader);
+    let shader = Shader3dAsset::from_cooked(&bytes).unwrap();
+    let mut material = ShaderMaterial3d::from_cooked(&shader);
     assert_eq!(material.digest(), shader.compiled().digest());
     let matrix = nara_core::Mat4::IDENTITY.to_cols_array();
     material.set_uniform(&matrix).unwrap();
@@ -171,7 +172,7 @@ fn cooked_material_accepts_raw_matrix_bytes_without_a_typed_layout() {
     assert_eq!(material.material_gen(), initial);
     material.validate_resources().unwrap();
     assert!(matches!(
-        Material3d::from_cooked_with_values(&shader, MaterialParameterValues::default()),
+        ShaderMaterial3d::from_cooked_with_values(&shader, MaterialParameterValues::default()),
         Err(MaterialBindingError::MissingParameters)
     ));
 }
@@ -179,8 +180,8 @@ fn cooked_material_accepts_raw_matrix_bytes_without_a_typed_layout() {
 #[test]
 fn transfers_reject_equal_bytes_from_a_different_typed_layout() {
     let tint = parameters(1.5);
-    let target = Material3d::from_parameters(TYPED, &tint).unwrap();
-    let source = Material3d::from_parameters(
+    let target = ShaderMaterial3d::from_parameters(TYPED, &tint).unwrap();
+    let source = ShaderMaterial3d::from_parameters(
         TYPED,
         &DifferentKind {
             strength: tint.strength,
@@ -195,7 +196,7 @@ fn transfers_reject_equal_bytes_from_a_different_typed_layout() {
         Err(MaterialBindingError::ParameterLayout)
     ));
 
-    let compatible = Material3d::from_parameters(TYPED, &parameters(2.5)).unwrap();
+    let compatible = ShaderMaterial3d::from_parameters(TYPED, &parameters(2.5)).unwrap();
     let transferred = target.with_resources_from(&compatible).unwrap();
     assert!(std::ptr::eq(transferred.shader(), target.shader()));
     assert_eq!(transferred.uniform_data(), compatible.uniform_data());
@@ -213,8 +214,9 @@ fn transfers_check_raw_uniform_size_against_the_target_shader() {
         )
     };
     let target =
-        Material3d::from_wgsl(&wgsl("mat4x4f", "material_parameters.tint[0].xyz")).unwrap();
-    let mut source = Material3d::from_wgsl(&wgsl("vec4f", "material_parameters.tint.xyz")).unwrap();
+        ShaderMaterial3d::from_wgsl(&wgsl("mat4x4f", "material_parameters.tint[0].xyz")).unwrap();
+    let mut source =
+        ShaderMaterial3d::from_wgsl(&wgsl("vec4f", "material_parameters.tint.xyz")).unwrap();
     source.set_uniform(&[1.0_f32; 4]).unwrap();
     assert!(matches!(
         target.with_resources_from(&source),
@@ -236,8 +238,8 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 }
 "#;
     let target_wgsl = source_wgsl.replace("texture_2d", "texture_2d_array");
-    let target = Material3d::from_wgsl(&target_wgsl).unwrap();
-    let mut source = Material3d::from_wgsl(source_wgsl).unwrap();
+    let target = ShaderMaterial3d::from_wgsl(&target_wgsl).unwrap();
+    let mut source = ShaderMaterial3d::from_wgsl(source_wgsl).unwrap();
     let pixel = ImageAsset::new(
         ImageExtent::new(1, 1),
         ImageFormat::Rgba8,
@@ -256,7 +258,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 #[test]
 fn typed_uniform_matches_encase_and_is_only_used_by_mesh_color() {
     let tint = parameters(1.5);
-    let material = Material3d::from_parameters(TYPED, &tint).unwrap();
+    let material = ShaderMaterial3d::from_parameters(TYPED, &tint).unwrap();
     let expected: Vec<_> = [
         0x3fc0_0000_u32,
         0,
@@ -318,15 +320,15 @@ fn typed_uniform_matches_encase_and_is_only_used_by_mesh_color() {
 
 #[test]
 fn value_updates_preserve_pipeline_identity_and_old_draw_snapshots() {
-    let mut material = Material3d::from_parameters(TYPED, &parameters(0.0)).unwrap();
+    let mut material = ShaderMaterial3d::from_parameters(TYPED, &parameters(0.0)).unwrap();
     let old = material.clone();
-    let independent = Material3d::from_parameters(TYPED, &parameters(0.0)).unwrap();
+    let independent = ShaderMaterial3d::from_parameters(TYPED, &parameters(0.0)).unwrap();
     assert_eq!(old.uniform_data(), independent.uniform_data());
     assert_eq!(old.digest(), independent.digest());
-    let plain = Material3d::from_wgsl(PLAIN).unwrap();
-    let typed = Material3d::from_parameters(PLAIN, &parameters(0.0)).unwrap();
+    let plain = ShaderMaterial3d::from_wgsl(PLAIN).unwrap();
+    let typed = ShaderMaterial3d::from_parameters(PLAIN, &parameters(0.0)).unwrap();
     let different_layout =
-        Material3d::from_parameters(PLAIN, &DifferentLayout { strength: 0.0 }).unwrap();
+        ShaderMaterial3d::from_parameters(PLAIN, &DifferentLayout { strength: 0.0 }).unwrap();
     assert_ne!(plain.digest(), typed.digest());
     assert_ne!(typed.digest(), different_layout.digest());
 
@@ -354,7 +356,7 @@ fn value_updates_preserve_pipeline_identity_and_old_draw_snapshots() {
 
 #[test]
 fn failed_value_updates_leave_the_admitted_uniform_intact() {
-    let mut material = Material3d::from_parameters(TYPED, &parameters(1.0)).unwrap();
+    let mut material = ShaderMaterial3d::from_parameters(TYPED, &parameters(1.0)).unwrap();
     let before = material.uniform_data().unwrap().clone();
     assert!(matches!(
         material.set_parameters(&DifferentLayout { strength: 1.0 }),
@@ -403,11 +405,12 @@ fn rejects_undeclared_resources_and_shader_entry_points() {
         "@fragment fn fs_depth_mask() {}",
     ] {
         assert!(
-            Material3d::from_wgsl(&format!("{PLAIN}\n{extra}")).is_err(),
+            ShaderMaterial3d::from_wgsl(&format!("{PLAIN}\n{extra}")).is_err(),
             "{extra}"
         );
         assert!(
-            Material3d::from_parameters(&format!("{TYPED}\n{extra}"), &parameters(1.0)).is_err(),
+            ShaderMaterial3d::from_parameters(&format!("{TYPED}\n{extra}"), &parameters(1.0))
+                .is_err(),
             "{extra}"
         );
     }
@@ -420,7 +423,7 @@ fn rejects_undeclared_resources_and_shader_entry_points() {
         let hook = format!(
             "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return {unavailable}; }}"
         );
-        assert!(Material3d::from_wgsl(&hook).is_err());
+        assert!(ShaderMaterial3d::from_wgsl(&hook).is_err());
     }
 }
 
@@ -445,7 +448,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f { return color(input); }
 "#,
     ] {
         assert!(matches!(
-            Material3d::from_wgsl(hook),
+            ShaderMaterial3d::from_wgsl(hook),
             Err(ShaderCompileError::FragmentDiscard { .. })
         ));
     }
@@ -480,7 +483,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         vec![0; 8],
     )
     .unwrap();
-    let mut material = Material3d::from_wgsl(source).unwrap();
+    let mut material = ShaderMaterial3d::from_wgsl(source).unwrap();
     let initial_gen = material.material_gen();
     assert!(matches!(
         material.validate_resources(),

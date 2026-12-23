@@ -11,9 +11,7 @@ mod shader_interface;
 #[path = "src/material/sprite_shader_format.rs"]
 mod sprite_shader_format;
 
-use sprite_shader_format::{
-    MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, SPRITE_COLOR_FIELD, hash_string,
-};
+use sprite_shader_format::{MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, hash_string};
 
 const SPRITE_HOOKS: &[&str] = &["material_fragment"];
 type Features = [(&'static str, bool); 7];
@@ -294,7 +292,17 @@ fn write_sprite_shader_metadata(resolver: &MultiRootResolver) -> Result<(), Box<
         bases,
         "sprite_shader_fixture",
         HOOK,
-        &[(SPRITE_COLOR_FIELD, "vec4<f32>")],
+        &[("color", "vec4<f32>")],
+        &[],
+    )?;
+    println!("cargo:rerun-if-changed=tests/fixtures/dissolve_hook.txt");
+    write_hook(
+        &out,
+        bases,
+        "dissolve_fixture",
+        include_str!("tests/fixtures/dissolve_hook.txt"),
+        &[("edge_color", "vec4<f32>"), ("progress", "f32")],
+        &["noise"],
     )?;
     write_combat_hooks(&out, bases)
 }
@@ -350,7 +358,7 @@ fn write_combat_hooks(out: &std::path::Path, bases: [&str; 3]) -> Result<(), Box
             |path, _| Err(format!("unexpected combat hook import {path}")),
             false,
         )?;
-        write_hook(out, bases, name, hook.wgsl(), fields)?;
+        write_hook(out, bases, name, hook.wgsl(), fields, &[])?;
     }
     Ok(())
 }
@@ -361,6 +369,7 @@ fn write_hook(
     name: &str,
     hook: &str,
     fields: &[(&str, &str)],
+    textures: &[&str],
 ) -> Result<(), Box<dyn Error>> {
     use sprite_shader_format::{encode, program_digests, stock_base_fingerprint};
     use std::fmt::Write;
@@ -369,11 +378,19 @@ fn write_hook(
     for (field, ty) in fields {
         writeln!(members, "    {field}: {ty},")?;
     }
+    let mut bindings = String::new();
+    for (index, texture) in textures.iter().enumerate() {
+        writeln!(
+            bindings,
+            "\n@group({MATERIAL_BIND_GROUP}) @binding({})\nvar {texture}: texture_2d<f32>;",
+            index + 1
+        )?;
+    }
     let programs = bases.map(|base| {
         format!(
             "{base}\nstruct MaterialParameters {{\n{members}}};\n\n\
              @group({MATERIAL_BIND_GROUP}) @binding({MATERIAL_UNIFORM_BINDING})\n\
-             var<uniform> material_parameters: MaterialParameters;\n\n{hook}\n"
+             var<uniform> material_parameters: MaterialParameters;\n{bindings}\n{hook}\n"
         )
     });
     let [flat, normal, forward] = programs.each_ref().map(String::as_str);
@@ -382,8 +399,11 @@ fn write_hook(
     for source in [normal, forward] {
         validate_wgsl(&parse_wgsl(source)?, source)?;
     }
-    let interface =
-        shader_interface::interface_digest(&module, fields.iter().map(|field| field.0), |_| None)?;
+    let interface = shader_interface::interface_digest(
+        &module,
+        fields.iter().map(|field| field.0),
+        |binding| textures.get(binding as usize - 1).copied(),
+    )?;
     let product = encode(
         hook,
         &stock_base_fingerprint(bases),

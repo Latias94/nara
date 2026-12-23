@@ -12,7 +12,7 @@ use nara_render_core::{
 };
 
 use crate::{
-    Material3d, MaterialBindingError,
+    MaterialBindingError, ShaderMaterial3d,
     material::{CustomResource, binding_kind_name},
 };
 
@@ -93,7 +93,7 @@ pub(super) struct PreparedResourceKey {
 }
 
 impl PreparedResourceKey {
-    pub(super) fn new(material: &Material3d) -> Self {
+    pub(super) fn new(material: &ShaderMaterial3d) -> Self {
         Self {
             layout: material.resource_layout().clone(),
             uniform_size: uniform_size(material.resource_layout(), material),
@@ -102,7 +102,7 @@ impl PreparedResourceKey {
     }
 }
 
-fn uniform_size(layout: &Material3dResourceLayout, material: &Material3d) -> Option<u64> {
+fn uniform_size(layout: &Material3dResourceLayout, material: &ShaderMaterial3d) -> Option<u64> {
     layout.uniform_size()?;
     material.uniform_data().map(|bytes| bytes.len() as u64)
 }
@@ -120,7 +120,11 @@ impl PreparedResources {
         &self.key
     }
 
-    pub(super) fn matches(&self, layout: &Material3dResourceLayout, material: &Material3d) -> bool {
+    pub(super) fn matches(
+        &self,
+        layout: &Material3dResourceLayout,
+        material: &ShaderMaterial3d,
+    ) -> bool {
         self.key.layout == *layout
             && self.key.uniform_size == uniform_size(layout, material)
             && self.key.resources == material.resource_digest()
@@ -129,7 +133,7 @@ impl PreparedResources {
     pub(super) fn prepare(
         context: &mut RenderPassContext<'_>,
         images: &mut ImageBindings,
-        material: &Material3d,
+        material: &ShaderMaterial3d,
         key: Arc<PreparedResourceKey>,
         frame: u64,
     ) -> Result<Self, WgpuRenderError> {
@@ -321,7 +325,7 @@ impl CustomBindings {
         });
         self.uniforms.retain(|key, slot| {
             let idle = frame.saturating_sub(slot.used);
-            idle <= 3 || (idle <= 600 && world.get::<Material3d>(key.entity).is_some())
+            idle <= 3 || (idle <= 600 && world.get::<ShaderMaterial3d>(key.entity).is_some())
         });
     }
 

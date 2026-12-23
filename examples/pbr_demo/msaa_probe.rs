@@ -75,7 +75,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         },
     )?);
     let material = StandardMaterial::default();
-    let custom = Material3d::from_parameters(
+    let custom = ShaderMaterial3d::from_parameters(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return material_parameters.tint.rgb; }",
         &ProbeParameters { tint: Vec4::Y },
     )?;
@@ -167,7 +167,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 world
-                    .get_mut::<Material3d>(left)
+                    .get_mut::<ShaderMaterial3d>(left)
                     .unwrap()
                     .set_parameters(&ProbeParameters { tint: Vec4::X })
             })

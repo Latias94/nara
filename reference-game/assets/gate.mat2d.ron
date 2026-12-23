@@ -1,3 +1,4 @@
-SpriteMaterial(
+Material2d(
     shader: "01a21a30-ef84-77fe-a54f-87604a11cced",
+    parameters: {"color": Color((1.0, 1.0, 1.0, 1.0))},
 )

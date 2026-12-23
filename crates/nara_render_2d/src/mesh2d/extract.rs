@@ -17,7 +17,7 @@ use crate::sprite_render::{
 };
 
 use super::{
-    Mesh2d, Mesh2dAsset, Mesh2dMaterial,
+    Mesh2d, Mesh2dAsset, ShaderMaterial2d,
     skin::{SkinError, SkinPalette, SkinScene},
 };
 
@@ -28,7 +28,7 @@ pub(crate) struct ExtractedMeshes2d(pub(crate) Vec<ExtractedMesh2d>);
 pub(crate) struct ExtractedMesh2d {
     pub(crate) entity: Entity,
     pub(crate) instance: Mesh2d,
-    pub(crate) material: Option<Mesh2dMaterial>,
+    pub(crate) material: Option<ShaderMaterial2d>,
     pub(crate) capture: Option<Arc<PreparedMaterial2d>>,
     pub(crate) geometry: Mesh2dAsset,
     pub(crate) revision: AssetSlotRevision,
@@ -78,7 +78,7 @@ type MeshInstances<'w, 's> = Query<
         Has<Unlit2d>,
         Has<Pickable2d>,
         Option<&'static MeshSkin2d>,
-        Option<&'static Mesh2dMaterial>,
+        Option<&'static ShaderMaterial2d>,
         Option<&'static nara_render_data::MaterialParameterOverrides>,
         Option<&'static nara_render_data::LightReceiver2d>,
         Option<&'static nara_render_data::LightSurface2d>,
@@ -150,17 +150,17 @@ fn extract(
                     instance.tint = color;
                 }
                 if let Some(material) = &mut material {
-                    material.binding = material.binding.with_overrides(overrides);
+                    *material = material.with_overrides(overrides);
                 }
             }
             if let Some(material) = &material {
-                instance.alpha_mode = material.binding().generation().declaration().alpha_mode();
+                instance.alpha_mode = material.generation().declaration().alpha_mode();
             }
             Some(ExtractedMesh2d {
                 entity,
                 instance,
                 capture: material.as_ref().and_then(|material| {
-                    capture_material(material.binding().clone(), |texture| {
+                    capture_material(material.clone(), |texture| {
                         images.texture(Some(texture)).flatten()
                     })
                     .ok()

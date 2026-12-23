@@ -471,7 +471,7 @@ fn transmission_absorption_uses_the_geometric_interface_under_nonuniform_scale()
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn detail_roughness_generates_the_transmission_mips_it_samples() {
-    use nara_render_3d::{DetailLayer3d, StandardMaterial3d};
+    use nara_render_3d::DetailLayer3d;
 
     let mut fixture = Fixture::new(false, 16);
     fixture.mesh(Vec2::ONE, Vec3::NEG_Z * 6.0, 0.0, unlit(Color::WHITE));
@@ -485,22 +485,14 @@ fn detail_roughness_generates_the_transmission_mips_it_samples() {
     let roughness = fixture.map(34, &[[255; 4]]).texture;
     // At the center, both procedural sine waves peak, adding 2/3 * 0.75.
     // Together with the map they saturate roughness and sample the last mip.
-    fixture.world.entity_mut(pane).insert((
-        StandardMaterial3d {
-            detail_uv_scale: 0.5,
-            detail_roughness_strength: 0.75,
-            ..Default::default()
-        },
-        DetailLayer3d {
-            roughness: Some(roughness),
-            ..Default::default()
-        },
-    ));
+    fixture.world.entity_mut(pane).insert(DetailLayer3d {
+        detail_uv_scale: 0.5,
+        detail_roughness_strength: 0.75,
+        roughness: Some(roughness),
+        ..Default::default()
+    });
     let detailed = fixture.render(MsaaSamples::Off, "detail-transmission", true);
-    fixture
-        .world
-        .entity_mut(pane)
-        .remove::<(DetailLayer3d, StandardMaterial3d)>();
+    fixture.world.entity_mut(pane).remove::<DetailLayer3d>();
     fixture.update(
         pane,
         Material3dDescriptor {
@@ -518,7 +510,7 @@ fn detail_roughness_generates_the_transmission_mips_it_samples() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn detail_preserves_degenerate_uv1_normals_and_continuous_positive_weights() {
-    use nara_render_3d::{DetailLayer3d, Material3d, SurfaceMapping3d};
+    use nara_render_3d::{DetailLayer3d, ShaderMaterial3d, SurfaceMapping3d};
 
     let mut fixture = Fixture::new(false, 16);
     // The UV derivatives span XY but the vertex normal lies in that same plane.
@@ -537,7 +529,7 @@ fn detail_preserves_degenerate_uv1_normals_and_continuous_positive_weights() {
         },
     )
     .unwrap();
-    let shader = Material3d::from_wgsl(
+    let shader = ShaderMaterial3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f {
             return vec3f((input.base_color.r - 0.5) * 8000.0, input.world_normal.y, abs(input.world_normal.x));
         }",

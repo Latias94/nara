@@ -39,7 +39,7 @@ mod replay;
 mod tokens;
 
 pub use bindings::{Material3dBinding, Material3dBindingKind, Material3dResourceLayout};
-pub use cooked::{Material3dShaderAsset, Material3dShaderAssetError};
+pub use cooked::{Shader3dAsset, Shader3dAssetError};
 
 /// ABI version for the exported hook functions and GPU bindings. The cooked loader
 /// separately requires the exact current shader base, including the hook input definitions.

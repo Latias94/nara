@@ -106,13 +106,12 @@ pub use lightmap::*;
 pub use lod::{LodGroup3d, LodLevel3d, LodSettings3d, LodState, ShadowLodPolicy};
 #[cfg(feature = "wgpu")]
 pub use material::{
-    MATERIAL_3D_HOOK_ABI_VERSION, Material3d, Material3dOptions, Material3dPropertyAnimationPlugin,
-    Material3dResourceLayout, Material3dShaderAsset, MaterialBindingError, MaterialBindings,
-    MaterialBuildError, MaterialExtension, MaterialLayoutTier, ShaderCompileError,
-    StandardMaterial3d,
+    MATERIAL_3D_HOOK_ABI_VERSION, Material3dOptions, Material3dPropertyAnimationPlugin,
+    Material3dResourceLayout, MaterialBindingError, MaterialBindings, MaterialBuildError,
+    MaterialExtension, MaterialLayoutTier, Shader3dAsset, ShaderCompileError, ShaderMaterial3d,
 };
 #[cfg(feature = "wgpu")]
-pub use material_shader_loader::Material3dShaderLoader;
+pub use material_shader_loader::Shader3dLoader;
 #[cfg(feature = "wgpu")]
 pub use model_scene::{
     ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneError, ModelSceneFailure,
@@ -193,18 +192,18 @@ pub mod prelude {
         FeatureSurfaceOutputs, Fog3d, FogMode3d, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats,
         GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
         Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
-        LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3d, Material3dOptions,
-        Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier, Mesh3d, Mesh3dExt,
-        Mesh3dSpawn, MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d,
-        ModelSceneOverrides, MorphTargetNames3d, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
-        MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster, NotShadowReceiver, Outline3d,
-        PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,
-        ReflectionProbe3d, Render3dCorePlugin, Render3dPlugins, Render3dShared, RenderFeature3d,
-        RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
-        RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
-        RenderQualityTier, SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d,
-        ShadowFilterMode, ShadowLodPolicy, ShadowStability, SkinnedMesh, Skybox, SpotLight,
-        StandardMaterial3d, TemporalJitter3d, TextureRef, TransparencyMode, ViewBlackboard,
+        LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3dOptions, MaterialInstanceData3d,
+        MaterialLayoutTier, Mesh3d, Mesh3dExt, Mesh3dSpawn, MeshColliderMode, ModelAnimations,
+        ModelNode3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MotionVectors3d,
+        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster,
+        NotShadowReceiver, Outline3d, PointLight, ProceduralSky, ProjectedLightMask,
+        ReflectionCapture3d, ReflectionCaptureMode, ReflectionProbe3d, Render3dCorePlugin,
+        Render3dPlugins, Render3dShared, RenderFeature3d, RenderFeature3dAppExt,
+        RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
+        RenderFeature3dStage, RenderFeature3dView, RenderLayers, RenderQualityTier,
+        SELECTION_OUTLINE_3D_PASS_ID, Shader3dAsset, ShaderMaterial3d, ShadowBias3d,
+        ShadowConfig3d, ShadowFilterMode, ShadowLodPolicy, ShadowStability, SkinnedMesh, Skybox,
+        SpotLight, TemporalJitter3d, TextureRef, TransparencyMode, ViewBlackboard,
         ViewFrameContext3d, ViewMetadata, ViewTemporalContext, WindField3d, geometry,
         set_weight_by_name,
     };

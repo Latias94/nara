@@ -214,7 +214,7 @@ fn setup_scene(
         Name::new(model.name.clone()),
         Mesh3d::from_mesh(Arc::clone(&model.mesh)),
         model.material.clone(),
-        Material3d::from_wgsl("fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color * vec3f(0.95, 1.1, 1.0); }")?,
+        ShaderMaterial3d::from_wgsl("fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color * vec3f(0.95, 1.1, 1.0); }")?,
         Transform::default(),
     )).id();
     let joint = world.spawn((Transform::default(), ChildOf(cube))).id();

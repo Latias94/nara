@@ -1,4 +1,4 @@
-use super::{Material3d, MaterialParameterValue};
+use super::{MaterialParameterValue, ShaderMaterial3d};
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::model::Material3dDescriptor;
 use nara_ecs::{Entity, World};
@@ -29,7 +29,7 @@ impl Plugin for Material3dPropertyAnimationPlugin {
 }
 
 fn read_material(world: &World, entity: Entity, target: &Target) -> MaterialBinding {
-    let shader = world.get::<Material3d>(entity);
+    let shader = world.get::<ShaderMaterial3d>(entity);
     let Some(shader) = shader else {
         return MaterialBinding::Unhandled;
     };
@@ -71,7 +71,7 @@ fn compatible(value: Value, old: &MaterialParameterValue) -> Option<MaterialPara
     (new.kind() == old.kind()).then_some(new)
 }
 
-impl Material3d {
+impl ShaderMaterial3d {
     /// Detaches the typed uniform only for compatible overrides on the resolved generation.
     pub(crate) fn animated(&self, overrides: &ShaderOverrides) -> Option<Self> {
         self.validate_live_parameters().ok()?;

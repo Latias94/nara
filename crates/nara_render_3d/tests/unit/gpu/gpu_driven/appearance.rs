@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(feature = "shader-reflect")]
-use crate::Material3d;
+use crate::ShaderMaterial3d;
 use crate::{MotionVectors3d, MultiMesh3dUpdateMetrics};
 
 fn pass(probe: &mut Probe) -> &mut Gpu3dPass {
@@ -211,7 +211,7 @@ fn multi_mesh_custom_appearance_matches_direct_and_indirect_with_motion_and_msaa
     world
         .entity_mut(view.camera_entity)
         .insert(MotionVectors3d::default());
-    let shader = Material3d::from_wgsl(
+    let shader = ShaderMaterial3d::from_wgsl(
         r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             let delta = vec3f(input.instance_custom.x, input.instance_color.g, 0.0);

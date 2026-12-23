@@ -10,10 +10,10 @@ use nara_asset::{
 };
 use nara_audio::{AudioCodec, cooked_audio_fits_static_limit, validate_cooked_audio};
 #[cfg(feature = "3d")]
-use nara_pbr_shader::Material3dShaderAsset;
+use nara_pbr_shader::Shader3dAsset;
 #[cfg(feature = "2d")]
-use nara_render_2d::material::encode_cooked_sprite_shader;
-use nara_render_data::SpriteMaterialData;
+use nara_render_2d::material::{Material2dAsset, Shader2dAsset};
+use nara_render_data::Material2dData;
 use nara_render_frame::shader::PostProcessShaderAsset;
 use nara_scene::cooked::{CookedPrefab, CookedScene, UnknownComponentPolicy};
 use nara_sprite_anim::SpriteAnimationSet;
@@ -29,6 +29,40 @@ use super::{
 };
 
 impl Cooker {
+    /// Complete the proof against the exact lowered product selected by this dependency walk.
+    /// Missing and wrong-kind links retain the normal typed link diagnostics.
+    #[cfg(feature = "2d")]
+    pub(super) fn prove_material(
+        &self,
+        reference: AssetProductRef,
+        products: &mut std::collections::BTreeMap<AssetProductRef, Payload>,
+    ) -> Result<(), DeliveryError> {
+        let source = self.asset(reference.source_id())?;
+        let material = Material2dAsset::from(
+            Material2dData::decode_descriptor(&products[&reference].bytes)
+                .map_err(|e| source.error(e))?,
+        );
+        let shader_ref = AssetProductRef::primary(material.shader());
+        let Some(shader) = products
+            .get(&shader_ref)
+            .filter(|p| p.kind == NpakEntryKind::Shader2d)
+        else {
+            return Ok(());
+        };
+        let shader_source = self.asset(material.shader())?;
+        let hook = Shader2dAsset::from_cooked(&shader.bytes).map_err(|e| shader_source.error(e))?;
+        let bytes = material.cook(hook).map_err(|error| match error {
+            nara_render_2d::material::Material2dAssetError::Shader(_) => {
+                shader_source.error(format!("material {reference}: {error}"))
+            }
+            _ => source.error(error),
+        })?;
+        if let Some(product) = products.get_mut(&reference) {
+            product.bytes = bytes;
+        }
+        Ok(())
+    }
+
     pub(super) fn pack_product(
         &self,
         asset: Source<'_>,
@@ -91,13 +125,17 @@ impl Cooker {
                 }
             }
             #[cfg(feature = "2d")]
-            NpakEntryKind::Shader => {
-                bytes = encode_cooked_sprite_shader(asset.utf8(&bytes)?)
-                    .map_err(|error| asset.error(error))?;
-                compress = bytes.len() >= 1_024;
+            NpakEntryKind::Shader2d => {
+                let hook =
+                    Shader2dAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                nara_render_frame::shader::wgsl::validate_hook_syntax(
+                    hook.wgsl(),
+                    "material_fragment",
+                )
+                .map_err(|error| asset.error(error))?;
             }
             #[cfg(not(feature = "2d"))]
-            NpakEntryKind::Shader => {
+            NpakEntryKind::Shader2d => {
                 return Err(asset.error("sprite shader products require the 2d Cook feature"));
             }
             NpakEntryKind::PostProcessShader => {
@@ -128,13 +166,19 @@ impl Cooker {
                 nara_ui::authoring::validate_fret_shader(asset.utf8(&bytes)?)
                     .map_err(|error| asset.error(error))?;
             }
-            NpakEntryKind::Material => {
-                let material =
-                    SpriteMaterialData::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            NpakEntryKind::Material2d => {
+                let material = Material2dData::decode_descriptor(&bytes)
+                    .map_err(|error| asset.error(error))?;
                 linked.push((
                     AssetProductRef::primary(material.shader()),
-                    NpakEntryKind::Shader,
+                    NpakEntryKind::Shader2d,
                 ));
+                linked.extend(
+                    material
+                        .textures()
+                        .values()
+                        .map(|&id| (AssetProductRef::primary(id), NpakEntryKind::Image)),
+                );
             }
             NpakEntryKind::Raw => {}
             NpakEntryKind::Custom(_) => {
@@ -310,16 +354,16 @@ impl Cooker {
                 linked.extend(material.dependencies());
             }
             #[cfg(feature = "3d")]
-            NpakEntryKind::Material3dShader => {
-                let shader = Material3dShaderAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
+            NpakEntryKind::Shader3d => {
+                let shader =
+                    Shader3dAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 links
                     .pso
                     .shaders
                     .insert(reference, shader.compiled().into());
             }
             #[cfg(not(feature = "3d"))]
-            NpakEntryKind::Material3dShader => {
+            NpakEntryKind::Shader3d => {
                 return Err(asset.error("3D shader products require the 3d Cook feature"));
             }
             NpakEntryKind::LocalizationCatalog => {

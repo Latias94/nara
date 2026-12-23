@@ -1573,6 +1573,54 @@ def camera_definition_spans(source):
                 start <= t.start and t.end <= end for start, end in spans)]
 
 
+RETIRED_MATERIAL_TOKENS = re.compile(
+    r"\b(?:StandardMaterial3d|Mesh2dMaterial|Material2dBinding|SpriteMaterialData|"
+    r"SpriteMaterialCodecError|SpriteMaterial(?:Asset|Loader)(?:Error)?|SpriteMaterialBindingAsset|"
+    r"Material3dShader(?:Asset(?:Error)?|Loader)?|PhysicsMaterial[23]d|MATERIAL_IMPORTER|SHADER_IMPORTER|"
+    r"SHADER_EXTENSIONS|WESL_SHADER_IMPORTER)\b|\bNpakEntryKind\s*::\s*(?:Material|Shader)\b|"
+    r"(?<![\w.-])nara\.(?:material|shader(?:-wesl)?)(?![\w./-])|(?<!\bNpakEntryKind::)(?<!\bKind::)\b(?P<component>Material3d)\b",
+    re.ASCII,
+)
+
+
+# Normalize grouped variants before scanning, keeping original line numbers for diagnostics.
+ENTRY_KIND_GROUP = re.compile(r"\bNpakEntryKind\s*::\s*\{([^{}]*)\}")
+
+
+def qualify_entry_variants(match):
+    return re.sub(r"([{,]\s*)(\w+)", r"\1NpakEntryKind::\2", match.group())
+
+
+def check_retired_material_tokens(root=Path(".")):
+    files = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=root, encoding="utf-8",
+    ).split("\0")
+    violations = []
+    for relative in sorted(set(files)):
+        path = Path(root) / relative
+        if (relative.startswith(("vendor/", "repo-ref/")) or not path.is_file()
+                or path.suffix.lower() in BINARY_ASSETS):
+            continue
+        source = path.read_text(encoding="utf-8", errors="replace")
+        if relative == "ci/check_boundaries.py":
+            source = re.sub(r"(?ms)^RETIRED_MATERIAL_TOKENS = .*?^\)", "", source)
+        if relative == "ci/test_check_boundaries.py":
+            source = re.sub(r"(?ms)^        retired_materials = \(.+?\)$", "", source, count=1)
+        source = ENTRY_KIND_GROUP.sub(qualify_entry_variants, source)
+        for match in RETIRED_MATERIAL_TOKENS.finditer(source):
+            token = match.group()
+            if match["component"] and relative == "crates/nara_asset_core/src/kind.rs" and (
+                source[match.start()-6:match.start()] == "Self::" or
+                source[match.start()-4:match.end()+1] == f"    {token},"
+            ):
+                continue
+            line = source.count("\n", 0, match.start()) + 1
+            violations.append(f"{relative}:{line} uses retired material token {token}")
+    if violations:
+        raise SystemExit("\n".join(violations))
+
+
 def check_retired_camera_tokens(root=Path(".")):
     roots = (
         "src", "crates", "tests", "examples", "reference-game", "reference-game-3d", "tools",
@@ -1893,6 +1941,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     check_retired_spatial_tokens()
     check_retired_camera_tokens()
+    check_retired_material_tokens()
     check_asset_classification()
     check_workspace_manifests()
     check_workspace_dag_health()

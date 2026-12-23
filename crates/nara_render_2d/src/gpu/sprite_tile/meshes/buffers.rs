@@ -201,7 +201,7 @@ impl NativeScene {
         let Some(material) = &mesh.material else {
             return Ok(None);
         };
-        let binding = material.binding();
+        let binding = material;
         let generation = binding.generation();
         let policy = material.fallback();
         let epoch = ctx.epoch;
@@ -306,7 +306,7 @@ impl NativeScene {
             wgpu::BufferBinding {
                 buffer,
                 offset: u64::from(offset),
-                size: wgpu::BufferSize::new(binding.uniform_bytes().len() as u64),
+                size: wgpu::BufferSize::new(binding.gpu_uniform().len() as u64),
             },
             views,
             self.frame,

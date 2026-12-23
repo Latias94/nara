@@ -164,3 +164,26 @@ fn nonnegative(value: f32, fallback: f32) -> f32 {
 fn finite_color(color: Color) -> [f32; 3] {
     [color.r, color.g, color.b].map(|channel| nonnegative(channel, 0.0))
 }
+
+#[test]
+fn surface_normal_precedes_sprite_even_while_pending() {
+    use crate::sprite::Sprite;
+    let sprite = Sprite {
+        normal_map: Some(nara_asset::allocate_anonymous_handle().unwrap()),
+        ..Default::default()
+    };
+    let mut surface = LightSurface2d::default();
+    assert!(!sprite.normal_map_shadowed(&surface));
+    assert_eq!(sprite.inherited_normal_map(false), sprite.normal_map);
+    surface.normal_map = Some(AssetSlot::handle(
+        nara_asset::allocate_anonymous_handle().unwrap(),
+    ));
+    assert!(sprite.normal_map_shadowed(&surface));
+    assert_eq!(sprite.inherited_normal_map(true), None);
+    let capture =
+        CapturedSurface2d::capture(None, Some(&surface), None, |_| NormalMapState::Pending);
+    assert_eq!(
+        capture.normal_state(NormalMapState::Absent),
+        NormalMapState::Pending
+    );
+}

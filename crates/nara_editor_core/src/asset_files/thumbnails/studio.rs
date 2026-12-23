@@ -37,7 +37,21 @@ impl AssetThumbnail {
     }
 
     pub fn material(bytes: &[u8]) -> Self {
-        let material = material_preview(bytes);
+        Self::material_card(material_preview(bytes))
+    }
+
+    pub fn material2d(bytes: &[u8]) -> Self {
+        use nara_render_data::{Material2dData, Material2dParameter};
+        let mut preview = MaterialPreview::default();
+        if let Some(data) = text(bytes).and_then(|source| Material2dData::from_ron(source).ok())
+            && let Some(&Material2dParameter::Vec4([r, g, b, a])) = data.parameters().get("color")
+        {
+            preview.base_color = Color { r, g, b, a };
+        }
+        Self::material_card(preview)
+    }
+
+    fn material_card(material: MaterialPreview) -> Self {
         let Color { r, g, b, a } = material.base_color;
         let tint = Vec3::new(r, g, b).clamp(Vec3::ZERO, Vec3::ONE);
         let metal = material.metallic.clamp(0., 1.);
@@ -226,7 +240,6 @@ fn numeric(value: &KeyframeValue) -> Option<f64> {
 #[derive(Deserialize)]
 #[serde(default)]
 struct MaterialPreview {
-    #[serde(alias = "tint")]
     base_color: Color,
     metallic: f32,
     roughness: f32,
@@ -249,7 +262,7 @@ fn material_preview(bytes: &[u8]) -> MaterialPreview {
     if let Ok(material) = ron::from_str(source) {
         return material;
     }
-    // Sprite uniforms may spell a tint as a tuple instead of a named Color.
+    // Some 3D sources use a tuple instead of a named Color.
     let mut material = MaterialPreview::default();
     for field in source.split([',', '(']) {
         if let Some((name, value)) = field.split_once(':')
@@ -262,19 +275,17 @@ fn material_preview(bytes: &[u8]) -> MaterialPreview {
             }
         }
     }
-    for key in ["tint", "base_color"] {
-        if let Some((_, rest)) = source.split_once(key)
-            && let Some((_, value)) = rest.split_once(':')
-            && let Some(value) = value.trim().strip_prefix(['(', '['])
+    if let Some((_, rest)) = source.split_once("base_color")
+        && let Some((_, value)) = rest.split_once(':')
+        && let Some(value) = value.trim().strip_prefix(['(', '['])
+    {
+        let mut channels = value
+            .split([',', ')', ']'])
+            .map(|s| s.trim().parse::<f32>());
+        if let (Some(Ok(r)), Some(Ok(g)), Some(Ok(b))) =
+            (channels.next(), channels.next(), channels.next())
         {
-            let mut channels = value
-                .split([',', ')', ']'])
-                .map(|s| s.trim().parse::<f32>());
-            if let (Some(Ok(r)), Some(Ok(g)), Some(Ok(b))) =
-                (channels.next(), channels.next(), channels.next())
-            {
-                material.base_color = Color::rgb(r, g, b);
-            }
+            material.base_color = Color::rgb(r, g, b);
         }
     }
     material

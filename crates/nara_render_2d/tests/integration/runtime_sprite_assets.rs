@@ -5,17 +5,14 @@ use nara_asset::{
     AssetAppExt, AssetPlugin, Assets, NpakEntryKind, RuntimeAssetSource,
     cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
 };
-use nara_core::{AssetId, Vec4};
-use nara_render_2d::material::{
-    Material2dBinding, SpriteMaterialAsset, SpriteMaterialBindingAsset,
-};
+use nara_core::AssetId;
+use nara_render_2d::material::{Material2dAsset, Material2dBindingAsset, ShaderMaterial2d};
 use nara_render_core::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 
-#[cfg(feature = "sprite-render")]
 const SHADER: &str = include_str!("../fixtures/sprite_hook.txt");
-const COOKED_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/sprite_shader_fixture.ns2s"));
-
+const COOKED_SHADER: &[u8] = SHADER.as_bytes();
+#[path = "../fixtures/material.rs"]
+mod fixture;
 fn id(suffix: u128) -> AssetId {
     AssetId::try_from_uuid(uuid::Uuid::from_u128(
         0x0193_a100_1111_7000_8000_0000_0000_0000 | suffix,
@@ -33,24 +30,23 @@ fn image(red: u8) -> ImageAsset {
     .unwrap()
 }
 
-fn material(red: f32) -> SpriteMaterialAsset {
-    SpriteMaterialAsset::new(id(5), Vec4::new(red, 1.0, 1.0, 1.0)).unwrap()
+fn material(red: f32) -> Material2dAsset {
+    Material2dAsset::from_cooked(&fixture::color(id(5), [red, 1., 1., 1.])).unwrap()
 }
-
-fn material_red(binding: &Material2dBinding) -> f32 {
+fn material_red(binding: &ShaderMaterial2d) -> f32 {
     f32::from_le_bytes(binding.uniform_bytes()[..4].try_into().unwrap())
 }
 
 fn archive(shader_kind: NpakEntryKind, shader: &[u8]) -> RuntimeAssetSource {
     let first_image = image(17).encode_cooked().unwrap();
     let second_image = image(42).encode_cooked().unwrap();
-    let first_material = material(0.25).to_cooked();
-    let second_material = material(0.5).to_cooked();
+    let first_material = fixture::color(id(5), [0.25, 1., 1., 1.]);
+    let second_material = fixture::color(id(5), [0.5, 1., 1., 1.]);
     let entries = [
         (id(1), NpakEntryKind::Image, first_image.as_slice()),
         (id(2), NpakEntryKind::Image, second_image.as_slice()),
-        (id(3), NpakEntryKind::Material, first_material.as_slice()),
-        (id(4), NpakEntryKind::Material, second_material.as_slice()),
+        (id(3), NpakEntryKind::Material2d, first_material.as_slice()),
+        (id(4), NpakEntryKind::Material2d, second_material.as_slice()),
         (id(5), shader_kind, shader),
     ]
     .map(|(id, kind, bytes)| NpakInput::new(id, kind, bytes, NpakCompression::None));
@@ -62,7 +58,7 @@ fn archive(shader_kind: NpakEntryKind, shader: &[u8]) -> RuntimeAssetSource {
 mod loader {
     use nara_asset::{AssetLoadError, AssetStates, cooked::NpakError, load_asset_sync};
     use nara_render_2d::{
-        material::{CookedSpriteShaderError, SpriteMaterialAssetError, SpriteMaterialLoaderError},
+        material::{CookedSpriteShaderError, Material2dAssetError, Material2dLoaderError},
         sprite_render::SpriteRenderPlugin,
     };
     use nara_render_core::{RenderPlugin, image::ImagePreparePlugin};
@@ -87,9 +83,9 @@ mod loader {
 
     fn assert_binding(mut app: App) {
         let world = app.world_mut().unwrap();
-        let handle = load_asset_sync::<SpriteMaterialBindingAsset>(world, id(3)).unwrap();
+        let handle = load_asset_sync::<Material2dBindingAsset>(world, id(3)).unwrap();
         let binding = &world
-            .resource::<Assets<SpriteMaterialBindingAsset>>()
+            .resource::<Assets<Material2dBindingAsset>>()
             .get(handle)
             .unwrap()
             .0;
@@ -105,24 +101,89 @@ mod loader {
     }
 
     #[test]
+    fn cooked_dissolve_tracks_its_texture_and_rejects_damaged_proofs() {
+        use nara_asset::{AssetProductRef, TextureRef};
+        use nara_render_data::{
+            AlphaMode, BlendMode, Material2dData, Material2dParameter as Value,
+        };
+        let data = Material2dData::new(
+            id(5),
+            AlphaMode::Blend(BlendMode::Straight),
+            [
+                ("progress".into(), Value::F32(0.45)),
+                ("edge_color".into(), Value::Vec4([1., 0., 0., 1.])),
+            ]
+            .into(),
+            [("noise".into(), id(1))].into(),
+        )
+        .unwrap();
+        let mut bytes = fixture::with_proof(
+            data,
+            include_bytes!(concat!(env!("OUT_DIR"), "/dissolve_fixture.ns2s")),
+        );
+        let hook = include_bytes!("../fixtures/dissolve_hook.txt");
+        let noise = image(17).encode_cooked().unwrap();
+        let entries = [
+            (id(1), NpakEntryKind::Image, noise.as_slice()),
+            (id(3), NpakEntryKind::Material2d, bytes.as_slice()),
+            (id(5), NpakEntryKind::Shader2d, hook.as_slice()),
+        ]
+        .map(|(id, kind, bytes)| NpakInput::new(id, kind, bytes, NpakCompression::None));
+        let archive = NpakArchive::from_bytes(encode_npak(&entries).unwrap()).unwrap();
+        let mut app = render_app(RuntimeAssetSource::from_npak_archive(Arc::new(archive)));
+        let world = app.world_mut().unwrap();
+        let handle = load_asset_sync::<Material2dBindingAsset>(world, id(3)).unwrap();
+        let binding = &world
+            .resource::<Assets<Material2dBindingAsset>>()
+            .get(handle)
+            .unwrap()
+            .0;
+        assert_eq!(
+            binding.get_texture("noise"),
+            Some(&TextureRef::product(AssetProductRef::primary(id(1))))
+        );
+        assert_eq!(&binding.uniform_bytes()[16..20], &0.45_f32.to_le_bytes());
+        let deps = world
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .dependencies();
+        assert_eq!(deps.len(), 2);
+        for id in [id(1), id(5)] {
+            assert!(deps.contains(&AssetProductRef::primary(id)));
+        }
+        for i in 0..6 {
+            let index = bytes.len() - 1 - i * 32;
+            bytes[index] ^= 1;
+            assert!(
+                Material2dAsset::from_cooked(&bytes)
+                    .unwrap()
+                    .bind_cooked_shader(hook)
+                    .is_err()
+            );
+            bytes[index] ^= 1;
+        }
+    }
+
+    #[test]
     fn sprite_render_loads_cooked_materials_and_checks_the_shader_kind() {
-        assert_binding(render_app(archive(NpakEntryKind::Shader, COOKED_SHADER)));
+        assert_binding(render_app(archive(NpakEntryKind::Shader2d, COOKED_SHADER)));
 
         let mut app = render_app(archive(NpakEntryKind::Raw, COOKED_SHADER));
-        let error = load_asset_sync::<SpriteMaterialBindingAsset>(app.world_mut().unwrap(), id(3))
-            .unwrap_err();
+        let error =
+            load_asset_sync::<Material2dBindingAsset>(app.world_mut().unwrap(), id(3)).unwrap_err();
         let AssetLoadError::Decode { source, .. } = error else {
             panic!("expected a material load error, got {error}");
         };
         assert!(matches!(
-            source.downcast_ref::<SpriteMaterialLoaderError>(),
-            Some(SpriteMaterialLoaderError::Dependency(
-                AssetLoadError::Archive(NpakError::WrongKind {
-                    expected: NpakEntryKind::Shader,
+            source.downcast_ref::<Material2dLoaderError>(),
+            Some(Material2dLoaderError::Dependency(AssetLoadError::Archive(
+                NpakError::WrongKind {
+                    expected: NpakEntryKind::Shader2d,
                     actual: NpakEntryKind::Raw,
                     ..
-                })
-            ))
+                }
+            )))
         ));
     }
 
@@ -130,43 +191,18 @@ mod loader {
     fn sprite_render_rejects_cooked_shader_with_changed_hook_bytes() {
         let mut shader = COOKED_SHADER.to_vec();
         *shader.last_mut().unwrap() = b' ';
-        let mut app = render_app(archive(NpakEntryKind::Shader, &shader));
-        let error = load_asset_sync::<SpriteMaterialBindingAsset>(app.world_mut().unwrap(), id(3))
-            .unwrap_err();
+        let mut app = render_app(archive(NpakEntryKind::Shader2d, &shader));
+        let error =
+            load_asset_sync::<Material2dBindingAsset>(app.world_mut().unwrap(), id(3)).unwrap_err();
         let AssetLoadError::Decode { source, .. } = error else {
             panic!("expected a material load error, got {error}");
         };
         assert!(matches!(
-            source.downcast_ref::<SpriteMaterialLoaderError>(),
-            Some(SpriteMaterialLoaderError::Material(
-                SpriteMaterialAssetError::CookedShader(CookedSpriteShaderError::ProgramDigest(
-                    "flat"
-                ))
+            source.downcast_ref::<Material2dLoaderError>(),
+            Some(Material2dLoaderError::Material(
+                Material2dAssetError::CookedShader(CookedSpriteShaderError::ProgramDigest("flat"))
             ))
         ));
-    }
-
-    #[test]
-    fn sprite_render_loads_legacy_raw_cooked_shader_only_with_reflection() {
-        let app = render_app(archive(NpakEntryKind::Shader, SHADER.as_bytes()));
-        #[cfg(feature = "shader-reflect")]
-        assert_binding(app);
-        #[cfg(not(feature = "shader-reflect"))]
-        {
-            let mut app = app;
-            let error =
-                load_asset_sync::<SpriteMaterialBindingAsset>(app.world_mut().unwrap(), id(3))
-                    .unwrap_err();
-            let AssetLoadError::Decode { source, .. } = error else {
-                panic!("expected a material load error, got {error}");
-            };
-            assert!(matches!(
-                source.downcast_ref::<SpriteMaterialLoaderError>(),
-                Some(SpriteMaterialLoaderError::Material(
-                    SpriteMaterialAssetError::CookedShader(CookedSpriteShaderError::Header)
-                ))
-            ));
-        }
     }
 
     #[test]
@@ -176,7 +212,7 @@ mod loader {
         use nara_render_data::{LocalLightOptics2d, PointLight2d, SpotLight2d};
         use std::time::{Duration, Instant};
 
-        let mut app = render_app(archive(NpakEntryKind::Shader, COOKED_SHADER));
+        let mut app = render_app(archive(NpakEntryKind::Shader2d, COOKED_SHADER));
         app.add_plugins(nara_render_core::image::ImagePlugin)
             .unwrap();
         app.insert_resource(ExtractSpritesWithoutViews).unwrap();
@@ -298,7 +334,7 @@ mod loader {
 
         let mut files = MemoryAssetSource::new();
         let descriptor = format!(
-            r#"SpriteMaterial(shader: "{}", color: (0.25, 1.0, 1.0, 1.0))"#,
+            r#"Material2d(shader: "{}", parameters: {{"color": Vec4((0.25, 1.0, 1.0, 1.0))}})"#,
             id(5)
         );
         files
@@ -342,11 +378,124 @@ mod hydration {
     const REGION: TextureRegion = TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.0));
     const RUNTIME_TINT: Color = Color::rgb(0.1, 0.2, 0.3);
 
+    #[cfg(feature = "material-authoring")]
+    #[test]
+    fn cold_scene_preload_publishes_both_material_only_images_before_ready() {
+        use nara_asset::TextureRef;
+        use nara_reflect::ComponentRegistryPlugin;
+        use nara_render_2d::material::Shader2dAsset;
+        use nara_scene::{SceneLoadProgress, SceneManager, ScenePlugin};
+
+        let mut doc = SceneDocument::new("4f99b200-2a5e-4872-8d3d-000000000001".parse().unwrap());
+        doc.assets.insert(
+            "paint".into(),
+            SceneAssetRecord {
+                id: id(3),
+                hint: VfsPath::new("paint.mat2d.ron").unwrap(),
+            },
+        );
+        let mut row = SceneEntity::new(
+            "4f99b200-2a5e-4872-8d3d-000000000002".parse().unwrap(),
+            "Sprite",
+        );
+        row.set(&SpriteSource {
+            material: Some(id(3)),
+            ..Default::default()
+        })
+        .unwrap();
+        doc.entities.push(row);
+        let schemas =
+            ComponentSchemaCatalog::from_components(builtin_component_schemas().unwrap()).unwrap();
+        let scene = cook_scene(&doc, &schemas, |_| {
+            Err::<SceneDocument, _>("unexpected prefab")
+        })
+        .unwrap();
+        assert_eq!(scene.asset_dependencies, [AssetProductRef::primary(id(3))]);
+        let hook = b"fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {
+            return sampled * tint * textureSample(noise, sprite_sampler, uv) * textureSample(mask, sprite_sampler, uv);
+        }";
+        let material = Material2dAsset::from_ron(&format!(
+            r#"Material2d(shader: "{}", textures: {{"noise": "{}", "mask": "{}"}})"#,
+            id(5),
+            id(1),
+            id(2)
+        ))
+        .unwrap()
+        .cook(Shader2dAsset::from_cooked(hook).unwrap())
+        .unwrap();
+        let noise = image(17).encode_cooked().unwrap();
+        let mask = image(42).encode_cooked().unwrap();
+        let entries = [
+            (id(1), NpakEntryKind::Image, noise.as_slice()),
+            (id(2), NpakEntryKind::Image, mask.as_slice()),
+            (id(3), NpakEntryKind::Material2d, material.as_slice()),
+            (id(4), NpakEntryKind::Scene, scene.bytes.as_slice()),
+            (id(5), NpakEntryKind::Shader2d, hook.as_slice()),
+        ]
+        .map(|(id, kind, bytes)| NpakInput::new(id, kind, bytes, NpakCompression::None));
+        let mut app = App::new();
+        app.add_plugins((
+            ComponentRegistryPlugin,
+            AssetPlugin,
+            ScenePlugin,
+            ImagePlugin,
+            SpriteSourceHydrationPlugin,
+        ))
+        .unwrap();
+        app.set_asset_source(
+            RuntimeAssetSource::from_npak_bytes(encode_npak(&entries).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(app.world().resource::<Assets<ImageAsset>>().is_empty());
+        let preload = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneManager>()
+            .preload_scene(id(4));
+        drive_until(&mut app, |world| {
+            match world
+                .resource::<SceneManager>()
+                .preload_progress(preload)
+                .unwrap()
+            {
+                SceneLoadProgress::Ready => true,
+                SceneLoadProgress::Failed(message) => panic!("{message}"),
+                _ => false,
+            }
+        });
+        let world = app.world();
+        let server = world.resource::<AssetServer>();
+        let handle = server
+            .get_product_handle(AssetProductRef::primary(id(3)))
+            .unwrap();
+        let binding = &world
+            .resource::<Assets<Material2dBindingAsset>>()
+            .get(handle)
+            .unwrap()
+            .0;
+        for (slot, texture, red) in [("noise", id(1), 17), ("mask", id(2), 42)] {
+            let product = AssetProductRef::primary(texture);
+            assert_eq!(
+                binding.get_texture(slot),
+                Some(&TextureRef::product(product))
+            );
+            let handle = server.get_product_handle(product).unwrap();
+            assert_eq!(
+                world
+                    .resource::<Assets<ImageAsset>>()
+                    .get(handle)
+                    .unwrap()
+                    .content_hash(),
+                image(red).content_hash()
+            );
+        }
+    }
+
     fn headless_app() -> App {
         let mut app = App::new();
         app.add_plugins((AssetPlugin, ImagePlugin, SpriteSourceHydrationPlugin))
             .unwrap();
-        app.set_asset_source(archive(NpakEntryKind::Shader, COOKED_SHADER))
+        app.set_asset_source(archive(NpakEntryKind::Shader2d, COOKED_SHADER))
             .unwrap();
         app
     }
@@ -386,7 +535,7 @@ mod hydration {
     }
 
     fn bound_red(world: &World, entity: Entity) -> Option<f32> {
-        world.get::<Material2dBinding>(entity).map(material_red)
+        world.get::<ShaderMaterial2d>(entity).map(material_red)
     }
 
     fn load_failed<T: Asset>(world: &World, reference: AssetProductRef) -> bool {
@@ -402,12 +551,12 @@ mod hydration {
         let mut app = headless_app();
         let world = app.world_mut().unwrap();
         let image = load_asset_sync::<ImageAsset>(world, id(1)).unwrap();
-        let material_handle = load_asset_sync::<SpriteMaterialBindingAsset>(world, id(3)).unwrap();
+        let material_handle = load_asset_sync::<Material2dBindingAsset>(world, id(3)).unwrap();
         world
-            .resource_mut::<Assets<SpriteMaterialBindingAsset>>()
+            .resource_mut::<Assets<Material2dBindingAsset>>()
             .insert(
                 material_handle,
-                SpriteMaterialBindingAsset(material(0.75).bind(SHADER).unwrap()),
+                Material2dBindingAsset(material(0.75).bind_cooked_shader(COOKED_SHADER).unwrap()),
             );
         let entity = world.spawn(source()).id();
         tick(&mut app);
@@ -423,7 +572,7 @@ mod hydration {
         );
         assert!(
             world
-                .resource_mut::<Assets<SpriteMaterialBindingAsset>>()
+                .resource_mut::<Assets<Material2dBindingAsset>>()
                 .remove(material_handle)
                 .is_some()
         );
@@ -490,9 +639,9 @@ mod hydration {
         let world = app.world_mut().unwrap();
         let handle = world.resource_mut::<AssetServer>().load_id(id(4)).unwrap();
         let updated =
-            SpriteMaterialBindingAsset(material(0.75).bind_cooked_shader(COOKED_SHADER).unwrap());
+            Material2dBindingAsset(material(0.75).bind_cooked_shader(COOKED_SHADER).unwrap());
         world
-            .resource_mut::<Assets<SpriteMaterialBindingAsset>>()
+            .resource_mut::<Assets<Material2dBindingAsset>>()
             .insert(handle, updated);
         tick(&mut app);
         assert_eq!(bound_red(app.world(), entity), Some(0.75));
@@ -508,7 +657,7 @@ mod hydration {
         }
         drive_until(&mut app, |world| {
             load_failed::<ImageAsset>(world, AssetProductRef::primary(id(6)))
-                && load_failed::<SpriteMaterialBindingAsset>(world, AssetProductRef::primary(id(7)))
+                && load_failed::<Material2dBindingAsset>(world, AssetProductRef::primary(id(7)))
         });
         assert_eq!(image_red(app.world(), entity), Some(42));
         assert_eq!(bound_red(app.world(), entity), Some(0.75));
@@ -547,10 +696,10 @@ mod hydration {
             image_red(world, generated) == Some(17) && bound_red(world, generated) == Some(0.25)
         });
         assert_eq!(app.world().get::<Sprite>(manual), Some(&sprite));
-        assert_eq!(app.world().get::<Material2dBinding>(manual), Some(&binding));
+        assert_eq!(app.world().get::<ShaderMaterial2d>(manual), Some(&binding));
 
         let world = app.world_mut().unwrap();
-        let authored_binding = world.get::<Material2dBinding>(overridden).unwrap();
+        let authored_binding = world.get::<ShaderMaterial2d>(overridden).unwrap();
         let mut parameters = authored_binding.parameters().clone();
         parameters.insert(
             "color".into(),
@@ -573,12 +722,12 @@ mod hydration {
         world.entity_mut(generated).remove::<SpriteSource>();
         tick(&mut app);
         assert_eq!(app.world().get::<Sprite>(manual), Some(&sprite));
-        assert_eq!(app.world().get::<Material2dBinding>(manual), Some(&binding));
+        assert_eq!(app.world().get::<ShaderMaterial2d>(manual), Some(&binding));
         assert!(app.world().get::<Sprite>(generated).is_none());
-        assert!(app.world().get::<Material2dBinding>(generated).is_none());
+        assert!(app.world().get::<ShaderMaterial2d>(generated).is_none());
         assert_eq!(image_red(app.world(), overridden), Some(80));
         assert_eq!(
-            app.world().get::<Material2dBinding>(overridden),
+            app.world().get::<ShaderMaterial2d>(overridden),
             Some(&override_binding)
         );
     }

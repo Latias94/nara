@@ -34,8 +34,7 @@ use crate::{
     Ccd2d, CharacterMotor2d, Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d,
     CompoundPart2d, ExternalImpulse2d, ExternalImpulseAtPoint2d, Joint2d, JointMotor2d,
     MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, PhysicsDisablePolicy2d,
-    PhysicsError2d, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d, Teleport2d,
-    Velocity2d,
+    PhysicsError2d, PhysicsMaterial, PhysicsPose2d, RigidBody2d, Sensor2d, Teleport2d, Velocity2d,
     dynamics::{ConsumedImpulses, DynamicsInput},
     native_groups, native_vector,
     one_way::{OneWayPhysicsHooks, OneWayState},
@@ -432,7 +431,9 @@ impl PhysicsWorld2d {
             return Err(PhysicsError2d::MasslessDynamicCollider);
         }
         let material = input.material.copied().unwrap_or_default();
-        material.validate()?;
+        if !material.is_valid() {
+            return Err(PhysicsError2d::InvalidMaterial);
+        }
         let one_way = input.one_way.map(|one_way| one_way.surface()).transpose()?;
         let settings = ColliderSettings {
             sensor: input.sensor,
@@ -905,7 +906,7 @@ pub(super) struct BodyInput {
     collider: Option<&'static Collider2d>,
     compound: Option<&'static CompoundCollider2d>,
     groups: Option<&'static CollisionGroups2d>,
-    material: Option<&'static PhysicsMaterial2d>,
+    material: Option<&'static PhysicsMaterial>,
     one_way: Option<&'static OneWayCollider2d>,
     mass: Option<&'static MassProperties2d>,
     interpolation: Option<&'static PhysicsInterpolation>,
@@ -930,7 +931,7 @@ struct ColliderSettings {
     sensor: bool,
     hooks: ActiveHooks,
     groups: InteractionGroups,
-    material: PhysicsMaterial2d,
+    material: PhysicsMaterial,
 }
 
 impl ColliderSettings {

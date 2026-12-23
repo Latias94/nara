@@ -3,7 +3,7 @@
 pub(super) const MAGIC: &[u8; 4] = b"NS2S";
 pub(super) const VERSION: u16 = 1;
 pub(super) const HEADER_BYTES: usize = 4 + 2 + 2 + 4 + 5 * 32;
-pub(super) const SPRITE_COLOR_FIELD: &str = "color";
+
 /// The bind group reserved for a material's uniform and additional textures.
 pub const MATERIAL_BIND_GROUP: u32 = 1;
 /// The material parameter uniform's binding within [`MATERIAL_BIND_GROUP`].
@@ -28,7 +28,7 @@ pub(super) fn program_digests(programs: [&str; 3]) -> [[u8; 32]; 3] {
 }
 
 // The build script also writes the loader fixture when the target has no reflection.
-#[cfg_attr(not(feature = "shader-reflect"), allow(dead_code))]
+#[cfg_attr(not(all(test, feature = "shader-reflect")), allow(dead_code))]
 pub(super) fn encode(
     source: &str,
     stock_base: &[u8; 32],

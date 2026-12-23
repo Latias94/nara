@@ -1,11 +1,42 @@
 use super::*;
-use crate::material::sprite_asset::sprite_material_declaration;
+#[cfg(feature = "shader-reflect")]
+use crate::material::sprite_shader_format::encode;
+use crate::material::{
+    AlphaMode, BlendMode, MaterialDeclarationError, MaterialParameterLayout, MaterialParameterValue,
+};
+const SPRITE_INTERFACE: &[u8; 32] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sprite_shader_fixture.blake3"));
+fn sprite_material_declaration() -> Result<Material2dDeclaration, MaterialDeclarationError> {
+    Material2dDeclaration::new(
+        "fixture",
+        1,
+        AlphaMode::Blend(BlendMode::Straight),
+        MaterialParameterLayout::packed(
+            &[("color".into(), MaterialParameterValue::Vec4([1.; 4]))].into(),
+        )?,
+        vec![],
+    )
+}
+#[cfg(feature = "shader-reflect")]
+fn encode_fixture(source: &str) -> Option<Vec<u8>> {
+    let proof = compile_proof(&sprite_material_declaration().unwrap(), source).unwrap();
+    encode(
+        source,
+        &proof.stock_base,
+        &proof.interface_digest,
+        &proof.programs,
+    )
+}
 
 const HOOK: &str = include_str!("../../../fixtures/sprite_hook.txt");
 const FIXTURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sprite_shader_fixture.ns2s"));
 
 fn decode(bytes: &[u8]) -> Result<MaterialShaderArtifact, CookedSpriteShaderError> {
-    decode_cooked_sprite_shader(&sprite_material_declaration().unwrap(), bytes)
+    decode_with_interface(
+        &sprite_material_declaration().unwrap(),
+        bytes,
+        SPRITE_INTERFACE,
+    )
 }
 
 #[test]
@@ -103,7 +134,7 @@ fn checks_each_fingerprint_in_header_order() {
 #[cfg(feature = "shader-reflect")]
 #[test]
 fn cook_encoder_matches_the_stock_only_fixture() {
-    assert_eq!(encode_cooked_sprite_shader(HOOK).unwrap(), FIXTURE);
+    assert_eq!(encode_fixture(HOOK).unwrap(), FIXTURE);
 }
 
 #[cfg(feature = "shader-reflect")]
@@ -112,7 +143,7 @@ fn rejects_a_mismatched_stock_base_with_lf_and_crlf_hooks() {
     let lf = HOOK.replace("\r\n", "\n");
     let crlf = lf.replace('\n', "\r\n");
     for source in [&lf, &crlf] {
-        let mut bytes = encode_cooked_sprite_shader(source).unwrap();
+        let mut bytes = encode_fixture(source).unwrap();
         assert_eq!(decode(&bytes).unwrap().user_source(), source.as_str());
         bytes[12] ^= 1;
         assert_eq!(decode(&bytes), Err(CookedSpriteShaderError::StockBase));
@@ -124,7 +155,7 @@ fn with_matching_digests(source: &str) -> CookedSpriteShaderError {
     let declaration = sprite_material_declaration().unwrap();
     let programs = AssembledMaterialShaders::new(&declaration, source).unwrap();
     let bytes = encode(source, &STOCK_BASE, SPRITE_INTERFACE, &programs.digests()).unwrap();
-    decode_cooked_sprite_shader(&declaration, &bytes).unwrap_err()
+    decode_with_interface(&declaration, &bytes, SPRITE_INTERFACE).unwrap_err()
 }
 
 #[cfg(feature = "shader-reflect")]

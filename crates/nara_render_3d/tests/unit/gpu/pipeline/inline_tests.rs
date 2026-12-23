@@ -9,7 +9,7 @@ use nara_shader_build::wgsl::validate_wgsl;
 
 use super::*;
 #[cfg(feature = "shader-reflect")]
-use crate::Material3d;
+use crate::ShaderMaterial3d;
 use crate::gpu::{
     clusters::ClusterView, fog::ViewFog, lighting::LightData, local_shadows::TileData,
 };
@@ -75,11 +75,11 @@ fn mesh_passes_combine_model_and_camera_winding() {
 #[test]
 #[cfg(feature = "shader-reflect")]
 fn shadow_coverage_alone_selects_custom_mask_pipelines() {
-    let coverage = Material3d::from_wgsl(
+    let coverage = ShaderMaterial3d::from_wgsl(
         "fn shadow_coverage(input: ShadowCoverageInput) -> f32 { return input.base_color_alpha; }",
     )
     .unwrap();
-    let lighting = Material3d::from_wgsl(
+    let lighting = ShaderMaterial3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
     )
     .unwrap();
@@ -112,7 +112,7 @@ fn shadow_coverage_alone_selects_custom_mask_pipelines() {
 #[test]
 #[cfg(feature = "shader-reflect")]
 fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
-    let material = Material3d::from_wgsl(
+    let material = ShaderMaterial3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
     )
     .unwrap();
@@ -208,7 +208,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
         MaterialLayoutTier::LeanPbr,
         MaterialLayoutTier::UnlitCustom,
     ] {
-        let custom = Material3d::from_wgsl_with_options(
+        let custom = ShaderMaterial3d::from_wgsl_with_options(
             hooks,
             crate::Material3dOptions {
                 tier,

@@ -1,7 +1,8 @@
 use nara_app::{App, FixedTime};
 use nara_asset::AssetPlugin;
 use nara_render_3d::{
-    DirectionalLight, Material3d, NotShadowCaster, PointLight, Render3dCorePlugin, ShadowConfig3d,
+    DirectionalLight, NotShadowCaster, PointLight, Render3dCorePlugin, ShaderMaterial3d,
+    ShadowConfig3d,
 };
 use nara_render_core::{
     RenderFrameTarget, RenderPlugin, gpu::GpuDeviceRequirements, shader::WeslSource,
@@ -102,7 +103,7 @@ fn custom_per_light_material_tints_csm_shadows_and_preserves_local_light() {
         StandardMaterial::default(),
     );
     world.entity_mut(receiver).insert(NotShadowCaster);
-    let material = Material3d::from_wesl(
+    let material = ShaderMaterial3d::from_wesl(
         WeslSource::new("stylized.3d.wesl", include_str!("stylized.3d.wesl")),
         |path, _| panic!("unexpected project import {path}"),
     )

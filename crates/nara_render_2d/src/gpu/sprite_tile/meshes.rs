@@ -402,7 +402,7 @@ impl GeometryQueue {
                     let Some(material) = mesh.material.as_ref() else {
                         continue;
                     };
-                    material.binding().uniform_bytes()
+                    material.gpu_uniform()
                 }
                 Geometry::MultiMesh { uniform, .. } => bytemuck::bytes_of(uniform),
                 Geometry::Particles { uniform, .. } => bytemuck::bytes_of(uniform),

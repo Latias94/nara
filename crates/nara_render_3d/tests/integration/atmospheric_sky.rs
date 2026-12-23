@@ -1318,7 +1318,7 @@ mod gpu_tests {
             },
             model::TextureBinding3d,
         };
-        use nara_render_3d::Material3d;
+        use nara_render_3d::ShaderMaterial3d;
         use nara_scene::spatial::GlobalTransform;
 
         let (pass, probe) = record_sky();
@@ -1385,7 +1385,7 @@ mod gpu_tests {
             ..Default::default()
         })
         .unwrap();
-        let shader = Material3d::from_wgsl(
+        let shader = ShaderMaterial3d::from_wgsl(
             r"
 fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let sources = surfaces[draws[0].surface_index].layer_sources;

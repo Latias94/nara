@@ -68,7 +68,7 @@ See the [wire format index](../wire-formats.md) for section IDs, limits and comp
 BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-in tags
 `1..=29` are deliverable (`Raw` tag `5` enforces general archive bounds; typed tags run
 format-specific validators), and decoders reject `0` and `30..(1 << 63)`. Tags
-`20..=28` identify `NPRF`, `NAGR`, `Material3dShader`, `NLOC`, `NTBL`, `NTML`, `NMS2`, `NAMX`,
+`20..=28` identify `NPRF`, `NAGR`, `Shader3d`, `NLOC`, `NTBL`, `NTML`, `NMS2`, `NAMX`,
 and the `NTER` heightfield, respectively. `ProductCompression` carries the feature-independent
 import hint `Auto` (0), `None` (1), `Lz4` (2), or `Zstd` (3) through `NIC1` and Cook. Archive rows
 store the codec actually used.
@@ -96,7 +96,7 @@ store the codec actually used.
   filters and may use BC7, BC5, or BC4 for block-aligned base extents. Devices without BC support
   expand the cooked textures during upload.
 - Sprite material descriptors (`.mat2d.ron`) hold stable shader UUIDs and linear RGBA uniforms.
-  Cook validates `.2d.wesl` and `.2d.wgsl` hooks against the same 2D interface. `Shader` entries
+  Cook validates `.2d.wesl` and `.2d.wgsl` hooks against the same 2D interface. `Shader2d` entries
   hold UTF-8 WGSL. Both `.post.wesl` and `.post.wgsl` produce complete WGSL `PostProcessShader`
   entries. Bare `.wesl` and `.wgsl` are library modules and do not produce standalone entries.
 - The asset server preloads scene products and their dependencies. At the scene update boundary,

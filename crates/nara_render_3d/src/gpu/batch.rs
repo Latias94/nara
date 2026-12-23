@@ -16,7 +16,7 @@ use nara_render_core::{
 
 use nara_scene::spatial::Frustum;
 
-use crate::{CameraShading3d, FeatureFlags, Material3d, RenderFeature3d};
+use crate::{CameraShading3d, FeatureFlags, RenderFeature3d, ShaderMaterial3d};
 
 use super::{
     gpu_driven::CullLimits,
@@ -451,7 +451,7 @@ impl ViewDraws {
     pub(super) fn select_materials(
         &mut self,
         scene: &Scene,
-        select: impl Fn(Entity, &Material3d) -> FrameMaterial,
+        select: impl Fn(Entity, &ShaderMaterial3d) -> FrameMaterial,
     ) {
         if self.capacity_error.is_none() {
             self.capacity_error = self.rebatch_materials(scene, select).err();
@@ -461,7 +461,7 @@ impl ViewDraws {
     fn rebatch_materials(
         &mut self,
         scene: &Scene,
-        select: impl Fn(Entity, &Material3d) -> FrameMaterial,
+        select: impl Fn(Entity, &ShaderMaterial3d) -> FrameMaterial,
     ) -> Result<(), &'static str> {
         for view in &mut self.batches[..self.views.len()] {
             let Some((first, last)) = view.batches.first().zip(view.batches.last()) else {

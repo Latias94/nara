@@ -12,6 +12,7 @@ use super::{
 };
 
 pub(super) fn register(runner: &mut RollbackWorldRunner) {
+    runner.register_physics_component::<nara_physics::PhysicsMaterial>();
     runner.register_resource_capture::<nara_physics::PhysicsInterpolationSettings>();
     runner.register_physics_component::<nara_physics::PhysicsInterpolation>();
     #[cfg(feature = "physics-2d")]
@@ -128,7 +129,6 @@ mod two_d {
             Dominance2d,
             MassProperties2d,
             LockedAxes2d,
-            PhysicsMaterial2d,
             OneWayCollider2d,
             OneWayPassThrough2d,
             Joint2d,
@@ -343,7 +343,6 @@ mod three_d {
             Dominance3d,
             MassProperties3d,
             LockedAxes3d,
-            PhysicsMaterial3d,
             Sleeping3d,
             Joint3d,
             JointMotor3d,

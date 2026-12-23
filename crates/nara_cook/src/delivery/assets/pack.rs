@@ -257,6 +257,8 @@ impl Cooker {
         }
         let mut imported = BTreeSet::new();
         let mut pack = BTreeMap::new();
+        #[cfg(feature = "2d")]
+        let mut materials = Vec::new();
         // Keep only the kind for cross-product checks after scheduling dependency edges.
         let mut inspected = BTreeMap::new();
         let mut links = ProductLinks::default();
@@ -358,9 +360,24 @@ impl Cooker {
                         }
                         if diagnostics.is_some() {
                             inspected.insert(product_ref, payload.kind);
-                        } else {
-                            pack.insert(product_ref, payload);
+                            if !matches!(
+                                payload.kind,
+                                NpakEntryKind::Material2d | NpakEntryKind::Shader2d
+                            ) {
+                                continue;
+                            }
                         }
+                        #[cfg(feature = "2d")]
+                        if payload.kind == NpakEntryKind::Material2d {
+                            budget.bytes = budget
+                                .bytes
+                                .checked_sub(nara_render_data::Material2dProof::ENCODED_LEN)
+                                .ok_or_else(|| {
+                                    source.error("material proof exceeds payload byte budget")
+                                })?;
+                            materials.push(product_ref);
+                        }
+                        pack.insert(product_ref, payload);
                     }
                     self.cache_hits += usize::from(hit);
                     self.cache_misses += usize::from(!hit);
@@ -379,6 +396,18 @@ impl Cooker {
                     if !matches!(error, DeliveryError::StaleBakedScene { .. }) {
                         diagnostics.push(Diagnostic::from(&error));
                     }
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        #[cfg(feature = "2d")]
+        for reference in materials {
+            check_stop(stop)?;
+            if let Err(error) = self.prove_material(reference, &mut pack) {
+                let error = walk.locate(error, reference);
+                if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                    diagnostics.push(Diagnostic::from(&error));
                 } else {
                     return Err(error);
                 }

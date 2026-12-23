@@ -2,7 +2,7 @@ use std::{cmp::Reverse, sync::Arc};
 
 use crate::inclusive_query::InclusiveQuery;
 use crate::lighting::Unlit2d;
-use crate::material::Material2dBinding;
+use crate::material::ShaderMaterial2d;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterState2d};
 use crate::sprite::{
     NineSlice, PainterOrder, RenderOrderScene, SliceAxis, Sprite, SpriteMaterial, SpriteScaleMode,
@@ -124,7 +124,7 @@ pub(crate) struct SpriteSource {
     emitter: Option<(&'static ParticleEmitter2d, &'static ParticleEmitterState2d)>,
     trail: Option<(&'static Trail2d, &'static Trail2dState)>,
     ramps: Option<&'static Trail2dRamps>,
-    binding: Option<&'static Material2dBinding>,
+    binding: Option<&'static ShaderMaterial2d>,
     overrides: Option<&'static nara_render_data::MaterialParameterOverrides>,
     global: Option<&'static GlobalTransform>,
     visibility: Option<&'static InheritedVisibility>,
@@ -218,7 +218,7 @@ pub(crate) fn request_textures(
     texts: &mut nara_ecs::QueryState<&Text2d>,
     (sprites, bindings): (
         &mut nara_ecs::QueryState<&Sprite>,
-        &mut nara_ecs::QueryState<&Material2dBinding>,
+        &mut nara_ecs::QueryState<&ShaderMaterial2d>,
     ),
     tilemaps: &mut nara_ecs::QueryState<&Tilemap>,
     lighting_images: &mut nara_ecs::QueryState<LightingImageSources, LightingImageFilter>,
@@ -662,7 +662,7 @@ pub(crate) fn retains_tile_geometry(
 }
 
 pub(crate) fn capture_material(
-    binding: Material2dBinding,
+    binding: ShaderMaterial2d,
     mut capture: impl FnMut(&TextureRef) -> Option<PreparedTexture2d>,
 ) -> Result<Arc<PreparedMaterial2d>, ()> {
     let declaration = binding.generation().declaration();
@@ -857,7 +857,9 @@ fn extract_sprite(
     let local_y_axis = Vec2::new(0.0, size.y * 0.5);
     let world_x_axis = affine.transform_vector2(local_x_axis);
     let world_y_axis = affine.transform_vector2(local_y_axis);
-    let normal_map = sprite.normal_map.filter(|_| !style.unlit);
+    let normal_map = sprite
+        .inherited_normal_map(style.has_normal_map)
+        .filter(|_| !style.unlit);
     let region = sprite
         .texture_region
         .map_or(TextureUvRect::FULL, TextureUvRect::from_texture_region)

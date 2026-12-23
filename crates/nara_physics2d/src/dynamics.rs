@@ -82,49 +82,6 @@ pub struct ExternalImpulse2d {
     pub torque_impulse: f32,
 }
 
-/// Dimensionless, finite, nonnegative coefficients for an entity's collider.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
-#[schema(
-    id = "nara.PhysicsMaterial2d",
-    version = 1,
-    group = "Physics",
-    default,
-    authoring_initial
-)]
-#[component(summary_tick)]
-pub struct PhysicsMaterial2d {
-    /// Resistance to sliding.
-    #[schema(range(min_inclusive = 0.0))]
-    pub friction: f32,
-    /// Resilience on impact. A value of zero is inelastic.
-    #[schema(range(min_inclusive = 0.0))]
-    pub restitution: f32,
-}
-
-impl Default for PhysicsMaterial2d {
-    fn default() -> Self {
-        Self::new(0.5, 0.0)
-    }
-}
-
-impl PhysicsMaterial2d {
-    #[must_use]
-    pub const fn new(friction: f32, restitution: f32) -> Self {
-        Self {
-            friction,
-            restitution,
-        }
-    }
-
-    pub(super) fn validate(self) -> Result<(), PhysicsError2d> {
-        if nonnegative_finite(self.friction) && nonnegative_finite(self.restitution) {
-            Ok(())
-        } else {
-            Err(PhysicsError2d::InvalidMaterial)
-        }
-    }
-}
-
 /// Dynamic body velocity damping coefficients, in inverse seconds. Both default to zero.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Schema)]
 #[schema(

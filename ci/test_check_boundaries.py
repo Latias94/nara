@@ -19,6 +19,39 @@ GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
 
+class RetiredMaterialTokenTests(unittest.TestCase):
+    def test_retired_symbols_in_sources_fixtures_and_docs(self):
+        retired_materials = ("StandardMaterial3d", "Mesh2dMaterial", "Material2dBinding", "SpriteMaterialData",
+                 "SpriteMaterialAsset", "SpriteMaterialLoader", "SpriteMaterialBindingAsset",
+                 "Material3dShaderLoader", "SHADER_EXTENSIONS", "use NpakEntryKind::{Shader};",
+                 "use nara_asset::NpakEntryKind::{Image, Shader as Old};",
+                 "use WrongKind::{Image, Material3d};", "Material3dShaderAsset", "PhysicsMaterial2d", "PhysicsMaterial3d", "Material3d",
+                 "nara.material", "nara.shader", "nara.shader-wesl", "NpakEntryKind::Material",
+                 "NpakEntryKind::Shader", "NpakEntryKind::Material3dShader",
+                 "nara.PhysicsMaterial2d", "nara.PhysicsMaterial3d", "WrongKind::Material3d")
+        with tempfile.TemporaryDirectory() as tmp:
+            for filename in ("lib.rs", "test.ron", "shader.meta", "README.md"):
+                path = Path(tmp) / filename
+                path.write_text("\n".join(retired_materials), encoding="utf-8")
+                with patch.object(check_boundaries.subprocess, "check_output", return_value=filename), self.assertRaises(SystemExit) as caught:
+                    check_boundaries.check_retired_material_tokens(tmp)
+                self.assertEqual(len(str(caught.exception).splitlines()), len(retired_materials))
+
+    def test_current_symbols_are_allowed(self):
+        current = """NpakEntryKind::Material3d Material3dAsset Material3dDescriptor Material3dSource
+        ShaderMaterial3d ShaderMaterial2d Mesh2dMaterialExtension Material2dBindingAsset
+        nara.material/surface nara.material-2d nara.shader-2d nara.material-3d nara.shader-3d nara.shader-lib"""
+        current += """
+        use nara_asset::NpakEntryKind::{Image, Material3d, Shader2d};
+        use NpakEntryKind::{
+            Material3d as MaterialKind, Shader3d,
+        };"""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "lib.rs").write_text(current, encoding="utf-8")
+            with patch.object(check_boundaries.subprocess, "check_output", return_value="lib.rs"):
+                check_boundaries.check_retired_material_tokens(tmp)
+
+
 class RetiredCameraTokenTests(unittest.TestCase):
     names = check_boundaries.RETIRED_CAMERA_SYMBOLS + check_boundaries.RETIRED_CAMERA_IDS
 

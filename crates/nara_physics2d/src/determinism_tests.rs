@@ -3,8 +3,8 @@ use nara_input::replay::CanonicalDigest;
 use nara_scene::spatial::Transform;
 
 use crate::{
-    App, Collider2d, Physics2dPlugin, PhysicsError2d, PhysicsMaterial2d, PhysicsWorld2d,
-    RigidBody2d, Vec2, Velocity2d,
+    App, Collider2d, Physics2dPlugin, PhysicsError2d, PhysicsMaterial, PhysicsWorld2d, RigidBody2d,
+    Vec2, Velocity2d,
 };
 
 fn simulate(columns: u8, height: u8) -> Vec<[u8; 32]> {
@@ -126,7 +126,7 @@ fn scaled_trajectory(scale: f32) -> Vec<(Vec2, Velocity2d, bool)> {
     app.add_plugin(Physics2dPlugin).unwrap();
     let world = app.world_mut().unwrap();
     world.insert_resource(crate::Physics2dConfig::with_pixels_per_meter(scale).unwrap());
-    let frictionless = PhysicsMaterial2d {
+    let frictionless = PhysicsMaterial {
         friction: 0.0,
         ..Default::default()
     };

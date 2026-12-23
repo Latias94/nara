@@ -12,13 +12,13 @@ fn material_shader_resolves_resident_wesl_product_for_prewarm() {
     let reference = AssetProductRef::primary(id);
     let archive = encode_npak(&[NpakInput::new(
         id,
-        NpakEntryKind::Material3dShader,
+        NpakEntryKind::Shader3d,
         bytes,
         NpakCompression::None,
     )])
     .unwrap();
     let source = RuntimeAssetSource::from_npak_bytes(archive).unwrap();
-    let digest = Material3dShaderAsset::from_cooked(bytes)
+    let digest = Shader3dAsset::from_cooked(bytes)
         .unwrap()
         .compiled()
         .digest();

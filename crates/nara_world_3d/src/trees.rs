@@ -26,10 +26,10 @@ use nara_core::{AssetId, Color, Vec4};
 #[cfg(feature = "render")]
 use nara_ecs::{ChildOf, Entity, Mut, World, bevy_ecs::world::WorldId};
 #[cfg(feature = "render")]
-use nara_pbr_shader::{Material3dShaderAsset, ShaderCompileError};
+use nara_pbr_shader::{Shader3dAsset, ShaderCompileError};
 #[cfg(feature = "render")]
 use nara_render_3d::{
-    Material3d, Mesh3d, StandardMaterial,
+    Mesh3d, ShaderMaterial3d, StandardMaterial,
     material::{MaterialBindingError, MaterialBuildError, MaterialParameters},
 };
 use nara_render_data::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
@@ -324,7 +324,7 @@ pub struct GeneratedTreeLods {
     canopy_shadow_proxy: Arc<MeshAsset>,
     phenology: PhenologyCurve,
     #[cfg(feature = "render")]
-    seasonal_material: OnceLock<Material3d>,
+    seasonal_material: OnceLock<ShaderMaterial3d>,
     bark: [Arc<MeshAsset>; 3],
     canopy: [Arc<MeshAsset>; 3],
     bark_material: Arc<Material3dAsset>,
@@ -468,13 +468,13 @@ impl GeneratedTreeLods {
 
     /// Returns the shared wind and seasonal material hook for both bark and canopy.
     #[cfg(feature = "render")]
-    pub fn wind_sway_material(&self) -> Result<Material3d, MaterialBuildError> {
+    pub fn wind_sway_material(&self) -> Result<ShaderMaterial3d, MaterialBuildError> {
         let material = if let Some(material) = self.seasonal_material.get() {
             material
         } else {
             let shader = ProceduralTree3d::wind_sway_shader()?;
             let parameters = TreePhenologyParameters::from(self.phenology);
-            let material = Material3d::from_cooked_parameters(&shader, &parameters)?;
+            let material = ShaderMaterial3d::from_cooked_parameters(&shader, &parameters)?;
             self.seasonal_material.get_or_init(|| material)
         };
         Ok(material.clone())
@@ -576,7 +576,7 @@ pub struct PreparedTreeAssets<'a> {
     world: WorldId,
     lods: &'a GeneratedTreeLods,
     default_lods: (LodGroup3d, LodGroup3d),
-    wind_hook: Material3d,
+    wind_hook: ShaderMaterial3d,
 }
 
 #[cfg(feature = "render")]
@@ -587,7 +587,7 @@ pub enum TreeSpawnError {
     MissingAssetServer,
     #[error("tree draw entity {0} no longer exists")]
     MissingDrawEntity(Entity),
-    #[error("tree draw entity {0} is missing Material3d")]
+    #[error("tree draw entity {0} is missing ShaderMaterial3d")]
     MissingDrawMaterial(Entity),
     #[error(transparent)]
     MaterialBinding(#[from] MaterialBindingError),
@@ -690,7 +690,7 @@ impl ProceduralTree3d {
             let draw = world
                 .get_entity(entity)
                 .map_err(|_| TreeSpawnError::MissingDrawEntity(entity))?;
-            draw.get::<Material3d>()
+            draw.get::<ShaderMaterial3d>()
                 .cloned()
                 .ok_or(TreeSpawnError::MissingDrawMaterial(entity))
         };
@@ -718,19 +718,17 @@ impl ProceduralTree3d {
 
     /// Returns the build-time validated tree wind and seasonal hooks.
     #[cfg(feature = "render")]
-    pub fn wind_sway_shader() -> Result<Arc<Material3dShaderAsset>, ShaderCompileError> {
+    pub fn wind_sway_shader() -> Result<Arc<Shader3dAsset>, ShaderCompileError> {
         use nara_pbr_shader::{
             BuiltinMaterial3d, Material3dBinding, Material3dBindingKind::*, Material3dHooks,
             Material3dOptions, Material3dViewResources, MaterialLayoutTier::*,
         };
 
         const WIND: BuiltinMaterial3d = include!(concat!(env!("OUT_DIR"), "/tree_wind.rs"));
-        static SHADER: OnceLock<Arc<Material3dShaderAsset>> = OnceLock::new();
+        static SHADER: OnceLock<Arc<Shader3dAsset>> = OnceLock::new();
         Ok(Arc::clone(SHADER.get_or_init(|| {
             let layout = TreePhenologyParameters::parameter_layout().expect("tree uniform layout");
-            Arc::new(Material3dShaderAsset::from_compiled(
-                WIND.into_compiled(layout),
-            ))
+            Arc::new(Shader3dAsset::from_compiled(WIND.into_compiled(layout)))
         })))
     }
 
@@ -1308,7 +1306,7 @@ fn missing_canopy_keeps_phenology_update_atomic() {
         matches!(update(&mut world), Err(TreeSpawnError::MissingDrawEntity(entity)) if entity == canopy)
     );
     assert_eq!(
-        world.get::<Material3d>(bark).unwrap().material_gen(),
+        world.get::<ShaderMaterial3d>(bark).unwrap().material_gen(),
         generation
     );
 }

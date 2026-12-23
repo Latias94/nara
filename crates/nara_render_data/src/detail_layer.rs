@@ -1,4 +1,4 @@
-//! Authored image detail on an individual mesh.
+//! Procedural and authored image detail on an individual mesh.
 use nara_asset::{
     TextureRef,
     image::{AddressMode, SamplerDescriptor},
@@ -7,30 +7,10 @@ use nara_core::Vec2;
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 
-/// Optional stock surface controls. Attach alongside [`crate::StandardMaterial`]
-/// to vary a shared material asset per mesh without duplicating its textures.
-/// The four `detail_*` fields generate procedural microstructure. Attach a
-/// [`crate::DetailLayer3d`] for independently mapped authored textures.
-#[derive(Clone, Copy, Debug, Default, Component, PartialEq)]
-pub struct StandardMaterial3d {
-    /// Procedural microstructure frequency per base UV tile.
-    pub detail_uv_scale: f32,
-    /// Albedo contrast in [0, 1].
-    pub detail_albedo_strength: f32,
-    /// Additive roughness variation in [0, 1].
-    pub detail_roughness_strength: f32,
-    /// Normal perturbation in [0, 1].
-    pub detail_normal_strength: f32,
-    /// World-space repetitions per unit. Zero keeps the authored UVs.
-    pub triplanar_scale: f32,
-    /// Axis blend exponent, clamped to [1, 32]. Zero selects 4.
-    pub triplanar_sharpness: f32,
-}
-
-impl StandardMaterial3d {
+impl DetailLayer3d {
     /// Canonical representation for material caching and surface packing.
     #[must_use]
-    pub fn key(self) -> [u32; 6] {
+    pub fn procedural_key(&self) -> [u32; 6] {
         fn positive(x: f32) -> f32 {
             if x.is_finite() && x > 0.0 { x } else { 0.0 }
         }
@@ -96,6 +76,18 @@ pub enum SurfaceMapping3d {
     serde(default)
 )]
 pub struct DetailLayer3d {
+    /// Procedural microstructure frequency per base UV tile.
+    pub detail_uv_scale: f32,
+    /// Albedo contrast in [0, 1].
+    pub detail_albedo_strength: f32,
+    /// Additive roughness variation in [0, 1].
+    pub detail_roughness_strength: f32,
+    /// Normal perturbation in [0, 1].
+    pub detail_normal_strength: f32,
+    /// World-space repetitions per unit. Zero keeps the authored UVs.
+    pub triplanar_scale: f32,
+    /// Axis blend exponent, clamped to [1, 32]. Zero selects 4.
+    pub triplanar_sharpness: f32,
     /// Linear or sRGB. Multiply base RGB by mix(1, 2 × linear RGB, weight), preserving alpha.
     #[cfg_attr(
         any(feature = "serde", feature = "authoring"),
@@ -133,6 +125,12 @@ pub struct DetailLayer3d {
 impl Default for DetailLayer3d {
     fn default() -> Self {
         Self {
+            detail_uv_scale: 0.0,
+            detail_albedo_strength: 0.0,
+            detail_roughness_strength: 0.0,
+            detail_normal_strength: 0.0,
+            triplanar_scale: 0.0,
+            triplanar_sharpness: 0.0,
             albedo: None,
             normal: None,
             roughness: None,

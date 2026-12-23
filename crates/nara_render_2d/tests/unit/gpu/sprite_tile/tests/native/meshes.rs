@@ -431,7 +431,7 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn mesh_pipeline_rejection_reports_stock_and_require_for_the_same_cached_error() {
-    use crate::mesh2d::{Mesh2dMaterial, Mesh2dMaterialExtension, WebGpuFallbackPolicy};
+    use crate::mesh2d::{Mesh2dMaterialExtension, WebGpuFallbackPolicy};
     let mut harness = NativeSceneTest::new();
     let mut app = visual::sprite_scene(&harness, Color::BLACK);
     app.add_plugins((AssetPlugin, ImagePlugin, Mesh2dPlugin))
@@ -473,9 +473,11 @@ fn mesh_pipeline_rejection_reports_stock_and_require_for_the_same_cached_error()
     .unwrap();
     let diagnostics = MaterialDrawDiagnostics2d::default();
     for policy in [WebGpuFallbackPolicy::Stock, WebGpuFallbackPolicy::Require] {
-        let material =
-            Mesh2dMaterial::new(binding.clone(), Mesh2dMaterialExtension::Fragment, policy)
-                .unwrap();
+        let material = binding
+            .clone()
+            .with_webgpu_fallback(policy)
+            .with_mesh_extension(Mesh2dMaterialExtension::Fragment)
+            .unwrap();
         app.world_mut().unwrap().entity_mut(entity).insert(material);
         app.update_with_delta(Duration::ZERO).unwrap();
         let mut frame = harness.capture(app.world(), app.world().resource::<ExtractedViews>());
@@ -516,7 +518,7 @@ fn mesh_pipeline_rejection_reports_stock_and_require_for_the_same_cached_error()
 #[ignore = "requires a native WGPU adapter"]
 fn downlevel_skinning_stops_stock_and_custom_before_pipeline_creation() {
     use crate::gpu::sprite_tile::skin::SkinningLimits;
-    use crate::mesh2d::{Mesh2dMaterial, Mesh2dMaterialExtension, WebGpuFallbackPolicy};
+    use crate::mesh2d::{Mesh2dMaterialExtension, WebGpuFallbackPolicy};
     use crate::{Bone2d, MeshSkin2d, Skeleton2d, SkinWeight2d};
 
     let mut harness = NativeSceneTest::new();
@@ -572,7 +574,10 @@ fn downlevel_skinning_stops_stock_and_custom_before_pipeline_creation() {
     ] {
         if let Some(policy) = policy {
             app.world_mut().unwrap().entity_mut(entity).insert(
-                Mesh2dMaterial::new(binding.clone(), Mesh2dMaterialExtension::Fragment, policy)
+                binding
+                    .clone()
+                    .with_webgpu_fallback(policy)
+                    .with_mesh_extension(Mesh2dMaterialExtension::Fragment)
                     .unwrap(),
             );
         }

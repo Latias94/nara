@@ -198,7 +198,7 @@ impl AssetLoader for MaterialLoader {
     type Error = Infallible;
 
     fn cooked_kind(&self) -> Option<NpakEntryKind> {
-        Some(NpakEntryKind::Material)
+        Some(NpakEntryKind::Material2d)
     }
 
     fn load(&self, _: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Self::Asset, Self::Error> {
@@ -234,7 +234,7 @@ fn memory_source() -> RuntimeAssetSource {
         (B, NpakEntryKind::Scene, scene(B)),
         (BAD, NpakEntryKind::Scene, b"invalid scene".to_vec()),
         (SHARED, NpakEntryKind::Image, vec![1]),
-        (A_ONLY, NpakEntryKind::Material, vec![2]),
+        (A_ONLY, NpakEntryKind::Material2d, vec![2]),
         (LEAF, NpakEntryKind::Raw, vec![3]),
         (EMBEDDED, NpakEntryKind::Raw, vec![4]),
         (EMBEDDED_LEAF, NpakEntryKind::Raw, vec![5]),

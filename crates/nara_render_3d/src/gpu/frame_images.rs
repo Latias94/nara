@@ -10,7 +10,7 @@ fn custom_targets(material: &Material) -> impl Iterator<Item = Handle<RenderImag
     material
         .custom
         .iter()
-        .flat_map(crate::Material3d::textures)
+        .flat_map(crate::ShaderMaterial3d::textures)
         .filter_map(nara_asset::TextureRef::target)
 }
 

@@ -297,7 +297,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         PhysicsArea2d,
         OneWayCollider2d,
         CollisionGroups2d,
-        PhysicsMaterial2d,
+        PhysicsMaterial,
         Damping2d,
         GravityScale2d,
         LockedAxes2d,
@@ -309,7 +309,6 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         RigidBody2d,
         PhysicsArea3d,
         CollisionGroups3d,
-        PhysicsMaterial3d,
         Damping3d,
         GravityScale3d,
         LockedAxes3d,
@@ -322,7 +321,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 147);
+    assert_eq!(ids.len(), 146);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {
@@ -336,6 +335,16 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
     assert!(scene_schema("nara.Mesh3dSource").is_none());
     assert!(scene_schema("nara.StandardMaterialSource").is_none());
     let product = AssetProductRef::primary(MESH.parse().unwrap());
+    check_postcard(
+        &check_schema::<DetailLayer3d>(&catalog, runtime),
+        DetailLayer3d {
+            detail_uv_scale: 2.0,
+            detail_normal_strength: 0.25,
+            triplanar_scale: 3.0,
+            albedo: Some(product.into()),
+            ..Default::default()
+        },
+    );
     check_postcard(
         scene_schema(Mesh3d::COMPONENT_ID).unwrap(),
         Mesh3d::product(product),
@@ -1156,10 +1165,8 @@ fn inspector_and_cook_reject_values_outside_physics_and_audio_ranges() {
     for (component, field, invalid) in [
         (Damping2d::COMPONENT_ID, "linear", -0.1),
         (Damping3d::COMPONENT_ID, "angular", -0.1),
-        (PhysicsMaterial2d::COMPONENT_ID, "friction", -0.1),
-        (PhysicsMaterial2d::COMPONENT_ID, "restitution", -0.1),
-        (PhysicsMaterial3d::COMPONENT_ID, "friction", -0.1),
-        (PhysicsMaterial3d::COMPONENT_ID, "restitution", -0.1),
+        (PhysicsMaterial::COMPONENT_ID, "friction", -0.1),
+        (PhysicsMaterial::COMPONENT_ID, "restitution", -0.1),
         (AudioStreamPlayer::COMPONENT_ID, "volume", -0.1),
         (AudioStreamPlayer::COMPONENT_ID, "volume", 2.01),
         (AudioStreamPlayer::COMPONENT_ID, "pitch", 0.24),
@@ -2328,4 +2335,29 @@ fn component_validators_apply_to_set_field_batched_animation_and_invalid_geometr
             .state(),
         PlaybackState::Idle
     );
+}
+
+#[test]
+fn builtin_schema_round_trip_detail_layer_preserves_image_and_procedural_fields() {
+    use nara::reflect::Schema;
+
+    let schema = DetailLayer3d::type_schema().unwrap();
+    let image_only = DetailLayer3d {
+        albedo: Some(AssetProductRef::from_bytes([7; 32]).unwrap().into()),
+        ..Default::default()
+    };
+    assert_eq!(image_only.procedural_key(), [0; 6]);
+    let combined = DetailLayer3d {
+        detail_uv_scale: 2.0,
+        detail_normal_strength: 0.5,
+        triplanar_scale: 3.0,
+        ..image_only.clone()
+    };
+    assert_ne!(combined.procedural_key(), [0; 6]);
+    for layer in [DetailLayer3d::default(), image_only, combined] {
+        let value = layer.encode_component().unwrap();
+        let bytes = schema.encode_postcard_value(&value).unwrap();
+        assert_eq!(bytes, layer.encode_postcard().unwrap());
+        assert_eq!(DetailLayer3d::decode_postcard(&bytes).unwrap(), layer);
+    }
 }

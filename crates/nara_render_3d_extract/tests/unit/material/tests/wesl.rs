@@ -1,6 +1,6 @@
 use nara_render_core::shader::WeslSource;
 
-use super::{Material3d, ShaderCompileError, TYPED, Tint, parameters, parse_wgsl};
+use super::{ShaderCompileError, ShaderMaterial3d, TYPED, Tint, parameters, parse_wgsl};
 
 const ENTRY: &str = "materials/finish.3d.wesl";
 const HELPER_PATH: &str = "materials/helper.wesl";
@@ -33,8 +33,8 @@ fn contribution(input: LightingCustomInput) -> vec3f { return input.shaded_color
 fn lighting_custom(input: LightingCustomInput) -> vec3f { return contribution(input); }
 "#,
     );
-    let unchanged = Material3d::from_wesl(hook, no_project_imports).unwrap();
-    let direct = Material3d::from_wesl(
+    let unchanged = ShaderMaterial3d::from_wesl(hook, no_project_imports).unwrap();
+    let direct = ShaderMaterial3d::from_wesl(
         hook.with_features(&[("ADD_DIRECT_LIGHT", true)]),
         no_project_imports,
     )
@@ -61,10 +61,13 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f { return contribution(in
 #[test]
 fn wesl_typed_parameters_use_the_existing_uniform_layout() {
     let tint = parameters(1.5);
-    let wgsl = Material3d::from_parameters(TYPED, &tint).unwrap();
-    let wesl =
-        Material3d::from_wesl_parameters(WeslSource::new(ENTRY, TYPED), &tint, no_project_imports)
-            .unwrap();
+    let wgsl = ShaderMaterial3d::from_parameters(TYPED, &tint).unwrap();
+    let wesl = ShaderMaterial3d::from_wesl_parameters(
+        WeslSource::new(ENTRY, TYPED),
+        &tint,
+        no_project_imports,
+    )
+    .unwrap();
     assert_eq!(wesl.uniform_data(), wgsl.uniform_data());
     assert_eq!(wesl.read_parameters::<Tint>().unwrap(), tint);
 }
@@ -76,7 +79,7 @@ fn wesl_hook_rejects_unused_imported_stages_and_bindings() {
         "@fragment fn rogue() -> @location(0) vec4f { return vec4f(1.0); }",
         "@group(3) @binding(1) var rogue: texture_2d<f32>;",
     ] {
-        let result = Material3d::from_wesl(root, |path, _| {
+        let result = ShaderMaterial3d::from_wesl(root, |path, _| {
             assert_eq!(path, HELPER_PATH);
             Ok(format!(
                 "fn color(value: vec3f) -> vec3f {{ return value; }}\n{extra}"
@@ -88,7 +91,7 @@ fn wesl_hook_rejects_unused_imported_stages_and_bindings() {
 
 #[test]
 fn wesl_hook_rejects_discard_in_an_imported_helper() {
-    let result = Material3d::from_wesl(WeslSource::new(ENTRY, IMPORTING_HOOK), |path, _| {
+    let result = ShaderMaterial3d::from_wesl(WeslSource::new(ENTRY, IMPORTING_HOOK), |path, _| {
         assert_eq!(path, HELPER_PATH);
         Ok(r#"
 fn color(value: vec3f) -> vec3f {
@@ -106,7 +109,7 @@ fn color(value: vec3f) -> vec3f {
 
 #[test]
 fn wesl_naga_diagnostics_point_to_authored_hook_and_import_declarations() {
-    let error = Material3d::from_wesl_parameters(
+    let error = ShaderMaterial3d::from_wesl_parameters(
         WeslSource::new(
             ENTRY,
             "\n\nfn lighting_custom(input: LightingCustomInput) -> vec3f { return input.unknown; }",
@@ -120,7 +123,7 @@ fn wesl_naga_diagnostics_point_to_authored_hook_and_import_declarations() {
         "{error}"
     );
 
-    let error = Material3d::from_wesl(WeslSource::new(ENTRY, IMPORTING_HOOK), |path, _| {
+    let error = ShaderMaterial3d::from_wesl(WeslSource::new(ENTRY, IMPORTING_HOOK), |path, _| {
         assert_eq!(path, HELPER_PATH);
         Ok("\nfn color(value: vec3f) -> vec3f { return value.x; }".to_owned())
     })

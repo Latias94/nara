@@ -3,7 +3,7 @@ use std::io;
 use nara_app::{AddPluginsError, AppRunError, PluginError, RuntimeDriveError, RuntimeScopeError};
 use nara_asset::{AssetError, AssetSourceKind, AssetStateError, image::ImageImportError};
 use nara_core::{AssetId, EntityUuid};
-use nara_render_2d::material::SpriteMaterialAssetError;
+use nara_render_2d::material::Material2dAssetError;
 use nara_render_core::RenderFramePacketError;
 use nara_scene::authoring::{SceneComponentError, SceneDocumentError};
 
@@ -114,5 +114,5 @@ pub struct ViewportKtx2DecodeError {
 pub struct ViewportMaterialError {
     pub path: String,
     #[source]
-    pub source: SpriteMaterialAssetError,
+    pub source: Material2dAssetError,
 }

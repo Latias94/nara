@@ -18,7 +18,8 @@ use nara_scene::{
 use nara_render_core::image::{ImageAsset, PreparedImageResource, PreparedImageSnapshot};
 use nara_render_data::TextureRef;
 
-use crate::mesh2d::{Mesh2d, Mesh2dMaterial, Mesh2dSourceHydrationSet};
+use crate::material::ShaderMaterial2d;
+use crate::mesh2d::{Mesh2d, Mesh2dSourceHydrationSet};
 use crate::sprite::{PainterOrder, projected_sort_offset};
 
 use super::{NormalMapState, PreparedTexture2d};
@@ -41,7 +42,7 @@ type MeshDrawFilter = Or<(With<Mesh2d>, With<MultiMesh2d>)>;
 struct DrawImageSources<'w, 's> {
     surfaces: Query<'w, 's, &'static LightSurface2d, MeshDrawFilter>,
     meshes: Query<'w, 's, &'static Mesh2d>,
-    materials: Query<'w, 's, &'static Mesh2dMaterial, With<Mesh2d>>,
+    materials: Query<'w, 's, &'static ShaderMaterial2d, With<Mesh2d>>,
     multi_meshes: Query<'w, 's, &'static MultiMesh2d>,
     skins: Query<'w, 's, &'static MeshSkin2d>,
     emitters: Query<'w, 's, &'static GpuParticleEmitter2d>,
@@ -65,7 +66,7 @@ fn request_draw_images(
     let material_textures = sources
         .materials
         .iter()
-        .flat_map(|material| material.binding().textures().values())
+        .flat_map(|material| material.textures().values())
         .filter_map(image_slot);
     let multi_mesh_textures = sources.multi_meshes.iter().flat_map(|mesh| {
         [

@@ -44,7 +44,7 @@ fn centre(i: usize) -> Vec3 {
 }
 
 pub fn spawn(world: &mut World) -> DemoResult {
-    let orbit = Material3d::from_wgsl_with_options(
+    let orbit = ShaderMaterial3d::from_wgsl_with_options(
         include_str!("escort.3d.wgsl"),
         Material3dOptions {
             // Twice the outermost wing radius covers a half turn.

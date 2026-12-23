@@ -2,8 +2,8 @@ use nara_render_core::gpu::GpuAllocationId;
 use std::sync::Mutex;
 
 use nara_render_3d::{
-    DirectionalLight, IrradianceProbe3d, Material3d, Material3dOptions, PointLight,
-    ProjectedLightMask,
+    DirectionalLight, IrradianceProbe3d, Material3dOptions, PointLight, ProjectedLightMask,
+    ShaderMaterial3d,
 };
 use nara_render_core::gpu::PooledTextureDescriptor;
 use nara_render_data::RenderLayers;
@@ -155,7 +155,7 @@ fn full_material_samples_wind_and_cloud_with_or_without_a_cloud_producer() {
         Vec3::NEG_Z * 3.0,
         StandardMaterial::default(),
     );
-    let material = Material3d::from_wgsl_with_options(
+    let material = ShaderMaterial3d::from_wgsl_with_options(
         r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             let wind = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0).r;

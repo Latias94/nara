@@ -218,7 +218,7 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
 
 #[test]
 fn snapshot_mount_loads_a_3d_wesl_material_without_a_cooked_archive() -> GameResult<()> {
-    use nara::render3d::{Material3dShaderAsset, Material3dShaderLoader};
+    use nara::render3d::{Shader3dAsset, Shader3dLoader};
 
     let temporary = copy_project()?;
     let root = temporary.path();
@@ -233,8 +233,8 @@ fn snapshot_mount_loads_a_3d_wesl_material_without_a_cooked_archive() -> GameRes
         format!(r#"AssetMeta(id: "{shader}", importer: "nara.shader-3d", settings: ())"#),
     )?;
     let source = editor_play::mount_snapshot(root, &assets.join(ROOM), None)?;
-    let product = nara::asset::prepare_asset(&source, shader.parse()?, &Material3dShaderLoader)?;
-    let material: &Material3dShaderAsset = product.value();
+    let product = nara::asset::prepare_asset(&source, shader.parse()?, &Shader3dLoader)?;
+    let material: &Shader3dAsset = product.value();
     assert!(material.compiled().hooks().lighting_custom);
     assert!(!root.join(".nara/game.npak").exists());
     Ok(())

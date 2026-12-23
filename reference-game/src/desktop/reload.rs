@@ -19,7 +19,7 @@ use nara::{
     },
     prelude::*,
     render_wgpu::desktop::DesktopPresentation,
-    render2d::{animation::validate_sprite_animation_clip, material::SpriteMaterialBindingAsset},
+    render2d::{animation::validate_sprite_animation_clip, material::Material2dBindingAsset},
     scene::{
         components::{AnimationSource, SpriteAnimatorSource},
         cooked::PreparedScene,
@@ -193,7 +193,7 @@ fn trace_asset(
     let kinds = [
         server.get_product_handle::<ImageAsset>(reference).is_some(),
         server
-            .get_product_handle::<SpriteMaterialBindingAsset>(reference)
+            .get_product_handle::<Material2dBindingAsset>(reference)
             .is_some(),
         server.get_product_handle::<AudioClip>(reference).is_some(),
         server

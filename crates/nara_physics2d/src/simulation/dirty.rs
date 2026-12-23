@@ -117,7 +117,7 @@ pub(crate) struct BodyEdits<'w, 's> {
     collider: Edits<'w, 's, Collider2d>,
     compound_collider: Edits<'w, 's, CompoundCollider2d>,
     collision_groups: Edits<'w, 's, CollisionGroups2d>,
-    physics_material: Edits<'w, 's, PhysicsMaterial2d>,
+    physics_material: Edits<'w, 's, PhysicsMaterial>,
     one_way_collider: Edits<'w, 's, OneWayCollider2d>,
     mass_properties: Edits<'w, 's, MassProperties2d>,
     physics_interpolation: Edits<'w, 's, PhysicsInterpolation>,

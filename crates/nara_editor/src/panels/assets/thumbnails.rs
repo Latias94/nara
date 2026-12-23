@@ -91,8 +91,9 @@ impl Thumbnails {
         refresh: bool,
     ) -> String {
         use nara_asset::{
-            MATERIAL_3D_IMPORTER, MATERIAL_IMPORTER, MODEL_IMPORTER, PROPERTY_ANIMATION_IMPORTER,
-            SPRITE_ANIMATION_IMPORTER, SuffixClassification, classify_authoring_filename,
+            MATERIAL_2D_IMPORTER, MATERIAL_3D_IMPORTER, MODEL_IMPORTER,
+            PROPERTY_ANIMATION_IMPORTER, SPRITE_ANIMATION_IMPORTER, SuffixClassification,
+            classify_authoring_filename,
         };
         // Rows are appended in display order and remain stable until cancellation.
         let existing = self.tiles.binary_search_by_key(&row, |tile| tile.row).ok();
@@ -105,7 +106,8 @@ impl Thumbnails {
             return String::new();
         };
         let preview = match importer {
-            MATERIAL_IMPORTER | MATERIAL_3D_IMPORTER => Preview::Material,
+            MATERIAL_2D_IMPORTER => Preview::Material2d,
+            MATERIAL_3D_IMPORTER => Preview::Material,
             PROPERTY_ANIMATION_IMPORTER => Preview::Animation,
             SPRITE_ANIMATION_IMPORTER => Preview::Flipbook(self.atlases.get(&id).cloned()),
             MODEL_IMPORTER => {

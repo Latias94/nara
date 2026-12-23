@@ -474,7 +474,7 @@ fn starter_3d_snapshot_cooks_the_prefab_schema_and_heightfield()
         Heightfield3dAsset, Heightfield3dLoader, NpakEntryKind, RuntimeAssetMode,
         model::register_model_asset_loaders,
     };
-    use nara_physics3d::PhysicsMaterial3d;
+    use nara_physics3d::PhysicsMaterial;
     use nara_reflect::{ComponentRegistryPlugin, ComponentTypeId, Schema};
     use nara_render_data::Terrain3dSource;
     use nara_scene::{
@@ -515,7 +515,7 @@ fn starter_3d_snapshot_cooks_the_prefab_schema_and_heightfield()
                     id: "0193f990-1111-7000-8000-000000000002", name: "Hill",
                     components: {{
                         "nara.Terrain3dSource": (heightfield: "{id}"),
-                        "nara.PhysicsMaterial3d": (friction: 0.875),
+                        "nara.PhysicsMaterial": (friction: 0.875),
                         "nara.AudioOcclusionProbe3d": (spread_radius: 0.25),
                     }},
                 ),"#
@@ -540,7 +540,7 @@ fn starter_3d_snapshot_cooks_the_prefab_schema_and_heightfield()
         .register_scene_component::<Turntable>()?
         .register_asset_loader(Heightfield3dLoader)?;
     register_builtin_scene_component::<Terrain3dSource>(&mut app)?;
-    register_builtin_scene_component::<PhysicsMaterial3d>(&mut app)?;
+    register_builtin_scene_component::<PhysicsMaterial>(&mut app)?;
     register_model_asset_loaders(&mut app)?;
     app.set_asset_source(source)?;
     let world = app.world_mut()?;
@@ -561,7 +561,7 @@ fn starter_3d_snapshot_cooks_the_prefab_schema_and_heightfield()
         0.75
     );
     let (hill, terrain, material) = world
-        .query::<(nara_ecs::Entity, &Terrain3dSource, &PhysicsMaterial3d)>()
+        .query::<(nara_ecs::Entity, &Terrain3dSource, &PhysicsMaterial)>()
         .single(world)?;
     assert_eq!(terrain.heightfield, Some(product));
     assert_eq!(material.friction, 0.875);

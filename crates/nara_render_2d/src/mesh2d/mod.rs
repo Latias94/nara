@@ -23,9 +23,8 @@ pub use cached::{
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub(crate) mod extract;
 pub(crate) mod geometry_hit;
-mod material;
-pub use material::{
-    Mesh2dMaterial, Mesh2dMaterialError, Mesh2dMaterialExtension, WebGpuFallbackPolicy,
+pub use crate::material::{
+    Mesh2dMaterialError, Mesh2dMaterialExtension, ShaderMaterial2d, WebGpuFallbackPolicy,
 };
 #[cfg(feature = "image-runtime")]
 pub(crate) mod hydration;
@@ -77,7 +76,7 @@ impl Mesh2d {
 
     /// Spawn this bundle to attach the material without changing the shared mesh asset.
     #[must_use]
-    pub fn into_material_bundle(self, material: Mesh2dMaterial) -> (Self, Mesh2dMaterial) {
+    pub fn into_material_bundle(self, material: ShaderMaterial2d) -> (Self, ShaderMaterial2d) {
         (self, material)
     }
 

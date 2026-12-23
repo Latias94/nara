@@ -510,7 +510,7 @@ impl MultiMeshLod3d {
 }
 
 /// Dense instances sharing materials and a deformation pose in the entity's local space.
-/// Attach a `StandardMaterial` or custom `Material3d` to use the renderer's usual material interface.
+/// Attach a `StandardMaterial` or custom `ShaderMaterial3d` to use the renderer's usual material interface.
 #[derive(Clone, Debug, PartialEq, Component, Schema)]
 #[require(Transform)]
 #[schema(id = "nara.MultiMesh3d", version = 1, group = "Rendering", validate = Self::validate)]

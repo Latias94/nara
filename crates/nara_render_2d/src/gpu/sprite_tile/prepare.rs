@@ -86,7 +86,7 @@ impl SpriteTilePass {
                     &native.gpu,
                     &native.textures.layout,
                     mesh.pipeline_key(graph.format(), lighting, native.skinning)?,
-                    material.binding().generation(),
+                    material.generation(),
                     submission,
                     || false,
                 );
@@ -614,7 +614,7 @@ impl NativeScene {
                     "the selected 2D material has no uniform binding".into(),
                 )
             })?;
-            let size = active.capture.binding.uniform_bytes().len() as u64;
+            let size = active.capture.binding.gpu_uniform().len() as u64;
             let material = self.uniforms.bind(
                 ctx.device,
                 &active.pipelines.layout,
@@ -758,7 +758,7 @@ pub(super) fn pack_uniforms<'a>(
                 match material_offsets.entry(std::sync::Arc::as_ptr(material).addr()) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
-                        append_uniform(bytes, alignment, material.binding.uniform_bytes())?,
+                        append_uniform(bytes, alignment, material.binding.gpu_uniform())?,
                     ),
                 };
             draw.uniform_offset = Some(offset);

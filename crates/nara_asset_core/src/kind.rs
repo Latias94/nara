@@ -15,8 +15,8 @@ pub struct CustomEntryKindError;
 pub enum NpakEntryKind {
     Scene,
     Image,
-    Shader,
-    Material,
+    Shader2d,
+    Material2d,
     Raw,
     Audio,
     Font,
@@ -42,7 +42,7 @@ pub enum NpakEntryKind {
     /// A baked 3D animation state/blend graph encoded as NAGR.
     AnimationGraph,
     /// A validated multi-pass 3D material WGSL bundle compiled from `.3d.wesl`.
-    Material3dShader,
+    Shader3d,
     /// A cooked NLOC localization catalog.
     LocalizationCatalog,
     /// A cooked NTBL typed data table.
@@ -98,8 +98,8 @@ impl NpakEntryKind {
         match self {
             Self::Scene => 1,
             Self::Image => 2,
-            Self::Shader => 3,
-            Self::Material => 4,
+            Self::Shader2d => 3,
+            Self::Material2d => 4,
             Self::Raw => 5,
             Self::Audio => 6,
             Self::Font => 7,
@@ -117,7 +117,7 @@ impl NpakEntryKind {
             Self::NavMesh3d => 19,
             Self::Prefab => 20,
             Self::AnimationGraph => 21,
-            Self::Material3dShader => 22,
+            Self::Shader3d => 22,
             Self::LocalizationCatalog => 23,
             Self::DataTable => 24,
             Self::Timeline => 25,
@@ -144,8 +144,8 @@ impl NpakEntryKind {
         match tag {
             1 => Some(Self::Scene),
             2 => Some(Self::Image),
-            3 => Some(Self::Shader),
-            4 => Some(Self::Material),
+            3 => Some(Self::Shader2d),
+            4 => Some(Self::Material2d),
             5 => Some(Self::Raw),
             6 => Some(Self::Audio),
             7 => Some(Self::Font),
@@ -163,7 +163,7 @@ impl NpakEntryKind {
             19 => Some(Self::NavMesh3d),
             20 => Some(Self::Prefab),
             21 => Some(Self::AnimationGraph),
-            22 => Some(Self::Material3dShader),
+            22 => Some(Self::Shader3d),
             23 => Some(Self::LocalizationCatalog),
             24 => Some(Self::DataTable),
             25 => Some(Self::Timeline),
@@ -179,8 +179,8 @@ impl NpakEntryKind {
         Some(match self {
             Self::Scene => "scene",
             Self::Image => "image",
-            Self::Shader => "shader",
-            Self::Material => "material",
+            Self::Shader2d => "shader2d",
+            Self::Material2d => "material2d",
             Self::Raw => "raw",
             Self::Audio => "audio",
             Self::Font => "font",
@@ -198,7 +198,7 @@ impl NpakEntryKind {
             Self::NavMesh3d => "nav_mesh3d",
             Self::Prefab => "prefab",
             Self::AnimationGraph => "animation_graph",
-            Self::Material3dShader => "material3d_shader",
+            Self::Shader3d => "shader3d",
             Self::LocalizationCatalog => "localization_catalog",
             Self::DataTable => "data_table",
             Self::Timeline => "timeline",

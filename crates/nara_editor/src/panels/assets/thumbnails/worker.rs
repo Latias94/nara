@@ -19,6 +19,7 @@ const WINDOW: usize = 16;
 
 pub(super) enum Preview {
     Image,
+    Material2d,
     Material,
     Animation,
     Flipbook(Option<VfsPath>),
@@ -46,6 +47,9 @@ impl ThumbJob {
                 let path = request.path().to_owned();
                 request.decode_in(&assets, |bytes| decode_path(&path, bytes))
             }
+            Preview::Material2d => request.render_in(&assets, 0, None, |bytes, _| {
+                AssetThumbnail::material2d(bytes)
+            }),
             Preview::Material => {
                 request.render_in(&assets, 0, None, |bytes, _| AssetThumbnail::material(bytes))
             }

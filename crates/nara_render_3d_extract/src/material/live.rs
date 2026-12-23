@@ -6,12 +6,12 @@ use nara_pbr_shader::CompiledMaterial3d;
 use nara_render_core::shader::ShaderAssetFailure;
 
 use super::{
-    Material3d, Material3dShaderAsset, MaterialBindingError, MaterialParameterValues,
-    MaterialParameters, matching_parameters, next_material_gen,
+    MaterialBindingError, MaterialParameterValues, MaterialParameters, Shader3dAsset,
+    ShaderMaterial3d, matching_parameters, next_material_gen,
 };
 
-type ShaderHandle = Handle<Material3dShaderAsset>;
-type ShaderAssets = Assets<Material3dShaderAsset>;
+type ShaderHandle = Handle<Shader3dAsset>;
+type ShaderAssets = Assets<Shader3dAsset>;
 
 #[derive(Clone, Debug)]
 pub(super) struct LiveShader {
@@ -19,21 +19,21 @@ pub(super) struct LiveShader {
     revision: AssetSlotRevision,
 }
 
-impl Material3d {
+impl ShaderMaterial3d {
     /// Binds a resident cooked shader slot. Rendering follows subsequent publications at
     /// this handle, holding the last validated pass group during a replacement. Component
     /// getters and resource setters use the layout supplied at construction.
     pub fn from_live_asset(
-        handle: Handle<Material3dShaderAsset>,
-        assets: &Assets<Material3dShaderAsset>,
+        handle: Handle<Shader3dAsset>,
+        assets: &Assets<Shader3dAsset>,
     ) -> Result<Self, MaterialBindingError> {
         Self::bind_live(handle, assets, |asset| Ok(Self::from_cooked(asset)))
     }
 
     /// Binds a resident shader slot with values keyed by its reflected field IDs.
     pub fn from_live_asset_with_values(
-        handle: Handle<Material3dShaderAsset>,
-        assets: &Assets<Material3dShaderAsset>,
+        handle: Handle<Shader3dAsset>,
+        assets: &Assets<Shader3dAsset>,
         values: MaterialParameterValues,
     ) -> Result<Self, MaterialBindingError> {
         Self::bind_live(handle, assets, |asset| {
@@ -43,8 +43,8 @@ impl Material3d {
 
     /// Binds a resident shader slot with parameters matching its reflected uniform.
     pub fn from_live_asset_parameters<T: MaterialParameters>(
-        handle: Handle<Material3dShaderAsset>,
-        assets: &Assets<Material3dShaderAsset>,
+        handle: Handle<Shader3dAsset>,
+        assets: &Assets<Shader3dAsset>,
         parameters: &T,
     ) -> Result<Self, MaterialBindingError> {
         Self::bind_live(handle, assets, |asset| {
@@ -55,7 +55,7 @@ impl Material3d {
     fn bind_live(
         handle: ShaderHandle,
         assets: &ShaderAssets,
-        create: impl FnOnce(&Material3dShaderAsset) -> Result<Self, MaterialBindingError>,
+        create: impl FnOnce(&Shader3dAsset) -> Result<Self, MaterialBindingError>,
     ) -> Result<Self, MaterialBindingError> {
         let asset = assets
             .get(handle)
@@ -70,7 +70,7 @@ impl Material3d {
 
     /// Returns the asset handle followed by this material, when configured.
     #[must_use]
-    pub fn shader_asset(&self) -> Option<Handle<Material3dShaderAsset>> {
+    pub fn shader_asset(&self) -> Option<Handle<Shader3dAsset>> {
         Some(self.live_shader.as_ref()?.handle)
     }
 
@@ -179,7 +179,7 @@ impl Material3d {
 #[derive(Default)]
 pub struct LiveMaterialSnapshots {
     assets: HashMap<ShaderHandle, ObservedShader>,
-    materials: HashMap<u64, (bool, Material3d)>,
+    materials: HashMap<u64, (bool, ShaderMaterial3d)>,
 }
 
 #[derive(Default)]
@@ -204,8 +204,8 @@ impl LiveMaterialSnapshots {
     pub(crate) fn resolve<'a>(
         &'a mut self,
         world: &World,
-        material: Option<&'a Material3d>,
-    ) -> Option<&'a Material3d> {
+        material: Option<&'a ShaderMaterial3d>,
+    ) -> Option<&'a ShaderMaterial3d> {
         let material = material?;
         let Some(live) = &material.live_shader else {
             return Some(material);
@@ -267,7 +267,7 @@ impl LiveMaterialSnapshots {
         Some(resolved)
     }
 
-    pub fn reload_failed(&self, material: &Material3d) -> bool {
+    pub fn reload_failed(&self, material: &ShaderMaterial3d) -> bool {
         material
             .shader_asset()
             .and_then(|handle| self.assets.get(&handle))
@@ -275,7 +275,7 @@ impl LiveMaterialSnapshots {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn shader_reloaded(&self, material: &Material3d) -> bool {
+    pub fn shader_reloaded(&self, material: &ShaderMaterial3d) -> bool {
         material
             .shader_asset()
             .and_then(|handle| self.assets.get(&handle))

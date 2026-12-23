@@ -105,7 +105,7 @@ fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
 fn instanced_grove_shares_records_and_registers_no_additional_products() {
     use nara_core::{Affine3A, Vec3, Vec4};
     use nara_ecs::{ChildOf, World};
-    use nara_render_3d::Material3d;
+    use nara_render_3d::ShaderMaterial3d;
     use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
     use nara_world_3d::TreeSpawnError;
 
@@ -162,7 +162,10 @@ fn instanced_grove_shares_records_and_registers_no_additional_products() {
         assert!(batch.displacement_margin > 0.0);
         assert!(batch.validate().is_ok());
         assert_eq!(
-            world.get::<Material3d>(entity).unwrap().material_gen(),
+            world
+                .get::<ShaderMaterial3d>(entity)
+                .unwrap()
+                .material_gen(),
             hook
         );
     }
@@ -694,8 +697,7 @@ fn tree_wind_material_reuses_the_shipping_vertex_hook() {
     #[cfg(feature = "shader-reflect")]
     {
         let cooked =
-            nara_render_3d::Material3dShaderAsset::from_cooked(&source.encode_cooked().unwrap())
-                .unwrap();
+            nara_render_3d::Shader3dAsset::from_cooked(&source.encode_cooked().unwrap()).unwrap();
         assert!(cooked.compiled().hooks().vertex_displace);
         assert_eq!(source.compiled().digest(), cooked.compiled().digest());
     }
@@ -719,9 +721,9 @@ mod gpu {
     use nara_core::{Color, Vec2, Vec3};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
-        AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass, Material3d, Mesh3d,
-        MsaaSamples, NotShadowCaster, ProjectedLightMask, Render3dCorePlugin, RenderFeature3d,
-        RenderFeature3dPrepare, ShadowConfig3d, StandardMaterial,
+        AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples,
+        NotShadowCaster, ProjectedLightMask, Render3dCorePlugin, RenderFeature3d,
+        RenderFeature3dPrepare, ShaderMaterial3d, ShadowConfig3d, StandardMaterial,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
@@ -2384,8 +2386,8 @@ mod gpu {
             sway_shader.compiled().options(),
         )
         .unwrap();
-        let control = Material3d::from_cooked_with_values(
-            &nara_pbr_shader::Material3dShaderAsset::from_compiled(control_compiled),
+        let control = ShaderMaterial3d::from_cooked_with_values(
+            &nara_pbr_shader::Shader3dAsset::from_compiled(control_compiled),
             wind_hook.parameter_values().unwrap().clone(),
         )
         .unwrap();

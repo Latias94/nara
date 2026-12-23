@@ -296,7 +296,7 @@ fn feature_surface_outputs_are_analytical_and_reactive_mask_is_on_demand() {
 #[ignore = "requires native Vulkan"]
 fn custom_transmission_refracts_background_with_stylized_pbr_hooks() {
     use nara_pbr_shader::{PsoManifest, PsoManifestEntry, PsoPassMask, compile_material_3d};
-    use nara_render_3d::{DirectionalLight, Material3d, Material3dOptions, Material3dShaderAsset};
+    use nara_render_3d::{DirectionalLight, Material3dOptions, Shader3dAsset, ShaderMaterial3d};
 
     let gpu = vulkan();
     let image = image_target(192, 192).with_post_process_mode(PostProcessMode::Disabled);
@@ -342,7 +342,7 @@ fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput
     return IndirectLightingOutput(vec3f(0.0), input.stock_specular);
 }
 ";
-    let shader = Material3dShaderAsset::from_compiled(
+    let shader = Shader3dAsset::from_compiled(
         compile_material_3d(
             source,
             None,
@@ -405,9 +405,9 @@ fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput
             if stylized {
                 world
                     .entity_mut(glass)
-                    .insert(Material3d::from_cooked(&shader));
+                    .insert(ShaderMaterial3d::from_cooked(&shader));
             } else {
-                world.entity_mut(glass).remove::<Material3d>();
+                world.entity_mut(glass).remove::<ShaderMaterial3d>();
             }
             world
                 .entity_mut(glass)
@@ -471,7 +471,7 @@ fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput
 #[test]
 #[ignore = "requires native Vulkan"]
 fn custom_transmission_scene_color_uv_matches_offset_split_screen_viewports() {
-    use nara_render_3d::{Material3d, Material3dOptions};
+    use nara_render_3d::{Material3dOptions, ShaderMaterial3d};
 
     let gpu = vulkan();
     let side = 96;
@@ -511,7 +511,7 @@ fn custom_transmission_scene_color_uv_matches_offset_split_screen_viewports() {
         StandardMaterial::default(),
     );
     world.entity_mut(prism).insert(
-        Material3d::from_wgsl_with_options(
+        ShaderMaterial3d::from_wgsl_with_options(
             r"
 fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let offset = vec2f(-10.0, 0.0) / vec2f(textureDimensions(scene_color_image));

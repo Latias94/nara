@@ -25,9 +25,9 @@ impl BoundField {
         let expected = match (component, field.as_str()) {
             ("nara.AnimationSource", "clip") => Kind::PropertyAnimation,
             ("nara.SpriteAnimatorSource", "set") => Kind::SpriteAnimation,
-            ("nara.SpriteSource", "material") => Kind::Material,
+            ("nara.SpriteSource", "material") => Kind::Material2d,
             ("nara.ModelScene3dSource", "material") => Kind::Material3d,
-            (_, "material") => return matches!(kind, Some(Kind::Material | Kind::Material3d)),
+            (_, "material") => return matches!(kind, Some(Kind::Material2d | Kind::Material3d)),
             (
                 _,
                 "texture"
@@ -48,8 +48,8 @@ impl BoundField {
                 return matches!(
                     kind,
                     Some(
-                        Kind::Shader
-                            | Kind::Material3dShader
+                        Kind::Shader2d
+                            | Kind::Shader3d
                             | Kind::PostProcessShader
                             | Kind::FretShader
                     )

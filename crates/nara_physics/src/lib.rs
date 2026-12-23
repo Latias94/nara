@@ -7,6 +7,8 @@ mod collision_filter;
 mod contacts;
 mod interpolation;
 mod jumping;
+mod material;
+pub use material::PhysicsMaterial;
 mod provenance;
 mod static_query;
 

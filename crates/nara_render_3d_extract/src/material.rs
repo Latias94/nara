@@ -20,7 +20,7 @@ mod animation;
 pub use animation::Material3dPropertyAnimationPlugin;
 mod extension;
 pub(crate) mod surface;
-pub use surface::StandardMaterial3d;
+
 mod live;
 mod resources;
 pub use extension::MaterialExtension;
@@ -31,7 +31,7 @@ pub use resources::{CustomResource, binding_kind_name};
 
 pub use nara_pbr_shader::{
     MATERIAL_3D_HOOK_ABI_VERSION, Material3dBindingKind, Material3dOptions,
-    Material3dResourceLayout, Material3dShaderAsset, MaterialLayoutTier, ShaderCompileError,
+    Material3dResourceLayout, MaterialLayoutTier, Shader3dAsset, ShaderCompileError,
 };
 #[doc(hidden)]
 pub use nara_render_core::material::__macro_support;
@@ -49,7 +49,7 @@ static NEXT_MATERIAL_GEN: AtomicU64 = AtomicU64::new(1);
 /// Versioned vertex displacement, surface, coverage, and lighting hooks for a `Mesh3d`.
 /// Attach alongside `StandardMaterial` to supply the stock surface inputs.
 #[derive(Debug, Clone, Component)]
-pub struct Material3d {
+pub struct ShaderMaterial3d {
     shader: Arc<CompiledMaterial3d>,
     live_shader: Option<LiveShader>,
     uniform: Option<UniformParameters>,
@@ -57,7 +57,7 @@ pub struct Material3d {
     material_gen: u64,
 }
 
-impl Material3d {
+impl ShaderMaterial3d {
     /// Compiles WGSL containing vertex, surface, shadow coverage, or lighting hooks.
     /// The default tier is [`MaterialLayoutTier::FullPbr`].
     #[cfg(feature = "shader-reflect")]
@@ -148,13 +148,13 @@ impl Material3d {
 
     /// Instantiates a validated material shader. Supply any declared custom bindings before drawing.
     #[must_use]
-    pub fn from_cooked(asset: &Material3dShaderAsset) -> Self {
+    pub fn from_cooked(asset: &Shader3dAsset) -> Self {
         Self::new(asset.compiled().clone(), None)
     }
 
     /// Instantiates a cooked shader using a Rust parameter layout matching its reflected uniform.
     pub fn from_cooked_parameters<T: MaterialParameters>(
-        asset: &Material3dShaderAsset,
+        asset: &Shader3dAsset,
         parameters: &T,
     ) -> Result<Self, MaterialBindingError> {
         let reflected = Self::cooked_layout(asset)?;
@@ -168,7 +168,7 @@ impl Material3d {
 
     /// Instantiates a cooked shader with parameter values keyed by its reflected field IDs.
     pub fn from_cooked_with_values(
-        asset: &Material3dShaderAsset,
+        asset: &Shader3dAsset,
         values: MaterialParameterValues,
     ) -> Result<Self, MaterialBindingError> {
         let uniform = MaterialUniform::new(Self::cooked_layout(asset)?, values)?;
@@ -176,7 +176,7 @@ impl Material3d {
     }
 
     fn cooked_layout(
-        asset: &Material3dShaderAsset,
+        asset: &Shader3dAsset,
     ) -> Result<Arc<MaterialParameterLayout>, MaterialBindingError> {
         asset
             .compiled()

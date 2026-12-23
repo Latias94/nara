@@ -90,7 +90,7 @@ pub use debug_draw::{
 pub use dynamics::{
     Ccd2d, ColliderMass2d, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
     ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, LockedAxes2d, MassProperties2d,
-    PhysicsMaterial2d, Velocity2d,
+    Velocity2d,
 };
 pub use events::{
     CollisionEvent2d, ContactEvent2d, ContactForceEvent2d, ImpactEvent2d, PhysicsAreaEvent2d,
@@ -101,7 +101,7 @@ pub use motor::{CharacterMotor2d, CharacterMotorMode2d, CharacterMovement2d, Cha
 pub use nara_physics::{
     CharacterPosture, CharacterPush, CollisionGroups2d, CollisionLayerMask, ContactManifold,
     ContactPair, ContactPoint, CoyoteTimer, JumpBuffer, JumpTimers, PhysicsAreaOverrideMode,
-    PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode,
+    PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial, RigidBodyMode,
 };
 pub use one_way::{OneWayCollider2d, OneWayPassThrough2d};
 pub use platformer::{
@@ -133,7 +133,7 @@ pub mod prelude {
         JointKind2d, JointMotor2d, JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d,
         OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin, Physics2dSet,
         PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsDisablePolicy2d,
-        PhysicsError2d, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d,
+        PhysicsError2d, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial,
         PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep,
         PlatformerCharacter, PlatformerConfig, PlatformerMovement, PointGravity2d,
         PointProjection2d, PreparedShape2d, RayHit2d, RigidBody2d, RigidBodyMode, Sensor2d,
@@ -266,7 +266,7 @@ macro_rules! physics_components {
             PhysicsArea2d,
             OneWayCollider2d,
             CollisionGroups2d,
-            PhysicsMaterial2d,
+            PhysicsMaterial,
             Damping2d,
             GravityScale2d,
             LockedAxes2d,

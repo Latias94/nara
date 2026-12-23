@@ -1,5 +1,5 @@
 use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
-use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier, MotionVectors3d};
+use nara_render_3d::{Material3dOptions, MaterialLayoutTier, MotionVectors3d, ShaderMaterial3d};
 use nara_render_core::gpu::mesh_asset::AuxVertex;
 use nara_render_data::MeshBuilder3d;
 
@@ -61,7 +61,7 @@ fn custom_material_displaces_aux_vertices_and_keeps_plain_meshes_unchanged() {
         (pixels, report.work)
     };
     let (stock, _) = render(&world);
-    let hook = Material3d::from_wgsl_with_options(
+    let hook = ShaderMaterial3d::from_wgsl_with_options(
         r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             let enabled = input.aux_cluster_flags.x == 0x80000001u;

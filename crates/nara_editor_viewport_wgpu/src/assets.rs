@@ -17,7 +17,7 @@ use nara_core::{
     AssetId, EntityUuid,
     vfs::{DirAssetSource, VfsPath},
 };
-use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
+use nara_render_2d::material::{Material2dAsset, ShaderMaterial2d};
 use nara_render_data::{LightSurface2d, LocalLightOptics2d};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
 use nara_scene::components::{Mesh3d, ModelScene3dSource, SkyboxSource, StandardMaterial};
@@ -105,8 +105,85 @@ pub struct PreviewAssets {
 
 #[derive(Clone)]
 pub(crate) struct PreparedMaterial {
-    source: SpriteMaterialAsset,
-    pub(crate) binding: Material2dBinding,
+    source: Material2dAsset,
+    shader_path: AssetSourcePath,
+    shader_input: blake3::Hash,
+    shader_meta: AssetMeta,
+    dependencies: Option<nara_asset::DependencyManifest>,
+    pub(crate) binding: ShaderMaterial2d,
+}
+
+impl PreparedMaterial {
+    fn load(
+        material: Material2dAsset,
+        source: &DirAssetSource,
+        database: &ProjectAssetDatabase,
+        scope: &AssetPathScope,
+        cached: Option<&Self>,
+    ) -> Result<Self, PreviewError> {
+        let shader_id = material.shader();
+        let meta_error = || PreviewError::MaterialSource {
+            id: shader_id,
+            importer: nara_asset::SHADER_2D_IMPORTER,
+        };
+        let record = database
+            .record_for_stable_id(shader_id)
+            .ok_or_else(meta_error)?;
+        let shader_path = record.path();
+        let meta = record
+            .meta()
+            .filter(|m| m.importer() == nara_asset::SHADER_2D_IMPORTER)
+            .ok_or_else(meta_error)?;
+        let project = nara_asset::source::ProjectAssetSource::new(source, database);
+        let context = nara_asset::ImportContext::new(meta, "development")
+            .with_project_source(&project, scope.clone());
+        let read_error = |source| PreviewError::ReadMaterial {
+            path: shader_path.to_string(),
+            source,
+        };
+        let bytes = read_bytes(source, shader_path, MAX_SHADER_BYTES, read_error)?;
+        let shader_input = blake3::hash(&bytes);
+        let cached = cached.filter(|old| old.source == material);
+        if let Some(old) = cached
+            && old.shader_path == *shader_path
+            && old.shader_input == shader_input
+            && old.shader_meta == *meta
+            && old
+                .dependencies
+                .as_ref()
+                .is_some_and(|deps| context.dependencies_match(deps))
+        {
+            return Ok(old.clone());
+        }
+        let import_error = |error| read_error(io::Error::other(error));
+        let mut registry = nara_asset::ImporterRegistry::new();
+        nara_render_2d::material::register_wesl_importers(&mut registry).map_err(import_error)?;
+        let (bundle, dependencies) = registry
+            .import_with_dependencies(&bytes, &context)
+            .map_err(import_error)?;
+        let shader = std::str::from_utf8(&bundle.primary().bytes)
+            .map_err(|error| read_error(io::Error::other(error)))?;
+        let binding = if let Some(old) =
+            cached.filter(|old| old.binding.generation().shader().user_source() == shader)
+        {
+            old.binding.clone()
+        } else {
+            material.bind(shader).map_err(|source| {
+                PreviewError::Material(Box::new(ViewportMaterialError {
+                    path: shader_path.to_string(),
+                    source,
+                }))
+            })?
+        };
+        Ok(Self {
+            source: material,
+            binding,
+            shader_path: shader_path.clone(),
+            shader_input,
+            shader_meta: meta.clone(),
+            dependencies,
+        })
+    }
 }
 
 impl PreviewAssets {
@@ -343,34 +420,29 @@ impl PreviewAssets {
             if let Some(id) = sprite.material
                 && let Entry::Vacant(entry) = assets.materials.entry(id)
             {
-                let path = material_path(database, id, "nara.material")?;
+                let path = material_path(database, id, nara_asset::MATERIAL_2D_IMPORTER)?;
                 let text = read_text(source, path, MAX_MATERIAL_BYTES)?;
-                let material = SpriteMaterialAsset::from_ron(&text).map_err(|source| {
+                let material = Material2dAsset::from_ron(&text).map_err(|source| {
                     PreviewError::Material(Box::new(ViewportMaterialError {
                         path: path.to_string(),
                         source,
                     }))
                 })?;
-                let shader_path = material_path(database, material.shader(), "nara.shader")?;
-                let shader = read_text(source, shader_path, MAX_SHADER_BYTES)?;
-                let binding = if let Some(cached) = previous.materials.get(&id).filter(|cached| {
-                    same_root
-                        && cached.source == material
-                        && cached.binding.generation().shader().user_source() == shader
-                }) {
-                    cached.binding.clone()
-                } else {
-                    material.bind(&shader).map_err(|source| {
-                        PreviewError::Material(Box::new(ViewportMaterialError {
-                            path: shader_path.to_string(),
-                            source,
-                        }))
-                    })?
-                };
-                entry.insert(PreparedMaterial {
-                    source: material,
-                    binding,
-                });
+                image_products.extend(
+                    material
+                        .data()
+                        .textures()
+                        .values()
+                        .copied()
+                        .map(AssetProductRef::primary),
+                );
+                entry.insert(PreparedMaterial::load(
+                    material,
+                    source,
+                    database,
+                    &scope,
+                    previous.materials.get(&id).filter(|_| same_root),
+                )?);
             }
         }
         assets.resolve_surfaces(
@@ -427,7 +499,7 @@ impl PreviewAssets {
         Some(self.images.get(&id)?.content_hash())
     }
 
-    pub fn material(&self, id: AssetId) -> Option<&Material2dBinding> {
+    pub fn material(&self, id: AssetId) -> Option<&ShaderMaterial2d> {
         Some(&self.materials.get(&id)?.binding)
     }
 

@@ -8,24 +8,20 @@ use nara_asset::{
 };
 use nara_asset::{
     AssetProductRef, FONT_EXTENSIONS, FONT_IMPORTER, ImportContext, ImportError, ImportedBundle,
-    ImporterRegistry, MATERIAL_EXTENSIONS, MATERIAL_IMPORTER, PROPERTY_ANIMATION_EXTENSIONS,
+    ImporterRegistry, MATERIAL_2D_EXTENSIONS, MATERIAL_2D_IMPORTER, PROPERTY_ANIMATION_EXTENSIONS,
     PROPERTY_ANIMATION_IMPORTER, SPRITE_ANIMATION_EXTENSIONS, SPRITE_ANIMATION_IMPORTER,
     TILESET_EXTENSIONS, TILESET_IMPORTER,
     cook::register_png_importer,
     register_raw_importer,
     tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset},
 };
-#[cfg(feature = "2d")]
-use nara_asset::{SHADER_EXTENSIONS, SHADER_IMPORTER};
 use nara_audio::register_audio_importer;
 use nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 
 use nara_asset::cooked::NpakEntryKind;
-use nara_render_data::SpriteMaterialData;
+use nara_render_data::Material2dData;
 use nara_scene::cooked::CookedScene;
 use nara_sprite_anim::SpriteAnimationSet;
-#[cfg(feature = "2d")]
-use {nara_core::Vec4, nara_render_2d::material::SpriteMaterialAsset};
 
 #[cfg(feature = "3d")]
 mod material3d;
@@ -50,34 +46,14 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     nara_asset::heightfield::register_heightfield_importer(&mut importers)?;
     register(
         &mut importers,
-        MATERIAL_IMPORTER,
-        MATERIAL_EXTENSIONS,
-        "nara.material.nsmt.v1",
+        MATERIAL_2D_IMPORTER,
+        MATERIAL_2D_EXTENSIONS,
+        "nara.material-2d.nsmt.v2",
         64 * 1024,
-        NpakEntryKind::Material,
+        NpakEntryKind::Material2d,
         |bytes, _| {
-            let material =
-                SpriteMaterialData::from_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
-            Ok((
-                material.to_cooked().to_vec(),
-                vec![AssetProductRef::primary(material.shader())],
-            ))
-        },
-    )?;
-    #[cfg(feature = "2d")]
-    register(
-        &mut importers,
-        SHADER_IMPORTER,
-        SHADER_EXTENSIONS,
-        "nara.shader.sprite-wgsl.v2",
-        1024 * 1024,
-        NpakEntryKind::Shader,
-        |bytes, ctx| {
-            let shader = utf8(bytes)?;
-            SpriteMaterialAsset::new(ctx.source_id(), Vec4::ONE)
-                .and_then(|material| material.bind(shader))
-                .map_err(ImportError::adapter)?;
-            Ok((bytes.to_vec(), Vec::new()))
+            let material = Material2dData::from_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
+            Ok((material.encode_descriptor(), Vec::new()))
         },
     )?;
     #[cfg(feature = "2d")]

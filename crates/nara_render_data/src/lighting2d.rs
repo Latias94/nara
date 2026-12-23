@@ -718,7 +718,7 @@ impl LocalLightOptics2d {
     authoring_initial
 )]
 pub struct LightSurface2d {
-    /// Overrides the draw's existing normal map when supplied.
+    /// Overrides the sprite normal map even while pending. None inherits the sprite map.
     pub normal_map: Option<AssetSlot<ImageAsset>>,
     #[schema(range(min_inclusive = 0.0))]
     pub normal_scale: f32,

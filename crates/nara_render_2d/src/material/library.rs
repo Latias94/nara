@@ -15,6 +15,8 @@ use crate::material::{
 #[cfg(feature = "shader-reflect")]
 use crate::material::ShaderCompileError;
 
+mod mesh;
+pub use mesh::{Mesh2dMaterialError, Mesh2dMaterialExtension, WebGpuFallbackPolicy};
 mod setters;
 #[cfg(feature = "shader-reflect")]
 mod updates;
@@ -200,7 +202,7 @@ impl Material2dGeneration {
         &self,
         parameters: &T,
         textures: BTreeMap<String, TextureRef>,
-    ) -> Result<Material2dBinding, MaterialBindingError> {
+    ) -> Result<ShaderMaterial2d, MaterialBindingError> {
         if T::parameter_layout()? != *self.declaration().parameters() {
             return Err(MaterialBindingError::ParameterLayout);
         }
@@ -215,7 +217,7 @@ impl Material2dGeneration {
     pub fn bind_material<B: MaterialBindings>(
         &self,
         material: &B,
-    ) -> Result<Material2dBinding, MaterialBindingError> {
+    ) -> Result<ShaderMaterial2d, MaterialBindingError> {
         let textures = material.textures();
         if textures.len() != B::TEXTURES.len() {
             return Err(MaterialBindingError::TextureFields);
@@ -233,7 +235,7 @@ impl Material2dGeneration {
         &self,
         parameters: MaterialParameterValues,
         textures: BTreeMap<String, TextureRef>,
-    ) -> Result<Material2dBinding, MaterialBindingError> {
+    ) -> Result<ShaderMaterial2d, MaterialBindingError> {
         let declaration = self.declaration();
         if textures.len() != declaration.textures().len()
             || declaration
@@ -244,7 +246,9 @@ impl Material2dGeneration {
             return Err(MaterialBindingError::TextureFields);
         }
         let uniform = declaration.parameters().encode(&parameters)?;
-        Ok(Material2dBinding {
+        Ok(ShaderMaterial2d {
+            extension: Mesh2dMaterialExtension::Fragment,
+            fallback: WebGpuFallbackPolicy::Stock,
             generation: self.clone(),
             animation: None,
             values: Arc::new(BindingValues {
@@ -263,7 +267,9 @@ impl Material2dGeneration {
 /// The consuming render domain resolves handles to exact prepared Image captures; this value
 /// does not allocate native resources or make a GPU submission.
 #[derive(Debug, Clone, PartialEq, Component)]
-pub struct Material2dBinding {
+pub struct ShaderMaterial2d {
+    extension: Mesh2dMaterialExtension,
+    fallback: WebGpuFallbackPolicy,
     generation: Material2dGeneration,
     values: Arc<BindingValues>,
     animation: Option<Arc<AnimationBinding>>,
@@ -308,7 +314,7 @@ fn compatible(value: Value, old: &MaterialParameterValue) -> Option<MaterialPara
     (new.kind() == old.kind()).then_some(new)
 }
 
-impl Material2dBinding {
+impl ShaderMaterial2d {
     /// Rebinds matching IDs against this generation, preserving textures and the source binding.
     pub fn with_overrides(&self, overrides: &MaterialParameterOverrides) -> Self {
         self.apply_parameters(&overrides.shader_overrides())
@@ -324,6 +330,11 @@ impl Material2dBinding {
                 self.generation
                     .bind_values(values, self.textures().clone())
                     .ok()
+                    .map(|mut value| {
+                        value.extension = self.extension;
+                        value.fallback = self.fallback;
+                        value
+                    })
             })
             .unwrap_or_else(|| self.clone())
     }
@@ -348,6 +359,8 @@ impl Material2dBinding {
             return None;
         }
         let base = Self {
+            extension: self.extension,
+            fallback: self.fallback,
             generation: self.generation.clone(),
             values: self
                 .animation
@@ -370,6 +383,16 @@ impl Material2dBinding {
     #[must_use]
     pub fn parameters(&self) -> &MaterialParameterValues {
         &self.values.parameters
+    }
+
+    // The shared GPU layout always has a dynamic binding 0. Reserve one aligned word
+    // for parameterless draws without exposing a field or declaring a WGSL resource.
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    pub(crate) fn gpu_uniform(&self) -> &[u8] {
+        match self.uniform_bytes() {
+            [] => &[0; 4],
+            bytes => bytes,
+        }
     }
 
     #[must_use]

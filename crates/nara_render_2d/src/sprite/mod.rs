@@ -35,6 +35,7 @@ pub use nara_render_data::{SpriteAnchor, TextureRegion};
 pub struct Sprite {
     pub material: SpriteMaterial,
     /// Linear tangent-space normal texture using the sprite's UVs, with green pointing up.
+    /// Fallback used only when LightSurface2d has no normal map. Its map wins even while loading.
     pub normal_map: Option<Handle<ImageAsset>>,
     /// Strength of tangent-space X and Y relief. Defaults to 1.0.
     pub normal_scale: f32,
@@ -58,6 +59,16 @@ pub struct Sprite {
     pub y_sort_anchor: Option<Vec2>,
 }
 
+impl Sprite {
+    /// Reports a conflicting assignment. The light surface owns the map until cleared.
+    pub fn normal_map_shadowed(&self, surface: &nara_render_data::LightSurface2d) -> bool {
+        self.normal_map.is_some() && surface.normal_map.is_some()
+    }
+    #[cfg(feature = "sprite-render")]
+    pub(crate) fn inherited_normal_map(&self, surface_has_map: bool) -> Option<Handle<ImageAsset>> {
+        self.normal_map.filter(|_| !surface_has_map)
+    }
+}
 impl Default for Sprite {
     fn default() -> Self {
         Self {

@@ -125,7 +125,7 @@ fn material_builders_preserve_binding_validation() {
         vec![255; 4],
     )
     .unwrap();
-    let material = Material3d::from_wgsl(shader).unwrap();
+    let material = ShaderMaterial3d::from_wgsl(shader).unwrap();
     assert!(matches!(
         material.clone().with_uniform(&1u32),
         Err(MaterialBindingError::UniformSize {

@@ -180,13 +180,17 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
         .unwrap();
     assert_eq!(&image[..4], b"NIMG");
     let shader = pack
-        .read_kind(SHADER.parse().unwrap(), NpakEntryKind::Shader)
+        .read_kind(SHADER.parse().unwrap(), NpakEntryKind::Shader2d)
         .unwrap();
-    assert!(shader.starts_with(b"NS2S"));
+    assert!(
+        std::str::from_utf8(&shader)
+            .unwrap()
+            .contains("material_fragment")
+    );
     let material = pack
-        .read_kind(MATERIAL.parse().unwrap(), NpakEntryKind::Material)
+        .read_kind(MATERIAL.parse().unwrap(), NpakEntryKind::Material2d)
         .unwrap();
-    let binding = nara_render_2d::material::SpriteMaterialAsset::from_cooked(&material)
+    let binding = nara_render_2d::material::Material2dAsset::from_cooked(&material)
         .unwrap()
         .bind_cooked_shader(&shader)
         .unwrap();
@@ -206,7 +210,8 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     )
     .unwrap();
     let moved = cook();
-    assert_eq!((moved.cache_hits, moved.cache_misses), (4, 0));
+    // The unified shader importer consults the path to select WGSL or WESL.
+    assert_eq!((moved.cache_hits, moved.cache_misses), (3, 1));
     let moved_bytes = fs::read(&moved.archive).unwrap();
     assert_ne!(first_bytes, moved_bytes);
     let moved_pack = NpakArchive::from_bytes(moved_bytes.clone()).unwrap();
@@ -269,7 +274,7 @@ fn standalone_prefab_cooks_into_npak_and_loads_as_an_independent_instance() {
     };
     use nara_core::{EntityUuid, Vec2};
     use nara_reflect::ComponentRegistryPlugin;
-    use nara_render_2d::material::SpriteMaterialLoader;
+    use nara_render_2d::material::Material2dLoader;
     use nara_scene::{
         Name, PrefabAsset, PrefabInstantiateOptions, PrefabMember, PrefabOrigin, SceneManager,
         ScenePlugin, components::SpriteSource, cooked::CookedPrefab, instantiate_prefab_sync,
@@ -332,7 +337,7 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000005",
             .unwrap()
             .register_asset_loader(ImageAssetLoader)
             .unwrap()
-            .register_asset_loader(SpriteMaterialLoader)
+            .register_asset_loader(Material2dLoader)
             .unwrap();
         app.set_asset_source(RuntimeAssetSource::from_npak(&first.archive).unwrap())
             .unwrap();
@@ -403,7 +408,7 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000005",
     )
     .unwrap();
     assert!(matches!(cook(), Err(DeliveryError::WrongProductKind {
-        owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Material,
+        owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Material2d,
     }) if owner == AssetProductRef::primary(id) && reference.source_id() == MATERIAL.parse().unwrap()));
     assert_eq!(fs::read(&edited.archive).unwrap(), edited_bytes);
 }
@@ -506,7 +511,7 @@ fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product
     fs::write(&source_file, cooked.bytes).unwrap();
     assert!(
         matches!(cook().unwrap_err().root_error(), DeliveryError::WrongProductKind {
-        owner: actual_owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Material,
+        owner: actual_owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Material2d,
     } if *actual_owner == owner && *reference == AssetProductRef::primary(MATERIAL.parse().unwrap()))
     );
 

@@ -1,6 +1,6 @@
 use crate::{
-    DayNightCycle3d, Gpu3dPass, GpuDrivenConfig, Material3dShaderAsset, Outline3d,
-    OutlineSettings3d, ShadowConfig3d, ViewJitters3d, authored, lod, model_scene, sky,
+    DayNightCycle3d, Gpu3dPass, GpuDrivenConfig, Outline3d, OutlineSettings3d, Shader3dAsset,
+    ShadowConfig3d, ViewJitters3d, authored, lod, model_scene, sky,
 };
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError};
@@ -141,9 +141,9 @@ impl Plugin for Render3dCorePlugin {
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         if let Some(server) = app.world().get_resource::<AssetServer>()
-            && !server.loader_registry().contains::<Material3dShaderAsset>()
+            && !server.loader_registry().contains::<Shader3dAsset>()
         {
-            app.register_asset_loader(crate::Material3dShaderLoader)?;
+            app.register_asset_loader(crate::Shader3dLoader)?;
         }
         nara_render_data::register_render_data_schemas(app).map_err(|error| {
             PluginError::SetupFailed {

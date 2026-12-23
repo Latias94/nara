@@ -30,7 +30,9 @@ use nara_render_data::{
 };
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, MorphWeights3d};
 
-use crate::material::{LiveMaterialSnapshots, Material3d, Material3dOptions, MaterialLayoutTier};
+use crate::material::{
+    LiveMaterialSnapshots, Material3dOptions, MaterialLayoutTier, ShaderMaterial3d,
+};
 
 use super::{
     lod::{DrawRequest, LodFrame, LodViews, Variant},
@@ -614,7 +616,7 @@ impl InstanceTable {
         });
         let shader = self
             .live_materials
-            .resolve(world, entity.get::<Material3d>());
+            .resolve(world, entity.get::<ShaderMaterial3d>());
         let material = MaterialInputs::from_entity(world, entity, base.as_ref(), shader);
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
@@ -900,7 +902,7 @@ impl InstanceTable {
                 let entity = world.entity(draw.entity);
                 let shader = self
                     .live_materials
-                    .resolve(world, entity.get::<Material3d>());
+                    .resolve(world, entity.get::<ShaderMaterial3d>());
                 let inputs = MaterialInputs::from_entity(world, entity, material.as_ref(), shader);
                 draw.material = self.materials.acquire(world, inputs)?;
                 last_multi = draw.multi.map(|_| (draw.entity, draw.material));

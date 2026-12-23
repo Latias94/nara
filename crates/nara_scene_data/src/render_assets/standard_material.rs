@@ -15,7 +15,9 @@ use nara_reflect::Schema;
 ///
 /// Fluent factor edits sanitize inputs and reuse the asset allocation when uniquely owned.
 /// Texture edits replace nonfinite UV transform components with their identity values.
-/// Fallible edits return validation errors for invalid inputs.
+/// Only inline materials are editable. On product and handle references fluent edits
+/// leave the slot unchanged and warn at runtime. Use [Self::into_inline_clone] to
+/// detach a resolved asset, or [Self::try_with_descriptor] to report errors.
 #[derive(Debug, Clone, PartialEq, Eq, Component, Schema)]
 #[schema(
     id = "nara.StandardMaterial",
@@ -42,6 +44,19 @@ impl StandardMaterial {
 
     pub const fn handle(handle: Handle<Material3dAsset>) -> Self {
         Self(AssetSlot::handle(handle))
+    }
+
+    /// Detaches a referenced asset for local edits. Inline slots already use copy-on-write.
+    /// The resolver is called only for product and handle slots.
+    pub fn into_inline_clone<'a>(
+        self,
+        resolve: impl FnOnce(&AssetSlot<Material3dAsset>) -> Option<&'a Material3dAsset>,
+    ) -> Result<Self, Material3dAssetError> {
+        if matches!(self.0, AssetSlot::Inline(_)) {
+            return Ok(self);
+        }
+        let asset = resolve(&self.0).ok_or(Material3dAssetError::UnresolvedMaterial)?;
+        Ok(Self::from_asset(asset.clone()))
     }
 
     /// Creates a material with the given linear RGBA color and default PBR factors.
@@ -260,19 +275,23 @@ impl StandardMaterial {
         })
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_base_color(self, color: Color) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.base_color = color)
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_metallic(self, metallic: f32) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.metallic = metallic)
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_roughness(self, roughness: f32) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.roughness = roughness)
     }
 
     /// Sets the linear RGB emission, including values above one for HDR.
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_emissive(
         self,
         emissive: impl Into<LinearRgb>,
@@ -280,14 +299,17 @@ impl StandardMaterial {
         self.try_with_descriptor(|descriptor| descriptor.emissive = emissive.into())
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_alpha_mode(self, alpha_mode: AlphaMode) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.alpha_mode = alpha_mode)
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_double_sided(self, double_sided: bool) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.double_sided = double_sided)
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_unlit(self, unlit: bool) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| {
             descriptor.shading_model = if unlit {
@@ -299,6 +321,7 @@ impl StandardMaterial {
     }
 
     /// Sets the base-color image and its sampling parameters. `None` clears the slot.
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_base_color_texture(
         self,
         texture: impl Into<Option<TextureBinding3d>>,
@@ -306,6 +329,7 @@ impl StandardMaterial {
         self.try_with_descriptor(|descriptor| descriptor.base_color_texture = texture.into())
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_metallic_roughness_texture(
         self,
         texture: impl Into<Option<TextureBinding3d>>,
@@ -316,6 +340,7 @@ impl StandardMaterial {
     }
 
     /// Sets the normal map and its sampling parameters. `None` clears the slot.
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_normal_map(
         self,
         texture: impl Into<Option<TextureBinding3d>>,
@@ -323,10 +348,12 @@ impl StandardMaterial {
         self.try_with_descriptor(|descriptor| descriptor.normal_texture = texture.into())
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_normal_scale(self, scale: f32) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.normal_scale = scale)
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_occlusion_texture(
         self,
         texture: impl Into<Option<TextureBinding3d>>,
@@ -334,10 +361,12 @@ impl StandardMaterial {
         self.try_with_descriptor(|descriptor| descriptor.occlusion_texture = texture.into())
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_occlusion_strength(self, strength: f32) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.occlusion_strength = strength)
     }
 
+    /// Inline only. Resolve references with [Self::into_inline_clone] before editing.
     pub fn with_emissive_texture(
         self,
         texture: impl Into<Option<TextureBinding3d>>,
@@ -354,6 +383,7 @@ impl StandardMaterial {
         Ok(self)
     }
 
+    /// Inline only. Referenced slots warn at runtime and remain unmodified.
     fn edit_sanitized(mut self, edit: impl FnOnce(&mut Material3dDescriptor)) -> Self {
         if let Err(error) = self.edit_descriptor(edit) {
             #[cfg(feature = "runtime")]
@@ -420,4 +450,40 @@ fn sanitized_texture(texture: Option<TextureBinding3d>) -> Option<TextureBinding
         uv.rotation = finite_or(uv.rotation, 0.0);
         texture
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inline_clone_resolves_only_references_and_isolates_edits() {
+        let inline = StandardMaterial::default();
+        assert_eq!(
+            inline.clone().into_inline_clone(|_| panic!()).unwrap(),
+            inline
+        );
+        let asset = Material3dAsset::default();
+        for slot in [
+            StandardMaterial::product(AssetProductRef::from_bytes([1; 32]).unwrap()),
+            StandardMaterial::handle(nara_asset::allocate_anonymous_handle().unwrap()),
+        ] {
+            assert!(matches!(
+                slot.clone().into_inline_clone(|_| None),
+                Err(Material3dAssetError::UnresolvedMaterial)
+            ));
+            let edited = slot
+                .clone()
+                .into_inline_clone(|lookup| {
+                    assert_eq!(lookup, &slot.0);
+                    Some(&asset)
+                })
+                .unwrap()
+                .roughness(0.37);
+            let AssetSlot::Inline(local) = edited.0 else {
+                panic!()
+            };
+            assert_eq!(local.descriptor().roughness, 0.37);
+            assert_ne!(asset.descriptor().roughness, 0.37);
+        }
+    }
 }

@@ -211,7 +211,7 @@ fn multi_mesh_appearance_tracks_scattered_dense_slots_and_pending_edits() {
 #[cfg(feature = "shader-reflect")]
 fn appearance_signed_zero_invalidates_custom_coverage_and_survives_swap_remove() {
     let mut world = World::new();
-    let material = Material3d::from_wgsl(
+    let material = ShaderMaterial3d::from_wgsl(
         "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             return VertexDisplacement(input.instance_color.xyz, input.world_normal, input.world_tangent);
         }",
@@ -282,7 +282,7 @@ fn coverage_edits_refresh_shadows_without_spatial_work() {
         assert_eq!(table.caster_revision != before, expected);
         work(&table, 0, 0);
     }
-    world.entity_mut(owner).insert(Material3d::from_wgsl(
+    world.entity_mut(owner).insert(ShaderMaterial3d::from_wgsl(
         "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             return VertexDisplacement(input.instance_custom.xyz, input.world_normal, input.world_tangent);
         }",

@@ -187,7 +187,7 @@ fn run_offscreen_session(
     if !custom_pipeline {
         let world = runner.runtime().world();
         let mut materials = world
-            .try_query_filtered::<(Entity, &Name), nara::ecs::With<Material3d>>()
+            .try_query_filtered::<(Entity, &Name), nara::ecs::With<ShaderMaterial3d>>()
             .ok_or("missing Foundry WESL materials")?;
         let names: Vec<_> = materials
             .iter(world)

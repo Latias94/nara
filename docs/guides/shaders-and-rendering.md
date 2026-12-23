@@ -4,6 +4,36 @@ Use `dev-3d` for source shaders and Cook for shipping WGSL. If a tool compiles W
 enable `shader-wesl` alongside its renderer profile. The [3D starter](first-3d-game.md)
 covers profile selection and the local `winit` patch.
 
+## Choosing a material
+
+Use `SpriteMaterial` for built-in texture, sampling, alpha and tint. Attach `ShaderMaterial2d`
+to a sprite, tile map or mesh for a custom fragment hook. Mesh displacement needs explicit
+finite bounds through `with_vertex_displacement`. A `LightSurface2d` normal map takes priority
+over the sprite map, even while loading. Check `Sprite::normal_map_shadowed` to detect both.
+
+A `.mat2d.ron` file references a `.2d.wesl` or `.2d.wgsl` hook and image UUIDs.
+
+```ron
+Material2d(
+    shader: "0193a100-1111-7000-8000-000000000005",
+    alpha_mode: Blend(Straight),
+    parameters: {"progress": F32(0.45), "edge_color": Color((1.0, 0.4, 0.0, 1.0))},
+    textures: {"noise": "0193a100-1111-7000-8000-000000000003"},
+)
+```
+
+Cook orders names lexically. The optional uniform at group 1 binding 0 holds up to 32 fields
+(`F32`, `I32`, `U32`, `Vec2`, `Vec3`, `Vec4` or linear RGBA `Color`). Omitting parameters
+emits no uniform. Up to eight texture globals occupy bindings 1 through 8. Straight alpha is
+the default. Other choices are `Opaque`, `Blend(Premultiplied)` and `Additive`. Each material
+carries its own proof for the flat, normal and forward programs, so multiple layouts can share
+one lowered hook. Recook after changing the hook, declaration or stock shaders.
+
+For 3D surfaces use `StandardMaterial`. Resolve product and handle slots with `into_inline_clone`
+before local edits. Attach `DetailLayer3d` for procedural microstructure, triplanar projection
+and image detail. Use `ShaderMaterial3d` for custom hooks. Both physics plugins use the same
+`PhysicsMaterial` for collider friction and restitution.
+
 ## Material hooks
 
 Save this as `beacon.3d.wesl`. Nara provides the hook structs
@@ -56,8 +86,8 @@ fn beacon(world: &mut World, source: &str) -> Result<Entity, Box<dyn std::error:
         },
         |path, _| Err(format!("unexpected project import {path}")),
     )?;
-    let shader = Material3dShaderAsset::from_compiled(shader);
-    let material = Material3d::from_cooked_parameters(&shader, &BeaconParams { glow: 0.8 })?;
+    let shader = Shader3dAsset::from_compiled(shader);
+    let material = ShaderMaterial3d::from_cooked_parameters(&shader, &BeaconParams { glow: 0.8 })?;
     Ok(world.spawn((
         Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
         StandardMaterial::default(), material,

@@ -1,7 +1,6 @@
 use super::*;
 use crate::material::{
-    Material3dPropertyAnimationPlugin, Material3dShaderAsset, MaterialParameterValue,
-    MaterialParameters, StandardMaterial3d,
+    Material3dPropertyAnimationPlugin, MaterialParameterValue, MaterialParameters, Shader3dAsset,
 };
 use nara_animation::{Easing, Tween3d, TweenPlugin};
 use nara_render_data::{
@@ -34,7 +33,7 @@ fn material_tween_isolates_shared_asset_and_cached_draw_surfaces() {
         .resource_mut::<Assets<Material3dAsset>>()
         .insert(handle, Material3dAsset::new(original.clone()).unwrap());
     let base = StandardMaterial::handle(handle);
-    let shader = Material3d::from_parameters(HOOK, &Flash { damage_flash: 0.25 }).unwrap();
+    let shader = ShaderMaterial3d::from_parameters(HOOK, &Flash { damage_flash: 0.25 }).unwrap();
     let mesh = Mesh3d::from_mesh(Arc::new(triangle(MeshAttributes::default())));
     let step = Duration::from_millis(25);
     let tween = Tween3d::new(step * 4, Easing::Linear)
@@ -85,7 +84,7 @@ fn material_tween_isolates_shared_asset_and_cached_draw_surfaces() {
             };
             let expected = crate::material::surface::pack_surface(
                 extracted.images.surface_data(&surface),
-                StandardMaterial3d::default().key(),
+                nara_render_data::DetailLayer3d::default().procedural_key(),
             );
             assert_eq!(
                 bytemuck::bytes_of(&table.materials.surfaces[index]),
@@ -93,7 +92,7 @@ fn material_tween_isolates_shared_asset_and_cached_draw_surfaces() {
             );
             assert_eq!(
                 world
-                    .get::<Material3d>(entity)
+                    .get::<ShaderMaterial3d>(entity)
                     .unwrap()
                     .read_parameters::<Flash>()
                     .unwrap()
@@ -141,13 +140,13 @@ fn live_material_reload_matches_semantic_ids_and_rejects_changed_types() {
     let mut world = World::new();
     let handle = allocate_anonymous_handle().unwrap();
     let shader = |layout: Option<crate::material::MaterialParameterLayout>| {
-        Material3dShaderAsset::from_compiled(nara_pbr_shader::compile_material_3d(
+        Shader3dAsset::from_compiled(nara_pbr_shader::compile_material_3d(
             "fn lighting_custom(input: LightingCustomInput) -> vec3f {return input.shaded_color;}",
             layout.as_ref(),Material3dOptions::default()).unwrap())
     };
     let mut assets = Assets::default();
     assets.insert(handle, shader(Some(Original::parameter_layout().unwrap())));
-    let authored = Material3d::from_live_asset_parameters(
+    let authored = ShaderMaterial3d::from_live_asset_parameters(
         handle,
         &assets,
         &Original {
@@ -172,7 +171,7 @@ fn live_material_reload_matches_semantic_ids_and_rejects_changed_types() {
         (Some(Flash::parameter_layout().unwrap()), true),
     ] {
         world
-            .resource_mut::<Assets<Material3dShaderAsset>>()
+            .resource_mut::<Assets<Shader3dAsset>>()
             .insert(handle, shader(layout));
         snapshots.begin();
         let resolved = snapshots.resolve(&world, Some(&authored)).unwrap();
@@ -198,7 +197,7 @@ fn reflected_material_animation_never_moves_flash_to_glow() {
                 return vec3f(material_parameters.glow);
             }}"
         );
-        Material3dShaderAsset::from_compiled(
+        Shader3dAsset::from_compiled(
             nara_pbr_shader::compile_material_3d(&source, None, Material3dOptions::default())
                 .unwrap(),
         )
@@ -207,7 +206,7 @@ fn reflected_material_animation_never_moves_flash_to_glow() {
     let mut assets = Assets::default();
     let handle = allocate_anonymous_handle().unwrap();
     assets.insert(handle, shader("flash: f32, glow: f32"));
-    let authored = Material3d::from_live_asset_with_values(
+    let authored = ShaderMaterial3d::from_live_asset_with_values(
         handle,
         &assets,
         [
@@ -225,7 +224,7 @@ fn reflected_material_animation_never_moves_flash_to_glow() {
     let mut snapshots = LiveMaterialSnapshots::default();
     for members in ["glow: f32", "glow: f32, flash: f32"] {
         world
-            .resource_mut::<Assets<Material3dShaderAsset>>()
+            .resource_mut::<Assets<Shader3dAsset>>()
             .insert(handle, shader(members));
         snapshots.begin();
         let resolved = snapshots.resolve(&world, Some(&authored)).unwrap();

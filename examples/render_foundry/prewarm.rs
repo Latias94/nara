@@ -3,8 +3,7 @@ use std::{collections::BTreeMap, error::Error};
 use nara::{
     asset::{AssetProductRef, model::MeshTopology},
     pbr_shader::{
-        Material3dShaderAsset, MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry,
-        PsoPassMask,
+        MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask, Shader3dAsset,
     },
     render3d::Gpu3dPass,
 };
@@ -16,19 +15,13 @@ use nara::{
 
 pub struct FoundryPrewarm {
     manifest: PsoManifest,
-    shaders: BTreeMap<AssetProductRef, Material3dShaderAsset>,
+    shaders: BTreeMap<AssetProductRef, Shader3dAsset>,
 }
 
 impl FoundryPrewarm {
     pub fn new(
         shaders: impl IntoIterator<
-            Item = (
-                &'static str,
-                Material3dShaderAsset,
-                PsoAlphaMode,
-                bool,
-                PsoPassMask,
-            ),
+            Item = (&'static str, Shader3dAsset, PsoAlphaMode, bool, PsoPassMask),
         >,
     ) -> Result<Self, Box<dyn Error>> {
         let source = "ca6d2c60-9337-4da3-9fec-e65bb7c43824".parse()?;

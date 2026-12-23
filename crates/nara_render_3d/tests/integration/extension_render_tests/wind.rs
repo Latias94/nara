@@ -6,7 +6,7 @@ use super::*;
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn custom_vertex_displacement_samples_periodic_world_wind() {
-    use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier};
+    use nara_render_3d::{Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
 
     let gpu = request_gpu();
     let image = image_target(256, 128).with_post_process_mode(PostProcessMode::Disabled);
@@ -18,7 +18,7 @@ fn custom_vertex_displacement_samples_periodic_world_wind() {
         ..Default::default()
     });
     let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
-    let shader = Material3d::from_wgsl_with_options(
+    let shader = ShaderMaterial3d::from_wgsl_with_options(
         r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             let gust = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0).r;
@@ -215,7 +215,7 @@ const SHADER: &str = r"
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn custom_material_reads_environment_history_and_continuous_wind_uv() {
-    use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier};
+    use nara_render_3d::{Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
     use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d};
 
     let gpu = request_gpu();
@@ -224,7 +224,7 @@ fn custom_material_reads_environment_history_and_continuous_wind_uv() {
     let readback = ImageReadback::new(&gpu, extent);
     let mut world = scene_world();
     let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
-    let hook = Material3d::from_wgsl_with_options(
+    let hook = ShaderMaterial3d::from_wgsl_with_options(
         r"
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             let offset = vec3f(input.wind_uv.x, 0.0, 0.0);

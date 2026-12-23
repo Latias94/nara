@@ -1109,7 +1109,7 @@ fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
             mesh,
             masked(Color::WHITE),
             Transform::default().with_scale(Vec3::new(2.0, 1.0, 1.0)),
-            nara_render_3d::StandardMaterial3d {
+            nara_render_3d::DetailLayer3d {
                 triplanar_scale: 0.25,
                 triplanar_sharpness: 2.0,
                 ..Default::default()

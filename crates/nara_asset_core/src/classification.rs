@@ -112,8 +112,8 @@ suffix_table! {
         BAKED_SCENE_IMPORTER = "nara.baked-scene", BAKED_SCENE_EXTENSIONS = &["nscn"], Imported(Scene), RequireCooked;
         PREFAB_IMPORTER = "nara.prefab", PREFAB_EXTENSIONS = &["prefab.ron"], Direct(Prefab), RequireCooked;
         MODEL_IMPORTER = "nara.baozi", MODEL_EXTENSIONS = &["glb", "gltf", "obj", "ply", "stl"], Imported(Model), Inherit;
-        MATERIAL_IMPORTER = "nara.material", MATERIAL_EXTENSIONS = &["mat2d.ron"], Direct(Material), RequireCooked;
-        MATERIAL_3D_IMPORTER = "nara.material-3d", MATERIAL_3D_EXTENSIONS = &["mat3d.ron"], Imported(Material3d), RequireCooked;
+        MATERIAL_2D_IMPORTER = "nara.material-2d", MATERIAL_2D_EXTENSIONS = &["mat2d.ron"], Direct(Material2d), RequireCooked;
+        MATERIAL_3D_IMPORTER = "nara.material-3d", MATERIAL_3D_EXTENSIONS = &["mat3d.ron"], Imported(NpakEntryKind::Material3d), RequireCooked;
         TILESET_IMPORTER = "nara.tileset", TILESET_EXTENSIONS = &["tileset.ron"], Direct(TileSet), RequireCooked;
         ASEPRITE_IMPORTER = "nara.aseprite", ASEPRITE_EXTENSIONS = &["aseprite.json"], Imported(SpriteAnimation), RequireCooked;
         TILED_IMPORTER = "nara.tiled", TILED_EXTENSIONS = &["tmj", "tiled.json"], Imported(TileSet), RequireCooked;
@@ -128,9 +128,8 @@ suffix_table! {
         NAV_MESH_2D_IMPORTER = "nara.nav-mesh-2d", NAV_MESH_2D_EXTENSIONS = &["nav2d.ron"], Imported(NavMesh2d), RequireCooked;
         NAV_MESH_3D_IMPORTER = "nara.nav-mesh-3d", NAV_MESH_3D_EXTENSIONS = &["nav3d.ron"], Imported(NavMesh3d), RequireCooked;
         HEIGHTFIELD_IMPORTER = "nara.heightfield", HEIGHTFIELD_EXTENSIONS = &["heightfield.ron"], Imported(Heightfield), RequireCooked;
-        SHADER_IMPORTER = "nara.shader", SHADER_EXTENSIONS = &["2d.wgsl"], Direct(Shader), Inherit;
-        WESL_SHADER_IMPORTER = "nara.shader-wesl", WESL_SHADER_EXTENSIONS = &["2d.wesl"], Imported(Shader), Inherit;
-        SHADER_3D_IMPORTER = "nara.shader-3d", SHADER_3D_EXTENSIONS = &["3d.wesl", "3d.wgsl"], Imported(Material3dShader), Inherit;
+        SHADER_2D_IMPORTER = "nara.shader-2d", SHADER_2D_EXTENSIONS = &["2d.wesl", "2d.wgsl"], Imported(Shader2d), Inherit;
+        SHADER_3D_IMPORTER = "nara.shader-3d", SHADER_3D_EXTENSIONS = &["3d.wesl", "3d.wgsl"], Imported(Shader3d), Inherit;
         POST_PROCESS_SHADER_IMPORTER = "nara.post-process-shader", POST_PROCESS_SHADER_EXTENSIONS = &["post.wesl", "post.wgsl"], Imported(PostProcessShader), Inherit;
         SHADER_LIB_IMPORTER = "nara.shader-lib", SHADER_LIB_EXTENSIONS = &["wesl", "wgsl"], NoProduct, RequireCooked;
         FRET_DOCUMENT_IMPORTER = "nara.fret", FRET_DOCUMENT_EXTENSIONS = &["fret"], Imported(FretBundle), RequireCooked;
@@ -191,6 +190,23 @@ pub fn builtin_importer_primary_kind(importer: &str) -> Option<NpakEntryKind> {
         } if *id == importer => Some(*kind),
         _ => None,
     })
+}
+
+/// Resolves direct reads when a single importer accepts both runtime and authoring formats.
+#[must_use]
+pub fn direct_source_kind(importer: &str, path: &AssetSourcePath) -> Option<NpakEntryKind> {
+    if importer == SHADER_2D_IMPORTER
+        && matches!(
+            classify_authoring_suffix(path),
+            Some(SuffixClassification::Importer {
+                suffix: "2d.wgsl",
+                ..
+            })
+        )
+    {
+        return Some(Shader2d);
+    }
+    builtin_importer_primary_kind(importer)
 }
 
 /// Returns the primary kind declared by a built-in authoring importer, including cook-only products.

@@ -62,7 +62,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     use nara_asset::Assets;
     use nara_render_core::gpu::{RenderViewPass, ViewGraph};
 
-    use crate::{LodGroup3d, LodLevel3d, Material3d, Material3dOptions, MaterialLayoutTier};
+    use crate::{LodGroup3d, LodLevel3d, Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
 
     struct TargetOnlyWrapper(Gpu3dPass);
 
@@ -139,7 +139,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
         ))
         .id();
 
-    let green_hook = Material3d::from_wgsl_with_options(
+    let green_hook = ShaderMaterial3d::from_wgsl_with_options(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, 1.0, 0.0); }",
         Material3dOptions {
             tier: MaterialLayoutTier::UnlitCustom,

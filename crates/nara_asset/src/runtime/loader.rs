@@ -248,8 +248,9 @@ impl AssetLoadContext<'_> {
                     .as_ref()
                     .unwrap()
                     .record_for_stable_id(target.source_id())
-                    .and_then(|record| record.meta())
-                    .and_then(|meta| crate::builtin_importer_primary_kind(meta.importer()))
+                    .and_then(|record| {
+                        crate::direct_source_kind(record.meta()?.importer(), record.path())
+                    })
             {
                 return check_link_kind(target, expected, actual);
             }
@@ -446,6 +447,7 @@ impl AssetLoadContext<'_> {
             kind,
             Some(
                 Scene
+                    | Material2d
                     | Prefab
                     | AnimationGraph
                     | Timeline
@@ -465,6 +467,26 @@ impl AssetLoadContext<'_> {
             }
             let watched = self.watches(target);
             if !edge.kind.is_required() {
+                continue;
+            }
+            if kind == Some(Material2d) {
+                // A slot edit invalidates the binding even before the linked image has a handle.
+                // Imported images already carry their own tracked input fingerprints.
+                if watched
+                    && edge.expected_kind == Some(Image)
+                    && !self
+                        .project_inputs
+                        .imports
+                        .contains_key(&target.source_id())
+                    && !self.project_inputs.raw_products.contains_key(&target)
+                {
+                    let (content, sidecar) = self
+                        .source
+                        .project_image_fingerprint(target, self.catalogue.as_ref().unwrap())?;
+                    self.project_inputs
+                        .raw_products
+                        .insert(target, RawProductFingerprint { content, sidecar });
+                }
                 continue;
             }
             if kind == Some(AnimationGraph) && edge.expected_kind == Some(PropertyAnimation) {

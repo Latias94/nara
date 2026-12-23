@@ -39,7 +39,7 @@ fn cooks_sprite_shaders_and_retires_previous_3d_pipeline_manifests() {
     .unwrap();
     fs::write(
         assets.join("sprite.2d.wgsl.meta"),
-        format!(r#"AssetMeta(id: "{shader_id}", importer: "nara.shader", settings: ())"#),
+        format!(r#"AssetMeta(id: "{shader_id}", importer: "nara.shader-2d", settings: ())"#),
     )
     .unwrap();
     let stock = default_importers().unwrap();
@@ -55,10 +55,14 @@ fn cooks_sprite_shaders_and_retires_previous_3d_pipeline_manifests() {
     let shader_id = shader_id.parse().unwrap();
     assert!(
         !archive
-            .read_kind(shader_id, NpakEntryKind::Shader)
+            .read_kind(shader_id, NpakEntryKind::Shader2d)
             .unwrap()
             .is_empty()
     );
     let verified = verify_bake_archive(root, &assets).unwrap();
-    assert!(verified.read_kind(shader_id, NpakEntryKind::Shader).is_ok());
+    assert!(
+        verified
+            .read_kind(shader_id, NpakEntryKind::Shader2d)
+            .is_ok()
+    );
 }

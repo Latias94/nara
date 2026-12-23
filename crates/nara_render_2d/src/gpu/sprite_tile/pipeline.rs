@@ -940,7 +940,7 @@ fn material_entries(
     mesh_displacement: bool,
 ) -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries = vec![uniform_layout_entry(
-        u64::from(declaration.parameters().byte_size()),
+        u64::from(declaration.parameters().byte_size().max(4)),
         if mesh_displacement {
             wgpu::ShaderStages::VERTEX_FRAGMENT
         } else {

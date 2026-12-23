@@ -70,7 +70,7 @@ fn builtin_tree_wind_shader_matches_dynamic_compilation() {
     for cloud in [false, true] {
         assert_eq!(shader.gpu_source(cloud), dynamic.gpu_source(cloud));
     }
-    let dynamic = Material3dShaderAsset::from_compiled(dynamic);
+    let dynamic = Shader3dAsset::from_compiled(dynamic);
     assert_eq!(
         builtin.encode_cooked().unwrap(),
         dynamic.encode_cooked().unwrap()

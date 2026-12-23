@@ -28,7 +28,7 @@ fn quality_switches_sun_filter_and_rain_preserves_stone_detail() {
         assert_eq!(world.resource::<TideportSimulation>().quality_tier, tier);
         assert_eq!(*world.resource::<ShadowFilterMode>(), expected);
     }
-    let mut stone = world.query::<(&MultiMesh3d, &StandardMaterial, &StandardMaterial3d)>();
+    let mut stone = world.query::<(&MultiMesh3d, &StandardMaterial, &DetailLayer3d)>();
     for seconds in [0.0, 300.0] {
         crate::world::update_weather(&mut world, seconds);
         assert_eq!(stone.iter(&world).count(), 3);

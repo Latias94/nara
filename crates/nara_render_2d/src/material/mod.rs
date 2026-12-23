@@ -1,6 +1,8 @@
 //! Shared sampling/alpha policy and admitted 2D material declarations, values and Shader artifacts.
 
 #[cfg(feature = "material")]
+mod asset;
+#[cfg(feature = "material")]
 pub mod combat_fx;
 #[cfg(feature = "material")]
 mod declaration;
@@ -17,8 +19,6 @@ mod shader;
 ))]
 mod shader_import;
 #[cfg(feature = "material")]
-mod sprite_asset;
-#[cfg(feature = "material")]
 mod sprite_shader_format;
 #[cfg(any(feature = "sprites", feature = "tiles"))]
 mod sprite_value;
@@ -28,7 +28,10 @@ pub use declaration::{Material2dDeclaration, MaterialTextureDeclaration};
 #[cfg(feature = "sprite-source-hydration")]
 pub(crate) use library::semantic;
 #[cfg(feature = "material")]
-pub use library::{Material2dBinding, Material2dGeneration, MaterialShaderInput};
+pub use library::{
+    Material2dGeneration, MaterialShaderInput, Mesh2dMaterialError, Mesh2dMaterialExtension,
+    ShaderMaterial2d, WebGpuFallbackPolicy,
+};
 #[cfg(feature = "shader-reflect")]
 pub use library::{
     Material2dLibrary, MaterialShaderInputObservation, MaterialUpdateError,
@@ -47,11 +50,10 @@ pub use nara_render_data::{AlphaMode, BlendMode};
 #[cfg(any(feature = "sprite-render", feature = "sprite-source-hydration"))]
 pub(crate) use runtime_loader::register_sprite_material_loader;
 #[cfg(feature = "runtime")]
-pub use runtime_loader::{
-    SpriteMaterialBindingAsset, SpriteMaterialLoader, SpriteMaterialLoaderError,
-};
-#[cfg(feature = "shader-reflect")]
-pub use shader::encode_cooked_sprite_shader;
+pub use runtime_loader::{Material2dBindingAsset, Material2dLoader, Material2dLoaderError};
+
+#[cfg(feature = "material")]
+pub use asset::{Material2dAsset, Material2dAssetError, Shader2dAsset};
 #[cfg(feature = "material")]
 pub use shader::{
     __STOCK_QUAD_SHADER_SOURCE, __STOCK_VIEW_UNIFORM_BYTES, CookedSpriteShaderError,
@@ -63,8 +65,6 @@ pub use shader::{
     any(unix, windows)
 ))]
 pub use shader_import::register_wesl_importers;
-#[cfg(feature = "material")]
-pub use sprite_asset::{SpriteMaterialAsset, SpriteMaterialAssetError};
 #[cfg(any(feature = "sprites", feature = "tiles"))]
 pub use sprite_value::SpriteMaterial;
 
@@ -82,11 +82,11 @@ pub mod prelude {
     pub use crate::material::{AddressMode, AlphaMode, BlendMode, FilterMode, SamplerDescriptor};
     #[cfg(feature = "material")]
     pub use crate::material::{
-        Material2dBinding, Material2dDeclaration, Material2dGeneration, MaterialBindingError,
-        MaterialBindings, MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
+        Material2dDeclaration, Material2dGeneration, MaterialBindingError, MaterialBindings,
+        MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
         MaterialParameterValue, MaterialParameterValues, MaterialParameters,
-        MaterialShaderArtifact, MaterialTextureDeclaration, MaterialUniformField,
-        ShaderCompileError, combat_fx,
+        MaterialShaderArtifact, MaterialTextureDeclaration, MaterialUniformField, Shader2dAsset,
+        ShaderCompileError, ShaderMaterial2d, combat_fx,
     };
     #[cfg(feature = "shader-reflect")]
     pub use crate::material::{Material2dLibrary, MaterialUpdateError, PreparedMaterial2dUpdate};

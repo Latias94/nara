@@ -50,7 +50,7 @@ impl BatchScratch {
         &mut self,
         scene: &Scene,
         visible: impl Iterator<Item = (usize, f32)>,
-        select: impl Fn(Entity, &Material3d) -> FrameMaterial,
+        select: impl Fn(Entity, &ShaderMaterial3d) -> FrameMaterial,
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(), &'static str> {
@@ -302,7 +302,7 @@ impl BatchScratch {
     pub(super) fn append_visible(
         &mut self,
         scene: &Scene,
-        select: impl Fn(Entity, &Material3d) -> FrameMaterial,
+        select: impl Fn(Entity, &ShaderMaterial3d) -> FrameMaterial,
         start: u32,
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,

@@ -1,8 +1,5 @@
+use super::ShaderMaterial2d;
 use nara_core::Vec2;
-use nara_ecs::Component;
-
-use crate::material::Material2dBinding;
-
 /// Mesh hooks use group 0 for the base image and sampler and group 1 for parameters
 /// and additional textures. Group 2 holds the view at binding 0 and the optional
 /// read-only joint palette at binding 1. Group 3 is reserved for lighting.
@@ -33,47 +30,36 @@ pub enum WebGpuFallbackPolicy {
 pub enum Mesh2dMaterialError {
     #[error("displacement bounds must be finite and nonnegative")]
     InvalidBounds,
-    #[cfg(feature = "shader-reflect")]
+    #[cfg(all(feature = "sprites", feature = "shader-reflect"))]
     #[error(transparent)]
     Shader(#[from] crate::material::ShaderCompileError),
 }
 
-/// Insert alongside Mesh2d. The declaration supplies the alpha mode and up to eight
-/// additional textures. Static and skinned meshes accept the same binding.
-#[derive(Clone, Debug, PartialEq, Component)]
-pub struct Mesh2dMaterial {
-    pub(super) binding: Material2dBinding,
-    extension: Mesh2dMaterialExtension,
-    fallback: WebGpuFallbackPolicy,
-}
-
-impl Mesh2dMaterial {
-    pub fn new(
-        binding: Material2dBinding,
+impl ShaderMaterial2d {
+    pub fn with_vertex_displacement(self, max_offset: Vec2) -> Result<Self, Mesh2dMaterialError> {
+        self.with_mesh_extension(Mesh2dMaterialExtension::VertexDisplacement { max_offset })
+    }
+    pub fn with_mesh_extension(
+        mut self,
         extension: Mesh2dMaterialExtension,
-        fallback: WebGpuFallbackPolicy,
     ) -> Result<Self, Mesh2dMaterialError> {
         if let Mesh2dMaterialExtension::VertexDisplacement { max_offset } = extension {
             if !max_offset.is_finite() || max_offset.min_element() < 0.0 {
                 return Err(Mesh2dMaterialError::InvalidBounds);
             }
-            #[cfg(feature = "shader-reflect")]
-            binding
-                .generation()
+            #[cfg(all(feature = "sprites", feature = "shader-reflect"))]
+            self.generation()
                 .shader()
-                .validate_mesh_vertex(binding.generation().declaration())?;
+                .validate_mesh_vertex(self.generation().declaration())?;
         }
-        Ok(Self {
-            binding,
-            extension,
-            fallback,
-        })
+        self.extension = extension;
+        Ok(self)
     }
-
-    pub fn binding(&self) -> &Material2dBinding {
-        &self.binding
+    #[must_use]
+    pub fn with_webgpu_fallback(mut self, policy: WebGpuFallbackPolicy) -> Self {
+        self.fallback = policy;
+        self
     }
-
     pub fn extension(&self) -> Mesh2dMaterialExtension {
         self.extension
     }

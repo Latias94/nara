@@ -106,9 +106,9 @@ fn dynamics_builders_set_only_the_requested_fields() {
             angular: 0.0
         }
     );
-    let material = PhysicsMaterial2d::new(0.4, 0.8);
+    let material = PhysicsMaterial::new(0.4, 0.8);
     assert_eq!((material.friction, material.restitution), (0.4, 0.8));
-    assert!(material.validate().is_ok());
+    assert!(material.is_valid());
 }
 
 #[test]

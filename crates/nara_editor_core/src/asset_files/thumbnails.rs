@@ -300,9 +300,9 @@ mod tests {
     }
 
     #[test]
-    fn material_preview_reads_tint_and_roughness() {
-        let red = AssetThumbnail::material(b"SpriteMaterial(tint: (1.0, 0.0, 0.0, 1.0))");
-        let blue = AssetThumbnail::material(b"(base_color: (r: 0.0, g: 0.0, b: 1.0, a: 1.0))");
+    fn material_preview_reads_v2_color_and_3d_roughness() {
+        let red = AssetThumbnail::material2d(br#"Material2d(shader: "0193a100-1111-7000-8000-000000000022", parameters: {"color": Color((1.0, 0.0, 0.0, 1.0))})"#);
+        let blue = AssetThumbnail::material2d(br#"Material2d(shader: "0193a100-1111-7000-8000-000000000022", parameters: {"color": Vec4((0.0, 0.0, 1.0, 1.0))})"#);
         let center = (32 * 64 + 32) * 4;
         assert!(red.rgba[center] > red.rgba[center + 2]);
         assert!(blue.rgba[center] < blue.rgba[center + 2]);

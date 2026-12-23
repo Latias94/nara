@@ -58,6 +58,26 @@ pub fn minify_wgsl(source: &str) -> String {
     }
 }
 
+/// Check hook syntax before the owning material supplies uniforms, textures and stock symbols.
+/// Naga resolves those names during parsing, so use the syntax tree here and Naga on assembly.
+#[cfg(feature = "wesl")]
+pub fn validate_hook_syntax(source: &str, hook: &str) -> Result<(), String> {
+    use wesl::syntax::{GlobalDeclaration, TranslationUnit};
+    let unit = source
+        .parse::<TranslationUnit>()
+        .map_err(|error| bounded_diagnostic(error.to_string()))?;
+    if !unit.imports.is_empty() || !unit.global_directives.is_empty() {
+        return Err("WGSL hooks cannot add imports or module-wide shader directives".into());
+    }
+    if !unit.global_declarations.iter().any(|decl| {
+        matches!(decl.node(),
+        GlobalDeclaration::Function(function) if function.ident.name().as_str() == hook)
+    }) {
+        return Err(format!("missing WGSL hook function {hook}"));
+    }
+    Ok(())
+}
+
 /// Parses complete WGSL source and bounds the compiler diagnostic.
 pub fn parse_wgsl(source: &str) -> Result<naga::Module, String> {
     parse(source, |_| None)

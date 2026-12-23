@@ -16,7 +16,7 @@ fn nm3s_archive(bytes: &[u8]) -> (RuntimeAssetSource, AssetId) {
         &mut archive,
         &[NpakInput::new(
             id,
-            NpakEntryKind::Material3dShader,
+            NpakEntryKind::Shader3d,
             bytes,
             NpakCompression::None,
         )],
@@ -32,7 +32,7 @@ fn nm3s_archive(bytes: &[u8]) -> (RuntimeAssetSource, AssetId) {
 fn runtime_loads_nm3s_without_wesl() {
     let bytes = include_bytes!("../fixtures/tint.nm3s");
     let (source, id) = nm3s_archive(bytes);
-    let loaded = prepare_asset(&source, id, &Material3dShaderLoader).unwrap();
+    let loaded = prepare_asset(&source, id, &Shader3dLoader).unwrap();
     assert_eq!(loaded.value().encode_cooked().unwrap(), bytes);
 }
 
@@ -40,12 +40,12 @@ fn runtime_loads_nm3s_without_wesl() {
 fn runtime_rejects_truncated_nm3s() {
     let (archive, id) = nm3s_archive(b"NM3S");
     let Err(nara_asset::AssetLoadError::Decode { source, .. }) =
-        prepare_asset(&archive, id, &Material3dShaderLoader)
+        prepare_asset(&archive, id, &Shader3dLoader)
     else {
         panic!("expected an NM3S decode error");
     };
     assert!(matches!(
-        source.downcast_ref::<Material3dShaderAssetError>(),
-        Some(Material3dShaderAssetError::Format),
+        source.downcast_ref::<Shader3dAssetError>(),
+        Some(Shader3dAssetError::Format),
     ));
 }

@@ -22,8 +22,7 @@ use rapier3d::{
 
 use crate::{
     Ccd3d, Collider3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d, MassProperties3d,
-    PhysicsError3d, PhysicsMaterial3d, PhysicsPose3d, RigidBody3d, Sensor3d, Sleeping3d,
-    Teleport3d,
+    PhysicsError3d, PhysicsMaterial, PhysicsPose3d, RigidBody3d, Sensor3d, Sleeping3d, Teleport3d,
     collider::{collider_from_mesh, native_groups, validate_shape_pose},
     dynamics::{ConsumedImpulses, DynamicsInput},
 };
@@ -48,7 +47,7 @@ pub(crate) struct BodyInput {
     sleeping: Option<&'static Sleeping3d>,
     mesh_collider: Option<Ref<'static, MeshCollider3d>>,
     groups: Option<&'static CollisionGroups3d>,
-    material: Option<&'static PhysicsMaterial3d>,
+    material: Option<&'static PhysicsMaterial>,
     mass: Option<&'static MassProperties3d>,
     interpolation: Option<&'static PhysicsInterpolation>,
     dynamics: DynamicsInput,
@@ -134,7 +133,9 @@ impl PhysicsWorld3d {
         }
         let offset = input.offset.copied().unwrap_or_default().0.native()?;
         let material = input.material.copied().unwrap_or_default();
-        material.validate()?;
+        if !material.is_valid() {
+            return Err(PhysicsError3d::InvalidMaterial);
+        }
         let settings = ColliderSettings {
             sensor: input.sensor,
             groups: native_groups(input.groups.copied().unwrap_or_default()),
@@ -389,7 +390,7 @@ impl BodyEntry {
 struct ColliderSettings {
     sensor: bool,
     groups: InteractionGroups,
-    material: PhysicsMaterial3d,
+    material: PhysicsMaterial,
 }
 
 impl ColliderSettings {

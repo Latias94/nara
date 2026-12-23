@@ -49,7 +49,7 @@ Dopesheet `0.3.0` and Baozi `0.2.2` on Rust `1.100.0` with one crates.io
 - **Presentation and verification.** `FeaturePipeline` accepts fullscreen, geometry and
   compute passes. `RenderGraphInspection`, typed `Material2d` setters and `MultiMesh`
   `edit_batch` telemetry expose rendering decisions and costs. `ShadowFilterMode::Pcss`,
-  `StandardMaterial3d` surface detail and `nara_audio::MusicDeck` support changing conditions
+  `DetailLayer3d` surface detail and `nara_audio::MusicDeck` support changing conditions
   in a scene. Compare `ghibli_seasons` and `tideport` against their own fixed-hardware
   baselines using frame times and `nara_shot` SSIM, PSNR and image heatmaps.
 
