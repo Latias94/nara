@@ -217,6 +217,20 @@ pub fn rename_project_asset(
     old_rel_path: &str,
     new_rel_path: &str,
 ) -> Result<(), AssetFileError> {
+    rename_with_sync(
+        project_root,
+        old_rel_path,
+        new_rel_path,
+        SafeDir::sync_entries,
+    )
+}
+
+fn rename_with_sync(
+    project_root: &Path,
+    old_rel_path: &str,
+    new_rel_path: &str,
+    sync: impl FnOnce(&SafeDir) -> io::Result<()>,
+) -> Result<(), AssetFileError> {
     let (folder, old) = split(old_rel_path)?;
     let (target_folder, new) = split(new_rel_path)?;
     let extension = |name: &str| Path::new(name).extension().map(|s| s.to_ascii_lowercase());
@@ -249,7 +263,8 @@ pub fn rename_project_asset(
                 return Err(cause.into());
             }
         };
-        if let Err(cause) = asset.remove() {
+        // Both names must be durable before either original can disappear.
+        if let Err(cause) = sync(target).and_then(|()| asset.remove()) {
             if let Some(sidecar) = sidecar {
                 sidecar.remove()?;
             }
@@ -259,7 +274,9 @@ pub fn rename_project_asset(
         if let Some(meta) = meta
             && let Err(cause) = meta.remove()
         {
-            if let Err(rollback) = copy_to(&mut copy, directory, old) {
+            if let Err(rollback) =
+                copy_to(&mut copy, directory, old).and_then(|_| directory.sync_entries())
+            {
                 return Err(AssetFileError::Rollback { cause, rollback });
             }
             if let Some(sidecar) = sidecar {
@@ -268,7 +285,6 @@ pub fn rename_project_asset(
             copy.remove()?;
             return Err(cause.into());
         }
-        target.sync_entries()?;
         directory.sync_entries()?;
         return Ok(());
     }

@@ -1,5 +1,7 @@
 use super::*;
 
+const IMPORT_CAPACITY: usize = 128;
+
 fn validate_asset_path(relative: &str) -> Result<()> {
     VfsPath::new(relative)?;
     anyhow::ensure!(
@@ -15,7 +17,7 @@ fn safe_asset_directory(project: &EditorProject, folder: &str) -> Result<nara_co
     }
     let mut directory = nara_core::fs::SafeDir::open_root(project.asset_directory())?;
     for segment in folder.split('/').filter(|part| !part.is_empty()) {
-        directory = directory.ensure_authored_dir(segment)?;
+        directory = directory.ensure_durable_authored_dir(segment)?;
     }
     Ok(directory)
 }
@@ -60,19 +62,56 @@ impl Workspace {
         Ok(())
     }
 
-    pub(crate) fn queue_external_files(&self, folder: &str, paths: &[PathBuf]) {
+    // Count paths until completion is consumed, including running and completed batches.
+    pub(crate) fn queue_external_files(&mut self, folder: &str, paths: &[PathBuf]) {
+        let mut remaining = IMPORT_CAPACITY
+            - self
+                .imports
+                .values()
+                .map(|(_, batch)| batch.len())
+                .sum::<usize>();
+        let mut seen = std::collections::BTreeSet::new();
+        for (dest, batch) in self.imports.values() {
+            if dest == folder {
+                seen.extend(batch.iter());
+            }
+        }
+        let mut accepted = Vec::new();
+        let mut full = false;
+        for source in paths {
+            if !seen.insert(source) {
+                continue;
+            }
+            if remaining == 0 {
+                full = true;
+                break;
+            }
+            remaining -= 1;
+            accepted.push(source.clone());
+        }
+        if full {
+            self.warn(format!(
+                "Import queue full ({IMPORT_CAPACITY} files). Retry remaining files after import."
+            ));
+        }
+        if accepted.is_empty() {
+            return;
+        }
+        let paths: std::sync::Arc<[PathBuf]> = accepted.into();
+        let batch = paths.clone();
         let project = self.project.clone();
-        let folder = folder.to_owned();
-        let paths = paths.to_vec();
+        let dest = folder.to_owned();
         let revision = self.asset_scan_revision;
-        self.scheduler.submit(
+        let ctx = self.scheduler.submitter().submit(
             JobLane::IoBounded,
             Some("import".into()),
             format!("Import {} files", paths.len()),
-            move |job| {
-                Background::Import(Box::new(import(project, revision, &folder, &paths, job)))
-            },
+            move |job| Background::Import(Box::new(import(project, revision, &dest, &batch, job))),
         );
+        if !ctx.cancelled() {
+            self.imports
+                .insert(ctx.request_id, (folder.to_owned(), paths));
+        }
     }
 
     #[cfg(test)]
@@ -96,6 +135,7 @@ impl Workspace {
         let completions = self.scheduler.poll_completions();
         let changed = !completions.is_empty();
         for completion in completions {
+            self.imports.remove(&completion.request_id);
             match completion.result {
                 Err(_) => self.warn("Editor worker panicked"),
                 Ok(Background::Process | Background::Autosave(Ok(_))) => {}
@@ -245,7 +285,7 @@ fn import(
     let mut buffer = vec![0; 64 * 1024];
     for (index, source) in paths.iter().enumerate() {
         if job.cancelled() {
-            return result;
+            break;
         }
         let mut copy = || -> Result<VfsPath> {
             use std::io::{Read, Write};
@@ -306,11 +346,14 @@ fn import(
         }
         job.set_progress((index + 1) as f32 / paths.len() as f32);
     }
-    if !result.paths.is_empty() && !job.cancelled() {
+    if !result.paths.is_empty() {
         if let Err(error) = directory.sync_entries() {
             result
                 .warnings
                 .push(format!("Could not sync asset folder: {error}"));
+        }
+        if job.cancelled() {
+            return result;
         }
         match project.refresh_assets() {
             Ok(()) => result.project = Some(project),
@@ -320,4 +363,25 @@ fn import(
         }
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn import_bursts_are_bounded_and_coalesced_by_destination_and_source() {
+    let (_root, mut ws) = super::fixture();
+    let sources: Vec<_> = (0..IMPORT_CAPACITY * 2)
+        .map(|i| PathBuf::from(format!("missing-{i}.png")))
+        .collect();
+    for _ in 0..100 {
+        ws.queue_external_files("", &sources[..1]);
+    }
+    ws.queue_external_files("other", &sources[..1]);
+    ws.queue_external_files("", &sources);
+    assert_eq!(ws.imports.len(), 3);
+    assert_eq!(
+        ws.imports.values().map(|(_, p)| p.len()).sum::<usize>(),
+        IMPORT_CAPACITY
+    );
+    ws.drain_background_jobs_for_test();
+    assert!(ws.imports.is_empty());
 }

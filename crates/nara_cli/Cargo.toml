@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_cook = { workspace = true, features = ["test-fixtures"] }
 blake3.workspace = true
 nara_app = { workspace = true, features = ["profiling"] }
 nara_asset = { workspace = true, features = ["cook"] }

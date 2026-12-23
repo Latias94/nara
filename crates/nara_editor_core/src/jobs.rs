@@ -85,19 +85,21 @@ struct Task<T> {
     work: Box<dyn FnOnce(JobContext) -> T + Send>,
 }
 
+type Ready<T> = Vec<(JobContext, thread::Result<T>)>;
+
 struct State<T> {
     generation: u64,
     next_id: u64,
     pending: VecDeque<Task<T>>,
     active: BTreeMap<u64, Entry>,
-    ready: Vec<(JobContext, thread::Result<T>)>,
+    ready: Ready<T>,
     closed: bool,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<T> State<T> {
-    fn invalidate(&mut self) {
-        self.generation += 1;
+    fn invalidate(&mut self) -> (VecDeque<Task<T>>, Ready<T>) {
+        self.generation = self.generation.wrapping_add(1);
         for entry in self
             .active
             .values()
@@ -105,8 +107,10 @@ impl<T> State<T> {
         {
             entry.context.cancellation.store(true, Ordering::Release);
         }
-        self.pending.clear();
-        self.ready.clear();
+        (
+            std::mem::take(&mut self.pending),
+            std::mem::take(&mut self.ready),
+        )
     }
 
     fn next(&mut self, lane: JobLane) -> Option<Task<T>> {
@@ -130,10 +134,16 @@ struct Queue<T> {
 }
 
 impl<T> Queue<T> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State<T>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn run(&self, lane: JobLane) {
         loop {
             let task = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.lock();
                 loop {
                     if state.closed {
                         return;
@@ -141,22 +151,25 @@ impl<T> Queue<T> {
                     if let Some(task) = state.next(lane) {
                         break task;
                     }
-                    state = self.changed.wait(state).unwrap();
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             };
             let context = task.entry.context;
-            let result = (!context.cancelled()).then(|| {
+            let mut result = (!context.cancelled()).then(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     (task.work)(context.clone())
                 }))
             });
             let wake = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.lock();
                 state.active.remove(&context.request_id);
                 self.changed.notify_all();
                 if state.generation == context.project_generation {
-                    if let Some(result) = result
-                        && !context.cancelled()
+                    if !context.cancelled()
+                        && let Some(result) = result.take()
                     {
                         state.ready.push((context, result));
                     }
@@ -166,6 +179,7 @@ impl<T> Queue<T> {
                     None
                 }
             };
+            drop(result);
             if let Some(wake) = wake {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
             }
@@ -173,7 +187,9 @@ impl<T> Queue<T> {
     }
 }
 
+/// Only the creating thread owns join handles. Workers may capture a submitter.
 pub struct EditorJobScheduler<T> {
+    owner: std::marker::PhantomData<std::rc::Rc<()>>,
     queue: Arc<Queue<T>>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -181,7 +197,19 @@ pub struct EditorJobScheduler<T> {
 impl<T: Send + 'static> EditorJobScheduler<T> {
     /// A single process supervisor, two disk workers and two compute workers.
     pub fn new() -> io::Result<Self> {
+        use JobLane::*;
+        Self::with_lanes([
+            ExclusiveProcess,
+            IoBounded,
+            IoBounded,
+            BackgroundCompute,
+            BackgroundCompute,
+        ])
+    }
+
+    fn with_lanes(lanes: impl IntoIterator<Item = JobLane>) -> io::Result<Self> {
         let mut scheduler = Self {
+            owner: std::marker::PhantomData,
             queue: Arc::new(Queue {
                 changed: Condvar::new(),
                 state: Mutex::new(State {
@@ -196,14 +224,7 @@ impl<T: Send + 'static> EditorJobScheduler<T> {
             }),
             workers: Vec::new(),
         };
-        use JobLane::*;
-        for lane in [
-            ExclusiveProcess,
-            IoBounded,
-            IoBounded,
-            BackgroundCompute,
-            BackgroundCompute,
-        ] {
+        for lane in lanes {
             let queue = scheduler.queue.clone();
             scheduler.workers.push(
                 thread::Builder::new()
@@ -215,9 +236,119 @@ impl<T: Send + 'static> EditorJobScheduler<T> {
     }
 
     pub fn set_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
-        self.queue.state.lock().unwrap().wake = wake;
+        let old = std::mem::replace(&mut self.queue.lock().wake, wake);
+        drop(old);
     }
 
+    pub fn submitter(&self) -> JobSubmitter<T> {
+        JobSubmitter {
+            queue: self.queue.clone(),
+        }
+    }
+
+    pub fn advance_project_generation(&self) -> u64 {
+        let mut state = self.queue.lock();
+        let retired = state.invalidate();
+        let generation = state.generation;
+        drop(state);
+        self.queue.changed.notify_all();
+        drop(retired);
+        generation
+    }
+
+    pub fn cancel(&self, id: u64) {
+        let mut state = self.queue.lock();
+        if let Some(job) = state.active.get(&id) {
+            job.context.cancellation.store(true, Ordering::Release);
+        }
+        let pending = state
+            .pending
+            .iter()
+            .position(|t| t.entry.context.request_id == id)
+            .and_then(|i| state.pending.remove(i));
+        if let Some(task) = &pending {
+            task.entry
+                .context
+                .cancellation
+                .store(true, Ordering::Release);
+        }
+        let ready = state
+            .ready
+            .iter()
+            .position(|(ctx, _)| ctx.request_id == id)
+            .map(|i| state.ready.remove(i));
+        drop(state);
+        self.queue.changed.notify_all();
+        drop((pending, ready));
+    }
+
+    pub fn progress_snapshot(&self) -> JobProgressSnapshot {
+        let state = self.queue.lock();
+        let items = state
+            .active
+            .values()
+            .chain(state.pending.iter().map(|task| &task.entry))
+            .map(|entry| JobStatusItem {
+                id: entry.context.request_id,
+                lane: entry.lane,
+                label: entry.label.clone(),
+                progress: f32::from_bits(entry.context.progress.load(Ordering::Relaxed)),
+                cancellable: !entry.context.cancelled(),
+            })
+            .collect();
+        JobProgressSnapshot {
+            active_count: state.active.len(),
+            queued_count: state.pending.len(),
+            items,
+        }
+    }
+
+    pub fn poll_completions(&self) -> Vec<JobCompletion<T>> {
+        let mut state = self.queue.lock();
+        let generation = state.generation;
+        let ready = std::mem::take(&mut state.ready);
+        drop(state);
+        ready
+            .into_iter()
+            .filter(|(ctx, _)| ctx.project_generation == generation && !ctx.cancelled())
+            .map(|(context, result)| JobCompletion {
+                request_id: context.request_id,
+                project_generation: context.project_generation,
+                scope_key: context.scope_key,
+                result,
+            })
+            .collect()
+    }
+
+    /// An explicit barrier for tests and host teardown. Frame polling never waits.
+    pub fn wait_for_lane(&self, lane: JobLane) {
+        let mut state = self.queue.lock();
+        while state.active.values().any(|entry| entry.lane == lane)
+            || state.pending.iter().any(|task| task.entry.lane == lane)
+        {
+            state = self
+                .queue
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// A revoked submitter returns cancelled contexts and never starts new jobs.
+pub struct JobSubmitter<T> {
+    queue: Arc<Queue<T>>,
+}
+
+impl<T> Clone for JobSubmitter<T> {
+    fn clone(&self) -> Self {
+        Self {
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+impl<T> JobSubmitter<T> {
     /// Jobs in the same lane with an equal nonempty scope run in submission order.
     pub fn submit(
         &self,
@@ -248,7 +379,7 @@ impl<T: Send + 'static> EditorJobScheduler<T> {
         coalesce: bool,
         work: Box<dyn FnOnce(JobContext) -> T + Send>,
     ) -> JobContext {
-        let mut state = self.queue.state.lock().unwrap();
+        let mut state = self.queue.lock();
         let context = JobContext {
             project_generation: state.generation,
             request_id: state.next_id,
@@ -256,6 +387,11 @@ impl<T: Send + 'static> EditorJobScheduler<T> {
             cancellation: Arc::default(),
             progress: Arc::default(),
         };
+        if state.closed {
+            context.cancellation.store(true, Ordering::Release);
+            drop(state);
+            return context;
+        }
         state.next_id += 1;
         let entry = Entry {
             context: context.clone(),
@@ -273,11 +409,16 @@ impl<T: Send + 'static> EditorJobScheduler<T> {
                 .context
                 .cancellation
                 .store(true, Ordering::Release);
-            *old = Task {
-                entry,
-                work,
-                coalesceable: coalesce,
-            };
+            let displaced = std::mem::replace(
+                old,
+                Task {
+                    entry,
+                    work,
+                    coalesceable: coalesce,
+                },
+            );
+            drop(state);
+            drop(displaced);
         } else {
             state.pending.push_back(Task {
                 entry,
@@ -288,93 +429,33 @@ impl<T: Send + 'static> EditorJobScheduler<T> {
         self.queue.changed.notify_all();
         context
     }
+}
 
-    pub fn advance_project_generation(&self) -> u64 {
-        let mut state = self.queue.state.lock().unwrap();
-        state.invalidate();
+impl<T> EditorJobScheduler<T> {
+    /// Revoke all work synchronously. Run the returned join barrier off the UI thread.
+    pub fn retire(&mut self) -> impl FnOnce() + use<T> {
+        let mut state = self.queue.lock();
+        state.closed = true;
+        let retired = state.invalidate();
+        let wake = state.wake.take();
+        drop(state);
         self.queue.changed.notify_all();
-        state.generation
-    }
-
-    pub fn cancel(&self, id: u64) {
-        let mut state = self.queue.state.lock().unwrap();
-        if let Some(job) = state.active.get(&id) {
-            job.context.cancellation.store(true, Ordering::Release);
-        }
-        if let Some(index) = state
-            .pending
-            .iter()
-            .position(|task| task.entry.context.request_id == id)
-            && let Some(task) = state.pending.remove(index)
-        {
-            task.entry
-                .context
-                .cancellation
-                .store(true, Ordering::Release);
-        }
-        state.ready.retain(|(context, _)| context.request_id != id);
-        self.queue.changed.notify_all();
-    }
-
-    pub fn progress_snapshot(&self) -> JobProgressSnapshot {
-        let state = self.queue.state.lock().unwrap();
-        let items = state
-            .active
-            .values()
-            .chain(state.pending.iter().map(|task| &task.entry))
-            .map(|entry| JobStatusItem {
-                id: entry.context.request_id,
-                lane: entry.lane,
-                label: entry.label.clone(),
-                progress: f32::from_bits(entry.context.progress.load(Ordering::Relaxed)),
-                cancellable: !entry.context.cancelled(),
-            })
-            .collect();
-        JobProgressSnapshot {
-            active_count: state.active.len(),
-            queued_count: state.pending.len(),
-            items,
-        }
-    }
-
-    pub fn poll_completions(&self) -> Vec<JobCompletion<T>> {
-        let mut state = self.queue.state.lock().unwrap();
-        let generation = state.generation;
-        state
-            .ready
-            .drain(..)
-            .filter(|(ctx, _)| ctx.project_generation == generation && !ctx.cancelled())
-            .map(|(context, result)| JobCompletion {
-                request_id: context.request_id,
-                project_generation: context.project_generation,
-                scope_key: context.scope_key,
-                result,
-            })
-            .collect()
-    }
-
-    /// An explicit barrier for tests and host teardown. Frame polling never waits.
-    pub fn wait_for_lane(&self, lane: JobLane) {
-        let mut state = self.queue.state.lock().unwrap();
-        while state.active.values().any(|entry| entry.lane == lane)
-            || state.pending.iter().any(|task| task.entry.lane == lane)
-        {
-            state = self.queue.changed.wait(state).unwrap();
+        let workers = std::mem::take(&mut self.workers);
+        move || {
+            drop((retired, wake));
+            for worker in workers {
+                // A caller could pass the retirement barrier back to a running job.
+                if worker.thread().id() != thread::current().id() {
+                    let _ = worker.join();
+                }
+            }
         }
     }
 }
 
 impl<T> Drop for EditorJobScheduler<T> {
     fn drop(&mut self) {
-        {
-            let mut state = self.queue.state.lock().unwrap();
-            state.closed = true;
-            state.invalidate();
-            self.queue.changed.notify_all();
-        }
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
+        self.retire()();
     }
 }
 
@@ -389,15 +470,19 @@ mod tests {
         let scheduler = EditorJobScheduler::new().unwrap();
         let (started, ready) = mpsc::channel();
         let (release, wait) = mpsc::channel();
-        scheduler.submit_coalesced(IoBounded, "scene", "first", move |job| {
-            job.set_progress(0.5);
-            started.send(()).unwrap();
-            wait.recv().unwrap();
-            0
-        });
+        scheduler
+            .submitter()
+            .submit_coalesced(IoBounded, "scene", "first", move |job| {
+                job.set_progress(0.5);
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                0
+            });
         ready.recv().unwrap();
         for i in 1..=100 {
-            scheduler.submit_coalesced(IoBounded, "scene", "snapshot", move |_| i);
+            scheduler
+                .submitter()
+                .submit_coalesced(IoBounded, "scene", "snapshot", move |_| i);
         }
         let status = scheduler.progress_snapshot();
         release.send(()).unwrap();
@@ -418,14 +503,24 @@ mod tests {
     fn fifo_jobs_separate_coalescing_intervals() {
         let scheduler = EditorJobScheduler::new().unwrap();
         let (release, wait) = mpsc::channel();
-        scheduler.submit(IoBounded, Some("s".into()), "gate", move |_| {
-            wait.recv().unwrap();
-            0
-        });
-        scheduler.submit_coalesced(IoBounded, "s", "before", |_| 1);
-        scheduler.submit(IoBounded, Some("s".into()), "fifo", |_| 2);
-        scheduler.submit_coalesced(IoBounded, "s", "old", |_| 3);
-        scheduler.submit_coalesced(IoBounded, "s", "new", |_| 4);
+        scheduler
+            .submitter()
+            .submit(IoBounded, Some("s".into()), "gate", move |_| {
+                wait.recv().unwrap();
+                0
+            });
+        scheduler
+            .submitter()
+            .submit_coalesced(IoBounded, "s", "before", |_| 1);
+        scheduler
+            .submitter()
+            .submit(IoBounded, Some("s".into()), "fifo", |_| 2);
+        scheduler
+            .submitter()
+            .submit_coalesced(IoBounded, "s", "old", |_| 3);
+        scheduler
+            .submitter()
+            .submit_coalesced(IoBounded, "s", "new", |_| 4);
         release.send(()).unwrap();
         scheduler.wait_for_lane(IoBounded);
         assert_eq!(
@@ -441,7 +536,9 @@ mod tests {
     #[test]
     fn generation_discards_ready_running_and_queued_work_and_cancel_fences_delivery() {
         let scheduler = EditorJobScheduler::new().unwrap();
-        scheduler.submit(BackgroundCompute, None, "ready", |_| 1);
+        scheduler
+            .submitter()
+            .submit(BackgroundCompute, None, "ready", |_| 1);
         scheduler.wait_for_lane(BackgroundCompute);
         let (started, ready) = mpsc::channel();
         let wait = Arc::new(std::sync::Barrier::new(3));
@@ -449,24 +546,33 @@ mod tests {
         for key in ["import", "autosave"] {
             let notify = started.clone();
             let wait = wait.clone();
-            running.push(
-                scheduler.submit(IoBounded, Some(key.into()), key, move |_| {
+            running.push(scheduler.submitter().submit(
+                IoBounded,
+                Some(key.into()),
+                key,
+                move |_| {
                     notify.send(()).unwrap();
                     wait.wait();
                     2
-                }),
-            );
+                },
+            ));
         }
         ready.recv().unwrap();
         ready.recv().unwrap();
-        let queued = scheduler.submit(IoBounded, None, "queued", |_| 3);
+        let queued = scheduler
+            .submitter()
+            .submit(IoBounded, None, "queued", |_| 3);
         let generation = scheduler.advance_project_generation();
         wait.wait();
         assert!(queued.cancelled());
         assert!(running.iter().all(JobContext::cancelled));
-        let cancel = scheduler.submit(BackgroundCompute, None, "cancel", |_| 4);
+        let cancel = scheduler
+            .submitter()
+            .submit(BackgroundCompute, None, "cancel", |_| 4);
         scheduler.cancel(cancel.request_id);
-        let new = scheduler.submit(IoBounded, None, "current", |_| 5);
+        let new = scheduler
+            .submitter()
+            .submit(IoBounded, None, "current", |_| 5);
         scheduler.wait_for_lane(IoBounded);
         scheduler.wait_for_lane(BackgroundCompute);
         let mut results = scheduler.poll_completions();
@@ -483,19 +589,88 @@ mod tests {
     fn shutdown_cancels_and_joins_the_exclusive_worker() {
         let scheduler = EditorJobScheduler::new().unwrap();
         let (tx, rx) = mpsc::channel();
-        scheduler.submit(ExclusiveProcess, None, "play", move |job| {
-            tx.send("started").unwrap();
-            while !job.cancelled() {
-                thread::yield_now();
-            }
-            tx.send("stopped").unwrap();
-        });
+        scheduler
+            .submitter()
+            .submit(ExclusiveProcess, None, "play", move |job| {
+                tx.send("started").unwrap();
+                while !job.cancelled() {
+                    thread::yield_now();
+                }
+                tx.send("stopped").unwrap();
+            });
         assert_eq!(rx.recv().unwrap(), "started");
-        let queued = scheduler.submit(ExclusiveProcess, None, "cook", |_| {
-            panic!("must stay queued")
-        });
+        let queued = scheduler
+            .submitter()
+            .submit(ExclusiveProcess, None, "cook", |_| {
+                panic!("must stay queued")
+            });
         drop(scheduler);
         assert_eq!(rx.try_recv().unwrap(), "stopped");
         assert!(queued.cancelled());
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    struct Probe(Box<dyn Fn() + Send + Sync>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    #[test]
+    fn callbacks_pending_tasks_and_results_reenter_unlocked_queue() {
+        // No workers race the probe for the mutex during this test.
+        let scheduler = EditorJobScheduler::<Probe>::with_lanes([]).unwrap();
+        let probe = || {
+            let submitter = scheduler.submitter();
+            Probe(Box::new(move || {
+                assert!(submitter.queue.state.try_lock().is_ok());
+                submitter.submit(JobLane::IoBounded, None, "reentrant", |_| unreachable!());
+            }))
+        };
+        let callback = probe();
+        scheduler.set_wake(Some(Arc::new(move || {
+            let _ = &callback;
+        })));
+        scheduler.set_wake(None);
+        let submitter = scheduler.submitter();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let captured = probe();
+            ids.push(
+                submitter
+                    .submit_coalesced(JobLane::IoBounded, "same", "test", move |_| captured)
+                    .request_id,
+            );
+        }
+        scheduler.cancel(ids[1]);
+        let ctx = submitter.submit(JobLane::IoBounded, None, "test", |_| unreachable!());
+        scheduler
+            .queue
+            .state
+            .lock()
+            .unwrap()
+            .ready
+            .push((ctx, Ok(probe())));
+        scheduler.advance_project_generation();
+    }
+
+    #[test]
+    fn poisoned_shutdown_revokes_cloned_submitter() {
+        let scheduler = EditorJobScheduler::<()>::new().unwrap();
+        let handle = scheduler.submitter().clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = handle.queue.state.lock().unwrap();
+            panic!("poison");
+        }));
+        drop(scheduler);
+        assert!(
+            handle
+                .submit(JobLane::IoBounded, None, "late", |_| unreachable!())
+                .cancelled()
+        );
     }
 }

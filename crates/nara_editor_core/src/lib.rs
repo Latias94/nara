@@ -10,7 +10,9 @@ pub use animation_timeline::{
     AnimationKeySummary, AnimationMarkerSummary, AnimationTimelineCommand, AnimationTimelineError,
     AnimationTimelineSession, AnimationTrackSummary, ns_to_tick, tick_to_ns,
 };
-pub use jobs::{CancellationFlag, EditorJobScheduler, JobLane, JobProgressSnapshot, JobStatusItem};
+pub use jobs::{
+    CancellationFlag, EditorJobScheduler, JobLane, JobProgressSnapshot, JobStatusItem, JobSubmitter,
+};
 pub use nara_editor_animation::{animation_graph_preview, animation_timeline, flipbook};
 #[cfg(any(unix, windows))]
 mod asset_files;

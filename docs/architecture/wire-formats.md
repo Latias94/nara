@@ -76,7 +76,7 @@ for incompatible additions. Most products use a four-byte magic and u16 version.
 | `NMS2` | nara_render_data | 2D vertices, indices and optional skin data |
 | `NTLS` | nara_asset | Tileset sampler, image UUID, grid, tiles and terrain rules |
 | `NTER` | nara_asset | Heightfield dimensions, scale, samples and optional splat map |
-| `NSAN` | nara_sprite_anim | Sprite clips, UV frames, durations and markers (v1), optional canvas, trim, pivot and sockets (v2) |
+| `NSAN` | nara_sprite_anim | Version 1. Each UV frame stores a duration, marker and layout flag (0 absent, 1 followed by canvas, trim, optional pivot and sorted sockets) |
 | `NSMT` | nara_render_data | v2 shader UUID, alpha mode, sorted typed parameters and image slots, stock/interface/three program digests and declaration fingerprint |
 | `NS2S` | nara_render_2d | Build-only combat preset envelope, never an NPAK shader product |
 | `NPPS` | nara_render_frame | Pre-reflected fullscreen post-process shader (WGSL, vertex/scene flags, uniform layout, digest) |

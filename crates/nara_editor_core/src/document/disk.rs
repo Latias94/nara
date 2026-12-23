@@ -10,7 +10,7 @@ use nara_scene::authoring::document_digest;
 pub(super) use nara_core::fs::FileIdentity;
 use nara_core::fs::open_nofollow_options as open_options;
 use nara_editor_animation::document_lock::{
-    self, DocumentLockError, document_name, document_parent,
+    self, DocumentLockError, DocumentLockSet, document_name, document_parent,
 };
 
 pub(super) const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -66,9 +66,15 @@ impl EditorDocument {
         self.reload_conflict = None;
     }
 
+    #[cfg(test)]
     pub(super) fn check_baseline(&self) -> Result<(), EditorError> {
+        let locks = lock_documents(self.path(), DocumentLock::deadline())?;
+        self.check_locked_baseline(&locks)
+    }
+
+    pub(super) fn check_locked_baseline(&self, locks: &DocumentLockSet) -> Result<(), EditorError> {
         if let (Some(path), Some(expected)) = (self.path(), self.baseline_hash) {
-            let lock = DocumentLock::acquire(path)?;
+            let lock = locks.get(path).ok_or(EditorError::NoPath)?;
             verify_version(path, lock.target(), expected, None).map_err(|error| {
                 if missing_file(&error) {
                     conflict(path)
@@ -91,6 +97,13 @@ fn disk_io(path: &Path, source: io::Error) -> EditorError {
         source,
     }
     .into()
+}
+
+pub(super) fn lock_documents<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    deadline: std::time::Instant,
+) -> Result<DocumentLockSet, EditorError> {
+    DocumentLockSet::acquire_until(paths, deadline).map_err(|(path, error)| lock_error(path, error))
 }
 
 fn lock_error(path: &Path, error: DocumentLockError) -> EditorError {
@@ -415,7 +428,7 @@ impl EditorSession {
             reload,
             conflict,
             lock: _lock,
-        } = self.prepare_disk_source(disk, accept_disk)?;
+        } = self.prepare_disk_source(disk, accept_disk, DocumentLock::acquire)?;
         let changed_scene = reload
             .scene()
             .filter(|scene| **scene != self.document.scene);
@@ -457,13 +470,12 @@ impl EditorSession {
     pub(super) fn stage_disk_source(
         &self,
         disk: EditorDocument,
-    ) -> Result<(Option<Self>, Option<DocumentLock>), EditorError> {
-        let PreparedDiskReload {
-            reload,
-            conflict,
-            lock,
-        } = self.prepare_disk_source(Some(disk), false)?;
-        Ok((self.stage_reload(reload, conflict)?, lock))
+        locks: &DocumentLockSet,
+    ) -> Result<Option<Self>, EditorError> {
+        let prepared = self.prepare_disk_source(Some(disk), false, |path| {
+            locks.get(path).cloned().ok_or(EditorError::NoPath)
+        })?;
+        self.stage_reload(prepared.reload, prepared.conflict)
     }
 
     pub(super) fn stage_reload(
@@ -495,12 +507,13 @@ impl EditorSession {
         &self,
         disk: Option<EditorDocument>,
         accept_disk: bool,
+        acquire: impl FnOnce(&Path) -> Result<DocumentLock, EditorError>,
     ) -> Result<PreparedDiskReload, EditorError> {
         let path = disk
             .as_ref()
             .and_then(EditorDocument::path)
             .map(Path::to_owned);
-        let locked = path.as_deref().map(DocumentLock::acquire).transpose();
+        let locked = path.as_deref().map(acquire).transpose();
         let result = match (&locked, disk) {
             (Err(EditorError::ExternalModification(path)), _) => Err(conflict(path)),
             (Err(_), _) => return Err(locked.err().expect("lock error")),
@@ -538,17 +551,25 @@ impl EditorSession {
 
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), EditorError> {
         self.require_unmanaged()?;
-        let _journal = super::journal::Journal::guard_path(path.as_ref())?;
-        self.save_as_admitted(path.as_ref(), None)
+        let journal = super::journal::Journal::guard_path(path.as_ref())?;
+        let deadline = journal
+            .as_ref()
+            .map_or_else(DocumentLock::deadline, |j| j.deadline);
+        let locks = lock_documents([path.as_ref()], deadline)?;
+        self.save_as_admitted(
+            path.as_ref(),
+            None,
+            locks.get(path.as_ref()).ok_or(EditorError::NoPath)?,
+        )
     }
 
     pub(super) fn save_as_admitted(
         &mut self,
         path: &Path,
         staged: Option<StagedDocument>,
+        lock: &DocumentLock,
     ) -> Result<(), EditorError> {
         self.require_idle_for_edit()?;
-        let lock = DocumentLock::acquire(path)?;
         let existing = match self.document.baseline_hash {
             Some(digest) => match verify_version(path, lock.target(), digest, None) {
                 Ok((file, identity)) => Some((file, identity, digest)),

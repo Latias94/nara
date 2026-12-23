@@ -233,6 +233,117 @@ impl PreviewAssets {
         let same_root = previous.root == assets.root;
         let mut overrides = Vec::new();
         let mut image_products = Vec::new();
+        // Strict sprite PNGs take precedence over consumers that can reuse stale images.
+        // Within each policy, asset identity determines the first diagnostic.
+        let mut strict = std::collections::BTreeSet::new();
+        let mut skies = std::collections::BTreeSet::new();
+        let mut maps = Vec::new();
+        for row in &document.entities {
+            if let Some(sprite) = typed::<SpriteSource>(row)? {
+                strict.extend(sprite.image);
+                if let Some(key) = sprite.normal_map {
+                    if key.is_primary() {
+                        strict.insert(key.source_id());
+                    } else {
+                        image_products.push(key);
+                    }
+                }
+            }
+            if let Some(key) = typed::<SkyboxSource>(row)?.and_then(|sky| sky.image) {
+                if key.is_primary() {
+                    skies.insert(key);
+                } else {
+                    image_products.push(key);
+                }
+            }
+            if let Some(map) = typed::<TilemapSource>(row)? {
+                maps.push((row, map));
+            }
+        }
+        for id in strict {
+            load_sprite_image(
+                &mut assets.images,
+                &mut assets.errors,
+                source,
+                database,
+                previous,
+                same_root,
+                id,
+            )?;
+        }
+        for key in skies {
+            let _ = load_image_diagnostic_fallback(
+                &mut assets.images,
+                &mut assets.errors,
+                source,
+                database,
+                previous,
+                same_root,
+                key.source_id(),
+            );
+        }
+        maps.sort_unstable_by_key(|(_, map)| map.tileset);
+        for (row, map) in maps {
+            let tileset_key = AssetProductRef::primary(map.tileset);
+            if !assets.tilesets.contains_key(&map.tileset)
+                && !assets.errors.contains_key(&tileset_key)
+            {
+                match tilemap_products::load_tileset_product(source, database, &scope, map.tileset)
+                {
+                    Ok(set) => {
+                        match load_image_diagnostic_fallback(
+                            &mut assets.images,
+                            &mut assets.errors,
+                            source,
+                            database,
+                            previous,
+                            same_root,
+                            set.image,
+                        ) {
+                            Ok(()) => {
+                                assets.tilesets.insert(map.tileset, set);
+                            }
+                            Err(error) => {
+                                assets
+                                    .errors
+                                    .entry(tileset_key)
+                                    .or_insert_with(|| Arc::new(error));
+                                retain_cached_tileset(
+                                    &mut assets.tilesets,
+                                    &mut assets.images,
+                                    previous,
+                                    same_root,
+                                    map.tileset,
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        assets.errors.insert(tileset_key, Arc::new(error));
+                        retain_cached_tileset(
+                            &mut assets.tilesets,
+                            &mut assets.images,
+                            previous,
+                            same_root,
+                            map.tileset,
+                        );
+                    }
+                }
+            }
+            if let Some(set) = assets.tilesets.get(&map.tileset)
+                && let Err(error) = map
+                    .validate()
+                    .and_then(|()| map.validate_tile_indices(set.tiles.len()))
+            {
+                assets.tilemap_errors.insert(
+                    row.id,
+                    Arc::new(PreviewError::Tilemap(format!(
+                        "entity '{}' ({}): {error}",
+                        row.name, row.id
+                    ))),
+                );
+            }
+        }
         for row in &document.entities {
             let mut image_link = |_, product, _| image_products.push(product);
             if let Some(optics) = typed::<LocalLightOptics2d>(row)? {
@@ -301,122 +412,9 @@ impl PreviewAssets {
             {
                 overrides.push(key);
             }
-            let sky_image = typed::<SkyboxSource>(row)?.and_then(|sky| sky.image);
-            image_products.extend(sky_image.filter(|key| !key.is_primary()));
-            if let Some(key) = sky_image.filter(|key| key.is_primary())
-                && !assets.images.contains_key(&key.source_id())
-                && !assets.errors.contains_key(&key)
-            {
-                match image_record(database, key.source_id())
-                    .and_then(|record| read_image_record(source, record))
-                {
-                    Ok(image) => {
-                        let id = key.source_id();
-                        let image = reuse_cached_image(previous, same_root, id, image);
-                        assets.images.insert(id, image);
-                    }
-                    Err(error) => {
-                        assets.errors.insert(key, Arc::new(error));
-                        if same_root && let Some(cached) = previous.images.get(&key.source_id()) {
-                            assets.images.insert(key.source_id(), cached.clone());
-                        }
-                    }
-                }
-            }
-            if let Some(map) = typed::<TilemapSource>(row)? {
-                let tileset_key = AssetProductRef::primary(map.tileset);
-                if !assets.tilesets.contains_key(&map.tileset)
-                    && !assets.errors.contains_key(&tileset_key)
-                {
-                    match tilemap_products::load_tileset_product(
-                        source,
-                        database,
-                        &scope,
-                        map.tileset,
-                    ) {
-                        Ok(set) => {
-                            match load_image_diagnostic_fallback(
-                                &mut assets.images,
-                                &mut assets.errors,
-                                source,
-                                database,
-                                previous,
-                                same_root,
-                                set.image,
-                            ) {
-                                Ok(()) => {
-                                    assets.tilesets.insert(map.tileset, set);
-                                }
-                                Err(error) => {
-                                    assets
-                                        .errors
-                                        .entry(tileset_key)
-                                        .or_insert_with(|| Arc::new(error));
-                                    retain_cached_tileset(
-                                        &mut assets.tilesets,
-                                        &mut assets.images,
-                                        previous,
-                                        same_root,
-                                        map.tileset,
-                                    );
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            assets.errors.insert(tileset_key, Arc::new(error));
-                            retain_cached_tileset(
-                                &mut assets.tilesets,
-                                &mut assets.images,
-                                previous,
-                                same_root,
-                                map.tileset,
-                            );
-                        }
-                    }
-                }
-                if let Some(set) = assets.tilesets.get(&map.tileset)
-                    && let Err(error) = map
-                        .validate()
-                        .and_then(|()| map.validate_tile_indices(set.tiles.len()))
-                {
-                    assets.tilemap_errors.insert(
-                        row.id,
-                        Arc::new(PreviewError::Tilemap(format!(
-                            "entity '{}' ({}): {error}",
-                            row.name, row.id
-                        ))),
-                    );
-                }
-            }
             let Some(sprite) = typed::<SpriteSource>(row)? else {
                 continue;
             };
-            if let Some(id) = sprite.image {
-                load_sprite_image(
-                    &mut assets.images,
-                    &mut assets.errors,
-                    source,
-                    database,
-                    previous,
-                    same_root,
-                    id,
-                )?;
-            }
-            if let Some(key) = sprite.normal_map {
-                if key.is_primary() {
-                    load_sprite_image(
-                        &mut assets.images,
-                        &mut assets.errors,
-                        source,
-                        database,
-                        previous,
-                        same_root,
-                        key.source_id(),
-                    )?;
-                } else {
-                    image_products.push(key);
-                }
-            }
             if let Some(id) = sprite.material
                 && let Entry::Vacant(entry) = assets.materials.entry(id)
             {

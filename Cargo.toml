@@ -135,7 +135,7 @@ nara_picking = { version = "0.1.0", path = "crates/nara_picking" }
 nara_camera_rig = { version = "0.1.0", path = "crates/nara_camera_rig" }
 nara_physics3d = { version = "0.1.0", path = "crates/nara_physics3d" }
 nara_project = { version = "0.1.0", path = "crates/nara_project", default-features = false }
-nara_reflect = { version = "0.1.0", path = "crates/nara_reflect" }
+nara_reflect = { version = "0.1.0", path = "crates/nara_reflect", default-features = false }
 nara_reflect_derive = { version = "0.1.0", path = "crates/nara_reflect_derive" }
 nara_render_2d = { version = "0.1.0", path = "crates/nara_render_2d" }
 nara_render_3d = { version = "0.1.0", path = "crates/nara_render_3d", default-features = false }
@@ -191,6 +191,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 js-sys = "0.3"
 kira = { version = "0.12.6", default-features = false }
 libc = "0.2"
+lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 notify = "=9.0.0"
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
 postcard = { version = "1.1.3", default-features = false }
@@ -250,7 +251,7 @@ nara_physics2d = { workspace = true, optional = true }
 nara_picking = { workspace = true, optional = true }
 nara_camera_rig = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
-nara_reflect = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_2d = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_3d = { workspace = true, optional = true }
 nara_gi_3d = { workspace = true, optional = true }

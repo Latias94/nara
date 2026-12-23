@@ -42,10 +42,61 @@ pub use semantic::*;
 pub use tile_scene::{LoweredMapScene, lower_ldtk_scene, lower_tiled_scene};
 pub use tiled::*;
 
+/// Resolve an atlas reference relative to its source without leaving the asset root.
+pub fn resolve_image_path(entry: &str, image: &str) -> Result<nara_asset::AssetSourcePath, String> {
+    use nara_asset::AssetSourcePath;
+    use nara_core::vfs::VfsPath;
+    let invalid = || format!("invalid or out-of-root image path '{image}'");
+    let parent = entry.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let mut parts: Vec<_> = parent.split_terminator('/').collect();
+    for part in image.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop().ok_or_else(invalid)?;
+            }
+            _ => {
+                VfsPath::new(part).map_err(|_| invalid())?;
+                parts.push(part);
+            }
+        }
+    }
+    AssetSourcePath::new(parts.join("/")).map_err(|_| invalid())
+}
+
+impl ImportedTiledMap {
+    /// A primary TileSet product can refer to exactly one embedded atlas.
+    pub fn atlas(&self) -> Result<(&TiledTilesetDef, &str), Import2dError> {
+        let [set] = self.tilesets.as_slice() else {
+            return Err(Invalid("Tiled Cook requires one embedded atlas tileset"));
+        };
+        Ok((
+            set,
+            set.image
+                .as_deref()
+                .ok_or(Invalid("missing Tiled tileset image"))?,
+        ))
+    }
+}
+
+impl ImportedLdtkProject {
+    pub fn atlas(&self) -> Result<(&LdtkTilesetDef, &str), Import2dError> {
+        let [set] = self.tilesets.as_slice() else {
+            return Err(Invalid("LDtk Cook requires one atlas tileset"));
+        };
+        Ok((
+            set,
+            set.rel_path
+                .as_deref()
+                .ok_or(Invalid("missing LDtk tileset relPath"))?,
+        ))
+    }
+}
+
 pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ELEMENTS: usize = 524_288;
-const MAX_CELLS: usize = 262_144;
-const MAX_SIDE: u32 = 16_384;
+pub const MAX_CELLS: usize = 262_144;
+pub const MAX_SIDE: u32 = 16_384;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Import2dError {

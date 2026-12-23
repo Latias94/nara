@@ -107,6 +107,7 @@ impl HotReload {
         let notify = commands.clone();
         let w_tx = msg_tx.clone();
         let w_wake = Arc::clone(&wake_slot);
+        let w_stop = stop.clone();
         let watcher_thread = thread::Builder::new()
             .name("nara-editor-watch".into())
             .spawn(move || {
@@ -136,7 +137,7 @@ impl HotReload {
                 let mut trailing = None;
                 let mut retry = None;
                 let mut autosave = None;
-                loop {
+                while !w_stop.load(Ordering::Acquire) {
                     let now = Instant::now();
                     if autosave.is_some_and(|at| now >= at) {
                         autosave = None;
@@ -227,7 +228,9 @@ impl HotReload {
             Err(error) => {
                 stop.store(true, Ordering::Relaxed);
                 let _ = commands.send(WatchCommand::Stop);
-                let _ = watcher_thread.join();
+                super::jobs::reap(move || {
+                    let _ = watcher_thread.join();
+                });
                 return Err(error);
             }
         };
@@ -254,7 +257,12 @@ impl HotReload {
         let _ = self.commands.send(WatchCommand::Retry(at));
     }
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+        let old = self
+            .wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(wake);
+        drop(old);
     }
 
     pub fn preview_assets(&self) -> &PreviewAssets {
@@ -313,15 +321,36 @@ impl Drop for WorkerExit {
     }
 }
 
-impl Drop for HotReload {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+impl HotReload {
+    pub(super) fn retire(mut self) {
+        self.stop_workers();
+        let handles = [self.watcher_thread.take(), self.loader_thread.take()];
+        super::jobs::reap(move || {
+            for handle in handles.into_iter().flatten() {
+                let _ = handle.join();
+            }
+        });
+    }
+
+    fn stop_workers(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let old = self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(old);
         let _ = self.commands.send(WatchCommand::Stop);
         drop(self.prepare_tx.take());
-        if let Some(handle) = self.watcher_thread.take() {
-            let _ = handle.join();
+        if let Some(loader) = &self.loader_thread {
+            loader.thread().unpark();
         }
-        if let Some(handle) = self.loader_thread.take() {
+    }
+}
+
+impl Drop for HotReload {
+    fn drop(&mut self) {
+        self.stop_workers();
+        for handle in [self.watcher_thread.take(), self.loader_thread.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = handle.join();
         }
     }
@@ -330,6 +359,7 @@ impl Drop for HotReload {
 fn prepare_with_retries(request: &ReloadRequest, stop: &AtomicBool) -> Result<PreparedReload> {
     let mut delays = RELOAD_RETRY_DELAYS.into_iter();
     loop {
+        anyhow::ensure!(!stop.load(Ordering::Acquire), "Reload cancelled");
         let attempt = prepare_once(request);
         match attempt {
             Ok(prepared) => {
@@ -339,7 +369,7 @@ fn prepare_with_retries(request: &ReloadRequest, stop: &AtomicBool) -> Result<Pr
                     && !stop.load(Ordering::Relaxed)
                     && let Some(delay) = delays.next()
                 {
-                    thread::sleep(delay);
+                    thread::park_timeout(delay);
                     continue;
                 }
                 return Ok(prepared);
@@ -351,7 +381,7 @@ fn prepare_with_retries(request: &ReloadRequest, stop: &AtomicBool) -> Result<Pr
                 if stop.load(Ordering::Relaxed) {
                     return Err(error);
                 }
-                thread::sleep(delay);
+                thread::park_timeout(delay);
             }
             Err(error) => return Err(error),
         }
@@ -435,6 +465,7 @@ fn project_reload_error(error: ProjectError) -> anyhow::Error {
 fn worker_exit_clears_in_flight_and_restarts_with_original_intent() {
     let (_copy, mut ws) = super::fixture();
     let hr = ws.hot_reload.as_mut().unwrap();
+    let generation = hr.stop.clone();
     hr.in_flight = Some(EXTERNAL | DISCOVER);
     drop(hr.prepare_tx.take());
     hr.loader_thread.take().unwrap().join().unwrap();
@@ -444,12 +475,8 @@ fn worker_exit_clears_in_flight_and_restarts_with_original_intent() {
         ws.pending_reload_flags & (EXTERNAL | DISCOVER),
         EXTERNAL | DISCOVER
     );
-    assert!(
-        ws.console
-            .entries()
-            .iter()
-            .any(|line| line.message.contains("worker exited"))
-    );
+    assert!(generation.load(Ordering::Acquire));
+    assert!(!ws.hot_reload.as_ref().unwrap().stop.load(Ordering::Acquire));
 }
 
 #[cfg(test)]
@@ -640,4 +667,23 @@ fn worker_exit_contains_panicking_callback_during_unwind() {
         Some(&"original failure")
     );
     assert!(matches!(rx.try_recv(), Ok(HotReloadMessage::WorkerExited)));
+}
+
+#[cfg(test)]
+#[test]
+fn restart_does_not_wait_for_blocked_loader() {
+    let (_root, mut ws) = super::fixture();
+    let old = ws.hot_reload.as_mut().unwrap();
+    let loader = old.loader_thread.take().unwrap();
+    let (release, gate) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    old.loader_thread = Some(thread::spawn(move || {
+        let released = gate.recv_timeout(Duration::from_secs(5)).is_ok();
+        loader.join().unwrap();
+        done.send(released).unwrap();
+    }));
+    ws.restart_loader();
+    assert!(ws.hot_reload.is_some());
+    release.send(()).unwrap();
+    assert!(finished.recv_timeout(Duration::from_secs(5)).unwrap());
 }

@@ -1,10 +1,12 @@
 //! Advisory locks shared by scene and animation document writers.
 
 use std::{
+    collections::BTreeMap,
     fs::{File, Metadata},
     io,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use nara_asset::source::content_digest;
@@ -24,53 +26,115 @@ pub enum DocumentLockError {
 /// The canonical destination and its stable advisory lock. The lock file stays in place so all
 /// cooperating editor processes serialize saves and reload publication across atomic replacement.
 /// An external writer can still change the destination between final validation and rename.
+#[derive(Clone)]
 pub struct DocumentLock {
     target: PathBuf,
-    _lock: File,
+    _lock: Arc<File>,
 }
 
 impl DocumentLock {
     /// Serializes cooperating writers across atomic replacements until the guard is dropped.
     pub fn lock_exclusive(path: &Path) -> Result<Self, DocumentLockError> {
-        let name = document_name(path)?;
-        let parent = document_parent(path).canonicalize()?;
-        let target = parent.join(name);
-        #[cfg(windows)]
-        let hash = {
-            // Normalize existing 8.3 spellings for the lock key only. Keep I/O on the
-            // original final component under the canonical parent.
-            let canonical;
-            let name = if regular_file_exists(&target)? {
-                canonical = target.canonicalize()?;
-                document_name(&canonical)?
-            } else {
-                name
-            };
-            content_digest(name.to_string_lossy().to_uppercase().as_bytes())
-        };
-        #[cfg(not(windows))]
-        let hash = content_digest(name.as_encoded_bytes());
-        let key = u128::from_le_bytes(*hash.first_chunk().expect("document digest is 32 bytes"));
-        let lock_path = parent.join(format!(".nara-save-{key:032x}.lock"));
-        regular_file_exists(&lock_path)?;
-        let lock = open_nofollow_options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        check_regular(&lock.metadata()?)?;
-        lock_file_exclusive_with_timeout(&lock, Duration::from_secs(10), || false)?;
+        let (key, target) = lock_identity(path)?;
         Ok(Self {
             target,
-            _lock: lock,
+            _lock: Arc::new(acquire(&key, Self::deadline())?),
         })
+    }
+
+    pub fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(10)
     }
 
     /// The original filename under the canonical parent used to acquire the lock.
     pub fn target(&self) -> &Path {
         &self.target
     }
+}
+
+fn lock_identity(path: &Path) -> Result<(PathBuf, PathBuf), DocumentLockError> {
+    let name = document_name(path)?;
+    let parent = document_parent(path).canonicalize()?;
+    let target = parent.join(name);
+    #[cfg(windows)]
+    let hash = {
+        // Normalize existing 8.3 spellings for the lock key only. Keep I/O on the
+        // original final component under the canonical parent.
+        let canonical;
+        let name = if regular_file_exists(&target)? {
+            canonical = target.canonicalize()?;
+            document_name(&canonical)?
+        } else {
+            name
+        };
+        content_digest(name.to_string_lossy().to_uppercase().as_bytes())
+    };
+    #[cfg(not(windows))]
+    let hash = content_digest(name.as_encoded_bytes());
+    let key = u128::from_le_bytes(*hash.first_chunk().expect("document digest is 32 bytes"));
+    let lock_path = parent.join(format!(".nara-save-{key:032x}.lock"));
+    Ok((lock_path, target))
+}
+
+fn acquire(lock_path: &Path, deadline: Instant) -> Result<File, DocumentLockError> {
+    regular_file_exists(lock_path)?;
+    let lock = open_nofollow_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    check_regular(&lock.metadata()?)?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
+    lock_file_exclusive_with_timeout(&lock, remaining, || false)?;
+    Ok(lock)
+}
+
+/// Each spelling keeps its own I/O target, but aliases share a single lock handle.
+pub struct DocumentLockSet(BTreeMap<PathBuf, DocumentLock>);
+
+impl DocumentLockSet {
+    pub fn acquire_until<'a>(
+        paths: impl IntoIterator<Item = &'a Path>,
+        deadline: Instant,
+    ) -> Result<Self, (&'a Path, DocumentLockError)> {
+        let plan = lock_plan(paths)?;
+        let mut guards = BTreeMap::new();
+        for (key, targets) in plan {
+            let lock = Arc::new(acquire(&key, deadline).map_err(|error| (targets[0].0, error))?);
+            for (path, target) in targets {
+                guards.insert(
+                    path.to_owned(),
+                    DocumentLock {
+                        target,
+                        _lock: lock.clone(),
+                    },
+                );
+            }
+        }
+        Ok(Self(guards))
+    }
+
+    pub fn get(&self, path: &Path) -> Option<&DocumentLock> {
+        self.0.get(path)
+    }
+}
+
+type LockPlan<'a> = BTreeMap<PathBuf, Vec<(&'a Path, PathBuf)>>;
+
+fn lock_plan<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<LockPlan<'a>, (&'a Path, DocumentLockError)> {
+    let mut plan = BTreeMap::new();
+    for path in paths {
+        let (key, target) = lock_identity(path).map_err(|error| (path, error))?;
+        plan.entry(key)
+            .or_insert_with(Vec::new)
+            .push((path, target));
+    }
+    Ok(plan)
 }
 
 fn regular_file_exists(path: &Path) -> Result<bool, DocumentLockError> {
@@ -140,4 +204,29 @@ mod tests {
         assert_eq!(FileIdentity::of(&reopened._lock).unwrap(), identity);
         assert_eq!(std::fs::read(reopened.target()).unwrap(), b"clip");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reversed_sets_share_order_aliases_and_one_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.ron");
+    let b = dir.path().join("b.ron");
+    let alias = dir.path().join(".").join("a.ron");
+    let forward = lock_plan([a.as_path(), b.as_path(), &alias]).unwrap();
+    let reverse = lock_plan([b.as_path(), a.as_path()]).unwrap();
+    assert_eq!(forward.len(), 2);
+    assert!(forward.keys().eq(reverse.keys()));
+    let paths = [a.as_path(), b.as_path(), &alias];
+    drop(DocumentLockSet::acquire_until(paths, DocumentLock::deadline()).unwrap());
+    let last = reverse.last_key_value().unwrap().1[0].0;
+    let _held = DocumentLock::lock_exclusive(last).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(25);
+    assert!(
+        matches!(DocumentLockSet::acquire_until(paths, deadline), Err((path, DocumentLockError::Io(e))) if path == last && e.kind() == io::ErrorKind::TimedOut)
+    );
+    assert!(Instant::now() >= deadline);
+    assert!(
+        matches!(DocumentLockSet::acquire_until([reverse.first_key_value().unwrap().1[0].0], deadline), Err((_, DocumentLockError::Io(e))) if e.kind() == io::ErrorKind::TimedOut)
+    );
 }

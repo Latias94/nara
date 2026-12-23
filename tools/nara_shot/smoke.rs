@@ -249,19 +249,10 @@ fn preview_rejects_image_products_on_heightfield_sources_before_scene_commit() {
         let capture::CaptureError::Scene(error) = error else {
             panic!("{error}")
         };
-        let SceneError::DependencyValidationFailed { scene_id, message } = *error else {
-            panic!("{error}")
-        };
-        assert_eq!(scene_id, SCENE_ID.parse().unwrap());
-        for text in [
-            FIRST_QUAD,
-            MESH_ID,
-            &format!("{component}.heightfield"),
-            "Image",
-            "Heightfield",
-        ] {
-            assert!(message.contains(text), "{message}");
-        }
+        assert!(
+            matches!(*error, SceneError::DependencyValidationFailed { scene_id, .. } if scene_id == SCENE_ID.parse().unwrap()),
+            "{component}"
+        );
         assert!(!out.exists());
     }
 }

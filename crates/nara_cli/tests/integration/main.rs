@@ -3,7 +3,6 @@
 #[cfg(feature = "delivery")]
 mod bake_lighting;
 mod cli_json;
-mod fixture_target;
 #[cfg(feature = "delivery")]
 mod heightfield;
 mod mcp_cli;

@@ -172,7 +172,18 @@ fn successful_producer_is_collected_after_its_process_group_exits() {
     )
     .unwrap();
     assert!(status.success());
-    assert!(str::from_utf8(&stdout).unwrap().contains("producer output"));
+    let pid = str::from_utf8(&stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("pid="))
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(directory.path().join(READY_FILE)).unwrap(),
+        pid.to_string()
+    );
+    assert_ne!(pid, std::process::id());
 }
 
 #[cfg(feature = "replay")]
@@ -333,7 +344,10 @@ fn tree_helper() {
 #[test]
 #[ignore = "launched by the Play process tests"]
 fn producer_helper() {
-    println!("producer output");
+    let pid = std::process::id();
+    fs::write(READY_FILE, pid.to_string()).unwrap();
+    // Libtest may leave the test name on the current line.
+    println!("\npid={pid}");
 }
 
 #[test]

@@ -107,7 +107,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         &mut importers,
         SPRITE_ANIMATION_IMPORTER,
         SPRITE_ANIMATION_EXTENSIONS,
-        "nara.sprite-animation.nsan.v2",
+        "nara.sprite-animation.nsan.v3",
         MAX_SPRITE_ANIMATION_SOURCE_BYTES,
         NpakEntryKind::SpriteAnimation,
         |bytes, _| {

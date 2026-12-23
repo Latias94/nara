@@ -122,7 +122,7 @@ impl LiveInspector {
 
 impl Workspace {
     pub(crate) fn bind_control(&mut self) {
-        if self.ipc.is_some() {
+        if self.ipc.is_some() || self.prior_endpoint.is_some() {
             return;
         }
 
@@ -236,6 +236,14 @@ impl Workspace {
     }
 
     pub(super) fn poll_control(&mut self) -> bool {
+        if self
+            .prior_endpoint
+            .as_ref()
+            .is_some_and(|rx| !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)))
+        {
+            self.prior_endpoint = None;
+            self.bind_control();
+        }
         let _ = self.documents.poll_gizmo_lease();
         let active = self
             .live

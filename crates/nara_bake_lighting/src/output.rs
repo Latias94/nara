@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Write as _},
     path::{Path, PathBuf},
 };
@@ -30,7 +30,7 @@ pub(super) fn lock(project: &Path, stop: impl Fn() -> bool) -> Result<File, Bake
     let root = SourceDirectory::open_root(project)
         .map_err(io_at(project, "open the project directory"))?;
     let state = root
-        .ensure_dir(".nara")
+        .ensure_durable_dir(".nara")
         .map_err(io_at(&state_path, "open the project state directory"))?;
     let lock = state
         .lock_file("bake-lighting.lock")
@@ -187,7 +187,7 @@ impl Destination {
                     .pop()
                     .expect("missing components are parents of the output");
                 resolved = resolved
-                    .ensure_authored_dir(&part)
+                    .ensure_durable_authored_dir(&part)
                     .map_err(io_at(path, "create the bake output directory"))?;
             }
             return publish_confined(
@@ -278,6 +278,32 @@ fn stage<'a>(
     Ok(file)
 }
 
+fn ensure_output_directory(directory: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut current = directory;
+    let mut parent = loop {
+        match SourceDirectory::open_root(current) {
+            Ok(dir) => break dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some((name, next)) = current
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .zip(current.parent())
+                else {
+                    return Err(err);
+                };
+                missing.push(name);
+                current = next;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    for name in missing.into_iter().rev() {
+        parent = parent.ensure_durable_authored_dir(name)?;
+    }
+    Ok(())
+}
+
 fn publish_explicit(
     output: &Path,
     meta: &Path,
@@ -300,7 +326,8 @@ fn publish_explicit(
     let directory = bundle
         .parent()
         .ok_or_else(|| invalid("missing bake output directory"))?;
-    fs::create_dir_all(directory).map_err(io_at(directory, "create the bake output directory"))?;
+    ensure_output_directory(directory)
+        .map_err(io_at(directory, "create the bake output directory"))?;
     let staged = tempfile::Builder::new()
         .prefix(".nara-bake-")
         .tempdir_in(directory)
@@ -352,6 +379,7 @@ fn check_meta(meta: &AssetMeta, authored: AssetId, baked: AssetId) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn bake_reports_oversized_sidecars_in_both_output_modes() {

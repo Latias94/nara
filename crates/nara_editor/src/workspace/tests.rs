@@ -824,7 +824,7 @@ fn external_import_returns_before_copy_and_publishes_index_only_on_poll() {
     fs::write(&source, "// import").unwrap();
     let path = VfsPath::new("incoming.2d.wesl").unwrap();
     let (release, wait) = std::sync::mpsc::channel();
-    ws.scheduler.submit(
+    ws.scheduler.submitter().submit(
         JobLane::IoBounded,
         Some("import".into()),
         "block import",
@@ -856,6 +856,7 @@ fn rapid_autosaves_recover_the_latest_revision_and_cleaning_invalidates_old_snap
     let (release, wait) = std::sync::mpsc::channel();
     let (started, ready) = std::sync::mpsc::channel();
     ws.scheduler
+        .submitter()
         .submit_coalesced(JobLane::IoBounded, key, "in flight", move |_| {
             started.send(()).unwrap();
             wait.recv().unwrap();
@@ -880,7 +881,10 @@ fn rapid_autosaves_recover_the_latest_revision_and_cleaning_invalidates_old_snap
     assert_eq!(reopened.session().document().scene(), &expected);
     let old = reopened.session().autosave_snapshot().unwrap().unwrap();
     reopened.clear_autosaves(true);
-    assert!(!old.write(|| false).unwrap());
+    assert!(
+        !old.write(&std::sync::atomic::AtomicBool::new(false))
+            .unwrap()
+    );
     assert!(reopened.session().write_autosave().unwrap());
     assert!(reopened.undo());
     reopened.tick_autosave(now);
@@ -905,14 +909,18 @@ fn shutdown_drops_pending_import_and_autosave_without_touching_the_new_project()
     let (started, ready) = std::sync::mpsc::channel();
     for i in 0..2 {
         let tx = started.clone();
-        old.scheduler
-            .submit(JobLane::IoBounded, None, format!("hold {i}"), move |job| {
+        old.scheduler.submitter().submit(
+            JobLane::IoBounded,
+            None,
+            format!("hold {i}"),
+            move |job| {
                 tx.send(()).unwrap();
                 while !job.cancelled() {
                     std::thread::yield_now();
                 }
                 Background::Process
-            });
+            },
+        );
     }
     ready.recv().unwrap();
     ready.recv().unwrap();
@@ -928,4 +936,28 @@ fn shutdown_drops_pending_import_and_autosave_without_touching_the_new_project()
     assert!(!new.project.asset_directory().join("stale.2d.wesl").exists());
     assert!(!new.session().is_dirty());
     assert!(new.selected_asset.is_none());
+}
+
+#[test]
+fn replacing_workspace_revokes_before_blocked_job_exits() {
+    use std::{sync::mpsc, time::Duration};
+    let (_first, old) = fixture();
+    let (_second, mut next) = fixture();
+    let (started, ready) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let context =
+        old.scheduler
+            .submitter()
+            .submit(JobLane::ExclusiveProcess, None, "slow", move |_| {
+                started.send(()).unwrap();
+                let released = gate.recv_timeout(Duration::from_secs(5)).is_ok();
+                done.send(released).unwrap();
+                Background::Process
+            });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    next.replace_previous(old);
+    assert!(context.cancelled());
+    release.send(()).unwrap();
+    assert!(finished.recv_timeout(Duration::from_secs(5)).unwrap());
 }

@@ -61,6 +61,7 @@ impl GpuTimingCounts {
             json!({
                 "code": format!("nara.shot.gpu_timing.{state}"),
                 "stage": "budget",
+                "sample_count": count,
                 "severity": "info",
                 "message": format!("GPU timing {state} for {count} sampled frame(s)."),
             })
@@ -272,7 +273,8 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].code, "nara.shot.gpu_timing.collected");
         assert_eq!(diagnostics[0].severity, DiagnosticSeverity::Info);
-        assert!(diagnostics[0].message.contains("2 sampled frame"));
+        assert_eq!(diagnostics[0].stage, "budget");
+        assert_eq!(series["diagnostics"][0]["sample_count"], 2);
         let decoded: Vec<BudgetSnapshot> =
             serde_json::from_value(series["snapshots"].clone()).unwrap();
         assert_eq!(decoded.len(), 2);

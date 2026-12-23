@@ -7,7 +7,7 @@ use std::{
 use serde_json::Value;
 
 #[cfg(feature = "delivery")]
-use super::fixture_target::fixture_target;
+use nara_cook::test_fixtures::fixture_target;
 
 fn project(root: &Path, delivery: &str) {
     fs::create_dir(root.join("assets")).unwrap();

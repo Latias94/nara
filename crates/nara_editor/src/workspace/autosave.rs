@@ -31,12 +31,12 @@ impl Workspace {
                 session.autosave_snapshot().map(|snapshot| {
                     if let Some(snapshot) = snapshot {
                         let title = tab.title.clone();
-                        self.scheduler.submit_coalesced(
+                        self.scheduler.submitter().submit_coalesced(
                             JobLane::IoBounded,
                             format!("autosave/{}", tab.id),
                             format!("Autosave {title}"),
                             move |job| {
-                                let result = snapshot.write(|| job.cancelled());
+                                let result = snapshot.write(&job.cancellation);
                                 Background::Autosave(
                                     result.map_err(|error| format!("{title} · {error}")),
                                 )
@@ -47,7 +47,7 @@ impl Workspace {
             } else {
                 if let Some(cleanup) = session.autosave_cleanup() {
                     let title = tab.title.clone();
-                    self.scheduler.submit_coalesced(
+                    self.scheduler.submitter().submit_coalesced(
                         JobLane::IoBounded,
                         format!("autosave/{}", tab.id),
                         format!("Clear autosave {title}"),

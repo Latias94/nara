@@ -30,7 +30,7 @@ nara_editor_viewport = { workspace = true, features = ["authoring"] }
 nara_editor_viewport_wgpu = { workspace = true, features = ["scene-preview"] }
 nara_import_baozi.workspace = true
 nara_project = { workspace = true, features = ["workflow"] }
-nara_reflect.workspace = true
+nara_reflect = { workspace = true, features = ["runtime"] }
 nara_render_2d = { workspace = true, features = ["sprite-render"] }
 nara_render_3d = { workspace = true, features = ["wgpu"] }
 nara_render_data = { workspace = true, features = ["runtime", "model-scene"] }

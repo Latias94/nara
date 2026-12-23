@@ -149,9 +149,13 @@ enum Background {
 }
 
 type Scheduler = EditorJobScheduler<Background>;
+type Submitter = nara_editor_core::JobSubmitter<Background>;
 
 pub struct Workspace {
     scheduler: Scheduler,
+    imports: std::collections::BTreeMap<u64, (String, std::sync::Arc<[PathBuf]>)>,
+    retired: bool,
+    prior_endpoint: Option<std::sync::mpsc::Receiver<()>>,
     pub project: EditorProject,
     pub tabs: Vec<DocumentTab>,
     pub active_tab: usize,
@@ -267,6 +271,9 @@ impl Workspace {
         scheduler.set_wake(wake.clone());
         let mut workspace = Self {
             scheduler,
+            imports: Default::default(),
+            retired: false,
+            prior_endpoint: None,
             project,
             documents,
             extensions: Default::default(),
@@ -441,7 +448,7 @@ impl Workspace {
         let root = self.project.directory().to_owned();
         let name = self.project.manifest().project.name.clone();
         let trust = self.trust;
-        self.scheduler.submit_coalesced(
+        self.scheduler.submitter().submit_coalesced(
             JobLane::IoBounded,
             "tool-cache",
             "Inspect cached descriptors",
@@ -471,14 +478,40 @@ impl Workspace {
         self.scheduler.progress_snapshot()
     }
 
+    /// The successor may reuse the same discovery path once the old transport exits.
+    pub(crate) fn replace_previous(&mut self, mut old: Workspace) {
+        self.prior_endpoint = old.prior_endpoint.take();
+        let endpoint = old.ipc.take();
+        old.shutdown();
+        if let Some(endpoint) = endpoint {
+            let (finished, rx) = std::sync::mpsc::channel();
+            self.prior_endpoint = Some(rx);
+            let wake = self.wake.clone();
+            jobs::reap(move || {
+                drop(endpoint);
+                let _ = finished.send(());
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        }
+    }
+
     pub fn shutdown(&mut self) {
-        self.scheduler.advance_project_generation();
-        self.clear_autosaves(false);
+        if std::mem::replace(&mut self.retired, true) {
+            return;
+        }
+        let finish = self.scheduler.retire();
         self.stop();
-        self.ipc = None;
         self.deferred_schema = None;
         drop(self.job.take());
-        drop(self.hot_reload.take());
+        self.imports.clear();
+        if let Some(reload) = self.hot_reload.take() {
+            reload.retire();
+        }
+        jobs::reap(finish);
+        self.clear_autosaves(false);
+        self.ipc = None;
     }
 }
 
