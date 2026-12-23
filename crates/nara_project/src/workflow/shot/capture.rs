@@ -409,7 +409,9 @@ fn copy_snapshot(
 }
 
 fn protect_project_packs(project: &Path, outputs: &CaptureOutputPlan) -> io::Result<()> {
-    let packs = match project.join(".nara").join("packs").canonicalize() {
+    let packs = match nara_core::fs::CanonicalPath::resolve_existing(
+        &project.join(".nara").join("packs"),
+    ) {
         Ok(packs) => packs,
         // Every planned output already has an existing, canonical parent.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -420,14 +422,7 @@ fn protect_project_packs(project: &Path, outputs: &CaptureOutputPlan) -> io::Res
         .iter()
         .flat_map(|view| std::iter::once(&view.out).chain(view.aovs.values()))
     {
-        if path.ancestors().any(|parent| {
-            parent == packs
-                || cfg!(windows)
-                    && parent
-                        .as_os_str()
-                        .as_encoded_bytes()
-                        .eq_ignore_ascii_case(packs.as_os_str().as_encoded_bytes())
-        }) {
+        if packs.contains(&nara_core::fs::CanonicalPath::resolve(path)?) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "capture outputs must be outside the project .nara/packs directory",

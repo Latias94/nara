@@ -1708,6 +1708,7 @@ fn tilemap_app() -> (App, Entity) {
 
     let tileset: AssetId = "72300000-0000-0000-0000-000000000001".parse().unwrap();
     let tiles = TileSetAsset {
+        animations: Vec::new(),
         image: "72300000-0000-0000-0000-000000000002".parse().unwrap(),
         layout: TileAtlasLayout::new(Vec2::splat(16.0), 2, 1).unwrap(),
         sampler: Default::default(),

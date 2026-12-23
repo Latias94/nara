@@ -1,6 +1,9 @@
 # Nara wire formats
 
-This is the v1 compatibility index. Fixed-width scalars use little-endian order unless the
+NSAN, NSMT and NM3S were consolidated at v1 before the first v0.1.0 release.
+After v0.1.0, incompatible changes require a new version or format kind.
+
+Fixed-width scalars use little-endian order unless the
 codec specifies otherwise. UUIDs use network byte order. A product key is a source UUID followed
 by a product UUID (32 bytes total). A nil product UUID selects the primary product.
 A digest detects changed bytes. Publisher and peer authentication require a separate trust policy.
@@ -74,13 +77,13 @@ for incompatible additions. Most products use a four-byte magic and u16 version.
 | `NMSH` | nara_asset | Mesh stream mask, topology, index width, submeshes and morph deltas |
 | `NSKL` | nara_asset | Joint names, parents, rest and inverse bind transforms |
 | `NMS2` | nara_render_data | 2D vertices, indices and optional skin data |
-| `NTLS` | nara_asset | Tileset sampler, image UUID, grid, tiles and terrain rules |
+| `NTLS` | nara_asset | Tileset sampler, image UUID, grid, tiles, optional animation sequences and terrain rules |
 | `NTER` | nara_asset | Heightfield dimensions, scale, samples and optional splat map |
 | `NSAN` | nara_sprite_anim | Version 1. Each UV frame stores a duration, marker and layout flag (0 absent, 1 followed by canvas, trim, optional pivot and sorted sockets) |
-| `NSMT` | nara_render_data | v2 shader UUID, alpha mode, sorted typed parameters and image slots, stock/interface/three program digests and declaration fingerprint |
+| `NSMT` | nara_render_data | v1 shader UUID, alpha mode, sorted typed parameters and image slots, stock/interface/three program digests and declaration fingerprint |
 | `NS2S` | nara_render_2d | Build-only combat preset envelope, never an NPAK shader product |
 | `NPPS` | nara_render_frame | Pre-reflected fullscreen post-process shader (WGSL, vertex/scene flags, uniform layout, digest) |
-| `NM3S` | nara_pbr_shader | u32 version, shader ABI, hooks, parameters, bindings, source and digest |
+| `NM3S` | nara_pbr_shader | v1 (u32), shader ABI, hooks, parameters, bindings, source and digest |
 | `NCVX` | nara_asset | Custom convex hull product with bounded vertex and index lists |
 | `NUID` | nara_asset | UI document with embedded Fret binary, files and typed product links |
 | `NUIA` | nara_asset | UI atlas pages, sprite UVs and optional nine-slice data |

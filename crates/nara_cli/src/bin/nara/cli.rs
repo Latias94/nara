@@ -641,9 +641,10 @@ fn compile_ui(input: &Path, output: &Path, check: bool) -> Result<(), Box<dyn Er
             }
         }
     }
-    if fs::canonicalize(output)
-        .is_ok_and(|path| fs::canonicalize(input).is_ok_and(|input| path == input))
-    {
+    if nara_core::fs::CanonicalPath::resolve(output).is_ok_and(|path| {
+        nara_core::fs::CanonicalPath::resolve_existing(input)
+            .is_ok_and(|input| path.same_as(&input))
+    }) {
         return Err("ui compile requires different input and output paths".into());
     }
     nara_core::vfs::write_atomic(output, &image).map_err(|error| {

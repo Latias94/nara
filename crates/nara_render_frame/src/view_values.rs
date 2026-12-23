@@ -142,6 +142,7 @@ impl OverrideSnapshot {
             .map(Arc::as_ref)
     }
     /// Share frozen values but start a fresh outcome for each frame build.
+    #[cfg(feature = "runtime")]
     pub(crate) fn attempt(&self) -> Self {
         Self {
             finished: Default::default(),

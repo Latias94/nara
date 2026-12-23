@@ -411,7 +411,7 @@ fn directory_suffix<'a>(directory: &'a Path, anchor: &Path) -> notify::Result<&'
 
 fn watchable_directory(path: &Path) -> notify::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.is_dir() && !metadata.file_type().is_symlink()),
+        Ok(metadata) => Ok(metadata.is_dir() && !nara_core::fs::is_link(&metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(notify::Error::io(error).add_path(path.to_owned())),
     }

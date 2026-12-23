@@ -31,8 +31,8 @@ fn scale_fixture(entity_count: u128, asset_count: usize) -> (tempfile::TempDir, 
             (time_ns: 0, value: F32(0.0)),
             (time_ns: 1000000000, value: F32(1.0)),
         ])])"#;
-    let flipbook = br#"(clips: [(name: "idle", mode: loop, frames: [
-        (min: (0.0, 0.0), size: (1.0, 1.0), duration_nanos: 110000000),
+    let flipbook = br#"(clips: [(name: "idle", mode: Loop, frames: [
+        (min: (0.0, 0.0), size: (1.0, 1.0), duration_ns: 110000000),
     ])])"#;
     for folder in ["east", "west"] {
         let assets = project.path().join("assets").join(folder);

@@ -636,10 +636,7 @@ fn staging_path(
         let absolute = std::env::current_dir()?.join(output);
         for ancestor in absolute.ancestors().skip(1) {
             let meta = fs::symlink_metadata(ancestor)?;
-            #[cfg(windows)]
-            let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
-            #[cfg(not(windows))]
-            let linked = meta.is_symlink();
+            let linked = nara_core::fs::is_link(&meta);
             if linked || !meta.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -648,30 +645,41 @@ fn staging_path(
             }
         }
     }
-    let output = output
+    use nara_core::fs::CanonicalPath;
+    let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?
-        .join(name);
-    if require_new && (output.try_exists()? || output.is_symlink()) {
+        .unwrap_or(Path::new("."));
+    let output = CanonicalPath::resolve_existing(parent)?.join_portable(name);
+    if require_new
+        && (output.try_exists()?
+            || match nara_core::fs::is_link_at(&output) {
+                Ok(link) => link,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            })
+    {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "migration output already exists",
         ));
     }
     let project = index.directory().root();
-    let asset_root = project.join(index.asset_root().as_str());
-    if require_new && output.starts_with(asset_root.canonicalize()?) {
+    let project = CanonicalPath::resolve_existing(project)?;
+    let asset_root =
+        CanonicalPath::resolve_existing(&project.join_portable(index.asset_root().as_str()))?;
+    let resolved = CanonicalPath::resolve(&output)?;
+    let inside = asset_root.contains(&resolved);
+    if require_new && inside {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "camera staging directory is inside the scanned asset root",
         ));
     }
-    if !output.starts_with(&asset_root) {
+    if !inside {
         return Ok(output);
     }
-    let relative = to_slash_path(output.strip_prefix(project).expect("under the asset root"));
+    let relative = to_slash_path(resolved.strip_prefix(&project).map_err(io::Error::other)?);
     let ignores = &index.scan_report().ignore_rules;
     let ignored = ignores.matches(&relative, true)
         && (!ignores.has_exceptions()

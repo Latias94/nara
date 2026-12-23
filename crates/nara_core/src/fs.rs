@@ -1,8 +1,105 @@
 //! Confined native directory handles, atomic staged publication, and journaled commits.
 
-use std::{ffi::OsString, fmt, fs, io, path::Path};
+use crate::vfs::{self, VfsPath};
+use std::{
+    borrow::Cow,
+    ffi::OsString,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use crate::vfs::VfsPath;
+/// A generation's last publication boundary. Staging, scans and fsync run outside it.
+#[derive(Clone, Default)]
+pub struct PublishGate(Arc<Publication>);
+
+#[derive(Default)]
+struct Publication {
+    revoked: AtomicBool,
+    publishing: Mutex<()>,
+}
+
+impl PublishGate {
+    /// Prevent later publications without waiting for an ongoing rename.
+    pub fn revoke(&self) {
+        self.0.revoked.store(true, Ordering::Release)
+    }
+
+    /// Wait for a rename admitted before revocation to finish.
+    pub fn synchronize(&self) {
+        drop(
+            self.0
+                .publishing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+
+    pub fn publish<T>(&self, rename: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let _guard = self
+            .0
+            .publishing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.0.revoked.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "publication revoked",
+            ));
+        }
+        rename()
+    }
+}
+
+/// A native absolute path with existing ancestors resolved. Keep this spelling for I/O.
+#[derive(Clone, Debug)]
+pub struct CanonicalPath(PathBuf);
+
+impl CanonicalPath {
+    pub fn resolve(path: &Path) -> io::Result<Self> {
+        vfs::canonical_path(path).map(Self)
+    }
+    pub fn resolve_existing(path: &Path) -> io::Result<Self> {
+        fs::canonicalize(path).map(Self)
+    }
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+    pub fn join_portable(&self, rel: impl AsRef<Path>) -> PathBuf {
+        vfs::join_native_path(&self.0, rel)
+    }
+    pub fn same_as(&self, other: &Self) -> bool {
+        vfs::same_path(&self.0, &other.0)
+    }
+    pub fn contains(&self, candidate: &Self) -> bool {
+        vfs::contains_path(&self.0, &candidate.0)
+    }
+    pub fn for_external_tool(&self) -> Cow<'_, Path> {
+        vfs::strip_verbatim_prefix(&self.0)
+    }
+}
+impl AsRef<Path> for CanonicalPath {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+impl std::ops::Deref for CanonicalPath {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+/// Includes dangling symlinks and Windows junctions. Missing entries return NotFound.
+pub fn is_link_at(path: &Path) -> io::Result<bool> {
+    fs::symlink_metadata(path).map(|metadata| is_link(&metadata))
+}
 
 #[cfg(feature = "journal-fs")]
 pub mod journal;
@@ -147,6 +244,38 @@ fn link_error() -> io::Error {
 mod tests {
     use super::*;
     use crate::vfs::{sync_directory_handle, sync_file_path};
+
+    #[test]
+    fn canonical_paths_compare_components_and_missing_destinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = CanonicalPath::resolve_existing(tmp.path()).unwrap();
+        let foo = CanonicalPath::resolve(&root.join("foo")).unwrap();
+        assert!(root.same_as(&CanonicalPath::resolve(&root.join(".")).unwrap()));
+        assert!(foo.contains(&CanonicalPath::resolve(&foo.join_portable("dir/test")).unwrap()));
+        assert!(!foo.contains(&CanonicalPath::resolve(&root.join("foobar")).unwrap()));
+        assert!(!is_link_at(tmp.path()).unwrap());
+        assert_eq!(
+            is_link_at(&foo).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(root.same_as(&CanonicalPath::resolve_existing(&root.for_external_tool()).unwrap()));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", foo.as_path()).unwrap();
+            assert!(is_link_at(&foo).unwrap());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_prefix_and_case_do_not_change_containment() {
+        let foo = CanonicalPath(PathBuf::from(r"\\?\Z:\Foo"));
+        assert!(foo.same_as(&CanonicalPath(PathBuf::from(r"z:\foo"))));
+        assert!(foo.contains(&CanonicalPath(PathBuf::from(r"Z:\FOO\bar"))));
+        assert!(!foo.contains(&CanonicalPath(PathBuf::from(r"Z:\foobar"))));
+        assert_eq!(foo.join_portable("a/b"), Path::new(r"\\?\Z:\Foo\a\b"));
+        assert_eq!(foo.for_external_tool().as_ref(), Path::new(r"Z:\Foo"));
+    }
 
     #[test]
     fn publish_dir_noreplace_rejects_existing_empty_directory_and_publishes_fresh() {

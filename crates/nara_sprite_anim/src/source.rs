@@ -34,7 +34,7 @@ struct ClipSource {
 struct FrameSource {
     min: [f32; 2],
     size: [f32; 2],
-    duration_nanos: u64,
+    duration_ns: u64,
     #[serde(default)]
     event: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,23 +44,15 @@ struct FrameSource {
 #[derive(Serialize)]
 struct SerializableClipSource<'a> {
     name: &'a str,
-    mode: SerializablePlaybackMode,
+    mode: PlaybackMode,
     frames: Vec<SerializableFrameSource<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum SerializablePlaybackMode {
-    Loop,
-    Once,
-    PingPong,
 }
 
 #[derive(Serialize)]
 struct SerializableFrameSource<'a> {
     min: [f32; 2],
     size: [f32; 2],
-    duration_nanos: u64,
+    duration_ns: u64,
     event: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     layout: Option<&'a super::FrameLayout>,
@@ -75,11 +67,7 @@ impl SpriteAnimationSet {
                 .clips()
                 .map(|(name, clip)| SerializableClipSource {
                     name,
-                    mode: match clip.mode() {
-                        PlaybackMode::Loop => SerializablePlaybackMode::Loop,
-                        PlaybackMode::Once => SerializablePlaybackMode::Once,
-                        PlaybackMode::PingPong => SerializablePlaybackMode::PingPong,
-                    },
+                    mode: clip.mode(),
                     frames: clip
                         .frames()
                         .iter()
@@ -88,7 +76,7 @@ impl SpriteAnimationSet {
                             SerializableFrameSource {
                                 min: [region.min.x, region.min.y],
                                 size: [region.size.x, region.size.y],
-                                duration_nanos: frame.duration().as_nanos() as u64,
+                                duration_ns: frame.duration().as_nanos() as u64,
                                 event: frame.event(),
                                 layout: frame.layout().map(AsRef::as_ref),
                             }
@@ -123,7 +111,7 @@ impl SpriteAnimationSet {
             for frame in frames.0 {
                 let region =
                     TextureRegion::new(Vec2::from_array(frame.min), Vec2::from_array(frame.size));
-                let mut value = Frame::new(region, Duration::from_nanos(frame.duration_nanos))?;
+                let mut value = Frame::new(region, Duration::from_nanos(frame.duration_ns))?;
                 if let Some(event) = frame.event {
                     value = value.with_event(event)?;
                 }
@@ -271,6 +259,10 @@ mod tests {
         .unwrap();
 
         let source = set.to_ron().unwrap();
+        for field in ["duration_ns:", "mode: Loop", "mode: Once", "mode: PingPong"] {
+            assert!(source.contains(field), "{source}");
+        }
+        assert!(SpriteAnimationSet::from_ron(&source.replace("mode: Loop", "mode: loop")).is_err());
         assert_eq!(SpriteAnimationSet::from_ron(&source).unwrap(), set);
     }
 
@@ -306,7 +298,7 @@ mod tests {
         ));
         assert!(matches!(
             SpriteAnimationSet::from_ron_bytes(
-                br#"(clips: [(name: "walk", mode: loop, frames: [])])"#,
+                br#"(clips: [(name: "walk", mode: Loop, frames: [])])"#,
             ),
             Err(SpriteAnimationAssetError::Clip(ClipError::EmptyClip))
         ));

@@ -2,6 +2,9 @@
 //!
 //! The `runtime` feature enables camera extraction and plugins.
 
+// build.rs consumes the shared shader directory through Cargo links metadata.
+use nara_render_shaders as _;
+
 #[cfg(feature = "animation")]
 pub mod animation;
 #[cfg(feature = "runtime")]

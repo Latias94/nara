@@ -47,6 +47,7 @@ pub(crate) struct Journal {
     dir: SafeDir,
     _lock: File,
     pub(super) deadline: Instant,
+    pub(super) locks: Option<nara_editor_animation::document_lock::DocumentLockSet>,
     staged: BTreeMap<nara_core::DocumentId, super::disk::StagedDocument>,
 }
 
@@ -87,6 +88,7 @@ impl Journal {
             dir,
             _lock: file,
             deadline,
+            locks: None,
             staged: Default::default(),
         })
     }
@@ -238,8 +240,24 @@ impl Journal {
             destination(assets, &entry.target)?;
             targets.push(nara_core::vfs::join_native_path(assets, &entry.target));
         }
-        let _locks = lock_documents(targets.iter().map(PathBuf::as_path), self.deadline)
-            .map_err(io::Error::other)?;
+        // An in-process rollback already owns the full write set. Recovery after
+        // interruption has its own bounded budget, independent of forward progress.
+        let _recovery_locks = if let Some(locks) = &self.locks {
+            if targets.iter().any(|path| locks.get(path).is_none()) {
+                return Err(io::Error::other(
+                    "Journal target outside locked transaction",
+                ));
+            }
+            None
+        } else {
+            Some(
+                lock_documents(
+                    targets.iter().map(PathBuf::as_path),
+                    DocumentLock::deadline(),
+                )
+                .map_err(io::Error::other)?,
+            )
+        };
         let mut rollback = Vec::new();
         let mut complete = true;
         for (index, entry) in entries.iter().enumerate() {
@@ -333,6 +351,89 @@ pub fn recover_pending_save_journals(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn linked_dirty_tab_conflicts_without_blocking_clean_reload() {
+        use crate::{EditorCommand, EditorRegistry, EditorSession};
+        use nara_scene::authoring::{SceneDocument, SceneEntity};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let assets = root.join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(
+            root.join("nara.toml"),
+            "[project]\nname='Concurrent'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        let entity = nara_core::EntityUuid::try_random().unwrap();
+        let paths = ["dirty.scene.ron", "clean.scene.ron"].map(|name| {
+            let mut scene = SceneDocument::new(
+                nara_core::EntityUuid::try_random()
+                    .unwrap()
+                    .to_string()
+                    .parse()
+                    .unwrap(),
+            );
+            scene.entities.push(SceneEntity::new(entity, "Original"));
+            scene.write(assets.join(name)).unwrap();
+            VfsPath::new(name).unwrap()
+        });
+        let first = EditorProject::open(root).unwrap();
+        let second = EditorProject::open(root).unwrap();
+        let mut a = DocumentWorkspace::new();
+        let mut b = DocumentWorkspace::new();
+        let rename = |name: &str| EditorCommand::Rename {
+            entity,
+            name: name.into(),
+        };
+        let targets = paths.clone().map(|path| {
+            let doc = first.open_document(&path).unwrap();
+            let target = doc.path().unwrap().to_owned();
+            let id = a
+                .open_scene(EditorSession::new(doc, EditorRegistry::default()))
+                .unwrap();
+            b.open_scene(EditorSession::new(
+                second.open_document(&path).unwrap(),
+                EditorRegistry::default(),
+            ))
+            .unwrap();
+            a.apply(id, rename("A")).unwrap();
+            (id, target)
+        });
+        let dirty = targets[0].0;
+        b.apply(dirty, rename("B")).unwrap();
+        let mut disks = BTreeMap::new();
+        for (path, (id, target)) in paths.iter().zip(&targets) {
+            a.session(*id)
+                .unwrap()
+                .document()
+                .scene()
+                .write(target)
+                .unwrap();
+            disks.insert(*id, first.open_document(path).unwrap());
+        }
+        fs::remove_file(&targets[0].1).unwrap();
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as link;
+        if let Err(error) = link(&targets[1].1, &targets[0].1) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("link failed: {error}");
+        }
+        b.reload_open_sources(disks, Default::default()).unwrap();
+        let local = b.session(dirty).unwrap();
+        assert!(local.document().has_disk_conflict());
+        assert_eq!(local.document().scene().entities[0].name, "B");
+        assert_eq!(
+            b.session(targets[1].0).unwrap().document().scene().entities[0].name,
+            "A"
+        );
+    }
 
     #[test]
     fn foreign_commit_reloads_clean_tabs_and_blocks_dirty_overwrite() {
@@ -566,6 +667,34 @@ mod tests {
             EditorProject::open(root).unwrap().save_recovery,
             SaveRecoveryReport::Clean
         );
+    }
+
+    #[test]
+    fn expired_forward_deadline_does_not_prevent_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut journal = Journal::at_root(root).unwrap();
+        let mut entries = Vec::new();
+        for i in 0..2 {
+            let target = format!("doc{i}.scene.ron");
+            fs::write(root.join(&target), b"before").unwrap();
+            entries.push(Entry {
+                transaction_id: None,
+                target,
+                staged_backup: format!("backup-{i}.tmp"),
+                staging: format!(".tmp{i}"),
+                before: document_digest(b"before"),
+                after: document_digest(b"after"),
+            });
+        }
+        journal.stage(root, entries).unwrap();
+        fs::write(root.join("doc0.scene.ron"), b"after").unwrap();
+        journal.deadline = Instant::now();
+        assert!(matches!(
+            journal.recover(root, |_, _| Ok(())).unwrap(),
+            SaveRecoveryReport::RolledBack(_)
+        ));
+        assert_eq!(fs::read(root.join("doc0.scene.ron")).unwrap(), b"before");
     }
 
     #[test]

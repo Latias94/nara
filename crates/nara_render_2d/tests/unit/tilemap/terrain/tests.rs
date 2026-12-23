@@ -10,6 +10,7 @@ const SAND: TileTerrainId = TileTerrainId(1);
 
 fn tileset() -> TileSetAsset {
     TileSetAsset {
+        animations: Vec::new(),
         image: "0193a100-1111-7000-8000-000000000001".parse().unwrap(),
         layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
         sampler: Default::default(),

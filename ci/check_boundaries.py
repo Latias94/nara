@@ -1665,7 +1665,7 @@ def check_retired_camera_tokens(root=Path(".")):
         raise SystemExit("\n".join(violations))
 
 
-def check_rust_sources():
+def check_rust_sources(root=Path(".")):
     prohibited = re.compile(
         r"\bpub\s+mod\s+__private\b|\b__RuntimeDriverPort\b|"
         r"\b(?:std::)?process::abort\s*\(|\b(?:std::)?mem::forget\s*\("
@@ -1680,9 +1680,24 @@ def check_rust_sources():
             raise SystemExit(
                 f"{path} is a raw WGSL shader; author stock shaders as WESL in the owning crate's shaders/ directory"
             )
-        if not path.endswith(".rs") or not Path(path).is_file():
+        file = root / path
+        if not path.endswith(".rs") or not file.is_file():
             continue
-        for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        source = file.read_text(encoding="utf-8")
+        parts = Path(path).parts
+        if (len(parts) >= 4 and parts[0] == "crates" and parts[1] != "nara_core"
+                and parts[2] == "src" and "tests" not in parts and file.name != "tests.rs"
+                and "is_symlink" in source):
+            tests = rust_test_ranges(read_rust_sources(root.joinpath(*parts[:3])))[file]
+            tokens = list(rust_tokens(source))
+            for index, (word, offset) in enumerate(tokens):
+                if (word == "is_symlink" and index and tokens[index - 1][0] == "."
+                        and index + 1 < len(tokens) and tokens[index + 1][0] == "("
+                        and not any(start <= offset < end for start, end in tests)):
+                    number = source.count("\n", 0, offset) + 1
+                    raise SystemExit(f"{path}:{number} use nara_core::fs::{{is_link, is_link_at}} "
+                                     "to detect Windows junctions and reparse points")
+        for number, line in enumerate(source.splitlines(), 1):
             if not line.lstrip().startswith("//") and prohibited.search(line):
                 raise SystemExit(f"{path}:{number} uses a retired pattern: {line.strip()}")
 

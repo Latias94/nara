@@ -546,7 +546,7 @@ fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product
     let frames = "0193a100-1111-7000-8000-000000000023";
     for (name, id, importer, source) in [
         ("walls.tileset.ron", tileset, "nara.tileset", format!(r#"TileSet(image: "{PNG}", layout: (tile_size: (1.0, 1.0), columns: 1, rows: 1), tiles: [(solid: true)])"#)),
-        ("actor.flipbook.ron", frames, "nara.sprite-animation", r#"(clips: [(name: "idle", mode: once, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_nanos: 100000000)])])"#.into()),
+        ("actor.flipbook.ron", frames, "nara.sprite-animation", r#"(clips: [(name: "idle", mode: Once, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_ns: 100000000)])])"#.into()),
     ] {
         fs::write(assets.join(name), source).unwrap();
         fs::write(assets.join(format!("{name}.meta")), format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#)).unwrap();

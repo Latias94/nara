@@ -23,6 +23,7 @@ const IMAGE: &str = "0193f100-2222-7000-8000-000000000033";
 
 fn tileset() -> TileSetAsset {
     TileSetAsset {
+        animations: Vec::new(),
         image: IMAGE.parse().unwrap(),
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,

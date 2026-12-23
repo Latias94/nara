@@ -30,10 +30,10 @@ fn material_shader_rejects_invalid_wire_and_limits() {
         Err(Error::HookAbi(0))
     ));
     bytes[8] = 1;
-    bytes[4] = 1;
+    bytes[4] = 2;
     assert!(matches!(
         Shader3dAsset::from_cooked(&bytes),
-        Err(Error::Version(1))
+        Err(Error::Version(2))
     ));
     // Mutate each independent digest, recomputing the outer checksum. A valid
     // envelope alone must never authorize a stale base, interface or PSO key.

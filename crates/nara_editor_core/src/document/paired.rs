@@ -286,14 +286,30 @@ impl DocumentWorkspace {
     ) -> Result<bool, EditorError> {
         self.require_idle_for_edit()?;
         let mut staged = BTreeMap::new();
-        let locks = super::disk::lock_documents(
-            disks.values().filter_map(super::EditorDocument::path),
-            DocumentLock::deadline(),
-        )?;
+        let deadline = DocumentLock::deadline();
+        let mut conflicts = BTreeSet::new();
+        let locks = loop {
+            let paths = disks
+                .values()
+                .filter_map(super::EditorDocument::path)
+                .filter(|path| !conflicts.contains(*path));
+            match super::disk::lock_documents(paths, deadline) {
+                Ok(locks) => break locks,
+                Err(EditorError::ExternalModification(path)) if conflicts.insert(path.clone()) => {}
+                Err(error) => return Err(error),
+            }
+        };
         let mut saved_changes = BTreeSet::new();
         for (id, disk) in disks {
             let local = self.session(id)?;
-            let next = local.stage_disk_source(disk, &locks)?;
+            let next = if let Some(path) = disk.path().filter(|path| conflicts.contains(*path)) {
+                if !local.is_dirty() {
+                    return Err(EditorError::ExternalModification(path.to_owned()));
+                }
+                local.stage_reload(super::disk::DiskReload::Unchanged, Some(path.to_owned()))?
+            } else {
+                local.stage_disk_source(disk, &locks)?
+            };
             if let Some(next) = next {
                 if next.document.saved_scene != local.document.saved_scene {
                     saved_changes.insert(id);

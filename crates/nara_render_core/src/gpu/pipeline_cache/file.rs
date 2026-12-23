@@ -68,6 +68,7 @@ fn read_payload(mut reader: impl Read, file_len: u64, identity: blake3::Hash) ->
 }
 
 pub(super) fn write(path: &Path, identity: blake3::Hash, payload: &[u8]) -> io::Result<()> {
+    nara_core::vfs::reject_link_components(path)?;
     nara_core::vfs::write_atomic_ephemeral(path, &encode(identity, payload)?)
 }
 

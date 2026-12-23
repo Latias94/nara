@@ -586,6 +586,47 @@ fn disabled_producer_is_discovered_after_owner_despawns_before_first_extract() {
 }
 
 #[test]
+fn rebuilt_policy_keeps_unspawned_camera_alive() {
+    let mut world = World::new();
+    let rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
+        .unwrap()
+        .into_descriptor()
+        .with_refresh_policy(PlanarReflectionRefreshPolicy::EveryNFrames(3));
+    extract_planar_reflections(&mut world);
+    assert!(world.get::<Camera>(rig.camera_entity).is_some());
+}
+
+#[test]
+fn external_read_forces_refresh_during_cadence_skip() {
+    let mut world = World::new();
+    let main = primary_view(world.spawn(Camera::pbr_3d()).id());
+    let rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
+        .unwrap()
+        .with_refresh_policy(PlanarReflectionRefreshPolicy::EveryNFrames(4));
+    let image = rig.target.image();
+    world.spawn((rig, AlwaysRenderPlanarReflection));
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(extent())),
+        2
+    );
+    let other = RenderImage2d::allocate_handle().unwrap();
+    let mut targets = world.resource_mut::<RenderImageTargets>();
+    targets.insert(RenderImagePacket::new(other, extent()).unwrap());
+    targets.add_dependency(RenderTargetDependency {
+        producer: image,
+        consumer: RenderTarget::Image(other),
+    });
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(extent())),
+        2
+    );
+    assert_eq!(
+        world.resource::<RenderImageTargets>().state(image),
+        ImageTargetState::Active
+    );
+}
+
+#[test]
 fn manually_held_rig_survives_automatic_extraction() {
     let mut world = World::new();
     let rig = WaterPlanarReflectionRig3d::create(

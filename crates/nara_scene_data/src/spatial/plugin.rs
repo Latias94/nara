@@ -163,7 +163,7 @@ impl Plugin for SpatialPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         register_spatial(app.world_mut()?);
         crate::lifecycle::install_despawn_systems(app)?;
-        #[cfg(feature = "schema")]
+        #[cfg(feature = "runtime")]
         register_schemas(app)?;
         install_publication(app)?;
         super::origin::install(app)?;
@@ -194,13 +194,13 @@ impl Plugin for SpatialPlugin {
         install_frame_handoffs(app)
     }
 
-    #[cfg(feature = "schema")]
+    #[cfg(feature = "runtime")]
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         register_schemas(app)
     }
 }
 
-#[cfg(feature = "schema")]
+#[cfg(feature = "runtime")]
 fn register_schemas(app: &mut App) -> Result<(), PluginError> {
     use nara_reflect::{RegisterSchema, component_registry};
 

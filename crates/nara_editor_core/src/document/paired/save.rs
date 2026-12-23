@@ -189,6 +189,15 @@ impl DocumentWorkspace {
             }
             let count = paths.len();
             let transaction = if count > 1 {
+                // Admission can change after each write. Lock every open baseline
+                // once in canonical order, including moved source paths.
+                journal.locks = Some(crate::document::disk::lock_documents(
+                    paths
+                        .iter()
+                        .map(|(_, p)| p.as_path())
+                        .chain(self.sessions.values().filter_map(|s| s.document.path())),
+                    journal.deadline,
+                )?);
                 journal.prepare(project, self, &paths)?;
                 let sessions = self
                     .sessions
@@ -208,6 +217,7 @@ impl DocumentWorkspace {
                     |asset| project.asset_hint(asset),
                     staged,
                     journal.deadline,
+                    journal.locks.as_ref(),
                 ) {
                     if let Some((sessions, obligations)) = transaction {
                         self.sessions = sessions;
@@ -387,6 +397,7 @@ impl DocumentWorkspace {
             journal
                 .as_ref()
                 .map_or_else(DocumentLock::deadline, |j| j.deadline),
+            None,
         )
     }
 
@@ -397,16 +408,17 @@ impl DocumentWorkspace {
         hint: impl Fn(AssetId) -> Option<nara_core::vfs::VfsPath>,
         staged: Option<StagedDocument>,
         deadline: std::time::Instant,
+        transaction_locks: Option<&nara_editor_animation::document_lock::DocumentLockSet>,
     ) -> Result<(), EditorError> {
         self.require_idle_for_edit()?;
         let mut next = self.session(id)?.stage_edit();
         next.refresh_asset_hints(hint);
         if next.revision() == self.session(id)?.revision() {
-            return self.save_staged(id, path, staged, deadline);
+            return self.save_staged(id, path, staged, deadline, transaction_locks);
         }
         let projections = self.validate(&self.sources, &[(id, &next)], None, true)?;
         let original = self.sessions.insert(id, next).expect("open document");
-        if let Err(error) = self.save_staged(id, path, staged, deadline) {
+        if let Err(error) = self.save_staged(id, path, staged, deadline, transaction_locks) {
             self.sessions.insert(id, original);
             self.note_history_conflict(&error);
             return Err(error);
@@ -644,6 +656,7 @@ impl DocumentWorkspace {
             journal
                 .as_ref()
                 .map_or_else(DocumentLock::deadline, |j| j.deadline),
+            None,
         )
     }
 
@@ -653,6 +666,7 @@ impl DocumentWorkspace {
         path: &Path,
         staged: Option<StagedDocument>,
         deadline: std::time::Instant,
+        transaction_locks: Option<&nara_editor_animation::document_lock::DocumentLockSet>,
     ) -> Result<(), EditorError> {
         self.require_idle_for_edit()?;
         let session = self.session(document)?;
@@ -675,12 +689,18 @@ impl DocumentWorkspace {
             .iter()
             .filter(|&&id| id != document || moved)
             .filter_map(|id| self.sessions.get(id)?.document.path());
-        let locks = crate::document::disk::lock_documents(baselines.chain([path]), deadline)?;
+        let local;
+        let locks = if let Some(locks) = transaction_locks {
+            locks
+        } else {
+            local = crate::document::disk::lock_documents(baselines.chain([path]), deadline)?;
+            &local
+        };
         for id in checked {
             if id != document || moved {
                 self.session(id)?
                     .document
-                    .check_locked_baseline(&locks)
+                    .check_locked_baseline(locks)
                     .inspect_err(|error| self.note_history_conflict(error))?;
             }
         }

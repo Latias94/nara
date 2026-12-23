@@ -80,6 +80,7 @@ fn fire_wake(slot: &WakeSlot) {
 }
 
 pub struct HotReload {
+    retirements: super::jobs::RetirementTracker,
     assets: Arc<PreviewAssets>,
     stop: Arc<AtomicBool>,
     wake: WakeSlot,
@@ -93,7 +94,8 @@ pub struct HotReload {
 }
 
 impl HotReload {
-    pub fn start(
+    pub(super) fn start(
+        retirements: super::jobs::RetirementTracker,
         project_root: PathBuf,
         asset_directory: PathBuf,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -228,7 +230,7 @@ impl HotReload {
             Err(error) => {
                 stop.store(true, Ordering::Relaxed);
                 let _ = commands.send(WatchCommand::Stop);
-                super::jobs::reap(move || {
+                retirements.reap(move || {
                     let _ = watcher_thread.join();
                 });
                 return Err(error);
@@ -236,6 +238,7 @@ impl HotReload {
         };
 
         Ok(Self {
+            retirements,
             assets: Arc::new(PreviewAssets::default()),
             stop,
             wake: wake_slot,
@@ -325,7 +328,7 @@ impl HotReload {
     pub(super) fn retire(mut self) {
         self.stop_workers();
         let handles = [self.watcher_thread.take(), self.loader_thread.take()];
-        super::jobs::reap(move || {
+        self.retirements.reap(move || {
             for handle in handles.into_iter().flatten() {
                 let _ = handle.join();
             }
@@ -600,6 +603,7 @@ fn idle_watch_sleeps_until_native_change_or_explicit_deadline() {
     std::fs::create_dir(&assets).unwrap();
     let (tx, rx) = mpsc::channel();
     let watch = HotReload::start(
+        Default::default(),
         root.path().into(),
         assets.clone(),
         Some(Arc::new(move || {
@@ -633,6 +637,7 @@ fn failed_watch_stays_asleep_and_shutdown_interrupts_wait() {
     let root = tempfile::tempdir().unwrap();
     let (tx, rx) = mpsc::channel();
     let watch = HotReload::start(
+        Default::default(),
         root.path().join("absent"),
         root.path().join("assets"),
         Some(Arc::new(move || {

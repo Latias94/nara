@@ -79,6 +79,7 @@ impl Workspace {
             assets
         });
         match HotReload::start(
+            self.retirements.clone(),
             self.project.directory().to_owned(),
             self.project.asset_directory().to_owned(),
             self.wake.clone(),

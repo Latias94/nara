@@ -274,7 +274,7 @@ impl TileSet {
         image: impl Into<nara_asset::TextureRef>,
         asset: &TileSetAsset,
     ) -> Result<Self, TileSetAssetError> {
-        let mut set = Self::from_image(image, asset.layout.geometry()).with_sampler(asset.sampler);
+        let mut set = Self::from_image(image, asset.layout.clone()).with_sampler(asset.sampler);
         set.animations = Arc::new(nara_render_data::tile_animation_table(asset)?);
         Ok(set)
     }

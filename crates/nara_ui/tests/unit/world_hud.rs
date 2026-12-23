@@ -106,10 +106,9 @@ fn two_dimensional_batch_clamps_anchors_filters_visibility_and_clears_stale_rows
     let world = app.world_mut().unwrap();
     // The live camera has already moved to the next frame's mask.
     let camera = world.resource::<ExtractedViews>().as_slice()[0].camera_entity;
-    world.entity_mut(camera).insert((
-        nara_render_data::Camera::flat_2d().with_render_layers(RenderLayers::layer(1)),
-        RenderLayers::layer(1),
-    ));
+    world
+        .entity_mut(camera)
+        .insert(nara_render_data::Camera::flat_2d().with_render_layers(RenderLayers::layer(1)));
     let mut label = WorldLabel::new("Name");
     label.offset = Vec3::new(1.0, 2.0, 0.0);
     label.max_distance = 4.0;

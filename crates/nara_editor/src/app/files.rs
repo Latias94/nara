@@ -200,15 +200,14 @@ impl EditorApp {
                     .any(|part| matches!(part, std::path::Component::ParentDir)),
                 "Path traversal is not allowed"
             );
-            let destination = ws.project.asset_directory().join(path);
+            let destination = nara_core::vfs::join_native_path(ws.project.asset_directory(), path);
             let name = destination.file_name().context("Missing scene name")?;
-            let parent = destination
-                .parent()
-                .context("Missing scene folder")?
-                .canonicalize()?;
+            let parent = nara_core::fs::CanonicalPath::resolve_existing(
+                destination.parent().context("Missing scene folder")?,
+            )?;
             let relative: VfsPath = ws
                 .project
-                .relative_document_path(&parent.join(name))
+                .relative_document_path(&parent.join_portable(name))
                 .context("Choose a scene inside this project's assets directory")?;
             ensure!(
                 nara_editor_core::AssetKind::of(&relative) == nara_editor_core::AssetKind::Scene,
@@ -235,7 +234,16 @@ impl EditorApp {
 
     pub(super) fn replace_project(&mut self, dir: &Path) -> bool {
         let wake = self.make_wake();
-        match Workspace::open(dir, self.trust_default, wake) {
+        if let Some(current) = self.workspace.as_mut()
+            && let Ok(next) = nara_core::fs::CanonicalPath::resolve_existing(dir)
+            && nara_core::vfs::same_path(&next, current.project.directory())
+        {
+            // Fence the final rename before indexing this root again. If opening
+            // fails, the current project remains usable with a new gate.
+            current.project.renew_publication();
+            current.asset_scan_revision = current.asset_scan_revision.wrapping_add(1);
+        }
+        match Workspace::open_tracked(dir, self.trust_default, wake, self.retirements.clone()) {
             Ok(mut ws) => {
                 // Release the previous endpoint before reopening the same project.
                 self.services.cancel_pending();

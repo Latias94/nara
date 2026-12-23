@@ -92,7 +92,7 @@ fn animation_assets_follow_scene_dependencies_and_revalidate_warm_cooks() {
             "actor.flipbook.ron",
             frames,
             "nara.sprite-animation",
-            r#"(clips: [(name: "idle", mode: once, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_nanos: 100000000)])])"#,
+            r#"(clips: [(name: "idle", mode: Once, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_ns: 100000000)])])"#,
         ),
         (
             "actor.anim.ron",
@@ -262,7 +262,7 @@ fn export_includes_indexed_flipbooks_without_admitting_new_sources() {
         "[project]\nname='Sprites'\nversion='0.1.0'\n[delivery]\n",
     )
     .unwrap();
-    let source = r#"(clips: [(name: "idle", mode: ping_pong, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_nanos: 2)])])"#;
+    let source = r#"(clips: [(name: "idle", mode: PingPong, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_ns: 2)])])"#;
     fs::write(assets.join("old.flipbook.ron"), source).unwrap();
     let sidecar = format!(
         r#"AssetMeta(id: "{ENTRY}", importer: "{}", settings: ())"#,

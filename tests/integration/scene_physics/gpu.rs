@@ -67,6 +67,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
                 tileset,
                 NpakEntryKind::TileSet,
                 TileSetAsset {
+                    animations: Vec::new(),
                     image: texture,
                     layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
                     sampler: SamplerDescriptor::NEAREST_CLAMP,

@@ -464,15 +464,100 @@ fn process_line(messages: &MessageSink, line: OutputLine) {
     });
 }
 
-/// Ownership moves into the retirement thread. If spawning fails, dropping the
-/// join handles detaches already-cancelled workers without blocking the host.
-pub(super) fn reap(finish: impl FnOnce() + Send + 'static) {
-    if let Err(error) = thread::Builder::new()
-        .name("nara-editor-retire".into())
-        .spawn(finish)
-    {
-        eprintln!("Could not start editor retirement thread: {error}");
+/// Shared by every workspace opened by one editor host.
+#[derive(Clone, Default)]
+pub(crate) struct RetirementTracker {
+    handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    draining: Arc<Mutex<Vec<(PathBuf, nara_core::fs::PublishGate)>>>,
+}
+
+impl RetirementTracker {
+    pub(super) fn retire_project(
+        &self,
+        root: PathBuf,
+        gate: nara_core::fs::PublishGate,
+        finish: impl FnOnce() + Send + 'static,
+    ) {
+        let draining = self.draining.clone();
+        draining.lock().unwrap().push((root.clone(), gate.clone()));
+        self.reap(move || {
+            gate.synchronize();
+            let mut pending = draining.lock().unwrap();
+            if let Some(index) = pending.iter().position(|(path, _)| path == &root) {
+                pending.swap_remove(index);
+            }
+            drop(pending);
+            finish();
+        });
     }
+
+    pub(super) fn before_open(&self, root: &std::path::Path) -> io::Result<()> {
+        let root = nara_core::fs::CanonicalPath::resolve_existing(root)?;
+        let pending = self.draining.lock().unwrap().clone();
+        for (path, gate) in pending {
+            if nara_core::vfs::same_path(&root, &path) {
+                gate.synchronize();
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reap(&self, finish: impl FnOnce() + Send + 'static) {
+        // Retain the closure if the OS refuses a new thread. In that exceptional
+        // case finish synchronously so a supervised process is never orphaned.
+        let work = Arc::new(Mutex::new(Some(finish)));
+        let worker = work.clone();
+        match thread::Builder::new()
+            .name("nara-editor-retire".into())
+            .spawn(move || {
+                let finish = worker.lock().unwrap().take().unwrap();
+                finish();
+            }) {
+            Ok(handle) => self.handles.lock().unwrap().push(handle),
+            Err(error) => {
+                eprintln!("Could not start editor retirement thread: {error}");
+                let finish = work.lock().unwrap().take().unwrap();
+                finish();
+            }
+        }
+    }
+
+    pub(crate) fn reap_finished(&self) -> bool {
+        let mut handles = self.handles.lock().unwrap();
+        let mut index = 0;
+        while index < handles.len() {
+            if handles[index].is_finished() {
+                let _ = handles.swap_remove(index).join();
+            } else {
+                index += 1;
+            }
+        }
+        handles.is_empty()
+    }
+
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.reap_finished() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+}
+
+#[test]
+fn exit_waits_for_previous_and_current_workspace_retirements() {
+    let app = RetirementTracker::default();
+    let (release, gate) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    app.clone().reap(move || gate.recv().unwrap());
+    app.reap(move || tx.send(()).unwrap());
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!app.wait(Duration::ZERO));
+    release.send(()).unwrap();
+    assert!(app.wait(Duration::from_secs(2)));
 }
 
 #[cfg(test)]
@@ -611,7 +696,7 @@ mod tests {
             std::fs::write(root.path().join(CHILD), []).unwrap();
             let project = root.path().to_owned();
             let (tx, rx) = mpsc::channel();
-            let scheduler = super::super::Scheduler::new().unwrap();
+            let mut scheduler = super::super::Scheduler::new().unwrap();
             let job = Job::spawn(
                 &scheduler.submitter(),
                 "test",
@@ -651,7 +736,10 @@ mod tests {
             }
             drop(job);
             assert!(start.elapsed() < timeout);
-            assert!(rx.recv_timeout(timeout).unwrap());
+            let tracker = RetirementTracker::default();
+            tracker.reap(scheduler.retire());
+            assert!(tracker.wait(timeout));
+            assert!(rx.try_recv().unwrap());
         }
     }
 }

@@ -174,6 +174,12 @@ impl TilemapSnapshot {
     pub fn pending(&self, consumer: TilemapConsumer) -> Option<TileRect> {
         self.pending[consumer as usize]
     }
+    pub fn collision_chunk(&self, key: TilePoint) -> Option<&Chunk> {
+        self.chunks.get(&key)
+    }
+    pub fn collision_chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
     pub fn collision_chunks(&self) -> impl Iterator<Item = (TilePoint, &Chunk)> {
         self.chunks.iter().map(|(&key, cells)| (key, cells))
     }

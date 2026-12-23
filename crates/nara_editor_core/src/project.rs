@@ -144,6 +144,7 @@ pub enum ModelRequirement {
 /// An opened project's tooling manifest, asset root, and saved editor entry scene.
 #[derive(Clone)]
 pub struct EditorProject {
+    publish_gate: nara_core::fs::PublishGate,
     pub save_recovery: crate::SaveRecoveryReport,
     products: Option<std::sync::Arc<dyn ModelProducts>>,
     directory: PathBuf,
@@ -203,6 +204,7 @@ impl EditorProject {
             &(&manifest.paths).into(),
         )?;
         let mut project = Self {
+            publish_gate: Default::default(),
             save_recovery,
             products: None,
             directory,
@@ -473,12 +475,25 @@ impl EditorProject {
         Ok(Some(record.stable_id()))
     }
 
+    /// Shared by all background copies of this project's current generation.
+    pub fn publish_gate(&self) -> &nara_core::fs::PublishGate {
+        &self.publish_gate
+    }
+
+    pub fn renew_publication(&mut self) {
+        self.publish_gate.revoke();
+        self.publish_gate.synchronize();
+        self.publish_gate = Default::default();
+    }
+
     fn scan(&self, mode: AssetScanMode) -> Result<ProjectAssetDatabase, ProjectError> {
-        Ok(ProjectAssetDatabase::scan_with_options(
+        Ok(ProjectAssetDatabase::scan_guarded(
             &self.directory,
             std::slice::from_ref(&self.asset_prefix),
             mode,
             &(&self.manifest.paths).into(),
+            &Default::default(),
+            &self.publish_gate,
         )?)
     }
 
@@ -570,9 +585,11 @@ impl EditorProject {
             .as_str()
             .rsplit_once('/')
             .unwrap_or(("", path.as_str()));
-        let parent = nara_core::vfs::join_native_path(root.root(), parent).canonicalize()?;
+        let parent = nara_core::fs::CanonicalPath::resolve_existing(
+            &nara_core::vfs::join_native_path(root.root(), parent),
+        )?;
         within(&parent, root.root())?;
-        let physical = parent.join(name);
+        let physical = parent.join_portable(name);
         crate::document::check_document_file(&physical)?;
         Ok(physical)
     }
@@ -678,11 +695,11 @@ impl EditorProject {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "use a portable scene filename")
             })?;
-        let parent = destination
-            .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "scene path has no parent"))?
-            .canonicalize()?;
-        let destination = parent.join(filename);
+        let parent = destination.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "scene path has no parent")
+        })?;
+        let parent = nara_core::fs::CanonicalPath::resolve_existing(parent)?;
+        let destination = parent.join_portable(filename);
         let path = self.relative_document_path(&destination)?;
         if AssetKind::of(&path) != AssetKind::Scene
             || path.as_str().split('/').any(|part| part.starts_with('.'))
@@ -745,8 +762,8 @@ impl EditorProject {
         if previous.path() != key {
             let old_path =
                 nara_core::vfs::join_native_path(&self.directory, previous.path().as_str());
-            match old_path.canonicalize() {
-                Ok(actual) if actual != destination => return Ok(()),
+            match nara_core::fs::CanonicalPath::resolve_existing(&old_path) {
+                Ok(actual) if !nara_core::vfs::same_path(&actual, destination) => return Ok(()),
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
             }
@@ -1089,8 +1106,10 @@ fn document_at(
 }
 
 fn is_exact_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && path.canonicalize().is_ok_and(|resolved| resolved == path)
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && !nara_core::fs::is_link(&metadata))
+        && nara_core::fs::CanonicalPath::resolve_existing(path)
+            .is_ok_and(|resolved| nara_core::vfs::same_path(&resolved, path))
 }
 
 fn read_small(path: &Path) -> io::Result<String> {
@@ -1108,7 +1127,9 @@ fn read_small(path: &Path) -> io::Result<String> {
 }
 
 fn within(candidate: &Path, root: &Path) -> io::Result<()> {
-    if !candidate.starts_with(root) {
+    if !nara_core::fs::CanonicalPath::resolve_existing(root)?
+        .contains(&nara_core::fs::CanonicalPath::resolve(candidate)?)
+    {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())

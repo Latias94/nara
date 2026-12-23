@@ -14,7 +14,7 @@ nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_physics3d = { workspace = true, optional = true }
-nara_reflect = { workspace = true, features = ["postcard"] }
+nara_reflect = { workspace = true, features = ["postcard", "runtime"] }
 nara_scene.workspace = true
 ron = { workspace = true, optional = true }
 serde.workspace = true

@@ -11,7 +11,7 @@ use std::{
 
 use nara_asset::source::content_digest;
 use nara_core::{
-    fs::{is_link, open_nofollow_options},
+    fs::{CanonicalPath, is_link, open_nofollow_options},
     vfs::lock_file_exclusive_with_timeout,
 };
 
@@ -54,23 +54,27 @@ impl DocumentLock {
 
 fn lock_identity(path: &Path) -> Result<(PathBuf, PathBuf), DocumentLockError> {
     let name = document_name(path)?;
-    let parent = document_parent(path).canonicalize()?;
-    let target = parent.join(name);
-    #[cfg(windows)]
+    let parent = CanonicalPath::resolve_existing(document_parent(path))?;
+    let target = parent.join_portable(name);
+    let exists = regular_file_exists(&target)?;
+    #[cfg(any(windows, target_os = "macos"))]
     let hash = {
         // Normalize existing 8.3 spellings for the lock key only. Keep I/O on the
         // original final component under the canonical parent.
         let canonical;
-        let name = if regular_file_exists(&target)? {
-            canonical = target.canonicalize()?;
+        let name = if exists {
+            canonical = CanonicalPath::resolve_existing(&target)?;
             document_name(&canonical)?
         } else {
             name
         };
         content_digest(name.to_string_lossy().to_uppercase().as_bytes())
     };
-    #[cfg(not(windows))]
-    let hash = content_digest(name.as_encoded_bytes());
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let hash = {
+        let _ = exists;
+        content_digest(name.as_encoded_bytes())
+    };
     let key = u128::from_le_bytes(*hash.first_chunk().expect("document digest is 32 bytes"));
     let lock_path = parent.join(format!(".nara-save-{key:032x}.lock"));
     Ok((lock_path, target))
@@ -192,6 +196,22 @@ mod tests {
     use nara_core::fs::FileIdentity;
 
     #[test]
+    fn case_aliases_use_platform_lock_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("walk.anim.ron");
+        let upper = dir.path().join("Walk.anim.ron");
+        for exists in [false, true] {
+            if exists {
+                std::fs::write(&lower, b"clip").unwrap();
+            }
+            assert_eq!(
+                lock_identity(&lower).unwrap().0 == lock_identity(&upper).unwrap().0,
+                cfg!(any(windows, target_os = "macos"))
+            );
+        }
+    }
+
+    #[test]
     fn first_save_and_reopen_share_the_same_advisory_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("walk.anim.ron");
@@ -221,7 +241,7 @@ fn reversed_sets_share_order_aliases_and_one_deadline() {
     drop(DocumentLockSet::acquire_until(paths, DocumentLock::deadline()).unwrap());
     let last = reverse.last_key_value().unwrap().1[0].0;
     let _held = DocumentLock::lock_exclusive(last).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(25);
+    let deadline = Instant::now() + Duration::from_millis(100);
     assert!(
         matches!(DocumentLockSet::acquire_until(paths, deadline), Err((path, DocumentLockError::Io(e))) if path == last && e.kind() == io::ErrorKind::TimedOut)
     );

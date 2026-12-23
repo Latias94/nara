@@ -17,7 +17,7 @@ use nara_render_frame::material::{
 use super::compile_material_3d;
 
 const MAGIC: [u8; 4] = *b"NM3S";
-const VERSION: u32 = 2;
+const VERSION: u32 = 1;
 const CLOUD: u8 = 1;
 const WIND: u8 = 2;
 const HISTORY: u8 = 4;
@@ -47,7 +47,7 @@ impl Shader3dAsset {
         &self.0
     }
 
-    /// Encodes NM3S v2 with hook ABI v1, little-endian scalars, and a BLAKE3 digest.
+    /// Encodes NM3S v1 with hook ABI v1, little-endian scalars, and a BLAKE3 digest.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, Shader3dAssetError> {
         let shader = self.compiled();
         if shader.generated_parameters && shader.parameter_layout().is_none() {

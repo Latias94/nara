@@ -943,6 +943,8 @@ fn replacing_workspace_revokes_before_blocked_job_exits() {
     use std::{sync::mpsc, time::Duration};
     let (_first, old) = fixture();
     let (_second, mut next) = fixture();
+    let tracker = old.retirements.clone();
+    next.retirements = tracker.clone();
     let (started, ready) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let (done, finished) = mpsc::channel();
@@ -958,6 +960,9 @@ fn replacing_workspace_revokes_before_blocked_job_exits() {
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
     next.replace_previous(old);
     assert!(context.cancelled());
+    next.shutdown();
+    assert!(!tracker.wait(Duration::ZERO));
     release.send(()).unwrap();
+    assert!(tracker.wait(Duration::from_secs(5)));
     assert!(finished.recv_timeout(Duration::from_secs(5)).unwrap());
 }

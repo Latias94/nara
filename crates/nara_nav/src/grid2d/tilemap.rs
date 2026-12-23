@@ -1,5 +1,7 @@
 use glam::Vec2;
-use nara_asset::tilemap::{SYNC_CHUNK_SIDE, TileRect, TilemapConsumer, TilemapMutationLog};
+use nara_asset::tilemap::{
+    SYNC_CHUNK_SIDE, TileRect, TilemapConsumer, TilemapMutationLog, TilemapSnapshot,
+};
 
 use super::{GridNav2d, GridNavError};
 
@@ -56,15 +58,43 @@ fn patch_tilemap(
     let radius = f64::from(agent_radius) / f64::from(size);
     // Distance from a candidate cell center to the nearest edge of a solid square.
     let margin = (radius - 0.5).ceil().max(0.0) as i32;
-    loop {
-        let Some(mut patch) = TilePatch::capture(log, bounds, size, margin, rebuild)? else {
+    patch_with_retry(grid, log, bounds, margin, rebuild, radius, || {})
+}
+
+const MAX_OPTIMISTIC_RETRIES: usize = 8;
+
+fn patch_with_retry(
+    grid: &mut GridNav2d,
+    log: &TilemapMutationLog,
+    bounds: TileRect,
+    margin: i32,
+    rebuild: bool,
+    radius: f64,
+    mut before_publish: impl FnMut(),
+) -> Result<usize, GridNavError> {
+    let size = grid.cell_size();
+    for _ in 0..MAX_OPTIMISTIC_RETRIES {
+        let Some(mut patch) =
+            TilePatch::capture(&mut log.snapshot(), bounds, size, margin, rebuild)?
+        else {
             return Ok(0);
         };
         patch.inflate(radius)?;
-        if let Some(scanned) = patch.publish(grid, log, bounds) {
+        before_publish();
+        grid.apply_blocks();
+        if let Some(scanned) = patch.publish(grid, &mut log.snapshot(), bounds) {
             return Ok(scanned);
         }
     }
+    // Keep the same revision through dilation and publication under contention.
+    let mut state = log.snapshot();
+    let Some(mut patch) = TilePatch::capture(&mut state, bounds, size, margin, rebuild)? else {
+        return Ok(0);
+    };
+    patch.inflate(radius)?;
+    patch
+        .publish(grid, &mut state, bounds)
+        .ok_or(GridNavError::InvalidTilemapGrid)
 }
 
 fn intersect(a: TileRect, b: TileRect) -> Option<TileRect> {
@@ -91,13 +121,12 @@ struct TilePatch {
 
 impl TilePatch {
     fn capture(
-        log: &TilemapMutationLog,
+        state: &mut TilemapSnapshot,
         bounds: TileRect,
         size: f32,
         margin: i32,
         rebuild: bool,
     ) -> Result<Option<Self>, GridNavError> {
-        let mut state = log.snapshot();
         if state.tile_size() != Vec2::splat(size) {
             return Err(GridNavError::InvalidTilemapGrid);
         }
@@ -133,14 +162,27 @@ impl TilePatch {
             }
         } else {
             let chunks = input.chunks();
-            for (chunk, cells) in state.collision_chunks() {
-                if !chunks.contains(chunk) {
-                    continue;
+            let mut visit =
+                |cells: &std::collections::BTreeMap<_, nara_asset::tilemap::TileDefinition>| {
+                    for (&(x, y), tile) in cells {
+                        if tile.solid && !tile.one_way && input.contains((x, y)) {
+                            let index = patch.index(x, y);
+                            patch.blocked[index] = true;
+                        }
+                    }
+                };
+            if area(chunks) <= state.collision_chunk_count() {
+                for y in chunks.min.1..=chunks.max.1 {
+                    for x in chunks.min.0..=chunks.max.0 {
+                        if let Some(cells) = state.collision_chunk((x, y)) {
+                            visit(cells);
+                        }
+                    }
                 }
-                for (&(x, y), tile) in cells {
-                    if tile.solid && !tile.one_way && input.contains((x, y)) {
-                        let index = patch.index(x, y);
-                        patch.blocked[index] = true;
+            } else {
+                for (chunk, cells) in state.collision_chunks() {
+                    if chunks.contains(chunk) {
+                        visit(cells);
                     }
                 }
             }
@@ -208,19 +250,16 @@ impl TilePatch {
     fn publish(
         self,
         grid: &mut GridNav2d,
-        log: &TilemapMutationLog,
+        state: &mut TilemapSnapshot,
         bounds: TileRect,
     ) -> Option<usize> {
-        grid.apply_blocks();
         let scanned = area(self.output);
-        let mut state = log.snapshot();
         if state.revisions().edit_revision != self.revision
             || state.tile_size() != Vec2::splat(grid.cell_size())
         {
             return None;
         }
-        // Publish only the validated output rows. All dilation, allocation and
-        // pending rectangle work is complete before taking this second lock.
+        // Publish only the validated output rows.
         let row_len = width(self.output);
         let x = self.output.min.0;
         for y in self.output.min.1..=self.output.max.1 {
@@ -244,6 +283,45 @@ mod tests {
     use super::super::GridCell;
     use super::*;
     use nara_asset::tilemap::TileDefinition;
+
+    #[test]
+    fn continuous_edits_fall_back_to_locked_rebuild() {
+        let log = TilemapMutationLog::new(Vec2::ONE);
+        let mut grid = GridNav2d::new(64, 32, 1., Vec2::ZERO).unwrap();
+        log.record(
+            (320, 0),
+            TileDefinition {
+                solid: true,
+                ..Default::default()
+            },
+        );
+        let mut attempts = 0;
+        let n = patch_with_retry(
+            &mut grid,
+            &log,
+            TileRect {
+                min: (0, 0),
+                max: (63, 31),
+            },
+            0,
+            true,
+            0.,
+            || {
+                attempts += 1;
+                log.record(
+                    (33, 0),
+                    TileDefinition {
+                        solid: true,
+                        ..Default::default()
+                    },
+                );
+            },
+        )
+        .unwrap();
+        assert_eq!((n, attempts), (2048, MAX_OPTIMISTIC_RETRIES));
+        assert_eq!(log.revisions().nav_rev, log.revisions().edit_revision);
+        assert!(!grid.is_walkable(GridCell::new(33, 0), 1));
+    }
 
     #[test]
     fn interval_dilation_matches_square_distance_on_sparse_and_dense_maps() {
@@ -319,14 +397,14 @@ mod tests {
         };
         log.record((1, 0), solid);
         let bounds = TileRect::cell(0, 0).union(TileRect::cell(9, 0));
-        let mut patch = TilePatch::capture(&log, bounds, 1., 1, false)
+        let mut patch = TilePatch::capture(&mut log.snapshot(), bounds, 1., 1, false)
             .unwrap()
             .unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| log.record((8, 0), solid));
             patch.inflate(1.).unwrap();
         });
-        assert_eq!(patch.publish(&mut grid, &log, bounds), None);
+        assert_eq!(patch.publish(&mut grid, &mut log.snapshot(), bounds), None);
         assert_eq!(grid.revision(), 0);
         assert_eq!(log.revisions().nav_rev, 0);
         assert_eq!(grid.update_tilemap_region(&log, 1.).unwrap(), 10);

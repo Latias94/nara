@@ -157,7 +157,13 @@ impl RenderImageTargets {
         if state == ImageTargetState::Removed {
             self.remove(image);
         } else if let Some(&index) = self.indices.get(&image) {
-            self.images[index].state = state;
+            let entry = &mut self.images[index];
+            if state == ImageTargetState::Dormant {
+                entry.retire();
+            } else if state == ImageTargetState::Active && !entry.registration.is_live() {
+                *entry = RegisteredImage::new(entry.packet);
+            }
+            entry.state = state;
         }
     }
 
@@ -192,6 +198,13 @@ impl RenderImageTargets {
         self.dependencies.retain(|dependency| {
             dependency.producer != image && dependency.consumer != RenderTarget::Image(image)
         });
+    }
+
+    #[must_use]
+    pub fn has_dependents(&self, image: Handle<RenderImage2d>) -> bool {
+        self.dependencies
+            .iter()
+            .any(|dependency| dependency.producer == image)
     }
 
     pub fn add_dependency(&mut self, dependency: RenderTargetDependency) {

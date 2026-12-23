@@ -42,7 +42,7 @@ impl DirAssetSource {
         let mut candidate = self.root.clone();
         candidate.extend(path.as_str().split_terminator('/'));
         let resolved = fs::canonicalize(candidate)?;
-        if !resolved.starts_with(&self.root) {
+        if !super::contains_path(&self.root, &resolved) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let kind = fs::metadata(&resolved)?.file_type();

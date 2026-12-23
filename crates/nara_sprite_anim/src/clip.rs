@@ -23,11 +23,9 @@ pub const MAX_MARKERS_PER_STEP: usize = 1024;
 
 /// Behavior at and after the clip's total duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaValue)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(
     any(feature = "serde", feature = "authoring"),
-    derive(serde::Deserialize),
-    serde(rename_all = "snake_case")
+    derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum PlaybackMode {
     /// Repeat forever; the exact end of each cycle samples the first frame.

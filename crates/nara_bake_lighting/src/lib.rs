@@ -471,25 +471,26 @@ fn report_delivery_selection(
     report: &mut BakeLightingReport,
 ) -> Result<(), BakeError> {
     let asset_root = join_native_path(project, index.asset_root().as_str());
-    let asset_root = asset_root
-        .canonicalize()
+    use nara_core::fs::CanonicalPath;
+    let asset_root = CanonicalPath::resolve_existing(&asset_root)
         .map_err(io_at(&asset_root, "resolve the asset root"))?;
     for scene in &mut report.scenes {
         let output = join_native_path(project, &scene.output);
         if report.dry_run {
-            scene.selected_for_delivery = output.canonicalize().is_ok_and(|path| {
-                path.starts_with(&asset_root) && selected.contains(&(scene.baked_asset_id, path))
-            });
+            scene.selected_for_delivery =
+                CanonicalPath::resolve_existing(&output).is_ok_and(|path| {
+                    asset_root.contains(&path)
+                        && selected.contains(&(scene.baked_asset_id, path.into_path_buf()))
+                });
             scene.next_step =
                 "Run nara bake-lighting without --dry-run to write this snapshot.".into();
             continue;
         }
-        let output = output
-            .canonicalize()
+        let output = CanonicalPath::resolve_existing(&output)
             .map_err(io_at(&output, "resolve the baked scene"))?;
-        let in_asset_root = output.starts_with(&asset_root);
+        let in_asset_root = asset_root.contains(&output);
         scene.selected_for_delivery =
-            in_asset_root && selected.contains(&(scene.baked_asset_id, output));
+            in_asset_root && selected.contains(&(scene.baked_asset_id, output.into_path_buf()));
         scene.next_step = if !in_asset_root {
             "Copy or import this snapshot and its sidecar and freshness manifest into the project asset root before cooking.".into()
         } else if scene.selected_for_delivery {

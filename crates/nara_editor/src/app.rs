@@ -105,6 +105,7 @@ pub struct EditorApp {
     instance: wgpu::Instance,
     gpu_errors: Option<Arc<DeviceErrorState>>,
     workspace: Option<Workspace>,
+    retirements: crate::workspace::jobs::RetirementTracker,
     viewport: EditorViewport,
     readiness: Option<readiness::SceneChecks>,
     hierarchy_panel: HierarchyPanel,
@@ -168,8 +169,14 @@ impl EditorApp {
         trust: ProjectTrust,
         verify: Option<(VerifyConfig, SharedVerifyOutcome)>,
     ) -> anyhow::Result<(Self, EditorSurfaces)> {
+        let retirements = crate::workspace::jobs::RetirementTracker::default();
         let mut workspace = match project_dir {
-            Some(dir) => Some(Workspace::open(dir, trust, None)?),
+            Some(dir) => Some(Workspace::open_tracked(
+                dir,
+                trust,
+                None,
+                retirements.clone(),
+            )?),
             None => None,
         };
         let mut viewport = EditorViewport::new()?;
@@ -280,6 +287,7 @@ impl EditorApp {
             instance,
             gpu_errors: Some(gpu_errors),
             workspace,
+            retirements,
             viewport,
             hierarchy_panel,
             inspector_panel,
@@ -723,6 +731,7 @@ impl HostApp for EditorApp {
         input: SurfaceFrameInput,
         text: &mut TextLayoutCache,
     ) -> FrameRequests {
+        self.retirements.reap_finished();
         let requests = self.prepare_frame(id, ui, gpu, input, text);
         if id.0 > OVERLAY.0
             && let (Some(verify), Some(proxy)) = (&mut self.verify, &self.proxy)

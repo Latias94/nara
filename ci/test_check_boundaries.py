@@ -280,6 +280,25 @@ class RetiredSpatialTokenTests(unittest.TestCase):
         self.assertIn("docs/guides", arguments)
 
 
+class LinkBoundaryTests(unittest.TestCase):
+    def test_raw_symlink_checks_are_confined_to_core_and_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in ("crates/example/src/lib.rs", "crates/nara_core/src/fs.rs",
+                         "crates/example/tests/integration.rs", "crates/example/src/tests.rs"):
+                with self.subTest(path=path), patch.object(
+                    check_boundaries.subprocess, "check_output", return_value=path
+                ):
+                    file = root / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("fn check() { metadata.is_symlink(); }", encoding="utf-8")
+                    if path == "crates/example/src/lib.rs":
+                        with self.assertRaisesRegex(SystemExit, "is_link_at"):
+                            check_boundaries.check_rust_sources(root)
+                        file.write_text("#[cfg(test)] fn check() { metadata.is_symlink(); }", encoding="utf-8")
+                    check_boundaries.check_rust_sources(root)
+
+
 class GpuDebugAnnotationTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

@@ -22,8 +22,21 @@ pub use native::{
 pub use native_path::encode_wide_nul;
 #[cfg(any(unix, windows))]
 pub use native_path::{
-    canonical_path, is_link, join_native_path, same_path, strip_verbatim_prefix, to_slash_path,
+    canonical_path, is_link, join_native_path, reject_link_components, same_path,
+    strip_verbatim_prefix, to_slash_path,
 };
+
+/// Checks canonical component boundaries, including the root itself.
+pub fn contains_path(root: &std::path::Path, candidate: &std::path::Path) -> bool {
+    let exact = candidate.starts_with(root);
+    #[cfg(windows)]
+    if !exact {
+        return candidate
+            .ancestors()
+            .any(|ancestor| same_path(root, ancestor));
+    }
+    exact
+}
 
 /// Bounds readers without filesystem metadata, including in-memory manifests.
 pub fn read_stream_bounded(reader: impl io::Read, limit: usize) -> io::Result<Vec<u8>> {

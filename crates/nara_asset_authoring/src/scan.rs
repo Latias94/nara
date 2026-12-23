@@ -173,7 +173,27 @@ impl ProjectAssetDatabase {
         options: &AssetScanOptions,
         importers: &ImporterRegistry,
     ) -> Result<Self, AssetScanError> {
-        let report = Self::scan_checked(project_root.as_ref(), roots, mode, options, importers)?;
+        Self::scan_guarded(
+            project_root,
+            roots,
+            mode,
+            options,
+            importers,
+            &Default::default(),
+        )
+    }
+
+    /// Scans without holding the publication gate during enumeration or staging.
+    pub fn scan_guarded(
+        project_root: impl AsRef<Path>,
+        roots: &[AssetSourcePath],
+        mode: AssetScanMode,
+        options: &AssetScanOptions,
+        importers: &ImporterRegistry,
+        gate: &nara_core::fs::PublishGate,
+    ) -> Result<Self, AssetScanError> {
+        let report =
+            Self::scan_checked(project_root.as_ref(), roots, mode, options, importers, gate)?;
         match report.errors.into_iter().next() {
             Some(error) => Err(error),
             None => Ok(report.database),
@@ -194,6 +214,7 @@ impl ProjectAssetDatabase {
             AssetScanMode::Discover,
             options,
             importers,
+            &Default::default(),
         )
     }
 
@@ -203,6 +224,7 @@ impl ProjectAssetDatabase {
         mode: AssetScanMode,
         options: &AssetScanOptions,
         importers: &ImporterRegistry,
+        gate: &nara_core::fs::PublishGate,
     ) -> Result<AssetScanReport, AssetScanError> {
         let source = DirAssetSource::new(project_root)
             .map_err(|error| io_error("open project directory", project_root, error))?;
@@ -252,6 +274,7 @@ impl ProjectAssetDatabase {
                 path.clone(),
                 &sidecar,
                 importer,
+                gate,
             )?;
             report.byte_sizes.insert(path.clone(), size);
         }
@@ -575,6 +598,7 @@ fn discover_sidecar(
     path: AssetSourcePath,
     sidecar: &VfsPath,
     importer: &str,
+    gate: &nara_core::fs::PublishGate,
 ) -> Result<(), AssetScanError> {
     let asset = native_path(source, path.as_str());
     let (directory, name) = path
@@ -604,7 +628,7 @@ fn discover_sidecar(
         .map_err(|error| io_error("encode asset sidecar", &target, io::Error::other(error)))?;
     let proposed = AssetRecord::from_meta(path.clone(), meta.clone());
     database.validate_insert(&proposed)?;
-    match publish_sidecar(parent, sidecar_name, meta.as_ron().as_bytes()) {
+    match publish_sidecar(parent, sidecar_name, meta.as_ron().as_bytes(), gate) {
         Ok(()) => database.insert(proposed)?,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let winner = open_concurrent_sidecar(parent, sidecar_name)
@@ -625,11 +649,16 @@ fn discover_sidecar(
     Ok(())
 }
 
-fn publish_sidecar(parent: &SourceDirectory, name: &str, bytes: &[u8]) -> io::Result<()> {
+fn publish_sidecar(
+    parent: &SourceDirectory,
+    name: &str,
+    bytes: &[u8],
+    gate: &nara_core::fs::PublishGate,
+) -> io::Result<()> {
     let mut staged = parent.stage_file(false)?;
     staged.file().write_all(bytes)?;
     staged.file().sync_all()?;
-    staged.publish(name, false)?;
+    gate.publish(|| staged.publish(name, false))?;
     parent.sync_entries()
 }
 

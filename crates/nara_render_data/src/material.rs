@@ -1,10 +1,10 @@
-//! NSMT v2. Sorted fields and slots make the binary independent of RON map order.
+//! NSMT v1. Sorted fields and slots make the binary independent of RON map order.
 use nara_asset::{AlphaMode, BlendMode};
 use nara_core::AssetId;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const HEADER: &[u8; 8] = b"NSMT\x02\0\0\0";
+const HEADER: &[u8; 8] = b"NSMT\x01\0\0\0";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
@@ -42,7 +42,7 @@ pub struct Material2dData {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Material2dCodecError {
-    #[error("invalid NSMT v2 material or asset ID")]
+    #[error("invalid NSMT v1 material or asset ID")]
     Format,
     #[error("invalid or duplicate material field {0:?}")]
     Field(String),
@@ -396,7 +396,7 @@ mod tests {
             ))
             .unwrap();
             let mut bytes = data.to_cooked(&proof);
-            assert_eq!(&bytes[..8], b"NSMT\x02\0\0\0");
+            assert_eq!(&bytes[..8], b"NSMT\x01\0\0\0");
             assert_eq!(
                 Material2dData::from_cooked(&bytes).unwrap(),
                 (data, proof.clone())
@@ -407,9 +407,9 @@ mod tests {
             bytes.push(0);
             assert!(Material2dData::from_cooked(&bytes).is_err());
             bytes.pop();
-            bytes[4] = 1;
-            assert!(Material2dData::from_cooked(&bytes).is_err());
             bytes[4] = 2;
+            assert!(Material2dData::from_cooked(&bytes).is_err());
+            bytes[4] = 1;
             bytes[8..24].fill(0);
             assert!(Material2dData::from_cooked(&bytes).is_err());
         }

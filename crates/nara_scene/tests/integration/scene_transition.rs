@@ -1145,6 +1145,71 @@ fn transitions_report_preload_and_commit_failures_and_release_all_incoming_pins(
 }
 
 #[test]
+fn failed_placeholder_despawn_preserves_unfinished_rollback() {
+    #[derive(Component, Clone, Copy)]
+    struct FollowOn(SceneMember, u8);
+
+    let mut app = app(memory_source(), |world| {
+        world
+            .register_component_hooks::<FollowOn>()
+            .on_remove(|mut world, hook| {
+                let FollowOn(member, remaining) = *world.get::<FollowOn>(hook.entity).unwrap();
+                if remaining > 0 {
+                    world
+                        .commands()
+                        .spawn((member, FollowOn(member, remaining - 1)));
+                }
+            });
+        world
+            .register_component_hooks::<Sector>()
+            .on_add(|mut world, hook| {
+                if world.get::<Sector>(hook.entity).unwrap().number == B as u32 {
+                    assert_eq!(
+                        world.resource::<SceneManager>().ready_instances().count(),
+                        1
+                    );
+                    let member = *world.get::<SceneMember>(hook.entity).unwrap();
+                    world.commands().spawn((member, FollowOn(member, 24)));
+                    remove_required_marker(world, hook);
+                }
+            });
+    });
+    let world = app.world_mut().unwrap();
+    let original = switch_scene_sync(world, asset(A)).unwrap();
+    load_asset_sync::<SceneAsset>(world, asset(B)).unwrap();
+    let candidate = world.resource_mut::<SceneManager>().switch_scene(asset(B));
+    let mut events = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        events
+            .read(app.world().resource())
+            .any(|event| matches!(event,SceneEvent::Failed{instance,..} if *instance==candidate))
+    );
+    assert!(
+        app.world()
+            .iter_entities()
+            .any(|e| e.contains::<FollowOn>())
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .despawn_scene(candidate);
+    for _ in 0..5 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(!events.read(app.world().resource()).any(
+            |event| matches!(event,SceneEvent::Unloaded{instance,..} if *instance==candidate)
+        ));
+    }
+    assert!(
+        app.world()
+            .iter_entities()
+            .all(|e| e.get::<SceneMember>().is_none_or(|m| m.0 == original))
+    );
+}
+
+#[test]
 fn cancelled_staging_retires_twelve_rounds_of_follow_on_members_without_unloading() {
     #[derive(Component, Clone, Copy)]
     struct FollowOn(SceneMember, u8);

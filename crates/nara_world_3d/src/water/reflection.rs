@@ -82,7 +82,6 @@ struct OwnedPlanarReflectionCamera {
     image: Handle<RenderImage2d>,
     view_id: RenderViewId,
     managed: bool,
-    owner: Weak<RigPolicy>,
 }
 
 impl OwnedPlanarReflectionCamera {
@@ -407,7 +406,6 @@ impl WaterPlanarReflectionRig3d {
                     image,
                     view_id,
                     managed: false,
-                    owner: Weak::new(),
                 },
             ))
             .id();
@@ -420,10 +418,6 @@ impl WaterPlanarReflectionRig3d {
             view_id,
         }
         .with_refresh_policy(PlanarReflectionRefreshPolicy::EveryFrame);
-        world
-            .get_mut::<OwnedPlanarReflectionCamera>(camera_entity)
-            .expect("new producer")
-            .owner = Arc::downgrade(&bundle.owner.0);
         Ok(bundle)
     }
 
@@ -920,7 +914,15 @@ fn extract_planar_reflections(world: &mut World) {
     );
     // Also discover owned cameras whose rig was dropped before its first successful extract.
     for (entity, owned) in managed.owned_cameras_query.iter(world) {
-        if owned.managed || owned.owner.upgrade().is_none() {
+        // Rebuilding a bundle from a descriptor can replace its original policy Arc.
+        let key = (owned.image, owned.view_id, entity);
+        if owned.managed
+            || !POLICIES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .is_some_and(|policy| policy.strong_count() > 0)
+        {
             managed.owned_cameras.entry(owned.image).or_insert(entity);
         }
     }
@@ -1030,7 +1032,19 @@ fn extract_planar_reflections(world: &mut World) {
         if !managed.seen_images.insert(image) || !managed.seen_views.insert(rig.view_id) {
             continue;
         }
-        let forced = world.get::<AlwaysRenderPlanarReflection>(*owner).is_some();
+        // Remove our previous edge before checking independent same-frame readers.
+        let external = if let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>() {
+            if let Some(consumer) = managed.active_consumers.remove(&image) {
+                targets.remove_dependency(RenderTargetDependency {
+                    producer: image,
+                    consumer,
+                });
+            }
+            targets.has_dependents(image)
+        } else {
+            false
+        };
+        let forced = external || world.get::<AlwaysRenderPlanarReflection>(*owner).is_some();
         let interval = world
             .get::<RigOwner>(*owner)
             .filter(|lease| lease.0.key == rig.key())
@@ -1076,7 +1090,8 @@ fn extract_planar_reflections(world: &mut World) {
                 continue;
             };
             let snapshot = capture_cadence_snapshot(world, view, rig);
-            if interval > 1
+            if !external
+                && interval > 1
                 && let Some(snapshot) = snapshot
                 && let Some(previous) = managed.cadence.get(&image)
                 && previous.can_skip(snapshot, interval)
@@ -1104,16 +1119,7 @@ fn extract_planar_reflections(world: &mut World) {
 
         match outcome {
             Some(ExtractedRigOutcome::Refreshed(plan, snapshot)) => {
-                let prev_consumer = managed.active_consumers.get(&image).copied();
                 let mut targets = world.get_resource_or_init::<RenderImageTargets>();
-                if let Some(prev) = prev_consumer
-                    && prev != plan.dependency.consumer
-                {
-                    targets.remove_dependency(RenderTargetDependency {
-                        producer: image,
-                        consumer: prev,
-                    });
-                }
                 targets.insert(plan.target);
                 targets.set_state(image, ImageTargetState::Active);
                 targets.add_dependency(plan.dependency);
@@ -1140,15 +1146,7 @@ fn extract_planar_reflections(world: &mut World) {
                     state.skipped_frames = state.skipped_frames.saturating_add(1);
                 }
                 if let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>() {
-                    if let Some(prev_consumer) = managed.active_consumers.remove(&image) {
-                        targets.remove_dependency(RenderTargetDependency {
-                            producer: image,
-                            consumer: prev_consumer,
-                        });
-                    }
                     targets.set_state(image, ImageTargetState::Retained);
-                } else {
-                    managed.active_consumers.remove(&image);
                 }
                 world
                     .get_resource_or_init::<WaterPlanarReflections>()
@@ -1177,20 +1175,22 @@ fn retire_managed_reflection(
 ) {
     managed.cadence.remove(&image);
     if let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>() {
-        targets.set_state(
-            image,
-            if permanent {
-                ImageTargetState::Removed
-            } else {
-                ImageTargetState::Dormant
-            },
-        );
         if let Some(prev_consumer) = managed.active_consumers.remove(&image) {
             targets.remove_dependency(RenderTargetDependency {
                 producer: image,
                 consumer: prev_consumer,
             });
         }
+        // A registered external reader still needs a packet even if the rig
+        // has no eligible source view. An active target clears without views.
+        let state = if permanent {
+            ImageTargetState::Removed
+        } else if targets.has_dependents(image) {
+            ImageTargetState::Active
+        } else {
+            ImageTargetState::Dormant
+        };
+        targets.set_state(image, state);
     } else {
         managed.active_consumers.remove(&image);
     }

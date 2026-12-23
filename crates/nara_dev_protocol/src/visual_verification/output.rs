@@ -4,8 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use nara_core::fs::{CanonicalPath, is_link};
 pub use nara_core::vfs::open_regular;
-use nara_core::vfs::{canonical_path, is_link, same_path};
 
 pub(super) fn is_png_path(path: &Path) -> bool {
     path.extension()
@@ -36,7 +36,8 @@ pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBu
     let parent = absolute
         .parent()
         .ok_or_else(|| invalid("expected an output directory"))?;
-    let out = parent.canonicalize()?.join(name);
+    nara_core::vfs::reject_link_components(parent)?;
+    let out = CanonicalPath::resolve_existing(parent)?.join_portable(name);
     let existing = match fs::symlink_metadata(&out) {
         Ok(metadata) if metadata.is_file() && !is_link(&metadata) => Some(metadata),
         Ok(_) => {
@@ -47,26 +48,21 @@ pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBu
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let resolved = if existing.is_some() {
-        out.canonicalize()?
-    } else {
-        out.clone()
-    };
+    let resolved = CanonicalPath::resolve(&out)?;
     for input in protected {
-        let input = canonical_path(input)?;
-        if same_path(&resolved, &input) {
+        let input = CanonicalPath::resolve(input)?;
+        if resolved.same_as(&input) {
             return Err(invalid(
                 "capture output must be distinct from the archive and comparison reference",
             ));
         }
-        #[cfg(unix)]
-        if let (Some(output), Ok(input)) = (&existing, fs::metadata(&input)) {
-            use std::os::unix::fs::MetadataExt;
-            if (output.dev(), output.ino()) == (input.dev(), input.ino()) {
-                return Err(invalid(
-                    "capture output links to the archive or comparison reference",
-                ));
-            }
+        if existing.is_some()
+            && input.is_file()
+            && nara_core::fs::same_file(&open_regular(&out)?, &open_regular(&input)?)?
+        {
+            return Err(invalid(
+                "capture output links to the archive or comparison reference",
+            ));
         }
     }
     if existing.is_some() {

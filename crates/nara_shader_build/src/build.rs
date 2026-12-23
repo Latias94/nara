@@ -79,7 +79,7 @@ impl Resolver for MultiRootResolver {
                     })?;
                     let canonical_candidate =
                         fs::canonicalize(&candidate).map_err(ResolveError::Io)?;
-                    if !canonical_candidate.starts_with(canonical_root) {
+                    if !nara_core::vfs::contains_path(canonical_root, &canonical_candidate) {
                         return Err(ResolveError::ModuleNotFound(
                             path.clone(),
                             format!(

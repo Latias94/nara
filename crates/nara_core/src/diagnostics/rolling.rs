@@ -22,6 +22,8 @@ pub(super) fn write_crash(dir: &Path, report: &PanicReport) -> io::Result<()> {
     }
     let mut output = Bounded(String::new());
     let _ = std::fmt::write(&mut output, format_args!("{report}"));
+    #[cfg(any(unix, windows))]
+    crate::vfs::reject_link_components(&dir.join("crash.log"))?;
     fs::create_dir_all(dir)?;
     let path = dir.join("crash.log");
     #[cfg(any(unix, windows))]
@@ -52,6 +54,8 @@ impl RollingFileLogSink {
         if !crate::vfs::is_portable_component(&filename) || max_file_bytes == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        #[cfg(any(unix, windows))]
+        crate::vfs::reject_link_components(directory.as_ref())?;
         fs::create_dir_all(directory.as_ref())?;
         Ok(Self {
             directory: fs::canonicalize(directory)?,
@@ -110,12 +114,18 @@ impl RollingFileLogSink {
         line.push('\n');
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let path = self.path(0);
+        #[cfg(any(unix, windows))]
+        crate::vfs::reject_link_components(&self.directory)?;
         let len = Self::length(&path)?;
         let rotate = len.is_some_and(|n| n > self.max_file_bytes - line.len() as u64);
         if rotate {
             self.rotate()?;
         }
-        fs::OpenOptions::new()
+        #[cfg(all(feature = "native-fs", any(unix, windows)))]
+        let mut options = crate::fs::open_nofollow_options();
+        #[cfg(not(all(feature = "native-fs", any(unix, windows))))]
+        let mut options = fs::OpenOptions::new();
+        options
             .append(true)
             .create_new(rotate || len.is_none())
             .open(path)?

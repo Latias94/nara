@@ -56,9 +56,6 @@ pub struct TileAtlasLayout {
     pub rows: u32,
     pub margin: Vec2,
     pub spacing: Vec2,
-    /// Local atlas IDs. TileSet RON stores sequences at the document root.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub animations: Vec<TileAnimationSequence>,
 }
 
 impl TileAtlasLayout {
@@ -70,21 +67,8 @@ impl TileAtlasLayout {
             rows,
             margin: Vec2::ZERO,
             spacing: Vec2::ZERO,
-            animations: Vec::new(),
         };
         layout.is_valid().then_some(layout)
-    }
-
-    /// Geometry-only copy for static render caches, independent of animation metadata.
-    pub fn geometry(&self) -> Self {
-        Self {
-            tile_size: self.tile_size,
-            columns: self.columns,
-            rows: self.rows,
-            margin: self.margin,
-            spacing: self.spacing,
-            animations: Vec::new(),
-        }
     }
 
     /// Creates a grid with zero margin and spacing.
@@ -221,6 +205,7 @@ pub struct TileDefinition {
 pub struct TileSetAsset {
     pub image: AssetId,
     pub layout: TileAtlasLayout,
+    pub animations: Vec<TileAnimationSequence>,
     pub sampler: SamplerDescriptor,
     /// Definitions occupy a row-major prefix of the atlas and are indexed by `TileIndex`.
     pub tiles: Vec<TileDefinition>,

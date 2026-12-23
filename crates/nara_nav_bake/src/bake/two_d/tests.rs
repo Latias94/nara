@@ -25,6 +25,7 @@ fn room() -> NavBake2dInput {
 fn tilemap_and_polygon_obstacles_bake_in_the_same_xy_space() {
     let image = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
     let tileset = TileSetAsset {
+        animations: Vec::new(),
         image,
         layout: TileAtlasLayout::grid(Vec2::splat(16.0), 2, 1),
         sampler: Default::default(),

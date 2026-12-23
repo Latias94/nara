@@ -108,6 +108,7 @@ fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders()
     document.entities.push(row);
     let scene = cook_flattened_scene(&document, &ComponentSchemaCatalog::default()).unwrap();
     let tileset = TileSetAsset {
+        animations: Vec::new(),
         image: image_id,
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
@@ -283,6 +284,7 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
     let tileset_id = "0193f100-2222-7000-8000-000000000032".parse().unwrap();
     let image_id = "0193f100-2222-7000-8000-000000000033".parse().unwrap();
     let tileset = TileSetAsset {
+        animations: Vec::new(),
         image: image_id,
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,

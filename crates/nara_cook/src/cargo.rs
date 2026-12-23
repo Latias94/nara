@@ -1,14 +1,17 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs, io,
+    io,
     num::NonZeroU32,
     path::{self, Path, PathBuf},
     process::ExitStatus,
 };
 
-use nara_core::vfs::{join_native_path, strip_verbatim_prefix};
 use nara_core::{Diagnostic, DiagnosticSeverity, SourceLoc};
+use nara_core::{
+    fs::CanonicalPath,
+    vfs::{same_path, strip_verbatim_prefix},
+};
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
@@ -66,11 +69,13 @@ impl<'paths> BuildRequest<'paths> {
     }
 
     pub fn canonical_manifest(&self, directory: &Path) -> Result<PathBuf, BuildError> {
-        let manifest = join_native_path(directory, self.manifest_path).canonicalize()?;
-        if !manifest.starts_with(directory) {
+        let directory = CanonicalPath::resolve_existing(directory)?;
+        let manifest =
+            CanonicalPath::resolve_existing(&directory.join_portable(self.manifest_path))?;
+        if !directory.contains(&manifest) {
             return Err(BuildError::ManifestOutsideProject);
         }
-        Ok(manifest)
+        Ok(manifest.into_path_buf())
     }
 
     pub(crate) fn append_resolution_arguments(&self, arguments: &mut Vec<OsString>) {
@@ -250,7 +255,7 @@ pub(crate) fn build_interruptible_in_profile(
     request.append_resolution_arguments(&mut arguments);
     let artifact_directory = request
         .artifact_directory
-        .map(Path::canonicalize)
+        .map(CanonicalPath::resolve_existing)
         .transpose()?;
     if let Some(artifacts) = &artifact_directory {
         let metadata = workspace_metadata(
@@ -275,7 +280,7 @@ pub(crate) fn build_interruptible_in_profile(
         arguments.push(format!("--config=build.build-dir={setting}").into());
         arguments.extend([
             OsString::from("--target-dir"),
-            strip_verbatim_prefix(artifacts).as_os_str().to_owned(),
+            artifacts.for_external_tool().as_os_str().to_owned(),
         ]);
     }
     if !rustc_args.is_empty() {
@@ -301,7 +306,7 @@ pub(crate) fn build_interruptible_in_profile(
     let features = std::mem::take(&mut messages.features);
     let executable = messages.finish(status)?;
     if let Some(artifacts) = artifact_directory
-        && !executable.canonicalize()?.starts_with(artifacts)
+        && !artifacts.contains(&CanonicalPath::resolve_existing(&executable)?)
     {
         return Err(BuildError::ArtifactOutsideDirectory(executable));
     }
@@ -440,10 +445,11 @@ impl<'selection> BuildMessages<'selection> {
                 mut features,
             }) if target.name == self.binary
                 && target.kind.iter().any(|kind| kind == "bin")
-                && fs::canonicalize(&manifest_path).is_ok_and(|path| path == self.manifest) =>
+                && CanonicalPath::resolve_existing(&manifest_path)
+                    .is_ok_and(|path| same_path(&path, self.manifest)) =>
             {
                 if let Some(previous) = &self.executable {
-                    self.ambiguous |= *previous != executable;
+                    self.ambiguous |= !same_path(previous, &executable);
                 } else {
                     self.executable = Some(executable);
                     #[cfg(feature = "web-export")]

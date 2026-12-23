@@ -242,6 +242,7 @@ impl<T: Send + 'static> EditorJobScheduler<T> {
 
     pub fn submitter(&self) -> JobSubmitter<T> {
         JobSubmitter {
+            generation: self.queue.lock().generation,
             queue: self.queue.clone(),
         }
     }
@@ -337,12 +338,14 @@ impl<T: Send + 'static> EditorJobScheduler<T> {
 
 /// A revoked submitter returns cancelled contexts and never starts new jobs.
 pub struct JobSubmitter<T> {
+    generation: u64,
     queue: Arc<Queue<T>>,
 }
 
 impl<T> Clone for JobSubmitter<T> {
     fn clone(&self) -> Self {
         Self {
+            generation: self.generation,
             queue: self.queue.clone(),
         }
     }
@@ -381,13 +384,13 @@ impl<T> JobSubmitter<T> {
     ) -> JobContext {
         let mut state = self.queue.lock();
         let context = JobContext {
-            project_generation: state.generation,
+            project_generation: self.generation,
             request_id: state.next_id,
             scope_key,
             cancellation: Arc::default(),
             progress: Arc::default(),
         };
-        if state.closed {
+        if state.closed || state.generation != self.generation {
             context.cancellation.store(true, Ordering::Release);
             drop(state);
             return context;
@@ -534,6 +537,18 @@ mod tests {
     }
 
     #[test]
+    fn stale_submitter_cannot_enqueue_in_a_new_project() {
+        let scheduler = EditorJobScheduler::new().unwrap();
+        let old = scheduler.submitter();
+        scheduler.advance_project_generation();
+        let rejected = old.clone().submit(IoBounded, None, "stale", |_| 1);
+        assert!(rejected.cancelled());
+        assert_eq!(rejected.project_generation, 0);
+        scheduler.wait_for_lane(IoBounded);
+        assert!(scheduler.poll_completions().is_empty());
+    }
+
+    #[test]
     fn generation_discards_ready_running_and_queued_work_and_cancel_fences_delivery() {
         let scheduler = EditorJobScheduler::new().unwrap();
         scheduler
@@ -648,13 +663,8 @@ mod shutdown_tests {
         }
         scheduler.cancel(ids[1]);
         let ctx = submitter.submit(JobLane::IoBounded, None, "test", |_| unreachable!());
-        scheduler
-            .queue
-            .state
-            .lock()
-            .unwrap()
-            .ready
-            .push((ctx, Ok(probe())));
+        let result = probe();
+        scheduler.queue.lock().ready.push((ctx, Ok(result)));
         scheduler.advance_project_generation();
     }
 

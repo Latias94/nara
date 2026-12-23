@@ -219,15 +219,19 @@ impl FileSaveBackend {
     #[cfg(unix)]
     /// Flushes ancestor entries even when they were created by another process or a failed write.
     fn sync_ancestors(&self, path: &Path) -> Result<(), SaveError> {
-        let absolute = fs::canonicalize(path).map_err(|error| path_error(path, error))?;
-        let root = fs::canonicalize(&self.storage_root)
+        use nara_core::fs::CanonicalPath;
+        let absolute =
+            CanonicalPath::resolve_existing(path).map_err(|error| path_error(path, error))?;
+        let root = CanonicalPath::resolve_existing(&self.storage_root)
             .map_err(|error| path_error(&self.storage_root, error))?;
-        for parent in absolute
-            .ancestors()
-            .skip(1)
-            .take_while(|parent| parent.starts_with(&root))
-        {
+        if !root.contains(&absolute) || root.same_as(&absolute) {
+            return Ok(());
+        }
+        for parent in absolute.ancestors().skip(1) {
             self.sync_directory(parent, &open_directory(parent)?)?;
+            if nara_core::vfs::same_path(parent, &root) {
+                break;
+            }
         }
         Ok(())
     }

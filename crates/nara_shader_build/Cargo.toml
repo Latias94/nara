@@ -10,8 +10,9 @@ description = "Build-time WESL and WGSL shader compilation and reflection helper
 [dependencies]
 blake3 = { workspace = true, optional = true }
 naga.workspace = true
+nara_core = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 wesl = { workspace = true, optional = true }
 
 [features]
-wesl = ["dep:blake3", "dep:thiserror", "dep:wesl"]
+wesl = ["dep:blake3", "dep:nara_core", "dep:thiserror", "dep:wesl"]

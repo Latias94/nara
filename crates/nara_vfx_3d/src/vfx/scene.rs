@@ -37,6 +37,7 @@ pub(crate) struct VfxStyle {
     pub(crate) blend: VfxBlendMode,
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct VfxItem {
     pub(crate) geometry: VfxGeometry,
     pub(crate) soft_depth: f32,
@@ -44,6 +45,7 @@ pub(crate) struct VfxItem {
     pub(crate) uv_rect: [f32; 4],
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum VfxGeometry {
     Quad {
         center: [f64; 3],
@@ -63,6 +65,7 @@ pub(crate) enum VfxGeometry {
     },
 }
 
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) enum QuadFacing {
     Screen,
     YAxis,
@@ -73,6 +76,7 @@ pub(crate) enum QuadFacing {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct RibbonPoint {
     pub(crate) center: Vec3,
     pub(crate) tangent: Vec3,
@@ -311,7 +315,7 @@ impl VfxScene {
                         let bounds = mesh.bounds();
                         let radius =
                             (bounds.center().length() + bounds.half_extents().length()) * size;
-                        BoundingSphere::new(Vec3::from_array(center.map(|v| v as f32)), radius)
+                        particle_bounds(center, radius)
                     }
                     shape => {
                         let extra = match shape {
@@ -320,10 +324,7 @@ impl VfxScene {
                             }
                             _ => 0.0,
                         };
-                        BoundingSphere::new(
-                            Vec3::from_array(center.map(|v| v as f32)),
-                            size + extra,
-                        )
+                        particle_bounds(center, size + extra)
                     }
                 };
                 if !admission.accept(self, entity.id(), entity_layers, bounds) {
@@ -420,6 +421,26 @@ impl VfxScene {
             }
         }
     }
+}
+
+fn particle_bounds(center: [f64; 3], radius: f32) -> Option<BoundingSphere> {
+    let rounded = Vec3::from_array(center.map(|v| v as f32));
+    let error = rounded.as_dvec3().distance(center.into());
+    let radius = if error == 0. {
+        radius
+    } else {
+        ((f64::from(radius) + error) as f32).next_up()
+    };
+    BoundingSphere::new(rounded, radius)
+}
+
+#[test]
+fn rounded_particle_sphere_intersects_large_world_ortho_edge() {
+    let origin = 1_048_576.0;
+    let sphere = particle_bounds([origin + 1.09, 0., 0.], 0.005).unwrap();
+    let relative = f64::from(sphere.center().x) - origin;
+    assert!(relative > 1.1);
+    assert!(relative - f64::from(sphere.radius()) <= 1.1);
 }
 
 fn visible_layers(entity: EntityRef<'_>, active_layers: RenderLayers) -> Option<RenderLayers> {

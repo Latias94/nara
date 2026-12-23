@@ -1,4 +1,4 @@
-use super::{MAX_TILESET_TILES, TileAtlasLayout, TileSetAsset, TileSetAssetError};
+use super::{MAX_TILESET_TILES, TileSetAssetError};
 use TileSetAssetError::InvalidAnimation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,19 +21,7 @@ pub struct TileAnimationSequence {
     pub frames: Vec<TileAnimationFrame>,
 }
 
-/// The atlas owns its playback data so existing tile set literals remain valid.
-impl std::ops::Deref for TileSetAsset {
-    type Target = TileAtlasLayout;
-    fn deref(&self) -> &Self::Target {
-        &self.layout
-    }
-}
-impl std::ops::DerefMut for TileSetAsset {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.layout
-    }
-}
-
+/// Validates animation IDs, frame bounds and durations against the tile count.
 pub fn validate_tile_animations(
     sequences: &[TileAnimationSequence],
     count: usize,

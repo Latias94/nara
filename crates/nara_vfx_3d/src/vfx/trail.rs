@@ -122,6 +122,7 @@ impl Trail3d {
         self.points.push_back(TrailPoint {
             position,
             age: 0.0,
+            #[cfg(any(feature = "wgpu", test))]
             break_before: !self.recording,
         });
         self.recording = true;
@@ -132,5 +133,6 @@ impl Trail3d {
 pub(super) struct TrailPoint {
     pub(super) position: Vec3,
     pub(super) age: f32,
+    #[cfg(any(feature = "wgpu", test))]
     pub(super) break_before: bool,
 }

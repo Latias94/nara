@@ -283,7 +283,7 @@ impl PreviewAssets {
             );
         }
         maps.sort_unstable_by_key(|(_, map)| map.tileset);
-        for (row, map) in maps {
+        for (_, map) in &maps {
             let tileset_key = AssetProductRef::primary(map.tileset);
             if !assets.tilesets.contains_key(&map.tileset)
                 && !assets.errors.contains_key(&tileset_key)
@@ -308,27 +308,25 @@ impl PreviewAssets {
                                     .errors
                                     .entry(tileset_key)
                                     .or_insert_with(|| Arc::new(error));
-                                retain_cached_tileset(
-                                    &mut assets.tilesets,
-                                    &mut assets.images,
-                                    previous,
-                                    same_root,
-                                    map.tileset,
-                                );
                             }
                         }
                     }
                     Err(error) => {
                         assets.errors.insert(tileset_key, Arc::new(error));
-                        retain_cached_tileset(
-                            &mut assets.tilesets,
-                            &mut assets.images,
-                            previous,
-                            same_root,
-                            map.tileset,
-                        );
                     }
                 }
+            }
+        }
+        // Install cached sets only after every valid set has loaded its backing image.
+        for (row, map) in maps {
+            if !assets.tilesets.contains_key(&map.tileset) {
+                retain_cached_tileset(
+                    &mut assets.tilesets,
+                    &mut assets.images,
+                    previous,
+                    same_root,
+                    map.tileset,
+                );
             }
             if let Some(set) = assets.tilesets.get(&map.tileset)
                 && let Err(error) = map

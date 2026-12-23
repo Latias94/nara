@@ -260,14 +260,17 @@ fn cargo_manifest(
     let winit_path =
         nara_core::vfs::join_native_path(&checkout, field("patch.crates-io.winit.path")?);
     fs::metadata(winit_path.join("Cargo.toml")).map_err(StarterError::CheckoutIo)?;
-    let canonical_checkout = checkout.canonicalize().map_err(StarterError::CheckoutIo)?;
+    let canonical_checkout = nara_core::fs::CanonicalPath::resolve_existing(&checkout)
+        .map_err(StarterError::CheckoutIo)?;
     let destination = path::absolute(destination).map_err(|source| StarterError::Create {
         destination: destination.to_owned(),
         source,
     })?;
     let portable_path = |target: &Path| {
         let relative = destination.parent().and_then(|parent| {
-            let base = parent.canonicalize().ok()?.join(destination.file_name()?);
+            let base = nara_core::fs::CanonicalPath::resolve_existing(parent)
+                .ok()?
+                .join_portable(destination.file_name()?);
             relative_from(&base, target)
         });
         toml_path(relative.as_deref().unwrap_or(target))
@@ -285,8 +288,7 @@ fn cargo_manifest(
                 checkout = portable_path(&canonical_checkout)?,
                 cook_path = portable_path(&canonical_checkout.join("crates").join("nara_cook"))?,
                 winit_path = portable_path(
-                    &winit_path
-                        .canonicalize()
+                    &nara_core::fs::CanonicalPath::resolve_existing(&winit_path)
                         .map_err(StarterError::CheckoutIo)?
                 )?,
             )

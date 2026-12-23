@@ -114,14 +114,47 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
         .fold(root, |path, name| path.join(name)))
 }
 
-/// Compares canonical spellings, ignoring ASCII case on Windows.
+/// Compare canonical components, treating ordinary and verbatim drive/UNC prefixes alike.
+/// macOS volumes may be case sensitive, so retain exact spelling for containment there.
 pub fn same_path(left: &Path, right: &Path) -> bool {
-    left == right
-        || cfg!(windows)
-            && left
-                .as_os_str()
-                .as_encoded_bytes()
-                .eq_ignore_ascii_case(right.as_os_str().as_encoded_bytes())
+    if left == right {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let left = strip_verbatim_prefix(left);
+        let right = strip_verbatim_prefix(right);
+        let mut other = right.components();
+        left.components().all(|part| {
+            other
+                .next()
+                .is_some_and(|b| part.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+        }) && other.next().is_none()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Reject existing link components, including dangling links and NTFS junctions.
+/// Callers must control the parent directory while preparing and writing the file.
+pub fn reject_link_components(path: &Path) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
+    for component in path.ancestors() {
+        match fs::symlink_metadata(component) {
+            Ok(meta) if is_link(&meta) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "output path traverses a link",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Includes Windows reparse points.

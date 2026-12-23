@@ -5,6 +5,17 @@ pub(super) enum PendingClose {
     Project(PathBuf),
 }
 
+impl Drop for EditorApp {
+    fn drop(&mut self) {
+        if let Some(workspace) = self.workspace.as_mut() {
+            workspace.shutdown();
+        }
+        if !self.retirements.wait(std::time::Duration::from_secs(15)) {
+            eprintln!("Editor shutdown timed out waiting for background workers");
+        }
+    }
+}
+
 impl EditorApp {
     pub(super) fn draft_count(&self) -> usize {
         self.inspector_panel.draft_count() + self.additional_drafts()

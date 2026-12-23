@@ -99,7 +99,7 @@ pub(super) struct Session<T, B> {
     pending_remote_merge: bool,
     read_only_reason: Option<String>,
     #[cfg(any(unix, windows))]
-    direct_blocking: bool,
+    pub(super) direct_blocking: bool,
 }
 
 impl<T: Schema, B: SaveBackend> Session<T, B> {

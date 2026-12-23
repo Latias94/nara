@@ -82,3 +82,87 @@ fn blocking_saves_progress_with_every_io_worker_occupied() {
         block_on(task);
     }
 }
+
+use nara_save::{
+    LoadedSaveSlot, SaveBackend, SaveCapabilities, SaveCommitReceipt, SaveCommitRequest, SaveError,
+    SaveFuture, SaveOperationId,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+struct AsyncLoad {
+    writable: AtomicBool,
+    started: mpsc::Sender<()>,
+    release: Arc<Barrier>,
+}
+impl SaveBackend for AsyncLoad {
+    fn capabilities(&self) -> SaveCapabilities {
+        SaveCapabilities {
+            writable: self.writable.load(Ordering::Acquire),
+            ..nara_save::MemorySaveBackend::default().capabilities()
+        }
+    }
+    fn load_slot<'a>(
+        &'a self,
+        _: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+        Box::pin(async move {
+            let started = self.started.clone();
+            let release = self.release.clone();
+            nara_app::tasks::io_pool()
+                .spawn(async move {
+                    started.send(()).unwrap();
+                    release.wait();
+                })
+                .await;
+            self.writable.store(false, Ordering::Release);
+            Ok(None)
+        })
+    }
+    fn commit(&self, _: SaveCommitRequest) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+        unreachable!()
+    }
+    fn inspect_operation<'a>(
+        &'a self,
+        _: &'a SaveSlotKey,
+        _: SaveOperationId,
+    ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn nested_async_load_rejects_queued_writes_on_a_single_worker() {
+    let pool = IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
+    assert_eq!(pool.thread_num(), 1);
+    for case in 0..4 {
+        let (started, rx) = mpsc::channel();
+        let release = Arc::new(Barrier::new(2));
+        let config = SaveManagerConfig::new(
+            "d87fca78-dbe2-49e7-980e-a2b3146323ee".parse().unwrap(),
+            SaveSlotKey::new("progress").unwrap(),
+        );
+        let mut slot = DesktopSaveSlot::with_store(
+            config,
+            SaveStore::with_backend(AsyncLoad {
+                writable: AtomicBool::new(true),
+                started,
+                release: release.clone(),
+            }),
+        );
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("nested load stalled");
+        let value = Progress { level: 7 };
+        if case % 2 == 0 {
+            slot.checkpoint(Progress { level: 6 }).unwrap()
+        } else {
+            slot.delete().unwrap()
+        }
+        release.wait();
+        let result = match case {
+            0 | 1 => block_on(slot.flush()),
+            2 => slot.checkpoint_blocking(value),
+            _ => slot.delete_blocking(),
+        };
+        assert!(matches!(result, Err(SaveError::PermissionDenied)));
+        assert!(!slot.has_pending_write());
+    }
+}

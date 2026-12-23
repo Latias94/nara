@@ -96,6 +96,7 @@ fn shared_candidate_tileset() -> TileSetAsset {
     ne_notch[1] = DifferentTerrain;
 
     TileSetAsset {
+        animations: Vec::new(),
         image: TILESET_ID.parse().unwrap(),
         layout: TileAtlasLayout::grid(Vec2::splat(8.0), 9, 1),
         sampler: Default::default(),
@@ -426,6 +427,7 @@ fn cardinal_fallback_delegates_to_shared_nara_asset_solver() {
     let map = base_map(5, 3, (0, 0));
     let (mut ws, doc, _dir) = open_fixture(map, None);
     let ruleless = TileSetAsset {
+        animations: Vec::new(),
         image: TILESET_ID.parse().unwrap(),
         layout: TileAtlasLayout::grid(Vec2::splat(8.0), 16, 1),
         sampler: Default::default(),

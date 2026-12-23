@@ -35,4 +35,4 @@ cook = ["cooked-portable", "nara_asset_npak/cook", "nara_asset_formats/cooked", 
 heightfield-import = ["authoring", "dep:image", "nara_asset_formats/heightfield-import"]
 image-import = ["nara_asset_formats/image-import"]
 mip-bake = ["nara_asset_formats/mip-bake"]
-hot-reload = ["runtime", "dep:notify"]
+hot-reload = ["runtime", "nara_core/native-fs", "dep:notify"]

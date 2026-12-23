@@ -485,48 +485,102 @@ impl CallbackIngress {
 mod native_retirement {
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::{Arc, LazyLock, Mutex, mpsc},
+        sync::{Arc, Condvar, Mutex, mpsc},
     };
 
     type Retirement = Box<dyn FnOnce() + Send>;
 
-    // One wake covers the whole pending batch. The receiver never holds the
-    // queue lock during destruction, including reentrant retirements.
+    const MAX_PENDING_RETIREMENTS: usize = 256;
+
+    #[derive(Default)]
+    struct Queue {
+        pending: Mutex<Vec<Retirement>>,
+        capacity: Condvar,
+    }
+
+    #[derive(Clone)]
     struct RetirementWorker {
-        pending: Arc<Mutex<Vec<Retirement>>>,
+        queue: Arc<Queue>,
         wake: mpsc::SyncSender<()>,
+        thread: std::thread::ThreadId,
     }
 
     impl RetirementWorker {
         fn start() -> Option<Self> {
             let (wake, receiver) = mpsc::sync_channel(1);
-            let pending = Arc::new(Mutex::new(Vec::new()));
-            let queue = Arc::clone(&pending);
-            std::thread::Builder::new()
+            let queue = Arc::new(Queue::default());
+            let consumer = queue.clone();
+            let handle = std::thread::Builder::new()
                 .name("nara-gpu-retirement".into())
                 .spawn(move || {
                     let mut batch = Vec::new();
                     for () in receiver {
-                        std::mem::swap(&mut batch, &mut *super::lock(&queue));
+                        std::mem::swap(&mut batch, &mut *super::lock(&consumer.pending));
+                        consumer.capacity.notify_all();
                         batch.drain(..).for_each(run);
                     }
                 })
                 .ok()?;
-            Some(Self { pending, wake })
+            Some(Self {
+                queue,
+                wake,
+                thread: handle.thread().id(),
+            })
         }
 
-        fn submit(&self, job: Retirement) {
-            let notify = {
-                let mut pending = super::lock(&self.pending);
-                let notify = pending.is_empty();
-                pending.push(job);
-                notify
-            };
-            if notify && let Err(mpsc::TrySendError::Disconnected(())) = self.wake.try_send(()) {
-                let batch = std::mem::take(&mut *super::lock(&self.pending));
-                batch.into_iter().for_each(run);
+        // Destructors may enqueue additional drops. Never wait for our own drain.
+        fn submit(&self, job: Retirement) -> bool {
+            let mut pending = super::lock(&self.queue.pending);
+            while pending.len() >= MAX_PENDING_RETIREMENTS
+                && std::thread::current().id() != self.thread
+            {
+                pending = self
+                    .queue
+                    .capacity
+                    .wait(pending)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            pending.push(job);
+            if matches!(
+                self.wake.try_send(()),
+                Err(mpsc::TrySendError::Disconnected(()))
+            ) {
+                let batch = std::mem::take(&mut *pending);
+                drop(pending);
+                self.queue.capacity.notify_all();
+                batch.into_iter().for_each(run);
+                return false;
+            }
+            true
         }
+    }
+
+    #[test]
+    fn full_queue_blocks_external_but_allows_recursive_retirement() {
+        use std::time::Duration;
+        let worker = RetirementWorker::start().unwrap();
+        let inner = worker.clone();
+        let (start, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (done, rx) = mpsc::channel();
+        worker.submit(Box::new(move || {
+            start.send(()).unwrap();
+            gate.recv().unwrap();
+            inner.submit(Box::new(move || done.send(()).unwrap()));
+        }));
+        started.recv().unwrap();
+        for _ in 0..MAX_PENDING_RETIREMENTS {
+            worker.submit(Box::new(|| {}));
+        }
+        let (accepted, wait) = mpsc::channel();
+        let external = std::thread::spawn(move || {
+            worker.submit(Box::new(|| {}));
+            accepted.send(()).unwrap()
+        });
+        assert!(wait.recv_timeout(Duration::from_millis(30)).is_err());
+        release.send(()).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        external.join().unwrap();
     }
 
     #[test]
@@ -594,13 +648,62 @@ mod native_retirement {
     }
 
     pub(super) fn enqueue(retire: impl FnOnce() + Send + 'static) {
-        static WORKER: LazyLock<Option<RetirementWorker>> = LazyLock::new(RetirementWorker::start);
-        let retire = Box::new(retire);
-        if let Some(worker) = WORKER.as_ref() {
-            worker.submit(retire);
-        } else {
-            run(retire);
+        static WORKER: Mutex<Option<RetirementWorker>> = Mutex::new(None);
+        dispatch(&WORKER, RetirementWorker::start, Box::new(retire));
+    }
+
+    fn dispatch(
+        slot: &Mutex<Option<RetirementWorker>>,
+        start: impl FnOnce() -> Option<RetirementWorker>,
+        job: Retirement,
+    ) {
+        // Do not hold the registry while waiting for capacity or running a fallback.
+        let worker = {
+            let mut current = super::lock(slot);
+            if current.is_none() {
+                *current = start();
+            }
+            current.clone()
+        };
+        let Some(worker) = worker else {
+            return run(job);
+        };
+        if !worker.submit(job) {
+            let mut current = super::lock(slot);
+            if current
+                .as_ref()
+                .is_some_and(|w| Arc::ptr_eq(&w.queue, &worker.queue))
+            {
+                *current = None;
+            }
         }
+    }
+
+    #[test]
+    fn retries_after_spawn_failure_and_disconnect() {
+        let slot = Mutex::new(None);
+        dispatch(&slot, || None, Box::new(|| {}));
+        assert!(super::lock(&slot).is_none());
+        let (wake, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        dispatch(
+            &slot,
+            || {
+                Some(RetirementWorker {
+                    queue: Arc::default(),
+                    wake,
+                    thread: std::thread::current().id(),
+                })
+            },
+            Box::new(|| {}),
+        );
+        let (tx, rx) = mpsc::channel();
+        dispatch(
+            &slot,
+            RetirementWorker::start,
+            Box::new(move || tx.send(std::thread::current().id()).unwrap()),
+        );
+        assert_ne!(rx.recv().unwrap(), std::thread::current().id());
     }
 }
 

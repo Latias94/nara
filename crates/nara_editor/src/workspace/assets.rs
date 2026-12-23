@@ -335,7 +335,9 @@ fn import(
             anyhow::ensure!(!job.cancelled(), "Cancelled");
             staged.file().sync_all()?;
             anyhow::ensure!(!job.cancelled(), "Cancelled");
-            staged.publish(filename, false)?;
+            project
+                .publish_gate()
+                .publish(|| staged.publish(filename, false))?;
             Ok(VfsPath::new(&relative)?)
         };
         match copy() {
@@ -363,6 +365,27 @@ fn import(
         }
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn retiring_after_the_last_cancel_check_blocks_file_and_sidecar_publication() {
+    let (_root, mut ws) = super::fixture();
+    let mut old = ws.project.clone();
+    let gate = old.publish_gate().clone();
+    let input = old.asset_directory().join("pending.png");
+    std::fs::write(&input, b"pending").unwrap();
+    let output = old.asset_directory().join("retired.png");
+    let dir = nara_core::fs::SafeDir::open_root(old.asset_directory()).unwrap();
+    let mut staged = dir.stage_file(true).unwrap();
+    ws.shutdown();
+    assert!(
+        gate.publish(|| staged.publish("retired.png", false))
+            .is_err()
+    );
+    assert!(old.refresh_assets().is_err());
+    assert!(!output.exists());
+    assert!(!input.with_extension("png.meta").exists());
 }
 
 #[cfg(test)]

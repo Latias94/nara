@@ -19,8 +19,7 @@ use crate::{
 type Completed<T, B> = (Session<T, B>, Result<(), SaveError>);
 
 struct DesktopWork<T, B> {
-    // Either the worker or a blocking caller takes the session. Once claimed, the
-    // worker runs the blocking backend to completion in the same executor poll.
+    // Either the worker or a blocking caller takes the session. Async backends may yield.
     pending: Arc<Mutex<Option<Session<T, B>>>>,
     task: Task<Option<Completed<T, B>>>,
     may_write: bool,
@@ -136,8 +135,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         {
             let result = if blocking {
                 let (session, result) = Self::advance(session);
-                self.finish_work(session);
-                result
+                self.finish_result(session, result)
             } else {
                 self.dispatch(session);
                 self.complete_work(false).await
@@ -250,7 +248,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         Ok(())
     }
 
-    fn finish_work(&mut self, mut session: Session<T, B>) {
+    fn finish_work(&mut self, mut session: Session<T, B>) -> bool {
         self.task = None;
         self.retry_in = RETRY_INTERVAL;
         self.writable = session.store.backend().capabilities().writable;
@@ -258,9 +256,24 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         self.view
             .publish(&self.key, &mut session.view, reject_queued);
         self.idle = Some(session);
+        reject_queued
+    }
+
+    fn finish_result(
+        &mut self,
+        session: Session<T, B>,
+        result: Result<(), SaveError>,
+    ) -> Result<(), SaveError> {
+        let rejected = self.finish_work(session);
+        if rejected {
+            result.and(Err(SaveError::PermissionDenied))
+        } else {
+            result
+        }
     }
 
     fn advance(mut session: Session<T, B>) -> Completed<T, B> {
+        session.direct_blocking = true;
         let result = block_on(session.advance(|_| SaveOperationId::generate(), false));
         (session, result)
     }
@@ -268,8 +281,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     fn run_inline(&mut self) -> Result<(), SaveError> {
         let session = self.idle.take().expect("new slot owns the idle session");
         let (session, result) = Self::advance(session);
-        self.finish_work(session);
-        result
+        self.finish_result(session, result)
     }
 
     async fn complete_work(&mut self, blocking: bool) -> Result<(), SaveError> {
@@ -285,8 +297,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             Some(session) => Self::advance(session),
             None => (&mut work.task).await.expect("worker owns session"),
         };
-        self.finish_work(session);
-        result
+        self.finish_result(session, result)
     }
 
     fn start_work(&mut self, force_retry: bool) {
@@ -327,8 +338,12 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         let pending = Arc::new(Mutex::new(Some(session)));
         let worker = Arc::clone(&pending);
         let task = io_pool().spawn(async move {
-            let session = worker.lock().unwrap().take();
-            session.map(Self::advance)
+            let mut session = worker.lock().unwrap().take()?;
+            session.direct_blocking = false;
+            let result = session
+                .advance(|_| SaveOperationId::generate(), false)
+                .await;
+            Some((session, result))
         });
         self.task = Some(DesktopWork {
             pending,

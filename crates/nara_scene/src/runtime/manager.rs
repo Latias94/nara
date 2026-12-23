@@ -1336,7 +1336,6 @@ fn retire(world: &mut World, instance: SceneInstanceId, mut initial: Option<Reti
             job
         } else if let Some(entry) = manager.instances.remove(&instance) {
             manager.unload.remove(&instance);
-            manager.unfinished_retirements.remove(&instance);
             if entry.state == SceneLoadState::Ready {
                 manager.world_revision = manager.world_revision.saturating_add(1);
             }
@@ -1347,11 +1346,15 @@ fn retire(world: &mut World, instance: SceneInstanceId, mut initial: Option<Reti
             if manager.switching == Some(instance) {
                 manager.switching = None;
             }
+            // Failed requests can retain a placeholder while rollback still owns the members.
+            if manager.unfinished_retirements.contains_key(&instance) {
+                continue;
+            }
             #[cfg(feature = "serde")]
             super::bridge::live::retire_instance(world, instance);
             RetirementJob {
+                notify_unloaded: !matches!(entry.state, SceneLoadState::Failed(_)),
                 entry,
-                notify_unloaded: true,
             }
         } else {
             continue;

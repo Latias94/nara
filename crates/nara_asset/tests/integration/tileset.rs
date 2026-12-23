@@ -23,6 +23,7 @@ const SOURCE: &str = r#"TileSet(
 
 fn fixture() -> TileSetAsset {
     TileSetAsset {
+        animations: Vec::new(),
         image: IMAGE_ID.parse::<AssetId>().unwrap(),
         layout: TileAtlasLayout::grid(Vec2::new(16.0, 8.0), 3, 2)
             .with_margin(Vec2::new(2.0, 1.0))
@@ -50,6 +51,22 @@ fn fixture() -> TileSetAsset {
         terrains: Vec::new(),
         rules: Vec::new(),
     }
+}
+
+#[test]
+#[cfg(feature = "authoring")]
+fn animation_is_a_root_field_and_survives_cooking() {
+    let clip = "animations: [(tile_id: 0, frames: [(tile_id: 0, duration_ms: 80)])]";
+    let authored = SOURCE.replace("tiles:", &format!("{clip}, tiles:"));
+    let asset = TileSetAsset::from_ron(&authored).unwrap();
+    assert_eq!(asset.animations[0].frames[0].duration_ms, 80);
+    let bytes = asset.encode_cooked().unwrap();
+    assert_eq!(&bytes[..6], b"NTLS\x01\0");
+    assert_eq!(TileSetAsset::from_cooked(&bytes).unwrap(), asset);
+    assert!(
+        TileSetAsset::from_ron(&SOURCE.replace("columns: 1", &format!("{clip}, columns: 1")))
+            .is_err()
+    );
 }
 
 #[test]
@@ -756,6 +773,7 @@ fn halo_terrain_solve_matches_monolithic_grid_across_chunk_seams() {
     use TileNeighborMatch::{Any, DifferentTerrain, Terrain};
 
     let mut asset = TileSetAsset {
+        animations: Vec::new(),
         image: IMAGE_ID.parse().unwrap(),
         layout: TileAtlasLayout::grid(Vec2::splat(8.0), 6, 1),
         sampler: SamplerDescriptor::LINEAR_CLAMP,

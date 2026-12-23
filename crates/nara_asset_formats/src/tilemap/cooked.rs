@@ -119,8 +119,8 @@ impl TileSetAsset {
             })?,
         };
         let image = AssetId::try_from_uuid(Uuid::from_bytes(reader.array().map_err(truncated)?))?;
-        let mut layout = TileAtlasLayout {
-            animations: Vec::new(),
+        let mut animations = Vec::new();
+        let layout = TileAtlasLayout {
             columns: reader.u32().map_err(truncated)?,
             rows: reader.u32().map_err(truncated)?,
             tile_size: Vec2::from_array(reader.floats().map_err(truncated)?),
@@ -158,11 +158,9 @@ impl TileSetAsset {
                         duration_ms: reader.u32().map_err(short)?,
                     });
                 }
-                layout
-                    .animations
-                    .push(super::TileAnimationSequence { tile_id, frames });
+                animations.push(super::TileAnimationSequence { tile_id, frames });
             }
-            super::validate_tile_animations(&layout.animations, count)?;
+            super::validate_tile_animations(&animations, count)?;
         }
         let rules = rules::Records::validate(reader.as_slice(), count, terrain_count, rule_count)?;
         let tile_records = tiles.as_chunks::<TILE_BYTES>().0;
@@ -189,6 +187,7 @@ impl TileSetAsset {
         Ok(Self {
             image,
             layout,
+            animations,
             sampler,
             tiles,
             terrains,

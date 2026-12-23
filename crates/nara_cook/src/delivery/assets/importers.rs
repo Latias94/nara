@@ -48,7 +48,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         &mut importers,
         MATERIAL_2D_IMPORTER,
         MATERIAL_2D_EXTENSIONS,
-        "nara.material-2d.nsmt.v2",
+        "nara.material-2d.nsmt.v1-r3",
         64 * 1024,
         NpakEntryKind::Material2d,
         |bytes, _| {

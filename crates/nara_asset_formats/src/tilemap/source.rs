@@ -49,8 +49,6 @@ struct TileAtlasSource {
     margin: Vec2,
     #[serde(default)]
     spacing: Vec2,
-    #[serde(skip)]
-    animations: Vec<super::TileAnimationSequence>,
 }
 
 impl TileSetAsset {
@@ -63,13 +61,14 @@ impl TileSetAsset {
         let mut asset = Self {
             image: source.image.parse()?,
             layout: source.layout,
+            animations: source.animations,
             sampler: source.sampler,
             tiles: source.tiles,
             terrains: source.terrains,
             rules: source.rules,
         };
-        super::validate_tile_animations(&source.animations, asset.tiles.len())?;
-        asset.animations = source.animations;
+        super::validate_tile_animations(&asset.animations, asset.tiles.len())?;
+
         asset.validate_rule_data()?;
         asset.rules.sort_by_key(TileAutotileRule::order);
         Ok(asset)

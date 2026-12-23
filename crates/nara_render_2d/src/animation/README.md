@@ -39,17 +39,17 @@ case-sensitive. Omit `event` on frames that have no marker.
 ```ron
 (
     clips: [
-        (name: "walk", mode: loop, frames: [
-            (min: (0.25, 0.0), size: (0.25, 1.0), duration_nanos: 40000000),
-            (min: (0.5, 0.0), size: (0.25, 1.0), duration_nanos: 60000000,
+        (name: "walk", mode: Loop, frames: [
+            (min: (0.25, 0.0), size: (0.25, 1.0), duration_ns: 40000000),
+            (min: (0.5, 0.0), size: (0.25, 1.0), duration_ns: 60000000,
              event: Some("footstep")),
         ]),
     ],
 )
 ```
 
-The `nara_sprite_anim` crate owns NSAN. Cook writes v1 for plain clips and v2 for sets
-with frame layouts, preserving the source canvas, trim, pivot and sockets. Install
+The `nara_sprite_anim` crate owns NSAN. Cook writes v1 with an optional layout per frame,
+preserving the source canvas, trim, pivot and sockets. Install
 `AssetPlugin`, `SpriteAnimationPlugin` and `SpriteAnimation2dProjectionPlugin` in order, then
 attach `SpriteAnimator::new(handle, "walk")` alongside a `Sprite`. The animator advances in
 `Update` using virtual time by default. Use `.with_clock(SpriteAnimationClock::Fixed)` to advance

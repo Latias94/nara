@@ -37,6 +37,22 @@ fn reinserting_an_image_retires_captured_registration_even_at_the_same_extent() 
 }
 
 #[test]
+fn dormant_invalidates_snapshots_and_reactivation_renews_the_registration() {
+    let mut targets = RenderImageTargets::default();
+    let id = RenderImage2d::allocate_handle().unwrap();
+    let packet = RenderImagePacket::new(id, Extent2d::new(16, 16).unwrap()).unwrap();
+    targets.insert(packet);
+    let old = targets.registration(packet).unwrap();
+    targets.set_state(id, ImageTargetState::Dormant);
+    assert!(!old.is_live());
+    assert_eq!(targets.get(id), Some(packet));
+    targets.set_state(id, ImageTargetState::Active);
+    let current = targets.registration(packet).unwrap();
+    assert!(current.is_live() && !old.is_live());
+    assert_ne!(current.generation(), old.generation());
+}
+
+#[test]
 fn image_presentation_loses_its_epoch_without_retiring_the_logical_registration() {
     let mut images = RenderImageTargets::default();
     let handle = RenderImage2d::allocate_handle().unwrap();

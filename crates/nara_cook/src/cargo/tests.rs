@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 use super::*;
+use std::fs;
 
 fn stdout(message: Value) -> OutputLine {
     OutputLine {

@@ -715,25 +715,13 @@ fn validate_reload_history(
 }
 
 pub(super) fn same_target_path(current: &Path, candidate: &Path) -> bool {
-    let (Ok(current_parent), Ok(candidate_parent), Some(current_name), Some(candidate_name)) = (
-        document_parent(current).canonicalize(),
-        document_parent(candidate).canonicalize(),
-        current.file_name(),
-        candidate.file_name(),
-    ) else {
-        return current == candidate;
-    };
-    if current_parent != candidate_parent {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        current_name.to_string_lossy().to_uppercase()
-            == candidate_name.to_string_lossy().to_uppercase()
-    }
-    #[cfg(not(windows))]
-    {
-        current_name == candidate_name
+    use nara_core::fs::CanonicalPath;
+    match (
+        CanonicalPath::resolve(current),
+        CanonicalPath::resolve(candidate),
+    ) {
+        (Ok(a), Ok(b)) => a.same_as(&b),
+        _ => nara_core::vfs::same_path(current, candidate),
     }
 }
 

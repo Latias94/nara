@@ -21,9 +21,9 @@ use nara_render_2d::{
 
 const ANIMATION_ID: &str = "0193a100-1111-7000-8000-000000000001";
 const SOURCE: &str = r#"(
-    clips: [(name: "idle", mode: ping_pong, frames: [
-        (min: (0.0, 0.0), size: (0.25, 1.0), duration_nanos: 2, event: Some("start")),
-        (min: (0.25, 0.0), size: (0.25, 1.0), duration_nanos: 3),
+    clips: [(name: "idle", mode: PingPong, frames: [
+        (min: (0.0, 0.0), size: (0.25, 1.0), duration_ns: 2, event: Some("start")),
+        (min: (0.25, 0.0), size: (0.25, 1.0), duration_ns: 3),
     ])],
 )"#;
 
@@ -185,7 +185,10 @@ fn source_loading_follows_the_animation_authoring_feature() {
         let cooked = animation.encode_cooked().unwrap();
         assert_eq!(SpriteAnimationSet::from_cooked(&cooked).unwrap(), animation);
 
-        assert!(SpriteAnimationSet::from_ron(&SOURCE.replace("nanos: 3", "nanos: 0")).is_err());
+        assert!(
+            SpriteAnimationSet::from_ron(&SOURCE.replace("duration_ns: 3", "duration_ns: 0"))
+                .is_err()
+        );
     }
     #[cfg(not(feature = "animation-authoring"))]
     {

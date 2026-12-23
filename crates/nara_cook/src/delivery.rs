@@ -923,8 +923,8 @@ fn export_with_policy(
     let name = output.file_name().ok_or_else(invalid_destination)?;
     let parent = output.parent().ok_or_else(invalid_destination)?;
     ensure_new_destination(&output)?;
-    let parent = parent.canonicalize()?;
-    let output = parent.join(name);
+    let parent = nara_core::fs::CanonicalPath::resolve_existing(parent)?;
+    let output = parent.join_portable(name);
     let project = project.canonicalize()?;
     check_export_stop(&mut stop)?;
     let config = read_manifest_config(&project)?;

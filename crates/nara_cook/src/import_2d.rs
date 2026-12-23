@@ -311,6 +311,7 @@ impl TilesetGrid {
     fn asset(&self, image: AssetId) -> Result<TileSetAsset, Import2dError> {
         let layout = self.layout()?;
         Ok(TileSetAsset {
+            animations: Vec::new(),
             image,
             layout,
             sampler: SamplerDescriptor::NEAREST_CLAMP,

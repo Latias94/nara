@@ -155,6 +155,7 @@ pub struct Workspace {
     scheduler: Scheduler,
     imports: std::collections::BTreeMap<u64, (String, std::sync::Arc<[PathBuf]>)>,
     retired: bool,
+    retirements: jobs::RetirementTracker,
     prior_endpoint: Option<std::sync::mpsc::Receiver<()>>,
     pub project: EditorProject,
     pub tabs: Vec<DocumentTab>,
@@ -203,6 +204,16 @@ impl Workspace {
         trust: ProjectTrust,
         wake: Option<WakeCallback>,
     ) -> Result<Self> {
+        Self::open_tracked(project_dir, trust, wake, Default::default())
+    }
+
+    pub(crate) fn open_tracked(
+        project_dir: &Path,
+        trust: ProjectTrust,
+        wake: Option<WakeCallback>,
+        retirements: jobs::RetirementTracker,
+    ) -> Result<Self> {
+        retirements.before_open(project_dir)?;
         let mut project = EditorProject::open(project_dir)
             .with_context(|| format!("Could not open project at {}", project_dir.display()))?;
         project.set_model_products(CollisionModels::default());
@@ -251,6 +262,7 @@ impl Workspace {
 
         let initially_empty = project.asset_database().records().next().is_none();
         let hot_reload = HotReload::start(
+            retirements.clone(),
             project.directory().to_path_buf(),
             project.asset_directory().to_path_buf(),
             wake.clone(),
@@ -273,6 +285,7 @@ impl Workspace {
             scheduler,
             imports: Default::default(),
             retired: false,
+            retirements,
             prior_endpoint: None,
             project,
             documents,
@@ -487,7 +500,7 @@ impl Workspace {
             let (finished, rx) = std::sync::mpsc::channel();
             self.prior_endpoint = Some(rx);
             let wake = self.wake.clone();
-            jobs::reap(move || {
+            self.retirements.reap(move || {
                 drop(endpoint);
                 let _ = finished.send(());
                 if let Some(wake) = wake {
@@ -501,6 +514,8 @@ impl Workspace {
         if std::mem::replace(&mut self.retired, true) {
             return;
         }
+        let gate = self.project.publish_gate().clone();
+        gate.revoke();
         let finish = self.scheduler.retire();
         self.stop();
         self.deferred_schema = None;
@@ -509,7 +524,8 @@ impl Workspace {
         if let Some(reload) = self.hot_reload.take() {
             reload.retire();
         }
-        jobs::reap(finish);
+        self.retirements
+            .retire_project(self.project.directory().to_owned(), gate, finish);
         self.clear_autosaves(false);
         self.ipc = None;
     }

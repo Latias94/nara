@@ -4,7 +4,7 @@ use std::{
 };
 
 use nara_asset::{AssetSlot, image::ImageAsset, model::MeshAsset};
-use nara_core::{Affine3A, Color, Quat, Vec3, try_decompose_affine_trs};
+use nara_core::{Affine3A, Color, Quat, Vec3};
 use nara_ecs::Component;
 use nara_render_data::EmissionState;
 use nara_scene::spatial::Transform;
@@ -224,7 +224,7 @@ impl ParticleEmitter3d {
             add_offset(position, delta);
         }
         for particle in &mut self.particles {
-            if matches!(particle.space, ParticleSpace::World(_)) {
+            if matches!(particle.space, ParticleSpace::World(..)) {
                 add_offset(&mut particle.position, delta);
             }
         }
@@ -280,7 +280,10 @@ impl ParticleEmitter3d {
         let space = if self.local_space {
             ParticleSpace::Local
         } else {
-            ParticleSpace::World(emitter_orientation(transform))
+            ParticleSpace::World(
+                #[cfg(any(feature = "wgpu", test))]
+                emitter_orientation(transform),
+            )
         };
         let shape = self.emission_shape;
         let seed = settings.seed;
@@ -291,7 +294,7 @@ impl ParticleEmitter3d {
             let (offset, velocity) = shape.sample(velocity, seed, sequence);
             let (position, velocity) = match space {
                 ParticleSpace::Local => (offset.as_dvec3().to_array(), velocity),
-                ParticleSpace::World(_) => {
+                ParticleSpace::World(..) => {
                     add_offset(
                         &mut position,
                         transform
@@ -343,7 +346,7 @@ fn add_offset(position: &mut [f64; 3], offset: [f64; 3]) {
 
 #[derive(Clone, Copy, Debug)]
 enum ParticleSpace {
-    World(Quat),
+    World(#[cfg(any(feature = "wgpu", test))] Quat),
     Local,
 }
 
@@ -441,8 +444,9 @@ impl Motion {
     }
 }
 
+#[cfg(any(feature = "wgpu", test))]
 pub(super) fn emitter_orientation(transform: Affine3A) -> Quat {
-    try_decompose_affine_trs(transform)
+    nara_core::try_decompose_affine_trs(transform)
         .map(|(_, rotation, _)| rotation)
         .or_else(|| {
             // Preserve the emitter's forward and up directions when ancestors introduce shear.

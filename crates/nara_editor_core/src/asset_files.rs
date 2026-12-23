@@ -210,6 +210,23 @@ fn copy_to<'a>(
     Ok(copy)
 }
 
+fn rollback_copies(
+    target: &SafeDir,
+    copy: StagedFile<'_>,
+    sidecar: Option<StagedFile<'_>>,
+    cause: io::Error,
+) -> AssetFileError {
+    // Attempt both removals and the directory flush even if one removal fails.
+    let result = sidecar
+        .map_or(Ok(()), |file| file.remove())
+        .and(copy.remove())
+        .and(target.sync_entries());
+    match result {
+        Ok(()) => cause.into(),
+        Err(rollback) => AssetFileError::Rollback { cause, rollback },
+    }
+}
+
 /// Rename using confined handles. Other folders require a staged copy since SafeDir only
 /// supports atomic publication within one directory. Publish both before removing originals.
 pub fn rename_project_asset(
@@ -259,17 +276,12 @@ fn rename_with_sync(
         let sidecar = match copied_meta.transpose() {
             Ok(sidecar) => sidecar,
             Err(cause) => {
-                copy.remove()?;
-                return Err(cause.into());
+                return Err(rollback_copies(target, copy, None, cause));
             }
         };
         // Both names must be durable before either original can disappear.
         if let Err(cause) = sync(target).and_then(|()| asset.remove()) {
-            if let Some(sidecar) = sidecar {
-                sidecar.remove()?;
-            }
-            copy.remove()?;
-            return Err(cause.into());
+            return Err(rollback_copies(target, copy, sidecar, cause));
         }
         if let Some(meta) = meta
             && let Err(cause) = meta.remove()
@@ -279,11 +291,7 @@ fn rename_with_sync(
             {
                 return Err(AssetFileError::Rollback { cause, rollback });
             }
-            if let Some(sidecar) = sidecar {
-                sidecar.remove()?;
-            }
-            copy.remove()?;
-            return Err(cause.into());
+            return Err(rollback_copies(target, copy, sidecar, cause));
         }
         directory.sync_entries()?;
         return Ok(());

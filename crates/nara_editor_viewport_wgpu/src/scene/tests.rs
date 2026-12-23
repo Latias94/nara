@@ -2732,6 +2732,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
     assets.tilesets.insert(
         tileset_id,
         TileSetAsset {
+            animations: Vec::new(),
             image: donut_image_id,
             layout: TileAtlasLayout::new(Vec2::splat(16.0), 1, 1).unwrap(),
             sampler: SamplerDescriptor::NEAREST_CLAMP,
@@ -2885,6 +2886,65 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         camera.pick_with_policy(occupied, &entries, policy),
         Some(lower_map_id)
     );
+}
+
+#[test]
+fn shared_png_refresh_survives_failed_tileset_in_either_id_order() {
+    use nara_reflect::PackedU16;
+    for ids in [
+        [asset_id(411), asset_id(412)],
+        [asset_id(412), asset_id(411)],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let image = asset_id(410);
+        write_image(root, "assets/shared.png", image, PNG);
+        let mut rows = Vec::new();
+        for (i, id) in ids.into_iter().enumerate() {
+            let path = format!("assets/{i}.tileset.ron");
+            fs::write(root.join(&path),format!(r#"TileSet(image: "{image}", layout: (tile_size: (1.0,1.0),columns:1,rows:1), tiles:[()])"#)).unwrap();
+            write_sidecar(root, &path, id, nara_asset::TILESET_IMPORTER);
+            let mut row = SceneEntity::new(
+                if i == 0 {
+                    entity_id(411)
+                } else {
+                    entity_id(412)
+                },
+                "map",
+            );
+            row.set(&TilemapSource {
+                tileset: id,
+                tile_size: Vec2::ONE,
+                width: 1,
+                height: 1,
+                origin_x: 0,
+                origin_y: 0,
+                layer: 0,
+                cells: PackedU16(vec![1]),
+            })
+            .unwrap();
+            rows.push(row);
+        }
+        let source = DirAssetSource::new(root).unwrap();
+        let db = scan(root);
+        let doc = document(rows);
+        let mut old = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
+        let fresh = old.image_hash(image).unwrap();
+        let bytes = crate::assets::encode_test_ktx2(
+            nara_asset::image::ImageExtent::new(1, 1),
+            43,
+            &[&[1, 2, 3, 255]],
+        );
+        old.images.insert(
+            image,
+            crate::assets::decode_thumbnail_image("old.ktx2", &bytes).unwrap(),
+        );
+        assert_ne!(old.image_hash(image), Some(fresh));
+        fs::write(root.join("assets/0.tileset.ron"), "invalid").unwrap();
+        let next = PreviewAssets::load(&doc, &source, &db, &old).unwrap();
+        assert_eq!(next.image_hash(image), Some(fresh));
+        assert!(ids.iter().all(|id| next.tileset(*id).is_some()));
+    }
 }
 
 #[test]
@@ -3088,6 +3148,7 @@ fn tilemap_pick_occupancy_reuses_arc_across_camera_redraws_and_updates_on_edit()
     assets.tilesets.insert(
         tileset_id,
         TileSetAsset {
+            animations: Vec::new(),
             image: image_id,
             layout: TileAtlasLayout::new(Vec2::splat(16.0), 1, 1).unwrap(),
             sampler: SamplerDescriptor::NEAREST_CLAMP,

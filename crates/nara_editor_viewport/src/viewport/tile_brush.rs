@@ -714,6 +714,7 @@ mod tests {
             TileRuleCandidate, TileRuleNeighbors, TileTerrain,
         };
         let mut tileset = TileSetAsset {
+            animations: Vec::new(),
             image: map().tileset,
             layout: TileAtlasLayout::grid(Vec2::splat(8.), 5, 1),
             sampler: Default::default(),

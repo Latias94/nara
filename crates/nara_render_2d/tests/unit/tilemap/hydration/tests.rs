@@ -57,6 +57,7 @@ fn two_tile_app(tileset_id: AssetId, tileset: &TileSetAsset) -> (App, Handle<Til
 fn hydrated_terrain_resolves_runtime_neighbors_with_the_persisted_seed() {
     let terrain = TileTerrainId(0);
     let tileset = TileSetAsset {
+        animations: Vec::new(),
         image: "0193f100-2222-7000-8000-000000000033".parse().unwrap(),
         layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
@@ -146,6 +147,7 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     let image_id = "0193f100-2222-7000-8000-000000000033".parse().unwrap();
     let terrain = TileTerrainId(0);
     let mut tileset = TileSetAsset {
+        animations: Vec::new(),
         image: image_id,
         layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
@@ -268,6 +270,7 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
     let tileset_id = "0193f100-2222-7000-8000-000000000032".parse().unwrap();
     let image_id = "0193f100-2222-7000-8000-000000000033".parse().unwrap();
     let tileset = TileSetAsset {
+        animations: Vec::new(),
         image: image_id,
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,

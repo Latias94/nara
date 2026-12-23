@@ -23,6 +23,7 @@ fn a_discovery_race_adopts_the_winner_and_cleans_up_its_own_temporary_file() {
         path.clone(),
         &sidecar,
         IMAGE_IMPORTER,
+        &Default::default(),
     )
     .unwrap();
     let record = database.record_for_path(&path).unwrap();
@@ -48,7 +49,13 @@ fn publication_uses_the_open_directory_after_a_rename() {
     fs::rename(&scanned, &moved).unwrap();
     fs::create_dir(&scanned).unwrap();
 
-    publish_sidecar(&parent, "ship.png.meta", b"verified directory").unwrap();
+    publish_sidecar(
+        &parent,
+        "ship.png.meta",
+        b"verified directory",
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(
         fs::read(moved.join("ship.png.meta")).unwrap(),
         b"verified directory"

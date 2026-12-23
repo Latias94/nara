@@ -13,7 +13,7 @@ editor-ipc-transport = ["dep:serde_json", "dep:thiserror", "dep:windows-sys"]
 
 [dependencies]
 blake3.workspace = true
-nara_core = { workspace = true, features = ["serde"] }
+nara_core = { workspace = true, features = ["serde", "native-fs"] }
 serde.workspace = true
 
 [target.'cfg(any(unix, windows))'.dependencies]

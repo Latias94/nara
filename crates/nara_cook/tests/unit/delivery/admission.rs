@@ -138,7 +138,7 @@ fn scan_registry_and_cook_agree_on_suffixes_and_explicit_sidecars() {
             "flipbook.ron",
             SPRITE_ANIMATION_IMPORTER,
             NpakEntryKind::SpriteAnimation,
-            r#"(clips: [(name: "idle", mode: once, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_nanos: 100000000)])])"#,
+            r#"(clips: [(name: "idle", mode: Once, frames: [(min: (0.0, 0.0), size: (1.0, 1.0), duration_ns: 100000000)])])"#,
         ),
         (
             "Paint.Mat2D.RoN",
