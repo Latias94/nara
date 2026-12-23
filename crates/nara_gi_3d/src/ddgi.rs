@@ -210,15 +210,25 @@ impl RenderFeature3d for DiffuseProbes {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
-        self.gpu_views
-            .begin(ViewTarget::Temporal, frames, complete, |view| {
+        let targets = world.get_resource::<nara_render_core::RenderImageTargets>();
+        let retained = |target| targets.is_some_and(|targets| targets.is_retained_target(target));
+        self.gpu_views.begin_retaining(
+            ViewTarget::Temporal,
+            frames,
+            complete,
+            |view| {
                 view.prune_bindings();
                 world.get_entity(view.camera).is_ok()
-            });
-        self.committed
-            .begin(ViewTarget::Temporal, frames, complete, |sample| {
-                world.get_entity(sample.camera).is_ok()
-            });
+            },
+            retained,
+        );
+        self.committed.begin_retaining(
+            ViewTarget::Temporal,
+            frames,
+            complete,
+            |sample| world.get_entity(sample.camera).is_ok(),
+            retained,
+        );
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -574,6 +584,13 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
         feature.finish_target(&frame, true);
         assert_eq!(feature.committed.len(), 1);
         assert_eq!(feature.committed[&(target, id)].camera, camera);
+        let mut targets = nara_render_core::RenderImageTargets::default();
+        targets.insert(image);
+        targets.retain_target(image.image());
+        world.insert_resource(targets);
+        feature.begin_frame_extraction(&world, &[], true);
+        feature.finish_frame_extraction(true);
+        assert!(feature.committed.contains_key(&(target, id)));
         last_camera = Some(camera);
     }
 }

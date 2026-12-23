@@ -85,9 +85,9 @@ pub use trees::{
 pub use water::{
     AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
     PlanarReflectionGuard, PlanarReflectionRefreshPolicy, PlanarReflectionView3d, WaterFeature3d,
-    WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections, WaterPreset3d,
-    WaterSurfaceError, WaterSurfaceHook, WaterSurfaceParams3d, WaterSurfaceSample3d,
-    WaterSurfaceSampler3d, plan_planar_reflection_view,
+    WaterPlanarReflection, WaterPlanarReflectionBundle, WaterPlanarReflectionRig3d,
+    WaterPlanarReflections, WaterPreset3d, WaterSurfaceError, WaterSurfaceHook,
+    WaterSurfaceParams3d, WaterSurfaceSample3d, WaterSurfaceSampler3d, plan_planar_reflection_view,
 };
 #[cfg(not(feature = "render"))]
 pub use water_presets::{WaterPreset3d, WaterSurfaceSample3d, WaterSurfaceSampler3d};
@@ -101,9 +101,9 @@ pub mod prelude {
         AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
         PlanarReflectionGuard, PlanarReflectionRefreshPolicy, PlanarReflectionView3d,
         PreparedTreeAssets, ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions,
-        WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections,
-        WaterSurfaceError, WaterSurfaceHook, WaterSurfaceParams3d, World3dPlugin,
-        World3dRenderPlugin, plan_planar_reflection_view, spawn_procedural_tree,
+        WaterPlanarReflection, WaterPlanarReflectionBundle, WaterPlanarReflectionRig3d,
+        WaterPlanarReflections, WaterSurfaceError, WaterSurfaceHook, WaterSurfaceParams3d,
+        World3dPlugin, World3dRenderPlugin, plan_planar_reflection_view, spawn_procedural_tree,
     };
     pub use crate::{
         BranchSkeleton, CanopyCluster, FogGridDimensions, FogVolume3d, FogVolumeBlend3d,

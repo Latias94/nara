@@ -134,13 +134,14 @@ impl<T> ViewResourceMap<(RenderTarget, RenderViewId), T> {
         mut retained_target: impl FnMut(RenderTarget) -> bool,
     ) {
         self.abort();
+        let mut active = std::collections::HashSet::new();
+        if complete && !self.live.is_empty() {
+            active.extend(frames.iter().map(|f| scope.of(f)));
+        }
         self.retired
             .extend(self.live.iter_mut().filter_map(|(&key, value)| {
-                (!alive(value)
-                    || (complete
-                        && !retained_target(key.0)
-                        && !frames.iter().any(|f| scope.of(f) == key.0)))
-                .then_some(key)
+                (!alive(value) || (complete && !retained_target(key.0) && !active.contains(&key.0)))
+                    .then_some(key)
             }));
     }
     /// Settles this recording and returns whether it can publish view resources.

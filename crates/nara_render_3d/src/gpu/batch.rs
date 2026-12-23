@@ -895,6 +895,77 @@ fn outline_batches(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct TransmissionScratch {
+    pub ordered: Vec<DrawBatch>,
+    pub footprints: FootprintGrid,
+}
+
+/// Rectangles are half-open in physical pixels. Grid cells only reject distant
+/// candidates. Exact tests preserve the original greedy layer boundaries.
+#[derive(Default)]
+pub(super) struct FootprintGrid {
+    cells: HashMap<(u32, u32), usize>,
+    links: Vec<(usize, Option<usize>)>,
+    rects: Vec<nara_render_core::ViewportRect>,
+    large: Vec<usize>,
+}
+
+impl FootprintGrid {
+    pub fn clear(&mut self) {
+        self.cells.clear();
+        self.links.clear();
+        self.rects.clear();
+        self.large.clear();
+    }
+    pub fn len(&self) -> usize {
+        self.rects.len()
+    }
+    pub fn insert_disjoint(&mut self, rect: nara_render_core::ViewportRect) -> bool {
+        const CELL: u32 = 32;
+        let right = rect.physical_x.saturating_add(rect.physical_width - 1);
+        let bottom = rect.physical_y.saturating_add(rect.physical_height - 1);
+        let overlaps = |i: usize| {
+            let other = self.rects[i];
+            other.physical_x <= right
+                && other.physical_y <= bottom
+                && rect.physical_x <= other.physical_x.saturating_add(other.physical_width - 1)
+                && rect.physical_y <= other.physical_y.saturating_add(other.physical_height - 1)
+        };
+        let xs = rect.physical_x / CELL..=right / CELL;
+        let ys = rect.physical_y / CELL..=bottom / CELL;
+        let index = self.rects.len();
+        // Bound the number of links for screen-spanning or unusually large projections.
+        if xs.clone().count().saturating_mul(ys.clone().count()) > 256 {
+            if (0..index).any(overlaps) {
+                return false;
+            }
+            self.large.push(index);
+        } else {
+            if self.large.iter().copied().any(overlaps) {
+                return false;
+            }
+            let cells = xs.flat_map(|x| ys.clone().map(move |y| (x, y)));
+            for key in cells.clone() {
+                let mut cursor = self.cells.get(&key).copied();
+                while let Some(link) = cursor {
+                    let (other, next) = self.links[link];
+                    if overlaps(other) {
+                        return false;
+                    }
+                    cursor = next;
+                }
+            }
+            for key in cells {
+                let previous = self.cells.insert(key, self.links.len());
+                self.links.push((index, previous));
+            }
+        }
+        self.rects.push(rect);
+        true
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/batch/inline_tests.rs"]
 mod tests;

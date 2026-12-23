@@ -336,6 +336,4 @@ pub(crate) fn compare_world_sort_y(left: f32, right: f32) -> Ordering {
 #[cfg(feature = "sprite-render")]
 pub(crate) use hierarchy::RenderOrderScene;
 mod hierarchy;
-#[cfg(all(feature = "wgpu", feature = "sprite-render"))]
-pub(crate) use hierarchy::SiblingIndices;
-pub use hierarchy::painter_hierarchy_root;
+pub use hierarchy::{PainterHierarchyIndex, painter_hierarchy_root};

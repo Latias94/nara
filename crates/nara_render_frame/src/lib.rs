@@ -35,6 +35,8 @@ mod presented_meshes;
 #[cfg(feature = "runtime")]
 mod presented_sprites;
 #[cfg(feature = "runtime")]
+mod presented_targets;
+#[cfg(feature = "runtime")]
 mod runtime;
 pub mod shader;
 #[cfg(feature = "runtime")]
@@ -78,10 +80,10 @@ pub use debug_draw::{
 pub use error::RenderFramePacketError;
 #[cfg(feature = "runtime")]
 pub use frame::{
-    MAX_VIEWS_PER_TARGET, RenderFrame, RenderFrameBuilder, RenderFramePacket,
+    ImageTargetState, MAX_VIEWS_PER_TARGET, RenderFrame, RenderFrameBuilder, RenderFramePacket,
     RenderFrameSourceGeneration, RenderImageRegistration, RenderImageTargets,
     RenderPresentationStamp, RenderTargetDependency, build_image_render_frame_packet,
-    build_render_frame_packet, build_render_frame_packet_with_world_canvas,
+    build_render_frame_packet, build_render_frame_packet_with_world_canvas, composited_views,
 };
 pub use frozen::{FrozenFeatureFrame, FrozenTargetOutcome, TargetInvalidationReason};
 pub use nara_asset::RenderImage2d;

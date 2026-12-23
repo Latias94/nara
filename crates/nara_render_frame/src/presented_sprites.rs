@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::RwLock};
+use crate::presented_targets::PresentedTargets;
 
 use nara_core::Vec2;
 use nara_ecs::{Entity, Resource, bevy_ecs::entity::Entities};
@@ -53,7 +53,7 @@ struct SpriteSnapshot {
 
 /// Read-only sprite picking through the geometry of a matching presentation.
 #[derive(Default, Resource)]
-pub struct PresentedSpritePicks2d(RwLock<HashMap<RenderTarget, SpriteSnapshot>>);
+pub struct PresentedSpritePicks2d(PresentedTargets<SpriteSnapshot>);
 
 impl PresentedSpritePicks2d {
     /// Publishes geometry for a successfully submitted and presented target.
@@ -62,40 +62,20 @@ impl PresentedSpritePicks2d {
         frame: &RenderFramePacket,
         geometry: Option<Box<dyn PresentedSpriteGeometry2d>>,
     ) {
-        let Ok(mut snapshots) = self.0.write() else {
-            return;
-        };
-        snapshots.retain(|_, snapshot| snapshot.geometry.is_live());
-        let target = frame.target().logical_id();
-        if let Some(geometry) = geometry {
-            snapshots.insert(
-                target,
-                SpriteSnapshot {
-                    stamp: frame.presentation_stamp(),
-                    geometry,
-                },
-            );
-        } else {
-            snapshots.remove(&target);
-        }
+        self.0.publish(
+            frame.target().logical_id(),
+            geometry.map(|geometry| SpriteSnapshot {
+                stamp: frame.presentation_stamp(),
+                geometry,
+            }),
+            |entry| entry.geometry.is_live(),
+        );
     }
-
     pub fn invalidate(&self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
-        if let Ok(mut snapshots) = self.0.write()
-            && stamp.is_none_or(|stamp| {
-                snapshots
-                    .get(&target)
-                    .is_some_and(|snapshot| snapshot.stamp == stamp)
-            })
-        {
-            snapshots.remove(&target);
-        }
+        self.0.invalidate(target, stamp, |entry| entry.stamp);
     }
-
     pub fn clear(&self) {
-        if let Ok(mut snapshots) = self.0.write() {
-            snapshots.clear();
-        }
+        self.0.clear();
     }
 
     #[must_use]
@@ -147,8 +127,7 @@ impl PresentedSpritePicks2d {
         entities: &Entities,
         eligible: impl Fn(Entity) -> bool,
     ) -> Option<PresentedSpriteHit2d> {
-        let snapshots = self.0.read().ok()?;
-        let snapshot = snapshots.get(&target)?;
+        let snapshot = self.0.get(target)?;
         if snapshot.stamp != stamp || !snapshot.geometry.is_live() {
             return None;
         }
@@ -158,4 +137,72 @@ impl PresentedSpritePicks2d {
             .pick_filtered(view, position, &accept)
             .filter(|hit| accept(hit.entity))
     }
+}
+
+#[test]
+fn geometry_and_eligibility_can_invalidate_their_snapshot() {
+    use std::sync::Arc;
+    struct Geometry(Arc<PresentedSpritePicks2d>, Entity);
+    impl PresentedSpriteGeometry2d for Geometry {
+        fn is_live(&self) -> bool {
+            self.0.clear();
+            true
+        }
+        fn pick_filtered(
+            &self,
+            view: RenderViewId,
+            _: SpritePickPosition2d,
+            eligible: &dyn Fn(Entity) -> bool,
+        ) -> Option<PresentedSpriteHit2d> {
+            self.0.clear();
+            eligible(self.1).then_some(PresentedSpriteHit2d {
+                entity: self.1,
+                camera: self.1,
+                view,
+                screen_position: Vec2::ZERO,
+                world_position: Vec2::ZERO,
+            })
+        }
+    }
+    impl Drop for Geometry {
+        fn drop(&mut self) {
+            self.0.clear();
+        }
+    }
+    let mut world = nara_ecs::World::new();
+    let entity = world.spawn_empty().id();
+    let picks = Arc::new(PresentedSpritePicks2d::default());
+    let views = crate::ExtractedViews::default();
+    let mut builder = crate::RenderFrameBuilder::new(
+        crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_image(
+        crate::RenderImagePacket::new(
+            crate::RenderImage2d::allocate_handle().unwrap(),
+            crate::Extent2d::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+    );
+    let frame = builder.build().unwrap();
+    let packet = &frame.packets()[0];
+    let view = RenderViewId::try_acquire().unwrap();
+    let target = packet.target().logical_id();
+    let publish = || picks.publish(packet, Some(Box::new(Geometry(picks.clone(), entity))));
+    publish();
+    let hit = picks.pick_filtered(
+        target,
+        packet.presentation_stamp(),
+        view,
+        SpritePickPosition2d::Raster(Vec2::ZERO),
+        world.entities(),
+        |_| {
+            picks.invalidate(target, None);
+            true
+        },
+    );
+    assert_eq!(hit.unwrap().entity, entity);
+    publish();
+    picks.clear();
 }

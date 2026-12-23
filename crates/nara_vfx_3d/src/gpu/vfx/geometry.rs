@@ -96,8 +96,8 @@ pub(super) struct PreparedItem {
 pub(super) struct ViewInstances {
     pub(super) items: Vec<PreparedItem>,
     // Counts refer to the captured candidates for this view. Submitted count is items.len().
-    culled: usize,
-    dropped: usize,
+    pub(super) culled: usize,
+    pub(super) dropped: usize,
 }
 
 impl ViewInstances {

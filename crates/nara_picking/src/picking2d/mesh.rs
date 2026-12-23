@@ -82,6 +82,7 @@ pub(crate) fn pick_mesh(
     // Read optional components directly so unregistered layer overrides still use the default.
     let mut query =
         world.try_query_filtered::<(Entity, &Mesh2d, &GlobalTransform), With<Pickable2d>>()?;
+    let mut index = super::PainterHierarchyIndex::default();
     let pose = world_palette(world);
     query
         .iter(world)
@@ -103,8 +104,8 @@ pub(crate) fn pick_mesh(
         .max_by(
             |(left_entity, left), (right_entity, right): &(Entity, PainterOrder)| {
                 left.compare(right).then_with(|| {
-                    hierarchy_order(world, *left_entity)
-                        .cmp(&hierarchy_order(world, *right_entity))
+                    hierarchy_order(&mut index, world, *left_entity)
+                        .cmp(&hierarchy_order(&mut index, world, *right_entity))
                         .then_with(|| left_entity.index_u32().cmp(&right_entity.index_u32()))
                 })
             },

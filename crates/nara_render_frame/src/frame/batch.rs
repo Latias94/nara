@@ -60,6 +60,7 @@ impl PartialEq for RenderImageRegistration {
 struct RegisteredImage {
     packet: RenderImagePacket,
     registration: RenderImageRegistration,
+    state: ImageTargetState,
     live: Arc<AtomicBool>,
 }
 
@@ -79,6 +80,7 @@ impl RegisteredImage {
         Self {
             packet,
             registration,
+            state: ImageTargetState::Active,
             live,
         }
     }
@@ -90,11 +92,22 @@ impl RegisteredImage {
 
 impl PartialEq for RegisteredImage {
     fn eq(&self, other: &Self) -> bool {
-        self.packet == other.packet && self.registration == other.registration
+        self.packet == other.packet
+            && self.registration == other.registration
+            && self.state == other.state
     }
 }
 
 impl Eq for RegisteredImage {}
+
+/// Scheduling for a registered image. Only active images clear when no camera draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageTargetState {
+    Active,
+    Retained,
+    Dormant,
+    Removed,
+}
 
 /// Offscreen destinations and same-frame sampling dependencies owned by the game.
 /// Register a destination before extraction to let cameras use its physical extent.
@@ -103,83 +116,79 @@ impl Eq for RegisteredImage {}
 pub struct RenderImageTargets {
     images: Vec<RegisteredImage>,
     dependencies: Vec<RenderTargetDependency>,
-    retained: Vec<Handle<RenderImage2d>>,
+    indices: HashMap<Handle<RenderImage2d>, usize>,
 }
 
 impl RenderImageTargets {
     /// Registers an image or changes the extent of an existing image handle.
     pub fn insert(&mut self, image: RenderImagePacket) {
-        if let Some(previous) = self
-            .images
-            .iter_mut()
-            .find(|entry| entry.packet.image() == image.image())
-        {
+        if let Some(&index) = self.indices.get(&image.image()) {
+            let previous = &mut self.images[index];
             if previous.packet != image || !previous.registration.is_live() {
                 previous.retire();
                 *previous = RegisteredImage::new(image);
-                self.retained.retain(|existing| *existing != image.image());
             }
         } else {
+            self.indices.insert(image.image(), self.images.len());
             self.images.push(RegisteredImage::new(image));
         }
     }
 
     pub fn get(&self, image: Handle<RenderImage2d>) -> Option<RenderImagePacket> {
-        self.images
-            .iter()
-            .find(|entry| entry.packet.image() == image)
-            .map(|entry| entry.packet)
+        self.indices.get(&image).map(|&i| self.images[i].packet)
     }
 
     #[must_use]
     pub fn registration(&self, packet: RenderImagePacket) -> Option<RenderImageRegistration> {
-        self.images
-            .iter()
-            .find(|entry| entry.packet == packet)
-            .map(|entry| entry.registration.clone())
+        let entry = &self.images[*self.indices.get(&packet.image())?];
+        (entry.packet == packet).then(|| entry.registration.clone())
     }
 
-    /// Marks a registered image target as temporarily retained across skipped frames
-    /// (for example cadence-throttled planar reflections) so per-target GPU caches stay warm.
-    pub fn retain_target(&mut self, image: Handle<RenderImage2d>) {
-        if self
-            .images
-            .iter()
-            .any(|entry| entry.packet.image() == image && entry.registration.is_live())
-            && !self.retained.contains(&image)
-        {
-            self.retained.push(image);
+    #[must_use]
+    pub fn state(&self, image: Handle<RenderImage2d>) -> ImageTargetState {
+        self.indices
+            .get(&image)
+            .map_or(ImageTargetState::Removed, |&index| self.images[index].state)
+    }
+
+    /// Retained images keep their GPU caches. Dormant images keep only their registration.
+    /// Reactivating a removed target requires a fresh registration via insert.
+    pub fn set_state(&mut self, image: Handle<RenderImage2d>, state: ImageTargetState) {
+        if state == ImageTargetState::Removed {
+            self.remove(image);
+        } else if let Some(&index) = self.indices.get(&image) {
+            self.images[index].state = state;
         }
     }
 
-    /// Clears a temporary cross-frame retention mark so normal retirement applies.
+    pub fn retain_target(&mut self, image: Handle<RenderImage2d>) {
+        self.set_state(image, ImageTargetState::Retained);
+    }
     pub fn release_retained_target(&mut self, image: Handle<RenderImage2d>) {
-        self.retained.retain(|existing| *existing != image);
+        if self.state(image) == ImageTargetState::Retained {
+            self.set_state(image, ImageTargetState::Active);
+        }
     }
 
-    /// Returns whether `target` is a live registered image currently retained across a skipped frame.
     #[must_use]
     pub fn is_retained_target(&self, target: RenderTarget) -> bool {
         let RenderTarget::Image(image) = target else {
             return false;
         };
-        self.retained.contains(&image)
-            && self
-                .images
-                .iter()
-                .any(|entry| entry.packet.image() == image && entry.registration.is_live())
+        self.indices.get(&image).is_some_and(|&index| {
+            let entry = &self.images[index];
+            entry.state == ImageTargetState::Retained && entry.registration.is_live()
+        })
     }
 
     /// Removes an image and its incoming and outgoing dependencies.
     pub fn remove(&mut self, image: Handle<RenderImage2d>) {
-        if let Some(index) = self
-            .images
-            .iter()
-            .position(|entry| entry.packet.image() == image)
-        {
+        if let Some(index) = self.indices.remove(&image) {
             self.images.remove(index).retire();
+            for (i, entry) in self.images.iter().enumerate().skip(index) {
+                self.indices.insert(entry.packet.image(), i);
+            }
         }
-        self.retained.retain(|existing| *existing != image);
         self.dependencies.retain(|dependency| {
             dependency.producer != image && dependency.consumer != RenderTarget::Image(image)
         });
@@ -198,12 +207,24 @@ impl RenderImageTargets {
 
 /// Immutable destinations and their execution order for one render submission.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RenderFrame(Vec<RenderFramePacket>);
+pub struct RenderFrame {
+    packets: Vec<RenderFramePacket>,
+    indices: HashMap<RenderTarget, usize>,
+}
 
 impl RenderFrame {
     #[must_use]
     pub fn packets(&self) -> &[RenderFramePacket] {
-        &self.0
+        &self.packets
+    }
+    /// Lookup in submission order after skipped destinations have been removed.
+    pub fn packet(&self, target: RenderTarget) -> Option<&RenderFramePacket> {
+        self.packet_index(target).map(|index| &self.packets[index])
+    }
+
+    /// Dense slot for parallel per-destination arrays in this submission.
+    pub fn packet_index(&self, target: RenderTarget) -> Option<usize> {
+        self.indices.get(&target).copied()
     }
 }
 
@@ -257,7 +278,10 @@ impl<'a> RenderFrameBuilder<'a> {
         self.add_image_with_registration(
             image,
             self.views.image_targets().registration(image),
-            true,
+            !matches!(
+                self.views.image_targets().state(image.image()),
+                ImageTargetState::Dormant | ImageTargetState::Retained
+            ),
         );
     }
 
@@ -282,7 +306,7 @@ impl<'a> RenderFrameBuilder<'a> {
     /// Adds the game's registered image targets and sampling dependencies.
     pub fn add_image_targets(&mut self, targets: &RenderImageTargets) {
         for entry in &targets.images {
-            let draw_without_views = !targets.retained.contains(&entry.packet.image());
+            let draw_without_views = entry.state == ImageTargetState::Active;
             self.add_image_with_registration(
                 entry.packet,
                 Some(entry.registration.clone()),
@@ -355,27 +379,35 @@ impl<'a> RenderFrameBuilder<'a> {
                 world_origin_offset: self.views.world_origin_offset,
             }));
         }
-        let dependencies = self.dependencies.into_iter().map(|mut dependency| {
+        let mut dependencies = self.dependencies;
+        for dependency in &mut dependencies {
             dependency.consumer = dependency.consumer.canonical(self.primary);
             if !target_indices.contains_key(&dependency.consumer) {
                 return Err(RenderFramePacketError::MissingTarget {
                     target: dependency.consumer,
                 });
             }
-            Ok(dependency)
-        });
-        let order = order_target_dependencies(packets.iter().flatten(), dependencies)?;
-        Ok(RenderFrame(
-            order
-                .into_iter()
-                .map(|(index, inputs)| {
-                    packets[index]
-                        .take()
-                        .expect("each target occurs once in the order")
-                        .with_explicit_image_inputs(inputs)
-                })
-                .collect(),
-        ))
+        }
+        let order = order_indexed(
+            packets.iter().flatten(),
+            dependencies.into_iter().map(Ok),
+            &mut target_indices,
+        )?;
+        let packets = order
+            .into_iter()
+            .enumerate()
+            .map(|(position, (index, inputs))| {
+                let packet = packets[index]
+                    .take()
+                    .expect("each target occurs once in the order");
+                target_indices.insert(packet.target.logical_id(), position);
+                packet.with_explicit_image_inputs(inputs)
+            })
+            .collect();
+        Ok(RenderFrame {
+            packets,
+            indices: target_indices,
+        })
     }
 }
 
@@ -384,12 +416,24 @@ pub fn order_target_dependencies<'a>(
     packets: impl Iterator<Item = &'a RenderFramePacket>,
     dependencies: impl IntoIterator<Item = Result<RenderTargetDependency, RenderFramePacketError>>,
 ) -> Result<Vec<(usize, Vec<RenderImagePacket>)>, RenderFramePacketError> {
-    let packets: Vec<_> = packets.collect();
-    let indices: HashMap<_, _> = packets
-        .iter()
+    order_indexed(packets, dependencies, &mut HashMap::new())
+}
+
+fn order_indexed<'a>(
+    packets: impl Iterator<Item = &'a RenderFramePacket>,
+    dependencies: impl IntoIterator<Item = Result<RenderTargetDependency, RenderFramePacketError>>,
+    indices: &mut HashMap<RenderTarget, usize>,
+) -> Result<Vec<(usize, Vec<RenderImagePacket>)>, RenderFramePacketError> {
+    // Compact away suspended destinations using the builder's original allocation.
+    indices.clear();
+    let packets: Vec<_> = packets
         .enumerate()
-        .map(|(index, packet)| (packet.target.logical_id(), index))
+        .map(|(index, packet)| {
+            indices.insert(packet.target.logical_id(), index);
+            packet
+        })
         .collect();
+    let mut edges = HashSet::new();
     let mut successors = vec![Vec::new(); packets.len()];
     let mut inputs = vec![Vec::new(); packets.len()];
     let declared = packets.iter().flat_map(|packet| {
@@ -412,7 +456,7 @@ pub fn order_target_dependencies<'a>(
         let RenderFrameTarget::Image(image) = packets[producer].target else {
             unreachable!("a producer always names an image target");
         };
-        if !inputs[consumer].contains(&image) {
+        if edges.insert((consumer, producer)) {
             inputs[consumer].push(image);
             successors[producer].push(consumer);
         }

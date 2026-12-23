@@ -113,7 +113,7 @@ pub use debug_draw::{
 pub use frame::RenderFramePacketExt;
 #[cfg(feature = "runtime")]
 pub use frame::{
-    MAX_VIEWS_PER_TARGET, RenderFrame, RenderFrameBuilder, RenderFramePacket,
+    ImageTargetState, MAX_VIEWS_PER_TARGET, RenderFrame, RenderFrameBuilder, RenderFramePacket,
     RenderFrameSourceGeneration, RenderImageRegistration, RenderImageTargets,
     RenderPresentationStamp, RenderTargetDependency, build_image_render_frame_packet,
     build_render_frame_packet, build_render_frame_packet_with_world_canvas,

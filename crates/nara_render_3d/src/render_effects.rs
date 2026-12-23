@@ -66,6 +66,11 @@ pub trait RenderEffects3d: Send + Sync + 'static {
         world: &World,
         target: RenderTarget,
         layers: RenderLayers,
+        eligible: &dyn Fn(
+            nara_ecs::Entity,
+            RenderLayers,
+            Option<nara_core::BoundingSphere>,
+        ) -> bool,
         receivers: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
     );
 

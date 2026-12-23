@@ -86,14 +86,22 @@ impl RenderFeature3d for ContactShadows {
 
     fn begin_frame_extraction(
         &mut self,
-        _world: &World,
+        world: &World,
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
-        self.views.begin(ViewTarget::Output, frames, complete, |v| {
-            v.groups.begin_frame();
-            true
-        });
+        let targets = world.get_resource::<nara_render_core::RenderImageTargets>();
+        let retained = |target| targets.is_some_and(|targets| targets.is_retained_target(target));
+        self.views.begin_retaining(
+            ViewTarget::Output,
+            frames,
+            complete,
+            |v| {
+                v.groups.begin_frame();
+                true
+            },
+            retained,
+        );
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -244,5 +252,63 @@ impl RenderFeature3d for ContactShadows {
     fn clear_caches(&mut self) {
         self.pipeline = None;
         self.views.clear();
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn retained_contact_shadows_survive_only_until_release() {
+    use nara_render_core::{
+        Extent2d, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, RenderImageTargets,
+    };
+    let gpu = nara_render_core::gpu::GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        }),
+        None,
+    )
+    .unwrap();
+    let mut world = World::new();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let mut targets = RenderImageTargets::default();
+    targets.insert(RenderImagePacket::new(image, Extent2d::new(8, 8).unwrap()).unwrap());
+    targets.retain_target(image);
+    world.insert_resource(targets);
+    let mut shadows = ContactShadows::default();
+    let stamp = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: None,
+    };
+    let key = (
+        RenderTarget::Image(image),
+        RenderViewId::try_acquire().unwrap(),
+    );
+    shadows.views.prepare(
+        key,
+        stamp,
+        |_| false,
+        || SscsViewGpu {
+            recording_stamp: stamp,
+            published_stamp: Some(stamp),
+            uniform: gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some(LABEL),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            }),
+            groups: ResidencyBindGroupCache::new(8, 3),
+        },
+    );
+    shadows.views.finish(key, stamp, true);
+    for retained in [true, false] {
+        shadows.begin_frame_extraction(&world, &[], true);
+        shadows.finish_frame_extraction(true);
+        assert_eq!(shadows.views.contains_key(&key), retained);
+        world
+            .resource_mut::<RenderImageTargets>()
+            .release_retained_target(image);
     }
 }

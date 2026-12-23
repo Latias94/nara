@@ -366,7 +366,21 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
+        vfx: Option<&mut (dyn SortedTransparency3d + 'static)>,
+    ) -> Result<(), WgpuRenderError> {
+        let mut scratch = std::mem::take(&mut self.transmission);
+        let result = self.record_transparent_with(context, record, graph, vfx, &mut scratch);
+        self.transmission = scratch;
+        result
+    }
+
+    fn record_transparent_with(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: ViewPassResources<'_>,
         mut vfx: Option<&mut (dyn SortedTransparency3d + 'static)>,
+        scratch: &mut super::batch::TransmissionScratch,
     ) -> Result<(), WgpuRenderError> {
         let mut bindings = self.transparent_bindings(graph)?;
         let multisampled = record.samples == MsaaSamples::X4;
@@ -388,7 +402,8 @@ impl DeviceData {
         attachments.depth_write = false;
         let snapshot = opaque_scene_color(graph, record.batches.uses_scene_color)?;
         let mut batches = record.batches.sorted();
-        let mut ordered = Vec::new();
+        let ordered = &mut scratch.ordered;
+        ordered.clear();
         let sort_depth = |batch: &DrawBatch| {
             let draw = &record.scene.instances.draws[batch.draw];
             (record.batches.camera.distance(draw.center), draw.order)
@@ -406,7 +421,7 @@ impl DeviceData {
                     .total_cmp(&first_depth)
                     .then(first_order.cmp(&second_order))
             });
-            batches = &ordered;
+            batches = ordered;
         }
         if record.batches.stock_transmission {
             let source = graph.write(if multisampled {
@@ -424,7 +439,6 @@ impl DeviceData {
                 preserve_color: true,
                 ..intermediate
             };
-            let mut footprints = Vec::new();
             let clip = context.view_frame_context_3d(record.view.id).map_or_else(
                 || record.batches.camera.mapping.world_to_clip_matrix(),
                 |v| v.view_proj,
@@ -447,7 +461,7 @@ impl DeviceData {
                 let isolated =
                     first.custom.is_some() || vfx.as_ref().is_some_and(|v| v.instance_count() != 0);
                 let (count, last_level) = transmission_layer(
-                    &mut footprints,
+                    &mut scratch.footprints,
                     remaining
                         .iter()
                         .take(if isolated { 1 } else { remaining.len() })
@@ -1043,21 +1057,15 @@ impl SurfaceAttachments<'_> {
 }
 
 fn transmission_layer(
-    rects: &mut Vec<nara_render_core::ViewportRect>,
+    rects: &mut super::batch::FootprintGrid,
     batches: impl Iterator<Item = (nara_render_core::ViewportRect, u32)>,
 ) -> (usize, u32) {
     rects.clear();
     let mut last_level = 0;
     for (rect, level) in batches {
-        if rects.iter().any(|a| {
-            a.physical_x < rect.physical_x + rect.physical_width
-                && rect.physical_x < a.physical_x + a.physical_width
-                && a.physical_y < rect.physical_y + rect.physical_height
-                && rect.physical_y < a.physical_y + a.physical_height
-        }) {
+        if !rects.insert_disjoint(rect) {
             break;
         }
-        rects.push(rect);
         last_level = last_level.max(level);
     }
     (rects.len(), last_level)

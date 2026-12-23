@@ -14,7 +14,7 @@ mod gpu;
 mod vfx;
 
 #[cfg(feature = "wgpu")]
-pub use gpu::{Vfx3dRenderPlugin, install_vfx_3d};
+pub use gpu::{Vfx3dRenderPlugin, VfxBudgetDiagnostics, install_vfx_3d};
 #[cfg(feature = "runtime")]
 pub use nara_render_data::{
     GpuParticleAtlas3d, GpuParticleMesh3d, GpuParticleRenderer3d, GpuParticleWorldInteraction3d,
@@ -26,7 +26,7 @@ pub use vfx::{
     LifetimeCurve, LifetimeCurveError, MAX_GPU_PARTICLES_PER_EMITTER, MAX_PARTICLES_PER_EMITTER,
     MAX_POINTS_PER_TRAIL, MAX_VFX_INSTANCES_PER_FRAME, NotDecalReceiver, ParticleEmitter3d,
     ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode,
-    VfxSimulationSet,
+    VfxBudgetStats, VfxPriority, VfxSimulationSet,
 };
 #[cfg(feature = "wgpu")]
 mod shader {

@@ -25,6 +25,33 @@ mod vfx;
 
 const ID: PluginId = PluginId::new("nara.vfx.3d.render");
 
+/// Latest capture and view budgets. Custom hosts can install this resource before extraction.
+#[derive(Default, Clone, nara_ecs::Resource)]
+pub struct VfxBudgetDiagnostics(std::sync::Arc<std::sync::Mutex<BudgetRecords>>);
+
+#[derive(Default)]
+struct BudgetRecords {
+    targets: HashMap<RenderTarget, crate::VfxBudgetStats>,
+    views: HashMap<(RenderTarget, nara_render_core::RenderViewId), crate::VfxBudgetStats>,
+}
+impl VfxBudgetDiagnostics {
+    fn records(&self) -> std::sync::MutexGuard<'_, BudgetRecords> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub fn target(&self, target: RenderTarget) -> Option<crate::VfxBudgetStats> {
+        self.records().targets.get(&target).copied()
+    }
+    pub fn view(
+        &self,
+        target: RenderTarget,
+        id: nara_render_core::RenderViewId,
+    ) -> Option<crate::VfxBudgetStats> {
+        self.records().views.get(&(target, id)).copied()
+    }
+}
+
 /// Installs the 3D effects on the stock render pipeline.
 #[derive(Debug, Default)]
 pub struct Vfx3dRenderPlugin;
@@ -41,6 +68,7 @@ impl Plugin for Vfx3dRenderPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.init_resource::<VfxBudgetDiagnostics>()?;
         let world = app.world_mut()?;
         let mut passes = world.non_send_mut::<RenderPassRegistry>();
         let pass = passes
@@ -78,11 +106,17 @@ struct Effects {
 impl RenderEffects3d for Effects {
     fn begin_frame(&mut self, frame: u64, targets: &[&RenderFramePacket]) {
         self.active = None;
-        self.captures.retain(|target, _| {
-            targets
-                .iter()
-                .any(|packet| !packet.views().is_empty() && packet.target().logical_id() == *target)
-        });
+        let active: std::collections::HashSet<_> = targets
+            .iter()
+            .filter(|packet| !packet.views().is_empty())
+            .map(|packet| packet.target().logical_id())
+            .collect();
+        self.captures.retain(|target, _| active.contains(target));
+        if let Some(diagnostics) = &self.transparency.diagnostics {
+            let mut records = diagnostics.records();
+            records.targets.retain(|target, _| active.contains(target));
+            records.views.clear();
+        }
         self.transparency.begin_frame(frame);
         self.decals.begin_frame(frame);
     }
@@ -103,12 +137,28 @@ impl RenderEffects3d for Effects {
         world: &World,
         target: RenderTarget,
         layers: RenderLayers,
+        eligible: &dyn Fn(
+            nara_ecs::Entity,
+            RenderLayers,
+            Option<nara_core::BoundingSphere>,
+        ) -> bool,
         receivers: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
     ) {
         let capture = self.captures.entry(target).or_default();
-        capture
-            .transparency
-            .capture_with_queries(world, layers, &mut self.queries);
+        capture.transparency.capture_eligible(
+            world,
+            layers,
+            &mut self.queries,
+            crate::MAX_VFX_INSTANCES_PER_FRAME,
+            eligible,
+        );
+        self.transparency.diagnostics = world.get_resource::<VfxBudgetDiagnostics>().cloned();
+        if let Some(diagnostics) = &self.transparency.diagnostics {
+            diagnostics
+                .records()
+                .targets
+                .insert(target, capture.transparency.stats);
+        }
         capture.decals.capture(world, receivers);
     }
 

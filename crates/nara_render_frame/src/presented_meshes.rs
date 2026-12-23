@@ -1,7 +1,5 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
-};
+use crate::presented_targets::PresentedTargets;
+use std::{collections::HashMap, sync::Arc};
 
 use nara_asset::model::{AlphaMode, MeshAsset};
 use nara_core::{Affine3A, RenderLayerMask, Vec2};
@@ -144,7 +142,7 @@ impl TargetMeshes {
 
 /// Opt-in snapshot of the meshes actually submitted and presented for each live view.
 #[derive(Default, Resource)]
-pub struct PresentedMeshes3d(RwLock<HashMap<RenderTarget, TargetMeshes>>);
+pub struct PresentedMeshes3d(PresentedTargets<TargetMeshes>);
 
 impl PresentedMeshes3d {
     /// Reads the submitted geometry and its origin only when the view and stamp are current.
@@ -159,8 +157,7 @@ impl PresentedMeshes3d {
 
     /// Pins just the requested view. Queries can outlive the read lock and a subsequent publish.
     pub fn snapshot(&self, ray: PresentedRay3d) -> Option<(Arc<[PresentedMeshDraw]>, [f64; 3])> {
-        let targets = self.0.read().ok()?;
-        let target = targets.get(&ray.target)?;
+        let target = self.0.get(ray.target)?;
         if target.stamp != ray.presentation || !target.is_live() {
             return None;
         }
@@ -171,28 +168,54 @@ impl PresentedMeshes3d {
     }
 
     pub fn publish(&self, target: RenderTarget, capture: TargetMeshes) {
-        let Ok(mut targets) = self.0.write() else {
-            return;
-        };
-        targets.retain(|_, entry| entry.is_live());
-        targets.insert(target, capture);
+        self.0.publish(target, Some(capture), TargetMeshes::is_live);
     }
-
     pub fn invalidate(&self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
-        if let Ok(mut targets) = self.0.write()
-            && stamp.is_none_or(|stamp| {
-                targets
-                    .get(&target)
-                    .is_some_and(|entry| entry.stamp == stamp)
-            })
-        {
-            targets.remove(&target);
-        }
+        self.0.invalidate(target, stamp, |entry| entry.stamp);
     }
-
     pub fn clear(&self) {
-        if let Ok(mut targets) = self.0.write() {
-            targets.clear();
-        }
+        self.0.clear();
     }
+}
+
+#[test]
+fn lease_can_clear_during_snapshot() {
+    let picks = Arc::new(PresentedMeshes3d::default());
+    let target = RenderTarget::PrimaryWindow;
+    let view = RenderViewId::try_acquire().unwrap();
+    let presentation = RenderPresentationStamp {
+        source_generation: crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 0,
+        submission_id: None,
+    };
+    let ray = PresentedRay3d {
+        view_layers: Default::default(),
+        window: nara_window::WindowId::PRIMARY,
+        frame_index: 0,
+        presentation,
+        target,
+        camera: Entity::PLACEHOLDER,
+        view,
+        ray: nara_core::Ray3d::new(nara_core::Vec3::ZERO, nara_core::Vec3::Z).unwrap(),
+        raster_position: Vec2::ZERO,
+        far_distance: None,
+    };
+    let other = picks.clone();
+    picks.publish(
+        target,
+        TargetMeshes::new(
+            presentation,
+            [0.0; 3],
+            HashMap::from([(view, Vec::new())]),
+            move || {
+                other.clear();
+                true
+            },
+        ),
+    );
+    assert!(
+        picks
+            .with_view(ray, |_, _| picks.snapshot(ray).is_none())
+            .unwrap()
+    );
 }

@@ -372,6 +372,7 @@ fn mixed_views_publish_hud_from_late_spatial_changes_before_bindings() {
             assert_eq!(items[0].entity, items[1].entity);
             for ((item, view), y) in items.iter().zip(views).zip([65.0, 45.0]) {
                 assert_eq!(item.view, view.id);
+                assert_eq!(hud.items_for_view(view.id), std::slice::from_ref(item));
                 assert!(item.position.abs_diff_eq(Vec2::new(110.0, y), 1e-4));
             }
         })

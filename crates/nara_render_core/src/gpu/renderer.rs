@@ -83,13 +83,13 @@ impl AcquiredSurfaceFrames for () {
 
 impl<F: SurfaceFrameTarget> AcquiredSurfaceFrames for Vec<(WindowId, Extent2d, F)> {
     type Views<'a>
-        = Vec<(WindowId, Extent2d, wgpu::TextureFormat, F::View<'a>)>
+        = HashMap<WindowId, (Extent2d, wgpu::TextureFormat, F::View<'a>)>
     where
         Self: 'a;
 
     fn create_views(&self) -> Self::Views<'_> {
         self.iter()
-            .map(|(id, extent, frame)| (*id, *extent, frame.format(), frame.create_view()))
+            .map(|(id, extent, frame)| (*id, (*extent, frame.format(), frame.create_view())))
             .collect()
     }
 
@@ -101,9 +101,8 @@ impl<F: SurfaceFrameTarget> AcquiredSurfaceFrames for Vec<(WindowId, Extent2d, F
         Self: 'b,
     {
         views
-            .iter()
-            .find(|(id, _, _, _)| *id == window)
-            .map(|(_, extent, format, view)| RenderTargetView {
+            .get(&window)
+            .map(|(extent, format, view)| RenderTargetView {
                 view: F::texture_view(view),
                 format: *format,
                 extent: *extent,
@@ -145,6 +144,22 @@ pub struct RenderInput {
     packet: RenderFramePacket,
     clear: Color,
     cameras: Vec<CameraPostProcess>,
+}
+
+// Capture and window attachments follow the same dense packet order. Keep the first
+// supplied attachment for each window, including when the host sends duplicates.
+fn window_slots<'a, T>(
+    frame: &RenderFrame,
+    windows: &'a [T],
+    id: impl Fn(&T) -> WindowId,
+) -> Vec<Option<&'a T>> {
+    let mut slots = vec![None; frame.packets().len()];
+    for window in windows {
+        if let Some(index) = frame.packet_index(RenderTarget::Window(id(window))) {
+            slots[index].get_or_insert(window);
+        }
+    }
+    slots
 }
 
 impl RenderInput {
@@ -271,6 +286,7 @@ pub struct RenderReport {
     pub work: WgpuNativeWorkStats,
     submission_passes: Vec<crate::graph::PassId>,
     targets: Vec<TargetReport>,
+    target_indices: HashMap<RenderTarget, usize>,
     pub needs_fresh_extraction: HashSet<RenderTarget>,
 }
 
@@ -349,9 +365,9 @@ impl RenderReport {
     }
 
     fn target(&self, target: RenderFrameTarget) -> Option<&TargetReport> {
-        self.targets
-            .iter()
-            .find(|report| report.packet.target() == target)
+        let index = self.target_indices.get(&target.logical_id())?;
+        let report = &self.targets[*index];
+        (report.packet.target() == target).then_some(report)
     }
 }
 
@@ -701,13 +717,14 @@ impl Renderer {
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         let inputs = RenderInput::capture_batch(world, frame);
         let mut jobs = Vec::with_capacity(inputs.len());
-        for input in &inputs {
+        let slots = window_slots(frame, windows, |entry| entry.0);
+        for (input, attachment) in inputs.iter().zip(slots) {
             let target = match input.packet.target() {
                 RenderFrameTarget::Image(_) => None,
-                RenderFrameTarget::Window(window) => {
-                    let &(_, target) = windows.iter().find(|(id, _)| *id == window.id).ok_or(
-                        WgpuRenderError::InvalidTarget("missing window attachment for frame"),
-                    )?;
+                RenderFrameTarget::Window(_) => {
+                    let &(_, target) = attachment.ok_or(WgpuRenderError::InvalidTarget(
+                        "missing window attachment for frame",
+                    ))?;
                     self.validate_attachment(input, target)?;
                     Some(JobTarget::Attached(target))
                 }
@@ -735,12 +752,11 @@ impl Renderer {
     {
         let inputs = RenderInput::capture_batch(world, frame);
         let mut jobs = Vec::with_capacity(inputs.len());
-        for input in &inputs {
+        let slots = window_slots(frame, windows, |entry| entry.0);
+        for (input, attachment) in inputs.iter().zip(slots) {
             let target = match input.packet.target() {
-                RenderFrameTarget::Window(window) => {
-                    let Some(&(id, extent, format)) =
-                        windows.iter().find(|(id, _, _)| *id == window.id)
-                    else {
+                RenderFrameTarget::Window(_) => {
+                    let Some(&(id, extent, format)) = attachment else {
                         continue;
                     };
                     if let Err(error) = self.validate_extent(input, extent) {

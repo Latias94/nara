@@ -136,15 +136,14 @@ pub struct ProjectedWorldHudItem {
 #[derive(Resource, Debug, Default)]
 pub struct ProjectedWorldHud {
     items: Vec<ProjectedWorldHudItem>,
-    rows: Mutex<Vec<CachedRows>>,
+    ranges: std::collections::HashMap<RenderViewId, std::ops::Range<usize>>,
+    rows: Mutex<std::collections::HashMap<RenderViewId, CachedRows>>,
     #[cfg(feature = "wgpu")]
     presented: Mutex<std::collections::HashMap<RenderTarget, HudPresentation>>,
 }
 
 #[cfg(feature = "wgpu")]
-use nara_render_core::{
-    RenderFramePacket, RenderImageRegistration, RenderPresentationStamp, ViewLoadOp,
-};
+use nara_render_core::{RenderFramePacket, RenderImageRegistration, RenderPresentationStamp};
 
 #[cfg(feature = "wgpu")]
 #[derive(Debug)]
@@ -182,18 +181,13 @@ impl ProjectedWorldHud {
 
     pub(crate) fn capture(&self, frame: &RenderFramePacket) -> HudPresentation {
         let target = frame.target().logical_id();
-        let views = frame.views();
-        let first = views
-            .iter()
-            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
-            .unwrap_or(0);
-        let views = views[first..]
+        let views = frame
+            .composited_views()
             .iter()
             .map(|view| {
                 let rows = self
-                    .items
+                    .items_for_view(view.id)
                     .iter()
-                    .filter(|item| item.view == view.id)
                     .cloned()
                     .map(|mut item| {
                         item.target = target;
@@ -248,7 +242,6 @@ impl ProjectedWorldHud {
 
 #[derive(Debug)]
 struct CachedRows {
-    view: RenderViewId,
     scale: f32,
     value: UiValue,
 }
@@ -260,17 +253,33 @@ impl ProjectedWorldHud {
         &self.items
     }
 
+    /// Projection emits a contiguous run for each view, in extraction order.
+    pub fn items_for_view(&self, view: RenderViewId) -> &[ProjectedWorldHudItem] {
+        self.ranges
+            .get(&view)
+            .map_or(&[], |range| &self.items[range.clone()])
+    }
+
     fn publish(&mut self, next: &mut Vec<ProjectedWorldHudItem>) {
         let cache = self
             .rows
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
-        cache.retain(|row| {
-            self.items
-                .iter()
-                .filter(|item| item.view == row.view)
-                .eq(next.iter().filter(|item| item.view == row.view))
-        });
+        for run in next.chunk_by(|a, b| a.view == b.view) {
+            let view = run[0].view;
+            if self
+                .ranges
+                .get(&view)
+                .is_none_or(|range| &self.items[range.clone()] != run)
+            {
+                cache.remove(&view);
+            }
+        }
+        self.ranges.clear();
+        for (index, item) in next.iter().enumerate() {
+            self.ranges.entry(item.view).or_insert(index..index).end = index + 1;
+        }
+        cache.retain(|view, _| self.ranges.contains_key(view));
         std::mem::swap(&mut self.items, next);
     }
 
@@ -286,10 +295,7 @@ impl ProjectedWorldHud {
         };
         // Keep only the most recent scale for each nonempty view.
         let mut cache = self.rows.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(row) = cache
-            .iter()
-            .find(|row| row.view == view && row.scale == scale)
-        {
+        if let Some(row) = cache.get(&view).filter(|row| row.scale == scale) {
             return row.value.clone();
         }
         let pixels = |value: f32| UiValue::F64(f64::from(value) / f64::from(scale));
@@ -299,9 +305,8 @@ impl ProjectedWorldHud {
             ))
         };
         let rows = self
-            .items
+            .items_for_view(view)
             .iter()
-            .filter(|item| item.view == view)
             .map(|item| {
                 let (kind, text, color, font_size, size, value, background) = match &item.content {
                     WorldHudContent::Label {
@@ -361,12 +366,13 @@ impl ProjectedWorldHud {
             .collect();
         let value = UiValue::List(rows);
         if matches!(&value, UiValue::List(rows) if !rows.is_empty()) {
-            cache.retain(|row| row.view != view);
-            cache.push(CachedRows {
+            cache.insert(
                 view,
-                scale,
-                value: value.clone(),
-            });
+                CachedRows {
+                    scale,
+                    value: value.clone(),
+                },
+            );
         }
         value
     }

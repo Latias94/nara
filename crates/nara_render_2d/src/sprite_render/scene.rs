@@ -19,7 +19,7 @@ use crate::{
     },
     lighting::{LightingSources, LightingView2d},
     mesh2d::Mesh2d,
-    sprite::SiblingIndices,
+    sprite::PainterHierarchyIndex,
 };
 
 type Auxiliary = Or<(With<Mesh2d>, With<MultiMesh2d>, With<GpuParticleEmitter2d>)>;
@@ -85,7 +85,7 @@ pub(crate) struct SceneCapture {
     effects: QueryState<(), Effects>,
     parallax: QueryState<Option<&'static Camera>, With<ParallaxLayer2d>>,
     scratch: ParallaxScratch,
-    siblings: SiblingIndices,
+    siblings: PainterHierarchyIndex,
     paths: Vec<(u32, Vec<usize>, Entity)>,
 }
 
@@ -98,7 +98,7 @@ impl FromWorld for SceneCapture {
             effects: query_including_disabled(world),
             parallax: world.query_filtered(),
             scratch: ParallaxScratch::default(),
-            siblings: SiblingIndices::default(),
+            siblings: PainterHierarchyIndex::default(),
             paths: Vec::new(),
         }
     }

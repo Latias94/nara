@@ -42,6 +42,21 @@ pub(crate) const FULL_UV_RECT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 /// Omitted effects remain in simulation.
 pub const MAX_VFX_INSTANCES_PER_FRAME: usize = 65_536;
 
+/// Higher priorities win budget ties, followed by ascending entity ID.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VfxPriority(pub i32);
+
+/// Counts of valid CPU effect instances, before and after each admission step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VfxBudgetStats {
+    pub filtered: usize,
+    pub capture_dropped: usize,
+    pub captured: usize,
+    pub view_culled: usize,
+    pub view_dropped: usize,
+    pub selected: usize,
+}
+
 /// How an effect composites its linear color into the scene.
 pub use nara_render_data::{GpuParticlePlayback, GpuParticlePlaybackMode, VfxBlendMode};
 

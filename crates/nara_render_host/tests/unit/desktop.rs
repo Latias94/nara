@@ -91,7 +91,14 @@ fn present_pacing_excludes_primary_downtime_while_secondary_keeps_presenting() {
         driver.stats.as_ref().unwrap().pacing.intervals,
         [Duration::from_millis(18)]
     );
+    driver.publication.epoch = Some(DeviceLifecycle::default().begin_request().unwrap());
+    driver
+        .publication
+        .submitted
+        .insert(RenderTarget::Window(primary));
     driver.detach_display(&mut world, &handles);
+    assert!(driver.publication.epoch.is_none());
+    assert!(driver.publication.submitted.is_empty());
     present(&mut driver, &world, primary, 2, 13000);
     assert!(
         driver
@@ -1203,12 +1210,21 @@ fn partial_desktop_targets_publish_only_after_retry() {
         let mut publication = TargetPublication::default();
         let first = frame();
         let success = first.packets()[0].target().logical_id();
-        publication.observe(&mut world, first.packets(), [success]);
+        let epoch = DeviceLifecycle::default().begin_request().unwrap();
+        let previous = DeviceLifecycle::default().begin_request().unwrap();
+        publication.observe(&mut world, previous, first.packets(), [success]);
+        publication.observe(&mut world, epoch, first.packets(), []);
+        assert!(publication.submitted.is_empty());
+        publication.observe(&mut world, epoch, first.packets(), [success]);
+        publication.revoke();
+        assert!(publication.epoch.is_none() && publication.submitted.is_empty());
+        publication.observe(&mut world, epoch, first.packets(), [success]);
         assert_eq!(world.resource::<ViewOverrides<u32>>().get(id), Some(&1));
         assert!(!first.packets()[1].finish_submission(&mut world, true));
         let retry = frame();
         publication.observe(
             &mut world,
+            epoch,
             retry.packets(),
             [retry.packets()[1].target().logical_id()],
         );

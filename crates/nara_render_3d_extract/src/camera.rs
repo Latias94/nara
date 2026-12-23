@@ -138,7 +138,7 @@ type PbrCameras<'w, 's> = Query<
     (
         Entity,
         &'static Camera,
-        &'static GlobalTransform,
+        Option<&'static GlobalTransform>,
         Option<&'static InheritedVisibility>,
         Option<&'static CameraBinding>,
         Has<Disabled>,
@@ -166,6 +166,8 @@ struct CameraExtraction<'w, 's> {
 
 #[derive(Debug, thiserror::Error)]
 enum CameraExtractionError {
+    #[error("camera entity {entity:?} has no GlobalTransform")]
+    MissingGlobalTransform { entity: Entity },
     #[error(transparent)]
     InvalidCamera(#[from] nara_render_data::CameraError),
     #[error("3D camera entity {entity:?} has an invalid transform or projection")]
@@ -203,6 +205,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             ) else {
                 continue;
             };
+            let global = global.ok_or(CameraExtractionError::MissingGlobalTransform { entity })?;
             let pose = scene
                 .presentation
                 .as_deref()

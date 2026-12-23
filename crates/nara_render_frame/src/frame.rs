@@ -21,9 +21,19 @@ use crate::{
 
 mod batch;
 pub use batch::{
-    RenderFrame, RenderFrameBuilder, RenderImageRegistration, RenderImageTargets,
+    ImageTargetState, RenderFrame, RenderFrameBuilder, RenderImageRegistration, RenderImageTargets,
     RenderTargetDependency, order_target_dependencies,
 };
+
+/// Only a full-target clear hides preceding cameras. Viewport clears preserve other regions.
+#[must_use]
+pub fn composited_views(views: &[ExtractedView]) -> &[ExtractedView] {
+    let first = views
+        .iter()
+        .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
+        .unwrap_or(0);
+    &views[first..]
+}
 
 /// Maximum number of world views in one frame for a target.
 pub const MAX_VIEWS_PER_TARGET: usize = 16;
@@ -311,12 +321,7 @@ impl RenderFramePacket {
 
     /// Cameras whose contributions survive the final full-target clear.
     pub fn composited_views(&self) -> &[ExtractedView] {
-        let first = self
-            .views
-            .iter()
-            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
-            .unwrap_or(0);
-        &self.views[first..]
+        composited_views(&self.views)
     }
 
     pub fn shared_views(&self) -> Arc<[ExtractedView]> {

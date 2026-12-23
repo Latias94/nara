@@ -475,7 +475,8 @@ fn replacement_retires_both_producers_and_preserves_the_manual_camera() {
         extract(&mut world);
         let replacement = create(&mut world);
         if in_place {
-            *world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap() = replacement.clone();
+            *world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap() =
+                replacement.clone().into_descriptor();
         } else {
             world.entity_mut(owner).insert(replacement.clone());
         }
@@ -526,8 +527,8 @@ fn consecutive_in_place_writes_retire_even_the_unobserved_middle_camera() {
     let owner = world.spawn(a).id();
     extract_planar_reflections(&mut world);
     let mut rig = world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap();
-    *rig = b;
-    *rig = c;
+    *rig = b.into_descriptor();
+    *rig = c.into_descriptor();
     world.despawn(owner);
     extract_planar_reflections(&mut world);
     for camera in cameras {
@@ -616,6 +617,15 @@ fn automatic_reflection_follows_pond_visibility_and_external_consumers() {
         GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
+    let producer = rig.camera_entity;
+    let hidden = world
+        .spawn((
+            water,
+            binding,
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::HIDDEN,
+        ))
+        .id();
     let owner = world.spawn(rig).id();
     let mut away = main;
     let pose = nara_scene::spatial::Transform::from_xyz(0.0, 3.0, 6.0)
@@ -641,12 +651,30 @@ fn automatic_reflection_follows_pond_visibility_and_external_consumers() {
             .len()
     };
     assert_eq!(count(&mut world, main), 2);
+    let exclusions = &world.get::<CameraEntityExclusions3d>(producer).unwrap().0;
+    assert!(exclusions.contains(&hidden));
+    assert_eq!(exclusions.len(), 2);
     assert_eq!(count(&mut world, away), 1);
+    let targets = world.resource::<RenderImageTargets>();
+    assert_eq!(targets.state(binding.0), ImageTargetState::Dormant);
+    let views = nara_render_core::ExtractedViews::default();
+    let mut builder = nara_render_core::RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_image_targets(targets);
+    assert!(builder.build().unwrap().packets().is_empty());
     assert!(
         !world
             .resource::<WaterPlanarReflections>()
             .0
             .contains_key(&binding.0)
+    );
+    assert_eq!(count(&mut world, main), 2);
+    assert_eq!(
+        world.resource::<RenderImageTargets>().state(binding.0),
+        ImageTargetState::Active
     );
     world.entity_mut(owner).insert(AlwaysRenderPlanarReflection);
     assert_eq!(count(&mut world, away), 2);
@@ -1129,4 +1157,23 @@ fn standalone_reflection_fog_override_can_suppress_the_scene_baseline() {
     rig.prepare_reflection_view(world, &main, generation, 3)
         .unwrap();
     assert_eq!(fog_for_view(world, producer), Some(explicit));
+}
+
+#[test]
+fn cloned_rig_owns_policy_until_last_drop() {
+    let mut world = World::new();
+    let policy = PlanarReflectionRefreshPolicy::EveryNFrames(4);
+    let rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
+        .unwrap()
+        .with_refresh_policy(policy);
+    let descriptor = rig.clone().into_descriptor();
+    let other = rig.clone();
+    drop(rig);
+    assert_eq!(descriptor.refresh_policy(), policy);
+    drop(other);
+    assert_eq!(
+        descriptor.refresh_policy(),
+        PlanarReflectionRefreshPolicy::EveryFrame
+    );
+    assert!(!POLICIES.lock().unwrap().contains_key(&descriptor.key()));
 }

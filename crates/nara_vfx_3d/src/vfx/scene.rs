@@ -1,15 +1,14 @@
 use std::sync::Arc;
 
 use nara_asset::{AssetResolver, AssetSlot, image::ImageAsset, model::MeshAsset};
-use nara_core::{Quat, Vec2, Vec3};
-use nara_ecs::{CachedQuery, EntityRef, World};
+use nara_core::{BoundingSphere, Quat, Vec2, Vec3};
+use nara_ecs::{CachedQuery, Entity, EntityRef, World};
 use nara_render_data::{CameraPresentationPoses, RenderLayers};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use super::{
-    Billboard3d, BillboardAlignment3d, FULL_UV_RECT, MAX_VFX_INSTANCES_PER_FRAME,
-    ParticleEmitter3d, ParticleShape3d, Trail3d, VfxBlend3d, VfxBlendMode, nonnegative,
-    particle::emitter_orientation, visible_color,
+    Billboard3d, BillboardAlignment3d, FULL_UV_RECT, ParticleEmitter3d, ParticleShape3d, Trail3d,
+    VfxBlend3d, VfxBlendMode, nonnegative, particle::emitter_orientation, visible_color,
 };
 
 #[derive(Default)]
@@ -25,6 +24,7 @@ pub(crate) struct VfxQueries {
 
 #[derive(Default)]
 pub(crate) struct VfxScene {
+    pub(crate) stats: super::VfxBudgetStats,
     pub(crate) items: Vec<VfxItem>,
     pub(crate) styles: Vec<VfxStyle>,
 }
@@ -81,6 +81,39 @@ pub(crate) struct RibbonPoint {
     pub(crate) v: f32,
 }
 
+type Eligible<'a> = dyn Fn(Entity, RenderLayers, Option<BoundingSphere>) -> bool + 'a;
+
+struct Admission<'a> {
+    eligible: &'a Eligible<'a>,
+    limit: usize,
+}
+impl Admission<'_> {
+    fn accept(
+        &self,
+        scene: &mut VfxScene,
+        entity: Entity,
+        layers: RenderLayers,
+        bounds: Option<BoundingSphere>,
+    ) -> bool {
+        if !(self.eligible)(entity, layers, bounds) {
+            scene.stats.filtered += 1;
+            false
+        } else if scene.items.len() >= self.limit {
+            scene.stats.capture_dropped += 1;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+fn rank(world: &World, entity: Entity) -> (std::cmp::Reverse<i32>, Entity) {
+    (
+        std::cmp::Reverse(world.get::<super::VfxPriority>(entity).map_or(0, |p| p.0)),
+        entity,
+    )
+}
+
 impl VfxScene {
     /// Checks the layers of effects that produced at least one captured instance.
     #[cfg(feature = "wgpu")]
@@ -99,12 +132,31 @@ impl VfxScene {
 
     /// Builds an immutable snapshot. Planning and recording can capture the same world without
     /// advancing time, consuming bursts, or retaining obsolete texture products.
+    #[cfg(test)]
     pub(crate) fn capture_with_queries(
         &mut self,
         world: &World,
         layers: RenderLayers,
         queries: &mut VfxQueries,
     ) {
+        self.capture_eligible(
+            world,
+            layers,
+            queries,
+            super::MAX_VFX_INSTANCES_PER_FRAME,
+            &|_, _, _| true,
+        );
+    }
+
+    pub(crate) fn capture_eligible(
+        &mut self,
+        world: &World,
+        layers: RenderLayers,
+        queries: &mut VfxQueries,
+        limit: usize,
+        eligible: &Eligible<'_>,
+    ) {
+        self.stats = Default::default();
         self.items.clear();
         self.styles.clear();
         if layers.is_empty() {
@@ -112,9 +164,22 @@ impl VfxScene {
         }
         // Bound each snapshot category independently. Only a view knows which candidates
         // survive its visibility mask and jittered frustum to consume the shared draw budget.
-        self.capture_billboards(world, layers, queries);
-        self.capture_emitters(world, layers, queries);
-        self.capture_trails(world, layers, queries);
+        let mut admission = Admission { eligible, limit };
+        self.capture_billboards(world, layers, queries, &admission);
+        admission.limit = self.items.len() + limit;
+        self.capture_emitters(world, layers, queries, &admission);
+        admission.limit = self.items.len() + limit;
+        self.capture_trails(world, layers, queries, &admission);
+        self.stats.captured = self.items.len();
+        if self.items.len() > limit {
+            // Preserve authored particle and segment order within a source.
+            let ranks: Vec<_> = self
+                .styles
+                .iter()
+                .map(|style| rank(world, style.entity))
+                .collect();
+            self.items.sort_by_key(|item| ranks[item.style]);
+        }
     }
 
     fn capture_billboards(
@@ -122,11 +187,11 @@ impl VfxScene {
         world: &World,
         layers: RenderLayers,
         queries: &mut VfxQueries,
+        admission: &Admission<'_>,
     ) {
-        for (entity, billboard, transform) in queries.billboards.iter(world) {
-            if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
-                break;
-            }
+        let mut sources: Vec<_> = queries.billboards.iter(world).collect();
+        sources.sort_unstable_by_key(|(entity, _, _)| rank(world, entity.id()));
+        for (entity, billboard, transform) in sources {
             let Some(entity_layers) = visible_layers(entity, layers) else {
                 continue;
             };
@@ -145,6 +210,14 @@ impl VfxScene {
                 || size.min_element() <= 0.0
                 || color[3] == 0.0
             {
+                continue;
+            }
+            if !admission.accept(
+                self,
+                entity.id(),
+                entity_layers,
+                BoundingSphere::new(center, 0.5 * size.length()),
+            ) {
                 continue;
             }
             let facing = match billboard.alignment {
@@ -172,12 +245,16 @@ impl VfxScene {
         }
     }
 
-    fn capture_emitters(&mut self, world: &World, layers: RenderLayers, queries: &mut VfxQueries) {
-        let limit = self.items.len() + MAX_VFX_INSTANCES_PER_FRAME;
-        for (entity, emitter) in queries.emitters.iter(world) {
-            if self.items.len() == limit {
-                break;
-            }
+    fn capture_emitters(
+        &mut self,
+        world: &World,
+        layers: RenderLayers,
+        queries: &mut VfxQueries,
+        admission: &Admission<'_>,
+    ) {
+        let mut sources: Vec<_> = queries.emitters.iter(world).collect();
+        sources.sort_unstable_by_key(|(entity, _)| rank(world, entity.id()));
+        for (entity, emitter) in sources {
             let Some(entity_layers) = visible_layers(entity, layers) else {
                 continue;
             };
@@ -220,9 +297,6 @@ impl VfxScene {
                     (affine, orientation)
                 });
             for particle in emitter.particles() {
-                if self.items.len() == limit {
-                    break;
-                }
                 let age = particle.normalized_age();
                 let size = nonnegative(settings.size.sample(age));
                 let color = visible_color(settings.color.sample(age));
@@ -232,6 +306,29 @@ impl VfxScene {
                 let Some((center, velocity, orientation)) = particle.world_pose(local_frame) else {
                     continue;
                 };
+                let bounds = match &settings.shape {
+                    ParticleShape3d::Mesh(mesh) => {
+                        let bounds = mesh.bounds();
+                        let radius =
+                            (bounds.center().length() + bounds.half_extents().length()) * size;
+                        BoundingSphere::new(Vec3::from_array(center.map(|v| v as f32)), radius)
+                    }
+                    shape => {
+                        let extra = match shape {
+                            ParticleShape3d::VelocityStretched { stretch_seconds } => {
+                                velocity.length() * nonnegative(*stretch_seconds)
+                            }
+                            _ => 0.0,
+                        };
+                        BoundingSphere::new(
+                            Vec3::from_array(center.map(|v| v as f32)),
+                            size + extra,
+                        )
+                    }
+                };
+                if !admission.accept(self, entity.id(), entity_layers, bounds) {
+                    continue;
+                }
                 let geometry = match &settings.shape {
                     ParticleShape3d::Mesh(_) => VfxGeometry::Mesh {
                         center,
@@ -267,12 +364,16 @@ impl VfxScene {
         }
     }
 
-    fn capture_trails(&mut self, world: &World, layers: RenderLayers, queries: &mut VfxQueries) {
-        let limit = self.items.len() + MAX_VFX_INSTANCES_PER_FRAME;
-        for (entity, trail) in queries.trails.iter(world) {
-            if self.items.len() == limit {
-                break;
-            }
+    fn capture_trails(
+        &mut self,
+        world: &World,
+        layers: RenderLayers,
+        queries: &mut VfxQueries,
+        admission: &Admission<'_>,
+    ) {
+        let mut sources: Vec<_> = queries.trails.iter(world).collect();
+        sources.sort_unstable_by_key(|(entity, _)| rank(world, entity.id()));
+        for (entity, trail) in sources {
             let Some(entity_layers) = visible_layers(entity, layers) else {
                 continue;
             };
@@ -284,9 +385,6 @@ impl VfxScene {
             }
             let points = trail.points();
             for (next, point) in points.iter().enumerate().skip(1) {
-                if self.items.len() == limit {
-                    break;
-                }
                 if point.break_before {
                     continue;
                 }
@@ -295,6 +393,13 @@ impl VfxScene {
                 if start.half_width.max(end.half_width) == 0.0
                     || start.color[3].max(end.color[3]) == 0.0
                 {
+                    continue;
+                }
+                let bounds = BoundingSphere::new(
+                    (start.center + end.center) * 0.5,
+                    start.center.distance(end.center) * 0.5 + start.half_width.max(end.half_width),
+                );
+                if !admission.accept(self, entity.id(), entity_layers, bounds) {
                     continue;
                 }
                 self.items.push(VfxItem {
