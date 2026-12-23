@@ -527,7 +527,8 @@ impl RenderViewPass for Gpu3dPass {
         }
         self.driven.begin_frame();
         if let Some(gpu) = &mut self.gpu {
-            gpu.pipelines.begin_frame(self.frame);
+            gpu.pipelines
+                .begin_frame(self.frame, self.startup_prewarm.as_ref());
             gpu.geometry.begin_frame(self.frame);
             gpu.motion.prune(self.frame);
             if let Some(exposure) = &mut gpu.auto_exposure {

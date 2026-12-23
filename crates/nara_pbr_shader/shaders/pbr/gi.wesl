@@ -141,44 +141,46 @@ fn diffuse_fallback(world: vec3f, normal: vec3f) -> vec3f {
 
 fn local_irradiance(pixel: vec2f, world: vec3f, normal: vec3f) -> vec3f {
     let view_mask = 1u << view.reflection_view.x;
-    if (probe_data.header.irradiance_views & view_mask) == 0u {
-        return diffuse_fallback(world, normal);
-    }
-    let offset = probe_data.header.irradiance_clusters[view.reflection_view.x];
-    var cell = 0u;
-    var full_list = true;
-    if offset != 0u {
-        cell = offset - 1u + cluster_index(pixel, world) * 2u;
-        full_list = (probe_data.words[cell].x & DIFFUSE_OVERFLOW) != 0u;
-    }
-    let basis = irradiance_basis(normal);
     var remaining = 1.0;
     var irradiance = vec3f(0.0);
-    let candidates = select(8u, probe_data.header.irradiance_count, full_list);
-    for (var i = 0u; i < candidates; i += 1u) {
-        var candidate = i + 1u;
-        if !full_list {
-            candidate = probe_data.words[cell + i / 4u][i % 4u];
-            if candidate == 0u {
+    if (probe_data.header.irradiance_views & view_mask) != 0u {
+        let offset = probe_data.header.irradiance_clusters[view.reflection_view.x];
+        var cell = 0u;
+        var full_list = true;
+        if offset != 0u {
+            cell = offset - 1u + cluster_index(pixel, world) * 2u;
+            full_list = (probe_data.words[cell].x & DIFFUSE_OVERFLOW) != 0u;
+        }
+        let basis = irradiance_basis(normal);
+        let candidates = select(8u, probe_data.header.irradiance_count, full_list);
+        for (var i = 0u; i < candidates; i += 1u) {
+            var candidate = i + 1u;
+            if !full_list {
+                candidate = probe_data.words[cell + i / 4u][i % 4u];
+                if candidate == 0u {
+                    break;
+                }
+            }
+            let first = probe_data.header.irradiance_offset + (candidate - 1u) * IRRADIANCE_STRIDE;
+            let weight = irradiance_probe_weight(first, world, view_mask);
+            if weight <= 0.0 {
+                continue;
+            }
+            var diffuse = vec3f(0.0);
+            for (var term = 0u; term < SH_TERMS; term += 1u) {
+                diffuse += bitcast<vec3f>(probe_data.words[first + 5u + term].xyz) * basis[term];
+            }
+            irradiance += remaining * weight * max(diffuse, vec3f(0.0));
+            remaining *= 1.0 - weight;
+            if remaining <= 0.0 {
                 break;
             }
         }
-        let first = probe_data.header.irradiance_offset + (candidate - 1u) * IRRADIANCE_STRIDE;
-        let weight = irradiance_probe_weight(first, world, view_mask);
-        if weight <= 0.0 {
-            continue;
-        }
-        var diffuse = vec3f(0.0);
-        for (var term = 0u; term < SH_TERMS; term += 1u) {
-            diffuse += bitcast<vec3f>(probe_data.words[first + 5u + term].xyz) * basis[term];
-        }
-        irradiance += remaining * weight * max(diffuse, vec3f(0.0));
-        remaining *= 1.0 - weight;
-        if remaining <= 0.0 {
-            return irradiance;
-        }
     }
-    return irradiance + remaining * diffuse_fallback(world, normal);
+    if remaining > 0.0 {
+        irradiance += remaining * diffuse_fallback(world, normal);
+    }
+    return irradiance;
 }
 
 fn diffuse_gi(draw: DrawData, uv0: vec2f, uv1: vec2f, world: vec3f, normal: vec3f, pixel: vec2f) -> vec3f {

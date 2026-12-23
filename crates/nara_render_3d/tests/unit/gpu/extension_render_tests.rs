@@ -17,6 +17,36 @@ mod pso;
 #[path = "extension_render_tests/scene_color_graph.rs"]
 mod scene_color_graph;
 
+#[cfg(feature = "shader-reflect")]
+pub(super) fn renderer_with_promoted_material(gpu: &GpuContext) -> Renderer {
+    let mut world = scene_world();
+    let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
+    let camera = world.spawn(Camera::pbr_3d()).id();
+    let entity = spawn_quad(
+        &mut world,
+        Vec2::ONE,
+        Vec3::NEG_Z * 3.0,
+        StandardMaterial::default(),
+    );
+    let material = crate::ShaderMaterial3d::from_wgsl_with_options(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(1.0, 0.0, 0.0); }",
+        crate::Material3dOptions {
+            tier: crate::MaterialLayoutTier::UnlitCustom,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    world.entity_mut(entity).insert(material);
+    propagate_scene(&mut world);
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let mut renderer = renderer(gpu, Gpu3dPass::default());
+    renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet))
+        .unwrap();
+    renderer.check_errors().unwrap();
+    renderer
+}
+
 #[test]
 fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
     use nara_render_core::gpu::RenderViewPass;

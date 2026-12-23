@@ -5,7 +5,7 @@
 @if(PBR_LIT) import package::pbr::reflections::ibl_sampler;
 import package::core::math::unit;
 import package::pbr::bindings::{
-    SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, STRAIGHT_BLEND_OUTPUT, SurfaceData, USES_SCENE_COLOR, Vertex,
+    SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, STRAIGHT_BLEND_OUTPUT, USES_SCENE_COLOR, Vertex,
     draws, instance_draws, shadow_camera, surfaces, view,
 };
 @if(PBR_LIT) import package::pbr::bindings::{MATERIAL_UNLIT, NO_SHADOW_RECEIVER, lights};
@@ -59,9 +59,9 @@ import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
 @if(PBR_LIT && !COOK_MATERIAL_ABI) @id(7) override nara_spec_fog: bool = true;
 @if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_fog = true;
 
-fn material_varyings(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool) -> Varyings {
+fn material_varyings(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool) -> Varyings {
     @if(PBR_FULL) if nara_spec_tier2 {
-        return parallax_varyings(input, surface, g, front,
+        return parallax_varyings(input, surface_index, g, front,
             select(-view.forward.xyz, -input.relative, view.eye.w != 0.0));
     }
     return input;
@@ -167,7 +167,7 @@ fn evaluate_lighting_hook(input: Varyings, raw_uv: vec4f, surface: SurfaceOverri
     ));
 }
 
-fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
+fn shade(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
     let shading = view.reflection_view.z;
     if shading == SHADING_UNLIT {
         return surface.base_color.rgb;
@@ -182,10 +182,10 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
     let screen = load_screen_indirect_ao(input.position.xy, opaque_depth);
     let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
     @if(PBR_LIT) var shaded = surface.base_color.rgb;
-    @if(PBR_LIT) if (stock.flags.w & MATERIAL_UNLIT) == 0u {
-        let lit = shade_lit(input, raw_uv, stock, surface, g, front, v, screen, opaque_depth);
+    @if(PBR_LIT) if (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u {
+        let lit = shade_lit(input, raw_uv, surface_index, surface, g, front, v, screen, opaque_depth);
         @if(PBR_TRANSMISSION && !CUSTOM_MATERIAL) return lit;
-        @if(PBR_TRANSMISSION && CUSTOM_MATERIAL) if nara_spec_tier2 && stock.transmission.x > 0.0 {
+        @if(PBR_TRANSMISSION && CUSTOM_MATERIAL) if nara_spec_tier2 && surfaces[surface_index].transmission.x > 0.0 {
             return lit;
         }
         @if(!PBR_TRANSMISSION || CUSTOM_MATERIAL) shaded = lit;
@@ -199,7 +199,7 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
 }
 
 @if(PBR_LIT)
-fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f, screen: vec4f, opaque_depth: bool) -> vec3f {
+fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f, screen: vec4f, opaque_depth: bool) -> vec3f {
     let visibility = screen.a;
     let geometric = geometric_normal(g);
     let base = surface.base_color.rgb;
@@ -207,18 +207,18 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
     let rough = surface.roughness;
     let ao = surface.ao;
     let n = surface.world_normal;
-    let f0 = material_f0(base, metal, stock.transmission.y);
+    let f0 = material_f0(base, metal, surfaces[surface_index].transmission.y);
     var transmitted = 0.0;
     @if(PBR_FULL) var anisotropy: AnisotropicLobe;
     @if(PBR_FULL) var subsurface: SubsurfaceLobe;
     @if(PBR_FULL) var coat: CoatLayer;
     @if(PBR_FULL) var sheen: SheenLayer;
     @if(PBR_FULL) if nara_spec_tier2 {
-        @if(PBR_TRANSMISSION) transmitted = transmission_amount(input, stock, g);
-        anisotropy = anisotropic_lobe(input, stock, g, front, n, rough);
-        subsurface = subsurface_lobe(input, stock, g);
-        coat = coat_layer(input, stock, g, front, facing_normal(input, front, geometric));
-        sheen = sheen_layer(input, stock, g);
+        @if(PBR_TRANSMISSION) transmitted = transmission_amount(input, surface_index, g);
+        anisotropy = anisotropic_lobe(input, surface_index, g, front, n, rough);
+        subsurface = subsurface_lobe(input, surface_index, g);
+        coat = coat_layer(input, surface_index, g, front, facing_normal(input, front, geometric));
+        sheen = sheen_layer(input, surface_index, g);
     }
     @if(PBR_FULL) let has_sheen = any(sheen.color > vec3f(0.0));
     let no_v = clamp(dot(n, v), 0.0, 1.0);
@@ -452,7 +452,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         coat_weight = 1.0 - coat.amount * coat_fresnel;
         outgoing = (outgoing + sheen_light) * coat_weight + coat_light * coat.amount;
     }
-    @if(PBR_TRANSMISSION) if nara_spec_tier2 && stock.transmission.x > 0.0 {
+    @if(PBR_TRANSMISSION) if nara_spec_tier2 && surfaces[surface_index].transmission.x > 0.0 {
         @if(MATERIAL_HOOKS) {
             let uv = transmission_uv(input.position.xy * view.attachment_inverse_size.xy);
             outgoing = evaluate_lighting_hook(input, raw_uv, surface, v, outgoing, uv, opaque_depth, screen);
@@ -462,7 +462,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         var color = mesh_fog(outgoing, input.relative) * fog.a + scatter;
         if transmitted > 0.0 && metal < 1.0 {
             let front_scattering = mesh_fog(vec3f(0.0), input.relative) * fog.a + scatter;
-            color += transmit_scene(input, stock, g, geometric, n, v, rough, base, f0, front_scattering)
+            color += transmit_scene(input, surface_index, g, geometric, n, v, rough, base, f0, front_scattering)
                 * (transmitted * (1.0 - metal) * (1.0 - sheen_strength * sheen_view_albedo) * coat_weight);
         }
         return color;
@@ -472,33 +472,33 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
 
 fn opaque_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_index];
-    let stock = surfaces[draw.surface_index];
-    let mapped = material_varyings(input, stock, g, front);
-    let surface = material_surface(mapped, input.uv, stock, g, front);
-    return vec4(shade(mapped, input.uv, stock, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
+    let surface_index = draw.surface_index;
+    let mapped = material_varyings(input, surface_index, g, front);
+    let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    return vec4(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
 }
 
 fn masked_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_index];
-    let stock = surfaces[draw.surface_index];
-    let mapped = material_varyings(input, stock, g, front);
-    let surface = material_surface(mapped, input.uv, stock, g, front);
+    let surface_index = draw.surface_index;
+    let mapped = material_varyings(input, surface_index, g, front);
+    let surface = material_surface(mapped, input.uv, surface_index, g, front);
     clip_alpha(surface);
-    let shaded = shade(mapped, input.uv, stock, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u);
+    let shaded = shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u);
     return vec4(shaded, 1.0);
 }
 
 fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
-    let stock = surfaces[draws[input.draw_index].surface_index];
-    let mapped = material_varyings(input, stock, g, front);
-    let surface = material_surface(mapped, input.uv, stock, g, front);
+    let surface_index = draws[input.draw_index].surface_index;
+    let mapped = material_varyings(input, surface_index, g, front);
+    let surface = material_surface(mapped, input.uv, surface_index, g, front);
     let alpha = surface.base_color.a;
-    return vec4(shade(mapped, input.uv, stock, surface, g, front, false) * alpha, alpha);
+    return vec4(shade(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
 }
 
 fn nara_blend_output(input: Varyings, color: vec4f) -> vec4f {
-    let surface = surfaces[draws[input.draw_index].surface_index];
-    if (surface.flags.w & STRAIGHT_BLEND_OUTPUT) != 0u && color.a > 0.0 {
+    let flags = surfaces[draws[input.draw_index].surface_index].flags.w;
+    if (flags & STRAIGHT_BLEND_OUTPUT) != 0u && color.a > 0.0 {
         return vec4f(color.rgb / color.a, color.a);
     }
     return color;
@@ -562,20 +562,20 @@ fn clip_alpha(surface: SurfaceOverrideOutput) {
 }
 
 fn coverage_surface(input: Varyings, front: bool) -> SurfaceOverrideOutput {
-    let stock = surfaces[draws[input.draw_index].surface_index];
+    let surface_index = draws[input.draw_index].surface_index;
     let g = material_gradients(input);
-    return material_surface(material_varyings(input, stock, g, front), input.uv, stock, g, front);
+    return material_surface(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front);
 }
 
 @if(CUSTOM_SHADOW_COVERAGE)
-fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, stock: SurfaceData, g: MaterialGradients, front: bool) {
+fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, surface_index: u32, g: MaterialGradients, front: bool) {
     // Only triplanar base color needs the facing normal. Never sample a normal map here.
     var facing = vec3f(0.0);
-    if (stock.flags.w & TRIPLANAR) != 0u {
+    if (surfaces[surface_index].flags.w & TRIPLANAR) != 0u {
         facing = facing_normal(mapped, front, geometric_normal(g));
     }
-    let base_alpha = base_color(mapped, stock, g, facing).a;
-    let cutoff = stock.emissive_cutoff.w;
+    let base_alpha = base_color(mapped, surface_index, g, facing).a;
+    let cutoff = surfaces[surface_index].emissive_cutoff.w;
     let alpha = shadow_coverage(ShadowCoverageInput(
         mapped.world, raw_uv.xy, raw_uv.zw, mapped.color, base_alpha, cutoff, front,
         view.globals.wind_motion.z, mapped.instance_custom, mapped.instance_color,
@@ -587,24 +587,24 @@ fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, stock: SurfaceData, g: 
 
 @if(CUSTOM_SHADOW_COVERAGE)
 fn clip_depth_coverage(input: Varyings, front: bool) {
-    let stock = surfaces[draws[input.draw_index].surface_index];
+    let surface_index = draws[input.draw_index].surface_index;
     let g = material_gradients(input);
-    clip_custom_coverage(material_varyings(input, stock, g, front), input.uv, stock, g, front);
+    clip_custom_coverage(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front);
 }
 
 @fragment
 fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
-    let stock = surfaces[draws[input.draw_index].surface_index];
+    let surface_index = draws[input.draw_index].surface_index;
     let g = material_gradients_with_bias(input, 0.0);
-    @if(PBR_FULL) let mapped = parallax_varyings(input, stock, g, front,
+    @if(PBR_FULL) let mapped = parallax_varyings(input, surface_index, g, front,
         shadow_camera.light_source.xyz - input.relative * shadow_camera.light_source.w);
     @if(!PBR_FULL) let mapped = input;
     // Transmissive shadows also need the authored metallic value for attenuation.
-    @if(CUSTOM_SHADOW_COVERAGE && !PBR_TRANSMISSION) clip_custom_coverage(mapped, input.uv, stock, g, front);
-    @if(!CUSTOM_SHADOW_COVERAGE || PBR_TRANSMISSION) let surface = material_surface(mapped, input.uv, stock, g, front);
+    @if(CUSTOM_SHADOW_COVERAGE && !PBR_TRANSMISSION) clip_custom_coverage(mapped, input.uv, surface_index, g, front);
+    @if(!CUSTOM_SHADOW_COVERAGE || PBR_TRANSMISSION) let surface = material_surface(mapped, input.uv, surface_index, g, front);
     @if(!CUSTOM_SHADOW_COVERAGE || PBR_TRANSMISSION) clip_alpha(surface);
-    @if(PBR_TRANSMISSION || (PBR_FULL && !CUSTOM_MATERIAL)) if stock.transmission.x > 0.0 && (stock.flags.w & MATERIAL_UNLIT) == 0u {
-        let transmitted = transmission_amount(mapped, stock, g) * (1.0 - surface.metallic);
+    @if(PBR_TRANSMISSION || (PBR_FULL && !CUSTOM_MATERIAL)) if surfaces[surface_index].transmission.x > 0.0 && (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u {
+        let transmitted = transmission_amount(mapped, surface_index, g) * (1.0 - surface.metallic);
         if coverage_threshold(input.position.xy) < transmitted {
             discard;
         }

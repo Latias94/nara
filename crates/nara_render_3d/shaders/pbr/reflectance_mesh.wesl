@@ -5,9 +5,9 @@ struct nara_surface_Reflectance {
 };
 
 @if(PBR_FULL)
-fn nara_surface_layer_weight(input: Varyings, stock: SurfaceData, g: MaterialGradients, front: bool, normal: vec3f, v: vec3f) -> f32 {
-    let coat = coat_layer(input, stock, g, front, facing_normal(input, front, geometric_normal(g)));
-    let sheen = sheen_layer(input, stock, g);
+fn nara_surface_layer_weight(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool, normal: vec3f, v: vec3f) -> f32 {
+    let coat = coat_layer(input, surface_index, g, front, facing_normal(input, front, geometric_normal(g)));
+    let sheen = sheen_layer(input, surface_index, g);
     let sheen_strength = clamp(max(sheen.color.r, max(sheen.color.g, sheen.color.b)), 0.0, 1.0);
     let sheen_albedo = brdf_lookup(dot(normal, v), sheen.roughness).z;
     let coat_fresnel = fresnel(vec3f(0.04), clamp(dot(coat.normal, v), 0.0, 1.0)).r;
@@ -15,10 +15,10 @@ fn nara_surface_layer_weight(input: Varyings, stock: SurfaceData, g: MaterialGra
 }
 
 @if(PBR_FULL)
-fn nara_surface_lobe(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f) -> nara_surface_Lobe {
+fn nara_surface_lobe(input: Varyings, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f) -> nara_surface_Lobe {
     let n = surface.world_normal;
     let rough = surface.roughness;
-    let lobe = anisotropic_reflection(n, v, rough, anisotropic_lobe(input, stock, g, front, n, rough));
+    let lobe = anisotropic_reflection(n, v, rough, anisotropic_lobe(input, surface_index, g, front, n, rough));
     return nara_surface_Lobe(lobe.normal, lobe.spread, lobe.roughness);
 }
 
@@ -29,12 +29,12 @@ fn nara_surface_environment(lobe: nara_surface_Lobe, surface: SurfaceOverrideOut
 }
 
 @if(PBR_LIT && !PBR_FULL)
-fn nara_surface_layer_weight(input: Varyings, stock: SurfaceData, g: MaterialGradients, front: bool, normal: vec3f, v: vec3f) -> f32 {
+fn nara_surface_layer_weight(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool, normal: vec3f, v: vec3f) -> f32 {
     return 1.0;
 }
 
 @if(PBR_LIT && !PBR_FULL)
-fn nara_surface_lobe(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f) -> nara_surface_Lobe {
+fn nara_surface_lobe(input: Varyings, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f) -> nara_surface_Lobe {
     return nara_surface_Lobe(surface.world_normal, vec3f(0.0), surface.roughness);
 }
 
@@ -51,19 +51,19 @@ struct nara_surface_Lobe {
 };
 
 @if(PBR_LIT)
-fn nara_surface_reflectance(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool) -> nara_surface_Reflectance {
+fn nara_surface_reflectance(input: Varyings, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool) -> nara_surface_Reflectance {
     let draw = draws[input.draw_index];
-    if (stock.flags.w & MATERIAL_UNLIT) != 0u {
+    if (surfaces[surface_index].flags.w & MATERIAL_UNLIT) != 0u {
         return nara_surface_Reflectance(vec4f(0.0), vec4f(0.0), vec4f(0.0));
     }
     let n = surface.world_normal;
     let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), n);
-    let lobe = nara_surface_lobe(input, stock, surface, g, front, v);
+    let lobe = nara_surface_lobe(input, surface_index, surface, g, front, v);
     let no_v = clamp(dot(n, v), 0.0, 1.0);
-    let f0 = clamp(material_f0(surface.base_color.rgb, surface.metallic, stock.transmission.y), vec3f(0.0), vec3f(1.0));
+    let f0 = clamp(material_f0(surface.base_color.rgb, surface.metallic, surfaces[surface_index].transmission.y), vec3f(0.0), vec3f(1.0));
     let visibility = load_screen_indirect_ao(input.position.xy, (draw.flags & USES_SCENE_COLOR) == 0u).a;
     let weight = surface.ao * specular_occlusion(no_v, visibility, surface.roughness)
-        * nara_surface_layer_weight(input, stock, g, front, n, v);
+        * nara_surface_layer_weight(input, surface_index, g, front, n, v);
     let transmission = fog_path(input.relative, view.fog, vec4f(0.0, 0.0, 0.0, view.eye.w), view.forward.xyz).w
         * nara_surface_fog(input).a;
     var environment = vec3f(0.0);
@@ -87,16 +87,16 @@ fn nara_surface_reflectance(input: Varyings, stock: SurfaceData, surface: Surfac
 }
 
 @else
-fn nara_surface_reflectance(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool) -> nara_surface_Reflectance {
+fn nara_surface_reflectance(input: Varyings, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool) -> nara_surface_Reflectance {
     return nara_surface_Reflectance(vec4f(0.0), vec4f(0.0), vec4f(0.0));
 }
 
 fn nara_surface_replay(input: Varyings, front: bool, masked: bool, dithered: bool) -> nara_surface_Reflectance {
-    let stock = surfaces[draws[input.draw_index].surface_index];
+    let surface_index = draws[input.draw_index].surface_index;
     let gradients = material_gradients(input);
-    let mapped = material_varyings(input, stock, gradients, front);
-    let surface = material_surface(mapped, input.uv, stock, gradients, front);
-    let reflectance = nara_surface_reflectance(mapped, stock, surface, gradients, front);
+    let mapped = material_varyings(input, surface_index, gradients, front);
+    let surface = material_surface(mapped, input.uv, surface_index, gradients, front);
+    let reflectance = nara_surface_reflectance(mapped, surface_index, surface, gradients, front);
     nara_surface_clip(input, surface, masked, dithered);
     return reflectance;
 }

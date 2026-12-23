@@ -1,5 +1,5 @@
 import package::core::math::{unit};
-import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SPOT, SurfaceData, UvRows, USE_VERTEX_COLORS, base_image, base_sampler, view};
+import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SPOT, surfaces, UvRows, USE_VERTEX_COLORS, base_image, base_sampler, view};
 @if(PBR_LIT) import package::pbr::area_light::{AREA, area_light_center};
 @if(PBR_LIT) import package::pbr::bindings::{
     emissive_image, emissive_sampler, metal_rough_image, metal_rough_sampler,
@@ -36,27 +36,27 @@ fn projected_coordinates(input: Varyings, g: MaterialGradients, rows: UvRows, ax
         g.lod_bias, g.lod_scale);
 }
 
-fn base_color(input: Varyings, surface: SurfaceData, g: MaterialGradients, n: vec3f) -> vec4f {
+fn base_color(input: Varyings, surface_index: u32, g: MaterialGradients, n: vec3f) -> vec4f {
     var sampled = vec4f(0.0);
-    if (surface.flags.w & TRIPLANAR) != 0u {
-        let projection = surface.uv_transform[2];
+    if (surfaces[surface_index].flags.w & TRIPLANAR) != 0u {
+        let projection = surfaces[surface_index].uv_transform[2];
         let weights = projection_weights(n, projection.v.w);
         for (var axis = 0u; axis < 3u; axis += 1u) {
-            let coord = projected_coordinates(input, g, surface.uv_transform[0], axis, projection.u.w);
+            let coord = projected_coordinates(input, g, surfaces[surface_index].uv_transform[0], axis, projection.u.w);
             sampled += weights[axis] * sample_material(base_image, base_sampler, coord);
         }
     } else {
-        sampled = sample_material(base_image, base_sampler, material_coordinates(input, surface, g, 0u));
+        sampled = sample_material(base_image, base_sampler, material_coordinates(input, surface_index, g, 0u));
     }
-    if (surface.flags.w & BASE_COLOR_PREMULTIPLIED) != 0u {
+    if (surfaces[surface_index].flags.w & BASE_COLOR_PREMULTIPLIED) != 0u {
         var straight = vec3f(0.0);
         if sampled.a > 0.0 {
             straight = sampled.rgb / sampled.a;
         }
         sampled = vec4f(straight, sampled.a);
     }
-    let vertex_color = select(vec4f(1.0), input.color, (surface.flags.w & USE_VERTEX_COLORS) != 0u);
-    return sampled * surface.base_color * input.instance_color * vertex_color;
+    let vertex_color = select(vec4f(1.0), input.color, (surfaces[surface_index].flags.w & USE_VERTEX_COLORS) != 0u);
+    return sampled * surfaces[surface_index].base_color * input.instance_color * vertex_color;
 }
 
 struct MaterialGradients {
@@ -91,9 +91,9 @@ struct TextureCoordinates {
     lod_scale: f32,
 };
 
-fn material_coordinates(input: Varyings, surface: SurfaceData, g: MaterialGradients, slot: u32) -> TextureCoordinates {
-    let second = (surface.flags.x & (1u << slot)) != 0u;
-    let rows = surface.uv_transform[slot];
+fn material_coordinates(input: Varyings, surface_index: u32, g: MaterialGradients, slot: u32) -> TextureCoordinates {
+    let second = (surfaces[surface_index].flags.x & (1u << slot)) != 0u;
+    let rows = surfaces[surface_index].uv_transform[slot];
     let uv = input.uv;
     return TextureCoordinates(
         transform_uv(vec3f(select(uv.xy, uv.zw, second), 1.0), rows),
@@ -114,14 +114,14 @@ fn sample_scalar_map(source: ScalarSource, coord: TextureCoordinates) -> f32 {
     return sample_layer_scalar(source, coord.uv, coord.dx, coord.dy, coord.lod_bias);
 }
 
-fn tangent_frame(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool,
+fn tangent_frame(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool,
     n: vec3f, slot: u32, coord: TextureCoordinates,
 ) -> mat3x3f {
     let bit = 1u << slot;
     // Asset tangents follow untransformed UV0. Use the sampled mapping for derivative tangents.
     var tangent = input.tangent.xyz;
     var handedness = input.tangent.w;
-    if handedness == 0.0 || (surface.flags.y & bit) != 0u {
+    if handedness == 0.0 || (surfaces[surface_index].flags.y & bit) != 0u {
         let du = coord.dx;
         let dv = coord.dy;
         let determinant = du.x * dv.y - du.y * dv.x;
@@ -139,23 +139,23 @@ fn tangent_frame(input: Varyings, surface: SurfaceData, g: MaterialGradients, fr
     return mat3x3f(tangent, bitangent, n);
 }
 
-fn mapped_normal(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool,
+fn mapped_normal(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool,
     n: vec3f, slot: u32, normal_scale: f32, map: texture_2d<f32>, filter_sampler: sampler,
 ) -> vec3f {
     let bit = 1u << slot;
-    if (surface.flags.z & bit) == 0u {
+    if (surfaces[surface_index].flags.z & bit) == 0u {
         return n;
     }
-    if (surface.flags.w & TRIPLANAR) != 0u {
-        let projection = surface.uv_transform[2];
+    if (surfaces[surface_index].flags.w & TRIPLANAR) != 0u {
+        let projection = surfaces[surface_index].uv_transform[2];
         let weights = projection_weights(n, projection.v.w);
-        let rows = surface.uv_transform[slot];
+        let rows = surfaces[surface_index].uv_transform[slot];
         var perturbation = vec3f(0.0);
         for (var axis = 0u; axis < 3u; axis += 1u) {
             let coord = projected_coordinates(input, g, rows, axis, projection.u.w);
             let tex = sample_material(map, filter_sampler, coord).xyz * 2.0 - 1.0;
             let z = select(tex.z, sqrt(max(0.0, 1.0 - dot(tex.xy, tex.xy))),
-                (surface.flags.z & (bit << 16u)) != 0u);
+                (surfaces[surface_index].flags.z & (bit << 16u)) != 0u);
             let xy = unit(vec3f(rows.u.xy, 0.0), vec3f(0.0)).xy * tex.x
                 + unit(vec3f(rows.v.xy, 0.0), vec3f(0.0)).xy * tex.y;
             var gradient = vec3f(0.0);
@@ -167,13 +167,13 @@ fn mapped_normal(input: Varyings, surface: SurfaceData, g: MaterialGradients, fr
         // preserves the surface normal on both sides of every projection seam.
         return unit(n + normal_scale * (perturbation - n * dot(n, perturbation)), n);
     }
-    let coord = material_coordinates(input, surface, g, slot);
+    let coord = material_coordinates(input, surface_index, g, slot);
     var texture_normal = sample_material(map, filter_sampler, coord).xyz * 2.0 - 1.0;
-    if (surface.flags.z & (bit << 16u)) != 0u {
+    if (surfaces[surface_index].flags.z & (bit << 16u)) != 0u {
         texture_normal.z = sqrt(max(0.0, 1.0 - dot(texture_normal.xy, texture_normal.xy)));
     }
 
-    let frame = tangent_frame(input, surface, g, front, n, slot, coord);
+    let frame = tangent_frame(input, surface_index, g, front, n, slot, coord);
     let mapped = vec3f(texture_normal.xy * normal_scale, texture_normal.z);
     return unit(frame * mapped, n);
 }
@@ -187,17 +187,17 @@ fn facing_normal(input: Varyings, front: bool, geometric: vec3f) -> vec3f {
 }
 
 @if(PBR_FULL)
-fn parallax_varyings(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool, toward_source: vec3f) -> Varyings {
+fn parallax_varyings(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool, toward_source: vec3f) -> Varyings {
     var mapped = input;
-    if surface.anisotropy_height.z > 0.0 && (surface.flags.z & (1u << 14u)) != 0u {
-        let coord = material_coordinates(input, surface, g, 14u);
+    if surfaces[surface_index].anisotropy_height.z > 0.0 && (surfaces[surface_index].flags.z & (1u << 14u)) != 0u {
+        let coord = material_coordinates(input, surface_index, g, 14u);
         let n = facing_normal(input, front, geometric_normal(g));
-        let frame = tangent_frame(input, surface, g, front, n, 14u, coord);
+        let frame = tangent_frame(input, surface_index, g, front, n, 14u, coord);
         let ray = transpose(frame) * unit(toward_source, n);
         let area = coord.dx.x * coord.dy.y - coord.dx.y * coord.dy.x;
         if abs(area) > 1e-12 && dot(ray.xy, ray.xy) > 0.0 {
-            let travel = -ray.xy * min(surface.anisotropy_height.z / max(ray.z, 0.05), 4.0);
-            let offset = travel * parallax_depth(surface.layer_sources[9], coord.uv, coord.dx, coord.dy, travel, ray.z, coord.lod_bias);
+            let travel = -ray.xy * min(surfaces[surface_index].anisotropy_height.z / max(ray.z, 0.05), 4.0);
+            let offset = travel * parallax_depth(surfaces[surface_index].layer_sources[9], coord.uv, coord.dx, coord.dy, travel, ray.z, coord.lod_bias);
             // Convert the height-map offset to screen derivatives so every map retains its UV set and transform.
             let pixels = vec2f(offset.x * coord.dy.y - offset.y * coord.dy.x,
                 coord.dx.x * offset.y - coord.dx.y * offset.x) / area;
@@ -236,16 +236,16 @@ struct DetailedSurface {
 }
 
 @if(PBR_FULL)
-fn authored_detail(input: Varyings, stock: SurfaceData, g: MaterialGradients, front: bool,
+fn authored_detail(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool,
     facing: vec3f, base: DetailedSurface) -> DetailedSurface {
-    let layer = stock.detail;
+    let layer = surfaces[surface_index].detail;
     let second = layer.mapping == 1u;
     let mesh = TextureCoordinates(select(input.uv.xy, input.uv.zw, second),
         select(g.uv_dx.xy, g.uv_dx.zw, second), select(g.uv_dy.xy, g.uv_dy.zw, second),
         g.lod_bias, g.lod_scale);
     var mask = layer.strength;
     if (layer.maps & DETAIL_MASK) != 0u {
-        mask *= sample_scalar_map(stock.detail_mask, mesh);
+        mask *= sample_scalar_map(surfaces[surface_index].detail_mask, mesh);
     }
     if mask <= 0.0 {
         return base;
@@ -270,16 +270,16 @@ fn authored_detail(input: Varyings, stock: SurfaceData, g: MaterialGradients, fr
         }
         let weight = weights[axis];
         if (layer.maps & DETAIL_ALBEDO) != 0u {
-            albedo += weight * vec3f(sample_scalar_map(stock.detail_albedo, coord),
-                sample_scalar_map(detail_channel(stock.detail_albedo, 1u), coord),
-                sample_scalar_map(detail_channel(stock.detail_albedo, 2u), coord));
+            albedo += weight * vec3f(sample_scalar_map(surfaces[surface_index].detail_albedo, coord),
+                sample_scalar_map(detail_channel(surfaces[surface_index].detail_albedo, 1u), coord),
+                sample_scalar_map(detail_channel(surfaces[surface_index].detail_albedo, 2u), coord));
         }
         if (layer.maps & DETAIL_ROUGHNESS) != 0u {
-            roughness += weight * sample_scalar_map(stock.detail_roughness, coord);
+            roughness += weight * sample_scalar_map(surfaces[surface_index].detail_roughness, coord);
         }
         if (layer.maps & DETAIL_NORMAL) != 0u {
-            let xy = 2.0 * vec2f(sample_scalar_map(stock.detail_normal, coord),
-                sample_scalar_map(detail_channel(stock.detail_normal, 1u), coord)) - 1.0;
+            let xy = 2.0 * vec2f(sample_scalar_map(surfaces[surface_index].detail_normal, coord),
+                sample_scalar_map(detail_channel(surfaces[surface_index].detail_normal, 1u), coord)) - 1.0;
             let z = sqrt(max(0.0, 1.0 - dot(xy, xy)));
             if projected {
                 var slope = vec3f(0.0);
@@ -288,7 +288,7 @@ fn authored_detail(input: Varyings, stock: SurfaceData, g: MaterialGradients, fr
                 slopes += slope * (weight / max(z, 0.1));
             } else {
                 // Whiteout in the detail tangent frame. Slot 16 selects derivative tangents for UV1.
-                let frame = tangent_frame(input, stock, g, front, facing, 16u, coord);
+                let frame = tangent_frame(input, surface_index, g, front, facing, 16u, coord);
                 // A collapsed derivative frame can have a valid tangent but zero handedness.
                 // Only an orthonormal frame (including mirrored charts) has transpose as inverse.
                 if dot(frame[0], frame[0]) > 0.5 && dot(frame[1], frame[1]) > 0.5
@@ -314,25 +314,25 @@ fn authored_detail(input: Varyings, stock: SurfaceData, g: MaterialGradients, fr
     return result;
 }
 
-fn material_surface(input: Varyings, raw_uv: vec4f, stock: SurfaceData, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
+fn material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
     let geometric = geometric_normal(g);
     let facing = facing_normal(input, front, geometric);
-    var base = base_color(input, stock, g, facing);
-    @if(PBR_LIT) var normal = mapped_normal(input, stock, g, front, facing, 2u, stock.surface.z, normal_image, normal_sampler);
+    var base = base_color(input, surface_index, g, facing);
+    @if(PBR_LIT) var normal = mapped_normal(input, surface_index, g, front, facing, 2u, surfaces[surface_index].surface.z, normal_image, normal_sampler);
     @if(!PBR_LIT) let normal = facing;
-    @if(PBR_LIT) let metal_rough = sample_material(metal_rough_image, metal_rough_sampler, material_coordinates(input, stock, g, 1u)).bg;
+    @if(PBR_LIT) let metal_rough = sample_material(metal_rough_image, metal_rough_sampler, material_coordinates(input, surface_index, g, 1u)).bg;
     @if(!PBR_LIT) let metal_rough = vec2f(1.0);
-    let metal = clamp(stock.surface.x * metal_rough.x, 0.0, 1.0);
-    var rough = clamp(stock.surface.y * metal_rough.y, 0.045, 1.0);
-    if (stock.flags.w & DETAIL) != 0u {
-        let detail = stock.uv_transform[0];
-        let strengths = stock.uv_transform[1];
-        let coord = material_coordinates(input, stock, g, 0u);
+    let metal = clamp(surfaces[surface_index].surface.x * metal_rough.x, 0.0, 1.0);
+    var rough = clamp(surfaces[surface_index].surface.y * metal_rough.y, 0.045, 1.0);
+    if (surfaces[surface_index].flags.w & DETAIL) != 0u {
+        let detail = surfaces[surface_index].uv_transform[0];
+        let strengths = surfaces[surface_index].uv_transform[1];
+        let coord = material_coordinates(input, surface_index, g, 0u);
         var p = vec3f(coord.uv, 0.0);
         var footprint = max(length(coord.dx), length(coord.dy));
-        let projected = (stock.flags.w & TRIPLANAR) != 0u;
+        let projected = (surfaces[surface_index].flags.w & TRIPLANAR) != 0u;
         if projected {
-            let scale = stock.uv_transform[2].u.w;
+            let scale = surfaces[surface_index].uv_transform[2].u.w;
             p = input.world * scale;
             footprint = max(length(g.dx), length(g.dy)) * scale;
         }
@@ -346,26 +346,26 @@ fn material_surface(input: Varyings, raw_uv: vec4f, stock: SurfaceData, g: Mater
         @if(PBR_LIT) if strengths.v.w > 0.0 {
             var gradient = cos(phase);
             if !projected {
-                let frame = tangent_frame(input, stock, g, front, facing, 0u, coord);
+                let frame = tangent_frame(input, surface_index, g, front, facing, 0u, coord);
                 gradient = frame * vec3f(gradient.xy, 0.0);
             }
             let slope = gradient - normal * dot(normal, gradient);
             normal = unit(normal - slope * (fade * strengths.v.w / 3.0), normal);
         }
     }
-    @if(PBR_FULL) if (stock.flags.w & AUTHORED_DETAIL) != 0u {
-        let detailed = authored_detail(input, stock, g, front, facing, DetailedSurface(base.rgb, normal, rough));
+    @if(PBR_FULL) if (surfaces[surface_index].flags.w & AUTHORED_DETAIL) != 0u {
+        let detailed = authored_detail(input, surface_index, g, front, facing, DetailedSurface(base.rgb, normal, rough));
         base = vec4f(detailed.color, base.a);
         normal = detailed.normal;
         rough = detailed.roughness;
     }
-    @if(PBR_LIT) let occlusion = sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, stock, g, 3u)).r;
+    @if(PBR_LIT) let occlusion = sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, surface_index, g, 3u)).r;
     @if(!PBR_LIT) let occlusion = 1.0;
-    let ao = mix(1.0, occlusion, stock.surface.w);
-    @if(PBR_LIT) let emissive_sample = sample_material(emissive_image, emissive_sampler, material_coordinates(input, stock, g, 4u)).rgb;
+    let ao = mix(1.0, occlusion, surfaces[surface_index].surface.w);
+    @if(PBR_LIT) let emissive_sample = sample_material(emissive_image, emissive_sampler, material_coordinates(input, surface_index, g, 4u)).rgb;
     @if(!PBR_LIT) let emissive_sample = vec3f(1.0);
-    let emissive = stock.emissive_cutoff.rgb * emissive_sample;
-    let cutoff = stock.emissive_cutoff.w;
+    let emissive = surfaces[surface_index].emissive_cutoff.rgb * emissive_sample;
+    let cutoff = surfaces[surface_index].emissive_cutoff.w;
 
     @if(MATERIAL_HOOKS) var surface = surface_override(SurfaceOverrideInput(
         input.world, normal, geometric, raw_uv.xy, raw_uv.zw, input.color, base, metal, rough, ao, emissive, cutoff, front,

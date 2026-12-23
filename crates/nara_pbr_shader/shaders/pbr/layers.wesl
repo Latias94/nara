@@ -1,6 +1,6 @@
 import package::core::math::unit;
 import package::pbr::bindings::{
-    SurfaceData,
+    surfaces,
     coat_normal_image, coat_normal_sampler, sheen_image, sheen_sampler,
 };
 import package::pbr::fragment::{MaterialGradients, mapped_normal, material_coordinates, sample_material, sample_scalar_map};
@@ -13,12 +13,12 @@ struct CoatLayer {
     normal: vec3f,
 };
 
-fn coat_layer(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool, n: vec3f) -> CoatLayer {
+fn coat_layer(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool, n: vec3f) -> CoatLayer {
     var coat = CoatLayer(0.0, 0.0, n);
-    if surface.coat.x > 0.0 {
-        coat.amount = surface.coat.x * sample_scalar_map(surface.layer_sources[0], material_coordinates(input, surface, g, 5u));
-        coat.roughness = clamp(surface.coat.y * sample_scalar_map(surface.layer_sources[1], material_coordinates(input, surface, g, 6u)), 0.045, 1.0);
-        coat.normal = mapped_normal(input, surface, g, front, n, 7u, surface.coat.z, coat_normal_image, coat_normal_sampler);
+    if surfaces[surface_index].coat.x > 0.0 {
+        coat.amount = surfaces[surface_index].coat.x * sample_scalar_map(surfaces[surface_index].layer_sources[0], material_coordinates(input, surface_index, g, 5u));
+        coat.roughness = clamp(surfaces[surface_index].coat.y * sample_scalar_map(surfaces[surface_index].layer_sources[1], material_coordinates(input, surface_index, g, 6u)), 0.045, 1.0);
+        coat.normal = mapped_normal(input, surface_index, g, front, n, 7u, surfaces[surface_index].coat.z, coat_normal_image, coat_normal_sampler);
     }
     return coat;
 }
@@ -28,13 +28,13 @@ struct SheenLayer {
     roughness: f32,
 };
 
-fn sheen_layer(input: Varyings, surface: SurfaceData, g: MaterialGradients) -> SheenLayer {
+fn sheen_layer(input: Varyings, surface_index: u32, g: MaterialGradients) -> SheenLayer {
     var sheen = SheenLayer(vec3f(0.0), 0.0);
-    if any(surface.sheen.rgb > vec3f(0.0)) {
-        sheen.color = surface.sheen.rgb * sample_material(
-            sheen_image, sheen_sampler, material_coordinates(input, surface, g, 8u),
+    if any(surfaces[surface_index].sheen.rgb > vec3f(0.0)) {
+        sheen.color = surfaces[surface_index].sheen.rgb * sample_material(
+            sheen_image, sheen_sampler, material_coordinates(input, surface_index, g, 8u),
         ).rgb;
-        sheen.roughness = clamp(surface.sheen.w * sample_scalar_map(surface.layer_sources[2], material_coordinates(input, surface, g, 9u)), 0.07, 1.0);
+        sheen.roughness = clamp(surfaces[surface_index].sheen.w * sample_scalar_map(surfaces[surface_index].layer_sources[2], material_coordinates(input, surface_index, g, 9u)), 0.07, 1.0);
     }
     return sheen;
 }

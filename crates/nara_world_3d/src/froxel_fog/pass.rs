@@ -24,9 +24,7 @@ use crate::{
         rebase_previous_raster_clip, sampler_entry, sampler_layout, shader_module,
         storage_image_layout, texture_entry, texture_layout, uniform_buffer,
     },
-    shader::builtin::{
-        FROXEL_APPLY, FROXEL_APPLY_MSAA, FROXEL_INJECT, FROXEL_LIGHT, FROXEL_TEMPORAL_INTEGRATE,
-    },
+    shader::builtin::{FROXEL_APPLY, FROXEL_INJECT, FROXEL_LIGHT, FROXEL_TEMPORAL_INTEGRATE},
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -294,7 +292,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             },
         );
         let variant = usize::from(view.sample_count > 1);
-        let (apply_layout, composite_layout, composite_shader) = &pipelines.apply[variant];
+        let (apply_layout, composite_layout) = &pipelines.apply[variant];
         let depth = TextureBinding::new(depth, view.raster_depth_residency);
         resources.composite = Some(cached_group(
             &mut resources.apply,
@@ -317,7 +315,8 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             pipeline_key.create(
                 device,
                 "froxel composite",
-                composite_shader,
+                &pipelines.composite_shader,
+                if variant == 0 { "fs_main" } else { "fs_msaa" },
                 composite_layout,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             )
@@ -668,11 +667,8 @@ struct FogPipelines {
     inject_layout: wgpu::BindGroupLayout,
     light_layout: wgpu::BindGroupLayout,
     integrate_layout: wgpu::BindGroupLayout,
-    apply: [(
-        wgpu::BindGroupLayout,
-        wgpu::PipelineLayout,
-        wgpu::ShaderModule,
-    ); 2],
+    apply: [(wgpu::BindGroupLayout, wgpu::PipelineLayout); 2],
+    composite_shader: wgpu::ShaderModule,
     inject: wgpu::ComputePipeline,
     light: wgpu::RenderPipeline,
     integrate: wgpu::ComputePipeline,
@@ -848,16 +844,11 @@ impl FogPipelines {
                 cache: None,
             },
         );
-        let apply =
-            [(false, FROXEL_APPLY()), (true, FROXEL_APPLY_MSAA())].map(|(multisampled, source)| {
-                let group = layout("froxel composite", &composite_entries(multisampled));
-                let pipeline = pipeline_layout("froxel composite", &[Some(&group)]);
-                (
-                    group,
-                    pipeline,
-                    shader_module(device, "froxel composite", source),
-                )
-            });
+        let apply = [false, true].map(|multisampled| {
+            let group = layout("froxel composite", &composite_entries(multisampled));
+            let pipeline = pipeline_layout("froxel composite", &[Some(&group)]);
+            (group, pipeline)
+        });
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_froxel_trilinear_clamp"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -869,6 +860,7 @@ impl FogPipelines {
             light_layout,
             integrate_layout,
             apply,
+            composite_shader: shader_module(device, "froxel composite", FROXEL_APPLY()),
             inject,
             light,
             integrate,

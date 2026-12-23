@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::shader::builtin::{DECALS, DECALS_MSAA};
+use crate::shader::builtin::{DECALS, DECALS_1X};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     AssetResolver,
@@ -325,7 +325,7 @@ impl GpuDecals {
         }
         let gpu = self
             .gpu
-            .get_or_insert_with(|| DecalPipelines::new(context.device));
+            .get_or_insert_with(|| DecalPipelines::new(context.device, context.adapter));
         let (pipeline, bind_group_layout) = gpu.get(color.format, samples, frame)?;
         let (buffer, buffer_alloc) = context.upload_buffer_with_allocation(
             "nara_3d_decal_frame",
@@ -633,14 +633,28 @@ fn begin_pass<'a>(
 }
 
 struct DecalPipelines {
-    shaders: [Option<wgpu::ShaderModule>; 2],
+    sample_shading: bool,
+    shader: wgpu::ShaderModule,
     pipelines: RenderPipelineCache<(wgpu::TextureFormat, u32), wgpu::BindGroupLayout>,
 }
 
 impl DecalPipelines {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Self {
+        let sample_shading = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING);
+        let source = if sample_shading {
+            DECALS()
+        } else {
+            DECALS_1X()
+        };
         Self {
-            shaders: Default::default(),
+            sample_shading,
+            shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(LABEL),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            }),
             pipelines: RenderPipelineCache::new(device, 8),
         }
     }
@@ -652,28 +666,32 @@ impl DecalPipelines {
         frame: u64,
     ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout), WgpuRenderError> {
         let multisampled = count == 4;
-        let shader = &mut self.shaders[usize::from(multisampled)];
+        if multisampled && !self.sample_shading {
+            return Err(WgpuRenderError::InvalidTarget(
+                "multisampled decals require per-sample shading",
+            ));
+        }
+        let shader = &self.shader;
         self.pipelines
             .get_or_try_create((format, count), frame, |device| {
-                let shader = shader.get_or_insert_with(|| {
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(LABEL),
-                        source: wgpu::ShaderSource::Wgsl(
-                            if multisampled {
-                                DECALS_MSAA()
-                            } else {
-                                DECALS()
-                            }
-                            .into(),
-                        ),
-                    })
-                });
                 let pipeline = RasterPipeline {
+                    vertex: (
+                        shader,
+                        if multisampled {
+                            "vs_fullscreen_msaa"
+                        } else {
+                            "vs_fullscreen"
+                        },
+                    ),
                     samples: count,
                     ..RasterPipeline::fullscreen(
                         LABEL,
                         shader,
-                        "fs_decals",
+                        if multisampled {
+                            "fs_decals_msaa"
+                        } else {
+                            "fs_decals"
+                        },
                         &[Some(wgpu::ColorTargetState {
                             format,
                             blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),

@@ -1,8 +1,8 @@
 fn nara_surface_replay_normal(input: Varyings, front: bool, masked: bool, dithered: bool) -> vec4f {
-    let stock = surfaces[draws[input.draw_index].surface_index];
+    let surface_index = draws[input.draw_index].surface_index;
     let gradients = material_gradients(input);
-    let mapped = material_varyings(input, stock, gradients, front);
-    let surface = material_surface(mapped, input.uv, stock, gradients, front);
+    let mapped = material_varyings(input, surface_index, gradients, front);
+    let surface = material_surface(mapped, input.uv, surface_index, gradients, front);
     nara_surface_clip(input, surface, masked, dithered);
     return nara_surface_shading_normal(input, gradients, surface);
 }

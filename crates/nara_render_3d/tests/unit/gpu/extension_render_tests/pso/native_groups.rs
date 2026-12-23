@@ -278,20 +278,39 @@ fn mrt_native_replacement_promotes_every_demand_together() {
     }
 }
 
+fn startup_with_shader(shader: &CompiledMaterial3d) -> crate::Gpu3dPass {
+    let reference =
+        AssetProductRef::primary("77777777-0000-4000-a000-000000000002".parse().unwrap());
+    let row = PsoManifestEntry {
+        tier: shader.options().tier,
+        custom_shader: Some(reference),
+        shader_digest: Some(shader.digest()),
+        ..stock_row()
+    };
+    let mut pass = crate::Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(
+        PsoManifest::new([row]).unwrap(),
+        [(reference, Shader3dAsset::from_compiled(shader.clone()))],
+    );
+    pass
+}
+
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn custom_groups_share_modules_without_expanding_mrt_outputs() {
     let gpu = request_gpu();
     let shader = compiled_shader();
     let mut pipelines = Pipelines::new(gpu.device(), None);
+    let startup = startup_with_shader(&shader);
     let mut modules = Vec::new();
-    for reflected in [false, true] {
+    for (frame, reflected) in [(1, false), (80, true)] {
+        pipelines.begin_frame(frame, startup.startup_prewarm.as_ref());
         let pass = mesh_variant(wgpu::TextureFormat::Rgba16Float, reflected);
         let Poll::Ready(Ok(group)) = pipelines.material_group(
             GroupShader::Custom(&shader),
             &HashSet::from([pass]),
             None,
-            1,
+            frame,
         ) else {
             panic!()
         };
@@ -305,8 +324,76 @@ fn custom_groups_share_modules_without_expanding_mrt_outputs() {
     }
     assert_eq!(modules[0], modules[1]);
     assert_eq!(pipelines.creations.get(), 2);
-    pipelines.begin_frame(5);
+    pipelines.begin_frame(144, None);
+    assert_eq!(pipelines.custom_shaders.len(), 1);
+    pipelines.begin_frame(145, None);
     assert!(pipelines.custom_shaders.is_empty());
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn pso_uncommitted_frames_bound_shader_churn_and_keep_startup_and_promoted_modules() {
+    let gpu = request_gpu();
+    let shader = compiled_shader();
+    let startup = startup_with_shader(&shader);
+    let mut renderer = crate::gpu::extension_render_tests::renderer_with_promoted_material(&gpu);
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<crate::Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap();
+    let pipelines = &mut pass.gpu.as_mut().unwrap().pipelines;
+    let promoted = pipelines
+        .promotions
+        .values()
+        .find_map(|state| state.promotion.active.as_ref())
+        .unwrap();
+    let active = promoted.material.shader().digest();
+    let warm = shader.digest();
+    assert_ne!(active, warm);
+    let mesh = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
+    assert!(matches!(
+        pipelines.material_group(
+            GroupShader::Custom(&shader),
+            &HashSet::from([mesh]),
+            None,
+            1
+        ),
+        Poll::Ready(Ok(_))
+    ));
+    let module = pipelines.custom_shaders[&(warm, false)].module.clone();
+    let promoted_module = pipelines.custom_shaders[&(active, false)].module.clone();
+    for frame in 2..=101u64 {
+        // Reuse a GPU handle to stress cache ownership without compiling 800 shaders.
+        for id in frame * 8..frame * 8 + 8 {
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&id.to_le_bytes());
+            pipelines.custom_shaders.insert(
+                (digest, false),
+                CustomShaderEntry {
+                    source: String::new(),
+                    module: module.clone(),
+                    replays: ReplayShaders::for_material(&shader),
+                    used: frame - 1,
+                },
+            );
+        }
+        pipelines.begin_frame(frame, startup.startup_prewarm.as_ref());
+        assert!(pipelines.custom_shaders.len() <= 256 + 2);
+        assert_eq!(pipelines.custom_shaders[&(warm, false)].module, module);
+        assert_eq!(
+            pipelines.custom_shaders[&(active, false)].module,
+            promoted_module
+        );
+    }
+    assert_eq!(pipelines.custom_shaders.len(), 258);
+    assert!(
+        pipelines
+            .custom_shaders
+            .values()
+            .all(|entry| entry.used >= 69)
+    );
+    pipelines.begin_frame(166, startup.startup_prewarm.as_ref());
+    assert_eq!(pipelines.custom_shaders.len(), 2);
 }
 
 #[test]

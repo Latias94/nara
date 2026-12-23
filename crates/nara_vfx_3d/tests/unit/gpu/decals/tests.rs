@@ -509,17 +509,53 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
 
 #[test]
 fn shader_bindings_match_the_packed_view_and_decal_records() {
-    check_shader_bindings(DECALS(), false);
-    check_shader_bindings(DECALS_MSAA(), true);
+    let capabilities = naga::valid::Capabilities::all();
+    check_shader_bindings(DECALS(), false, capabilities);
+    check_shader_bindings(DECALS(), true, capabilities);
 }
 
-fn check_shader_bindings(wgsl: &str, multisampled: bool) {
+#[test]
+fn single_sample_decals_validate_without_multisampled_shading() {
+    use naga::valid::Capabilities;
+    let wgsl = DECALS_1X();
+    assert!(!wgsl.contains("texture_depth_multisampled_2d"));
+    check_shader_bindings(
+        wgsl,
+        false,
+        Capabilities::all() - Capabilities::MULTISAMPLED_SHADING,
+    );
+}
+
+fn check_shader_bindings(wgsl: &str, multisampled: bool, capabilities: naga::valid::Capabilities) {
     let module = naga::front::wgsl::parse_str(wgsl).unwrap();
-    assert_eq!(module.global_variables.len(), 7);
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
+        .validate(&module)
+        .unwrap();
+    let entry = if multisampled {
+        "fs_decals_msaa"
+    } else {
+        "fs_decals"
+    };
+    let usage = info.get_entry_point(
+        module
+            .entry_points
+            .iter()
+            .position(|ep| ep.name == entry)
+            .unwrap(),
+    );
+    assert_eq!(
+        module
+            .global_variables
+            .iter()
+            .filter(|(handle, _)| !usage[*handle].is_empty())
+            .count(),
+        7
+    );
     let binding = |index| {
         module
             .global_variables
             .iter()
+            .filter(|(handle, _)| !usage[*handle].is_empty())
             .find_map(|(_, var)| {
                 var.binding
                     .as_ref()

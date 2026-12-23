@@ -47,6 +47,7 @@ pub fn spawn(world: &mut World) -> DemoResult {
     let orbit = ShaderMaterial3d::from_wgsl_with_options(
         include_str!("escort.3d.wgsl"),
         Material3dOptions {
+            tier: MaterialLayoutTier::LeanPbr,
             // Twice the outermost wing radius covers a half turn.
             vertex_bounds_padding: 24.,
             ..Default::default()

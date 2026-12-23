@@ -35,6 +35,7 @@ impl PipelineKey {
         device: &wgpu::Device,
         label: &str,
         shader: &wgpu::ShaderModule,
+        fragment: &str,
         bindings: &wgpu::PipelineLayout,
         blend: Option<wgpu::BlendState>,
     ) -> wgpu::RenderPipeline {
@@ -80,7 +81,7 @@ impl PipelineKey {
                 },
                 fragment: self.color.map(|_| wgpu::FragmentState {
                     module: shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fragment),
                     compilation_options: Default::default(),
                     targets: std::slice::from_ref(&targets),
                 }),
@@ -201,7 +202,7 @@ impl SurfacePipeline {
         let blend = self.blend;
         self.pipelines
             .entry(key)
-            .or_insert_with(|| key.create(device, label, shader, layout, blend))
+            .or_insert_with(|| key.create(device, label, shader, "fs_main", layout, blend))
             .clone()
     }
 }

@@ -21,41 +21,46 @@ struct DecalData {
 }
 
 @group(0) @binding(0) var<uniform> decal_view: DecalView;
-@if(DECAL_MSAA) @group(0) @binding(1) var decal_depth_msaa: texture_depth_multisampled_2d;
-@if(!DECAL_MSAA) @group(0) @binding(1) var decal_depth: texture_depth_2d;
+@if(MSAA) @group(0) @binding(1) var decal_depth_msaa: texture_depth_multisampled_2d;
+@group(0) @binding(1) var decal_depth: texture_depth_2d;
 @group(0) @binding(2) var<storage, read> decals: array<DecalData>;
 @group(0) @binding(3) var<storage, read> decal_clusters: array<u32>;
-@if(DECAL_MSAA) @group(0) @binding(4) var excluded_depth_msaa: texture_depth_multisampled_2d;
-@if(!DECAL_MSAA) @group(0) @binding(4) var excluded_depth: texture_depth_2d;
+@if(MSAA) @group(0) @binding(4) var excluded_depth_msaa: texture_depth_multisampled_2d;
+@group(0) @binding(4) var excluded_depth: texture_depth_2d;
 @group(0) @binding(5) var decal_texture: texture_2d<f32>;
 @group(0) @binding(6) var decal_sampler: sampler;
 
+@if(MSAA)
 struct DecalVertex {
     @builtin(position) position: vec4f,
-    @if(DECAL_MSAA) @location(0) @interpolate(linear, sample) clip: vec2f,
+    @location(0) @interpolate(linear, sample) clip: vec2f,
 }
 
 @vertex
-fn vs_fullscreen(@builtin(vertex_index) index: u32) -> DecalVertex {
+fn vs_fullscreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    return vec4f(fullscreen_position(index), 0.0, 1.0);
+}
+
+@if(MSAA) @vertex
+fn vs_fullscreen_msaa(@builtin(vertex_index) index: u32) -> DecalVertex {
     let clip = fullscreen_position(index);
-    var output: DecalVertex;
-    output.position = vec4f(clip, 0.0, 1.0);
-    @if(DECAL_MSAA) output.clip = clip;
-    return output;
+    return DecalVertex(vec4f(clip, 0.0, 1.0), clip);
 }
 
-fn depth_at(pixel: vec2i, sample: u32) -> f32 {
+fn in_view(pixel: vec2i) -> bool {
     let local = pixel - vec2i(decal_view.viewport.xy);
-    if any(local < vec2i(0)) || any(local >= vec2i(decal_view.viewport.zw)) {
-        return 0.0;
-    }
-    @if(DECAL_MSAA) return textureLoad(decal_depth_msaa, pixel, sample);
-    @if(!DECAL_MSAA) return textureLoad(decal_depth, pixel, 0);
+    return all(local >= vec2i(0)) && all(local < vec2i(decal_view.viewport.zw));
 }
 
-fn excluded_depth_at(pixel: vec2i, sample: u32) -> f32 {
-    @if(DECAL_MSAA) return textureLoad(excluded_depth_msaa, pixel, sample);
-    @if(!DECAL_MSAA) return textureLoad(excluded_depth, pixel, 0);
+fn depth_at(pixel: vec2i) -> f32 {
+    if !in_view(pixel) { return 0.0; }
+    return textureLoad(decal_depth, pixel, 0);
+}
+
+@if(MSAA)
+fn depth_at_msaa(pixel: vec2i, sample: u32) -> f32 {
+    if !in_view(pixel) { return 0.0; }
+    return textureLoad(decal_depth_msaa, pixel, sample);
 }
 
 fn depth_slope_error(center: f32, neighbor: f32, outer: f32) -> f32 {
@@ -67,25 +72,33 @@ fn depth_slope_error(center: f32, neighbor: f32, outer: f32) -> f32 {
     return abs(slope - (outer - neighbor)) + 0.05 * abs(slope);
 }
 
-fn surface_tangent(
-    pixel: vec2i, axis: vec2i, ndc_per_pixel: vec2f, relative: vec3f, depth: f32, sample: u32,
-) -> vec3f {
-    let before = depth_at(pixel - axis, sample);
-    let after = depth_at(pixel + axis, sample);
+struct Receiver {
+    pixel: vec2i,
+    depth: f32,
+    ndc_per_pixel: vec2f,
+    homogeneous: vec4f,
+    relative: vec3f,
+    world: vec3f,
+    start: u32,
+    end: u32,
+}
+
+fn surface_tangent(receiver: Receiver, axis: vec2i, before: f32, after: f32, outer: vec2f) -> vec3f {
+    let depth = receiver.depth;
     var side = 1.0;
     var neighbor_depth = after;
     if before > 0.0 && (after == 0.0 ||
-        depth_slope_error(depth, before, depth_at(pixel - 2 * axis, sample)) <
-            depth_slope_error(depth, after, depth_at(pixel + 2 * axis, sample))) {
+        depth_slope_error(depth, before, outer.x) <
+            depth_slope_error(depth, after, outer.y)) {
         side = -1.0;
         neighbor_depth = before;
     }
     if !(neighbor_depth > 0.0) {
         return vec3f(0.0);
     }
-    let step = vec2f(axis) * ndc_per_pixel * side;
+    let step = vec2f(axis) * receiver.ndc_per_pixel * side;
     let delta = decal_view.clip_to_relative * vec4f(step, neighbor_depth - depth, 0.0);
-    return (delta.xyz - relative * delta.w) * side;
+    return (delta.xyz - receiver.relative * delta.w) * side;
 }
 
 fn decal_footprint(decal: DecalData, local: vec3f) -> f32 {
@@ -107,43 +120,90 @@ fn decal_footprint(decal: DecalData, local: vec3f) -> f32 {
     return footprint * depth_fade;
 }
 
-@fragment
-fn fs_decals(fragment: DecalVertex, @if(DECAL_MSAA) @builtin(sample_index) sample: u32) -> @location(0) vec4f {
-    let pixel = vec2i(fragment.position.xy);
-    @if(!DECAL_MSAA) let sample = 0u;
-    let depth = depth_at(pixel, sample);
-    if !(depth > 0.0) {
-        discard;
+// Each entry point references only its own depth type at bindings 1 and 4.
+fn tangent(r: Receiver, axis: vec2i) -> vec3f {
+    let before = depth_at(r.pixel - axis);
+    let after = depth_at(r.pixel + axis);
+    var outer = vec2f(0.0);
+    if before > 0.0 && after != 0.0 {
+        outer = vec2f(depth_at(r.pixel - 2 * axis), depth_at(r.pixel + 2 * axis));
     }
-    if decal_view.has_excluded_depth != 0u && excluded_depth_at(pixel, sample) >= depth {
-        discard;
-    }
+    return surface_tangent(r, axis, before, after, outer);
+}
 
+@if(MSAA)
+fn tangent_msaa(r: Receiver, axis: vec2i, sample: u32) -> vec3f {
+    let before = depth_at_msaa(r.pixel - axis, sample);
+    let after = depth_at_msaa(r.pixel + axis, sample);
+    var outer = vec2f(0.0);
+    if before > 0.0 && after != 0.0 {
+        outer = vec2f(depth_at_msaa(r.pixel - 2 * axis, sample), depth_at_msaa(r.pixel + 2 * axis, sample));
+    }
+    return surface_tangent(r, axis, before, after, outer);
+}
+
+@fragment
+fn fs_decals(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(position.xy);
+    let depth = depth_at(pixel);
+    if !(depth > 0.0) || (decal_view.has_excluded_depth != 0u && textureLoad(excluded_depth, pixel, 0) >= depth) {
+        discard;
+    }
     let ndc_per_pixel = vec2f(2.0, -2.0) / vec2f(decal_view.viewport.zw);
-    let viewport_origin = vec2f(decal_view.viewport.xy);
-    let clip_origin = vec2f(-1.0, 1.0);
-    @if(DECAL_MSAA) let clip = fragment.clip;
-    @if(DECAL_MSAA) let raster = (clip - clip_origin) / ndc_per_pixel + viewport_origin;
-    @if(!DECAL_MSAA) let raster = vec2f(pixel) + 0.5;
-    @if(!DECAL_MSAA) let clip = (raster - viewport_origin) * ndc_per_pixel + clip_origin;
+    let raster = vec2f(pixel) + 0.5;
+    let clip = (raster - vec2f(decal_view.viewport.xy)) * ndc_per_pixel + vec2f(-1.0, 1.0);
+    let r = receiver(pixel, depth, ndc_per_pixel, clip, raster);
+    if r.end <= r.start { discard; }
+    return shade_decals(r, tangent(r, vec2i(1, 0)), tangent(r, vec2i(0, 1)));
+}
+
+@if(MSAA) @fragment
+fn fs_decals_msaa(fragment: DecalVertex, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
+    let pixel = vec2i(fragment.position.xy);
+    let depth = depth_at_msaa(pixel, sample);
+    if !(depth > 0.0) || (decal_view.has_excluded_depth != 0u && textureLoad(excluded_depth_msaa, pixel, sample) >= depth) {
+        discard;
+    }
+    let ndc_per_pixel = vec2f(2.0, -2.0) / vec2f(decal_view.viewport.zw);
+    let raster = (fragment.clip - vec2f(-1.0, 1.0)) / ndc_per_pixel + vec2f(decal_view.viewport.xy);
+    let r = receiver(pixel, depth, ndc_per_pixel, fragment.clip, raster);
+    if r.end <= r.start { discard; }
+    return shade_decals(r, tangent_msaa(r, vec2i(1, 0), sample), tangent_msaa(r, vec2i(0, 1), sample));
+}
+
+fn receiver(pixel: vec2i, depth: f32, ndc_per_pixel: vec2f, clip: vec2f, raster: vec2f) -> Receiver {
+    let empty = Receiver(pixel, depth, ndc_per_pixel, vec4f(0.0, 0.0, 0.0, 1.0), vec3f(0.0), vec3f(0.0), 0u, 0u);
     let homogeneous = decal_view.clip_to_relative * vec4f(clip, depth, 1.0);
     if !(homogeneous.w > 0.0) {
-        discard;
+        return empty;
     }
     let relative = homogeneous.xyz / homogeneous.w;
     let world = relative + decal_view.fog_camera.eye.xyz;
     let cell = cluster_cell(raster, world, decal_view.cluster);
     let start = decal_clusters[cell];
     var end = decal_clusters[cell + 1u];
-    if start == end {
-        discard;
+    // Reject empty clusters and missed projectors before sampling neighboring depths.
+    while end > start {
+        let decal = decals[decal_clusters[end - 1u]];
+        let local = decal.local_from_center * (world - decal.center.xyz);
+        if decal_footprint(decal, abs(local)) != 0.0 {
+            return Receiver(pixel, depth, ndc_per_pixel, homogeneous, relative, world, start, end);
+        }
+        end -= 1u;
     }
+    return empty;
+}
+
+fn shade_decals(r: Receiver, tangent_x: vec3f, tangent_y: vec3f) -> vec4f {
+    let direction_x = unit(tangent_x, vec3f(0.0));
+    let direction_y = unit(tangent_y, vec3f(0.0));
+    let normal = unit(cross(direction_y, direction_x), vec3f(0.0));
+    if all(normal == vec3f(0.0)) { discard; }
+    let world = r.world;
+    var end = r.end;
     // Lists are ordered bottom to top. Accumulate premultiplied color from the top down.
-    var normal = vec3f(0.0);
-    var tangent_x = vec3f(0.0);
-    var tangent_y = vec3f(0.0);
     var result = vec4f(0.0);
-    while end > start && result.a < 1.0 {
+    while end > r.start && result.a < 1.0 {
         end -= 1u;
         let decal = decals[decal_clusters[end]];
         let inverse = decal.local_from_center;
@@ -153,16 +213,6 @@ fn fs_decals(fragment: DecalVertex, @if(DECAL_MSAA) @builtin(sample_index) sampl
         if footprint == 0.0 {
             continue;
         }
-        if all(normal == vec3f(0.0)) {
-            tangent_x = surface_tangent(pixel, vec2i(1, 0), ndc_per_pixel, relative, depth, sample);
-            tangent_y = surface_tangent(pixel, vec2i(0, 1), ndc_per_pixel, relative, depth, sample);
-            let direction_x = unit(tangent_x, vec3f(0.0));
-            let direction_y = unit(tangent_y, vec3f(0.0));
-            normal = unit(cross(direction_y, direction_x), vec3f(0.0));
-            if all(normal == vec3f(0.0)) {
-                discard;
-            }
-        }
         let projector = unit(vec3f(inverse[0].z, inverse[1].z, inverse[2].z), vec3f(0.0));
         let angle_fade = smoothstep(0.15, 0.45, abs(dot(normal, projector)));
         var texel = vec4f(1.0);
@@ -170,7 +220,7 @@ fn fs_decals(fragment: DecalVertex, @if(DECAL_MSAA) @builtin(sample_index) sampl
             let uv_scale = vec2f(0.5, -0.5);
             let uv = local.xy * uv_scale + 0.5;
             // Project the reconstructed surface differentials into UV space for mip selection.
-            let gradient_scale = uv_scale / homogeneous.w;
+            let gradient_scale = uv_scale / r.homogeneous.w;
             let dx = (inverse * tangent_x).xy * gradient_scale;
             let dy = (inverse * tangent_y).xy * gradient_scale;
             texel = textureSampleGrad(decal_texture, decal_sampler, uv, dx, dy);

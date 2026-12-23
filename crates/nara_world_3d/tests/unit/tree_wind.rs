@@ -1,5 +1,7 @@
 use super::*;
-use nara_pbr_shader::{Material3dBinding, Material3dBindingKind, Material3dHooks};
+use nara_pbr_shader::{
+    Material3dBinding, Material3dBindingKind, Material3dHooks, MaterialLayoutTier,
+};
 
 #[test]
 fn builtin_tree_wind_shader_loads_with_typed_phenology() {
@@ -31,6 +33,7 @@ fn builtin_tree_wind_shader_loads_with_typed_phenology() {
             ..Default::default()
         },
     );
+    assert_eq!(shader.options().tier, MaterialLayoutTier::LeanPbr);
     assert!(shader.view_resources().wind_field);
     assert_eq!(shader.previous_parameters_binding(), None);
     assert_eq!(shader.options().vertex_bounds_padding, WIND_BOUNDS_PADDING);
@@ -54,6 +57,7 @@ fn builtin_tree_wind_shader_matches_dynamic_compilation() {
         include_str!("../../src/trees/seasonal.3d.wesl"),
         Some(&TreePhenologyParameters::parameter_layout().unwrap()),
         nara_pbr_shader::Material3dOptions {
+            tier: MaterialLayoutTier::LeanPbr,
             vertex_bounds_padding: WIND_BOUNDS_PADDING,
             ..Default::default()
         },

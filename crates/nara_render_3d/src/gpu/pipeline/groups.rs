@@ -247,6 +247,69 @@ impl Pipelines {
         }));
     }
 
+    pub(super) fn prune_custom_shaders(
+        &mut self,
+        frame: u64,
+        startup: Option<&crate::gpu::StartupPrewarm>,
+    ) {
+        const RETAIN_FRAMES: u64 = 64;
+        const MAX_UNPINNED: usize = 256;
+        let expired = |used| frame.saturating_sub(used) > RETAIN_FRAMES;
+        if self.custom_shaders.len() <= MAX_UNPINNED
+            && !self
+                .custom_shaders
+                .values()
+                .any(|entry| expired(entry.used))
+            && !self.custom_layouts.values().any(|(_, used)| expired(*used))
+        {
+            return;
+        }
+
+        // Resident PSOs can draw without revisiting the compiler. Pin both cloud
+        // variants and their layouts until their last owner releases them.
+        let promoted = self
+            .promotions
+            .values()
+            .filter_map(|state| Some(&state.promotion.active.as_ref()?.pipelines.material));
+        let groups = self
+            .groups
+            .keys()
+            .chain(&self.pending_groups)
+            .map(|key| &key.material);
+        let materials = promoted.chain(groups).filter_map(|material| {
+            let custom = material.custom.as_ref()?;
+            Some((custom.digest, Some(&custom.layout)))
+        });
+        let mut pinned = HashSet::new();
+        for (digest, layout) in
+            materials.chain(startup.into_iter().flat_map(|warm| warm.pinned_shaders()))
+        {
+            pinned.insert(digest);
+            if let Some((_, used)) = layout.and_then(|layout| self.custom_layouts.get_mut(layout)) {
+                *used = frame;
+            }
+        }
+        self.custom_layouts.retain(|_, (_, used)| !expired(*used));
+        let mut candidates = Vec::new();
+        self.custom_shaders.retain(|&key, entry| {
+            if pinned.contains(&key.0) {
+                entry.used = frame;
+            } else if expired(entry.used) {
+                return false;
+            } else {
+                candidates.push((entry.used, key));
+            }
+            true
+        });
+        if candidates.len() > MAX_UNPINNED {
+            let excess = candidates.len() - MAX_UNPINNED;
+            candidates.select_nth_unstable(excess);
+            for (_, key) in &candidates[..excess] {
+                self.custom_shaders.remove(key);
+            }
+        }
+    }
+
     pub(in crate::gpu) fn clear_material_groups(&mut self) {
         self.promotions.clear();
         self.material_selection.clear();

@@ -1,6 +1,10 @@
 //! L2 shared depth/normal post-process and L3 render features for the Neon Foundry showcase.
 
-use std::{collections::HashMap, f32::consts::TAU};
+use std::{
+    collections::HashMap,
+    f32::consts::TAU,
+    sync::{Arc, Mutex},
+};
 
 use nara::{
     prelude::*,
@@ -136,19 +140,65 @@ fn build_ring_strip_mesh(
 
 type FeaturePipelineKey = (wgpu::TextureFormat, wgpu::TextureFormat, u32);
 
+// Both stages use the same WGSL. Share it within this pass, including across MSAA changes.
+#[derive(Default, Clone)]
+struct FeatureShader(Arc<Mutex<Option<(GpuEpoch, wgpu::ShaderModule)>>>);
+
+impl FeatureShader {
+    fn clear(&self, epoch: Option<GpuEpoch>) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot
+            .as_ref()
+            .is_some_and(|(cached, _)| Some(*cached) == epoch)
+        {
+            *slot = None;
+        }
+    }
+
+    fn get(&self, device: &wgpu::Device, epoch: GpuEpoch) -> wgpu::ShaderModule {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached, shader)) = slot.as_ref()
+            && *cached == epoch
+        {
+            return shader.clone();
+        }
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("foundry.ring_and_scanner"),
+            source: wgpu::ShaderSource::Wgsl(FEATURE_WGSL.into()),
+        });
+        *slot = Some((epoch, shader.clone()));
+        shader
+    }
+}
+
+pub(crate) fn stock_features() -> (ForcefieldRingFeature, ScannerBeamFeature) {
+    let shader = FeatureShader::default();
+    (
+        ForcefieldRingFeature {
+            shader: shader.clone(),
+            ..Default::default()
+        },
+        ScannerBeamFeature {
+            shader,
+            ..Default::default()
+        },
+    )
+}
+
 fn create_feature_pipeline(
     device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
     label: &str,
-    color_format: wgpu::TextureFormat,
-    depth_format: wgpu::TextureFormat,
-    sample_count: u32,
+    (color_format, depth_format, sample_count): FeaturePipelineKey,
     depth_write_enabled: bool,
     additive: bool,
 ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(FEATURE_WGSL.into()),
-    });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -189,7 +239,7 @@ fn create_feature_pipeline(
             label: Some(label),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
@@ -210,7 +260,7 @@ fn create_feature_pipeline(
                 })],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -252,6 +302,7 @@ pub struct ForcefieldRingFeature {
     epoch: Option<GpuEpoch>,
     vertex_buffer: Option<wgpu::Buffer>,
     vertex_count: u32,
+    shader: FeatureShader,
     pipelines: HashMap<FeaturePipelineKey, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     bind_groups: BindingCache<(FeaturePipelineKey, wgpu::Buffer), wgpu::BindGroup>,
     prepared_bind_groups: Vec<wgpu::BindGroup>,
@@ -307,10 +358,9 @@ impl RenderFeature3d for ForcefieldRingFeature {
         let (_, layout) = self.pipelines.entry(key).or_insert_with(|| {
             create_feature_pipeline(
                 gpu.device(),
+                &self.shader.get(gpu.device(), epoch),
                 "foundry.forcefield_ring",
-                view.color_format,
-                view.depth_format,
-                view.sample_count,
+                key,
                 true,
                 false,
             )
@@ -386,6 +436,7 @@ impl RenderFeature3d for ForcefieldRingFeature {
     }
 
     fn clear_caches(&mut self) {
+        self.shader.clear(self.epoch.take());
         self.vertex_buffer = None;
         self.pipelines.clear();
         self.bind_groups.clear();
@@ -405,6 +456,7 @@ pub struct ScannerBeamFeature {
     epoch: Option<GpuEpoch>,
     vertex_buffer: Option<wgpu::Buffer>,
     vertex_count: u32,
+    shader: FeatureShader,
     pipelines: HashMap<FeaturePipelineKey, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     bind_groups: BindingCache<(FeaturePipelineKey, wgpu::Buffer), wgpu::BindGroup>,
     prepared_bind_group: Option<wgpu::BindGroup>,
@@ -462,10 +514,9 @@ impl RenderFeature3d for ScannerBeamFeature {
         let (_, layout) = self.pipelines.entry(key).or_insert_with(|| {
             create_feature_pipeline(
                 gpu.device(),
+                &self.shader.get(gpu.device(), epoch),
                 "foundry.scanner_beam",
-                view.color_format,
-                view.depth_format,
-                view.sample_count,
+                key,
                 false,
                 true,
             )
@@ -529,6 +580,7 @@ impl RenderFeature3d for ScannerBeamFeature {
     }
 
     fn clear_caches(&mut self) {
+        self.shader.clear(self.epoch.take());
         self.vertex_buffer = None;
         self.pipelines.clear();
         self.bind_groups.clear();

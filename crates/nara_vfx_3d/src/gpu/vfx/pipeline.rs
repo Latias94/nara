@@ -1,7 +1,7 @@
 use nara_render_core::gpu::mesh_asset::Vertex;
 use std::mem::size_of;
 
-use crate::shader::builtin::{VFX, VFX_MSAA};
+use crate::shader::builtin::VFX;
 use nara_render_core::gpu::{
     RasterPipeline, RenderPipelineCache, WgpuRenderError, bind_group, buffer_binding, depth_state,
     sampler_binding, sampler_layout_entry, texture_binding, texture_layout_entry,
@@ -21,24 +21,19 @@ pub(super) struct PipelineKey {
 }
 
 pub(super) struct Pipelines {
+    shader: wgpu::ShaderModule,
     variants: [Variant; 2],
     image: wgpu::BindGroupLayout,
     cache: RenderPipelineCache<PipelineKey>,
 }
 
 struct Variant {
-    shader: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
     view: wgpu::BindGroupLayout,
 }
 
 impl Variant {
     fn new(device: &wgpu::Device, image: &wgpu::BindGroupLayout, multisampled: bool) -> Self {
-        let wgsl = if multisampled { VFX_MSAA() } else { VFX() };
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_3d_vfx"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        });
         let view = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_vfx_view"),
             entries: &view_layout(multisampled),
@@ -48,11 +43,7 @@ impl Variant {
             bind_group_layouts: &[Some(&view), Some(image)],
             immediate_size: 0,
         });
-        Self {
-            shader,
-            layout,
-            view,
-        }
+        Self { layout, view }
     }
 }
 
@@ -63,6 +54,10 @@ impl Pipelines {
             entries: &image_layout(),
         });
         Self {
+            shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nara_3d_vfx"),
+                source: wgpu::ShaderSource::Wgsl(VFX().into()),
+            }),
             variants: [false, true].map(|msaa| Variant::new(device, &image, msaa)),
             image,
             cache: RenderPipelineCache::new(device, 16),
@@ -74,17 +69,19 @@ impl Pipelines {
         key: PipelineKey,
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
-        let variant = &self.variants[usize::from(key.samples > 1)];
+        let msaa = key.samples > 1;
+        let variant = &self.variants[usize::from(msaa)];
         self.cache
             .get_or_try_create(key, frame, |device| {
                 let buffers = [Some(Instance::LAYOUT), Some(Vertex::LAYOUT)];
-                let (entry, buffer_count) = if key.mesh.is_some() {
-                    ("vs_vfx_mesh", 2)
-                } else {
-                    ("vs_vfx_quad", 1)
+                let (entry, buffer_count) = match (key.mesh.is_some(), msaa) {
+                    (true, true) => ("vs_vfx_mesh_msaa", 2),
+                    (true, false) => ("vs_vfx_mesh", 2),
+                    (false, true) => ("vs_vfx_quad_msaa", 1),
+                    (false, false) => ("vs_vfx_quad", 1),
                 };
                 let pipeline = RasterPipeline {
-                    vertex: (&variant.shader, entry),
+                    vertex: (&self.shader, entry),
                     layout: Some(&variant.layout),
                     buffers: &buffers[..buffer_count],
                     primitive: wgpu::PrimitiveState {
@@ -99,8 +96,8 @@ impl Pipelines {
                     samples: key.samples,
                     ..RasterPipeline::fullscreen(
                         "nara_3d_vfx",
-                        &variant.shader,
-                        "fs_vfx",
+                        &self.shader,
+                        if msaa { "fs_vfx_msaa" } else { "fs_vfx" },
                         &[Some(wgpu::ColorTargetState {
                             blend: Some(blend_state(key.blend)),
                             ..key.format.into()

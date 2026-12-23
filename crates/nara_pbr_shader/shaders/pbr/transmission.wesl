@@ -1,4 +1,4 @@
-import package::pbr::bindings::{SurfaceData, draws, view};
+import package::pbr::bindings::{surfaces, draws, view};
 import package::pbr::brdf::fresnel;
 import package::pbr::fragment::{MaterialGradients, material_coordinates, sample_scalar_map};
 import package::pbr::reflections::ibl_sampler;
@@ -13,24 +13,24 @@ fn transmission_uv(attachment_uv: vec2f) -> vec2f {
     return (attachment_uv - bounds.xy + inset) / (bounds.zw - bounds.xy + 2.0 * inset);
 }
 
-fn transmission_amount(input: Varyings, stock: SurfaceData, g: MaterialGradients) -> f32 {
-    return clamp(stock.transmission.x * sample_scalar_map(
-        stock.layer_sources[3], material_coordinates(input, stock, g, 10u),
+fn transmission_amount(input: Varyings, surface_index: u32, g: MaterialGradients) -> f32 {
+    return clamp(surfaces[surface_index].transmission.x * sample_scalar_map(
+        surfaces[surface_index].layer_sources[3], material_coordinates(input, surface_index, g, 10u),
     ), 0.0, 1.0);
 }
 
-fn transmit_scene(input: Varyings, stock: SurfaceData, g: MaterialGradients, geometric: vec3f,
+fn transmit_scene(input: Varyings, surface_index: u32, g: MaterialGradients, geometric: vec3f,
     n: vec3f, v: vec3f, roughness: f32, base: vec3f, f0: vec3f, front_scattering: vec3f,
 ) -> vec3f {
-    let ior = stock.transmission.y;
+    let ior = surfaces[surface_index].transmission.y;
     // The explicit zero IOR is a perfect dielectric reflector.
     if ior == 0.0 {
         return vec3f(0.0);
     }
     let ray = refract(-v, n, 1.0 / ior);
     let boundary = select(-geometric, geometric, dot(geometric, v) >= 0.0);
-    let thickness = stock.transmission.z * max(0.0, sample_scalar_map(
-        stock.layer_sources[4], material_coordinates(input, stock, g, 11u),
+    let thickness = surfaces[surface_index].transmission.z * max(0.0, sample_scalar_map(
+        surfaces[surface_index].layer_sources[4], material_coordinates(input, surface_index, g, 11u),
     ));
     let rows = draws[input.draw_index].world_from_local_rows;
     // Transform the slab's plane equation by the model transpose to measure world thickness.
@@ -47,9 +47,9 @@ fn transmit_scene(input: Varyings, stock: SurfaceData, g: MaterialGradients, geo
     @else let sampler_binding = ibl_sampler;
     let background = textureSampleLevel(scene_color_image, sampler_binding, clamp(uv, vec2f(0.0), vec2f(1.0)), lod).rgb;
     var attenuation = vec3f(1.0);
-    if path > 0.0 && stock.transmission.w > 0.0 {
-        let optical_depth = min(path * stock.transmission.w, 1e6);
-        attenuation = pow(clamp(stock.attenuation.rgb, vec3f(0.0), vec3f(1.0)), vec3f(optical_depth));
+    if path > 0.0 && surfaces[surface_index].transmission.w > 0.0 {
+        let optical_depth = min(path * surfaces[surface_index].transmission.w, 1e6);
+        attenuation = pow(clamp(surfaces[surface_index].attenuation.rgb, vec3f(0.0), vec3f(1.0)), vec3f(optical_depth));
     }
     let reflectance = select(fresnel(f0, clamp(dot(n, v), 0.0, 1.0)), f0, ior == 1.0);
     // The snapshot is already exposed and includes the camera-to-surface in-scattering.

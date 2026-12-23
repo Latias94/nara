@@ -15,12 +15,12 @@ fn nara_motion_shade(data: nara_motion_input, front: bool, masked: bool, dithere
     let g = material_gradients(input);
     if dithered { clip_lod(input); }
     let draw = draws[input.draw_index];
-    let stock = surfaces[draw.surface_index];
-    let mapped = material_varyings(input, stock, g, front);
-    let surface = material_surface(mapped, input.uv, stock, g, front);
+    let surface_index = draw.surface_index;
+    let mapped = material_varyings(input, surface_index, g, front);
+    let surface = material_surface(mapped, input.uv, surface_index, g, front);
     if masked { clip_alpha(surface); }
     var out: nara_motion_outputs;
-    out.color = vec4f(shade(mapped, input.uv, stock, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
+    out.color = vec4f(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
     @if(NORMAL) out.normal = nara_surface_shading_normal(input, g, surface);
     @if(VELOCITY) out.velocity = nara_motion_velocity(data);
     return out;

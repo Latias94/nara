@@ -543,7 +543,7 @@ impl Pipelines {
         self.starting = starting;
     }
 
-    pub(super) fn begin_frame(&mut self, frame: u64) {
+    pub(super) fn begin_frame(&mut self, frame: u64, startup: Option<&super::StartupPrewarm>) {
         self.stats = Default::default();
         self.telemetry.begin_frame();
         self.view_group_frame = frame;
@@ -553,10 +553,7 @@ impl Pipelines {
         self.material_selection.clear();
         self.poll_groups(frame);
         self.scene_color_mips.prune();
-        self.custom_shaders
-            .retain(|_, entry| frame.saturating_sub(entry.used) <= 3);
-        self.custom_layouts
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
+        self.prune_custom_shaders(frame, startup);
     }
 
     pub(super) fn material_layout(&self, tier: MaterialLayoutTier) -> &wgpu::BindGroupLayout {

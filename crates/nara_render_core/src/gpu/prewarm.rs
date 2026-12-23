@@ -105,6 +105,11 @@ impl<K> PsoPrewarmQueue<K> {
         self.begin().push_back(key);
     }
 
+    /// Keys still waiting for dispatch or validation, excluding settled history.
+    pub fn pending(&self) -> impl Iterator<Item = &K> {
+        self.queued.iter().chain(&self.validating)
+    }
+
     pub fn is_idle(&self) -> bool {
         self.queued.is_empty() && self.validating.is_empty()
     }

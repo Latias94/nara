@@ -19,10 +19,9 @@ use nara::{
 /// Installs the Foundry overlays into their stock 3D stages. Each feature supplies its
 /// own per-view activation when the stock renderer plans those stages.
 pub(crate) fn install_stock_features(pass: &mut Gpu3dPass) {
-    use crate::extensions::{ForcefieldRingFeature, ScannerBeamFeature};
-
-    pass.register_feature(ForcefieldRingFeature::default());
-    pass.register_feature(ScannerBeamFeature::default());
+    let (ring, scanner) = crate::extensions::stock_features();
+    pass.register_feature(ring);
+    pass.register_feature(scanner);
 }
 
 pub(crate) const TOON_PIPELINE: ViewPipelineId = ViewPipelineId::new("foundry.toon");

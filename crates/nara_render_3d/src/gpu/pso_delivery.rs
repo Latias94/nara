@@ -106,6 +106,28 @@ pub(super) struct StartupPrewarm {
 }
 
 impl StartupPrewarm {
+    pub(super) fn pinned_shaders(
+        &self,
+    ) -> impl Iterator<Item = ([u8; 32], Option<&nara_pbr_shader::Material3dResourceLayout>)> {
+        // Extracted shader aliases accumulate across frames. Only the manifest and
+        // outstanding work in either lane need their GPU modules kept alive.
+        let inventory = self
+            .inventory
+            .keys()
+            .filter(|_| !self.submitted)
+            .filter_map(|row| row.shader);
+        let pending = [&self.critical, &self.background]
+            .into_iter()
+            .flat_map(|lane| lane.queue.pending().filter_map(|(key, _)| key.digest()));
+        inventory.chain(pending).map(|digest| {
+            let layout = self
+                .shaders
+                .get(&digest)
+                .map(|asset| asset.compiled().resource_layout());
+            (digest, layout)
+        })
+    }
+
     pub(super) fn invalidate_epoch(&mut self) {
         self.epoch = None;
         self.submitted = false;

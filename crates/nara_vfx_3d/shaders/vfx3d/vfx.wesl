@@ -10,8 +10,8 @@ struct VfxView {
 }
 
 @group(0) @binding(0) var<uniform> vfx_view: VfxView;
-@if(VFX_MSAA) @group(0) @binding(1) var vfx_scene_depth_msaa: texture_depth_multisampled_2d;
-@if(!VFX_MSAA) @group(0) @binding(1) var vfx_scene_depth: texture_depth_2d;
+@group(0) @binding(1) var vfx_scene_depth_msaa: texture_depth_multisampled_2d;
+@group(0) @binding(1) var vfx_scene_depth: texture_depth_2d;
 @group(1) @binding(0) var vfx_image: texture_2d<f32>;
 @group(1) @binding(1) var vfx_sampler: sampler;
 
@@ -36,9 +36,20 @@ struct VfxFragment {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
-    @if(VFX_MSAA) @location(2) @interpolate(perspective, sample) relative: vec3<f32>,
-    @if(!VFX_MSAA) @location(2) relative: vec3<f32>,
+    @location(2) relative: vec3<f32>,
     @location(3) @interpolate(flat) softness: f32,
+}
+
+struct VfxSample {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+    @location(2) @interpolate(perspective, sample) relative: vec3f,
+    @location(3) @interpolate(flat) softness: f32,
+}
+
+fn per_sample(v: VfxFragment) -> VfxSample {
+    return VfxSample(v.position, v.uv, v.color, v.relative, v.softness);
 }
 
 fn vfx_vertex(center: vec3<f32>, offset: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, softness: f32) -> VfxFragment {
@@ -53,7 +64,7 @@ fn vfx_uv(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
 
 // Billboards, particle quads, and ribbon segments share these two edge rows.
 // Adjacent ribbon instances receive identical positions at their shared edge.
-@vertex fn vs_vfx_quad(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxFragment {
+fn vfx_quad(index: u32, instance: VfxInstance) -> VfxFragment {
     let corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
@@ -69,7 +80,7 @@ fn vfx_uv(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
     return vfx_vertex(center, offset, uv, color, instance.start_softness.w);
 }
 
-@vertex fn vs_vfx_mesh(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
+fn vfx_mesh(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
     let offset = vertex.position * instance.end_scale.w;
     let orientation = instance.orientation;
     let twice_cross = 2.0 * cross(orientation.xyz, offset);
@@ -79,11 +90,33 @@ fn vfx_uv(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
         vertex.color * instance.start_color, instance.start_softness.w);
 }
 
-@fragment fn fs_vfx(fragment: VfxFragment, @if(VFX_MSAA) @builtin(sample_index) sample: u32) -> @location(0) vec4<f32> {
+@vertex fn vs_vfx_quad(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxFragment {
+    return vfx_quad(index, instance);
+}
+
+@vertex fn vs_vfx_quad_msaa(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxSample {
+    return per_sample(vfx_quad(index, instance));
+}
+
+@vertex fn vs_vfx_mesh(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
+    return vfx_mesh(vertex, instance);
+}
+
+@vertex fn vs_vfx_mesh_msaa(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxSample {
+    return per_sample(vfx_mesh(vertex, instance));
+}
+
+@fragment fn fs_vfx(fragment: VfxFragment) -> @location(0) vec4f {
+    return shade_vfx(fragment, textureLoad(vfx_scene_depth, vec2i(fragment.position.xy), 0));
+}
+
+@fragment fn fs_vfx_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
+    let fragment = VfxFragment(v.position, v.uv, v.color, v.relative, v.softness);
+    return shade_vfx(fragment, textureLoad(vfx_scene_depth_msaa, vec2i(v.position.xy), sample));
+}
+
+fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
     let color = textureSample(vfx_image, vfx_sampler, fragment.uv) * fragment.color;
-    let pixel = vec2<i32>(fragment.position.xy);
-    @if(VFX_MSAA) let scene_depth = textureLoad(vfx_scene_depth_msaa, pixel, sample);
-    @if(!VFX_MSAA) let scene_depth = textureLoad(vfx_scene_depth, pixel, 0);
     let coverage = vfx_depth_coverage(
         scene_depth, fragment.position.xyz, fragment.relative, fragment.softness,
         vfx_view.viewport, vfx_view.clip_to_relative, vfx_view.depth_axis.xyz,

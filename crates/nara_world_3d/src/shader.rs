@@ -135,14 +135,18 @@ mod tests {
             (
                 "FROXEL_APPLY",
                 builtin::FROXEL_APPLY(),
-                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+                &[
+                    (Vertex, "vs_main"),
+                    (Fragment, "fs_main"),
+                    (Fragment, "fs_msaa"),
+                ][..],
             ),
         ] {
             let module = naga::front::wgsl::parse_str(source).unwrap();
-            let capabilities = if name == "WATER_3D" {
-                Capabilities::CUBE_ARRAY_TEXTURES
-            } else {
-                Capabilities::empty()
+            let capabilities = match name {
+                "WATER_3D" => Capabilities::CUBE_ARRAY_TEXTURES,
+                "FROXEL_APPLY" => Capabilities::MULTISAMPLED_SHADING,
+                _ => Capabilities::empty(),
             };
             Validator::new(ValidationFlags::all(), capabilities)
                 .validate(&module)

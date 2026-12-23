@@ -1,5 +1,5 @@
 import package::core::math::{PI, unit};
-import package::pbr::bindings::SurfaceData;
+import package::pbr::bindings::surfaces;
 import package::pbr::brdf::{BrdfTerms, brdf_terms, fresnel};
 import package::pbr::fragment::{MaterialGradients, material_coordinates, sample_scalar_map, tangent_frame};
 import package::pbr::ibl::{EnvironmentSpecular, brdf_lookup, environment_radiance};
@@ -11,25 +11,25 @@ struct AnisotropicLobe {
     enabled: bool,
 };
 
-fn anisotropic_lobe(input: Varyings, stock: SurfaceData, g: MaterialGradients, front: bool, n: vec3f, rough: f32) -> AnisotropicLobe {
+fn anisotropic_lobe(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool, n: vec3f, rough: f32) -> AnisotropicLobe {
     let alpha = rough * rough;
     var lobe = AnisotropicLobe(mat3x3f(), vec2f(alpha), false);
-    var strength = stock.anisotropy_height.x;
+    var strength = surfaces[surface_index].anisotropy_height.x;
     if strength <= 0.0 {
         return lobe;
     }
-    let coord = material_coordinates(input, stock, g, 13u);
+    let coord = material_coordinates(input, surface_index, g, 13u);
     var direction = vec2f(1.0, 0.0);
-    if (stock.flags.z & (1u << 13u)) != 0u {
-        let mapped = vec2f(sample_scalar_map(stock.layer_sources[6], coord), sample_scalar_map(stock.layer_sources[7], coord));
+    if (surfaces[surface_index].flags.z & (1u << 13u)) != 0u {
+        let mapped = vec2f(sample_scalar_map(surfaces[surface_index].layer_sources[6], coord), sample_scalar_map(surfaces[surface_index].layer_sources[7], coord));
         direction = mapped * 2.0 - 1.0;
         if dot(direction, direction) < 1e-6 {
             direction = vec2f(1.0, 0.0);
         }
-        strength *= sample_scalar_map(stock.layer_sources[8], coord);
+        strength *= sample_scalar_map(surfaces[surface_index].layer_sources[8], coord);
     }
-    let frame = tangent_frame(input, stock, g, front, n, 13u, coord);
-    let angle = stock.anisotropy_height.y;
+    let frame = tangent_frame(input, surface_index, g, front, n, 13u, coord);
+    let angle = surfaces[surface_index].anisotropy_height.y;
     let cs = cos(angle);
     let sn = sin(angle);
     direction = vec2f(cs * direction.x - sn * direction.y, sn * direction.x + cs * direction.y);
@@ -67,11 +67,27 @@ fn tier2_specular_environment(reflection: AnisotropicReflection, n: vec3f, v: ve
     // The cubemap mips supply the narrow-axis filter. Offset two taps along the wide axis.
     let normal = reflection.normal;
     let spread = reflection.spread;
-    var radiance = environment_radiance(normal, v, rough, pixel, world);
-    if any(spread != vec3f(0.0)) {
-        let left = environment_radiance(unit(normal - spread, normal), v, rough, pixel, world);
-        let right = environment_radiance(unit(normal + spread, normal), v, rough, pixel, world);
-        radiance = radiance * 0.5 + (left + right) * 0.25;
+    // Keep one probe/sky call site and preserve the original pairwise sum.
+    var radiance = vec3f(0.0);
+    var left = vec3f(0.0);
+    for (var tap = 0u; tap < 3u; tap += 1u) {
+        var direction = normal;
+        if tap == 1u {
+            direction = unit(normal - spread, normal);
+        } else if tap == 2u {
+            direction = unit(normal + spread, normal);
+        }
+        let sample_radiance = environment_radiance(direction, v, rough, pixel, world);
+        if tap == 0u {
+            radiance = sample_radiance;
+            if all(spread == vec3f(0.0)) {
+                break;
+            }
+        } else if tap == 1u {
+            left = sample_radiance;
+        } else {
+            radiance = radiance * 0.5 + (left + sample_radiance) * 0.25;
+        }
     }
     let brdf = brdf_lookup(dot(n, v), reflection.roughness).xy;
     return EnvironmentSpecular(radiance, f0 * brdf.x + brdf.y);
@@ -83,15 +99,15 @@ struct SubsurfaceLobe {
     wrap: f32,
 };
 
-fn subsurface_lobe(input: Varyings, stock: SurfaceData, g: MaterialGradients) -> SubsurfaceLobe {
+fn subsurface_lobe(input: Varyings, surface_index: u32, g: MaterialGradients) -> SubsurfaceLobe {
     var amount = 0.0;
-    let radius = stock.anisotropy_height.w;
-    if stock.subsurface.w > 0.0 && radius > 0.0 {
-        amount = clamp(stock.subsurface.w * sample_scalar_map(
-            stock.layer_sources[5], material_coordinates(input, stock, g, 12u),
+    let radius = surfaces[surface_index].anisotropy_height.w;
+    if surfaces[surface_index].subsurface.w > 0.0 && radius > 0.0 {
+        amount = clamp(surfaces[surface_index].subsurface.w * sample_scalar_map(
+            surfaces[surface_index].layer_sources[5], material_coordinates(input, surface_index, g, 12u),
         ), 0.0, 1.0);
     }
-    return SubsurfaceLobe(stock.subsurface.rgb, amount, radius / (1.0 + radius));
+    return SubsurfaceLobe(surfaces[surface_index].subsurface.rgb, amount, radius / (1.0 + radius));
 }
 
 fn direct_tier2(base: vec3f, f0: vec3f, metal: f32, rough: f32, n: vec3f, v: vec3f, l: vec3f,

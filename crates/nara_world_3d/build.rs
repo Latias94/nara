@@ -86,15 +86,7 @@ const SHADERS: &[BuiltinShader] = &[
             "world3d::froxel_temporal_integrate",
         )
     },
-    BuiltinShader {
-        capabilities: BuiltinCapabilities::Empty,
-        features: &[("FROXEL_MSAA", false)],
-        ..BuiltinShader::stock("FROXEL_APPLY", "world3d::froxel_apply")
-    },
-    BuiltinShader {
-        features: &[("FROXEL_MSAA", true)],
-        ..BuiltinShader::stock("FROXEL_APPLY_MSAA", "world3d::froxel_apply")
-    },
+    BuiltinShader::stock("FROXEL_APPLY", "world3d::froxel_apply"),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -111,7 +103,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod wind_sway {
     use std::{env, error::Error, fs, path::PathBuf};
 
-    use nara_pbr_shader::{Material3dOptions, compile_material_3d};
+    use nara_pbr_shader::{Material3dOptions, MaterialLayoutTier, compile_material_3d};
     use nara_render_frame::material::{self, MaterialParameters, Vec4};
 
     include!("src/trees/phenology_parameters.rs");
@@ -125,6 +117,7 @@ mod wind_sway {
             SOURCE,
             Some(&TreePhenologyParameters::parameter_layout()?),
             Material3dOptions {
+                tier: MaterialLayoutTier::LeanPbr,
                 vertex_bounds_padding: WIND_BOUNDS_PADDING,
                 ..Default::default()
             },

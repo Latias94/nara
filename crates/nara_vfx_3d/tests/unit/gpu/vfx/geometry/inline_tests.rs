@@ -1,6 +1,6 @@
 use std::mem::offset_of;
 
-use crate::shader::builtin::{VFX, VFX_MSAA};
+use crate::shader::builtin::VFX;
 use nara_core::{Color, Mat4};
 use nara_ecs::Entity;
 use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
@@ -178,31 +178,56 @@ fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
         offset_of!(ViewUniform, depth_axis),
         offset_of!(ViewUniform, fog_camera),
     ];
-    for shader in [VFX(), VFX_MSAA()] {
-        let module = naga::front::wgsl::parse_str(shader).unwrap();
-        assert_eq!(module.global_variables.len(), 4);
-        let (_, uniform) = module
-            .global_variables
+    let module = naga::front::wgsl::parse_str(VFX()).unwrap();
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::MULTISAMPLED_SHADING,
+    )
+    .validate(&module)
+    .unwrap();
+    for (name, msaa) in [("fs_vfx", false), ("fs_vfx_msaa", true)] {
+        let index = module
+            .entry_points
             .iter()
-            .find(|(_, var)| {
-                var.binding
-                    == Some(naga::ResourceBinding {
-                        group: 0,
-                        binding: 0,
-                    })
-            })
+            .position(|ep| ep.name == name)
             .unwrap();
-        let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else {
-            panic!("VFX view binding must be a struct");
-        };
-        assert_eq!(*span as usize, size_of::<ViewUniform>());
-        assert!(
-            members
-                .iter()
-                .map(|member| member.offset as usize)
-                .eq(offsets)
-        );
+        let usage = info.get_entry_point(index);
+        let mut depths = module.global_variables.iter().filter_map(|(handle, var)| {
+            if usage[handle].is_empty() {
+                return None;
+            }
+            match module.types[var.ty].inner {
+                naga::TypeInner::Image {
+                    class: naga::ImageClass::Depth { multi },
+                    ..
+                } => Some(multi),
+                _ => None,
+            }
+        });
+        assert_eq!(depths.next(), Some(msaa));
+        assert_eq!(depths.next(), None);
     }
+    let (_, uniform) = module
+        .global_variables
+        .iter()
+        .find(|(_, var)| {
+            var.binding
+                == Some(naga::ResourceBinding {
+                    group: 0,
+                    binding: 0,
+                })
+        })
+        .unwrap();
+    let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else {
+        panic!("VFX view binding must be a struct");
+    };
+    assert_eq!(*span as usize, size_of::<ViewUniform>());
+    assert!(
+        members
+            .iter()
+            .map(|member| member.offset as usize)
+            .eq(offsets)
+    );
 }
 
 fn view(matrix: Mat4) -> ExtractedView {

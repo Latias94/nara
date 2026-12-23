@@ -51,11 +51,7 @@ impl FoundryMaterials {
             reactor_options(),
             Some(&ReactorMaterialParams::parameter_layout()?),
         )?;
-        let containment = compile(
-            CONTAINMENT_MATERIAL_WGSL,
-            Material3dOptions::default(),
-            None,
-        )?;
+        let containment = compile(CONTAINMENT_MATERIAL_WGSL, lean_options(), None)?;
         let lean = lean_options();
         let prism = compile(PLASMA_PRISM_MATERIAL_WGSL, prism_options(), None)?;
         let diagnostic = compile(DIAGNOSTIC_MATERIAL_WGSL, lean, None)?;
@@ -105,7 +101,7 @@ fn reactor_options() -> Material3dOptions {
     Material3dOptions {
         // The displacement harmonics sum to at most 0.110 world units.
         vertex_bounds_padding: 0.13,
-        ..Default::default()
+        ..lean_options()
     }
 }
 
@@ -276,7 +272,7 @@ mod tests {
             (
                 "materials/containment.3d.wesl",
                 CONTAINMENT_MATERIAL_WGSL,
-                Material3dOptions::default(),
+                lean_options(),
             ),
             (
                 "materials/plasma_prism.3d.wesl",
