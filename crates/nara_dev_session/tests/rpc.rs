@@ -1,0 +1,272 @@
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+use nara_dev_protocol::{
+    dev_channel::{
+        DevChannelClient, DevControlCommand as Cmd, DevControlEvent as Event, DevControlRequest,
+        SessionReadiness, TOPIC_CONTROL,
+    },
+    session_rpc::*,
+};
+use nara_dev_session::{
+    DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec, events::EventSpool,
+};
+use serde_json::json;
+use std::{env, io, thread, time::Duration};
+
+#[test]
+fn rpc_guest() {
+    if env::var_os("NARA_RPC_PEER").is_none() {
+        return;
+    }
+    let peer = DevChannelClient::connect_from_env().unwrap().unwrap();
+    let ready = SessionReadiness {
+        simulation_ready: true,
+        content_ready: true,
+        ..SessionReadiness::starting(DevLaunchMode::Headless)
+    };
+    let sender = peer.sender();
+    sender
+        .send_frame(Event::Readiness(ready).into_frame(0))
+        .unwrap();
+    let event = |tick| {
+        wire::encode_event(&serde_json::from_value(json!({"channel":"runtime","level":"info","message":"progress","fixed_tick":tick,"session_epoch":7})).unwrap()).unwrap()
+    };
+    loop {
+        let Some(frame) = peer.try_recv().unwrap() else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        let seq = frame.sequence;
+        if frame.topic == TOPIC_CONTROL {
+            let request = DevControlRequest::from_frame(&frame).unwrap();
+            let result = match request.command {
+                Cmd::AcquireLease { .. } => Event::LeaseGranted { lease_id: 42 },
+                Cmd::QueryReadiness => Event::Readiness(ready),
+                Cmd::Stop => Event::Stopped,
+                _ => panic!("unexpected control"),
+            };
+            let stopped = result == Event::Stopped;
+            sender.send_frame(result.into_frame(seq)).unwrap();
+            if stopped {
+                peer.flush(Duration::from_secs(1)).unwrap();
+                break;
+            }
+            continue;
+        }
+        let stamp = SessionSampleStamp {
+            fixed_tick: 11,
+            ..Default::default()
+        };
+        let request = wire::decode_request(&frame).unwrap();
+        let flood = matches!(request, SessionRpcRequest::Sync(_));
+        let result = match request {
+            SessionRpcRequest::Observe(q) => {
+                assert_eq!(q.filter.limit, Some(3));
+                sender.send_frame(event(11)).unwrap();
+                sender.send_frame(Event::Paused.into_frame(seq)).unwrap();
+                sender
+                    .send_frame(
+                        wire::encode_response(
+                            seq + 100,
+                            &SessionRpcResponse::Error {
+                                code: "stale".into(),
+                                message: "wrong ack".into(),
+                            },
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                thread::sleep(Duration::from_millis(25));
+                SessionRpcResponse::Observe(ObserveResponse {
+                    stamp,
+                    view: q.view,
+                    total_items: 1,
+                    truncated: false,
+                    data: json!({"ok":true}),
+                })
+            }
+            SessionRpcRequest::Run(q) => {
+                assert_eq!(q.lease_id, 42);
+                assert!(matches!(q.op, RunOp::StepFixed { ticks: 4, .. }));
+                SessionRpcResponse::Run(RunResponse {
+                    stamp,
+                    ticks_executed: 4,
+                    condition_met: None,
+                    input_receipts: vec![],
+                    action_receipts: vec![],
+                    replay_records: vec![],
+                })
+            }
+            SessionRpcRequest::Patch(q) => {
+                assert_eq!(q.lease_id, 42);
+                assert!(matches!(q.op, PatchOp::LookupOp { .. }));
+                SessionRpcResponse::Patch(PatchResponse {
+                    stamp,
+                    status: PatchOutcomeStatus::Recorded,
+                    committed_prefix: 1,
+                    failed_index: None,
+                    error: None,
+                    field_versions: vec![],
+                })
+            }
+            SessionRpcRequest::Checkpoint(q) => {
+                assert_eq!(
+                    q.lease_id,
+                    if q.op == CheckpointOp::Capabilities {
+                        None
+                    } else {
+                        Some(42)
+                    }
+                );
+                SessionRpcResponse::Checkpoint(CheckpointResponse {
+                    stamp,
+                    status: if q.lease_id.is_some() {
+                        CheckpointOutcomeStatus::Captured
+                    } else {
+                        CheckpointOutcomeStatus::Capabilities
+                    },
+                    checkpoint_id: q.lease_id,
+                    admission: Default::default(),
+                    reason: None,
+                    recommend_disposable_session: true,
+                })
+            }
+            SessionRpcRequest::Sync(q) => {
+                assert_eq!(q.lease_id, 42);
+                assert_eq!(q.paths, ["a"]);
+                assert_eq!(q.timeout_ms, Some(125));
+                SessionRpcResponse::Sync(ReloadSyncReceipt {
+                    request_id: 1,
+                    target_stage: q.target_stage,
+                    reached_stage: Some(q.target_stage),
+                    status: ReloadSyncStatus::Ok,
+                    reason: None,
+                    input_generation: 8,
+                    products: vec![],
+                    consumers: vec![],
+                    renderer_generation: Some(9),
+                    output_frame_index: Some(10),
+                })
+            }
+        };
+        sender
+            .send_frame(wire::encode_response(seq, &result).unwrap())
+            .unwrap();
+        if flood {
+            for i in 0..128 {
+                loop {
+                    match sender.send_frame(event(i)) {
+                        Ok(_) => break,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::yield_now(),
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+            peer.flush(Duration::from_secs(2)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn typed_rpc_and_interleaved_events_preserve_lease_sequence_and_drop_totals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("events.jsonl");
+    let spool = EventSpool::with_file(&path, 256).unwrap();
+    let mut session = DevSession::spawn(DevSessionSpec {
+        executable: env::current_exe().unwrap(),
+        args: vec!["--exact".into(), "rpc_guest".into()],
+        working_dir: tmp.path().into(),
+        launch: DevLaunchConfig::new(DevLaunchMode::Headless),
+        startup_timeout: Duration::from_secs(10),
+        extra_env: vec![("NARA_RPC_PEER".into(), "1".into())],
+    })
+    .unwrap();
+    let run = RunOp::StepFixed {
+        ticks: 4,
+        inputs: vec![],
+        actions: vec![],
+    };
+    assert!(matches!(
+        session.run_op(run.clone()),
+        Err(DevSessionError::LeaseRequired)
+    ));
+    assert!(matches!(
+        session.checkpoint(CheckpointOp::Drop { checkpoint_id: 1 }),
+        Err(DevSessionError::LeaseRequired)
+    ));
+    assert_eq!(
+        session
+            .checkpoint(CheckpointOp::Capabilities)
+            .unwrap()
+            .status,
+        CheckpointOutcomeStatus::Capabilities
+    );
+    let observed = session
+        .observe(serde_json::from_value(json!({"view":"entities","filter":{"limit":3}})).unwrap())
+        .unwrap();
+    assert_eq!(observed.view, ObserveView::Entities);
+    assert_eq!(session.drain_events(&spool).unwrap(), 1);
+    assert_eq!(spool.query(0, 1, None, None).events[0].fixed_tick, Some(11));
+    session.acquire_mutation_lease("peer-test").unwrap();
+    assert_eq!(session.run_op(run).unwrap().ticks_executed, 4);
+    let key = PatchOperationKey {
+        session_epoch: 7,
+        caller_id: 1,
+        op_id: 2,
+        request_digest: None,
+    };
+    assert_eq!(
+        session.patch(PatchOp::LookupOp { key }).unwrap().status,
+        PatchOutcomeStatus::Recorded
+    );
+    assert_eq!(
+        session
+            .checkpoint(CheckpointOp::Capture { label: None })
+            .unwrap()
+            .checkpoint_id,
+        Some(42)
+    );
+    assert_eq!(
+        session
+            .sync(
+                ReloadSyncStage::Presented,
+                vec!["a".into()],
+                Duration::from_millis(125)
+            )
+            .unwrap()
+            .output_frame_index,
+        Some(10)
+    );
+    thread::sleep(Duration::from_millis(250));
+    session.readiness().unwrap();
+    let drained = session.drain_events(&spool).unwrap();
+    assert_eq!(session.drain_events(&spool).unwrap(), 0);
+    assert!(spool.dropped_count() > 0);
+    assert_eq!(drained as u64 + spool.dropped_count(), 128);
+    assert_eq!(
+        EventSpool::read_only_file(path, 256)
+            .unwrap()
+            .dropped_count(),
+        spool.dropped_count()
+    );
+    session.stop().unwrap();
+}
+
+#[test]
+fn supervisor_arguments_validate_batches_and_preserve_operation_identity() {
+    for args in [
+        json!({"op":"input","input":{"kind":{"kind":"key_down","code":"KeyA"}}}),
+        json!({"op":"action","action":{"action_id":"jump","args":{}}}),
+        json!({"op":"step_until","ticks":3,"condition":{"kind":"action_queue_idle"}}),
+        json!({"op":"host_frame","inputs":[]}),
+    ] {
+        DevSession::validate_command("run", args).unwrap();
+    }
+    for args in [
+        json!({"op":"action","action":{"op":"host_frame"}}),
+        json!({"op":"step_fixed","ticks":0}),
+        json!({"op":"step_until","ticks":1}),
+        json!({"op":"step_fixed","ticks":1,"lease_id":42}),
+    ] {
+        assert!(DevSession::validate_command("run", args).is_err());
+    }
+}

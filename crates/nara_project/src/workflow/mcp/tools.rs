@@ -105,9 +105,9 @@ impl Tool {
             Self::Patch => args.get("proposal").is_some(),
             Self::Observe => {
                 options.editor_ipc
-                    || args
-                        .as_object()
-                        .is_some_and(|fields| fields.keys().any(|key| key.starts_with("expected_")))
+                    || args.as_object().is_some_and(|fields| {
+                        fields.keys().any(|key| key.starts_with("expected_editor_"))
+                    })
             }
             _ => false,
         };
@@ -167,6 +167,28 @@ impl Tool {
     ) -> ToolOutput {
         if let Some(interrupted) = control.stop_before_tool(self) {
             return interrupted;
+        }
+        // Slow Editor-enabled observations and non-replay checkpoints run on tool
+        // workers. Their event stream carries a weak link to this session alone.
+        let live_checkpoint = self == Self::Checkpoint && args["op"] != "replay";
+        let observe = self == Self::Observe
+            && !args
+                .as_object()
+                .is_some_and(|fields| fields.keys().any(|k| k.starts_with("expected_editor_")));
+        if (live_checkpoint || observe)
+            && let Some(spool) = control.events
+            && let Some(host) = spool.session()
+        {
+            return super::control::execute_rpc(
+                &mut host.lock().unwrap_or_else(|e| e.into_inner()),
+                spool,
+                self,
+                &args,
+            )
+            .0;
+        }
+        if live_checkpoint {
+            return super::control::inactive();
         }
         let result = match self {
             Self::Find => with_args(args, find),
@@ -548,7 +570,6 @@ struct CheckpointArgs {
 
 fn checkpoint(project: &Path, args: CheckpointArgs, control: &ToolControl<'_>) -> ToolOutput {
     match args.op.as_str() {
-        "rollback" => ToolOutput::unsupported("The supervised runtime has no rollback provider."),
         "replay" => {
             match args.mode.as_deref() {
                 Some("reconstruction") => {

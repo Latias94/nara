@@ -30,29 +30,29 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
         Tool::Observe => (
             "Observe Play.",
             "view",
-            "entities components camera ui audio animation physics materials pick perf why snapshot status",
-            "expected_play_epoch:i expected_control_gen:i expected_fixed_tick:i expected_sample_phase max_bytes:i",
+            "entities components camera ui audio animation physics materials pick perf why snapshot status route_clearance sightline",
+            "expected_play_epoch:i expected_control_gen:i expected_fixed_tick:i expected_sample_phase max_bytes:i filter:o fence:o",
             true,
         ),
         Tool::Run => (
             "Step or send input.",
             "op",
             "step_fixed step_until host_frame input action",
-            "ticks:i input:o action:o",
+            "ticks:i max_ticks:i input:o action:o condition:o inputs:a actions:a action_id args:o",
             false,
         ),
         Tool::Patch => (
             "Write fields or propose.",
             "op",
-            "field_write field_revert",
-            "proposal:o fence:o edits:a",
+            "field_write field_revert lookup_op",
+            "proposal:o fence:o edits:a key:o target_operation:o expected_revision:i atomicity",
             false,
         ),
         Tool::Sync => (
             "Sync reload.",
             "stage",
             "observed applied presented",
-            "timeout_ms:i",
+            "timeout_ms:i paths:a",
             false,
         ),
         Tool::Capture => (
@@ -100,8 +100,8 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
         Tool::Checkpoint => (
             "Roll back or replay.",
             "op",
-            "rollback replay",
-            "mode log wasm async:b",
+            "capabilities capture rollback drop replay",
+            "mode log wasm async:b checkpoint_id:i label",
             false,
         ),
     };

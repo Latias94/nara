@@ -546,3 +546,143 @@ pub(super) fn query_filter(exclude: &[u128]) -> StaticQueryFilter<'_> {
         include_sensors: false,
     }
 }
+
+pub(super) fn diagnose(
+    scene: &SpatialScene,
+    meshes: &mut MeshSources<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    spec: &super::SpatialQuerySpec,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<SpatialQueryResult, InspectError> {
+    use super::SpatialQuerySpec;
+    use nara_dev_session::spatial::{Projection, route_clearance};
+    use nara_physics3d::{
+        Collider3d, PhysicsPose3d,
+        stateless::{StaticCollisionScene, shape_collider},
+    };
+    use nara_scene::components::{CameraKind, CameraSource};
+    let frames = world_frames(scene);
+    let mut geometry = gather_3d(scene, &frames, meshes, diagnostics);
+    if geometry.missing_static {
+        return Ok(unknown(SpatialUnknownReason::IncompleteStaticGeometry));
+    }
+    let error = |msg: &str| query_failure(scene, msg);
+    let rows = &scene.document().entities;
+    let resolve = |key: &str| {
+        if let Ok(id) = key.parse::<EntityUuid>() {
+            return Ok(id);
+        }
+        let mut found = rows.iter().filter(|row| row.name == key);
+        let id = found.next().ok_or_else(|| error("Unknown entity"))?.id;
+        if found.next().is_some() {
+            return Err(error("Ambiguous name, use an entity UUID"));
+        }
+        Ok(id)
+    };
+    if let SpatialQuerySpec::RouteClearance(q) = spec {
+        for key in &q.exclude_entities {
+            geometry.statics.remove(&resolve(key)?);
+        }
+    }
+    let parts = geometry.static_parts();
+    let world =
+        StaticCollisionScene::with_ids(parts.inputs()).map_err(|e| query_failure(scene, e))?;
+    let ray = |origin, dir, length, exclude| {
+        let skip = parts.exclusions(exclude);
+        world
+            .cast_ray(origin, dir, length, query_filter(&skip))
+            .map_err(|e| query_failure(scene, e))?
+            .map(|hit| Ok((owner(scene, &parts, hit.id)?.to_string(), hit.distance)))
+            .transpose()
+    };
+    if let SpatialQuerySpec::RouteClearance(q) = spec {
+        let half_height = q.agent_height * 0.5;
+        let body = Collider3d::CylinderY {
+            half_height,
+            radius: q.foot_radius,
+        };
+        return route_clearance(
+            q,
+            |pos, d| {
+                if stop() {
+                    return Err(error("Route query interrupted"));
+                }
+                ray(Vec3::from_array(pos), Vec3::Y * d.signum(), d.abs(), None)
+            },
+            |pos| {
+                let pose = PhysicsPose3d::new(
+                    Vec3::from_array(pos) + Vec3::Y * half_height,
+                    Quat::IDENTITY,
+                );
+                let c = shape_collider(&body, pose).map_err(|e| query_failure(scene, e))?;
+                let hits = world
+                    .shape_contacts(c.shape(), *c.position(), 0., query_filter(&[]))
+                    .map_err(|e| query_failure(scene, e))?;
+                if !hits.unsupported_ids.is_empty() {
+                    return Err(error("Unsupported body contact"));
+                }
+                hits.contacts
+                    .into_iter()
+                    .map(|hit| {
+                        Ok((
+                            owner(scene, &parts, hit.id)?.to_string(),
+                            hit.penetration_depth,
+                        ))
+                    })
+                    .collect()
+            },
+            error,
+        )
+        .map(SpatialQueryResult::RouteClearance);
+    }
+    let SpatialQuerySpec::CameraSightline(q) = spec else {
+        unreachable!()
+    };
+    let (row, camera) = rows
+        .iter()
+        .find_map(|row| {
+            let c = row.typed::<CameraSource>().ok()??;
+            (c.pipeline == CameraKind::Pbr3d
+                && q.camera_name.as_ref().is_none_or(|name| *name == row.name))
+            .then_some((row, c))
+        })
+        .ok_or_else(|| error("3D camera unavailable"))?;
+    let frame = |id| {
+        frames
+            .get(&id)
+            .copied()
+            .flatten()
+            .ok_or_else(|| error("Missing world transform"))
+    };
+    let pose = frame(row.id)?;
+    let eye = Vec3::from(pose.affine.translation);
+    let projection = Projection {
+        name: row.name.clone(),
+        viewport: camera
+            .viewport
+            .map(|r| [r.x, r.y, r.width, r.height].map(|v| v as f32)),
+        normalized: camera
+            .normalized_viewport
+            .map(|r| [r.left, r.top, r.right, r.bottom]),
+        aspect: camera.aspect_ratio,
+        fov_y: camera.fov_y,
+        ortho_height: camera.orthographic_height.map(|h| h / camera.zoom),
+        near: camera.near,
+        far: camera.far,
+    };
+    projection
+        .sightline(
+            q,
+            |key| Ok(frame(resolve(key)?)?.affine.translation.to_array()),
+            |point| (pose.rotation.conjugate() * (Vec3::from_array(point) - eye)).to_array(),
+            |origin, point, key| {
+                let origin = eye + pose.rotation * Vec3::from_array(origin);
+                let dir = Vec3::from_array(point) - origin;
+                if dir.length() <= 0.0001 {
+                    return Ok(None);
+                }
+                ray(origin, dir, dir.length() - 0.0001, Some(resolve(key)?))
+            },
+        )
+        .map(SpatialQueryResult::CameraSightline)
+}

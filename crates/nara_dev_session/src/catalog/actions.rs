@@ -46,5 +46,16 @@ pub(super) fn items() -> Vec<Value> {
             "required":["mode","out"],
             "options":["scene","archive","cook","helper","timeout_secs","width","height","steps","frames","fixed_dt_ms","camera_2d","camera_3d","cameras","aovs","probes","default_light","require_gi","strict","color_conversion","backend","compare","channel_tolerance","max_channel_diff","max_mean_abs_error","max_outlier_ratio","async"]
         }),
+        json!({"name":"nara_observe", "owner":"nara_dev_protocol", "views":["route_clearance","sightline"],
+            "filter":{"route_clearance":{"waypoints":[[0,0,0],[0,0,1]]},"sightline":{"target_entity":"UUID","landmark_entities":[]}},
+            "offline":"nara inspect space --query with kind route_clearance or camera_sightline"}),
+        json!({"name":"nara_run", "owner":"nara_dev_protocol", "ops":["step_fixed","step_until","host_frame","input","action"],
+            "batch":"Use ticks for step_fixed, max_ticks and condition for step_until. Schedule inputs and actions by tick_offset. Invoke action with action_id and args.",
+            "limits":{"ticks":crate::MAX_STEP_FIXED_TICKS,"inputs":nara_dev_protocol::session_rpc::MAX_SYNTHETIC_INPUTS_PER_BATCH,"actions":nara_dev_protocol::session_rpc::MAX_ACTIONS_PER_BATCH}}),
+        json!({"name":"nara_patch", "owner":"nara_dev_protocol", "ops":["field_write","field_revert","lookup_op"],
+            "key":["session_epoch","caller_id","op_id"],"revert":"Supply target_operation while paused on the same tick."}),
+        json!({"name":"nara_sync", "owner":"nara_dev_protocol", "stages":["observed","applied","presented"],"options":["paths","timeout_ms"]}),
+        json!({"name":"nara_checkpoint", "owner":"nara_dev_protocol", "ops":["capabilities","capture","rollback","drop"],
+            "admission":"Check capabilities before capture. Use checkpoint_id for rollback or drop."}),
     ]
 }

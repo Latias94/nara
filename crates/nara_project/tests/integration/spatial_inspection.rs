@@ -1115,3 +1115,139 @@ fn model_scene_wall_participates_in_spatial_nav_bake_and_tracks_model_edits() {
         }
     ));
 }
+
+fn solid(id: u32, center: [f32; 3], half: [f32; 3]) -> SceneEntity {
+    let mut row = entity(id, "Solid");
+    let [x, y, z] = center;
+    row.set(&Transform::from_xyz(x, y, z)).unwrap();
+    row.set(&Collider3dSource {
+        shape: "cuboid".into(),
+        half_extents: Vec3::from_array(half),
+        ..Default::default()
+    })
+    .unwrap();
+    row
+}
+fn spatial_fixture(rows: Vec<SceneEntity>, spec: serde_json::Value) -> SpatialQueryResult {
+    let dir = tempfile::tempdir().unwrap();
+    project(dir.path());
+    let mut document = SceneDocument::new(DOCUMENT.parse().unwrap());
+    document.entities = rows;
+    asset(
+        dir.path(),
+        SCENE_FILE,
+        SCENE,
+        "nara.scene",
+        &document.to_ron_with(schemas().components()).unwrap(),
+    );
+    query(dir.path(), spec)
+}
+#[test]
+fn route_ground_gaps_steps_ceilings_and_body_contacts() {
+    let floor = solid(100, [0., -0.25, 0.], [4., 0.25, 2.]);
+    let walk = |rows| {
+        let SpatialQueryResult::RouteClearance(report) = spatial_fixture(
+            rows,
+            json!({"kind":"route_clearance","waypoints":[[-2.,0.,0.],[0.,0.,0.],[2.,0.,0.]]}),
+        ) else {
+            panic!("route report")
+        };
+        report
+    };
+    let clear = walk(vec![floor.clone()]);
+    assert!(clear.pass, "{clear:?}");
+    assert_eq!(clear.sample_count, 9);
+    let gap = walk(vec![
+        solid(101, [-2., -0.25, 0.], [1., 0.25, 2.]),
+        solid(102, [2., -0.25, 0.], [1., 0.25, 2.]),
+    ]);
+    assert!(!gap.pass && !gap.gaps.is_empty());
+    let step = solid(103, [0., 0.4, 0.], [0.8, 0.4, 1.]);
+    let stairs = walk(vec![floor.clone(), step.clone()]);
+    assert_eq!(stairs.step_violations.len(), 2, "{stairs:?}");
+    assert_eq!(
+        stairs.step_violations[0].blocker_entity,
+        Some(step.id.to_string())
+    );
+    assert!((stairs.worst_step_delta - 0.8).abs() < 1e-4);
+    let roof = solid(104, [0., 1.6, 0.], [1., 0.1, 1.]);
+    let wall = solid(105, [0., 0.8, 0.35], [1., 0.8, 0.1]);
+    let tight = walk(vec![floor, roof.clone(), wall.clone()]);
+    assert!(!tight.pass);
+    assert!((tight.min_headroom.unwrap() - 1.5).abs() < 1e-4);
+    assert_eq!(
+        tight.headroom_intrusions[0].blocker_entity,
+        Some(roof.id.to_string())
+    );
+    assert_eq!(
+        tight.body_collisions[0].blocker_entity,
+        Some(wall.id.to_string())
+    );
+}
+#[test]
+fn camera_sightline_projects_body_and_identifies_occluder_and_landmark() {
+    let mut camera = entity(110, "Main");
+    camera.set(&Transform::from_xyz(0., 1., 5.)).unwrap();
+    camera
+        .set(&CameraSource {
+            fov_y: std::f32::consts::FRAC_PI_2,
+            ..CameraSource::pbr_3d()
+        })
+        .unwrap();
+    let hero = solid(111, [0., 0., 0.], [0.2, 1.9, 0.2]);
+    let mut landmark = entity(112, "Beacon");
+    landmark.set(&Transform::from_xyz(3., 1., 0.)).unwrap();
+    let mut rows = vec![camera, hero.clone(), landmark.clone()];
+    let view = |rows| {
+        let SpatialQueryResult::CameraSightline(report) = spatial_fixture(
+            rows,
+            json!({"kind":"camera_sightline","camera_name":"Main","target_entity":hero.id,"target_height":2.,"reference_height_px":1080.,"landmark_entities":[landmark.id]}),
+        ) else {
+            panic!("sightline report")
+        };
+        report
+    };
+    let clear = view(rows.clone());
+    assert!(
+        clear.all_clear && clear.body_points.len() == 3 && clear.landmarks[0].clear,
+        "{clear:?}"
+    );
+    assert!((clear.hero_px_actual - 216.).abs() < 1e-4);
+    assert!((clear.hero_px_720p - 144.).abs() < 1e-4);
+    let wall = solid(113, [0., 1.4, 2.5], [0.7, 0.6, 0.1]);
+    rows.push(wall.clone());
+    let blocked = view(rows);
+    assert!(blocked.any_clear && !blocked.all_clear && blocked.landmarks[0].clear);
+    assert!(blocked.body_points[0].clear);
+    for sample in &blocked.body_points[1..] {
+        assert_eq!(sample.blocker_entity, Some(wall.id.to_string()));
+    }
+    assert!((blocked.body_points[1].blocker_distance.unwrap() - 2.4).abs() < 1e-4);
+}
+
+#[test]
+fn route_exclusions_and_spatial_parameter_validation_are_enforced() {
+    let floor = solid(120, [0., -0.25, 0.], [3., 0.25, 1.]);
+    let obstacle = solid(121, [0., 1., 0.3], [1., 1., 0.1]);
+    let spec = json!({"kind":"route_clearance","waypoints":[[-1.,0.,0.],[1.,0.,0.]],"exclude_entities":[obstacle.id]});
+    let SpatialQueryResult::RouteClearance(report) = spatial_fixture(vec![floor, obstacle], spec)
+    else {
+        panic!("route report")
+    };
+    assert!(report.pass);
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        load_spatial_query_spec(
+            dir.path(),
+            r#"{"kind":"route_clearance","waypoints":[[0,0,0],[1,0,0]],"sample_step":0}"#
+        )
+        .is_err()
+    );
+    assert!(
+        load_spatial_query_spec(
+            dir.path(),
+            r#"{"kind":"camera_sightline","target_entity":""}"#
+        )
+        .is_err()
+    );
+}

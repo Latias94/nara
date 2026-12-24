@@ -7,6 +7,8 @@ pub mod catalog;
 pub mod events;
 pub mod ops;
 pub mod probe;
+mod rpc;
+pub mod spatial;
 
 use std::{
     ffi::{OsStr, OsString},
@@ -107,6 +109,7 @@ pub struct DevSession {
     readiness: SessionReadiness,
     lease_id: Option<u64>,
     connected: bool,
+    inbox: rpc::Inbox,
 }
 
 impl DevSession {
@@ -155,6 +158,7 @@ impl DevSession {
             readiness: SessionReadiness::starting(spec.launch.mode),
             lease_id: None,
             connected: false,
+            inbox: rpc::Inbox::default(),
         };
         session.wait_ready(started, spec.startup_timeout)?;
         Ok(session)
@@ -163,7 +167,7 @@ impl DevSession {
     fn wait_ready(&mut self, started: Instant, timeout: Duration) -> Result<(), DevSessionError> {
         loop {
             self.connected |= self.channel.is_connected()?;
-            let received = self.receive(None);
+            let received = self.receive(None, None);
             if let Some(exit) = self.poll_process()? {
                 return if exit.success() && !self.connected {
                     Err(unsupported("game exited without opening the runtime hook"))
@@ -352,7 +356,7 @@ impl DevSession {
     fn reconcile_lease(&mut self, timeout: Duration) -> Result<(), DevSessionError> {
         let started = Instant::now();
         while self.pending_lease.is_some() {
-            self.receive(None)?;
+            self.receive(None, None)?;
             if self.pending_lease.is_some() {
                 self.wait_control(started, timeout)?;
             }
@@ -387,7 +391,7 @@ impl DevSession {
             self.pending_lease = Some(sequence);
         }
         loop {
-            let received = self.receive(Some(sequence));
+            let received = self.receive(Some(sequence), None);
             match received {
                 Ok(Some(event)) => return Ok(event),
                 Ok(None) => self.wait_control(started, timeout)?,
@@ -415,12 +419,17 @@ impl DevSession {
     fn receive(
         &mut self,
         sequence: Option<u64>,
+        rpc_sequence: Option<u64>,
     ) -> Result<Option<DevControlEvent>, DevSessionError> {
+        let starting = !self.readiness.is_ready();
         for _ in 0..16 {
             let Some(frame) = self.channel.try_recv()? else {
                 break;
             };
             if frame.topic != TOPIC_CONTROL {
+                if self.inbox.accept(frame, rpc_sequence) {
+                    break;
+                }
                 continue;
             }
             let ack = frame.kind == DevFrameKind::Ack;
@@ -458,7 +467,8 @@ impl DevSession {
                 }
                 _ => {}
             }
-            if sequence.is_none() && self.readiness.is_ready() {
+            if starting && sequence.is_none() && rpc_sequence.is_none() && self.readiness.is_ready()
+            {
                 return Ok(None);
             }
             if frame.kind == DevFrameKind::Ack {

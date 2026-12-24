@@ -23,8 +23,7 @@ use crate::{
     play::{BuildRequest, ProjectTrust, build_interruptible},
     workflow::{
         CargoPackage, DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec,
-        MAX_STEP_FIXED_TICKS,
-        events::{DEFAULT_EVENT_SPOOL_CAPACITY, read_spool_file},
+        events::{DEFAULT_EVENT_SPOOL_CAPACITY, read_spool_with_drops},
         ops::BackgroundOpStatus,
     },
 };
@@ -38,11 +37,18 @@ pub(super) struct Managed {
 }
 
 pub(super) struct Game {
-    host: DevSession,
+    host: Arc<std::sync::Mutex<DevSession>>,
+    spool: EventSpool,
     mode: DevLaunchMode,
     executable: PathBuf,
     artifacts: Arc<tempfile::TempDir>,
     paused: bool,
+}
+
+impl Game {
+    fn host(&self) -> std::sync::MutexGuard<'_, DevSession> {
+        self.host.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[derive(Deserialize)]
@@ -111,17 +117,19 @@ impl<'a> Session<'a> {
         };
         let mut recovered = Vec::new();
         let spool = durable.unwrap_or_else(|| {
+            let spool = EventSpool::in_memory(capacity);
             if readable {
-                recovered = read_spool_file(&path).unwrap_or_default();
+                let (records, drops) = read_spool_with_drops(&path).unwrap_or_default();
+                spool.record_external_drops(drops);
+                recovered = records;
                 recovered.sort_by_key(|entry| entry.seq);
             }
-            let spool = EventSpool::in_memory(capacity);
             let discard = recovered.len().saturating_sub(capacity);
             spool.record_external_drops(
                 recovered
                     .first()
                     .map_or(0, |entry| entry.seq.saturating_sub(1))
-                    + discard as u64,
+                    .saturating_add(discard as u64),
             );
             recovered.drain(..discard);
             spool
@@ -191,7 +199,7 @@ impl<'a> Session<'a> {
                 let (state, readiness) = match &self.managed.active {
                     Some(game) => (
                         if game.paused { "paused" } else { "running" },
-                        Some(game.host.last_readiness()),
+                        Some(game.host().last_readiness()),
                     ),
                     None if self.managed.pending.is_some() => ("starting", None),
                     None => ("inactive", None),
@@ -231,9 +239,9 @@ impl<'a> Session<'a> {
                 self.accept_game();
                 let cancelled = self.ops.cancel_all();
                 self.managed.pending = None;
-                if let Some(mut game) = self.managed.active.take() {
+                if let Some(game) = self.managed.active.take() {
                     self.background("stop", EventChannel::Lifecycle, move |_| {
-                        match game.host.stop() {
+                        match game.host().stop() {
                             Ok(outcome) => ToolOutput::report(
                                 &json!({"state": "inactive", "stop": format!("{outcome:?}")}),
                                 &[],
@@ -255,9 +263,9 @@ impl<'a> Session<'a> {
                 };
                 let pause = matches!(args.op, SessionOp::Pause);
                 let result = if pause {
-                    game.host.pause()
+                    game.host().pause()
                 } else {
-                    game.host.resume()
+                    game.host().resume()
                 };
                 if let Err(error) = result {
                     if is_terminal_session_error(&error) {
@@ -278,9 +286,9 @@ impl<'a> Session<'a> {
         if let Some((_, receiver)) = &self.managed.pending {
             match receiver.try_recv() {
                 Ok(game) => {
-                    if let Some(mut old) = self.managed.active.replace(game) {
+                    if let Some(old) = self.managed.active.replace(game) {
                         self.background("stop", EventChannel::Lifecycle, move |_| {
-                            match old.host.stop() {
+                            match old.host().stop() {
                                 Ok(_) => ToolOutput::report(&json!({}), &[]),
                                 Err(error) => session_error(error),
                             }
@@ -292,9 +300,18 @@ impl<'a> Session<'a> {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(game) = &self.managed.active
+            && let Ok(mut host) = game.host.try_lock()
+        {
+            let _ = host.drain_events(&self.spool);
+        }
         // Reconcile dead game processes non-blockingly so status reports inactive and start recovers.
         let exited = match self.managed.active.as_mut() {
-            Some(game) => match game.host.poll_exit() {
+            Some(game) => match game
+                .host
+                .try_lock()
+                .map_or(Ok(None), |mut host| host.poll_exit())
+            {
                 Ok(Some(status)) => Some(format!("managed game exited ({status})")),
                 Ok(None) => None,
                 Err(error) => Some(format!("managed game poll failed: {error}")),
@@ -410,25 +427,18 @@ impl<'a> Session<'a> {
         let Some(game) = &mut self.managed.active else {
             return inactive();
         };
-        if tool == Tool::Observe && matches!(args["view"].as_str(), Some("status") | None) {
-            return ToolOutput::report(
-                &json!({ "readiness": game.host.last_readiness(), "paused": game.paused, "mode": game.mode }),
-                &[],
-            );
+        if tool == Tool::Capture {
+            return ToolOutput::unsupported("No live capture provider.");
         }
-        if tool != Tool::Run {
-            return ToolOutput::unsupported(
-                "The supervised host has no provider for this operation.",
-            );
-        }
-        let (output, dead) = execute_game_run(game, args);
+        let (output, dead) = execute_rpc(&mut game.host(), &self.spool, tool, args);
         if dead {
             self.managed.active = None;
         }
         output
     }
 
-    pub(super) fn event_page(&self, args: Value) -> ToolOutput {
+    pub(super) fn event_page(&mut self, args: Value) -> ToolOutput {
+        self.accept_game();
         with_args(args, |args: EventsArgs| {
             let offset = self.recovered.last().map_or(0, |event| event.seq);
             let limit = args.limit.unwrap_or(16).clamp(1, 256);
@@ -481,8 +491,8 @@ impl<'a> Session<'a> {
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         self.ops.cancel_all();
-        if let Some(mut game) = self.managed.active.take() {
-            let _ = game.host.stop();
+        if let Some(game) = self.managed.active.take() {
+            let _ = game.host().stop();
         }
     }
 }
@@ -576,9 +586,14 @@ fn launch(
     if let Some(result) = control.stop_before_tool(Tool::Session) {
         return result;
     }
+    let Some(spool) = control.events else {
+        return inactive();
+    };
+    let host = Arc::new(std::sync::Mutex::new(host));
     if send
         .send(Game {
-            host,
+            host: host.clone(),
+            spool: spool.clone(),
             mode,
             executable,
             artifacts,
@@ -588,6 +603,7 @@ fn launch(
     {
         return inactive();
     }
+    spool.bind_session(&host);
     ToolOutput::report(&json!({"state": "running", "readiness": readiness}), &[])
 }
 
@@ -596,37 +612,21 @@ fn session_error(error: impl std::fmt::Display) -> ToolOutput {
 }
 
 pub(super) fn execute_game_run(game: &mut Game, args: &Value) -> (ToolOutput, bool) {
-    let (result, ticks) = match args["op"].as_str() {
-        Some("step_fixed" | "step_until") => {
-            let Some(ticks) = args["ticks"]
-                .as_u64()
-                .and_then(|ticks| u32::try_from(ticks).ok())
-                .filter(|ticks| (1..=MAX_STEP_FIXED_TICKS).contains(ticks))
-            else {
-                return (
-                    ToolOutput::invalid(format!("ticks must be in 1..={MAX_STEP_FIXED_TICKS}")),
-                    false,
-                );
-            };
-            (game.host.step_fixed(ticks), Some(ticks))
-        }
-        Some("host_frame") => (game.host.step_host_frame(), None),
-        Some("input" | "action") => {
-            return (
-                ToolOutput::unsupported("The supervised host has no input or action request."),
-                false,
-            );
-        }
-        _ => return (ToolOutput::invalid("Unknown run operation"), false),
-    };
+    execute_rpc(&mut game.host(), &game.spool, Tool::Run, args)
+}
+
+pub(super) fn execute_rpc(
+    host: &mut DevSession,
+    spool: &EventSpool,
+    tool: Tool,
+    args: &Value,
+) -> (ToolOutput, bool) {
+    let method = tool.name().trim_start_matches("nara_");
+    let result = host.command(method, args.clone());
+    let _ = host.drain_events(spool);
     match result {
-        Ok(()) => (
-            ToolOutput::report(
-                &json!({"op": args["op"], "ticks": ticks, "readiness": game.host.last_readiness()}),
-                &[],
-            ),
-            false,
-        ),
+        Ok(value) => (ToolOutput::report(&value, &[]), false),
+        Err(DevSessionError::InvalidSpec(message)) => (ToolOutput::invalid(message), false),
         Err(error) => {
             let dead = is_terminal_session_error(&error);
             (session_error(error), dead)
@@ -653,3 +653,7 @@ pub(super) fn fit_events(id: &Value, result: &mut ToolOutput, cap: usize) {
         result.value["has_more"] = json!(true);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/managed_rpc.rs"]
+mod managed_rpc;

@@ -87,14 +87,18 @@ pub(super) fn session(mut a: Arguments) -> Result<Command, String> {
     let action = text_arg(&mut a, "session action")?;
     match action.as_str() {
         "start" => return parse_run(a, true),
-        "pause" | "resume" | "step" | "status" | "observe" | "patch" | "sync" | "events"
-        | "rebuild" | "cancel" | "stop" => {}
+        "pause" | "resume" | "step" | "status" | "observe" | "run" | "checkpoint" | "patch"
+        | "sync" | "events" | "rebuild" | "cancel" | "stop" => {}
         _ => return Err(format!("unknown session action '{action}'")),
     }
     let mut opts = SessionOptions {
         action,
         ..Default::default()
     };
+    use serde_json::{Value, json};
+    let mut args = json!({});
+    let mut payload = None;
+    let mut paths = Vec::new();
     while let Some(opt) = a.next_project_option()? {
         match (opts.action.as_str(), opt.to_str()) {
             ("events", Some("--since")) if opts.since.is_none() => {
@@ -109,11 +113,36 @@ pub(super) fn session(mut a: Arguments) -> Result<Command, String> {
                         .ok_or("unknown event channel")?,
                 )
             }
-            ("step", Some("--ticks")) if opts.ticks.is_none() => {
+            ("step" | "run", Some("--ticks")) if opts.ticks.is_none() => {
                 opts.ticks = Some(number(&mut a, "--ticks")?)
             }
-            ("patch", Some("--patch")) | ("cancel", Some("--op")) if opts.payload.is_none() => {
-                opts.payload = Some(text_arg(&mut a, "payload")?)
+            ("observe", Some("--view")) if args.get("view").is_none() => {
+                args["view"] = text_arg(&mut a, "--view")?.into()
+            }
+            ("observe", Some("--filter")) if args.get("filter").is_none() => {
+                args["filter"] = serde_json::from_str(&text_arg(&mut a, "--filter")?)
+                    .map_err(|e| format!("--filter: {e}"))?
+            }
+            ("run" | "patch" | "checkpoint" | "cancel", Some("--op"))
+                if args.get("op").is_none() =>
+            {
+                args["op"] = text_arg(&mut a, "--op")?.into()
+            }
+            ("run" | "patch", Some("--payload")) if payload.is_none() => {
+                payload = Some(
+                    serde_json::from_str::<Value>(&text_arg(&mut a, "--payload")?)
+                        .map_err(|e| format!("--payload: {e}"))?,
+                )
+            }
+            ("sync", Some("--stage")) if args.get("stage").is_none() => {
+                args["stage"] = text_arg(&mut a, "--stage")?.into()
+            }
+            ("sync", Some("--path")) => paths.push(text_arg(&mut a, "--path")?),
+            ("sync", Some("--timeout-ms")) if args.get("timeout_ms").is_none() => {
+                args["timeout_ms"] = number::<u64>(&mut a, "--timeout-ms")?.into()
+            }
+            ("checkpoint", Some("--checkpoint-id")) if args.get("checkpoint_id").is_none() => {
+                args["checkpoint_id"] = number::<u64>(&mut a, "--checkpoint-id")?.into()
             }
             _ => return Err(unknown_option(&opt)),
         }
@@ -124,6 +153,42 @@ pub(super) fn session(mut a: Arguments) -> Result<Command, String> {
     {
         return Err("--ticks is outside the fixed-step range".into());
     }
+    if opts.action == "observe" && args.get("view").is_none() {
+        return Err("missing --view".into());
+    }
+    if opts.action == "patch" && payload.is_none() {
+        return Err("missing --payload".into());
+    }
+    if opts.action == "run"
+        && let Some(ticks) = opts.ticks
+    {
+        args["ticks"] = json!(ticks);
+    }
+    if let Some(payload) = payload {
+        let Value::Object(fields) = payload else {
+            return Err("--payload must be an object".into());
+        };
+        for (key, value) in fields {
+            if key == "op" || args.get(&key).is_some() {
+                return Err(format!("conflicting --payload field {key}"));
+            }
+            args[key] = value;
+        }
+    }
+    if opts.action == "run" && args["op"] == "step_fixed" && args.get("ticks").is_none() {
+        args["ticks"] = json!(1);
+    }
+    if opts.action == "sync" {
+        args["paths"] = json!(paths);
+    }
+    if matches!(
+        opts.action.as_str(),
+        "observe" | "run" | "patch" | "sync" | "checkpoint"
+    ) {
+        nara_project::workflow::DevSession::validate_command(&opts.action, args.clone())
+            .map_err(|e| e.to_string())?;
+    }
+    opts.arguments = args;
     Ok(Command::Session {
         project: a.project(),
         options: opts,

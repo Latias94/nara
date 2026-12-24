@@ -277,7 +277,7 @@ fn tool_list_is_exact_and_below_eight_kib() {
         bytes - 1
     );
     assert!(bytes < 8192);
-    let (long_id_bytes, _) = request(
+    let (long_id_bytes, long_id_response) = request(
         &mut session,
         json!("\u{0001}".repeat(256)),
         "tools/list",
@@ -285,6 +285,59 @@ fn tool_list_is_exact_and_below_eight_kib() {
     );
     println!("tools/list with escaped ID: {long_id_bytes} bytes including LF");
     assert!(long_id_bytes < 8192, "{long_id_bytes}");
+    let compact = long_id_response["result"]["tools"].as_array().unwrap();
+    assert_eq!(compact.len(), tools.len());
+    for (a, b) in tools.iter().zip(compact) {
+        for key in ["name", "inputSchema", "_meta", "annotations"] {
+            assert_eq!(a[key], b[key]);
+        }
+    }
+    let props = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"];
+    for (name, selector, choices, fields) in [
+        (
+            "nara_observe",
+            "view",
+            "route_clearance sightline",
+            "filter fence max_bytes",
+        ),
+        (
+            "nara_run",
+            "op",
+            "step_fixed step_until host_frame input action",
+            "ticks condition inputs actions action_id",
+        ),
+        (
+            "nara_patch",
+            "op",
+            "field_write field_revert lookup_op",
+            "key target_operation proposal",
+        ),
+        (
+            "nara_sync",
+            "stage",
+            "observed applied presented",
+            "timeout_ms paths",
+        ),
+        (
+            "nara_checkpoint",
+            "op",
+            "capabilities capture rollback drop replay",
+            "checkpoint_id label",
+        ),
+    ] {
+        let schema = props(name);
+        for choice in choices.split_whitespace() {
+            assert!(
+                schema[selector]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(choice))
+            );
+        }
+        for field in fields.split_whitespace() {
+            assert!(schema.get(field).is_some(), "{name} {field}");
+        }
+    }
     let capture =
         &tools.iter().find(|t| t["name"] == "nara_capture").unwrap()["inputSchema"]["properties"];
     assert_eq!(capture["fret_file"]["type"], "string");

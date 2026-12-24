@@ -157,7 +157,8 @@ pub(super) fn run(
     Ok(report)
 }
 
-const CONTROL_LIMIT: usize = 64 * 1024;
+const CONTROL_LIMIT: usize = nara_dev_protocol::session_rpc::MAX_SESSION_RPC_REQUEST_BYTES + 1024;
+const REPLY_LIMIT: usize = nara_dev_protocol::session_rpc::MAX_SESSION_RPC_RESPONSE_BYTES + 1024;
 const SPOOL: &str = ".nara/session-events.jsonl";
 const LOCK: &str = ".nara/session.lock";
 fn disconnected(action: &str) -> Report {
@@ -199,11 +200,14 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         Err(e) => return Err(e.into()),
     }
     let dir = project.join(".nara");
-    if matches!(action, "status" | "observe") {
+    if action == "status" {
         let data = open_and_read_bounded(&dir.join("session-state.json"), CONTROL_LIMIT)?;
         return Ok(Report::new(serde_json::from_slice(&data)?));
     }
-    if !matches!(action, "pause" | "resume" | "step" | "stop") {
+    if !matches!(
+        action,
+        "pause" | "resume" | "step" | "stop" | "observe" | "run" | "patch" | "sync" | "checkpoint"
+    ) {
         return Ok(Report::error(
             FailureKind::Tool,
             "nara.session.unsupported",
@@ -224,12 +228,21 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos()
         .to_string();
-    let request =
-        json!({"pid":id,"nonce":nonce,"action":action,"ticks":options.ticks.unwrap_or(1)});
-    nara_core::vfs::write_atomic(&path, &serde_json::to_vec(&request)?)?;
+    let request = json!({"pid":id,"nonce":nonce,"action":action,"ticks":options.ticks.unwrap_or(1),"arguments":options.arguments});
+    let bytes = serde_json::to_vec(&request)?;
+    if bytes.len() > CONTROL_LIMIT {
+        return Err("session request too large".into());
+    }
+    let timeout = match action {
+        "sync" => Duration::from_millis(options.arguments["timeout_ms"].as_u64().unwrap_or(5000))
+            .saturating_add(Duration::from_secs(8)),
+        "run" => Duration::from_secs(68),
+        _ => Duration::from_secs(8),
+    };
+    nara_core::vfs::write_atomic(&path, &bytes)?;
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(8) {
-        if let Ok(bytes) = open_and_read_bounded(&response, CONTROL_LIMIT)
+    while start.elapsed() < timeout {
+        if let Ok(bytes) = open_and_read_bounded(&response, REPLY_LIMIT)
             && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
             && data["nonce"] == nonce
         {
@@ -240,7 +253,7 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
                     message,
                 ));
             }
-            return Ok(Report::new(data));
+            return Ok(Report::new(data.get("result").cloned().unwrap_or(data)));
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -284,11 +297,20 @@ fn supervise(project: &Path, spec: DevSessionSpec, stop: impl Fn() -> bool) -> O
     publish(status, &session)?;
     let mut last_poll = Instant::now();
     while !stop() {
+        if let Err(error) = session.drain_events(&spool) {
+            if let Some(exit) = session.poll_exit()?
+                && exit.success()
+            {
+                break;
+            }
+            return Err(error.into());
+        }
         if request.is_file() {
             let data: Value =
                 serde_json::from_slice(&open_and_read_bounded(&request, CONTROL_LIMIT)?)?;
             fs::remove_file(&request)?;
             let action = data["action"].as_str().unwrap_or_default();
+            let mut payload = None;
             let result = match action {
                 "pause" => session.pause().map(|()| "paused"),
                 "resume" => session.resume().map(|()| "running"),
@@ -296,12 +318,23 @@ fn supervise(project: &Path, spec: DevSessionSpec, stop: impl Fn() -> bool) -> O
                     .step_fixed(serde_json::from_value(data["ticks"].clone())?)
                     .map(|()| status),
                 "stop" => session.stop().map(|_| "stopped"),
+                "observe" | "run" | "patch" | "sync" | "checkpoint" => session
+                    .command(action, data["arguments"].clone())
+                    .map(|value| {
+                        payload = Some(value);
+                        status
+                    }),
                 _ => continue,
             };
             if let Ok(next) = result {
                 status = next;
             }
-            let mut reply = publish(status, &session)?;
+            let _ = session.drain_events(&spool);
+            let mut reply = if let Some(value) = payload {
+                json!({"result":value})
+            } else {
+                publish(status, &session)?
+            };
             reply["nonce"] = data["nonce"].clone();
             if let Err(e) = result {
                 reply["error"] = e.to_string().into();
@@ -353,6 +386,63 @@ mod tests {
             .send_frame(Event::Readiness(ready).into_frame(0))
             .unwrap();
         loop {
+            use nara_dev_protocol::session_rpc::*;
+            if let Some(frame) = peer.try_recv_rpc().unwrap() {
+                let stamp = SessionSampleStamp {
+                    fixed_tick: 9,
+                    ..Default::default()
+                };
+                let response = match wire::decode_request(&frame).unwrap() {
+                    SessionRpcRequest::Observe(q) => {
+                        assert_eq!(q.filter.limit, Some(2));
+                        let event=serde_json::from_value(json!({"channel":"runtime","level":"info","message":"runtime ready","fixed_tick":9})).unwrap();
+                        peer.sender()
+                            .send_frame(wire::encode_event(&event).unwrap())
+                            .unwrap();
+                        SessionRpcResponse::Observe(ObserveResponse {
+                            stamp,
+                            view: q.view,
+                            total_items: 1,
+                            truncated: false,
+                            data: json!({"tick":9}),
+                        })
+                    }
+                    SessionRpcRequest::Sync(q) => {
+                        assert_eq!(q.lease_id, 42);
+                        assert_eq!(q.paths, ["a", "b"]);
+                        assert_eq!(q.timeout_ms, Some(150));
+                        SessionRpcResponse::Sync(ReloadSyncReceipt {
+                            request_id: 3,
+                            target_stage: q.target_stage,
+                            reached_stage: Some(q.target_stage),
+                            status: ReloadSyncStatus::Ok,
+                            reason: None,
+                            input_generation: 1,
+                            products: vec![],
+                            consumers: vec![],
+                            renderer_generation: Some(2),
+                            output_frame_index: Some(9),
+                        })
+                    }
+                    SessionRpcRequest::Checkpoint(q) => {
+                        assert_eq!(q.lease_id, Some(42));
+                        assert_eq!(q.op, CheckpointOp::Rollback { checkpoint_id: 33 });
+                        SessionRpcResponse::Checkpoint(CheckpointResponse {
+                            stamp,
+                            status: CheckpointOutcomeStatus::Restored,
+                            checkpoint_id: Some(33),
+                            admission: Default::default(),
+                            reason: None,
+                            recommend_disposable_session: false,
+                        })
+                    }
+                    _ => panic!("unexpected RPC"),
+                };
+                peer.sender()
+                    .send_frame(wire::encode_response(frame.sequence, &response).unwrap())
+                    .unwrap();
+                continue;
+            }
             let Some(frame) = peer.try_recv_control().unwrap() else {
                 thread::sleep(Duration::from_millis(5));
                 continue;
@@ -411,6 +501,51 @@ mod tests {
             {
                 thread::sleep(Duration::from_millis(10));
             }
+            for (action, arguments, key, expected) in [
+                (
+                    "observe",
+                    json!({"view":"entities","filter":{"limit":2}}),
+                    "view",
+                    json!("entities"),
+                ),
+                (
+                    "sync",
+                    json!({"stage":"presented","paths":["a","b"],"timeout_ms":150}),
+                    "output_frame_index",
+                    json!(9),
+                ),
+                (
+                    "checkpoint",
+                    json!({"op":"rollback","checkpoint_id":33}),
+                    "checkpoint_id",
+                    json!(33),
+                ),
+            ] {
+                let report = control(
+                    project,
+                    args::SessionOptions {
+                        action: action.into(),
+                        arguments,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    report.data[key], expected,
+                    "{action}: {:?}",
+                    report.diagnostics
+                );
+            }
+            let page = control(
+                project,
+                args::SessionOptions {
+                    action: "events".into(),
+                    channel: Some(EventChannel::Runtime),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(page.data["events"][0]["fixed_tick"], 9);
             for (action, expected) in [
                 ("status", "running"),
                 ("pause", "paused"),

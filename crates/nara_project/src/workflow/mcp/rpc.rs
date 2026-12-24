@@ -92,6 +92,31 @@ pub(super) fn send_result(output: &mut impl Write, id: &Value, result: &Value) -
         id,
         result,
     })?;
+    // A 256-byte ID can occupy 1538 JSON bytes after escaping. Preserve the
+    // full schema and annotations by trimming optional prose only when needed.
+    if encoded.total_bytes + 1 >= 8192
+        && let Some(tools) = result["tools"].as_array()
+    {
+        let mut tools = tools.clone();
+        for tool in &mut tools {
+            if let Some(fields) = tool.as_object_mut() {
+                fields.remove("description");
+            }
+        }
+        let compact = Encoded::json(&Reply {
+            jsonrpc: "2.0",
+            id,
+            result: json!({"tools":tools}),
+        })?;
+        if compact.total_bytes + 1 < 8192 {
+            return compact.send(output);
+        }
+        return send_error(
+            output,
+            id,
+            RpcError::new(-32000, "Tool list exceeds the wire limit"),
+        );
+    }
     if encoded.fits() {
         encoded.send(output)
     } else {
