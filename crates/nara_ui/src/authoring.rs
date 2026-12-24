@@ -175,11 +175,71 @@ pub fn check_fret_project_source<F>(
 where
     F: Fn(&str) -> io::Result<Option<Vec<u8>>>,
 {
+    let ((), diagnostics, read_error) =
+        compile_project(entry_path, Some(bytes), read_project_file, |_, _, _, _| ());
+    (diagnostics, read_error)
+}
+
+/// Loads the entry and its dependencies through the same project-relative resolver as checking.
+pub fn compile_fret_project_blueprint<F>(
+    entry_path: &str,
+    read_file: F,
+) -> Result<UiBlueprint, FretCompileDiagnosticsError>
+where
+    F: Fn(&str) -> io::Result<Option<Vec<u8>>>,
+{
+    let (blueprint, diagnostics, read_source) =
+        compile_project(entry_path, None, read_file, |pkg, compiled, _, _| {
+            let Some(bytes) = compiled.fretb.as_deref() else {
+                return Ok(None);
+            };
+            let bundle =
+                FretBundle::from_fretb(bytes, &Default::default()).map_err(io::Error::other)?;
+            package_blueprint(pkg, entry_path, compiled, &bundle)
+                .map(Some)
+                .map_err(io::Error::other)
+        });
+    if read_source.is_none()
+        && !diagnostics
+            .iter()
+            .any(|d| d.severity == FretDiagnosticSeverity::Error)
+        && let Ok(Some(blueprint)) = blueprint
+    {
+        return Ok(blueprint);
+    }
+    Err(FretCompileDiagnosticsError {
+        diagnostics,
+        read_source: read_source.or_else(|| blueprint.err()),
+    })
+}
+
+#[cfg(feature = "runtime")]
+mod preview;
+#[cfg(feature = "runtime")]
+pub use preview::compile_fret_project_for_preview;
+
+type PackageFiles = BTreeMap<AssetSourcePath, Arc<[u8]>>;
+
+fn compile_project<F, T>(
+    entry_path: &str,
+    bytes: Option<&[u8]>,
+    read_project_file: F,
+    finish: impl FnOnce(
+        &dyn PackageFs,
+        &CompileOutput,
+        &RefCell<PackageFiles>,
+        &BTreeMap<String, String>,
+    ) -> T,
+) -> (T, Vec<FretDiagnosticEntry>, Option<io::Error>)
+where
+    F: Fn(&str) -> io::Result<Option<Vec<u8>>>,
+{
     struct CheckProjectPackage<F> {
         manifest: String,
         files: RefCell<BTreeMap<AssetSourcePath, Arc<[u8]>>>,
         read_error: RefCell<Option<io::Error>>,
         read_project_file: F,
+        atlas_paths: RefCell<BTreeMap<String, String>>,
     }
     impl<F: Fn(&str) -> io::Result<Option<Vec<u8>>>> PackageFs for CheckProjectPackage<F> {
         fn list_dir(&self, dir: &str) -> Option<Vec<String>> {
@@ -269,6 +329,9 @@ where
                     }
                 };
                 if let Ok(extent) = atlas_sprite_extent(descriptor, sprite, &json) {
+                    self.atlas_paths
+                        .borrow_mut()
+                        .insert(uri.into(), descriptor.into());
                     return Some(extent);
                 }
             }
@@ -279,20 +342,24 @@ where
     let normalized_entry = AssetSourcePath::new(entry_path)
         .map(|p| p.as_str().to_owned())
         .unwrap_or_else(|_| entry_path.replace('\\', "/"));
-    let normalized_bytes: Vec<u8> = if bytes.contains(&b'\r') {
-        String::from_utf8_lossy(bytes)
-            .replace("\r\n", "\n")
-            .into_bytes()
-    } else {
-        bytes.to_vec()
-    };
     let mut initial = BTreeMap::new();
-    if let Ok(key) = AssetSourcePath::new(&normalized_entry) {
-        initial.insert(key, Arc::from(normalized_bytes.as_slice()));
+    if let Some(bytes) = bytes
+        && let Ok(key) = AssetSourcePath::new(&normalized_entry)
+    {
+        let bytes: Arc<[u8]> = if bytes.contains(&b'\r') {
+            String::from_utf8_lossy(bytes)
+                .replace("\r\n", "\n")
+                .into_bytes()
+                .into()
+        } else {
+            bytes.into()
+        };
+        initial.insert(key, bytes);
     }
     let pkg = CheckProjectPackage {
         manifest: project_manifest(&normalized_entry),
         files: RefCell::new(initial),
+        atlas_paths: RefCell::default(),
         read_error: RefCell::new(None),
         read_project_file,
     };
@@ -309,7 +376,11 @@ where
         std::str::from_utf8(raw).ok().map(str::to_owned)
     });
     drop(files);
-    (diagnostics, pkg.read_error.into_inner())
+    (
+        finish(&pkg, &compiled, &pkg.files, &pkg.atlas_paths.borrow()),
+        diagnostics,
+        pkg.read_error.into_inner(),
+    )
 }
 
 fn is_document(path: &str) -> bool {
@@ -429,13 +500,8 @@ impl AssetImporter for DocumentImporter {
             }
         }
         let mut resources = BTreeMap::new();
-        let project_assets = compiled.asset_paths.get(PROJECT_ROOT).into_iter().flatten();
-        for path in project_assets.map(String::as_str) {
-            insert_resource(
-                &source,
-                &mut resources,
-                atlas_paths.get(path).map_or(path, String::as_str),
-            )?;
+        for path in project_resources(&compiled, &atlas_paths) {
+            insert_resource(&source, &mut resources, path)?;
         }
         // Fret v1 reflects @material bindings in its host bus, outside asset_paths.
         for (path, bytes) in &files {
@@ -458,25 +524,34 @@ impl AssetImporter for DocumentImporter {
     }
 }
 
+fn package_blueprint(
+    package: &dyn PackageFs,
+    entry: &str,
+    compiled: &CompileOutput,
+    bundle: &FretBundle,
+) -> Result<UiBlueprint, fret_data::BlueprintError> {
+    let files = compiled
+        .source_links
+        .keys()
+        .filter_map(|path| package.read_bytes(path).map(|bytes| (path.clone(), bytes)));
+    UiBlueprint::from_package_compilation(
+        files,
+        [format!("{PROJECT_ROOT}/src/{entry}").as_str()],
+        bundle,
+        compiled,
+    )
+}
+
 fn host_bindings(
-    package: &ProjectPackage<'_>,
+    package: &dyn PackageFs,
     entry: &str,
     compiled: &CompileOutput,
     fretb: &[u8],
 ) -> Result<FretHostBindings, ImportError> {
     let bundle =
         FretBundle::from_fretb(fretb, &Default::default()).map_err(ImportError::adapter)?;
-    let files = compiled
-        .source_links
-        .keys()
-        .filter_map(|path| package.read_bytes(path).map(|bytes| (path.clone(), bytes)));
-    let blueprint = UiBlueprint::from_package_compilation(
-        files,
-        [format!("{PROJECT_ROOT}/src/{entry}").as_str()],
-        &bundle,
-        compiled,
-    )
-    .map_err(ImportError::adapter)?;
+    let blueprint =
+        package_blueprint(package, entry, compiled, &bundle).map_err(ImportError::adapter)?;
     let module = blueprint
         .compile(fret_base::CONTROL_TAGS)
         .map_err(ImportError::adapter)?;
@@ -661,6 +736,35 @@ fn insert_materials(
     path: &AssetSourcePath,
     bytes: &[u8],
 ) -> Result<(), ImportError> {
+    visit_materials(path, bytes, |name, error| {
+        let meta = io.resolve_path_with_meta(name).map_err(|source| {
+            error(&format!(
+                "'{name}' could not resolve a FretShader asset ({source})"
+            ))
+        })?;
+        if meta.importer() != FRET_SHADER_IMPORTER {
+            return Err(error(&format!(
+                "'{name}' requires importer '{FRET_SHADER_IMPORTER}', found '{}'",
+                meta.importer()
+            )));
+        }
+        let uri = AssetSourcePath::new(name).map_err(ImportError::adapter)?;
+        resources.insert(
+            uri,
+            FretAssetLink {
+                product: AssetProductRef::primary(meta.id()),
+                kind: NpakEntryKind::FretShader,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn visit_materials(
+    path: &AssetSourcePath,
+    bytes: &[u8],
+    mut visit: impl FnMut(&str, &dyn Fn(&str) -> ImportError) -> Result<(), ImportError>,
+) -> Result<(), ImportError> {
     let source = std::str::from_utf8(bytes).map_err(ImportError::adapter)?;
     let parsed = fret_syntax::parse(source);
     let lines = parsed.line_index();
@@ -696,27 +800,22 @@ fn insert_materials(
                 "'{name}' must name a .ui.wgsl or .ui.wesl shader"
             )));
         }
-        let meta = io.resolve_path_with_meta(&name).map_err(|source| {
-            error(&format!(
-                "'{name}' could not resolve a FretShader asset ({source})"
-            ))
-        })?;
-        if meta.importer() != FRET_SHADER_IMPORTER {
-            return Err(error(&format!(
-                "'{name}' requires importer '{FRET_SHADER_IMPORTER}', found '{}'",
-                meta.importer()
-            )));
-        }
-        let uri = AssetSourcePath::new(&name).map_err(ImportError::adapter)?;
-        resources.insert(
-            uri,
-            FretAssetLink {
-                product: AssetProductRef::primary(meta.id()),
-                kind: NpakEntryKind::FretShader,
-            },
-        );
+        visit(&name, &error)?;
     }
     Ok(())
+}
+
+/// Atlas sprite URIs link to the descriptor, which in turn owns the page links.
+fn project_resources<'a>(
+    compiled: &'a CompileOutput,
+    atlases: &'a BTreeMap<String, String>,
+) -> impl Iterator<Item = &'a str> {
+    compiled
+        .asset_paths
+        .get(PROJECT_ROOT)
+        .into_iter()
+        .flatten()
+        .map(|uri| atlases.get(uri).unwrap_or(uri).as_str())
 }
 
 fn insert_resource(
@@ -781,47 +880,9 @@ impl AssetImporter for AtlasImporter {
         let source = context
             .dependency_io()
             .ok_or(ImportError::NoProjectSource)?;
-        let uri = AssetUri::new(source.entry_path()).map_err(ImportError::adapter)?;
-        let map = ResourceMap::from_tex_packer(&uri, bytes).map_err(ImportError::adapter)?;
-        let pages = map
-            .pages()
-            .iter()
-            .map(|page| {
-                let [width, height] = page.size;
-                Ok(FretAtlasPage {
-                    image: project_product(&source, page.image.as_str())?,
-                    size: ImageExtent::new(width, height),
-                })
-            })
-            .collect::<Result<Vec<_>, ImportError>>()?;
-        let sprites = map
-            .sprites()
-            .map(|(name, sprite)| {
-                if sprite.rotated || sprite.is_trimmed() {
-                    return Err(ImportError::adapter(format!(
-                        "Fret atlas sprite '{name}' requires an unrotated, untrimmed frame"
-                    )));
-                }
-                let [width, height] = sprite.source_size;
-                let placement = map
-                    .placement(name, Rect::new(0.0, 0.0, width as f32, height as f32))
-                    .ok_or_else(|| {
-                        ImportError::adapter(format!("missing Fret atlas sprite '{name}'"))
-                    })?;
-                let uv = placement.uv;
-                Ok((
-                    name.to_owned(),
-                    FretAtlasSprite {
-                        page: placement.page,
-                        uv: [uv.u0, uv.v0, uv.u1, uv.v1],
-                        nine_slice: placement
-                            .nine_slice
-                            .map(|insets| [insets.left, insets.right, insets.top, insets.bottom]),
-                    },
-                ))
-            })
-            .collect::<Result<_, ImportError>>()?;
-        let atlas = FretAtlasAsset::new(pages, sprites).map_err(ImportError::adapter)?;
+        let atlas = build_atlas(source.entry_path(), bytes, |page| {
+            project_product(&source, page)
+        })?;
         Ok(ImportedBundle::primary_only(
             context.source_id(),
             NpakEntryKind::FretAtlas,
@@ -829,6 +890,55 @@ impl AssetImporter for AtlasImporter {
             atlas.dependencies().map(|(id, _)| id).collect(),
         ))
     }
+}
+
+fn build_atlas(
+    path: &str,
+    bytes: &[u8],
+    mut load_page: impl FnMut(&str) -> Result<AssetProductRef, ImportError>,
+) -> Result<FretAtlasAsset, ImportError> {
+    let uri = AssetUri::new(path).map_err(ImportError::adapter)?;
+    let map = ResourceMap::from_tex_packer(&uri, bytes).map_err(ImportError::adapter)?;
+    let pages = map
+        .pages()
+        .iter()
+        .map(|page| {
+            let [width, height] = page.size;
+            Ok(FretAtlasPage {
+                image: load_page(page.image.as_str())?,
+                size: ImageExtent::new(width, height),
+            })
+        })
+        .collect::<Result<Vec<_>, ImportError>>()?;
+    let sprites = map
+        .sprites()
+        .map(|(name, sprite)| {
+            if sprite.rotated || sprite.is_trimmed() {
+                return Err(ImportError::adapter(format!(
+                    "Fret atlas sprite '{name}' requires an unrotated, untrimmed frame"
+                )));
+            }
+            let [width, height] = sprite.source_size;
+            let placement = map
+                .placement(name, Rect::new(0.0, 0.0, width as f32, height as f32))
+                .ok_or_else(|| {
+                    ImportError::adapter(format!("missing Fret atlas sprite '{name}'"))
+                })?;
+            let uv = placement.uv;
+            Ok((
+                name.to_owned(),
+                FretAtlasSprite {
+                    page: placement.page,
+                    uv: [uv.u0, uv.v0, uv.u1, uv.v1],
+                    nine_slice: placement
+                        .nine_slice
+                        .map(|insets| [insets.left, insets.right, insets.top, insets.bottom]),
+                },
+            ))
+        })
+        .collect::<Result<_, ImportError>>()?;
+    let atlas = FretAtlasAsset::new(pages, sprites).map_err(ImportError::adapter)?;
+    Ok(atlas)
 }
 
 fn project_product(source: &ImportDependencyIo, uri: &str) -> Result<AssetProductRef, ImportError> {

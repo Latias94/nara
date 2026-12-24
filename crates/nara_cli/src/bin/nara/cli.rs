@@ -36,7 +36,7 @@ use nara_cook::{
     },
 };
 #[cfg(feature = "delivery")]
-use nara_project::workflow::shot::capture_project;
+use nara_project::workflow::shot::{capture_project, capture_ui_preview};
 use nara_project::workflow::{
     StarterError, StarterTemplate, create_project_with_template,
     inspect::{
@@ -96,6 +96,10 @@ pub(super) fn run() -> ExitCode {
                 Command::Cook { project, .. }
                 | Command::Export { project, .. }
                 | Command::BakeLighting { project, .. }
+                | Command::UiPreview {
+                    project: Some(project),
+                    ..
+                }
                 | Command::Capture { project, .. }
                 | Command::MigrateSources { project, .. } => root.clone_from(project),
                 _ => {
@@ -344,6 +348,27 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 }
             }
             Ok(result.text(text))
+        }
+        #[cfg(feature = "delivery")]
+        Command::UiPreview { project, options } => {
+            let interrupted = watch_interrupt()?;
+            let console = WorkflowConsole::start(g)?;
+            let report = capture_ui_preview(
+                project.as_deref(),
+                &options,
+                || interrupted.load(Ordering::Relaxed),
+                |line| console.stderr(line),
+            );
+            console.finish(&interrupted, g);
+            let mut result = Report::from_output(&report)?;
+            result.data["domain"] = "ui_preview".into();
+            if let Some(e) = report.ui_preview {
+                result = result.text(format!(
+                    "Captured {} x {} ({} nodes) to {}.\n",
+                    e.physical_width, e.physical_height, e.inspect.total_nodes, e.out
+                ));
+            }
+            Ok(result)
         }
         #[cfg(feature = "delivery")]
         Command::Capture {

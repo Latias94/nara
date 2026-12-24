@@ -16,6 +16,8 @@ impl FretOverlay {
             .values_mut()
             .filter(|surface| self.kind.owns(surface.mode))
         {
+            #[cfg(feature = "ui-inspect")]
+            surface.retire_inspection(target, None);
             if let Some(window) = window {
                 if surface
                     .presented
@@ -45,12 +47,21 @@ impl FretOverlay {
         for record in records {
             if let Some(surface) = surfaces.get_mut(&record.id)
                 && self.kind.owns(surface.mode)
+                && record.world_input_revision == surface.world_input_revision
                 && record.world.is_none_or(|view| {
-                    record.world_input_revision == surface.world_input_revision
-                        && view.layout_revision == surface.document.layout_revision()
+                    view.layout_revision == surface.document.settled_layout_revision()
                         && visible_views.contains(&view.view)
                 })
             {
+                #[cfg(feature = "ui-inspect")]
+                {
+                    surface.inspected_frame = Some(crate::surface::InspectedFrame {
+                        target,
+                        stamp,
+                        layout_revision: record.layout_revision,
+                        registration: frame.image_registration().cloned(),
+                    });
+                }
                 if let Some(window) = window {
                     surface.presented = Some(UiPresentation {
                         window,
@@ -168,9 +179,12 @@ impl RenderPresentationHook for FretOverlay {
 
     fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
         self.retire_unused_pass_states(Some(frame.target().logical_id()));
-        if matches!(self.kind, OverlayKind::World) {
+        if matches!(self.kind, OverlayKind::World) || cfg!(feature = "ui-inspect") {
             self.publish(frame);
-        } else if let Some(hud) = world.get_resource::<ProjectedWorldHud>() {
+        }
+        if matches!(self.kind, OverlayKind::Screen)
+            && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
+        {
             hud.present(frame.target().logical_id(), hud.capture(frame));
         }
     }
@@ -182,6 +196,10 @@ impl RenderPresentationHook for FretOverlay {
         stamp: Option<RenderPresentationStamp>,
     ) {
         self.retire_target_pass_states(RenderTarget::Image(image));
+        #[cfg(feature = "ui-inspect")]
+        for surface in self.surfaces.borrow_mut().values_mut() {
+            surface.retire_inspection(RenderTarget::Image(image), stamp);
+        }
         if matches!(self.kind, OverlayKind::Screen)
             && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
         {
@@ -231,6 +249,16 @@ impl RenderPresentationHook for FretOverlay {
     }
 
     fn on_surface_detached(&mut self, world: &mut World) {
+        self.recorded.clear();
+        #[cfg(feature = "ui-inspect")]
+        for surface in self
+            .surfaces
+            .borrow_mut()
+            .values_mut()
+            .filter(|s| self.kind.owns(s.mode))
+        {
+            surface.inspected_frame = None;
+        }
         self.pending.clear();
         self.pending_hud.clear();
         if matches!(self.kind, OverlayKind::Screen)
@@ -250,7 +278,6 @@ impl RenderPresentationHook for FretOverlay {
             }
         }
         if matches!(self.kind, OverlayKind::World) {
-            self.recorded.clear();
             for surface in self.surfaces.borrow_mut().values_mut() {
                 surface.world_images.clear();
             }

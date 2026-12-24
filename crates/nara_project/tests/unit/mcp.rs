@@ -283,7 +283,12 @@ fn tool_list_is_exact_and_below_eight_kib() {
         "tools/list",
         json!({}),
     );
+    println!("tools/list with escaped ID: {long_id_bytes} bytes including LF");
     assert!(long_id_bytes < 8192, "{long_id_bytes}");
+    let capture =
+        &tools.iter().find(|t| t["name"] == "nara_capture").unwrap()["inputSchema"]["properties"];
+    assert_eq!(capture["fret_file"]["type"], "string");
+    assert_eq!(capture["scale"]["type"], "number");
     assert!(tools.iter().all(|tool| {
         ["description", "inputSchema", "_meta", "annotations"]
             .iter()
@@ -964,5 +969,35 @@ fn supervised_features_enables_editor_play_for_starters() {
     assert!(
         features.contains(&"editor-play"),
         "expected editor-play in supervised features: {features:?}"
+    );
+}
+
+#[test]
+fn invalid_async_cannot_spawn_a_slow_capture() {
+    let options = McpOptions::default();
+    let mut session = Session::new(Path::new("."), &options, None);
+    session.lifecycle = Lifecycle::Ready;
+    let mut output = Vec::new();
+    let flag = Arc::new(AtomicBool::new(false));
+    let call = Call {
+        id: Some(json!(9)),
+        method: "tools/call".into(),
+        params: Some(
+            json!({"name":"nara_capture","arguments":{"mode":"ui_preview","async":"yes"}}),
+        ),
+    };
+    assert!(
+        session
+            .handle_or_spawn(call, &flag, &flag, &mut output)
+            .unwrap()
+            .is_none()
+    );
+    let response: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(response["error"]["code"], -32602);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("async")
     );
 }

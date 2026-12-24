@@ -93,16 +93,23 @@ impl Report {
             if let Some(kind) = failure {
                 data["failure_kind"] = json!(kind);
             }
+            let encode_diagnostic = |d: &Diagnostic| {
+                let mut value = json!(d);
+                if d.stage == "fret" {
+                    value["suggestion"] = json!(d.suggested_replacement);
+                }
+                value
+            };
             if g.format == Format::JsonLines {
                 data.as_object_mut().unwrap().remove("diagnostics");
                 for d in ds {
-                    let mut record = json!(d);
+                    let mut record = encode_diagnostic(d);
                     record["type"] = "diagnostic".into();
                     writeln!(out, "{record}")?;
                 }
                 data["type"] = "summary".into();
             } else {
-                data["diagnostics"] = json!(ds);
+                data["diagnostics"] = ds.iter().map(encode_diagnostic).collect();
             }
             writeln!(out, "{data}")?;
         } else {

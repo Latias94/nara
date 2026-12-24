@@ -3580,6 +3580,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_dev_capture"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "nara_animation",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_dev_protocol",
+ "nara_ecs",
+ "nara_input",
+ "nara_post_process",
+ "nara_render_2d",
+ "nara_render_3d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_render_frame",
+ "nara_render_host",
+ "nara_scene",
+ "nara_scene_data",
+ "nara_shader_build",
+ "nara_ui",
+ "nara_window",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "nara_dev_protocol"
 version = "0.1.0"
 dependencies = [
@@ -4481,6 +4512,7 @@ dependencies = [
  "blake3",
  "image",
  "nara",
+ "nara_dev_capture",
  "nara_dev_protocol",
  "nara_project",
  "serde_json",
@@ -4535,6 +4567,7 @@ dependencies = [
  "nara_asset",
  "nara_audio",
  "nara_core",
+ "nara_dev_protocol",
  "nara_ecs",
  "nara_input",
  "nara_render_core",

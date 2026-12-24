@@ -3,9 +3,12 @@ use std::{collections::BTreeSet, ffi::OsString, ops::Deref, path::PathBuf, time:
 use nara_dev_protocol::visual_verification::CaptureSettings;
 
 pub const HELP: &str = "\
-Capture a cooked Nara scene to PNG without opening a window.
+Capture a cooked Nara scene or Fret UI to PNG without opening a window.
 
 Usage: nara-shot --archive <path.npak> --out <image.png> [options]
+       nara-shot --ui-preview <file.fret> --out <image.png> [--project <dir>] [--summary-only] [--json]
+                 [--width <px>] [--height <px>] [--scale <factor>] [--max-nodes <n>] [--backend <name>]
+                 Defaults to 640 x 360 at scale 1 with up to 512 nodes.
        nara-shot --budget --json [--strict] [--archive <path.npak>] [--scene <path|uuid>] [options]
        nara-shot diff <actual.png> <golden.png> [--out-diff diff.png] [--json]
                       [--min-ssim N] [--max-mae N] [--max-mismatch-ratio N] [--channel-tolerance N]
@@ -41,6 +44,7 @@ Usage: nara-shot --archive <path.npak> --out <image.png> [options]
 pub enum Command {
     Help,
     Version,
+    UiPreview(UiPreviewArgs),
     Diff(crate::diff_cli::Options),
     Capture(Box<Options>, PathBuf),
     Budget(Box<Options>, bool),
@@ -67,6 +71,79 @@ impl Deref for Options {
     }
 }
 
+#[derive(Debug)]
+pub struct UiPreviewArgs {
+    pub file: PathBuf,
+    pub project: Option<PathBuf>,
+    pub out: PathBuf,
+    pub options: nara_dev_capture::UiPreviewOptions,
+    pub summary_only: bool,
+}
+
+fn preview(arguments: Vec<OsString>) -> Result<Command, String> {
+    let (mut file, mut project, mut out) = (None, None, None);
+    let mut options = nara_dev_capture::UiPreviewOptions::default();
+    let mut settings = CaptureSettings::default();
+    let mut seen = BTreeSet::new();
+    let mut args = arguments.into_iter();
+    while let Some(arg) = args.next() {
+        let flag = arg.to_str().ok_or("expected a UTF-8 option")?;
+        if !seen.insert(arg.clone()) {
+            return Err(format!("repeated option {flag}"));
+        }
+        if matches!(flag, "--json" | "--summary-only") {
+            continue;
+        }
+        if flag == "--backend" {
+            settings.parse_option(flag, &mut args)?;
+            options.backend = crate::capture::backends(settings.backend);
+            continue;
+        }
+        let value = args
+            .next()
+            .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        let invalid = || format!("invalid value for {flag}");
+        match flag {
+            "--ui-preview" => file = Some(value.into()),
+            "--out" => out = Some(value.into()),
+            "--project" => project = Some(value.into()),
+            "--width" => options.width = value.to_string_lossy().parse().map_err(|_| invalid())?,
+            "--height" => {
+                options.height = value.to_string_lossy().parse().map_err(|_| invalid())?
+            }
+            "--scale" => {
+                options.scale_factor = value.to_string_lossy().parse().map_err(|_| invalid())?
+            }
+            "--max-nodes" => {
+                options.max_nodes = value.to_string_lossy().parse().map_err(|_| invalid())?
+            }
+            _ => return Err(format!("unexpected UI preview option {flag}")),
+        }
+    }
+    nara_dev_protocol::ui_inspect::preview_extent(
+        options.width,
+        options.height,
+        options.scale_factor,
+    )?;
+    let file: PathBuf = file.ok_or("expected --ui-preview <file.fret>")?;
+    let out: PathBuf = out.ok_or("UI preview requires --out <image.png>")?;
+    if file.extension().is_none_or(|e| e != "fret")
+        || out
+            .extension()
+            .is_none_or(|e| !e.eq_ignore_ascii_case("png"))
+    {
+        return Err("expected a .fret input and PNG output".into());
+    }
+    Ok(Command::UiPreview(UiPreviewArgs {
+        file,
+        summary_only: seen.contains(std::ffi::OsStr::new("--summary-only")),
+        project,
+        out,
+        options,
+    }))
+}
+
 pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
     if arguments.first().is_some_and(|arg| arg == "diff") {
         if arguments.len() == 2 && (arguments[1] == "--help" || arguments[1] == "-h") {
@@ -80,6 +157,9 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             Some("--help" | "-h") => return Ok(Command::Help),
             _ => {}
         }
+    }
+    if arguments.iter().any(|arg| arg == "--ui-preview") {
+        return preview(arguments);
     }
     let (mut archive, mut out, mut scene) = (None, None, None);
     let mut settings = CaptureSettings::default();
@@ -160,6 +240,40 @@ mod tests {
                 .map(Into::into)
                 .collect(),
         )
+    }
+
+    #[test]
+    fn preview_has_its_own_defaults_and_limits() {
+        let parse_preview = |extra: &[&str]| {
+            parse(
+                ["--ui-preview", "root.fret", "--out", "ui.png"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(Into::into)
+                    .collect(),
+            )
+        };
+        let Command::UiPreview(args) =
+            parse_preview(&["--backend", "vulkan", "--max-nodes", "0"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                args.options.width,
+                args.options.height,
+                args.options.scale_factor,
+                args.options.max_nodes
+            ),
+            (640, 360, 1., 0)
+        );
+        assert!(args.options.backend.is_some());
+        for bad in ["inf", "NaN", "4.1", "0.24"] {
+            assert!(parse_preview(&["--scale", bad]).is_err());
+        }
+        assert!(parse_preview(&["--width", "8193"]).is_err());
+        assert!(parse_preview(&["--width", "8192", "--scale", "0.25"]).is_ok());
+        assert!(parse_preview(&["--archive", "scene.npak"]).is_err());
     }
 
     #[test]

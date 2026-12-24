@@ -284,11 +284,7 @@ pub struct PainterOrder {
 }
 
 impl PainterOrder {
-    pub(crate) fn resolve(
-        self,
-        scene: GlobalRenderOrder2d,
-        affine: nara_core::Affine2,
-    ) -> Option<Self> {
+    pub fn resolve(self, scene: GlobalRenderOrder2d, affine: nara_core::Affine2) -> Option<Self> {
         let z = (scene.sub_order + self.z) + 0.0;
         let sort_y = projected_sort_offset(scene, affine)
             .map_or(self.sort_y, |offset| affine.translation.y + offset)

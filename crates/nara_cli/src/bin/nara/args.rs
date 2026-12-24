@@ -126,6 +126,11 @@ pub(super) enum Command {
         options: McpOptions,
     },
     #[cfg(feature = "delivery")]
+    UiPreview {
+        project: Option<PathBuf>,
+        options: nara_project::workflow::shot::UiPreviewShotOptions,
+    },
+    #[cfg(feature = "delivery")]
     Capture {
         session: Option<String>,
         project: PathBuf,

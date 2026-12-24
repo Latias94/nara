@@ -106,8 +106,8 @@ pub fn write_rgba8_png(
 }
 
 #[cfg(not(target_family = "wasm"))]
-#[cfg_attr(not(any(test, feature = "offscreen")), allow(dead_code))]
-pub(crate) fn unpremultiply_srgb_rgba8(pixels: &mut [u8]) {
+/// Converts premultiplied sRGB readback pixels to straight alpha for PNG encoding.
+pub fn unpremultiply_srgb_rgba8(pixels: &mut [u8]) {
     let linear = std::array::from_fn::<_, 256, _>(|channel| {
         nara_core::Color::from_srgb_u8(channel as u8, 0, 0, 255).r
     });

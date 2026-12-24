@@ -32,6 +32,11 @@ use crate::{
 pub struct UiId(pub(crate) u64);
 
 impl UiId {
+    /// Numeric identity used by inspection reports and input receipts.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
     pub(crate) fn allocate() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
@@ -166,9 +171,16 @@ pub struct Ui {
     mount_order: u64,
     #[cfg(feature = "wgpu")]
     pub(crate) gpu_contract_changed: Rc<std::cell::Cell<bool>>,
+    #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+    pub(crate) overlays_installed: Rc<std::cell::Cell<bool>>,
 }
 
 impl Ui {
+    /// Returns the currently mounted surfaces in ascending identity order.
+    pub fn surface_ids(&self) -> Vec<UiId> {
+        self.surfaces.borrow().keys().copied().collect()
+    }
+
     /// Registers a validated fallback font on every mounted document and all future mounts.
     pub fn register_fallback_font(&mut self, font: FontFace) {
         if self
@@ -230,6 +242,10 @@ impl Ui {
                 world_entity: None,
                 world: WorldSurfaceSettings::default(),
                 presented: None,
+                #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+                inspected_frame: None,
+                #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+                overlays_installed: self.overlays_installed.clone(),
                 #[cfg(feature = "wgpu")]
                 world_presented: BTreeMap::new(),
                 #[cfg(feature = "wgpu")]
@@ -319,6 +335,8 @@ impl Ui {
     #[cfg(feature = "wgpu")]
     pub fn retire_world_image(&mut self, image: Handle<RenderImage2d>) {
         for surface in self.surfaces.borrow_mut().values_mut() {
+            #[cfg(feature = "ui-inspect")]
+            surface.retire_inspection(RenderTarget::Image(image), None);
             surface.world_images.remove(&image);
         }
     }
@@ -326,6 +344,15 @@ impl Ui {
     #[cfg(feature = "wgpu")]
     pub(crate) fn retire_expired_world_images(&mut self) {
         for surface in self.surfaces.borrow_mut().values_mut() {
+            #[cfg(feature = "ui-inspect")]
+            if surface
+                .inspected_frame
+                .as_ref()
+                .and_then(|frame| frame.registration.as_ref())
+                .is_some_and(|reg| !reg.is_live())
+            {
+                surface.inspected_frame = None;
+            }
             surface.world_images.retain(|_, target| target.is_live());
         }
     }
@@ -480,6 +507,8 @@ pub(crate) struct Surface {
     pub(crate) missing_sources: std::collections::BTreeSet<std::sync::Arc<str>>,
     #[cfg(feature = "wgpu")]
     pub(crate) gpu_contract_changed: Rc<std::cell::Cell<bool>>,
+    #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+    pub(crate) overlays_installed: Rc<std::cell::Cell<bool>>,
     pub(crate) overlay_z_order: i32,
     #[cfg(any(feature = "wgpu", feature = "a11y"))]
     mount_order: u64,
@@ -489,6 +518,8 @@ pub(crate) struct Surface {
     world_entity: Option<Entity>,
     pub(crate) world: WorldSurfaceSettings,
     pub(crate) presented: Option<UiPresentation>,
+    #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+    pub(crate) inspected_frame: Option<InspectedFrame>,
     #[cfg(feature = "wgpu")]
     pub(crate) world_presented: BTreeMap<WindowId, WorldTargetPresentation>,
     #[cfg(feature = "wgpu")]
@@ -514,6 +545,69 @@ pub(crate) struct Surface {
         fret_core::NodeId,
         nara_window::WindowImeClient,
     )>,
+}
+
+#[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+pub(crate) struct InspectedFrame {
+    pub target: RenderTarget,
+    pub stamp: RenderPresentationStamp,
+    pub layout_revision: u64,
+    pub registration: Option<RenderImageRegistration>,
+}
+
+#[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+impl Surface {
+    pub(crate) fn retire_inspection(
+        &mut self,
+        target: RenderTarget,
+        stamp: Option<RenderPresentationStamp>,
+    ) {
+        if self
+            .inspected_frame
+            .as_ref()
+            .is_some_and(|frame| frame.target == target && stamp.is_none_or(|s| s == frame.stamp))
+        {
+            self.inspected_frame = None;
+        }
+    }
+}
+
+#[cfg(feature = "ui-inspect")]
+impl Surface {
+    pub(crate) fn inspection_geometry(&self) -> (Option<u64>, bool) {
+        let pending = self.document.geometry_unprepared();
+        #[cfg(feature = "wgpu")]
+        if self.overlays_installed.get() || self.document.has_consumed_extraction() {
+            let frame = self
+                .inspected_frame
+                .as_ref()
+                .filter(|frame| match frame.target {
+                    RenderTarget::Image(image) => {
+                        frame
+                            .registration
+                            .as_ref()
+                            .is_none_or(RenderImageRegistration::is_live)
+                            && (!matches!(self.mode, UiSurfaceMode::WorldSpace3d { .. })
+                                || !self.world.interactive
+                                || self.world_images.get(&image).is_some_and(|entry| {
+                                    entry.stamp == frame.stamp
+                                        && entry.is_live()
+                                        && !entry.views.is_empty()
+                                }))
+                    }
+                    RenderTarget::Window(window) => self.presented.is_some_and(|p| {
+                        p.window == window && p.frame_index == frame.stamp.frame_index
+                    }),
+                    RenderTarget::PrimaryWindow => false,
+                });
+            return (
+                frame.map(|f| f.stamp.frame_index),
+                pending
+                    || frame.is_none_or(|f| f.layout_revision != self.document.layout_revision()),
+            );
+        }
+        (None, pending)
+    }
 }
 
 #[cfg(feature = "wgpu")]
@@ -574,6 +668,10 @@ impl Surface {
     }
 
     pub(crate) fn invalidate_world_input(&mut self) {
+        #[cfg(feature = "ui-inspect")]
+        {
+            self.inspected_frame = None;
+        }
         self.world_input_revision = self.world_input_revision.wrapping_add(1);
         self.world_focus = None;
         self.world_images.clear();
@@ -584,6 +682,8 @@ impl Surface {
     }
 
     pub(crate) fn retire_world_window(&mut self, window: WindowId) {
+        #[cfg(feature = "ui-inspect")]
+        self.retire_inspection(RenderTarget::Window(window), None);
         if self.world_presented.remove(&window).is_some()
             && (self.world_presented.is_empty()
                 || self.world_focus.is_some_and(|(owner, _)| owner == window))
@@ -683,7 +783,7 @@ impl Surface {
         let mut views = presented
             .views
             .iter()
-            .filter(|view| view.layout_revision == self.document.layout_revision());
+            .filter(|view| view.layout_revision == self.document.settled_layout_revision());
         self.world_focus
             .and_then(|(_, id)| views.clone().find(|view| view.view.id == id))
             .or_else(|| views.next())
@@ -705,7 +805,7 @@ impl Surface {
         }
         presented.views.iter().find(|candidate| {
             candidate.view.id == view
-                && candidate.layout_revision == self.document.layout_revision()
+                && candidate.layout_revision == self.document.settled_layout_revision()
         })
     }
 }

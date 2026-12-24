@@ -119,14 +119,7 @@ pub(crate) fn publish_actions(
                 ..
             }
         );
-        let name = match &action {
-            UiAction::Trigger { action, .. } => document.data().action_interner().resolve(*action),
-            UiAction::SetPath { path, .. } => document
-                .data()
-                .resolve_path(document.data().row_source_path(*path)),
-            _ => None,
-        }
-        .map(str::to_owned);
+        let name = action_name(document, &action);
         let message = actions.write(UiActionEvent {
             ui: id,
             action,
@@ -137,4 +130,19 @@ pub(crate) fn publish_actions(
         }
     }
     true
+}
+
+#[cfg(any(feature = "wgpu", feature = "a11y", feature = "ui-inspect"))]
+pub(crate) fn action_name(
+    document: &crate::UiDocument,
+    action: &fret_core::UiAction,
+) -> Option<String> {
+    use fret_core::UiAction;
+    let data = document.data();
+    match action {
+        UiAction::Trigger { action, .. } => data.action_interner().resolve(*action),
+        UiAction::SetPath { path, .. } => data.resolve_path(data.row_source_path(*path)),
+        _ => None,
+    }
+    .map(str::to_owned)
 }

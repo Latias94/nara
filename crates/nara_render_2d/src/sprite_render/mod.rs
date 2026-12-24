@@ -8,7 +8,7 @@ pub(crate) mod capacity;
 #[cfg(feature = "wgpu")]
 pub(crate) mod clip;
 mod extract;
-pub use extract::ExtractSpritesWithoutViews;
+pub use extract::{ExtractSpritesWithoutViews, scene_order, sprite_quads};
 #[cfg(feature = "wgpu")]
 pub(crate) mod presentation;
 mod queue;

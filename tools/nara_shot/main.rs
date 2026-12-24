@@ -24,6 +24,8 @@ mod readback;
 mod scene_meshes;
 #[cfg(any(unix, windows))]
 mod som;
+#[cfg(any(unix, windows))]
+mod ui_preview;
 
 #[cfg(any(unix, windows))]
 use nara_dev_protocol::visual_verification as wire;
@@ -55,6 +57,7 @@ fn main() -> std::process::ExitCode {
                 print!("{}", args::HELP);
                 return ExitCode::SUCCESS;
             }
+            Ok(Ok(args::Command::UiPreview(args))) => return ui_preview::run(args, machine),
             Ok(Ok(args::Command::Diff(options))) => match diff_cli::run(options, machine) {
                 Ok(code) => return code,
                 Err(error) => (failure("nara.shot.diff_failed", &error.to_string()), 1),

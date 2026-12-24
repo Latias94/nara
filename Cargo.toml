@@ -34,6 +34,7 @@ members = [
     "crates/nara_content",
     "crates/nara_cook",
     "crates/nara_core",
+    "crates/nara_dev_capture",
     "crates/nara_dev_protocol",
     "crates/nara_dev_runtime",
     "crates/nara_dev_session",
@@ -111,6 +112,7 @@ nara_bake_lighting = { version = "0.1.0", path = "crates/nara_bake_lighting", de
 nara_content = { version = "0.1.0", path = "crates/nara_content" }
 nara_cook = { version = "0.1.0", path = "crates/nara_cook", default-features = false }
 nara_core = { version = "0.1.0", path = "crates/nara_core" }
+nara_dev_capture = { path = "crates/nara_dev_capture", default-features = false }
 nara_dev_protocol = { version = "0.1.0", path = "crates/nara_dev_protocol" }
 nara_dev_runtime = { version = "0.1.0", path = "crates/nara_dev_runtime" }
 nara_dev_session = { version = "0.1.0", path = "crates/nara_dev_session" }
@@ -350,6 +352,7 @@ gi-3d = ["render-3d", "dep:nara_gi_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
 presentation-ui = ["nara_test_support/ui-source", "runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
 ui-complex-scripts = ["nara_ui?/complex-scripts"]
+ui-inspect = ["runtime-ui", "nara_ui/ui-inspect"]
 ui-source = ["runtime-ui", "nara_ui/fret-source"]
 ui-authoring = ["ui-source", "nara_ui/fret-authoring"]
 asset-authoring = ["runtime-core", "nara_asset/authoring"]
@@ -369,7 +372,7 @@ shader-reflect = [
 shader-wesl = ["shader-reflect", "nara_render_core/shader-wesl", "nara_post_process?/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
 shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material", "nara_render_2d?/material-authoring", "nara_pbr_shader?/authoring"]
 desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_host?/winit"]
-dev-agent = ["dep:nara_dev_runtime", "supervised-play", "render-wgpu", "nara_render_host/dev-runtime"]
+dev-agent = ["dep:nara_dev_runtime", "supervised-play", "render-wgpu", "nara_render_host/dev-runtime", "nara_ui?/ui-inspect"]
 supervised-play = ["desktop-winit", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]
 audio = ["runtime-core", "dep:nara_audio", "nara_ui?/audio"]
 audio-authoring = ["audio", "nara_audio/authoring"]

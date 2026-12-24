@@ -14,7 +14,7 @@ use crate::{
     play::{BuildEvent, ProjectTrust},
     workflow::{
         diagnostics::collect_build_diagnostics,
-        shot::{ArchiveSelection, ShotOptions, capture_project},
+        shot::{self, ArchiveSelection, ShotOptions, capture_project},
     },
 };
 
@@ -203,4 +203,34 @@ pub(super) fn shot(project: &Path, args: ShotArgs, control: &ToolControl<'_>) ->
         }
         Err(error) => ToolOutput::invalid(error),
     }
+}
+
+pub(super) fn ui_preview(
+    project: &Path,
+    mut args: shot::UiPreviewShotOptions,
+    control: &ToolControl<'_>,
+) -> ToolOutput {
+    let timeout = match args.validate() {
+        Ok(timeout) => timeout,
+        Err(error) => return ToolOutput::invalid(error),
+    };
+    args.out = project.join(args.out);
+    args.helper = args.helper.map(|path| project.join(path));
+    let control = control.with_timeout(timeout);
+    let report = shot::preview(Some(project), &args, true, || control.stop(), log_output);
+    let mut output = ToolOutput::report(&report, &report.diagnostics);
+    if let Some(entries) = output.value["diagnostics"].as_array_mut() {
+        for entry in entries {
+            entry["suggestion"] = entry["suggested_replacement"].clone();
+        }
+    }
+    if let Some(evidence) = report.ui_preview {
+        let i = evidence.inspect;
+        output.value["ui_preview"]["inspect"] = json!({
+            "surfaces": i.surfaces, "total_nodes": i.total_nodes, "truncated": i.truncated,
+            "overlap_count": i.total_overlaps, "clipped_text_count": i.total_clipped_text,
+            "layout_blame_count": i.total_layout_blames,
+        });
+    }
+    control.finish(Tool::Capture, output)
 }

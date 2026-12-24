@@ -33,7 +33,7 @@ EDITOR_CRATES = (
 )
 UI_PACKAGE_PATTERN = r"^(?:dockspace|fret|egui|iced|slint|gtk4?|imgui)(?:[-_]|$)"
 TOOLING_PACKAGES = (
-    "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot", "nara_dev_session",
+    "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot", "nara_dev_session", "nara_dev_capture",
 )
 PROJECT_SOURCE_LIMIT = 15_000
 TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
@@ -485,6 +485,19 @@ def check_fret_authoring():
     )
 
 
+def check_ui_inspect_and_capture_boundaries():
+    check_dependencies(
+        "nara_ui", re.compile(r"^(?:wgpu|winit|fret-wgpu|fret-host|nara_render_host|nara_dev_capture)$"),
+        "--no-default-features", "--features", "ui-inspect", "--target", "all",
+        required=("fret-devtools", "nara_dev_protocol"),
+    )
+    check_dependencies(
+        "nara_dev_capture",
+        re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:nara|winit|fret-host|dockspace|nara_project|nara_cli|nara_dev_session)$"),
+        "--all-features", "--target", "all",
+    )
+
+
 def check_fret_adr(path=WORKSPACE_ADR):
     contract = path.read_text(encoding="utf-8")
     if not re.search(rf"(?<![0-9a-fA-F]){FRET_REVISION}(?![0-9a-fA-F])", contract):
@@ -664,6 +677,7 @@ def check_play_graph(graph, arguments, *, development=False):
     if not development:
         debug = found & {
             "nara_ui/debug-hud",
+            "nara_ui/ui-inspect",
             "nara_render_core/debug-draw",
             "nara_render_frame/debug-draw",
             "nara_render_core/gpu-timestamps",
@@ -2097,6 +2111,7 @@ def main(argv=None):
         "--features", "desktop",
     )
     check_fret_authoring()
+    check_ui_inspect_and_capture_boundaries()
     check_dependencies(
         "nara", re.compile(r"^(?:nara_audio|kira|symphonia(?:-.*)?)$"),
         "--no-default-features", "--features", "presentation-ui", *wasm, edges="normal",

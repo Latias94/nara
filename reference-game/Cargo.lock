@@ -1159,6 +1159,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-canvas"
+version = "0.1.0"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
+dependencies = [
+ "fret-core",
+ "fret-render",
+]
+
+[[package]]
 name = "fret-compiler"
 version = "0.1.0"
 source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
@@ -1209,6 +1218,20 @@ dependencies = [
  "smol_str 0.3.7",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "fret-devtools"
+version = "0.1.0"
+source = "git+https://github.com/fret-ui/fret?rev=bb96e0a0302d932993a6ddd5e5604a24611ce18e#bb96e0a0302d932993a6ddd5e5604a24611ce18e"
+dependencies = [
+ "fret-base",
+ "fret-canvas",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "smol_str 0.3.7",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3059,6 +3082,7 @@ dependencies = [
  "fret-compiler",
  "fret-core",
  "fret-data",
+ "fret-devtools",
  "fret-render",
  "fret-syntax",
  "fret-wgpu",
@@ -3067,6 +3091,7 @@ dependencies = [
  "nara_asset",
  "nara_audio",
  "nara_core",
+ "nara_dev_protocol",
  "nara_ecs",
  "nara_input",
  "nara_render_core",

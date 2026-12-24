@@ -215,6 +215,36 @@ impl UiDocument {
         }
     }
 
+    /// Fret defers authored handlers until publication. Isolate earlier host input,
+    /// resolve only the new handlers, and put their intents back for host delivery.
+    #[cfg(feature = "ui-inspect")]
+    pub(crate) fn dispatch_synthetic_events(
+        &mut self,
+        dispatch: impl FnOnce(&mut Self),
+    ) -> Result<usize, BlueprintError> {
+        let actions = self.tree().pending_actions().len();
+        let events = self.tree().queued_authored_input().0.len();
+        let prefix = self.inner.tree.hold_published_input(actions, events);
+        dispatch(self);
+        let result = if self.tree().queued_authored_input().0.is_empty() {
+            Ok(())
+        } else {
+            self.publish_actions().map(|batch| {
+                self.inner.tree.resolve_action_queue_with_provenance(
+                    |_, mut pending, mut stamps| {
+                        for stamp in &mut stamps {
+                            stamp.offset += batch.actions.len();
+                        }
+                        pending.splice(..0, batch.into_actions());
+                        (pending, stamps)
+                    },
+                );
+            })
+        };
+        self.inner.tree.restore_published_input(prefix);
+        result.map(|()| actions)
+    }
+
     /// Drains host edits and triggers, leaving a rejected publication pending for retry.
     pub fn drain_actions(&mut self) -> Vec<UiAction> {
         self.publish_actions()

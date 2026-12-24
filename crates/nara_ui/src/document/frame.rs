@@ -111,6 +111,30 @@ impl UiDocument {
         self.prioritize_language_fonts();
     }
 
+    /// Last successfully prepared logical size, or zero before the first layout.
+    pub fn logical_extent(&self) -> [f32; 2] {
+        self.inner
+            .prepared
+            .map_or([0.0; 2], |frame| frame.viewport.size)
+    }
+
+    /// Physical pixels per logical pixel, defaulting to one before preparation.
+    pub fn scale_factor(&self) -> f32 {
+        self.inner
+            .prepared
+            .map_or(1.0, |frame| frame.scale_factor())
+    }
+
+    /// Settles a logical viewport on the CPU without advancing animation time.
+    pub fn prepare_for_inspection(
+        &mut self,
+        width: f32,
+        height: f32,
+        scale_factor: f32,
+    ) -> Result<(), BlueprintError> {
+        self.prepare(ViewportMetrics::new([width, height]), scale_factor, 0.0)
+    }
+
     /// Flushes bindings, advances active motion, and prepares paint for a logical viewport.
     /// `scale` is the number of physical pixels per logical pixel.
     pub fn prepare(
@@ -283,13 +307,10 @@ impl UiDocument {
                 self.inner.tree.clear_dirty();
             }
         }
-        if metrics_changed
+        let geometry_changed = metrics_changed
             || fonts_changed
             || geometry_dirty
-            || self.inner.tree.settled_layout_revision() != before
-        {
-            self.inner.layout_revision = self.inner.layout_revision.wrapping_add(1);
-        }
+            || self.inner.tree.settled_layout_revision() != before;
         if result.repainted {
             // Hover can dirty paint without changing the commands passed to the renderer.
             let fingerprint = self.inner.scratch_draw_list.fingerprint();
@@ -300,8 +321,19 @@ impl UiDocument {
                 self.inner.draw_fingerprint = fingerprint;
                 self.inner.scratch_draw_list = self.inner.draw_list.clone();
             }
+        }
+        // Paint-only updates must preserve world-space captures. Rejoin the two
+        // revision sequences on the next geometry publication.
+        if result.repainted || geometry_changed {
             self.inner.prepared_revision = self.inner.prepared_revision.wrapping_add(1);
         }
+        if geometry_changed {
+            self.inner.layout_revision = self.inner.prepared_revision;
+        }
+        self.inner.prepared_inputs = (
+            self.inner.contract_revision,
+            self.inner.data.value_revision(),
+        );
         self.inner.prepared = Some(input);
         Ok(())
     }
@@ -316,9 +348,44 @@ impl UiDocument {
         self.inner.prepared_revision
     }
 
-    /// Advances when preparation updates the document's input geometry.
-    pub const fn layout_revision(&self) -> u64 {
+    // Native world input keeps routing an IME or drag sequence against its
+    // presented geometry until a replacement layout actually settles.
+    #[cfg(feature = "wgpu")]
+    pub(crate) const fn settled_layout_revision(&self) -> u64 {
         self.inner.layout_revision
+    }
+
+    /// Pending edits invalidate prior input receipts even before the next layout.
+    pub fn layout_revision(&self) -> u64 {
+        if self.has_pending_geometry_changes() {
+            self.inner.prepared_revision.wrapping_add(1)
+        } else {
+            self.inner.layout_revision
+        }
+    }
+
+    fn has_pending_geometry_changes(&self) -> bool {
+        self.inner.prepared.is_some()
+            && (self.inner.prepared_inputs
+                != (
+                    self.inner.contract_revision,
+                    self.inner.data.value_revision(),
+                )
+                || has_dirty_geometry(&self.inner.tree)
+                || self.inner.draw_list.font_scope() != self.inner.text.font_scope())
+    }
+
+    #[cfg(feature = "ui-inspect")]
+    pub(crate) fn inspection_text_cache(&self) -> TextLayoutCache {
+        // Keep inspection read-only even when the host holds a document borrow.
+        let mut cache = TextLayoutCache::new();
+        *cache.font_collection_mut() = self.inner.text.font_collection().clone();
+        cache
+    }
+
+    #[cfg(feature = "ui-inspect")]
+    pub(crate) fn geometry_unprepared(&self) -> bool {
+        self.inner.prepared.is_none() || self.has_pending_geometry_changes()
     }
 
     /// Resolves a glyph font ID from this document's draw list.

@@ -28,7 +28,9 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
 ("capture", "nara capture [project] (--offline | --session <id>) --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>]
     --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d, --camera-2d, --camera,
     --aov, --probe, --default-light, --require-gi, --color-conversion, --backend, --compare,
-    --channel-tolerance, --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio"),
+    --channel-tolerance, --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio
+  nara capture [project] --ui-preview <file.fret> --out <image.png> [--width <px>] [--height <px>] [--scale <factor>] [--helper <path>] [--timeout-secs <seconds>]
+    Preview the first exported component by name (default 640 x 360 at scale 1)."),
 ("find", "nara find [api|prelude|capabilities|shader-abi|fret|cookbook|actions|explain] [query] [--limit N]"),
 ("explain", "nara explain <code>"),
 ("inspect", "nara inspect project [project]

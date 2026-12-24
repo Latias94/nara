@@ -450,14 +450,18 @@ pub(super) fn prepare_preview(
     })
 }
 
-pub(super) fn preview_renderer(app: &mut App, backend: Backend) -> Result<Renderer, CaptureError> {
-    let backends = match backend {
+pub(super) fn backends(backend: Backend) -> Option<wgpu::Backends> {
+    match backend {
         Backend::Auto => None,
         Backend::Dx12 => Some(wgpu::Backends::DX12),
         Backend::Vulkan => Some(wgpu::Backends::VULKAN),
         Backend::Metal => Some(wgpu::Backends::METAL),
         Backend::Gl => Some(wgpu::Backends::GL),
-    };
+    }
+}
+
+pub(super) fn preview_renderer(app: &mut App, backend: Backend) -> Result<Renderer, CaptureError> {
+    let backends = backends(backend);
     let requirements = app.world().resource::<GpuDeviceRequirements>().clone();
     let gpu = OffscreenRunner::request_gpu(backends, Some(requirements))?;
     let mut renderer = Renderer::new(gpu);

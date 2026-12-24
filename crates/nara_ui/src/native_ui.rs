@@ -373,6 +373,8 @@ impl Ui {
             passes.remove_overlay(SCREEN_UI_PASS);
             return Err(error);
         }
+        #[cfg(feature = "ui-inspect")]
+        self.overlays_installed.set(true);
         Ok(())
     }
 }
