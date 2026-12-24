@@ -150,24 +150,9 @@ mod playback {
     }
 
     fn synthesize(stem: usize) -> Result<AudioClip, AudioClipError> {
-        let bytes = FRAMES * 2;
-        let mut wav = Vec::with_capacity(44 + bytes as usize);
-        wav.extend(b"RIFF");
-        wav.extend((36 + bytes).to_le_bytes());
-        wav.extend(b"WAVEfmt ");
-        wav.extend(16_u32.to_le_bytes());
-        wav.extend(1_u16.to_le_bytes());
-        wav.extend(1_u16.to_le_bytes());
-        wav.extend(RATE.to_le_bytes());
-        wav.extend((RATE * 2).to_le_bytes());
-        wav.extend(2_u16.to_le_bytes());
-        wav.extend(16_u16.to_le_bytes());
-        wav.extend(b"data");
-        wav.extend(bytes.to_le_bytes());
-        for frame in 0..FRAMES {
-            let pcm = (sample(stem, frame) * f64::from(i16::MAX)).round() as i16;
-            wav.extend(pcm.to_le_bytes());
-        }
-        AudioClip::from_bytes(wav)
+        let samples: Vec<_> = (0..FRAMES)
+            .map(|frame| sample(stem, frame) as f32)
+            .collect();
+        AudioClip::from_mono_f32(RATE, &samples)
     }
 }

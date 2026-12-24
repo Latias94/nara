@@ -10,4 +10,5 @@ mod mock_audio;
 mod mock_stream;
 mod reverb_zones_doppler;
 mod soak;
+mod synth;
 mod virtualization;

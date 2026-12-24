@@ -36,6 +36,7 @@ mod plugin;
 mod source;
 mod spatial;
 mod stream;
+pub mod synth;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod test_allocations;
 

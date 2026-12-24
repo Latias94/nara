@@ -2,26 +2,10 @@
 use super::*;
 use std::f32::consts::TAU;
 
-const RATE: u32 = 24000;
-const FRAMES: u32 = RATE * 8;
+const RATE: u32 = 24_000;
 
 fn phrase(bells: bool) -> Result<AudioClip, AudioClipError> {
-    let bytes = FRAMES * 2;
-    let mut wav = Vec::with_capacity((bytes + 44) as usize);
-    wav.extend(b"RIFF");
-    wav.extend((36 + bytes).to_le_bytes());
-    wav.extend(b"WAVEfmt ");
-    wav.extend(16u32.to_le_bytes());
-    wav.extend(1u16.to_le_bytes());
-    wav.extend(1u16.to_le_bytes());
-    wav.extend(RATE.to_le_bytes());
-    wav.extend((RATE * 2).to_le_bytes());
-    wav.extend(2u16.to_le_bytes());
-    wav.extend(16u16.to_le_bytes());
-    wav.extend(b"data");
-    wav.extend(bytes.to_le_bytes());
-    for frame in 0..FRAMES {
-        let t = frame as f32 / RATE as f32;
+    AudioClip::from_fn(RATE, std::time::Duration::from_secs(8), |t| {
         let sample = if bells {
             let hz = [440., 659., 587., 494., 330., 440., 392., 294.][t as usize];
             let u = t.fract();
@@ -33,9 +17,8 @@ fn phrase(bells: bool) -> Result<AudioClip, AudioClipError> {
             0.04 * ((phase * 110.).sin() + (phase * 165.).sin() + (phase * 246.875).sin())
                 * (0.8 - 0.2 * (phase / 8.).cos())
         };
-        wav.extend(((sample * i16::MAX as f32) as i16).to_le_bytes());
-    }
-    AudioClip::from_bytes(wav)
+        [sample; 2]
+    })
 }
 
 pub fn install(app: &mut App) -> DemoResult {

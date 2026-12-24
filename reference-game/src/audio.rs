@@ -43,35 +43,21 @@ impl MenuSounds {
 }
 
 fn add_clip(world: &mut World, notes: &[(f32, u16)]) -> Result<Handle<AudioClip>> {
-    let clip = AudioClip::from_bytes(waveform(notes))?;
-    Ok(add_asset(world, clip)?)
-}
-
-fn waveform(notes: &[(f32, u16)]) -> Vec<u8> {
     const SAMPLE_RATE: u32 = 22_050;
-    let sample_count = |milliseconds: u16| SAMPLE_RATE * u32::from(milliseconds) / 1_000;
-    let data_len = 2 * notes.iter().map(|&(_, ms)| sample_count(ms)).sum::<u32>();
-    let mut wav = Vec::with_capacity(44 + data_len as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00");
-    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(2 * SAMPLE_RATE).to_le_bytes());
-    wav.extend_from_slice(b"\x02\x00\x10\x00data");
-    wav.extend_from_slice(&data_len.to_le_bytes());
-
+    let mut samples = Vec::new();
     for &(frequency, milliseconds) in notes {
+        // Each note starts on the next whole frame after its own truncated sample count.
+        let count = SAMPLE_RATE * u32::from(milliseconds) / 1_000;
         let duration = Duration::from_millis(u64::from(milliseconds)).as_secs_f32();
-        for sample in 0..sample_count(milliseconds) {
+        for sample in 0..count {
             let age = sample as f32 / SAMPLE_RATE as f32;
             let attack = (age * 180.0).min(1.0);
             let release = ((duration - age) * 32.0).clamp(0.0, 1.0);
             let phase = TAU * frequency * age;
             let signal = (phase.sin() + 0.18 * (2.0 * phase).sin()) * 0.25;
-            wav.extend_from_slice(
-                &((signal * attack * release * i16::MAX as f32) as i16).to_le_bytes(),
-            );
+            samples.push(signal * attack * release);
         }
     }
-    wav
+    let clip = AudioClip::from_mono_f32(SAMPLE_RATE, &samples)?;
+    Ok(add_asset(world, clip)?)
 }
