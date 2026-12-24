@@ -5,7 +5,7 @@ import { Icons, Icon, NamedIcon } from "@fret_ui/icons"
 
 import { StudioTokens as Studio } from "@fret_ui/studio/themes"
 
-import { EditorDensity as Density, nara_dark, nara_play } from "./theme.fret"
+import { EditorColorTokens as EditorColors, EditorDensity as Density, nara_dark, nara_play } from "./theme.fret"
 
 export { nara_dark as dark, nara_play as play } from "./theme.fret"
 

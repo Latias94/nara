@@ -81,7 +81,7 @@ component FlipbookDopeSheet() {
             text(flipbook_duration, w: 1fr, color: $Studio.text.secondary, selectable: false)
         }
         for row_item in flipbook_rows key row_item.id {
-            row(key: "flipbook-frame", w: .fill, h: 26dp, pad_x: 8dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: 4dp) {
+            row(key: "flipbook-frame", w: .fill, h: 26dp, pad_x: 8dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: $Studio.radius.xs) {
                 text(row_item.time, w: 72dp, color: $Studio.accent.text, font_family: $Studio.font.mono, font_numeric: .tabular, max_lines: 1, selectable: false)
                 text(row_item.event == "" ? "—" : row_item.event, w: 1fr, truncate: true, selectable: false)
             }
@@ -162,9 +162,9 @@ component AssetActions() {
 }
 
 component AssetCard(asset: AssetTileItem) {
-    col(key: "tile", item_key: asset.id, selected: asset.selected, focusable: true,
-        a11y_role: .button, a11y_label: asset.label, draggable: true, drag_kind: assets_drag_kind,
-        drag_handle: asset.id, drag_preview: "self", w: 112dp, h: 100vh < 190dp ? 94dp : 120dp, radius: 6dp,
+    button(key: "tile", item_key: asset.id, selected: asset.selected, focusable: true,
+        a11y_label: asset.label, draggable: true, drag_kind: assets_drag_kind,
+        drag_handle: asset.id, drag_preview: "self", w: 112dp, h: 100vh < 190dp ? 94dp : 120dp, radius: $Studio.radius.lg,
         pad: 4dp, gap: 3dp, overflow: .clip, bg: $Studio.surface.section,
         border: { width: 1px, color: $Studio.border.subtle }) {
         on click => emit assets_select(asset.id)
@@ -175,25 +175,27 @@ component AssetCard(asset: AssetTileItem) {
             bg: $Studio.accent.subtle
         }
         when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
-        row(w: .fill, h: 1fr, align_x: .center, align_y: .center, hit: .none,
-            bg: $Studio.surface.input, radius: 4dp) {
-            if asset.dimensions != "" {
-                viewport(key: "asset-thumbnail", interactive: false, w: 64dp, h: 100vh < 190dp ? 46dp : 64dp,
-                    fit: .contain, hit: .none, a11y_label: asset.path)
-            } else {
-                Icon(
-                    glyph: asset.icon == "Scene" ? $Icons.scene : (asset.icon == "Prefab" ? $Icons.layers : (asset.icon == "Model" ? $Icons.mesh : (asset.icon == "Image" ? $Icons.texture : (asset.icon == "Audio" ? $Icons.play : (asset.icon == "Material" ? $Icons.material : (asset.icon == "Shader" ? $Icons.terminal : (asset.icon == "UI" ? $Icons.sliders : $Icons.file))))))),
-                    color: asset.icon == "Scene" ? $Studio.axis.z.base : (asset.icon == "Prefab" ? $Studio.accent.primary : (asset.icon == "Model" ? $Studio.status.warning : (asset.icon == "Audio" ? $Studio.axis.y.base : (asset.icon == "Material" ? $Studio.axis.x.base : $Studio.text.secondary)))),
-                    size: 26dp, a11y: .decorative,
-                )
+        col(w: .fill, h: .fill, gap: 3dp, hit: .none) {
+            row(w: .fill, h: 1fr, align_x: .center, align_y: .center, hit: .none,
+                bg: $Studio.surface.input, radius: $Studio.radius.xs) {
+                if asset.dimensions != "" {
+                    viewport(key: "asset-thumbnail", interactive: false, w: 64dp, h: 100vh < 190dp ? 46dp : 64dp,
+                        fit: .contain, hit: .none, a11y_label: asset.path)
+                } else {
+                    Icon(
+                        glyph: asset.icon == "Scene" ? $Icons.scene : (asset.icon == "Prefab" ? $Icons.layers : (asset.icon == "Model" ? $Icons.mesh : (asset.icon == "Image" ? $Icons.texture : (asset.icon == "Audio" ? $Icons.play : (asset.icon == "Material" ? $Icons.material : (asset.icon == "Shader" ? $Icons.terminal : (asset.icon == "UI" ? $Icons.sliders : $Icons.file))))))),
+                        color: asset.icon == "Scene" ? $Studio.axis.z.base : (asset.icon == "Prefab" ? $Studio.accent.primary : (asset.icon == "Model" ? $Studio.status.warning : (asset.icon == "Audio" ? $Studio.axis.y.base : (asset.icon == "Material" ? $Studio.axis.x.base : $Studio.text.secondary)))),
+                        size: 26dp, a11y: .decorative,
+                    )
+                }
             }
-        }
-        col(w: .fill, pad_x: 6dp, hit: .none) {
-            text(asset.label, w: .fill, max_lines: 1, truncate: true, font_weight: 500,
-                font_size: $Studio.font.size_sm, color: $Studio.text.primary, selectable: false)
-            text(asset.dimensions == "" ? asset.kind : (asset.kind == "Image" ? f"Image · {asset.dimensions}" : asset.dimensions),
-                w: .fill, max_lines: 1, truncate: true, font_size: $Studio.font.size_2xs,
-                color: $Studio.text.muted, selectable: false)
+            col(w: .fill, pad_x: 6dp, hit: .none) {
+                text(asset.label, w: .fill, max_lines: 1, truncate: true, font_weight: 500,
+                    font_size: $Studio.font.size_sm, color: $Studio.text.primary, selectable: false)
+                text(asset.dimensions == "" ? asset.kind : (asset.kind == "Image" ? f"Image · {asset.dimensions}" : asset.dimensions),
+                    w: .fill, max_lines: 1, truncate: true, font_size: $Studio.font.size_2xs,
+                    color: $Studio.text.muted, selectable: false)
+            }
         }
     }
 }

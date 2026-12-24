@@ -47,11 +47,11 @@ export component HierarchyPane() {
                 a11y_label: "Search hierarchy",
             )
             if !remote_active {
-                button(key: "hierarchy-create", pad_x: 3dp, skin: ToolSkin(), a11y_label: "Create Entity") {
+                button(key: "hierarchy-create", w: $Density.size.row_height, h: $Density.size.row_height, pad_x: 3dp, skin: ToolSkin(), a11y_label: "Create Entity") {
                     on click => set presets_open = !presets_open
                     Icon(glyph: $Icons.plus, size: $Density.size.icon_size, color: null, a11y: .decorative)
                 }
-                button(key: "hierarchy-delete", pad_x: 3dp, skin: ToolSkin(), a11y_label: "Delete Selected") {
+                button(key: "hierarchy-delete", w: $Density.size.row_height, h: $Density.size.row_height, pad_x: 3dp, skin: ToolSkin(), a11y_label: "Delete Selected") {
                     on click => emit hierarchy_delete()
                     Icon(glyph: $Icons.trash, size: $Density.size.icon_size, color: null, a11y: .decorative)
                 }
@@ -159,22 +159,24 @@ export component HierarchyPane() {
 component RemoteEntities() {
     col(w: .fill, h: .fit, pad: $Density.size.popup_padding, gap: 2dp) {
         for entity in remote_rows key entity.id {
-            row(key: "remote-row", skin: ListRowSkin(selected: entity.selected),
+            button(key: "remote-row", skin: ListRowSkin(selected: entity.selected),
                 w: .fill, h: 42dp, align_y: .center, pad_x: 6dp, gap: 5dp,
-                hit: .opaque, a11y_role: .button, a11y_label: entity.label) {
+                a11y_label: entity.label) {
                 on click => emit hierarchy_select(entity.id)
-                frame(w: 1dp * entity.indent_px, hit: .none)
-                Icon(glyph: $Icons.keyframe, size: $Density.size.icon_size, color: $Studio.accent.text, a11y: .decorative)
-                col(w: 1fr, gap: 2dp, hit: .none) {
-                    text(entity.label, w: .fill, truncate: true, selectable: false)
-                    if entity.summary != "" {
-                        text(entity.summary, w: .fill, truncate: true, color: $Studio.text.secondary,
-                            font_size: $Studio.font.size_sm, selectable: false)
+                row(w: .fill, h: .fill, align_y: .center, gap: 5dp, hit: .none) {
+                    frame(w: 1dp * entity.indent_px, hit: .none)
+                    Icon(glyph: $Icons.keyframe, size: $Density.size.icon_size, color: $Studio.accent.text, a11y: .decorative)
+                    col(w: 1fr, gap: 2dp, hit: .none) {
+                        text(entity.label, w: .fill, truncate: true, selectable: false)
+                        if entity.summary != "" {
+                            text(entity.summary, w: .fill, truncate: true, color: $Studio.text.secondary,
+                                font_size: $Studio.font.size_sm, selectable: false)
+                        }
                     }
-                }
-                if entity.badge != "" {
-                    text(entity.badge, pad_x: 5dp, radius: 3dp, bg: $Studio.accent.subtle,
-                        font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
+                    if entity.badge != "" {
+                        text(entity.badge, pad_x: 5dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle,
+                            font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
+                    }
                 }
             }
         }
@@ -194,7 +196,7 @@ component HierarchyPage() {
                     on expand(key) => emit hierarchy_toggle_fold(key)
                     fill accessories {
                         if row_item.badge != "" && (100vw >= 250dp || row_item.badge != "Prefab") {
-                            text(row_item.badge, pad_x: 3dp, radius: 4dp, bg: $Studio.accent.subtle,
+                            text(row_item.badge, pad_x: 3dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle,
                                 font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
                         }
                         frame(w: 44dp, hit: .none)
@@ -206,12 +208,12 @@ component HierarchyPage() {
                     if row_item.has_children {
                         frame(w: 1dp * row_item.indent_px + 2px + 2 * $Studio.space.sm + ($env.pointer_coarse ? 44dp : 20dp), hit: .none)
                     }
-                    row(key: "entity-row", w: 1fr, h: .fill, hit: .opaque, a11y_label: row_item.label,
+                    button(key: "entity-row", w: 1fr, h: .fill, a11y_label: row_item.label,
                         draggable: hierarchy_lens_name == "spatial" && !row_item.locked && !row_item.hidden, drag_kind: hierarchy_drag_kind,
                         drag_handle: row_item.id, drop_kinds: hierarchy_lens_name == "spatial" ? hierarchy_drag_kind : null) {
                         on drop => emit hierarchy_drop(row_item.id)
                         when .drop_target { bg: $Studio.accent.subtle }
-                        when .hover { bg: #FFFFFF0A }
+                        when .hover { bg: $EditorColors.hierarchy_hover }
                         on click => emit hierarchy_select(row_item.id)
                         on context_menu => {
                             if !row_item.selected { emit hierarchy_select(row_item.id) }

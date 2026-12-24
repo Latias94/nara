@@ -3,7 +3,7 @@
 component ToolHint(item: studio::ToolItem) wraps headless::Tooltip {
     col(w: .fit, h: .fit, delay: 450ms, warm_group: "nara-tools", trigger_wrapper: true, side: "bottom") {
         row(w: .fit, h: .fit, hit: .passthrough) as part trigger { slot }
-        row(pad: 6dp, gap: 8dp, radius: 4dp, bg: $Studio.surface.overlay,
+        row(pad: 6dp, gap: 8dp, radius: $Studio.radius.xs, bg: $Studio.surface.overlay,
             border: { width: 1px, color: $Studio.border.control }, hit: .none) as part content {
             text(item.label, color: $Studio.text.primary, selectable: false)
             if let shortcut = item.shortcut {
@@ -67,7 +67,7 @@ component ViewportToolbar() wraps headless::Toolbar {
         button(key: "snap-toggle", skin: ToolSkin(active: scene_snap), a11y_label: "Snap") {
             on click => emit editor_toolbar_command(32u64)
             row(align_y: .center, gap: 5dp, hit: .none) {
-                frame(w: 12dp, h: 12dp, radius: 3dp, align_x: .center, align_y: .center,
+                frame(w: 12dp, h: 12dp, radius: $Studio.radius.xs, align_x: .center, align_y: .center,
                     bg: scene_snap ? $Studio.accent.subtle : $Studio.surface.input,
                     border: { width: 1px, color: scene_snap ? $Studio.accent.primary : $Studio.border.strong }) {
                     if scene_snap { Icon(glyph: $Icons.check, size: 10dp, color: null, a11y: .decorative) }

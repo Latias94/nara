@@ -90,7 +90,7 @@ component TimelineCanvas() {
                             font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
                     }
                     if timeline_head_visible {
-                        frame(w: 7dp, h: 10dp, anchor: .bottom_start, offset_x: timeline_head * 1dp + 5dp, radius: 2dp, bg: $Studio.accent.primary)
+                        frame(w: 7dp, h: 10dp, anchor: .bottom_start, offset_x: timeline_head * 1dp + 5dp, radius: 0dp, bg: $Studio.accent.primary)
                     }
                 }
             }

@@ -12,6 +12,15 @@ export tokens EditorDensity as editor_density {
     }
 }
 
+export tokens EditorColorTokens as editor_colors {
+    hierarchy_hover: Color = #FFFFFF0A
+    picker_gradient_base: Color = #171c24
+    picker_alpha: Color = #ffffff
+    component_fill: Color = #26444266
+    console_surface: Color = #1b212a
+    console_border: Color = #2a3342
+}
+
 // Nara v0.4 graphite and teal Studio token skin layered directly on @fret_ui/studio.
 export theme nara_dark for StudioTokens {
     surface {

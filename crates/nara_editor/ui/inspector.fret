@@ -151,9 +151,9 @@ component InspectorContents() {
                         text(scene_path, w: 1fr, truncate: true, font_weight: 600, selectable: true)
                     }
                     row(w: .fill, gap: $Density.size.section_spacing, align_y: .center) {
-                        text(scene_mode, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle,
+                        text(scene_mode, pad_x: 6dp, pad_y: 2dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle,
                             color: $Studio.accent.text, font_size: $Studio.font.size_sm, selectable: false)
-                        text(scene_counts, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.surface.frame,
+                        text(scene_counts, pad_x: 6dp, pad_y: 2dp, radius: $Studio.radius.xs, bg: $Studio.surface.frame,
                             color: $Studio.text.secondary, font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
                     }
                     button(key: "overview-create", skin: ActionButtonSkin(accent: true), w: .fill, h: 30dp, a11y_label: "Create Entity") {
@@ -172,12 +172,12 @@ component InspectorContents() {
                 row(
                     w: .fill,
                     h: 30dp,
-                    border: { width: 1px, color: #2a3342 },
+                    border: { width: 1px, color: $EditorColors.console_border },
                     pad_x: 8dp,
                     gap: $Studio.space.xs,
                     align_y: .center,
-                    bg: #1b212a,
-                    radius: 6dp,
+                    bg: $EditorColors.console_surface,
+                    radius: $Studio.radius.lg,
                 ) {
                     button(w: 1fr, h: .fill, align_x: .start, align_y: .center, gap: $Studio.space.xs, a11y_label: item.label) {
                         on click => emit inspector_toggle_section(item.id)
@@ -189,7 +189,7 @@ component InspectorContents() {
                                 a11y: .decorative,
                             )
                             Icon(glyph: $Icons.layers, size: $Density.size.icon_size, color: $Studio.text.muted, a11y: .decorative)
-                            text(item.label, font_weight: 600, font_size: 13dp, truncate: true, selectable: false)
+                            text(item.label, font_weight: 600, font_size: $Studio.font.size_md, truncate: true, selectable: false)
                         }
                     }
                     if item.kind == "collider2d" {
@@ -205,7 +205,7 @@ component InspectorContents() {
                         text(item.subtitle, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, max_lines: 1, selectable: false)
                     }
                     if item.can_remove {
-                        button(skin: ToolSkin(), a11y_label: f"Remove {item.label}") {
+                        button(skin: ToolSkin(), w: $Density.size.row_height, h: $Density.size.row_height, a11y_label: f"Remove {item.label}") {
                             on click => emit inspector_remove_component(item.id)
                             Icon(glyph: $Icons.trash, size: $Density.size.icon_size, color: null, a11y: .decorative)
                         }
@@ -302,14 +302,14 @@ component InspectorContents() {
                                     } else if item.kind == "enum" {
                                         EnumSelect(label: item.label, locked: item.read_only, options: item.options, choice <=> inspector_rows[index].choice)
                                     } else if item.kind == "asset" || item.kind == "entity" {
-                                        row(key: "asset-slot", w: 1fr, h: $Density.size.row_height, pad_x: 4dp, gap: 3dp, radius: 6dp, bg: $Studio.surface.input,
+                                        row(key: "asset-slot", w: 1fr, h: $Density.size.row_height, pad_x: 4dp, gap: 3dp, radius: $Studio.radius.lg, bg: $Studio.surface.input,
                                             border: { width: 1px, color: $Studio.border.subtle }, align_y: .center, hit: .opaque,
                                             drop_kinds: item.read_only ? null : (item.kind == "entity" ? hierarchy_drag_kind : assets_drag_kind), a11y_label: item.id) {
                                             on drop => emit inspector_asset_drop(item.id)
                                             when .drop_target { bg: $Studio.accent.subtle }
                                             Icon(glyph: item.kind == "entity" ? $Icons.layers : $Icons.file, size: $Density.size.icon_size, color: $Studio.text.secondary, a11y: .decorative)
                                             text(item.mixed ? "Mixed" : item.short_name, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
-                                            text(item.kind == "asset" ? "Asset" : "Entity", pad_x: 3dp, radius: 3dp, bg: $Studio.surface.track, color: $Studio.text.muted, font_size: $Studio.font.size_2xs, max_lines: 1, selectable: false)
+                                            text(item.kind == "asset" ? "Asset" : "Entity", pad_x: 3dp, radius: $Studio.radius.xs, bg: $Studio.surface.track, color: $Studio.text.muted, font_size: $Studio.font.size_2xs, max_lines: 1, selectable: false)
                                             if item.kind == "asset" {
                                                 button(key: "asset-pick", skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: f"Pick {item.label}") {
                                                     on click => emit inspector_pick_asset(item.id)

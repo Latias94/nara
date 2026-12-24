@@ -164,6 +164,7 @@ pub fn validate_document_json(json: &[u8]) -> Result<(Dockspace, ItemKeyMap, Doc
                     tabs: vec![SavedTab::Item(item.clone()), SavedTab::Item(animation)],
                     selected: 0,
                     central: false,
+                    pinned_count: 0,
                 }
             }
             _ => {}

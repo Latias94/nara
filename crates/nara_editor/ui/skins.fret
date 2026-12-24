@@ -42,7 +42,7 @@ skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
     align_y: .center
     pad_x: 10dp
     gap: $Studio.space.xs
-    radius: 4dp
+    radius: $Studio.radius.xs
     bg: $Studio.surface.control
     color: $Studio.text.primary
     border: { width: 1px, color: $Studio.border.default }
@@ -78,7 +78,7 @@ skin SmallInputSkin {
     bg: $Studio.surface.input
     color: $Studio.text.primary
     border: { width: 1px, color: $Studio.border.default }
-    radius: 4dp
+    radius: $Studio.radius.xs
     font_size: $Studio.font.size_sm
     when .hover && !.disabled { border_color: $Studio.border.control }
     when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
@@ -90,7 +90,7 @@ skin TabChipSkin(active: Bool = false) {
     pad_x: 8dp
     gap: 4dp
     align_y: .center
-    radius: 4dp
+    radius: $Studio.radius.xs
     bg: #0000
     color: $Studio.text.secondary
     border: { width: 1px, color: #0000 }
@@ -119,7 +119,7 @@ skin CapsuleSkin {
     gap: 2dp
     bg: $Studio.surface.input
     border: { width: 1px, color: $Studio.border.subtle }
-    radius: 6dp
+    radius: $Studio.radius.lg
 }
 
 skin DetailCardSkin {
@@ -128,7 +128,7 @@ skin DetailCardSkin {
     gap: 10dp
     bg: $Studio.surface.section
     border: { width: 1px, color: $Studio.border.subtle }
-    radius: 6dp
+    radius: $Studio.radius.lg
 }
 
 component Divider() {
@@ -140,7 +140,7 @@ skin CheckSkin(checked: Bool) {
     h: 16dp
     align_x: .center
     align_y: .center
-    radius: 3dp
+    radius: $Studio.radius.xs
     border: { width: 1px, color: $Studio.border.strong }
     bg: $Studio.surface.input
     when checked {

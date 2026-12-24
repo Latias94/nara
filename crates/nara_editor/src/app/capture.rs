@@ -296,16 +296,15 @@ impl DockPainter for Painter<'_> {
     ) -> anyhow::Result<()> {
         let card = rect(tabs.bounds);
         let theme = self.theme;
+        let mut card_paint = QuadPaint::default();
+        card_paint.corners = Corners::all(theme.group_corner_radius);
+        card_paint.border_color = theme.group_border.unwrap_or(Color::TRANSPARENT);
         self.list.push_quad(
             card,
             theme.chrome,
             BorderWidths::all(theme.group_border_width),
             1.,
-            QuadPaint {
-                corners: Corners::all(theme.group_corner_radius),
-                border_color: theme.group_border.unwrap_or(Color::TRANSPARENT),
-                ..Default::default()
-            },
+            card_paint,
         );
         if let Some(item) = tabs.selected.and_then(|key| key.item()) {
             self.cards.insert(item, card);
@@ -350,15 +349,14 @@ impl DockPainter for Painter<'_> {
                     );
                 }
                 if decoration.is_dirty() {
+                    let mut dirty_paint = QuadPaint::default();
+                    dirty_paint.corners = Corners::all(3.);
                     self.list.push_quad(
                         Rect::new(b.x + b.width - 6., b.y + b.height * 0.5 - 3., 6., 6.),
                         theme.resolved_dirty_indicator(),
                         Default::default(),
                         1.,
-                        QuadPaint {
-                            corners: Corners::all(3.),
-                            ..Default::default()
-                        },
+                        dirty_paint,
                     );
                 }
                 let width = (b.width - leading - trailing).max(0.);

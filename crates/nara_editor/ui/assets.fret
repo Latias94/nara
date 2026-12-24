@@ -6,11 +6,11 @@ export component AssetsPane() {
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
-            button(key: "assets-toggle-folders", skin: TabChipSkin(active: folders_open), a11y_label: "Toggle folders") {
+            button(key: "assets-toggle-folders", w: $Density.size.row_height, h: $Density.size.row_height, skin: TabChipSkin(active: folders_open), a11y_label: "Toggle folders") {
                 on click => set folders_open = !folders_open
                 Icon(glyph: $Icons.folder, size: $Density.size.icon_size, color: null, a11y: .decorative)
             }
-            button(key: "assets-view", skin: ToolSkin(active: list_mode), a11y_label: list_mode ? "Grid view" : "List view") {
+            button(key: "assets-view", w: $Density.size.row_height, h: $Density.size.row_height, skin: ToolSkin(active: list_mode), a11y_label: list_mode ? "Grid view" : "List view") {
                 on click => set list_mode = !list_mode
                 NamedIcon(name: list_mode ? "nara.grid_view" : "nara.list_view", size: $Density.size.icon_size, color: null, a11y: .decorative)
             }
@@ -38,7 +38,7 @@ export component AssetsPane() {
                     text("Place", selectable: false)
                 }
             }
-            button(key: "assets-refresh", skin: ToolSkin(), a11y_label: "Refresh Assets") {
+            button(key: "assets-refresh", w: $Density.size.row_height, h: $Density.size.row_height, skin: ToolSkin(), a11y_label: "Refresh Assets") {
                 on click => emit assets_refresh()
                 Icon(glyph: $Icons.refresh, size: $Density.size.icon_size, color: null, a11y: .decorative)
             }
@@ -114,7 +114,7 @@ export component AssetsPane() {
 component FolderTree() {
     col(w: .fill, h: .fit, pad: 6dp, gap: 2dp) {
         for folder in assets_folders key folder.id {
-            button(w: .fill, skin: ListRowSkin(selected: folder.active), h: $Density.size.row_height, radius: 4dp, a11y_label: f"Open {folder.label}") {
+            button(w: .fill, skin: ListRowSkin(selected: folder.active), h: $Density.size.row_height, radius: $Studio.radius.xs, a11y_label: f"Open {folder.label}") {
                 on click => emit assets_folder(folder.id)
                 row(w: .fill, gap: 4dp, align_y: .center) {
                     frame(w: 7dp * folder.depth, hit: .none)
@@ -148,14 +148,16 @@ component AssetListPage() {
             }
         }
         for asset in assets_sorted key asset.id {
-            row(key: "asset-list-row", item_key: asset.id, skin: ListRowSkin(selected: asset.selected), w: .fill, h: $Density.size.row_height,
-                pad_x: 6dp, gap: $Density.size.section_spacing, hit: .opaque, align_y: .center, a11y_role: .button, a11y_label: asset.path,
+            button(key: "asset-list-row", item_key: asset.id, skin: ListRowSkin(selected: asset.selected), w: .fill, h: $Density.size.row_height,
+                pad_x: 6dp, gap: $Density.size.section_spacing, align_y: .center, a11y_label: asset.path,
                 draggable: true, drag_kind: assets_drag_kind, drag_handle: asset.id, drag_preview: "self") {
                 on click => emit assets_select(asset.id)
-                text(asset.name, w: 2fr, truncate: true, selectable: false)
-                text(asset.kind, w: 88dp, truncate: true, color: $Studio.accent.text, selectable: false)
-                text(asset.dimensions, w: 104dp, truncate: true, font_numeric: .tabular, selectable: false)
-                text(asset.path, w: 3fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                row(w: .fill, h: .fill, align_y: .center, gap: $Density.size.section_spacing, hit: .none) {
+                    text(asset.name, w: 2fr, truncate: true, selectable: false)
+                    text(asset.kind, w: 88dp, truncate: true, color: $Studio.accent.text, selectable: false)
+                    text(asset.dimensions, w: 104dp, truncate: true, font_numeric: .tabular, selectable: false)
+                    text(asset.path, w: 3fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                }
             }
         }
     }

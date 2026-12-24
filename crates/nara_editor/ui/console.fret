@@ -81,10 +81,10 @@ export component ConsolePane() {
                 }
             }
             if console_details {
-                col(w: .fill, h: 44%, pad: 6dp, gap: 4dp, bg: #1b212a, border_top_width: 1px, border_top_color: #2a3342) {
+                col(w: .fill, h: 44%, pad: 6dp, gap: 4dp, bg: $EditorColors.console_surface, border_top_width: 1px, border_top_color: $EditorColors.console_border) {
                     row(w: .fill, align_y: .center, gap: $Density.size.section_spacing) {
                         text(console_index, font_numeric: .tabular, selectable: false)
-                        text(console_severity, pad_x: 5dp, radius: 3dp, bg: $Studio.surface.track, color: console_severity == "Error" ? $Studio.status.danger : (console_severity == "Warn" ? $Studio.status.warning : $Studio.accent.text), selectable: false)
+                        text(console_severity, pad_x: 5dp, radius: $Studio.radius.xs, bg: $Studio.surface.track, color: console_severity == "Error" ? $Studio.status.danger : (console_severity == "Warn" ? $Studio.status.warning : $Studio.accent.text), selectable: false)
                         text(console_source, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: true)
                         button(skin: ActionButtonSkin(), a11y_label: "Copy message") {
                             on click => emit console_copy()
@@ -114,7 +114,7 @@ component ConsoleMessages() {
             text("No messages", pad: 10dp, color: $Studio.text.muted, selectable: false)
         }
         for entry in console_rows key entry.id {
-            row(w: .fill, hit: .opaque, a11y_role: .button, a11y_label: entry.message) {
+            button(w: .fill, h: .fit, a11y_label: entry.message) {
                 on click => emit console_select(entry.id)
                 when .hover { bg: $Studio.surface.section }
                 col(w: .fill, hit: .none) { studio::LogRow(entry: entry, w: .fill) }
@@ -127,7 +127,7 @@ component ProfilerMetrics() {
     col(w: .fill, h: .fit, pad: 6dp) {
         col(skin: DetailCardSkin, pad: 8dp, gap: $Density.size.section_spacing) {
             row(w: .fill, gap: 12dp, align_y: .center) {
-                text(profiler_source, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
+                text(profiler_source, pad_x: 6dp, pad_y: 2dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
                 text(f"Present  {profiler_present}", font_numeric: .tabular, selectable: false)
                 text(f"{profiler_fps} FPS", color: $Studio.accent.text, font_weight: 600, font_numeric: .tabular, selectable: false)
             }
@@ -138,14 +138,14 @@ component ProfilerMetrics() {
                 text(f"P99  {profiler_cpu_p99}", font_numeric: .tabular, selectable: false)
                 text(profiler_vram_label, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
             }
-            row(key: "profiler-chart", w: .fill, h: 56dp, pad: 4dp, gap: 2dp, radius: 4dp, bg: $Studio.surface.track, a11y_label: "CPU frame times, 16.67 ms budget") {
+            row(key: "profiler-chart", w: .fill, h: 56dp, pad: 4dp, gap: 2dp, radius: $Studio.radius.xs, bg: $Studio.surface.track, a11y_label: "CPU frame times, 16.67 ms budget") {
                 if len(profiler_bars) == 0 {
                     text("Waiting for a viewport frame", pad: 8dp, color: $Studio.text.muted, selectable: false)
                 }
                 for bar in profiler_bars key bar.id {
                     col(w: 1fr, h: .fill) {
                         frame(w: .fill, h: 1fr)
-                        frame(w: .fill, h: bar.height_px * 1dp, radius: 1dp,
+                        frame(w: .fill, h: bar.height_px * 1dp, radius: 0dp,
                             bg: bar.over ? $Studio.status.danger : (bar.warning ? $Studio.status.warning : $Studio.accent.primary))
                     }
                 }

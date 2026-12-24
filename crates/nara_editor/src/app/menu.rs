@@ -510,6 +510,10 @@ pub(super) fn palette_items(
                     UiValue::Bool(a.disabled(ws, inspector, shading_enabled, spatial)),
                 ),
                 ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
+                ("icon", UiValue::Null),
+                ("keywords", UiValue::Null),
+                ("always_visible", UiValue::Bool(false)),
+                ("has_submenu", UiValue::Bool(false)),
             ])
         });
     let query = query.trim().to_lowercase();
@@ -527,6 +531,10 @@ pub(super) fn palette_items(
                 "shortcut",
                 item.shortcut.as_deref().map_or(UiValue::Null, Into::into),
             ),
+            ("icon", UiValue::Null),
+            ("keywords", UiValue::Null),
+            ("always_visible", UiValue::Bool(false)),
+            ("has_submenu", UiValue::Bool(false)),
         ]))
     });
     list(builtins.chain(extra))

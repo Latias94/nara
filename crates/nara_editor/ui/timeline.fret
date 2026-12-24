@@ -6,13 +6,13 @@ component AnimationTimeline() {
             Icon(glyph: $Icons.keyframe, size: 14dp, color: $Studio.accent.text, a11y: .decorative)
             text(anim_path, w: 1fr, font_weight: 600, truncate: true, selectable: true)
             if anim_ready && anim_dirty {
-                frame(w: 7dp, h: 7dp, radius: 4dp, bg: $Studio.status.warning, a11y_label: "Unsaved animation")
+                frame(w: 7dp, h: 7dp, radius: $Studio.radius.xs, bg: $Studio.status.warning, a11y_label: "Unsaved animation")
             }
         }
         if anim_error != "" { text(anim_error, w: .fill, color: $Studio.status.warning, selectable: true) }
         if anim_ready {
             row(w: .fill, gap: 8dp, align_y: .center) {
-                text(anim_mode, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
+                text(anim_mode, pad_x: 6dp, pad_y: 2dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
                 text(f"{anim_playhead} / {anim_duration}", w: 1fr, font_numeric: .tabular, truncate: true, selectable: false)
             }
             text(anim_counts, color: $Studio.text.secondary, font_size: $Studio.font.size_sm, selectable: false)
@@ -68,7 +68,7 @@ component AnimationTimeline() {
             }
             text("Keyframes", font_weight: 600, color: $Studio.text.secondary, selectable: false)
             for k in anim_keys key k.id {
-                row(w: .fill, h: 28dp, pad_x: 4dp, gap: 4dp, align_y: .center, bg: $Studio.surface.input, radius: 4dp) {
+                row(w: .fill, h: 28dp, pad_x: 4dp, gap: 4dp, align_y: .center, bg: $Studio.surface.input, radius: $Studio.radius.xs) {
                     button(key: "anim-seek", skin: ToolSkin(active: k.active), a11y_label: "Seek to key") {
                         on click => emit anim_seek(k.id)
                         text(k.time, font_numeric: .tabular, max_lines: 1, selectable: false)
@@ -78,7 +78,7 @@ component AnimationTimeline() {
                         on click => emit anim_cycle(k.id)
                         text(k.badge, max_lines: 1, selectable: false)
                     }
-                    button(key: "anim-remove-key", disabled: len(anim_keys) == 1, skin: ToolSkin(), a11y_label: "Remove key") {
+                    button(key: "anim-remove-key", w: $Density.size.row_height, h: $Density.size.row_height, disabled: len(anim_keys) == 1, skin: ToolSkin(), a11y_label: "Remove key") {
                         on click => emit anim_remove_key(k.id)
                         Icon(glyph: $Icons.minus, size: 12dp, color: null, a11y: .decorative)
                     }
@@ -86,10 +86,10 @@ component AnimationTimeline() {
             }
             text("Markers", font_weight: 600, color: $Studio.text.secondary, selectable: false)
             for marker in anim_markers key marker.id {
-                row(w: .fill, h: 26dp, pad_x: 6dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: 4dp) {
+                row(w: .fill, h: 26dp, pad_x: 6dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: $Studio.radius.xs) {
                     text(marker.time, color: $Studio.status.warning, font_numeric: .tabular, max_lines: 1, selectable: false)
                     text(marker.name, w: 1fr, truncate: true, selectable: true)
-                    button(key: "anim-remove-marker", skin: ToolSkin(), a11y_label: "Remove marker") {
+                    button(key: "anim-remove-marker", w: $Density.size.row_height, h: $Density.size.row_height, skin: ToolSkin(), a11y_label: "Remove marker") {
                         on click => emit anim_remove_marker(marker.id)
                         Icon(glyph: $Icons.minus, size: 12dp, color: null, a11y: .decorative)
                     }
