@@ -99,7 +99,7 @@ def qualify(scenario, workspace, artifacts, cli, env, browser):
         subprocess.run(tree + extra, cwd=project, env=env, stdout=subprocess.DEVNULL, check=True)
     lockfile = project / "Cargo.lock"
     resolved = lockfile.read_bytes()
-    run([cli, "export", project, "--target", "web", "--out", exported, "--trusted"], REPO, env)
+    run([cli, "build", "export", project, "--target", "web", "--out", exported, "--trusted"], REPO, env)
     if lockfile.read_bytes() != resolved:
         raise RuntimeError("Web export changed the fixture's resolved Cargo.lock")
 

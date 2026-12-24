@@ -1,9 +1,15 @@
 #[cfg(feature = "delivery")]
 use super::ExportTarget;
-use super::{Command, InspectTarget, StarterTemplate, parse};
+use super::{Command, Global, InspectTarget, StarterTemplate, parse_with};
 #[cfg(feature = "delivery")]
 use nara_cook::{cargo::LockfilePolicy, delivery::ExportOptions};
 
+fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, String> {
+    parse_with(args, &mut Global::default()).map_err(|e| match e {
+        super::ParseError::Usage(s) => s,
+        super::ParseError::Trust(t) => t.into(),
+    })
+}
 fn parse_starter(options: &[&str]) -> Result<Command, String> {
     parse(
         [
@@ -56,108 +62,82 @@ fn new_rejects_repeated_or_unknown_templates() {
 
 #[test]
 fn only_explicit_trust_enables_execution() {
-    assert!(parse(["play", "."].map(Into::into)).is_err());
-    assert!(parse(["play", ".", "--trusted"].map(Into::into)).is_ok());
-    assert!(parse(["play", ".", "--", "--trusted"].map(Into::into)).is_err());
-    assert!(parse(["dev"].map(Into::into)).is_err());
+    assert!(parse(["run", "."].map(Into::into)).is_err());
+    assert!(parse(["run", ".", "--trusted"].map(Into::into)).is_ok());
+    assert!(parse(["run", ".", "--", "--trusted"].map(Into::into)).is_err());
+    assert!(parse(["run", "--source"].map(Into::into)).is_err());
     assert!(matches!(
-        parse(["dev", "--trusted"].map(Into::into)).unwrap(),
-        Command::Play { project, options, .. } if project == std::path::Path::new(".") && options.source
+        parse(["run","--source", "--trusted"].map(Into::into)).unwrap(),
+        Command::Run { project, options, .. } if project == std::path::Path::new(".") && matches!(options.assets, super::AssetMode::Source)
     ));
     assert!(matches!(
-        parse(["schema", "."].map(Into::into)).unwrap(),
+        parse(["inspect", "schema", "."].map(Into::into)).unwrap(),
         Command::Schema { refresh: false, .. }
     ));
     assert!(matches!(
-        parse(["schema", ".", "--trusted"].map(Into::into)).unwrap(),
+        parse(["inspect", "schema", ".", "refresh", "--trusted"].map(Into::into)).unwrap(),
         Command::Schema { refresh: true, .. }
     ));
 }
 
 #[test]
-fn inspect_parses_each_selector_and_the_json_flag() {
-    assert!(matches!(
-        parse(["inspect", "."].map(Into::into)).unwrap(),
-        Command::Inspect {
-            target: InspectTarget::Project,
-            json: false,
-            ..
-        }
-    ));
-    assert!(matches!(
-        parse(["inspect", "game folder", "--scene", "main.scene.ron", "--json"].map(Into::into)).unwrap(),
-        Command::Inspect { project, target: InspectTarget::Scene(target), json: true }
-            if project.to_str() == Some("game folder") && target == "main.scene.ron"
-    ));
-    assert!(matches!(
-        parse(["inspect", ".", "--json", "--asset", "assets/model.glb"].map(Into::into)).unwrap(),
-        Command::Inspect { target: InspectTarget::Asset(target), json: true, .. }
-            if target == "assets/model.glb"
-    ));
-    for options in [
-        &["--asset", "model", "--scene", "level"][..],
-        &["--scene", "level", "--scene", "other"],
-        &["--asset", "--json"],
-        &["--json", "--json"],
-        &["--trusted"],
+fn inspect_parses_each_selector_and_global_flags() {
+    let mut g = Global::default();
+    assert!(
+        matches!(parse_with(["--json","inspect","scene","game folder","main.scene.ron"].map(Into::into),&mut g).unwrap(),Command::Inspect{project,target:InspectTarget::Scene(path)} if project.as_os_str()=="game folder"&&path=="main.scene.ron")
+    );
+    assert!(g.machine());
+    assert!(
+        matches!(parse(["inspect","asset",".","--json","assets/model.glb"].map(Into::into)).unwrap(),Command::Inspect{target:InspectTarget::Asset(path),..} if path=="assets/model.glb")
+    );
+    for args in [
+        &["inspect", "asset"][..],
+        &["inspect", "space", "--digest", "--query", "{}"],
+        &["check", "--json", "--json"],
+        &["check", "--dry-run"],
+        &["check", "--assets", "--schemas"],
+        &["run", "--source", "--cooked", "--trusted"],
+        &["inspect", "schema", "refresh"],
+        &["verify", "--suite", "static"],
+        &["check", "--fix-sidecars"],
     ] {
         assert!(
-            parse(
-                ["inspect", "."]
-                    .into_iter()
-                    .chain(options.iter().copied())
-                    .map(Into::into)
-            )
-            .is_err()
+            parse(args.iter().copied().map(Into::into)).is_err(),
+            "{args:?}"
         );
     }
-}
-
-#[test]
-fn check_accepts_json_once_and_schema_keeps_its_options() {
-    assert!(matches!(
-        parse(["check", ".", "--json"].map(Into::into)).unwrap(),
-        Command::Check { json: true, .. }
-    ));
-    assert!(parse(["check", ".", "--json", "--json"].map(Into::into)).is_err());
-    assert!(matches!(
-        parse(["schema", ".", "--json", "--trusted"].map(Into::into)).unwrap(),
-        Command::Schema {
-            json: true,
-            refresh: true,
-            ..
-        }
-    ));
-    assert!(parse(["schema", ".", "--json", "--json"].map(Into::into)).is_err());
 }
 
 #[cfg(feature = "delivery")]
 #[test]
 fn cooking_can_use_the_cache_and_export_requires_build_trust() {
     assert!(matches!(
-        parse(["cook", "."].map(Into::into)).unwrap(),
-        Command::Cook {
-            trusted: false,
-            json: false,
-            ..
-        }
+        parse(["build", "cook", "."].map(Into::into)).unwrap(),
+        Command::Cook { trusted: false, .. }
     ));
     assert!(matches!(
-        parse(["cook", ".", "--json", "--trusted"].map(Into::into)).unwrap(),
-        Command::Cook {
-            trusted: true,
-            json: true,
-            ..
-        }
+        parse(["build", "cook", ".", "--json", "--trusted"].map(Into::into)).unwrap(),
+        Command::Cook { trusted: true, .. }
     ));
-    assert!(parse(["export", ".", "--out", "dist"].map(Into::into)).is_err());
+    assert!(parse(["build", "export", ".", "--out", "dist"].map(Into::into)).is_err());
     assert!(matches!(
-        parse(["export", ".", "--trusted", "--out", "dist", "--json"].map(Into::into)).unwrap(),
-        Command::Export { output, options: ExportOptions { target: None, preset: None, force: false, lockfile: LockfilePolicy::Locked }, json: true, .. }
+        parse(["build","export", ".", "--trusted", "--out", "dist", "--json"].map(Into::into)).unwrap(),
+        Command::Export { output, options: ExportOptions { target: None, preset: None, force: false, lockfile: LockfilePolicy::Locked }, .. }
             if output.to_str() == Some("dist")
     ));
     assert!(matches!(
-        parse(["export", "--trusted", "--out", "dist", "--unlocked"].map(Into::into)).unwrap(),
+        parse(
+            [
+                "build",
+                "export",
+                "--trusted",
+                "--out",
+                "dist",
+                "--unlocked"
+            ]
+            .map(Into::into)
+        )
+        .unwrap(),
         Command::Export {
             options: ExportOptions {
                 lockfile: LockfilePolicy::Unlocked,
@@ -166,7 +146,9 @@ fn cooking_can_use_the_cache_and_export_requires_build_trust() {
             ..
         }
     ));
-    assert!(parse(["export", ".", "--trusted", "--out", "--json"].map(Into::into)).is_err());
+    assert!(
+        parse(["build", "export", ".", "--trusted", "--out", "--json"].map(Into::into)).is_err()
+    );
 }
 
 #[cfg(feature = "delivery")]
@@ -175,6 +157,7 @@ fn export_accepts_only_host_or_web_as_an_explicit_target() {
     let parse_target = |target| {
         parse(
             [
+                "build",
                 "export",
                 ".",
                 "--target",
@@ -207,10 +190,14 @@ fn export_accepts_only_host_or_web_as_an_explicit_target() {
         }
     ));
     assert!(parse_target("wasm32-unknown-unknown").is_err());
-    assert!(parse(["export", ".", "--target", "web", "--out", "dist"].map(Into::into)).is_err());
+    assert!(
+        parse(["build", "export", ".", "--target", "web", "--out", "dist"].map(Into::into))
+            .is_err()
+    );
     assert!(
         parse(
             [
+                "build",
                 "export",
                 ".",
                 "--target",
@@ -231,7 +218,7 @@ fn export_accepts_only_host_or_web_as_an_explicit_target() {
 fn play_keeps_game_arguments_separate_from_cargo_options() {
     let command = parse(
         [
-            "play",
+            "run",
             "game folder",
             "--trusted",
             "--release",
@@ -246,7 +233,7 @@ fn play_keeps_game_arguments_separate_from_cargo_options() {
         .map(Into::into),
     )
     .unwrap();
-    let Command::Play {
+    let Command::Run {
         project,
         options,
         game_args,
@@ -265,8 +252,8 @@ fn play_keeps_game_arguments_separate_from_cargo_options() {
 fn ui_compile_accepts_inline_output_and_interleaved_flags() {
     let command = parse(
         [
+            "build",
             "ui",
-            "compile",
             "--out=generated/ui.fretb",
             "my ui.fret",
             "--check",
@@ -280,9 +267,9 @@ fn ui_compile_accepts_inline_output_and_interleaved_flags() {
             if input.as_os_str() == "my ui.fret" && output.as_os_str() == "generated/ui.fretb"
     ));
     for invalid in [
-        ["ui", "compile", "ui.fret", "--check=true"],
-        ["ui", "compile", "ui.fret", "--out="],
-        ["ui", "compile", "ui.fret", "--out=ui.fret"],
+        ["build", "ui", "ui.fret", "--check=true"],
+        ["build", "ui", "ui.fret", "--out="],
+        ["build", "ui", "ui.fret", "--out=ui.fret"],
     ] {
         assert!(parse(invalid.map(Into::into)).is_err(), "{invalid:?}");
     }
@@ -295,20 +282,20 @@ fn help_accepts_a_command_or_nested_subcommand() {
         Command::SubcommandHelp(help) if help.contains("nara inspect")
     ));
     assert!(matches!(
-        parse(["help", "ui", "compile"].map(Into::into)).unwrap(),
-        Command::SubcommandHelp(help) if help.contains("nara ui compile")
+        parse(["help", "build", "ui"].map(Into::into)).unwrap(),
+        Command::SubcommandHelp(help) if help.contains("nara build ui")
     ));
     assert!(parse(["help", "ui", "unknown"].map(Into::into)).is_err());
     for arguments in [
-        ["help", "replay"].as_slice(),
-        &["help", "replay", "run"],
-        &["replay", "--help"],
-        &["replay", "run", "--help"],
-        &["replay", "compare", "-h"],
+        ["help", "verify", "replay"].as_slice(),
+        &["help", "verify", "replay", "run"],
+        &["verify", "replay", "--help"],
+        &["verify", "replay", "run", "--help"],
+        &["verify", "replay", "compare", "-h"],
     ] {
         assert!(matches!(
             parse(arguments.iter().copied().map(Into::into)).unwrap(),
-            Command::SubcommandHelp(help) if help.contains("nara replay run")
+            Command::SubcommandHelp(help) if help.contains("nara verify replay run")
         ));
     }
 }
@@ -317,8 +304,8 @@ fn help_accepts_a_command_or_nested_subcommand() {
 fn project_flags_are_interleaved_without_consuming_game_arguments() {
     let parse_args = |args: &[&str]| parse(args.iter().map(|arg| (*arg).into()));
     assert!(matches!(
-        parse_args(&["inspect", "--scene=level", "game dir", "--json"]).unwrap(),
-        Command::Inspect { project, target: InspectTarget::Scene(scene), json: true }
+        parse_args(&["inspect", "scene", "game dir", "level", "--json"]).unwrap(),
+        Command::Inspect { project, target: InspectTarget::Scene(scene) }
             if project.as_os_str() == "game dir" && scene == "level"
     ));
     assert!(matches!(
@@ -326,12 +313,12 @@ fn project_flags_are_interleaved_without_consuming_game_arguments() {
         Command::Mcp { project, .. } if project.as_os_str() == "game dir"
     ));
     assert!(matches!(
-        parse_args(&["play", "--trusted", "--bin=game", "--project", "game dir", "--", "--project=guest", "--help"]).unwrap(),
-        Command::Play { project, game_args, .. }
+        parse_args(&["run", "--trusted", "--bin=game", "--project", "game dir", "--", "--project=guest", "--help"]).unwrap(),
+        Command::Run { project, game_args, .. }
             if project.as_os_str() == "game dir" && game_args == ["--project=guest", "--help"]
     ));
     assert!(parse_args(&["check", "game dir", "--project=other"]).is_err());
-    assert!(parse_args(&["play", "--project=game dir", "--", "--trusted"]).is_err());
+    assert!(parse_args(&["run", "--project=game dir", "--", "--trusted"]).is_err());
 }
 
 #[test]
@@ -371,16 +358,23 @@ fn inline_project_values_preserve_native_non_unicode_units() {
 #[cfg(feature = "delivery")]
 #[test]
 fn export_and_inspect_parse_named_presets() {
-    let Command::Export { options, .. } =
-        parse(["export", "--trusted", "--out=dist", "--preset=site"].map(Into::into)).unwrap()
-    else {
+    let Command::Export { options, .. } = parse(
+        [
+            "build",
+            "export",
+            "--trusted",
+            "--out=dist",
+            "--preset=site",
+        ]
+        .map(Into::into),
+    )
+    .unwrap() else {
         panic!("expected export")
     };
     assert_eq!(options.preset.as_deref(), Some("site"));
     assert_eq!(options.target, None);
     let Command::Inspect {
         target: InspectTarget::ExportProfile(options),
-        json,
         ..
     } = parse(
         [
@@ -397,13 +391,14 @@ fn export_and_inspect_parse_named_presets() {
     else {
         panic!("expected profile inspection")
     };
-    assert!(json);
+
     assert_eq!(options.target, Some(ExportTarget::Web));
     assert_eq!(options.preset.as_deref(), Some("site"));
     for args in [
         vec!["inspect", "export-profile", "--preset"],
         vec!["inspect", "export-profile", "--preset=a", "--preset=b"],
         vec![
+            "build",
             "export",
             "--out=dist",
             "--trusted",

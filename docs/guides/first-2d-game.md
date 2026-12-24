@@ -13,7 +13,7 @@ cargo run
 ```
 
 The folder name becomes the Cargo package name. The generated manifest links to the checkout and
-enables `desktop`, `source`, and `schema` by default. `nara dev --trusted` also builds and launches the
+enables `desktop`, `source`, and `schema` by default. `nara run --source --trusted` also builds and launches the
 source-mode game. Close the window or press Ctrl+C in the terminal to stop it.
 
 ## Choose a 2D profile
@@ -40,7 +40,7 @@ winit = { path = "../nara/vendor/winit" }
 
 Use `dev-2d` to prototype with `load_image` and `UiDocument::new`. When migrating a code-first
 HUD from `dev-2d` to `full-2d`, compile `.fret` sources to `.fretb` bytecode with
-`nara ui compile hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
+`nara build ui hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
 load them with `UiDocument::from_fretb` (which auto-binds declared externs and actions, with
 `from_fretb_with_bindings` available as an explicit allowlist). In the generated starter, `source`
 enables project-asset preview. For shipping cooked projects, resolve assets through `AssetServer`
@@ -67,14 +67,14 @@ the old path.
 audio. KTX2 images require a custom importer. Author scenes and prefabs in RON and HUDs in `.fret`.
 
 ```text
-nara inspect --scene main.scene.ron --json
-nara inspect --asset sprite.prefab.ron --json
-nara schema --trusted
+nara inspect scene main.scene.ron --json
+nara inspect asset sprite.prefab.ron --json
+nara inspect schema refresh --trusted
 ```
 
 The game and the schema exporter call `register_game_components` in `src/lib.rs`. Register a new
-scene component there after deriving `Component` and `Schema`. `nara schema --trusted` updates
-`.nara/schema_cache.json`. Use `nara schema` to read the cached catalog. `--trusted` runs the
+scene component there after deriving `Component` and `Schema`. `nara inspect schema refresh --trusted` updates
+`.nara/schema_cache.json`. Use `nara inspect schema` to read the cached catalog. `--trusted` runs the
 project's Cargo and Rust code.
 
 ## Add movement and an action
@@ -191,14 +191,14 @@ scenes = ["main.scene.ron"]
 project root in ignore rules. Move the sidecar with its source if you reorganize the asset tree.
 
 ```text
-nara check --fix-sidecars
+nara check --fix
 cargo generate-lockfile
-nara cook --trusted
-nara export --out ../my-game-desktop --trusted
+nara build cook --trusted
+nara build export --out ../my-game-desktop --trusted
 ```
 
 Cook expands prefabs and writes `.nara/game.npak` and the segmented delivery files. Cook and Export
-read source assets and sidecars. `nara check --fix-sidecars` creates missing sidecars for supported
+read source assets and sidecars. `nara check --fix` creates missing sidecars for supported
 files and reports their UUIDs. Export builds with Cargo defaults disabled, the game binary's required
 features, and `--locked`. Commit `Cargo.lock` and update it when you change dependencies. Use
 `--unlocked` to let Cargo update the lockfile or `--force` to bypass the incremental import cache.
@@ -209,13 +209,13 @@ For WebGPU, install `wasm32-unknown-unknown` with `rustup target add` and instal
 HTTPS and open it in a WebGPU-capable browser.
 
 ```text
-nara export --target web --out ../my-game-web --trusted
+nara build export --target web --out ../my-game-web --trusted
 python -m http.server --directory ../my-game-web
 ```
 
 ## Check a cooked build
 
-Use `nara verify --suite static` to check scene structure and delivery references. Install the GPU
+Use `nara check --scenes` to check scene structure and delivery references. Install the GPU
 helper from the engine checkout to capture the cooked scene and verify its runtime entity budget.
 
 ```text
@@ -225,8 +225,8 @@ cargo install --locked --path tools/nara_shot --bin nara-shot
 From the game directory, run
 
 ```text
-nara shot --out first-frame.png --json
-nara verify --budget --scene main.scene.ron --trusted --max-entities 250
+nara capture --offline --out first-frame.png --json
+nara verify budget --scene main.scene.ron --trusted --max-entities 250
 ```
 
 Use `--strict` when the probe loads every component and dependency in the scene. The standard

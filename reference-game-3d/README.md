@@ -20,7 +20,7 @@ From the repository root, cook the vault lighting scene, its work-light prefab, 
 navigation, audio, and the Fret HUD and terminal before running the game.
 
 ```text
-cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
+cargo run --locked -p nara_cli --bin nara -- build cook reference-game-3d --trusted
 cargo run --locked --manifest-path reference-game-3d/Cargo.toml -- --project reference-game-3d
 ```
 
@@ -47,7 +47,7 @@ from the project.
 ## Export and verify
 
 ```text
-cargo run --locked -p nara_cli --bin nara -- export reference-game-3d --out relay-vault-dist --trusted
+cargo run --locked -p nara_cli --bin nara -- build export reference-game-3d --out relay-vault-dist --trusted
 ```
 
 Run the exported `relay-vault` (`relay-vault.exe` on Windows) from any working directory. The
