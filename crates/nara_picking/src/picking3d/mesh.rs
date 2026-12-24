@@ -48,7 +48,7 @@ pub(super) struct MeshPicker<'w, 's> {
     asset_server: Option<Res<'w, AssetServer>>,
     asset_states: Option<Res<'w, AssetStates>>,
     pickable: Query<'w, 's, &'static Pickable3d>,
-    entities: &'w Entities,
+    pub(super) entities: &'w Entities,
     presented: Option<Res<'w, PresentedMeshes3d>>,
     presentation: Option<Res<'w, CameraPresentationPoses>>,
     pub(super) origins: OriginDomains<'w, 's>,
@@ -229,7 +229,7 @@ impl MeshPicker<'_, '_> {
         )
     }
 
-    fn live_ray(
+    pub(super) fn live_ray(
         &self,
         entity: Entity,
         ray: Ray3d,

@@ -122,6 +122,7 @@ impl Default for RayPick3d {
 /// Direct 3D scene queries for tools and hosts that supply their own rays.
 #[derive(SystemParam)]
 pub struct RayPickQuery3d<'w, 's> {
+    sprites: Option<Res<'w, nara_render_data::Sprite3dPickSnapshot>>,
     meshes: MeshPicker<'w, 's>,
     pointer: WorldPointer<'w, 's>,
     origin: Option<Res<'w, WorldOriginOffset3d>>,
@@ -148,12 +149,22 @@ struct PresentedSceneView<'a> {
 }
 
 impl RayPickQuery3d<'_, '_> {
-    /// Finds the closest allowed collider or mesh. Equal distances prefer the first entity
+    /// Finds the closest allowed collider, mesh or alpha-tested sprite. Equal distances prefer the first entity
     /// in entity order, then the collider when both hits belong to that entity. Tied
     /// instances on the same host prefer the lowest visible record index.
     #[must_use]
     pub fn cast(&self, ray: Ray3d, options: RayPick3d) -> Option<RayPickHit3d> {
         self.cast_with_layers(ray, options, None, None)
+    }
+
+    /// Cast a direct world ray restricted to the supplied render layers.
+    pub fn cast_on_layers(
+        &self,
+        ray: Ray3d,
+        options: RayPick3d,
+        layers: RenderLayers,
+    ) -> Option<RayPickHit3d> {
+        self.cast_with_layers(ray, options, Some(layers), None)
     }
 
     /// Finds the closest hit through this exact presented view, including submitted RTT images.
@@ -238,21 +249,62 @@ impl RayPickQuery3d<'_, '_> {
         } else {
             None
         };
-        match (collider, mesh) {
-            (Some(collider), Some(mesh))
-                if mesh
-                    .distance
-                    .total_cmp(&collider.distance)
-                    .then_with(|| mesh.entity.cmp(&collider.entity))
-                    .is_lt() =>
-            {
-                Some(mesh)
-            }
-            (collider, mesh) => collider.or(mesh),
-        }
+        let sprite = self.cast_sprite(ray, options.max_distance, layers, presented);
+        [collider, mesh, sprite]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then_with(|| a.entity.cmp(&b.entity))
+            })
     }
 
-    /// Returns the nearest solid collider or opaque mesh that can obscure a depth-tested panel.
+    fn cast_sprite(
+        &self,
+        ray: Ray3d,
+        limit: f32,
+        layers: Option<RenderLayers>,
+        presented: Option<PresentedSceneView>,
+    ) -> Option<RayPickHit3d> {
+        let quads = self
+            .sprites
+            .as_ref()?
+            .quads_for_view(presented.map(|v| v.ray.view));
+        quads
+            .iter()
+            .filter_map(|quad| {
+                if layers.is_some_and(|mask| !mask.intersects(quad.render_layers))
+                    || !self.meshes.entities.contains_spawned(quad.entity)
+                {
+                    return None;
+                }
+                let live = self.meshes.live_ray(quad.entity, ray, presented)?;
+                let hit = quad.intersect_ray(
+                    if presented.is_some_and(|v| v.draws.is_some()) {
+                        ray
+                    } else {
+                        live
+                    },
+                    limit,
+                )?;
+                Some(RayPickHit3d {
+                    entity: quad.entity,
+                    instance_index: None,
+                    instance_revision: None,
+                    point: live.point_at(hit.distance),
+                    normal: hit.normal,
+                    distance: hit.distance,
+                })
+            })
+            .min_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then_with(|| a.entity.cmp(&b.entity))
+            })
+    }
+
+    /// Returns the nearest solid collider, opaque mesh or covered sprite that can obscure a depth-tested panel.
     ///
     /// Submitted views require [`nara_render_frame::PresentedMeshes3d`] to be initialized before the
     /// first render submission (automatically registered by [`RayPick3dPlugin`] and
@@ -262,6 +314,10 @@ impl RayPickQuery3d<'_, '_> {
         let layers = layers.intersection(ray.view_layers.into());
         let far = ray.far_distance.unwrap_or(f32::MAX);
         self.with_presented_view(ray, |view| {
+            let sprite = self
+                .cast_sprite(ray.ray, far, Some(layers), Some(view))
+                .map(|hit| hit.distance);
+            let far = sprite.unwrap_or(far);
             #[cfg(feature = "physics-3d")]
             {
                 let solid = self
@@ -276,11 +332,13 @@ impl RayPickQuery3d<'_, '_> {
                 self.meshes
                     .occluder_distance(ray.ray, solid.unwrap_or(far), layers, Some(view))
                     .or(solid)
+                    .or(sprite)
             }
             #[cfg(not(feature = "physics-3d"))]
             {
                 self.meshes
                     .occluder_distance(ray.ray, far, layers, Some(view))
+                    .or(sprite)
             }
         })?
     }
