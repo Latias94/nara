@@ -75,7 +75,7 @@ pub struct DiagnosticCameraSpec {
     #[serde(default = "default_up")]
     pub up: [f32; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layer_mask: Option<u32>,
+    pub layer_mask: Option<u64>,
 }
 
 const fn default_up() -> [f32; 3] {
@@ -105,6 +105,13 @@ pub struct SomCoverageStats {
     pub covered_multimesh_3d: u32,
     pub unmapped_draws: u32,
     pub truncated: bool,
+    /// Eligible sources omitted during extraction, before frustum testing.
+    #[serde(default)]
+    pub skipped_draws: u32,
+    #[serde(default)]
+    pub skipped_instances: u32,
+    #[serde(default)]
+    pub complete: bool,
 }
 
 /// Per-entity visible pixel summary in an Entity-ID / SoM readback.
@@ -137,12 +144,14 @@ pub enum WhyInvisibleReason {
     AlphaCutoutDiscarded,
     NotSubmitted,
     NoActiveCamera,
+    InvalidBuffer,
 }
 
 /// Frame-level black-screen classifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlackScreenClassification {
+    InvalidBuffer,
     NotBlack,
     AllZeroAlpha,
     ClearColorOnly,

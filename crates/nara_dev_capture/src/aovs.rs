@@ -45,7 +45,7 @@ pub struct CapturedView {
     pub camera: DiagnosticCameraSpec,
     /// Straight sRGB base color and display-ready diagnostic visualizations.
     pub rgba: BTreeMap<Aov, Vec<u8>>,
-    /// Device depth, near = 0 and far = 1. Empty when omitted.
+    /// Opaque and masked device depth, near = 0 and far = 1. Empty when omitted.
     pub depth: Vec<f32>,
     pub entity_ids: Vec<u32>,
     pub hits: Vec<SomHitSummary>,
@@ -125,7 +125,7 @@ pub fn capture_with_progress(
             id: RenderViewId::try_acquire().ok_or(CaptureError::Invalid("view IDs exhausted"))?,
             camera_entity: Entity::PLACEHOLDER,
             view_layers: nara_core::RenderLayerMask::from_bits(
-                camera.layer_mask.map_or(u64::MAX, u64::from),
+                camera.layer_mask.unwrap_or(u64::MAX),
             ),
             target: RenderTarget::Image(image),
             viewport,
@@ -143,113 +143,121 @@ pub fn capture_with_progress(
         let frame = builder
             .build()
             .map_err(|e| CaptureError::Setup(e.to_string()))?;
-        let mut guard = DiagnosticFrame {
-            renderer: Renderer::new(gpu.clone()),
-            pipeline,
-            target,
-            world: &isolated,
-        };
-        let (pass, coverage) = Raster::prepare(
+        // Native wgpu validation scopes must be popped even on cancellation or setup failure.
+        let result = nara_render_core::gpu::validate_custom_pipeline(
             gpu.device(),
-            snapshot,
-            lens,
-            wgpu::Extent3d {
-                width: camera.width,
-                height: camera.height,
-                depth_or_array_layers: 1,
-            },
-        )?;
-        guard
-            .renderer
-            .passes_mut()
-            .register_view_pass(pipeline, pass)?;
-        check(cancel)?;
-        let output = guard.renderer.render_frame(&isolated, &frame, &[])?;
-        submitted(camera);
-        check(cancel)?;
-        let (_, color) = output
-            .images
-            .first()
-            .ok_or(CaptureError::Invalid("missing diagnostic output"))?;
-        let pass = guard
-            .renderer
-            .passes_mut()
-            .view_pass_mut::<Raster>(pipeline)
-            .ok_or(CaptureError::Invalid("missing diagnostic pass"))?;
-        let mut result = CapturedView {
-            camera: camera.clone(),
-            rgba: BTreeMap::new(),
-            depth: Vec::new(),
-            entity_ids: Vec::new(),
-            hits: Vec::new(),
-            coverage,
-        };
-        let mut read = FrameReadback::default();
-        let timeout = Duration::from_secs(15);
-        for &aov in &plan.aovs {
-            check(cancel)?;
-            let pixels = match aov {
-                Aov::Color => {
-                    let mut pixels = read.read_image_rgba8(gpu, color, timeout)?;
-                    for p in pixels.as_chunks_mut::<4>().0 {
-                        let [r, g, b, a] = *p;
-                        if a == 0 {
-                            *p = [0; 4]
-                        } else if a < 255 {
-                            let c = Color::from_srgb_u8(r, g, b, a);
-                            *p = Color::rgba(c.r / c.a, c.g / c.a, c.b / c.a, c.a).to_srgb_u8()
-                        }
-                    }
-                    pixels
-                }
-                Aov::Normal => read.read_texture_rgba8(gpu, &pass.normals, timeout)?,
-                Aov::Depth => {
-                    let bytes = read.read_texture(gpu, &pass.depth, timeout)?;
-                    result.depth = bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(f32::from_le_bytes)
-                        .collect();
-                    result
-                        .depth
-                        .iter()
-                        .flat_map(|&z| {
-                            let linear = match camera.projection {
-                                DiagnosticProjection::Perspective3d { near, far, .. } => {
-                                    near * z / (far - z * (far - near))
+            || -> Result<_, CaptureError> {
+                let (pass, coverage) = Raster::prepare(
+                    gpu.device(),
+                    snapshot,
+                    lens,
+                    wgpu::Extent3d {
+                        width: camera.width,
+                        height: camera.height,
+                        depth_or_array_layers: 1,
+                    },
+                )?;
+                let mut guard = DiagnosticFrame {
+                    renderer: Renderer::new(gpu.clone()),
+                    pipeline,
+                    target,
+                    world: &isolated,
+                };
+                guard
+                    .renderer
+                    .passes_mut()
+                    .register_view_pass(pipeline, pass)?;
+                check(cancel)?;
+                let output = guard.renderer.render_frame(&isolated, &frame, &[])?;
+                submitted(camera);
+                check(cancel)?;
+                let (_, color) = output
+                    .images
+                    .first()
+                    .ok_or(CaptureError::Invalid("missing diagnostic output"))?;
+                let pass = guard
+                    .renderer
+                    .passes_mut()
+                    .view_pass_mut::<Raster>(pipeline)
+                    .ok_or(CaptureError::Invalid("missing diagnostic pass"))?;
+                let mut result = CapturedView {
+                    camera: camera.clone(),
+                    rgba: BTreeMap::new(),
+                    depth: Vec::new(),
+                    entity_ids: Vec::new(),
+                    hits: Vec::new(),
+                    coverage,
+                };
+                let mut read = FrameReadback::default();
+                let timeout = Duration::from_secs(15);
+                for &aov in &plan.aovs {
+                    check(cancel)?;
+                    let pixels = match aov {
+                        Aov::Color => {
+                            let mut pixels = read.read_image_rgba8(gpu, color, timeout)?;
+                            for p in pixels.as_chunks_mut::<4>().0 {
+                                let [r, g, b, a] = *p;
+                                if a == 0 {
+                                    *p = [0; 4]
+                                } else if a < 255 {
+                                    let c = Color::from_srgb_u8(r, g, b, a);
+                                    *p = Color::rgba(c.r / c.a, c.g / c.a, c.b / c.a, c.a)
+                                        .to_srgb_u8()
                                 }
-                                _ => z,
-                            };
-                            let v = ((1. - linear) * 255.).round() as u8;
-                            [v, v, v, 255]
-                        })
-                        .collect()
+                            }
+                            pixels
+                        }
+                        Aov::Normal => read.read_texture_rgba8(gpu, &pass.normals, timeout)?,
+                        Aov::Depth => {
+                            let bytes = read.read_texture(gpu, &pass.depth, timeout)?;
+                            result.depth = bytes
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .copied()
+                                .map(f32::from_le_bytes)
+                                .collect();
+                            result
+                                .depth
+                                .iter()
+                                .flat_map(|&z| {
+                                    let linear = match camera.projection {
+                                        DiagnosticProjection::Perspective3d {
+                                            near, far, ..
+                                        } => near * z / (far - z * (far - near)),
+                                        _ => z,
+                                    };
+                                    let v = ((1. - linear) * 255.).round() as u8;
+                                    [v, v, v, 255]
+                                })
+                                .collect()
+                        }
+                        Aov::EntityId => {
+                            let bytes = read.read_texture(gpu, &pass.ids, timeout)?;
+                            result.entity_ids = bytes
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .copied()
+                                .map(u32::from_le_bytes)
+                                .collect();
+                            result.hits =
+                                som::summarize(snapshot, &mut result.entity_ids, camera.width);
+                            result
+                                .entity_ids
+                                .iter()
+                                .flat_map(|&id| {
+                                    let [r, g, b, _] = id.wrapping_mul(0x9e3779b9).to_le_bytes();
+                                    [r, g, b, 255]
+                                })
+                                .collect()
+                        }
+                    };
+                    result.rgba.insert(aov, pixels);
                 }
-                Aov::EntityId => {
-                    let bytes = read.read_texture(gpu, &pass.ids, timeout)?;
-                    result.entity_ids = bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(u32::from_le_bytes)
-                        .collect();
-                    result.hits = som::summarize(snapshot, &result.entity_ids, camera.width);
-                    result
-                        .entity_ids
-                        .iter()
-                        .flat_map(|&id| {
-                            let [r, g, b, _] = id.wrapping_mul(0x9e3779b9).to_le_bytes();
-                            [r, g, b, 255]
-                        })
-                        .collect()
-                }
-            };
-            result.rgba.insert(aov, pixels);
-        }
-        guard.renderer.check_errors()?;
+                Ok(result)
+            },
+        )??;
         views.push(result);
     }
     check(cancel)?;

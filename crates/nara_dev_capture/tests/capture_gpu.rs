@@ -15,7 +15,7 @@ use nara_render_2d::prelude::{
 use nara_render_core::gpu::{GpuContext, Renderer};
 use nara_scene::{
     EntityIdentity,
-    spatial::{GlobalTransform, RenderOrder2d, Visibility},
+    spatial::{GlobalRenderOrder2d, GlobalTransform, RenderOrder2d, Visibility},
 };
 use std::{
     path::PathBuf,
@@ -136,6 +136,7 @@ fn multi_camera_3d_cutout_skinned_multimesh_non_polluting_and_order_invariant() 
     assert_eq!(
         view.coverage,
         SomCoverageStats {
+            complete: true,
             submitted_draws: 4,
             submitted_instances: 6,
             covered_draws: 4,
@@ -195,7 +196,8 @@ fn capture_2d_sprites_cutout_and_why_invisible() {
         identity(1),
         solid(Color::BLUE),
         pos(-2., 1., 0.),
-        RenderOrder2d {
+        RenderOrder2d::default(),
+        GlobalRenderOrder2d {
             layer: 2,
             ..Default::default()
         },
@@ -204,7 +206,8 @@ fn capture_2d_sprites_cutout_and_why_invisible() {
         identity(2),
         solid(Color::RED),
         pos(-2., 1., 0.),
-        RenderOrder2d {
+        RenderOrder2d::default(),
+        GlobalRenderOrder2d {
             layer: 1,
             ..Default::default()
         },
@@ -354,3 +357,6 @@ fn preview_resolves_imports_and_inspects_the_presented_frame() {
             && output.inspect.total_nodes > 0
     );
 }
+
+#[path = "support/parity.rs"]
+mod parity;

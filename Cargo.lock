@@ -3601,6 +3601,7 @@ dependencies = [
  "nara_render_host",
  "nara_scene",
  "nara_scene_data",
+ "nara_shader_build",
  "nara_ui",
  "nara_window",
  "serde_json",

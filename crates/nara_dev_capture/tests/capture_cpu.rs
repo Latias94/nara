@@ -184,7 +184,7 @@ mod scene {
             &snapshot,
             &camera,
             Some(&ids),
-            Some(&[0, 0, 0, 255]),
+            Some(&[0, 0, 0, 255].repeat(4096)),
             &(1..=11).map(uuid).collect::<Vec<_>>(),
         );
         for (report, expected) in reports.iter().zip([
@@ -258,4 +258,156 @@ mod scene {
             FrozenCaptureSnapshot::extract(&world, 42).ids()
         );
     }
+
+    #[test]
+    fn orthographic_negative_near_and_high_layer_masks_round_trip() {
+        let mut cam = camera();
+        cam.projection = DiagnosticProjection::Orthographic3d {
+            half_height: 2.,
+            near: -3.,
+            far: 5.,
+        };
+        for layer in [31, 32, 63] {
+            let mut world = World::new();
+            world.spawn((
+                identity(1),
+                cube(),
+                pos(Vec3::Z),
+                RenderLayers::layer(layer),
+            ));
+            world.spawn((
+                identity(2),
+                cube(),
+                pos(Vec3::Z * 4.),
+                RenderLayers::layer(layer),
+            ));
+            cam.layer_mask = Some(1u64 << layer);
+            let decoded = serde_json::from_slice(&serde_json::to_vec(&cam).unwrap()).unwrap();
+            let snap = FrozenCaptureSnapshot::extract(&world, 1);
+            let reports = diagnose_why_invisible(&snap, &decoded, None, None, &[uuid(1), uuid(2)]);
+            assert_eq!(reports[0].reasons, [WhyInvisibleReason::Visible]);
+            assert_eq!(reports[1].reasons, [WhyInvisibleReason::NearFarClipped]);
+        }
+    }
+    #[test]
+    fn malformed_readbacks_and_transparent_clear_are_distinct() {
+        use BlackScreenClassification as B;
+        let mut world = World::new();
+        world.spawn((identity(1), cube(), pos(Vec3::NEG_Z * 3.)));
+        let snapshot = FrozenCaptureSnapshot::extract(&world, 0);
+        for len in [0, 4095, 4097] {
+            let reports = diagnose_why_invisible(
+                &snapshot,
+                &camera(),
+                Some(&vec![1; len]),
+                Some(&vec![0; 4 * len]),
+                &[uuid(1)],
+            );
+            assert_eq!(reports[0].reasons, [WhyInvisibleReason::InvalidBuffer]);
+            assert_eq!(reports[0].black_screen, Some(B::InvalidBuffer));
+            assert_eq!(reports[0].visible_pixels, 0);
+        }
+        assert_eq!(
+            classify_black_screen(&[0; 4], [0; 4], 0, false),
+            B::NoDrawsSubmitted
+        );
+        assert_eq!(
+            classify_black_screen(&[], [0; 4], 1, false),
+            B::InvalidBuffer
+        );
+    }
+    #[test]
+    fn open_triangle_does_not_enclose_camera_or_cover_bounds_corner() {
+        use nara_asset::model::MeshAsset;
+        let mesh = MeshAsset::new(
+            vec![
+                Vec3::new(-1., -1., -2.),
+                Vec3::new(1., -1., -2.),
+                Vec3::new(0., 1., 1.),
+            ],
+            vec![0, 1, 2],
+            Default::default(),
+        )
+        .unwrap();
+        let mut world = World::new();
+        world.spawn((identity(1), Mesh3d::from_mesh(mesh), pos(Vec3::ZERO)));
+        let mut cam = camera();
+        cam.projection = DiagnosticProjection::Orthographic3d {
+            half_height: 2.,
+            near: -3.,
+            far: 5.,
+        };
+        let mut ids = vec![0; 4096];
+        ids[17 * 64 + 17] = 2;
+        let black = [0, 0, 0, 255].repeat(4096);
+        let report = |world: &World| {
+            diagnose_why_invisible(
+                &FrozenCaptureSnapshot::extract(world, 1),
+                &cam,
+                Some(&ids),
+                Some(&black),
+                &[uuid(1)],
+            )
+            .remove(0)
+        };
+        let open = report(&world);
+        assert_eq!(
+            open.black_screen,
+            Some(BlackScreenClassification::UnlitOrZeroExposure)
+        );
+        assert_eq!(open.reasons, [WhyInvisibleReason::NotSubmitted]);
+        world.spawn((identity(2), cube(), pos(Vec3::ZERO)));
+        assert_eq!(
+            report(&world).black_screen,
+            Some(BlackScreenClassification::CameraInsideGeometry)
+        );
+    }
+}
+#[cfg(feature = "2d")]
+#[test]
+fn transparent_atlas_region_ignores_opaque_neighbors() {
+    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+    use nara_core::Vec2;
+    use nara_render_2d::prelude::{Sprite, TextureRegion};
+    use nara_scene::{EntityIdentity, spatial::GlobalTransform};
+    let mut world = nara_ecs::World::new();
+    let image = ImageAsset::new(
+        ImageExtent::new(2, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![0, 0, 0, 0, 255, 255, 255, 255],
+    )
+    .unwrap();
+    let mut sprite = Sprite::from_image(image, Vec2::ONE);
+    sprite.texture_region = Some(TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.)));
+    let uuid = "00000000-0000-4000-8000-000000000001";
+    world.spawn((
+        EntityIdentity(uuid.parse().unwrap()),
+        sprite,
+        GlobalTransform::default(),
+    ));
+    let camera = DiagnosticCameraSpec {
+        name: "flat".into(),
+        width: 16,
+        height: 16,
+        position: [0.; 3],
+        target: [0.; 3],
+        up: [0., 1., 0.],
+        layer_mask: None,
+        projection: DiagnosticProjection::Flat2d {
+            center: [0.; 2],
+            half_extents: [1.; 2],
+        },
+    };
+    let reports = diagnose_why_invisible(
+        &FrozenCaptureSnapshot::extract(&world, 1),
+        &camera,
+        None,
+        None,
+        &[uuid.into()],
+    );
+    assert_eq!(
+        reports[0].reasons,
+        [WhyInvisibleReason::AlphaCutoutDiscarded]
+    );
 }

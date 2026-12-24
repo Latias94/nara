@@ -573,13 +573,7 @@ pub(crate) fn extract_sprites(
         let Some(order) = style.painter(tilemap.layer.index, tilemap.sort_key, None) else {
             continue;
         };
-        let tileset = match tilemap.tileset {
-            Some(handle) => assets
-                .tilesets
-                .as_deref()
-                .and_then(|assets| assets.get(handle)),
-            None => tilemap.authored_tileset(),
-        };
+        let tileset = tilemap.resolved_tileset(assets.tilesets.as_deref());
         if tilemap.tileset.is_some() && tileset.is_none() {
             scratch.stats.missing_tilesets = scratch.stats.missing_tilesets.saturating_add(1);
             continue;
@@ -677,8 +671,8 @@ pub(crate) fn capture_material(
 
 fn inherit_sort<'a>(
     draw: &mut ExtractedSprite,
-    mut sprite: &'a Sprite,
-    mut style: SourceStyle,
+    sprite: &'a Sprite,
+    style: SourceStyle,
     sources: &'a Query<SpriteSource, SpriteFilter>,
     hierarchy: &Query<(Option<&ChildOf>, Option<&Children>)>,
     orders: &RenderOrderScene,
@@ -686,8 +680,26 @@ fn inherit_sort<'a>(
     if !sprite.inherit_sort {
         return;
     }
+    inherit_from(draw, sprite, style, sources.iter().len(), |entity| {
+        let parent = sources.get(hierarchy.get(entity).ok()?.0?.parent()).ok()?;
+        Some((
+            parent.entity,
+            parent.sprite?,
+            crate::finite_xy_affine(parent.global?)?,
+            orders.get(parent.entity),
+        ))
+    });
+}
+
+fn inherit_from<'a>(
+    draw: &mut ExtractedSprite,
+    mut sprite: &'a Sprite,
+    mut style: SourceStyle,
+    limit: usize,
+    parent: impl Fn(Entity) -> Option<(Entity, &'a Sprite, Affine2, GlobalRenderOrder2d)>,
+) {
     let mut entity = draw.entity;
-    for _ in 0..sources.iter().len() {
+    for _ in 0..limit {
         if !sprite.inherit_sort
             || sprite.layer != 0
             || style.order.layer != 0
@@ -696,20 +708,11 @@ fn inherit_sort<'a>(
         {
             break;
         }
-        let Ok((Some(parent), _)) = hierarchy.get(entity) else {
-            break;
-        };
-        let Ok(parent) = sources.get(parent.parent()) else {
-            break;
-        };
-        let (Some(parent_sprite), Some(affine)) = (
-            parent.sprite,
-            parent.global.and_then(crate::finite_xy_affine),
-        ) else {
+        let Some((parent, parent_sprite, affine, order)) = parent(entity) else {
             break;
         };
         style = SourceStyle {
-            order: orders.get(parent.entity),
+            order,
             affine,
             ..style
         };
@@ -723,7 +726,7 @@ fn inherit_sort<'a>(
         if sprite.sort_key != 0 && sprite.sort_key != order.sort_key {
             break;
         }
-        entity = parent.entity;
+        entity = parent;
         sprite = parent_sprite;
         draw.layer = order.layer;
         draw.sort_key = order.sort_key;
@@ -732,6 +735,87 @@ fn inherit_sort<'a>(
             .sort_offset(sprite.y_sort_anchor)
             .map(|offset| (entity, offset));
     }
+}
+
+/// Read the published painter order, including inherited sub-order for unstyled descendants.
+pub fn scene_order(world: &nara_ecs::World, entity: Entity) -> GlobalRenderOrder2d {
+    if let Some(order) = world.get::<GlobalRenderOrder2d>(entity) {
+        return *order;
+    }
+    let mut current = entity;
+    for _ in 0..world.entities().len() {
+        let Some(parent) = world.get::<ChildOf>(current) else {
+            break;
+        };
+        current = parent.parent();
+        if let Some(order) = world.get::<GlobalRenderOrder2d>(current) {
+            return GlobalRenderOrder2d {
+                sub_order: order.sub_order,
+                ..Default::default()
+            };
+        }
+    }
+    GlobalRenderOrder2d::default()
+}
+
+/// Resolve sprite sorting and atlas slices without running extraction systems.
+pub fn sprite_quads(
+    world: &nara_ecs::World,
+    entity: Entity,
+    affine: Affine2,
+    extent: Option<ImageExtent>,
+    mut emit: impl FnMut(Vec2, Vec2, Vec2, Vec2, Vec2),
+) -> Option<PainterOrder> {
+    let sprite = world.get::<Sprite>(entity)?;
+    let style = SourceStyle {
+        layers: Default::default(),
+        unlit: true,
+        has_normal_map: false,
+        order: scene_order(world, entity),
+        affine,
+    };
+    let mut draw = extract_sprite(entity, sprite, sprite.local_center(), style, 0)?;
+    inherit_from(
+        &mut draw,
+        sprite,
+        style,
+        world.entities().len() as usize,
+        |e| {
+            let parent = world.get::<ChildOf>(e)?.parent();
+            Some((
+                parent,
+                world.get::<Sprite>(parent)?,
+                crate::finite_xy_affine(world.get(parent)?)?,
+                scene_order(world, parent),
+            ))
+        },
+    );
+    let order = PainterOrder {
+        layer: draw.layer,
+        z: draw.world_z,
+        sort_key: draw.sort_key,
+        sort_y: draw.world_sort_y,
+    };
+    let mut push = |q: ExtractedSprite| {
+        emit(
+            q.world_center,
+            q.world_x_axis,
+            q.world_y_axis,
+            q.texture_region.min,
+            q.texture_region.size,
+        )
+    };
+    if let SpriteScaleMode::Sliced(borders) = sprite.scale_mode
+        && let Some(extent) = extent
+        && sprite.size.is_finite()
+        && sprite.size.cmpne(Vec2::ZERO).all()
+        && draw.texture_region.is_valid()
+    {
+        visit_slices(draw, sprite.visible_size(), extent, borders, push);
+    } else {
+        push(draw);
+    }
+    Some(order)
 }
 
 fn extract_particles(
@@ -909,9 +993,21 @@ fn extract_slices(
     extent: ImageExtent,
     borders: NineSlice,
 ) {
+    visit_slices(sprite, size, extent, borders, |mut quad| {
+        quad.source_order = extracted.len() as u64;
+        extracted.push(quad);
+    });
+}
+fn visit_slices(
+    sprite: ExtractedSprite,
+    size: Vec2,
+    extent: ImageExtent,
+    borders: NineSlice,
+    mut emit: impl FnMut(ExtractedSprite),
+) {
     let borders = borders.nonnegative();
     if borders == NineSlice::default() {
-        extracted.push(sprite);
+        emit(sprite);
         return;
     }
 
@@ -955,7 +1051,6 @@ fn extract_slices(
                     row,
                 });
             }
-            quad.source_order = extracted.len() as u64;
             quad.texture_region = TextureUvRect::new(start, end - start);
             let column_offset = sprite.world_x_axis * ((left + right) * 0.5);
             quad.world_center = row_center + column_offset;
@@ -964,7 +1059,7 @@ fn extract_slices(
             });
             quad.world_x_axis *= (right - left) * 0.5;
             quad.world_y_axis = world_y_axis;
-            extracted.push(quad);
+            emit(quad);
         }
     }
 }
