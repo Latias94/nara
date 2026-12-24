@@ -9,6 +9,7 @@ use nara_asset::{
     AssetLoadError, AssetLoadSet, AssetProductRef, AssetReloaded, AssetServer, AssetStates, Assets,
     LoadState, ProjectReloadBatch, ProjectReloadCommit, ProjectReloadConsumer,
     ProjectReloadValidation,
+    sync::{ReloadConsumerProof, ReloadSyncReason, record_consumer_outcome},
 };
 use nara_core::AssetId;
 use nara_ecs::{IntoScheduleConfigs, Message, Messages, On, Res, ResMut, Resource, World};
@@ -400,12 +401,14 @@ fn validate_reload(
             dependencies.push((instance, reload, mode));
         }
     }
+    let mut refreshed = Vec::new();
     for (instance, reload, mode) in dependencies {
         let scene = reload.scene_id;
         check_candidate(world, batch, instance, reload, mode)
             .map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
+        refreshed.push(instance);
     }
-    if roots.is_empty() {
+    if roots.is_empty() && refreshed.is_empty() {
         return Ok(None);
     }
     let mut impacts = Vec::new();
@@ -420,6 +423,10 @@ fn validate_reload(
             impact
                 .commit(world, batch)
                 .map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
+        }
+        batch.commit(world)?;
+        for instance in refreshed {
+            report_outcome(world, instance, None, None);
         }
         Ok(())
     })))
@@ -581,6 +588,7 @@ impl PreparedImpact {
                     instance,
                     pending_revision,
                 } => {
+                    report_outcome(world, *instance, Some(ReloadSyncReason::Deferred), None);
                     world
                         .resource_mut::<SceneHotReloadCoordinator>()
                         .deferred
@@ -590,6 +598,7 @@ impl PreparedImpact {
                     report_failure(world, scene, *instance, reason.clone());
                 }
                 HotReloadInstanceDecision::Apply { instance, .. } => {
+                    report_outcome(world, *instance, None, None);
                     world
                         .resource_mut::<SceneHotReloadCoordinator>()
                         .deferred
@@ -762,12 +771,31 @@ fn apply_reload(world: &mut World) {
     }
 }
 
+fn report_outcome(
+    world: &mut World,
+    instance: SceneInstanceId,
+    reason: Option<ReloadSyncReason>,
+    detail: Option<String>,
+) {
+    record_consumer_outcome(
+        world,
+        ReloadConsumerProof {
+            consumer_id: instance.raw(),
+            kind: "scene".into(),
+            accepted: reason.is_none(),
+            reason,
+            detail,
+        },
+    );
+}
+
 fn report_applied(
     world: &mut World,
     scene: AssetId,
     previous: SceneInstanceId,
     instance: SceneInstanceId,
 ) {
+    report_outcome(world, previous, None, None);
     world
         .resource_mut::<Messages<SceneHotReloadEvent>>()
         .write(SceneHotReloadEvent::Applied {
@@ -811,6 +839,12 @@ fn report_load_failure(world: &mut World) {
 }
 
 fn report_failure(world: &mut World, scene: AssetId, instance: SceneInstanceId, message: String) {
+    report_outcome(
+        world,
+        instance,
+        Some(ReloadSyncReason::ConsumerRejected),
+        Some(message.clone()),
+    );
     eprintln!("Could not hot-reload scene {scene}: {message}");
     world
         .resource_mut::<Messages<SceneHotReloadEvent>>()

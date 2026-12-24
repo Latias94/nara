@@ -26,6 +26,7 @@ use crate::{
         resident_project_import_sources,
     },
     source::ProjectInput,
+    sync::{ReloadSyncCoordinator, ReloadSyncReason},
 };
 
 use super::{AssetWatcher, ChangeKind, RELOAD_RETRY_DELAYS, is_transient_reload_error};
@@ -68,6 +69,7 @@ impl Plugin for ProjectImportWatchPlugin {
             ..ProjectImportWatch::default()
         })?;
         app.init_resource::<PublishedProjectImports>()?;
+        app.init_resource::<ReloadSyncCoordinator>()?;
         // First accepts watcher batches before TaskUpdate can publish finished workers.
         app.add_systems(CoreStage::First, poll_import_changes)?;
         app.add_systems(
@@ -89,6 +91,8 @@ impl Plugin for ProjectImportWatchPlugin {
 #[derive(Default, Resource)]
 struct ProjectImportWatch {
     watcher: Option<AssetWatcher>,
+    // Assigned once, even if a poll sees the notification before its debounce expires.
+    pending_generation: Option<u64>,
     pending: BTreeMap<AssetId, QueuedReload>,
     attach_retry: Option<Retry>,
     catalogue: Option<CatalogueRefresh>,
@@ -104,12 +108,14 @@ type CatalogueRead = Result<Option<crate::source::ProjectCatalogueUpdate>, crate
 type ReloadBatch = Vec<(AssetId, QueuedReload, PreparedProjectReload)>;
 
 struct QueuedReload {
+    generation: u64,
     retry: Retry,
     outgoing: Option<u64>,
     consumers: BTreeSet<u64>,
 }
 
 struct CatalogueRefresh {
+    generation: u64,
     paths: Option<BTreeSet<AssetSourcePath>>,
     retry: Retry,
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
@@ -128,6 +134,85 @@ impl Retry {
             due: Instant::now() + delay,
             attempt: self.attempt + 1,
         })
+    }
+}
+
+impl ProjectImportWatchPlugin {
+    pub(crate) fn check_sync(world: &mut World) {
+        let watch = world.get_resource::<ProjectImportWatch>();
+        let Some(watcher) = watch.and_then(|watch| watch.watcher.as_ref()) else {
+            world
+                .resource_mut::<ReloadSyncCoordinator>()
+                .fail_watch(ReloadSyncReason::MissingWatcher);
+            return;
+        };
+        // A notification can arrive between the last update and a presentation poll.
+        // Do not certify an old frame during the next batch's debounce interval.
+        if watch.is_some_and(|watch| watch.pending_generation.is_none())
+            && watcher.pending_matches(|_| true)
+        {
+            let mut sync = world.resource_mut::<ReloadSyncCoordinator>();
+            let generation = sync.input_generation() + 1;
+            sync.note_input_generation(generation);
+            world
+                .resource_mut::<ProjectImportWatch>()
+                .pending_generation = Some(generation);
+        }
+    }
+
+    pub(crate) fn force_sync(world: &mut World, explicit_paths: Vec<String>) -> bool {
+        let Some(source) = world.get_resource::<RuntimeAssetSource>() else {
+            return false;
+        };
+        let Some((project, root)) = source.project_import_watch_root() else {
+            return false;
+        };
+        let Some(watcher) = world
+            .get_resource::<ProjectImportWatch>()
+            .and_then(|watch| watch.watcher.as_ref())
+        else {
+            return false;
+        };
+        let paths = explicit_paths
+            .into_iter()
+            .map(|path| {
+                let path = std::path::PathBuf::from(path);
+                if path.starts_with(root) || path.is_absolute() {
+                    project.join(path)
+                } else {
+                    project.join(root).join(path)
+                }
+            })
+            .collect();
+        let paths_in_project = source.project_changed_paths(&paths);
+        let changed = paths_in_project
+            .as_ref()
+            .map(|paths| source.project_inputs_at(paths));
+        source.advance_project_inputs(changed.as_ref());
+        let (mut targets, overrides) = ProjectReload::sync_targets(world, source, changed.as_ref());
+        for consumer in reload_consumers(world) {
+            for source in consumer.sources {
+                if let Some(target) = targets.get_mut(&source) {
+                    target.consumers.insert(consumer.id);
+                }
+            }
+        }
+        // Native notifications already in the debounce window and the explicit scan
+        // form one batch. Invalidating inputs above also fences already running workers.
+        watcher.record_change(
+            Instant::now(),
+            super::AssetChange {
+                kind: ChangeKind::Catalogue,
+                paths,
+            },
+        );
+        let mut coordinator = world.resource_mut::<ReloadSyncCoordinator>();
+        coordinator.watch_targets(targets, overrides);
+        let generation = coordinator.input_generation();
+        world
+            .resource_mut::<ProjectImportWatch>()
+            .pending_generation = Some(generation);
+        true
     }
 }
 
@@ -155,13 +240,19 @@ impl ProjectImportWatch {
         {
             match watcher.take_change() {
                 Ok(Some(change)) => {
+                    let generation = self.pending_generation.take().unwrap_or_else(|| {
+                        let mut coordinator = world.resource_mut::<ReloadSyncCoordinator>();
+                        let generation = coordinator.input_generation() + 1;
+                        coordinator.note_input_generation(generation);
+                        generation
+                    });
                     let paths = source.project_changed_paths(&change.paths);
                     let changed = paths.as_ref().map(|paths| source.project_inputs_at(paths));
                     source.advance_project_inputs(changed.as_ref());
                     if change.kind >= ChangeKind::Catalogue {
-                        self.queue_catalogue(paths, now);
+                        self.queue_catalogue(paths, now, generation);
                     } else {
-                        self.queue_sources(world, changed.as_ref(), now);
+                        self.queue_sources(world, changed.as_ref(), now, generation);
                     }
                     self.reported_remount_error = false;
                 }
@@ -169,6 +260,9 @@ impl ProjectImportWatch {
                 Err(error) => {
                     if !std::mem::replace(&mut self.reported_remount_error, true) {
                         source.advance_project_inputs(None);
+                        world
+                            .resource_mut::<ReloadSyncCoordinator>()
+                            .fail_watch(ReloadSyncReason::MissingWatcher);
                         self.pending.clear();
                         self.finish_catalogue();
                         return Err(BevyError::warning(error));
@@ -180,10 +274,26 @@ impl ProjectImportWatch {
         if self.reported_remount_error {
             return Ok(());
         }
-        self.refresh_catalogue(world, source, now)
+        let result = self.refresh_catalogue(world, source, now);
+        if result.is_ok()
+            && self.pending_generation.is_none()
+            && self.catalogue.is_none()
+            && !self
+                .watcher
+                .as_ref()
+                .is_some_and(|watcher| watcher.pending_matches(|_| true))
+        {
+            world.resource_mut::<ReloadSyncCoordinator>().observed();
+        }
+        result
     }
 
-    fn queue_catalogue(&mut self, paths: Option<BTreeSet<AssetSourcePath>>, now: Instant) {
+    fn queue_catalogue(
+        &mut self,
+        paths: Option<BTreeSet<AssetSourcePath>>,
+        now: Instant,
+        generation: u64,
+    ) {
         let queue = &mut self.catalogue;
         #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
         let queue = if queue.as_ref().is_some_and(|refresh| refresh.task.is_some()) {
@@ -199,6 +309,7 @@ impl ProjectImportWatch {
             None => paths,
         };
         *queue = Some(CatalogueRefresh {
+            generation,
             paths,
             retry: Retry {
                 due: now,
@@ -222,6 +333,7 @@ impl ProjectImportWatch {
         world: &World,
         changed: Option<&BTreeSet<ProjectInput>>,
         now: Instant,
+        generation: u64,
     ) {
         let sources = resident_project_import_sources(world, changed);
         if sources.is_empty() {
@@ -235,6 +347,7 @@ impl ProjectImportWatch {
             (
                 id,
                 QueuedReload {
+                    generation,
                     retry: Retry {
                         due: now,
                         attempt: 0,
@@ -277,11 +390,12 @@ impl ProjectImportWatch {
         };
         #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
         let result = source.read_project_catalogue(refresh.paths.as_ref());
+        let generation = refresh.generation;
         match result {
             Ok(update) => {
                 self.finish_catalogue();
                 if let Some(update) = update {
-                    self.queue_sources(world, update.changed.as_ref(), now);
+                    self.queue_sources(world, update.changed.as_ref(), now, generation);
                     source.publish_project_catalogue(update);
                 }
                 Ok(())
@@ -296,7 +410,11 @@ impl ProjectImportWatch {
                         .as_ref()
                         .map(|paths| source.project_inputs_at(paths));
                     self.finish_catalogue();
-                    self.queue_sources(world, changed.as_ref(), now);
+                    self.queue_sources(world, changed.as_ref(), now, generation);
+                    let mut coordinator = world.resource_mut::<ReloadSyncCoordinator>();
+                    if coordinator.input_generation() == generation {
+                        coordinator.fail_watch(ReloadSyncReason::ConsumerRejected);
+                    }
                     Err(BevyError::warning(error))
                 }
             }
@@ -359,6 +477,10 @@ fn watch_mount(
 }
 
 pub(crate) fn project_import_mount_changed(world: &mut World, source: &RuntimeAssetSource) {
+    if let Some(mut coordinator) = world.get_resource_mut::<ReloadSyncCoordinator>() {
+        let generation = coordinator.input_generation() + 1;
+        coordinator.note_input_generation(generation);
+    }
     if let Some(mut watch) = world.get_resource_mut::<ProjectImportWatch>() {
         *watch = ProjectImportWatch::default();
         match watch_mount(source) {
@@ -428,11 +550,11 @@ fn refresh_imports(world: &mut World) {
         return;
     }
     let consumers = reload_consumers(world);
+    world
+        .resource_mut::<ReloadSyncCoordinator>()
+        .retire_consumers(&consumers);
     let due = {
         let mut watch = world.resource_mut::<ProjectImportWatch>();
-        watch
-            .pending
-            .retain(|_, queued| !consumer_retired(queued, &consumers));
         watch
             .pending
             .extract_if(.., |_, queued| {
@@ -445,7 +567,14 @@ fn refresh_imports(world: &mut World) {
     };
     let mut requests = Vec::new();
     for (id, retry) in due {
-        if let Some(request) = ProjectReload::observe(world, &source, id) {
+        if consumer_retired(&retry, &consumers) {
+            finish_source(
+                world,
+                retry.generation,
+                id,
+                Some("Original consumers retired".into()),
+            );
+        } else if let Some(request) = ProjectReload::observe(world, &source, id) {
             if request.is_pending(world, &source) {
                 world
                     .resource_mut::<ProjectImportWatch>()
@@ -454,6 +583,13 @@ fn refresh_imports(world: &mut World) {
             } else {
                 requests.push((id, retry, request));
             }
+        } else {
+            finish_source(
+                world,
+                retry.generation,
+                id,
+                Some("No resident product".into()),
+            );
         }
     }
     if requests.is_empty() {
@@ -481,6 +617,24 @@ fn publish_reloads(world: &mut World, generation: u64, batch: ReloadBatch) {
         return;
     }
     let consumers = reload_consumers(world);
+    world
+        .resource_mut::<ReloadSyncCoordinator>()
+        .retire_consumers(&consumers);
+    for (id, queued, _) in &batch {
+        if consumer_retired(queued, &consumers)
+            && !world
+                .resource::<ProjectImportWatch>()
+                .pending
+                .contains_key(id)
+        {
+            finish_source(
+                world,
+                queued.generation,
+                *id,
+                Some("Original consumers retired".into()),
+            );
+        }
+    }
     let pending = &world.resource::<ProjectImportWatch>().pending;
     let mut ready: BTreeMap<_, _> = batch
         .into_iter()
@@ -601,7 +755,20 @@ fn retry_reload(
             .pending
             .entry(id)
             .or_insert(QueuedReload { retry, ..queued });
+    } else if let Some(outcome) = result {
+        finish_source(
+            world,
+            queued.generation,
+            id,
+            outcome.as_ref().err().map(ToString::to_string),
+        );
     }
+}
+
+fn finish_source(world: &mut World, generation: u64, id: AssetId, error: Option<String>) {
+    world.resource_scope(|world, mut sync: nara_ecs::Mut<ReloadSyncCoordinator>| {
+        sync.finish_source(world, generation, id, error);
+    });
 }
 
 #[cfg(test)]

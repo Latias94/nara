@@ -135,6 +135,7 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
         .resource_scope(|_, mut watcher: nara_ecs::Mut<ProjectImportWatch>| {
             source.advance_project_inputs(None);
             watcher.catalogue = Some(CatalogueRefresh {
+                generation: 0,
                 paths: None,
                 retry: Retry {
                     due: Instant::now() + Duration::from_secs(30),
@@ -322,6 +323,7 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
 #[test]
 fn outgoing_edits_survive_until_the_last_original_consumer_retires() {
     let queued = QueuedReload {
+        generation: 0,
         retry: Retry {
             due: Instant::now(),
             attempt: 0,
@@ -392,6 +394,7 @@ fn managed_retry_waits_for_the_catalogue_scan_before_reading_the_outcome() {
     fs::write(assets.join("raw.bin"), b"repaired").unwrap();
     world.insert_resource(ProjectImportWatch {
         catalogue: Some(CatalogueRefresh {
+            generation: 0,
             paths: None,
             retry: Retry {
                 due: Instant::now() + Duration::from_secs(30),
@@ -418,4 +421,127 @@ fn managed_retry_waits_for_the_catalogue_scan_before_reading_the_outcome() {
         std::thread::yield_now();
     }
     assert!(matches!(ticket.status(), AssetRequestStatus::Ready(_)));
+}
+
+#[test]
+fn watcher_generation_supersedes_a_request_waiting_for_output() {
+    use crate::{AssetAppExt, AssetPlugin, sync::*};
+    use std::time::Duration;
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("assets")).unwrap();
+    let source = RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap();
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(source).unwrap();
+    app.add_plugin(ProjectImportWatchPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let request = begin_sync(
+        world,
+        ReloadSyncStage::Presented,
+        vec![],
+        Duration::from_secs(5),
+        None,
+    );
+    let frame = ReloadPresentationState {
+        output_applicable: true,
+        renderer_generation: Some(2),
+        output_frame_index: Some(7),
+        ..Default::default()
+    };
+    while poll_sync(world, request, frame)
+        != (ReloadSyncPoll::Pending {
+            needs_present: true,
+        })
+    {
+        assert!(!is_sync_idle(world));
+        poll_import_changes(world).unwrap();
+        std::thread::yield_now();
+    }
+    let watcher = world
+        .resource::<ProjectImportWatch>()
+        .watcher
+        .as_ref()
+        .unwrap();
+    watcher.record_change(
+        Instant::now() - Duration::from_secs(1),
+        ChangeKind::Content.into(),
+    );
+    poll_import_changes(world).unwrap();
+    let ReloadSyncPoll::Complete(receipt) = poll_sync(
+        world,
+        request,
+        ReloadPresentationState {
+            output_frame_index: Some(8),
+            ..frame
+        },
+    ) else {
+        panic!("request not retired")
+    };
+    assert_eq!(receipt.status, ReloadSyncStatus::Rejected);
+    assert_eq!(receipt.reason, Some(ReloadSyncReason::Superseded));
+    assert_eq!(receipt.reached_stage, Some(ReloadSyncStage::Applied));
+}
+
+#[test]
+fn observed_timeout_does_not_claim_application_before_task_update() {
+    use crate::{
+        AssetAppExt, AssetLoadContext, AssetLoader, AssetPlugin, NpakEntryKind, load_asset_sync,
+        sync::*,
+    };
+    use std::time::Duration;
+    struct Raw;
+    impl AssetLoader for Raw {
+        type Asset = Vec<u8>;
+        type Error = io::Error;
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
+            Ok(bytes.to_vec())
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let assets = directory.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    std::fs::write(assets.join("sample.bin"), b"data").unwrap();
+    std::fs::write(
+        assets.join("sample.bin.meta"),
+        format!(r#"(id: "{id}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap())
+        .unwrap();
+    app.register_asset_loader(Raw).unwrap();
+    app.add_plugin(ProjectImportWatchPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    load_asset_sync::<Vec<u8>>(world, id).unwrap();
+    let request = begin_sync(
+        world,
+        ReloadSyncStage::Applied,
+        vec![],
+        Duration::ZERO,
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        poll_import_changes(world).unwrap();
+        if world
+            .resource::<ProjectImportWatch>()
+            .pending
+            .contains_key(&id)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let ReloadSyncPoll::Complete(receipt) = poll_sync(world, request, Default::default()) else {
+        panic!("deadline ignored")
+    };
+    assert_eq!(receipt.status, ReloadSyncStatus::TimedOut);
+    assert_eq!(receipt.reason, Some(ReloadSyncReason::Timeout));
+    assert_eq!(receipt.reached_stage, Some(ReloadSyncStage::Observed));
 }

@@ -550,6 +550,118 @@ pub(super) fn record_transform_writes(
     }
 }
 
+const JOURNAL_CAPACITY: usize = 64;
+
+#[derive(Debug)]
+struct RevertField {
+    key: FieldVersionKey,
+    pre_value: ComponentValue,
+    post_value: ComponentValue,
+    post_field_version: u64,
+}
+
+#[derive(Debug)]
+struct RevertRecord {
+    operation: OperationKey,
+    write_tick: u64,
+    fields: Vec<RevertField>,
+    reverted: bool,
+}
+
+#[derive(Default)]
+struct JournalEntry {
+    fields: Vec<RevertField>,
+    incomplete: bool,
+}
+
+impl JournalEntry {
+    fn committed(
+        &mut self,
+        world: &World,
+        key: FieldVersionKey,
+        pre: Result<ComponentValue, LiveWriteError>,
+    ) {
+        // Never offer a partial inverse when a field cannot be sampled.
+        let (Ok(pre_value), Ok(post_value)) = (pre, key.read(world)) else {
+            self.incomplete = true;
+            return;
+        };
+        let post_field_version = key.version(world);
+        let mut repeated = None;
+        for (index, field) in self.fields.iter_mut().enumerate() {
+            if field.key == key {
+                repeated = Some(index);
+                continue;
+            }
+            // Parent and nested field writes invalidate each other's guards.
+            if field.key.component == key.component
+                && field.key.target == key.target
+                && (field.key.path.segments().starts_with(key.path.segments())
+                    || key.path.segments().starts_with(field.key.path.segments()))
+            {
+                if let Ok(value) = field.key.read(world) {
+                    field.post_value = value;
+                    field.post_field_version = field.key.version(world);
+                } else {
+                    self.incomplete = true;
+                }
+            }
+        }
+        if let Some(index) = repeated {
+            self.fields[index].post_value = post_value;
+            self.fields[index].post_field_version = post_field_version;
+            return;
+        }
+        self.fields.push(RevertField {
+            key,
+            pre_value,
+            post_value,
+            post_field_version,
+        });
+    }
+}
+
+impl FieldVersionKey {
+    fn read(&self, world: &World) -> Result<ComponentValue, LiveWriteError> {
+        let entity = resolve(world, self.target)?;
+        // Internal undo snapshots also cover write-only fields. No values leave the
+        // journal, and the atomic writer rechecks the current typed write grant.
+        if let Some(ops) = world
+            .get_resource::<crate::SceneRegistry>()
+            .and_then(|registry| registry.schema_properties(&self.component))
+        {
+            return ops
+                .values(world, entity)
+                .map_err(|_| LiveWriteError::MissingComponent)?
+                .read_field(&self.path)
+                .map_err(|_| LiveWriteError::Codec);
+        }
+        Ok(read_field(world, entity, &self.component, &self.path)?)
+    }
+
+    fn before_write(
+        world: &World,
+        op: &RuntimeOp,
+    ) -> Option<(Self, Result<ComponentValue, LiveWriteError>)> {
+        let RuntimeOp::WriteField {
+            target,
+            component,
+            path,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        let key = Self {
+            target: *target,
+            component: component.clone(),
+            path: path.clone(),
+        };
+        let value = key.read(world);
+        Some((key, value))
+    }
+}
+
 #[derive(Debug, Resource)]
 struct LiveSession {
     epoch: u64,
@@ -560,6 +672,7 @@ struct LiveSession {
     activation_cursor: MessageCursor<SceneEvent>,
     capacity: usize,
     receipts: VecDeque<ReliableWriteReceipt>,
+    journal: VecDeque<RevertRecord>,
     callers: Vec<(u64, u64)>,
 }
 
@@ -592,6 +705,7 @@ impl RuntimeBridgeSession {
             activation_cursor,
             capacity,
             receipts: VecDeque::new(),
+            journal: VecDeque::new(),
             callers: Vec::new(),
         });
         Ok(())
@@ -686,8 +800,8 @@ impl LiveSession {
         if self.callers.len() == MAX_CALLERS || self.callers.try_reserve_exact(1).is_err() {
             return Err(LiveBridgeError::ReceiptBudgetExhausted);
         }
-        self.callers.push((key.caller_id, 0));
-        Ok(self.callers.len() - 1)
+        // Publish the new caller only once its receipt commits.
+        Ok(self.callers.len())
     }
 }
 
@@ -933,11 +1047,18 @@ fn write_batch(
         Ok(())
     };
     let mut mutated = false;
+    let mut entry = JournalEntry::default();
     match payload.atomicity {
         LiveWriteAtomicity::Batch => {
             for (index, write) in payload.operations.into_iter().enumerate() {
+                let field = FieldVersionKey::before_write(world, &write.operation);
                 match check(world).and_then(|()| apply_write(world, limits, write)) {
-                    Ok(changed) => mutated |= changed,
+                    Ok(changed) => {
+                        mutated |= changed;
+                        if let Some((key, pre)) = field {
+                            entry.committed(world, key, pre);
+                        }
+                    }
                     Err(error) => {
                         receipt.failed_op = Some(FailedWrite {
                             index: index as u32,
@@ -950,6 +1071,11 @@ fn write_batch(
             }
         }
         LiveWriteAtomicity::AllOrNothing => {
+            let before: Vec<_> = payload
+                .operations
+                .iter()
+                .filter_map(|write| FieldVersionKey::before_write(world, &write.operation))
+                .collect();
             match check(world)
                 .map_err(|error| FailedWrite { index: 0, error })
                 .and_then(|()| atomic::commit(world, payload.operations))
@@ -957,6 +1083,9 @@ fn write_batch(
                 Ok(changed) => {
                     mutated = changed;
                     receipt.committed_prefix = count as u32;
+                    for (key, pre) in before {
+                        entry.committed(world, key, pre);
+                    }
                 }
                 Err(failure) => receipt.failed_op = Some(failure),
             }
@@ -965,12 +1094,34 @@ fn write_batch(
     if let Some(failure) = receipt.failed_op {
         receipt.unattempted_suffix = count as u32 - failure.index - 1;
     }
-    if live.receipts.len() == live.capacity {
-        live.receipts.pop_front();
+    if !entry.incomplete && !entry.fields.is_empty() {
+        if live.journal.len() == JOURNAL_CAPACITY {
+            live.journal.pop_front();
+        }
+        live.journal.push_back(RevertRecord {
+            operation: key,
+            write_tick: stamp.fixed_tick,
+            fields: entry.fields,
+            reverted: false,
+        });
     }
-    live.receipts.push_back(receipt);
-    live.callers[caller].1 = key.op_id;
+    live.record_receipt(caller, receipt);
     Ok((receipt, mutated))
+}
+
+impl LiveSession {
+    fn record_receipt(&mut self, caller: usize, receipt: ReliableWriteReceipt) {
+        if self.receipts.len() == self.capacity {
+            self.receipts.pop_front();
+        }
+        self.receipts.push_back(receipt);
+        if caller == self.callers.len() {
+            self.callers
+                .push((receipt.key.caller_id, receipt.key.op_id));
+        } else {
+            self.callers[caller].1 = receipt.key.op_id;
+        }
+    }
 }
 
 fn apply_write(
@@ -1178,20 +1329,114 @@ pub enum FieldRevertError {
 /// Safely reverts a recorded live field write only while paused at the exact same fixed tick
 /// and with matching field values and versions.
 pub fn revert_live_bridge_operation(
-    _world: &mut World,
-    _stamp: LiveSampleStamp,
+    world: &mut World,
+    stamp: LiveSampleStamp,
     paused: bool,
     key: OperationKey,
     target_operation: OperationKey,
-    _fence: LiveFence,
+    fence: LiveFence,
 ) -> Result<FieldRevertResult, FieldRevertError> {
     if !paused {
         return Err(FieldRevertError::NotPaused);
     }
-    if key.session_epoch != target_operation.session_epoch {
-        return Err(FieldRevertError::SessionMismatch);
+    use FieldRevertError::*;
+    if key.session_epoch != stamp.session_epoch
+        || target_operation.session_epoch != stamp.session_epoch
+        || LiveSession::current(world).is_none_or(|session| session.epoch != stamp.session_epoch)
+    {
+        return Err(SessionMismatch);
     }
-    Err(FieldRevertError::OperationNotFound)
+    fence.check(stamp).map_err(|error| match error {
+        LiveWriteError::FenceMismatch(check) => FenceMismatch(check),
+        error => WriteFailed(error),
+    })?;
+    world.resource_scope(|world, mut live: nara_ecs::Mut<LiveSession>| {
+        let index = live
+            .journal
+            .iter()
+            .position(|entry| entry.operation == target_operation)
+            .ok_or(OperationNotFound)?;
+        let record = &live.journal[index];
+        if record.reverted {
+            return Err(AlreadyReverted);
+        }
+        if record.write_tick != stamp.fixed_tick {
+            return Err(TickAdvanced {
+                expected: record.write_tick,
+                actual: stamp.fixed_tick,
+            });
+        }
+        let mut inverse = Vec::with_capacity(record.fields.len());
+        for field in record.fields.iter().rev() {
+            let address = &field.key;
+            let current = address.read(world).map_err(|error| match error {
+                LiveWriteError::EntityNotLive => EntityNotLive,
+                LiveWriteError::MissingComponent => MissingComponent,
+                error => WriteFailed(error),
+            })?;
+            if address.version(world) != field.post_field_version {
+                return Err(VersionDrifted);
+            }
+            if !same_representation(&current, &field.post_value) {
+                return Err(ValueDrifted);
+            }
+            inverse.push(FencedWrite {
+                operation: RuntimeOp::WriteField {
+                    target: address.target,
+                    component: address.component.clone(),
+                    path: address.path.clone(),
+                    value: field.pre_value.clone(),
+                },
+                expected_value: None,
+                expected_field_version: None,
+            });
+        }
+        let runtime_only = inverse.len() == 1
+            && world
+                .get_resource::<crate::SceneRegistry>()
+                .and_then(|registry| registry.schema_properties(&record.fields[0].key.component))
+                .is_none();
+        let caller = live
+            .reserve(key)
+            .map_err(|_| WriteFailed(LiveWriteError::RuntimeRejected))?;
+        // Runtime-only components may have a single-field writer without a scene codec.
+        if runtime_only && let Some(write) = inverse.pop() {
+            apply_write(world, live.limits, write)?;
+        } else {
+            atomic::commit(world, inverse).map_err(|failure| WriteFailed(failure.error))?;
+        }
+        let record = &mut live.journal[index];
+        record.reverted = true;
+        let reverted_fields = record.fields.len() as u32;
+        let field_versions = record
+            .fields
+            .iter()
+            .map(|field| {
+                let key = &field.key;
+                (
+                    key.target,
+                    key.component.clone(),
+                    key.path.clone(),
+                    key.version(world),
+                )
+            })
+            .collect();
+        live.record_receipt(
+            caller,
+            ReliableWriteReceipt {
+                key,
+                stamp,
+                committed_prefix: reverted_fields,
+                failed_op: None,
+                unattempted_suffix: 0,
+            },
+        );
+        Ok(FieldRevertResult {
+            stamp,
+            reverted_fields,
+            field_versions,
+        })
+    })
 }
 
 mod decode;

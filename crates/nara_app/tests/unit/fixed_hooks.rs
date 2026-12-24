@@ -154,3 +154,119 @@ fn restore_prunes_required_components_after_all_descriptors_write() {
         assert!(app.world().get::<Required>(owner).is_none());
     }
 }
+
+#[test]
+fn rollback_requires_checkpoints_and_known_compatible_plugins() {
+    use crate::{
+        Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
+    };
+    struct External<const UNKNOWN: bool>;
+    impl<const UNKNOWN: bool> Plugin for External<UNKNOWN> {
+        fn declaration() -> &'static PluginDeclaration {
+            static UNKNOWN_PLUGIN: PluginDeclaration =
+                PluginDeclaration::new(PluginId::new("test.unknown"), PluginCategory::Runtime);
+            static EXTERNAL: PluginDeclaration =
+                PluginDeclaration::new(PluginId::new("test.external"), PluginCategory::Runtime)
+                    .with_rollback_compatibility(RollbackCompatibility::Incompatible {
+                        reason: "external input",
+                    });
+            if UNKNOWN { &UNKNOWN_PLUGIN } else { &EXTERNAL }
+        }
+        fn build(&self, _: &mut App) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+    for unknown in [true, false] {
+        let mut app = App::new();
+        let empty = app.rollback_admission();
+        assert!(!empty.admitted);
+        assert_eq!(empty.registered_checkpoints, 0);
+        app.register_fixed_checkpoint::<Required>().unwrap();
+        assert!(app.rollback_admission().admitted);
+        if unknown {
+            app.add_plugin(External::<true>).unwrap();
+        } else {
+            app.add_plugin(External::<false>).unwrap();
+        }
+        let report = app.rollback_admission();
+        assert!(!report.admitted);
+        assert_eq!(report.registered_checkpoints, 1);
+        if unknown {
+            assert_eq!(report.unknown_plugins, [PluginId::new("test.unknown")]);
+        } else {
+            assert_eq!(
+                report.incompatible_plugins,
+                [(PluginId::new("test.external"), "external input")]
+            );
+        }
+    }
+}
+
+#[test]
+fn despawned_owner_rejects_before_rewinding_clock_or_clearing_messages() {
+    use crate::FixedTime;
+    use nara_ecs::{Message, Messages};
+    #[derive(Message, Clone)]
+    struct Input;
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Required>()
+        .unwrap()
+        .add_rollback_message::<Input>()
+        .unwrap();
+    let owner = app.world_mut().unwrap().spawn(Required(7)).id();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.write_message(Input).unwrap();
+    world.entity_mut(owner).despawn();
+    assert_eq!(
+        app.restore_fixed_timeline(&snapshot),
+        Err(FixedCheckpointError::DespawnedEntity {
+            entity: owner,
+            component: std::any::type_name::<Required>()
+        })
+    );
+    assert_eq!(app.world().resource::<FixedTime>().tick(), 1);
+    assert_eq!(app.world().resource::<Messages<Input>>().len(), 1);
+    assert!(!app.is_checkpoint_tainted());
+}
+
+#[test]
+fn failed_finalize_taints_all_future_checkpoint_operations() {
+    #[derive(Component, Clone)]
+    struct Persistent;
+    impl FixedCheckpoint for Persistent {
+        const KEY: &'static str = "test.persistent";
+        fn same_fixed_state(&self, _: &Self) -> bool {
+            true
+        }
+        fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+            out.flag(true);
+        }
+        fn prune(&mut self) -> bool {
+            true
+        }
+    }
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Persistent>().unwrap();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    let extra = app.world_mut().unwrap().spawn(Persistent).id();
+    assert_eq!(
+        app.restore_fixed_timeline(&snapshot),
+        Err(FixedCheckpointError::ComponentRestoreMismatch {
+            entity: extra,
+            component: std::any::type_name::<Persistent>()
+        })
+    );
+    assert!(app.is_checkpoint_tainted());
+    assert!(!app.rollback_admission().admitted);
+    assert_eq!(
+        app.capture_fixed_timeline().err(),
+        Some(FixedCheckpointError::TaintedWorld)
+    );
+    assert_eq!(
+        app.restore_fixed_timeline(&snapshot),
+        Err(FixedCheckpointError::TaintedWorld)
+    );
+}

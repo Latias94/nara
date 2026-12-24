@@ -251,3 +251,6 @@ fn native_atomic_saves_publish_one_revision_per_distinct_raw_payload() {
 
 #[path = "../support/project_reload_regressions.rs"]
 mod project_reload_regressions;
+
+#[path = "../support/reload_sync.rs"]
+mod reload_sync;

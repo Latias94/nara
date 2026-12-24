@@ -1244,3 +1244,214 @@ fn atomic_enum_root_replacement_invalidates_an_existing_variant_field() {
         Some(State::Active { hp: 2 })
     ));
 }
+
+#[test]
+fn same_tick_revert_is_atomic_and_shares_the_reliable_caller_window() {
+    let mut f = Fixture::new(Default::default());
+    let write = f.atomic(1, vec![f.write(8.0, None), f.write_y(4.0)]);
+    let receipt = f.receipt(write.clone());
+    let target = write.key;
+    let key = OperationKey {
+        op_id: 2,
+        request_digest: [8; 32],
+        ..target
+    };
+    let stamp = f.stamp;
+    let world = f.app.world_mut().unwrap();
+    assert_eq!(
+        revert_live_bridge_operation(world, stamp, false, key, target, stamp.into()),
+        Err(FieldRevertError::NotPaused)
+    );
+    let later = LiveSampleStamp {
+        fixed_tick: 8,
+        ..stamp
+    };
+    assert_eq!(
+        revert_live_bridge_operation(world, later, true, key, target, stamp.into()),
+        Err(FieldRevertError::FenceMismatch(FenceCheck::FixedTick))
+    );
+    assert_eq!(
+        revert_live_bridge_operation(world, later, true, key, target, later.into()),
+        Err(FieldRevertError::TickAdvanced {
+            expected: 7,
+            actual: 8
+        })
+    );
+    assert_eq!(
+        revert_live_bridge_operation(
+            world,
+            stamp,
+            true,
+            OperationKey {
+                session_epoch: 0,
+                ..key
+            },
+            target,
+            stamp.into()
+        ),
+        Err(FieldRevertError::SessionMismatch)
+    );
+    let result =
+        revert_live_bridge_operation(world, stamp, true, key, target, stamp.into()).unwrap();
+    assert_eq!(result.stamp, stamp);
+    assert_eq!(result.reverted_fields, 2);
+    assert_eq!(result.field_versions.len(), 2);
+    assert!(result.field_versions.iter().all(|entry| entry.3 == 2));
+    assert_eq!(
+        revert_live_bridge_operation(world, stamp, true, key, target, stamp.into()),
+        Err(FieldRevertError::AlreadyReverted)
+    );
+    assert!(
+        matches!(f.send(LiveBridgeRequest::LookupOperationStatus(key)), LiveBridgeResponse::OperationStatus(OperationStatus::Recorded { receipt }) if receipt.key == key)
+    );
+    assert_eq!(f.receipt(write), receipt);
+    let collision = f.atomic(2, vec![f.write(5.0, None)]);
+    assert_eq!(
+        f.send(LiveBridgeRequest::ReliableWrite(collision)),
+        LiveBridgeResponse::Error(LiveBridgeError::DigestMismatch)
+    );
+    assert_eq!(
+        f.field("translation.x"),
+        (ComponentValue::f64(1.0).unwrap(), 2)
+    );
+    assert_eq!(
+        f.field("translation.y"),
+        (ComponentValue::f64(20.0).unwrap(), 2)
+    );
+}
+
+#[test]
+fn revert_checks_all_fields_before_mutating_any_and_detects_aba() {
+    let mut f = Fixture::new(Default::default());
+    let write = f.batch(
+        1,
+        Default::default(),
+        vec![f.write(3.0, None), f.write_y(2.0)],
+    );
+    let target = f.receipt(write).key;
+    let key = OperationKey { op_id: 4, ..target };
+    let world = f.app.world_mut().unwrap();
+    let entity = resolve(world, f.target).unwrap();
+    world.get_mut::<Transform>(entity).unwrap().translation.x = 0.0;
+    assert_eq!(
+        revert_live_bridge_operation(world, f.stamp, true, key, target, Default::default()),
+        Err(FieldRevertError::ValueDrifted)
+    );
+    assert_eq!(
+        f.field("translation.y"),
+        (ComponentValue::f64(2.0).unwrap(), 1)
+    );
+    f.receipt(f.atomic(2, vec![f.write(3.0, None)]));
+    assert_eq!(
+        revert_live_bridge_operation(
+            f.app.world_mut().unwrap(),
+            f.stamp,
+            true,
+            key,
+            target,
+            Default::default()
+        ),
+        Err(FieldRevertError::VersionDrifted)
+    );
+    assert_eq!(
+        f.field("translation.y"),
+        (ComponentValue::f64(2.0).unwrap(), 1)
+    );
+}
+
+#[test]
+fn revert_restores_only_the_committed_prefix_including_repeated_writes() {
+    let mut f = Fixture::new(Default::default());
+    let batch = f.batch(
+        1,
+        Default::default(),
+        vec![
+            f.write(7.0, None),
+            f.write(9.0, None),
+            f.write(10.0, Some(0.0)),
+        ],
+    );
+    let receipt = f.receipt(batch);
+    assert_eq!(receipt.committed_prefix, 2);
+    let key = OperationKey {
+        caller_id: 10,
+        ..receipt.key
+    };
+    let result = revert_live_bridge_operation(
+        f.app.world_mut().unwrap(),
+        f.stamp,
+        true,
+        key,
+        receipt.key,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(result.reverted_fields, 1);
+    assert_eq!(
+        f.field("translation.x"),
+        (ComponentValue::f64(1.0).unwrap(), 3)
+    );
+}
+
+#[test]
+fn journal_eviction_does_not_reset_caller_watermarks_or_allow_missing_components() {
+    let mut f = Fixture::new(LiveReceiptLimits {
+        window_capacity: 1,
+        ..Default::default()
+    });
+    let first = f.atomic(1, vec![f.write(2.0, None)]);
+    let mut target = f.receipt(first.clone()).key;
+    for id in 2..=65 {
+        target = f.receipt(f.atomic(id, vec![f.write(3.0, None)])).key;
+    }
+    let key = OperationKey {
+        op_id: 66,
+        ..target
+    };
+    let world = f.app.world_mut().unwrap();
+    assert_eq!(
+        revert_live_bridge_operation(world, f.stamp, true, key, first.key, Default::default()),
+        Err(FieldRevertError::OperationNotFound)
+    );
+    let entity = resolve(world, f.target).unwrap();
+    world.entity_mut(entity).remove::<Transform>();
+    assert_eq!(
+        revert_live_bridge_operation(world, f.stamp, true, key, target, Default::default()),
+        Err(FieldRevertError::MissingComponent)
+    );
+    assert_eq!(
+        f.send(LiveBridgeRequest::ReliableWrite(first)),
+        LiveBridgeResponse::Error(LiveBridgeError::NotFoundOrExpired)
+    );
+}
+
+#[test]
+fn revert_keeps_write_only_values_private_and_rechecks_current_grants() {
+    let mut f = Fixture::new(Default::default());
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Transform>(RuntimeComponentPermissions::write_fields(["translation.x"
+        .parse()
+        .unwrap()]))
+        .unwrap();
+    f.app.world_mut().unwrap().insert_resource(caps.clone());
+    let target = f.receipt(f.atomic(1, vec![f.write(6.0, None)])).key;
+    let key = OperationKey { op_id: 2, ..target };
+    let world = f.app.world_mut().unwrap();
+    world.insert_resource(RuntimeCapabilities::default());
+    assert_eq!(
+        revert_live_bridge_operation(world, f.stamp, true, key, target, Default::default()),
+        Err(FieldRevertError::WriteFailed(LiveWriteError::Unauthorized))
+    );
+    world.insert_resource(caps);
+    revert_live_bridge_operation(world, f.stamp, true, key, target, Default::default()).unwrap();
+    assert_eq!(f.position(), 1.0);
+    assert_eq!(
+        f.send(LiveBridgeRequest::ReadField {
+            session_epoch: f.stamp.session_epoch,
+            target: f.target,
+            component: ComponentTypeId::new(Transform::COMPONENT_ID),
+            path: "translation.x".parse().unwrap()
+        }),
+        LiveBridgeResponse::Error(LiveBridgeError::ReadFailed(LiveWriteError::Unauthorized))
+    );
+}
