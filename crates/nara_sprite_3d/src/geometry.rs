@@ -42,6 +42,7 @@ pub(crate) struct Pose {
 #[derive(Clone, Copy)]
 pub(crate) struct Card<'a> {
     pub pose: Pose,
+    pub foot_y: f32,
     pub region: TextureRegion,
     pub flip_x: bool,
     pub flip_y: bool,
@@ -113,6 +114,10 @@ impl Sprite3d {
         let offset = offset + self.trim_offset * self.size * mirror(flip_x, flip_y);
         let [x, y] = axes(transform, self.facing_mode, toward);
         Card {
+            // Untrimmed canvas foot stays stable across animation frames.
+            foot_y: transform.translation().y
+                - x.y * pivot.x * self.size.x
+                - y.y * (pivot.y + 0.5) * self.size.y,
             pose: Pose {
                 center: transform.translation() + x * offset.x + y * offset.y,
                 right: x * (extent.x * 0.5),
@@ -141,7 +146,8 @@ impl Sprite3d {
         directions: Option<&Sprite3dDirectionalSet>,
         frame: Option<&SpriteFrameState>,
     ) -> Option<Vec3> {
-        let card = self.resolve(transform, toward_view, directions, frame);
+        let sprite = self.sanitized();
+        let card = sprite.resolve(transform, toward_view, directions, frame);
         if let Some(socket) = card
             .slice
             .and_then(|s| s.sockets.iter().find(|p| p.name == name))
@@ -149,8 +155,9 @@ impl Sprite3d {
             let p = socket.offset * 2. * mirror(card.flip_x, card.flip_y);
             return Some(card.pose.center + card.pose.right * p.x + card.pose.up * p.y);
         }
-        let p = frame?.socket_local_point(name, self.size, self.pivot, card.flip_x, card.flip_y)?
-            + self.trim_offset * self.size * mirror(card.flip_x, card.flip_y);
+        let p =
+            frame?.socket_local_point(name, sprite.size, sprite.pivot, card.flip_x, card.flip_y)?
+                + sprite.trim_offset * sprite.size * mirror(card.flip_x, card.flip_y);
         Some(transform.translation() + card.axes[0] * p.x + card.axes[1] * p.y)
     }
 }

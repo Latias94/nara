@@ -16,6 +16,7 @@ pub(super) struct Uniform {
     origin: V,
     eye: V,
     forward: V,
+    prev_depth_axis: V,
     sun: V,
     intensity: V,
     ambient: V,
@@ -49,6 +50,7 @@ impl Uniform {
             origin: v(origin),
             eye: view.eye.to_array(),
             forward: v(view.forward),
+            prev_depth_axis: v(view.temporal.prev_forward),
             sun: v(-light.sun_direction),
             intensity: v(light.sun_radiance.to_vec3()),
             ambient: v(light.ambient_color.to_vec3()),
@@ -109,9 +111,12 @@ pub(super) struct SpriteInstanceGpu {
     surface: V,
     lighting: V,
     flags: V,
+    silhouette: V,
+    gap_width: V,
 }
 
 pub(super) struct Item {
+    pub origin_exempt: bool,
     pub quad: Sprite3dPickQuad,
     pub sprite: Sprite3d,
     pub normal: Option<Arc<ImageAsset>>,
@@ -120,6 +125,11 @@ pub(super) struct Item {
     pub extent: Vec2,
 }
 impl Item {
+    pub fn silhouette_enabled(&self) -> bool {
+        self.sprite
+            .occluded_silhouette
+            .is_some_and(|rim| rim.strength > 0. && rim.outline_width_texels > 0.)
+    }
     pub fn key(&self) -> [Option<[u8; 32]>; 2] {
         [&self.quad.image, &self.normal].map(|i| i.as_ref().map(|i| i.content_hash().as_bytes()))
     }
@@ -191,18 +201,37 @@ impl Item {
                 1. - 2. * flag(q.flip_x),
                 1. - 2. * flag(q.flip_y),
             ],
+            silhouette: s.occluded_silhouette.map_or([0.; 4], |rim| {
+                rim.color.to_vec3().extend(rim.strength).to_array()
+            }),
+            gap_width: s.occluded_silhouette.map_or([0.; 4], |rim| {
+                // Pad the companion quad by 1.5 outline widths per side. Keep the
+                // vertex stage independent of texture bindings, including on WebGPU.
+                let pixels = q.image.as_ref().map_or(Vec2::ONE, |image| {
+                    let size = image.extent();
+                    Vec2::new(size.width as f32, size.height as f32) * (q.uv_max - q.uv_min)
+                });
+                let padding =
+                    (rim.outline_width_texels / pixels.max(Vec2::ONE)).min(Vec2::ONE) * 3.;
+                [
+                    rim.min_depth_gap,
+                    rim.outline_width_texels,
+                    padding.x,
+                    padding.y,
+                ]
+            }),
             tint: color(s.tint),
             outline: color(s.outline_color),
             rim: s.rim_color.to_vec3().extend(s.rim_strength).to_array(),
             surface: [
                 q.alpha_cutoff,
                 s.outline_width_texels,
-                s.flash_white.clamp(0., 1.),
-                s.reactive_strength.clamp(0., 1.),
+                s.flash_white,
+                s.reactive_strength,
             ],
             lighting: [
-                s.normal_bend.clamp(0., 1.),
-                s.wrap_diffuse.clamp(0., 1.),
+                s.normal_bend,
+                s.wrap_diffuse,
                 flag(s.receive_shadows),
                 flag(self.normal.is_some()),
             ],
@@ -221,13 +250,13 @@ impl Item {
 
 #[derive(Default)]
 pub(super) struct History {
-    committed: HashMap<Entity, Pose>,
-    pending: HashMap<Entity, Pose>,
+    committed: HashMap<Entity, (Pose, bool)>,
+    pending: HashMap<Entity, (Pose, bool)>,
     origin: [f64; 3],
     next_origin: [f64; 3],
 }
 impl History {
-    pub fn stage(&mut self, origin: [f64; 3], poses: impl Iterator<Item = (Entity, Pose)>) {
+    pub fn stage(&mut self, origin: [f64; 3], poses: impl Iterator<Item = (Entity, (Pose, bool))>) {
         self.pending.clear();
         self.pending.extend(poses);
         self.next_origin = origin;
@@ -239,14 +268,23 @@ impl History {
         }
         self.pending.clear();
     }
-    // The renderer has already expressed prev_origin in the new local frame.
+    // The renderer accounts for camera_origin_exempt in prev_origin. Only the
+    // entity's own spatial domain determines whether its old center moves.
     pub fn previous(&self, entity: Entity, prev_origin: Vec3, reset: bool) -> Option<Pose> {
         if reset {
             return None;
         }
-        let mut p = *self.committed.get(&entity)?;
+        let (mut p, exempt) = *self.committed.get(&entity)?;
+        if self.pending.get(&entity)?.1 != exempt {
+            return None;
+        }
         p.center = Vec3::from_array(std::array::from_fn(|i| {
-            (f64::from(p.center[i]) + (self.origin[i] - self.next_origin[i])
+            (f64::from(p.center[i])
+                + if exempt {
+                    0.
+                } else {
+                    self.origin[i] - self.next_origin[i]
+                }
                 - f64::from(prev_origin[i])) as f32
         }));
         Some(p)

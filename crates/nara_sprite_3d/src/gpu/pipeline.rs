@@ -15,6 +15,7 @@ pub(super) enum Pass {
     Normals,
     Velocity,
     Reactive,
+    OccludedSilhouette,
 }
 impl From<FeatureSurfaceOutputs> for Pass {
     fn from(output: FeatureSurfaceOutputs) -> Self {
@@ -34,11 +35,19 @@ impl Pass {
             Self::Normals => "fs_normals",
             Self::Velocity => "fs_velocity",
             Self::Reactive => "fs_reactive",
+            Self::OccludedSilhouette => "fs_occluded_silhouette",
+        }
+    }
+    fn vertex(self) -> &'static str {
+        if self == Self::OccludedSilhouette {
+            "vs_silhouette"
+        } else {
+            "vs_main"
         }
     }
     fn format(self) -> Option<Format> {
         match self {
-            Self::Color | Self::Normals => Some(Format::Rgba16Float),
+            Self::Color | Self::Normals | Self::OccludedSilhouette => Some(Format::Rgba16Float),
             Self::Velocity => Some(Format::Rg16Float),
             Self::Reactive => Some(Format::R8Unorm),
             _ => None,
@@ -113,10 +122,15 @@ fn layouts() -> [Vec<Entry>; 3] {
     ]
 }
 
+pub(super) struct Lighting {
+    textures: [wgpu::TextureView; 4],
+    pub group: wgpu::BindGroup,
+}
+
 pub(super) struct Pipelines {
     pub layouts: [wgpu::BindGroupLayout; 3],
     shader: wgpu::ShaderModule,
-    variants: HashMap<(Pass, u32), wgpu::RenderPipeline>,
+    variants: HashMap<(Pass, u32, bool), wgpu::RenderPipeline>,
     pub linear: wgpu::Sampler,
     compare: wgpu::Sampler,
     empty: wgpu::TextureView,
@@ -175,9 +189,10 @@ impl Pipelines {
         device: &wgpu::Device,
         kind: Pass,
         samples: u32,
+        mirrored: bool,
     ) -> wgpu::RenderPipeline {
         self.variants
-            .entry((kind, samples))
+            .entry((kind, samples, mirrored))
             .or_insert_with(|| {
                 let groups = self.layouts.each_ref().map(Some);
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -192,10 +207,25 @@ impl Pipelines {
                 };
                 let target = kind.format().map(|format| wgpu::ColorTargetState {
                     format,
-                    blend: (kind == Pass::Reactive).then_some(wgpu::BlendState {
-                        color: max,
-                        alpha: max,
-                    }),
+                    blend: match kind {
+                        Pass::Reactive => Some(wgpu::BlendState {
+                            color: max,
+                            alpha: max,
+                        }),
+                        Pass::OccludedSilhouette => Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        _ => None,
+                    },
                     write_mask: wgpu::ColorWrites::ALL,
                 });
                 let count = usize::from(target.is_some());
@@ -203,12 +233,23 @@ impl Pipelines {
                 let depth = depth_state(
                     Format::Depth32Float,
                     matches!(kind, Pass::Depth | Pass::Shadow | Pass::Color),
-                    wgpu::CompareFunction::GreaterEqual,
+                    if kind == Pass::OccludedSilhouette {
+                        wgpu::CompareFunction::Less
+                    } else {
+                        wgpu::CompareFunction::GreaterEqual
+                    },
                 );
                 RasterPipeline {
                     layout: Some(&layout),
-                    vertex: (&self.shader, "vs_main"),
-                    primitive: wgpu::PrimitiveState::default(),
+                    vertex: (&self.shader, kind.vertex()),
+                    primitive: wgpu::PrimitiveState {
+                        front_face: if mirrored {
+                            wgpu::FrontFace::Cw
+                        } else {
+                            wgpu::FrontFace::Ccw
+                        },
+                        ..Default::default()
+                    },
                     depth: Some(depth),
                     samples,
                     ..RasterPipeline::fullscreen(
@@ -227,29 +268,41 @@ impl Pipelines {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
         board: &ViewBlackboard<'_, '_>,
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        cached: &mut Option<Lighting>,
+    ) -> Result<(), WgpuRenderError> {
         let cloud = match board.optional_read(CLOUD)? {
             Some((texture, _)) => texture.clone(),
             None => gpu.white_image()?,
         };
-        Ok(bind_group(
+        let textures = [
+            view.shadow_cascades.map_or(&self.empty, |c| c.shadow_map),
+            view.screen_indirect_ao.unwrap_or(&self.screen.indirect),
+            view.contact_shadows.unwrap_or(&self.screen.contact_shadows),
+            &cloud,
+        ];
+        if cached
+            .as_ref()
+            .is_some_and(|old| old.textures.each_ref() == textures)
+        {
+            return Ok(());
+        }
+        let group = bind_group(
             gpu.device(),
             "sprite lighting",
             &self.layouts[2],
             &[
-                texture_binding(
-                    0,
-                    view.shadow_cascades.map_or(&self.empty, |c| c.shadow_map),
-                ),
+                texture_binding(0, textures[0]),
                 sampler_binding(1, &self.compare),
-                texture_binding(2, view.screen_indirect_ao.unwrap_or(&self.screen.indirect)),
-                texture_binding(
-                    3,
-                    view.contact_shadows.unwrap_or(&self.screen.contact_shadows),
-                ),
-                texture_binding(4, &cloud),
+                texture_binding(2, textures[1]),
+                texture_binding(3, textures[2]),
+                texture_binding(4, textures[3]),
             ],
-        ))
+        );
+        *cached = Some(Lighting {
+            textures: textures.map(Clone::clone),
+            group,
+        });
+        Ok(())
     }
 }
 
@@ -270,7 +323,7 @@ mod tests {
         .validate(&module)
         .unwrap();
         for (name, stage) in [
-            ("vs_main", Stages::VERTEX),
+            (kind.vertex(), Stages::VERTEX),
             (kind.entry(), Stages::FRAGMENT),
         ] {
             let index = module
@@ -343,6 +396,10 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn webgpu_core_silhouette() {
+        check(Pass::OccludedSilhouette)
     }
     #[test]
     fn webgpu_core_color() {

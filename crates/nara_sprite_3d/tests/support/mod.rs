@@ -312,3 +312,45 @@ impl Scene {
         (normal, velocity, mask)
     }
 }
+
+/// Opaque steel helmet, gold visor, plume, shield and sword, with a transparent margin.
+pub fn knight() -> Sprite3d {
+    let rows = [
+        "....................",
+        "....................",
+        "..........rrr.......",
+        ".........rr..r......",
+        ".......ssssss.......",
+        "......swwwwsss......",
+        "......sssssdds......",
+        "......dyyyyyyd..w...",
+        "......ssssssss..w...",
+        ".......dssssd...w...",
+        "....rrrsswwssr..w...",
+        "...yyyyysswsss..w...",
+        "...yrwrysssssddyyy..",
+        "...ywwwyddyddd..d...",
+        "...yrwrysssssr......",
+        "....yrydd..ddr......",
+        ".....ysss..sss......",
+        "....................",
+        "....................",
+        "....................",
+    ];
+    let pixels = rows
+        .iter()
+        .flat_map(|row| row.bytes())
+        .flat_map(|c| match c {
+            b's' => [85, 125, 167, 255],
+            b'w' => [191, 231, 255, 255],
+            b'd' => [12, 22, 41, 255],
+            b'y' => [255, 164, 31, 255],
+            b'r' => [200, 25, 13, 255],
+            _ => [0; 4],
+        })
+        .collect();
+    Sprite3d::new(image(20, pixels))
+        .with_size(Vec2::splat(2.5))
+        .with_pivot(Vec2::ZERO)
+        .with_facing_mode(Sprite3dFacingMode::Fixed)
+}

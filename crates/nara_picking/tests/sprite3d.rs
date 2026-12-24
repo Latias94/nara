@@ -127,3 +127,119 @@ fn sprites_compete_with_meshes_by_distance_then_entity() {
         assert_eq!(cast(&mut world, q, 0.5, 3., RenderLayers::ALL), Some(mesh));
     }
 }
+
+#[test]
+fn sheared_card_solves_both_axes() {
+    let mut q = quad(Entity::PLACEHOLDER);
+    q.image = None;
+    q.up_half = Vec3::new(1., 1., 0.);
+    let hit = |x| q.intersect_ray(Ray3d::new(Vec3::new(x, 0.75, 2.), Vec3::NEG_Z).unwrap(), 3.);
+    assert_eq!(hit(1.5).unwrap().uv, Vec2::new(0.875, 0.125));
+    assert!(hit(-0.75).is_none());
+}
+
+#[test]
+fn bilinear_cutoff_outline_and_atlas_clamp_match_coverage() {
+    let mut world = World::new();
+    let entity = world.spawn_empty().id();
+    let mut q = quad(entity);
+    let mut pick = |q: &Sprite3dPickQuad, x| cast(&mut world, q.clone(), x, 3., RenderLayers::ALL);
+    q.sharp_bilinear = false;
+    // At x=0.125 the interpolated alpha is 0.375, while nearest is transparent.
+    q.alpha_cutoff = 0.375;
+    assert_eq!(pick(&q, 0.125), Some(entity));
+    q.alpha_cutoff = 0.376;
+    assert_eq!(pick(&q, 0.125), None);
+    assert_eq!(pick(&q, 0.5), None);
+    q.outline_alpha = 1.;
+    q.outline_width_texels = 1.;
+    assert_eq!(pick(&q, 0.5), Some(entity));
+    q.uv_min.x = 0.5;
+    q.alpha_cutoff = 0.1;
+    q.outline_width_texels = 0.25;
+    assert_eq!(pick(&q, -0.99), None);
+}
+
+#[test]
+fn equal_depth_prefers_larger_sort_key_then_smaller_entity() {
+    let mut world = World::new();
+    let mut ids = [world.spawn_empty().id(), world.spawn_empty().id()];
+    ids.sort();
+    for (key, expected) in [(1., ids[1]), (0., ids[0]), (-1., ids[0])] {
+        let mut top = quad(ids[1]);
+        top.sort_key = key;
+        let mut snapshot = Sprite3dPickSnapshot::default();
+        snapshot.set_fallback_quads(vec![top, quad(ids[0])]);
+        world.insert_resource(snapshot);
+        let ray = Ray3d::new(Vec3::new(-0.5, 0., 2.), Vec3::NEG_Z).unwrap();
+        let mut state = SystemState::<RayPickQuery3d>::new(&mut world);
+        let hit = state
+            .get(&world)
+            .unwrap()
+            .cast(ray, RayPick3d::default())
+            .unwrap();
+        assert_eq!(hit.entity, expected);
+    }
+}
+
+#[test]
+fn excluded_camera_picks_nothing_even_with_live_fallback() {
+    use nara_render_frame::{
+        PresentedMeshes3d, PresentedRay3d, RenderFrameSourceGeneration, RenderPresentationStamp,
+        RenderTarget, RenderViewId, TargetMeshes,
+    };
+    use nara_window::WindowId;
+    let mut world = World::new();
+    let entity = world.spawn_empty().id();
+    let views = [
+        RenderViewId::try_acquire().unwrap(),
+        RenderViewId::try_acquire().unwrap(),
+    ];
+    let mut snapshot = Sprite3dPickSnapshot::default();
+    snapshot.set_fallback_quads(vec![quad(entity)]);
+    snapshot.set_view_quads(views[0], vec![]);
+    snapshot.set_view_quads(views[1], vec![quad(entity)]);
+    world.insert_resource(snapshot);
+    let presentation = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: Some(1.try_into().unwrap()),
+    };
+    let target = RenderTarget::Window(WindowId::PRIMARY);
+    world.init_resource::<PresentedMeshes3d>();
+    world.resource::<PresentedMeshes3d>().publish(
+        target,
+        TargetMeshes::new(
+            presentation,
+            [0.; 3],
+            views.map(|v| (v, vec![])).into(),
+            || true,
+        ),
+    );
+    for (view, expected) in views.into_iter().zip([None, Some(entity)]) {
+        let ray = PresentedRay3d {
+            view_layers: RenderLayers::layer(3).into(),
+            window: WindowId::PRIMARY,
+            frame_index: 1,
+            presentation,
+            target,
+            camera: world.spawn_empty().id(),
+            view,
+            ray: Ray3d::new(Vec3::new(-0.5, 0., 2.), Vec3::NEG_Z).unwrap(),
+            raster_position: Vec2::ZERO,
+            far_distance: None,
+        };
+        let mut state = SystemState::<RayPickQuery3d>::new(&mut world);
+        let query = state.get(&world).unwrap();
+        assert_eq!(
+            query
+                .cast_presented(ray, RayPick3d::default(), RenderLayers::ALL)
+                .map(|h| h.entity),
+            expected
+        );
+        assert_eq!(
+            query.occluder_distance(ray, RenderLayers::ALL),
+            expected.map(|_| 2.)
+        );
+    }
+}

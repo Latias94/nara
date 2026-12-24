@@ -1,7 +1,10 @@
-use crate::{Sprite3d, Sprite3dDirectionalSet, geometry::Card};
+use crate::{
+    Sprite3d, Sprite3dDirectionalSet, Sprite3dFacingMode, Sprite3dOccludedSilhouette,
+    Sprite3dShadowPolicy, Sprite3dSortMode, geometry::Card,
+};
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{AssetResolver, AssetServer, AssetStates, Assets, image::ImageAsset};
-use nara_core::Vec3;
+use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut};
 use nara_render_data::{
     CameraPresentationPoses, RenderLayers, Sprite3dPickQuad, Sprite3dPickSnapshot,
@@ -40,6 +43,71 @@ impl Plugin for Sprite3dSimulationPlugin {
     }
 }
 
+fn finite(value: f32, default: f32) -> f32 {
+    if value.is_finite() { value } else { default }
+}
+fn finite_pair(value: Vec2, default: Vec2) -> Vec2 {
+    Vec2::new(finite(value.x, default.x), finite(value.y, default.y))
+}
+fn linear(value: LinearRgb, default: LinearRgb) -> LinearRgb {
+    LinearRgb::new(
+        finite(value.r, default.r).max(0.),
+        finite(value.g, default.g).max(0.),
+        finite(value.b, default.b).max(0.),
+    )
+}
+fn color(value: Color, default: Color) -> Color {
+    Color::rgba(
+        finite(value.r, default.r).max(0.),
+        finite(value.g, default.g).max(0.),
+        finite(value.b, default.b).max(0.),
+        finite(value.a, default.a).clamp(0., 1.),
+    )
+}
+impl Sprite3d {
+    // Both extraction paths resolve geometry, thresholds and sort order from this copy.
+    pub(crate) fn sanitized(&self) -> Self {
+        let mut s = self.clone();
+        s.size = finite_pair(s.size, Vec2::ONE);
+        s.pivot =
+            finite_pair(s.pivot, Vec2::new(0., -0.5)).clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
+        s.trim_offset = finite_pair(s.trim_offset, Vec2::ZERO);
+        if !s.uv_rect.min.is_finite() || !s.uv_rect.size.is_finite() {
+            s.uv_rect = nara_sprite_anim::TextureRegion::FULL;
+        }
+        s.tint = color(s.tint, Color::WHITE);
+        s.flash_white = finite(s.flash_white, 0.).clamp(0., 1.);
+        s.outline_color = color(s.outline_color, Color::rgba(0., 0., 0., 0.));
+        s.outline_width_texels = finite(s.outline_width_texels, 1.).max(0.);
+        s.alpha_cutoff = finite(s.alpha_cutoff, 0.5).clamp(0., 1.);
+        s.normal_bend = finite(s.normal_bend, 0.).clamp(0., 1.);
+        s.wrap_diffuse = finite(s.wrap_diffuse, 0.).clamp(0., 1.);
+        s.rim_color = linear(s.rim_color, LinearRgb::WHITE);
+        s.rim_strength = finite(s.rim_strength, 0.).max(0.);
+        s.reactive_strength = finite(s.reactive_strength, 0.85).clamp(0., 1.);
+        s.sort_order = finite(s.sort_order, 0.);
+        if let Sprite3dSortMode::FootY { bias } = &mut s.sort_mode {
+            *bias = finite(*bias, 0.);
+        }
+        if let Sprite3dFacingMode::TiltedCylindrical { pitch_compensation } = &mut s.facing_mode {
+            *pitch_compensation = finite(*pitch_compensation, 0.).clamp(0., 1.);
+        }
+        if let Sprite3dShadowPolicy::ShadowProxy { size, y_offset } = &mut s.shadow_policy {
+            *size = finite_pair(*size, s.size);
+            *y_offset = finite(*y_offset, 0.);
+        }
+        if let Some(rim) = &mut s.occluded_silhouette {
+            let warm = Sprite3dOccludedSilhouette::warm_default();
+            rim.color = linear(rim.color, warm.color);
+            rim.strength = finite(rim.strength, warm.strength).clamp(0., 1.);
+            rim.min_depth_gap = finite(rim.min_depth_gap, warm.min_depth_gap).max(0.);
+            rim.outline_width_texels =
+                finite(rim.outline_width_texels, warm.outline_width_texels).max(0.);
+        }
+        s
+    }
+}
+
 impl Card<'_> {
     pub(crate) fn quad(
         &self,
@@ -59,20 +127,9 @@ impl Card<'_> {
         {
             return None;
         }
-        let cutoff = if sprite.alpha_cutoff.is_finite() {
-            sprite.alpha_cutoff.clamp(0., 1.)
-        } else {
-            0.5
-        };
-        let outline_alpha = if sprite.outline_color.a.is_finite() {
-            sprite.outline_color.a.clamp(0., 1.)
-        } else {
-            0.0
-        };
-        let outline_width = if sprite.outline_width_texels.is_finite() {
-            sprite.outline_width_texels.max(0.0)
-        } else {
-            0.0
+        let sort_key = match sprite.sort_mode {
+            Sprite3dSortMode::Default => sprite.sort_order,
+            Sprite3dSortMode::FootY { bias } => sprite.sort_order + bias - self.foot_y,
         };
         Some(Sprite3dPickQuad {
             entity,
@@ -84,12 +141,12 @@ impl Card<'_> {
             uv_max: self.region.max(),
             flip_x: self.flip_x,
             flip_y: self.flip_y,
-            alpha_cutoff: cutoff / sprite.tint.a,
+            alpha_cutoff: (sprite.alpha_cutoff / sprite.tint.a).min(f32::MAX),
             double_sided: sprite.double_sided,
             sharp_bilinear: sprite.sharp_bilinear,
-            outline_alpha,
-            outline_width_texels: outline_width,
-            sort_key: 0.0,
+            outline_alpha: sprite.outline_color.a,
+            outline_width_texels: sprite.outline_width_texels,
+            sort_key: finite(sort_key, 0.),
             image,
         })
     }
@@ -122,6 +179,7 @@ fn publish(
                 let transform = poses.as_ref().map_or(*global, |p| {
                     GlobalTransform::from_affine(p.resolve(entity, global))
                 });
+                let sprite = sprite.sanitized();
                 let image = sprite.image.inline_asset().cloned().or_else(|| {
                     AssetResolver::resolve_from(
                         Some(&sprite.image),
@@ -142,7 +200,7 @@ fn publish(
                     )
                     .quad(
                         entity,
-                        sprite,
+                        &sprite,
                         layers.copied().unwrap_or(sprite.render_layers),
                         image,
                     )
