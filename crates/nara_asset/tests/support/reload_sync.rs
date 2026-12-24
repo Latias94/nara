@@ -23,6 +23,9 @@ impl AssetLoader for Bytes {
         }
         Ok(bytes.to_vec())
     }
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous == candidate
+    }
 }
 
 fn setup(snapshot: bool) -> (tempfile::TempDir, App) {
@@ -345,4 +348,233 @@ fn first_present_after_a_missing_output_baseline_and_all_deferred_consumers() {
     });
     let receipt = complete(sync.poll(id, Default::default()));
     assert_eq!((receipt.status, receipt.reason), (Rejected, Some(Deferred)));
+}
+
+#[test]
+fn applied_products_must_survive_until_presentation() {
+    use nara_asset::{AssetServer, PreparedAsset, evict_runtime_asset};
+    for remove in [false, true] {
+        let (dir, mut app) = setup(false);
+        fs::write(dir.path().join("assets/entry.fixture"), b"changed").unwrap();
+        let id = request(&mut app, Presented);
+        assert_eq!(
+            drive(&mut app, id, frame(10)),
+            ReloadSyncPoll::Pending {
+                needs_present: true
+            }
+        );
+        let world = app.world_mut().unwrap();
+        let product = AssetProductRef::primary(fixtures::ENTRY.parse().unwrap());
+        let handle = world
+            .resource::<AssetServer>()
+            .get_product_handle::<Vec<u8>>(product)
+            .unwrap();
+        if remove {
+            assert!(
+                evict_runtime_asset::<Vec<u8>>(world, product)
+                    .unwrap()
+                    .is_some()
+            );
+        } else {
+            PreparedAsset::from_value(b"direct".to_vec())
+                .publish(world, handle)
+                .unwrap();
+        }
+        let receipt = complete(poll_sync(world, id, frame(11)));
+        assert_eq!(receipt.products[0].published_version, Some(2));
+        assert_eq!(
+            (receipt.status, receipt.reason, receipt.reached_stage),
+            (Rejected, Some(Superseded), Some(Applied))
+        );
+    }
+}
+
+#[test]
+fn consumer_decisions_are_scoped_to_the_generation_and_product() {
+    let mut sync = ReloadSyncCoordinator::default();
+    let id = sync.begin_request(Applied, vec![], LIMIT, None);
+    let generation = sync.input_generation();
+    let source = fixtures::ENTRY.parse().unwrap();
+    let primary = AssetProductRef::primary(source);
+    let auxiliary = AssetProductRef::named(source, "auxiliary").unwrap();
+    let proof = |product: AssetProductRef, generation, reason: Option<ReloadSyncReason>| {
+        ReloadConsumerProof {
+            consumer_id: 12,
+            kind: "scene".into(),
+            product_ref: Some(product.to_string()),
+            input_generation: Some(generation),
+            accepted: reason.is_none(),
+            reason,
+            detail: None,
+        }
+    };
+    sync.record_consumer_proof(proof(primary, generation, Some(Deferred)));
+    sync.record_consumer_proof(proof(primary, generation - 1, None));
+    sync.record_consumer_proof(proof(auxiliary, generation, None));
+    sync.record_consumer_proof(proof(auxiliary, generation + 1, Some(ConsumerRejected)));
+    let receipt = complete(sync.poll(id, Default::default()));
+    assert_eq!((receipt.status, receipt.reason), (Partial, Some(Deferred)));
+    assert_eq!(receipt.consumers.len(), 2);
+    assert!(
+        receipt
+            .consumers
+            .contains(&proof(primary, generation, Some(Deferred)))
+    );
+    assert!(
+        receipt
+            .consumers
+            .contains(&proof(auxiliary, generation, None))
+    );
+}
+
+#[test]
+fn submitted_frames_at_apply_cannot_prove_presentation() {
+    let mut sync = ReloadSyncCoordinator::default();
+    let id = sync.begin_request(Presented, vec![], LIMIT, Some(7));
+    let pending = ReloadSyncPoll::Pending {
+        needs_present: true,
+    };
+    assert_eq!(
+        sync.poll(
+            id,
+            ReloadPresentationState {
+                submitted_frame_index: Some(10),
+                ..frame(8)
+            }
+        ),
+        pending
+    );
+    assert_eq!(sync.poll(id, frame(9)), pending);
+    assert_eq!(sync.poll(id, frame(10)), pending);
+    let receipt = complete(sync.poll(
+        id,
+        ReloadPresentationState {
+            submitted_frame_index: Some(12),
+            ..frame(11)
+        },
+    ));
+    assert_eq!(
+        (receipt.status, receipt.reached_stage),
+        (Success, Some(Presented))
+    );
+}
+
+#[test]
+fn auxiliary_only_change_does_not_require_a_primary_consumer() {
+    use nara_asset::{ProjectReloadConsumer, ProjectReloadValidation, load_asset_product_sync};
+    let (_dir, entry, source) = fixtures::project(fixtures::compound_registry(), b"main|aux");
+    let mut app = fixtures::app(&source, Bytes);
+    let source = fixtures::ENTRY.parse().unwrap();
+    let primary = AssetProductRef::primary(source);
+    let auxiliary = AssetProductRef::named(source, "auxiliary").unwrap();
+    for product in [primary, auxiliary] {
+        load_asset_product_sync::<Vec<u8>>(app.world_mut().unwrap(), product).unwrap();
+    }
+    app.insert_resource(
+        ProjectReloadValidation::new(
+            |_| {
+                vec![ProjectReloadConsumer {
+                    id: 1,
+                    sources: [fixtures::ENTRY.parse().unwrap()].into(),
+                    defer: false,
+                }]
+            },
+            |_, _| Ok(None),
+        )
+        .with_product_filter(|_, _, product| {
+            product == AssetProductRef::primary(product.source_id())
+        }),
+    )
+    .unwrap();
+    fs::write(entry, b"main|new").unwrap();
+    let id = request(&mut app, Applied);
+    let receipt = complete(drive(&mut app, id, Default::default()));
+    assert_eq!(receipt.status, Success, "{receipt:?}");
+    assert!(receipt.consumers.is_empty());
+    assert_eq!(receipt.products.len(), 2);
+    assert!(
+        receipt
+            .products
+            .iter()
+            .any(|p| p.product_ref == primary.to_string()
+                && p.published_version == Some(1)
+                && p.reason == Some(Unchanged))
+    );
+    assert!(
+        receipt
+            .products
+            .iter()
+            .any(|p| p.product_ref == auxiliary.to_string() && p.published_version == Some(2))
+    );
+}
+
+#[test]
+fn evicted_target_is_rejected_even_when_no_sources_remain_to_queue() {
+    let (_dir, mut app) = setup(false);
+    let id = request(&mut app, Applied);
+    let product = AssetProductRef::primary(fixtures::ENTRY.parse().unwrap());
+    assert!(
+        nara_asset::evict_runtime_asset::<Vec<u8>>(app.world_mut().unwrap(), product)
+            .unwrap()
+            .is_some()
+    );
+    let receipt = complete(drive(&mut app, id, Default::default()));
+    assert_eq!(
+        (receipt.status, receipt.reason),
+        (Rejected, Some(ConsumerRejected))
+    );
+    assert_eq!(receipt.products.len(), 1);
+    assert_eq!(receipt.products[0].product_ref, product.to_string());
+    assert!(
+        receipt.products[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("no longer resident")
+    );
+}
+
+#[test]
+fn a_live_consumer_that_drops_its_subscription_completes_with_a_diagnostic() {
+    use nara_asset::{ProjectReloadConsumer, ProjectReloadValidation};
+    let (dir, mut app) = setup(false);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(ProjectReloadValidation::new(
+        |_| {
+            vec![ProjectReloadConsumer {
+                id: 42,
+                sources: [fixtures::ENTRY.parse().unwrap()].into(),
+                defer: false,
+            }]
+        },
+        |_, _| Ok(None),
+    ));
+    fs::write(dir.path().join("assets/entry.fixture"), b"changed").unwrap();
+    let id = request(&mut app, Applied);
+    app.world_mut()
+        .unwrap()
+        .insert_resource(ProjectReloadValidation::new(
+            |_| {
+                vec![ProjectReloadConsumer {
+                    id: 42,
+                    sources: Default::default(),
+                    defer: false,
+                }]
+            },
+            |_, _| Ok(None),
+        ));
+    let receipt = complete(drive(&mut app, id, Default::default()));
+    assert_eq!(
+        (receipt.status, receipt.reason),
+        (Rejected, Some(ConsumerRejected))
+    );
+    assert_eq!(receipt.consumers.len(), 1);
+    let proof = &receipt.consumers[0];
+    assert_eq!(proof.consumer_id, 42);
+    assert_eq!(
+        proof.product_ref.as_ref(),
+        Some(&receipt.products[0].product_ref)
+    );
+    assert_eq!(proof.input_generation, Some(receipt.input_generation));
+    assert!(proof.detail.as_deref().unwrap().contains("unsubscribed"));
 }

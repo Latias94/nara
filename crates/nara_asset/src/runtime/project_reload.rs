@@ -45,6 +45,7 @@ pub struct ProjectReloadConsumer {
 #[derive(Clone, Copy, bevy_ecs::resource::Resource)]
 pub struct ProjectReloadValidation {
     pub(crate) consumers: fn(&World) -> Vec<ProjectReloadConsumer>,
+    product_filter: Option<fn(&World, u64, AssetProductRef) -> bool>,
     validate: fn(
         &mut World,
         &mut ProjectReloadBatch,
@@ -62,7 +63,31 @@ impl ProjectReloadValidation {
         Self {
             consumers,
             validate,
+            product_filter: None,
         }
+    }
+
+    /// Refine source subscriptions to the exact products each consumer reads.
+    /// Source-only consumers subscribe to the primary product by default.
+    pub const fn with_product_filter(
+        mut self,
+        filter: fn(&World, u64, AssetProductRef) -> bool,
+    ) -> Self {
+        self.product_filter = Some(filter);
+        self
+    }
+
+    pub(crate) fn subscribes(
+        &self,
+        world: &World,
+        consumer: &ProjectReloadConsumer,
+        product: AssetProductRef,
+    ) -> bool {
+        consumer.sources.contains(&product.source_id())
+            && self.product_filter.map_or_else(
+                || product.is_primary(),
+                |filter| filter(world, consumer.id, product),
+            )
     }
 }
 
@@ -588,6 +613,19 @@ fn watched_project_product<'w>(
 }
 
 impl ProjectReload {
+    pub(crate) fn is_watched(world: &World, reference: AssetProductRef) -> bool {
+        let Some(handle) = world.resource::<AssetServer>().product_handle_id(reference) else {
+            return false;
+        };
+        world
+            .resource::<PublishedProjectImports>()
+            .entries
+            .get(&handle)
+            .is_some_and(|(slot, _)| {
+                watched_project_product(world, handle, slot.as_ref()).is_some()
+            })
+    }
+
     /// Freeze the watched slots and their versions before asynchronous work can replace them.
     pub(crate) fn sync_targets(
         world: &World,
@@ -622,7 +660,7 @@ impl ProjectReload {
                     .entry(id)
                     .or_default()
                     .products
-                    .push((reference, state.version().raw()));
+                    .insert(reference, state.version());
             }
         }
         (targets, overrides)

@@ -2175,6 +2175,13 @@ mod hot_reload {
                 .set_policy(id, policy);
             expected.push((id.raw(), reason));
         }
+        let unsubscribed = instantiate_scene_sync(world, scene, Default::default())
+            .unwrap()
+            .instance;
+        world
+            .resource_mut::<SceneHotReloadCoordinator>()
+            .set_policy(unsubscribed, RebuildInstance);
+        expected.push((unsubscribed.raw(), Some(ReloadSyncReason::ConsumerRejected)));
         write_scene(&path, FIRST, 2);
         let request = begin_sync(
             world,
@@ -2183,6 +2190,9 @@ mod hot_reload {
             Duration::from_secs(5),
             None,
         );
+        world
+            .resource_mut::<SceneHotReloadCoordinator>()
+            .clear_policy(unsubscribed);
         let receipt = loop {
             app.update_with_delta(Duration::ZERO).unwrap();
             if let ReloadSyncPoll::Complete(receipt) =
@@ -2202,6 +2212,20 @@ mod hot_reload {
                 .find(|proof| proof.consumer_id == id)
                 .unwrap();
             assert_eq!((proof.accepted, proof.reason), (reason.is_none(), reason));
+            assert_eq!(
+                proof.product_ref,
+                Some(AssetProductRef::primary(scene).to_string())
+            );
+            assert_eq!(proof.input_generation, Some(receipt.input_generation));
+            if id == unsubscribed.raw() {
+                assert!(proof.detail.as_deref().unwrap().contains("unsubscribed"));
+                assert!(
+                    app.world()
+                        .resource::<SceneManager>()
+                        .state(unsubscribed)
+                        .is_some()
+                );
+            }
         }
         assert_eq!(main_sector(app.world()).2, 2);
     }

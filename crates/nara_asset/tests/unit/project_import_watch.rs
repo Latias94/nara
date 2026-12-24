@@ -144,6 +144,7 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
                 task: None,
             });
         });
+    assert!(!crate::sync::is_sync_idle(app.world()));
     let queued = request(&mut app, queued);
     let project = request(&mut app, project);
 
@@ -274,6 +275,8 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
         }
     }
 
+    assert!(app.world().resource::<ReloadSyncCoordinator>().is_idle());
+    assert!(!crate::sync::is_sync_idle(app.world()));
     let noise = |app: &App, age: Duration| {
         let watcher = app
             .world()
@@ -318,6 +321,8 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
         thread::park_timeout(Duration::from_millis(1));
     }
     assert!(pending.try_recv().is_err());
+    noise(&app, Duration::ZERO);
+    assert!(!crate::sync::is_sync_idle(app.world()));
 }
 
 #[test]
@@ -544,4 +549,5 @@ fn observed_timeout_does_not_claim_application_before_task_update() {
     assert_eq!(receipt.status, ReloadSyncStatus::TimedOut);
     assert_eq!(receipt.reason, Some(ReloadSyncReason::Timeout));
     assert_eq!(receipt.reached_stage, Some(ReloadSyncStage::Observed));
+    assert!(!is_sync_idle(world));
 }
