@@ -1626,7 +1626,8 @@ class ProfileFeatureTests(unittest.TestCase):
                 self.assertTrue({"scene-cooked", "content"} <= set(features[dimension]))
                 self.assertIn(dimension, features[f"full-{dimension}"])
                 self.assertEqual(set(features[f"dev-{dimension}"]), {
-                    f"full-{dimension}", f"nav-bake-{dimension}", "asset-image-import", "shader-wesl", "debug-hud", "ui-source",
+                    f"full-{dimension}", f"nav-bake-{dimension}", "asset-image-import", "shader-wesl",
+                    "debug-hud", "ui-source", "texture-gen", "geometry-gen",
                 })
         check_boundaries.check_shipping_profile_features(features)
 

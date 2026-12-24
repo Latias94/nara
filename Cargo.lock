@@ -3259,6 +3259,7 @@ dependencies = [
  "nara_core",
  "nara_dev_runtime",
  "nara_ecs",
+ "nara_geometry_gen",
  "nara_gi_3d",
  "nara_input",
  "nara_nav",
@@ -3280,6 +3281,7 @@ dependencies = [
  "nara_scene",
  "nara_sprite_anim",
  "nara_test_support",
+ "nara_texture_gen",
  "nara_ui",
  "nara_vfx_3d",
  "nara_window",
@@ -3845,6 +3847,18 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "nara_geometry_gen"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_asset",
+ "nara_core",
+ "nara_render_data",
+ "nara_scene_data",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4546,6 +4560,17 @@ dependencies = [
  "nara_editor_play",
  "nara_manifest",
  "nara_ui",
+]
+
+[[package]]
+name = "nara_texture_gen"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_asset",
+ "nara_core",
+ "nara_render_data",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

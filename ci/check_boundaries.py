@@ -2119,6 +2119,14 @@ def main(argv=None):
     )
     check_dependencies("nara_ui", SHIPPING_BANS, "--no-default-features", "--features", "runtime", "--target", "all")
     check_dependencies("nara_sprite_anim", SPRITE_ANIM_BANS, "--all-features", "--target", "all")
+    for proc_crate in ("nara_texture_gen", "nara_geometry_gen"):
+        check_dependencies(
+            proc_crate,
+            re.compile(rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{native_devices})$"),
+            "--all-features",
+            "--target",
+            "all",
+        )
     check_dependencies("nara_cook", re.compile(r"^jagua-rs$"), "--all-features", "--target", "all")
     check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit|nara_render_data)$"), "--all-features", "--target", "all")
     check_dependencies("nara_scene_data", re.compile(r"^(?:nara_animation|spade|wgpu|winit)$"), "--all-features", "--target", "all")

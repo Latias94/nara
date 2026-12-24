@@ -19,6 +19,10 @@ pub mod debug_draw;
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 pub use nara_dev_runtime as dev_runtime;
+#[cfg(feature = "geometry-gen")]
+pub use nara_geometry_gen as geometry_gen;
+#[cfg(feature = "texture-gen")]
+pub use nara_texture_gen as texture_gen;
 
 macro_rules! cfg_desktop_os {
     ([$($extra:meta),*] $($body:tt)+) => {
