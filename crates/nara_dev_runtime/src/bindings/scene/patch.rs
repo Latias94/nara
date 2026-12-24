@@ -14,8 +14,6 @@ struct Journal {
 }
 struct Entry {
     key: OperationKey,
-    tick: u64,
-    inverse: Vec<FencedWrite>,
     reverted: bool,
     request: PatchOp,
 }
@@ -156,7 +154,6 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
         let lookup = key(k, entry.key.request_digest);
         return lookup_status(w, s, lookup, r);
     }
-    let mut old = vec![];
     let payload = match op {
         PatchOp::LookupOp { .. } => return lookup_status(w, s, key(k, [0; 32]), r),
         PatchOp::FieldWrite {
@@ -173,7 +170,6 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                 let path = field(&edit.path)?;
                 let (before, _) = read(w, s, target, &component, &path)?;
                 let hint = Some(before.kind());
-                old.push(before);
                 operations.push(FencedWrite {
                     operation: RuntimeOp::WriteField {
                         target,
@@ -204,53 +200,65 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             fence: f,
             ..
         } => {
-            let entry = w
-                .resource::<Journal>()
-                .entry(*t)
-                .ok_or("operation not found")?;
-            if t.caller_id != k.caller_id
-                || t.request_digest
-                    .is_some_and(|d| d != entry.key.request_digest)
+            let stored_target = w.resource::<Journal>().entry(*t).map(|e| e.key);
+            if let Some(entry_key) = stored_target
+                && t.request_digest
+                    .is_some_and(|d| d != entry_key.request_digest)
             {
                 r.status = Status::DigestMismatch;
-                return Err("target operation mismatch".into());
+                return Err("target operation digest mismatch".into());
             }
-            if entry.reverted || entry.inverse.is_empty() {
-                return Err("operation cannot be reverted".into());
-            }
-            if entry.tick != s.fixed_tick {
-                return Err("fixed tick advanced".into());
-            }
-            f.matches(stamp)
-                .map_err(|e| format!("fence mismatch: {e}"))?;
-            let target = entry.key;
-            let operations = entry.inverse.clone();
-            let payload = ReliableWritePayload {
-                fence: fence(*f),
-                expected_revision: None,
-                operations,
-                atomicity: LiveWriteAtomicity::AllOrNothing,
+            let target = OperationKey {
+                session_epoch: t.session_epoch,
+                caller_id: t.caller_id,
+                op_id: t.op_id,
+                request_digest: t
+                    .request_digest
+                    .or_else(|| stored_target.map(|e| e.request_digest))
+                    .unwrap_or([0; 32]),
             };
-            let digest = payload.digest().map_err(|e| e.to_string())?;
-            if k.request_digest.is_some_and(|d| d != digest) {
+            let revert_digest = op.digest().map_err(|e| e.to_string())?;
+            if k.request_digest.is_some_and(|d| d != revert_digest) {
                 r.status = Status::DigestMismatch;
                 return Err("digest mismatch".into());
             }
-            match revert_live_bridge_operation(
-                w,
-                s,
-                stamp.paused,
-                key(k, digest),
-                target,
-                fence(*f),
-            ) {
+            let revert_key = key(k, revert_digest);
+            match revert_live_bridge_operation(w, s, stamp.paused, revert_key, target, fence(*f)) {
                 Ok(result) => {
                     r.status = Status::Reverted;
                     r.committed_prefix = result.reverted_fields;
+                    for (addr, component, path, field_version) in result.field_versions {
+                        record_field_versions(w, s, addr, &component, &path, field_version);
+                        r.field_versions.push(FieldVersionEntry {
+                            entity: addr.entity.to_string(),
+                            component: component.to_string(),
+                            path: path.to_string(),
+                            field_version,
+                        });
+                    }
+                    let mut journal = w.resource_mut::<Journal>();
+                    for e in &mut journal.entries {
+                        if e.key.session_epoch == t.session_epoch
+                            && e.key.caller_id == t.caller_id
+                            && e.key.op_id == t.op_id
+                        {
+                            e.reverted = true;
+                        }
+                    }
+                    journal.entries.push_back(Entry {
+                        key: revert_key,
+                        reverted: true,
+                        request: op.clone(),
+                    });
+                    if journal.entries.len() > 256 {
+                        journal.entries.pop_front();
+                    }
                     return Ok(());
                 }
-                // This endpoint may have no native history. Replay the guarded inverse through the same atomic bridge.
-                Err(FieldRevertError::OperationNotFound) => payload,
+                Err(FieldRevertError::SessionMismatch) => {
+                    r.status = Status::SessionMismatch;
+                    return Err(FieldRevertError::SessionMismatch.to_string());
+                }
                 Err(e) => return Err(e.to_string()),
             }
         }
@@ -298,12 +306,10 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
     } else {
         r.status = Status::Applied
     }
-    let mut inverse = vec![];
-    for (i, write) in payload
+    for write in payload
         .operations
         .into_iter()
         .take(r.committed_prefix as usize)
-        .enumerate()
     {
         let RuntimeOp::WriteField {
             target,
@@ -314,48 +320,18 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
         else {
             continue;
         };
-        let (value, field_version) = read(w, s, target, &component, &path)?;
-        if let Some(e) = w.resource::<SceneManager>().resolve_live_entity(w, target) {
-            let mut prefix = path.segments().to_vec();
-            loop {
-                let parent = ComponentFieldPath::new(prefix.clone());
-                let version = if parent == path {
-                    field_version
-                } else {
-                    read(w, s, target, &component, &parent).map_or(field_version, |(_, v)| v)
-                };
-                w.resource_mut::<Journal>()
-                    .versions
-                    .insert((e, component.to_string(), parent.to_string()), version);
-                if prefix.pop().is_none() {
-                    break;
-                }
-            }
-        }
+        let (_, field_version) = read(w, s, target, &component, &path)?;
+        record_field_versions(w, s, target, &component, &path, field_version);
         r.field_versions.push(FieldVersionEntry {
             entity: target.entity.to_string(),
             component: component.to_string(),
             path: path.to_string(),
             field_version,
         });
-        if let Some(before) = old.get(i) {
-            inverse.push(FencedWrite {
-                operation: RuntimeOp::WriteField {
-                    target,
-                    component,
-                    path,
-                    value: before.clone(),
-                },
-                expected_value: Some(value),
-                expected_field_version: Some(field_version),
-            })
-        }
     }
     let mut journal = w.resource_mut::<Journal>();
     journal.entries.push_back(Entry {
         key,
-        tick: s.fixed_tick,
-        inverse,
         reverted: false,
         request: op.clone(),
     });
@@ -363,6 +339,33 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
         journal.entries.pop_front();
     }
     Ok(())
+}
+
+fn record_field_versions(
+    w: &mut World,
+    s: LiveSampleStamp,
+    target: LiveEntityAddress,
+    component: &ComponentTypeId,
+    path: &ComponentFieldPath,
+    field_version: u64,
+) {
+    if let Some(e) = w.resource::<SceneManager>().resolve_live_entity(w, target) {
+        let mut prefix = path.segments().to_vec();
+        loop {
+            let parent = ComponentFieldPath::new(prefix.clone());
+            let version = if parent == *path {
+                field_version
+            } else {
+                read(w, s, target, component, &parent).map_or(field_version, |(_, v)| v)
+            };
+            w.resource_mut::<Journal>()
+                .versions
+                .insert((e, component.to_string(), parent.to_string()), version);
+            if prefix.pop().is_none() {
+                break;
+            }
+        }
+    }
 }
 fn lookup_status(
     w: &mut World,

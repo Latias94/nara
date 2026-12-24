@@ -493,11 +493,8 @@ fn immediate_input_dispatches_gamepad_pointer_and_semantic_click_while_paused() 
     use nara_ui::{Ui, UiDocument};
     let mut app = App::new();
     app.add_message::<nara_input::InputEdge>().unwrap();
-    let mut doc = UiDocument::from_fretb(
-        include_bytes!("../../../nara_ui/tests/fixtures/simple.fretb"),
-        "PanelButton",
-    )
-    .unwrap();
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/simple.fretb"), "PanelButton").unwrap();
     doc.prepare_for_inspection(320., 200., 1.).unwrap();
     let mut ui = Ui::default();
     let surface = ui.mount_overlay(doc);

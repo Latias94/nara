@@ -570,6 +570,15 @@ pub enum PatchOp {
     },
 }
 
+impl PatchOp {
+    /// Deterministic BLAKE3 digest of the JSON representation for idempotency keys.
+    pub fn digest(&self) -> io::Result<[u8; 32]> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(*blake3::hash(&bytes).as_bytes())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchRequest {

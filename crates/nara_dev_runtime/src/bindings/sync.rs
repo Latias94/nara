@@ -4,14 +4,6 @@ use nara_asset::sync as asset;
 use nara_dev_protocol::session_rpc::*;
 use std::time::Duration;
 
-#[derive(nara_ecs::Resource)]
-struct PresentationFence {
-    id: u64,
-    frame: Option<u64>,
-    start: std::time::Instant,
-    timeout: Duration,
-}
-
 pub(super) fn install(p: &mut DevRuntimeProviders) {
     p.set_sync_handlers(
         Arc::new(|w, q, out| {
@@ -27,31 +19,9 @@ pub(super) fn install(p: &mut DevRuntimeProviders) {
                 timeout,
                 out.presented_frame,
             );
-            if q.target_stage == ReloadSyncStage::Presented {
-                w.insert_resource(PresentationFence {
-                    id,
-                    frame: out.presented_frame,
-                    start: std::time::Instant::now(),
-                    timeout,
-                });
-            }
             Ok(id)
         }),
         Arc::new(|w, id, output_applicable, out| {
-            // A coordinator can settle an unchanged reload immediately. A Presented
-            // receipt still needs an output newer than the request's baseline.
-            if let Some(f) = w.get_resource::<PresentationFence>()
-                && f.id == id
-                && output_applicable
-                && !out.device_lost
-                && !out.renderer_fallback
-                && (f.timeout.is_zero() || f.start.elapsed() < f.timeout)
-                && (out.presented_frame.is_none() || out.presented_frame == f.frame)
-            {
-                return DevSyncPoll::Pending {
-                    needs_present: true,
-                };
-            }
             match asset::poll_sync(
                 w,
                 id,
@@ -66,19 +36,7 @@ pub(super) fn install(p: &mut DevRuntimeProviders) {
                 asset::ReloadSyncPoll::Pending { needs_present } => {
                     DevSyncPoll::Pending { needs_present }
                 }
-                asset::ReloadSyncPoll::Complete(r) => {
-                    w.remove_resource::<PresentationFence>();
-                    let mut result = receipt(r);
-                    if result.target_stage == ReloadSyncStage::Presented
-                        && result.status == ReloadSyncStatus::Ok
-                        && out.renderer_fallback
-                    {
-                        result.status = ReloadSyncStatus::Partial;
-                        result.reached_stage = Some(ReloadSyncStage::Applied);
-                        result.reason = Some(ReloadSyncReason::RendererFallback);
-                    }
-                    DevSyncPoll::Complete(result)
-                }
+                asset::ReloadSyncPoll::Complete(r) => DevSyncPoll::Complete(receipt(r)),
             }
         }),
         Arc::new(asset::is_sync_idle),

@@ -321,12 +321,14 @@ impl ReloadSyncCoordinator {
                     }),
             );
         };
-        let failure = if active.receipt.status == ReloadSyncStatus::Rejected {
+        let failure = if active.receipt.target_stage == ReloadSyncStage::Presented
+            && !presentation.output_applicable
+        {
+            Some(UnsupportedMode)
+        } else if active.receipt.status == ReloadSyncStatus::Rejected {
             active.receipt.reason
         } else if active.receipt.target_stage != ReloadSyncStage::Presented {
             None
-        } else if !presentation.output_applicable {
-            Some(UnsupportedMode)
         } else if presentation.device_lost {
             Some(DeviceLost)
         } else if presentation.renderer_fallback {

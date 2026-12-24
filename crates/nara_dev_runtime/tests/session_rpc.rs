@@ -292,10 +292,26 @@ mod providers;
 #[cfg(feature = "asset")]
 #[test]
 fn sync_requires_a_new_presentation_and_rejects_headless() {
+    use nara_dev_runtime::{DevOutputStatus, DevRuntimeOutputDriver};
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     };
+    struct MockOutput(Arc<AtomicU64>);
+    impl DevRuntimeOutputDriver for MockOutput {
+        fn presented_frame(&self, _: &World) -> Option<u64> {
+            Some(self.0.load(Ordering::Acquire))
+        }
+        fn output_status(&self, _: &World) -> DevOutputStatus {
+            let frame = self.0.load(Ordering::Acquire);
+            DevOutputStatus {
+                presented_frame: Some(frame),
+                renderer_generation: Some(1),
+                renderer_fallback: false,
+                device_lost: false,
+            }
+        }
+    }
     let request = |lease_id| {
         Request::Sync(SyncRequest {
             lease_id,
@@ -308,13 +324,91 @@ fn sync_requires_a_new_presentation_and_rejects_headless() {
     let Response::Sync(receipt) = headless.rpc(request(headless.lease)) else {
         panic!()
     };
+    assert_eq!(receipt.status, ReloadSyncStatus::Rejected);
     assert_eq!(receipt.reason, Some(ReloadSyncReason::UnsupportedMode));
+
+    // Without a mounted project watcher, offscreen sync honestly reports MissingWatcher.
+    let mut unwatched = Session::with_mode(App::new(), DevLaunchMode::Offscreen);
+    let Response::Sync(receipt) = unwatched.rpc(request(unwatched.lease)) else {
+        panic!()
+    };
+    assert_eq!(receipt.status, ReloadSyncStatus::Rejected);
+    assert_eq!(receipt.reason, Some(ReloadSyncReason::MissingWatcher));
+
+    // With an observed reload coordinator batch, Presented waits for a fresh presentation frame
+    // without advancing simulation ticks.
     let mut s = Session::with_mode(App::new(), DevLaunchMode::Offscreen);
     let frame = Arc::new(AtomicU64::new(1));
     let output = frame.clone();
     s.mutate(|w| {
-        w.resource_mut::<DevRuntimeProviders>()
-            .set_output(move |_: &World| Some(output.load(Ordering::Acquire)))
+        let mut p = w.resource_mut::<DevRuntimeProviders>();
+        p.set_output(MockOutput(output));
+        p.set_sync_handlers(
+            Arc::new(|w, q, out| {
+                let id = w
+                    .get_resource_or_insert_with(nara_asset::sync::ReloadSyncCoordinator::default)
+                    .begin_request(
+                        nara_asset::sync::ReloadSyncStage::Presented,
+                        q.paths.clone(),
+                        Duration::from_millis(q.timeout_ms.unwrap_or(5000)),
+                        out.presented_frame,
+                    );
+                Ok(id)
+            }),
+            Arc::new(|w, id, output_applicable, out| {
+                match nara_asset::sync::poll_sync(
+                    w,
+                    id,
+                    nara_asset::sync::ReloadPresentationState {
+                        output_applicable,
+                        renderer_generation: out.renderer_generation,
+                        renderer_fallback: out.renderer_fallback,
+                        device_lost: out.device_lost,
+                        output_frame_index: out.presented_frame,
+                    },
+                ) {
+                    nara_asset::sync::ReloadSyncPoll::Pending { needs_present } => {
+                        nara_dev_runtime::DevSyncPoll::Pending { needs_present }
+                    }
+                    nara_asset::sync::ReloadSyncPoll::Complete(r) => {
+                        nara_dev_runtime::DevSyncPoll::Complete(ReloadSyncReceipt {
+                            request_id: r.request_id,
+                            target_stage: ReloadSyncStage::Presented,
+                            reached_stage: r.reached_stage.map(|s| match s {
+                                nara_asset::sync::ReloadSyncStage::Observed => {
+                                    ReloadSyncStage::Observed
+                                }
+                                nara_asset::sync::ReloadSyncStage::Applied => {
+                                    ReloadSyncStage::Applied
+                                }
+                                nara_asset::sync::ReloadSyncStage::Presented => {
+                                    ReloadSyncStage::Presented
+                                }
+                            }),
+                            status: match r.status {
+                                nara_asset::sync::ReloadSyncStatus::Ok => ReloadSyncStatus::Ok,
+                                nara_asset::sync::ReloadSyncStatus::Partial => {
+                                    ReloadSyncStatus::Partial
+                                }
+                                nara_asset::sync::ReloadSyncStatus::Rejected => {
+                                    ReloadSyncStatus::Rejected
+                                }
+                                nara_asset::sync::ReloadSyncStatus::TimedOut => {
+                                    ReloadSyncStatus::TimedOut
+                                }
+                            },
+                            reason: None,
+                            input_generation: r.input_generation,
+                            products: vec![],
+                            consumers: vec![],
+                            renderer_generation: r.renderer_generation,
+                            output_frame_index: r.output_frame_index,
+                        })
+                    }
+                }
+            }),
+            Arc::new(nara_asset::sync::is_sync_idle),
+        );
     });
     let seq = s.send(wire::encode_request(&request(s.lease)).unwrap());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -333,6 +427,7 @@ fn sync_requires_a_new_presentation_and_rejects_headless() {
         panic!()
     };
     assert_eq!(r.output_frame_index, Some(2));
+    assert_eq!(r.renderer_generation, Some(1));
     assert_eq!(r.reached_stage, Some(ReloadSyncStage::Presented));
     assert_eq!(s.rt.world().resource::<FixedTime>().tick(), 0);
 }
