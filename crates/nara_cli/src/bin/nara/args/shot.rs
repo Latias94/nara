@@ -6,9 +6,10 @@ use nara_project::workflow::shot::{ArchiveSelection, ShotOptions};
 
 use super::{Arguments, Command, text_arg, unknown_option, value_path};
 
-pub(super) fn parse_shot(mut arguments: Arguments) -> Result<Command, String> {
+pub(super) fn parse_capture(mut arguments: Arguments) -> Result<Command, String> {
     let mut seen = BTreeSet::new();
     let (mut scene, mut out, mut archive, mut helper) = (None, None, None, None);
+    let mut session = None;
     let mut settings = CaptureSettings::default();
     let mut timeout_secs = 120;
     while let Some(option) = arguments.next_project_option()? {
@@ -17,7 +18,8 @@ pub(super) fn parse_shot(mut arguments: Arguments) -> Result<Command, String> {
             return Err(unknown_option(&option));
         }
         match flag {
-            "--cook" | "--trusted" | "--json" => {}
+            "--cook" | "--offline" => {}
+            "--session" => session = Some(text_arg(&mut arguments, flag)?),
             "--scene" => scene = Some(text_arg(&mut arguments, flag)?),
             "--out" => out = Some(value_path(&mut arguments, flag)?),
             "--archive" => archive = Some(value_path(&mut arguments, flag)?),
@@ -33,12 +35,12 @@ pub(super) fn parse_shot(mut arguments: Arguments) -> Result<Command, String> {
         }
     }
     let cook = seen.contains("--cook");
-    let trusted = seen.contains("--trusted");
+    let trusted = arguments.trusted;
     if cook && archive.is_some() {
         return Err("--archive and --cook are mutually exclusive".into());
     }
-    if trusted && !cook {
-        return Err("--trusted requires --cook for nara shot".into());
+    if seen.contains("--offline") == session.is_some() {
+        return Err("capture requires either --offline or --session".into());
     }
     settings.validate()?;
     let archive = match archive {
@@ -50,16 +52,16 @@ pub(super) fn parse_shot(mut arguments: Arguments) -> Result<Command, String> {
         }),
         None => ArchiveSelection::Existing,
     };
-    Ok(Command::Shot {
+    Ok(Command::Capture {
+        session,
         project: arguments.project(),
         options: ShotOptions {
             scene,
-            out: out.ok_or("shot requires --out <image.png>")?,
+            out: out.ok_or("capture requires --out <image.png>")?,
             archive,
             helper,
             settings,
             timeout: Duration::from_secs(timeout_secs),
         },
-        json: seen.contains("--json"),
     })
 }

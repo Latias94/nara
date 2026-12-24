@@ -13,7 +13,7 @@ fn ui_compile_writes_a_mountable_image_and_check_is_read_only() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_nara"));
         command
             .current_dir(root)
-            .args(["ui", "compile", "--out=hud.fretb", "hud.fret"]);
+            .args(["build", "ui", "--out=hud.fretb", "hud.fret"]);
         if check {
             command.arg("--check");
         }

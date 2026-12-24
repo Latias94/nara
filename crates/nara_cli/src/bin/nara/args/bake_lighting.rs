@@ -6,7 +6,6 @@ use super::{Arguments, BakeLightingOptions, Command, text_arg, unknown_option, v
 
 pub(super) fn parse(mut args: Arguments) -> Result<Command, String> {
     let mut options = BakeLightingOptions::default();
-    let mut json = false;
     let mut seen = BTreeSet::new();
     while let Some(arg) = args.next_project_option()? {
         if !seen.insert(arg.clone()) {
@@ -32,7 +31,6 @@ pub(super) fn parse(mut args: Arguments) -> Result<Command, String> {
             Some("--include-direct") => options.include_direct = true,
             Some("--pin-baked") => options.pin_baked = true,
             Some("--dry-run") => options.dry_run = true,
-            Some("--json") => json = true,
             _ => return Err(unknown_option(&arg)),
         }
     }
@@ -43,7 +41,6 @@ pub(super) fn parse(mut args: Arguments) -> Result<Command, String> {
     Ok(Command::BakeLighting {
         project: args.project(),
         options,
-        json,
     })
 }
 

@@ -54,8 +54,8 @@ fn inspect_and_check_report_heightfield_products_and_reject_invalid_sources() {
     };
     let inspect = [
         "inspect",
+        "asset",
         ".",
-        "--asset",
         "terrain/hill.heightfield.ron",
         "--json",
     ];

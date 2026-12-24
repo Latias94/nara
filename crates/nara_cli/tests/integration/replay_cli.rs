@@ -54,6 +54,7 @@ fn write_log(root: &Path, name: &str, value: &Value) {
 fn compare(root: &Path, success: bool) -> Value {
     let output = cli(root)
         .args([
+            "verify",
             "replay",
             "compare",
             "expected.json",
@@ -105,6 +106,7 @@ fn tolerance_compare_is_read_only_and_reports_quantities_and_causal_order() {
         let output = cli(root)
             .env("CARGO", root.join("unavailable-cargo"))
             .args([
+                "verify",
                 "replay",
                 "compare",
                 "expected.json",
@@ -290,13 +292,23 @@ fn replay_metadata_round_trips_through_postcard_with_bounded_fields() {
 fn replay_rejects_missing_and_unknown_subcommands() {
     let fixture = tempfile::tempdir().unwrap();
     for (arguments, message) in [
-        (["replay"].as_slice(), "replay requires a subcommand"),
         (
-            &["replay", ".", "--trusted", "--log", "expected.json"],
+            ["verify", "replay"].as_slice(),
+            "replay requires a subcommand",
+        ),
+        (
+            &[
+                "verify",
+                "replay",
+                ".",
+                "--trusted",
+                "--log",
+                "expected.json",
+            ],
             "unknown replay subcommand \".\"",
         ),
         (
-            &["replay", "rn", "--help"],
+            &["verify", "replay", "rn", "--help"],
             "unknown replay subcommand \"rn\"",
         ),
     ] {
@@ -312,6 +324,7 @@ fn execution_requires_trust_and_validates_the_log_before_building() {
     let root = fixture.path();
     let output = cli(root)
         .args([
+            "verify",
             "replay",
             "run",
             ".",
@@ -329,6 +342,7 @@ fn execution_requires_trust_and_validates_the_log_before_building() {
     );
     let output = cli(root)
         .args([
+            "verify",
             "replay",
             "run",
             ".",
@@ -348,6 +362,7 @@ fn execution_requires_trust_and_validates_the_log_before_building() {
     write_log(root, "invalid.json", &invalid);
     let output = cli(root)
         .args([
+            "verify",
             "replay",
             "run",
             ".",
@@ -404,6 +419,7 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
     let run = |extra: &[&str]| {
         fixture_cli()
             .args([
+                "verify",
                 "replay",
                 "run",
                 ".",
@@ -526,8 +542,6 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
         fixture_cli()
             .args([
                 "verify",
-                ".",
-                "--suite",
                 "gameplay",
                 "--trusted",
                 "--log",
@@ -563,8 +577,6 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
         let output = fixture_cli()
             .args([
                 "verify",
-                ".",
-                "--suite",
                 "gameplay",
                 "--trusted",
                 "--budget",
@@ -700,6 +712,7 @@ fn trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host() 
         cli(root)
             .env("CARGO", root.join("unavailable-cargo"))
             .args([
+                "verify",
                 "replay",
                 "run",
                 ".",

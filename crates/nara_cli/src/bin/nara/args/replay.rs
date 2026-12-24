@@ -3,25 +3,24 @@ use std::{
     path::PathBuf,
 };
 
-use nara_cook::process::ProjectTrust;
 use nara_project::workflow::replay::{ReplayRunOptions, ReplayTolerancePolicy, ReplayVerification};
 
-use super::super::help;
 use super::{
     Arguments, Command, is_positional, push_features, text_arg, unknown_option, value_path,
     wants_help,
 };
 
-pub(super) fn parse_replay(mut arguments: Arguments) -> Result<Command, String> {
+pub(super) fn parse_replay(
+    mut arguments: Arguments,
+    help: &'static str,
+) -> Result<Command, String> {
     let subcommand = arguments
         .next()
         .ok_or("replay requires a subcommand. Use run or compare")?;
     let remaining = arguments.tokens.as_slice();
     match subcommand.to_str() {
-        Some("-h" | "--help") if remaining.is_empty() => Ok(Command::SubcommandHelp(help::REPLAY)),
-        Some("run" | "compare") if wants_help(remaining) => {
-            Ok(Command::SubcommandHelp(help::REPLAY))
-        }
+        Some("-h" | "--help") if remaining.is_empty() => Ok(Command::SubcommandHelp(help)),
+        Some("run" | "compare") if wants_help(remaining) => Ok(Command::SubcommandHelp(help)),
         Some("run") => parse_run(arguments),
         Some("compare") => parse_compare(arguments),
         _ => Err(format!(
@@ -33,10 +32,8 @@ pub(super) fn parse_replay(mut arguments: Arguments) -> Result<Command, String> 
 fn parse_compare(mut arguments: Arguments) -> Result<Command, String> {
     let (mut expected, mut actual) = (None, None);
     let mut rules = ReplayRules::default();
-    let mut json = false;
     while let Some(option) = arguments.next_option()? {
         match option.to_str() {
-            Some("--json") if !json => json = true,
             _ if expected.is_none() && is_positional(&option) => {
                 expected = Some(PathBuf::from(option));
             }
@@ -50,20 +47,16 @@ fn parse_compare(mut arguments: Arguments) -> Result<Command, String> {
         expected: expected.ok_or("missing expected replay log")?,
         actual: actual.ok_or("missing actual replay log")?,
         verification: rules.finish()?,
-        json,
     })
 }
 
 fn parse_run(mut arguments: Arguments) -> Result<Command, String> {
     let mut rules = ReplayRules::default();
-    let mut json = false;
-    let mut trust = ProjectTrust::Untrusted;
+    let trust = arguments.trust();
     let mut log = None;
     let mut options = ReplayRunOptions::default();
     while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
-            Some("--trusted") if trust == ProjectTrust::Untrusted => trust = ProjectTrust::Trusted,
-            Some("--json") if !json => json = true,
             Some("--log") if log.is_none() => log = Some(value_path(&mut arguments, "--log")?),
             Some("--wasm") if options.wasm.is_none() => {
                 options.wasm = Some(value_path(&mut arguments, "--wasm")?)
@@ -96,7 +89,6 @@ fn parse_run(mut arguments: Arguments) -> Result<Command, String> {
         log: log.ok_or("replay run requires --log <expected.json>")?,
         options,
         trust,
-        json,
     })
 }
 
