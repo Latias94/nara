@@ -30,11 +30,14 @@ fn rpc_guest() {
     let event = |tick| {
         wire::encode_event(&serde_json::from_value(json!({"channel":"runtime","level":"info","message":"progress","fixed_tick":tick,"session_epoch":7})).unwrap()).unwrap()
     };
+    let mut deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let Some(frame) = peer.try_recv().unwrap() else {
+            assert!(std::time::Instant::now() < deadline, "RPC guest stalled");
             thread::sleep(Duration::from_millis(2));
             continue;
         };
+        deadline = std::time::Instant::now() + Duration::from_secs(30);
         let seq = frame.sequence;
         if frame.topic == TOPIC_CONTROL {
             let request = DevControlRequest::from_frame(&frame).unwrap();
@@ -76,7 +79,7 @@ fn rpc_guest() {
                         .unwrap(),
                     )
                     .unwrap();
-                thread::sleep(Duration::from_millis(25));
+                peer.flush(Duration::from_secs(2)).unwrap();
                 SessionRpcResponse::Observe(ObserveResponse {
                     stamp,
                     view: q.view,
@@ -233,7 +236,7 @@ fn typed_rpc_and_interleaved_events_preserve_lease_sequence_and_drop_totals() {
             .output_frame_index,
         Some(10)
     );
-    thread::sleep(Duration::from_millis(250));
+    // The guest processes this request only after flushing all 128 events.
     session.readiness().unwrap();
     let drained = session.drain_events(&spool).unwrap();
     assert_eq!(session.drain_events(&spool).unwrap(), 0);
@@ -271,7 +274,7 @@ fn supervisor_arguments_validate_batches_and_preserve_operation_identity() {
 fn spawn_guest(tmp: &tempfile::TempDir) -> DevSession {
     DevSession::spawn(DevSessionSpec {
         executable: env::current_exe().unwrap(),
-        args: vec!["--exact".into(), "rpc_guest".into()],
+        args: vec!["--exact".into(), "rpc::rpc_guest".into()],
         working_dir: tmp.path().into(),
         launch: DevLaunchConfig::new(DevLaunchMode::Headless),
         startup_timeout: Duration::from_secs(10),
@@ -310,9 +313,7 @@ fn rpc_overflow_replies_without_starving_control() {
         assert!(std::time::Instant::now() < deadline);
         match host.send_frame(frame.clone()) {
             Ok(id) => break id,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(1))
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::yield_now(),
             Err(e) => panic!("{e}"),
         }
     };
@@ -339,7 +340,7 @@ fn rpc_overflow_replies_without_starving_control() {
                 assert_eq!(frame.sequence, seq);
                 break;
             }
-            thread::sleep(Duration::from_millis(1));
+            thread::yield_now();
         }
     }
     loop {
@@ -351,7 +352,7 @@ fn rpc_overflow_replies_without_starving_control() {
             );
             break;
         }
-        thread::sleep(Duration::from_millis(1));
+        thread::yield_now();
     }
 }
 

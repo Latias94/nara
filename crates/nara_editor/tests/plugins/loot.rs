@@ -304,7 +304,7 @@ fn external_loot_table_survives_unload_restore_and_cook() {
 
 fn exercise_plugin() {
     use nara_editor::blueprints::{
-        compile_editor_blueprint, editor_text_cache, find_key, mount_pane_surface,
+        editor_text_cache, find_key, load_editor_module, mount_pane_surface,
     };
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("loot");
@@ -375,7 +375,7 @@ fn exercise_plugin() {
         ["60.0%", "40.0%"],
     );
     let (surface, _mount) = mount_pane_surface(
-        compile_editor_blueprint().unwrap(),
+        &load_editor_module().unwrap(),
         "InspectorPane",
         store,
         &mut editor_text_cache(false),

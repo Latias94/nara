@@ -1,5 +1,5 @@
 use super::*;
-use crate::panels::get_bool;
+use nara_editor::panels::get_bool;
 use std::{fs, time::Duration};
 
 use nara_core::DocumentId;
@@ -90,50 +90,6 @@ fn phase_seven_prefab_stage_breadcrumbs_are_bounded_and_returnable() {
     assert_eq!(stack.active().unwrap().label, "Variant");
     assert!(stack.exit());
     assert!(!stack.exit());
-}
-
-#[test]
-fn workbench_prefab_stage_opens_edits_saves_and_returns_to_parent_scene() {
-    with_workbench_stack(|| {
-        let (project, initial) = fixture();
-        drop(initial);
-        let mut ui = Workbench::new(project.path());
-        assert_eq!(get_bool(&ui.scene.store, "nara.stage.active"), Some(false));
-        let scene_tab_id = ui.workspace().active_tab().id;
-        let prefab_entity = ui
-            .document()
-            .entities
-            .iter()
-            .find(|row| row.prefab.is_some())
-            .expect("fixture scene should contain a prefab instance")
-            .id;
-        ui.workspace().select([prefab_entity]);
-        ui.frame();
-        ui.command(CMD_OPEN_PREFAB_STAGE);
-        assert_ne!(ui.workspace().active_tab().id, scene_tab_id);
-        assert_eq!(ui.workspace().prefab_stage_breadcrumbs().len(), 2);
-        assert_eq!(get_bool(&ui.scene.store, "nara.stage.active"), Some(true));
-        let label = get_str(&ui.scene.store, "nara.stage.label").unwrap();
-        assert!(
-            label.contains(" › "),
-            "unexpected breadcrumb label: {label}"
-        );
-        let prefab_root = ui.document().entities[0].id;
-        assert!(
-            ui.workspace()
-                .apply(nara_editor_core::EditorCommand::Rename {
-                    entity: prefab_root,
-                    name: "Stage Updated Prefab".into(),
-                })
-        );
-        ui.save_shortcut();
-        assert!(!ui.workspace().session().is_dirty());
-        ui.command(CMD_EXIT_PREFAB_STAGE);
-        assert_eq!(ui.workspace().active_tab().id, scene_tab_id);
-        assert_eq!(ui.workspace().prefab_stage_breadcrumbs().len(), 0);
-        assert_eq!(get_bool(&ui.scene.store, "nara.stage.active"), Some(false));
-    })
-    .unwrap();
 }
 
 #[test]

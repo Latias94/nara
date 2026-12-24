@@ -122,7 +122,7 @@ impl EditorApp {
         } else {
             sync_extension_panel(instance, &mut store, self.workspace.as_ref());
         }
-        let (mut ui, mount) = mount_pane_surface(self.blueprint.clone(), template, store, text)?;
+        let (mut ui, mount) = mount_pane_surface(&self.blueprint, template, store, text)?;
         register_shortcut_commands(&mut ui);
 
         let custom = self
@@ -234,7 +234,7 @@ impl EditorApp {
         let (mount, warning) = match custom {
             Some(Ok(mounted)) => (Ok(mounted), None),
             other => (
-                mount_pane_surface(self.blueprint.clone(), "ExtensionPane", seed(), text),
+                mount_pane_surface(&self.blueprint, "ExtensionPane", seed(), text),
                 other.and_then(Result::err),
             ),
         };
@@ -397,7 +397,7 @@ impl EditorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack};
+    use crate::blueprints::{editor_text_cache, load_editor_module, with_workbench_stack};
     use nara_core::vfs::VfsPath;
     use nara_editor_core::{
         EditorAssetAction, EditorExtensionBundle, EditorExtensionId, EditorValidationCommand,
@@ -413,7 +413,7 @@ mod tests {
             descriptor.backends = wgpu::Backends::empty();
             let mut text = editor_text_cache(false);
             let (mut app, surfaces) = EditorApp::build(
-                compile_editor_blueprint().unwrap(),
+                load_editor_module().unwrap(),
                 &mut text,
                 wgpu::Instance::new(descriptor),
                 Arc::default(),

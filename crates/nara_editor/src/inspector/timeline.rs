@@ -152,7 +152,7 @@ impl InspectorPanel {
         view.zoom_at(x, factor).is_ok() && *view != before
     }
 
-    pub(crate) fn move_timeline_key(&mut self, handle: u64, local_x: f32, ws: &mut Workspace) {
+    pub fn move_timeline_key(&mut self, handle: u64, local_x: f32, ws: &mut Workspace) {
         let t = &mut self.transport;
         let Some(editor) = &mut self.animation.editor else {
             return;
@@ -188,7 +188,7 @@ impl InspectorPanel {
         }
     }
 
-    pub(crate) fn seed_timeline(store: &mut DataStore) {
+    pub fn seed_timeline(store: &mut DataStore) {
         crate::panels::set_i64(store, "nara.timeline.drag_kind", Self::KEY_DRAG_KIND);
         animation::AnimationInspector::seed(store);
         for field in [
@@ -215,7 +215,7 @@ impl InspectorPanel {
         set_value(store, "nara.timeline.ticks", list([]));
         set_value(store, "nara.timeline.lanes", list([]));
     }
-    pub(crate) fn animation_preview(
+    pub fn animation_preview(
         &self,
         ws: &Workspace,
     ) -> Option<(
@@ -245,7 +245,7 @@ impl InspectorPanel {
     pub(crate) fn timeline_playing(&self) -> bool {
         self.transport.playing
     }
-    pub(crate) fn sync_timeline(
+    pub fn sync_timeline(
         &mut self,
         store: &mut DataStore,
         ws: &Workspace,
@@ -465,12 +465,7 @@ impl InspectorPanel {
         t.publish_clock(store);
     }
 
-    pub(crate) fn timeline_command(
-        &mut self,
-        action: &str,
-        store: &mut DataStore,
-        ws: &mut Workspace,
-    ) {
+    pub fn timeline_command(&mut self, action: &str, store: &mut DataStore, ws: &mut Workspace) {
         if let Err(error) = self.run_timeline_command(action, store, ws) {
             self.animation.error = error.to_string();
             ws.warn(format!("Timeline: {error}"));

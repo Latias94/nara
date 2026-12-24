@@ -5,7 +5,6 @@ use fret_host::services::{
     FileDialogOutcome, MenuActivation, MenuProviderEvent, NativeMenuProvider, NativeMenuRevision,
     QueuedFileDialogProvider,
 };
-use nara_core::Vec2;
 
 use super::*;
 
@@ -46,97 +45,6 @@ impl NativeMenuProvider for MockMenuProvider {
     fn drain_events(&mut self) -> Vec<MenuProviderEvent> {
         std::mem::take(&mut *self.pending.borrow_mut())
     }
-}
-
-#[test]
-fn phase3_presets_2d_and_3d_undo_cleanly_and_mark_dirty() {
-    with_workbench_stack(|| {
-        let (project_2d, _ws) = fixture();
-        let mut ui = Workbench::new(project_2d.path());
-        set_value(
-            &mut ui.hierarchy.store,
-            "nara.hierarchy.presets",
-            preset_items(false),
-        );
-        let presets_path = ui.hierarchy.store.path("nara.hierarchy.presets");
-        assert_eq!(
-            ui.hierarchy
-                .store
-                .get(presets_path)
-                .and_then(|v| v.as_list())
-                .map(<[fret_core::UiValue]>::len),
-            Some(4)
-        );
-        let initial_len = ui.workspace().session().preview_scene().entities.len();
-        assert!(!ui.workspace().has_dirty_documents());
-
-        for cmd in [CMD_SPRITE, CMD_POINTLIGHT2D, CMD_CAMERA2D] {
-            ui.command(cmd);
-            assert_eq!(
-                ui.workspace().session().preview_scene().entities.len(),
-                initial_len + 1
-            );
-            assert!(ui.workspace().has_dirty_documents());
-            assert!(ui.workspace().undo());
-            assert_eq!(
-                ui.workspace().session().preview_scene().entities.len(),
-                initial_len
-            );
-        }
-
-        // Frame selected on a non-sprite 2D preset (Camera 2D) centers cleanly.
-        ui.command(CMD_CAMERA2D);
-        ui.command(CMD_FRAME);
-        ui.command(CMD_RESET);
-
-        let project_3d = copy_vault_project();
-        let mut ui3d = Workbench::new(project_3d.path());
-        set_value(
-            &mut ui3d.hierarchy.store,
-            "nara.hierarchy.presets",
-            preset_items(true),
-        );
-        let presets_3d_path = ui3d.hierarchy.store.path("nara.hierarchy.presets");
-        assert_eq!(
-            ui3d.hierarchy
-                .store
-                .get(presets_3d_path)
-                .and_then(|v| v.as_list())
-                .map(<[fret_core::UiValue]>::len),
-            Some(6)
-        );
-        assert_eq!(
-            ui3d.app.viewport.mode,
-            crate::viewport::ViewportMode::ThreeD
-        );
-        let initial_3d = ui3d.workspace().session().preview_scene().entities.len();
-        for cmd in [
-            CMD_CUBE,
-            CMD_SPHERE,
-            CMD_DIRECTIONALLIGHT,
-            CMD_POINTLIGHT,
-            CMD_CAMERA3D,
-        ] {
-            ui3d.command(cmd);
-            assert_eq!(
-                ui3d.workspace().session().preview_scene().entities.len(),
-                initial_3d + 1
-            );
-            assert!(ui3d.workspace().has_dirty_documents());
-            ui3d.app.sync_chrome(STATUS_BAR, &mut ui3d.status.store);
-            let status_text = get_str(&ui3d.status.store, "nara.status.text").unwrap_or_default();
-            assert!(
-                status_text.contains(" * · "),
-                "dirty status text should contain ' * · ': {status_text:?}"
-            );
-            assert!(ui3d.workspace().undo());
-            assert_eq!(
-                ui3d.workspace().session().preview_scene().entities.len(),
-                initial_3d
-            );
-        }
-    })
-    .unwrap();
 }
 
 #[test]
@@ -270,23 +178,6 @@ fn phase3_external_file_drop_imports_supported_and_rejects_unsafe_or_conflicting
         assert_eq!(in_sub.len(), 1);
         assert_eq!(in_sub[0].as_str(), "props/prop.3d.wesl");
         assert!(project.path().join("assets/props/prop.3d.wesl").is_file());
-    })
-    .unwrap();
-}
-
-#[test]
-fn phase3_reset_camera_returns_to_default_framing() {
-    with_workbench_stack(|| {
-        let (project, _ws) = fixture();
-        let mut ui = Workbench::new(project.path());
-        ui.app.viewport.camera_2d = nara_editor_viewport::viewport::ViewportCamera2D::new(
-            ui.app.viewport.camera_2d.panel_size(),
-            nara_editor_viewport::viewport::WorldPoint(Vec2::new(500.0, -300.0)),
-            4.0,
-        )
-        .unwrap();
-        ui.command(CMD_RESET);
-        assert!(ui.app.viewport.camera_2d.zoom() < 4.0);
     })
     .unwrap();
 }

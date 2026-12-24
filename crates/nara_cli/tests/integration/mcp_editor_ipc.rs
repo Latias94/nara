@@ -169,7 +169,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 assert!(Instant::now() < deadline, "client did not connect");
-                thread::sleep(Duration::from_millis(2));
+                thread::yield_now();
             }
             Err(error) => panic!("{error}"),
         }
@@ -595,7 +595,7 @@ fn unix_socket_proves_peer_and_rejects_non_private_discovery() {
                 Ok((stream, _)) => break stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline);
-                    thread::sleep(Duration::from_millis(2));
+                    thread::yield_now();
                 }
                 Err(error) => panic!("{error}"),
             }

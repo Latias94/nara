@@ -242,9 +242,9 @@ impl Thumbnails {
     }
 }
 
-#[cfg(test)]
 impl AssetsPanel {
-    pub(crate) fn thumbnail(&self, path: &str) -> Option<&Arc<AssetThumbnail>> {
+    /// Return a loaded thumbnail on the current page, if available.
+    pub fn thumbnail(&self, path: &str) -> Option<&Arc<AssetThumbnail>> {
         self.thumbnails
             .tiles
             .iter()
@@ -253,10 +253,12 @@ impl AssetsPanel {
             .as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn thumbnail_generation(&self) -> std::sync::Weak<AtomicU64> {
         Arc::downgrade(&self.thumbnails.generation)
     }
 
+    #[cfg(test)]
     pub(crate) fn thumbnail_stats(&self) -> (u64, usize, usize) {
         let state = &self.thumbnails;
         (
@@ -269,7 +271,7 @@ impl AssetsPanel {
 
 impl AssetsPanel {
     /// Synchronous capture barrier. Live frames only poll completed work.
-    pub(crate) fn flush_thumbnails(
+    pub fn flush_thumbnails(
         &mut self,
         store: &mut DataStore,
         ws: &Workspace,

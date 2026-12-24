@@ -69,8 +69,25 @@ const ICONS: &[(&str, &[u8])] = &[
 ];
 
 pub(crate) fn publish(store: &mut DataStore) -> anyhow::Result<()> {
-    for &(name, svg) in ICONS {
-        store.publish_icon_svg(name, svg)?;
+    const KIT: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/editor_icons.rs"));
+    // All panes share immutable geometry and the renderer's mask IDs.
+    static DECODED: std::sync::LazyLock<anyhow::Result<Vec<(&str, Icon)>>> =
+        std::sync::LazyLock::new(|| {
+            ICONS
+                .iter()
+                .chain(KIT)
+                .map(|&(name, svg)| {
+                    let icon = Icon::from_svg_bytes(svg)
+                        .ok_or_else(|| anyhow::anyhow!("invalid editor icon {name}"))?;
+                    Ok((name, icon))
+                })
+                .collect()
+        });
+    for (name, icon) in DECODED
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+    {
+        store.publish_icon(name, icon.clone())?;
     }
     Ok(())
 }

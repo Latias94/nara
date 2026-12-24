@@ -30,7 +30,7 @@ pub fn clearance_overlay_from_report(
     }
 }
 
-pub(super) fn read_layout(tree: &UiTree, node: NodeId, scale: f32) -> Option<ViewportLayout> {
+pub fn read_layout(tree: &UiTree, node: NodeId, scale: f32) -> Option<ViewportLayout> {
     let bounds = tree.bounds(node)?;
     Some(ViewportLayout {
         origin: Vec2::new(bounds.x, bounds.y),
@@ -62,27 +62,26 @@ impl EditorViewport {
         }))
     }
 
-    #[cfg(test)]
-    pub(crate) fn present_for_test(&mut self, ws: &Workspace, tree: &UiTree, node: NodeId) {
-        self.sync_workspace(ws);
-        let layout = read_layout(tree, node, 1.0).expect("viewport bounds");
+    /// Publish the interaction snapshot for a CPU-only host using its explicit camera.
+    /// GPU hosts must wait for a successful texture submission and call presented().
+    pub fn present_headless(
+        &mut self,
+        session: &EditorSession,
+        layout: ViewportLayout,
+    ) -> Option<&ViewportSnapshot> {
+        if self.gpu.is_some() || self.last_revision?.document != session.stamp() {
+            return None;
+        }
         self.pending_frame = false;
         self.apply_layout(layout);
-        self.pending_snapshot = self.snapshot(ws.session(), layout).map(Rc::new);
+        self.pending_snapshot = Some(Rc::new(self.snapshot(session, layout)?));
         self.presented();
-        assert!(self.presented_snapshot.is_some(), "presented test snapshot");
+        self.presented_snapshot.as_deref()
     }
 
-    #[cfg(test)]
-    pub(crate) fn update_drop_preview_for_test(&mut self, tree: &UiTree, node: NodeId) {
-        if let Some(layout) = read_layout(tree, node, 1.0) {
-            self.update_drop_preview(tree, node, layout);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_drop_preview(&self) -> bool {
-        self.drop_preview.is_some()
+    /// Read the frame currently used for picking and placement.
+    pub fn presented_snapshot(&self) -> Option<&ViewportSnapshot> {
+        self.presented_snapshot.as_deref()
     }
 
     pub fn presented(&mut self) {
@@ -286,12 +285,12 @@ impl EditorViewport {
         }
     }
 
-    pub(super) fn update_drop_preview(
-        &mut self,
-        tree: &UiTree,
-        node: NodeId,
-        layout: ViewportLayout,
-    ) {
+    pub fn has_drop_preview(&self) -> bool {
+        self.drop_preview.is_some()
+    }
+
+    /// Recompute drag feedback from the last presented frame and current host layout.
+    pub fn update_drop_preview(&mut self, tree: &UiTree, node: NodeId, layout: ViewportLayout) {
         let next = if self.mode != ViewportMode::ThreeD || self.view_mode_3d().is_game_camera() {
             None
         } else {
@@ -463,8 +462,7 @@ impl EditorViewport {
         LocalSceneSpatialQuery::default().raycast(document, ray, max_distance, None)
     }
 
-    #[cfg(test)]
-    pub(super) fn gizmo_3d(
+    pub fn gizmo_3d(
         &self,
         session: &EditorSession,
     ) -> Option<nara_editor_viewport::viewport3d::Gizmo3d> {

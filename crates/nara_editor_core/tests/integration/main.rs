@@ -1,7 +1,10 @@
+mod animation_graph_preview;
 mod compact_asset_reference;
 #[cfg(any(unix, windows))]
 mod editor_session;
+mod extensions;
 mod inspector;
+mod level_tools_and_timeline;
 mod outliner;
 #[cfg(any(unix, windows))]
 mod project_authoring;

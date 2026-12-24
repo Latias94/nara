@@ -438,7 +438,7 @@ impl Host {
                 Instant::now() < deadline,
                 "editor control request timed out"
             );
-            thread::sleep(Duration::from_millis(1));
+            thread::yield_now();
         };
         assert_eq!(reply.request_id, 42);
         reply.response

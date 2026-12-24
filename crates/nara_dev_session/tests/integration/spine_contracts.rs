@@ -119,7 +119,7 @@ fn background_op_manager_handles_panics_cancel_races_eviction_and_small_pages() 
             break status;
         }
         assert!(Instant::now() < deadline, "panicking op stayed Running");
-        thread::sleep(Duration::from_millis(5));
+        thread::yield_now();
     };
     assert_eq!(settled.state, BackgroundOpState::Failed);
 
@@ -135,7 +135,15 @@ fn background_op_manager_handles_panics_cancel_races_eviction_and_small_pages() 
     let cancelled = mgr.cancel(&op.op_id).expect("cancel existing op");
     assert_eq!(cancelled.state, BackgroundOpState::Cancelled);
     release_tx.send(()).unwrap();
-    thread::sleep(Duration::from_millis(30));
+    // Report publication and the terminal state check share the manager lock.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while mgr.status(&op.op_id).unwrap().report_id.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "cancelled worker did not publish its report"
+        );
+        thread::yield_now();
+    }
     assert_eq!(
         mgr.status(&op.op_id).unwrap().state,
         BackgroundOpState::Cancelled
@@ -155,7 +163,7 @@ fn background_op_manager_handles_panics_cancel_races_eviction_and_small_pages() 
             .is_some_and(|s| s.state == BackgroundOpState::Running)
         {
             assert!(Instant::now() < wait);
-            thread::sleep(Duration::from_millis(2));
+            thread::yield_now();
         }
     }
     assert!(mgr.list_ops().len() <= 64);

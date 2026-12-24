@@ -30,7 +30,7 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn active_selection_mut(&mut self) -> Result<&mut SelectionState, EditorError> {
+    pub fn active_selection_mut(&mut self) -> Result<&mut SelectionState, EditorError> {
         let id = self.active_tab().id;
         self.documents.selection_mut(id)
     }

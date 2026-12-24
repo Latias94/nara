@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use fret_host::{HostConfig, HostSession};
 use nara_editor::{
     app::{DEFAULT_WINDOW_SIZE, EditorApp},
-    blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack},
+    blueprints::{editor_text_cache, load_editor_module, with_workbench_stack},
     docking,
     verify::{SharedVerifyOutcome, VerifyConfig},
     viewport::create_shared_gpu,
@@ -121,7 +121,7 @@ fn run_editor(cli: CliOptions) -> Result<()> {
         capture_frames: cli.capture_frames,
     });
 
-    let blueprint = with_workbench_stack(compile_editor_blueprint)??;
+    let blueprint = with_workbench_stack(load_editor_module)??;
     let mut text = editor_text_cache(true);
     let (gpu_config, instance) = create_shared_gpu()?;
     let gpu_errors = Arc::clone(&gpu_config.errors);

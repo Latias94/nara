@@ -2,9 +2,12 @@ mod assets;
 mod autosave;
 mod documents;
 #[cfg(test)]
+#[path = "../../tests/support/projects.rs"]
 mod fixtures;
 #[cfg(test)]
-pub(crate) use fixtures::migrate_fixture_assets;
+use crate::verify::copy_relay_project;
+#[cfg(test)]
+pub(crate) use fixtures::{copy_vault_project, fixture, migrate_fixture_assets};
 pub mod hot_reload;
 pub mod jobs;
 mod live;
@@ -536,33 +539,6 @@ impl Drop for Workspace {
         self.shutdown();
     }
 }
-#[cfg(test)]
-pub(crate) fn copy_vault_project() -> tempfile::TempDir {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference-game-3d");
-    let project = tempfile::tempdir().unwrap();
-    std::fs::copy(root.join("nara.toml"), project.path().join("nara.toml")).unwrap();
-    let assets = project.path().join("assets");
-    std::fs::create_dir(&assets).unwrap();
-    for file in std::fs::read_dir(root.join("assets")).unwrap() {
-        let file = file.unwrap();
-        if file.file_type().unwrap().is_file() {
-            std::fs::copy(file.path(), assets.join(file.file_name())).unwrap();
-        }
-    }
-    migrate_fixture_assets(project.path()).unwrap();
-    project
-}
-
-#[cfg(test)]
-pub(crate) fn fixture() -> (tempfile::TempDir, Workspace) {
-    let copy = crate::verify::copy_relay_project(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference-game"),
-    )
-    .unwrap();
-    let workspace = Workspace::open(copy.path(), ProjectTrust::Untrusted, None).unwrap();
-    (copy, workspace)
-}
-
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
