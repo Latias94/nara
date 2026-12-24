@@ -353,6 +353,7 @@ pub fn blend_atmosphere(
             aperture_f_stop: target.aperture_f_stop,
             focal_length_mm: target.focal_length_mm,
             max_blur_px: 0.,
+            ..Default::default()
         });
         if !lens_active {
             mix!(v, dof, focus_distance, aperture_f_stop, focal_length_mm);

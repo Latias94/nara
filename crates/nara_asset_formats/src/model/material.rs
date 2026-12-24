@@ -145,6 +145,8 @@ pub struct Material3dDescriptor {
     pub anisotropy_rotation: f32,
     pub height_scale: f32,
     pub use_vertex_colors: bool,
+    /// Uses sharp pixel-art bilinear filtering (`fwidth`-clamped texel transitions) on color maps.
+    pub sharp_bilinear: bool,
     pub base_color_texture: Option<TextureBinding3d>,
     /// Roughness uses the green channel and metallic uses the blue channel.
     pub metallic_roughness_texture: Option<TextureBinding3d>,
@@ -201,6 +203,7 @@ impl Default for Material3dDescriptor {
             anisotropy_rotation: 0.0,
             height_scale: 0.0,
             use_vertex_colors: false,
+            sharp_bilinear: false,
             base_color_texture: None,
             metallic_roughness_texture: None,
             normal_texture: None,

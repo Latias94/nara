@@ -50,9 +50,11 @@ impl From<RenderFeature3dCascades<'_>> for CascadeUniform {
         Self {
             matrices: csm.matrices.map(|matrix| matrix.to_cols_array_2d()),
             splits: csm.splits.to_array(),
-            texel_sizes: Vec3::from_array(csm.texel_sizes).extend(0.0).to_array(),
+            texel_sizes: Vec3::from_array(csm.texel_sizes)
+                .extend(csm.pcss[0])
+                .to_array(),
             inverse_depth_spans: Vec3::from_array(csm.inverse_depth_spans)
-                .extend(0.0)
+                .extend(csm.pcss[1])
                 .to_array(),
             depth_axis: csm.depth_axis.to_array(),
             filter: csm.filter.extend(0.0).to_array(),

@@ -633,6 +633,8 @@ pub struct RenderFeature3dCascades<'a> {
     pub is_dominant: bool,
     /// Depth bias, normal bias, and filtering radius in texels.
     pub filter: Vec3,
+    /// Optional PCSS parameters `[light_angular_radius_rad, penumbra_scale]`; zero disables PCSS.
+    pub pcss: [f32; 2],
     /// View-space split distances `[s0, s1, s2]` and cascade blend overlap in `w`.
     pub splits: Vec4,
     /// World-space texel size for each cascade (`0..3`).

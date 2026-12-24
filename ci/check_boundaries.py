@@ -56,7 +56,7 @@ STOCK_WASM_SHADER_COMPILERS = re.compile(rf"^(?:naga|nara_shader_build)$|{RUNTIM
 PHYSICS_3D_PACKAGES = r"^(?:nara_physics3d|(?:rapier|parry)3d.*|rerecast)$"
 RENDER_3D_EXTENSIONS = (
     "nara_render_3d_extract", "nara_render_3d_passes", "nara_gpu_driven_3d", "nara_ibl_3d",
-    "nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d",
+    "nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d", "nara_sprite_3d",
 )
 RENDER_3D_EXTENSIONS_PATTERN = "|".join(RENDER_3D_EXTENSIONS)
 NET_HOST_PACKAGES = r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_window|nara_render_.*|nara_ui|nara_audio)$"
@@ -269,9 +269,9 @@ def check_webgpu_binding_budgets():
         "cargo", "test", "--locked", "--lib",
         "-p", "nara_pbr_shader", "-p", "nara_gpu_driven_3d", "-p", "nara_ibl_3d",
         "-p", "nara_render_3d", "-p", "nara_render_3d_extract", "-p", "nara_render_3d_passes",
-        "-p", "nara_world_3d", "-p", "nara_gi_3d",
+        "-p", "nara_world_3d", "-p", "nara_gi_3d", "-p", "nara_sprite_3d",
         "-p", "nara_vfx_3d", "-p", "nara_post_process_3d", "-p", "nara_render_2d",
-        "--features", "nara_world_3d/render,nara_vfx_3d/wgpu,nara_render_2d/wgpu,nara_render_2d/sprite-render", "webgpu_core_",
+        "--features", "nara_world_3d/render,nara_sprite_3d/wgpu,nara_vfx_3d/wgpu,nara_render_2d/wgpu,nara_render_2d/sprite-render", "webgpu_core_",
     ], check=True)
 
 
@@ -331,6 +331,23 @@ def check_vfx_3d_runtime():
         "nara_vfx_3d", re.compile(rf"{renderer}|{RUNTIME_WESL.pattern}"),
         "--no-default-features", "--features", "runtime", "--target", "all",
         required=("nara_app", "nara_render_data", "nara_scene"),
+    )
+
+
+def check_sprite_3d_boundaries():
+    renderer = r"^(?:wgpu|winit|nara_pbr_shader|nara_render_core|nara_render_3d|nara_shader_build)$"
+    physics_backends = r"nara_physics[23]d|(?:rapier|parry)[23]d.*"
+    forbidden_sim = rf"{renderer}|{RUNTIME_WESL.pattern}|{EDITOR_PACKAGE_PATTERN}|^(?:{physics_backends}|nara_input|nara_camera_rig|nara_picking|nara_asset_authoring)$"
+    check_dependencies(
+        "nara_sprite_3d", re.compile(forbidden_sim),
+        "--no-default-features", "--features", "runtime", "--target", "all",
+        required=("nara_app", "nara_render_data", "nara_scene", "nara_sprite_anim"),
+    )
+    forbidden_gpu = rf"{EDITOR_PACKAGE_PATTERN}|^(?:winit|{physics_backends}|nara_input|nara_camera_rig|nara_picking|nara_asset_authoring)$"
+    check_dependencies(
+        "nara_sprite_3d", re.compile(forbidden_gpu),
+        "--no-default-features", "--features", "wgpu", "--target", "all",
+        required=("nara_render_3d", "nara_pbr_shader", "nara_sprite_anim"),
     )
 
 
@@ -2024,6 +2041,7 @@ def main(argv=None):
     check_headless_3d_simulation()
     check_camera_and_picking_boundaries()
     check_vfx_3d_runtime()
+    check_sprite_3d_boundaries()
     check_pbr_ownership()
     if not args.skip_webgpu_tests:
         check_webgpu_binding_budgets()
@@ -2034,7 +2052,7 @@ def main(argv=None):
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     wasm = ("--target", "wasm32-unknown-unknown")
     profile_bans = {
-        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_gpu_driven_3d|nara_ibl_3d|nara_world_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
+        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_gpu_driven_3d|nara_ibl_3d|nara_world_3d|nara_sprite_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
         "nav-2d": SHIPPING_BANS.pattern,
         "nav-3d": SHIPPING_BANS.pattern,
     }

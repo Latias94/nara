@@ -1275,6 +1275,7 @@ fn depth_of_field_separates_near_focus_and_far_layers() {
             aperture_f_stop: 0.7,
             focal_length_mm: 250.0,
             max_blur_px: 14.0,
+            ..Default::default()
         });
     });
     let output = frame(&mut runner);
@@ -1947,6 +1948,7 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
                 aperture_f_stop: 0.7,
                 focal_length_mm: 250.0,
                 max_blur_px: 16.0,
+                ..Default::default()
             },
             TaaSettings::default(),
         ));

@@ -3279,6 +3279,7 @@ dependencies = [
  "nara_render_host",
  "nara_save",
  "nara_scene",
+ "nara_sprite_3d",
  "nara_sprite_anim",
  "nara_test_support",
  "nara_texture_gen",
@@ -3844,6 +3845,7 @@ dependencies = [
  "nara_render_data",
  "nara_render_host",
  "nara_scene",
+ "nara_sprite_3d",
  "tempfile",
  "thiserror 2.0.21",
  "wgpu",
@@ -4534,6 +4536,32 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "nara_sprite_3d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "naga",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_pbr_shader",
+ "nara_post_process_3d",
+ "nara_reflect",
+ "nara_render_3d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_render_host",
+ "nara_render_shaders",
+ "nara_scene",
+ "nara_shader_build",
+ "nara_sprite_anim",
+ "serde",
+ "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]

@@ -790,6 +790,14 @@ pub struct Water3d {
     /// Mirrors the reflection UV horizontally (`1 - u`), matching standard right-handed
     /// mirrored reflection cameras. Set `false` if the reflection target is pre-flipped.
     pub planar_reflection_flip_x: bool,
+    /// Quantizes water ripple evaluation to a world-space texel grid (texels per meter).
+    /// Zero preserves smooth analytical water.
+    #[schema(default)]
+    pub pixel_ripple_texels_per_meter: f32,
+    /// Quantizes direct specular highlights into discrete pixel-art steps.
+    /// Zero preserves smooth GGX specular shading.
+    #[schema(default)]
+    pub specular_steps: u32,
     pub render_layers: RenderLayers,
 }
 
@@ -816,6 +824,8 @@ impl Default for Water3d {
             fresnel_f0: 0.02,
             roughness: 0.16,
             planar_reflection_flip_x: true,
+            pixel_ripple_texels_per_meter: 0.0,
+            specular_steps: 0,
             render_layers: RenderLayers::DEFAULT,
         }
     }
@@ -1088,6 +1098,8 @@ impl Water3d {
         with_refraction_strength(refraction_strength: f32),
         with_ssr_strength(ssr_strength: f32),
         with_roughness(roughness: f32),
+        with_pixel_ripple_texels_per_meter(pixel_ripple_texels_per_meter: f32),
+        with_specular_steps(specular_steps: u32),
         with_render_layers(render_layers: RenderLayers),
     );
 

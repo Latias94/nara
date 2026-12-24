@@ -83,6 +83,7 @@ members = [
     "crates/nara_save",
     "crates/nara_scene",
     "crates/nara_scene_data",
+    "crates/nara_sprite_3d",
     "crates/nara_texture_gen",
     "crates/nara_ui",
     "crates/nara_ui_derive",
@@ -163,6 +164,7 @@ nara_render_settings = { version = "0.1.0", path = "crates/nara_render_settings"
 nara_save = { version = "0.1.0", path = "crates/nara_save" }
 nara_scene = { version = "0.1.0", path = "crates/nara_scene" }
 nara_scene_data = { version = "0.1.0", path = "crates/nara_scene_data" }
+nara_sprite_3d = { version = "0.1.0", path = "crates/nara_sprite_3d", default-features = false }
 nara_texture_gen = { version = "0.1.0", path = "crates/nara_texture_gen", default-features = false }
 nara_ui = { version = "0.1.0", path = "crates/nara_ui", default-features = false }
 nara_ui_derive = { version = "0.1.0", path = "crates/nara_ui_derive" }
@@ -271,6 +273,7 @@ nara_render_host = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true }
 nara_save = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
+nara_sprite_3d = { workspace = true, optional = true }
 nara_texture_gen = { workspace = true, optional = true }
 nara_ui = { workspace = true, optional = true, features = ["runtime"] }
 nara_vfx_3d = { workspace = true, optional = true }
@@ -354,7 +357,9 @@ picking-3d = ["runtime-input", "runtime-window", "scene-3d", "dep:nara_render_co
 ragdoll = ["physics-3d", "animation-3d", "nara_physics3d/ragdoll"]
 audio-occlusion-3d = ["audio", "physics-3d", "nara_audio/occlusion-3d"]
 world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_world_3d"]
+sprite-3d-sim = ["scene-3d", "sprite-anim", "dep:nara_render_data", "dep:nara_sprite_3d", "nara_sprite_3d/runtime"]
 render-3d = ["sprite-anim", "animation-3d", "render-wgpu", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu"]
+sprite-3d = ["render-3d", "sprite-3d-sim", "nara_sprite_3d/wgpu"]
 world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
 gi-3d = ["render-3d", "dep:nara_gi_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
@@ -375,6 +380,7 @@ shader-reflect = [
     "nara_post_process?/shader-reflect",
     "nara_pbr_shader?/shader-reflect",
     "nara_render_3d?/shader-reflect",
+    "nara_sprite_3d?/shader-reflect",
     "nara_world_3d?/shader-reflect",
 ]
 shader-wesl = ["shader-reflect", "nara_render_core/shader-wesl", "nara_post_process?/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
@@ -402,6 +408,7 @@ serde = [
     "nara_render_2d?/serde",
     "nara_render_core?/serde",
     "nara_render_data?/serde",
+    "nara_sprite_3d?/serde",
     "nara_sprite_anim?/serde",
     "nara_window?/serde",
 ]

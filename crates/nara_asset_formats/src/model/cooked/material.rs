@@ -17,6 +17,9 @@ mod tests;
 
 const MAGIC: &[u8; 4] = b"NMAT";
 const VERSION: u16 = 1;
+const FLAG_USE_VERTEX_COLORS: u8 = 1 << 0;
+const FLAG_SHARP_BILINEAR: u8 = 1 << 1;
+const ALLOWED_MATERIAL_FLAGS: u8 = FLAG_USE_VERTEX_COLORS | FLAG_SHARP_BILINEAR;
 
 impl Material3dAsset {
     /// Encodes NMAT v1 with a six-byte header (`NMAT` and a little-endian `u16` version)
@@ -75,7 +78,9 @@ impl Material3dAsset {
                 descriptor.height_scale,
             ],
         );
-        bytes.push(u8::from(descriptor.use_vertex_colors));
+        let material_flags = (u8::from(descriptor.use_vertex_colors) * FLAG_USE_VERTEX_COLORS)
+            | (u8::from(descriptor.sharp_bilinear) * FLAG_SHARP_BILINEAR);
+        bytes.push(material_flags);
         match descriptor.alpha_mode {
             AlphaMode::Opaque => bytes.push(0),
             AlphaMode::Mask { cutoff } => {
@@ -129,7 +134,12 @@ impl Material3dAsset {
             anisotropy_rotation,
             height_scale,
         ] = reader.floats()?;
-        let use_vertex_colors = reader.boolean()?;
+        let [material_flags] = reader.array()?;
+        if material_flags & !ALLOWED_MATERIAL_FLAGS != 0 {
+            return Err(InvalidCooked("unknown material flags"));
+        }
+        let use_vertex_colors = (material_flags & FLAG_USE_VERTEX_COLORS) != 0;
+        let sharp_bilinear = (material_flags & FLAG_SHARP_BILINEAR) != 0;
         let alpha_mode = match reader.array()? {
             [0] => AlphaMode::Opaque,
             [1] => AlphaMode::Mask {
@@ -173,6 +183,7 @@ impl Material3dAsset {
             anisotropy_rotation,
             height_scale,
             use_vertex_colors,
+            sharp_bilinear,
             base_color_texture: reader.optional(read_texture)?,
             metallic_roughness_texture: reader.optional(read_texture)?,
             normal_texture: reader.optional(read_texture)?,

@@ -119,7 +119,9 @@ impl ViewportGpu {
             let (pass, overlay) = EditorOverlayPass::new();
             pass.register(renderer.passes_mut())
                 .map_err(WgpuRenderError::from)?;
-            nara_render_3d::Gpu3dPass::default().register(renderer.passes_mut())?;
+            let mut pass_3d = nara_render_3d::Gpu3dPass::default();
+            nara_sprite_3d::install_sprite_3d_features(&mut pass_3d);
+            pass_3d.register(renderer.passes_mut())?;
             let (pass, overlay_3d) = EditorOverlay3dPass::new();
             pass.register(renderer.passes_mut())
                 .map_err(WgpuRenderError::from)?;

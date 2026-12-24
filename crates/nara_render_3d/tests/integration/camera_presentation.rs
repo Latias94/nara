@@ -122,6 +122,7 @@ fn physical_and_virtual_lenses_keep_optics_while_volume_blends_blur() {
                     aperture_f_stop: lens.f_stop,
                     focal_length_mm: lens.focal_length_mm,
                     max_blur_px: base + weight * (32. - base),
+                    ..Default::default()
                 })
             );
         }

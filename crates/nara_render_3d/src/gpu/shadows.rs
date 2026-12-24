@@ -270,6 +270,7 @@ impl Cascades {
             light_radiance: self.light_radiance,
             is_dominant: self.light == 0,
             filter: self.filter,
+            pcss: self.pcss,
             splits: Vec4::new(self.splits[0], self.splits[1], self.splits[2], self.overlap),
             texel_sizes: self.texel_sizes,
             inverse_depth_spans: self.inverse_depth_spans,

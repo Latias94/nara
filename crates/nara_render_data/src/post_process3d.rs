@@ -116,6 +116,21 @@ pub struct DepthOfFieldSettings {
     pub focal_length_mm: f32,
     /// Maximum circle-of-confusion radius in physical pixels, capped at 48.
     pub max_blur_px: f32,
+    /// Tilt-shift focal plane pitch angle in radians (`-1.2..=1.2`). Zero keeps a flat plane.
+    #[schema(default)]
+    pub tilt_angle_radians: f32,
+    /// Normalized screen-vertical sharp band height (`0..=1`). Zero uses pure thin-lens depth.
+    #[schema(default)]
+    pub focus_band_height: f32,
+    /// Normalized screen-vertical center (`0` top, `1` bottom) of the sharp band.
+    #[schema(default = 0.5)]
+    pub focus_band_center_y: f32,
+    /// Independent multiplier on near-field blur radius (`0..=4`).
+    #[schema(default = 1.0)]
+    pub near_blur_scale: f32,
+    /// Independent multiplier on far-field blur radius (`0..=4`).
+    #[schema(default = 1.0)]
+    pub far_blur_scale: f32,
 }
 
 impl Default for DepthOfFieldSettings {
@@ -126,6 +141,11 @@ impl Default for DepthOfFieldSettings {
             aperture_f_stop: 2.8,
             focal_length_mm: 50.0,
             max_blur_px: 16.0,
+            tilt_angle_radians: 0.0,
+            focus_band_height: 0.0,
+            focus_band_center_y: 0.5,
+            near_blur_scale: 1.0,
+            far_blur_scale: 1.0,
         }
     }
 }
@@ -491,6 +511,11 @@ impl DepthOfFieldSettings {
         with_aperture_f_stop(aperture_f_stop: f32),
         with_focal_length_mm(focal_length_mm: f32),
         with_max_blur_px(max_blur_px: f32),
+        with_tilt_angle_radians(tilt_angle_radians: f32),
+        with_focus_band_height(focus_band_height: f32),
+        with_focus_band_center_y(focus_band_center_y: f32),
+        with_near_blur_scale(near_blur_scale: f32),
+        with_far_blur_scale(far_blur_scale: f32),
     );
 }
 

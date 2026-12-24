@@ -145,11 +145,13 @@ pub use nara_render_data::{
 };
 #[cfg(feature = "runtime")]
 pub use nara_render_data::{
-    AmbientCubeGrid3d, AreaLight3d, DepthOfFieldSettings, GtaoSettings, LightCookie3d,
-    MaterialInstanceData3d, MotionBlurSettings, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
-    MultiMesh3dInstances, MultiMesh3dInstancesError, MultiMeshLod3d, OutlineSettings3d,
-    ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode, RenderLayers, SsilSettings,
-    SsrSettings, TaaSettings, TemporalJitter3d, builtin_render_data_schemas,
+    AmbientCubeGrid3d, AreaLight3d, CameraOcclusionFade3d, DepthOfFieldSettings, GtaoSettings,
+    LightCookie3d, MaterialInstanceData3d, MotionBlurSettings, MotionVectors3d, MultiMesh3d,
+    MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError, MultiMeshLod3d,
+    OcclusionFadeViewPolicy, OutlineSettings3d, ReflectionCapture3d, ReflectionCaptureError,
+    ReflectionCaptureMode, RenderLayers, Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot,
+    SsilSettings, SsrSettings, TaaSettings, TemporalJitter3d, ViewOcclusionFades3d,
+    builtin_render_data_schemas,
 };
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;
@@ -210,11 +212,12 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
-        Camera, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraPipeline,
-        CameraProjection, CameraShading3d, CameraShotOverrides, DepthOfFieldSettings,
-        Material3dAsset, Material3dDescriptor, MotionBlurSettings, MsaaSamples, OutlineSettings3d,
-        Pbr3dCameraConfig, PbrViewSet, ShotOverride, SsrSettings, StandardMaterial, TaaSettings,
-        install_pbr_view_extraction,
+        Camera, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraOcclusionFade3d,
+        CameraPipeline, CameraProjection, CameraShading3d, CameraShotOverrides,
+        DepthOfFieldSettings, Material3dAsset, Material3dDescriptor, MotionBlurSettings,
+        MsaaSamples, OcclusionFadeViewPolicy, OutlineSettings3d, Pbr3dCameraConfig, PbrViewSet,
+        ShotOverride, Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot, SsrSettings,
+        StandardMaterial, TaaSettings, ViewOcclusionFades3d, install_pbr_view_extraction,
     };
     #[cfg(feature = "wgpu")]
     pub use nara_render_core::prelude::{

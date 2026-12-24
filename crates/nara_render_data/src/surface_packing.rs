@@ -239,6 +239,7 @@ const STRAIGHT_BLEND_OUTPUT: u32 = 1 << 3;
 
 const PROCEDURAL_DETAIL: u32 = 1 << 4;
 const AUTHORED_DETAIL: u32 = 1 << 6;
+const SHARP_BILINEAR: u32 = 1 << 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]
@@ -480,6 +481,9 @@ impl MaterialImages {
         }
         if material.use_vertex_colors {
             flags[3] |= USE_VERTEX_COLORS;
+        }
+        if material.sharp_bilinear {
+            flags[3] |= SHARP_BILINEAR;
         }
         if matches!(
             material.alpha_mode,

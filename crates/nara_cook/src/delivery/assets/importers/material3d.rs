@@ -73,6 +73,7 @@ struct Descriptor {
     anisotropy_rotation: f32,
     height_scale: f32,
     use_vertex_colors: bool,
+    sharp_bilinear: bool,
     #[serde(deserialize_with = "texture")]
     base_color_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]

@@ -28,13 +28,14 @@ use nara::{
     },
     render_core::RenderViewId,
     render_data::{
-        AmbientCubeGrid3d, BackBufferCopy2d, BackBufferSprite2d, BloomSettings, CloudWeatherMap3d,
-        ColorGradingSettings, DdgiVolume3d, DetailLayer3d, DirectionalLight2d, Emissive2d,
-        FogVolume3d, FoliageField3dSource, FxaaSettings, GiDirtyRegion3d, GiEmissiveProxy3d,
-        HdrSettings, HeroCloudVolume3d, InkCreaseSettings3d, LightBlendMode2d, LightInfluence2d,
-        LightMaskChannel2d, LightOccluderOptions2d, LightReceiver2d, LightSurface2d,
-        LightTransmittance2d, LightZRange2d, LightingRaster2d, LightingSnap2d, Lightmap3dSource,
-        LocalLightOptics2d, MaterialParameterOverrides, MotionVectors3d, Msaa2d, OutlineSettings3d,
+        AmbientCubeGrid3d, BackBufferCopy2d, BackBufferSprite2d, BloomSettings,
+        CameraOcclusionFade3d, CloudWeatherMap3d, ColorGradingSettings, DdgiVolume3d,
+        DetailLayer3d, DirectionalLight2d, Emissive2d, FogVolume3d, FoliageField3dSource,
+        FxaaSettings, GiDirtyRegion3d, GiEmissiveProxy3d, HdrSettings, HeroCloudVolume3d,
+        InkCreaseSettings3d, LightBlendMode2d, LightInfluence2d, LightMaskChannel2d,
+        LightOccluderOptions2d, LightReceiver2d, LightSurface2d, LightTransmittance2d,
+        LightZRange2d, LightingRaster2d, LightingSnap2d, Lightmap3dSource, LocalLightOptics2d,
+        MaterialParameterOverrides, MotionVectors3d, Msaa2d, OutlineSettings3d,
         PainterlySettings3d, River3d, ScreenFadeSettings, SelfShadow2d, SharpenSettings,
         SpriteMask2d, SpriteMaskReceiver2d, SscsSettings, SsilSettings, SurfaceAccumulation3d,
         SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
@@ -229,6 +230,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         MeshSkin2d,
         LodGroup3d,
         LodSettings3d,
+        CameraOcclusionFade3d,
         Outline3d,
         ProceduralSky,
         GtaoSettings,
@@ -321,7 +323,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 146);
+    assert_eq!(ids.len(), 147);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {

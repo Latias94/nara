@@ -18,6 +18,7 @@ impl PluginGroup for MinimalPlugins {
             feature = "camera-rig-3d",
             feature = "picking-3d",
             feature = "world-3d-sim",
+            feature = "sprite-3d-sim",
             feature = "render-3d",
             feature = "runtime-ui"
         ))]
@@ -322,6 +323,16 @@ impl PluginGroup for DefaultPlugins {
             let _has_window = self.window.is_some();
         }
         let wants_render = _has_window || self.render_offscreen;
+        #[cfg(any(feature = "debug-draw", feature = "world-3d", feature = "sprite-3d"))]
+        macro_rules! if_render {
+            ($p:expr, $ty:ty) => {
+                if wants_render {
+                    $p.add_default::<$ty>()
+                } else {
+                    $p
+                }
+            };
+        }
         #[cfg(feature = "render-wgpu")]
         let plugins = if wants_render {
             plugins
@@ -371,11 +382,7 @@ impl PluginGroup for DefaultPlugins {
             >())
             .add_default::<nara_render_2d::sprite::SpritePropertyAnimationPlugin>();
         #[cfg(feature = "debug-draw")]
-        let plugins = if wants_render {
-            plugins.add_default::<nara_render_core::gpu::DebugDrawPlugin>()
-        } else {
-            plugins
-        };
+        let plugins = if_render!(plugins, nara_render_core::gpu::DebugDrawPlugin);
         #[cfg(feature = "runtime-ui")]
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
         #[cfg(all(
@@ -388,11 +395,7 @@ impl PluginGroup for DefaultPlugins {
         ))]
         let plugins = plugins.add_definition(optional_default::<AtmosphereUiSchedulePlugin>());
         #[cfg(feature = "debug-draw")]
-        let plugins = if wants_render {
-            plugins.add_default::<crate::debug_draw::DeveloperGeometryPlugin>()
-        } else {
-            plugins
-        };
+        let plugins = if_render!(plugins, crate::debug_draw::DeveloperGeometryPlugin);
         #[cfg(feature = "debug-hud")]
         let plugins = if wants_render {
             plugins.add_definition(optional_default::<nara_ui::UiDebugHudPlugin>())
@@ -423,11 +426,11 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "world-3d-sim")]
         let plugins = plugins.add_default::<nara_world_3d::World3dSimulationPlugin>();
         #[cfg(feature = "world-3d")]
-        let plugins = if wants_render {
-            plugins.add_default::<nara_world_3d::World3dRenderPlugin>()
-        } else {
-            plugins
-        };
+        let plugins = if_render!(plugins, nara_world_3d::World3dRenderPlugin);
+        #[cfg(feature = "sprite-3d-sim")]
+        let plugins = plugins.add_default::<nara_sprite_3d::Sprite3dSimulationPlugin>();
+        #[cfg(feature = "sprite-3d")]
+        let plugins = if_render!(plugins, nara_sprite_3d::Sprite3dRenderPlugin);
         #[cfg(feature = "picking-3d")]
         let plugins = plugins.add_default::<nara_picking::RayPick3dPlugin>();
         #[cfg(feature = "physics-2d")]
@@ -439,19 +442,11 @@ impl PluginGroup for DefaultPlugins {
             }
         };
         #[cfg(all(feature = "debug-draw", feature = "physics-2d"))]
-        let plugins = if wants_render {
-            plugins.add_default::<nara_physics2d::PhysicsDebugDraw2dPlugin>()
-        } else {
-            plugins
-        };
+        let plugins = if_render!(plugins, nara_physics2d::PhysicsDebugDraw2dPlugin);
         #[cfg(feature = "physics-3d")]
         let plugins = plugins.add_default::<nara_physics3d::Physics3dPlugin>();
         #[cfg(all(feature = "debug-draw", feature = "physics-3d"))]
-        let plugins = if wants_render {
-            plugins.add_default::<nara_physics3d::PhysicsDebugDraw3dPlugin>()
-        } else {
-            plugins
-        };
+        let plugins = if_render!(plugins, nara_physics3d::PhysicsDebugDraw3dPlugin);
         #[cfg(feature = "nav-2d")]
         let plugins = plugins.add_default::<nara_nav::Nav2dPlugin>();
         #[cfg(feature = "nav-3d")]
@@ -549,55 +544,44 @@ impl nara_app::Plugin for Physics2dScalePlugin {
     }
 }
 
-#[cfg(not(feature = "render-wgpu"))]
-#[derive(Default)]
-struct MissingOffscreenRendererPlugin;
-
-#[cfg(not(feature = "render-wgpu"))]
-impl nara_app::Plugin for MissingOffscreenRendererPlugin {
-    fn declaration() -> &'static nara_app::PluginDeclaration {
-        const DECLARATION: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
-            nara_app::PluginId::new("nara.render.missing-offscreen-backend"),
-            nara_app::PluginCategory::Render,
-        );
-        &DECLARATION
-    }
-
-    fn build(&self, _app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
-        Err(nara_app::PluginError::SetupFailed {
-            plugin: Self::declaration().id,
-            message: "DefaultPlugins::offscreen() requires the `render-wgpu` feature \
-                      (for example `2d`, `3d`, `dev-2d`, `dev-3d`, `full-2d`, or `full-3d`). \
-                      Use `DefaultPlugins::headless()` for pure simulation runs."
-                .into(),
-        })
-    }
+#[cfg(any(not(feature = "render-wgpu"), not(feature = "desktop-winit")))]
+macro_rules! missing_backend_plugin {
+    ($name:ident, $id:literal, $cat:ident, $msg:literal) => {
+        #[derive(Default)]
+        struct $name;
+        impl nara_app::Plugin for $name {
+            fn declaration() -> &'static nara_app::PluginDeclaration {
+                const DECL: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
+                    nara_app::PluginId::new($id),
+                    nara_app::PluginCategory::$cat,
+                );
+                &DECL
+            }
+            fn build(&self, _app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+                Err(nara_app::PluginError::SetupFailed {
+                    plugin: Self::declaration().id,
+                    message: $msg.into(),
+                })
+            }
+        }
+    };
 }
 
-#[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
-#[derive(Default)]
-struct MissingWindowBackendPlugin;
+#[cfg(not(feature = "render-wgpu"))]
+missing_backend_plugin!(
+    MissingOffscreenRendererPlugin,
+    "nara.render.missing-offscreen-backend",
+    Render,
+    "DefaultPlugins::offscreen() requires the `render-wgpu` feature (for example `2d`, `3d`, `dev-2d`, `dev-3d`, `full-2d`, or `full-3d`). Use `DefaultPlugins::headless()` for pure simulation runs."
+);
 
 #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
-impl nara_app::Plugin for MissingWindowBackendPlugin {
-    fn declaration() -> &'static nara_app::PluginDeclaration {
-        const DECLARATION: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
-            nara_app::PluginId::new("nara.window.missing-backend"),
-            nara_app::PluginCategory::Runtime,
-        );
-        &DECLARATION
-    }
-
-    fn build(&self, _app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
-        Err(nara_app::PluginError::SetupFailed {
-            plugin: Self::declaration().id,
-            message: "DefaultPlugins::new(...) requires both the `desktop-winit` and `render-wgpu` features \
-                      (for example `dev-2d`, `dev-3d`, `full-2d`, or `full-3d`). Use `DefaultPlugins::headless()` \
-                      for windowless runs."
-                .into(),
-        })
-    }
-}
+missing_backend_plugin!(
+    MissingWindowBackendPlugin,
+    "nara.window.missing-backend",
+    Runtime,
+    "DefaultPlugins::new(...) requires both the `desktop-winit` and `render-wgpu` features (for example `dev-2d`, `dev-3d`, `full-2d`, or `full-3d`). Use `DefaultPlugins::headless()` for windowless runs."
+);
 
 /// The platform backend is selected only for windowed apps.
 #[derive(Clone, Debug)]

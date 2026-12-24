@@ -368,6 +368,15 @@ pub struct FoliageSettings3d {
     pub wind_gust_scale: f32,
     pub seed: u32,
     pub enabled: bool,
+    /// Renders stylized HD-2D pixel-card tufts with stepped lighting and quantized breeze sway.
+    #[schema(default)]
+    pub pixel_card_mode: bool,
+    /// Quantizes direct sunlight wrap shading into discrete bands (`0` = smooth).
+    #[schema(default)]
+    pub lighting_bands: u32,
+    /// Steps wind phase/displacement at discrete intervals (`0.0` = continuous).
+    #[schema(default)]
+    pub sway_quantize_steps: f32,
 }
 
 impl Default for FoliageSettings3d {
@@ -399,6 +408,28 @@ impl Default for FoliageSettings3d {
             wind_gust_scale: 0.42,
             seed: 0,
             enabled: true,
+            pixel_card_mode: false,
+            lighting_bands: 0,
+            sway_quantize_steps: 0.0,
+        }
+    }
+}
+
+impl FoliageSettings3d {
+    /// Returns an HD-2D pixel-card grass preset with quantized breeze and stepped wrap lighting.
+    #[must_use]
+    pub fn pixel_card_preset() -> Self {
+        Self {
+            spacing: 0.36,
+            blade_width: 0.18,
+            blade_height_min: 0.32,
+            blade_height_max: 0.58,
+            wind_strength: 0.22,
+            wind_speed: 1.4,
+            pixel_card_mode: true,
+            lighting_bands: 3,
+            sway_quantize_steps: 6.0,
+            ..Self::default()
         }
     }
 }

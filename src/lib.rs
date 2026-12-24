@@ -103,6 +103,8 @@ pub use nara_render_2d as render2d;
 pub use nara_render_2d::{
     BackBufferCopy2d, BackBufferSprite2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
 };
+#[cfg(feature = "sprite-3d-sim")]
+pub use nara_sprite_3d as sprite_3d;
 #[cfg(feature = "sprite-anim")]
 pub use nara_sprite_anim as sprite_anim;
 #[cfg(any(feature = "render-3d", feature = "camera-rig-3d"))]
@@ -176,6 +178,7 @@ pub use nara_render_core::{NoUninit, Pod, Zeroable};
     feature = "camera-rig-3d",
     feature = "picking-3d",
     feature = "world-3d-sim",
+    feature = "sprite-3d-sim",
     feature = "render-3d",
     feature = "runtime-ui",
     feature = "render-wgpu"
@@ -446,6 +449,8 @@ pub mod prelude {
         WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
         WorldPartitionPlugin, WorldPartitionState,
     };
+    #[cfg(feature = "sprite-3d-sim")]
+    pub use nara_sprite_3d::prelude::*;
     #[cfg(feature = "sprite-anim")]
     pub use nara_sprite_anim::{SpriteAnimationPlugin, SpriteAnimator, SpriteFrameState};
     #[cfg(all(feature = "presentation-ui", feature = "audio"))]

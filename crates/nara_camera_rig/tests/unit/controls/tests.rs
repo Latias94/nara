@@ -288,6 +288,7 @@ fn switching_to_a_lensless_shot_restores_the_physical_cameras_dof() {
         aperture_f_stop: 6.3,
         focal_length_mm: 45.0,
         max_blur_px: 18.0,
+        ..Default::default()
     };
     let camera = world
         .spawn((Camera::pbr_3d(), CameraBrain::default(), dof))

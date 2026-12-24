@@ -308,6 +308,7 @@ fn depth_of_field_keeps_sensor_height_scale_across_viewport_aspects() {
                 aperture_f_stop: 1.0,
                 focal_length_mm: focal_length * 1000.0,
                 max_blur_px: 20.0,
+                ..Default::default()
             });
         }
     });

@@ -78,6 +78,7 @@ pub mod model_scene;
 mod multi_mesh_2d;
 mod multi_mesh_3d;
 mod multi_mesh_batch;
+mod occlusion_fade;
 pub mod particles;
 mod post_process3d;
 mod projection3d;
@@ -85,6 +86,7 @@ mod reflection_capture3d;
 mod skeleton2d;
 pub mod software_occluder;
 mod sprite;
+mod sprite3d_pick;
 mod text2d;
 mod tile_animation;
 pub use text2d::*;
@@ -158,6 +160,7 @@ pub use nara_render_settings::{
     ShadowBias3d, ShadowConfig3d, SharpenSettings, ToneMapping, VignetteSettings,
 };
 pub use nara_scene::render_assets::{Mesh3d, StandardMaterial};
+pub use occlusion_fade::{CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d};
 pub use post_process3d::{
     DepthOfFieldSettings, InkCreaseSettings3d, MotionBlurSettings, MotionVectors3d,
     PainterlySettings3d, SsrSettings, TaaSettings, TemporalJitter3d,
@@ -226,6 +229,7 @@ pub use particles::{
     ParticleSizeStop2d, RampLerp,
 };
 pub use sprite::SpriteAnchor;
+pub use sprite3d_pick::{Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot};
 mod global_shader_params;
 pub use geometry::MeshBuilder3d;
 pub use global_shader_params::GlobalShaderParams;
@@ -283,6 +287,7 @@ macro_rules! render_components {
             MeshSkin2d,
             LodGroup3d,
             LodSettings3d,
+            CameraOcclusionFade3d,
             Outline3d,
             ProceduralSky,
             GtaoSettings,

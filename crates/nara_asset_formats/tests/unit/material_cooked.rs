@@ -69,6 +69,7 @@ fn nmat_v1_preserves_factors_and_all_fifteen_texture_slots() {
         anisotropy_rotation: -0.75,
         height_scale: 0.125,
         use_vertex_colors: true,
+        sharp_bilinear: true,
         base_color_texture: Some(texture(1)),
         metallic_roughness_texture: Some(texture(2)),
         normal_texture: Some(texture(3)),
@@ -258,7 +259,6 @@ fn nmat_rejects_malformed_extension_data() {
     let sheen_roughness_presence = OPAQUE_TEXTURES + 9;
     for (offset, reason) in [
         (OPAQUE_SHADING_TAG, "unknown shading model"),
-        (VERTEX_COLOR_FLAG, "invalid boolean or presence tag"),
         (sheen_roughness_presence, "invalid boolean or presence tag"),
     ] {
         let mut invalid = bytes.clone();
@@ -268,6 +268,12 @@ fn nmat_rejects_malformed_extension_data() {
             Err(InvalidCooked(found)) if found == reason
         ));
     }
+    let mut invalid_flags = bytes.clone();
+    invalid_flags[VERTEX_COLOR_FLAG] = 4;
+    assert!(matches!(
+        Material3dAsset::from_cooked(&invalid_flags),
+        Err(InvalidCooked("unknown material flags"))
+    ));
 
     for (index, value, factor) in [
         (0, -0.125, "clearcoat factor"),

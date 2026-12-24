@@ -367,6 +367,16 @@ fn temporal_camera_and_froxel_components_round_trip_through_scene_codecs() {
     });
     round_trip(DepthOfFieldSettings {
         focus_distance: 12.0,
+        tilt_angle_radians: 0.25,
+        focus_band_height: 0.35,
+        focus_band_center_y: 0.45,
+        near_blur_scale: 1.25,
+        far_blur_scale: 0.85,
+        ..Default::default()
+    });
+    round_trip(CameraOcclusionFade3d {
+        fade_opacity: 0.3,
+        affect_shadows: true,
         ..Default::default()
     });
     round_trip(SsrSettings {

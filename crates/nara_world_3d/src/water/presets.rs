@@ -62,6 +62,7 @@ impl WaterPreset3d {
                 roughness: 0.075,
                 planar_reflection_flip_x: true,
                 render_layers: RenderLayers::DEFAULT,
+                ..Default::default()
             },
             Self::MountainRiver => Water3d {
                 size: Vec2::new(16.0, 64.0),
@@ -85,6 +86,7 @@ impl WaterPreset3d {
                 roughness: 0.13,
                 planar_reflection_flip_x: true,
                 render_layers: RenderLayers::DEFAULT,
+                ..Default::default()
             },
             Self::CoastalHarbor => Water3d {
                 size: Vec2::new(240.0, 160.0),
@@ -108,6 +110,7 @@ impl WaterPreset3d {
                 roughness: 0.14,
                 planar_reflection_flip_x: true,
                 render_layers: RenderLayers::DEFAULT,
+                ..Default::default()
             },
             Self::OpenOcean => {
                 let spectrum = self
@@ -135,6 +138,7 @@ impl WaterPreset3d {
                     roughness: 0.17,
                     planar_reflection_flip_x: true,
                     render_layers: RenderLayers::DEFAULT,
+                    ..Default::default()
                 }
             }
         }
