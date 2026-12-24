@@ -18,6 +18,8 @@ const RIVER_RIPPLE_AMPLITUDE: f32 = 0.035;
 pub enum WaterPreset3d {
     /// Sheltered freshwater pond or reflecting basin with crisp reflections and gentle ripples.
     StillPond,
+    /// A sheltered HD-2D pond with three glint levels.
+    PixelPond,
     /// Clear flowing mountain stream or canal with brisk surface ripples and shoreline foam.
     MountainRiver,
     /// Sheltered coastal harbor or bay with bounded Gerstner swells, emerald-teal absorption,
@@ -29,8 +31,9 @@ pub enum WaterPreset3d {
 
 impl WaterPreset3d {
     /// All curated water presets in order from calmest to most energetic.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::StillPond,
+        Self::PixelPond,
         Self::MountainRiver,
         Self::CoastalHarbor,
         Self::OpenOcean,
@@ -63,6 +66,13 @@ impl WaterPreset3d {
                 planar_reflection_flip_x: true,
                 render_layers: RenderLayers::DEFAULT,
                 ..Default::default()
+            },
+            Self::PixelPond => Water3d {
+                pixel_ripple_texels_per_meter: 8.0,
+                specular_steps: 3,
+                wave_amplitude: 0.035,
+                roughness: 0.16,
+                ..Self::StillPond.water()
             },
             Self::MountainRiver => Water3d {
                 size: Vec2::new(16.0, 64.0),
@@ -160,7 +170,7 @@ impl WaterPreset3d {
                 caustic_strength: 0.28,
                 seed: 7,
             }),
-            Self::StillPond | Self::MountainRiver | Self::CoastalHarbor => None,
+            Self::StillPond | Self::PixelPond | Self::MountainRiver | Self::CoastalHarbor => None,
         }
     }
 
@@ -168,7 +178,7 @@ impl WaterPreset3d {
     #[must_use]
     pub fn river_control_point(self, position: Vec3) -> RiverControlPoint3d {
         match self {
-            Self::StillPond => RiverControlPoint3d {
+            Self::StillPond | Self::PixelPond => RiverControlPoint3d {
                 position,
                 half_width: 4.5,
                 bed_depth: 1.2,

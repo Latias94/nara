@@ -30,6 +30,10 @@ mod effects;
 pub mod follow;
 #[cfg(feature = "runtime")]
 mod input;
+#[cfg(feature = "3d")]
+mod occlusion;
+#[cfg(feature = "3d")]
+pub use occlusion::*;
 pub mod optics;
 mod schema_values;
 pub mod shake;

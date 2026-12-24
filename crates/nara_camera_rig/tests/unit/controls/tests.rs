@@ -25,6 +25,10 @@ use super::{
 #[path = "tests/collision.rs"]
 mod collision;
 
+#[cfg(feature = "3d")]
+#[path = "tests/occlusion.rs"]
+mod occlusion;
+
 const WINDOW: InputWindowId = InputWindowId::new(11);
 const OTHER_WINDOW: InputWindowId = InputWindowId::new(12);
 const SEAT: InputSeatId = InputSeatId::new(3);

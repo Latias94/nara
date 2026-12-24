@@ -76,6 +76,9 @@ struct Water {
     hydrology: vec4f,
     origin_count: vec4f, // Absolute raster origin and active exclusion count.
     custom_params: vec4f,
+    ripple_density: f32,
+    specular_steps: u32,
+    grid_phase: vec2f,
     exclusions: array<WaterExclusion, 32>,
 }
 
@@ -148,7 +151,13 @@ fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, faci
             relative, geometric, l, receiver.rotation, receiver.dx, receiver.dy);
         let cookie = cookie_modulation(light, relative, footprint, lightmap_array, ibl_sampler);
         let incoming = light.radiance * cookie * visibility;
-        result.specular += direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, l) * incoming;
+        var glint = direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, l);
+        if surface.specular_steps > 0u {
+            // Band the achromatic GGX response before colored light, cookies and shadows.
+            let levels = f32(surface.specular_steps);
+            glint = floor(clamp(glint, vec3f(0.0), vec3f(1.0)) * levels + 0.5) / levels;
+        }
+        result.specular += glint * incoming;
         result.diffuse += incoming * (max(dot(n, l), 0.0) / PI);
         let forward = pow(clamp(dot(v, -l + n * 0.45), 0.0, 1.0), 4.0);
         result.subsurface += incoming * (forward * smoothstep(0.0, 0.26, dot(l, up)));
@@ -689,6 +698,9 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
         1.0 - smoothstep(0.10, 0.38, footprint));
     let fringe = 1.0 - smoothstep(0.02, 0.55 + swell * 0.3, edge);
     let foam = max(fringe * mix(0.65, 1.0, details), 0.70 * ripple * details);
+    if surface.ripple_density > 0.0 {
+        return floor(vec2f(foam, ripple) * 3.0 + 0.5) / 3.0;
+    }
     return vec2f(foam, ripple);
 }
 
@@ -725,14 +737,27 @@ fn water_excluded(relative: vec3f) -> bool {
     let horizon = horizon_fade(distance);
     let footprint = max(length(dpdx(input.xz)), length(dpdy(input.xz)));
     let river = surface.caustic_phase.w > 0.0;
+    // Snap only the shading sample. Depth, projection and the optical path stay continuous.
+    var ripple_xz = input.xz;
+    var ripple_uv = input.river_uv;
+    if surface.ripple_density > 0.0 {
+        let density = surface.ripple_density;
+        let snapped = (floor(input.relative.xz * density + surface.grid_phase) - surface.grid_phase) / density;
+        let local = transpose(surface.normal_from_local) *
+            (vec3f(snapped.x, input.relative.y, snapped.y) - surface.relative_from_local[3].xyz);
+        ripple_xz = local.xz;
+        if river {
+            ripple_uv = ripple_xz;
+        }
+    }
     let sampled_ice = field_ice(input.relative, 0.0);
     var ice = vec2f(sampled_ice, clamp(sampled_ice / 0.22, 0.0, 1.0));
     var n: vec3f;
     var crest_foam = 0.0;
     if river {
         ice = river_ice(input.relative, input.river_uv.y, input.channel);
-        let bump = river_ripple(input.river_uv, input.channel);
-        n = unit(up + vec3f(0.15 * bump, 0.0, 0.11 * sin(input.river_uv.x * 15.0 - surface.caustic_phase.y)), up);
+        let bump = river_ripple(ripple_uv, input.channel);
+        n = unit(up + vec3f(0.15 * bump, 0.0, 0.11 * sin(ripple_uv.x * 15.0 - surface.caustic_phase.y)), up);
     } else if surface.control.x != 0u {
         var slope = vec2f(0.0);
         var jacobian = 1.0;
@@ -740,7 +765,7 @@ fn water_excluded(relative: vec3f) -> bool {
         for (var cascade = 0u; cascade < 3u; cascade += 1u) {
             let weight = cascade_weight(surface.ocean.xyz, surface.wave.w, cascade, distance, footprint);
             if weight > 0.0 {
-                let uv = ocean_uv(input.xz, surface.ocean[cascade], surface.wave.w, surface.band_phase[cascade].xy);
+                let uv = ocean_uv(ripple_xz, surface.ocean[cascade], surface.wave.w, surface.band_phase[cascade].xy);
                 let sample = textureSampleLevel(ocean_normal, ocean_sampler, uv, cascade, 0.0);
                 slope += sample.xz * (weight / max(0.22, sample.y));
                 jacobian += weight * (sample.w - 1.0);
@@ -755,9 +780,9 @@ fn water_excluded(relative: vec3f) -> bool {
             let spacing = max(max(surface.clipmap.z, footprint), distance / (0.5 * surface.geometry.z));
             detail = 1.0 - smoothstep(0.8, 2.8, spacing * surface.phase.w);
         }
-        n = wave_normal(input.xz, up, detail);
+        n = wave_normal(ripple_xz, up, detail);
     }
-    let base = (surface.relative_from_local * vec4f(input.xz.x, 0.0, input.xz.y, 1.0)).xyz;
+    let base = (surface.relative_from_local * vec4f(ripple_xz.x, 0.0, ripple_xz.y, 1.0)).xyz;
     let wake = water_wake(base, up);
     let grain = sin(input.xz.x * 63.0 + sin(input.xz.y * 38.0)) * sin(input.xz.y * 71.0);
     let glaze = unit(up + vec3f(grain * 0.10, 0.0, grain * 0.06), up);
@@ -834,7 +859,7 @@ fn water_excluded(relative: vec3f) -> bool {
     @if(WATER_HOOK) var foam_mask = 0.0;
     let column_width = fwidth(column);
     if surface.foam.w > 0.0 && behind_water && facing > 0.0 && ice.y < 0.95 {
-        let shore = shoreline(input.xz, column, footprint, column_width);
+        let shore = shoreline(ripple_xz, column, footprint, column_width);
         @if(WATER_HOOK) foam_mask = shore.x * (1.0 - ice.y);
         color = mix(color + shallow_radiance * (0.13 * shore.y * radiance_scale),
             foam_radiance * radiance_scale, shore.x * (1.0 - ice.y));
@@ -842,18 +867,24 @@ fn water_excluded(relative: vec3f) -> bool {
     color += caustics * radiance_scale * extinction * (vec3f(1.0) - reflectance);
     if river {
         let broken = 0.5 + 0.5 * sin(input.river_uv.y * 26.0 + input.river_uv.x * 5.7);
-        let rapids = smoothstep(0.64, 0.96, river_ripple(input.river_uv, input.channel)) * input.channel.z * broken;
+        var rapids = smoothstep(0.64, 0.96, river_ripple(ripple_uv, input.channel)) * input.channel.z * broken;
+        if surface.ripple_density > 0.0 {
+            rapids = floor(rapids * 3.0 + 0.5) / 3.0;
+        }
         @if(WATER_HOOK) foam_mask = mix(foam_mask, 1.0, rapids * (1.0 - ice.y) * 0.72);
         color = mix(color, foam_radiance * radiance_scale, rapids * (1.0 - ice.y) * 0.72);
     } else if facing > 0.0 {
-        let history_uv = (input.xz - surface.foam_region.xy) * surface.foam_region.zw;
+        let history_uv = (ripple_xz - surface.foam_region.xy) * surface.foam_region.zw;
         let margin = min(history_uv, vec2f(1.0) - history_uv);
         let tile_fade = smoothstep(0.0, 0.025, min(margin.x, margin.y));
         let history = textureSampleLevel(foam_history, reflection_sampler, history_uv,
             surface.control.y, 0.0).rg * tile_fade;
         let crests = max(0.78 * crest_foam, history.x) * surface.ocean.w;
         let wake_foam = max(0.72 * wake.foam, history.y);
-        let foam = (1.0 - (1.0 - crests) * (1.0 - wake_foam)) * (1.0 - horizon);
+        var foam = (1.0 - (1.0 - crests) * (1.0 - wake_foam)) * (1.0 - horizon);
+        if surface.ripple_density > 0.0 {
+            foam = floor(foam * 3.0 + 0.5) / 3.0;
+        }
         @if(WATER_HOOK) foam_mask = mix(foam_mask, 1.0, foam);
         color = mix(color, foam_radiance * radiance_scale, foam);
     }

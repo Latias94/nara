@@ -62,6 +62,55 @@ impl From<RenderFeature3dCascades<'_>> for CascadeUniform {
     }
 }
 
+// RenderFeature3dCascades borrows a live depth array even though packing only reads scalars.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn cascade_uniform_preserves_pcss() {
+    use nara_core::{LinearRgb, Mat4, Vec4};
+    let gpu = nara_render_core::gpu::GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        }),
+        None,
+    )
+    .unwrap();
+    let shadow_map = gpu
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("pcss_uniform_test"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 3,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let csm = RenderFeature3dCascades {
+        shadow_map: &shadow_map,
+        matrices: [Mat4::IDENTITY; 3],
+        light_direction: Vec3::NEG_Y,
+        light_radiance: LinearRgb::WHITE,
+        is_dominant: true,
+        filter: Vec3::ZERO,
+        pcss: [0.00465, 1.75],
+        splits: Vec4::ZERO,
+        texel_sizes: [0.01, 0.02, 0.04],
+        inverse_depth_spans: [0.25, 0.125, 0.0625],
+        depth_axis: Vec4::Z,
+    };
+    let uniform = CascadeUniform::from(csm);
+    assert_eq!(uniform.texel_sizes[3], csm.pcss[0]);
+    assert_eq!(uniform.inverse_depth_spans[3], csm.pcss[1]);
+}
+
 impl ViewUniform {
     pub(crate) fn new(
         view: &RenderFeature3dView<'_>,
