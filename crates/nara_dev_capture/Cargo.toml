@@ -1,0 +1,54 @@
+[package]
+name = "nara_dev_capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Non-polluting multi-camera AOV/SoM capture, contact sheets, and visibility diagnostics for Nara."
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+blake3.workspace = true
+bytemuck.workspace = true
+nara_animation = { workspace = true, optional = true, features = ["runtime", "skeletal-3d"] }
+nara_asset = { workspace = true, optional = true, features = ["runtime"] }
+nara_core.workspace = true
+nara_dev_protocol.workspace = true
+nara_ecs = { workspace = true, optional = true }
+nara_render_2d = { workspace = true, optional = true, features = ["wgpu", "sprite-render"] }
+nara_render_3d = { workspace = true, optional = true, features = ["wgpu"] }
+nara_render_core = { workspace = true, optional = true, features = ["wgpu", "image-runtime"] }
+nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
+nara_render_frame = { workspace = true, optional = true, features = ["runtime", "image-runtime"] }
+nara_render_host = { workspace = true, optional = true, features = ["offscreen", "png"] }
+nara_scene = { workspace = true, optional = true, features = ["runtime"] }
+nara_scene_data = { workspace = true, optional = true, features = ["runtime"] }
+nara_ui = { workspace = true, optional = true, features = ["ui-inspect", "wgpu"] }
+nara_window = { workspace = true, optional = true, features = ["runtime"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wgpu = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_app.workspace = true
+nara_post_process.workspace = true
+tempfile.workspace = true
+
+[features]
+default = ["2d", "3d", "ui"]
+wgpu-capture = [
+    "dep:nara_asset",
+    "dep:nara_ecs",
+    "dep:nara_render_core",
+    "dep:nara_render_data",
+    "dep:nara_render_frame",
+    "dep:nara_render_host",
+    "dep:nara_scene",
+    "dep:nara_scene_data",
+    "dep:nara_window",
+    "dep:wgpu",
+]
+2d = ["wgpu-capture", "dep:nara_render_2d"]
+3d = ["wgpu-capture", "dep:nara_animation", "dep:nara_render_3d"]
+ui = ["wgpu-capture", "dep:nara_ui"]

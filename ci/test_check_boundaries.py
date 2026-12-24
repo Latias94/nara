@@ -758,6 +758,40 @@ class FretAuthoringTests(unittest.TestCase):
                         check_boundaries.check_fret_authoring()
 
 
+class UiInspectAndCaptureBoundaryTests(unittest.TestCase):
+    def test_ui_inspect_is_gpu_free_and_requires_fret_devtools_and_protocol(self):
+        def fake_tree(command, text=True):
+            if "nara_ui" in command:
+                return "nara_ui v0.1.0\nfret-devtools v0.1.0\nnara_dev_protocol v0.1.0\n"
+            return "nara_dev_capture v0.1.0\nnara_render_3d v0.1.0\n"
+
+        with patch.object(check_boundaries.subprocess, "check_output", side_effect=fake_tree):
+            check_boundaries.check_ui_inspect_and_capture_boundaries()
+
+        for forbidden in ("wgpu", "winit", "fret-wgpu", "nara_render_host", "nara_dev_capture"):
+            with self.subTest(forbidden=forbidden):
+                with patch.object(
+                    check_boundaries.subprocess,
+                    "check_output",
+                    return_value=f"nara_ui v0.1.0\nfret-devtools v0.1.0\nnara_dev_protocol v0.1.0\n{forbidden} v0.1.0\n",
+                ):
+                    with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
+                        check_boundaries.check_ui_inspect_and_capture_boundaries()
+
+    def test_shipping_play_graph_rejects_ui_inspect_independently_of_debug_hud(self):
+        with self.assertRaisesRegex(SystemExit, "nara_ui/ui-inspect"):
+            check_boundaries.check_play_graph({"nara_ui": {"ui-inspect"}}, ("full-2d",), development=False)
+        check_boundaries.check_play_graph(
+            {
+                "nara_ui": {"ui-inspect"},
+                "nara_dev_protocol": set(),
+                "nara_window": {"supervised-play"},
+            },
+            ("dev-agent",),
+            development=True,
+        )
+
+
 class NetworkBoundaryTests(unittest.TestCase):
     facade_features = {
         "headless,net": set(),
