@@ -8,7 +8,23 @@ use nara_shader_build::build::{
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("AUTO_EXPOSURE", "pbr::auto_exposure"),
     BuiltinShader::stock("GTAO", "pbr::gtao"),
-    BuiltinShader::stock("SELECTION", "pbr::selection"),
+    // Resolve the stock fragment sampling helpers without enabling lighting or hooks.
+    BuiltinShader {
+        features: &[
+            ("PBR_FULL", false),
+            ("PBR_LIT", false),
+            ("CUSTOM_MATERIAL", false),
+            ("MATERIAL_HOOKS", false),
+            ("PBR_TRANSMISSION", false),
+            ("VIEW_CLOUD_SHADOW", false),
+            ("VIEW_WIND_FIELD", false),
+            ("COOK_MATERIAL_ABI", false),
+            ("DIRECT_LIGHT_HOOK", false),
+            ("INDIRECT_LIGHT_HOOK", false),
+            ("CUSTOM_SHADOW_COVERAGE", false),
+        ],
+        ..BuiltinShader::stock("SELECTION", "pbr::selection")
+    },
     BuiltinShader::stock("FEATURE_SURFACES", "pbr::feature_surfaces"),
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,

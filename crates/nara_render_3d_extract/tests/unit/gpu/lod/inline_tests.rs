@@ -576,6 +576,47 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
 }
 
 #[test]
+fn blend_only_fades_keep_shadow_cache_and_atlas_shared() {
+    use crate::gpu::instances::{InstanceTable, caster_geometry};
+    use nara_asset::{BlendMode, model::AlphaMode};
+    use nara_render_data::{CameraOcclusionFade3d, StandardMaterial, ViewOcclusionFades3d};
+
+    let mut world = World::new();
+    let handle = mesh(&mut world);
+    let wall = group(&mut world, [handle; 2]);
+    world.entity_mut(wall).insert((
+        GlobalTransform::IDENTITY,
+        nara_scene::spatial::InheritedVisibility::VISIBLE,
+        StandardMaterial::unlit(Color::WHITE)
+            .alpha_mode(AlphaMode::Blend(BlendMode::Premultiplied)),
+    ));
+    let camera = world
+        .spawn(CameraOcclusionFade3d {
+            affect_shadows: true,
+            ..Default::default()
+        })
+        .id();
+    let id = RenderViewId::try_acquire().unwrap();
+    let window = window(WindowId::PRIMARY);
+    let packet = packet(&window, [view(id, camera, window.id, 3.0)]);
+    let mut views = LodViews::default();
+    views.capture(&world, &[&packet], true);
+    let mut fades = ViewOcclusionFades3d::default();
+    fades.set_camera_fade(camera, wall, 0.25);
+    world.insert_resource(fades);
+    let mut table = InstanceTable::default();
+    table.begin_extraction();
+    table.sync(&world, &views);
+    let (_, slots) = table
+        .host_spans()
+        .find(|(draw, _)| caster_geometry(draw))
+        .unwrap();
+    assert_ne!(table.view_slots(id, slots, false), slots);
+    assert_eq!(table.view_slots(id, slots, true), slots);
+    assert!(!table.has_shadow_fades(id));
+}
+
+#[test]
 fn occlusion_preserves_lod_and_resolves_each_view_and_secondary_policy() {
     use crate::gpu::instances::InstanceTable;
     use nara_render_data::{CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d};

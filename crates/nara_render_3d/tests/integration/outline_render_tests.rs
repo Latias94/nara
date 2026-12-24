@@ -1063,6 +1063,18 @@ fn selection_mask_3d_pass_tracks_skin_and_charges_native_work() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
+    check_selection_cutouts(false, true);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn selection_sharp_bilinear_matches_pbr_for_uv_and_triplanar_cutouts() {
+    for projected in [false, true] {
+        check_selection_cutouts(true, projected);
+    }
+}
+
+fn check_selection_cutouts(sharp_bilinear: bool, projected: bool) {
     let gpu = request_gpu();
     let mut world = World::new();
     let camera = world
@@ -1092,17 +1104,32 @@ fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
         MeshAttributes {
             normals: Some(vec![Vec3::new(1.6, 0.0, 1.0).normalize(); 4]),
             tex_coords_0: Some(vec![Vec2::ONE; 4]),
+            tex_coords_1: Some(QUAD_UVS.to_vec()),
             ..Default::default()
         },
     );
     let mut texture = half_coverage_texture(&mut world);
-    texture.uv_transform.offset = Vec2::new(0.25, 0.0);
+    if projected {
+        texture.uv_transform.offset = Vec2::new(0.25, 0.0);
+    } else {
+        texture.uv_set = TextureUvSet::Uv1;
+    }
+    if sharp_bilinear {
+        // At cutoff 0.34, plain linear filtering moves the edge by several pixels.
+        texture.sampler = SamplerDescriptor::LINEAR_CLAMP;
+    }
     let masked = |color| {
-        unlit(
-            color,
-            Some(texture.clone()),
-            AlphaMode::Mask { cutoff: 0.34 },
-        )
+        StandardMaterial::from_asset(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                shading_model: ShadingModel3d::Unlit,
+                base_color: color,
+                base_color_texture: Some(texture.clone()),
+                alpha_mode: AlphaMode::Mask { cutoff: 0.34 },
+                sharp_bilinear,
+                ..Default::default()
+            })
+            .unwrap(),
+        ))
     };
     let front = world
         .spawn((
@@ -1110,7 +1137,7 @@ fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
             masked(Color::WHITE),
             Transform::default().with_scale(Vec3::new(2.0, 1.0, 1.0)),
             nara_render_3d::DetailLayer3d {
-                triplanar_scale: 0.25,
+                triplanar_scale: if projected { 0.25 } else { 0.0 },
                 triplanar_sharpness: 2.0,
                 ..Default::default()
             },
@@ -1151,7 +1178,15 @@ fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
         // UV0 is always transparent. Inverse scale gives YZ/XY weights
         // 0.39/0.61, so either y < 1 or x < 1 suffices to pass the cutoff.
         let count = visible.iter().filter(|p| p[0] > 127).count();
-        assert_eq!(count, if index == 1 { 960 } else { 64 });
+        let coverage = if projected { 960 } else { 512 };
+        assert_eq!(
+            count,
+            if index == 1 {
+                coverage
+            } else {
+                1024 - coverage
+            }
+        );
         assert_eq!(selected.len(), visible.len());
         for (i, (mask, color)) in selected.iter().zip(&visible).enumerate() {
             assert_eq!(mask[0] > 127, color[0] > 127, "frame {index}, pixel {i}");

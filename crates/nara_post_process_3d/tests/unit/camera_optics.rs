@@ -62,6 +62,74 @@ fn dof_graph_candidate_reports_missing_linear_color_or_resolved_depth_once() {
 }
 
 #[test]
+fn dof_tilt_recovers_projected_plane_depth_across_lenses() {
+    use nara_core::{Quat, Vec3};
+    use nara_render_data::DepthOfFieldSettings;
+
+    let viewport = ViewportRect::new(7, 11, 960, 540).unwrap();
+    for projection in [
+        CameraProjection::Perspective {
+            fov_y: 0.5,
+            near: 0.1,
+            far: None,
+        },
+        CameraProjection::Perspective {
+            fov_y: 1.25,
+            near: 0.1,
+            far: Some(60.0),
+        },
+        CameraProjection::Orthographic {
+            zoom: 1.0,
+            height: 4.0,
+            near: 0.1,
+            far: 40.0,
+        },
+        CameraProjection::Orthographic {
+            zoom: 2.0,
+            height: 4.0,
+            near: 0.1,
+            far: 40.0,
+        },
+    ] {
+        let clip = projection
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap()
+            .view_to_clip_matrix()
+            .unwrap();
+        let inverse = clip.inverse();
+        for angle in [-0.45, 0.0, 0.45] {
+            let settings = DepthOfFieldSettings {
+                tilt_angle_radians: angle,
+                ..Default::default()
+            };
+            let ([pitch, ..], _, _) = super::tilt_parameters(settings, None);
+            let normal = Vec3::new(0.0, -pitch.sin(), pitch.cos());
+            let center = -Vec3::Z * settings.focus_distance;
+            for y in [-0.9, 0.0, 0.9] {
+                let point = center + Quat::from_rotation_x(angle) * Vec3::new(0.4, y, 0.0);
+                let ndc = clip.project_point3(point).truncate();
+                let origin = inverse.project_point3(ndc.extend(1.0));
+                let direction = (inverse.project_point3(ndc.extend(0.5)) - origin).normalize();
+                let t = (center - origin).dot(normal) / direction.dot(normal);
+                assert!(t > 0.0 && direction.z < 0.0);
+                assert!((origin + direction * t).abs_diff_eq(point, 1e-4));
+            }
+        }
+    }
+}
+
+#[test]
+fn tilt_shift_full_band_radius_tracks_volume_weight_continuously() {
+    let radii = [0.0, 0.001, 0.5, 1.0].map(|weight| {
+        let (_, [_, far], packed) =
+            super::tilt_parameters(Default::default(), Some((Default::default(), weight)));
+        16.0 * packed * far
+    });
+    assert_eq!(radii, [0.0, 0.016, 8.0, 16.0]);
+    assert!(radii.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
 fn tilt_shift_sanitizes_parameters_and_respects_authored_band() {
     use nara_render_data::{DepthOfFieldSettings, TiltShiftHook};
     let hook = TiltShiftHook {
@@ -82,8 +150,8 @@ fn tilt_shift_sanitizes_parameters_and_respects_authored_band() {
         super::tilt_parameters(Default::default(), None)
     );
     assert_eq!(
-        super::tilt_parameters(invalid, Some(hook)),
-        ([0.0, 0.25, 0.5, 0.125], [1.0, 1.0])
+        super::tilt_parameters(invalid, Some((hook, 0.5))),
+        ([0.0, 0.25, 0.75, 0.125], [1.0, 1.0], 0.5)
     );
     let authored = DepthOfFieldSettings {
         tilt_angle_radians: -2.0,
@@ -94,7 +162,7 @@ fn tilt_shift_sanitizes_parameters_and_respects_authored_band() {
         ..Default::default()
     };
     assert_eq!(
-        super::tilt_parameters(authored, Some(hook)),
-        ([(-1.2f32).tan(), 1.0, 0.2, 0.35], [0.0, 4.0])
+        super::tilt_parameters(authored, Some((hook, 0.001))),
+        ([-1.2, 1.0, 0.2, 0.35], [0.0, 4.0], 1.0)
     );
 }

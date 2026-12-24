@@ -356,6 +356,11 @@ pub fn instance_bounds(
 }
 
 impl InstanceTable {
+    /// Shared eligibility for shadow submission and per-view fade invalidation.
+    pub fn casts_shadow(&self, draw: &Draw) -> bool {
+        caster_geometry(draw) && self.materials.get(draw.material).alpha.blend().is_none()
+    }
+
     /// Filter an extraction-ordered stream without hashing individual instances.
     pub fn host_variants(
         &self,
