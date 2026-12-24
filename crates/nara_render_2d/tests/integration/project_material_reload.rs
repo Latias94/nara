@@ -45,13 +45,18 @@ fn fixture(assets: &Path, name: &str, id: &str, importer: &str, source: &str) {
 
 fn drive_until(runtime: &mut RuntimeInstance, ready: impl Fn(&RuntimeInstance) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !ready(runtime) {
+    let mut backoff = Duration::from_millis(1);
+    loop {
         assert!(
             Instant::now() < deadline,
             "the watcher did not update the resident material"
         );
-        thread::sleep(Duration::from_millis(10));
         runtime.drive(Duration::from_millis(10)).unwrap();
+        if ready(runtime) {
+            break;
+        }
+        thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(10));
     }
 }
 

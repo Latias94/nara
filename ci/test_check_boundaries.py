@@ -527,9 +527,9 @@ class PackagingEscapeTests(unittest.TestCase):
         cfg = self.root / ".config/nextest.toml"
         cfg.parent.mkdir(parents=True, exist_ok=True)
         source = Path(".config/nextest.toml").read_text(encoding="utf-8")
-        rule = "binary_id(=nara_render_2d) & test(/^gpu::/)"
+        rule = "gpu::sprite_tile::tests::native"
         self.assertEqual(source.count(rule), 2)
-        cfg.write_text(source.replace(rule, rule.replace("^gpu::", "^other::")), encoding="utf-8")
+        cfg.write_text(source.replace(rule, rule.replace("gpu::", "other::")), encoding="utf-8")
         with self.assertRaises(SystemExit) as caught:
             check_boundaries.check_nextest_gpu_coverage(self.root)
         for group in ("gpu", "gpu-sw"):
@@ -550,8 +550,9 @@ class PackagingEscapeTests(unittest.TestCase):
         )
         mod_file = self.root / "crates/nara_world_3d/tests/integration/beta.rs"
         mod_file.parent.mkdir(parents=True, exist_ok=True)
+        mod_file.with_name("main.rs").write_text("mod beta;", encoding="utf-8")
         mod_file.write_text('#[ignore = "requires a native WGPU adapter"]\nfn t() {}\n', encoding="utf-8")
-        with self.assertRaisesRegex(SystemExit, r"nara_world_3d::integration::beta .* 'gpu'"):
+        with self.assertRaisesRegex(SystemExit, r"nara_world_3d::integration beta::t .* 'gpu'"):
             check_boundaries.check_nextest_gpu_coverage(self.root)
         cfg.write_text(
             cfg.read_text(encoding="utf-8").replace("alpha", "alpha|beta"),
@@ -561,6 +562,38 @@ class PackagingEscapeTests(unittest.TestCase):
         cfg.write_text(cfg.read_text(encoding="utf-8").replace("alpha|beta", "alpha", 1), encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, "gpu and gpu-sw"):
             check_boundaries.check_nextest_gpu_coverage(self.root)
+
+    @patch.object(check_boundaries, "CAMERA_GPU_TESTS", {})
+    def test_gpu_rules_distinguish_siblings_and_reject_cpu_matches(self):
+        cfg = self.root / ".config/nextest.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        src = self.root / "crates/demo/src"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "lib.rs").write_text('#[path = "suite.rs"] mod gpu;', encoding="utf-8")
+        (src / "suite.rs").write_text(
+            'mod mixed {\n'
+            '#[test] #[ignore = "needs Metal"] fn first() {}\n'
+            '#[test] #[ignore = "requires DX12"] fn second() {}\n'
+            '#[test] fn pure_cpu() {}\n'
+            '}\n', encoding="utf-8",
+        )
+
+        def configure(predicate):
+            cfg.write_text("".join(
+                f'[[profile.{profile}.overrides]]\n'
+                f'filter = "binary_id(=demo) & test({predicate})"\n'
+                f'test-group = "{group}"\n'
+                for profile, group in (("default", "gpu"), ("ci-sw-gpu", "gpu-sw"))
+            ), encoding="utf-8")
+
+        configure("=gpu::mixed::first")
+        with self.assertRaisesRegex(SystemExit, "gpu::mixed::second missing"):
+            check_boundaries.check_nextest_gpu_coverage(self.root)
+        configure("/^gpu::/")
+        with self.assertRaisesRegex(SystemExit, "pure_cpu .*trapped"):
+            check_boundaries.check_nextest_gpu_coverage(self.root)
+        configure("/^gpu::mixed::(first|second)$/")
+        check_boundaries.check_nextest_gpu_coverage(self.root)
 
 
 class FretLockfileTests(unittest.TestCase):

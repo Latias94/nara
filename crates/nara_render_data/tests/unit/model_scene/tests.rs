@@ -262,7 +262,7 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
             Instant::now() < deadline,
             "the model instances did not become resident"
         );
-        thread::sleep(Duration::from_millis(1));
+        thread::yield_now();
     }
 
     let world = app.world();
@@ -539,7 +539,7 @@ fn update_until(app: &mut App, ready: impl Fn(&World) -> bool) {
             return;
         }
         assert!(Instant::now() < deadline, "model scene did not settle");
-        thread::sleep(Duration::from_millis(1));
+        thread::yield_now();
     }
 }
 
@@ -1103,7 +1103,7 @@ fn root_render_layers_and_shadow_flags_propagate_with_explicit_override_preceden
             break;
         }
         assert!(Instant::now() < deadline, "model did not instantiate");
-        thread::sleep(Duration::from_millis(1));
+        thread::yield_now();
     }
 
     let draw = app

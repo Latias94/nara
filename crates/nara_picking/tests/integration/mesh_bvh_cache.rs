@@ -1,5 +1,3 @@
-#![cfg(feature = "3d")]
-
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
 use nara_asset::model::{MeshAsset, MeshAttributes};

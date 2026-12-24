@@ -1,5 +1,3 @@
-#![cfg(feature = "sprites")]
-
 use std::time::Duration;
 
 use nara_render_2d::{

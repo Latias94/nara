@@ -1,5 +1,3 @@
-#![cfg(feature = "sprite-source-hydration")]
-
 use nara_animation::{
     AnimationPlayer, AnimationPlugin, Easing, KeyframeValue, MATERIAL_ANIMATION_COMPONENT_ID,
     PropertyAnimationClip, PropertyAnimationError, PropertyKeyframe, PropertyPlaybackMode,
@@ -23,7 +21,6 @@ use nara_render_data::{
 };
 use std::time::Duration;
 
-#[path = "material_animation/lifecycle.rs"]
 mod lifecycle;
 
 const STEP: Duration = Duration::from_millis(25);

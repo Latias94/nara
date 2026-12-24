@@ -225,7 +225,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
                 Instant::now() < deadline,
                 "replacement post-process PSO did not promote in time"
             );
-            thread::sleep(Duration::from_millis(2));
+            thread::yield_now();
         }
     };
 
@@ -329,6 +329,7 @@ fn wait_for_reload(
     kind: AssetEventKind,
 ) {
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut backoff = Duration::from_millis(1);
     loop {
         runtime.drive(Duration::from_millis(17)).unwrap();
         if runtime
@@ -345,6 +346,7 @@ fn wait_for_reload(
             Instant::now() < deadline,
             "did not observe {kind:?} for {id:?}"
         );
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(10));
     }
 }

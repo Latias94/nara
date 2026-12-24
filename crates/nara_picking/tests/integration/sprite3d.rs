@@ -1,4 +1,3 @@
-#![cfg(feature = "3d")]
 use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     model::{MeshAsset, MeshAttributes},

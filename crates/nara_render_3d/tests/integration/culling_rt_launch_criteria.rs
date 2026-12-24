@@ -1,5 +1,3 @@
-#![cfg(feature = "wgpu")]
-
 use nara_core::{
     Aabb3d, Affine3A, Mat4, Vec2, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
 };

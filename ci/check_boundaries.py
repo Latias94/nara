@@ -1,7 +1,7 @@
 """Check the v2 dependency boundaries and keep retired patterns out of new Rust code."""
 
 from argparse import ArgumentParser
-from collections import defaultdict
+from collections import Counter, defaultdict
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PureWindowsPath
 import ast
@@ -1257,18 +1257,95 @@ CAMERA_GPU_TESTS = {
 }
 
 
-def gpu_rule_matches(line, binary, test):
-    """Match one positive disjunct in the repository's line-oriented nextest filters."""
+def gpu_rule_body(line):
     rule = line.strip().removeprefix("|").strip()
     if rule.startswith("(") and rule.endswith(")"):
         rule = rule[1:-1].strip()
-    selector, _, predicate = rule.partition(" & ")
+    return rule
+
+
+def gpu_rule_matches(line, binary, test):
+    """Match one positive disjunct in the repository's line-oriented nextest filters."""
+    selector, _, predicate = gpu_rule_body(line).partition(" & ")
     if selector != f"binary_id(={binary})":
         return False
     if not predicate or predicate == f"test(={test})":
         return True
     pattern = re.fullmatch(r"test\(/(.+)/\)", predicate)
     return bool(pattern and re.search(pattern[1], test))
+
+
+GPU_REASON = re.compile(r"wgpu|vulkan|gpu|adapter|metal|dx12", re.I)
+
+
+def rust_test_cases(path, binary, prefix="", ancestors=()):
+    """Follow Rust module declarations, including #[path] unit tests and inline modules."""
+    if not path.is_file() or path in ancestors:
+        return
+    source = path.read_text(encoding="utf-8")
+    if not any(marker in source for marker in ("mod ", "#[test]", "#[ignore")):
+        return
+    tokens = [token for token, _ in rust_tokens(source)]
+    base = path.parent if not ancestors or path.name == "mod.rs" else path.with_suffix("")
+
+    def walk(start, end, directory, names, path_base):
+        index = start
+        attrs = {}
+        while index < end:
+            token = tokens[index]
+            if tokens[index:index + 2] == ["#", "["]:
+                stop = rust_group_end(tokens, index + 1)
+                attrs[tokens[index + 2]] = tokens[index + 3:stop]
+                index = stop + 1
+                continue
+            if token in {"pub", "async", "unsafe", "const"}:
+                index += 1
+                if token == "pub" and tokens[index:index + 1] == ["("]:
+                    index = rust_group_end(tokens, index) + 1
+                continue
+            if token == "mod" and index + 2 < end:
+                name, delimiter = tokens[index + 1:index + 3]
+                child = names + name + "::"
+                override = attrs.get("path")
+                target = path_base / rust_string_value(override[-1]) if override else directory / name
+                if delimiter == "{":
+                    stop = rust_group_end(tokens, index + 2)
+                    yield from walk(index + 3, stop, target, child, target)
+                    index = stop + 1
+                else:
+                    if not override:
+                        file = target.with_suffix(".rs")
+                        target = file if file.is_file() else target / "mod.rs"
+                    yield from rust_test_cases(target.resolve(), binary, child, ancestors + (path,))
+                    index += 3
+            else:
+                if token == "fn" and ("test" in attrs or "ignore" in attrs):
+                    reason = "".join(attrs.get("ignore", []))
+                    yield binary, names + tokens[index + 1], "ignore" in attrs, bool(GPU_REASON.search(reason)), path
+                index = rust_group_end(tokens, index) + 1 if token in _RUST_DELIMITERS else index + 1
+            attrs.clear()
+
+    yield from walk(0, len(tokens), base, prefix, path.parent)
+
+
+def workspace_test_cases(root):
+    """Enumerate test targets without requiring nextest or compiling all features in CI."""
+    for package in [root, *sorted((root / "crates").glob("*")), *sorted((root / "tools").glob("*"))]:
+        if not package.is_dir():
+            continue
+        name = "nara" if package == root else package.name
+        manifest = package / "Cargo.toml"
+        data = tomllib.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+        name = data.get("package", {}).get("name", name)
+        yield from rust_test_cases(package / data.get("lib", {}).get("path", "src/lib.rs"), name)
+        for target in data.get("bin", [{"name": name}]):
+            path = package / target.get("path", "src/main.rs")
+            yield from rust_test_cases(path, name + "::bin/" + target["name"])
+        tests = package / "tests"
+        for path in sorted(tests.glob("*.rs")):
+            yield from rust_test_cases(path, name + "::" + path.stem)
+        for path in sorted(tests.glob("*/main.rs")):
+            yield from rust_test_cases(path, name + "::" + path.parent.name)
 
 
 def check_nextest_gpu_coverage(root=Path(".")):
@@ -1289,60 +1366,41 @@ def check_nextest_gpu_coverage(root=Path(".")):
     if group_filters["gpu"].strip() != group_filters["gpu-sw"].strip():
         raise SystemExit("nextest gpu and gpu-sw must cover the same tests")
 
-    gpu_ignore = re.compile(
-        r'#\[ignore\s*=\s*"([^"]*(?:wgpu|vulkan|gpu|adapter|metal|dx12)[^"]*)"\]', re.I
-    )
-    gpu_packages = set()
-    for base in ("crates", "tests", "tools"):
-        base_dir = root / base
-        if not base_dir.is_dir():
-            continue
-        for file in sorted(base_dir.rglob("*.rs")):
-            if "target" in file.parts:
-                continue
-            if gpu_ignore.search(file.read_text(encoding="utf-8", errors="ignore")):
-                if base == "crates":
-                    gpu_packages.add(file.relative_to(base_dir).parts[0])
-                elif base == "tests":
-                    gpu_packages.add("nara")
-                else:
-                    gpu_packages.add(file.relative_to(base_dir).parts[0])
-
+    cases = list(workspace_test_cases(root))
+    required = {(binary, test) for binary, tests in CAMERA_GPU_TESTS.items() for test in tests}
+    required.update((binary, test) for binary, test, _, gpu, _ in cases if gpu)
     errors = []
+    # Fail closed if a new target or module layout escapes the source inventory.
+    discovered = Counter(path for _, _, _, gpu, path in cases if gpu)
+    ignore = re.compile(r'#\[ignore\s*=\s*"([^"]+)"\s*\]')
+    for base in ("crates", "src", "tests", "tools"):
+        for path in (root / base).rglob("*.rs"):
+            if "target" in path.parts:
+                continue
+            reasons = ignore.findall(path.read_text(encoding="utf-8"))
+            if sum(bool(GPU_REASON.search(reason)) for reason in reasons) > discovered[path]:
+                errors.append(f"{path.relative_to(root)} has GPU #[ignore] tests outside the nextest inventory")
+
     for group, flt in group_filters.items():
-        for binary, tests in CAMERA_GPU_TESTS.items():
-            for test in tests:
-                if not any(gpu_rule_matches(line, binary, test) for line in flt.splitlines()):
-                    errors.append(f"{binary} {test} missing from nextest test-group '{group}'")
-
-    for pkg in sorted(gpu_packages):
-        for group_name, flt in group_filters.items():
-            covered = (
-                f"binary_id(={pkg})" in flt
-                or f"binary_id(={pkg}::" in flt
+        rules = defaultdict(list)
+        for line in flt.splitlines():
+            if not line.strip():
+                continue
+            rule = gpu_rule_body(line)
+            selector = re.fullmatch(
+                r"binary_id\(=([\w:/-]+)\)(?: & test\((?:=[\w:]+|/[^/]+/)\))?", rule
             )
-            if not covered:
-                errors.append(
-                    f"package {pkg} has GPU #[ignore] tests missing from nextest test-group '{group_name}'"
-                )
-
-    for crate in ("nara_render_2d", "nara_render_3d", "nara_render_core", "nara_post_process", "nara_world_3d"):
-        integ = root / "crates" / crate / "tests/integration"
-        if not integ.is_dir():
-            continue
-        mods = set()
-        for file in sorted(integ.rglob("*.rs")):
-            if gpu_ignore.search(file.read_text(encoding="utf-8", errors="ignore")):
-                mod = file.relative_to(integ).parts[0].removesuffix(".rs")
-                if mod != "main":
-                    mods.add(mod)
-        for mod in sorted(mods):
-            for group_name, flt in group_filters.items():
-                rules = [line for line in flt.splitlines() if f"binary_id(={crate}::integration)" in line]
-                if not any(re.search(rf"\b{re.escape(mod)}\b", rule) for rule in rules):
-                    errors.append(
-                        f"{crate}::integration::{mod} has GPU #[ignore] tests missing from nextest test-group '{group_name}'"
-                    )
+            if not selector:
+                raise SystemExit(f"unsupported nextest GPU selector: {line}")
+            rules[selector[1]].append(line)
+        for binary, test in sorted(required):
+            if not any(gpu_rule_matches(line, binary, test) for line in rules[binary]):
+                errors.append(f"{binary} {test} missing from nextest test-group '{group}'")
+        for binary, test, ignored, _, _ in cases:
+            if not ignored and (binary, test) not in required and any(
+                gpu_rule_matches(line, binary, test) for line in rules[binary]
+            ):
+                errors.append(f"{binary} {test} is non-ignored but trapped in nextest test-group '{group}'")
 
     if errors:
         raise SystemExit("\n".join(sorted(errors)))

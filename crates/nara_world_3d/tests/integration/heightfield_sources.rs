@@ -299,7 +299,7 @@ fn authored_terrain_requests_and_publishes_layer_images() {
             std::time::Instant::now() < deadline,
             "terrain image did not publish"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::yield_now();
         app.update().unwrap();
     }
     let world = app.world();
@@ -400,7 +400,7 @@ fn evicted_published_heightfield_rehydrates_terrain_and_foliage() {
             std::time::Instant::now() < deadline,
             "evicted heightfield did not republish"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::yield_now();
     }
 }
 

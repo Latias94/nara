@@ -1,5 +1,7 @@
 #[cfg(feature = "render")]
 mod atmosphere;
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
+mod clouds_reflection;
 mod ergonomics;
 mod foliage_trees;
 #[cfg(feature = "physics")]
@@ -8,6 +10,7 @@ mod heightfield;
 mod heightfield_sources;
 mod hydrology;
 mod interactors;
+mod modular_kit_and_terrain_brush;
 mod ocean_volumetrics;
 mod phenology;
 #[cfg(feature = "physics")]
@@ -20,6 +23,8 @@ mod shared_shader_math;
 mod surface_terrain;
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod terrain_textures;
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
+mod tree_wind;
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod volumetric_coupling;
 mod volumetric_fog;
