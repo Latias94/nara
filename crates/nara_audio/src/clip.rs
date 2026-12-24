@@ -15,7 +15,26 @@ mod tests;
 const MAGIC: &[u8; 4] = b"NAUD";
 const VERSION: u16 = 1;
 const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
-const MAX_DECODED_FRAMES: usize = MAX_DECODED_BYTES / size_of::<Frame>();
+pub(super) const MAX_DECODED_FRAMES: usize = MAX_DECODED_BYTES / size_of::<Frame>();
+const MAX_PCM_SAMPLE_RATE: u32 = 192_000;
+
+pub(super) fn pcm_frame_count(rate: u32, duration: Duration) -> Result<usize, AudioClipError> {
+    validate_pcm_rate(rate)?;
+    // Round to the nearest frame, including durations reconstructed from a sample count.
+    // Even Duration::MAX times a u32 rate fits in u128 on all targets.
+    let count = (duration.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000;
+    if count > MAX_DECODED_FRAMES as u128 {
+        return Err(AudioClipError::StaticPcmLimit);
+    }
+    Ok(count as usize)
+}
+
+fn validate_pcm_rate(rate: u32) -> Result<(), AudioClipError> {
+    if !(1..=MAX_PCM_SAMPLE_RATE).contains(&rate) {
+        return Err(AudioClipError::InvalidSampleRate(rate));
+    }
+    Ok(())
+}
 
 /// Size in bytes of the fixed NAUD v1 header.
 pub const NAUD_HEADER_BYTES: usize = 24;
@@ -29,7 +48,7 @@ pub enum AudioCodec {
     Opus = 3,
 }
 
-/// A decoded PCM WAV, Ogg Vorbis, or Ogg Opus asset with shared, immutable samples.
+/// Shared, immutable stereo samples decoded from an asset or constructed from PCM.
 #[derive(Clone)]
 pub struct AudioClip(pub(super) StaticSoundData, pub(super) u64);
 
@@ -47,6 +66,51 @@ impl AudioClip {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
         Self(data, hash)
+    }
+
+    /// Copies finite mono samples into both channels at 1..=192,000 Hz.
+    /// All PCM constructors require at least one frame and at most 128 MiB of stereo PCM.
+    pub fn from_mono_f32(sample_rate: u32, samples: &[f32]) -> Result<Self, AudioClipError> {
+        Self::from_pcm(sample_rate, samples.iter().map(|&sample| [sample; 2]))
+    }
+
+    /// Copies finite left/right PCM pairs without clipping or normalizing them.
+    pub fn from_stereo_f32(sample_rate: u32, frames: &[[f32; 2]]) -> Result<Self, AudioClipError> {
+        Self::from_pcm(sample_rate, frames.iter().copied())
+    }
+
+    /// Renders stereo frames from elapsed seconds, starting at zero. The duration is
+    /// rounded to the nearest frame and checked before invoking the generator.
+    pub fn from_fn(
+        sample_rate: u32,
+        duration: Duration,
+        mut f: impl FnMut(f32) -> [f32; 2],
+    ) -> Result<Self, AudioClipError> {
+        let count = pcm_frame_count(sample_rate, duration)?;
+        Self::from_pcm(
+            sample_rate,
+            (0..count).map(|i| f(i as f32 / sample_rate as f32)),
+        )
+    }
+
+    fn from_pcm(
+        sample_rate: u32,
+        samples: impl ExactSizeIterator<Item = [f32; 2]>,
+    ) -> Result<Self, AudioClipError> {
+        validate_pcm_rate(sample_rate)?;
+        decode::validate_static_frame_count(samples.len() as u64)?;
+        if samples.len() == 0 {
+            return Err(AudioClipError::Empty);
+        }
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(samples.len())?;
+        for [left, right] in samples {
+            if !left.is_finite() || !right.is_finite() {
+                return Err(AudioClipError::NonFiniteSamples);
+            }
+            frames.push(Frame::new(left, right));
+        }
+        Ok(Self::from_frames(sample_rate, frames))
     }
 
     /// Decodes a complete clip from memory with up to 128 MiB of stereo PCM frames.
@@ -76,13 +140,36 @@ impl AudioClip {
     fn decode(bytes: &[u8], header: Option<&AudioMetadata>) -> Result<Self, AudioClipError> {
         let mut frames = Vec::new();
         let metadata = decode::source(bytes, header, Some(&mut frames))?;
-        Ok(Self::from_data(StaticSoundData {
-            sample_rate: metadata.sample_rate,
+        Ok(Self::from_frames(metadata.sample_rate, frames))
+    }
+
+    fn from_frames(sample_rate: u32, frames: Vec<Frame>) -> Self {
+        Self::from_data(StaticSoundData {
+            sample_rate,
             // Kira needs an Arc slice. The conversion can briefly hold two bounded PCM buffers.
             frames: frames.into(),
             settings: Default::default(),
             slice: None,
-        }))
+        })
+    }
+
+    #[must_use]
+    pub fn sample_rate(&self) -> u32 {
+        self.0.sample_rate
+    }
+
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.0.frames.len()
+    }
+
+    /// Returns a copy of the left and right samples at a zero-based frame index.
+    #[must_use]
+    pub fn sample_frame(&self, index: usize) -> Option<[f32; 2]> {
+        self.0
+            .frames
+            .get(index)
+            .map(|frame| [frame.left, frame.right])
     }
 
     #[must_use]
@@ -120,6 +207,8 @@ pub enum AudioClipError {
     Capacity(#[from] TryReserveError),
     #[error("decoded PCM exceeds the {MAX_DECODED_BYTES}-byte static clip limit")]
     StaticPcmLimit,
+    #[error("PCM sample rate {0} Hz is outside 1..={MAX_PCM_SAMPLE_RATE} Hz")]
+    InvalidSampleRate(u32),
     #[error("audio clip contains no playable samples")]
     Empty,
     #[error("audio clip contains non-finite samples")]
