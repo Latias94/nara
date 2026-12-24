@@ -1,0 +1,61 @@
+# Nara
+
+Build games in static Rust with nara::prelude::*. App installs plugins. Systems operate on ECS World, Entity, components and resources. Set up with App::new and DefaultPlugins, then spawn a Camera and visible entities. Use Transform for local poses, GlobalTransform for composed poses and RenderOrder2d for planar layering. Read FixedActionState in FixedUpdate for reproducible gameplay. Keep presentation in Update.
+
+Author text scenes and prefabs, keep stable asset UUIDs in adjacent .meta files and ship cooked NPAK data. Game UI runs hostless @fret(1) documents. There is no scripting VM or native DLL hot-unloading. Rebuild Rust code and restart the process. Asset reload and code replacement are separate operations.
+
+## Pick one Cargo profile
+
+Disable default features. Shipping targets are Windows, Linux, macOS and wasm32-unknown-unknown (WebGPU for graphics).
+
+- headless provides runtime-core for simulation without a renderer or window.
+- 2d adds planar rendering, physics, picking, camera rigs, content and cooked scenes. Start with Camera::flat_2d and Sprite::from_color.
+- 3d adds PBR rendering, physics, picking, camera rigs, ragdolls, content and cooked scenes. Start with Camera::pbr_3d, DirectionalLight, Mesh3d and StandardMaterial.
+- full-2d and full-3d add navigation, audio, desktop hosting, gamepad, UI, replay and save (IndexedDB in browsers). full-3d also adds world rendering, GI and audio occlusion. Keep the 3D renderer and 3D physics out of full-2d.
+- dev-2d and dev-3d add authoring support including WESL, image import, navigation baking, debug HUD and UI source. Enable dev-agent separately for supervised execution.
+
+Keep nara_dev_*, nara_editor*, nara_project, nara_asset_authoring, fret-compiler, runtime WESL and supervised Play out of all five shipping profiles. Use cooked shaders and UI. Cargo features are additive, so inspect the consuming graph.
+
+## Wave 100B CLI contract (ADR-011)
+
+Use nara --help to check the installed version. Pass --project <dir> to select a project. Global options include --message-format human|short|json|json-lines, --json, --color, -q, -v, --deny-warnings and --trusted. Reserve --trusted for reviewed project code. Read machine results on stdout and progress on stderr. Exit codes are 0 success, 1 failure, 2 usage and 3 trust or infrastructure failure.
+
+- nara new creates a project.
+- nara check collects diagnostics. Use --ui for Fret and --fix for machine-applicable fixes.
+- nara build ui compiles UI. nara build cook creates delivery data.
+- nara run launches a game.
+- nara verify checks project behavior and budgets.
+- nara session controls supervised execution.
+- nara capture requests visual evidence.
+- nara find <topic> queries engine contracts.
+- nara explain <code> returns a cause, remedy, example and reference.
+- nara inspect reads project, scene or asset facts.
+- nara asset probe inspects a source in an isolated worker. Preserve IDs on moves and mint new IDs for copies.
+- nara mcp serve starts the tool server.
+
+Start with nara check --json. Resolve the first causal error, then rerun the relevant check, Cook and verification. Treat probe resource_limit as a partial result.
+
+## MCP tools
+
+Discover the running server's arguments with tools/list. Prefer focused reads. Check session readiness and acquire the mutation lease before changing live state.
+
+- nara_find retrieves contracts (use topic=actions for proposal and capture schemas). nara_inspect reads project facts.
+- nara_session manages sessions. nara_observe reads live state or Play fences. nara_run drives execution.
+- nara_patch applies live edits. nara_sync checks reload progress. nara_capture requests images. nara_events reads events.
+- nara_read reads paginated report slices or proposal status. nara_edit stages or submits Editor proposals. nara_asset manages assets.
+- nara_verify runs checks. nara_checkpoint manages checkpoints.
+
+## File contracts
+
+The longest recognized suffix wins. Use .scene.ron, .prefab.ron, .mat2d.ron, .mat3d.ron, .tileset.ron, .mesh2d.ron, .flipbook.ron, .anim.ron, .animgraph.ron, .timeline.ron, .audiomix.ron, .loc.ron, .table.ron, .nav2d.ron, .nav3d.ron or .heightfield.ron. Bare .ron has no automatic importer. Unclaimed .po and .csv need explicit .meta policy. Prefer PNG. KTX2 needs a custom Cook importer. Use .aseprite.json for exported frames.
+
+Use .wesl or .wgsl with a role suffix. Bare modules use nara.shader-lib and have no primary product.
+
+- .2d.wesl / .2d.wgsl provides material_fragment. Reference its UUID in .mat2d.ron. Group 1 binding 0 is optional (up to 32 parameters), bindings 1..8 are textures.
+- .3d.wesl / .3d.wgsl provides vertex_displace, surface_override or lighting_custom. Declare the group 3 binding 0 uniform in shared source. Set tier and vertex_bounds_padding in .meta. Query the per-tier texture budget before adding maps.
+- .post.wesl / .post.wgsl provides fs_main. Group 0 has scene color, sampler and optional parameters at 0..2. Depth, normals and velocity at 3..5 require 3D. PostProcessView uses 6.
+- .ui.wesl / .ui.wgsl supplies vs_main and fs_main after QUAD_SHADER_PRELUDE. Use @material("panel.ui.wesl") in .fret without parameters. Use @fret_ui/app and @fret_ui/icons for kit content. Bind UiBindable resources and handle UiActionEvent by surface ID and name.
+
+## Ask for details
+
+Use nara find api for profiles and owners, nara find prelude for imports, nara find capabilities for suffixes, nara find shader-abi for source templates, nara find fret for a HUD, nara find cookbook for recipes, nara find actions for the discovery schema and nara find explain for diagnostics. Try nara explain nara.assets.missing_sidecar. Read docs/architecture/overview.md for ownership and docs/guides/shaders-and-rendering.md for complete hooks.

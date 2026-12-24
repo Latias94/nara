@@ -68,6 +68,7 @@ pub struct ProjectInspection {
     pub delivery_scenes: Vec<DeliveryScene>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub plugin_ids: Vec<String>,
+    pub external_importers_skipped: bool,
     pub schema_cache: SchemaCacheInspection,
     pub assets: Vec<AssetSummary>,
     pub diagnostics: Vec<Diagnostic>,
@@ -213,6 +214,12 @@ pub(super) struct InspectionContext {
 }
 
 impl InspectionContext {
+    pub(super) fn open_metadata_only(project: &Path) -> Result<Self, InspectError> {
+        let session = super::AuthoringSession::open_metadata_only(project)
+            .map_err(|error| Diagnostic::from(&error))?;
+        Self::from_session(project, session)
+    }
+
     pub(super) fn open(project: &Path) -> Result<Self, InspectError> {
         let manifest = read_manifest_config(project).map_err(|error| Diagnostic::from(&error))?;
         Self::from_manifest(project, manifest)
@@ -222,8 +229,15 @@ impl InspectionContext {
         project: &Path,
         manifest: ProjectManifest,
     ) -> Result<Self, InspectError> {
-        let session = super::AuthoringSession::from_manifest(project, manifest)
+        let session = super::AuthoringSession::from_manifest_metadata_only(project, manifest)
             .map_err(|error| Diagnostic::from(&error))?;
+        Self::from_session(project, session)
+    }
+
+    fn from_session(
+        project: &Path,
+        session: super::AuthoringSession,
+    ) -> Result<Self, InspectError> {
         let index = session.inspect()?;
         let mut schema_diagnostics = Vec::new();
         let cached = cached_schema(project, &mut schema_diagnostics);
@@ -267,6 +281,24 @@ impl InspectionContext {
         )
     }
 
+    #[cfg(feature = "replay")]
+    pub(super) fn check_with_sources(
+        &self,
+        project: &Path,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Diagnostic>, super::ProjectCheckError> {
+        CargoPackage::read(project)?;
+        let mut diagnostics = self.check(project, stop)?;
+        diagnostics.extend(nara_cook::check::check_project_sources_interruptible(
+            &self.session,
+            &self.index,
+            true,
+            true,
+            stop,
+        )?);
+        Ok(diagnostics)
+    }
+
     pub(super) fn inventory(
         &self,
         project: &Path,
@@ -294,6 +326,7 @@ impl InspectionContext {
             delivery: manifest.delivery.clone(),
             delivery_scenes: closure.scenes,
             plugin_ids: manifest.plugins.keys().cloned().collect(),
+            external_importers_skipped: self.session.external_importers_skipped(),
             schema_cache: self.schema_cache.clone(),
             assets: index
                 .scan_report()
@@ -400,7 +433,7 @@ pub(super) fn authored_scene_unavailable(scene: &DeliveryScene) -> Diagnostic {
 
 /// Reads project metadata and inventories all admissible assets, with diagnostics for rejected entries.
 pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectError> {
-    InspectionContext::open(project_dir)?.inventory(
+    InspectionContext::open_metadata_only(project_dir)?.inventory(
         project_dir,
         None,
         InspectionMode::MetadataOnly,
@@ -420,6 +453,16 @@ pub(super) fn inspect_asset_interruptible(
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<AssetInspection, InspectError> {
     let index = Inspection::open(project_dir)?;
+    inspect_asset_with_index(&index, target, stop)
+}
+
+/// Inspects an asset using an already-opened [`Inspection`] (including metadata-only indices)
+/// without rescanning or invoking untrusted external importer registration.
+pub fn inspect_asset_with_index(
+    index: &Inspection,
+    target: &str,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<AssetInspection, InspectError> {
     if stop() {
         return Err(Cancelled.into());
     }
@@ -444,7 +487,7 @@ pub(super) fn inspect_asset_interruptible(
     };
     if report.importer == MODEL_IMPORTER {
         #[cfg(feature = "baozi-importer")]
-        if let Err(error) = model::inspect(&index, asset, &mut report, stop) {
+        if let Err(error) = model::inspect(index, asset, &mut report, stop) {
             return Err(error.with_context(report.diagnostics));
         }
         #[cfg(not(feature = "baozi-importer"))]
@@ -461,7 +504,7 @@ pub(super) fn inspect_asset_interruptible(
         }
     }
     if report.importer == nara_asset::HEIGHTFIELD_IMPORTER
-        && let Err(error) = heightfield::inspect(&index, asset, &mut report)
+        && let Err(error) = heightfield::inspect(index, asset, &mut report)
     {
         return Err(error.with_context(report.diagnostics));
     }

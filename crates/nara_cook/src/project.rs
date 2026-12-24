@@ -175,11 +175,35 @@ pub struct AuthoringSession {
     asset_root: AssetSourcePath,
     scan_options: nara_asset::AssetScanOptions,
     pub(crate) importers: std::sync::Arc<nara_asset::ImporterRegistry>,
+    metadata_only: bool,
+    external_importers_skipped: bool,
 }
 
 impl AuthoringSession {
     pub fn open(project: &Path) -> Result<Self, ProjectCheckError> {
         Self::from_manifest(project, read_manifest_config(project)?)
+    }
+
+    /// Opens a project strictly for read-only metadata/contract inspection without ever
+    /// validating, loading, or executing declared external importer helpers.
+    pub fn open_metadata_only(project: &Path) -> Result<Self, ProjectCheckError> {
+        Self::from_manifest_metadata_only(project, read_manifest_config(project)?)
+    }
+
+    /// Metadata-only counterpart to [`Self::from_manifest`].
+    pub fn from_manifest_metadata_only(
+        project: &Path,
+        manifest: ProjectManifest,
+    ) -> Result<Self, ProjectCheckError> {
+        #[cfg(feature = "delivery")]
+        let importers = crate::delivery::default_importers()?;
+        #[cfg(not(feature = "delivery"))]
+        let importers = crate::check::inspection_importers()?;
+        let external_importers_skipped = manifest.plugins.contains_key("external_importers");
+        let mut session = Self::with_registry(project, manifest, importers)?;
+        session.metadata_only = true;
+        session.external_importers_skipped = external_importers_skipped;
+        Ok(session)
     }
 
     #[cfg(feature = "delivery")]
@@ -275,7 +299,17 @@ impl AuthoringSession {
             importers: importers.into(),
             #[cfg(feature = "delivery")]
             tools: Default::default(),
+            metadata_only: false,
+            external_importers_skipped: false,
         })
+    }
+
+    pub const fn is_metadata_only(&self) -> bool {
+        self.metadata_only
+    }
+
+    pub const fn external_importers_skipped(&self) -> bool {
+        self.external_importers_skipped
     }
 
     pub fn project(&self) -> &Path {
@@ -467,6 +501,22 @@ impl CargoPackage {
 
     pub fn has_feature(&self, name: &str) -> bool {
         self.features.contains_key(name)
+    }
+
+    /// Computes Cargo features required to build `binary` with supervised dev-agent support
+    /// (`editor-play` when declared by the project alongside the binary's `required-features`).
+    pub fn supervised_features<'a>(&'a self, binary: &str) -> Vec<&'a str> {
+        let mut features: Vec<&str> = self
+            .required_features(binary)
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if self.has_feature("editor-play") {
+            features.push("editor-play");
+        }
+        features.sort_unstable();
+        features.dedup();
+        features
     }
 
     #[cfg(feature = "delivery")]

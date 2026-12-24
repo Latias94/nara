@@ -165,6 +165,17 @@ pub fn check_inventory(
     check_inventory_interruptible(project, manifest, index, importers, &mut || false)
 }
 
+pub fn is_scene_or_prefab_path(path: &str) -> bool {
+    let base = path.strip_suffix(".meta").unwrap_or(path);
+    matches!(
+        nara_asset::classify_authoring_filename(base),
+        Some(nara_asset::SuffixClassification::Importer {
+            importer: "nara.scene" | "nara.prefab",
+            ..
+        })
+    )
+}
+
 pub fn check_inventory_interruptible(
     project: &Path,
     manifest: &ProjectManifest,
@@ -180,6 +191,167 @@ pub fn check_inventory_interruptible(
         importers,
         stop,
     )
+}
+
+/// Validates authored Fret UI documents (resolving multi-file project imports and atlases)
+/// and shader assets using an existing metadata-only `AuthoringSession` + `Inspection` snapshot.
+pub fn check_project_sources_interruptible(
+    session: &AuthoringSession,
+    index: &Inspection,
+    include_ui: bool,
+    include_shaders: bool,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    use nara_core::vfs::{VfsPath, read_bounded};
+
+    let mut diagnostics = Vec::new();
+    let is_shader = |importer: &str| {
+        matches!(
+            importer,
+            "nara.shader-2d" | "nara.shader-3d" | "nara.post-process-shader" | "nara.fret-shader"
+        )
+    };
+    let directory =
+        DirAssetSource::new(session.project()).map_err(|source| AssetScanError::Io {
+            operation: "open project directory",
+            path: session.project().to_owned(),
+            source,
+        })?;
+    let read_project_bytes = |rel: &str| -> std::io::Result<Option<Vec<u8>>> {
+        let Ok(vfs) = VfsPath::new(rel) else {
+            return Ok(None);
+        };
+        match directory.open(&vfs) {
+            Ok(mut file) => read_bounded(&mut file, 16 * 1024 * 1024).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    let check_fret = |path: &str, bytes: &[u8], out: &mut Vec<Diagnostic>| {
+        #[cfg(feature = "delivery")]
+        {
+            use crate::diagnostics::{Applicability, DiagnosticSpan};
+            use nara_ui::authoring::{FretDiagnosticSeverity, check_fret_project_source};
+            let (entries, read_error) = check_fret_project_source(path, bytes, read_project_bytes);
+            if let Some(error) = read_error {
+                out.push(
+                    Diagnostic::error("nara.import.dependency_io", "ui", error.to_string())
+                        .at_path(path),
+                );
+            }
+            for entry in entries {
+                let severity = match entry.severity {
+                    FretDiagnosticSeverity::Warning => DiagnosticSeverity::Warning,
+                    FretDiagnosticSeverity::Error => DiagnosticSeverity::Error,
+                };
+                let span_path = if entry.path.is_empty() {
+                    path.to_owned()
+                } else {
+                    entry.path
+                };
+                let mut diag = Diagnostic::new(
+                    format!("nara.ui.fret.{}", entry.code),
+                    severity,
+                    "ui",
+                    entry.message,
+                )
+                .with_primary_span(DiagnosticSpan {
+                    path: span_path,
+                    line: entry.line,
+                    column: entry.column,
+                    end_line: entry.end_line,
+                    end_column: entry.end_column,
+                    label: None,
+                })
+                .with_doc_ref("nara find fret");
+                if let Some(suggestion) = entry.suggestion {
+                    diag = diag.with_fix(Applicability::MaybeIncorrect, suggestion);
+                }
+                out.push(diag);
+            }
+        }
+        #[cfg(not(feature = "delivery"))]
+        {
+            let _ = (path, bytes, out);
+        }
+    };
+
+    // Uncataloged Fret sources (missing sidecar) still get single-pass validation.
+    for diag in index.diagnostics() {
+        if stop() {
+            return Err(crate::source::Cancelled.into());
+        }
+        let Some(path) = diag.path.as_deref() else {
+            continue;
+        };
+        let Ok(asset) = AssetSourcePath::new(path.trim_end_matches(".meta")) else {
+            continue;
+        };
+        let Some(importer) = session.importers().importer_for_path(&asset) else {
+            continue;
+        };
+        if include_ui && importer == "nara.fret" && diag.code == "nara.assets.missing_sidecar" {
+            match read_project_bytes(path) {
+                Ok(Some(bytes)) => check_fret(path, &bytes, &mut diagnostics),
+                Ok(None) => {}
+                Err(error) => diagnostics
+                    .push(Diagnostic::error("nara.ui.read", "ui", error.to_string()).at_path(path)),
+            }
+        }
+    }
+
+    let source = index.source();
+    let mut shaders = Vec::new();
+    for asset in index
+        .scan_report()
+        .database
+        .records()
+        .filter_map(IndexedAsset::new)
+    {
+        if stop() {
+            return Err(crate::source::Cancelled.into());
+        }
+        match asset.meta().importer() {
+            "nara.fret" if include_ui => match asset.read(&source, 16 * 1024 * 1024) {
+                Ok(bytes) => {
+                    let mut fret_diags = Vec::new();
+                    check_fret(asset.path(), &bytes, &mut fret_diags);
+                    for mut diag in fret_diags {
+                        if diag.path.is_none() {
+                            diag = diag.at_path(asset.path());
+                        }
+                        diag.asset_id = Some(asset.id());
+                        diagnostics.push(diag);
+                    }
+                }
+                Err(error) => diagnostics.push(asset.locate(Diagnostic::error(
+                    "nara.ui.read",
+                    "ui",
+                    error.to_string(),
+                ))),
+            },
+            id if include_shaders && is_shader(id) => shaders.push(asset),
+            _ => {}
+        }
+    }
+    if !shaders.is_empty() {
+        let catalog = crate::source::inspection_catalog_with_cache(None).map_err(|error| {
+            AssetScanError::Io {
+                operation: "load inspection catalog",
+                path: session.project().to_owned(),
+                source: std::io::Error::other(error.to_string()),
+            }
+        })?;
+        let report = index.inspect_dependencies(
+            None,
+            &shaders,
+            Some(&catalog),
+            crate::source::InspectionMode::Validate,
+            stop,
+        )?;
+        diagnostics.extend(report.diagnostics);
+    }
+    Ok(diagnostics)
 }
 
 fn check_assets(

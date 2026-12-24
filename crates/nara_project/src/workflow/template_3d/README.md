@@ -1,10 +1,10 @@
 # Nara 3D starter
 
-Run `cargo run` or `nara dev --trusted` from the project directory to open a window with a spinning
-beacon.
+Run `cargo run` or `nara run --source --trusted` from the project directory to open a window with a
+spinning beacon.
 `assets/main.scene.ron` mounts `assets/beacon.prefab.ron` and overrides its position and
 `game.Turntable.radians_per_second`. The `source` feature hot-reloads saved scenes, prefabs, and
-assets while `nara dev --trusted` runs. The `hot-reload` feature enables `source`.
+assets while `nara run --source --trusted` runs. The `hot-reload` feature enables `source`.
 The beacon and floor use glTF meshes with embedded materials, lit by the authored scene lights.
 Keep each `.meta` file with its asset when moving or renaming it.
 
@@ -15,13 +15,13 @@ contains `nara.toml` and `assets/`.
 
 ```text
 nara check
-nara schema --trusted
-nara cook --trusted
-nara shot --cook --trusted --out frame.png
+nara inspect schema refresh --trusted
+nara build cook --trusted
+nara capture --offline --cook --trusted --out frame.png
 ```
 
 Check validates the manifests and asset sidecars. Register scene components in
-`register_game_components` in `src/lib.rs`. Schema runs the headless exporter and updates
+`register_game_components` in `src/lib.rs`. Schema refresh runs the headless exporter and updates
 `.nara/schema_cache.json`. Cook writes `.nara/game.npak` and refreshes that cache when trusted.
 The `source` feature includes the Baozi model importer. Use `--trusted` for projects whose Cargo
 and Rust code you trust to run.
@@ -29,8 +29,8 @@ and Rust code you trust to run.
 ## Export
 
 ```text
-nara export --out ../my-game-desktop --trusted
-nara export --target web --out ../my-game-web --trusted
+nara build export --out ../my-game-desktop --trusted
+nara build export --target web --out ../my-game-web --trusted
 ```
 
 For desktop, distribute `game.exe` (Windows) or `game` (macOS/Linux) beside `game.npak`. For web,

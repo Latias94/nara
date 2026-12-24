@@ -67,6 +67,7 @@ test-group = "desktop"
 filter = '''
   (binary_id(=nara_cli::integration) & test(/^(workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
   | (binary_id(=nara_cook::integration) & test(=baozi_delivery::extended::export_loads_advanced_gltf_products_outside_the_project))
+  | (binary_id(=nara_dev_session::contracts_anti_rot) & test(/^(fret_contract_and_cookbook_snippets_validate|shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook)$/))
   | (binary_id(=nara_project::integration) & test(/^generated_play::/))
 '''
 test-group = "heavy-compile"
@@ -79,6 +80,7 @@ default-filter = '''
   not (
     (binary_id(=nara_cli::integration) & test(/^(workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
     | (binary_id(=nara_cook::integration) & test(=baozi_delivery::extended::export_loads_advanced_gltf_products_outside_the_project))
+    | (binary_id(=nara_dev_session::contracts_anti_rot) & test(/^(fret_contract_and_cookbook_snippets_validate|shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook)$/))
     | (binary_id(=nara_project::integration) & test(/^generated_play::/))
   )
 '''

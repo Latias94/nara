@@ -9,11 +9,11 @@ use nara_dev_protocol::visual_verification::CaptureSettings;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Tool, ToolControl, ToolOutput, log_build, log_output};
+use super::{Tool, ToolControl, ToolOutput, build_event, log_output};
 use crate::{
     play::{BuildEvent, ProjectTrust},
     workflow::{
-        diagnostics::{Diagnostic, collect_build_diagnostics},
+        diagnostics::collect_build_diagnostics,
         shot::{ArchiveSelection, ShotOptions, capture_project},
     },
 };
@@ -41,13 +41,13 @@ pub(super) fn cook(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
             if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
                 collect_build_diagnostics(diagnostic, &mut diagnostics);
             }
-            log_build(event);
+            build_event(control, event);
         },
     );
     let report = match result {
         Ok(report) => report,
         Err(error) => {
-            diagnostics.push(Diagnostic::from(&error));
+            diagnostics.extend(nara_cook::diagnostics::extract_delivery_diagnostics(&error));
             diagnostics.sort_unstable();
             diagnostics.dedup();
             if let DeliveryError::StaleBakedScene {
@@ -189,9 +189,17 @@ pub(super) fn shot(project: &Path, args: ShotArgs, control: &ToolControl<'_>) ->
     match args.options(project) {
         Ok(options) => {
             let control = control.with_timeout(options.timeout);
-            let report =
-                capture_project(project, &options, || control.stop(), log_build, log_output);
-            control.finish(Tool::Shot, ToolOutput::report(&report, &report.diagnostics))
+            let report = capture_project(
+                project,
+                &options,
+                || control.stop(),
+                |event| build_event(&control, event),
+                log_output,
+            );
+            control.finish(
+                Tool::Capture,
+                ToolOutput::report(&report, &report.diagnostics),
+            )
         }
         Err(error) => ToolOutput::invalid(error),
     }

@@ -1,19 +1,20 @@
 //! Project-scoped Model Context Protocol over newline-delimited JSON-RPC on stdio.
 
+mod control;
 mod editor;
 mod rpc;
 mod tools;
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Write},
     panic::resume_unwind,
     path::Path,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -27,7 +28,11 @@ use self::{
     rpc::{Call, RpcError},
     tools::{Tool, ToolOutput},
 };
-use super::diagnostics::Diagnostic;
+use super::{
+    diagnostics::Diagnostic,
+    events::{EventChannel, EventLevel, EventSpool, EventStamp},
+    ops::BackgroundOpManager,
+};
 
 /// Process-level grants. Tool arguments cannot change either grant.
 #[derive(Clone, Copy, Debug, Default)]
@@ -107,30 +112,124 @@ pub fn serve_io(
         .name("nara-mcp-session".into())
         .spawn(move || -> io::Result<()> {
             let shutdown = ShutdownOnDrop(shutdown);
-            let mut session = Session {
-                project: &project,
-                options: &options,
-                editor_ipc_dir: editor_ipc_dir.as_deref(),
-                lifecycle: Lifecycle::New,
-                cooldowns: BTreeMap::new(),
-            };
+            let mut session = Session::new(&project, &options, editor_ipc_dir.as_deref());
+            let mut active: Option<InFlightCall> = None;
+            let mut deferred = VecDeque::<IncomingCall>::new();
+            let mut input_open = true;
             while !shutdown.0.load(Ordering::Relaxed) {
-                // On output failure the input reader may still be blocked with the sender open.
-                let (call, cancelled) = match receive.recv_timeout(Duration::from_millis(100)) {
-                    Ok(request) => request,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                if let Some(job) = active.as_mut() {
+                    if let Ok(finished) = job.done.try_recv() {
+                        let job = active.take().unwrap();
+                        if let Some(handle) = job.handle {
+                            let _ = handle.join();
+                        }
+                        let mut bytes = Vec::new();
+                        session.complete_in_flight(job.meta, finished, &mut bytes)?;
+                        if !bytes.is_empty() && reply.send(Reply::Encoded(bytes)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if input_open {
+                        match receive.recv_timeout(Duration::from_millis(10)) {
+                            Ok(incoming) => {
+                                if is_fast_control_call(&incoming.0) {
+                                    let cancels_sync = incoming.0.as_ref().is_ok_and(|call| {
+                                        call.method == "tools/call"
+                                            && call.params.as_ref().is_some_and(|p| {
+                                                p["name"] == "nara_session"
+                                                    && matches!(
+                                                        p["arguments"]["op"].as_str(),
+                                                        Some("stop")
+                                                    )
+                                                    || (p["name"] == "nara_session"
+                                                        && p["arguments"]["op"] == "cancel"
+                                                        && p["arguments"]["op_id"].is_null())
+                                            })
+                                    });
+                                    if cancels_sync {
+                                        job.cancelled.store(true, Ordering::Release);
+                                    }
+                                    let mut bytes = Vec::new();
+                                    match incoming.0 {
+                                        Ok(call) => session.handle(
+                                            call,
+                                            &incoming.1,
+                                            &shutdown.0,
+                                            &mut bytes,
+                                        )?,
+                                        Err(error) => {
+                                            rpc::send_error(&mut bytes, &Value::Null, error)?
+                                        }
+                                    }
+                                    if !bytes.is_empty()
+                                        && reply.send(Reply::Encoded(bytes)).is_err()
+                                    {
+                                        break;
+                                    }
+                                } else {
+                                    deferred.push_back(incoming);
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => input_open = false,
+                        }
+                    } else {
+                        match job.done.recv_timeout(Duration::from_millis(10)) {
+                            Ok(finished) => {
+                                let job = active.take().unwrap();
+                                if let Some(handle) = job.handle {
+                                    let _ = handle.join();
+                                }
+                                let mut bytes = Vec::new();
+                                session.complete_in_flight(job.meta, finished, &mut bytes)?;
+                                if !bytes.is_empty() && reply.send(Reply::Encoded(bytes)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                let job = active.take().unwrap();
+                                if let Some(handle) = job.handle {
+                                    let _ = handle.join();
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let incoming = if let Some(queued) = deferred.pop_front() {
+                    queued
+                } else if input_open {
+                    match receive.recv_timeout(Duration::from_millis(100)) {
+                        Ok(request) => request,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    break;
                 };
                 if shutdown.0.load(Ordering::Relaxed) {
                     break;
                 }
+                let (call, cancelled) = incoming;
                 let mut bytes = Vec::new();
                 match call {
-                    Ok(call) => session.handle(call, &cancelled, &shutdown.0, &mut bytes)?,
+                    Ok(call) => {
+                        active =
+                            session.handle_or_spawn(call, &cancelled, &shutdown.0, &mut bytes)?;
+                    }
                     Err(error) => rpc::send_error(&mut bytes, &Value::Null, error)?,
                 }
                 if !bytes.is_empty() && reply.send(Reply::Encoded(bytes)).is_err() {
                     break;
+                }
+            }
+            if let Some(job) = active.take() {
+                job.cancelled.store(true, Ordering::Release);
+                if let Some(handle) = job.handle {
+                    let _ = handle.join();
                 }
             }
             Ok(())
@@ -146,8 +245,7 @@ pub fn serve_io(
             break;
         }
     }
-    // Always signal shutdown and join the session executor before returning so in-flight
-    // tool work cannot outlive `serve_io` even after a stdout / pipe failure.
+    // Join the executor so it always signals background cancellation, even on a pipe failure.
     _shutdown.0.store(true, Ordering::Relaxed);
     let executor_result = match executor.join() {
         Ok(result) => result,
@@ -178,6 +276,50 @@ impl Drop for ShutdownOnDrop {
 enum Reply {
     Encoded(Vec<u8>),
     Rejected(Value, RpcError),
+}
+
+struct InFlightMeta {
+    id: Value,
+    tool: Tool,
+    cap: usize,
+    fingerprint: Option<u64>,
+    channel: Option<EventChannel>,
+}
+
+enum InFlightResult {
+    Tool(ToolOutput),
+    Run(ToolOutput, Option<Box<control::Game>>),
+}
+
+struct InFlightCall {
+    meta: InFlightMeta,
+    cancelled: Arc<AtomicBool>,
+    done: mpsc::Receiver<InFlightResult>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+fn is_fast_control_call(call: &Result<Call, RpcError>) -> bool {
+    let Ok(call) = call else {
+        return true;
+    };
+    match call.method.as_str() {
+        "ping" | "tools/list" => true,
+        "tools/call" => {
+            let Some(params) = call.params.as_ref() else {
+                return false;
+            };
+            let args = params.get("arguments");
+            match params["name"].as_str() {
+                Some("nara_events") => true,
+                Some("nara_read") => args.is_none_or(|a| a.get("proposal_id").is_none()),
+                Some("nara_session") => args.is_some_and(|a| {
+                    matches!(a["op"].as_str(), Some("status" | "cancel" | "stop"))
+                }),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 type IncomingCall = (Result<Call, RpcError>, Arc<AtomicBool>);
@@ -261,6 +403,7 @@ struct ToolControl<'a> {
     deadline: Instant,
     timeout: Duration,
     interruption: Cell<Option<ToolInterruption>>,
+    events: Option<&'a EventSpool>,
 }
 
 impl<'a> ToolControl<'a> {
@@ -271,6 +414,7 @@ impl<'a> ToolControl<'a> {
             timeout,
             deadline: Instant::now() + timeout,
             interruption: Cell::new(None),
+            events: None,
         }
     }
 
@@ -278,7 +422,14 @@ impl<'a> ToolControl<'a> {
     fn with_timeout(&self, timeout: Duration) -> Self {
         Self {
             shutdown: self.shutdown,
+            events: self.events,
             ..Self::new(self.cancelled, timeout)
+        }
+    }
+
+    fn event(&self, channel: EventChannel, level: EventLevel, message: &str) {
+        if let Some(spool) = self.events {
+            record(spool, channel, level, message);
         }
     }
 
@@ -305,11 +456,7 @@ impl<'a> ToolControl<'a> {
                 format!("{} was cancelled", tool.name()),
             ),
             ToolInterruption::TimedOut => Diagnostic::error(
-                if matches!(tool, Tool::Cook) {
-                    "nara.mcp.cook_timeout"
-                } else {
-                    "nara.mcp.timeout"
-                },
+                "nara.mcp.timeout",
                 "mcp",
                 format!("{} exceeded its {:?} time limit", tool.name(), self.timeout),
             ),
@@ -330,6 +477,8 @@ impl<'a> ToolControl<'a> {
         output.value["ok"] = json!(false);
         if let Some(diagnostics) = output.value["diagnostics"].as_array_mut() {
             diagnostics.insert(0, json!(diagnostic));
+        } else {
+            output.value["diagnostics"] = json!([diagnostic]);
         }
         output
     }
@@ -348,6 +497,12 @@ struct Session<'a> {
     editor_ipc_dir: Option<&'a Path>,
     lifecycle: Lifecycle,
     cooldowns: BTreeMap<&'static str, ToolCooldown>,
+    ops: BackgroundOpManager,
+    spool: EventSpool,
+    recovered: Vec<super::events::EventRecord>,
+    workers: Arc<AtomicUsize>,
+    managed: control::Managed,
+    edits: editor::Transactions,
 }
 
 struct ToolCooldown {
@@ -381,6 +536,174 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 mod tests;
 
 impl Session<'_> {
+    fn handle_or_spawn(
+        &mut self,
+        call: Call,
+        cancelled: &Arc<AtomicBool>,
+        shutdown: &Arc<AtomicBool>,
+        output: &mut impl Write,
+    ) -> io::Result<Option<InFlightCall>> {
+        if self.lifecycle == Lifecycle::Ready
+            && call.id.is_some()
+            && call.method == "tools/call"
+            && let Some(params) = call.params.as_ref()
+            && params.is_object()
+            && let Ok(mut parsed) = ToolCall::parse(params.clone())
+        {
+            let detail = tools::take(&mut parsed.arguments, "detail");
+            let valid_detail = detail.is_null() || detail == "summary" || detail == "focused";
+            let is_async = parsed.arguments.get("async") == Some(&json!(true));
+            let slow_sync = valid_detail
+                && !is_async
+                && parsed.arguments.is_object()
+                && parsed
+                    .tool
+                    .access_denial(self.options, &parsed.arguments)
+                    .is_none()
+                && should_run_non_blocking(parsed.tool, &parsed.arguments, self.options);
+            if slow_sync {
+                let id = call.id.clone().unwrap();
+                let cap = rpc::response_cap(detail == "focused");
+                if parsed.tool == Tool::Run {
+                    let Some(mut game) = self.take_active_game() else {
+                        let result = control::inactive();
+                        self.record_outcome(parsed.tool, &parsed.arguments, &result);
+                        rpc::send_tool(output, &id, parsed.tool, &result, &self.ops, cap)?;
+                        return Ok(None);
+                    };
+                    let args = parsed.arguments;
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    let handle = thread::Builder::new()
+                        .name("nara-mcp-run".into())
+                        .spawn(move || {
+                            let (out, dead) = control::execute_game_run(&mut game, &args);
+                            let _ =
+                                tx.send(InFlightResult::Run(out, (!dead).then(|| Box::new(game))));
+                        })
+                        .ok();
+                    if handle.is_some() {
+                        return Ok(Some(InFlightCall {
+                            meta: InFlightMeta {
+                                id,
+                                tool: parsed.tool,
+                                cap,
+                                fingerprint: None,
+                                channel: None,
+                            },
+                            cancelled: Arc::clone(cancelled),
+                            done: rx,
+                            handle,
+                        }));
+                    }
+                } else {
+                    let _ = tools::take(&mut parsed.arguments, "async");
+                    let name = parsed.tool.name();
+                    let mut hasher = DefaultHasher::new();
+                    parsed.arguments.hash(&mut hasher);
+                    let fingerprint = hasher.finish();
+                    let previous = self.cooldowns.get(name);
+                    if let Some(previous) = previous.filter(|p| p.arguments == fingerprint)
+                        && let Some(delay) =
+                            previous.retry_at.checked_duration_since(Instant::now())
+                    {
+                        let millis = (delay.as_millis() + 1) as u64;
+                        let mut result = ToolOutput::failed(super::diagnostics::Diagnostic::error(
+                            "nara.mcp.infrastructure_cooldown",
+                            "mcp",
+                            format!(
+                                "{name} can retry in {millis} ms after repeated infrastructure failures."
+                            ),
+                        ));
+                        result.value["retry_after_ms"] = json!(millis);
+                        rpc::send_tool(output, &id, parsed.tool, &result, &self.ops, cap)?;
+                        return Ok(None);
+                    }
+                    let channel = event_channel(parsed.tool, &parsed.arguments);
+                    let project = self.project.to_path_buf();
+                    let options = *self.options;
+                    let editor_dir = self.editor_ipc_dir.map(Path::to_path_buf);
+                    let spool = self.spool.clone();
+                    let cancel_flag = Arc::clone(cancelled);
+                    let shutdown_flag = Arc::clone(shutdown);
+                    let tool = parsed.tool;
+                    let args = parsed.arguments;
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    let handle = thread::Builder::new()
+                        .name("nara-mcp-tool".into())
+                        .spawn(move || {
+                            let mut tc = ToolControl::new(&cancel_flag, TOOL_TIMEOUT);
+                            tc.shutdown = Some(&shutdown_flag);
+                            tc.events = Some(&spool);
+                            let out =
+                                tool.execute(&project, &options, editor_dir.as_deref(), args, &tc);
+                            let _ = tx.send(InFlightResult::Tool(out));
+                        })
+                        .ok();
+                    if handle.is_some() {
+                        return Ok(Some(InFlightCall {
+                            meta: InFlightMeta {
+                                id,
+                                tool,
+                                cap,
+                                fingerprint: Some(fingerprint),
+                                channel,
+                            },
+                            cancelled: Arc::clone(cancelled),
+                            done: rx,
+                            handle,
+                        }));
+                    }
+                }
+            }
+        }
+        self.handle(call, cancelled, shutdown, output)?;
+        Ok(None)
+    }
+
+    fn complete_in_flight(
+        &mut self,
+        meta: InFlightMeta,
+        finished: InFlightResult,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let result = match finished {
+            InFlightResult::Tool(result) => {
+                if let Some(channel) = meta
+                    .channel
+                    .or_else(|| (!result.ok).then_some(EventChannel::Lifecycle))
+                {
+                    record_outcome(&self.spool, channel, meta.tool.name(), &result);
+                }
+                if let Some(fingerprint) = meta.fingerprint {
+                    let name = meta.tool.name();
+                    let previous = self.cooldowns.get(name);
+                    if result.infrastructure_failure() {
+                        self.cooldowns.insert(
+                            name,
+                            ToolCooldown::record(fingerprint, previous, Instant::now()),
+                        );
+                    } else if previous.is_some_and(|p| p.arguments == fingerprint) {
+                        self.cooldowns.remove(name);
+                    }
+                }
+                result
+            }
+            InFlightResult::Run(result, game) => {
+                self.restore_active_game(game.map(|game| *game));
+                if !result.ok {
+                    record_outcome(
+                        &self.spool,
+                        EventChannel::Lifecycle,
+                        meta.tool.name(),
+                        &result,
+                    );
+                }
+                result
+            }
+        };
+        rpc::send_tool(output, &meta.id, meta.tool, &result, &self.ops, meta.cap)
+    }
+
     fn handle(
         &mut self,
         call: Call,
@@ -414,14 +737,26 @@ impl Session<'_> {
                 Err(RpcError::new(-32002, "MCP session is not initialized"))
             }
             "tools/list" => Ok(json!({
-                "tools": Tool::ALL.into_iter().filter_map(|tool| tool.definition(self.options)).collect::<Vec<_>>(),
+                "tools": Tool::ALL.into_iter().map(|tool| tool.definition(self.options)).collect::<Vec<_>>(),
             })),
             "tools/call" => match ToolCall::parse(params) {
-                Ok(call) => {
+                Ok(mut call) => {
                     let mut control = ToolControl::new(cancelled, TOOL_TIMEOUT);
                     control.shutdown = Some(shutdown);
-                    let result = self.call_tool(call.tool, call.arguments, &control);
-                    return rpc::send_tool(output, &id, call.tool, &result);
+                    let detail = tools::take(&mut call.arguments, "detail");
+                    let cap = rpc::response_cap(detail == "focused");
+                    let mut result =
+                        if detail.is_null() || detail == "summary" || detail == "focused" {
+                            self.call_tool(call.tool, call.arguments, &control)
+                        } else {
+                            ToolOutput::invalid("detail must be summary or focused")
+                        };
+                    match call.tool {
+                        Tool::Events => control::fit_events(&id, &mut result, cap),
+                        Tool::Read => rpc::fit_report_page(&id, &mut result, cap),
+                        _ => {}
+                    }
+                    return rpc::send_tool(output, &id, call.tool, &result, &self.ops, cap);
                 }
                 Err(error) => Err(error),
             },
@@ -455,12 +790,110 @@ impl Session<'_> {
         }))
     }
 
-    fn call_tool(&mut self, tool: Tool, arguments: Value, control: &ToolControl<'_>) -> ToolOutput {
+    fn record_outcome(&self, tool: Tool, args: &Value, result: &ToolOutput) {
+        if matches!(tool, Tool::Events | Tool::Read | Tool::Find)
+            || (tool == Tool::Session && args["op"] == "status")
+        {
+            return;
+        }
+        if let Some(channel) =
+            event_channel(tool, args).or_else(|| (!result.ok).then_some(EventChannel::Lifecycle))
+        {
+            record_outcome(
+                &self.spool,
+                channel,
+                args["op"].as_str().unwrap_or(tool.name()),
+                result,
+            );
+        }
+    }
+
+    fn call_tool(
+        &mut self,
+        tool: Tool,
+        mut arguments: Value,
+        control: &ToolControl<'_>,
+    ) -> ToolOutput {
         if let Some(interrupted) = control.stop_before_tool(tool) {
             return interrupted;
         }
-        if let Some(denial) = tool.access_denial(self.options) {
+        if !arguments.is_object() {
+            return ToolOutput::invalid("Tool arguments must be a JSON object");
+        }
+        let async_flag = tools::take(&mut arguments, "async");
+        if !async_flag.is_null() && !async_flag.is_boolean() {
+            return ToolOutput::invalid("async must be a boolean");
+        }
+        if let Some(denial) = tool.access_denial(self.options, &arguments) {
+            self.record_outcome(tool, &arguments, &denial);
             return denial;
+        }
+        let control_result = match tool {
+            Tool::Session => Some(self.session_action(arguments.clone())),
+            Tool::Events => Some(self.event_page(arguments.clone())),
+            Tool::Read if arguments.get("proposal_id").is_none() => {
+                Some(self.read_report(arguments.clone()))
+            }
+            Tool::Edit
+                if arguments["op"] != "submit_proposal"
+                    && arguments.get("proposal_id").is_none() =>
+            {
+                Some(
+                    self.edits
+                        .execute(self.project, self.editor_ipc_dir, arguments.clone()),
+                )
+            }
+            Tool::Run | Tool::Sync => Some(self.managed_command(tool, &arguments)),
+            Tool::Observe if !self.options.editor_ipc => {
+                Some(self.managed_command(tool, &arguments))
+            }
+            Tool::Patch if arguments.get("proposal").is_none() => {
+                Some(self.managed_command(tool, &arguments))
+            }
+            Tool::Capture if matches!(arguments["mode"].as_str(), Some("live" | "ui_preview")) => {
+                Some(self.managed_command(tool, &arguments))
+            }
+            Tool::Checkpoint if arguments["op"] == "rollback" => {
+                Some(self.managed_command(tool, &arguments))
+            }
+            _ => None,
+        };
+        if let Some(result) = control_result {
+            self.record_outcome(tool, &arguments, &result);
+            return result;
+        }
+        if async_flag == true {
+            if !matches!(
+                tool,
+                Tool::Asset | Tool::Capture | Tool::Verify | Tool::Checkpoint
+            ) {
+                return ToolOutput::invalid("This tool does not accept async");
+            }
+            let project = self.project.to_path_buf();
+            let options = *self.options;
+            let editor_dir = self.editor_ipc_dir.map(Path::to_path_buf);
+            let channel = event_channel(tool, &arguments).unwrap_or(EventChannel::Lifecycle);
+            let selector = match tool {
+                Tool::Verify => "suite",
+                Tool::Capture => "mode",
+                _ => "op",
+            };
+            let kind = arguments[selector]
+                .as_str()
+                .filter(|text| text.len() <= 32)
+                .map_or_else(
+                    || tool.name().to_owned(),
+                    |op| format!("{}:{op}", tool.name()),
+                );
+            return self.background(kind, channel, move |control| {
+                tool.execute(
+                    &project,
+                    &options,
+                    editor_dir.as_deref(),
+                    arguments,
+                    control,
+                )
+            });
         }
         let name = tool.name();
         let mut hasher = DefaultHasher::new();
@@ -479,13 +912,26 @@ impl Session<'_> {
             result.value["retry_after_ms"] = json!(millis);
             return result;
         }
+        let channel = event_channel(tool, &arguments);
+        let tool_control = ToolControl {
+            events: Some(&self.spool),
+            ..ToolControl::new(control.cancelled, control.timeout)
+        };
+        let tool_control = ToolControl {
+            shutdown: control.shutdown,
+            deadline: control.deadline,
+            ..tool_control
+        };
         let result = tool.execute(
             self.project,
+            self.options,
             self.editor_ipc_dir,
-            self.options.trusted,
             arguments,
-            control,
+            &tool_control,
         );
+        if let Some(channel) = channel.or_else(|| (!result.ok).then_some(EventChannel::Lifecycle)) {
+            record_outcome(&self.spool, channel, tool.name(), &result);
+        }
         if result.infrastructure_failure() {
             self.cooldowns.insert(
                 name,
@@ -538,4 +984,79 @@ impl ToolCall {
             arguments: params.arguments.unwrap_or_else(|| json!({})),
         })
     }
+}
+fn should_run_non_blocking(tool: Tool, args: &Value, options: &McpOptions) -> bool {
+    match tool {
+        Tool::Asset => matches!(
+            args["op"].as_str(),
+            Some(
+                "probe"
+                    | "cook"
+                    | "bake_lighting"
+                    | "schema_refresh"
+                    | "sprite_atlas"
+                    | "shader_check"
+            )
+        ),
+        Tool::Capture => args["mode"] == "offline",
+        Tool::Verify => !matches!(args["suite"].as_str(), Some("check")),
+        Tool::Checkpoint => args["op"] == "replay",
+        Tool::Run => matches!(
+            args["op"].as_str(),
+            Some("step_fixed" | "step_until" | "host_frame")
+        ),
+        Tool::Observe => options.editor_ipc,
+        Tool::Edit => args["op"] == "submit_proposal" || args.get("proposal_id").is_some(),
+        Tool::Patch => args.get("proposal").is_some(),
+        Tool::Read => args.get("proposal_id").is_some(),
+        _ => false,
+    }
+}
+
+fn event_channel(tool: Tool, args: &Value) -> Option<EventChannel> {
+    match tool {
+        Tool::Asset
+            if matches!(
+                args["op"].as_str(),
+                Some("cook" | "bake_lighting" | "schema_refresh")
+            ) =>
+        {
+            Some(EventChannel::BuildStage)
+        }
+        Tool::Asset => Some(EventChannel::Asset),
+        Tool::Inspect if matches!(args["kind"].as_str(), Some("asset" | "probe" | "plan")) => {
+            Some(EventChannel::Asset)
+        }
+        Tool::Verify | Tool::Checkpoint => Some(EventChannel::Runtime),
+        Tool::Session | Tool::Capture => Some(EventChannel::Lifecycle),
+        _ => None,
+    }
+}
+
+fn record(spool: &EventSpool, channel: EventChannel, level: EventLevel, message: &str) {
+    spool.push(
+        channel,
+        level,
+        &EventStamp::default(),
+        None,
+        message.chars().take(240).collect::<String>(),
+        None,
+    );
+}
+
+fn record_outcome(spool: &EventSpool, channel: EventChannel, operation: &str, result: &ToolOutput) {
+    let (level, outcome) = if result.ok {
+        (EventLevel::Info, "completed")
+    } else {
+        (EventLevel::Error, "failed")
+    };
+    let detail = result.value["diagnostics"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    record(
+        spool,
+        channel,
+        level,
+        &format!("{operation} {outcome}. {detail}"),
+    );
 }

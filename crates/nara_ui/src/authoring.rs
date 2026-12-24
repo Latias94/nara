@@ -34,6 +34,284 @@ use nara_asset::{
 const PROJECT_ROOT: &str = "project";
 const MANIFEST_PATH: &str = "project/fret.toml";
 
+/// Severity of an authored Fret compiler diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FretDiagnosticSeverity {
+    Error,
+    Warning,
+}
+
+/// One structured diagnostic emitted while checking or compiling a `.fret` document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FretDiagnosticEntry {
+    pub path: String,
+    pub code: String,
+    pub severity: FretDiagnosticSeverity,
+    pub message: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub end_line: Option<usize>,
+    pub end_column: Option<usize>,
+    pub suggestion: Option<String>,
+}
+
+/// Carries all Fret compiler diagnostics collected in one pass instead of truncating at error #1.
+#[derive(Debug)]
+pub struct FretCompileDiagnosticsError {
+    pub diagnostics: Vec<FretDiagnosticEntry>,
+    pub read_source: Option<io::Error>,
+}
+
+impl std::fmt::Display for FretCompileDiagnosticsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(first) = self
+            .diagnostics
+            .iter()
+            .find(|entry| entry.severity == FretDiagnosticSeverity::Error)
+            .or_else(|| self.diagnostics.first())
+        {
+            write!(f, "{}: {}: {}", first.path, first.code, first.message)?;
+            let extra_errors = self
+                .diagnostics
+                .iter()
+                .filter(|entry| entry.severity == FretDiagnosticSeverity::Error)
+                .count()
+                .saturating_sub(1);
+            if extra_errors > 0 {
+                write!(f, " (+{extra_errors} more Fret error(s))")?;
+            }
+            Ok(())
+        } else {
+            f.write_str("Fret compilation failed")
+        }
+    }
+}
+
+impl std::error::Error for FretCompileDiagnosticsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.read_source
+            .as_ref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
+
+fn byte_offset_to_line_col(source: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(source.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (idx, ch) in source.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn convert_fret_diagnostics(
+    compiled: &CompileOutput,
+    source_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<FretDiagnosticEntry> {
+    compiled
+        .diagnostics
+        .iter()
+        .map(|diag| {
+            let severity = match diag.severity {
+                Severity::Error => FretDiagnosticSeverity::Error,
+                _ => FretDiagnosticSeverity::Warning,
+            };
+            let normalized_path = diag
+                .path
+                .strip_prefix("project/src/")
+                .or_else(|| diag.path.strip_prefix("project/"))
+                .or_else(|| diag.path.strip_prefix("src/"))
+                .unwrap_or(diag.path.as_str())
+                .to_owned();
+            let (line, column, end_line, end_column) = match (
+                diag.span,
+                source_lookup(&diag.path).or_else(|| source_lookup(&normalized_path)),
+            ) {
+                (Some((start, end)), Some(text)) => {
+                    let (sl, sc) = byte_offset_to_line_col(&text, start as usize);
+                    let (el, ec) = byte_offset_to_line_col(&text, end as usize);
+                    (Some(sl), Some(sc), Some(el), Some(ec))
+                }
+                _ => (None, None, None, None),
+            };
+            FretDiagnosticEntry {
+                path: normalized_path,
+                code: diag.code.clone(),
+                severity,
+                message: diag.message.clone(),
+                line,
+                column,
+                end_line,
+                end_column,
+                suggestion: diag.suggestion.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Runs a single-pass check of standalone `.fret` source bytes and returns ALL errors and warnings.
+pub fn check_fret_source(entry_path: &str, source: &str) -> Vec<FretDiagnosticEntry> {
+    let (diagnostics, _) = check_fret_project_source(entry_path, source.as_bytes(), |_| Ok(None));
+    diagnostics
+}
+
+/// Runs a single-pass read-only check of a `.fret` document inside a project directory,
+/// resolving sibling `.fret` imports and `.atlas.json` sprite extents identically to Cook's
+/// `ProjectPackage` while returning ALL diagnostics with exact per-file paths and spans.
+pub fn check_fret_project_source<F>(
+    entry_path: &str,
+    bytes: &[u8],
+    read_project_file: F,
+) -> (Vec<FretDiagnosticEntry>, Option<io::Error>)
+where
+    F: Fn(&str) -> io::Result<Option<Vec<u8>>>,
+{
+    struct CheckProjectPackage<F> {
+        manifest: String,
+        files: RefCell<BTreeMap<AssetSourcePath, Arc<[u8]>>>,
+        read_error: RefCell<Option<io::Error>>,
+        read_project_file: F,
+    }
+    impl<F: Fn(&str) -> io::Result<Option<Vec<u8>>>> PackageFs for CheckProjectPackage<F> {
+        fn list_dir(&self, dir: &str) -> Option<Vec<String>> {
+            let prefix = format!("{dir}/");
+            let mut entries: Vec<_> = crate::kit::FILES
+                .iter()
+                .map(|(path, _)| *path)
+                .chain([MANIFEST_PATH])
+                .filter_map(|path| path.strip_prefix(&prefix)?.split('/').next())
+                .map(str::to_owned)
+                .collect();
+            entries.sort_unstable();
+            entries.dedup();
+            (!entries.is_empty()).then_some(entries)
+        }
+        fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
+            if path == MANIFEST_PATH {
+                return Some(self.manifest.as_bytes().to_vec());
+            }
+            let project_path = if is_document(path) {
+                path.strip_prefix("project/src/")
+            } else {
+                path.strip_prefix("project/")
+            };
+            let key = AssetSourcePath::new(project_path.unwrap_or(path)).ok()?;
+            let mut files = self.files.borrow_mut();
+            if let Some(existing) = files.get(&key) {
+                return Some(existing.to_vec());
+            }
+            if files.len() >= MAX_FRET_DOCUMENT_FILES {
+                return None;
+            }
+            let loaded = if let Some(rel) = project_path {
+                if rel.starts_with("@fret_ui/") || rel.ends_with("fret.lock") {
+                    return None;
+                }
+                match (self.read_project_file)(rel) {
+                    Ok(Some(mut raw)) => {
+                        if is_document(rel) && raw.contains(&b'\r') {
+                            raw = String::from_utf8_lossy(&raw)
+                                .replace("\r\n", "\n")
+                                .into_bytes();
+                        }
+                        raw
+                    }
+                    Ok(None) => return None,
+                    Err(error) => {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            self.read_error.borrow_mut().replace(error);
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                let index = crate::kit::FILES
+                    .binary_search_by_key(&path, |(name, _)| *name)
+                    .ok()?;
+                crate::kit::FILES[index].1.to_vec()
+            };
+            if loaded.len() + files.values().map(|file| file.len()).sum::<usize>()
+                > MAX_FRET_PRODUCT_BYTES
+            {
+                return None;
+            }
+            files.insert(key, Arc::from(loaded.as_slice()));
+            Some(loaded)
+        }
+        fn asset_image_extent(&self, path: &str) -> Option<(u32, u32)> {
+            let uri = path.strip_prefix("project/")?;
+            let mut candidates = atlas_uris(uri).peekable();
+            while let Some((descriptor, sprite)) = candidates.next() {
+                let json = match (self.read_project_file)(descriptor) {
+                    Ok(Some(json)) => json,
+                    Ok(None) if candidates.peek().is_some() => continue,
+                    Ok(None) => return None,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && candidates.peek().is_some() =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            self.read_error.borrow_mut().replace(error);
+                        }
+                        return None;
+                    }
+                };
+                if let Ok(extent) = atlas_sprite_extent(descriptor, sprite, &json) {
+                    return Some(extent);
+                }
+            }
+            None
+        }
+    }
+
+    let normalized_entry = AssetSourcePath::new(entry_path)
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|_| entry_path.replace('\\', "/"));
+    let normalized_bytes: Vec<u8> = if bytes.contains(&b'\r') {
+        String::from_utf8_lossy(bytes)
+            .replace("\r\n", "\n")
+            .into_bytes()
+    } else {
+        bytes.to_vec()
+    };
+    let mut initial = BTreeMap::new();
+    if let Ok(key) = AssetSourcePath::new(&normalized_entry) {
+        initial.insert(key, Arc::from(normalized_bytes.as_slice()));
+    }
+    let pkg = CheckProjectPackage {
+        manifest: project_manifest(&normalized_entry),
+        files: RefCell::new(initial),
+        read_error: RefCell::new(None),
+        read_project_file,
+    };
+    let compiled =
+        compile_package_with_contracts(&pkg, PROJECT_ROOT, None, &CompileOptions::default());
+    let files = pkg.files.borrow();
+    let diagnostics = convert_fret_diagnostics(&compiled, |path| {
+        let candidate = path
+            .strip_prefix("project/src/")
+            .or_else(|| path.strip_prefix("src/"))
+            .unwrap_or(path);
+        let key = AssetSourcePath::new(candidate).ok()?;
+        let raw = files.get(&key)?;
+        std::str::from_utf8(raw).ok().map(str::to_owned)
+    });
+    drop(files);
+    (diagnostics, pkg.read_error.into_inner())
+}
+
 fn is_document(path: &str) -> bool {
     matches!(
         classify_authoring_filename(path),
@@ -113,16 +391,23 @@ impl AssetImporter for DocumentImporter {
             None,
             &CompileOptions::default(),
         );
-        if let Some(error) = compiled
+        if compiled
             .diagnostics
             .iter()
-            .find(|d| d.severity == Severity::Error)
+            .any(|d| d.severity == Severity::Error)
         {
-            let diagnostic = format!("{}: {}: {}", error.path, error.code, error.message);
-            return Err(match package.read_error.into_inner() {
-                Some(source) => ImportError::adapter(DocumentReadError { diagnostic, source }),
-                None => ImportError::adapter(diagnostic),
+            let files = package.files.borrow();
+            let diagnostics = convert_fret_diagnostics(&compiled, |path| {
+                let candidate = path.strip_prefix("src/").unwrap_or(path);
+                let key = AssetSourcePath::new(candidate).ok()?;
+                let bytes = files.get(&key)?;
+                std::str::from_utf8(bytes).ok().map(str::to_owned)
             });
+            drop(files);
+            return Err(ImportError::adapter(FretCompileDiagnosticsError {
+                diagnostics,
+                read_source: package.read_error.into_inner(),
+            }));
         }
         let fretb = compiled
             .fretb
@@ -554,14 +839,6 @@ fn project_product(source: &ImportDependencyIo, uri: &str) -> Result<AssetProduc
             source,
         })?;
     Ok(AssetProductRef::primary(id))
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("{diagnostic}")]
-struct DocumentReadError {
-    diagnostic: String,
-    #[source]
-    source: io::Error,
 }
 
 #[cfg(test)]

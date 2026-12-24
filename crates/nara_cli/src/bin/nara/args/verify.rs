@@ -1,12 +1,22 @@
 use std::{collections::BTreeSet, ffi::OsString};
 
-use nara_cook::process::ProjectTrust;
 use nara_project::workflow::verify::{BudgetOptions, VerifyOptions, VerifySuite};
 
 use super::{Arguments, Command, text_arg, unknown_option, value_path};
 
 pub(super) fn parse_verify(mut arguments: Arguments) -> Result<Command, String> {
-    let mut options = VerifyOptions::default();
+    let suite = match text_arg(&mut arguments, "suite")?.as_str() {
+        "gameplay" => VerifySuite::Gameplay,
+        "perf" => VerifySuite::Perf,
+        "budget" => VerifySuite::Budget,
+        "all" => VerifySuite::All,
+        _ => return Err("expected verify gameplay, perf, budget, replay or all".into()),
+    };
+    let mut options = VerifyOptions {
+        suite,
+        trust: arguments.trust(),
+        ..Default::default()
+    };
     let mut budget = BudgetOptions::default();
     let mut seen = BTreeSet::new();
     while let Some(option) = arguments.next_project_option()? {
@@ -15,9 +25,18 @@ pub(super) fn parse_verify(mut arguments: Arguments) -> Result<Command, String> 
             return Err(unknown_option(&option));
         }
         match flag {
-            "--json" | "--budget" => {}
-            "--trusted" => options.trust = ProjectTrust::Trusted,
-            "--suite" => options.suite = text_arg(&mut arguments, flag)?.parse()?,
+            "--budget" if suite != VerifySuite::Budget => {}
+            "--bin" | "--features" | "--release"
+                if matches!(suite, VerifySuite::Gameplay | VerifySuite::All) =>
+            {
+                match flag {
+                    "--bin" => options.replay.binary = Some(text_arg(&mut arguments, flag)?),
+                    "--features" => {
+                        super::push_features(&mut options.replay.features, &mut arguments)?
+                    }
+                    _ => options.replay.release = true,
+                }
+            }
             "--scene" => options.scene = Some(text_arg(&mut arguments, flag)?),
             "--log" => options.replay_log = Some(value_path(&mut arguments, flag)?),
             "--helper" => options.helper = Some(value_path(&mut arguments, flag)?),
@@ -56,10 +75,13 @@ pub(super) fn parse_verify(mut arguments: Arguments) -> Result<Command, String> 
             _ => return Err(unknown_option(&option)),
         }
     }
-    if seen.contains("--budget") || options.suite == VerifySuite::Budget {
-        if !seen.contains("--suite") {
-            options.suite = VerifySuite::Budget;
-        }
+    if suite == VerifySuite::Budget && budget.report_file.is_some() && options.helper.is_some() {
+        return Err("--budget-report and --helper are mutually exclusive".into());
+    }
+    if seen.contains("--budget")
+        || options.suite == VerifySuite::Budget
+        || (suite == VerifySuite::All && budget != BudgetOptions::default())
+    {
         budget.limits.max_entities = options.budgets.max_entities;
         if !matches!(options.suite, VerifySuite::Perf | VerifySuite::All) {
             options.budgets.max_entities = None;
@@ -68,13 +90,12 @@ pub(super) fn parse_verify(mut arguments: Arguments) -> Result<Command, String> 
     } else if budget != BudgetOptions::default()
         || (options.budget_file.is_some() && options.suite != VerifySuite::Perf)
     {
-        return Err("runtime budget options require --budget or --suite budget".into());
+        return Err("runtime budget options require verify budget or --budget".into());
     }
     options.validate()?;
     Ok(Command::Verify {
         project: arguments.project(),
         options: Box::new(options),
-        json: seen.contains("--json"),
     })
 }
 

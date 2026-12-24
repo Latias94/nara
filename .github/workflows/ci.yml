@@ -525,7 +525,7 @@ jobs:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: |
-          cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
+          cargo run --locked -p nara_cli --bin nara -- build cook reference-game-3d --trusted
           cargo nextest run --manifest-path reference-game-3d/Cargo.toml --features editor-play --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-replay
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-3d
@@ -585,7 +585,7 @@ jobs:
           fallback: none
       - name: Cook and test Relay Vault
         run: |
-          cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
+          cargo run --locked -p nara_cli --bin nara -- build cook reference-game-3d --trusted
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest run --manifest-path reference-game-3d/Cargo.toml --features editor-play --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -690,7 +690,7 @@ jobs:
         run: |
           bundle="$RUNNER_TEMP/$NARA_WEB_PROJECT-web"
           cargo run --locked -p nara_cli --bin nara -- \
-            export "$NARA_WEB_PROJECT" --target web --out "$bundle" --trusted
+            build export "$NARA_WEB_PROJECT" --target web --out "$bundle" --trusted
           python tools/ci/check_wasm_budget.py "$NARA_WEB_PROJECT" "$bundle" --wasm-opt-version "$("$NARA_WASM_OPT" --version)"
           {
             echo '### Largest Wasm items'

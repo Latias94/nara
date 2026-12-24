@@ -37,7 +37,7 @@ fn verify_command(root: &Path, project: &str) -> Command {
     command
         .current_dir(root)
         .env("CARGO", root.join("no-cargo"))
-        .args(["verify", project, "--json"]);
+        .args(["verify", "--project", project, "--json"]);
     command
 }
 
@@ -93,7 +93,6 @@ fn cli_checks_inclusive_project_limits_and_exports_replayable_trace() {
     let report = verify(
         root.path(),
         &[
-            "--suite",
             "budget",
             "--budget-report",
             "snapshot.json",
@@ -134,7 +133,7 @@ fn cli_checks_inclusive_project_limits_and_exports_replayable_trace() {
     assert_eq!(events[2]["args"]["resident_assets_limit"], 7);
     let replayed = verify(
         root.path(),
-        &["--budget", "--budget-report", "budget.trace.json"],
+        &["budget", "--budget-report", "budget.trace.json"],
         0,
     );
     assert_eq!(replayed["budget"], report["budget"]);
@@ -145,7 +144,7 @@ fn strict_budget_requires_zero_skips_and_reports_capture_provenance() {
     let fixture = fixture(LIMITS);
     let root = fixture.path();
     let verify_report = |strict, code| {
-        let mut args = vec!["--budget", "--budget-report", "evidence.json"];
+        let mut args = vec!["budget", "--budget-report", "evidence.json"];
         if strict {
             args.push("--strict");
         }
@@ -238,7 +237,7 @@ fn cli_returns_the_exact_diagnostic_for_each_isolated_threshold_failure() {
         // The position of --budget does not change how --max-entities is interpreted.
         let report = verify(
             root.path(),
-            &[flag, limit, "--budget", "--budget-report", "snapshot.json"],
+            &["budget", flag, limit, "--budget-report", "snapshot.json"],
             1,
         );
         assert_eq!(
@@ -281,7 +280,7 @@ fn cli_merges_ron_and_json_limits_per_metric_with_cli_precedence() {
         let report = verify(
             root,
             &[
-                "--budget",
+                "budget",
                 "--budget-report",
                 "snapshot.json",
                 "--budget-file",
@@ -338,7 +337,7 @@ fn cli_rejects_malformed_config_snapshot_and_trace_with_typed_diagnostics() {
         let report = verify(
             root,
             &[
-                "--budget",
+                "budget",
                 "--budget-report",
                 "snapshot.json",
                 "--budget-file",
@@ -379,7 +378,7 @@ fn cli_rejects_malformed_config_snapshot_and_trace_with_typed_diagnostics() {
         let report = verify(
             root,
             &[
-                "--budget",
+                "budget",
                 "--budget-report",
                 "bad.json",
                 "--trace-out",
@@ -405,7 +404,7 @@ fn cli_requires_named_budget_fields_and_one_evidence_envelope() {
         let report = verify(
             root,
             &[
-                "--budget",
+                "budget",
                 "--budget-report",
                 "snapshot.json",
                 "--budget-file",
@@ -445,7 +444,7 @@ fn cli_requires_named_budget_fields_and_one_evidence_envelope() {
         let report = verify(
             root,
             &[
-                "--budget",
+                "budget",
                 "--budget-report",
                 "strict.json",
                 "--trace-out",
@@ -493,7 +492,7 @@ fn cli_bounds_sparse_snapshots_and_non_sample_trace_events() {
             sample.trim_end_matches(',')
         );
         fs::write(root.join("too-many.json"), source).unwrap();
-        let report = verify(root, &["--budget", "--budget-report", "too-many.json"], 1);
+        let report = verify(root, &["budget", "--budget-report", "too-many.json"], 1);
         assert_eq!(report["diagnostics"][0]["code"], code);
         assert!(
             report["diagnostics"][0]["message"]
@@ -521,11 +520,11 @@ fn cli_never_replaces_a_trace_with_evidence_it_cannot_read_back() {
     file.write_all(b"\"}").unwrap();
     drop(file);
     fs::write(root.join("capture.json"), "previous capture").unwrap();
-    verify(root, &["--budget", "--budget-report", "at-limit.json"], 0);
+    verify(root, &["budget", "--budget-report", "at-limit.json"], 0);
     let report = verify(
         root,
         &[
-            "--budget",
+            "budget",
             "--budget-report",
             "at-limit.json",
             "--trace-out",
@@ -602,7 +601,7 @@ fn cli_preserves_wave_11a_trace_events_and_uses_only_full_cpu_frames_for_p95() {
     let report = verify(
         root,
         &[
-            "--budget",
+            "budget",
             "--budget-report",
             "runtime.trace.json",
             "--max-frame-p95-ms",
@@ -635,7 +634,7 @@ fn cli_accepts_offline_report_without_a_project_manifest() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("captured.json"), SNAPSHOT).unwrap();
     let args = [
-        "--budget",
+        "budget",
         "--budget-report",
         "captured.json",
         "--max-resident-assets",
@@ -687,7 +686,7 @@ fn cli_rejects_budget_fifos_without_waiting_for_a_writer() {
     ] {
         fs::write(root.path().join("unused.json"), "{}").unwrap();
         let mut child = verify_command(root.path(), ".")
-            .arg("--budget")
+            .arg("budget")
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -719,12 +718,12 @@ fn cli_rejects_non_regular_budget_inputs() {
     for input in inputs {
         for (args, code) in [
             (
-                &["--budget", "--budget-report", input][..],
+                &["budget", "--budget-report", input][..],
                 "nara.verify.budget_report_read",
             ),
             (
                 &[
-                    "--budget",
+                    "budget",
                     "--budget-report",
                     "snapshot.json",
                     "--budget-file",
@@ -759,7 +758,7 @@ fn cli_rejects_trace_destinations_that_name_verification_inputs() {
         let report = verify(
             root,
             &[
-                "--budget",
+                "budget",
                 "--budget-report",
                 "snapshot.json",
                 "--budget-file",
@@ -795,7 +794,6 @@ fn cli_protects_the_default_and_explicit_gameplay_logs() {
         let report = payload(
             &verify_command(root, ".")
                 .args([
-                    "--suite",
                     "gameplay",
                     "--trusted",
                     "--budget",
@@ -1043,6 +1041,16 @@ fn workflow_rejects_missing_or_partial_measurements_for_enabled_metrics() {
 }
 
 #[test]
+fn live_budget_requires_trust_before_reading_limits() {
+    let root = fixture("");
+    let report = verify(root.path(), &["budget"], 3);
+    assert_eq!(
+        report["diagnostics"][0]["code"],
+        "nara.verify.helper_untrusted"
+    );
+}
+
+#[test]
 fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
     const LIVE: &str = "0193f300-657f-7000-8000-000000000101";
     const FAILING: &str = "0193f300-657f-7000-8000-000000000102";
@@ -1083,7 +1091,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
         String::from_utf8_lossy(&compiled.stderr)
     );
 
-    let report = verify(root, &["--budget", "--helper", &helper_path], 2);
+    let report = verify(root, &["budget", "--helper", &helper_path], 3);
     assert_eq!(
         report["diagnostics"][0]["code"],
         "nara.verify.helper_untrusted"
@@ -1093,7 +1101,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
     let output = invoke(
         root,
         &[
-            "--budget",
+            "budget",
             "--trusted",
             "--helper",
             &helper_path,
@@ -1117,13 +1125,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
 
     let incomplete = verify(
         root,
-        &[
-            "--budget",
-            "--trusted",
-            "--helper",
-            &helper_path,
-            "--strict",
-        ],
+        &["budget", "--trusted", "--helper", &helper_path, "--strict"],
         1,
     );
     assert_eq!(incomplete["budget"]["ok"], false);
@@ -1145,7 +1147,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
 
     let missing = verify(
         root,
-        &["--budget", "--trusted", "--helper", "missing-helper.exe"],
+        &["budget", "--trusted", "--helper", "missing-helper.exe"],
         3,
     );
     assert_eq!(
@@ -1153,11 +1155,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
         "nara.verify.budget_helper_io"
     );
 
-    verify(
-        root,
-        &["--suite", "budget", "--trusted", "--helper", &helper_path],
-        0,
-    );
+    verify(root, &["budget", "--trusted", "--helper", &helper_path], 0);
     assert_eq!(
         fs::read_to_string(root.join("budget-probe-ran")).unwrap(),
         LIVE
@@ -1166,7 +1164,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
     let report = verify(
         root,
         &[
-            "--budget",
+            "budget",
             "--trusted",
             "--helper",
             &helper_path,
@@ -1204,7 +1202,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
             &["--helper", &helper_path, "--trusted"][..],
             &["--budget-report", "budget-probe-evidence.json"],
         ] {
-            let mut args = vec!["--budget", "--strict", "--scene", LIVE];
+            let mut args = vec!["budget", "--strict", "--scene", LIVE];
             args.extend_from_slice(source);
             let report = verify(root, &args, exit);
             assert_eq!(report["budget"]["ok"], exit == 0);
@@ -1304,7 +1302,6 @@ fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
     let report = verify(
         root,
         &[
-            "--suite",
             "perf",
             "--budget",
             "--helper",
@@ -1357,11 +1354,7 @@ fn cli_perf_suite_merges_budget_file_and_skips_capture_without_capture_budgets()
     .unwrap();
 
     // --budget-file must feed perf budgets even when nara.toml has no [verify.budget].
-    let failed = verify(
-        root,
-        &["--suite", "perf", "--budget-file", "perf-limits.json"],
-        1,
-    );
+    let failed = verify(root, &["perf", "--budget-file", "perf-limits.json"], 1);
     assert_eq!(failed["perf"]["budgets"]["max_assets"], 1);
     assert!(failed.get("budget").is_none());
     assert!(
@@ -1373,11 +1366,7 @@ fn cli_perf_suite_merges_budget_file_and_skips_capture_without_capture_budgets()
     );
 
     // Passing --trusted with non-capture perf limits must not fail looking for nara-shot.
-    let passed = verify(
-        root,
-        &["--suite", "perf", "--trusted", "--max-assets", "2"],
-        0,
-    );
+    let passed = verify(root, &["perf", "--trusted", "--max-assets", "2"], 0);
     assert_eq!(passed["perf"]["authored_assets"], 2);
     assert_eq!(passed["perf"]["max_draw_calls"], Value::Null);
     assert!(

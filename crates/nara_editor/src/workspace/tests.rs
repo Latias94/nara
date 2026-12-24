@@ -370,7 +370,7 @@ fn native_workspace_services_ipc_on_request_wakes_only() {
     let client = std::thread::spawn(move || {
         let request=br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"editor-test","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nara_editor_live_snapshot","arguments":{"mode":"status"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nara_observe","arguments":{"view":"status"}}}
 "#;
         let mut output = Vec::new();
         serve_io(
@@ -397,7 +397,7 @@ fn native_workspace_services_ipc_on_request_wakes_only() {
     assert!(dispatched);
     let reply = client.join().unwrap();
     assert!(
-        reply.contains(&nonce) && reply.contains(r#""active":false"#),
+        reply.contains(&nonce) && reply.contains(r#"\"active\":false"#),
         "{reply}"
     );
     ws.shutdown();

@@ -49,12 +49,12 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
         serde_json::from_str(&nara(&project, &target, &["check", "--json"])).unwrap();
     assert_eq!(check["ok"], true, "{check}");
     let inspect: Value =
-        serde_json::from_str(&nara(&project, &target, &["inspect", "--json"])).unwrap();
+        serde_json::from_str(&nara(&project, &target, &["inspect", "project", "--json"])).unwrap();
     assert_eq!(inspect["cargo_package"], "beacon-relay", "{inspect}");
     let migration: Value = serde_json::from_str(&nara(
         &project,
         &target,
-        &["migrate-spatial", "--out", "migration", "--json"],
+        &["migrate", "spatial", "--out", "migration", "--json"],
     ))
     .unwrap();
     assert_eq!(migration["files"], serde_json::json!([]));
@@ -63,7 +63,8 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
         root,
         &target,
         &[
-            "migrate-camera",
+            "migrate",
+            "camera",
             "--project",
             "Beacon Relay",
             "--out",
@@ -83,7 +84,7 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
         let output = Command::new(env!("CARGO_BIN_EXE_nara"))
             .current_dir(&project)
             .env("CARGO_TARGET_DIR", &target)
-            .args(["migrate-camera", "--out", out, "--json"])
+            .args(["migrate", "camera", "--out", out, "--json"])
             .output()
             .unwrap();
         let failed: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -95,18 +96,10 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
         assert!(!project.join(out).exists());
     }
     for command in [
-        "new",
-        "check",
-        "inspect",
-        "schema",
-        "dev",
-        "verify",
-        "mcp",
-        "export",
-        "bake-lighting",
-        "migrate-camera",
+        "new", "check", "inspect", "run", "verify", "mcp", "build", "migrate", "session",
+        "capture", "find", "explain", "asset",
     ] {
-        assert!(nara(root, &target, &[command, "--help"]).contains("Example: nara"));
+        assert!(nara(root, &target, &[command, "--help"]).contains(&format!("nara {command}")));
     }
 }
 
@@ -133,7 +126,7 @@ fn locked_export_requires_a_lockfile_and_only_unlocked_creates_it() {
             .current_dir(root)
             .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_NET_OFFLINE", "true")
-            .args(["export", "--out", out, "--trusted", "--json"])
+            .args(["build", "export", "--out", out, "--trusted", "--json"])
             .args(flags)
             .output()
             .unwrap()
@@ -241,6 +234,7 @@ fn web_export_rejects_missing_startup_before_publishing() {
             .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_NET_OFFLINE", "true")
             .args([
+                "build",
                 "export",
                 "--target",
                 "web",
@@ -291,7 +285,7 @@ fn web_export_rejects_missing_startup_before_publishing() {
 }
 
 #[test]
-fn dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache() {
+fn run_uses_source_features_and_force_export_bypasses_a_warm_cache() {
     const BOOT: &str = "0193a100-1111-7000-8000-000000000001";
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -306,6 +300,13 @@ fn dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache() {
         r#"
 fn main() {
     if let Some(arg) = std::env::args().nth(1) {
+        if arg == "cooked argument" {
+            assert!(cfg!(feature = "desktop"));
+            assert!(!cfg!(any(feature = "source", feature = "hot-reload", feature = "unexpected")));
+            assert!(std::env::var("NARA_DEV_LAUNCH_CONFIG").unwrap().contains("headless"));
+            println!("cooked runner started");
+            return;
+        }
         assert_eq!(arg, "source argument");
         assert!(cfg!(all(feature = "desktop", feature = "source", feature = "hot-reload")));
         assert!(!cfg!(feature = "unexpected"));
@@ -330,22 +331,63 @@ fn main() {
     let dev = nara(
         root,
         &target,
-        &["dev", "--trusted", "--", "source argument"],
+        &["run", "--source", "--trusted", "--", "source argument"],
     );
     assert!(dev.contains("source runner started"), "{dev}");
-    let cook: Value = serde_json::from_str(&nara(root, &target, &["cook", "--json"])).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_nara"))
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", &target)
+        .args([
+            "--json",
+            "--trusted",
+            "run",
+            "--mode=headless",
+            "--source",
+            "--",
+            "source argument",
+        ])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert!(run.status.success(), "{report}");
+    assert_eq!(report["mode"], "headless");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("source runner started"));
+    let cooked = nara(
+        root,
+        &target,
+        &[
+            "run",
+            "--trusted",
+            "--cooked",
+            "--mode",
+            "headless",
+            "--",
+            "cooked argument",
+        ],
+    );
+    assert!(cooked.contains("cooked runner started"), "{cooked}");
+    let cook: Value =
+        serde_json::from_str(&nara(root, &target, &["build", "cook", "--json"])).unwrap();
     assert_eq!(cook["cache_misses"], 1, "{cook}");
     let warm: Value = serde_json::from_str(&nara(
         root,
         &target,
-        &["export", "--out", "warm", "--trusted", "--json"],
+        &["build", "export", "--out", "warm", "--trusted", "--json"],
     ))
     .unwrap();
     assert_eq!(warm["cache_hits"], 1, "{warm}");
     let force: Value = serde_json::from_str(&nara(
         root,
         &target,
-        &["export", "--force", "--out", "force", "--trusted", "--json"],
+        &[
+            "build",
+            "export",
+            "--force",
+            "--out",
+            "force",
+            "--trusted",
+            "--json",
+        ],
     ))
     .unwrap();
     assert_eq!(force["cache_hits"], 0, "{force}");

@@ -65,6 +65,7 @@ struct ToolCallParams<'a, A> {
 
 #[derive(Serialize)]
 struct SubmitToolArgs<'a> {
+    op: &'static str,
     proposal: SubmitProposalWire,
     expected_editor_boot_epoch: Option<u64>,
     expected_editor_owner_nonce: Option<&'a str>,
@@ -79,22 +80,33 @@ struct StatusToolArgs<'a> {
 
 #[derive(Serialize)]
 struct LiveStatusToolArgs<'a> {
-    mode: &'a str,
+    view: &'a str,
     expected_editor_boot_epoch: Option<u64>,
     expected_editor_owner_nonce: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
-struct ToolRpcReply<S> {
+struct ToolRpcReply {
     id: u32,
-    result: ToolRpcResult<S>,
+    result: ToolRpcResult,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ToolRpcResult<S> {
+struct ToolRpcResult {
     is_error: bool,
-    structured_content: S,
+    content: Vec<ToolContent>,
+}
+
+#[derive(Deserialize)]
+struct ToolContent {
+    text: String,
+}
+
+fn decode_tool_reply<S: serde::de::DeserializeOwned>(line: &[u8]) -> (u32, bool, S) {
+    let reply: ToolRpcReply = decode_json(line).unwrap();
+    let body: S = decode_json(reply.result.content[0].text.as_bytes()).unwrap();
+    (reply.id, reply.result.is_error, body)
 }
 
 #[derive(Deserialize)]
@@ -244,8 +256,9 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
         id: 2,
         method: "tools/call",
         params: ToolCallParams {
-            name: "nara_editor_submit_proposal",
+            name: "nara_edit",
             arguments: SubmitToolArgs {
+                op: "submit_proposal",
                 proposal,
                 expected_editor_boot_epoch: Some(boot_epoch),
                 expected_editor_owner_nonce: Some(&owner_nonce),
@@ -258,7 +271,7 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
         id: 3,
         method: "tools/call",
         params: ToolCallParams {
-            name: "nara_editor_proposal_status",
+            name: "nara_read",
             arguments: StatusToolArgs {
                 proposal_id: "prop-e2e-1",
                 expected_editor_boot_epoch: Some(boot_epoch),
@@ -272,9 +285,9 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
         id: 4,
         method: "tools/call",
         params: ToolCallParams {
-            name: "nara_editor_live_snapshot",
+            name: "nara_observe",
             arguments: LiveStatusToolArgs {
-                mode: "status",
+                view: "status",
                 expected_editor_boot_epoch: Some(boot_epoch),
                 expected_editor_owner_nonce: Some(&owner_nonce),
             },
@@ -289,45 +302,27 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
     );
     assert_eq!(lines.len(), 4);
 
-    let submitted: ToolRpcReply<ProposalStatusStructured> = decode_json(&lines[1]).unwrap();
-    assert_eq!(submitted.id, 2);
-    assert!(!submitted.result.is_error);
-    assert!(submitted.result.structured_content.ok);
-    assert_eq!(
-        submitted.result.structured_content.proposal_id,
-        "prop-e2e-1"
-    );
-    assert_eq!(
-        submitted.result.structured_content.state,
-        ProposalStateWire::Pending
-    );
-    assert_eq!(
-        submitted.result.structured_content.editor_boot_epoch,
-        boot_epoch
-    );
-    assert_eq!(
-        submitted.result.structured_content.editor_owner_nonce,
-        owner_nonce
-    );
+    let (id, is_error, submitted): (_, _, ProposalStatusStructured) = decode_tool_reply(&lines[1]);
+    assert_eq!(id, 2);
+    assert!(!is_error);
+    assert!(submitted.ok);
+    assert_eq!(submitted.proposal_id, "prop-e2e-1");
+    assert_eq!(submitted.state, ProposalStateWire::Pending);
+    assert_eq!(submitted.editor_boot_epoch, boot_epoch);
+    assert_eq!(submitted.editor_owner_nonce, owner_nonce);
 
-    let pending: ToolRpcReply<ProposalStatusStructured> = decode_json(&lines[2]).unwrap();
-    assert_eq!(pending.id, 3);
-    assert!(!pending.result.is_error);
-    assert_eq!(
-        pending.result.structured_content.state,
-        ProposalStateWire::Pending
-    );
+    let (id, is_error, pending): (_, _, ProposalStatusStructured) = decode_tool_reply(&lines[2]);
+    assert_eq!(id, 3);
+    assert!(!is_error);
+    assert_eq!(pending.state, ProposalStateWire::Pending);
 
-    let play: ToolRpcReply<PlayStatusStructured> = decode_json(&lines[3]).unwrap();
-    assert_eq!(play.id, 4);
-    assert!(!play.result.is_error);
-    assert!(play.result.structured_content.ok);
-    assert!(!play.result.structured_content.active);
-    assert_eq!(play.result.structured_content.editor_boot_epoch, boot_epoch);
-    assert_eq!(
-        play.result.structured_content.editor_owner_nonce,
-        owner_nonce
-    );
+    let (id, is_error, play): (_, _, PlayStatusStructured) = decode_tool_reply(&lines[3]);
+    assert_eq!(id, 4);
+    assert!(!is_error);
+    assert!(play.ok);
+    assert!(!play.active);
+    assert_eq!(play.editor_boot_epoch, boot_epoch);
+    assert_eq!(play.editor_owner_nonce, owner_nonce);
 
     // Human approves the proposal inside the real workspace; verify transform applied.
     {
@@ -356,7 +351,7 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
         id: 2,
         method: "tools/call",
         params: ToolCallParams {
-            name: "nara_editor_proposal_status",
+            name: "nara_read",
             arguments: StatusToolArgs {
                 proposal_id: "prop-e2e-1",
                 expected_editor_boot_epoch: Some(boot_epoch),
@@ -370,7 +365,7 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
         id: 3,
         method: "tools/call",
         params: ToolCallParams {
-            name: "nara_editor_proposal_status",
+            name: "nara_read",
             arguments: StatusToolArgs {
                 proposal_id: "prop-e2e-1",
                 expected_editor_boot_epoch: Some(boot_epoch - 1),
@@ -387,28 +382,17 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
     );
     assert_eq!(follow_up.len(), 3);
 
-    let accepted: ToolRpcReply<ProposalStatusStructured> = decode_json(&follow_up[1]).unwrap();
-    assert!(!accepted.result.is_error);
-    assert_eq!(
-        accepted.result.structured_content.state,
-        ProposalStateWire::Accepted
-    );
+    let (_, is_error, accepted): (_, _, ProposalStatusStructured) =
+        decode_tool_reply(&follow_up[1]);
+    assert!(!is_error);
+    assert_eq!(accepted.state, ProposalStateWire::Accepted);
 
-    let stale: ToolRpcReply<ErrorStructured> = decode_json(&follow_up[2]).unwrap();
-    assert!(stale.result.is_error);
-    assert!(!stale.result.structured_content.ok);
-    assert_eq!(
-        stale.result.structured_content.ipc_code,
-        EditorIpcErrorCode::FenceMismatch
-    );
-    assert_eq!(
-        stale.result.structured_content.editor_boot_epoch,
-        boot_epoch
-    );
-    assert_eq!(
-        stale.result.structured_content.editor_owner_nonce,
-        owner_nonce
-    );
+    let (_, is_error, stale): (_, _, ErrorStructured) = decode_tool_reply(&follow_up[2]);
+    assert!(is_error);
+    assert!(!stale.ok);
+    assert_eq!(stale.ipc_code, EditorIpcErrorCode::FenceMismatch);
+    assert_eq!(stale.editor_boot_epoch, boot_epoch);
+    assert_eq!(stale.editor_owner_nonce, owner_nonce);
 
     running.store(false, Ordering::Relaxed);
     poller.join().unwrap();

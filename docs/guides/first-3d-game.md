@@ -8,12 +8,12 @@ cargo install --locked --path crates/nara_cli --bin nara
 nara new ../beacon --template 3d --nara-checkout .
 cd ../beacon
 nara check
-nara dev --trusted
+nara run --source --trusted
 ```
 
 `cargo run` uses the same source-mode defaults. Change `game.Turntable.radians_per_second` in
 `assets/main.scene.ron` and relaunch. The starter uses a shared `register_game_components` function
-for the game and `nara schema --trusted`. Enable `editor-play` for the editor to launch a snapshot
+for the game and `nara inspect schema refresh --trusted`. Enable `editor-play` for the editor to launch a snapshot
 of the current scene. [Native editor guide](native-editor.md)
 
 ## Launch a 3D scene
@@ -81,7 +81,7 @@ image-based lighting, use a procedural sky or pass linear RGB pixels to
 
 Use `dev-3d` to prototype with `load_image`, `compile_material_3d_wesl`, and `UiDocument::new`.
 To ship code-first Fret HUDs under `full-3d`, compile `.fret` files into `.fretb` bytecode with
-`nara ui compile hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
+`nara build ui hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
 mount them via `UiDocument::from_fretb` (with optional `UiLivePreviewMode::Live` transactional
 bindings). The starter's `source` feature enables project-asset preview. Shipping builds use
 `AssetServer` to resolve cooked assets and `mount_ui_asset` or `UiOverlay::from_asset` for cooked
@@ -97,7 +97,7 @@ deterministic rollback, enable `net`, `net-ecs`, or `net-rollback` (`RollbackSes
 
 Place a `.glb` under your project's `assets` directory. Register it in `model.glb.meta` with a
 stable UUID. Use its UUID in a `ModelScene3dSource` component. `[delivery]` roots in `nara.toml` can also use
-paths such as `model.glb`. `nara check --fix-sidecars` can create a default Baozi sidecar.
+paths such as `model.glb`. `nara check --fix` can create a default Baozi sidecar.
 
 ```ron
 AssetMeta(id: "90c89863-4739-4c7b-b84d-36028a063298", importer: "nara.baozi", settings: ())
@@ -105,14 +105,14 @@ AssetMeta(id: "90c89863-4739-4c7b-b84d-36028a063298", importer: "nara.baozi", se
 
 Cook and export from the game directory. The standard CLI and the starter's `nara_cook` source
 preview both enable Baozi. Use `--trusted` to let Cargo run the project's schema exporter.
-Cook and Export read source assets and sidecars. Use `nara check --fix-sidecars` to create missing
+Cook and Export read source assets and sidecars. Use `nara check --fix` to create missing
 sidecars. Commit `Cargo.lock` for locked export. `--unlocked` allows Cargo to update it.
 
 ```text
-nara inspect --asset model.glb --json
+nara inspect asset model.glb --json
 cargo generate-lockfile
-nara cook --trusted
-nara export --out ../beacon-desktop --trusted
+nara build cook --trusted
+nara build export --out ../beacon-desktop --trusted
 ```
 
 Mount `.nara/game.npak` with `nara::scene::cooked::boot::open_scene_archive` to prefetch boot assets.

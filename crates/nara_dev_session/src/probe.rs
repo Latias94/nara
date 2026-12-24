@@ -1,0 +1,1973 @@
+//! Isolated untrusted asset probe worker & parent supervisor (ADR-011 §4).
+//!
+//! Performs layered header-first inspection of `.glb`/`.gltf`, `.flipbook.ron`, `.aseprite.json`,
+//! `.animgraph.ron`, `.anim.ron`, `.timeline.ron`, images (`.png`/`.ktx2`/`.jpg`/`.webp`), and
+//! audio (`.wav`/`.ogg`/`.opus`) inside a short-lived read-only worker subprocess bounded by OS
+//! Job Object / `setrlimit` caps (`512 MiB` RAM, `3s` CPU, `5s` wallclock, `64 MiB` main file,
+//! `128 MiB` closure, `1 MiB` report).
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+
+use nara_asset_core::{SuffixClassification, classify_authoring_filename};
+use nara_cook::process::{IsolatedBreach, ProcessLimits, exchange_isolated};
+pub use nara_dev_protocol::probe::{
+    PROBE_PROTOCOL_VERSION, ProbeAnimationFacts, ProbeAudioFacts, ProbeClipFacts, ProbeDiagnostic,
+    ProbeImageFacts, ProbeJointNode, ProbeLimitBreach, ProbeLimitKind, ProbeLimits,
+    ProbeModelFacts, ProbeReport, ProbeRequest, ProbeSkeletonFacts, ProbeSpriteAnimFacts,
+    ProbeStatus,
+};
+use serde_json::Value;
+
+const MAX_SKIN_JOINTS_RUNTIME: usize = 256;
+const MAX_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Hidden internal subcommand accepted by the `nara` CLI binary to act as the isolated probe worker.
+pub const PROBE_WORKER_SUBCOMMAND: &str = "__probe-worker";
+
+/// Resolves a user-supplied asset probe target consistently across CLI and MCP:
+/// checks `<project>/<path>` first, then falls back to `<project>/<assets_dir>/<path>`
+/// for relative paths when not already found at the project root.
+pub fn resolve_probe_target(project: &Path, path: &str, assets_dir: Option<&str>) -> PathBuf {
+    let candidate = Path::new(path);
+    if candidate.is_absolute() {
+        return candidate.to_path_buf();
+    }
+    let direct = project.join(candidate);
+    if direct.exists() {
+        return direct;
+    }
+    if let Some(assets_dir) = assets_dir {
+        let under_assets = project.join(assets_dir).join(candidate);
+        if under_assets.exists() {
+            return under_assets;
+        }
+    }
+    direct
+}
+
+/// Returns `true` when the filename matches any media/animation format handled by the
+/// isolated probe worker (including formats like `.jpg`/`.jpeg`/`.webp` that do not have
+/// built-in Cook importers yet).
+pub fn is_probable_media_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    for suffix in [
+        ".flipbook.ron",
+        ".aseprite.json",
+        ".animgraph.ron",
+        ".anim.ron",
+        ".timeline.ron",
+        ".glb",
+        ".gltf",
+        ".obj",
+        ".ply",
+        ".stl",
+        ".png",
+        ".ktx2",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".wav",
+        ".ogg",
+        ".opus",
+    ] {
+        if lower.ends_with(suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the probe worker executable (`explicit` -> `NARA_PROBE_BIN` -> sibling `nara`).
+pub fn resolve_probe_worker_executable(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit
+        && path.is_file()
+    {
+        return Some(path.to_path_buf());
+    }
+    if let Some(env_bin) = env::var_os("NARA_PROBE_BIN").map(PathBuf::from)
+        && env_bin.is_file()
+    {
+        return Some(env_bin);
+    }
+    let exe_name = format!("nara{}", env::consts::EXE_SUFFIX);
+    if let Ok(current) = env::current_exe() {
+        let is_nara_cli = current
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(&exe_name));
+        if is_nara_cli && current.is_file() {
+            return Some(current);
+        }
+        if let Some(parent) = current.parent() {
+            let sibling = parent.join(&exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            if let Some(grandparent) = parent.parent() {
+                let candidate = grandparent.join(&exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Executes an untrusted asset probe inside a parent-enforced isolated subprocess.
+pub fn run_isolated_probe(
+    worker_exe: &Path,
+    worker_args: &[OsString],
+    request: &ProbeRequest,
+    stop: impl FnMut() -> bool,
+) -> ProbeReport {
+    let mut partial = empty_report(&request.path, "unknown");
+    let target_path = resolve_target_path(request);
+    if let Ok(meta) = fs::metadata(&target_path) {
+        partial.file_bytes = meta.len();
+    }
+    let Ok(mut payload) = serde_json::to_vec(request) else {
+        partial.status = ProbeStatus::InvalidInput;
+        partial.diagnostics.push(diag(
+            "nara.probe.invalid_request",
+            "error",
+            "Failed to encode probe request",
+            Some(&request.path),
+        ));
+        return partial;
+    };
+    payload.push(b'\n');
+    let limits = ProcessLimits {
+        memory_bytes: Some(request.limits.max_worker_ram_bytes),
+        cpu_time_secs: Some(request.limits.worker_cpu_secs),
+        wall_time: Duration::from_secs(request.limits.worker_wall_secs.max(1)),
+        max_active_processes: Some(1),
+        read_only_fs: true,
+        max_stdout_bytes: request.limits.max_report_bytes,
+        max_stderr_bytes: MAX_STDERR_BYTES,
+    };
+    let work_dir = request
+        .project_root
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            target_path
+                .parent()
+                .map(Path::to_path_buf)
+                .filter(|p| p.is_dir())
+        })
+        .unwrap_or_else(env::temp_dir);
+    let run = match exchange_isolated(
+        &work_dir,
+        worker_exe,
+        worker_args,
+        &[],
+        &payload,
+        &limits,
+        stop,
+    ) {
+        Ok(run) => run,
+        Err(error) => {
+            partial.status = ProbeStatus::Error;
+            partial.diagnostics.push(diag(
+                "nara.probe.worker_failed",
+                "error",
+                format!("Failed to launch isolated probe worker: {error}"),
+                Some(&request.path),
+            ));
+            return partial;
+        }
+    };
+
+    if let Some(breach) = run.breach {
+        return report_parent_breach(
+            partial,
+            &request.limits,
+            breach,
+            run.peak_memory_bytes,
+            run.cpu_time_ms,
+        );
+    }
+    if let Ok(report) = serde_json::from_slice::<ProbeReport>(&run.stdout) {
+        return report;
+    }
+    partial.status = ProbeStatus::Error;
+    let stderr_preview = String::from_utf8_lossy(&run.stderr[..run.stderr.len().min(1024)]);
+    partial.diagnostics.push(diag(
+        "nara.probe.worker_failed",
+        "error",
+        format!(
+            "Isolated probe worker exited unexpectedly ({:?}): {}",
+            run.status.and_then(|s| s.code()),
+            stderr_preview.trim()
+        ),
+        Some(&request.path),
+    ));
+    partial
+}
+
+fn report_parent_breach(
+    mut partial: ProbeReport,
+    limits: &ProbeLimits,
+    breach: IsolatedBreach,
+    peak_memory_bytes: u64,
+    cpu_time_ms: u64,
+) -> ProbeReport {
+    let (kind, limit, observed, code, detail) = match breach {
+        IsolatedBreach::Memory => (
+            ProbeLimitKind::WorkerMemory,
+            limits.max_worker_ram_bytes,
+            (peak_memory_bytes > 0).then_some(peak_memory_bytes),
+            "nara.probe.resource_limit",
+            format!(
+                "Isolated probe worker exceeded memory cap ({} MiB)",
+                limits.max_worker_ram_bytes / (1024 * 1024)
+            ),
+        ),
+        IsolatedBreach::CpuTime => (
+            ProbeLimitKind::WorkerCpuTime,
+            limits.worker_cpu_secs,
+            (cpu_time_ms > 0).then_some(cpu_time_ms / 1000),
+            "nara.probe.resource_limit",
+            format!(
+                "Isolated probe worker exceeded CPU time cap ({}s)",
+                limits.worker_cpu_secs
+            ),
+        ),
+        IsolatedBreach::WallTime => (
+            ProbeLimitKind::WorkerWallTime,
+            limits.worker_wall_secs,
+            Some(limits.worker_wall_secs),
+            "nara.probe.resource_limit",
+            format!(
+                "Isolated probe worker exceeded wallclock cap ({}s)",
+                limits.worker_wall_secs
+            ),
+        ),
+        IsolatedBreach::OutputCap => (
+            ProbeLimitKind::ReportBytes,
+            limits.max_report_bytes as u64,
+            Some(limits.max_report_bytes as u64),
+            "nara.probe.resource_limit",
+            format!(
+                "Isolated probe worker report exceeded {} bytes",
+                limits.max_report_bytes
+            ),
+        ),
+        IsolatedBreach::Cancelled => {
+            partial.status = ProbeStatus::Error;
+            partial.diagnostics.push(diag(
+                "nara.probe.cancelled",
+                "error",
+                "Isolated probe was cancelled",
+                Some(&partial.path),
+            ));
+            return partial;
+        }
+    };
+    partial.status = ProbeStatus::ResourceLimit;
+    partial.limit_breach = Some(ProbeLimitBreach {
+        kind,
+        limit,
+        observed,
+        detail: detail.clone(),
+    });
+    partial
+        .diagnostics
+        .push(diag(code, "error", detail, Some(&partial.path)));
+    partial
+}
+
+/// Entrypoint executed inside the isolated read-only worker subprocess (`nara __probe-worker`).
+pub fn execute_probe_worker_stdio() -> io::Result<()> {
+    let mut input = Vec::new();
+    io::stdin()
+        .take((MAX_REQUEST_BYTES + 1) as u64)
+        .read_to_end(&mut input)?;
+    if input.len() > MAX_REQUEST_BYTES {
+        let mut report = empty_report("", "unknown");
+        report.status = ProbeStatus::InvalidInput;
+        report.diagnostics.push(diag(
+            "nara.probe.invalid_request",
+            "error",
+            "Probe request exceeded maximum input bytes",
+            None,
+        ));
+        return write_report_bounded(&report, ProbeLimits::DEFAULT.max_report_bytes);
+    }
+    let request: ProbeRequest = match serde_json::from_slice(&input) {
+        Ok(req) => req,
+        Err(error) => {
+            let mut report = empty_report("", "unknown");
+            report.status = ProbeStatus::InvalidInput;
+            report.diagnostics.push(diag(
+                "nara.probe.invalid_request",
+                "error",
+                format!("Invalid probe request JSON: {error}"),
+                None,
+            ));
+            return write_report_bounded(&report, ProbeLimits::DEFAULT.max_report_bytes);
+        }
+    };
+    let report = probe_asset_in_process(&request);
+    write_report_bounded(&report, request.limits.max_report_bytes)
+}
+
+fn write_report_bounded(report: &ProbeReport, max_bytes: usize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(report).map_err(io::Error::other)?;
+    if bytes.len() + 1 > max_bytes {
+        let mut trimmed = ProbeReport {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            status: ProbeStatus::ResourceLimit,
+            path: report.path.clone(),
+            detected_kind: report.detected_kind.clone(),
+            file_bytes: report.file_bytes,
+            closure_bytes: report.closure_bytes,
+            closure_files: report.closure_files,
+            limit_breach: Some(ProbeLimitBreach {
+                kind: ProbeLimitKind::ReportBytes,
+                limit: max_bytes as u64,
+                observed: Some(bytes.len() as u64),
+                detail: format!(
+                    "Probe report size ({} bytes) exceeded {} byte cap",
+                    bytes.len(),
+                    max_bytes
+                ),
+            }),
+            model: None,
+            image: report.image.clone(),
+            audio: report.audio.clone(),
+            sprite_animation: None,
+            animation: None,
+            diagnostics: vec![diag(
+                "nara.probe.resource_limit",
+                "error",
+                "Probe report exceeded output size cap; returning partial summary.",
+                Some(&report.path),
+            )],
+        };
+        if let Some(model) = &report.model {
+            let mut summary = model.clone();
+            summary.skeletons.clear();
+            summary.clips.truncate(16);
+            summary.material_names.truncate(32);
+            summary.companion_uris.truncate(16);
+            trimmed.model = Some(summary);
+        }
+        bytes = serde_json::to_vec(&trimmed).map_err(io::Error::other)?;
+    }
+    bytes.push(b'\n');
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&bytes)?;
+    stdout.flush()
+}
+
+/// Layered header-first untrusted asset probe (safe to call in-process for tests or inside worker).
+pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
+    let target = resolve_target_path(request);
+    let kind = detect_kind(&request.path);
+    let mut report = empty_report(&request.path, &kind);
+
+    if request.protocol_version != PROBE_PROTOCOL_VERSION {
+        report.status = ProbeStatus::InvalidInput;
+        report.diagnostics.push(diag(
+            "nara.probe.protocol_mismatch",
+            "error",
+            format!(
+                "Unsupported probe protocol version {} (expected {PROBE_PROTOCOL_VERSION})",
+                request.protocol_version
+            ),
+            Some(&request.path),
+        ));
+        return report;
+    }
+
+    // Refuse symlink escapes outside project_root when project_root is provided.
+    if let Some(root) = request.project_root.as_deref()
+        && let (Ok(canon_root), Ok(canon_target)) =
+            (Path::new(root).canonicalize(), target.canonicalize())
+        && !canon_target.starts_with(&canon_root)
+    {
+        report.status = ProbeStatus::InvalidInput;
+        report.diagnostics.push(diag(
+            "nara.probe.path_outside_root",
+            "error",
+            "Target asset path escapes the declared project root",
+            Some(&request.path),
+        ));
+        return report;
+    }
+
+    let meta = match fs::metadata(&target) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => {
+            report.status = ProbeStatus::InvalidInput;
+            report.diagnostics.push(diag(
+                "nara.probe.not_a_file",
+                "error",
+                "Target path is not a regular file",
+                Some(&request.path),
+            ));
+            return report;
+        }
+        Err(error) => {
+            report.status = ProbeStatus::Error;
+            report.diagnostics.push(diag(
+                "nara.probe.read_error",
+                "error",
+                format!("Could not stat asset: {error}"),
+                Some(&request.path),
+            ));
+            return report;
+        }
+    };
+    report.file_bytes = meta.len();
+    report.closure_bytes = meta.len();
+    report.closure_files = 1;
+
+    if meta.len() > request.limits.max_main_file_bytes {
+        return fail_limit(
+            report,
+            ProbeLimitKind::MainFileBytes,
+            request.limits.max_main_file_bytes,
+            Some(meta.len()),
+            format!(
+                "Asset size ({} bytes) exceeds main file cap ({} bytes)",
+                meta.len(),
+                request.limits.max_main_file_bytes
+            ),
+        );
+    }
+
+    let lower = request.path.to_ascii_lowercase();
+    if lower.ends_with(".png")
+        || lower.ends_with(".ktx2")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+    {
+        return probe_image(&target, &request.limits, report);
+    }
+    if lower.ends_with(".wav") || lower.ends_with(".ogg") || lower.ends_with(".opus") {
+        return probe_audio(&target, report);
+    }
+    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+        return probe_gltf_or_glb(&target, request, report);
+    }
+    if lower.ends_with(".obj") || lower.ends_with(".ply") || lower.ends_with(".stl") {
+        return probe_mesh_container(&target, &lower, &request.limits, report);
+    }
+    if lower.ends_with(".flipbook.ron") || lower.ends_with(".aseprite.json") {
+        return probe_sprite_anim(&target, &lower, &request.limits, report);
+    }
+    if lower.ends_with(".animgraph.ron")
+        || lower.ends_with(".anim.ron")
+        || lower.ends_with(".timeline.ron")
+    {
+        return probe_animation_ron(&target, &lower, &request.limits, report);
+    }
+
+    report
+}
+
+fn resolve_target_path(request: &ProbeRequest) -> PathBuf {
+    let raw = PathBuf::from(&request.path);
+    if raw.is_absolute() {
+        raw
+    } else if let Some(root) = &request.project_root {
+        Path::new(root).join(raw)
+    } else {
+        raw
+    }
+}
+
+fn detect_kind(path: &str) -> String {
+    if let Some(classification) = classify_authoring_filename(path) {
+        return match classification {
+            SuffixClassification::Importer { importer, .. } => importer.to_owned(),
+            SuffixClassification::RequiresExplicitMeta { suffix, .. } => {
+                format!("ambiguous.{suffix}")
+            }
+            SuffixClassification::UnsupportedDiscovery { suffix } => format!("external.{suffix}"),
+        };
+    }
+    path.rsplit('.')
+        .next()
+        .map(|ext| format!("raw.{}", ext.to_ascii_lowercase()))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn empty_report(path: &str, kind: &str) -> ProbeReport {
+    ProbeReport {
+        protocol_version: PROBE_PROTOCOL_VERSION,
+        status: ProbeStatus::Ok,
+        path: path.to_owned(),
+        detected_kind: kind.to_owned(),
+        file_bytes: 0,
+        closure_bytes: 0,
+        closure_files: 0,
+        limit_breach: None,
+        model: None,
+        image: None,
+        audio: None,
+        sprite_animation: None,
+        animation: None,
+        diagnostics: Vec::new(),
+    }
+}
+
+fn diag(
+    code: &str,
+    severity: &str,
+    message: impl Into<String>,
+    path: Option<&str>,
+) -> ProbeDiagnostic {
+    ProbeDiagnostic {
+        code: code.to_owned(),
+        severity: severity.to_owned(),
+        message: message.into(),
+        path: path.map(str::to_owned),
+    }
+}
+
+fn fail_limit(
+    mut report: ProbeReport,
+    kind: ProbeLimitKind,
+    limit: u64,
+    observed: Option<u64>,
+    detail: String,
+) -> ProbeReport {
+    report.status = ProbeStatus::ResourceLimit;
+    report.limit_breach = Some(ProbeLimitBreach {
+        kind,
+        limit,
+        observed,
+        detail: detail.clone(),
+    });
+    report.diagnostics.push(diag(
+        "nara.probe.resource_limit",
+        "error",
+        detail,
+        Some(&report.path),
+    ));
+    report
+}
+
+fn read_prefix(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    file.take(cap as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn probe_image(path: &Path, limits: &ProbeLimits, mut report: ProbeReport) -> ProbeReport {
+    let header_bytes = match read_prefix(path, 65_536) {
+        Ok(b) => b,
+        Err(error) => {
+            report.status = ProbeStatus::Error;
+            report.diagnostics.push(diag(
+                "nara.probe.read_error",
+                "error",
+                format!("Failed to read image header: {error}"),
+                Some(&report.path),
+            ));
+            return report;
+        }
+    };
+    let parsed = parse_image_header(&header_bytes);
+    if let Some(facts) = parsed.clone() {
+        report.image = Some(facts);
+    }
+    if report.file_bytes > limits.max_image_bytes {
+        let observed = report.file_bytes;
+        return fail_limit(
+            report,
+            ProbeLimitKind::ImageBytes,
+            limits.max_image_bytes,
+            Some(observed),
+            format!(
+                "Image file size ({observed} bytes) exceeds image cap ({} bytes)",
+                limits.max_image_bytes
+            ),
+        );
+    }
+    let Some(facts) = parsed else {
+        report.status = ProbeStatus::InvalidInput;
+        report.diagnostics.push(diag(
+            "nara.probe.invalid_image_header",
+            "error",
+            "Could not parse image container header (PNG/KTX2/JPEG/WebP)",
+            Some(&report.path),
+        ));
+        return report;
+    };
+    if facts.width == 0 || facts.height == 0 {
+        report.status = ProbeStatus::InvalidInput;
+        report.diagnostics.push(diag(
+            "nara.probe.invalid_image_header",
+            "error",
+            "Image reports zero width or height",
+            Some(&report.path),
+        ));
+        return report;
+    }
+    if facts.width > limits.max_image_dimension || facts.height > limits.max_image_dimension {
+        let max_dim = u64::from(facts.width.max(facts.height));
+        return fail_limit(
+            report,
+            ProbeLimitKind::ImageDimension,
+            u64::from(limits.max_image_dimension),
+            Some(max_dim),
+            format!(
+                "Image dimensions {}x{} exceed max dimension {}",
+                facts.width, facts.height, limits.max_image_dimension
+            ),
+        );
+    }
+    if facts.texels > limits.max_image_texels {
+        return fail_limit(
+            report,
+            ProbeLimitKind::ImageTexels,
+            limits.max_image_texels,
+            Some(facts.texels),
+            format!(
+                "Image texel count {} exceeds cap {}",
+                facts.texels, limits.max_image_texels
+            ),
+        );
+    }
+    let bpp = u64::from(facts.channels.unwrap_or(4))
+        * u64::from(facts.bit_depth.unwrap_or(8).div_ceil(8));
+    let decoded = facts.texels.saturating_mul(bpp.max(1));
+    if decoded > limits.max_decoded_buffer_bytes {
+        return fail_limit(
+            report,
+            ProbeLimitKind::DecodedBuffers,
+            limits.max_decoded_buffer_bytes,
+            Some(decoded),
+            format!(
+                "Decoded image buffer ({decoded} bytes) exceeds cap ({} bytes)",
+                limits.max_decoded_buffer_bytes
+            ),
+        );
+    }
+    report
+}
+
+fn parse_image_header(bytes: &[u8]) -> Option<ProbeImageFacts> {
+    // PNG: 8-byte signature + IHDR chunk (length 13, "IHDR", width u32 BE, height u32 BE, bit_depth, color_type)
+    if bytes.len() >= 26 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+        let bit_depth = bytes[24];
+        let channels = match bytes[25] {
+            0 => 1,
+            2 => 3,
+            3 => 1,
+            4 => 2,
+            6 => 4,
+            _ => 4,
+        };
+        return Some(ProbeImageFacts {
+            format: "png".into(),
+            width,
+            height,
+            texels: u64::from(width) * u64::from(height),
+            channels: Some(channels),
+            bit_depth: Some(bit_depth),
+            mip_levels: Some(1),
+        });
+    }
+    // KTX2: 12-byte magic + vkFormat(4) + typeSize(4) + pixelWidth(4) + pixelHeight(4) + pixelDepth(4) + layerCount(4) + faceCount(4) + levelCount(4)
+    if bytes.len() >= 44 && &bytes[0..12] == b"\xabKTX 20\xbb\r\n\x1a\n" {
+        let width = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+        let height = u32::from_le_bytes(bytes[24..28].try_into().ok()?).max(1);
+        let mips = u32::from_le_bytes(bytes[40..44].try_into().ok()?).max(1);
+        return Some(ProbeImageFacts {
+            format: "ktx2".into(),
+            width,
+            height,
+            texels: u64::from(width) * u64::from(height),
+            channels: Some(4),
+            bit_depth: Some(8),
+            mip_levels: Some(mips),
+        });
+    }
+    // WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let chunk = &bytes[12..16];
+        let dims = if chunk == b"VP8X" {
+            let w = 1
+                + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+            let h = 1
+                + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+            Some((w, h, 4))
+        } else if chunk == b"VP8L" && bytes[20] == 0x2f {
+            let bits = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w, h, 4))
+        } else if chunk == b"VP8 " && &bytes[23..26] == b"\x9d\x01\x2a" {
+            let w = u32::from(u16::from_le_bytes(bytes[26..28].try_into().ok()?) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes(bytes[28..30].try_into().ok()?) & 0x3FFF);
+            Some((w, h, 3))
+        } else {
+            None
+        };
+        if let Some((width, height, channels)) = dims {
+            return Some(ProbeImageFacts {
+                format: "webp".into(),
+                width,
+                height,
+                texels: u64::from(width) * u64::from(height),
+                channels: Some(channels),
+                bit_depth: Some(8),
+                mip_levels: Some(1),
+            });
+        }
+    }
+    // JPEG: SOI (FF D8), scan for SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+    if bytes.len() >= 12 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 8 {
+                let bit_depth = bytes[i + 2];
+                let height = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+                let width = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                let channels = bytes[i + 7];
+                return Some(ProbeImageFacts {
+                    format: "jpeg".into(),
+                    width,
+                    height,
+                    texels: u64::from(width) * u64::from(height),
+                    channels: Some(channels),
+                    bit_depth: Some(bit_depth),
+                    mip_levels: Some(1),
+                });
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+fn probe_audio(path: &Path, mut report: ProbeReport) -> ProbeReport {
+    let bytes = match read_prefix(path, 65_536) {
+        Ok(b) => b,
+        Err(error) => {
+            report.status = ProbeStatus::Error;
+            report.diagnostics.push(diag(
+                "nara.probe.read_error",
+                "error",
+                format!("Failed to read audio header: {error}"),
+                Some(&report.path),
+            ));
+            return report;
+        }
+    };
+    if bytes.len() >= 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        let mut i = 12usize;
+        let mut channels = None;
+        let mut sample_rate = None;
+        let mut bits = None;
+        let mut byte_rate = None;
+        let mut data_bytes = None;
+        while i + 8 <= bytes.len() {
+            let chunk_id = &bytes[i..i + 4];
+            let chunk_size =
+                u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap_or([0; 4])) as usize;
+            let body_start = i + 8;
+            if chunk_id == b"fmt " && body_start + 16 <= bytes.len() {
+                channels = Some(u16::from_le_bytes([
+                    bytes[body_start + 2],
+                    bytes[body_start + 3],
+                ]));
+                sample_rate = Some(u32::from_le_bytes(
+                    bytes[body_start + 4..body_start + 8]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                ));
+                byte_rate = Some(u32::from_le_bytes(
+                    bytes[body_start + 8..body_start + 12]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                ));
+                bits = Some(u16::from_le_bytes([
+                    bytes[body_start + 14],
+                    bytes[body_start + 15],
+                ]));
+            } else if chunk_id == b"data" {
+                data_bytes = Some(chunk_size as u64);
+                break;
+            }
+            let advance = 8usize
+                .saturating_add(chunk_size)
+                .saturating_add(chunk_size & 1);
+            if advance == 0 {
+                break;
+            }
+            i = i.saturating_add(advance);
+        }
+        let duration_seconds = match (data_bytes, byte_rate) {
+            (Some(data), Some(rate)) if rate > 0 => Some(data as f32 / rate as f32),
+            _ => None,
+        };
+        report.audio = Some(ProbeAudioFacts {
+            format: "wav".into(),
+            channels,
+            sample_rate,
+            bits_per_sample: bits,
+            duration_seconds,
+        });
+        return report;
+    }
+    if bytes.len() >= 28 && &bytes[0..4] == b"OggS" {
+        let segs = usize::from(bytes[26]);
+        let payload_start = 27 + segs;
+        if bytes.len() >= payload_start + 19
+            && &bytes[payload_start..payload_start + 8] == b"OpusHead"
+        {
+            let channels = u16::from(bytes[payload_start + 9]);
+            let sample_rate = u32::from_le_bytes(
+                bytes[payload_start + 12..payload_start + 16]
+                    .try_into()
+                    .unwrap_or([0; 4]),
+            );
+            report.audio = Some(ProbeAudioFacts {
+                format: "opus".into(),
+                channels: Some(channels),
+                sample_rate: Some(if sample_rate == 0 {
+                    48_000
+                } else {
+                    sample_rate
+                }),
+                bits_per_sample: None,
+                duration_seconds: None,
+            });
+            return report;
+        }
+        if bytes.len() >= payload_start + 16
+            && &bytes[payload_start..payload_start + 7] == b"\x01vorbis"
+        {
+            let channels = u16::from(bytes[payload_start + 11]);
+            let sample_rate = u32::from_le_bytes(
+                bytes[payload_start + 12..payload_start + 16]
+                    .try_into()
+                    .unwrap_or([0; 4]),
+            );
+            report.audio = Some(ProbeAudioFacts {
+                format: "ogg_vorbis".into(),
+                channels: Some(channels),
+                sample_rate: Some(sample_rate),
+                bits_per_sample: None,
+                duration_seconds: None,
+            });
+            return report;
+        }
+        report.audio = Some(ProbeAudioFacts {
+            format: "ogg".into(),
+            channels: None,
+            sample_rate: None,
+            bits_per_sample: None,
+            duration_seconds: None,
+        });
+        return report;
+    }
+    report.status = ProbeStatus::InvalidInput;
+    report.diagnostics.push(diag(
+        "nara.probe.invalid_audio_header",
+        "error",
+        "Unrecognized audio header (expected WAV/Ogg Vorbis/Opus)",
+        Some(&report.path),
+    ));
+    report
+}
+
+fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<usize, usize> {
+    let mut depth = 0usize;
+    let mut max_seen = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                max_seen = max_seen.max(depth);
+                if depth > max_depth {
+                    return Err(depth);
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(max_seen)
+}
+
+fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeReport) -> ProbeReport {
+    let limits = &request.limits;
+    let is_glb = request.path.to_ascii_lowercase().ends_with(".glb");
+    let json_bytes = if is_glb {
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(error) => {
+                report.status = ProbeStatus::Error;
+                report.diagnostics.push(diag(
+                    "nara.probe.read_error",
+                    "error",
+                    format!("Could not open GLB: {error}"),
+                    Some(&report.path),
+                ));
+                return report;
+            }
+        };
+        let mut header = [0u8; 20];
+        if let Err(error) = file.read_exact(&mut header) {
+            report.status = ProbeStatus::InvalidInput;
+            report.diagnostics.push(diag(
+                "nara.probe.invalid_glb",
+                "error",
+                format!("Truncated GLB header: {error}"),
+                Some(&report.path),
+            ));
+            return report;
+        }
+        if &header[0..4] != b"glTF" {
+            report.status = ProbeStatus::InvalidInput;
+            report.diagnostics.push(diag(
+                "nara.probe.invalid_glb",
+                "error",
+                "Invalid GLB magic bytes (expected 'glTF')",
+                Some(&report.path),
+            ));
+            return report;
+        }
+        let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let chunk_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+        let chunk_type = &header[16..20];
+        if version != 2 || chunk_type != b"JSON" {
+            report.status = ProbeStatus::InvalidInput;
+            report.diagnostics.push(diag(
+                "nara.probe.invalid_glb",
+                "error",
+                format!("Unsupported GLB version ({version}) or non-JSON leading chunk"),
+                Some(&report.path),
+            ));
+            return report;
+        }
+        if chunk_len > limits.max_gltf_json_bytes {
+            return fail_limit(
+                report,
+                ProbeLimitKind::GltfJsonBytes,
+                limits.max_gltf_json_bytes as u64,
+                Some(chunk_len as u64),
+                format!(
+                    "GLB JSON chunk ({chunk_len} bytes) exceeds cap ({} bytes)",
+                    limits.max_gltf_json_bytes
+                ),
+            );
+        }
+        let mut buf = vec![0u8; chunk_len];
+        if let Err(error) = file.read_exact(&mut buf) {
+            report.status = ProbeStatus::InvalidInput;
+            report.diagnostics.push(diag(
+                "nara.probe.invalid_glb",
+                "error",
+                format!("Truncated GLB JSON chunk: {error}"),
+                Some(&report.path),
+            ));
+            return report;
+        }
+        buf
+    } else {
+        if report.file_bytes as usize > limits.max_gltf_json_bytes {
+            let observed = report.file_bytes;
+            return fail_limit(
+                report,
+                ProbeLimitKind::GltfJsonBytes,
+                limits.max_gltf_json_bytes as u64,
+                Some(observed),
+                format!(
+                    "glTF JSON file ({observed} bytes) exceeds cap ({} bytes)",
+                    limits.max_gltf_json_bytes
+                ),
+            );
+        }
+        match fs::read(path) {
+            Ok(b) => b,
+            Err(error) => {
+                report.status = ProbeStatus::Error;
+                report.diagnostics.push(diag(
+                    "nara.probe.read_error",
+                    "error",
+                    format!("Could not read glTF: {error}"),
+                    Some(&report.path),
+                ));
+                return report;
+            }
+        }
+    };
+
+    if let Err(depth) = check_json_depth(&json_bytes, limits.max_gltf_json_depth) {
+        return fail_limit(
+            report,
+            ProbeLimitKind::GltfJsonDepth,
+            limits.max_gltf_json_depth as u64,
+            Some(depth as u64),
+            format!(
+                "glTF JSON nesting depth ({depth}) exceeds cap ({})",
+                limits.max_gltf_json_depth
+            ),
+        );
+    }
+
+    let doc: Value = match serde_json::from_slice(&json_bytes) {
+        Ok(v) => v,
+        Err(error) => {
+            report.status = ProbeStatus::InvalidInput;
+            report.diagnostics.push(diag(
+                "nara.probe.invalid_gltf_json",
+                "error",
+                format!("Malformed glTF JSON: {error}"),
+                Some(&report.path),
+            ));
+            return report;
+        }
+    };
+
+    let gltf_version = doc
+        .get("asset")
+        .and_then(|a| a.get("version"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let scenes = doc.get("scenes").and_then(Value::as_array);
+    let nodes = doc.get("nodes").and_then(Value::as_array);
+    let meshes = doc.get("meshes").and_then(Value::as_array);
+    let materials = doc.get("materials").and_then(Value::as_array);
+    let textures = doc.get("textures").and_then(Value::as_array);
+    let skins = doc.get("skins").and_then(Value::as_array);
+    let accessors = doc.get("accessors").and_then(Value::as_array);
+    let buffers = doc.get("buffers").and_then(Value::as_array);
+    let images = doc.get("images").and_then(Value::as_array);
+    let animations = doc.get("animations").and_then(Value::as_array);
+
+    let node_count = nodes.map_or(0, Vec::len);
+    let mesh_count = meshes.map_or(0, Vec::len);
+    let mut facts = ProbeModelFacts {
+        format: if is_glb { "glb".into() } else { "gltf".into() },
+        gltf_version,
+        scene_count: scenes.map_or(0, Vec::len),
+        node_count,
+        mesh_count,
+        primitive_count: 0,
+        material_count: materials.map_or(0, Vec::len),
+        texture_count: textures.map_or(0, Vec::len),
+        skin_count: skins.map_or(0, Vec::len),
+        vertex_count: 0,
+        index_count: 0,
+        triangle_count: 0,
+        bounds_min: None,
+        bounds_max: None,
+        skeletons: Vec::new(),
+        clips: Vec::new(),
+        material_names: materials
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(idx, m)| {
+                m.get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("material_{idx}"))
+            })
+            .collect(),
+        companion_uris: Vec::new(),
+        animation_preflight_issues: Vec::new(),
+    };
+
+    // Enforce node count before deep traversal.
+    if node_count > limits.max_gltf_nodes {
+        report.model = Some(facts);
+        return fail_limit(
+            report,
+            ProbeLimitKind::GltfNodes,
+            limits.max_gltf_nodes as u64,
+            Some(node_count as u64),
+            format!(
+                "glTF node count ({node_count}) exceeds cap ({})",
+                limits.max_gltf_nodes
+            ),
+        );
+    }
+
+    // Check companion closure (external buffers & images) strictly inside root.
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let root_canon = request
+        .project_root
+        .as_deref()
+        .and_then(|r| Path::new(r).canonicalize().ok())
+        .or_else(|| base_dir.canonicalize().ok());
+    let mut seen_companions = BTreeSet::new();
+    let mut decoded_buffer_bytes = 0u64;
+    if let Some(buffers) = buffers {
+        for buf in buffers {
+            let declared = buf.get("byteLength").and_then(Value::as_u64).unwrap_or(0);
+            decoded_buffer_bytes = decoded_buffer_bytes.saturating_add(declared);
+            if let Some(uri) = buf.get("uri").and_then(Value::as_str)
+                && !uri.starts_with("data:")
+            {
+                seen_companions.insert(uri.to_owned());
+            }
+        }
+    }
+    if let Some(images) = images {
+        for img in images {
+            if let Some(uri) = img.get("uri").and_then(Value::as_str)
+                && !uri.starts_with("data:")
+            {
+                seen_companions.insert(uri.to_owned());
+            }
+        }
+    }
+    facts.companion_uris = seen_companions.iter().cloned().collect();
+    for uri in &seen_companions {
+        if report.closure_files >= limits.max_closure_files {
+            report.model = Some(facts);
+            return fail_limit(
+                report,
+                ProbeLimitKind::ClosureFiles,
+                limits.max_closure_files as u64,
+                Some((seen_companions.len() + 1) as u64),
+                format!(
+                    "glTF companion closure exceeds {} files",
+                    limits.max_closure_files
+                ),
+            );
+        }
+        if is_unsafe_companion_uri(uri) {
+            report.diagnostics.push(diag(
+                "nara.probe.unsafe_companion_uri",
+                "warning",
+                format!("Ignoring unsafe companion URI '{uri}'"),
+                Some(&report.path),
+            ));
+            continue;
+        }
+        let candidate = base_dir.join(uri);
+        if let (Some(root), Ok(canon)) = (&root_canon, candidate.canonicalize())
+            && !canon.starts_with(root)
+        {
+            report.diagnostics.push(diag(
+                "nara.probe.unsafe_companion_uri",
+                "warning",
+                format!("Companion '{uri}' escapes allowed root"),
+                Some(&report.path),
+            ));
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&candidate)
+            && meta.is_file()
+        {
+            report.closure_files += 1;
+            report.closure_bytes = report.closure_bytes.saturating_add(meta.len());
+            if report.closure_bytes > limits.max_closure_bytes {
+                let observed = report.closure_bytes;
+                report.model = Some(facts);
+                return fail_limit(
+                    report,
+                    ProbeLimitKind::ClosureBytes,
+                    limits.max_closure_bytes,
+                    Some(observed),
+                    format!(
+                        "Asset closure ({observed} bytes) exceeds cap ({} bytes)",
+                        limits.max_closure_bytes
+                    ),
+                );
+            }
+        }
+    }
+
+    if decoded_buffer_bytes > limits.max_decoded_buffer_bytes {
+        report.model = Some(facts);
+        return fail_limit(
+            report,
+            ProbeLimitKind::DecodedBuffers,
+            limits.max_decoded_buffer_bytes,
+            Some(decoded_buffer_bytes),
+            format!(
+                "Declared glTF buffer bytes ({decoded_buffer_bytes}) exceed cap ({})",
+                limits.max_decoded_buffer_bytes
+            ),
+        );
+    }
+
+    // Inspect meshes, primitives, vertices, indices, and conservative POSITION bounds.
+    let accessor_count_at = |idx: usize| -> u64 {
+        accessors
+            .and_then(|arr| arr.get(idx))
+            .and_then(|acc| acc.get("count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let mut bounds_min = [f32::INFINITY; 3];
+    let mut bounds_max = [f32::NEG_INFINITY; 3];
+    let mut has_bounds = false;
+    if let Some(meshes) = meshes {
+        for mesh in meshes {
+            let Some(prims) = mesh.get("primitives").and_then(Value::as_array) else {
+                continue;
+            };
+            for prim in prims {
+                facts.primitive_count += 1;
+                if facts.primitive_count > limits.max_gltf_primitives {
+                    let observed = facts.primitive_count as u64;
+                    report.model = Some(facts);
+                    return fail_limit(
+                        report,
+                        ProbeLimitKind::GltfPrimitives,
+                        limits.max_gltf_primitives as u64,
+                        Some(observed),
+                        format!(
+                            "glTF primitive count ({observed}) exceeds cap ({})",
+                            limits.max_gltf_primitives
+                        ),
+                    );
+                }
+                let pos_idx = prim
+                    .get("attributes")
+                    .and_then(|a| a.get("POSITION"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+                let prim_verts = pos_idx.map_or(0, accessor_count_at);
+                facts.vertex_count = facts.vertex_count.saturating_add(prim_verts);
+                if facts.vertex_count > limits.max_gltf_vertices {
+                    let observed = facts.vertex_count;
+                    report.model = Some(facts);
+                    return fail_limit(
+                        report,
+                        ProbeLimitKind::GltfVertices,
+                        limits.max_gltf_vertices,
+                        Some(observed),
+                        format!(
+                            "glTF vertex count ({observed}) exceeds cap ({})",
+                            limits.max_gltf_vertices
+                        ),
+                    );
+                }
+                if let Some(acc) = pos_idx.and_then(|i| accessors.and_then(|a| a.get(i)))
+                    && let (Some(mn), Some(mx)) = (
+                        vec3_from_json(acc.get("min")),
+                        vec3_from_json(acc.get("max")),
+                    )
+                {
+                    for axis in 0..3 {
+                        bounds_min[axis] = bounds_min[axis].min(mn[axis]);
+                        bounds_max[axis] = bounds_max[axis].max(mx[axis]);
+                    }
+                    has_bounds = true;
+                }
+                let prim_indices = prim
+                    .get("indices")
+                    .and_then(Value::as_u64)
+                    .map(|idx| accessor_count_at(idx as usize))
+                    .unwrap_or(0);
+                facts.index_count = facts.index_count.saturating_add(prim_indices);
+                if facts.index_count > limits.max_gltf_indices {
+                    let observed = facts.index_count;
+                    report.model = Some(facts);
+                    return fail_limit(
+                        report,
+                        ProbeLimitKind::GltfIndices,
+                        limits.max_gltf_indices,
+                        Some(observed),
+                        format!(
+                            "glTF index count ({observed}) exceeds cap ({})",
+                            limits.max_gltf_indices
+                        ),
+                    );
+                }
+                let mode = prim.get("mode").and_then(Value::as_u64).unwrap_or(4);
+                let count = if prim_indices > 0 {
+                    prim_indices
+                } else {
+                    prim_verts
+                };
+                let tris = match mode {
+                    4 => count / 3,
+                    5 | 6 => count.saturating_sub(2),
+                    _ => 0,
+                };
+                facts.triangle_count = facts.triangle_count.saturating_add(tris);
+            }
+        }
+    }
+    if has_bounds && bounds_min.iter().chain(&bounds_max).all(|v| v.is_finite()) {
+        facts.bounds_min = Some(bounds_min);
+        facts.bounds_max = Some(bounds_max);
+    }
+
+    // Build parent table for skeleton & root-motion inspection.
+    let mut parent_of = vec![None; node_count];
+    if let Some(nodes) = nodes {
+        for (parent_idx, node) in nodes.iter().enumerate() {
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for child in children {
+                    if let Some(c) = child.as_u64().map(|v| v as usize)
+                        && c < node_count
+                    {
+                        parent_of[c] = Some(parent_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut root_joint_nodes = BTreeSet::new();
+    if let Some(skins) = skins {
+        for (skin_idx, skin) in skins.iter().enumerate() {
+            let joints_raw = skin.get("joints").and_then(Value::as_array);
+            let joint_indices: Vec<usize> = joints_raw
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_u64().map(|n| n as usize))
+                .collect();
+            if joint_indices.len() > MAX_SKIN_JOINTS_RUNTIME {
+                facts.animation_preflight_issues.push(format!(
+                    "skin[{skin_idx}] has {} joints, exceeding runtime skinning limit ({MAX_SKIN_JOINTS_RUNTIME})",
+                    joint_indices.len()
+                ));
+            }
+            let joint_set: BTreeSet<usize> = joint_indices.iter().copied().collect();
+            let mut joints = Vec::with_capacity(joint_indices.len());
+            let mut root_joint = None;
+            for &j in &joint_indices {
+                if j >= node_count {
+                    facts.animation_preflight_issues.push(format!(
+                        "skin[{skin_idx}] references out-of-range joint node {j} (node_count={node_count})"
+                    ));
+                    continue;
+                }
+                let name = nodes
+                    .and_then(|arr| arr.get(j))
+                    .and_then(|n| n.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let parent_joint = parent_of[j].filter(|p| joint_set.contains(p));
+                if parent_joint.is_none() {
+                    root_joint_nodes.insert(j);
+                    if root_joint.is_none() {
+                        root_joint = name.clone().or_else(|| Some(format!("node_{j}")));
+                    }
+                }
+                joints.push(ProbeJointNode {
+                    node_index: j,
+                    name,
+                    parent_node_index: parent_joint,
+                });
+            }
+            facts.skeletons.push(ProbeSkeletonFacts {
+                name: skin.get("name").and_then(Value::as_str).map(str::to_owned),
+                joint_count: joint_indices.len(),
+                root_joint,
+                joints,
+            });
+        }
+    }
+
+    // Inspect animation clips, root motion, and animation.rs hard-fail preflight checks.
+    if let Some(animations) = animations {
+        for (clip_idx, anim) in animations.iter().enumerate() {
+            let name = anim.get("name").and_then(Value::as_str).map(str::to_owned);
+            let samplers = anim.get("samplers").and_then(Value::as_array);
+            let channels = anim.get("channels").and_then(Value::as_array);
+            let sampler_count = samplers.map_or(0, Vec::len);
+            let channel_count = channels.map_or(0, Vec::len);
+            let mut duration = 0.0f32;
+            let mut has_root_motion = false;
+            let mut targeted = BTreeSet::new();
+
+            if let Some(samplers) = samplers {
+                for (s_idx, sampler) in samplers.iter().enumerate() {
+                    let input_idx = sampler
+                        .get("input")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
+                    let output_idx = sampler
+                        .get("output")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
+                    let interp = sampler
+                        .get("interpolation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("LINEAR");
+                    if !matches!(interp, "LINEAR" | "STEP" | "CUBICSPLINE") {
+                        facts.animation_preflight_issues.push(format!(
+                            "animation[{clip_idx}].samplers[{s_idx}] uses unsupported interpolation '{interp}'"
+                        ));
+                    }
+                    let in_acc = input_idx.and_then(|i| accessors.and_then(|a| a.get(i)));
+                    let out_acc = output_idx.and_then(|i| accessors.and_then(|a| a.get(i)));
+                    let Some(in_acc) = in_acc else {
+                        facts.animation_preflight_issues.push(format!(
+                            "animation[{clip_idx}].samplers[{s_idx}] references missing input accessor"
+                        ));
+                        continue;
+                    };
+                    let Some(out_acc) = out_acc else {
+                        facts.animation_preflight_issues.push(format!(
+                            "animation[{clip_idx}].samplers[{s_idx}] references missing output accessor"
+                        ));
+                        continue;
+                    };
+                    if in_acc.get("type").and_then(Value::as_str) != Some("SCALAR") {
+                        facts.animation_preflight_issues.push(format!(
+                            "animation[{clip_idx}].samplers[{s_idx}] input accessor is not SCALAR"
+                        ));
+                    }
+                    let in_count = in_acc.get("count").and_then(Value::as_u64).unwrap_or(0);
+                    let out_count = out_acc.get("count").and_then(Value::as_u64).unwrap_or(0);
+                    if in_count == 0 {
+                        facts.animation_preflight_issues.push(format!(
+                            "animation[{clip_idx}].samplers[{s_idx}] has zero keyframes"
+                        ));
+                    }
+                    let expected_out = if interp == "CUBICSPLINE" {
+                        in_count.saturating_mul(3)
+                    } else {
+                        in_count
+                    };
+                    if out_count < expected_out {
+                        facts.animation_preflight_issues.push(format!(
+                            "animation[{clip_idx}].samplers[{s_idx}] output count ({out_count}) < expected ({expected_out}) for {interp}"
+                        ));
+                    }
+                    if let Some(max_t) = in_acc
+                        .get("max")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_f64)
+                    {
+                        if !max_t.is_finite() || max_t < 0.0 {
+                            facts.animation_preflight_issues.push(format!(
+                                "animation[{clip_idx}].samplers[{s_idx}] has invalid max timestamp {max_t}"
+                            ));
+                        } else {
+                            duration = duration.max(max_t as f32);
+                        }
+                    }
+                    if let Some(min_t) = in_acc
+                        .get("min")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_f64)
+                        && (!min_t.is_finite() || min_t < 0.0)
+                    {
+                        facts.animation_preflight_issues.push(format!(
+                            "animation[{clip_idx}].samplers[{s_idx}] has negative or non-finite min timestamp {min_t}"
+                        ));
+                    }
+                }
+            }
+
+            if let Some(channels) = channels {
+                for (c_idx, channel) in channels.iter().enumerate() {
+                    let sampler_idx = channel
+                        .get("sampler")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
+                    if sampler_idx.is_none_or(|i| i >= sampler_count) {
+                        facts.animation_preflight_issues.push(format!(
+                            "animation[{clip_idx}].channels[{c_idx}] references out-of-range sampler"
+                        ));
+                    }
+                    if let Some(target) = channel.get("target") {
+                        let node_idx = target
+                            .get("node")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as usize);
+                        let target_path = target.get("path").and_then(Value::as_str).unwrap_or("");
+                        if let Some(n) = node_idx {
+                            if n >= node_count {
+                                facts.animation_preflight_issues.push(format!(
+                                    "animation[{clip_idx}].channels[{c_idx}] targets out-of-range node {n}"
+                                ));
+                            } else {
+                                targeted.insert(n);
+                                if target_path == "translation" && root_joint_nodes.contains(&n) {
+                                    has_root_motion = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            facts.clips.push(ProbeClipFacts {
+                name,
+                channel_count,
+                sampler_count,
+                duration_seconds: duration,
+                has_root_motion,
+                targeted_nodes: targeted.len(),
+            });
+        }
+    }
+
+    for issue in &facts.animation_preflight_issues {
+        report.diagnostics.push(diag(
+            "nara.probe.animation_preflight",
+            "warning",
+            issue.clone(),
+            Some(&report.path),
+        ));
+    }
+    report.model = Some(facts);
+    report
+}
+
+fn is_unsafe_companion_uri(uri: &str) -> bool {
+    if uri.is_empty()
+        || uri.contains("://")
+        || uri.starts_with('/')
+        || uri.starts_with('\\')
+        || uri.contains(':')
+    {
+        return true;
+    }
+    Path::new(uri).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
+fn vec3_from_json(value: Option<&Value>) -> Option<[f32; 3]> {
+    let arr = value?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let x = arr[0].as_f64()? as f32;
+    let y = arr[1].as_f64()? as f32;
+    let z = arr[2].as_f64()? as f32;
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+}
+
+fn probe_mesh_container(
+    path: &Path,
+    lower: &str,
+    limits: &ProbeLimits,
+    mut report: ProbeReport,
+) -> ProbeReport {
+    let format = if lower.ends_with(".obj") {
+        "obj"
+    } else if lower.ends_with(".ply") {
+        "ply"
+    } else {
+        "stl"
+    };
+    let mut facts = ProbeModelFacts {
+        format: format.into(),
+        gltf_version: None,
+        scene_count: 1,
+        node_count: 1,
+        mesh_count: 1,
+        primitive_count: 1,
+        material_count: 0,
+        texture_count: 0,
+        skin_count: 0,
+        vertex_count: 0,
+        index_count: 0,
+        triangle_count: 0,
+        bounds_min: None,
+        bounds_max: None,
+        skeletons: Vec::new(),
+        clips: Vec::new(),
+        material_names: Vec::new(),
+        companion_uris: Vec::new(),
+        animation_preflight_issues: Vec::new(),
+    };
+    if format == "stl"
+        && let Ok(header) = read_prefix(path, 84)
+        && header.len() == 84
+        && !header.starts_with(b"solid")
+    {
+        let tris = u64::from(u32::from_le_bytes(header[80..84].try_into().unwrap()));
+        facts.triangle_count = tris;
+        facts.vertex_count = tris.saturating_mul(3);
+        if facts.vertex_count > limits.max_gltf_vertices {
+            report.model = Some(facts);
+            return fail_limit(
+                report,
+                ProbeLimitKind::GltfVertices,
+                limits.max_gltf_vertices,
+                Some(tris.saturating_mul(3)),
+                format!(
+                    "Binary STL vertex count ({}) exceeds cap ({})",
+                    tris.saturating_mul(3),
+                    limits.max_gltf_vertices
+                ),
+            );
+        }
+    }
+    report.model = Some(facts);
+    report
+}
+
+fn probe_sprite_anim(
+    path: &Path,
+    lower: &str,
+    limits: &ProbeLimits,
+    mut report: ProbeReport,
+) -> ProbeReport {
+    let bytes = match read_prefix(path, limits.max_gltf_json_bytes + 1) {
+        Ok(b) => b,
+        Err(error) => {
+            report.status = ProbeStatus::Error;
+            report.diagnostics.push(diag(
+                "nara.probe.read_error",
+                "error",
+                format!("Failed to read sprite animation: {error}"),
+                Some(&report.path),
+            ));
+            return report;
+        }
+    };
+    if bytes.len() > limits.max_gltf_json_bytes {
+        return fail_limit(
+            report,
+            ProbeLimitKind::GltfJsonBytes,
+            limits.max_gltf_json_bytes as u64,
+            Some(bytes.len() as u64),
+            "Sprite animation metadata exceeds cap".into(),
+        );
+    }
+    if lower.ends_with(".aseprite.json") {
+        if let Err(depth) = check_json_depth(&bytes, limits.max_gltf_json_depth) {
+            return fail_limit(
+                report,
+                ProbeLimitKind::GltfJsonDepth,
+                limits.max_gltf_json_depth as u64,
+                Some(depth as u64),
+                format!("Aseprite JSON nesting depth ({depth}) exceeds cap"),
+            );
+        }
+        let doc: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(error) => {
+                report.status = ProbeStatus::InvalidInput;
+                report.diagnostics.push(diag(
+                    "nara.probe.invalid_aseprite",
+                    "error",
+                    format!("Malformed Aseprite JSON: {error}"),
+                    Some(&report.path),
+                ));
+                return report;
+            }
+        };
+        let frame_count = match doc.get("frames") {
+            Some(Value::Array(arr)) => arr.len(),
+            Some(Value::Object(map)) => map.len(),
+            _ => 0,
+        };
+        let tags = doc
+            .get("meta")
+            .and_then(|m| m.get("frameTags"))
+            .and_then(Value::as_array);
+        let clip_names: Vec<String> = tags
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let sheet_image = doc
+            .get("meta")
+            .and_then(|m| m.get("image"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        report.sprite_animation = Some(ProbeSpriteAnimFacts {
+            format: "aseprite.json".into(),
+            frame_count,
+            tag_count: clip_names.len(),
+            clip_names,
+            sheet_image,
+        });
+    } else {
+        let text = String::from_utf8_lossy(&bytes);
+        let frame_count = text
+            .matches("duration")
+            .count()
+            .max(text.matches("rect:").count());
+        report.sprite_animation = Some(ProbeSpriteAnimFacts {
+            format: "flipbook.ron".into(),
+            frame_count,
+            tag_count: 0,
+            clip_names: Vec::new(),
+            sheet_image: None,
+        });
+    }
+    report
+}
+
+fn probe_animation_ron(
+    path: &Path,
+    lower: &str,
+    limits: &ProbeLimits,
+    mut report: ProbeReport,
+) -> ProbeReport {
+    let bytes = match read_prefix(path, limits.max_gltf_json_bytes + 1) {
+        Ok(b) => b,
+        Err(error) => {
+            report.status = ProbeStatus::Error;
+            report.diagnostics.push(diag(
+                "nara.probe.read_error",
+                "error",
+                format!("Failed to read animation asset: {error}"),
+                Some(&report.path),
+            ));
+            return report;
+        }
+    };
+    if bytes.len() > limits.max_gltf_json_bytes {
+        return fail_limit(
+            report,
+            ProbeLimitKind::GltfJsonBytes,
+            limits.max_gltf_json_bytes as u64,
+            Some(bytes.len() as u64),
+            "Animation authoring file exceeds cap".into(),
+        );
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        report.status = ProbeStatus::InvalidInput;
+        report.diagnostics.push(diag(
+            "nara.probe.invalid_utf8",
+            "error",
+            "Animation RON asset is not valid UTF-8",
+            Some(&report.path),
+        ));
+        return report;
+    };
+    let mut summary = BTreeMap::new();
+    summary.insert("lines".into(), text.lines().count());
+    let format = if lower.ends_with(".animgraph.ron") {
+        summary.insert("states_approx".into(), text.matches("state").count());
+        summary.insert(
+            "transitions_approx".into(),
+            text.matches("transition").count(),
+        );
+        "animgraph.ron"
+    } else if lower.ends_with(".timeline.ron") {
+        summary.insert("tracks_approx".into(), text.matches("track").count());
+        "timeline.ron"
+    } else {
+        summary.insert("tracks_approx".into(), text.matches("keyframes").count());
+        "anim.ron"
+    };
+    report.animation = Some(ProbeAnimationFacts {
+        format: format.into(),
+        summary,
+    });
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn png_decompression_bomb_header_is_rejected_before_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let bomb = dir.path().join("bomb.png");
+        // Valid PNG signature + IHDR claiming 20000x20000 (400M texels) in a 33-byte file.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&20_000u32.to_be_bytes());
+        bytes.extend_from_slice(&20_000u32.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        fs::write(&bomb, &bytes).unwrap();
+
+        let report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: bomb.to_string_lossy().into_owned(),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(report.status, ProbeStatus::ResourceLimit);
+        assert_eq!(
+            report.limit_breach.as_ref().map(|b| b.kind),
+            Some(ProbeLimitKind::ImageDimension)
+        );
+        let img = report.image.expect("partial header facts preserved");
+        assert_eq!(
+            (img.width, img.height, img.texels),
+            (20_000, 20_000, 400_000_000)
+        );
+    }
+
+    #[test]
+    fn gltf_json_depth_bomb_is_blocked_without_stack_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep.gltf");
+        let depth = 128usize;
+        let payload = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        fs::write(&path, payload).unwrap();
+
+        let report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: path.to_string_lossy().into_owned(),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(report.status, ProbeStatus::ResourceLimit);
+        assert_eq!(
+            report.limit_breach.as_ref().map(|b| b.kind),
+            Some(ProbeLimitKind::GltfJsonDepth)
+        );
+    }
+
+    #[test]
+    fn gltf_rigged_clip_probe_extracts_skeleton_root_motion_and_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hero.gltf");
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                { "name": "Hips", "children": [1] },
+                { "name": "Spine" }
+            ],
+            "skins": [{ "name": "HeroRig", "joints": [0, 1] }],
+            "accessors": [
+                { "type": "SCALAR", "count": 4, "min": [0.0], "max": [1.25] },
+                { "type": "VEC3", "count": 4, "min": [-0.5, 0.0, -0.5], "max": [0.5, 1.8, 0.5] },
+                { "type": "SCALAR", "count": 0, "min": [-1.0], "max": [1.0] }
+            ],
+            "meshes": [{
+                "primitives": [{ "attributes": { "POSITION": 1 } }]
+            }],
+            "animations": [{
+                "name": "Walk",
+                "samplers": [
+                    { "input": 0, "output": 1, "interpolation": "LINEAR" },
+                    { "input": 2, "output": 1, "interpolation": "CUBICSPLINE" }
+                ],
+                "channels": [
+                    { "sampler": 0, "target": { "node": 0, "path": "translation" } },
+                    { "sampler": 1, "target": { "node": 99, "path": "rotation" } }
+                ]
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: path.to_string_lossy().into_owned(),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(report.status, ProbeStatus::Ok);
+        let model = report.model.expect("model facts");
+        assert_eq!(model.skeletons.len(), 1);
+        assert_eq!(model.skeletons[0].root_joint.as_deref(), Some("Hips"));
+        assert_eq!(model.clips.len(), 1);
+        assert!(model.clips[0].has_root_motion);
+        assert!((model.clips[0].duration_seconds - 1.25).abs() < 1e-4);
+        assert!(
+            model.animation_preflight_issues.len() >= 2,
+            "expected preflight catches for zero keyframes / negative min / out-of-range node: {:?}",
+            model.animation_preflight_issues
+        );
+    }
+
+    #[test]
+    fn gltf_vertex_limit_and_exact_boundary_behave_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, verts: u64| {
+            let p = dir.path().join(name);
+            let doc = json!({
+                "asset": { "version": "2.0" },
+                "accessors": [{ "type": "VEC3", "count": verts }],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+            });
+            fs::write(&p, serde_json::to_vec(&doc).unwrap()).unwrap();
+            p
+        };
+        let ok_path = make("boundary.gltf", ProbeLimits::DEFAULT.max_gltf_vertices);
+        let ok_report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: ok_path.to_string_lossy().into_owned(),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(ok_report.status, ProbeStatus::Ok);
+
+        let bomb_path = make("over.gltf", ProbeLimits::DEFAULT.max_gltf_vertices + 1);
+        let bomb_report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: bomb_path.to_string_lossy().into_owned(),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(bomb_report.status, ProbeStatus::ResourceLimit);
+        assert_eq!(
+            bomb_report.limit_breach.as_ref().map(|b| b.kind),
+            Some(ProbeLimitKind::GltfVertices)
+        );
+    }
+}

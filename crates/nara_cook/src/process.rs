@@ -337,6 +337,208 @@ impl SupervisedProcess {
     }
 }
 
+/// Parent-enforced OS containment limits for short-lived isolated workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessLimits {
+    pub memory_bytes: Option<u64>,
+    pub cpu_time_secs: Option<u64>,
+    pub wall_time: Duration,
+    pub max_active_processes: Option<u32>,
+    pub read_only_fs: bool,
+    pub max_stdout_bytes: usize,
+    pub max_stderr_bytes: usize,
+}
+
+/// Reason an isolated worker was terminated or bounded by the parent supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolatedBreach {
+    Memory,
+    CpuTime,
+    WallTime,
+    OutputCap,
+    Cancelled,
+}
+
+/// Completed isolated worker run with bounded output and OS resource observations.
+#[derive(Debug)]
+pub struct IsolatedRun {
+    pub status: Option<ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub breach: Option<IsolatedBreach>,
+    pub peak_memory_bytes: u64,
+    pub cpu_time_ms: u64,
+}
+
+/// Runs a short-lived isolated worker under OS Job Object / `setrlimit` caps and wallclock bounds.
+pub fn exchange_isolated(
+    directory: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &[(&str, &OsStr)],
+    input: &[u8],
+    limits: &ProcessLimits,
+    mut stop: impl FnMut() -> bool,
+) -> io::Result<IsolatedRun> {
+    use std::io::Write;
+    if stop() {
+        return Ok(IsolatedRun {
+            status: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            breach: Some(IsolatedBreach::Cancelled),
+            peak_memory_bytes: 0,
+            cpu_time_ms: 0,
+        });
+    }
+    let started = Instant::now();
+    thread::scope(|scope| {
+        let (stdin, mut stdin_writer) = io::pipe()?;
+        let (stdout_pipe, stdout_writer) = LinePipe::new(OutputStream::Stdout)?;
+        let (stderr_pipe, stderr_writer) = LinePipe::new(OutputStream::Stderr)?;
+        let child = native::spawn_with_limits(
+            &nara_core::vfs::strip_verbatim_prefix(directory),
+            &nara_core::vfs::strip_verbatim_prefix(executable),
+            arguments,
+            environment,
+            stdin,
+            stdout_writer,
+            stderr_writer,
+            Some(limits),
+        )?;
+        let mut process = SupervisedProcess {
+            child: Some(child),
+            stdout: stdout_pipe,
+            stderr: stderr_pipe,
+            shutdown: None,
+            exit: None,
+        };
+        let writer = thread::Builder::new()
+            .name("nara-isolated-stdin".into())
+            .spawn_scoped(scope, move || {
+                let _ = stdin_writer.write_all(input);
+            })?;
+        let mut stop_breach = None;
+        let mut output_capped = false;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut peak_memory_bytes = 0u64;
+        let mut cpu_time_ms = 0u64;
+        let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
+            if chunk.len() > cap.saturating_sub(output.len()) {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            output.extend_from_slice(chunk);
+            Ok(())
+        };
+        let wait_result = process.wait_with(
+            || {
+                if stop_breach.is_none() {
+                    if stop() {
+                        stop_breach = Some(IsolatedBreach::Cancelled);
+                    } else if started.elapsed() >= limits.wall_time {
+                        stop_breach = Some(IsolatedBreach::WallTime);
+                    }
+                }
+                stop_breach.is_some()
+            },
+            |run| {
+                if let Some(child) = run.child.as_ref() {
+                    let (mem, cpu) = child.resource_usage();
+                    peak_memory_bytes = peak_memory_bytes.max(mem);
+                    cpu_time_ms = cpu_time_ms.max(cpu);
+                }
+                let out = run.stdout.drain_raw(run.exit, |chunk| {
+                    append(&mut stdout, limits.max_stdout_bytes, chunk)
+                });
+                let err = run.stderr.drain_raw(run.exit, |chunk| {
+                    append(&mut stderr, limits.max_stderr_bytes, chunk)
+                });
+                if out
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge)
+                    || err
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge)
+                {
+                    output_capped = true;
+                }
+                out.and(err)
+            },
+        );
+        let mut breach = stop_breach.or(output_capped.then_some(IsolatedBreach::OutputCap));
+        if let Some(child) = process.child.as_ref() {
+            let (mem, cpu) = child.resource_usage();
+            peak_memory_bytes = peak_memory_bytes.max(mem);
+            cpu_time_ms = cpu_time_ms.max(cpu);
+        }
+        drop(process);
+        let _ = writer.join();
+        let status = match wait_result {
+            Ok(status) => Some(status),
+            Err(error) if breach.is_some() || error.kind() == io::ErrorKind::FileTooLarge => None,
+            Err(error) => return Err(error),
+        };
+        if breach.is_none()
+            && let Some(status) = status
+            && !status.success()
+        {
+            breach = classify_exit_breach(status, limits, peak_memory_bytes, cpu_time_ms);
+        }
+        Ok(IsolatedRun {
+            status,
+            stdout,
+            stderr,
+            breach,
+            peak_memory_bytes,
+            cpu_time_ms,
+        })
+    })
+}
+
+fn classify_exit_breach(
+    status: ExitStatus,
+    limits: &ProcessLimits,
+    peak_memory_bytes: u64,
+    cpu_time_ms: u64,
+) -> Option<IsolatedBreach> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if status.signal() == Some(libc::SIGXCPU) {
+            return Some(IsolatedBreach::CpuTime);
+        }
+        if matches!(status.signal(), Some(libc::SIGKILL | libc::SIGABRT))
+            && limits.memory_bytes.is_some()
+        {
+            return Some(IsolatedBreach::Memory);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_ENOUGH_QUOTA (1816) is Windows Job Object CPU time termination code.
+        if status.code() == Some(1816)
+            || limits
+                .cpu_time_secs
+                .is_some_and(|secs| cpu_time_ms >= secs.saturating_mul(1000).saturating_sub(100))
+        {
+            return Some(IsolatedBreach::CpuTime);
+        }
+        if limits
+            .memory_bytes
+            .is_some_and(|cap| peak_memory_bytes >= cap.saturating_mul(9) / 10)
+        {
+            return Some(IsolatedBreach::Memory);
+        }
+        // STATUS_NO_MEMORY (0xC0000017) or Rust abort on alloc failure.
+        if matches!(status.code(), Some(code) if code as u32 == 0xC000_0017) {
+            return Some(IsolatedBreach::Memory);
+        }
+    }
+    let _ = (limits, peak_memory_bytes, cpu_time_ms);
+    None
+}
+
 /// Write the request independently of both nonblocking readers. In particular, a tool
 /// may fill stderr before consuming even the first byte of a large request.
 #[cfg(feature = "delivery")]

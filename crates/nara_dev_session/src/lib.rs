@@ -1,6 +1,12 @@
-//! Runs one trusted game executable in a contained native process tree.
+//! Runs one trusted game executable in a contained native process tree and provides
+//! bounded development session services (`events`, `ops`, `probe`, `catalog`).
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
+pub mod catalog;
+pub mod events;
+pub mod ops;
+pub mod probe;
 
 use std::{
     ffi::{OsStr, OsString},
@@ -184,6 +190,11 @@ impl DevSession {
 
     pub const fn last_readiness(&self) -> SessionReadiness {
         self.readiness
+    }
+
+    /// Non-blocking check for whether the supervised game process has exited.
+    pub fn poll_exit(&mut self) -> Result<Option<ExitStatus>, DevSessionError> {
+        Ok(self.poll_process()?)
     }
 
     pub fn readiness(&mut self) -> Result<SessionReadiness, DevSessionError> {
