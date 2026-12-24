@@ -41,6 +41,11 @@ fn admission(a: RollbackAdmission) -> RollbackAdmissionReport {
             .into_iter()
             .map(|id| id.as_str().into())
             .collect(),
+        uncovered_checkpointable_plugins: a
+            .uncovered_checkpointable_plugins
+            .into_iter()
+            .map(|id| id.as_str().into())
+            .collect(),
     }
 }
 impl DevRuntimeHost {
@@ -65,6 +70,7 @@ impl DevRuntimeHost {
             } else {
                 SessionSamplePhase::PostFixed
             }),
+            runtime_dropped_events: 0,
         }
     }
     pub(super) fn respond(&mut self, seq: u64, r: Response) {

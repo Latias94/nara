@@ -11,6 +11,7 @@ pub mod gizmo;
 pub mod local_ipc;
 pub mod probe;
 pub mod session_rpc;
+pub mod spatial_eval;
 pub mod ui_inspect;
 #[cfg(any(unix, windows))]
 pub mod visual_verification;

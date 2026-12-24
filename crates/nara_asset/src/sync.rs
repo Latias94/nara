@@ -52,6 +52,8 @@ pub struct ReloadConsumerProof {
     pub accepted: bool,
     pub reason: Option<ReloadSyncReason>,
     pub detail: Option<String>,
+    pub product_ref: Option<String>,
+    pub input_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +77,7 @@ pub struct ReloadPresentationState {
     pub renderer_fallback: bool,
     pub device_lost: bool,
     pub output_frame_index: Option<u64>,
+    pub submitted_frame_index: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -478,6 +481,7 @@ impl ReloadSyncCoordinator {
                         .any(|p| p.consumer_id == *id)
             })
             .collect();
+        let generation = active.receipt.input_generation;
         for consumer_id in missing {
             self.record_consumer_proof(ReloadConsumerProof {
                 consumer_id,
@@ -485,6 +489,8 @@ impl ReloadSyncCoordinator {
                 accepted: false,
                 reason: Some(ReloadSyncReason::ConsumerRejected),
                 detail: Some("Consumer retired before publication".into()),
+                product_ref: None,
+                input_generation: Some(generation),
             });
         }
     }

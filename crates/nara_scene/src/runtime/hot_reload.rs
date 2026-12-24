@@ -785,6 +785,8 @@ fn report_outcome(
             accepted: reason.is_none(),
             reason,
             detail,
+            product_ref: None,
+            input_generation: None,
         },
     );
 }

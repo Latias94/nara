@@ -36,6 +36,8 @@ pub struct SessionSampleStamp {
     pub scene_revision: u64,
     pub paused: bool,
     pub sample_phase: Option<SessionSamplePhase>,
+    #[serde(default)]
+    pub runtime_dropped_events: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,9 +573,18 @@ pub enum PatchOp {
 }
 
 impl PatchOp {
-    /// Deterministic BLAKE3 digest of the JSON representation for idempotency keys.
+    /// Deterministic BLAKE3 digest over the canonical operation payload, excluding the
+    /// operation's own `key.request_digest` field so callers can compute and embed it cleanly.
     pub fn digest(&self) -> io::Result<[u8; 32]> {
-        let bytes = serde_json::to_vec(self)
+        let mut canonical = self.clone();
+        match &mut canonical {
+            Self::FieldWrite { key, .. }
+            | Self::FieldRevert { key, .. }
+            | Self::LookupOp { key } => {
+                key.request_digest = None;
+            }
+        }
+        let bytes = serde_json::to_vec(&canonical)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         Ok(*blake3::hash(&bytes).as_bytes())
     }
@@ -737,6 +748,8 @@ pub struct RollbackAdmissionReport {
     pub world_tainted: bool,
     pub incompatible_plugins: Vec<IncompatiblePluginInfo>,
     pub unknown_plugins: Vec<String>,
+    #[serde(default)]
+    pub uncovered_checkpointable_plugins: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

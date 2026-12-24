@@ -28,6 +28,7 @@ pub(super) fn install(p: &mut DevRuntimeProviders) {
                 asset::ReloadPresentationState {
                     output_applicable,
                     output_frame_index: out.presented_frame,
+                    submitted_frame_index: out.submitted_frame,
                     renderer_generation: out.renderer_generation,
                     device_lost: out.device_lost,
                     renderer_fallback: out.renderer_fallback,

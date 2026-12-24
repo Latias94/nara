@@ -46,6 +46,7 @@ impl<F: Fn(&mut World) + Send + Sync + 'static> DevRuntimeControlProvider for F 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DevOutputStatus {
     pub presented_frame: Option<u64>,
+    pub submitted_frame: Option<u64>,
     pub renderer_generation: Option<u64>,
     pub renderer_fallback: bool,
     pub device_lost: bool,

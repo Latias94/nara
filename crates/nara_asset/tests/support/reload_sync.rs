@@ -340,6 +340,8 @@ fn first_present_after_a_missing_output_baseline_and_all_deferred_consumers() {
         accepted: false,
         reason: Some(Deferred),
         detail: None,
+        product_ref: None,
+        input_generation: None,
     });
     let receipt = complete(sync.poll(id, Default::default()));
     assert_eq!((receipt.status, receipt.reason), (Rejected, Some(Deferred)));

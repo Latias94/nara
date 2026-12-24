@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use super::{DevChannelFrame, TOPIC_BRIDGE, TOPIC_CONTROL, TOPIC_SESSION_RPC, TOPIC_TELEMETRY};
 
 const CONTROL_CAPACITY: usize = 8;
-const RPC_CAPACITY: usize = 8;
+const RPC_CAPACITY: usize = 16;
 const DATA_CAPACITY: usize = 16;
 const TELEMETRY_CAPACITY: usize = 1;
 pub(super) const ORDER_CAPACITY: usize =
@@ -27,8 +27,8 @@ impl Lane {
         }
     }
 
-    pub(super) const fn is_reliable(self) -> bool {
-        matches!(self, Self::Control | Self::Rpc)
+    pub(super) const fn blocks_reader_when_full(self) -> bool {
+        matches!(self, Self::Control)
     }
 }
 

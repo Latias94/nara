@@ -73,6 +73,7 @@ impl nara_dev_runtime::DevRuntimeOutputDriver for DesktopOutput {
             .to_ascii_lowercase();
         nara_dev_runtime::DevOutputStatus {
             presented_frame: frame,
+            submitted_frame: frame,
             renderer_generation: world
                 .get_resource::<nara_window::PrimaryWindowId>()
                 .and_then(|primary| {

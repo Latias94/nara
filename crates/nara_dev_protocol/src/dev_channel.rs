@@ -332,11 +332,18 @@ impl DevChannelClient {
             reader: None,
             writer: Some(writer),
         };
+        let reader_sender = client.sender.clone();
         client.reader = Some(thread::Builder::new().name("nara-dev-read".into()).spawn(
             move || {
-                let error = read_incoming(&mut input, &recv_queue, &link, &dropped_non_control)
-                    .err()
-                    .unwrap_or_else(|| io::ErrorKind::BrokenPipe.into());
+                let error = read_incoming(
+                    &mut input,
+                    &recv_queue,
+                    &link,
+                    &dropped_non_control,
+                    &reader_sender,
+                )
+                .err()
+                .unwrap_or_else(|| io::ErrorKind::BrokenPipe.into());
                 *read_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
                 link.close();
             },
@@ -485,6 +492,7 @@ fn read_incoming(
     incoming: &Lanes<SyncSender<DevChannelFrame>>,
     link: &Link,
     dropped_non_control: &AtomicU64,
+    outbound: &DevChannelSender,
 ) -> io::Result<()> {
     let mut previous = 0;
     while let Some(mut frame) = DevChannelFrame::read_cancelable(stream, &link.closed)? {
@@ -501,8 +509,23 @@ fn read_incoming(
             match incoming.get(lane).try_send(frame) {
                 Ok(()) => break,
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
-                Err(TrySendError::Full(_)) if !lane.is_reliable() => {
-                    dropped_non_control.fetch_add(1, Ordering::Relaxed);
+                Err(TrySendError::Full(returned)) if !lane.blocks_reader_when_full() => {
+                    if lane == Lane::Rpc
+                        && returned.kind == DevFrameKind::Request
+                        && returned.topic == TOPIC_SESSION_RPC
+                    {
+                        let overflow = crate::session_rpc::SessionRpcResponse::Error {
+                            code: "rpc_queue_full".into(),
+                            message: "in-flight session RPC queue is full".into(),
+                        };
+                        if let Ok(reply) =
+                            crate::session_rpc::wire::encode_response(returned.sequence, &overflow)
+                        {
+                            let _ = outbound.send_frame(reply);
+                        }
+                    } else {
+                        dropped_non_control.fetch_add(1, Ordering::Relaxed);
+                    }
                     break;
                 }
                 Err(TrySendError::Full(returned)) => {

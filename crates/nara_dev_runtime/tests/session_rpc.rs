@@ -306,6 +306,7 @@ fn sync_requires_a_new_presentation_and_rejects_headless() {
             let frame = self.0.load(Ordering::Acquire);
             DevOutputStatus {
                 presented_frame: Some(frame),
+                submitted_frame: Some(frame),
                 renderer_generation: Some(1),
                 renderer_fallback: false,
                 device_lost: false,
@@ -365,6 +366,7 @@ fn sync_requires_a_new_presentation_and_rejects_headless() {
                         renderer_fallback: out.renderer_fallback,
                         device_lost: out.device_lost,
                         output_frame_index: out.presented_frame,
+                        submitted_frame_index: out.submitted_frame,
                     },
                 ) {
                     nara_asset::sync::ReloadSyncPoll::Pending { needs_present } => {

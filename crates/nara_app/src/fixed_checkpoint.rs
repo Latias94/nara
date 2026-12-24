@@ -49,6 +49,7 @@ pub struct RollbackAdmission {
     pub world_tainted: bool,
     pub incompatible_plugins: Vec<(PluginId, &'static str)>,
     pub unknown_plugins: Vec<PluginId>,
+    pub uncovered_checkpointable_plugins: Vec<PluginId>,
 }
 
 /// Attach to a simulation resource with `#[require(...)]` when a rollback driver must provide
@@ -267,15 +268,20 @@ impl App {
     }
 
     /// Evaluates whether the app's plugin contracts and checkpoint registrations admit
-    /// honest same-world simulation rollback.
+    /// honest same-world simulation rollback via bare [`FixedTimelineSnapshot`].
+    /// Plugins declaring `RollbackCompatibility::Checkpointable` require an external rollback
+    /// driver (such as `nara_net::RollbackWorldRunner`) to snapshot their resources and are
+    /// reported in `uncovered_checkpointable_plugins`.
     pub fn rollback_admission(&self) -> RollbackAdmission {
         let report = self.rollback_compatibility_report();
         let incompatible_plugins: Vec<_> = report.incompatible_plugins().collect();
         let unknown_plugins: Vec<_> = report.unknown_plugins().collect();
+        let uncovered_checkpointable_plugins: Vec<_> = report.checkpointable_plugins().collect();
         let registered_checkpoints = self.fixed_checkpoints.len();
         let admitted = !self.checkpoint_tainted
             && incompatible_plugins.is_empty()
             && unknown_plugins.is_empty()
+            && uncovered_checkpointable_plugins.is_empty()
             && registered_checkpoints > 0;
         RollbackAdmission {
             admitted,
@@ -283,6 +289,7 @@ impl App {
             world_tainted: self.checkpoint_tainted,
             incompatible_plugins,
             unknown_plugins,
+            uncovered_checkpointable_plugins,
         }
     }
 
@@ -365,6 +372,17 @@ impl App {
                     self.checkpoint_tainted = true;
                     return Err(error);
                 }
+            }
+        }
+        // Re-verify all captured owners survived restoration (guarding against a related
+        // restore hook despawning an entity during Write/Prune/Finalize).
+        for part in &snapshot.components {
+            if let Some(entity) = part.first_despawned_owner(&self.world) {
+                self.checkpoint_tainted = true;
+                return Err(FixedCheckpointError::DespawnedEntity {
+                    entity,
+                    component: part.component_name,
+                });
             }
         }
         Ok(())

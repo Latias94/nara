@@ -25,6 +25,7 @@ impl nara_dev_runtime::DevRuntimeOutputDriver for OffscreenOutput {
         let frame = self.presented_frame(world);
         nara_dev_runtime::DevOutputStatus {
             presented_frame: frame,
+            submitted_frame: frame,
             renderer_generation: world
                 .get_resource::<OffscreenWindowPresentation>()
                 .map(|p| p.window.presentation_sequence),
