@@ -772,6 +772,10 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
             World3dPlugin,
             UiPlugin,
             nara::AtmosphereUiSchedulePlugin,
+        ))?
+        .add_plugins((
+            nara::sprite_3d::Sprite3dSimulationPlugin,
+            nara::sprite_3d::Sprite3dRenderPlugin,
         ))?;
     app.insert_resource(FixedTime::new(fixed_dt)?)?
         .insert_resource(RuntimeTimeSettings::default().with_max_delta(Duration::from_secs(1))?)?;
@@ -950,6 +954,12 @@ mod tests {
         assert!(app.has_plugin(nara::world3d::WORLD_3D_SIMULATION_PLUGIN_ID));
         assert!(app.has_plugin(nara::world3d::WORLD_3D_RENDER_PLUGIN_ID));
         assert!(app.has_plugin(Gi3dPlugin::declaration().id));
+        assert!(app.has_plugin(nara::sprite_3d::SPRITE_3D_SIMULATION_PLUGIN_ID));
+        assert!(app.has_plugin(nara::sprite_3d::SPRITE_3D_RENDER_PLUGIN_ID));
+        assert!(
+            app.world()
+                .contains_resource::<nara::render_data::Sprite3dPickSnapshot>()
+        );
         assert!(
             app.world()
                 .resource::<nara::asset::AssetServer>()

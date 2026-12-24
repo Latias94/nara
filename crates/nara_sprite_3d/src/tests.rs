@@ -1,0 +1,134 @@
+use crate::*;
+use nara_app::App;
+use nara_asset::{
+    AssetPlugin,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+};
+use nara_core::{Vec2, Vec3};
+use nara_render_data::Sprite3dPickSnapshot;
+use nara_scene::spatial::{GlobalTransform, SpatialPlugin, Transform};
+use nara_sprite_anim::{FrameLayout, SpriteFrameState, TextureRegion};
+use std::sync::Arc;
+pub(crate) fn sprite() -> Sprite3d {
+    Sprite3d::new(Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255; 4],
+        )
+        .unwrap(),
+    ))
+}
+
+#[test]
+fn standing_anchor_and_facing_modes() {
+    let global = GlobalTransform::IDENTITY;
+    let toward = Vec3::new(1., 1., 0.);
+    for (mode, normal) in [
+        (Sprite3dFacingMode::Fixed, Vec3::Z),
+        (Sprite3dFacingMode::CylindricalY, Vec3::X),
+        (Sprite3dFacingMode::Spherical, toward.normalize()),
+        (
+            Sprite3dFacingMode::TiltedCylindrical {
+                pitch_compensation: 0.5,
+            },
+            Vec3::new(0.9238795, 0.38268343, 0.),
+        ),
+    ] {
+        let p = sprite()
+            .with_facing_mode(mode)
+            .resolve(&global, toward, None, None)
+            .pose;
+        assert_eq!(p.center, p.up);
+        assert!(p.right.cross(p.up).normalize().abs_diff_eq(normal, 1e-5));
+    }
+}
+#[test]
+fn directional_slices_and_mirrored_sockets_are_view_local() {
+    let transform = GlobalTransform::IDENTITY;
+    let sprite = sprite().with_facing_mode(Sprite3dFacingMode::Fixed);
+    for (mode, count) in [
+        (Sprite3dDirectionMode::FourWay, 4),
+        (Sprite3dDirectionMode::EightWay, 8),
+    ] {
+        let directions = Sprite3dDirectionalSet {
+            mode,
+            logical_facing: Vec3::Z,
+            slices: (0..count)
+                .map(|i| Sprite3dSlice {
+                    uv_rect: TextureRegion::new(
+                        Vec2::new(i as f32 / count as f32, 0.),
+                        Vec2::new(1. / count as f32, 1.),
+                    ),
+                    flip_x: i >= count / 2,
+                    sockets: vec![Sprite3dSocket {
+                        name: "hand".into(),
+                        offset: Vec2::new(0.25, 0.),
+                    }],
+                })
+                .collect(),
+        };
+        for i in 0..count {
+            let angle = std::f32::consts::TAU * (i as f32 / count as f32);
+            let toward = Vec3::new(angle.sin(), 0., angle.cos());
+            let card = sprite.resolve(&transform, toward, Some(&directions), None);
+            assert_eq!(card.region, directions.slices[i].uv_rect);
+            let hand = sprite
+                .resolve_socket_world_position("hand", &transform, toward, Some(&directions), None)
+                .unwrap();
+            assert_eq!(
+                hand,
+                Vec3::new(if i < count / 2 { 0.25 } else { -0.25 }, 0.5, 0.)
+            );
+        }
+    }
+}
+#[test]
+fn trimmed_animation_uses_canvas_pivot_and_socket_before_mirroring() {
+    let region = TextureRegion::new(Vec2::splat(0.25), Vec2::splat(0.5));
+    let frame = SpriteFrameState {
+        region: Some(region),
+        layout: Some(Arc::new(FrameLayout {
+            source_size: [16, 16],
+            trimmed_size: [8, 4],
+            sprite_source_offset: [0, 4],
+            pivot: Some([8., 16.]),
+            sockets: [("hand".into(), [4., 6.])].into(),
+        })),
+        frame_index: 1,
+    };
+    let transform = GlobalTransform::IDENTITY;
+    let sprite = sprite().with_flip_x(true);
+    let card = sprite.resolve(&transform, Vec3::Z, None, Some(&frame));
+    assert_eq!(card.region, region);
+    assert_eq!(card.pose.center, Vec3::new(0.25, 0.625, 0.));
+    assert_eq!(card.pose.right, Vec3::X * 0.25);
+    assert_eq!(card.pose.up, Vec3::Y * 0.125);
+    assert_eq!(
+        sprite.resolve_socket_world_position("hand", &transform, Vec3::Z, None, Some(&frame)),
+        Some(card.pose.center)
+    );
+}
+#[test]
+fn headless_simulation_publishes_and_removes_fallback_quads() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Sprite3dSimulationPlugin))
+        .unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((sprite().with_flip_x(true), Transform::from_xyz(1., 2., 3.)))
+        .id();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let q = &app
+        .world()
+        .resource::<Sprite3dPickSnapshot>()
+        .quads_for_view(None)[0];
+    assert_eq!(q.entity, entity);
+    assert_eq!(q.center, Vec3::new(1., 2.5, 3.));
+    assert!(q.image.is_some() && q.flip_x);
+    app.world_mut().unwrap().despawn(entity);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    assert!(app.world().resource::<Sprite3dPickSnapshot>().is_empty());
+}

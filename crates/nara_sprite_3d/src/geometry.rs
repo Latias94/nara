@@ -1,0 +1,159 @@
+use crate::*;
+use nara_core::{Vec2, Vec3};
+use nara_scene::spatial::GlobalTransform;
+use nara_sprite_anim::{SpriteFrameState, TextureRegion};
+
+fn horizontal(v: Vec3) -> Option<Vec3> {
+    Vec3::new(v.x, 0., v.z).try_normalize()
+}
+
+impl Sprite3dDirectionalSet {
+    /// Resolve using a world-space vector pointing from the sprite toward the observer.
+    pub fn resolve_for_view(
+        &self,
+        transform: &GlobalTransform,
+        toward_view: Vec3,
+    ) -> ResolvedSprite3dDirection<'_> {
+        let front = horizontal(self.logical_facing)
+            .or_else(|| horizontal(transform.rotation() * Vec3::Z))
+            .unwrap_or(Vec3::Z);
+        let look = horizontal(toward_view).unwrap_or(front);
+        let angle = front.cross(look).y.atan2(front.dot(look));
+        let count = match self.mode {
+            Sprite3dDirectionMode::FourWay => 4,
+            Sprite3dDirectionMode::EightWay => 8,
+        };
+        let index = ((angle * count as f32 / std::f32::consts::TAU).round() as i32)
+            .rem_euclid(count) as usize;
+        ResolvedSprite3dDirection {
+            index,
+            slice: self.slices.get(index),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pose {
+    pub center: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Card<'a> {
+    pub pose: Pose,
+    pub region: TextureRegion,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub slice: Option<&'a Sprite3dSlice>,
+    axes: [Vec3; 2],
+    #[cfg(feature = "wgpu")]
+    pub offset: Vec2,
+    #[cfg(feature = "wgpu")]
+    pub extent: Vec2,
+}
+
+fn axes(transform: &GlobalTransform, mode: Sprite3dFacingMode, toward: Vec3) -> [Vec3; 2] {
+    let scale = transform.scale();
+    let pitch = match mode {
+        Sprite3dFacingMode::Fixed => {
+            return [
+                transform.right() * scale.x.abs(),
+                transform.up() * scale.y.abs(),
+            ];
+        }
+        Sprite3dFacingMode::CylindricalY => 0.,
+        Sprite3dFacingMode::Spherical => 1.,
+        Sprite3dFacingMode::TiltedCylindrical { pitch_compensation } => {
+            pitch_compensation.clamp(0., 1.)
+        }
+    };
+    let front = horizontal(toward).unwrap_or(Vec3::Z);
+    let angle = toward.y.atan2(Vec2::new(toward.x, toward.z).length()) * pitch;
+    let (sin, cos) = angle.sin_cos();
+    [
+        Vec3::Y.cross(front) * scale.x,
+        (Vec3::Y * cos - front * sin) * scale.y,
+    ]
+}
+
+impl Sprite3d {
+    pub(crate) fn resolve<'a>(
+        &self,
+        transform: &GlobalTransform,
+        toward: Vec3,
+        directions: Option<&'a Sprite3dDirectionalSet>,
+        frame: Option<&SpriteFrameState>,
+    ) -> Card<'a> {
+        let slice = directions.and_then(|d| d.resolve_for_view(transform, toward).slice);
+        let active = frame.and_then(|frame| frame.region);
+        let region = match (active, slice) {
+            (Some(base), Some(s)) => TextureRegion::new(
+                base.min + s.uv_rect.min * base.size,
+                s.uv_rect.size * base.size,
+            ),
+            (_, Some(s)) => s.uv_rect,
+            (_, None) => active.unwrap_or(self.uv_rect),
+        };
+        let flip_x = self.flip_x ^ slice.is_some_and(|s| s.flip_x);
+        let flip_y = self.flip_y;
+        let pivot = self.pivot.clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
+        let (offset, extent) = if let Some(layout) = frame.and_then(|f| f.layout.as_ref()) {
+            let center = Vec2::new(
+                layout.sprite_source_offset[0] as f32,
+                layout.sprite_source_offset[1] as f32,
+            ) + layout.extent() * 0.5;
+            (
+                layout.local_point(center, self.size, pivot, flip_x, flip_y),
+                self.size * layout.extent() / layout.canvas(),
+            )
+        } else {
+            (-pivot * self.size, self.size)
+        };
+        let offset = offset + self.trim_offset * self.size * mirror(flip_x, flip_y);
+        let [x, y] = axes(transform, self.facing_mode, toward);
+        Card {
+            pose: Pose {
+                center: transform.translation() + x * offset.x + y * offset.y,
+                right: x * (extent.x * 0.5),
+                up: y * (extent.y * 0.5),
+            },
+            region,
+            flip_x,
+            flip_y,
+            slice,
+            axes: [x, y],
+            #[cfg(feature = "wgpu")]
+            offset,
+            #[cfg(feature = "wgpu")]
+            extent,
+        }
+    }
+
+    /// Resolve a slice socket or a named animation canvas point without changing the ECS pose.
+    /// Use the same sprite-to-eye direction as for directional selection.
+    #[must_use]
+    pub fn resolve_socket_world_position(
+        &self,
+        name: &str,
+        transform: &GlobalTransform,
+        toward_view: Vec3,
+        directions: Option<&Sprite3dDirectionalSet>,
+        frame: Option<&SpriteFrameState>,
+    ) -> Option<Vec3> {
+        let card = self.resolve(transform, toward_view, directions, frame);
+        if let Some(socket) = card
+            .slice
+            .and_then(|s| s.sockets.iter().find(|p| p.name == name))
+        {
+            let p = socket.offset * 2. * mirror(card.flip_x, card.flip_y);
+            return Some(card.pose.center + card.pose.right * p.x + card.pose.up * p.y);
+        }
+        let p = frame?.socket_local_point(name, self.size, self.pivot, card.flip_x, card.flip_y)?
+            + self.trim_offset * self.size * mirror(card.flip_x, card.flip_y);
+        Some(transform.translation() + card.axes[0] * p.x + card.axes[1] * p.y)
+    }
+}
+fn mirror(x: bool, y: bool) -> Vec2 {
+    Vec2::new(if x { -1. } else { 1. }, if y { -1. } else { 1. })
+}

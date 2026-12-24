@@ -1,21 +1,180 @@
-import package::pbr::view_lighting::hemisphere_radiance;
+import package::pbr::view_lighting::{DirectionalCascades, directional_visibility, hemisphere_radiance, shadow_rotation, cloud_shadow_visibility};
+import package::pbr::fog_profile::{ViewFog, apply_fog_with};
+import package::core::math::unit;
 
-struct SpriteViewUniform {
-    view_proj: mat4x4f,
-    sky_horizon: vec4f,
-    sky_zenith: vec4f,
+struct SpriteView {
+    raster: mat4x4f,
+    current: mat4x4f,
+    previous: mat4x4f,
+    normal_view: mat4x4f,
+    origin: vec4f,
+    eye: vec4f,
+    forward: vec4f,
+    sun: vec4f,
+    intensity: vec4f,
+    ambient: vec4f,
+    horizon: vec4f,
+    zenith: vec4f,
+    fog: ViewFog,
+    csm: DirectionalCascades,
+    caster: vec4f,
+    caster_intensity: vec4f,
+    cloud_bounds: vec4f,
+    cloud_light: vec4f,
+}
+struct Instance {
+    anchor: vec4f,
+    center: vec4f,
+    right: vec4f,
+    up: vec4f,
+    old_center: vec4f,
+    old_right: vec4f,
+    old_up: vec4f,
+    region: vec4f,
+    trim_flip: vec4f,
+    tint: vec4f,
+    outline: vec4f,
+    rim: vec4f,
+    surface: vec4f, // alpha threshold, outline width, flash, reactive
+    lighting: vec4f, // bend, wrap, receive shadows, normal map
+    flags: vec4f, // sharp, double sided, history valid, upright light-facing shadow
+}
+@group(0) @binding(0) var<uniform> camera: SpriteView;
+@group(0) @binding(1) var<storage, read> sprites: array<Instance>;
+@group(1) @binding(0) var albedo: texture_2d<f32>;
+@group(1) @binding(1) var normals: texture_2d<f32>;
+@group(1) @binding(2) var linear_clamp: sampler;
+@group(2) @binding(0) var cascades: texture_depth_2d_array;
+@group(2) @binding(1) var comparison: sampler_comparison;
+@group(2) @binding(2) var indirect: texture_2d<f32>;
+@group(2) @binding(3) var contact: texture_storage_2d<r32float, read>;
+@group(2) @binding(4) var clouds: texture_2d<f32>;
+
+struct Vertex {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) relative: vec3f,
+    @location(2) current: vec4f,
+    @location(3) previous: vec4f,
+    @location(4) @interpolate(flat) index: u32,
+}
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> Vertex {
+    let p = array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1))[vertex];
+    let s = sprites[index];
+    let pos = s.center.xyz + s.right.xyz * p.x + s.up.xyz * p.y;
+    let old = s.old_center.xyz + s.old_right.xyz * p.x + s.old_up.xyz * p.y;
+    let uv = p * vec2f(0.5,-0.5) * s.trim_flip.zw + 0.5;
+    return Vertex(camera.raster * vec4f(pos,1), mix(s.region.xy,s.region.zw,uv), pos,
+        camera.current * vec4f(pos,1), camera.previous * vec4f(old,1), index);
 }
 
-@group(0) @binding(0) var<uniform> sprite_view: SpriteViewUniform;
-
-@vertex
-fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4f {
-    let pos = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    return sprite_view.view_proj * vec4f(pos[idx], 0.0, 1.0);
+fn pixel_uv(v: Vertex, s: Instance) -> vec2f {
+    let extent = vec2f(textureDimensions(albedo));
+    // Shift the origin to texel centers. The transition spans one screen pixel.
+    let texel = v.uv * extent + 0.5;
+    let fw = max(fwidth(texel),vec2f(0.0001));
+    let blend = clamp((fract(texel)-0.5)/fw+0.5,vec2f(0),vec2f(1));
+    let uv = select(v.uv, (floor(texel)+blend-0.5)/extent, s.flags.x > 0.0);
+    return clamp(uv, s.region.xy+0.5/extent, s.region.zw-0.5/extent);
 }
-
-@fragment
-fn fs_main() -> @location(0) vec4f {
-    let sky = hemisphere_radiance(sprite_view.sky_horizon.rgb, sprite_view.sky_zenith.rgb, vec3f(0.0, 1.0, 0.0));
-    return vec4f(sky, 1.0);
+fn neighbor(uv: vec2f, s: Instance) -> f32 {
+    if any(uv < s.region.xy) || any(uv >= s.region.zw) { return 0.0; }
+    return textureSampleLevel(albedo,linear_clamp,uv,0.0).a;
+}
+// All six fragment entry points share the same coverage decision.
+fn coverage(uv: vec2f, s: Instance, front: bool) -> vec4f {
+    if !front && s.flags.y == 0.0 { discard; }
+    let base = textureSampleLevel(albedo,linear_clamp,uv,0.0);
+    if base.a >= s.surface.x { return vec4f(base.rgb*s.tint.rgb,0.0); }
+    if s.outline.a > 0.0 && s.surface.y > 0.0 {
+        let d = s.surface.y/vec2f(textureDimensions(albedo));
+        let x = vec2f(d.x,0.0);
+        let y = vec2f(0.0,d.y);
+        if max(max(neighbor(uv+x,s),neighbor(uv-x,s)),max(neighbor(uv+y,s),neighbor(uv-y,s))) >= s.surface.x {
+            return vec4f(s.outline.rgb*s.outline.a,1.0);
+        }
+    }
+    discard;
+}
+fn shading_normal(s: Instance, uv: vec2f, front: bool) -> vec3f {
+    let t = normalize(s.right.xyz);
+    let b = normalize(s.up.xyz);
+    let n = normalize(cross(t,b))*select(-1.0,1.0,front);
+    var result = n;
+    if s.lighting.w > 0.0 {
+        let local = textureSampleLevel(normals,linear_clamp,uv,0.0).xyz*2.0-1.0;
+        result = unit(mat3x3f(t,b,n)*(local*vec3f(s.trim_flip.zw,1.0)),n);
+    }
+    return unit(mix(result,vec3f(0,1,0),s.lighting.x),n);
+}
+fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
+    let wrap = s.lighting.y;
+    let cosine = dot(n,light);
+    return color * max((cosine+wrap)/(1.0+wrap),0.0) + s.rim.rgb*s.rim.w*max(-cosine,0.0);
+}
+@fragment fn fs_main(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let s = sprites[v.index];
+    // A light-facing caster crosses the visible billboard. Move receivers behind
+    // that plane along their light ray so the card cannot shadow its own back half.
+    let L = camera.caster.xyz;
+    let horizontal = dot(L.xz,L.xz);
+    let to_plane = dot(s.anchor.xz-v.relative.xz,L.xz)/max(horizontal,0.00001);
+    let shift = select(0.0, max(to_plane,0.0), s.flags.w>0.0 && horizontal>0.00001);
+    let receiver = v.relative + shift*L;
+    let dx = dpdx(receiver);
+    let dy = dpdy(receiver);
+    let uv = pixel_uv(v,s);
+    let base = coverage(uv,s,front);
+    let n = shading_normal(s,uv,front);
+    let world = v.relative + camera.origin.xyz;
+    let pixel = vec2i(v.position.xy);
+    let fill = textureLoad(indirect,min(pixel,vec2i(textureDimensions(indirect))-1),0);
+    let sky = hemisphere_radiance(camera.horizon.rgb,camera.zenith.rgb,n);
+    var lit = base.rgb*((camera.ambient.rgb+0.25*sky)*fill.a+fill.rgb);
+    var visibility = 1.0;
+    var cloud = 1.0;
+    if s.lighting.z > 0.0 {
+        cloud = cloud_shadow_visibility(clouds,linear_clamp,camera.cloud_bounds,world.xz);
+        if camera.caster.w > 0.0 {
+            let face = normalize(cross(s.right.xyz,s.up.xyz));
+            let geometric = face*select(-1.0,1.0,dot(face,L)>=0.0);
+            visibility = directional_visibility(cascades,comparison,camera.csm,receiver+camera.origin.xyz,geometric,camera.caster.xyz,
+                shadow_rotation(v.position.xy),dx,dy,16u);
+            visibility *= textureLoad(contact,min(pixel,vec2i(textureDimensions(contact))-1)).r;
+        }
+    }
+    let sun_cloud = select(1.0,cloud,dot(camera.cloud_light.xyz,camera.sun.xyz)>0.999);
+    lit += direct(n,camera.sun.xyz,base.rgb,s)*camera.intensity.rgb*sun_cloud*select(1.0,visibility,camera.caster.w==2.0);
+    if camera.caster.w == 1.0 {
+        let caster_cloud = select(1.0,cloud,dot(camera.cloud_light.xyz,camera.caster.xyz)>0.999);
+        lit += direct(n,camera.caster.xyz,base.rgb,s)*camera.caster_intensity.rgb*visibility*caster_cloud;
+    }
+    let shaded = mix(select(lit,base.rgb,base.a>0.0),vec3f(1.0),s.surface.z);
+    return vec4f(apply_fog_with(shaded,world,camera.fog,camera.eye,camera.forward.xyz),1.0);
+}
+@fragment fn fs_depth(v: Vertex, @builtin(front_facing) front: bool) {
+    let s = sprites[v.index];
+    _ = coverage(pixel_uv(v,s),s,front);
+}
+@fragment fn fs_shadow(v: Vertex) {
+    let s = sprites[v.index];
+    _ = coverage(pixel_uv(v,s),s,true);
+}
+@fragment fn fs_normals(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let s = sprites[v.index];
+    let uv = pixel_uv(v,s);
+    _ = coverage(uv,s,front);
+    let n = (camera.normal_view*vec4f(shading_normal(s,uv,front),0.0)).xyz;
+    return vec4f(normalize(n)*select(-1.0,1.0,n.z>=0.0),1.0);
+}
+@fragment fn fs_velocity(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec2f {
+    let s = sprites[v.index];
+    _ = coverage(pixel_uv(v,s),s,front);
+    if s.flags.z == 0.0 || v.previous.w <= 0.0 || v.current.w <= 0.0 {return vec2f(0);}
+    return (v.current.xy/v.current.w - v.previous.xy/v.previous.w)*vec2f(0.5,-0.5);
+}
+@fragment fn fs_reactive(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) f32 {
+    let s = sprites[v.index];
+    _ = coverage(pixel_uv(v,s),s,front);
+    return s.surface.w;
 }

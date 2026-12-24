@@ -1,0 +1,371 @@
+use super::*;
+use nara_render_core::gpu::{
+    RasterPipeline, bind_group, depth_state, sampler_binding, texture_binding,
+};
+use wgpu::{
+    BindGroupLayoutEntry as Entry, BindingType as Binding, ShaderStages as Stages,
+    TextureFormat as Format,
+};
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub(super) enum Pass {
+    Color,
+    Depth,
+    Shadow,
+    Normals,
+    Velocity,
+    Reactive,
+}
+impl From<FeatureSurfaceOutputs> for Pass {
+    fn from(output: FeatureSurfaceOutputs) -> Self {
+        match output {
+            FeatureSurfaceOutputs::Normals => Self::Normals,
+            FeatureSurfaceOutputs::Velocity => Self::Velocity,
+            FeatureSurfaceOutputs::ReactiveMask => Self::Reactive,
+        }
+    }
+}
+impl Pass {
+    fn entry(self) -> &'static str {
+        match self {
+            Self::Color => "fs_main",
+            Self::Depth => "fs_depth",
+            Self::Shadow => "fs_shadow",
+            Self::Normals => "fs_normals",
+            Self::Velocity => "fs_velocity",
+            Self::Reactive => "fs_reactive",
+        }
+    }
+    fn format(self) -> Option<Format> {
+        match self {
+            Self::Color | Self::Normals => Some(Format::Rgba16Float),
+            Self::Velocity => Some(Format::Rg16Float),
+            Self::Reactive => Some(Format::R8Unorm),
+            _ => None,
+        }
+    }
+    fn groups(self) -> usize {
+        if self == Self::Color { 3 } else { 2 }
+    }
+}
+fn entry(binding: u32, ty: Binding) -> Entry {
+    Entry {
+        binding,
+        visibility: Stages::FRAGMENT,
+        ty,
+        count: None,
+    }
+}
+fn texture(binding: u32, filterable: bool) -> Entry {
+    entry(
+        binding,
+        Binding::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+    )
+}
+fn layouts() -> [Vec<Entry>; 3] {
+    let buffer = |binding, ty, size| Entry {
+        visibility: Stages::VERTEX_FRAGMENT,
+        ..entry(
+            binding,
+            Binding::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(size),
+            },
+        )
+    };
+    [
+        vec![
+            buffer(
+                0,
+                wgpu::BufferBindingType::Uniform,
+                size_of::<Uniform>() as u64,
+            ),
+            buffer(
+                1,
+                wgpu::BufferBindingType::Storage { read_only: true },
+                size_of::<SpriteInstanceGpu>() as u64,
+            ),
+        ],
+        vec![
+            texture(0, true),
+            texture(1, true),
+            entry(2, Binding::Sampler(wgpu::SamplerBindingType::Filtering)),
+        ],
+        vec![
+            entry(
+                0,
+                Binding::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+            ),
+            entry(1, Binding::Sampler(wgpu::SamplerBindingType::Comparison)),
+            texture(2, false),
+            nara_render_3d::contact_shadow_layout(3),
+            texture(4, true),
+        ],
+    ]
+}
+
+pub(super) struct Pipelines {
+    pub layouts: [wgpu::BindGroupLayout; 3],
+    shader: wgpu::ShaderModule,
+    variants: HashMap<(Pass, u32), wgpu::RenderPipeline>,
+    pub linear: wgpu::Sampler,
+    compare: wgpu::Sampler,
+    empty: wgpu::TextureView,
+    screen: ScreenLightingFallbacks,
+}
+impl Pipelines {
+    pub fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
+        let device = gpu.device();
+        let layouts = layouts().map(|entries| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(LABEL),
+                entries: &entries,
+            })
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(LABEL),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SPRITE_3D().into()),
+        });
+        let sampler = |compare| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(LABEL),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                compare,
+                ..Default::default()
+            })
+        };
+        let empty = gpu
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(LABEL),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 3,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: Format::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        Self {
+            layouts,
+            shader,
+            variants: HashMap::new(),
+            linear: sampler(None),
+            compare: sampler(Some(wgpu::CompareFunction::GreaterEqual)),
+            empty,
+            screen: ScreenLightingFallbacks::new(device, gpu.queue()),
+        }
+    }
+    pub fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        kind: Pass,
+        samples: u32,
+    ) -> wgpu::RenderPipeline {
+        self.variants
+            .entry((kind, samples))
+            .or_insert_with(|| {
+                let groups = self.layouts.each_ref().map(Some);
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(LABEL),
+                    bind_group_layouts: &groups[..kind.groups()],
+                    immediate_size: 0,
+                });
+                let max = wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Max,
+                };
+                let target = kind.format().map(|format| wgpu::ColorTargetState {
+                    format,
+                    blend: (kind == Pass::Reactive).then_some(wgpu::BlendState {
+                        color: max,
+                        alpha: max,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                });
+                let count = usize::from(target.is_some());
+                let targets = [target];
+                let depth = depth_state(
+                    Format::Depth32Float,
+                    matches!(kind, Pass::Depth | Pass::Shadow | Pass::Color),
+                    wgpu::CompareFunction::GreaterEqual,
+                );
+                RasterPipeline {
+                    layout: Some(&layout),
+                    vertex: (&self.shader, "vs_main"),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth: Some(depth),
+                    samples,
+                    ..RasterPipeline::fullscreen(
+                        LABEL,
+                        &self.shader,
+                        kind.entry(),
+                        &targets[..count],
+                    )
+                }
+                .create(device)
+            })
+            .clone()
+    }
+    pub fn lighting(
+        &self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+        board: &ViewBlackboard<'_, '_>,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let cloud = match board.optional_read(CLOUD)? {
+            Some((texture, _)) => texture.clone(),
+            None => gpu.white_image()?,
+        };
+        Ok(bind_group(
+            gpu.device(),
+            "sprite lighting",
+            &self.layouts[2],
+            &[
+                texture_binding(
+                    0,
+                    view.shadow_cascades.map_or(&self.empty, |c| c.shadow_map),
+                ),
+                sampler_binding(1, &self.compare),
+                texture_binding(2, view.screen_indirect_ao.unwrap_or(&self.screen.indirect)),
+                texture_binding(
+                    3,
+                    view.contact_shadows.unwrap_or(&self.screen.contact_shadows),
+                ),
+                texture_binding(4, &cloud),
+            ],
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn check(kind: Pass) {
+        let entries = layouts();
+        let groups = entries.each_ref().map(Vec::as_slice);
+        let groups = &groups[..kind.groups()];
+        nara_render_3d::assert_webgpu_core_layout(kind.entry(), groups);
+        let source = crate::shader::builtin::SPRITE_3D();
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        )
+        .validate(&module)
+        .unwrap();
+        for (name, stage) in [
+            ("vs_main", Stages::VERTEX),
+            (kind.entry(), Stages::FRAGMENT),
+        ] {
+            let index = module
+                .entry_points
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap();
+            let used = info.get_entry_point(index);
+            for (handle, var) in module.global_variables.iter() {
+                if !used[handle].is_empty()
+                    && let Some(b) = var.binding.as_ref()
+                {
+                    let entry = &groups[b.group as usize][b.binding as usize];
+                    assert_eq!(entry.binding, b.binding);
+                    assert!(entry.visibility.contains(stage));
+                    match (&module.types[var.ty].inner, entry.ty) {
+                        (
+                            naga::TypeInner::Image {
+                                class: naga::ImageClass::Storage { format, access },
+                                ..
+                            },
+                            Binding::StorageTexture {
+                                format: Format::R32Float,
+                                access: wgpu::StorageTextureAccess::ReadOnly,
+                                ..
+                            },
+                        ) => {
+                            assert_eq!(*format, naga::StorageFormat::R32Float);
+                            assert_eq!(*access, naga::StorageAccess::LOAD);
+                        }
+                        (
+                            naga::TypeInner::Image {
+                                class: naga::ImageClass::Sampled { .. },
+                                ..
+                            },
+                            Binding::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { .. },
+                                ..
+                            },
+                        )
+                        | (
+                            naga::TypeInner::Image {
+                                class: naga::ImageClass::Depth { .. },
+                                ..
+                            },
+                            Binding::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                ..
+                            },
+                        ) => {}
+                        (naga::TypeInner::Sampler { comparison }, Binding::Sampler(ty)) => {
+                            assert_eq!(*comparison, ty == wgpu::SamplerBindingType::Comparison)
+                        }
+                        (
+                            naga::TypeInner::Struct { span, .. },
+                            Binding::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                ..
+                            },
+                        ) => assert_eq!(*span as usize, size_of::<Uniform>()),
+                        (
+                            naga::TypeInner::Array { stride, .. },
+                            Binding::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                ..
+                            },
+                        ) => assert_eq!(*stride as usize, size_of::<SpriteInstanceGpu>()),
+                        _ => panic!("binding type mismatch in {name} at {b:?}"),
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn webgpu_core_color() {
+        check(Pass::Color)
+    }
+    #[test]
+    fn webgpu_core_depth_prepass() {
+        check(Pass::Depth)
+    }
+    #[test]
+    fn webgpu_core_shadow() {
+        check(Pass::Shadow)
+    }
+    #[test]
+    fn webgpu_core_normals() {
+        check(Pass::Normals)
+    }
+    #[test]
+    fn webgpu_core_velocity() {
+        check(Pass::Velocity)
+    }
+    #[test]
+    fn webgpu_core_reactive_mask() {
+        check(Pass::Reactive)
+    }
+}
