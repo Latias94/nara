@@ -56,6 +56,7 @@ pub(super) struct SpriteOptions {
     pub paths: Vec<PathBuf>,
     pub output: Option<PathBuf>,
     pub dry_run: bool,
+    pub overwrite: bool,
     pub cols: Option<u32>,
     pub rows: Option<u32>,
     pub cell_width: Option<u32>,

@@ -75,17 +75,199 @@ pub(super) fn run_sprite_action(
     action: &str,
     options: args::SpriteOptions,
 ) -> Outcome {
-    let data = json!({
-        "project": project, "action": action, "options": options,
-        "applied": false, "status": "unavailable",
-    });
-    Ok(Report::new(data)
-        .with(vec![Diagnostic::error(
-            "nara.asset.sprite_unavailable",
-            "asset",
-            "sprite tools integration pending Track 2 merge",
-        )])
-        .failed(FailureKind::Tool))
+    use nara_cook::sprite_tools::{
+        SpriteAtlasRequest, SpriteSliceMode, SpriteSliceRequest, SpriteToolError, sprite_atlas,
+        sprite_slice,
+    };
+    if options.paths.len() != 1 {
+        return Ok(Report::error(
+            FailureKind::Usage,
+            "nara.cli.invalid_arguments",
+            format!("expected a single source path for {action}"),
+        ));
+    }
+    let resolve = |path: &Path| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            project.join(path)
+        }
+    };
+    if action == "sprite-slice" {
+        let grid = options.cols.is_some() || options.rows.is_some();
+        let cell = options.cell_width.is_some() || options.cell_height.is_some();
+        let modes = usize::from(grid) + usize::from(cell) + usize::from(options.alpha_islands);
+        let mode = match (modes, grid, cell, options.alpha_islands) {
+            (1, true, false, false) => match (options.cols, options.rows) {
+                (Some(cols), Some(rows)) => SpriteSliceMode::Grid { cols, rows },
+                _ => {
+                    return Ok(Report::error(
+                        FailureKind::Usage,
+                        "nara.cli.invalid_arguments",
+                        "sprite-slice requires both --cols and --rows",
+                    ));
+                }
+            },
+            (1, false, true, false) => match (options.cell_width, options.cell_height) {
+                (Some(width), Some(height)) => SpriteSliceMode::CellSize { width, height },
+                _ => {
+                    return Ok(Report::error(
+                        FailureKind::Usage,
+                        "nara.cli.invalid_arguments",
+                        "sprite-slice requires both --cell-width and --cell-height",
+                    ));
+                }
+            },
+            (1, false, false, true) => SpriteSliceMode::AlphaIslands {
+                alpha_threshold: 0,
+                min_pixels: 1,
+            },
+            _ => {
+                return Ok(Report::error(
+                    FailureKind::Usage,
+                    "nara.cli.invalid_arguments",
+                    "choose one slicing mode: --cols/--rows, --cell-width/--cell-height, or --alpha-islands",
+                ));
+            }
+        };
+        let source = resolve(&options.paths[0]);
+        let output = match options.output.as_deref() {
+            Some(path) => resolve(path),
+            None => {
+                let stem = source
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sprite");
+                source.with_file_name(format!("{stem}.flipbook.ron"))
+            }
+        };
+        let request = SpriteSliceRequest {
+            source,
+            output,
+            mode,
+            dry_run: options.dry_run,
+            overwrite: options.overwrite,
+        };
+        return match sprite_slice(&request) {
+            Ok(report) => Ok(Report::new(json!({
+                "project": project,
+                "action": action,
+                "source": request.source,
+                "output": request.output,
+                "dry_run": request.dry_run,
+                "applied": !request.dry_run,
+                "report": report,
+            }))),
+            Err(error) => {
+                let kind = if matches!(error, SpriteToolError::InvalidRequest(_)) {
+                    FailureKind::Usage
+                } else {
+                    FailureKind::Domain
+                };
+                Ok(Report::error(
+                    kind,
+                    "nara.asset.sprite_slice",
+                    error.to_string(),
+                ))
+            }
+        };
+    }
+
+    let source_dir = resolve(&options.paths[0]);
+    let (output_dir, stem) = match options.output.as_deref() {
+        Some(path) => {
+            let resolved = resolve(path);
+            let is_file_hint = resolved
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("png")
+                });
+            if is_file_hint {
+                let stem = resolved
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("atlas")
+                    .to_owned();
+                let dir = resolved
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(project)
+                    .to_path_buf();
+                (dir, stem)
+            } else {
+                (resolved, "atlas".to_owned())
+            }
+        }
+        None => (source_dir.clone(), "atlas".to_owned()),
+    };
+    let mut request = SpriteAtlasRequest {
+        source_dir,
+        output_dir,
+        stem,
+        allow_rotation: options.allow_rotation,
+        dry_run: options.dry_run,
+        overwrite: options.overwrite,
+        ..SpriteAtlasRequest::default()
+    };
+    if let Some(padding) = options.padding {
+        request.padding = padding;
+    }
+    if let Some(extrude) = options.extrude {
+        request.extrude = extrude;
+    }
+    if let Some(max_size) = options.max_size {
+        request.max_page_size = max_size;
+    }
+    match sprite_atlas(&request) {
+        Ok(report) => {
+            let diagnostics = report
+                .hygiene
+                .iter()
+                .map(|issue| {
+                    let severity = match issue.severity.as_str() {
+                        "error" => DiagnosticSeverity::Error,
+                        "info" => DiagnosticSeverity::Info,
+                        _ => DiagnosticSeverity::Warning,
+                    };
+                    Diagnostic::new(issue.code.clone(), severity, "asset", issue.message.clone())
+                        .at_path(issue.sprite_or_page.clone())
+                })
+                .collect();
+            Ok(Report::new(json!({
+                "project": project,
+                "action": action,
+                "source_dir": request.source_dir,
+                "output_dir": request.output_dir,
+                "stem": request.stem,
+                "dry_run": request.dry_run,
+                "applied": !request.dry_run,
+                "report": report,
+            }))
+            .with(diagnostics))
+        }
+        Err(SpriteToolError::Oversized(issue)) => Ok(Report::new(json!({
+            "project": project,
+            "action": action,
+            "applied": false,
+        }))
+        .with(vec![
+            Diagnostic::error(&issue.code, "asset", issue.message).at_path(issue.sprite_or_page),
+        ])
+        .failed(FailureKind::Domain)),
+        Err(error) => {
+            let kind = if matches!(error, SpriteToolError::InvalidRequest(_)) {
+                FailureKind::Usage
+            } else {
+                FailureKind::Domain
+            };
+            Ok(Report::error(
+                kind,
+                "nara.asset.sprite_atlas",
+                error.to_string(),
+            ))
+        }
+    }
 }
 
 pub(super) fn explain(code: &str) -> Outcome {

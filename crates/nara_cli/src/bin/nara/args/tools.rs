@@ -118,6 +118,10 @@ fn sprite(mut a: Arguments, action: String) -> Result<Command, String> {
                 o.dry_run = true;
                 continue;
             }
+            "--overwrite" if !o.overwrite => {
+                o.overwrite = true;
+                continue;
+            }
             "--output" if o.output.is_none() => {
                 o.output = Some(text_arg(&mut a, flag)?.into());
                 continue;

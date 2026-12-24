@@ -2066,39 +2066,179 @@ fn asset_plan_projects_nested_model_without_writing_to_project() {
 }
 
 #[test]
-fn sprite_flags_reach_only_the_sprite_dispatch() {
+fn sprite_slice_and_atlas_cli_run_dry_and_write_atomically() {
+    use nara_asset::image::encode_rgba8_png;
+
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     project(root, "");
+    let sprites_dir = root.join("assets/sprites");
+    fs::create_dir_all(&sprites_dir).unwrap();
+
+    // 16x8 sheet for slicing into 2x1 cells + two individual sprites for atlas packing.
+    let sheet_png = encode_rgba8_png(16, 8, &[255; 16 * 8 * 4]).unwrap();
+    fs::write(root.join("assets/hero.png"), &sheet_png).unwrap();
+    let tile_png = encode_rgba8_png(8, 8, &[200; 8 * 8 * 4]).unwrap();
+    fs::write(sprites_dir.join("a.png"), &tile_png).unwrap();
+    fs::write(sprites_dir.join("b.png"), &tile_png).unwrap();
+
     let before = directory_contents(root);
-    for (action, flags, field, n) in [
-        (
+
+    // Mutually exclusive slice modes are rejected as usage errors (exit code 2).
+    let bad_mode = cli(root)
+        .args([
+            "asset",
             "sprite-slice",
-            "--cols 3 --rows 5 --cell-width 16 --cell-height 32 --alpha-islands",
-            "rows",
-            5,
-        ),
-        (
-            "sprite-atlas",
-            "--padding 0 --extrude 2 --max-size 1024 --allow-rotation",
-            "max_size",
-            1024,
-        ),
-    ] {
-        let out = cli(root)
-            .args(["asset", action, "sprites.png"])
-            .args(flags.split_whitespace())
-            .args(["--dry-run", "--output", "atlas.png", "--json"])
-            .output()
-            .unwrap();
-        let report = payload(&out, false);
-        assert_eq!(report["options"][field], n, "{report}");
-        assert_eq!(report["options"]["output"], "atlas.png");
-        assert_eq!(report["options"]["dry_run"], true);
-        assert_eq!(
-            report["diagnostics"][0]["message"],
-            "sprite tools integration pending Track 2 merge"
-        );
-    }
+            "assets/hero.png",
+            "--cols",
+            "2",
+            "--rows",
+            "1",
+            "--alpha-islands",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_mode.status.code(), Some(2));
+    payload(&bad_mode, false);
+
+    // Dry-run slice produces 2 frames without touching disk.
+    let slice_dry = cli(root)
+        .args([
+            "asset",
+            "sprite-slice",
+            "assets/hero.png",
+            "--cols",
+            "2",
+            "--rows",
+            "1",
+            "--dry-run",
+            "--output",
+            "assets/hero.flipbook.ron",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let slice_dry_report = payload(&slice_dry, true);
+    assert_eq!(slice_dry_report["applied"], false);
+    assert_eq!(slice_dry_report["dry_run"], true);
+    assert_eq!(
+        slice_dry_report["report"]["frames"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(before, directory_contents(root));
+
+    // Dry-run atlas with padding 0 surfaces hygiene warning without touching disk.
+    let atlas_dry = cli(root)
+        .args([
+            "asset",
+            "sprite-atlas",
+            "assets/sprites",
+            "--padding",
+            "0",
+            "--extrude",
+            "0",
+            "--max-size",
+            "256",
+            "--dry-run",
+            "--output",
+            "assets/out/sheet.json",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let atlas_dry_report = payload(&atlas_dry, true);
+    assert_eq!(atlas_dry_report["applied"], false);
+    assert_eq!(atlas_dry_report["stem"], "sheet");
+    assert!(
+        atlas_dry_report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "nara.atlas.insufficient_padding"),
+        "{atlas_dry_report}"
+    );
+    assert_eq!(before, directory_contents(root));
+
+    // Real slice write creates .flipbook.ron and protects against accidental overwrite.
+    let slice_write = cli(root)
+        .args([
+            "asset",
+            "sprite-slice",
+            "assets/hero.png",
+            "--cols",
+            "2",
+            "--rows",
+            "1",
+            "--output",
+            "assets/hero.flipbook.ron",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let slice_write_report = payload(&slice_write, true);
+    assert_eq!(slice_write_report["applied"], true);
+    assert!(root.join("assets/hero.flipbook.ron").is_file());
+
+    let slice_conflict = cli(root)
+        .args([
+            "asset",
+            "sprite-slice",
+            "assets/hero.png",
+            "--cols",
+            "2",
+            "--rows",
+            "1",
+            "--output",
+            "assets/hero.flipbook.ron",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    payload(&slice_conflict, false);
+
+    let slice_overwrite = cli(root)
+        .args([
+            "asset",
+            "sprite-slice",
+            "assets/hero.png",
+            "--cols",
+            "2",
+            "--rows",
+            "1",
+            "--output",
+            "assets/hero.flipbook.ron",
+            "--overwrite",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    payload(&slice_overwrite, true);
+
+    // Real atlas write emits manifest + page PNG.
+    let atlas_write = cli(root)
+        .args([
+            "asset",
+            "sprite-atlas",
+            "assets/sprites",
+            "--padding",
+            "2",
+            "--extrude",
+            "1",
+            "--max-size",
+            "256",
+            "--output",
+            "assets/out/sheet.json",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let atlas_write_report = payload(&atlas_write, true);
+    assert_eq!(atlas_write_report["applied"], true);
+    assert!(root.join("assets/out/sheet.json").is_file());
+    assert!(root.join("assets/out/sheet_page0.png").is_file());
 }
