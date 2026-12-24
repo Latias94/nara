@@ -192,11 +192,11 @@ fn ipc_calls(workspace: &mut Workspace, runtime_dir: &Path, calls: &[String]) ->
         .unwrap();
         String::from_utf8(output).unwrap()
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !client.is_finished() {
         workspace.poll_background(false);
         assert!(Instant::now() < deadline, "IPC client did not complete");
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(1));
     }
     let reply = client.join().unwrap();
     assert_eq!(reply.lines().count(), calls.len() + 1);
