@@ -51,6 +51,21 @@ mod replay;
 mod shot;
 mod verify;
 
+#[derive(Debug, Default, serde::Serialize)]
+pub(super) struct SpriteOptions {
+    pub paths: Vec<PathBuf>,
+    pub output: Option<PathBuf>,
+    pub dry_run: bool,
+    pub cols: Option<u32>,
+    pub rows: Option<u32>,
+    pub cell_width: Option<u32>,
+    pub cell_height: Option<u32>,
+    pub alpha_islands: bool,
+    pub padding: Option<u32>,
+    pub extrude: Option<u32>,
+    pub max_size: Option<u32>,
+    pub allow_rotation: bool,
+}
 #[derive(Debug)]
 pub(super) enum Command {
     Help,
@@ -69,6 +84,12 @@ pub(super) enum Command {
         path: String,
         ram: Option<u64>,
         plan: bool,
+        target_height: Option<f32>,
+    },
+    Sprite {
+        project: PathBuf,
+        action: String,
+        options: SpriteOptions,
     },
     Scaffold(String),
     Transaction {

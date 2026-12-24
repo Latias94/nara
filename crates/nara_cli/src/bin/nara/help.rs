@@ -28,7 +28,7 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara session observe [project] --view <view> [--filter <json>]
   nara session run [project] --op <step_fixed|step_until|host_frame|input|action> [--ticks N] [--payload <json>]
     Pass operation fields as a JSON object. For step_until, --ticks sets max_ticks.
-  nara session patch [project] --op <field_write|field_revert|lookup_op> --payload <json>
+  nara session patch [project] --op <field_write|multi_mesh_write|field_revert|lookup_op> --payload <json>
   nara session sync [project] --stage <observed|applied|presented> [--path <path>...] [--timeout-ms N]
   nara session checkpoint [project] --op <capabilities|capture|rollback|drop> [--checkpoint-id N]
   nara session events [project] [--since N] [--limit N] [--channel <channel>]"),
@@ -48,8 +48,10 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara inspect schema [project] [status | refresh --trusted | example <component_type>]
   nara inspect export-profile [project] [--preset <name>] [--target host|web]"),
 ("asset", "nara asset probe <path> [--max-ram-mb N]
-  nara asset plan <path>
-  nara asset <apply|mv|cp|sprite-slice|sprite-atlas> <source> [destination] [--dry-run]
+  nara asset plan <path> [--target-height <meters>] [--max-ram-mb N]
+  nara asset sprite-slice <source> [--cols N] [--rows N] [--cell-width N] [--cell-height N] [--alpha-islands] [--dry-run] [--output <path>]
+  nara asset sprite-atlas <source>... [--padding N] [--extrude N] [--max-size N] [--allow-rotation] [--dry-run] [--output <path>]
+  nara asset <apply|mv|cp> <source> [destination] [--dry-run]
   nara asset shader-scaffold <2d|3d|post|ui>"),
 ("mcp", "nara mcp serve [project] [--trusted] [--editor-ipc]"),
 ("migrate", "nara migrate <spatial|camera> [project] --out <new-dir> [--depth-target <uuid>]..."),

@@ -42,9 +42,9 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             false,
         ),
         Tool::Patch => (
-            "Write fields or propose.",
+            "Write fields or propose. multi_mesh_write takes target and optional transform, color, custom.",
             "op",
-            "field_write field_revert lookup_op",
+            "field_write multi_mesh_write field_revert lookup_op",
             "proposal:o fence:o edits:a key:o target_operation:o expected_revision:i atomicity",
             false,
         ),

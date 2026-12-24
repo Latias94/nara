@@ -19,12 +19,95 @@ use std::{
 use nara_asset_core::{SuffixClassification, classify_authoring_filename};
 use nara_cook::process::{IsolatedBreach, ProcessLimits, exchange_isolated};
 pub use nara_dev_protocol::probe::{
-    PROBE_PROTOCOL_VERSION, ProbeAnimationFacts, ProbeAudioFacts, ProbeClipFacts, ProbeDiagnostic,
-    ProbeImageFacts, ProbeJointNode, ProbeLimitBreach, ProbeLimitKind, ProbeLimits,
-    ProbeModelFacts, ProbeReport, ProbeRequest, ProbeSkeletonFacts, ProbeSpriteAnimFacts,
-    ProbeStatus,
+    PROBE_PROTOCOL_VERSION, ProbeAnimationFacts, ProbeAudioFacts, ProbeDiagnostic, ProbeImageFacts,
+    ProbeJointNode, ProbeLimitBreach, ProbeLimitKind, ProbeLimits, ProbeRequest,
+    ProbeSpriteAnimFacts, ProbeStatus,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
+mod facts;
+mod gltf;
+pub use facts::*;
+
+/// Project a read-only plan from the bounded report without reopening any files.
+pub fn build_asset_plan(probe: &ProbeReport, target_height: Option<f32>) -> Value {
+    let mut warnings = Vec::new();
+    let mut actions = vec!["Review import settings before cooking."];
+    let mut settings = json!({"importer": probe.detected_kind});
+    let mut placement = None;
+    if let Some(model) = &probe.model {
+        let height = target_height.or_else(|| gltf::default_height(model));
+        settings = json!({
+            "importer": probe.detected_kind,
+            "import_skins": model.skin_count > 0,
+            "import_animations": !model.clips.is_empty(),
+            "scale_policy": if height.is_some() { "FitHeight" } else { "Preserve" },
+            "target_height": height,
+            "ground_policy": "AlignMinYToZero",
+        });
+        if probe.status == ProbeStatus::Ok {
+            placement = model.rest_bounds.and_then(|b| gltf::placement(b, height));
+        }
+        if placement.is_none() {
+            warnings.push("No valid placement for the requested height and rest bounds".into());
+        }
+        for (n, issue, action) in [
+            (
+                model.missing_base_color_textures,
+                "primitives without base color textures",
+                "Check whether solid material colors are intentional.",
+            ),
+            (
+                model.missing_texcoord_primitives,
+                "primitives missing texture coordinates",
+                "Unwrap the missing UV sets.",
+            ),
+            (
+                model.degenerate_uv_triangles,
+                "degenerate UV triangles",
+                "Repair collapsed UV triangles before baking.",
+            ),
+            (
+                model.duplicate_geometry_groups,
+                "duplicate geometry groups",
+                "Reuse shared geometry for repeated primitives.",
+            ),
+            (
+                model.unchecked_primitives,
+                "primitives with incomplete buffer inspection",
+                "Check referenced buffers and accessor formats.",
+            ),
+        ] {
+            if n > 0 {
+                warnings.push(format!("{n} {issue}"));
+                actions.push(action);
+            }
+        }
+        for rig in &model.skeletons {
+            if rig.rig_convention.is_some() && !rig.missing_core_humanoid_bones.is_empty() {
+                warnings.push(format!(
+                    "Missing humanoid bones: {}",
+                    rig.missing_core_humanoid_bones.join(", ")
+                ));
+            }
+        }
+    } else if let Some(image) = &probe.image {
+        settings["dimensions"] = json!([image.width, image.height]);
+        actions.push("Review color space and sprite slicing.");
+    }
+    warnings.extend(probe.diagnostics.iter().map(|d| d.message.clone()));
+    if probe.status != ProbeStatus::Ok {
+        actions = vec!["Resolve probe diagnostics and repeat the probe."];
+    }
+    json!({
+        "status": "plan",
+        "applied": false,
+        "detected_kind": probe.detected_kind,
+        "placement": placement,
+        "recommended_import_settings": settings,
+        "hygiene_warnings": warnings,
+        "next_actions": actions,
+    })
+}
 
 const MAX_SKIN_JOINTS_RUNTIME: usize = 256;
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
@@ -1135,7 +1218,7 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
             })
             .collect(),
         companion_uris: Vec::new(),
-        animation_preflight_issues: Vec::new(),
+        ..Default::default()
     };
 
     // Enforce node count before deep traversal.
@@ -1418,7 +1501,12 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
                     parent_node_index: parent_joint,
                 });
             }
+            let (rig_convention, matched_humanoid_bones, missing_core_humanoid_bones) =
+                gltf::rig(&joints);
             facts.skeletons.push(ProbeSkeletonFacts {
+                rig_convention,
+                matched_humanoid_bones,
+                missing_core_humanoid_bones,
                 name: skin.get("name").and_then(Value::as_str).map(str::to_owned),
                 joint_count: joint_indices.len(),
                 root_joint,
@@ -1427,6 +1515,14 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
         }
     }
 
+    let buffers = gltf::Buffers::read(
+        path,
+        &doc,
+        is_glb.then_some(json_bytes.len()),
+        root_canon.as_deref(),
+        limits,
+    );
+    gltf::inspect(&doc, &parent_of, &buffers, &mut facts);
     // Inspect animation clips, root motion, and animation.rs hard-fail preflight checks.
     if let Some(animations) = animations {
         for (clip_idx, anim) in animations.iter().enumerate() {
@@ -1494,13 +1590,15 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
                             "animation[{clip_idx}].samplers[{s_idx}] output count ({out_count}) < expected ({expected_out}) for {interp}"
                         ));
                     }
-                    if let Some(max_t) = in_acc
+                    if let Some(t) = buffers.end_time(in_acc) {
+                        duration = duration.max(t);
+                    } else if let Some(max_t) = in_acc
                         .get("max")
                         .and_then(Value::as_array)
                         .and_then(|a| a.first())
                         .and_then(Value::as_f64)
                     {
-                        if !max_t.is_finite() || max_t < 0.0 {
+                        if !(max_t as f32).is_finite() || max_t < 0.0 {
                             facts.animation_preflight_issues.push(format!(
                                 "animation[{clip_idx}].samplers[{s_idx}] has invalid max timestamp {max_t}"
                             ));
@@ -1547,7 +1645,10 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
                             } else {
                                 targeted.insert(n);
                                 if target_path == "translation" && root_joint_nodes.contains(&n) {
-                                    has_root_motion = true;
+                                    has_root_motion |= sampler_idx
+                                        .and_then(|i| samplers?.get(i))
+                                        .and_then(|sampler| buffers.moves(sampler))
+                                        .unwrap_or(true);
                                 }
                             }
                         }
@@ -1559,6 +1660,7 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
                 name,
                 channel_count,
                 sampler_count,
+                duration_secs: duration,
                 duration_seconds: duration,
                 has_root_motion,
                 targeted_nodes: targeted.len(),
@@ -1638,7 +1740,7 @@ fn probe_mesh_container(
         clips: Vec::new(),
         material_names: Vec::new(),
         companion_uris: Vec::new(),
-        animation_preflight_issues: Vec::new(),
+        ..Default::default()
     };
     if format == "stl"
         && let Ok(header) = read_prefix(path, 84)
@@ -1933,6 +2035,136 @@ mod tests {
             "expected preflight catches for zero keyframes / negative min / out-of-range node: {:?}",
             model.animation_preflight_issues
         );
+    }
+
+    #[test]
+    fn glb_samples_interleaved_geometry_rig_and_animation_without_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hero.glb");
+        let doc = json!({
+            "asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"scene":0,
+            "nodes":[{"name":"mixamorig:Hips","children":[1],"translation":[2,3,4]},
+            {"name":"mixamorig:Spine","mesh":0,"rotation":[0,0,1,0]}],
+            "skins":[{"joints":[0,1]}],"buffers":[{"byteLength":100}],
+            "bufferViews":[{"buffer":0,"byteLength":60,"byteStride":20},
+                {"buffer":0,"byteOffset":60,"byteLength":6},
+                {"buffer":0,"byteOffset":68,"byteLength":8},
+                {"buffer":0,"byteOffset":76,"byteLength":24}],
+            "accessors":[
+                {"bufferView":0,"type":"VEC3","componentType":5126,"count":3,"min":[0,0,0],"max":[1,4,0]},
+                {"bufferView":0,"byteOffset":12,"type":"VEC2","componentType":5126,"count":3},
+                {"bufferView":1,"type":"SCALAR","componentType":5123,"count":3},
+                {"bufferView":2,"type":"SCALAR","componentType":5126,"count":2},
+                {"bufferView":3,"type":"VEC3","componentType":5126,"count":2}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2},
+                {"attributes":{"POSITION":0}}]}],
+            "animations":[{"name":"walk","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],
+                "samplers":[{"input":3,"output":4}]}]
+        });
+        let mut header = serde_json::to_vec(&doc).unwrap();
+        header.resize(header.len().next_multiple_of(4), b' ');
+        let mut bin = Vec::new();
+        for v in [
+            0f32, 0., 0., 0., 0., 1., 0., 0., 0.5, 0., 0., 4., 0., 1., 0.,
+        ] {
+            bin.extend(v.to_le_bytes());
+        }
+        bin.extend([0, 0, 1, 0, 2, 0, 0, 0]);
+        for v in [0f32, 1.25, 0., 0., 0., 1., 0., 0.] {
+            bin.extend(v.to_le_bytes());
+        }
+        let mut bytes = b"glTF".to_vec();
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(((28 + header.len() + bin.len()) as u32).to_le_bytes());
+        bytes.extend((header.len() as u32).to_le_bytes());
+        bytes.extend(b"JSON");
+        bytes.extend(header);
+        bytes.extend((bin.len() as u32).to_le_bytes());
+        bytes.extend(b"BIN\0");
+        bytes.extend(bin);
+        fs::write(&path, &bytes).unwrap();
+        let request = ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: path.to_str().unwrap().to_owned(),
+            project_root: Some(dir.path().to_str().unwrap().to_owned()),
+            limits: Default::default(),
+        };
+        let report = probe_asset_in_process(&request);
+        assert_eq!(report.status, ProbeStatus::Ok);
+        let m = report.model.as_ref().unwrap();
+        assert_eq!(m.rest_bounds, Some([[1., -1., 4.], [2., 3., 4.]]));
+        assert_eq!(m.lod0_triangles, 2);
+        assert_eq!(m.missing_base_color_textures, 2);
+        assert_eq!(m.duplicate_geometry_groups, 1);
+        assert_eq!(m.degenerate_uv_triangles, 1);
+        assert_eq!(m.missing_texcoord_primitives, 1);
+        assert_eq!(m.unchecked_primitives, 0);
+        let rig = &m.skeletons[0];
+        assert_eq!(rig.rig_convention.as_deref(), Some("mixamo"));
+        assert_eq!(rig.matched_humanoid_bones, ["Hips", "Spine"]);
+        assert!(rig.missing_core_humanoid_bones.iter().any(|b| b == "Head"));
+        assert_eq!(m.clips[0].duration_secs, 1.25);
+        assert!(m.clips[0].has_root_motion);
+        let fit = m.recommended_placement.as_ref().unwrap();
+        assert_eq!(fit.uniform_scale, 0.45);
+        assert_eq!(fit.fitted_min[1], 0.);
+        let plan = build_asset_plan(&report, None);
+        assert_eq!(plan["placement"], json!(fit));
+        let wire = serde_json::to_vec(&report).unwrap();
+        let legacy: nara_dev_protocol::probe::ProbeReport = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(legacy.model.unwrap().clips[0].duration_seconds, 1.25);
+        let mut limited = request.clone();
+        limited.limits.max_decoded_buffer_bytes = 99;
+        assert_eq!(
+            probe_asset_in_process(&limited).status,
+            ProbeStatus::ResourceLimit
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn gltf_only_inspects_bounded_companions_and_never_fits_cyclic_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("assets");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("mesh.gltf");
+        fs::write(root.join("mesh.bin"), [0; 36]).unwrap();
+        fs::write(dir.path().join("outside.bin"), [0; 36]).unwrap();
+        let request = ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: path.to_string_lossy().into_owned(),
+            project_root: Some(root.to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        };
+        let mut doc = json!({
+            "asset": {"version": "2.0"}, "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3,
+                "min": [0,0,0], "max": [0,0,0]}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}],
+            "buffers": [{"byteLength": 36}]
+        });
+        let inspect = |doc: &Value| {
+            fs::write(&path, doc.to_string()).unwrap();
+            probe_asset_in_process(&request).model.unwrap()
+        };
+        for (uri, unchecked) in [
+            ("mesh.bin", 0),
+            (
+                "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                0,
+            ),
+            ("../outside.bin", 1),
+        ] {
+            doc["buffers"][0]["uri"] = json!(uri);
+            let model = inspect(&doc);
+            assert_eq!(model.unchecked_primitives, unchecked);
+            assert_eq!(model.recommended_placement.unwrap().uniform_scale, 1.);
+            assert!(gltf::placement(model.rest_bounds.unwrap(), Some(1.8)).is_none());
+        }
+        doc["nodes"][0]["children"] = json!([0]);
+        assert!(inspect(&doc).rest_bounds.is_none());
     }
 
     #[test]

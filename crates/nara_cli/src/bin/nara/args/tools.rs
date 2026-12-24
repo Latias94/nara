@@ -30,9 +30,17 @@ pub(super) fn asset(mut a: Arguments) -> Result<Command, String> {
     match action.as_str() {
         "probe" | "plan" => {
             let mut ram = None;
+            let mut target_height = None;
             let mut path = None;
             while let Some(opt) = a.next_option()? {
                 match opt.to_str() {
+                    Some("--target-height") if action == "plan" && target_height.is_none() => {
+                        let h: f32 = number(&mut a, "--target-height")?;
+                        if !h.is_finite() || h <= 0. {
+                            return Err("--target-height must be finite and positive".into());
+                        }
+                        target_height = Some(h);
+                    }
                     Some("--max-ram-mb") if ram.is_none() => {
                         let mb: u64 = number(&mut a, "--max-ram-mb")?;
                         if !(1..=512).contains(&mb) {
@@ -48,6 +56,7 @@ pub(super) fn asset(mut a: Arguments) -> Result<Command, String> {
                 project: a.project(),
                 path: path.ok_or("missing asset path")?,
                 plan: action == "plan",
+                target_height,
                 ram,
             })
         }
@@ -59,7 +68,8 @@ pub(super) fn asset(mut a: Arguments) -> Result<Command, String> {
             }
             Ok(Command::Scaffold(role))
         }
-        "mv" | "cp" | "apply" | "sprite-slice" | "sprite-atlas" => {
+        "sprite-slice" | "sprite-atlas" => sprite(a, action),
+        "mv" | "cp" | "apply" => {
             let mut paths = vec![];
             let mut dry_run = false;
             while let Some(arg) = a.next_option()? {
@@ -82,6 +92,59 @@ pub(super) fn asset(mut a: Arguments) -> Result<Command, String> {
         }
         _ => Err(format!("unknown asset action '{action}'")),
     }
+}
+fn sprite(mut a: Arguments, action: String) -> Result<Command, String> {
+    let slice = action == "sprite-slice";
+    let mut o = SpriteOptions::default();
+    while let Some(arg) = a.next_option()? {
+        let flag = arg.to_str().unwrap_or_default();
+        let slot = match flag {
+            "--cols" if slice => &mut o.cols,
+            "--rows" if slice => &mut o.rows,
+            "--cell-width" if slice => &mut o.cell_width,
+            "--cell-height" if slice => &mut o.cell_height,
+            "--padding" if !slice => &mut o.padding,
+            "--extrude" if !slice => &mut o.extrude,
+            "--max-size" if !slice => &mut o.max_size,
+            "--allow-rotation" if !slice && !o.allow_rotation => {
+                o.allow_rotation = true;
+                continue;
+            }
+            "--alpha-islands" if slice && !o.alpha_islands => {
+                o.alpha_islands = true;
+                continue;
+            }
+            "--dry-run" if !o.dry_run => {
+                o.dry_run = true;
+                continue;
+            }
+            "--output" if o.output.is_none() => {
+                o.output = Some(text_arg(&mut a, flag)?.into());
+                continue;
+            }
+            _ if is_positional(&arg) => {
+                o.paths.push(arg.into());
+                continue;
+            }
+            _ => return Err(unknown_option(&arg)),
+        };
+        if slot.is_some() {
+            return Err(unknown_option(&arg));
+        }
+        let n = number(&mut a, flag)?;
+        if n == 0 && !matches!(flag, "--padding" | "--extrude") {
+            return Err(format!("{flag} must be positive"));
+        }
+        *slot = Some(n);
+    }
+    if o.paths.is_empty() {
+        return Err("missing sprite source".into());
+    }
+    Ok(Command::Sprite {
+        project: a.project(),
+        action,
+        options: o,
+    })
 }
 pub(super) fn session(mut a: Arguments) -> Result<Command, String> {
     let action = text_arg(&mut a, "session action")?;

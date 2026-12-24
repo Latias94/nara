@@ -309,7 +309,7 @@ fn tool_list_is_exact_and_below_eight_kib() {
         (
             "nara_patch",
             "op",
-            "field_write field_revert lookup_op",
+            "field_write multi_mesh_write field_revert lookup_op",
             "key target_operation proposal",
         ),
         (

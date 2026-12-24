@@ -11,7 +11,11 @@ struct Journal {
     entries: VecDeque<Entry>,
     epoch: u64,
 }
+#[cfg(feature = "render-data")]
+mod multi;
 struct Entry {
+    #[cfg(feature = "render-data")]
+    multi: Option<Box<multi::Receipt>>,
     key: OperationKey,
     public_digest: [u8; 32],
     // A Batch may have a valid bridge prefix followed by a local resolution error.
@@ -140,7 +144,9 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
         | PatchOp::FieldRevert { key, .. }
         | PatchOp::LookupOp { key } => key,
     };
-    if k.session_epoch != s.session_epoch {
+    if k.session_epoch != s.session_epoch
+        || matches!(op, PatchOp::MultiMeshWrite { target, .. } if target.session_epoch != s.session_epoch)
+    {
         r.status = Status::SessionMismatch;
         return Err("session mismatch".into());
     }
@@ -167,6 +173,13 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             r.status = Status::DigestMismatch;
             return Err("operation ID already used with another payload".into());
         }
+        #[cfg(feature = "render-data")]
+        if let Some(receipt) = &entry.multi {
+            r.status = Status::Recorded;
+            r.committed_prefix = 1;
+            r.field_versions.push(receipt.version.clone());
+            return Ok(());
+        }
         let failure = entry.prefix_failure.clone();
         lookup_status(w, s, entry.key, r)?;
         if r.status == Status::Recorded
@@ -183,10 +196,39 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             r.status = Status::NotFoundOrExpired;
             return Ok(());
         }
-        PatchOp::MultiMeshWrite { .. } => {
-            r.status = Status::Rejected;
-            return Err("multi_mesh_write handler pending".into());
+        #[cfg(feature = "render-data")]
+        PatchOp::MultiMeshWrite {
+            target,
+            fence,
+            transform,
+            color,
+            custom,
+            ..
+        } => {
+            fence.matches(stamp)?;
+            return multi::apply(w, r, key(k, public_digest), target, None, |next| {
+                use nara_core::{Affine3A, Mat4, Vec4};
+                if transform.is_none() && color.is_none() && custom.is_none() {
+                    return Err("empty instance edit".into());
+                }
+                if let Some(cols) = transform {
+                    let m = Mat4::from_cols_array(cols);
+                    if !m.is_finite() || m.row(3) != Vec4::W {
+                        return Err("expected a finite affine transform".into());
+                    }
+                    next.transform = Affine3A::from_mat4(m);
+                }
+                if let Some(v) = color {
+                    next.color = Vec4::from_array(*v);
+                }
+                if let Some(v) = custom {
+                    next.custom = Vec4::from_array(*v);
+                }
+                Ok(())
+            });
         }
+        #[cfg(not(feature = "render-data"))]
+        PatchOp::MultiMeshWrite { .. } => return Err("MultiMesh3d requires render-data".into()),
         PatchOp::FieldWrite {
             fence: f,
             expected_revision,
@@ -235,6 +277,19 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                 r.status = Status::DigestMismatch;
                 return Err("target operation digest mismatch".into());
             }
+            #[cfg(feature = "render-data")]
+            if let Some(receipt) = &entry.multi {
+                f.matches(stamp)?;
+                if !stamp.paused || stamp.fixed_tick != receipt.tick {
+                    return Err("instance revert requires pause at the original tick".into());
+                }
+                let (target, owner, before) =
+                    receipt.undo.clone().ok_or("cannot revert a revert")?;
+                return multi::apply(w, r, key(k, public_digest), &target, Some(owner), |v| {
+                    *v = before;
+                    Ok(())
+                });
+            }
             let target = entry.key;
             let revert_key = key(k, public_digest);
             match revert_live_bridge_operation(w, s, stamp.paused, revert_key, target, fence(*f)) {
@@ -252,6 +307,8 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                     record(
                         w,
                         Entry {
+                            #[cfg(feature = "render-data")]
+                            multi: None,
                             key: revert_key,
                             public_digest,
                             prefix_failure: None,
@@ -311,6 +368,8 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
     record(
         w,
         Entry {
+            #[cfg(feature = "render-data")]
+            multi: None,
             key,
             public_digest,
             prefix_failure,

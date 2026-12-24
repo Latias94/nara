@@ -345,6 +345,51 @@ impl MeshPicker<'_, '_> {
     }
 }
 
+/// Read-only diagnostic cast for a host whose pose and layers the caller already resolved.
+pub fn cast_multi_mesh_3d(
+    world: &nara_ecs::World,
+    entity: Entity,
+    transform: Affine3A,
+    ray: Ray3d,
+    max_distance: f32,
+) -> Option<RayPickHit3d> {
+    if !max_distance.is_finite() || max_distance < 0. {
+        return None;
+    }
+    let multi = world.get::<MultiMesh3d>(entity)?;
+    let resolved = AssetResolver::resolve(world, Some(&multi.mesh));
+    let mesh = resolved.value?;
+    let revision = resolved
+        .handle
+        .filter(|_| !mesh.morph_targets().is_empty())
+        .zip(world.get_resource::<Assets<MeshAsset>>())
+        .map(|(handle, assets)| assets.slot_revision(handle));
+    let surface = match world.get::<Pickable3d>(entity) {
+        Some(Pickable3d::Bounds) => Surface::Bounds,
+        _ => Surface::Triangles { double_sided: true },
+    };
+    let mut closest = Closest {
+        ray,
+        hit_origin: ray.origin(),
+        distance: max_distance,
+        hit: None,
+        trees: bvh::QueryBvhs::default(),
+    };
+    multi::visit(
+        &mut closest,
+        Candidate {
+            entity,
+            mesh,
+            transform,
+            surface,
+        },
+        multi,
+        world.get::<MorphWeights3d>(entity),
+        world.get::<SkinnedMesh>(entity),
+        revision,
+    );
+    closest.hit
+}
 struct Closest {
     ray: Ray3d,
     hit_origin: Vec3,

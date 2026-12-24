@@ -414,6 +414,10 @@ fn media_importer(importer: &str) -> bool {
 }
 
 fn probe_media(project: &Path, path: &str, control: &ToolControl<'_>) -> ToolOutput {
+    inspect_media(project, path, control, false)
+}
+
+fn inspect_media(project: &Path, path: &str, control: &ToolControl<'_>, plan: bool) -> ToolOutput {
     let Ok(root) = project.canonicalize() else {
         return ToolOutput::invalid("Project root is unavailable");
     };
@@ -441,6 +445,9 @@ fn probe_media(project: &Path, path: &str, control: &ToolControl<'_>) -> ToolOut
         None => probe::probe_asset_in_process(&request),
     };
     let mut value = json!(report);
+    if plan {
+        value["plan"] = probe::build_asset_plan(&report, None);
+    }
     let ok = report.status == ProbeStatus::Ok;
     value["ok"] = json!(ok);
     ToolOutput { ok, value }
@@ -451,17 +458,7 @@ fn plan(project: &Path, target: Option<&str>, control: &ToolControl<'_>) -> Tool
         && (probe::is_probable_media_path(target)
             || matches!(classify_authoring_filename(target), Some(SuffixClassification::Importer { importer, .. }) if media_importer(importer)))
     {
-        let mut output = probe_media(project, target, control);
-        let detected = output.value["detected_kind"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_owned();
-        output.value["plan"] = json!({
-            "status": "preview",
-            "applied": false,
-            "detected_kind": detected,
-        });
-        return output;
+        return inspect_media(project, target, control, true);
     }
     let report = InspectionContext::open_metadata_only(project).and_then(|context| {
         Ok(context

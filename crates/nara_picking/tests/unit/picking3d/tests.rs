@@ -823,6 +823,10 @@ fn presented_50k_instances_match_direct_ties_layers_and_reject_stale_ordinals() 
     assert_eq!(presented, direct);
     let hit = presented.unwrap();
     assert_eq!((hit.entity, hit.instance_index), (host, Some(31_337)));
+    assert_eq!(
+        hit.instance_revision,
+        Some(world.get::<MultiMesh3d>(host).unwrap().instances.revision())
+    );
     world.get_mut::<MultiMesh3d>(host).unwrap().visible_count = Some(31_337);
     assert_eq!(cast(world), (None, None));
     let mut multi = world.get_mut::<MultiMesh3d>(host).unwrap();
@@ -832,7 +836,13 @@ fn presented_50k_instances_match_direct_ties_layers_and_reject_stale_ordinals() 
         .set_range(31_336, &[record(0.), record(4.)])
         .unwrap();
     let (direct, stale) = cast(world);
-    assert_eq!(direct.unwrap().instance_index, Some(31_336));
+    let direct = direct.unwrap();
+    assert_eq!(direct.instance_index, Some(31_336));
+    assert_eq!(
+        direct.instance_revision,
+        Some(world.get::<MultiMesh3d>(host).unwrap().instances.revision())
+    );
+    assert_ne!(hit.instance_revision, direct.instance_revision);
     assert_eq!(stale, None);
 }
 

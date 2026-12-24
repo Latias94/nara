@@ -91,6 +91,7 @@ pub(super) fn run() -> ExitCode {
                 | Command::Run { project, .. }
                 | Command::Replay { project, .. }
                 | Command::Session { project, .. }
+                | Command::Sprite { project, .. }
                 | Command::Probe { project, .. } => root.clone_from(project),
                 #[cfg(feature = "delivery")]
                 Command::Cook { project, .. }
@@ -230,7 +231,13 @@ fn execute(command: Command, g: &Global) -> Outcome {
             path,
             ram,
             plan,
-        } => tools::probe_asset(&project, &path, ram, plan),
+            target_height,
+        } => tools::probe_asset(&project, &path, ram, plan, target_height),
+        Command::Sprite {
+            project,
+            action,
+            options,
+        } => tools::run_sprite_action(&project, &action, options),
         Command::Scaffold(role) => tools::scaffold(&role),
         Command::Codegen { project, check } => Ok(Report::new(
             json!({"project":project,"check":check,"status":"unavailable","ready":false}),

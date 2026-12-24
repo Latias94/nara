@@ -35,11 +35,11 @@ use crate::{
 mod mesh;
 
 use mesh::MeshPicker;
-pub use mesh::Pickable3d;
 pub use mesh::bvh::{
     MeshBvhCacheStats, clear_mesh_bvh_cache, mesh_bvh_cache_stats, prepare_mesh_bvh,
     set_mesh_bvh_cache_budget_bytes,
 };
+pub use mesh::{Pickable3d, cast_multi_mesh_3d};
 
 /// A hit in world space, measured from the ray origin.
 #[derive(Clone, Copy, Debug, PartialEq)]

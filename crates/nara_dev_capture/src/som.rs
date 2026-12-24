@@ -409,6 +409,23 @@ fn pipeline(device: &wgpu::Device, format: Format, phase: Phase) -> wgpu::Render
     })
 }
 
+/// Project the frozen SoM key to the same JSON address accepted by a live instance write.
+/// Never query the current world here. A later edit must leave a stale capture stale.
+pub fn multi_mesh_instance_address(
+    hit: &SomHitSummary,
+) -> Option<nara_dev_protocol::session_rpc::MultiMeshInstanceAddress> {
+    let key = &hit.key;
+    (hit.kind == SomDrawKind::MultiMesh3d && key.address.scene_instance_id != 0).then(|| {
+        nara_dev_protocol::session_rpc::MultiMeshInstanceAddress {
+            session_epoch: key.session_epoch,
+            scene_instance: key.address.scene_instance_id,
+            entity_uuid: key.address.entity_uuid.clone(),
+            instance_index: key.instance_index,
+            instance_revision: key.instance_revision,
+        }
+    })
+}
+
 pub(crate) fn summarize(
     snapshot: &FrozenCaptureSnapshot,
     ids: &mut [u32],
@@ -449,4 +466,61 @@ pub(crate) fn summarize(
     }
     hits.sort_by_key(|h| h.som_id);
     hits
+}
+
+#[cfg(all(test, feature = "3d"))]
+#[test]
+fn multimesh_hit_json_tracks_only_the_edited_scene_buffer() {
+    use nara_core::{Vec3, Vec4};
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_scene::{EntityIdentity, SceneInstanceId, SceneMember, spatial::GlobalTransform};
+    let mut world = nara_ecs::World::new();
+    let uuid = "b77b1875-a263-4fd1-b493-c73b4c69104a";
+    let records = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 4]).unwrap();
+    let [a, b] = [1, 2].map(|id| {
+        world
+            .spawn((
+                SceneMember(SceneInstanceId::from_raw(id)),
+                EntityIdentity(uuid.parse().unwrap()),
+                GlobalTransform::default(),
+                MultiMesh3d::from_mesh(
+                    nara_render_3d::geometry::cuboid(Vec3::ONE).unwrap(),
+                    records.clone(),
+                ),
+            ))
+            .id()
+    });
+    for changed in [false, true] {
+        if changed {
+            world
+                .get_mut::<MultiMesh3d>(b)
+                .unwrap()
+                .instances
+                .edit_batch(|batch| batch.update(3, |v| v.color = Vec4::X))
+                .unwrap();
+        }
+        let snapshot = FrozenCaptureSnapshot::extract(&world, 7);
+        let hits = summarize(&snapshot, &mut [1, 2, 3, 4, 5, 6, 7, 8], 4);
+        assert_eq!(hits.len(), 8);
+        for (i, hit) in hits.iter().enumerate() {
+            let row = serde_json::json!(hit);
+            let key = &row["key"];
+            assert_eq!(key["address"]["scene_instance_id"], 1 + i / 4);
+            assert_eq!(key["address"]["entity_uuid"], uuid);
+            assert_eq!(key["instance_index"], i % 4);
+            let host = [a, b][i / 4];
+            let revision = world.get::<MultiMesh3d>(host).unwrap().instances.revision();
+            assert_eq!(
+                serde_json::json!(multi_mesh_instance_address(hit).unwrap()),
+                serde_json::json!({
+                    "session_epoch": 7, "scene_instance": 1 + i / 4, "entity_uuid": uuid,
+                    "instance_index": i % 4, "instance_revision": revision
+                })
+            );
+            assert_eq!(
+                key["instance_revision"].as_u64().unwrap() > records.revision(),
+                changed && i >= 4
+            );
+        }
+    }
 }

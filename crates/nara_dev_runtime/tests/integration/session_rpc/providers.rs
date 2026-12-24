@@ -312,19 +312,7 @@ fn patch_round_trip_deduplicates_checks_fences_and_reverts() {
         ScenePlugin,
     ))
     .unwrap();
-    let entity: nara_core::EntityUuid = "b77b1875-a263-4fd1-b493-c73b4c69104a".parse().unwrap();
-    // Empty schema-set fingerprint in the NSCN v1 header.
-    let mut bytes = b"NSCN\x01\x00\x00\x00".to_vec();
-    bytes.extend(1u32.to_le_bytes());
-    bytes.extend([0; 4]);
-    bytes.extend([
-        0xb6, 0x82, 0x47, 0x2c, 0xe1, 0xe7, 0x0b, 0x28, 0x89, 0x6e, 0xe6, 0xf7, 0x62, 0x15, 0xf6,
-        0xbe,
-    ]);
-    bytes.extend([0; 8]);
-    bytes.extend(entity.as_uuid().into_bytes());
-    bytes.extend((-1i32).to_le_bytes());
-    bytes.extend([0; 8]);
+    let (entity, bytes) = scene_bytes();
     let w = app.world_mut().unwrap();
     let instance = switch_scene_asset_sync(
         w,
@@ -804,3 +792,23 @@ fn audio_reports_default_limit_even_without_an_explicit_limit() {
     assert_eq!(r.data["players"].as_array().unwrap().len(), 128);
     assert!(r.truncated);
 }
+
+fn scene_bytes() -> (nara_core::EntityUuid, Vec<u8>) {
+    let entity: nara_core::EntityUuid = "b77b1875-a263-4fd1-b493-c73b4c69104a".parse().unwrap();
+    // Empty schema-set fingerprint in the NSCN v1 header.
+    let mut bytes = b"NSCN\x01\x00\x00\x00".to_vec();
+    bytes.extend(1u32.to_le_bytes());
+    bytes.extend([0; 4]);
+    bytes.extend([
+        0xb6, 0x82, 0x47, 0x2c, 0xe1, 0xe7, 0x0b, 0x28, 0x89, 0x6e, 0xe6, 0xf7, 0x62, 0x15, 0xf6,
+        0xbe,
+    ]);
+    bytes.extend([0; 8]);
+    bytes.extend(entity.as_uuid().into_bytes());
+    bytes.extend((-1i32).to_le_bytes());
+    bytes.extend([0; 8]);
+    (entity, bytes)
+}
+
+#[cfg(feature = "picking-3d")]
+mod multimesh;
