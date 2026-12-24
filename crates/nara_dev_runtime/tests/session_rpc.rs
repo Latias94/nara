@@ -1,0 +1,374 @@
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+use SessionRpcRequest as Request;
+use SessionRpcResponse as Response;
+use nara_app::{App, FixedTime, RuntimeInstance, RuntimeTimeSettings};
+use nara_dev_protocol::{
+    dev_channel::{
+        DevChannelClient, DevChannelFrame, DevChannelHost, DevControlCommand as Command,
+        DevControlEvent as Event, DevControlRequest, DevFrameKind,
+    },
+    session_rpc::*,
+};
+use nara_dev_runtime::{
+    DevLaunchMode, DevRuntimeBindingsPlugin, DevRuntimeHost, DevRuntimeProviders,
+};
+use nara_ecs::{Entity, World};
+use std::time::{Duration, Instant};
+
+struct Session {
+    peer: DevChannelHost,
+    host: DevRuntimeHost,
+    rt: RuntimeInstance,
+    lease: u64,
+    events: Vec<DevEventEnvelope>,
+}
+impl Session {
+    fn start(app: App) -> Self {
+        Self::with_mode(app, DevLaunchMode::Headless)
+    }
+    fn with_mode(mut app: App, mode: DevLaunchMode) -> Self {
+        app.add_plugin(DevRuntimeBindingsPlugin).unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<RuntimeTimeSettings>()
+            .set_paused(true);
+        let mut peer = DevChannelHost::bind().unwrap();
+        let mut bootstrap = vec![];
+        peer.write_bootstrap(&mut bootstrap).unwrap();
+        let client = DevChannelClient::connect(peer.address(), bootstrap.as_slice()).unwrap();
+        let host = DevRuntimeHost::new(mode, Some(client));
+        let rt = RuntimeInstance::start(app).unwrap();
+        let mut session = Self {
+            peer,
+            host,
+            rt,
+            lease: 0,
+            events: vec![],
+        };
+        let Event::LeaseGranted { lease_id } = session.control(Command::AcquireLease {
+            client_id: "test".into(),
+        }) else {
+            panic!()
+        };
+        session.lease = lease_id;
+        session
+    }
+    fn poll(&mut self) {
+        self.host.poll_commands(&mut self.rt).unwrap();
+        if self.rt.pending_control().is_some()
+            || self.rt.state() == nara_app::RuntimeState::Stopping
+        {
+            self.rt.drive(Duration::ZERO).unwrap();
+        }
+    }
+    fn send(&mut self, f: DevChannelFrame) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.poll();
+            match self.peer.send_frame(f.clone()) {
+                Ok(seq) => return seq,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            };
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now()
+        }
+    }
+    fn receive(&mut self, seq: u64) -> DevChannelFrame {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.poll();
+            while let Some(frame) = self.peer.try_recv().unwrap() {
+                if frame.kind == DevFrameKind::Ack && frame.sequence == seq {
+                    return frame;
+                }
+                if let Ok(e) = wire::decode_event(&frame) {
+                    self.events.push(e)
+                }
+            }
+            assert!(Instant::now() < deadline, "missing reply {seq}");
+            std::thread::yield_now()
+        }
+    }
+    fn control(&mut self, command: Command) -> Event {
+        let seq = self.send(
+            DevControlRequest {
+                command,
+                lease_id: (self.lease != 0).then_some(self.lease),
+            }
+            .into_frame(),
+        );
+        Event::from_frame(&self.receive(seq)).unwrap()
+    }
+    fn rpc(&mut self, r: Request) -> Response {
+        let seq = self.send(wire::encode_request(&r).unwrap());
+        wire::decode_response(&self.receive(seq)).unwrap()
+    }
+    fn observe(&mut self, view: ObserveView, filter: ObserveFilter) -> ObserveResponse {
+        let r = self.rpc(Request::Observe(ObserveRequest {
+            view,
+            filter,
+            fence: None,
+            max_bytes: None,
+        }));
+        let Response::Observe(r) = r else {
+            panic!("{r:?}")
+        };
+        r
+    }
+    fn run(&mut self, op: RunOp) -> RunResponse {
+        let r = self.rpc(Request::Run(RunRequest {
+            lease_id: self.lease,
+            op,
+        }));
+        let Response::Run(r) = r else { panic!("{r:?}") };
+        r
+    }
+    fn checkpoint(&mut self, op: CheckpointOp) -> CheckpointResponse {
+        let lease_id = (!matches!(op, CheckpointOp::Capabilities)).then_some(self.lease);
+        let r = self.rpc(Request::Checkpoint(CheckpointRequest { lease_id, op }));
+        let Response::Checkpoint(r) = r else {
+            panic!("{r:?}")
+        };
+        r
+    }
+    fn mutate(&mut self, f: impl FnOnce(&mut World)) {
+        self.rt
+            .with_driver_scope(|scope| scope.with_world_mut(f))
+            .unwrap();
+    }
+}
+fn step(ticks: u32) -> RunOp {
+    RunOp::StepFixed {
+        ticks,
+        inputs: vec![],
+        actions: vec![],
+    }
+}
+fn until(condition: StepUntilCondition) -> RunOp {
+    RunOp::StepUntil {
+        max_ticks: 10,
+        condition,
+        inputs: vec![],
+        actions: vec![],
+    }
+}
+#[test]
+fn stamp_fences_lease_limits_and_exact_step_until() {
+    let mut s = Session::start(App::new());
+    let stamp = s.observe(ObserveView::Status, Default::default()).stamp;
+    assert!(stamp.paused);
+    assert!(
+        matches!(s.rpc(Request::Observe(ObserveRequest{view:ObserveView::Snapshot,filter:Default::default(),fence:Some(SessionFence{fixed_tick:Some(123),..Default::default()}),max_bytes:None})),Response::Error{code,..} if code=="fence_mismatch")
+    );
+    for (lease_id, ticks, expected) in [
+        (0, 1, "lease_required"),
+        (s.lease, 0, "invalid_run"),
+        (s.lease, 1025, "invalid_run"),
+    ] {
+        assert!(
+            matches!(s.rpc(Request::Run(RunRequest{lease_id,op:step(ticks)})),Response::Error{code,..} if code==expected)
+        )
+    }
+    assert_eq!(
+        s.observe(ObserveView::Snapshot, Default::default()).stamp,
+        stamp
+    );
+    let r = s.run(until(StepUntilCondition::FixedTick { target: 3 }));
+    assert_eq!((r.ticks_executed, r.condition_met), (3, Some(true)));
+    assert_eq!(
+        s.run(until(StepUntilCondition::ActionQueueIdle))
+            .ticks_executed,
+        0
+    );
+    assert_eq!(
+        s.run(until(StepUntilCondition::FixedTick { target: 100 }))
+            .condition_met,
+        Some(false)
+    );
+    assert_eq!(
+        s.run(RunOp::HostFrame { inputs: vec![] }).stamp.fixed_tick,
+        13
+    );
+}
+#[derive(Clone, nara_ecs::Component)]
+struct Score(u64);
+impl nara_app::FixedCheckpoint for Score {
+    const KEY: &'static str = "test.score";
+    fn encode(&self, _: &World, _: Entity, out: &mut nara_app::FixedBytes<'_>) {
+        out.u64(self.0)
+    }
+    fn same_fixed_state(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+#[test]
+fn checkpoint_admission_restore_despawn_and_drop() {
+    use CheckpointOp::*;
+    use CheckpointOutcomeStatus as Status;
+    let mut rejected = Session::start(App::new());
+    assert!(!rejected.checkpoint(Capabilities).admission.admitted);
+    assert_eq!(
+        rejected.checkpoint(Capture { label: None }).status,
+        Status::Rejected
+    );
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Score>().unwrap();
+    let e = app.world_mut().unwrap().spawn(Score(9)).id();
+    let mut s = Session::start(app);
+    assert!(s.checkpoint(Capabilities).admission.admitted);
+    let captured = s.checkpoint(Capture { label: None });
+    assert_eq!(captured.status, Status::Captured);
+    let checkpoint_id = captured.checkpoint_id.unwrap();
+    s.mutate(|w| w.get_mut::<Score>(e).unwrap().0 = 15);
+    s.run(step(2));
+    assert_eq!(
+        s.checkpoint(Rollback { checkpoint_id }).status,
+        Status::Restored
+    );
+    assert_eq!(s.rt.world().get::<Score>(e).unwrap().0, 9);
+    s.mutate(|w| {
+        w.despawn(e);
+    });
+    let failure = s.checkpoint(Rollback { checkpoint_id });
+    assert_eq!(failure.status, Status::Rejected);
+    assert!(failure.recommend_disposable_session);
+    assert!(failure.reason.unwrap().contains("despawned"));
+    assert_eq!(s.checkpoint(Drop { checkpoint_id }).status, Status::Dropped);
+}
+#[test]
+fn event_pressure_does_not_starve_pause_and_stop() {
+    use nara_dev_protocol::events::{EventChannel, EventLevel};
+    let mut s = Session::start(App::new());
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .add_event_drain(std::sync::Arc::new(|_| {
+                vec![
+                    DevEventEnvelope {
+                        channel: EventChannel::Runtime,
+                        level: EventLevel::Info,
+                        session_epoch: None,
+                        fixed_tick: None,
+                        frame_index: None,
+                        scene_revision: None,
+                        code: None,
+                        message: "example".into(),
+                        data_json: None
+                    };
+                    32
+                ]
+            }))
+    });
+    for control in [Command::Pause, Command::Stop] {
+        let frame = wire::encode_request(&Request::Run(RunRequest {
+            lease_id: s.lease,
+            op: step(1024),
+        }))
+        .unwrap();
+        s.send(frame);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.host.stepping_fixed() {
+            s.poll();
+            assert!(Instant::now() < deadline)
+        }
+        assert!(matches!(s.control(control), Event::Paused | Event::Stopped));
+        assert!(s.rt.world().resource::<FixedTime>().tick() < 1024);
+    }
+    assert!(s.events.iter().any(|e| e.session_epoch.is_some()));
+}
+#[cfg(all(
+    feature = "scene",
+    feature = "animation",
+    feature = "sprite-anim",
+    feature = "render-data",
+    feature = "ui-inspect",
+    feature = "audio",
+    feature = "physics-3d",
+    feature = "picking-3d"
+))]
+#[path = "session_rpc/providers.rs"]
+mod providers;
+
+#[cfg(feature = "asset")]
+#[test]
+fn sync_requires_a_new_presentation_and_rejects_headless() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let request = |lease_id| {
+        Request::Sync(SyncRequest {
+            lease_id,
+            target_stage: ReloadSyncStage::Presented,
+            paths: vec![],
+            timeout_ms: Some(5000),
+        })
+    };
+    let mut headless = Session::start(App::new());
+    let Response::Sync(receipt) = headless.rpc(request(headless.lease)) else {
+        panic!()
+    };
+    assert_eq!(receipt.reason, Some(ReloadSyncReason::UnsupportedMode));
+    let mut s = Session::with_mode(App::new(), DevLaunchMode::Offscreen);
+    let frame = Arc::new(AtomicU64::new(1));
+    let output = frame.clone();
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .set_output(move |_: &World| Some(output.load(Ordering::Acquire)))
+    });
+    let seq = s.send(wire::encode_request(&request(s.lease)).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !s
+        .rt
+        .world()
+        .resource::<DevRuntimeProviders>()
+        .take_paused_present_request()
+    {
+        s.poll();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now()
+    }
+    frame.store(2, Ordering::Release);
+    let Response::Sync(r) = wire::decode_response(&s.receive(seq)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(r.output_frame_index, Some(2));
+    assert_eq!(r.reached_stage, Some(ReloadSyncStage::Presented));
+    assert_eq!(s.rt.world().resource::<FixedTime>().tick(), 0);
+}
+#[test]
+fn incompatible_plugin_denies_capture_even_with_checkpoints() {
+    use nara_app::{
+        Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
+    };
+    struct Watch;
+    impl Plugin for Watch {
+        fn declaration() -> &'static PluginDeclaration {
+            const DECL: PluginDeclaration =
+                PluginDeclaration::new(PluginId::new("test.watch"), PluginCategory::Platform)
+                    .with_rollback_compatibility(RollbackCompatibility::Incompatible {
+                        reason: "external state",
+                    });
+            &DECL
+        }
+        fn build(&self, _: &mut App) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+    let mut app = App::new();
+    app.add_plugin(Watch).unwrap();
+    app.register_fixed_checkpoint::<Score>().unwrap();
+    let mut s = Session::start(app);
+    let result = s.checkpoint(CheckpointOp::Capture { label: None });
+    assert!(result.recommend_disposable_session);
+    assert_eq!(result.status, CheckpointOutcomeStatus::Rejected);
+    assert_eq!(
+        result.admission.incompatible_plugins[0].plugin_id,
+        "test.watch"
+    );
+    assert_eq!(
+        s.checkpoint(CheckpointOp::Rollback { checkpoint_id: 1 })
+            .status,
+        CheckpointOutcomeStatus::Rejected
+    );
+}

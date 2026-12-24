@@ -1,0 +1,432 @@
+use super::*;
+use crate::{DevSyncPoll, providers::pump_maintenance};
+use SessionRpcResponse as Response;
+use nara_app::{FixedTime, RuntimeTimeSettings};
+use serde_json::{Value, json};
+
+pub(super) fn error(code: &str, message: impl ToString) -> Response {
+    Response::Error {
+        code: code.into(),
+        message: message.to_string(),
+    }
+}
+pub(super) fn scoped<R>(
+    runtime: &mut impl DevRuntimeDriver,
+    f: impl FnOnce(&mut World) -> R,
+) -> Result<R, Box<Response>> {
+    let outcome = runtime
+        .with_driver_scope(|s| s.with_world_mut(f))
+        .map_err(|e| error("runtime_scope", e))?;
+    if let Some(fault) = outcome.post_operation_fault {
+        return Err(Box::new(error("runtime_fault", format!("{fault:?}"))));
+    }
+    Ok(outcome.output)
+}
+fn admission(a: RollbackAdmission) -> RollbackAdmissionReport {
+    RollbackAdmissionReport {
+        admitted: a.admitted,
+        registered_checkpoints: a.registered_checkpoints,
+        world_tainted: a.world_tainted,
+        incompatible_plugins: a
+            .incompatible_plugins
+            .into_iter()
+            .map(|(id, reason)| IncompatiblePluginInfo {
+                plugin_id: id.as_str().into(),
+                compatibility: "incompatible".into(),
+                reason: Some(reason.into()),
+            })
+            .collect(),
+        unknown_plugins: a
+            .unknown_plugins
+            .into_iter()
+            .map(|id| id.as_str().into())
+            .collect(),
+    }
+}
+impl DevRuntimeHost {
+    pub(super) fn stamp(&self, w: &World) -> SessionSampleStamp {
+        let paused = w
+            .get_resource::<RuntimeTimeSettings>()
+            .is_some_and(RuntimeTimeSettings::paused);
+        SessionSampleStamp {
+            session_epoch: self.session_epoch,
+            control_gen: self.control_gen,
+            fixed_tick: w.get_resource::<FixedTime>().map_or(0, FixedTime::tick),
+            frame_index: w
+                .get_resource::<RuntimeFrameStatus>()
+                .map_or(0, |s| s.frame),
+            paused,
+            scene_revision: w
+                .get_resource::<DevRuntimeProviders>()
+                .and_then(|p| p.scene_revision.as_ref())
+                .map_or(0, |f| f(w)),
+            sample_phase: Some(if paused {
+                SessionSamplePhase::Paused
+            } else {
+                SessionSamplePhase::PostFixed
+            }),
+        }
+    }
+    pub(super) fn respond(&mut self, seq: u64, r: Response) {
+        if let Ok(frame) = wire::encode_response(seq, &r)
+            .or_else(|e| wire::encode_response(seq, &error("response_too_large", e)))
+        {
+            self.rpc_replies.push_back(frame);
+        }
+    }
+    pub(super) fn send_rpc(&mut self) -> io::Result<bool> {
+        let Some(c) = &self.channel else {
+            return Ok(true);
+        };
+        while let Some(frame) = self.rpc_replies.front() {
+            match c.sender().send_frame(frame.clone()) {
+                Ok(_) => {
+                    self.rpc_replies.pop_front();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+    pub(super) fn poll_rpc(&mut self, rt: &mut impl DevRuntimeDriver) -> io::Result<()> {
+        if self.send_rpc()? {
+            for _ in 0..8 {
+                let Some(frame) = self.channel.as_ref().unwrap().try_recv_rpc()? else {
+                    break;
+                };
+                let seq = frame.sequence;
+                let reply = match wire::decode_request(&frame) {
+                    Ok(req) => self.dispatch(rt, seq, req),
+                    Err(e) => Some(error("invalid_request", e)),
+                };
+                if let Some(reply) = reply {
+                    self.respond(seq, reply)
+                }
+            }
+        }
+        self.advance_run(rt);
+        if let Some((seq, id)) = self.sync {
+            let applicable = self.readiness.output_applicable;
+            let result = scoped(rt, |w| {
+                let p = w.get_resource::<DevRuntimeProviders>()?;
+                let poll = p.sync_poll.clone()?;
+                let output = p.output_status(w);
+                Some(poll(w, id, applicable, output))
+            });
+            let reply = match result {
+                Ok(Some(DevSyncPoll::Pending { needs_present })) => {
+                    if needs_present && self.stamp(rt.world()).paused && !self.sync_wake_sent {
+                        self.sync_wake_sent = true;
+                        rt.world()
+                            .resource::<DevRuntimeProviders>()
+                            .request_paused_present()
+                    }
+                    None
+                }
+                Ok(Some(DevSyncPoll::Complete(r))) => Some(Response::Sync(r)),
+                Ok(None) => Some(error("unsupported_sync", "missing sync poll handler")),
+                Err(e) => Some(*e),
+            };
+            if let Some(reply) = reply {
+                self.sync = None;
+                self.respond(seq, reply)
+            }
+        }
+        self.send_rpc()?;
+        let drains = rt
+            .world()
+            .get_resource::<DevRuntimeProviders>()
+            .map(|p| p.event_drains.clone())
+            .unwrap_or_default();
+        if !drains.is_empty()
+            && let Ok(events) = scoped(rt, |w| {
+                drains
+                    .iter()
+                    .flat_map(|f| f(w))
+                    .take(256)
+                    .collect::<Vec<_>>()
+            })
+        {
+            let stamp = self.stamp(rt.world());
+            for mut e in events {
+                e.session_epoch = Some(self.session_epoch);
+                e.fixed_tick.get_or_insert(stamp.fixed_tick);
+                e.frame_index.get_or_insert(stamp.frame_index);
+                e.scene_revision
+                    .get_or_insert_with(|| stamp.scene_revision.to_string());
+                if let Ok(frame) = wire::encode_event(&e)
+                    && self
+                        .channel
+                        .as_ref()
+                        .unwrap()
+                        .sender()
+                        .send_frame(frame)
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn dispatch(
+        &mut self,
+        rt: &mut impl DevRuntimeDriver,
+        seq: u64,
+        req: SessionRpcRequest,
+    ) -> Option<Response> {
+        use SessionRpcRequest as R;
+        let lease = match &req {
+            R::Observe(q) => return Some(self.observe_rpc(rt, q)),
+            R::Checkpoint(q) if matches!(q.op, CheckpointOp::Capabilities) => {
+                return Some(self.checkpoint(rt, &q.op));
+            }
+            R::Checkpoint(q) => q.lease_id,
+            R::Patch(q) => Some(q.lease_id),
+            R::Run(q) => Some(q.lease_id),
+            R::Sync(q) => Some(q.lease_id),
+        };
+        if self.lease.as_ref().is_none_or(|l| Some(l.id) != lease) {
+            return Some(error(
+                "lease_required",
+                "an active mutation lease is required",
+            ));
+        }
+        if self.pending.is_some() || self.run.is_some() {
+            return Some(error("busy", "control or run pending"));
+        }
+        let stamp = self.stamp(rt.world());
+        Some(match req {
+            R::Observe(_) => unreachable!(),
+            R::Checkpoint(q) => self.checkpoint(rt, &q.op),
+            R::Run(q) => match super::run::ActiveRun::new(seq, q.op, stamp) {
+                Ok(r) => {
+                    self.run = Some(r);
+                    return None;
+                }
+                Err(e) => error("invalid_run", e),
+            },
+            R::Patch(q) => {
+                let Some(handler) = rt
+                    .world()
+                    .get_resource::<DevRuntimeProviders>()
+                    .and_then(|p| p.patch_handler.clone())
+                else {
+                    return Some(error("unsupported_patch", "missing patch handler"));
+                };
+                match scoped(rt, |w| {
+                    let r = handler(w, &q, stamp);
+                    let changed = (r.status != PatchOutcomeStatus::Recorded
+                        && r.committed_prefix > 0)
+                        || matches!(
+                            r.status,
+                            PatchOutcomeStatus::Applied | PatchOutcomeStatus::Reverted
+                        );
+                    if changed && stamp.paused {
+                        pump_maintenance(w);
+                        w.resource::<DevRuntimeProviders>().request_paused_present();
+                    }
+                    (r, changed)
+                }) {
+                    Ok((mut r, changed)) => {
+                        if changed {
+                            self.control_gen += 1;
+                        }
+                        r.stamp = self.stamp(rt.world());
+                        Response::Patch(r)
+                    }
+                    Err(e) => *e,
+                }
+            }
+            R::Sync(q) => {
+                if self.sync.is_some() {
+                    return Some(error("busy", "sync pending"));
+                }
+                let Some(p) = rt.world().get_resource::<DevRuntimeProviders>() else {
+                    return Some(error("unsupported_sync", "missing providers"));
+                };
+                let (Some(begin), Some(_)) = (p.sync_begin.clone(), &p.sync_poll) else {
+                    return Some(error("unsupported_sync", "missing sync handlers"));
+                };
+                let output = p.output_status(rt.world());
+                match scoped(rt, |w| begin(w, &q, output)) {
+                    Ok(Ok(id)) => {
+                        self.sync = Some((seq, id));
+                        self.sync_wake_sent = false;
+                        return None;
+                    }
+                    Ok(Err(r)) => Response::Sync(r),
+                    Err(e) => *e,
+                }
+            }
+        })
+    }
+    fn observe_rpc(&self, rt: &impl DevRuntimeDriver, q: &ObserveRequest) -> Response {
+        let w = rt.world();
+        let stamp = self.stamp(w);
+        if let Some(f) = q.fence
+            && let Err(field) = f.matches(stamp)
+        {
+            return error("fence_mismatch", field);
+        }
+        let p = w.get_resource::<DevRuntimeProviders>();
+        let views = p
+            .into_iter()
+            .flat_map(|p| p.observe_views.keys().copied())
+            .chain([ObserveView::Status, ObserveView::Snapshot])
+            .collect::<Vec<_>>();
+        let mut r = ObserveResponse {
+            stamp,
+            view: q.view,
+            truncated: false,
+            total_items: 1,
+            data: Value::Null,
+        };
+        match q.view {
+            ObserveView::Status => {
+                let a = rt.rollback_admission();
+                r.data = json!({"readiness":self.readiness,"stamp":stamp,
+                    "mode":self.readiness.active_mode,"paused":stamp.paused,"views":views,
+                    "rollback":{"admitted":a.admitted,"registered_checkpoints":a.registered_checkpoints,"world_tainted":a.world_tainted,
+                    "incompatible_plugins":a.incompatible_plugins.len(),"unknown_plugins":a.unknown_plugins.len()}})
+            }
+            ObserveView::Snapshot => {
+                r.data = json!({"entity_count":w.entities().len()});
+                for (view, key) in [
+                    (ObserveView::Camera, "cameras"),
+                    (ObserveView::Ui, "ui_surfaces"),
+                    (ObserveView::Animation, "animation_warnings"),
+                    (ObserveView::Perf, "perf"),
+                ] {
+                    if let Some(f) = p.and_then(|p| p.observe_views.get(&view)) {
+                        let mut request = q.clone();
+                        request.view = view;
+                        request.filter.limit = Some(3);
+                        if let Ok(sample) = f(w, &request, stamp) {
+                            r.data[key] = match view {
+                                ObserveView::Perf => sample.data,
+                                ObserveView::Animation => sample.data["warnings"].clone(),
+                                _ => json!(sample.total_items),
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let Some(f) = p.and_then(|p| p.observe_views.get(&q.view)) else {
+                    return error("unsupported_view", format!("{:?}", q.view));
+                };
+                r = match f(w, q, stamp) {
+                    Ok(r) => r,
+                    Err(e) => return error("observe_failed", e),
+                };
+                // Descriptors stay discoverable even when this session cannot invoke them.
+                if matches!(q.view, ObserveView::Components | ObserveView::Entities)
+                    && (self.lease.is_none() || self.pending.is_some() || self.run.is_some())
+                    && let Some(ids) = r
+                        .data
+                        .get_mut("callable_actions")
+                        .and_then(Value::as_array_mut)
+                {
+                    ids.clear();
+                }
+            }
+        }
+        bounded(
+            r,
+            q.max_bytes
+                .unwrap_or(DEFAULT_OBSERVE_SUMMARY_BYTES)
+                .min(MAX_OBSERVE_FOCUSED_BYTES) as usize,
+        )
+    }
+    fn checkpoint(&mut self, rt: &mut impl DevRuntimeDriver, op: &CheckpointOp) -> Response {
+        use CheckpointOutcomeStatus as S;
+        let a = admission(rt.rollback_admission());
+        let mut id = None;
+        let result = match *op {
+            CheckpointOp::Capabilities => Ok(S::Capabilities),
+            CheckpointOp::Drop { checkpoint_id } => {
+                id = Some(checkpoint_id);
+                self.checkpoints
+                    .remove(&checkpoint_id)
+                    .map(|_| S::Dropped)
+                    .ok_or_else(|| "unknown checkpoint".to_string())
+            }
+            _ if !a.admitted => Err(if a.world_tainted {
+                FixedCheckpointError::TaintedWorld.to_string()
+            } else {
+                format!(
+                    "rollback not admitted: {} checkpoints, incompatible plugins {:?}, unknown plugins {:?}",
+                    a.registered_checkpoints, a.incompatible_plugins, a.unknown_plugins
+                )
+            }),
+            CheckpointOp::Capture { .. } => rt
+                .capture_fixed_timeline()
+                .map(|snap| {
+                    let key = self.next_checkpoint_id;
+                    self.next_checkpoint_id += 1;
+                    self.checkpoints.insert(key, snap);
+                    id = Some(key);
+                    S::Captured
+                })
+                .map_err(|e| e.to_string()),
+            CheckpointOp::Rollback { checkpoint_id } => {
+                id = Some(checkpoint_id);
+                self.checkpoints
+                    .get(&checkpoint_id)
+                    .ok_or_else(|| "unknown checkpoint".to_string())
+                    .and_then(|snap| rt.restore_fixed_timeline(snap).map_err(|e| e.to_string()))
+                    .map(|()| S::Restored)
+            }
+        };
+        if matches!(result, Ok(S::Captured | S::Restored | S::Dropped)) {
+            self.control_gen += 1;
+        }
+        let admission = admission(rt.rollback_admission());
+        Response::Checkpoint(CheckpointResponse {
+            stamp: self.stamp(rt.world()),
+            status: result.as_ref().copied().unwrap_or(S::Rejected),
+            checkpoint_id: id,
+            recommend_disposable_session: !admission.admitted || result.is_err(),
+            reason: result.err(),
+            admission,
+        })
+    }
+}
+// Reduce the largest lists first, keeping the summary and original item count intact.
+fn shrink(v: &mut Value) -> bool {
+    match v {
+        Value::Array(a) if !a.is_empty() => {
+            a.truncate(a.len() / 2);
+            true
+        }
+        Value::Object(o) => {
+            let mut lists = o
+                .values_mut()
+                .filter(|v| v.is_array() || v.is_object())
+                .collect::<Vec<_>>();
+            lists.sort_by_cached_key(|v| {
+                std::cmp::Reverse(serde_json::to_vec(v).map_or(0, |b| b.len()))
+            });
+            lists.into_iter().any(shrink)
+        }
+        _ => false,
+    }
+}
+fn bounded(r: ObserveResponse, limit: usize) -> Response {
+    let mut response = Response::Observe(r);
+    while serde_json::to_vec(&response).map_or(usize::MAX, |v| v.len()) > limit {
+        let Response::Observe(r) = &mut response else {
+            unreachable!()
+        };
+        r.truncated = true;
+        if r.data.is_null() {
+            return error("budget_too_small", "observe envelope exceeds max_bytes");
+        }
+        if !shrink(&mut r.data) {
+            r.data = Value::Null;
+        }
+    }
+    response
+}

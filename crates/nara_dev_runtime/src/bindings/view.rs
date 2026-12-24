@@ -1,0 +1,78 @@
+pub(super) use nara_dev_protocol::session_rpc::*;
+pub(super) use nara_ecs::World;
+pub(super) use serde_json::{Value, json};
+
+pub(super) fn response(
+    q: &ObserveRequest,
+    stamp: SessionSampleStamp,
+    total_items: usize,
+    data: Value,
+) -> ObserveResponse {
+    ObserveResponse {
+        stamp,
+        view: q.view,
+        total_items,
+        truncated: q.filter.limit.is_some_and(|n| n < total_items),
+        data,
+    }
+}
+#[cfg(any(
+    feature = "scene",
+    feature = "audio",
+    feature = "render-data",
+    feature = "animation",
+    feature = "sprite-anim",
+    feature = "physics-2d",
+    feature = "physics-3d"
+))]
+pub(super) fn entities(w: &World) -> impl Iterator<Item = nara_ecs::Entity> + '_ {
+    w.archetypes()
+        .iter()
+        .flat_map(|a| a.entities().iter().map(|e| e.id()))
+}
+#[cfg(any(
+    feature = "scene",
+    feature = "audio",
+    feature = "render-data",
+    feature = "animation",
+    feature = "sprite-anim",
+    feature = "physics-3d",
+    feature = "picking-2d",
+    feature = "picking-3d"
+))]
+pub(super) fn label(w: &World, e: nara_ecs::Entity) -> String {
+    #[cfg(feature = "scene")]
+    {
+        if let Some(id) = w.get::<nara_scene::EntityIdentity>(e) {
+            return id.0.to_string();
+        }
+        if let Some(n) = w.get::<nara_scene::Name>(e) {
+            return n.0.clone();
+        }
+    }
+    let _ = w;
+    format!("{e:?}")
+}
+#[cfg(any(
+    feature = "scene",
+    feature = "render-data",
+    feature = "animation",
+    feature = "sprite-anim",
+    feature = "physics-3d"
+))]
+pub(super) fn find(w: &World, id: &str) -> Result<nara_ecs::Entity, String> {
+    let mut found = entities(w).filter(|&e| {
+        #[cfg(feature = "scene")]
+        if w.get::<nara_scene::Name>(e)
+            .is_some_and(|n| n.as_str() == id)
+        {
+            return true;
+        }
+        label(w, e) == id || format!("{e:?}") == id
+    });
+    let e = found.next().ok_or_else(|| format!("unknown entity {id}"))?;
+    if found.next().is_some() {
+        return Err(format!("ambiguous entity {id}"));
+    }
+    Ok(e)
+}

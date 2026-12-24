@@ -6,9 +6,43 @@ use nara_render_core::gpu::GpuWorkStatus;
 
 use super::*;
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+#[derive(Clone, Default)]
+struct OffscreenOutput {
+    device_lost: Arc<AtomicBool>,
+    fallback: Arc<AtomicBool>,
+}
+impl nara_dev_runtime::DevRuntimeOutputDriver for OffscreenOutput {
+    fn presented_frame(&self, world: &World) -> Option<u64> {
+        world
+            .get_resource::<OffscreenWindowPresentation>()
+            .map(|stamp| stamp.render.frame_index)
+    }
+    fn output_status(&self, world: &World) -> nara_dev_runtime::DevOutputStatus {
+        let frame = self.presented_frame(world);
+        nara_dev_runtime::DevOutputStatus {
+            presented_frame: frame,
+            renderer_generation: world
+                .get_resource::<OffscreenWindowPresentation>()
+                .map(|p| p.window.presentation_sequence),
+            renderer_fallback: self.fallback.load(Ordering::Acquire)
+                || world
+                    .get_resource::<nara_render_core::gpu::RenderShaderErrors>()
+                    .is_some_and(|e| {
+                        !e.material_pipeline_errors.is_empty()
+                            || !e.custom_post_process_errors.is_empty()
+                    }),
+            device_lost: self.device_lost.load(Ordering::Acquire),
+        }
+    }
+}
 /// Pumps simulation and presentation without using a native event loop or blocking on the GPU.
 pub struct SupervisedOffscreenRunner {
     runner: OffscreenRunner,
+    output: OffscreenOutput,
     host: DevRuntimeHost,
     latest: Option<RenderFrameOutput>,
     pending: Option<PendingFrame>,
@@ -38,14 +72,11 @@ impl SupervisedOffscreenRunner {
         mut app: App,
         host: DevRuntimeHost,
     ) -> Result<Self, OffscreenRunnerError> {
+        let output = OffscreenOutput::default();
         app.init_resource::<DevRuntimeProviders>()?
             .world_mut()?
             .resource_mut::<DevRuntimeProviders>()
-            .set_output(|world: &World| {
-                world
-                    .get_resource::<OffscreenWindowPresentation>()
-                    .map(|stamp| stamp.render.frame_index)
-            });
+            .set_output(output.clone());
         let runner = OffscreenRunner::new_window(
             gpu,
             app,
@@ -53,6 +84,7 @@ impl SupervisedOffscreenRunner {
         )?;
         Ok(Self {
             runner,
+            output,
             host,
             latest: None,
             pending: None,
@@ -121,6 +153,9 @@ impl SupervisedOffscreenRunner {
             // Observe the completed presentation before another drive can change content readiness.
             self.poll_output()?;
         }
+        self.output
+            .device_lost
+            .store(self.runner.renderer.context().is_lost(), Ordering::Release);
         self.host.poll_commands(self.runner.runtime_mut())?;
         let state = self.runner.runtime().state();
         if matches!(state, RuntimeState::Stopped | RuntimeState::CloseIncomplete) {
@@ -146,6 +181,22 @@ impl SupervisedOffscreenRunner {
         if self.pending.is_some() || frame.frame_kind() != Some(RuntimeFrameKind::FullFrame) {
             return Ok(None);
         }
+        // Coalesce repeated Presented polls while this submission is in flight.
+        let maintenance = state == RuntimeState::Paused
+            && self
+                .runner
+                .runtime()
+                .world()
+                .resource::<DevRuntimeProviders>()
+                .take_paused_present_request();
+        if state == RuntimeState::Paused
+            && !maintenance
+            && self.latest.is_some()
+            && control.is_none()
+            && self.host.readiness().first_output_ready
+        {
+            return Ok(None);
+        }
         match self.runner.submit() {
             Ok((frame, output)) => {
                 self.pending = Some(PendingFrame {
@@ -160,7 +211,15 @@ impl SupervisedOffscreenRunner {
                 | OffscreenRunnerError::Gpu(
                     WgpuRenderError::TargetsBusy | WgpuRenderError::GpuBoundaryBusy,
                 ),
-            ) => {}
+            ) => {
+                if maintenance {
+                    self.runner
+                        .runtime()
+                        .world()
+                        .resource::<DevRuntimeProviders>()
+                        .request_paused_present();
+                }
+            }
             Err(error) => return Err(error),
         }
         Ok(None)
@@ -189,13 +248,23 @@ impl SupervisedOffscreenRunner {
             .runner
             .complete(pending.frame, pending.output, pending.encode_time, complete)
         {
-            Ok(output) => self.latest = Some(output),
+            Ok(output) => {
+                self.output.fallback.store(false, Ordering::Release);
+                self.latest = Some(output)
+            }
             Err(OffscreenRunnerError::WindowSuspended) => self.latest = None,
             Err(
                 OffscreenRunnerError::MissingImage(_)
                 | OffscreenRunnerError::Gpu(WgpuRenderError::IncompleteImage(_)),
-            ) => {}
-            Err(error) => return Err(error),
+            ) => {
+                self.output.fallback.store(true, Ordering::Release);
+            }
+            Err(error) => {
+                self.output
+                    .device_lost
+                    .store(self.runner.renderer.context().is_lost(), Ordering::Release);
+                return Err(error);
+            }
         }
         Ok(())
     }
