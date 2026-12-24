@@ -52,25 +52,95 @@ impl Buffers {
 pub(super) struct Draws {
     buffers: Option<Buffers>,
     pipeline: Option<wgpu::RenderPipeline>,
-    lighting: Option<wgpu::BindGroup>,
+    lighting: Option<pipeline::Lighting>,
+    use_lighting: bool,
     batches: Vec<(Range<u32>, wgpu::BindGroup)>,
     ready: bool,
 }
 #[derive(Default)]
 pub(super) struct Resources {
     pipes: Option<Pipelines>,
-    slots: HashMap<(RenderViewId, Slot), Draws>,
+    pub(super) slots: HashMap<(RenderViewId, Slot), Draws>,
     images: HashMap<[wgpu::TextureView; 2], wgpu::BindGroup>,
     instances: Vec<SpriteInstanceGpu>,
 }
+// Match the renderer's reflected-view convention. Shadow winding is independent.
+fn reflected(view: &RenderFeature3dView<'_>) -> bool {
+    view.view
+        .mapping_3d()
+        .and_then(|m| m.world_to_view_normal_matrix())
+        .map_or_else(
+            || view.raster_relative_world_to_clip.determinant(),
+            |normal| normal.determinant(),
+        )
+        .is_sign_negative()
+}
+
+pub(super) struct SilhouetteDraw {
+    pipeline: wgpu::RenderPipeline,
+    instances: wgpu::BindGroup,
+    batches: Vec<(Range<u32>, wgpu::BindGroup)>,
+}
+impl SilhouetteDraw {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.instances, &[]);
+        for (range, group) in &self.batches {
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..6, range.clone());
+        }
+    }
+}
 impl Resources {
-    pub fn begin(&mut self, views: &HashMap<RenderViewId, Vec<Item>>, complete: bool) {
-        self.slots.retain(|(view, _), draws| {
+    // Reuse the camera upload and image groups. Only opted-in instance runs are replayed.
+    pub fn silhouette(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+        items: &[Item],
+    ) -> Option<SilhouetteDraw> {
+        let draws = self.slots.get(&(view.view.id, Slot::Camera))?;
+        let mut batches = Vec::new();
+        for (range, group) in &draws.batches {
+            let mut start = range.start;
+            for run in items[range.start as usize..range.end as usize]
+                .chunk_by(|a, b| a.silhouette_enabled() == b.silhouette_enabled())
+            {
+                let end = start + run.len() as u32;
+                if run[0].silhouette_enabled() {
+                    batches.push((start..end, group.clone()));
+                }
+                start = end;
+            }
+        }
+        if batches.is_empty() {
+            return None;
+        }
+        let pipeline = self.pipes.as_mut()?.pipeline(
+            gpu.device(),
+            Pass::OccludedSilhouette,
+            view.sample_count,
+            reflected(view),
+        );
+        gpu.record_draw_calls(batches.len());
+        Some(SilhouetteDraw {
+            pipeline,
+            instances: draws.buffers.as_ref()?.group.clone(),
+            batches,
+        })
+    }
+    pub fn retire(&mut self, id: RenderViewId) {
+        self.slots.retain(|(view, _), _| *view != id);
+    }
+    pub fn begin(&mut self, views: &HashMap<RenderViewId, Vec<Item>>) {
+        for ((id, _), draws) in &mut self.slots {
+            if !views.contains_key(id) {
+                continue;
+            }
             draws.ready = false;
-            draws.lighting = None;
+            draws.use_lighting = false;
             draws.batches.clear();
-            !complete || views.contains_key(view)
-        });
+        }
         if self.images.len()
             > views
                 .values()
@@ -94,8 +164,10 @@ impl Resources {
         }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &buffers.group, &[]);
-        if let Some(group) = &draws.lighting {
-            pass.set_bind_group(2, group, &[]);
+        if draws.use_lighting
+            && let Some(lighting) = &draws.lighting
+        {
+            pass.set_bind_group(2, &lighting.group, &[]);
         }
         for (range, group) in &draws.batches {
             pass.set_bind_group(1, group, &[]);
@@ -121,8 +193,16 @@ impl Resources {
         } else {
             view.sample_count
         };
-        draws.pipeline = Some(pipes.pipeline(gpu.device(), kind, samples));
-        draws.lighting = board.map(|b| pipes.lighting(gpu, view, b)).transpose()?;
+        draws.pipeline = Some(pipes.pipeline(
+            gpu.device(),
+            kind,
+            samples,
+            shadow.is_none() && reflected(view),
+        ));
+        draws.use_lighting = board.is_some();
+        if let Some(board) = board {
+            pipes.lighting(gpu, view, board, &mut draws.lighting)?;
+        }
         let uniform = Uniform::new(
             view,
             shadow,

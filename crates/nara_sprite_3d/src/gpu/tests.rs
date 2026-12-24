@@ -118,3 +118,273 @@ fn committed_motion_and_directional_picks_survive_inspection_rejection_and_rebas
             .is_none()
     );
 }
+
+fn packet(camera: Entity, id: RenderViewId, image: RenderImagePacket) -> RenderFramePacket {
+    let viewport = ViewportRect::from_extent(Extent2d::new(128, 128).unwrap()).unwrap();
+    let mut views = ExtractedViews::default();
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.,
+        height: 4.,
+        near: 0.1,
+        far: 20.,
+    };
+    views.push(ExtractedView::from_camera(
+        id,
+        camera,
+        RenderLayerMask::DEFAULT,
+        RenderTarget::Image(image.image()),
+        viewport,
+        projection
+            .view_mapping(Mat4::from_translation(Vec3::Z * 6.), viewport)
+            .unwrap(),
+        0,
+        Some(nara_core::Color::BLACK),
+    ));
+    build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap()
+}
+fn image_target() -> RenderImagePacket {
+    RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(128, 128).unwrap(),
+    )
+    .unwrap()
+}
+#[test]
+fn empty_commits_failed_submissions_and_retained_images_keep_distinct_lifetimes() {
+    use nara_render_3d::CameraEntityExclusions3d;
+    let mut world = World::new();
+    world.init_resource::<CommittedPicks>();
+    world.init_resource::<Sprite3dPickSnapshot>();
+    let mut publish = nara_ecs::Schedule::default();
+    publish.add_systems(publish_views);
+    let entity = world
+        .spawn((
+            crate::tests::sprite(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let excluded = world.spawn(CameraEntityExclusions3d([entity].into())).id();
+    let visible = world.spawn_empty().id();
+    let [a, b] = std::array::from_fn(|_| RenderViewId::try_acquire().unwrap());
+    let image = image_target();
+    let first = packet(excluded, a, image_target());
+    let second = packet(visible, b, image);
+    let mut feature = Sprite3dFeature::default();
+    feature.extract(&world, &[&first, &second]);
+    world
+        .resource_mut::<Sprite3dPickSnapshot>()
+        .set_fallback_quads(vec![feature.views[&b][0].quad.clone()]);
+    feature.finish_target(&first, true);
+    feature.finish_target(&second, true);
+    publish.run(&mut world);
+    let snapshot = world.resource::<Sprite3dPickSnapshot>();
+    assert!(snapshot.has_committed_view(a));
+    assert!(snapshot.quads_for_view(Some(a)).is_empty());
+    assert_eq!(snapshot.quads_for_view(Some(b))[0].entity, entity);
+    world
+        .entity_mut(excluded)
+        .remove::<CameraEntityExclusions3d>();
+    feature.extract(&world, &[&first]);
+    feature.finish_target(&first, false);
+    publish.run(&mut world);
+    assert!(
+        world
+            .resource::<Sprite3dPickSnapshot>()
+            .quads_for_view(Some(a))
+            .is_empty()
+    );
+    let mut targets = RenderImageTargets::default();
+    targets.insert(image);
+    targets.retain_target(image.image());
+    world.insert_resource(targets);
+    feature
+        .resources
+        .slots
+        .entry((b, Slot::Camera))
+        .or_default();
+    feature.begin_frame_extraction(&world, &[&first], true);
+    feature.extract(&world, &[&first]);
+    feature.finish_target(&first, true);
+    feature.finish_frame_extraction(true);
+    feature.retire_targets(&|target, stamp| {
+        target == second.temporal_target() && stamp == first.presentation_stamp()
+    });
+    publish.run(&mut world);
+    assert!(feature.resources.slots.contains_key(&(b, Slot::Camera)));
+    assert!(feature.histories.contains_key(&b));
+    assert!(
+        world
+            .resource::<Sprite3dPickSnapshot>()
+            .has_committed_view(b)
+    );
+    feature.retire_targets(&|target, stamp| {
+        target == second.temporal_target() && stamp == second.presentation_stamp()
+    });
+    publish.run(&mut world);
+    assert!(!feature.histories.contains_key(&b));
+    assert!(!feature.resources.slots.contains_key(&(b, Slot::Camera)));
+    assert!(
+        !world
+            .resource::<Sprite3dPickSnapshot>()
+            .has_committed_view(b)
+    );
+    assert!(
+        world
+            .resource::<Sprite3dPickSnapshot>()
+            .has_committed_view(a)
+    );
+    feature.clear_caches();
+    publish.run(&mut world);
+    assert!(
+        !world
+            .resource::<Sprite3dPickSnapshot>()
+            .has_committed_view(a)
+    );
+}
+
+#[test]
+fn rebase_only_moves_regular_history_and_domain_changes_reject_motion() {
+    let mut world = World::new();
+    let id = RenderViewId::try_acquire().unwrap();
+    let frame = packet(world.spawn_empty().id(), id, image_target());
+    let [regular, exempt, switch] = std::array::from_fn(|_| {
+        world
+            .spawn((
+                crate::tests::sprite(),
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id()
+    });
+    world
+        .entity_mut(exempt)
+        .insert(nara_scene::spatial::OriginExempt);
+    let mut feature = Sprite3dFeature::default();
+    feature.extract(&world, &[&frame]);
+    feature.finish_target(&frame, true);
+    world
+        .entity_mut(switch)
+        .insert(nara_scene::spatial::OriginExempt);
+    let rebased = frame.with_world_origin_offset([5000., 0., 0.]);
+    feature.extract(&world, &[&rebased]);
+    let history = &feature.histories[&id];
+    let previous = |entity| {
+        history
+            .previous(entity, Vec3::ZERO, false)
+            .map(|p| p.center.x)
+    };
+    assert_eq!(previous(regular), Some(-5000.));
+    assert_eq!(previous(exempt), Some(0.));
+    assert_eq!(previous(switch), None);
+}
+
+#[test]
+fn foot_y_and_explicit_order_determine_the_last_draw_and_pick_key() {
+    let mut world = World::new();
+    let id = RenderViewId::try_acquire().unwrap();
+    let frame = packet(world.spawn_empty().id(), id, image_target());
+    let [low, high] = [-0.25, 0.25].map(|y| {
+        world
+            .spawn((
+                crate::tests::sprite().with_sort_mode(crate::Sprite3dSortMode::FootY { bias: 0. }),
+                GlobalTransform::from_transform(Transform::from_xyz(0., y, 0.)),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id()
+    });
+    let mut feature = Sprite3dFeature::default();
+    for (order, winner) in [(0., low), (1., high)] {
+        world.get_mut::<Sprite3d>(high).unwrap().sort_order = order;
+        feature.extract(&world, &[&frame]);
+        let items = &feature.views[&id];
+        assert!(items[0].quad.sort_key < items[1].quad.sort_key);
+        assert_eq!(items[1].quad.entity, winner);
+        let ray = nara_core::Ray3d::new(Vec3::new(0., 0.5, 2.), Vec3::NEG_Z).unwrap();
+        let hits = items.iter().map(|i| i.quad.intersect_ray(ray, 3.).unwrap());
+        assert_eq!(
+            hits.max_by(|a, b| a.sort_key.total_cmp(&b.sort_key))
+                .unwrap()
+                .entity,
+            winner
+        );
+    }
+}
+
+#[test]
+fn non_finite_authored_values_never_reach_instances_or_picks() {
+    use crate::{Sprite3dFacingMode, Sprite3dOccludedSilhouette, Sprite3dSortMode};
+    use nara_core::{Color, LinearRgb};
+    let mut world = World::new();
+    let id = RenderViewId::try_acquire().unwrap();
+    let frame = packet(world.spawn_empty().id(), id, image_target());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let pair = Vec2::splat(bad);
+        let c = Color::rgba(bad, bad, bad, bad);
+        let sprite = crate::tests::sprite()
+            .with_size(pair)
+            .with_pivot(pair)
+            .with_trim_offset(pair)
+            .with_tint(c)
+            .with_outline(c, bad)
+            .with_flash_white(bad)
+            .with_alpha_cutoff(bad)
+            .with_normal_bend(bad)
+            .with_wrap_diffuse(bad)
+            .with_reactive_strength(bad)
+            .with_rim(LinearRgb::splat(bad), bad)
+            .with_sort_order(bad)
+            .with_sort_mode(Sprite3dSortMode::FootY { bias: bad })
+            .with_facing_mode(Sprite3dFacingMode::TiltedCylindrical {
+                pitch_compensation: bad,
+            })
+            .with_shadow_policy(Sprite3dShadowPolicy::ShadowProxy {
+                size: pair,
+                y_offset: bad,
+            })
+            .with_occluded_silhouette(Sprite3dOccludedSilhouette {
+                color: LinearRgb::splat(bad),
+                strength: bad,
+                min_depth_gap: bad,
+                outline_width_texels: bad,
+            });
+        world.spawn((
+            sprite,
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+    }
+    let mut feature = Sprite3dFeature::default();
+    feature.extract(&world, &[&frame]);
+    assert_eq!(feature.views[&id].len(), 3);
+    for item in &feature.views[&id] {
+        for light in [None, Some(Vec3::Z.extend(0.))] {
+            let gpu = item.instance(Vec3::ZERO, None, light).unwrap();
+            assert!(
+                bytemuck::cast_slice::<_, f32>(std::slice::from_ref(&gpu))
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+        }
+        let q = &item.quad;
+        assert!(q.center.is_finite() && q.right_half.is_finite() && q.up_half.is_finite());
+        assert!(q.uv_min.is_finite() && q.uv_max.is_finite());
+        assert!(
+            [
+                q.alpha_cutoff,
+                q.outline_alpha,
+                q.outline_width_texels,
+                q.sort_key
+            ]
+            .into_iter()
+            .all(f32::is_finite)
+        );
+    }
+}

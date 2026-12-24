@@ -184,3 +184,268 @@ fn local_shadow_multi_tile_isolation() {
         );
     }
 }
+
+fn pixel(image: &[u8], x: u32, y: u32) -> &[u8] {
+    let i = ((y * WIDTH + x) * 4) as usize;
+    &image[i..i + 3]
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn mirrored_camera_keeps_single_sided_coverage_and_double_sided_normals() {
+    let mut scene = Scene::new(MsaaSamples::Off, true, false);
+    let (camera, id) = (scene.camera, scene.sprite);
+    scene.change(|w| {
+        w.get_mut::<Transform>(camera).unwrap().scale.x = -1.;
+        let mut sprite = w.get_mut::<Sprite3d>(id).unwrap();
+        sprite.double_sided = false;
+        sprite.normal_bend = 0.5;
+    });
+    let (normal, _, mask) = scene.surfaces();
+    assert!(mask > 200 && normal[2] > 0.7, "{normal:?} {mask}");
+    scene.change(|w| w.get_mut::<Sprite3d>(id).unwrap().double_sided = true);
+    let (normal, _, _) = scene.surfaces();
+    // Bending toward +Y exposes the sign even after hemisphere normalization.
+    assert!(normal[1] > 0.7 && normal[2] > 0.7, "{normal:?}");
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn orthographic_behind_to_front_rejects_velocity() {
+    let mut scene = Scene::new(MsaaSamples::Off, true, false);
+    let id = scene.sprite;
+    scene.change(|w| w.get_mut::<Transform>(id).unwrap().translation = Vec3::new(-0.5, 0., 7.));
+    scene.frame();
+    scene.change(|w| w.get_mut::<Transform>(id).unwrap().translation = Vec3::ZERO);
+    let (_, velocity, mask) = scene.surfaces();
+    assert!(mask > 200);
+    assert_eq!(velocity, Vec2::ZERO);
+    scene.change(|w| w.get_mut::<Transform>(id).unwrap().translation.x = 0.25);
+    assert!(scene.surfaces().1.x > 0.06);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn atlas_neighbor_never_bleeds_from_the_opaque_right_frame() {
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let id = scene.sprite;
+    let mut pixels = Vec::new();
+    for _ in 0..4 {
+        for x in 0..8 {
+            pixels.extend(if x == 0 || x >= 4 { [255; 4] } else { [0; 4] });
+        }
+    }
+    let atlas = ImageAsset::new(
+        ImageExtent::new(8, 4),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixels,
+    )
+    .unwrap();
+    scene.change(|w| {
+        let mut s = w.get_mut::<Sprite3d>(id).unwrap();
+        s.image = atlas.into();
+        s.uv_rect = nara_sprite_anim::TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.));
+        s.sharp_bilinear = false;
+        s.alpha_cutoff = 0.1;
+    });
+    let plain = scene.render("atlas-plain");
+    scene.change(|w| {
+        let mut s = w.get_mut::<Sprite3d>(id).unwrap();
+        s.outline_width_texels = 0.75;
+        s.outline_color = Color::WHITE;
+    });
+    let outlined = scene.render("atlas-outline");
+    assert!(changes(&plain, &outlined, 0) > 100);
+    for y in 64..192 {
+        for x in 144..192 {
+            assert_eq!(
+                pixel(&plain, x, y),
+                pixel(&outlined, x, y),
+                "ghost at {x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn silhouette_follows_a_tightly_cropped_atlas_frame() {
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let id = scene.sprite;
+    scene.change(|w| {
+        // A fully opaque left frame requires space for a rim beyond the original quad.
+        // The transparent right frame must remain empty despite its opaque neighbor.
+        let pixels = (0..8)
+            .flat_map(|_| [vec![255; 32], vec![0; 32]].concat())
+            .collect();
+        let atlas = ImageAsset::new(
+            ImageExtent::new(16, 8),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap();
+        let mut s = w.get_mut::<Sprite3d>(id).unwrap();
+        s.image = atlas.into();
+        s.size = Vec2::ONE;
+        s.uv_rect = nara_sprite_anim::TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.));
+        s.sharp_bilinear = false;
+        s.alpha_cutoff = 0.1;
+        w.spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(3., 3., 0.2)).unwrap()),
+            StandardMaterial::from_color(Color::BLACK),
+            Transform::from_xyz(0., 0., 1.),
+        ));
+    });
+    let plain = scene.render("tight-control");
+    scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().occluded_silhouette =
+            Some(Sprite3dOccludedSilhouette::warm_default())
+    });
+    let outline = scene.render("tight-outline");
+    assert!(pixel(&outline, 93, 128)[0] > pixel(&plain, 93, 128)[0].saturating_add(30));
+    assert_eq!(pixel(&outline, 128, 128), pixel(&plain, 128, 128));
+    scene.change(|w| w.get_mut::<Sprite3d>(id).unwrap().uv_rect.min.x = 0.5);
+    assert_eq!(changes(&plain, &scene.render("tight-empty"), 0), 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn equal_depth_foot_y_winner_survives_texture_swap() {
+    let mut scene = Scene::new(MsaaSamples::Off, false, false);
+    let id = scene.sprite;
+    let sprite = |red| {
+        let pixels = if red {
+            vec![255, 0, 0, 255]
+        } else {
+            vec![0, 255, 0, 255]
+        };
+        Sprite3d::new(support::image(1, pixels))
+            .with_size(Vec2::splat(2.))
+            .with_facing_mode(Sprite3dFacingMode::Fixed)
+            .with_sort_mode(Sprite3dSortMode::FootY { bias: 0. })
+    };
+    let mut other = Entity::PLACEHOLDER;
+    scene.change(|w| {
+        w.entity_mut(id)
+            .insert((sprite(true), Transform::from_xyz(0., -1.25, 0.)));
+        other = w
+            .spawn((sprite(false), Transform::from_xyz(0., -0.75, 0.)))
+            .id();
+    });
+    for (red, name) in [(true, "sort-red"), (false, "sort-green")] {
+        scene.change(|w| {
+            w.entity_mut(id).insert(sprite(red));
+            w.entity_mut(other).insert(sprite(!red));
+        });
+        let frame = scene.render(name);
+        let center = pixel(&frame, 128, 128);
+        let channel = usize::from(!red);
+        assert!(
+            center[channel] > center[1 - channel].saturating_add(40),
+            "{center:?}"
+        );
+        scene.change(|w| {
+            let ray = nara_core::Ray3d::new(Vec3::Z * 6., Vec3::NEG_Z).unwrap();
+            let hits = w
+                .resource::<nara_render_data::Sprite3dPickSnapshot>()
+                .quads_for_view(None)
+                .iter()
+                .filter_map(|q| q.intersect_ray(ray, 10.));
+            assert_eq!(
+                hits.max_by(|a, b| a.sort_key.total_cmp(&b.sort_key))
+                    .unwrap()
+                    .entity,
+                id
+            );
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn occluded_silhouette_draws_warm_outline_behind_solid_bridge() {
+    for (samples, perspective, name) in [
+        (MsaaSamples::Off, false, "occluded_silhouette"),
+        (MsaaSamples::X4, true, "occluded_silhouette_perspective"),
+    ] {
+        let mut scene = Scene::new(samples, false, false);
+        let (camera, id) = (scene.camera, scene.sprite);
+        let mut wall = Entity::PLACEHOLDER;
+        scene.change(|w| {
+            if perspective {
+                w.get_mut::<Camera>(camera).unwrap().projection = CameraProjection::Perspective {
+                    fov_y: 0.65,
+                    near: 0.1,
+                    far: Some(24.),
+                };
+                w.get_mut::<Transform>(camera).unwrap().scale.x = -1.;
+            }
+            w.entity_mut(id).insert((
+                support::knight().with_double_sided(false),
+                Transform::IDENTITY,
+            ));
+            wall = w
+                .spawn((
+                    Mesh3d::from_mesh(geometry::cuboid(Vec3::new(3.5, 2.8, 0.2)).unwrap()),
+                    StandardMaterial::matte(Color::rgba(0.24, 0.27, 0.32, 1.), 0.95),
+                    Transform::from_xyz(0., 0., 0.6),
+                ))
+                .id();
+        });
+        let plain = scene.render(&format!("{name}_plain"));
+        scene.change(|w| {
+            w.get_mut::<Sprite3d>(id).unwrap().occluded_silhouette =
+                Some(Sprite3dOccludedSilhouette::warm_default())
+        });
+        let outlined = scene.render(name);
+        let warm = outlined
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(plain.as_chunks::<4>().0)
+            .filter(|(p, q)| {
+                p[0] > q[0].saturating_add(30) && p[0] > p[1] && p[1] > p[2].saturating_add(10)
+            })
+            .count();
+        assert!(warm > 300, "{samples:?} only {warm} warm pixels");
+        for y in 119..137 {
+            for x in 119..137 {
+                assert_eq!(
+                    pixel(&plain, x, y),
+                    pixel(&outlined, x, y),
+                    "interior {x},{y}"
+                );
+            }
+        }
+        for _ in 0..3 {
+            let work = scene.frame().report.work;
+            assert_eq!(
+                (work.created_buffer_calls, work.created_texture_calls),
+                (0, 0)
+            );
+        }
+        // The front face is only 0.12 m in front of the card, below the 0.16 m gap.
+        scene.change(|w| w.get_mut::<Transform>(wall).unwrap().translation.z = 0.02);
+        let close = scene.render(&format!("{name}_close"));
+        scene.change(|w| w.get_mut::<Sprite3d>(id).unwrap().occluded_silhouette = None);
+        let control = scene.render(&format!("{name}_close_control"));
+        assert_eq!(changes(&control, &close, 0), 0);
+        scene.change(|w| {
+            w.despawn(wall);
+        });
+        let visible = scene.render(&format!("{name}_visible"));
+        scene.change(|w| {
+            w.get_mut::<Sprite3d>(id).unwrap().occluded_silhouette =
+                Some(Sprite3dOccludedSilhouette {
+                    min_depth_gap: 0.,
+                    ..Default::default()
+                })
+        });
+        assert_eq!(
+            changes(&visible, &scene.render(&format!("{name}_unoccluded")), 0),
+            0
+        );
+    }
+}

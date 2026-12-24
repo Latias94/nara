@@ -10,6 +10,7 @@ struct SpriteView {
     origin: vec4f,
     eye: vec4f,
     forward: vec4f,
+    prev_depth_axis: vec4f,
     sun: vec4f,
     intensity: vec4f,
     ambient: vec4f,
@@ -38,6 +39,8 @@ struct Instance {
     surface: vec4f, // alpha threshold, outline width, flash, reactive
     lighting: vec4f, // bend, wrap, receive shadows, normal map
     flags: vec4f, // sharp, double sided, history valid, upright light-facing shadow
+    silhouette: vec4f, // linear color and strength
+    gap_width: vec4f, // view depth gap, width in texels and relative quad padding
 }
 @group(0) @binding(0) var<uniform> camera: SpriteView;
 @group(0) @binding(1) var<storage, read> sprites: array<Instance>;
@@ -57,31 +60,73 @@ struct Vertex {
     @location(2) current: vec4f,
     @location(3) previous: vec4f,
     @location(4) @interpolate(flat) index: u32,
+    @location(5) previous_depth: f32,
 }
-@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> Vertex {
-    let p = array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1))[vertex];
+fn sprite_vertex(vertex: u32, index: u32, scale: vec2f) -> Vertex {
+    let p = array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1))[vertex] * scale;
     let s = sprites[index];
     let pos = s.center.xyz + s.right.xyz * p.x + s.up.xyz * p.y;
     let old = s.old_center.xyz + s.old_right.xyz * p.x + s.old_up.xyz * p.y;
     let uv = p * vec2f(0.5,-0.5) * s.trim_flip.zw + 0.5;
     return Vertex(camera.raster * vec4f(pos,1), mix(s.region.xy,s.region.zw,uv), pos,
-        camera.current * vec4f(pos,1), camera.previous * vec4f(old,1), index);
+        camera.current * vec4f(pos,1), camera.previous * vec4f(old,1), index, dot(old,camera.prev_depth_axis.xyz));
+}
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> Vertex {
+    return sprite_vertex(vertex,index,vec2f(1));
+}
+@vertex fn vs_silhouette(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> Vertex {
+    let params = sprites[index].gap_width;
+    var v = sprite_vertex(vertex,index,1.0 + params.zw);
+    let gap = params.x;
+    // Move only the tested depth towards the eye. Preserve XY/W and the UV footprint
+    // even under perspective, and clip gaps that would cross the near plane.
+    if gap > 0.0 {
+        let closer = v.position - camera.raster * vec4f(camera.forward.xyz * gap,0);
+        v.position.z = closer.z * v.position.w / max(closer.w,0.000001);
+    }
+    return v;
+}
+fn atlas_uv(uv: vec2f, s: Instance) -> vec2f {
+    let half_texel = 0.5 / vec2f(textureDimensions(albedo));
+    let lo = s.region.xy + half_texel;
+    let hi = s.region.zw - half_texel;
+    return select(0.5*(s.region.xy+s.region.zw),clamp(uv,lo,max(lo,hi)),lo <= hi);
 }
 
-fn pixel_uv(v: Vertex, s: Instance) -> vec2f {
+fn filtered_uv(v: Vertex, s: Instance) -> vec2f {
     let extent = vec2f(textureDimensions(albedo));
     // Shift the origin to texel centers. The transition spans one screen pixel.
     let texel = v.uv * extent + 0.5;
     let fw = max(fwidth(texel),vec2f(0.0001));
     let blend = clamp((fract(texel)-0.5)/fw+0.5,vec2f(0),vec2f(1));
-    let uv = select(v.uv, (floor(texel)+blend-0.5)/extent, s.flags.x > 0.0);
-    return clamp(uv, s.region.xy+0.5/extent, s.region.zw-0.5/extent);
+    return select(v.uv, (floor(texel)+blend-0.5)/extent, s.flags.x > 0.0);
+}
+fn pixel_uv(v: Vertex, s: Instance) -> vec2f {
+    return atlas_uv(filtered_uv(v,s),s);
 }
 fn neighbor(uv: vec2f, s: Instance) -> f32 {
     if any(uv < s.region.xy) || any(uv >= s.region.zw) { return 0.0; }
-    return textureSampleLevel(albedo,linear_clamp,uv,0.0).a;
+    return textureSampleLevel(albedo,linear_clamp,atlas_uv(uv,s),0.0).a;
 }
-// All six fragment entry points share the same coverage decision.
+fn ring_alpha(uv: vec2f, s: Instance, d: vec2f) -> f32 {
+    let x = vec2f(d.x,0.0);
+    let y = vec2f(0.0,d.y);
+    let axial = max(max(neighbor(uv+x,s),neighbor(uv-x,s)),max(neighbor(uv+y,s),neighbor(uv-y,s)));
+    let diagonal = max(max(neighbor(uv+x+y,s),neighbor(uv-x-y,s)),max(neighbor(uv+x-y,s),neighbor(uv-x+y,s)));
+    return max(axial,diagonal);
+}
+@fragment fn fs_occluded_silhouette(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let s = sprites[v.index];
+    // Test logical bounds before clamping, including on the padded outer rim.
+    let uv = filtered_uv(v,s);
+    if (!front && s.flags.y == 0.0) || neighbor(uv,s) >= s.surface.x { discard; }
+    let d = s.gap_width.y / vec2f(textureDimensions(albedo));
+    if ring_alpha(uv,s,d) >= s.surface.x { return s.silhouette; }
+    let glow = ring_alpha(v.uv,s,d*1.5);
+    if glow == 0.0 || s.surface.x > 1.0 { discard; }
+    return vec4f(s.silhouette.rgb,s.silhouette.a*0.22*glow);
+}
+// All solid passes share the same coverage decision.
 fn coverage(uv: vec2f, s: Instance, front: bool) -> vec4f {
     if !front && s.flags.y == 0.0 { discard; }
     let base = textureSampleLevel(albedo,linear_clamp,uv,0.0);
@@ -170,8 +215,13 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
 @fragment fn fs_velocity(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec2f {
     let s = sprites[v.index];
     _ = coverage(pixel_uv(v,s),s,front);
-    if s.flags.z == 0.0 || v.previous.w <= 0.0 || v.current.w <= 0.0 {return vec2f(0);}
-    return (v.current.xy/v.current.w - v.previous.xy/v.previous.w)*vec2f(0.5,-0.5);
+    if s.flags.z == 0.0 || v.previous.w <= 0.0 || v.current.w <= 0.0 ||
+        v.previous_depth <= 0.0 || (bitcast<u32>(v.previous_depth) & 0x7f800000u) == 0x7f800000u {
+        return vec2f(0);
+    }
+    let delta = (v.current.xy/v.current.w - v.previous.xy/v.previous.w)*vec2f(0.5,-0.5);
+    if any((bitcast<vec2u>(delta) & vec2u(0x7f800000u)) == vec2u(0x7f800000u)) { return vec2f(0); }
+    return clamp(delta,vec2f(-65504.0),vec2f(65504.0));
 }
 @fragment fn fs_reactive(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) f32 {
     let s = sprites[v.index];

@@ -32,7 +32,44 @@ pub enum Sprite3dShadowPolicy {
     },
 }
 
+/// Larger keys draw last at equal depth. The default uses only the explicit order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sprite3dSortMode {
+    #[default]
+    Default,
+    /// Lower world-space feet appear in front. Bias adds to the order in world units.
+    FootY { bias: f32 },
+}
+
+/// Additive rim drawn only where solid scene geometry hides this sprite.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sprite3dOccludedSilhouette {
+    pub color: LinearRgb,
+    pub strength: f32,
+    /// Required separation from the occluder along the view axis, in meters.
+    pub min_depth_gap: f32,
+    pub outline_width_texels: f32,
+}
+impl Sprite3dOccludedSilhouette {
+    #[must_use]
+    pub const fn warm_default() -> Self {
+        Self {
+            color: LinearRgb::new(1., 0.72, 0.30),
+            strength: 0.85,
+            min_depth_gap: 0.16,
+            outline_width_texels: 1.,
+        }
+    }
+}
+impl Default for Sprite3dOccludedSilhouette {
+    fn default() -> Self {
+        Self::warm_default()
+    }
+}
+
 /// Alpha-tested sprite in world space. Size and pivot describe the untrimmed canvas.
+/// Wave 100D supports runtime and procedural sprites, GPU rendering and picking.
+/// Cooked `.scene.ron` authoring via `Sprite3dSource` is scheduled for Wave 102B.
 #[derive(Component, Clone, Debug)]
 #[require(Transform)]
 pub struct Sprite3d {
@@ -72,6 +109,10 @@ pub struct Sprite3d {
     /// An explicit RenderLayers component on the entity overrides this mask.
     pub render_layers: RenderLayers,
     pub double_sided: bool,
+    pub sort_mode: Sprite3dSortMode,
+    /// Added to the sort key. Larger values win equal-depth overlaps.
+    pub sort_order: f32,
+    pub occluded_silhouette: Option<Sprite3dOccludedSilhouette>,
 }
 
 impl Sprite3d {
@@ -106,7 +147,25 @@ impl Sprite3d {
             receive_shadows: true,
             render_layers: Default::default(),
             double_sided: true,
+            sort_mode: Sprite3dSortMode::Default,
+            sort_order: 0.,
+            occluded_silhouette: None,
         }
+    }
+    #[must_use]
+    pub fn with_occluded_silhouette(mut self, value: Sprite3dOccludedSilhouette) -> Self {
+        self.occluded_silhouette = Some(value);
+        self
+    }
+    #[must_use]
+    pub fn with_sort_mode(mut self, value: Sprite3dSortMode) -> Self {
+        self.sort_mode = value;
+        self
+    }
+    #[must_use]
+    pub fn with_sort_order(mut self, value: f32) -> Self {
+        self.sort_order = value;
+        self
     }
     #[must_use]
     pub fn with_normal_map(mut self, image: impl Into<AssetSlot<ImageAsset>>) -> Self {

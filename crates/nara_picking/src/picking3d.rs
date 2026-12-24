@@ -149,7 +149,8 @@ struct PresentedSceneView<'a> {
 }
 
 impl RayPickQuery3d<'_, '_> {
-    /// Finds the closest allowed collider, mesh or alpha-tested sprite. Equal distances prefer the first entity
+    /// Finds the closest allowed collider, mesh or alpha-tested sprite. Tied sprites prefer the largest
+    /// sort key. Remaining equal distances prefer the first entity
     /// in entity order, then the collider when both hits belong to that entity. Tied
     /// instances on the same host prefer the lowest visible record index.
     #[must_use]
@@ -267,10 +268,11 @@ impl RayPickQuery3d<'_, '_> {
         layers: Option<RenderLayers>,
         presented: Option<PresentedSceneView>,
     ) -> Option<RayPickHit3d> {
-        let quads = self
-            .sprites
-            .as_ref()?
-            .quads_for_view(presented.map(|v| v.ray.view));
+        let snapshot = self.sprites.as_ref()?;
+        let view = presented.map(|v| v.ray.view);
+        let committed = view.is_some_and(|id| snapshot.has_committed_view(id));
+        // A committed empty slice records a view that drew no sprites.
+        let quads = snapshot.quads_for_view(view);
         quads
             .iter()
             .filter_map(|quad| {
@@ -280,27 +282,22 @@ impl RayPickQuery3d<'_, '_> {
                     return None;
                 }
                 let live = self.meshes.live_ray(quad.entity, ray, presented)?;
-                let hit = quad.intersect_ray(
-                    if presented.is_some_and(|v| v.draws.is_some()) {
-                        ray
-                    } else {
-                        live
-                    },
-                    limit,
-                )?;
-                Some(RayPickHit3d {
-                    entity: quad.entity,
-                    instance_index: None,
-                    instance_revision: None,
-                    point: live.point_at(hit.distance),
-                    normal: hit.normal,
-                    distance: hit.distance,
-                })
+                let hit = quad.intersect_ray(if committed { ray } else { live }, limit)?;
+                Some((hit, live))
             })
-            .min_by(|a, b| {
+            .min_by(|(a, _), (b, _)| {
                 a.distance
                     .total_cmp(&b.distance)
+                    .then_with(|| b.sort_key.total_cmp(&a.sort_key))
                     .then_with(|| a.entity.cmp(&b.entity))
+            })
+            .map(|(hit, live)| RayPickHit3d {
+                entity: hit.entity,
+                instance_index: None,
+                instance_revision: None,
+                point: live.point_at(hit.distance),
+                normal: hit.normal,
+                distance: hit.distance,
             })
     }
 
