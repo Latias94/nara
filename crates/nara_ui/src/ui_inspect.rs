@@ -13,6 +13,8 @@ use nara_dev_protocol::ui_inspect::{
 
 use crate::{Ui, UiId, UiSurfaceMode, surface::Surface};
 
+const ISSUE_LIMIT: usize = 128;
+
 mod input;
 pub use input::{dispatch_synthetic_click, dispatch_synthetic_key, ui_hit_test};
 
@@ -64,7 +66,13 @@ impl Sweep {
         let mut report = self.details.unwrap_or_default();
         report.surfaces = self.summary.surfaces;
         report.total_nodes = self.summary.total_nodes;
-        report.truncated = report.nodes.len() < report.total_nodes;
+        report.total_overlaps = self.summary.overlap_count;
+        report.total_clipped_text = self.summary.clipped_text_count;
+        report.total_layout_blames = self.summary.layout_blame_count;
+        report.truncated = report.nodes.len() < report.total_nodes
+            || report.overlaps.len() < report.total_overlaps
+            || report.clipped_text.len() < report.total_clipped_text
+            || report.layout_blames.len() < report.total_layout_blames;
         report
     }
 
@@ -110,14 +118,16 @@ impl Sweep {
             let text = tree.text_content(node).map(|content| content.as_str());
             let clipped_by_ancestor = self.inspect_layout(ui_id, tree, node, rect);
             let (clipped_text, overflow_px) =
-                if let Some(value) = text.filter(|s| painted && !s.is_empty()) {
+                if let Some(value) = text.filter(|s| visible && !s.is_empty()) {
                     let cache = text_cache.get_or_insert_with(|| document.inspection_text_cache());
                     self.inspect_text(ui_id, tree, node, value, cache, clipped_by_ancestor)
                 } else {
                     (false, [0.; 2])
                 };
             if painted
-                && (children.is_empty() || interactive || text.is_some())
+                && (interactive
+                    || text.is_some()
+                    || (children.is_empty() && !matches!(tree.kind(node), Some(NodeKind::Box))))
                 && let (Some(parent), Some(area)) = (parent, visible_rect)
             {
                 let peers = siblings.entry(parent).or_default();
@@ -141,8 +151,7 @@ impl Sweep {
                 });
             }
         }
-        let (presented_frame, missing_frame) = surface.inspection_presentation();
-        let stale_geometry = document.geometry_unprepared() || missing_frame;
+        let (presented_frame, stale_geometry) = surface.inspection_geometry();
         self.summary.surface_count += 1;
         self.summary.stale_surface_count += usize::from(stale_geometry);
         self.summary.surfaces.push(UiSurfaceSummary {
@@ -171,7 +180,9 @@ impl Sweep {
             for issue in blame.issues {
                 clipped_by_ancestor |= matches!(issue, LayoutIssue::Clipped { .. })
                     || matches!(issue, LayoutIssue::ClipPath { by } if by != node);
-                if let Some(report) = &mut self.details {
+                if let Some(report) = &mut self.details
+                    && report.layout_blames.len() < ISSUE_LIMIT
+                {
                     report.layout_blames.push(UiLayoutBlame {
                         ui_id,
                         node_id: tree.semantics_id(node),
@@ -210,7 +221,9 @@ impl Sweep {
             || metrics.is_some_and(|m| m.max_lines.is_some_and(|limit| m.lines > limit));
         if clipped_text {
             self.summary.clipped_text_count += 1;
-            if let Some(report) = &mut self.details {
+            if let Some(report) = &mut self.details
+                && report.clipped_text.len() < ISSUE_LIMIT
+            {
                 report.clipped_text.push(UiClippedTextIssue {
                     ui_id,
                     node_id: tree.semantics_id(node),
@@ -240,7 +253,9 @@ impl Sweep {
             let area_px2 = intersection.width * intersection.height;
             if area_px2 > 0.5 {
                 self.summary.overlap_count += 1;
-                if let Some(report) = &mut self.details {
+                if let Some(report) = &mut self.details
+                    && report.overlaps.len() < ISSUE_LIMIT
+                {
                     report.overlaps.push(UiOverlapIssue {
                         ui_id,
                         first_node: tree.semantics_id(other),

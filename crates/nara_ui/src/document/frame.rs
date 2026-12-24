@@ -357,7 +357,15 @@ impl UiDocument {
 
     /// Pending edits invalidate prior input receipts even before the next layout.
     pub fn layout_revision(&self) -> u64 {
-        if self.inner.prepared.is_some()
+        if self.has_pending_geometry_changes() {
+            self.inner.prepared_revision.wrapping_add(1)
+        } else {
+            self.inner.layout_revision
+        }
+    }
+
+    fn has_pending_geometry_changes(&self) -> bool {
+        self.inner.prepared.is_some()
             && (self.inner.prepared_inputs
                 != (
                     self.inner.contract_revision,
@@ -365,11 +373,6 @@ impl UiDocument {
                 )
                 || has_dirty_geometry(&self.inner.tree)
                 || self.inner.draw_list.font_scope() != self.inner.text.font_scope())
-        {
-            self.inner.prepared_revision.wrapping_add(1)
-        } else {
-            self.inner.layout_revision
-        }
     }
 
     #[cfg(feature = "ui-inspect")]
@@ -382,7 +385,7 @@ impl UiDocument {
 
     #[cfg(feature = "ui-inspect")]
     pub(crate) fn geometry_unprepared(&self) -> bool {
-        self.inner.prepared.is_none() || self.layout_revision() != self.prepared_revision()
+        self.inner.prepared.is_none() || self.has_pending_geometry_changes()
     }
 
     /// Resolves a glyph font ID from this document's draw list.

@@ -117,6 +117,8 @@ pub struct UiInputReceipt {
     pub target_node: Option<u64>,
     pub emitted_actions: Vec<String>,
     pub stale_rejected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Bounded full UI inspection report combining surface summaries, tree nodes, and layout diagnostics.
@@ -126,6 +128,12 @@ pub struct UiInspectReport {
     pub nodes: Vec<UiNodeSnapshot>,
     pub truncated: bool,
     pub total_nodes: usize,
+    #[serde(default)]
+    pub total_overlaps: usize,
+    #[serde(default)]
+    pub total_clipped_text: usize,
+    #[serde(default)]
+    pub total_layout_blames: usize,
     pub overlaps: Vec<UiOverlapIssue>,
     pub clipped_text: Vec<UiClippedTextIssue>,
     pub layout_blames: Vec<UiLayoutBlame>,
@@ -150,6 +158,9 @@ pub struct UiPreviewEvidence {
     pub fret_file: String,
     pub width: u32,
     pub height: u32,
+    /// Actual layout extent after rounding the requested size to device pixels.
+    pub logical_width: f32,
+    pub logical_height: f32,
     pub physical_width: u32,
     pub physical_height: u32,
     pub scale_factor: f32,
@@ -158,7 +169,22 @@ pub struct UiPreviewEvidence {
 
 #[cfg(any(unix, windows))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiPreviewReport<D = crate::visual_verification::CaptureDiagnostic> {
+pub struct UiPreviewDiagnostic {
+    pub code: String,
+    pub stage: String,
+    pub severity: crate::visual_verification::CaptureSeverity,
+    pub message: String,
+    pub path: Option<String>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub end_line: Option<usize>,
+    pub end_column: Option<usize>,
+    pub suggestion: Option<String>,
+}
+
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiPreviewReport<D = UiPreviewDiagnostic> {
     pub schema_version: u32,
     pub ok: bool,
     pub diagnostics: Vec<D>,
@@ -250,6 +276,13 @@ impl UiPreviewRequest {
             && (evidence.width, evidence.height, evidence.scale_factor) == (w, h, scale)
             && preview_extent(w, h, scale)
                 == Ok((evidence.physical_width, evidence.physical_height))
+            && evidence.inspect.surfaces.first().is_some_and(|surface| {
+                surface.logical_width == evidence.logical_width
+                    && surface.logical_height == evidence.logical_height
+                    && surface.scale_factor == scale
+                    && !surface.stale_geometry
+                    && surface.presented_frame.is_some()
+            })
             && valid_png(out, evidence.physical_width, evidence.physical_height)
     }
 }

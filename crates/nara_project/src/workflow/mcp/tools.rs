@@ -845,6 +845,7 @@ impl ToolOutput {
                                     | "nara.mcp.timeout"
                                     | "nara.replay.probe_timeout"
                                     | "nara.replay.probe_failed"
+                                    | "nara.shot.gpu_failed"
                                     | "nara.shot.helper_failed"
                                     | "nara.shot.helper_missing"
                                     | "nara.shot.helper_timeout"

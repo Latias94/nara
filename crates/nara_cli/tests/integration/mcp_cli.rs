@@ -730,7 +730,25 @@ fn cli_and_mcp_dispatch_ui_preview_and_validate_the_request() {
     ]);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(output.status.success(), "{report}");
+    assert_eq!(report["domain"], "ui_preview");
     assert_eq!(report["ui_preview"]["physical_width"], 16);
+    let warning = &report["diagnostics"][0];
+    assert_eq!(warning["line"], 2);
+    assert_eq!(warning["suggestion"], "use intrinsic height");
+    let denied = capture(&[
+        "--out",
+        "strict.png",
+        "--width",
+        "8",
+        "--height",
+        "8",
+        "--scale",
+        "2",
+        "--helper",
+        &helper,
+        "--deny-warnings",
+    ]);
+    assert_eq!(denied.status.code(), Some(1));
     assert!(root.join("cli.png").is_file());
     assert_eq!(capture(&[]).status.code(), Some(2));
     assert_eq!(
@@ -768,6 +786,8 @@ fn cli_and_mcp_dispatch_ui_preview_and_validate_the_request() {
     assert!(Path::new(e["out"].as_str().unwrap()).ends_with("mcp.png"));
     assert!(root.join("mcp.png").is_file());
     assert_eq!(e["inspect"]["total_nodes"], 42);
+    assert_eq!(e["inspect"]["overlap_count"], 173);
+    assert_eq!(&preview["diagnostics"][0], warning);
     assert!(e["inspect"].get("nodes").is_none());
     for id in [3, 4, 5, 7] {
         let error = response(id);
@@ -780,4 +800,24 @@ fn cli_and_mcp_dispatch_ui_preview_and_validate_the_request() {
         response(6)["diagnostics"][0]["code"],
         "nara.shot.helper_missing"
     );
+    // Each invocation fits separately. Only a shared budget rejects their sum.
+    fs::write(root.join("tools/slow-handshake"), []).unwrap();
+    let late = capture(&[
+        "--out",
+        "late.png",
+        "--width",
+        "8",
+        "--height",
+        "8",
+        "--scale",
+        "2",
+        "--helper",
+        &helper,
+        "--timeout-secs",
+        "1",
+    ]);
+    assert_eq!(late.status.code(), Some(3));
+    let reply: Value = serde_json::from_slice(&late.stdout).unwrap();
+    assert_eq!(reply["diagnostics"][0]["code"], "nara.shot.helper_timeout");
+    assert!(!root.join("late.png").exists());
 }
