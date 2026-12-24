@@ -1,4 +1,4 @@
-use std::{collections::TryReserveError, fmt, io, path::Path, sync::Arc, time::Duration};
+use std::{collections::TryReserveError, fmt, io, path::Path, time::Duration};
 
 use kira::{Frame, sound::static_sound::StaticSoundData};
 #[cfg(feature = "authoring")]
@@ -54,23 +54,35 @@ pub enum AudioCodec {
 
 /// Shared, immutable stereo samples decoded from an asset or constructed from PCM.
 #[derive(Clone)]
-pub struct AudioClip(pub(super) StaticSoundData, pub(super) u64);
+pub struct AudioClip(pub(super) StaticSoundData, [u8; 32]);
 
 impl AudioClip {
-    // FNV-1a over canonical little-endian PCM. Compute once per immutable revision,
-    // never once per emitter or per fixed digest.
     pub(super) fn from_data(data: StaticSoundData) -> Self {
-        let mut hash = 0xcbf29ce484222325u64;
-        let samples = data
-            .frames
-            .iter()
-            .flat_map(|f| [f.left, f.right])
-            .map(|sample| if sample == 0.0 { 0.0_f32 } else { sample })
-            .flat_map(f32::to_le_bytes);
-        for byte in data.sample_rate.to_le_bytes().into_iter().chain(samples) {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&data.sample_rate.to_le_bytes());
+        let mut buffer = [0_u8; 1024];
+        for frames in data.frames.chunks(buffer.len() / 8) {
+            let bytes = &mut buffer[..frames.len() * 8];
+            let samples = frames.iter().flat_map(|frame| [frame.left, frame.right]);
+            for (dst, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+                let canonical = if sample == 0.0 { 0.0 } else { sample };
+                *dst = canonical.to_le_bytes();
+            }
+            hasher.update(bytes);
         }
-        Self(data, hash)
+        Self(data, *hasher.finalize().as_bytes())
+    }
+
+    /// BLAKE3 of the little-endian sample rate followed by interleaved little-endian
+    /// stereo f32 samples. Both signs of zero encode as positive zero.
+    #[must_use]
+    pub fn content_hash(&self) -> [u8; 32] {
+        self.1
+    }
+
+    /// Keep fixed checkpoints at their original fingerprint width.
+    pub(crate) fn content_hash_u64(&self) -> u64 {
+        u64::from_le_bytes(*self.1.first_chunk().expect("32-byte digest"))
     }
 
     /// Copies finite mono samples into both channels at 1..=192,000 Hz.
@@ -186,8 +198,8 @@ impl AudioClip {
     #[must_use]
     pub fn same_content(&self, other: &Self) -> bool {
         self.0.sample_rate == other.0.sample_rate
-            && (Arc::ptr_eq(&self.0.frames, &other.0.frames)
-                || self.0.frames.as_ref() == other.0.frames.as_ref())
+            && self.frame_count() == other.frame_count()
+            && self.content_hash() == other.content_hash()
     }
 }
 
