@@ -1,0 +1,242 @@
+//! Parametric surfaces and oriented structural connectors.
+use crate::{
+    Invalid, MeshBuilder3d, Result,
+    builder::{budget, grid_budget, unit},
+    positive,
+};
+use nara_core::{Vec2, Vec3};
+use std::f32::consts::TAU;
+
+/// U and V are normalized. The positive face points along dP/du cross dP/dv.
+/// A wrapped dimension shares its first sample across the UV seam. A collapsed
+/// boundary ring forms a pole with one vertex per sector at the sector's mid-U.
+pub fn parametric_grid(
+    u_steps: u32,
+    v_steps: u32,
+    wrap_u: bool,
+    wrap_v: bool,
+    surface_fn: impl Fn(f32, f32) -> Vec3,
+) -> Result<MeshBuilder3d> {
+    grid_budget(u_steps, v_steps)?;
+    if (wrap_u && u_steps < 3) || (wrap_v && v_steps < 3) {
+        return Err(Invalid("wrapped axes need three steps"));
+    }
+
+    // Put the periodic direction in columns so either axis can surround a pole.
+    let swap = wrap_v && !wrap_u;
+    let (w, h) = if swap {
+        (v_steps, u_steps)
+    } else {
+        (u_steps, v_steps)
+    };
+    let (periodic, looped) = (wrap_u || wrap_v, wrap_u && wrap_v);
+    let uv = |u, v| {
+        if swap {
+            Vec2::new(v, u)
+        } else {
+            Vec2::new(u, v)
+        }
+    };
+    let mut points = Vec::with_capacity(((w + 1) * (h + 1)) as usize);
+    for y in 0..=h {
+        for x in 0..=w {
+            let t = uv(
+                if periodic && x == w {
+                    0.
+                } else {
+                    x as f32 / w as f32
+                },
+                if looped && y == h {
+                    0.
+                } else {
+                    y as f32 / h as f32
+                },
+            );
+            let p = surface_fn(t.x, t.y);
+            if !p.is_finite() {
+                return Err(Invalid("non-finite surface sample"));
+            }
+            points.push(p);
+        }
+    }
+    let index = |x: u32, y: u32| (y * (w + 1) + x) as usize;
+    let mut poles = [false; 2];
+    if periodic && !looped {
+        // Ring spans exclude axial length, so a long thin tube keeps both ends.
+        // Allow a few ulps for trigonometric poles such as sin(pi).
+        let span = |y| {
+            let origin = points[index(0, y)];
+            (1..w)
+                .map(|x| points[index(x, y)].distance(origin))
+                .fold(0., f32::max)
+        };
+        let tolerance = (0..=h).map(span).fold(0., f32::max) * (4. * f32::EPSILON);
+        poles = [span(0) <= tolerance, span(h) <= tolerance];
+        for (pole, y) in [(poles[0], 0), (poles[1], h)] {
+            if pole {
+                let p = points[index(0, y)];
+                for x in 0..=w {
+                    points[index(x, y)] = p;
+                }
+            }
+        }
+    }
+    let at = |x, y| points[index(x, y)];
+    let side = |i: u32, n: u32, wrap: bool| {
+        if wrap && (i == 0 || i == n) {
+            (n - 1, 1)
+        } else {
+            (i.saturating_sub(1), (i + 1).min(n))
+        }
+    };
+    let mut mesh = MeshBuilder3d::new();
+    let mut previous = 0;
+    for y in 0..=h {
+        let pole = (y == 0 && poles[0]) || (y == h && poles[1]);
+        let base = mesh.vertices.len() as u32;
+        let v = y as f32 / h as f32;
+        if pole {
+            let p = at(0, y);
+            let k = if y == 0 { 1 } else { h - 1 };
+            let sum = (0..w)
+                .map(|x| (at(x + 1, k) - p).cross(at(x, k) - p))
+                .sum::<Vec3>();
+            let normal = unit(if y == 0 { sum } else { -sum })?;
+            for x in 0..w {
+                mesh.push_vertex(p, normal, uv((x as f32 + 0.5) / w as f32, v), None)?;
+            }
+        } else {
+            let (bottom, top) = side(y, h, looped);
+            for x in 0..=w {
+                let (left, right) = side(x, w, periodic);
+                let du = at(right, y) - at(left, y);
+                let dv = at(x, top) - at(x, bottom);
+                mesh.push_vertex(at(x, y), du.cross(dv), uv(x as f32 / w as f32, v), None)?;
+            }
+        }
+        if y > 0 {
+            for x in 0..w {
+                let (a, b) = (previous + x, base + x);
+                if y == 1 && poles[0] {
+                    mesh.push_triangle(a, b + 1, b)?;
+                } else if pole {
+                    mesh.push_triangle(a, a + 1, b)?;
+                } else {
+                    mesh.push_quad(a, a + 1, b + 1, b)?;
+                }
+            }
+        }
+        previous = base;
+    }
+    if swap {
+        mesh.flip_winding();
+    }
+    Ok(mesh)
+}
+
+/// Width follows the local right axis, height the projected up hint.
+pub fn beam_between(
+    start: Vec3,
+    end: Vec3,
+    width: f32,
+    height: f32,
+    up_hint: Vec3,
+) -> Result<MeshBuilder3d> {
+    positive(width)?;
+    positive(height)?;
+    if !up_hint.is_finite() {
+        return Err(Invalid("invalid up hint"));
+    }
+    let z = unit(end - start)?;
+    let right = up_hint.normalize_or_zero().cross(z);
+    let x = if right.length_squared() < 1e-10 {
+        z.any_orthonormal_vector()
+    } else {
+        unit(right)?
+    };
+    let y = z.cross(x);
+    let (dx, dy) = (x * (width * 0.5), y * (height * 0.5));
+    let offsets = [-dx - dy, dx - dy, dx + dy, -dx + dy];
+    let (a, b) = (offsets.map(|d| start + d), offsets.map(|d| end + d));
+    let mut mesh = MeshBuilder3d::new();
+    let mut quad = |positions: [Vec3; 4], normal| -> Result<()> {
+        let i = mesh.vertices.len() as u32;
+        for (p, t) in positions
+            .into_iter()
+            .zip([Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y])
+        {
+            mesh.push_vertex(p, normal, t, None)?;
+        }
+        mesh.push_quad(i, i + 1, i + 2, i + 3)
+    };
+    quad([a[3], a[2], a[1], a[0]], -z)?;
+    quad(b, z)?;
+    for (i, n) in [-y, x, y, -x].into_iter().enumerate() {
+        let j = (i + 1) % 4;
+        quad([a[i], a[j], b[j], b[i]], n)?;
+    }
+    Ok(mesh)
+}
+
+pub fn cylinder_between(
+    start: Vec3,
+    end: Vec3,
+    radius_start: f32,
+    radius_end: f32,
+    segments: u32,
+    capped: bool,
+) -> Result<MeshBuilder3d> {
+    positive(radius_start)?;
+    positive(radius_end)?;
+    grid_budget(segments, 1)?;
+    if segments < 3 {
+        return Err(Invalid("cylinder needs three segments"));
+    }
+    let n = segments as usize;
+    budget(
+        (n + 1) * if capped { 4 } else { 2 },
+        n * if capped { 12 } else { 6 },
+    )?;
+    let z = unit(end - start)?;
+    let x = z.any_orthonormal_vector();
+    let y = z.cross(x);
+    let slope = (radius_start - radius_end) / start.distance(end);
+    let mut mesh = MeshBuilder3d::new();
+    for (row, (origin, radius)) in [(start, radius_start), (end, radius_end)]
+        .into_iter()
+        .enumerate()
+    {
+        let base = mesh.vertices.len() as u32;
+        for i in 0..=segments {
+            let (s, c) = (TAU * (i % segments) as f32 / segments as f32).sin_cos();
+            let r = x * c + y * s;
+            mesh.push_vertex(
+                origin + radius * r,
+                r + z * slope,
+                Vec2::new(i as f32 / segments as f32, row as f32),
+                None,
+            )?;
+            if row == 1 && i > 0 {
+                mesh.push_quad(i - 1, i, base + i, base + i - 1)?;
+            }
+        }
+        if capped {
+            let normal = if row == 0 { -z } else { z };
+            let center = mesh.push_vertex(origin, normal, Vec2::splat(0.5), None)?;
+            for i in 0..segments {
+                let p = mesh.vertices[(base + i) as usize].position;
+                let dir = Vec2::from_angle(TAU * i as f32 / segments as f32);
+                mesh.push_vertex(p, normal, (dir + Vec2::ONE) * 0.5, None)?;
+            }
+            for i in 0..segments {
+                let (a, b) = (center + 1 + i, center + 1 + (i + 1) % segments);
+                if row == 0 {
+                    mesh.push_triangle(center, b, a)?;
+                } else {
+                    mesh.push_triangle(center, a, b)?;
+                }
+            }
+        }
+    }
+    Ok(mesh)
+}
