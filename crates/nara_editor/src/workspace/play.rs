@@ -111,9 +111,33 @@ impl Workspace {
 
     /// Drains background Schema/Play and AssetWatcher messages without blocking the UI loop.
     pub fn poll_background(&mut self, inspector_has_drafts: bool) -> bool {
+        self.poll_with_state(inspector_has_drafts, |ws, state| {
+            if inspector_has_drafts {
+                ws.record_draft(state, ws.active_tab().id, "Pending Inspector edit");
+            }
+        })
+    }
+
+    pub(crate) fn poll_background_with_inspectors<'a>(
+        &mut self,
+        drafts: bool,
+        panels: impl Iterator<Item = &'a crate::inspector::InspectorPanel>,
+    ) -> bool {
+        self.poll_with_state(drafts, |ws, state| {
+            for panel in panels {
+                panel.record_authoring_state(ws, state);
+            }
+        })
+    }
+
+    fn poll_with_state(
+        &mut self,
+        inspector_has_drafts: bool,
+        inspect: impl FnOnce(&Self, &mut nara_editor_ipc::editor_ipc::AuthoringEditorState),
+    ) -> bool {
         let mut changed = self.poll_jobs();
         changed |= self.poll_job();
-        changed |= self.poll_control();
+        changed |= self.poll_control(inspect);
         changed |= self.poll_hot_reload(inspector_has_drafts);
         changed |= self.tick_autosave(std::time::Instant::now());
         if !self.session().gesture_active() && self.deferred_schema.is_some() {

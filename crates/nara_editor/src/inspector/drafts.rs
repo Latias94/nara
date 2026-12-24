@@ -1,6 +1,58 @@
 use super::*;
 
 impl InspectorPanel {
+    pub(crate) fn record_authoring_state(
+        &self,
+        ws: &Workspace,
+        state: &mut nara_editor_ipc::editor_ipc::AuthoringEditorState,
+    ) {
+        for ((_, key), draft) in &self.pending_drafts {
+            let field = key.as_ref().map_or_else(
+                || "Entity name".to_owned(),
+                |key| format!("{}::{}", key.component, key.full_path()),
+            );
+            ws.record_draft(state, draft.stamp.id, &field);
+        }
+        use nara_editor_ipc::editor_ipc::AuthoringConflictKind as Kind;
+        let root = &ws.project.manifest().paths.assets;
+        if self.import.dirty()
+            && let Some(path) = &self.import.selection
+        {
+            state.asset_edit(&format!("{root}/{path}"), Kind::InspectorDraft);
+        }
+        for (path, dirty, history) in [
+            (
+                &self.animation.selection,
+                self.animation.dirty(),
+                self.animation
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.can_undo() || e.can_redo()),
+            ),
+            (
+                &self.flipbook.selection,
+                self.flipbook.dirty(),
+                self.flipbook
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.can_undo() || e.can_redo()),
+            ),
+        ] {
+            if let Some(path) = path
+                && (dirty || history)
+            {
+                let path = format!("{root}/{path}");
+                if dirty {
+                    state.asset_edit(&path, Kind::DirtyTab);
+                    state.asset_edit(&path, Kind::InspectorDraft);
+                }
+                if history {
+                    state.asset_edit(&path, Kind::UndoHistoryConflict);
+                }
+            }
+        }
+    }
+
     pub fn review_drafts(&mut self, ws: &mut Workspace) {
         if self.import.dirty() || self.animation_pending() {
             self.follow_selection();

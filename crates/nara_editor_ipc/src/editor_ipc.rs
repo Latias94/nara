@@ -9,6 +9,10 @@ pub use nara_dev_protocol::editor_ipc::{
 };
 
 #[cfg(feature = "server")]
+mod authoring;
+#[cfg(feature = "server")]
+pub use authoring::AuthoringEditorState;
+#[cfg(feature = "server")]
 mod play_proxy;
 #[cfg(feature = "server")]
 mod server;

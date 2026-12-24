@@ -7,7 +7,7 @@ use super::{InspectorPanel, Workspace, set_bool, set_str};
 #[derive(Default)]
 pub(super) struct ImportInspector {
     draft: Option<AssetImportDraft>,
-    selection: Option<VfsPath>,
+    pub(super) selection: Option<VfsPath>,
     revision: u64,
     error: String,
 }
