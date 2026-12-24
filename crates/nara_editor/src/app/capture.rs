@@ -23,7 +23,7 @@ pub(super) fn from_host(
     path: &Path,
 ) -> anyhow::Result<()> {
     let (mut capture, mut panes) = EditorApp::build(
-        crate::blueprints::compile_editor_blueprint()?,
+        crate::blueprints::load_editor_module()?,
         text,
         app.instance.clone(),
         app.gpu_errors

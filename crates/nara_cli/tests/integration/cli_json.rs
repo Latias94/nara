@@ -949,7 +949,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ready.exists() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(2));
         }
         if !ready.exists() {
             process.kill().unwrap();
@@ -980,7 +980,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
             process.wait().unwrap();
             panic!("capture blocked on stderr");
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(2));
     }
     let result = process.wait_with_output().unwrap();
     assert_eq!(
@@ -1388,7 +1388,7 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
                 child.wait().unwrap();
                 panic!("{} blocked while stderr was unread", args[0]);
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(2));
         }
         let mut output = child.wait_with_output().unwrap();
         output.stdout = reader.join().unwrap();

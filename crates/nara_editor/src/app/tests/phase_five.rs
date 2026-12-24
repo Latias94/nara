@@ -1,38 +1,11 @@
 use super::*;
-use nara_asset::image::{
-    ImageAsset, ImageColorSpace, ImageExtent, ImageImportFilter, ImageImportSettings,
-};
-use nara_editor_core::{AssetImportDraft, AssetThumbnailCache};
+use nara_asset::image::{ImageImportFilter, ImageImportSettings};
+use nara_editor_core::AssetImportDraft;
 use std::fs;
 
 fn png(width: u32, height: u32) -> Vec<u8> {
     let pixels = vec![127; (width * height * 4) as usize];
     encode_rgba8_png(width, height, &pixels).unwrap()
-}
-
-#[test]
-fn png_thumbnail_decode_reuses_the_cached_rgba_data() {
-    let project = tempfile::tempdir().unwrap();
-    let root = project.path();
-    let assets = root.join("assets");
-    fs::create_dir(&assets).unwrap();
-    let mut cache = AssetThumbnailCache::new(1, 64);
-    let decode = |bytes: &[u8]| {
-        ImageAsset::from_png(bytes, ImageColorSpace::Srgb).map_err(std::io::Error::other)
-    };
-    fs::write(assets.join("first.png"), png(128, 64)).unwrap();
-    fs::write(assets.join("second.png"), png(16, 32)).unwrap();
-    let first = cache.get_or_decode(root, "first.png", decode).unwrap();
-    assert_eq!(first.extent, ImageExtent::new(64, 32));
-    assert_eq!(first.rgba, vec![127; 64 * 32 * 4]);
-    let hit = cache
-        .get_or_decode(root, "first.png", |_| panic!())
-        .unwrap();
-    assert!(Arc::ptr_eq(&hit, &first));
-    let second = cache.get_or_decode(root, "second.png", decode).unwrap();
-    assert_eq!(second.extent, ImageExtent::new(16, 32));
-    let again = cache.get_or_decode(root, "first.png", decode).unwrap();
-    assert!(!Arc::ptr_eq(&again, &first));
 }
 
 impl Workbench {

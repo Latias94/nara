@@ -48,3 +48,9 @@ nara_project = { workspace = true, features = ["replay"] }
 [features]
 default = ["shader-reflect"]
 shader-reflect = ["nara_editor_viewport_wgpu/shader-reflect"]
+
+[build-dependencies]
+anyhow.workspace = true
+fret-base.workspace = true
+fret-data = { workspace = true, features = ["source"] }
+fret-ui-assets.workspace = true

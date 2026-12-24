@@ -93,7 +93,7 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn recover_autosave(&mut self) {
+    pub fn recover_autosave(&mut self) {
         let id = self.active_tab().id;
         match self.documents.restore_autosave_recovery(id, &self.project) {
             Ok(true) => {

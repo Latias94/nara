@@ -965,7 +965,7 @@ fn recent_console(workspace: &Workspace) -> String {
 }
 
 /// Copy only the authoring inputs and their identity sidecars. No builds or Play in the copy.
-pub(crate) fn copy_relay_project(root: &std::path::Path) -> Result<TempDir> {
+pub fn copy_relay_project(root: &std::path::Path) -> Result<TempDir> {
     let scratch = tempfile::tempdir()?;
     std::fs::create_dir(scratch.path().join("assets"))?;
     for name in ["nara.toml", ".nara.ron"] {

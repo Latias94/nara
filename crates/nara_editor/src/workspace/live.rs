@@ -134,7 +134,7 @@ impl Workspace {
         self.bind_control_at(&runtime_dir);
     }
 
-    pub(crate) fn bind_control_at(&mut self, runtime_dir: &Path) {
+    pub fn bind_control_at(&mut self, runtime_dir: &Path) {
         match EditorControlServer::bind_next(runtime_dir, self.project.directory()) {
             Ok(server) => {
                 let wake = self.wake.clone();

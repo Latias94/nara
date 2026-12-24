@@ -544,7 +544,7 @@ fn flush_reports_undelivered_replies_and_drains_multiple_control_queues() {
                 break;
             }
             assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
     }
 }

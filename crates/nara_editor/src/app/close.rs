@@ -394,9 +394,9 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn close_choices_and_page_controls_fit_their_panes() {
-    use crate::blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack};
+    use crate::blueprints::{editor_text_cache, load_editor_module, with_workbench_stack};
     with_workbench_stack(|| {
-        let blueprint = compile_editor_blueprint().unwrap();
+        let blueprint = load_editor_module().unwrap();
         let mut text = editor_text_cache(false);
         for (case, width) in [
             ("drafts", 800.0),
@@ -448,7 +448,7 @@ fn close_choices_and_page_controls_fit_their_panes() {
                 }
             };
             let (mut surface, _mount) =
-                mount_pane_surface(blueprint.clone(), template, store, &mut text).unwrap();
+                mount_pane_surface(&blueprint, template, store, &mut text).unwrap();
             surface
                 .layout(
                     UiSurface::ScreenOverlay {

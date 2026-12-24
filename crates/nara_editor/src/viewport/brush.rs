@@ -24,7 +24,7 @@ impl DragAction {
 }
 
 impl EditorViewport {
-    pub(crate) fn brushing(&self) -> bool {
+    pub fn brushing(&self) -> bool {
         self.mode == ViewportMode::TwoD && self.tool == ToolMode::TileBrush
     }
     pub(super) fn check_brush_mode(&mut self) {
@@ -81,7 +81,7 @@ impl EditorViewport {
             TileBrushMode::Auto => "Auto",
         }
     }
-    pub(crate) fn brush_hint(&self, session: &EditorSession) -> String {
+    pub fn brush_hint(&self, session: &EditorSession) -> String {
         let Some((_, map)) = self.brush_map(session) else {
             return "Select a Tilemap entity to paint".into();
         };

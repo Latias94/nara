@@ -919,7 +919,7 @@ impl PreviewScene {
         Some(bounds)
     }
 
-    pub(super) fn visible_pose(&self, id: EntityUuid) -> Option<Affine3A> {
+    pub fn visible_pose(&self, id: EntityUuid) -> Option<Affine3A> {
         if !self
             .runtime
             .world()
@@ -996,6 +996,29 @@ impl PreviewScene {
         )?
         .ok_or(PreviewError::MissingCamera)?;
         Ok(RenderInput::capture(world, packet))
+    }
+
+    /// Resolve an authored UUID in the current preview world. Re-resolve after a scene rebuild.
+    pub fn entity(&self, id: EntityUuid) -> Option<Entity> {
+        self.entities.get(&id).copied()
+    }
+
+    /// The source snapshot corresponding to the current ECS preview.
+    pub fn document(&self) -> Option<&SceneDocument> {
+        self.document.as_ref()
+    }
+
+    /// The entity providing fallback studio lighting in the preview world.
+    pub fn studio_light(&self) -> Entity {
+        self.shaded.studio
+    }
+
+    /// The preview-owned cameras in the same world as the authored entities.
+    pub fn camera_2d(&self) -> Entity {
+        self.camera
+    }
+    pub fn camera_3d(&self) -> Entity {
+        self.shaded.camera
     }
 
     pub fn world(&self) -> &World {
@@ -1291,6 +1314,13 @@ pub struct SpatialMarker {
 }
 
 impl SpatialMarker {
+    pub const fn is_camera(&self) -> bool {
+        self.camera
+    }
+    pub const fn is_empty(&self) -> bool {
+        self.empty
+    }
+
     pub const fn bounds(&self) -> Aabb3d {
         self.bounds
     }

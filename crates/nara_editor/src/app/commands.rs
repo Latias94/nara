@@ -14,7 +14,7 @@ impl EditorApp {
             .edit_animation(action, payload, store, ws)
     }
 
-    pub(super) fn execute_command(&mut self, cmd_id: u64, commands: &mut Vec<HostCommand>) -> bool {
+    pub fn execute_command(&mut self, cmd_id: u64, commands: &mut Vec<HostCommand>) -> bool {
         self.dismiss_popups(commands);
         if let Some(brush) = nara_editor_core::actions::TileBrushAction::from_command(cmd_id) {
             return self

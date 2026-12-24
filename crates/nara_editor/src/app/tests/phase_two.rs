@@ -86,39 +86,3 @@ fn hierarchy_shortcuts_duplicate_undo_and_focus_rename_with_escape_cancel() {
     })
     .unwrap();
 }
-
-#[test]
-fn numpad_shortcuts_select_standard_views_and_toggle_projection() {
-    with_workbench_stack(|| {
-        let project = copy_vault_project();
-        let mut ui = Workbench::new(project.path());
-        assert_eq!(ui.app.viewport.mode, crate::viewport::ViewportMode::ThreeD);
-        for (key, direction) in [
-            (KeyCode::Numpad1, nara_core::Vec3::Z),
-            (KeyCode::Numpad3, nara_core::Vec3::X),
-            (KeyCode::Numpad7, nara_core::Vec3::Y),
-        ] {
-            let response = ui.dispatch(InputEvent::KeyDown {
-                stroke: KeyStroke::logical(key, Modifiers::default()),
-                repeat: false,
-            });
-            assert!(response.consumed);
-            let camera = ui.app.viewport.camera_3d;
-            assert!(
-                (camera.position() - camera.focus())
-                    .normalize()
-                    .abs_diff_eq(direction, 1.0e-5)
-            );
-        }
-        let before = ui.app.viewport.camera_3d.projection();
-        assert!(
-            ui.dispatch(InputEvent::KeyDown {
-                stroke: KeyStroke::logical(KeyCode::Numpad5, Modifiers::default()),
-                repeat: false
-            })
-            .consumed
-        );
-        assert_ne!(ui.app.viewport.camera_3d.projection(), before);
-    })
-    .unwrap();
-}

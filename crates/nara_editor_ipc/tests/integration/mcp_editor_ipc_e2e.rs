@@ -1,10 +1,7 @@
 use std::{
     io::Cursor,
     path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
 };
@@ -221,16 +218,20 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
     let owner_nonce = server.endpoint().owner_nonce.clone();
 
     let shared = Arc::new(Mutex::new((server, workspace)));
-    let running = Arc::new(AtomicBool::new(true));
+    let (stop, stopped) = mpsc::channel();
     let poll_shared = Arc::clone(&shared);
-    let poll_running = Arc::clone(&running);
     let poller = thread::spawn(move || {
-        while poll_running.load(Ordering::Relaxed) {
+        loop {
             if let Ok(mut guard) = poll_shared.try_lock() {
                 let (server, workspace) = &mut *guard;
                 server.poll(workspace, None);
             }
-            thread::sleep(Duration::from_millis(2));
+            if !matches!(
+                stopped.recv_timeout(Duration::from_millis(1)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
         }
     });
 
@@ -394,6 +395,6 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
     assert_eq!(stale.editor_boot_epoch, boot_epoch);
     assert_eq!(stale.editor_owner_nonce, owner_nonce);
 
-    running.store(false, Ordering::Relaxed);
+    stop.send(()).unwrap();
     poller.join().unwrap();
 }

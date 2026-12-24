@@ -444,7 +444,7 @@ mod tests {
         let wait = Instant::now();
         while !Path::new(".nara/session-request.json").exists() {
             assert!(wait.elapsed() < Duration::from_secs(8));
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(2));
         }
         let mode = DevLaunchConfig::from_env().unwrap().unwrap().mode;
         assert_eq!(mode, DevLaunchMode::Headless);
@@ -457,9 +457,11 @@ mod tests {
         peer.sender()
             .send_frame(Event::Readiness(ready).into_frame(0))
             .unwrap();
+        let mut last_request = Instant::now();
         loop {
             use nara_dev_protocol::session_rpc::*;
             if let Some(frame) = peer.try_recv_rpc().unwrap() {
+                last_request = Instant::now();
                 let stamp = SessionSampleStamp {
                     fixed_tick: 9,
                     ..Default::default()
@@ -532,9 +534,14 @@ mod tests {
                 continue;
             }
             let Some(frame) = peer.try_recv_control().unwrap() else {
-                thread::sleep(Duration::from_millis(5));
+                assert!(
+                    last_request.elapsed() < Duration::from_secs(30),
+                    "session guest stalled"
+                );
+                thread::sleep(Duration::from_millis(2));
                 continue;
             };
+            last_request = Instant::now();
             let request = DevControlRequest::from_frame(&frame).unwrap();
             let event = match request.command {
                 Cmd::AcquireLease { .. } => Event::LeaseGranted { lease_id: 42 },
@@ -601,7 +608,7 @@ mod tests {
                 if data["session_epoch"] != "old" && data["status"] == "starting" {
                     break data["session_epoch"].clone();
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(2));
             };
             assert!(epoch.is_string());
             // Seeing the state file may precede release of the startup lock.
@@ -629,7 +636,7 @@ mod tests {
                 nara_core::vfs::write_atomic(&request, &bytes).unwrap();
                 while request.exists() {
                     assert!(!owner.is_finished() && start.elapsed() < Duration::from_secs(15));
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(2));
                 }
             }
             for data in [
@@ -648,7 +655,7 @@ mod tests {
                             break;
                         }
                     }
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(2));
                 }
             }
             for (action, arguments, code, key, expected) in [

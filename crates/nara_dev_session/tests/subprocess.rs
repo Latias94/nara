@@ -68,6 +68,8 @@ fn game_child() {
         };
         let signal = (mode == "logs")
             .then(|| TcpStream::connect(env::var("NARA_TEST_LOG_ADDR").unwrap()).unwrap());
+        let gate = (mode == "late")
+            .then(|| TcpStream::connect(env::var("NARA_LEASE_GATE").unwrap()).unwrap());
         peer.sender()
             .send_frame(DevControlEvent::Readiness(ready).into_frame(0))
             .unwrap();
@@ -79,8 +81,11 @@ fn game_child() {
             io::stdout().flush().unwrap();
             io::stderr().write_all(&log).unwrap();
             signal.write_all(b"!").unwrap();
-        } else if mode == "late" {
-            thread::sleep(Duration::from_millis(5_400));
+        } else if let Some(mut gate) = gate {
+            // The parent releases the guest only after observing the lease timeout.
+            gate.set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            gate.read_exact(&mut [0]).unwrap();
         }
         SimulationRunner::start(app, DevRuntimeHost::new(active, Some(peer)))
             .unwrap()
@@ -125,7 +130,7 @@ fn session_starts_controls_and_retires_the_real_process_tree() {
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
             {
-                thread::sleep(Duration::from_millis(5))
+                thread::sleep(Duration::from_millis(2))
             }
             Err(error) => panic!("descendant did not start: {error}"),
         }
@@ -212,11 +217,20 @@ fn idle_supervisor_drains_both_pipes_after_readiness() {
 
 #[test]
 fn late_lease_ack_recovers_and_can_stop() {
-    let mut session = DevSession::spawn(spec("late")).unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut spec = spec("late");
+    spec.extra_env.push((
+        "NARA_LEASE_GATE".into(),
+        listener.local_addr().unwrap().to_string().into(),
+    ));
+    let mut session = DevSession::spawn(spec).unwrap();
     assert!(matches!(
         session.acquire_mutation_lease("late"),
         Err(DevSessionError::ControlTimedOut)
     ));
+    // The guest connects before announcing readiness.
+    listener.set_nonblocking(true).unwrap();
+    listener.accept().unwrap().0.write_all(b"!").unwrap();
     session.readiness().unwrap();
     session.pause().unwrap();
     let lease = session.acquire_mutation_lease("late").unwrap();

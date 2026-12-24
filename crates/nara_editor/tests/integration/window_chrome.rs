@@ -1,10 +1,10 @@
-#[path = "plugins/loot.rs"]
+#[path = "../plugins/loot.rs"]
 mod loot;
 
 use fret_host::{HostSession, session::SurfaceCoordinates};
 use nara_editor::{
     app::EditorApp,
-    blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack},
+    blueprints::{editor_text_cache, load_editor_module, with_workbench_stack},
     docking,
 };
 use nara_project::workflow::ProjectTrust;
@@ -16,7 +16,7 @@ fn registered_window_chrome_survives_six_pane_workspace_restore() {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::empty();
         let (mut app, surfaces) = EditorApp::build(
-            compile_editor_blueprint().unwrap(),
+            load_editor_module().unwrap(),
             &mut text,
             wgpu::Instance::new(descriptor),
             Default::default(),

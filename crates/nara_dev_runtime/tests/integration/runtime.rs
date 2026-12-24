@@ -34,7 +34,7 @@ fn wait_for<T>(mut poll: impl FnMut() -> Option<T>) -> T {
             Instant::now() < deadline,
             "dev runtime did not make progress"
         );
-        thread::sleep(Duration::from_millis(2));
+        thread::yield_now();
     }
 }
 

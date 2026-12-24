@@ -296,7 +296,6 @@ fn event_pressure_does_not_starve_pause_and_stop() {
     feature = "physics-3d",
     feature = "picking-3d"
 ))]
-#[path = "session_rpc/providers.rs"]
 mod providers;
 
 #[cfg(feature = "asset")]
@@ -480,5 +479,4 @@ fn incompatible_plugin_denies_capture_even_with_checkpoints() {
     );
 }
 
-#[path = "session_rpc/host.rs"]
 mod host;

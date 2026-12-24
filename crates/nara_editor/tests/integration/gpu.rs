@@ -1,7 +1,7 @@
 use nara_core::vfs::VfsPath;
 use nara_editor::{
     app::EditorApp,
-    blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack},
+    blueprints::{editor_text_cache, load_editor_module, with_workbench_stack},
     panels::get_str,
     viewport::create_shared_gpu,
 };
@@ -34,7 +34,7 @@ fn animation_graph_preview_docked_parameters_and_motion() {
             .unwrap()
             .unwrap();
         let (mut app, mut panes) = EditorApp::build(
-            compile_editor_blueprint().unwrap(),
+            load_editor_module().unwrap(),
             &mut text,
             instance,
             config.errors.clone(),

@@ -373,46 +373,6 @@ fn severity_counts(info: i64, warning: i64, error: i64, success: i64) -> UiValue
 
 #[cfg(test)]
 #[test]
-fn success_is_counted_and_filterable_separately_from_info() {
-    let (_copy, mut ws) = crate::workspace::fixture();
-    ws.console.clear();
-    ws.info("details");
-    ws.success("saved");
-    let mut store = DataStore::new();
-    ConsolePanel::seed(&mut store);
-    let mut panel = ConsolePanel::default();
-    set_bool(&mut store, "nara.console.info", false);
-    panel.sync(&mut store, &ws, false, false);
-    let rows = |store: &DataStore| {
-        store
-            .get(store.find_path("nara.console.rows").unwrap())
-            .unwrap()
-            .as_list()
-            .unwrap()
-            .len()
-    };
-    assert_eq!(rows(&store), 1);
-    set_bool(&mut store, "nara.console.success", false);
-    panel.sync(&mut store, &ws, false, false);
-    assert_eq!(rows(&store), 0);
-    let counts = store
-        .get(store.find_path("nara.console.severity_counts").unwrap())
-        .unwrap()
-        .as_object()
-        .unwrap();
-    assert_eq!(
-        counts
-            .get("success")
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .get("raw"),
-        Some(&UiValue::I64(1))
-    );
-}
-
-#[cfg(test)]
-#[test]
 fn startup_and_console_rows_do_not_expose_host_paths() {
     let (copy, mut ws) = crate::workspace::fixture();
     let runtime = tempfile::tempdir().unwrap();

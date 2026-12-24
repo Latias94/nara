@@ -7,7 +7,9 @@ use fret_core::{
     EditMode, EditPhase, InputEvent, InputResponse, KeyCode, Modifiers, NodeId, UiAction, UiValue,
     text::TextLayoutCache,
 };
-use fret_data::{DataStore, UiBlueprint, frame::SurfaceFrameInput, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, frame::SurfaceFrameInput, patch::CompiledModule, patch::MountedBlueprint,
+};
 use fret_dockspace::SolvedSurface;
 use fret_host::{
     CloseDecision, ClosePlan, CloseReason, DeviceErrorState, FrameRequests, HostApp, HostCommand,
@@ -55,10 +57,11 @@ mod menu;
 mod platform;
 mod proposals;
 mod readiness;
+pub use crate::package::actions::Command;
 pub use platform::platform_services;
 #[cfg(test)]
 mod tests;
-pub(crate) use menu::editor_source;
+
 use menu::*;
 
 pub struct EditorSurfaces {
@@ -149,7 +152,7 @@ pub struct EditorApp {
     trust_default: ProjectTrust,
     pub verify: Option<VerifyDriver>,
     panels: docking::PanelStore,
-    blueprint: UiBlueprint,
+    blueprint: Arc<CompiledModule>,
     header_menu: Option<MenuState>,
     overlay_menu: Option<MenuState>,
     palette_query: String,
@@ -160,8 +163,91 @@ pub struct EditorApp {
 }
 
 impl EditorApp {
+    pub fn workspace(&self) -> Option<&Workspace> {
+        self.workspace.as_ref()
+    }
+    pub fn workspace_mut(&mut self) -> Option<&mut Workspace> {
+        self.workspace.as_mut()
+    }
+    pub fn viewport(&self) -> &EditorViewport {
+        &self.viewport
+    }
+
+    /// Borrow the viewport and its source together for camera edits and refreshes.
+    pub fn viewport_context(&mut self) -> Option<(&mut EditorViewport, &Workspace)> {
+        Some((&mut self.viewport, self.workspace.as_ref()?))
+    }
+
+    /// Borrow the active inspector and its edit target for authoring commands.
+    pub fn inspector_context(&mut self) -> Option<(&mut InspectorPanel, &mut Workspace)> {
+        Some((&mut self.inspector_panel, self.workspace.as_mut()?))
+    }
+
+    /// Project the active document into a detached hierarchy surface.
+    pub fn sync_hierarchy(&mut self, store: &mut DataStore) {
+        if let Some(ws) = &self.workspace {
+            set_value(
+                store,
+                "nara.hierarchy.presets",
+                preset_items(self.viewport.mode == crate::viewport::ViewportMode::ThreeD),
+            );
+            self.hierarchy_panel.sync(store, ws, true);
+        }
+    }
+
+    /// Refresh asset placement and drag targets for the active viewport mode.
+    pub fn sync_assets(&mut self, store: &mut DataStore) {
+        if let Some(ws) = &self.workspace {
+            self.assets_panel
+                .sync_mode(store, ws, true, self.viewport.mode);
+        }
+    }
+
+    pub fn inspector(&self) -> &InspectorPanel {
+        &self.inspector_panel
+    }
+
+    /// Refresh the primary inspector in a detached host surface.
+    pub fn sync_inspector(&mut self, store: &mut DataStore) {
+        if let Some(ws) = self.workspace.as_ref() {
+            self.inspector_panel.sync(store, ws, false, true);
+        }
+    }
+
+    /// Refresh the linked workbench stores before stepping the surfaces offscreen.
+    pub fn sync_workbench(
+        &mut self,
+        status: &mut DataStore,
+        scene: &mut DataStore,
+        overlay: &mut DataStore,
+    ) {
+        self.settle_popup_focus();
+        self.sync_chrome(STATUS_BAR, status);
+        self.sync_scene_pane(scene);
+        self.sync_overlay(overlay);
+    }
+
+    /// Whether the hierarchy context menu currently owns pointer dismissal.
+    pub fn context_menu_open(&self) -> bool {
+        self.context_open
+    }
+
+    /// Whether pointer and keyboard events should go to the overlay instead of the scene.
+    pub fn overlay_active(&self) -> bool {
+        self.open_menu.is_some()
+            || self.palette_open
+            || self.pending_close.is_some()
+            || self.file_dialog.is_some()
+            || self.proposal_review.is_some()
+            || self.pending_prefab_apply.is_some()
+            || self
+                .workspace
+                .as_ref()
+                .is_none_or(|ws| ws.post_play_review_open)
+    }
+
     pub fn build(
-        blueprint: UiBlueprint,
+        blueprint: Arc<CompiledModule>,
         text: &mut TextLayoutCache,
         instance: wgpu::Instance,
         gpu_errors: Arc<DeviceErrorState>,
@@ -204,7 +290,7 @@ impl EditorApp {
             let mut store = DataStore::new();
             seed_shared(&mut store, &proj_name, project_open, trusted);
             seed_scene_store(&mut store);
-            mount_pane_surface(blueprint.clone(), name, store, text)
+            mount_pane_surface(&blueprint, name, store, text)
         };
         let (mut overlay, overlay_mount) = mount_chrome("WorkbenchOverlay")?;
         let (mut header, header_mount) = mount_chrome("EditorHeader")?;
@@ -228,7 +314,7 @@ impl EditorApp {
                 ANIMATION => InspectorPanel::seed_timeline(&mut store),
                 _ => unreachable!(),
             }
-            let (ui, mount) = mount_pane_surface(blueprint.clone(), factory.template, store, text)?;
+            let (ui, mount) = mount_pane_surface(&blueprint, factory.template, store, text)?;
             panels.surface_mut(surface).unwrap().mount = Some(mount);
             Ok(ui)
         };
@@ -955,7 +1041,7 @@ fn seed_overview(store: &mut DataStore) {
     set_bool(store, "nara.scene.can_save", false);
 }
 
-pub(crate) fn seed_scene_store(store: &mut DataStore) {
+pub fn seed_scene_store(store: &mut DataStore) {
     seed_overview(store);
     set_value(store, "nara.menu.x", UiValue::F64(0.));
     set_value(store, "nara.menu.active", UiValue::Null);

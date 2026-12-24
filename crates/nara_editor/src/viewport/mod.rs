@@ -34,7 +34,8 @@ use nara_scene::authoring::SceneDocument;
 
 use crate::workspace::Workspace;
 use gpu::HostedViewportGpu;
-use spatial::{SpatialDrag, read_layout};
+use spatial::SpatialDrag;
+pub use spatial::read_layout;
 
 pub use gpu::{SCENE_TEXTURE_ID, create_shared_gpu};
 pub use nara_editor_viewport_wgpu::{DebugOverlays3d, ViewportMode};
@@ -293,6 +294,16 @@ impl EditorViewport {
             }
         }
     }
+    pub fn preview_scene(&self) -> &PreviewScene {
+        &self.scene
+    }
+    pub fn tile_brush(&self) -> &TileBrushState {
+        &self.brush
+    }
+    pub fn tile_brush_mut(&mut self) -> &mut TileBrushState {
+        &mut self.brush
+    }
+
     pub fn stats(&self) -> ViewportStats {
         self.stats
     }
@@ -515,11 +526,7 @@ impl EditorViewport {
         self.scene.full_rebuilds()
     }
 
-    pub(crate) fn sync_animation(
-        &mut self,
-        ws: &Workspace,
-        inspector: &crate::inspector::InspectorPanel,
-    ) {
+    pub fn sync_animation(&mut self, ws: &Workspace, inspector: &crate::inspector::InspectorPanel) {
         if self.last_revision != Some(ws.preview_revision()) {
             return;
         }
@@ -935,7 +942,7 @@ impl EditorViewport {
         self.dirty = true;
     }
 
-    fn apply_layout(&mut self, layout: ViewportLayout) {
+    pub fn apply_layout(&mut self, layout: ViewportLayout) {
         if self.layout != Some(layout) {
             self.camera_2d.resize(layout.size);
             let untouched = self.initial_camera == Some(self.camera_3d);

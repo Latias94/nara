@@ -699,7 +699,7 @@ fn cli_rejects_budget_fifos_without_waiting_for_a_writer() {
                 child.wait().unwrap();
                 panic!("verify blocked on a FIFO");
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(2));
         }
         let report = payload(&child.wait_with_output().unwrap(), 3);
         assert_eq!(report["diagnostics"][0]["code"], code);
