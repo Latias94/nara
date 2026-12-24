@@ -23,6 +23,8 @@ pub enum GridMap3dError {
     RevisionOverflow,
     #[error("geometry cannot be represented at {0:?}")]
     InvalidGeometry(GridCellCoord),
+    #[error("chunk {0:?} exceeds the geometry bake budget")]
+    BakeBudgetExceeded(GridChunkCoord),
     #[error(transparent)]
     Mesh(#[from] nara_asset::model::MeshAssetError),
 }

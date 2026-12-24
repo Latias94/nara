@@ -273,10 +273,17 @@ fn every_shape_has_ccw_faces_world_uvs_and_expected_volume() {
             for tri in mesh.draw_triangles() {
                 let [a, b, c] = tri.map(|i| mesh.positions()[i as usize]);
                 let n = (b - a).cross(c - a).normalize();
+                let [uv_a, uv_b, uv_c] = tri.map(|i| uvs[i as usize]);
+                let (ab, ac) = (uv_b - uv_a, uv_c - uv_a);
+                let det = ab.perp_dot(ac);
+                let tangent = (((b - a) * ac.y - (c - a) * ab.y) / det).normalize();
+                let bitangent = (((c - a) * ab.x - (b - a) * ac.x) / det).normalize();
                 actual += a.dot(b.cross(c)) / 6.0;
                 for i in tri.map(|i| i as usize) {
                     assert!(normals[i].is_normalized() && n.dot(normals[i]) > 0.99999);
                     let t = tangents[i].truncate();
+                    assert!(tangent.dot(t) > 0.5);
+                    assert!((normals[i].cross(t) * tangents[i].w).dot(bitangent) > 0.5);
                     assert!(t.is_normalized() && n.dot(t).abs() < 1e-5);
                     assert!(uvs[i].is_finite());
                     let delta = uvs[i] - uvs[tri[0] as usize];
@@ -289,6 +296,36 @@ fn every_shape_has_ccw_faces_world_uvs_and_expected_volume() {
             );
         }
     }
+}
+
+#[test]
+fn distorted_cells_and_subcell_features_are_rejected() {
+    for (coord, id) in [
+        (P::new(16_777_218, 0, 0), 0),
+        (P::new(0, 1_048_576, 0), 1),
+        (P::new(0, 0, 4_194_304), 3),
+        (P::new(0, 2_097_152, 0), 4),
+    ] {
+        let mut map = grid(8);
+        apply(&mut map, &[coord], id);
+        assert!(
+            matches!(bake_all_chunks(&map), Err(GridMap3dError::InvalidGeometry(p)) if p == coord)
+        );
+    }
+}
+
+#[test]
+fn dense_stairs_exceed_budget_before_emitting_geometry() {
+    let mut map = grid(64);
+    map.insert_palette_entry(GridPaletteEntry::new(7, "stairs", Stairs { steps: 255 }))
+        .unwrap();
+    let mut patch = GridMap3dPatch::new();
+    patch.fill_box(&map, P::default(), P::new(31, 31, 0), V::new(7));
+    patch.apply(&mut map).unwrap();
+    assert!(matches!(
+        bake_chunk(&map, C::default()),
+        Err(GridMap3dError::BakeBudgetExceeded(_))
+    ));
 }
 
 #[test]

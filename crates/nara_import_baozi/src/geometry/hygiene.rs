@@ -16,7 +16,7 @@ impl Audit {
         mesh_ordinal: usize,
         primitive: usize,
         mesh: &MeshAsset,
-        material: Option<&Material>,
+        material: Option<(&Material, &str)>,
         warnings: &mut Vec<Warning>,
     ) {
         if !self.visited.insert((mesh_ordinal, primitive)) {
@@ -24,7 +24,7 @@ impl Audit {
         }
         let attrs = mesh.attributes();
         let channels = [&attrs.tex_coords_0, &attrs.tex_coords_1];
-        if let Some(mat) = material
+        if let Some((mat, slot)) = material
             && let Some(ordinal) = mat.source_index
             && mat.shading_model == ShadingModel::PbrMetallicRoughness
             && attrs.colors.is_none()
@@ -33,6 +33,7 @@ impl Audit {
             && self.materials.insert(ordinal as usize)
         {
             warnings.push(Warning::MissingBaseColorTexture {
+                slot: slot.to_owned(),
                 material_ordinal: ordinal as usize,
                 material_name: mat.name.clone().unwrap_or_default(),
             });

@@ -214,3 +214,166 @@ fn atlas_hygiene_distinguishes_clean_edges_and_reports_size_failures() {
     assert_eq!(issue.severity, "error");
     assert!(!req.output_dir.exists());
 }
+
+#[test]
+fn slice_rejects_invalid_outputs_in_preview_and_write_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source.png");
+    png(&source, 1, 1, &[255; 4]);
+    for output in [source.clone(), tmp.path().join("wrong.ron")] {
+        for dry_run in [true, false] {
+            let req = SpriteSliceRequest {
+                source: source.clone(),
+                output: output.clone(),
+                dry_run,
+                overwrite: true,
+                mode: SpriteSliceMode::Grid { cols: 1, rows: 1 },
+            };
+            assert!(matches!(
+                sprite_slice(&req),
+                Err(SpriteToolError::InvalidRequest(_))
+            ));
+        }
+    }
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn same_directory_skips_only_manifest_pages_and_reports_orphan_maps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut req = atlas_request(tmp.path());
+    req.stem = "atlas".into();
+    req.output_dir = req.source_dir.clone();
+    req.dry_run = false;
+    fs::create_dir(req.source_dir.join("atlas_page")).unwrap();
+    let names = ["atlas_page/hero", "atlas_page_background", "atlas_pageant"];
+    for name in names {
+        png(&req.source_dir.join(format!("{name}.png")), 1, 1, &[255; 4]);
+    }
+    let roles = ["normal", "emissive", "orm", "roughness"];
+    for role in roles {
+        png(
+            &req.source_dir.join(format!("lost_{role}.png")),
+            1,
+            1,
+            &[255; 4],
+        );
+    }
+    let first = sprite_atlas(&req).unwrap();
+    assert_eq!(
+        first
+            .frames
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        names
+    );
+    let orphan = first
+        .hygiene
+        .iter()
+        .find(|i| i.code == "nara.atlas.orphan_companion")
+        .unwrap();
+    assert_eq!(orphan.severity, "warning");
+    assert_eq!(orphan.sprite_or_page, "lost");
+    for role in roles {
+        assert!(orphan.message.contains(role));
+    }
+    req.overwrite = true;
+    assert_eq!(sprite_atlas(&req).unwrap(), first);
+}
+
+#[test]
+fn atlas_never_overwrites_source_pages_or_companions() {
+    for filename in ["atlas_page0.png", "atlas_page0_normal.png"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut req = atlas_request(tmp.path());
+        req.stem = "atlas".into();
+        req.output_dir = req.source_dir.clone();
+        req.overwrite = true;
+        for name in ["hero.png", "hero_normal.png", filename] {
+            png(&req.source_dir.join(name), 1, 1, &[255; 4]);
+        }
+        let original = fs::read(req.source_dir.join(filename)).unwrap();
+        fs::write(
+            req.source_dir.join("atlas.json"),
+            r#"{"layers":{"albedo":["atlas_page0.png"]}}"#,
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            req.dry_run = dry_run;
+            assert!(matches!(
+                sprite_atlas(&req),
+                Err(SpriteToolError::InvalidRequest(_))
+            ));
+            assert_eq!(fs::read(req.source_dir.join(filename)).unwrap(), original);
+        }
+    }
+}
+
+#[test]
+fn rotated_rectangle_preserves_pixel_orientation_in_every_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut req = atlas_request(tmp.path());
+    req.allow_rotation = true;
+    req.dry_run = false;
+    req.max_page_size = 8;
+    req.padding = 0;
+    req.extrude = 0;
+    let channels = [("", 10), ("_normal", 20), ("_emissive", 30), ("_orm", 40)];
+    // This exact tiling needs one clockwise turn to fit a single square page.
+    for (name, w, h) in [("wide", 8, 5), ("tall", 3, 8)] {
+        for (suffix, tag) in channels {
+            let rgba: Vec<_> = (0..h)
+                .flat_map(|y| (0..w).map(move |x| [tag, x as u8, y as u8, 255]))
+                .flatten()
+                .collect();
+            png(
+                &req.source_dir.join(format!("{name}{suffix}.png")),
+                w,
+                h,
+                &rgba,
+            );
+        }
+    }
+    let report = sprite_atlas(&req).unwrap();
+    assert_eq!(report.pages, [[8, 8]]);
+    assert_eq!(report.frames.iter().filter(|f| f.rotated).count(), 1);
+    for f in report.frames {
+        let (width, height) = if f.name == "wide" { (8, 5) } else { (3, 8) };
+        let [x, y, w, h] = f.pixel_rect;
+        assert_eq!(
+            (w, h),
+            if f.rotated {
+                (height, width)
+            } else {
+                (width, height)
+            }
+        );
+        assert!(x + w <= 8 && y + h <= 8);
+        let [l, t, r, b] = [x, y, x + w, y + h].map(|v| v as f32 / 8.);
+        assert_eq!(f.uv_rect, [l, t, r, b]);
+        assert_eq!(f.y_up_uv_min, [l, 1. - b]);
+        assert_eq!(f.y_up_uv_max, [r, 1. - t]);
+        assert_eq!(f.anchor_y_up, [(l + r) / 2., 1. - (t + b) / 2.]);
+        for (suffix, tag) in channels {
+            let bytes = fs::read(req.output_dir.join(format!("hero_page0{suffix}.png"))).unwrap();
+            let image = ImageAsset::from_png(&bytes, ImageColorSpace::Srgb).unwrap();
+            for sy in 0..height {
+                for sx in 0..width {
+                    let (dx, dy) = if f.rotated {
+                        (height - 1 - sy, sx)
+                    } else {
+                        (sx, sy)
+                    };
+                    let i = (((y + dy) * 8 + x + dx) * 4) as usize;
+                    assert_eq!(
+                        &image.pixels()[i..i + 4],
+                        &[tag, sx as u8, sy as u8, 255],
+                        "{} {suffix} at {sx},{sy}",
+                        f.name
+                    );
+                }
+            }
+        }
+    }
+}

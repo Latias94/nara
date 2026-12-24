@@ -70,6 +70,7 @@ pub fn bake_chunk(
     map: &GridMap3d,
     chunk: GridChunkCoord,
 ) -> Result<GridChunkBakeOutput, GridMap3dError> {
+    check_budget(map, chunk)?;
     let mut output = Streams::default();
     for (coord, value) in map.chunk_cells(chunk) {
         let entry = map
@@ -103,6 +104,32 @@ pub fn bake_chunk(
         collision,
         nav,
     })
+}
+
+// Count even occluded faces before growing any streams. Each face contributes at
+// most four vertices and six indices to render, collision and navigation. Include
+// both grouped and flattened draw indices during RenderStreams::finish.
+fn check_budget(map: &GridMap3d, chunk: GridChunkCoord) -> Result<(), GridMap3dError> {
+    const LIMIT: usize = 256 * 1024 * 1024;
+    const VERTEX_BYTES: usize = size_of::<(Vec3, Vec3, Vec4, Vec2)>() + 2 * size_of::<Vec3>();
+    const FACE_BYTES: usize = 4 * VERTEX_BYTES + 6 * 4 * size_of::<u32>();
+    let mut faces = 0usize;
+    for (_, value) in map.chunk_cells(chunk) {
+        let entry = map
+            .palette()
+            .get(value.palette_id)
+            .ok_or(GridMap3dError::UnknownEntry(value.palette_id))?;
+        let count = match entry.shape {
+            GridBlockShape::Stairs { steps } => 2 + 4 * usize::from(steps),
+            GridBlockShape::CornerInner | GridBlockShape::CornerOuter => 7,
+            _ => 6,
+        };
+        faces = faces
+            .checked_add(count)
+            .filter(|&n| n <= LIMIT / FACE_BYTES)
+            .ok_or(GridMap3dError::BakeBudgetExceeded(chunk))?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -172,10 +199,56 @@ struct Cell<'a> {
 }
 
 impl Cell<'_> {
+    fn world(&self, p: Vec3) -> Vec3 {
+        let origin = Vec3::new(
+            self.coord.x as f32,
+            self.coord.y as f32,
+            self.coord.z as f32,
+        );
+        (origin + self.rotation.rotate_point(p)) * self.map.cell_size()
+    }
+
+    // A nonzero edge can still be twice its intended length. Check every rounded
+    // interval, including reversed treads, to within 0.1% of the authored size.
+    fn check_precision(&self) -> Result<(), GridMap3dError> {
+        let size = self.map.cell_size().as_dvec3();
+        let check = |a: Vec3, b: Vec3, expected: Vec3| {
+            let actual = (self.world(b).as_dvec3() - self.world(a).as_dvec3()).abs();
+            let expected = expected.as_dvec3() * size;
+            if !actual.is_finite() || (actual - expected).abs().cmpgt(expected * 0.001).any() {
+                return Err(GridMap3dError::InvalidGeometry(self.coord));
+            }
+            Ok(())
+        };
+        check(Vec3::ZERO, Vec3::ONE, Vec3::ONE)?;
+        match self.entry.shape {
+            GridBlockShape::Slab { height } => {
+                check(Vec3::ZERO, Vec3::Y * height, Vec3::Y * height)?
+            }
+            GridBlockShape::BridgeDeck { thickness } => {
+                check(Vec3::Y * (1. - thickness), Vec3::Y, Vec3::Y * thickness)?
+            }
+            GridBlockShape::Stairs { steps } => {
+                let run = match self.rotation {
+                    GridOrientation::Rot0 | GridOrientation::Rot180 => Vec3::Z,
+                    _ => Vec3::X,
+                };
+                let count = f32::from(steps);
+                for i in 0..steps {
+                    let point = |i| (Vec3::Y + Vec3::Z) * (f32::from(i) / count);
+                    check(point(i), point(i + 1), (Vec3::Y + run) / count)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Corners run counterclockwise as seen from above. The diagonal 0-2
     /// separates the two planar facets of each corner tile.
     fn emit(&mut self) -> Result<(), GridMap3dError> {
         use GridBlockShape::*;
+        self.check_precision()?;
         let (bottom, heights) = match self.entry.shape {
             Solid => (0.0, [1.0; 4]),
             Slab { height } => (0.0, [height; 4]),
@@ -259,12 +332,7 @@ impl Cell<'_> {
         if hidden && !collide {
             return Ok(());
         }
-        let origin = Vec3::new(
-            self.coord.x as f32,
-            self.coord.y as f32,
-            self.coord.z as f32,
-        );
-        let world = local.map(|v| (origin + self.rotation.rotate_point(v)) * self.map.cell_size());
+        let world = local.map(|v| self.world(v));
         let invalid = GridMap3dError::InvalidGeometry(self.coord);
         let edge = world[1].as_dvec3() - world[0].as_dvec3();
         let other = world[2].as_dvec3() - world[0].as_dvec3();

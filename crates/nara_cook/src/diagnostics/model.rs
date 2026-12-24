@@ -78,10 +78,11 @@ impl From<&ModelImportWarning> for Diagnostic {
                 format!("Missing core humanoid bones: {}", missing_bones.join(", "))
             }
             Warning::MissingBaseColorTexture {
+                slot,
                 material_ordinal,
                 material_name,
             } => {
-                diagnostic.slot = Some(format!("material:gltf:{material_ordinal}"));
+                diagnostic.slot = Some(slot.clone());
                 format!(
                     "material {material_ordinal} ({material_name:?}) has UVs but no base-color texture"
                 )
@@ -128,4 +129,50 @@ impl From<&ModelImportWarning> for Diagnostic {
         };
         diagnostic
     }
+}
+
+#[test]
+fn missing_texture_diagnostics_use_resolved_material_slots() {
+    use nara_asset::{AssetMeta, AssetSourcePath, ImportContext};
+    let path = AssetSourcePath::new("assets/materials.gltf").unwrap();
+    let meta = AssetMeta::from_ron(
+        r#"(id: "036d94a6-5967-11ed-aebe-0242ac120002", importer: "nara.baozi", settings: ())"#,
+    )
+    .unwrap();
+    let model = br#"{
+        "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}], "nodes":[{"mesh":0}],
+        "buffers":[{"byteLength":60,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/"}],
+        "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
+        "materials":[{"name":"Blank"},{"name":"Twin"},{"name":"Twin"},{}],
+        "meshes":[{"primitives":[
+            {"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0},
+            {"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":1},
+            {"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":2},
+            {"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":3}]}]
+    }"#;
+    let report = nara_import_baozi::import_with_report(
+        model,
+        &ImportContext::new(&meta, "test").with_source_path(&path),
+    )
+    .unwrap();
+    let mut slots = Vec::new();
+    for warning in &report.warnings {
+        if let ModelImportWarning::MissingBaseColorTexture { .. } = warning {
+            let slot = Diagnostic::from(warning).slot.unwrap();
+            assert!(report.material_slots.contains_key(&slot));
+            slots.push(slot);
+        }
+    }
+    slots.sort();
+    assert_eq!(
+        slots,
+        [
+            "material:gltf:1",
+            "material:gltf:2",
+            "material:gltf:3",
+            "material:name:Blank"
+        ]
+    );
 }

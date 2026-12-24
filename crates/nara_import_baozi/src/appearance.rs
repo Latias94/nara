@@ -31,8 +31,9 @@ mod tests;
 
 use images::ImageProfile;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct EncodedAppearance {
+    pub slot_by_material: HashMap<MaterialId, String>,
     pub materials: HashMap<(MeshId, usize), AssetProductRef>,
     pub material_slots: BTreeMap<String, AssetProductRef>,
     pub texture_slots: BTreeMap<String, AssetProductRef>,
@@ -69,6 +70,7 @@ pub(super) fn encode(
         }
     }
     let mut material_slots = BTreeMap::new();
+    let mut slot_by_material = HashMap::new();
     let mut replaced = HashSet::new();
     let name_counts = if format == "gltf" {
         super::name_counts(scene.materials_iter().filter_map(|(id, material)| {
@@ -104,6 +106,7 @@ pub(super) fn encode(
         let primitives = used_primitives.get(&id).map_or(&[][..], Vec::as_slice);
         let is_slot = !primitives.is_empty();
         let target = if is_slot {
+            slot_by_material.insert(id, slot.clone());
             settings.material_overrides.get(&slot).copied()
         } else {
             None
@@ -335,6 +338,7 @@ pub(super) fn encode(
     let texture_slots = images.encode(format, &mut staged)?;
     products.extend(staged);
     Ok(EncodedAppearance {
+        slot_by_material,
         materials,
         material_slots,
         texture_slots,

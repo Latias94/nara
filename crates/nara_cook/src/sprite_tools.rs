@@ -1,12 +1,15 @@
 //! File-oriented sprite slicing, atlas packing, and hygiene audits.
 
+mod publish;
+use publish::publish;
+
 use crate::sprite_atlas::{
     PbrSpriteAtlasInput, SpriteAtlasInput, SpriteAtlasPackConfig, pack_source_pages,
 };
 use nara_asset::image::{ImageAsset, ImageColorSpace};
 use nara_core::Vec2;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -61,7 +64,7 @@ pub struct AtlasHygieneIssue {
     pub message: String,
     pub sprite_or_page: String,
 }
-#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct SpriteAtlasFrame {
     pub name: String,
     pub page_index: usize,
@@ -148,6 +151,21 @@ fn frame(
 /// Slice in top-left row order. The default looping clip uses 100 ms per frame.
 pub fn sprite_slice(request: &SpriteSliceRequest) -> Result<SpriteSliceReport, SpriteToolError> {
     use nara_sprite_anim::{Clip, Frame, PlaybackMode, SpriteAnimationSet, TextureRegion};
+    if request.output == request.source
+        || !matches!(
+            request
+                .output
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(nara_asset::classify_authoring_filename),
+            Some(nara_asset::SuffixClassification::Importer {
+                importer: nara_asset::SPRITE_ANIMATION_IMPORTER,
+                ..
+            })
+        )
+    {
+        return Err(invalid("choose a separate .flipbook.ron output"));
+    }
     let image = read_png(&request.source)?;
     let (width, height) = (image.extent().width, image.extent().height);
     let rects = slice_rects(width, height, image.pixels(), request.mode)?;
@@ -164,21 +182,6 @@ pub fn sprite_slice(request: &SpriteSliceRequest) -> Result<SpriteSliceReport, S
     let clip = Clip::new(PlaybackMode::Loop, animation)?;
     let flipbook_ron = SpriteAnimationSet::new([("default".to_owned(), clip)])?.to_ron()?;
     if !request.dry_run {
-        if request.output == request.source
-            || !matches!(
-                request
-                    .output
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(nara_asset::classify_authoring_filename),
-                Some(nara_asset::SuffixClassification::Importer {
-                    importer: nara_asset::SPRITE_ANIMATION_IMPORTER,
-                    ..
-                })
-            )
-        {
-            return Err(invalid("choose a separate .flipbook.ron output"));
-        }
         publish(
             &[(request.output.clone(), flipbook_ron.as_bytes().to_vec())],
             request.overwrite,
@@ -333,17 +336,78 @@ struct Sources {
     maps: BTreeMap<&'static str, PathBuf>,
 }
 
-fn scan(request: &SpriteAtlasRequest) -> Result<BTreeMap<String, Sources>, SpriteToolError> {
-    let root = request.source_dir.canonicalize()?;
-    let output = request.output_dir.canonicalize().ok();
-    let mut dirs = vec![root.clone()];
+#[derive(serde::Deserialize)]
+struct AtlasManifest {
+    pages: Vec<[u32; 2]>,
+    frames: Vec<SpriteAtlasFrame>,
+    layers: BTreeMap<String, Vec<String>>,
+}
+
+// A filename prefix alone never establishes ownership of source artwork.
+fn generated_pages(root: &Path, stem: &str) -> Result<BTreeSet<String>, SpriteToolError> {
+    let Some(file) = nara_core::fs::journal::optional_not_found(fs::File::open(
+        root.join(format!("{stem}.json")),
+    ))?
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let Ok(manifest) = serde_json::from_reader::<_, AtlasManifest>(std::io::BufReader::new(file))
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let valid_frame = |frame: &SpriteAtlasFrame| {
+        let [x, y, w, h] = frame.pixel_rect;
+        manifest
+            .pages
+            .get(frame.page_index)
+            .is_some_and(|&[width, height]| {
+                w > 0
+                    && h > 0
+                    && x.checked_add(w).is_some_and(|v| v <= width)
+                    && y.checked_add(h).is_some_and(|v| v <= height)
+            })
+    };
+    if manifest.frames.is_empty()
+        || !manifest.frames.iter().all(valid_frame)
+        || !manifest.layers.contains_key("albedo")
+    {
+        return Ok(BTreeSet::new());
+    }
+    let mut names = BTreeSet::new();
+    for (role, files) in manifest.layers {
+        let suffix = match role.as_str() {
+            "albedo" => "",
+            "normal" => "_normal",
+            "emissive" => "_emissive",
+            "orm" => "_orm",
+            _ => return Ok(BTreeSet::new()),
+        };
+        if files.len() != manifest.pages.len() {
+            return Ok(BTreeSet::new());
+        }
+        for (i, name) in files.into_iter().enumerate() {
+            if name != format!("{stem}_page{i}{suffix}.png") {
+                return Ok(BTreeSet::new());
+            }
+            names.insert(name);
+        }
+    }
+    Ok(names)
+}
+
+fn scan(
+    root: &Path,
+    output: Option<&Path>,
+    generated: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Sources>, SpriteToolError> {
+    let mut dirs = vec![root.to_owned()];
     let mut result = BTreeMap::<String, Sources>::new();
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
-            if kind.is_dir() && Some(&path) != output.as_ref() {
+            if kind.is_dir() && !output.is_some_and(|out| nara_core::vfs::same_path(out, &path)) {
                 dirs.push(path);
                 continue;
             }
@@ -355,14 +419,18 @@ fn scan(request: &SpriteAtlasRequest) -> Result<BTreeMap<String, Sources>, Sprit
                 continue;
             }
             let relative = path
-                .strip_prefix(&root)
+                .strip_prefix(root)
                 .map_err(|_| invalid("unexpected sprite path"))?
                 .with_extension("");
             let key = relative
                 .to_str()
                 .ok_or_else(|| invalid("sprite names must be UTF-8"))?
                 .replace('\\', "/");
-            if output.as_ref() == Some(&root) && key.starts_with(&format!("{}_page", request.stem))
+            if dir == root
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| generated.contains(name))
             {
                 continue;
             }
@@ -388,12 +456,23 @@ fn scan(request: &SpriteAtlasRequest) -> Result<BTreeMap<String, Sources>, Sprit
 }
 
 fn inputs(
+    sources: BTreeMap<String, Sources>,
     request: &SpriteAtlasRequest,
     hygiene: &mut Vec<AtlasHygieneIssue>,
 ) -> Result<Vec<PbrSpriteAtlasInput>, SpriteToolError> {
     let mut inputs = Vec::new();
-    for (name, group) in scan(request)? {
-        let Some(source) = group.albedo else { continue };
+    for (name, group) in sources {
+        let Some(source) = group.albedo else {
+            if !group.maps.is_empty() {
+                let roles = group.maps.keys().copied().collect::<Vec<_>>().join(", ");
+                hygiene.push(issue(
+                    "orphan_companion",
+                    &name,
+                    &format!("{name} has no albedo, skipped {roles}"),
+                ));
+            }
+            continue;
+        };
         let image = read_png(&source)?;
         let size = image.extent();
         if u64::from(size.width.max(size.height))
@@ -477,7 +556,20 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
             "requested page exceeds 4096 pixels",
         ));
     }
-    let inputs = inputs(request, &mut hygiene)?;
+    let root = request.source_dir.canonicalize()?;
+    let output = nara_core::fs::journal::optional_not_found(request.output_dir.canonicalize())?;
+    let same_dir = output
+        .as_ref()
+        .is_some_and(|out| nara_core::vfs::same_path(out, &root));
+    let generated = if same_dir {
+        // An interrupted publication may have withdrawn the old manifest.
+        publish::recover_before_scan(&root, request.dry_run)?;
+        generated_pages(&root, stem)?
+    } else {
+        BTreeSet::new()
+    };
+    let sources = scan(&root, output.as_deref(), &generated)?;
+    let inputs = inputs(sources, request, &mut hygiene)?;
     let side = request.max_page_size.min(8192);
     let atlas = pack_source_pages(
         &inputs,
@@ -558,6 +650,11 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
         let mut names = Vec::new();
         for (i, page) in images.iter().enumerate() {
             let filename = format!("{stem}_page{i}{suffix}.png");
+            if same_dir && !generated.contains(&filename) && root.join(&filename).try_exists()? {
+                return Err(invalid(&format!(
+                    "atlas output would overwrite source art: {filename}"
+                )));
+            }
             if !request.dry_run {
                 files.push((request.output_dir.join(&filename), page.to_png()?));
             }
@@ -581,43 +678,4 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
         hygiene,
         manifest,
     })
-}
-
-// Preflight all destinations, stage beside each target, then publish the manifest last.
-fn publish(files: &[(PathBuf, Vec<u8>)], overwrite: bool) -> Result<(), SpriteToolError> {
-    use std::io::{self, Write};
-    let mut staged = Vec::new();
-    for (path, _) in files {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if !overwrite || !metadata.is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    path.display().to_string(),
-                )
-                .into());
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-    }
-    for (path, bytes) in files {
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(dir)?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        temp.write_all(bytes)?;
-        temp.flush()?;
-        staged.push((temp, path));
-    }
-    for (temp, path) in staged {
-        if overwrite {
-            temp.persist(path)
-        } else {
-            temp.persist_noclobber(path)
-        }
-        .map_err(|e| e.error)?;
-    }
-    Ok(())
 }

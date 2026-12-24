@@ -5,7 +5,10 @@
 //! consume these exact bounds and placement rules so asset fitting never drifts
 //! across subsystems.
 
-use nara_asset::model::{MeshAsset, ModelAsset};
+use nara_asset::{
+    AssetProductRef,
+    model::{MeshAsset, ModelAsset, ModelNode, MorphDelta3d, SkeletonAsset},
+};
 use nara_core::{Aabb3d, Affine3A, Vec3};
 use nara_scene::spatial::Transform;
 use thiserror::Error;
@@ -83,40 +86,66 @@ impl ModelBounds3d {
         any.then(|| Aabb3d::new(min, max)).flatten().map(Self::new)
     }
 
-    /// Computes combined rest-pose model-root bounds from a [`ModelAsset`] and a
-    /// resolver supplying each referenced primitive's [`MeshAsset`] bounds.
+    /// Combines rigid base-mesh boxes, requiring every primitive to resolve.
+    /// Use [Self::from_model_with_meshes_and_skeletons] for morphs and skinning.
     #[must_use]
     pub fn from_model_with_mesh_bounds(
         model: &ModelAsset,
-        mut mesh_bounds: impl FnMut(nara_asset::AssetProductRef) -> Option<Aabb3d>,
+        mut mesh_bounds: impl FnMut(AssetProductRef) -> Option<Aabb3d>,
     ) -> Option<Self> {
-        let nodes = model.nodes();
-        if nodes.is_empty() {
-            return None;
-        }
-        let mut world_from_node = vec![Affine3A::IDENTITY; nodes.len()];
-        let mut computed = vec![false; nodes.len()];
-        for idx in 0..nodes.len() {
-            resolve_node_affine(nodes, idx, &mut world_from_node, &mut computed);
-        }
+        let world = node_transforms(model.nodes())?;
         let mut pairs = Vec::new();
-        for (idx, node) in nodes.iter().enumerate() {
+        for (transform, node) in world.into_iter().zip(model.nodes()) {
             for primitive in &node.primitives {
-                if let Some(aabb) = mesh_bounds(primitive.mesh) {
-                    pairs.push((world_from_node[idx], aabb));
-                }
+                let aabb = mesh_bounds(primitive.mesh)?;
+                pairs.push((transform, aabb));
             }
         }
         Self::from_transformed_aabbs(pairs)
     }
 
-    /// Convenience helper resolving mesh bounds directly from cooked [`MeshAsset`]s.
+    /// Convenience helper resolving rigid base-mesh bounds directly from cooked [`MeshAsset`]s.
     #[must_use]
     pub fn from_model_and_meshes<'a>(
         model: &ModelAsset,
-        mut get_mesh: impl FnMut(nara_asset::AssetProductRef) -> Option<&'a MeshAsset>,
+        mut get_mesh: impl FnMut(AssetProductRef) -> Option<&'a MeshAsset>,
     ) -> Option<Self> {
         Self::from_model_with_mesh_bounds(model, |mesh_ref| Some(get_mesh(mesh_ref)?.bounds()))
+    }
+
+    /// Exact vertex bounds for the model pose. Node weights override mesh defaults.
+    /// Joint transforms already map into model space, so the mesh node transform
+    /// applies only to unskinned vertices. Missing or inconsistent links return None.
+    #[must_use]
+    pub fn from_model_with_meshes_and_skeletons<'a>(
+        model: &ModelAsset,
+        mut get_mesh: impl FnMut(AssetProductRef) -> Option<&'a MeshAsset>,
+        mut get_skeleton: impl FnMut(AssetProductRef) -> Option<&'a SkeletonAsset>,
+    ) -> Option<Self> {
+        let world = node_transforms(model.nodes())?;
+        let mut bounds = None::<Aabb3d>;
+        for (index, node) in model.nodes().iter().enumerate() {
+            let mut palette = Vec::new();
+            if let Some(skin) = &node.skin {
+                let skeleton = get_skeleton(skin.skeleton)?;
+                if skeleton.joints().len() != skin.joints.len() {
+                    return None;
+                }
+                for (&id, joint) in skin.joints.iter().zip(skeleton.joints()) {
+                    palette.push(*world.get(id as usize)? * joint.inverse_bind);
+                }
+            }
+            for primitive in &node.primitives {
+                let mesh = get_mesh(primitive.mesh)?;
+                let weights = node
+                    .morph_weights
+                    .as_deref()
+                    .unwrap_or(mesh.default_morph_weights());
+                let b = posed_bounds(mesh, weights, world[index], &palette)?;
+                bounds = Some(bounds.map_or(b, |old| old.union(b)));
+            }
+        }
+        bounds.map(Self::new)
     }
 
     #[must_use]
@@ -136,7 +165,7 @@ impl ModelBounds3d {
 
     #[must_use]
     pub fn center(self) -> Vec3 {
-        (self.local_aabb.min() + self.local_aabb.max()) * 0.5
+        self.local_aabb.center()
     }
 
     #[must_use]
@@ -201,42 +230,30 @@ impl ModelPlacement3d {
         scale_policy: ModelScalePolicy,
         ground_policy: ModelGroundPolicy,
     ) -> Result<Self, ModelPlacementError> {
-        let dims = local_bounds.dimensions();
-        if !dims.is_finite() || dims.cmplt(Vec3::ZERO).any() {
-            return Err(ModelPlacementError::EmptyBounds);
-        }
+        let dims = local_bounds.max().as_dvec3() - local_bounds.min().as_dvec3();
+        let fit = |target: f32, extent: f64| {
+            if !target.is_finite() || target <= 0.0 {
+                return Err(ModelPlacementError::InvalidTargetDimension);
+            }
+            if extent == 0.0 {
+                return Err(ModelPlacementError::DegenerateAxisExtent);
+            }
+            Ok((f64::from(target) / extent) as f32)
+        };
         let uniform_scale = match scale_policy {
             ModelScalePolicy::Preserve => 1.0,
-            ModelScalePolicy::Uniform(scale) => {
-                if !scale.is_finite() || scale <= 0.0 {
-                    return Err(ModelPlacementError::InvalidTargetDimension);
-                }
-                scale
-            }
-            ModelScalePolicy::FitHeight(target_height) => {
-                if !target_height.is_finite() || target_height <= 0.0 {
-                    return Err(ModelPlacementError::InvalidTargetDimension);
-                }
-                if dims.y <= f32::EPSILON {
-                    return Err(ModelPlacementError::DegenerateAxisExtent);
-                }
-                target_height / dims.y
-            }
-            ModelScalePolicy::FitMaxExtent(target_extent) => {
-                if !target_extent.is_finite() || target_extent <= 0.0 {
-                    return Err(ModelPlacementError::InvalidTargetDimension);
-                }
-                let max_extent = dims.max_element();
-                if max_extent <= f32::EPSILON {
-                    return Err(ModelPlacementError::DegenerateAxisExtent);
-                }
-                target_extent / max_extent
-            }
+            ModelScalePolicy::Uniform(scale) => scale,
+            ModelScalePolicy::FitHeight(target) => fit(target, dims.y)?,
+            ModelScalePolicy::FitMaxExtent(target) => fit(target, dims.max_element())?,
         };
-
+        if !uniform_scale.is_finite() || uniform_scale <= 0.0 {
+            return Err(ModelPlacementError::InvalidTargetDimension);
+        }
         let scaled_min = local_bounds.min() * uniform_scale;
         let scaled_max = local_bounds.max() * uniform_scale;
-        let scaled_center = (scaled_min + scaled_max) * 0.5;
+        let scaled_center = Aabb3d::new(scaled_min, scaled_max)
+            .ok_or(ModelPlacementError::EmptyBounds)?
+            .center();
         let pivot_offset = match ground_policy {
             ModelGroundPolicy::PreservePivot => Vec3::ZERO,
             ModelGroundPolicy::AlignMinYToZero => {
@@ -280,27 +297,77 @@ impl ModelPlacement3d {
     }
 }
 
-fn resolve_node_affine(
-    nodes: &[nara_asset::model::ModelNode],
-    idx: usize,
-    out: &mut [Affine3A],
-    computed: &mut [bool],
-) -> Affine3A {
-    if computed[idx] {
-        return out[idx];
-    }
-    let node = &nodes[idx];
-    let local = node.local_transform;
-    // Mark computed before recursing to guard against malformed cyclic parent links.
-    computed[idx] = true;
-    let world = match node.parent {
-        Some(parent) if (parent as usize) < nodes.len() && (parent as usize) != idx => {
-            resolve_node_affine(nodes, parent as usize, out, computed) * local
+// ModelAsset validates the parent forest but does not require parent-first rows.
+fn node_transforms(nodes: &[ModelNode]) -> Option<Vec<Affine3A>> {
+    let mut world = vec![Affine3A::IDENTITY; nodes.len()];
+    let mut computed = vec![false; nodes.len()];
+    let mut path = Vec::new();
+    for index in 0..nodes.len() {
+        let mut cursor = Some(index);
+        while let Some(i) = cursor {
+            if *computed.get(i)? {
+                break;
+            }
+            path.push(i);
+            cursor = nodes[i].parent.map(|id| id as usize);
         }
-        _ => local,
-    };
-    out[idx] = world;
-    world
+        while let Some(i) = path.pop() {
+            let node = &nodes[i];
+            world[i] = node.parent.map_or(node.local_transform, |p| {
+                world[p as usize] * node.local_transform
+            });
+            computed[i] = true;
+        }
+    }
+    Some(world)
+}
+
+fn posed_bounds(
+    mesh: &MeshAsset,
+    weights: &[f32],
+    transform: Affine3A,
+    palette: &[Affine3A],
+) -> Option<Aabb3d> {
+    if weights.len() != mesh.morph_targets().len() {
+        return None;
+    }
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for (i, &base) in mesh.positions().iter().enumerate() {
+        let mut p = base;
+        for (target, &weight) in mesh.morph_targets().iter().zip(weights) {
+            let delta = match &target.positions {
+                None => continue,
+                Some(MorphDelta3d::Dense(deltas)) => deltas[i],
+                Some(MorphDelta3d::Sparse { indices, values }) => {
+                    let Ok(j) = indices.binary_search(&(i as u32)) else {
+                        continue;
+                    };
+                    values[j]
+                }
+            };
+            p += delta * weight;
+        }
+        let point = if palette.is_empty() {
+            transform.transform_point3(p)
+        } else {
+            let skin = mesh.attributes().skin.as_ref()?[i];
+            let mut sum = Vec3::ZERO;
+            for (slot, weight) in skin.joints.into_iter().zip(skin.weights) {
+                let matrix = palette.get(usize::from(slot))?;
+                if weight > 0. {
+                    sum += matrix.transform_point3(p) * weight;
+                }
+            }
+            sum
+        };
+        if !point.is_finite() {
+            return None;
+        }
+        min = min.min(point);
+        max = max.max(point);
+    }
+    Aabb3d::new(min, max)
 }
 
 fn transform_aabb(affine: Affine3A, aabb: Aabb3d) -> Option<Aabb3d> {
@@ -353,5 +420,147 @@ mod tests {
             .unwrap();
         assert!((world.min().y - 3.0).abs() < 1e-5);
         assert!((world.max().y - 5.0).abs() < 1e-5);
+    }
+
+    use nara_asset::model::{
+        MeshAttributes, MeshMorphTarget, ModelPrimitive, ModelSkin, SkeletonJoint, VertexSkin,
+    };
+    use nara_core::{AssetId, EntityUuid};
+    use uuid::Uuid;
+
+    fn product(i: u128) -> AssetProductRef {
+        AssetProductRef::primary(AssetId::try_from_uuid(Uuid::from_u128(i)).unwrap())
+    }
+
+    fn node(i: u128, x: f32, mesh: Option<AssetProductRef>) -> ModelNode {
+        ModelNode {
+            id: EntityUuid::try_from_uuid(Uuid::from_u128(i)).unwrap(),
+            name: String::new(),
+            parent: None,
+            local_transform: Affine3A::from_translation(Vec3::X * x),
+            primitives: mesh
+                .into_iter()
+                .map(|mesh| ModelPrimitive {
+                    mesh,
+                    material: None,
+                })
+                .collect(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        }
+    }
+
+    #[test]
+    fn missing_distant_primitive_invalidates_whole_model() {
+        let model = ModelAsset::new(vec![
+            node(1, 0., Some(product(1))),
+            node(2, 1e6, Some(product(2))),
+        ])
+        .unwrap();
+        assert!(
+            ModelBounds3d::from_model_with_mesh_bounds(&model, |id| {
+                (id == product(1)).then(|| Aabb3d::new(Vec3::ZERO, Vec3::ONE).unwrap())
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn reversed_hierarchy_is_resolved_iteratively() {
+        let nodes = (0..2000u32)
+            .map(|i| {
+                let mut n = node(u128::from(i) + 1, 1., (i == 0).then_some(product(1)));
+                n.parent = (i < 1999).then_some(i + 1);
+                n
+            })
+            .collect();
+        let model = ModelAsset::new(nodes).unwrap();
+        let b = ModelBounds3d::from_model_with_mesh_bounds(&model, |_| {
+            Aabb3d::new(Vec3::ZERO, Vec3::ONE)
+        })
+        .unwrap();
+        assert_eq!(b.min().x, 2000.);
+    }
+
+    #[test]
+    fn placement_preserves_large_midpoints_and_rejects_underflowed_scales() {
+        let raw =
+            ModelBounds3d::new(Aabb3d::new(Vec3::splat(2.0e38), Vec3::splat(2.2e38)).unwrap());
+        assert!(raw.center().is_finite());
+        let fit = |b, policy| ModelPlacement3d::compute(b, policy, ModelGroundPolicy::CenterOrigin);
+        let centered = fit(raw, ModelScalePolicy::Preserve).unwrap();
+        assert_eq!(centered.pivot_offset, -raw.center());
+        assert!(centered.fitted_bounds.center().is_finite());
+        assert_eq!(
+            fit(raw, ModelScalePolicy::FitHeight(f32::from_bits(1))),
+            Err(ModelPlacementError::InvalidTargetDimension)
+        );
+        let tiny = ModelBounds3d::new(Aabb3d::new(Vec3::ZERO, Vec3::splat(1e-20)).unwrap());
+        assert_eq!(
+            fit(tiny, ModelScalePolicy::FitMaxExtent(2e-20))
+                .unwrap()
+                .uniform_scale,
+            2.
+        );
+    }
+
+    #[test]
+    fn exact_bounds_apply_node_morph_before_skin_and_use_mesh_defaults() {
+        let mut draw = node(1, -2., Some(product(1)));
+        draw.skin = Some(ModelSkin {
+            skeleton: product(3),
+            joints: vec![1],
+        });
+        draw.morph_weights = Some(vec![0.75]);
+        let model = ModelAsset::new(vec![
+            draw,
+            node(2, -4., None),
+            node(3, 0., Some(product(2))),
+        ])
+        .unwrap();
+        let skeleton = SkeletonAsset::new(vec![SkeletonJoint {
+            name: "joint".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            inverse_bind: Affine3A::from_translation(-Vec3::X),
+        }])
+        .unwrap();
+        let mesh = MeshAsset::new(
+            vec![Vec3::ZERO, -Vec3::X, Vec3::Y],
+            vec![0, 1, 2],
+            MeshAttributes {
+                skin: Some(vec![
+                    VertexSkin {
+                        joints: [0; 4],
+                        weights: [1., 0., 0., 0.]
+                    };
+                    3
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_morph_targets(
+            vec![MeshMorphTarget {
+                positions: Some(MorphDelta3d::Dense(vec![Vec3::Y * 4.; 3])),
+                ..Default::default()
+            }],
+            vec![0.25],
+        )
+        .unwrap();
+        let b = ModelBounds3d::from_model_with_meshes_and_skeletons(
+            &model,
+            |_| Some(&mesh),
+            |_| Some(&skeleton),
+        )
+        .unwrap();
+        assert_eq!(b.min(), Vec3::new(-6., 1., 0.));
+        assert_eq!(b.max(), Vec3::new(0., 4., 0.));
+        assert!(
+            ModelBounds3d::from_model_with_meshes_and_skeletons(&model, |_| Some(&mesh), |_| None)
+                .is_none()
+        );
     }
 }
