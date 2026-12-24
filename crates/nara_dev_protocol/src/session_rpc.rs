@@ -548,6 +548,17 @@ pub struct PatchFieldEdit {
     pub expected_field_version: Option<u64>,
 }
 
+/// Globally unique live identity for one instance inside a [`MultiMesh3d`] entity.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiMeshInstanceAddress {
+    pub session_epoch: u64,
+    pub scene_instance: u64,
+    pub entity_uuid: String,
+    pub instance_index: u32,
+    pub instance_revision: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PatchOp {
@@ -560,6 +571,18 @@ pub enum PatchOp {
         #[serde(default)]
         atomicity: PatchAtomicity,
         edits: Vec<PatchFieldEdit>,
+    },
+    MultiMeshWrite {
+        key: PatchOperationKey,
+        #[serde(default)]
+        fence: SessionFence,
+        target: MultiMeshInstanceAddress,
+        #[serde(default)]
+        transform: Option<[f32; 16]>,
+        #[serde(default)]
+        color: Option<[f32; 4]>,
+        #[serde(default)]
+        custom: Option<[f32; 4]>,
     },
     FieldRevert {
         key: PatchOperationKey,
@@ -579,6 +602,7 @@ impl PatchOp {
         let mut canonical = self.clone();
         match &mut canonical {
             Self::FieldWrite { key, .. }
+            | Self::MultiMeshWrite { key, .. }
             | Self::FieldRevert { key, .. }
             | Self::LookupOp { key } => {
                 key.request_digest = None;
@@ -605,6 +629,7 @@ pub enum PatchOutcomeStatus {
     Rejected,
     Recorded,
     NotFoundOrExpired,
+    StaleRevision,
     DigestMismatch,
     SessionMismatch,
 }

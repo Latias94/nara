@@ -85,6 +85,8 @@ pub mod nav {
         };
     }
 }
+#[cfg(feature = "gridmap-3d")]
+pub use nara_gridmap_3d as gridmap_3d;
 #[cfg(any(feature = "nav-bake-2d", feature = "nav-bake-3d"))]
 pub use nara_nav_bake as nav_bake;
 #[cfg(feature = "net")]
@@ -324,6 +326,8 @@ pub mod prelude {
     };
     pub use nara_ecs::bevy_ecs::schedule::common_conditions::on_message;
     pub use nara_ecs::prelude::*;
+    #[cfg(feature = "gridmap-3d")]
+    pub use nara_gridmap_3d::prelude::*;
     #[cfg(feature = "runtime-input")]
     pub use nara_input::prelude::*;
     #[cfg(feature = "replay")]
@@ -482,18 +486,4 @@ pub mod prelude {
     };
     #[cfg(feature = "world-3d-sim")]
     pub use nara_world_3d::{Heightfield3dLoader, prelude::*};
-}
-
-#[cfg(all(test, feature = "ui-source"))]
-#[test]
-fn first_game_bundle_matches_its_source() {
-    let source = include_str!("../examples/first_game.fret").replace("\r\n", "\n");
-    let module = nara_ui::parse_blueprint(&source)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
-    assert_eq!(
-        module.fretb_bytes(),
-        Some(include_bytes!("../examples/first_game.fretb").as_slice()),
-    );
 }

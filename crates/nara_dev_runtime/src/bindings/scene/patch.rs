@@ -136,6 +136,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
     let s = live_stamp(stamp);
     let k = match *op {
         PatchOp::FieldWrite { key, .. }
+        | PatchOp::MultiMeshWrite { key, .. }
         | PatchOp::FieldRevert { key, .. }
         | PatchOp::LookupOp { key } => key,
     };
@@ -181,6 +182,10 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
         PatchOp::LookupOp { .. } => {
             r.status = Status::NotFoundOrExpired;
             return Ok(());
+        }
+        PatchOp::MultiMeshWrite { .. } => {
+            r.status = Status::Rejected;
+            return Err("multi_mesh_write handler pending".into());
         }
         PatchOp::FieldWrite {
             fence: f,

@@ -73,6 +73,7 @@ pub use material_animation::{
 pub mod mesh2d;
 mod mesh3d;
 pub mod meshlet;
+pub mod model_bounds;
 #[cfg(feature = "model-scene")]
 pub mod model_scene;
 mod multi_mesh_2d;
@@ -144,6 +145,9 @@ pub use mesh3d::{
 pub use meshlet::{
     MeshletBounds, MeshletCullResult, MeshletCullingSeam, MeshletData3d, MeshletError,
     MeshletTable, MeshletView, build_meshlets, cull_meshlets, try_build_meshlets,
+};
+pub use model_bounds::{
+    ModelBounds3d, ModelGroundPolicy, ModelPlacement3d, ModelPlacementError, ModelScalePolicy,
 };
 pub use multi_mesh_2d::{
     Aabb2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError,

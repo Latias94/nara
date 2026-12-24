@@ -49,7 +49,7 @@ SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOUR
 ASSET_CRATES = ("nara_asset", "nara_asset_core", "nara_asset_npak", "nara_asset_formats", "nara_asset_authoring")
 ASSET_CLASSIFICATION = Path("crates/nara_asset_core/src/classification.rs")
 SHIPPING_ASSET_BANS = re.compile(
-    rf"{SHIPPING_BANS.pattern}|^(?:nara_asset_authoring|notify|png|ron|image|block_compression|serde_json)$"
+    rf"{SHIPPING_BANS.pattern}|^(?:nara_asset_authoring|notify|png|ron|image|block_compression|serde_json|rayon|rayon-core)$"
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
 STOCK_WASM_SHADER_COMPILERS = re.compile(rf"^(?:naga|nara_shader_build)$|{RUNTIME_WESL.pattern}")
@@ -348,6 +348,17 @@ def check_sprite_3d_boundaries():
         "nara_sprite_3d", re.compile(forbidden_gpu),
         "--no-default-features", "--features", "wgpu", "--target", "all",
         required=("nara_render_3d", "nara_pbr_shader", "nara_sprite_anim"),
+    )
+
+
+def check_gridmap_3d_boundaries():
+    renderer = r"^(?:wgpu|winit|nara_pbr_shader|nara_render_core|nara_render_3d|nara_shader_build)$"
+    physics_backends = r"nara_physics[23]d|(?:rapier|parry)[23]d.*"
+    forbidden = rf"{renderer}|{RUNTIME_WESL.pattern}|{EDITOR_PACKAGE_PATTERN}|^(?:{physics_backends}|nara_input|nara_camera_rig|nara_picking|nara_asset_authoring|rayon|rayon-core)$"
+    check_dependencies(
+        "nara_gridmap_3d", re.compile(forbidden),
+        "--no-default-features", "--features", "runtime", "--target", "all",
+        required=("nara_app", "nara_render_data", "nara_scene"),
     )
 
 
@@ -2100,6 +2111,7 @@ def main(argv=None):
     check_camera_and_picking_boundaries()
     check_vfx_3d_runtime()
     check_sprite_3d_boundaries()
+    check_gridmap_3d_boundaries()
     check_pbr_ownership()
     if not args.skip_webgpu_tests:
         check_webgpu_binding_budgets()
@@ -2110,7 +2122,7 @@ def main(argv=None):
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     wasm = ("--target", "wasm32-unknown-unknown")
     profile_bans = {
-        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_gpu_driven_3d|nara_ibl_3d|nara_world_3d|nara_sprite_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
+        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_gpu_driven_3d|nara_ibl_3d|nara_world_3d|nara_gridmap_3d|nara_sprite_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
         "nav-2d": SHIPPING_BANS.pattern,
         "nav-3d": SHIPPING_BANS.pattern,
     }

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Spatial and non-spatial audio playback, buses, and mixer runtime for Nara."
 
 [dependencies]
+blake3.workspace = true
 kira = { workspace = true, default-features = false }
 nara_app = { workspace = true, features = ["tasks"] }
 nara_asset = { workspace = true, features = ["runtime"] }

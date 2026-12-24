@@ -485,6 +485,7 @@ pub fn classify_response(response: &SessionRpcResponse) -> CommandOutcome {
                 Applied | Reverted | Recorded => None,
                 Rejected => Some("nara.patch.rejected"),
                 NotFoundOrExpired => Some("nara.patch.not_found_or_expired"),
+                StaleRevision => Some("nara.patch.stale_revision"),
                 DigestMismatch => Some("nara.patch.digest_mismatch"),
                 SessionMismatch => Some("nara.patch.session_mismatch"),
             };

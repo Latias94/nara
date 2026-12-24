@@ -20,6 +20,9 @@ nara_asset_formats.workspace = true
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+blake3 = { workspace = true, features = ["rayon"], optional = true }
+
 [target.'cfg(any(unix, windows))'.dependencies]
 notify = { workspace = true, optional = true }
 
@@ -36,3 +39,4 @@ heightfield-import = ["authoring", "dep:image", "nara_asset_formats/heightfield-
 image-import = ["nara_asset_formats/image-import"]
 mip-bake = ["nara_asset_formats/mip-bake"]
 hot-reload = ["runtime", "nara_core/native-fs", "dep:notify"]
+parallel-hash = ["dep:blake3"]

@@ -18,6 +18,7 @@ impl PluginGroup for MinimalPlugins {
             feature = "camera-rig-3d",
             feature = "picking-3d",
             feature = "world-3d-sim",
+            feature = "gridmap-3d",
             feature = "sprite-3d-sim",
             feature = "render-3d",
             feature = "runtime-ui"
@@ -434,6 +435,8 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins.add_default::<nara_world_3d::World3dSimulationPlugin>();
         #[cfg(feature = "world-3d")]
         let plugins = if_render!(plugins, nara_world_3d::World3dRenderPlugin);
+        #[cfg(feature = "gridmap-3d")]
+        let plugins = plugins.add_default::<nara_gridmap_3d::GridMap3dPlugin>();
         #[cfg(feature = "sprite-3d-sim")]
         let plugins = plugins.add_default::<nara_sprite_3d::Sprite3dSimulationPlugin>();
         #[cfg(feature = "sprite-3d")]

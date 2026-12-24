@@ -23,6 +23,8 @@ mod builtin_schema_round_trip;
     not(target_family = "wasm")
 ))]
 mod camera_post_process;
+#[cfg(feature = "ui-source")]
+mod first_game_bundle;
 #[cfg(feature = "gpu-timestamps")]
 mod gpu_profiling_api;
 #[cfg(all(

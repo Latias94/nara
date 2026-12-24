@@ -49,6 +49,7 @@ members = [
     "crates/nara_editor_viewport",
     "crates/nara_editor_viewport_wgpu",
     "crates/nara_geometry_gen",
+    "crates/nara_gridmap_3d",
     "crates/nara_import_baozi",
     "crates/nara_input",
     "crates/nara_manifest",
@@ -129,6 +130,7 @@ nara_editor_play = { version = "0.1.0", path = "crates/nara_editor_play", defaul
 nara_editor_viewport = { version = "0.1.0", path = "crates/nara_editor_viewport", default-features = false }
 nara_editor_viewport_wgpu = { version = "0.1.0", path = "crates/nara_editor_viewport_wgpu" }
 nara_geometry_gen = { version = "0.1.0", path = "crates/nara_geometry_gen", default-features = false }
+nara_gridmap_3d = { version = "0.1.0", path = "crates/nara_gridmap_3d", default-features = false }
 nara_import_baozi = { version = "0.1.0", path = "crates/nara_import_baozi" }
 nara_input = { version = "0.1.0", path = "crates/nara_input" }
 nara_manifest = { version = "0.1.0", path = "crates/nara_manifest" }
@@ -253,6 +255,7 @@ nara_content = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_geometry_gen = { workspace = true, optional = true }
+nara_gridmap_3d = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_nav = { workspace = true, optional = true }
 nara_nav_bake = { workspace = true, optional = true }
@@ -358,6 +361,7 @@ ragdoll = ["physics-3d", "animation-3d", "nara_physics3d/ragdoll"]
 audio-occlusion-3d = ["audio", "physics-3d", "nara_audio/occlusion-3d"]
 world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_world_3d"]
 sprite-3d-sim = ["scene-3d", "sprite-anim", "dep:nara_render_data", "dep:nara_sprite_3d", "nara_sprite_3d/runtime"]
+gridmap-3d = ["scene-3d", "dep:nara_render_data", "dep:nara_gridmap_3d", "nara_gridmap_3d/runtime"]
 render-3d = ["sprite-anim", "animation-3d", "render-wgpu", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu"]
 sprite-3d = ["render-3d", "sprite-3d-sim", "nara_sprite_3d/wgpu"]
 world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
@@ -408,6 +412,7 @@ serde = [
     "nara_render_2d?/serde",
     "nara_render_core?/serde",
     "nara_render_data?/serde",
+    "nara_gridmap_3d?/serde",
     "nara_sprite_3d?/serde",
     "nara_sprite_anim?/serde",
     "nara_window?/serde",

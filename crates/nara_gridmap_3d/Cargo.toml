@@ -1,0 +1,35 @@
+[package]
+name = "nara_gridmap_3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Pure-data 3D pixel/block level grid map, 3D auto-tile rules, reversible patches, and chunked mesh/collider/nav geometry generation for Nara."
+
+[dependencies]
+blake3 = { workspace = true, optional = true }
+nara_app = { workspace = true, optional = true }
+nara_asset = { workspace = true, features = ["runtime"], optional = true }
+nara_core = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+nara_reflect = { workspace = true, features = ["runtime"], optional = true }
+nara_render_data = { workspace = true, features = ["runtime"], optional = true }
+nara_scene = { workspace = true, features = ["runtime"], optional = true }
+serde = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[features]
+default = ["runtime"]
+runtime = [
+    "dep:blake3",
+    "dep:nara_app",
+    "dep:nara_asset",
+    "dep:nara_core",
+    "dep:nara_ecs",
+    "dep:nara_reflect",
+    "dep:nara_render_data",
+    "dep:nara_scene",
+    "dep:thiserror",
+]
+serde = ["dep:serde", "nara_core?/serde", "nara_render_data?/serde"]
