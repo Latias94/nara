@@ -2,6 +2,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
+mod bindings;
 mod launch;
 mod protocol;
 pub mod providers;

@@ -197,7 +197,7 @@ impl DevRuntimeProviders {
     }
 }
 
-fn pump_maintenance(world: &mut World) {
+pub(crate) fn pump_maintenance(world: &mut World) {
     let providers = world.resource::<DevRuntimeProviders>().maintenance.clone();
     for provider in providers {
         provider.maintain(world);
@@ -221,6 +221,7 @@ impl Plugin for DevRuntimeBindingsPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<DevRuntimeProviders>()?;
+        crate::bindings::install(&mut app.world_mut()?.resource_mut::<DevRuntimeProviders>());
         Ok(())
     }
 }

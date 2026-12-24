@@ -1073,3 +1073,69 @@ fn vulkan_runner_collects_nested_scopes_only_after_warmup() {
     }
     runner.finish().unwrap();
 }
+
+#[cfg(all(
+    feature = "dev-runtime",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn paused_maintenance_coalesces_one_frame_without_gameplay() {
+    use nara_app::{CoreStage, RuntimeTimeSettings};
+    use nara_dev_runtime::{DevLaunchMode, DevRuntimeHost, DevRuntimeProviders};
+    use nara_render_host::SupervisedOffscreenRunner;
+    use nara_window::{PrimaryWindow, PrimaryWindowId, Window, WindowResolution};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (_guard, gpu) = vulkan_gpu();
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let updates = Arc::new(AtomicUsize::new(0));
+    let calls = updates.clone();
+    app.add_systems(CoreStage::Update, move || {
+        calls.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<RuntimeTimeSettings>().set_paused(true);
+    let window = Window::new("maintenance", WindowResolution::new(64, 64));
+    world.insert_resource(PrimaryWindowId(window.id));
+    world.spawn((window, PrimaryWindow));
+    let mut runner = SupervisedOffscreenRunner::start(
+        gpu,
+        app,
+        DevRuntimeHost::new(DevLaunchMode::Offscreen, None),
+    )
+    .unwrap();
+    let status = |r: &SupervisedOffscreenRunner| {
+        let w = r.runtime().world();
+        w.resource::<DevRuntimeProviders>().output_status(w)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !runner.readiness().first_output_ready {
+        runner.poll().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let first = status(&runner);
+    let providers = runner.runtime().world().resource::<DevRuntimeProviders>();
+    providers.request_paused_present();
+    providers.request_paused_present();
+    while status(&runner) == first {
+        runner.poll().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let second = status(&runner);
+    assert_eq!(second.presented_frame, first.presented_frame.map(|v| v + 1));
+    assert!(second.renderer_generation > first.renderer_generation);
+    for _ in 0..5 {
+        runner.poll().unwrap();
+    }
+    assert_eq!(status(&runner), second);
+    assert_eq!(updates.load(Ordering::Relaxed), 0);
+    assert_eq!(runner.runtime().world().resource::<FixedTime>().tick(), 0);
+    runner.finish().unwrap();
+}

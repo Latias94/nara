@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io,
     time::{Duration, Instant},
 };
@@ -12,7 +12,14 @@ use nara_app::{
 use nara_dev_protocol::dev_channel::{
     DevChannelClient, DevControlCommand, DevControlEvent, DevControlRequest, DevFrameKind,
 };
+use nara_dev_protocol::{
+    dev_channel::{DevChannelFrame, new_session_epoch},
+    session_rpc::*,
+};
 use nara_ecs::World;
+mod rpc;
+mod run;
+use run::ActiveRun;
 
 use crate::{DevLaunchMode, DevRuntimeProviders, SessionReadiness};
 
@@ -85,15 +92,35 @@ pub struct DevRuntimeHost {
     lease: Option<MutationLease>,
     next_lease: u64,
     pending: Option<PendingControl>,
+    session_epoch: u64,
+    control_gen: u64,
+    checkpoints: BTreeMap<u64, FixedTimelineSnapshot>,
+    next_checkpoint_id: u64,
+    run: Option<ActiveRun>,
+    sync: Option<(u64, u64)>,
+    sync_wake_sent: bool,
+    replay_order: (u64, u32),
+    rpc_replies: VecDeque<DevChannelFrame>,
     replies: VecDeque<(u64, DevControlEvent)>,
 }
 
 impl DevRuntimeHost {
     pub fn connect_from_env(mode: DevLaunchMode) -> io::Result<Self> {
-        Ok(Self::new(mode, DevChannelClient::connect_from_env()?))
+        Ok(Self::with_epoch(
+            mode,
+            DevChannelClient::connect_from_env()?,
+            new_session_epoch()?,
+        ))
     }
 
     pub fn new(mode: DevLaunchMode, channel: Option<DevChannelClient>) -> Self {
+        Self::with_epoch(mode, channel, new_session_epoch().unwrap_or_default())
+    }
+    fn with_epoch(
+        mode: DevLaunchMode,
+        channel: Option<DevChannelClient>,
+        session_epoch: u64,
+    ) -> Self {
         Self {
             channel,
             readiness: SessionReadiness::starting(mode),
@@ -102,6 +129,15 @@ impl DevRuntimeHost {
             lease: None,
             next_lease: 1,
             pending: None,
+            session_epoch,
+            control_gen: 0,
+            checkpoints: BTreeMap::new(),
+            next_checkpoint_id: 1,
+            run: None,
+            sync: None,
+            sync_wake_sent: false,
+            replay_order: (0, 0),
+            rpc_replies: VecDeque::new(),
             replies: VecDeque::new(),
         }
     }
@@ -114,9 +150,11 @@ impl DevRuntimeHost {
     }
 
     pub fn stepping_fixed(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|pending| pending.action == RuntimeControl::StepFixedTick)
+        self.run.as_ref().is_some_and(ActiveRun::fixed)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.action == RuntimeControl::StepFixedTick)
     }
 
     /// Observes the initialized app and polls bounded batches without waiting for network I/O.
@@ -124,6 +162,9 @@ impl DevRuntimeHost {
         self.observe(runtime.world());
         if self.channel.is_none() {
             return Ok(());
+        }
+        if self.session_epoch == 0 {
+            self.session_epoch = new_session_epoch()?;
         }
         let result = self.poll_connected(runtime);
         if let Err(error) = &result
@@ -140,6 +181,9 @@ impl DevRuntimeHost {
             self.lease = None;
             self.pending = None;
             self.replies.clear();
+            self.rpc_replies.clear();
+            self.run = None;
+            self.sync = None;
             let _ = runtime.request_control(RuntimeControl::Stop);
             return Ok(());
         }
@@ -173,7 +217,7 @@ impl DevRuntimeHost {
             }
         }
         self.send_replies()?;
-        Ok(())
+        self.poll_rpc(runtime)
     }
 
     fn observe(&mut self, world: &World) {
@@ -227,11 +271,34 @@ impl DevRuntimeHost {
             Command::StepFixed { ticks } => (RuntimeControl::StepFixedTick, ticks - 1),
             _ => unreachable!("observation and lease commands are handled above"),
         };
+        if matches!(action, RuntimeControl::Pause | RuntimeControl::Stop) {
+            let interrupted = self.run.is_some();
+            self.interrupt_run();
+            if interrupted && action == RuntimeControl::Pause && self.stamp(runtime.world()).paused
+            {
+                self.control_gen += 1;
+                return Some(DevControlEvent::Paused);
+            }
+            if action == RuntimeControl::Stop
+                && let Some((seq, _)) = self.sync.take()
+            {
+                self.respond(seq, rpc::error("interrupted", "runtime stopping"));
+            }
+            if action == RuntimeControl::Pause
+                && let Some(pending) = &mut self.pending
+                && pending.action == RuntimeControl::StepFixedTick
+            {
+                pending.remaining_ticks = 0;
+            }
+        } else if self.run.is_some() {
+            return Some(rejection("another run is pending"));
+        }
         if self.pending.is_some() && action != RuntimeControl::Stop {
             return Some(rejection("another runtime control is pending"));
         }
         match runtime.request_control(action) {
             RuntimeControlRequestResult::Accepted(ticket) => {
+                self.control_gen += 1;
                 if let Some(prior) = self.pending.replace(PendingControl {
                     sequence,
                     ticket,
@@ -270,7 +337,7 @@ impl DevRuntimeHost {
         if self.lease.as_ref().is_none_or(|lease| lease.id != lease_id) {
             return rejection("mutation lease has been revoked or does not belong to the caller");
         }
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.run.is_some() || self.sync.is_some() {
             return rejection("cannot release a mutation lease while a control is pending");
         }
         self.lease = None;
@@ -293,6 +360,7 @@ impl DevRuntimeHost {
                     RuntimeControlRequestResult::Accepted(ticket) => {
                         pending.ticket = ticket;
                         pending.remaining_ticks -= 1;
+                        self.control_gen += 1;
                         self.pending = Some(pending);
                         return;
                     }
@@ -350,10 +418,12 @@ impl DevRuntimeHost {
             .checked_add(timeout)
             .ok_or(io::ErrorKind::InvalidInput)?;
         loop {
-            if !self.replies.is_empty() && Instant::now() >= deadline {
+            if !(self.replies.is_empty() && self.rpc_replies.is_empty())
+                && Instant::now() >= deadline
+            {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let drained = self.send_replies()?;
+            let drained = self.send_replies()? && self.send_rpc()?;
             let Some(channel) = &self.channel else {
                 return Ok(());
             };
