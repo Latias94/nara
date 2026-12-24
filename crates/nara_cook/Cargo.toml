@@ -16,7 +16,7 @@ schema-2d = ["dep:nara_physics2d", "nara_camera_rig/schema-2d"]
 schema-3d = ["dep:nara_physics3d", "nara_camera_rig/schema-3d", "nara_animation/skeletal-3d"]
 source-preview = ["delivery", "nara_scene/hot-reload"]
 test-fixtures = []
-parallel-hash = ["blake3?/rayon", "nara_asset_authoring/parallel-hash"]
+parallel-hash = ["blake3/rayon", "nara_asset_authoring/parallel-hash"]
 private-tempdir = ["dep:tempfile"]
 web-export = ["delivery", "dep:brotli", "dep:flate2", "dep:wasmparser"]
 delivery = [
@@ -34,8 +34,8 @@ delivery = [
 ]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-blake3 = { workspace = true, optional = true }
-nara_asset_authoring = { workspace = true, optional = true }
+blake3.workspace = true
+nara_asset_authoring.workspace = true
 brotli = { version = "9", optional = true }
 flate2 = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true, features = ["cook"] }
