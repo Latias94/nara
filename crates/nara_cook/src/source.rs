@@ -181,6 +181,13 @@ impl Inspection {
             .inspect()
     }
 
+    /// Opens a read-only project index without registering or executing external importers.
+    pub fn open_metadata_only(project_dir: &Path) -> Result<Self, InspectError> {
+        AuthoringSession::open_metadata_only(project_dir)
+            .map_err(|error| Diagnostic::from(&error))?
+            .inspect()
+    }
+
     pub fn scan(project_dir: &Path, manifest: &ProjectManifest) -> Result<Self, InspectError> {
         AuthoringSession::from_manifest(project_dir, manifest.clone())
             .map_err(|error| Diagnostic::from(&error))?

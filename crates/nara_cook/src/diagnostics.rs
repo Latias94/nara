@@ -31,9 +31,16 @@ impl FailureKind {
     }
 
     pub fn from_diagnostics(diagnostics: &[Diagnostic]) -> Option<Self> {
+        Self::from_diagnostics_with_policy(diagnostics, false)
+    }
+
+    pub fn from_diagnostics_with_policy(
+        diagnostics: &[Diagnostic],
+        deny_warnings: bool,
+    ) -> Option<Self> {
         diagnostics
             .iter()
-            .filter_map(Diagnostic::failure_kind)
+            .filter_map(|diagnostic| diagnostic.failure_kind_with_policy(deny_warnings))
             .max()
     }
 }
@@ -82,9 +89,64 @@ pub enum DiagnosticSeverity {
 /// A report succeeds only when its complete diagnostic list contains no errors.
 #[must_use]
 pub fn diagnostics_ok(diagnostics: &[Diagnostic]) -> bool {
-    diagnostics
-        .iter()
-        .all(|entry| entry.severity != DiagnosticSeverity::Error)
+    diagnostics_ok_with_policy(diagnostics, false)
+}
+
+/// Evaluates pass/fail with optional `--deny-warnings` escalation.
+#[must_use]
+pub fn diagnostics_ok_with_policy(diagnostics: &[Diagnostic], deny_warnings: bool) -> bool {
+    diagnostics.iter().all(|entry| {
+        entry.severity != DiagnosticSeverity::Error
+            && (!deny_warnings || entry.severity != DiagnosticSeverity::Warning)
+    })
+}
+
+/// Compiler-grade source span attached to a diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DiagnosticSpan {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_column: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Rustc/Clippy-aligned confidence level for automated `--fix` application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Applicability {
+    MachineApplicable,
+    MaybeIncorrect,
+    HasPlaceholders,
+}
+
+/// Deterministically orders diagnostics by `(severity DESC, path, line, col, code)` and deduplicates.
+pub fn sort_and_dedup_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    diagnostics.dedup();
+}
+
+/// Truncates a sorted diagnostic list to `max_items` and returns the suppressed count.
+pub fn cap_diagnostics(diagnostics: &mut Vec<Diagnostic>, max_items: usize) -> usize {
+    if diagnostics.len() <= max_items {
+        return 0;
+    }
+    let suppressed = diagnostics.len() - max_items;
+    diagnostics.truncate(max_items);
+    suppressed
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -117,6 +179,20 @@ pub struct Diagnostic {
     pub line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_span: Option<DiagnosticSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_spans: Vec<DiagnosticSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicability: Option<Applicability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_replacement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl Diagnostic {
@@ -143,6 +219,13 @@ impl Diagnostic {
             slot: None,
             line: None,
             column: None,
+            primary_span: None,
+            secondary_spans: Vec::new(),
+            applicability: None,
+            suggested_replacement: None,
+            suggested_command: None,
+            doc_ref: None,
+            notes: Vec::new(),
         }
     }
 
@@ -150,8 +233,56 @@ impl Diagnostic {
         Self::new(code, DiagnosticSeverity::Error, stage, message)
     }
 
+    pub fn warning(code: &str, stage: &str, message: impl Into<String>) -> Self {
+        Self::new(code, DiagnosticSeverity::Warning, stage, message)
+    }
+
     pub fn at_path(mut self, path: impl Into<String>) -> Self {
         self.path = Some(path.into());
+        self
+    }
+
+    pub fn with_primary_span(mut self, span: DiagnosticSpan) -> Self {
+        if self.path.is_none() {
+            self.path = Some(span.path.clone());
+        }
+        if self.line.is_none() {
+            self.line = span.line;
+        }
+        if self.column.is_none() {
+            self.column = span.column;
+        }
+        self.primary_span = Some(span);
+        self
+    }
+
+    pub fn with_secondary_span(mut self, span: DiagnosticSpan) -> Self {
+        self.secondary_spans.push(span);
+        self
+    }
+
+    pub fn with_fix(
+        mut self,
+        applicability: Applicability,
+        replacement: impl Into<String>,
+    ) -> Self {
+        self.applicability = Some(applicability);
+        self.suggested_replacement = Some(replacement.into());
+        self
+    }
+
+    pub fn with_suggested_command(mut self, command: impl Into<String>) -> Self {
+        self.suggested_command = Some(command.into());
+        self
+    }
+
+    pub fn with_doc_ref(mut self, doc_ref: impl Into<String>) -> Self {
+        self.doc_ref = Some(doc_ref.into());
+        self
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
         self
     }
 
@@ -171,18 +302,29 @@ impl Diagnostic {
         self
     }
 
-    fn failure_kind(&self) -> Option<FailureKind> {
+    fn failure_kind_with_policy(&self, deny_warnings: bool) -> Option<FailureKind> {
+        if self.severity == DiagnosticSeverity::Warning && deny_warnings {
+            return Some(FailureKind::Domain);
+        }
         if self.severity != DiagnosticSeverity::Error {
             return None;
         }
         Some(match self.code.as_str() {
             "nara.cli.invalid_arguments"
             | "nara.verify.invalid_arguments"
-            | "nara.verify.gameplay_untrusted"
+            | "nara.shot.invalid_arguments" => FailureKind::Usage,
+            "nara.verify.gameplay_untrusted"
             | "nara.verify.helper_untrusted"
-            | "nara.shot.invalid_arguments"
-            | "nara.replay.untrusted_project" => FailureKind::Usage,
-            "nara.manifest.read"
+            | "nara.replay.untrusted_project"
+            | "nara.build.untrusted_project"
+            | "nara.schema.untrusted_project"
+            | "nara.manifest.untrusted_external_tool"
+            | "nara.mcp.trust_required"
+            | "nara.mcp.editor_ipc_disabled"
+            | "nara.probe.resource_limit"
+            | "nara.probe.worker_failed"
+            | "nara.probe.worker_timeout"
+            | "nara.manifest.read"
             | "nara.assets.io"
             | "nara.scene.read"
             | "nara.spatial.navmesh_read"
@@ -578,8 +720,53 @@ impl From<&PrefabError> for Diagnostic {
 
 #[cfg(feature = "delivery")]
 mod delivery;
+#[cfg(feature = "delivery")]
+pub use delivery::extract_delivery_diagnostics;
 #[cfg(feature = "baozi-importer")]
 mod model;
+
+/// Extracts every structured diagnostic from an [`ImportError`], expanding multi-diagnostic
+/// compiler failures (such as Fret single-pass checks) instead of collapsing them to one message.
+pub fn extract_import_diagnostics(error: &ImportError) -> Vec<Diagnostic> {
+    #[cfg(feature = "delivery")]
+    if let ImportError::Adapter(source) = error
+        && let Some(fret) = source.downcast_ref::<nara_ui::authoring::FretCompileDiagnosticsError>()
+        && !fret.diagnostics.is_empty()
+    {
+        return fret
+            .diagnostics
+            .iter()
+            .map(|entry| {
+                let severity = match entry.severity {
+                    nara_ui::authoring::FretDiagnosticSeverity::Error => DiagnosticSeverity::Error,
+                    nara_ui::authoring::FretDiagnosticSeverity::Warning => {
+                        DiagnosticSeverity::Warning
+                    }
+                };
+                let mut diag = Diagnostic::new(
+                    format!("nara.ui.fret.{}", entry.code),
+                    severity,
+                    "ui",
+                    entry.message.clone(),
+                )
+                .with_primary_span(DiagnosticSpan {
+                    path: entry.path.clone(),
+                    line: entry.line,
+                    column: entry.column,
+                    end_line: entry.end_line,
+                    end_column: entry.end_column,
+                    label: None,
+                })
+                .with_doc_ref("nara find fret");
+                if let Some(suggestion) = &entry.suggestion {
+                    diag = diag.with_fix(Applicability::MaybeIncorrect, suggestion.clone());
+                }
+                diag
+            })
+            .collect();
+    }
+    vec![Diagnostic::from(error)]
+}
 
 impl From<&ImportError> for Diagnostic {
     fn from(error: &ImportError) -> Self {

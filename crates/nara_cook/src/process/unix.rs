@@ -99,6 +99,10 @@ impl Process {
         }
         result
     }
+
+    pub(super) fn resource_usage(&self) -> (u64, u64) {
+        (0, 0)
+    }
 }
 
 impl Drop for Process {
@@ -143,6 +147,32 @@ pub(super) fn spawn(
     stdout: PipeWriter,
     stderr: PipeWriter,
 ) -> io::Result<Process> {
+    spawn_with_limits(
+        directory,
+        executable,
+        arguments,
+        environment,
+        stdin,
+        stdout,
+        stderr,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_with_limits(
+    directory: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &[(&str, &OsStr)],
+    stdin: PipeReader,
+    stdout: PipeWriter,
+    stderr: PipeWriter,
+    limits: Option<&super::ProcessLimits>,
+) -> io::Result<Process> {
+    let cpu_secs = limits.and_then(|l| l.cpu_time_secs);
+    let mem_bytes = limits.and_then(|l| l.memory_bytes);
+    let read_only_fs = limits.is_some_and(|l| l.read_only_fs);
     let mut command = Command::new(executable);
     command
         .current_dir(directory)
@@ -151,15 +181,42 @@ pub(super) fn spawn(
         .stdin(stdin)
         .stdout(stdout)
         .stderr(stderr);
-    // SAFETY: setsid is async-signal-safe and creates the child's group before exec. Its session
-    // leadership also keeps the direct child in that group for its lifetime.
+    // SAFETY: setsid and setrlimit are async-signal-safe and configure child isolation before exec.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::setsid() == -1 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
+                return Err(io::Error::last_os_error());
             }
+            if let Some(secs) = cpu_secs {
+                let lim = libc::rlimit {
+                    rlim_cur: secs as libc::rlim_t,
+                    rlim_max: secs as libc::rlim_t,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &lim) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if let Some(bytes) = mem_bytes {
+                let lim = libc::rlimit {
+                    rlim_cur: bytes as libc::rlim_t,
+                    rlim_max: bytes as libc::rlim_t,
+                };
+                #[cfg(target_os = "linux")]
+                let resource = libc::RLIMIT_AS;
+                #[cfg(not(target_os = "linux"))]
+                let resource = libc::RLIMIT_DATA;
+                let _ = libc::setrlimit(resource, &lim);
+            }
+            if read_only_fs {
+                let lim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
         });
     }
     let child = command.spawn()?;

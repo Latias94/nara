@@ -2,8 +2,37 @@ use std::io::ErrorKind;
 
 use nara_asset::cooked::NpakError;
 
-use super::{Diagnostic, DiagnosticSeverity, path_text};
+use super::{Diagnostic, DiagnosticSeverity, extract_import_diagnostics, path_text};
 use crate::delivery::DeliveryError;
+
+/// Expands a [`DeliveryError`] into one or more structured diagnostics, preserving
+/// multi-error compiler batches (such as single-pass Fret diagnostics).
+pub fn extract_delivery_diagnostics(error: &DeliveryError) -> Vec<Diagnostic> {
+    match error {
+        DeliveryError::Dependency { chain, source } => extract_delivery_diagnostics(source)
+            .into_iter()
+            .map(|diagnostic| diagnostic.with_dependency_chain(chain))
+            .collect(),
+        DeliveryError::Import(source) => extract_import_diagnostics(source),
+        DeliveryError::AssetImport { id, path, source } => {
+            let expanded = extract_import_diagnostics(source);
+            let is_fret_batch = expanded
+                .first()
+                .is_some_and(|diag| diag.code.starts_with("nara.ui.fret."));
+            expanded
+                .into_iter()
+                .map(|mut diagnostic| {
+                    if !is_fret_batch || diagnostic.path.is_none() {
+                        diagnostic = diagnostic.at_path(path);
+                    }
+                    diagnostic.asset_id = Some(*id);
+                    diagnostic
+                })
+                .collect()
+        }
+        _ => vec![Diagnostic::from(error)],
+    }
+}
 
 impl From<&DeliveryError> for Diagnostic {
     fn from(error: &DeliveryError) -> Self {

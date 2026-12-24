@@ -394,7 +394,8 @@ impl Cooker {
                 let error = walk.locate(error, reference);
                 if let Some(diagnostics) = diagnostics.as_deref_mut() {
                     if !matches!(error, DeliveryError::StaleBakedScene { .. }) {
-                        diagnostics.push(Diagnostic::from(&error));
+                        diagnostics
+                            .extend(crate::diagnostics::extract_delivery_diagnostics(&error));
                     }
                 } else {
                     return Err(error);

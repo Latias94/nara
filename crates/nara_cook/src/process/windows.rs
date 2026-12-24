@@ -21,7 +21,9 @@ use windows_sys::Win32::{
     },
     System::{
         JobObjects::{
-            CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_LIMIT_PROCESS_TIME,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
             JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
@@ -79,6 +81,44 @@ impl Process {
         // SAFETY: The non-inheritable Job handle is valid for the termination call.
         check(unsafe { TerminateJobObject(job.as_raw_handle(), 1) })?;
         observation
+    }
+
+    pub(super) fn resource_usage(&self) -> (u64, u64) {
+        let Some(job) = self.job.as_ref() else {
+            return (0, 0);
+        };
+        let mut extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let peak_mem = unsafe {
+            if QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw mut extended).cast(),
+                size_of_val(&extended) as u32,
+                null_mut(),
+            ) != 0
+            {
+                extended.PeakJobMemoryUsed as u64
+            } else {
+                0
+            }
+        };
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let cpu_ms = unsafe {
+            if QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut accounting).cast(),
+                size_of_val(&accounting) as u32,
+                null_mut(),
+            ) != 0
+            {
+                // TotalUserTime is in 100-nanosecond ticks.
+                (accounting.TotalUserTime.max(0) as u64) / 10_000
+            } else {
+                0
+            }
+        };
+        (peak_mem, cpu_ms)
     }
 }
 
@@ -190,13 +230,36 @@ pub(super) fn spawn(
     stdout: PipeWriter,
     stderr: PipeWriter,
 ) -> io::Result<Process> {
+    spawn_with_limits(
+        directory,
+        executable,
+        arguments,
+        environment,
+        stdin,
+        stdout,
+        stderr,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_with_limits(
+    directory: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &[(&str, &OsStr)],
+    stdin: PipeReader,
+    stdout: PipeWriter,
+    stderr: PipeWriter,
+    limits: Option<&super::ProcessLimits>,
+) -> io::Result<Process> {
     let application = encode_wide_nul(executable)?;
     let directory = encode_wide_nul(directory)?;
     let mut command_line = encode_command_line(executable, arguments)?;
     let environment = (!environment.is_empty())
         .then(|| environment_block(environment))
         .transpose()?;
-    let job = create_job()?;
+    let job = create_job(limits)?;
     let inherited = [
         stdin.as_raw_handle(),
         stdout.as_raw_handle(),
@@ -306,7 +369,7 @@ pub(super) fn read_pipe(reader: &mut PipeReader, buffer: &mut [u8]) -> io::Resul
     reader.read(&mut buffer[..count])
 }
 
-fn create_job() -> io::Result<OwnedHandle> {
+fn create_job(spec: Option<&super::ProcessLimits>) -> io::Result<OwnedHandle> {
     // SAFETY: Null arguments create an unnamed, non-inheritable Job.
     let job = unsafe { CreateJobObjectW(null(), null()) };
     if job.is_null() {
@@ -315,7 +378,25 @@ fn create_job() -> io::Result<OwnedHandle> {
     // SAFETY: The successful call transferred ownership of the Job handle.
     let job = unsafe { OwnedHandle::from_raw_handle(job) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if let Some(spec) = spec {
+        if let Some(memory) = spec.memory_bytes {
+            let cap = usize::try_from(memory).unwrap_or(usize::MAX);
+            flags |= JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            limits.JobMemoryLimit = cap;
+            limits.ProcessMemoryLimit = cap;
+        }
+        if let Some(cpu_secs) = spec.cpu_time_secs {
+            flags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
+            limits.BasicLimitInformation.PerProcessUserTimeLimit =
+                i64::try_from(cpu_secs.saturating_mul(10_000_000)).unwrap_or(i64::MAX);
+        }
+        if let Some(max_procs) = spec.max_active_processes {
+            flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            limits.BasicLimitInformation.ActiveProcessLimit = max_procs.max(1);
+        }
+    }
+    limits.BasicLimitInformation.LimitFlags = flags;
     // SAFETY: `limits` has the layout and size required by this information class.
     check(unsafe {
         SetInformationJobObject(

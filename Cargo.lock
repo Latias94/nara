@@ -3613,10 +3613,15 @@ name = "nara_dev_session"
 version = "0.1.0"
 dependencies = [
  "nara_app",
+ "nara_asset_core",
  "nara_cook",
  "nara_dev_protocol",
  "nara_dev_runtime",
  "nara_ecs",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
