@@ -2147,6 +2147,66 @@ mod hot_reload {
     }
 
     #[test]
+    fn sync_proves_each_original_scene_instance_in_a_mixed_reload() {
+        use nara_asset::sync::*;
+        use nara_scene::{HotReloadInstancePolicy::*, SceneHotReloadCoordinator};
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let path = assets.join("shared.scene.ron");
+        write_initial_scene(&path, FIRST, 1);
+        let mut app = app(RuntimeAssetSource::from_project_dir(dir.path(), "assets").unwrap());
+        app.add_plugins((ProjectImportWatchPlugin, SceneHotReloadPlugin::default()))
+            .unwrap();
+        let scene = FIRST.parse().unwrap();
+        let world = app.world_mut().unwrap();
+        let main = switch_scene_sync(world, scene).unwrap();
+        let mut expected = vec![(main.raw(), None)];
+        for (policy, reason) in [
+            (DeferUntilNextLoad, Some(ReloadSyncReason::Deferred)),
+            (PreserveSnapshot, Some(ReloadSyncReason::ConsumerRejected)),
+            (RefreshProductsOnly, None),
+        ] {
+            let id = instantiate_scene_sync(world, scene, Default::default())
+                .unwrap()
+                .instance;
+            world
+                .resource_mut::<SceneHotReloadCoordinator>()
+                .set_policy(id, policy);
+            expected.push((id.raw(), reason));
+        }
+        write_scene(&path, FIRST, 2);
+        let request = begin_sync(
+            world,
+            ReloadSyncStage::Applied,
+            vec!["shared.scene.ron".into()],
+            Duration::from_secs(5),
+            None,
+        );
+        let receipt = loop {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            if let ReloadSyncPoll::Complete(receipt) =
+                poll_sync(app.world_mut().unwrap(), request, Default::default())
+            {
+                break receipt;
+            }
+            thread::yield_now();
+        };
+        assert_eq!(receipt.status, ReloadSyncStatus::Partial, "{receipt:?}");
+        assert_eq!(receipt.products.len(), 1);
+        assert_eq!(receipt.consumers.len(), expected.len());
+        for (id, reason) in expected {
+            let proof = receipt
+                .consumers
+                .iter()
+                .find(|proof| proof.consumer_id == id)
+                .unwrap();
+            assert_eq!((proof.accepted, proof.reason), (reason.is_none(), reason));
+        }
+        assert_eq!(main_sector(app.world()).2, 2);
+    }
+
+    #[test]
     fn published_additive_reload_survives_cancelled_main_activation() {
         use nara_scene::{
             HotReloadInstanceDecision::{Apply, Rejected},

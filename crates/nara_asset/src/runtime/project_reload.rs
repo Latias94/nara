@@ -588,6 +588,46 @@ fn watched_project_product<'w>(
 }
 
 impl ProjectReload {
+    /// Freeze the watched slots and their versions before asynchronous work can replace them.
+    pub(crate) fn sync_targets(
+        world: &World,
+        source: &RuntimeAssetSource,
+        changed: Option<&BTreeSet<ProjectInput>>,
+    ) -> (
+        BTreeMap<AssetId, crate::sync::SourceTargets>,
+        Vec<AssetProductRef>,
+    ) {
+        let mut targets = BTreeMap::<_, crate::sync::SourceTargets>::new();
+        let mut overrides = Vec::new();
+        let sources = resident_project_import_sources(world, changed);
+        let server = world.resource::<AssetServer>();
+        let imports = world.resource::<PublishedProjectImports>();
+        for (handle, state) in world.resource::<AssetStates>().iter() {
+            let Some(reference) = server.product(handle) else {
+                continue;
+            };
+            let id = reference.source_id();
+            // Overlays deliberately bypass project load observations.
+            if source.has_product_override(reference) {
+                if state.usable_version().is_some()
+                    && changed.is_none_or(|inputs| inputs.contains(&ProjectInput::Source(id)))
+                {
+                    overrides.push(reference);
+                }
+            } else if sources.contains(&id)
+                && let Some((slot, _)) = imports.entries.get(&handle)
+                && watched_project_product(world, handle, slot.as_ref()).is_some()
+            {
+                targets
+                    .entry(id)
+                    .or_default()
+                    .products
+                    .push((reference, state.version().raw()));
+            }
+        }
+        (targets, overrides)
+    }
+
     pub(crate) fn observe(world: &World, source: &RuntimeAssetSource, id: AssetId) -> Option<Self> {
         let states = world.get_resource::<AssetStates>()?;
         let products: Vec<_> = world
