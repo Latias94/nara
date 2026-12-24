@@ -4,18 +4,19 @@
 //! authenticated transport exposes authoring submissions and read-only Play requests. Human
 //! decisions use [`ProposalWorkspace::decide_proposal`] in the host process.
 
-use std::{path::Path, sync::mpsc};
-
-use super::{EditorControlRequest, EditorControlResponse, EditorIpcError};
+use super::play_proxy::{PlayFence, PlayProxy, PlayRead};
+use super::{
+    AuthoringEditorState, EditorControlRequest, EditorControlResponse, EditorIpcError,
+    authoring::AuthoringLeaseStore,
+};
+use crate::spatial_ai::{ProposalError, ProposalStatus, ProposalWorkspace};
 use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorControlEnvelope, EditorIpcEndpointRecord,
     EditorIpcErrorCode, MAX_PROPOSAL_ID_BYTES,
     transport::{ControlTransport, ReplyPort},
 };
-
-use super::play_proxy::{PlayFence, PlayProxy, PlayRead};
-use crate::spatial_ai::{ProposalError, ProposalStatus, ProposalWorkspace};
 use nara_editor_play::play::PlayModeSession;
+use std::{cell::RefCell, path::Path, sync::mpsc};
 
 impl From<ProposalError> for EditorIpcError {
     fn from(error: ProposalError) -> Self {
@@ -27,6 +28,7 @@ impl From<ProposalError> for EditorIpcError {
 pub struct EditorControlServer {
     transport: ControlTransport,
     service: EditorPlayService,
+    authoring_leases: AuthoringLeaseStore,
 }
 
 impl EditorControlServer {
@@ -40,6 +42,7 @@ impl EditorControlServer {
         Ok(Self {
             transport: ControlTransport::bind(runtime_dir, workspace_root, boot_epoch)?,
             service: EditorPlayService::default(),
+            authoring_leases: AuthoringLeaseStore::default(),
         })
     }
 
@@ -48,6 +51,7 @@ impl EditorControlServer {
         Ok(Self {
             transport: ControlTransport::bind_next(runtime_dir, workspace_root)?,
             service: EditorPlayService::default(),
+            authoring_leases: AuthoringLeaseStore::default(),
         })
     }
 
@@ -61,16 +65,26 @@ impl EditorControlServer {
 
     /// Drains available requests without waiting on a socket or on the Play channel. The host
     /// continues polling its own Play session and passes the current session on each editor tick.
-    pub fn poll(
+    pub fn poll(&mut self, workspace: &mut ProposalWorkspace, play: Option<&mut PlayModeSession>) {
+        self.poll_with_authoring_state(workspace, play, &AuthoringEditorState::default());
+    }
+
+    pub fn poll_with_authoring_state(
         &mut self,
         workspace: &mut ProposalWorkspace,
         mut play: Option<&mut PlayModeSession>,
+        authoring_state: &AuthoringEditorState,
     ) {
         self.service.poll(play.as_deref_mut());
         let boot_epoch = self.endpoint().boot_epoch;
-        dispatch(workspace, boot_epoch, self.transport.drain(), |request| {
-            self.service.start(play.as_deref_mut(), request)
-        });
+        dispatch(
+            workspace,
+            boot_epoch,
+            self.transport.drain(),
+            |request| self.service.start(play.as_deref_mut(), request),
+            &mut self.authoring_leases,
+            authoring_state,
+        );
     }
 
     /// Move the nonblocking transport off the UI thread. Its deadline exists only
@@ -129,8 +143,10 @@ impl EditorControlServer {
             endpoint,
             path,
             rx,
+            pending: RefCell::default(),
             stop,
             worker: Some(worker),
+            authoring_leases: RefCell::new(self.authoring_leases),
         })
     }
 }
@@ -141,8 +157,10 @@ pub struct EditorControlInbox {
     endpoint: EditorIpcEndpointRecord,
     path: std::path::PathBuf,
     rx: mpsc::Receiver<Batch>,
+    pending: RefCell<Option<Batch>>,
     stop: mpsc::Sender<()>,
     worker: Option<std::thread::JoinHandle<()>>,
+    authoring_leases: RefCell<AuthoringLeaseStore>,
 }
 impl Drop for EditorControlInbox {
     fn drop(&mut self) {
@@ -153,6 +171,15 @@ impl Drop for EditorControlInbox {
     }
 }
 impl EditorControlInbox {
+    /// Peek without losing the batch so an idle UI can skip inspecting every tab and history.
+    pub fn has_pending(&self) -> bool {
+        let mut pending = self.pending.borrow_mut();
+        if pending.is_none() {
+            *pending = self.rx.try_recv().ok();
+        }
+        pending.is_some()
+    }
+
     pub fn discovery_path(&self) -> &Path {
         &self.path
     }
@@ -164,9 +191,31 @@ impl EditorControlInbox {
         workspace: &mut ProposalWorkspace,
         mut forward: impl FnMut(EditorPlayRequest),
     ) -> bool {
+        self.poll_with_authoring_state(workspace, &mut forward, &AuthoringEditorState::default())
+    }
+
+    pub fn poll_with_authoring_state(
+        &self,
+        workspace: &mut ProposalWorkspace,
+        mut forward: impl FnMut(EditorPlayRequest),
+        authoring_state: &AuthoringEditorState,
+    ) -> bool {
         let mut changed = false;
-        for batch in self.rx.try_iter().take(8) {
-            dispatch(workspace, self.endpoint.boot_epoch, batch, &mut forward);
+        for batch in self
+            .pending
+            .take()
+            .into_iter()
+            .chain(self.rx.try_iter())
+            .take(8)
+        {
+            dispatch(
+                workspace,
+                self.endpoint.boot_epoch,
+                batch,
+                &mut forward,
+                &mut self.authoring_leases.borrow_mut(),
+                authoring_state,
+            );
             changed = true;
         }
         changed
@@ -213,6 +262,8 @@ fn dispatch(
     boot_epoch: u64,
     batch: Batch,
     mut forward: impl FnMut(EditorPlayRequest),
+    authoring_leases: &mut AuthoringLeaseStore,
+    authoring_state: &AuthoringEditorState,
 ) {
     let _ = workspace.poll_gizmo_lease();
     for (envelope, reply) in batch {
@@ -247,21 +298,19 @@ fn dispatch(
                 reply.send(proposal_reply(status));
                 continue;
             }
-            EditorControlRequest::AcquireAuthoringLease { .. } => {
-                reply.send(
-                    EditorIpcError::new(
-                        EditorIpcErrorCode::Conflict,
-                        "authoring write-lease arbitration is not enabled on this server",
-                    )
-                    .into_response(),
-                );
+            EditorControlRequest::AcquireAuthoringLease {
+                client_id,
+                paths,
+                ttl_ms,
+            } => {
+                let response = authoring_leases
+                    .acquire(authoring_state, client_id, paths, ttl_ms)
+                    .unwrap_or_else(|error| error.into_response());
+                reply.send(response);
                 continue;
             }
             EditorControlRequest::ReleaseAuthoringLease { lease_id } => {
-                reply.send(EditorControlResponse::AuthoringLeaseReleased {
-                    lease_id,
-                    released: false,
-                });
+                reply.send(authoring_leases.release(lease_id));
                 continue;
             }
             EditorControlRequest::GetPlayStatus => PlayRead::Status,

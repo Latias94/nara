@@ -1,6 +1,6 @@
 use super::*;
 use nara_editor_ipc::editor_ipc::{
-    EDITOR_IPC_DIR_ENV, EditorControlServer, default_host_runtime_dir,
+    AuthoringEditorState, EDITOR_IPC_DIR_ENV, EditorControlServer, default_host_runtime_dir,
 };
 use nara_editor_play::play::{
     BatchCaptureError, BatchCapturePolicy, LIVE_SAMPLE_CACHE_CAPACITY, LIVE_SAMPLE_CACHE_MAX_BYTES,
@@ -235,7 +235,56 @@ impl Workspace {
         !self.status.is_playing() && !self.live_deltas.is_empty()
     }
 
-    pub(super) fn poll_control(&mut self) -> bool {
+    fn document_path(&self, id: DocumentId) -> Option<String> {
+        let path = self.documents.session(id).ok()?.document().path()?;
+        Some(
+            path.strip_prefix(self.project.directory())
+                .ok()?
+                .to_str()?
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+        )
+    }
+
+    pub(crate) fn record_draft(
+        &self,
+        state: &mut AuthoringEditorState,
+        id: DocumentId,
+        detail: &str,
+    ) {
+        state.generated_inputs_dirty = true;
+        if let Some(path) = self.document_path(id) {
+            state.inspector_draft(&path, id, detail);
+        }
+    }
+
+    fn authoring_state(&self) -> AuthoringEditorState {
+        let mut state = AuthoringEditorState::default();
+        state.generated_inputs_dirty =
+            self.status == JobStatus::Schema || self.deferred_schema.is_some();
+        for tab in &self.tabs {
+            let Ok(session) = self.documents.session(tab.id) else {
+                continue;
+            };
+            let dirty = session.is_dirty() || session.gesture_active();
+            state.generated_inputs_dirty |= dirty;
+            let Some(path) = self.document_path(tab.id) else {
+                continue;
+            };
+            state.generated_source(&path);
+            if dirty {
+                state.dirty_tab(&path, tab.id);
+            }
+            let depth =
+                self.documents.undo_status(tab.id).depth + self.documents.redo_status(tab.id).depth;
+            state.undo_history(&path, tab.id, depth);
+        }
+        state
+    }
+
+    pub(super) fn poll_control(
+        &mut self,
+        inspect: impl FnOnce(&Self, &mut AuthoringEditorState),
+    ) -> bool {
         if self
             .prior_endpoint
             .as_ref()
@@ -250,19 +299,29 @@ impl Workspace {
             .play
             .as_ref()
             .filter(|_| self.status != JobStatus::Stopping);
-        let changed = self.ipc.as_ref().is_some_and(|ipc| {
-            ipc.poll(&mut self.documents, |request| {
-                if let Some(tx) = active {
-                    if let Err(std::sync::mpsc::SendError(jobs::PlayRequest::Ipc(request))) =
-                        tx.send(jobs::PlayRequest::Ipc(request))
-                    {
+        let changed = if let Some(ipc) = &self.ipc
+            && ipc.has_pending()
+        {
+            let mut state = self.authoring_state();
+            inspect(self, &mut state);
+            ipc.poll_with_authoring_state(
+                &mut self.documents,
+                |request| {
+                    if let Some(tx) = active {
+                        if let Err(std::sync::mpsc::SendError(jobs::PlayRequest::Ipc(request))) =
+                            tx.send(jobs::PlayRequest::Ipc(request))
+                        {
+                            request.inactive();
+                        }
+                    } else {
                         request.inactive();
                     }
-                } else {
-                    request.inactive();
-                }
-            })
-        });
+                },
+                &state,
+            )
+        } else {
+            false
+        };
         if !matches!(self.status, JobStatus::Running | JobStatus::Paused) {
             return changed;
         }

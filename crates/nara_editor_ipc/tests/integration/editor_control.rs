@@ -15,7 +15,10 @@ use nara_dev_protocol::editor_ipc::{
 };
 use nara_editor_core::{EditorCommand, EditorDocument, EditorError, EditorRegistry, EditorSession};
 use nara_editor_ipc::{
-    editor_ipc::EditorControlServer,
+    editor_ipc::{
+        AuthoringConflictKind as Kind, AuthoringEditorState, EditorControlServer,
+        MAX_AUTHORING_LEASE_PATHS, MAX_AUTHORING_LEASE_TTL_MS,
+    },
     spatial_ai::{PlacementQuery, ProposalWorkspace, SpatialQueryProvider, SpatialQueryResult},
 };
 use nara_reflect::{
@@ -397,6 +400,7 @@ fn value(
 }
 
 struct Host {
+    state: AuthoringEditorState,
     server: EditorControlServer,
     runtime: tempfile::TempDir,
     workspace_root: PathBuf,
@@ -409,6 +413,7 @@ impl Host {
         std::fs::create_dir(&workspace_root).unwrap();
         let server = EditorControlServer::bind(runtime.path(), &workspace_root, 13).unwrap();
         Self {
+            state: AuthoringEditorState::default(),
             server,
             runtime,
             workspace_root,
@@ -430,7 +435,8 @@ impl Host {
         });
         let deadline = Instant::now() + Duration::from_secs(8);
         let reply = loop {
-            self.server.poll(workspace, None);
+            self.server
+                .poll_with_authoring_state(workspace, None, &self.state);
             if let Ok(reply) = recv.try_recv() {
                 break reply.unwrap();
             }
@@ -1846,4 +1852,140 @@ fn standalone_gizmo_cleanup_precedes_the_next_edit() {
     assert!(session.undo().unwrap());
     assert_eq!(session.document().scene(), &before);
     assert!(!session.undo().unwrap());
+}
+
+fn acquire(client: &str, paths: &[&str], ttl_ms: u64) -> Request {
+    Request::AcquireAuthoringLease {
+        client_id: client.into(),
+        paths: paths.iter().map(|s| s.to_string()).collect(),
+        ttl_ms,
+    }
+}
+
+#[test]
+fn authoring_leases_validate_expire_and_release_over_live_ipc() {
+    let mut host = Host::new();
+    let (mut ws, _) = workspace();
+    for req in [
+        acquire(" ", &["x"], 1),
+        acquire("a", &[], 1),
+        acquire("a", &vec!["x"; MAX_AUTHORING_LEASE_PATHS + 1], 1),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "", "a/../b", "a//b", "./file", "/abs", "C:/x", r"a\b", "NUL",
+        ]
+        .map(|bad| acquire("a", &["x", bad], 1)),
+    ) {
+        assert!(matches!(
+            host.request(&mut ws, req),
+            Response::Error {
+                code: Code::InvalidRequest,
+                ..
+            }
+        ));
+    }
+    let Response::AuthoringLeaseGranted {
+        lease_id,
+        expires_in_ms,
+        paths,
+    } = host.request(&mut ws, acquire("a", &["z", "x", "x"], u64::MAX))
+    else {
+        panic!()
+    };
+    assert_eq!(paths, ["x", "z"]);
+    assert_eq!(expires_in_ms, MAX_AUTHORING_LEASE_TTL_MS);
+    let Response::AuthoringLeaseDenied { conflicts } =
+        host.request(&mut ws, acquire("b", &["X", "y"], 1000))
+    else {
+        panic!()
+    };
+    assert_eq!(conflicts[0].kind, Kind::ActiveWriteLease);
+    assert!(matches!(
+        host.request(&mut ws, acquire("c", &["y"], 1000)),
+        Response::AuthoringLeaseGranted { .. }
+    ));
+    for released in [true, false] {
+        assert_eq!(
+            host.request(
+                &mut ws,
+                Request::ReleaseAuthoringLease {
+                    lease_id: lease_id.clone()
+                }
+            ),
+            Response::AuthoringLeaseReleased {
+                lease_id: lease_id.clone(),
+                released
+            }
+        );
+    }
+    let Response::AuthoringLeaseGranted {
+        lease_id: short,
+        expires_in_ms: 1,
+        ..
+    } = host.request(&mut ws, acquire("b", &["x"], 0))
+    else {
+        panic!()
+    };
+    assert_ne!(short, lease_id);
+    let deadline = Instant::now() + Duration::from_millis(1);
+    while Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert!(matches!(
+        host.request(&mut ws, acquire("c", &["x"], 1000)),
+        Response::AuthoringLeaseGranted { .. }
+    ));
+    assert!(matches!(
+        host.request(&mut ws, Request::ReleaseAuthoringLease { lease_id: short }),
+        Response::AuthoringLeaseReleased {
+            released: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn authoring_reports_all_editor_conflicts_in_path_and_kind_order() {
+    let mut host = Host::new();
+    let (mut ws, id) = workspace();
+    let scene = "assets/x.scene.ron";
+    let generated = "src/generated/mod.rs";
+    host.state.generated_source(generated);
+    let Response::AuthoringLeaseDenied { conflicts } =
+        host.request(&mut ws, acquire("a", &[generated], 1))
+    else {
+        panic!()
+    };
+    assert_eq!(conflicts[0].kind, Kind::GeneratedSourceOpen);
+    host.state.dirty_tab(scene, id);
+    host.state.inspector_draft(scene, id, "Transform.x");
+    host.state.undo_history(scene, id, 3);
+    let meta = "assets/x.scene.ron.meta";
+    let Response::AuthoringLeaseDenied { conflicts } = host.request(
+        &mut ws,
+        acquire("b", &[generated, meta, scene, "free"], 1000),
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        conflicts
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind, c.document_id))
+            .collect::<Vec<_>>(),
+        [
+            (scene, Kind::DirtyTab, Some(id)),
+            (scene, Kind::InspectorDraft, Some(id)),
+            (scene, Kind::UndoHistoryConflict, Some(id)),
+            (meta, Kind::DirtyTab, Some(id)),
+            (meta, Kind::InspectorDraft, Some(id)),
+            (meta, Kind::UndoHistoryConflict, Some(id)),
+            (generated, Kind::GeneratedSourceOpen, None)
+        ]
+    );
+    assert!(matches!(
+        host.request(&mut ws, acquire("c", &["free"], 1000)),
+        Response::AuthoringLeaseGranted { .. }
+    ));
 }

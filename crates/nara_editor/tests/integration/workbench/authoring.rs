@@ -160,3 +160,144 @@ fn particle_mesh_uses_the_imported_product_and_undoes_in_one_step() {
     })
     .unwrap();
 }
+
+#[test]
+fn editor_control_arbitrates_real_tabs_drafts_and_redo() {
+    use nara_project::dev_session::codegen::{CodegenError, CodegenOptions, run_codegen};
+
+    fn drive<T>(ui: &mut Workbench, client: std::thread::JoinHandle<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline);
+            ui.app.poll_background();
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
+        client.join().unwrap()
+    }
+    use nara_editor_ipc::editor_ipc::{
+        AuthoringConflictKind as Kind, EditorControlClient, EditorControlEnvelope,
+        EditorControlRequest as Request, EditorControlResponse as Response,
+    };
+    use std::time::{Duration, Instant};
+    with_workbench_stack(|| {
+        let (project, ws) = fixture();
+        drop(ws);
+        let mut ui = Workbench::new(project.path());
+        let runtime = tempfile::tempdir().unwrap();
+        ui.workspace().bind_control_at(runtime.path());
+        let ws = ui.workspace();
+        let id = ws.active_tab().id;
+        let path = ws
+            .session()
+            .document()
+            .path()
+            .unwrap()
+            .strip_prefix(ws.project.directory())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/");
+        let entity = ws.session().document().scene().entities[0].id;
+        ws.select([entity]);
+        let request = |ui: &mut Workbench, request| {
+            let root = project.path().to_owned();
+            let runtime = runtime.path().to_owned();
+            let client = std::thread::spawn(move || {
+                EditorControlClient::connect(&runtime, &root)
+                    .unwrap()
+                    .request(EditorControlEnvelope {
+                        request_id: 1,
+                        request,
+                    })
+                    .unwrap()
+                    .response
+            });
+            drive(ui, client)
+        };
+        let codegen = |ui: &mut Workbench| {
+            let root = project.path().to_owned();
+            let options = CodegenOptions {
+                check: false,
+                editor_ipc_dir: Some(runtime.path().to_owned()),
+            };
+            drive(ui, std::thread::spawn(move || run_codegen(&root, &options)))
+        };
+        let acquire = |client: &str, path: &str| Request::AcquireAuthoringLease {
+            client_id: client.into(),
+            paths: vec![path.into()],
+            ttl_ms: 30000,
+        };
+        let denied = |ui: &mut Workbench, path: &str, kind| {
+            let response = request(ui, acquire("second", path));
+            let Response::AuthoringLeaseDenied { conflicts } = response else {
+                panic!("{response:?}")
+            };
+            assert!(
+                conflicts.iter().any(|c| c.kind == kind && c.path == path),
+                "{conflicts:?}"
+            );
+            conflicts
+        };
+        let Response::AuthoringLeaseGranted { lease_id, .. } =
+            request(&mut ui, acquire("first", &path))
+        else {
+            panic!()
+        };
+        denied(&mut ui, &path, Kind::ActiveWriteLease);
+        assert!(matches!(
+            request(&mut ui, Request::ReleaseAuthoringLease { lease_id }),
+            Response::AuthoringLeaseReleased { released: true, .. }
+        ));
+        ui.inspector_frame();
+        let store = &mut ui.inspector.store;
+        let field = store.find_path("nara.inspector.entity_name").unwrap();
+        let (panel, _) = ui.app.inspector_context().unwrap();
+        assert!(panel.edit_draft(store, field, Some("draft pending")));
+        assert_eq!(
+            denied(&mut ui, &path, Kind::InspectorDraft)[0].document_id,
+            Some(id)
+        );
+        assert!(
+            ui.app
+                .inspector_context()
+                .unwrap()
+                .0
+                .cancel_drafts(&mut ui.inspector.store, true)
+        );
+        ui.workspace().create(Vec2::ZERO, None, None).unwrap();
+        assert!(
+            ui.workspace()
+                .open_asset(&VfsPath::new("sector-2.scene.ron").unwrap())
+        );
+        assert_eq!(
+            denied(&mut ui, &format!("{path}.meta"), Kind::DirtyTab)[0].document_id,
+            Some(id)
+        );
+        denied(
+            &mut ui,
+            "src/generated/assets.rs",
+            Kind::GeneratedSourceOpen,
+        );
+        let Err(CodegenError::EditorConflict(conflicts)) = codegen(&mut ui) else {
+            panic!("The editor must deny codegen while an inactive tab is dirty");
+        };
+        assert_eq!(conflicts.len(), 2);
+        assert!(
+            conflicts
+                .iter()
+                .all(|c| c.kind == Kind::GeneratedSourceOpen)
+        );
+        assert!(!project.path().join("src/generated").exists());
+        assert!(ui.workspace().switch_tab(id));
+        assert!(ui.workspace().undo());
+        assert!(!ui.workspace().session().is_dirty());
+        assert_eq!(denied(&mut ui, &path, Kind::UndoHistoryConflict).len(), 1);
+        assert_eq!(codegen(&mut ui).unwrap().written_files, 3);
+        // An independent client can immediately claim the just-published file.
+        assert!(matches!(
+            request(&mut ui, acquire("second", "src/generated/assets.rs")),
+            Response::AuthoringLeaseGranted { .. }
+        ));
+    })
+    .unwrap();
+}

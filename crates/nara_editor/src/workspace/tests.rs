@@ -121,7 +121,7 @@ fn native_workspace_services_ipc_on_request_wakes_only() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap()
     {
-        dispatched |= ws.poll_control();
+        dispatched |= ws.poll_control(|_, _| {});
     }
     assert!(dispatched);
     let reply = client.join().unwrap();

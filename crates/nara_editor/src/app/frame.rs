@@ -510,6 +510,19 @@ impl EditorApp {
         set_bool(store, "nara.hierarchy.context_open", self.context_open);
     }
 
+    /// Service the native workspace with drafts from every mounted or pinned Inspector.
+    pub fn poll_background(&mut self) -> bool {
+        let drafts = self.draft_count() != 0;
+        let panels = std::iter::once(&self.inspector_panel).chain(
+            self.panels
+                .instances()
+                .filter_map(|p| p.inspector.as_deref()),
+        );
+        self.workspace
+            .as_mut()
+            .is_some_and(|ws| ws.poll_background_with_inspectors(drafts, panels))
+    }
+
     pub(super) fn prepare_frame(
         &mut self,
         id: SurfaceId,
@@ -520,7 +533,6 @@ impl EditorApp {
     ) -> FrameRequests {
         self.settle_popup_focus();
         let mut siblings = Vec::new();
-        let has_drafts = self.draft_count() != 0;
         let mut graph_playing = false;
         if id == SCENE {
             let started = Instant::now();
@@ -528,10 +540,10 @@ impl EditorApp {
             if self.poll_platform(ui) {
                 self.panels.mark_all();
             }
+            if self.poll_background() {
+                self.panels.mark_all();
+            }
             if let Some(ws) = &mut self.workspace {
-                if ws.poll_background(has_drafts) {
-                    self.panels.mark_all();
-                }
                 self.viewport.sync_workspace(ws);
             }
             if ui
