@@ -2,19 +2,19 @@ use super::{view::*, *};
 use nara_ecs::{Entity, Resource};
 use nara_reflect::{
     ComponentFieldPath, ComponentTypeId, ComponentValue as Cv, ComponentValueKind as Kind,
-    RuntimeActionId, RuntimeActionQueue, RuntimeActionRegistry, RuntimeCapabilities,
-    drain_runtime_action_queue,
+    RuntimeActionId, RuntimeActionRegistry, RuntimeCapabilities,
 };
 use nara_scene::{
     EntityIdentity, Name, SceneManager, SceneMember,
     spatial::{GlobalTransform, Transform},
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 mod patch;
 
 pub(super) fn install(p: &mut DevRuntimeProviders) {
     for view in [ObserveView::Entities, ObserveView::Components] {
-        p.register_observe_view(view, Arc::new(observe));
+        p.observe_views.remove(&view);
+        p.scoped_views.insert(view, observe);
     }
     p.set_scene_revision_handler(Arc::new(|w| {
         w.get_resource::<SceneManager>()
@@ -137,12 +137,7 @@ fn action(w: &mut World, id: &str, args: &serde_json::Map<String, Value>) -> Res
             Ok((key.clone(), decode(value, hint)?))
         })
         .collect::<Result<_, String>>()?;
-    w.get_resource_or_insert_with(RuntimeActionQueue::default)
-        .enqueue(id, args)
-        .map_err(|e| e.to_string())?;
-    drain_runtime_action_queue(w)
-        .pop()
-        .ok_or("action queue did not drain")?
+    RuntimeActionRegistry::invoke_action(w, &id, args)
         .map(|v| encode(&v))
         .map_err(|e| e.to_string())
 }
@@ -150,7 +145,7 @@ fn instance(w: &World, e: Entity) -> Option<u64> {
     w.get::<SceneMember>(e).map(|m| m.0.raw())
 }
 fn observe(
-    w: &World,
+    w: &mut World,
     q: &ObserveRequest,
     stamp: SessionSampleStamp,
 ) -> Result<ObserveResponse, String> {
@@ -159,7 +154,7 @@ fn observe(
     let mut count = 0;
     let caps = w.get_resource::<RuntimeCapabilities>();
     let descriptors = caps.map(|c| c.describe_components()).unwrap_or_default();
-    for e in entities(w) {
+    for e in entities(w).collect::<Vec<_>>() {
         let uuid = w.get::<EntityIdentity>(e).map(|id| id.0.to_string());
         let name = w.get::<Name>(e).map(Name::as_str);
         let scene = instance(w, e);
@@ -174,7 +169,7 @@ fn observe(
         let limit = f.limit.unwrap_or(256).min(512);
         if items.len() >= limit {
             if q.view == ObserveView::Entities
-                || caps.is_some_and(|caps| {
+                || w.get_resource::<RuntimeCapabilities>().is_some_and(|caps| {
                     caps.list_entity_components(w, e)
                         .iter()
                         .any(|id| f.component.as_deref().is_none_or(|v| v == id.as_str()))
@@ -193,14 +188,17 @@ fn observe(
             if let Some(t) = w.get::<GlobalTransform>(e) {
                 item["global_transform"] = json!(t.matrix().to_cols_array())
             }
-        } else if let Some(caps) = caps {
+        } else {
             let mut components = vec![];
             for d in &descriptors {
                 let id = d.component.as_str();
                 if f.component.as_deref().is_some_and(|c| c != id) {
                     continue;
                 }
-                if let Ok(value) = caps.read_component(w, e, &d.component) {
+                if let Ok(value) =
+                    w.resource::<RuntimeCapabilities>()
+                        .read_component(w, e, &d.component)
+                {
                     let value = encode(&value);
                     let mut fields = vec![];
                     let mut pending = vec![(String::new(), &value)];
@@ -216,19 +214,17 @@ fn observe(
                             }
                         } else {
                             fields.push(json!({
-                                "path":path,"value":v,"field_version":patch::version(w,e,id,&path)
+                                "path":path,"value":v,"field_version":patch::version(w,stamp,e,&d.component,&path)
                             }));
                         }
                     }
-                    components.push(json!({"component":id,"fields":fields,"field_version":patch::version(w,e,id,"")}));
+                    components.push(json!({"component":id,"fields":fields,"field_version":patch::version(w,stamp,e,&d.component,"")}));
                 }
             }
             if components.is_empty() {
                 continue;
             }
             item["components"] = json!(components);
-        } else {
-            continue;
         }
         count += 1;
         items.push(item);
@@ -237,13 +233,12 @@ fn observe(
         .get_resource::<RuntimeActionRegistry>()
         .map(RuntimeActionRegistry::describe_actions)
         .unwrap_or_default();
-    let mut r = response(
+    Ok(response(
         q,
         stamp,
         count,
+        items.len(),
         json!({"items":items,"registered_actions":actions,
             "callable_actions":actions.iter().map(|a|a.id.as_str()).collect::<Vec<_>>()}),
-    );
-    r.truncated = count > items.len();
-    Ok(r)
+    ))
 }

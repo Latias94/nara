@@ -4,6 +4,9 @@ use SessionRpcResponse as Response;
 use nara_app::{FixedTime, RuntimeTimeSettings};
 use serde_json::{Value, json};
 
+const MAX_SESSION_CHECKPOINTS: usize = 16;
+const MAX_PENDING_EVENTS: usize = 256;
+
 pub(super) fn error(code: &str, message: impl ToString) -> Response {
     Response::Error {
         code: code.into(),
@@ -70,7 +73,7 @@ impl DevRuntimeHost {
             } else {
                 SessionSamplePhase::PostFixed
             }),
-            runtime_dropped_events: 0,
+            runtime_dropped_events: self.runtime_dropped_events,
         }
     }
     pub(super) fn respond(&mut self, seq: u64, r: Response) {
@@ -145,36 +148,62 @@ impl DevRuntimeHost {
             .get_resource::<DevRuntimeProviders>()
             .map(|p| p.event_drains.clone())
             .unwrap_or_default();
-        if !drains.is_empty()
-            && let Ok(events) = scoped(rt, |w| {
-                drains
-                    .iter()
-                    .flat_map(|f| f(w))
-                    .take(256)
-                    .collect::<Vec<_>>()
-            })
-        {
+        if !drains.is_empty() {
             let stamp = self.stamp(rt.world());
-            for mut e in events {
-                e.session_epoch = Some(self.session_epoch);
-                e.fixed_tick.get_or_insert(stamp.fixed_tick);
-                e.frame_index.get_or_insert(stamp.frame_index);
-                e.scene_revision
-                    .get_or_insert_with(|| stamp.scene_revision.to_string());
-                if let Ok(frame) = wire::encode_event(&e)
-                    && self
-                        .channel
-                        .as_ref()
-                        .unwrap()
-                        .sender()
-                        .send_frame(frame)
-                        .is_err()
-                {
-                    break;
+            let _ = scoped(rt, |w| {
+                for mut event in drains.iter().flat_map(|f| f(w)) {
+                    if self.pending_events.len() == MAX_PENDING_EVENTS {
+                        self.runtime_dropped_events = self.runtime_dropped_events.saturating_add(1);
+                        continue;
+                    }
+                    event.session_epoch = Some(self.session_epoch);
+                    event.fixed_tick.get_or_insert(stamp.fixed_tick);
+                    event.frame_index.get_or_insert(stamp.frame_index);
+                    event
+                        .scene_revision
+                        .get_or_insert_with(|| stamp.scene_revision.to_string());
+                    match wire::encode_event(&event) {
+                        Ok(frame)
+                            if frame.payload.len()
+                                <= nara_dev_protocol::dev_channel::MAX_DEV_PAYLOAD_BYTES =>
+                        {
+                            self.pending_events.push_back(frame)
+                        }
+                        _ => {
+                            self.runtime_dropped_events =
+                                self.runtime_dropped_events.saturating_add(1)
+                        }
+                    }
+                }
+            });
+        }
+        self.send_events()
+    }
+    pub(super) fn send_events(&mut self) -> io::Result<()> {
+        let Some(channel) = &self.channel else {
+            self.discard_pending_events();
+            return Ok(());
+        };
+        let sender = channel.sender();
+        while let Some(frame) = self.pending_events.front() {
+            match sender.send_frame(frame.clone()) {
+                Ok(_) => {
+                    self.pending_events.pop_front();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    self.discard_pending_events();
+                    return Err(e);
                 }
             }
         }
         Ok(())
+    }
+    pub(super) fn discard_pending_events(&mut self) {
+        self.runtime_dropped_events = self
+            .runtime_dropped_events
+            .saturating_add(self.pending_events.len() as u64);
+        self.pending_events.clear();
     }
     fn dispatch(
         &mut self,
@@ -268,7 +297,7 @@ impl DevRuntimeHost {
             }
         })
     }
-    fn observe_rpc(&self, rt: &impl DevRuntimeDriver, q: &ObserveRequest) -> Response {
+    fn observe_rpc(&self, rt: &mut impl DevRuntimeDriver, q: &ObserveRequest) -> Response {
         let w = rt.world();
         let stamp = self.stamp(w);
         if let Some(f) = q.fence
@@ -279,7 +308,7 @@ impl DevRuntimeHost {
         let p = w.get_resource::<DevRuntimeProviders>();
         let views = p
             .into_iter()
-            .flat_map(|p| p.observe_views.keys().copied())
+            .flat_map(|p| p.observe_views.keys().chain(p.scoped_views.keys()).copied())
             .chain([ObserveView::Status, ObserveView::Snapshot])
             .collect::<Vec<_>>();
         let mut r = ObserveResponse {
@@ -295,7 +324,7 @@ impl DevRuntimeHost {
                 r.data = json!({"readiness":self.readiness,"stamp":stamp,
                     "mode":self.readiness.active_mode,"paused":stamp.paused,"views":views,
                     "rollback":{"admitted":a.admitted,"registered_checkpoints":a.registered_checkpoints,"world_tainted":a.world_tainted,
-                    "incompatible_plugins":a.incompatible_plugins.len(),"unknown_plugins":a.unknown_plugins.len()}})
+                    "incompatible_plugins":a.incompatible_plugins.len(),"uncovered_checkpointable_plugins":a.uncovered_checkpointable_plugins.len(),"unknown_plugins":a.unknown_plugins.len()}})
             }
             ObserveView::Snapshot => {
                 r.data = json!({"entity_count":w.entities().len()});
@@ -320,10 +349,17 @@ impl DevRuntimeHost {
                 }
             }
             _ => {
-                let Some(f) = p.and_then(|p| p.observe_views.get(&q.view)) else {
+                let sample = if let Some(f) = p.and_then(|p| p.scoped_views.get(&q.view)).copied() {
+                    match scoped(rt, |w| f(w, q, stamp)) {
+                        Ok(result) => result,
+                        Err(e) => return *e,
+                    }
+                } else if let Some(f) = p.and_then(|p| p.observe_views.get(&q.view)) {
+                    f(w, q, stamp)
+                } else {
                     return error("unsupported_view", format!("{:?}", q.view));
                 };
-                r = match f(w, q, stamp) {
+                r = match sample {
                     Ok(r) => r,
                     Err(e) => return error("observe_failed", e),
                 };
@@ -363,10 +399,18 @@ impl DevRuntimeHost {
                 FixedCheckpointError::TaintedWorld.to_string()
             } else {
                 format!(
-                    "rollback not admitted: {} checkpoints, incompatible plugins {:?}, unknown plugins {:?}",
-                    a.registered_checkpoints, a.incompatible_plugins, a.unknown_plugins
+                    "rollback not admitted: {} checkpoints, incompatible plugins {:?}, unknown plugins {:?}, uncovered checkpointable plugins {:?}",
+                    a.registered_checkpoints,
+                    a.incompatible_plugins,
+                    a.unknown_plugins,
+                    a.uncovered_checkpointable_plugins
                 )
             }),
+            CheckpointOp::Capture { .. } if self.checkpoints.len() >= MAX_SESSION_CHECKPOINTS => {
+                Err(format!(
+                    "session checkpoint capacity ({MAX_SESSION_CHECKPOINTS}) reached; drop an existing checkpoint"
+                ))
+            }
             CheckpointOp::Capture { .. } => rt
                 .capture_fixed_timeline()
                 .map(|snap| {

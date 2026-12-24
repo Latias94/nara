@@ -62,9 +62,7 @@ fn observe(
         data["events"] = json!(events);
         data
     };
-    let mut r = response(q, s, total, data);
-    r.truncated = items.len() < total;
-    Ok(r)
+    Ok(response(q, s, total, items.len(), data))
 }
 fn players(w: &World, e: Entity) -> Vec<Value> {
     let mut rows = vec![];
@@ -115,7 +113,7 @@ fn players(w: &World, e: Entity) -> Vec<Value> {
                     .is_none()
                     .then(|| "unloaded graph".to_owned())
             });
-            rows.push(json!({"entity":label(w,e),"kind":"AnimationGraphPlayer","graph":format!("{:?}",p.graph()),"clip":p.current_state(),
+            rows.push(json!({"entity":label(w,e),"kind":"AnimationGraphPlayer","graph":format!("{:?}",p.graph()),"clip":p.current_state(),"playing":p.is_playing(),
             "elapsed":p.state_elapsed().map(|d|d.as_secs_f32()),"warning":warning}));
         }
     }

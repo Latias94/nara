@@ -2,7 +2,8 @@ use super::{view::*, *};
 use nara_core::{Mat4, Vec3, ViewportRect};
 use nara_ecs::Entity;
 use nara_render_data::{
-    Camera, CameraPresentationPoses, RenderLayers, RenderQualityTier, StandardMaterial,
+    Camera, CameraPresentationPoses, CameraShotOverrides, RenderLayers, RenderQualityTier,
+    ShotOverride, StandardMaterial,
 };
 
 pub(super) fn install(p: &mut DevRuntimeProviders) {
@@ -17,11 +18,10 @@ fn camera(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<Observ
         .iter()
         .take(q.filter.limit.unwrap_or(64))
         .map(|&(e, c)| {
-            let v = viewport(w, c);
-            let pose = pose(w, e);
+            let (c,v,pose,source) = resolve_camera(w,e,c);
             json!({
                 "entity":label(w,e),"name":name(w,e),"order":c.order,
-                "projection":format!("{:?}",c.projection),"pipeline":format!("{:?}",c.kind()),
+                "pose_source":source,"projection":format!("{:?}",c.projection),"pipeline":format!("{:?}",c.kind()),
                 "viewport":[v.physical_x,v.physical_y,v.physical_width,v.physical_height],
                 "position":pose.map(|m|m.w_axis.truncate().to_array()),
                 "forward":pose.map(|m|(-m.z_axis.truncate()).normalize_or_zero().to_array()),
@@ -30,9 +30,13 @@ fn camera(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<Observ
             })
         })
         .collect::<Vec<_>>();
-    let mut result = response(q, s, cameras.len(), json!({"cameras":items}));
-    result.truncated = items.len() < cameras.len();
-    Ok(result)
+    Ok(response(
+        q,
+        s,
+        cameras.len(),
+        items.len(),
+        json!({"cameras":items}),
+    ))
 }
 fn perf(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveResponse, String> {
     let fixed = w.get_resource::<nara_app::FixedTime>();
@@ -57,7 +61,7 @@ fn perf(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveR
         });
         data
     };
-    Ok(response(q, s, 1, data))
+    Ok(response(q, s, 1, 1, data))
 }
 fn materials(
     w: &World,
@@ -85,17 +89,16 @@ fn materials(
         items
             .push(json!({"entity":label(w,e),"descriptor":descriptor,"loaded":material.is_some()}));
     }
-    let mut r = response(
+    Ok(response(
         q,
         s,
         n,
+        items.len(),
         json!({
             "materials":items,"material_count":n,
             "quality_tier":w.get_resource::<RenderQualityTier>().map(|t|format!("{t:?}"))
         }),
-    );
-    r.truncated = items.len() < n;
-    Ok(r)
+    ))
 }
 pub(super) fn name(w: &World, e: Entity) -> String {
     #[cfg(feature = "scene")]
@@ -138,16 +141,105 @@ pub(super) fn cameras_in<'a>(w: &'a World, filter: Option<&str>) -> Vec<(Entity,
     list.sort_by_key(|(e, c)| (c.order, *e));
     list
 }
-pub(super) fn viewport(w: &World, c: &Camera) -> ViewportRect {
-    let (width, height) = entities(w)
-        .filter_map(|e| w.get::<nara_window::Window>(e))
-        .find(|window| window.id == nara_window::WindowId::PRIMARY)
+pub(super) fn extracted_view(w: &World, e: Entity) -> Option<crate::providers::DevCameraView<'_>> {
+    w.get_resource::<DevRuntimeProviders>()?
+        .output
+        .as_ref()?
+        .camera_view(w, e)
+}
+pub(super) fn resolve_camera(
+    w: &World,
+    e: Entity,
+    c: &Camera,
+) -> (Camera, ViewportRect, Option<Mat4>, &'static str) {
+    let viewport = extracted_view(w, e).map_or_else(|| viewport(w, c), |view| view.viewport);
+    let fallback = pose(w, e);
+    let source = if w
+        .get_resource::<CameraPresentationPoses>()
+        .is_some_and(|poses| poses.contains_pose(e))
+    {
+        "extracted"
+    } else {
+        "transform_fallback"
+    };
+    match w
+        .get_resource::<CameraShotOverrides>()
+        .and_then(|shots| shots.get(e))
+        .copied()
+    {
+        Some(ShotOverride::Pbr {
+            world_from_camera,
+            projection,
+            local_offset,
+        }) if c.pbr().is_some() => {
+            let directed = Camera { projection, ..*c };
+            for (camera, base, source) in [
+                (directed, Some(world_from_camera), "extracted"),
+                (*c, fallback, source),
+            ] {
+                let Some(base) = base else { continue };
+                for m in local_offset
+                    .map(|offset| base * offset)
+                    .into_iter()
+                    .chain([base])
+                {
+                    if camera.mapping_3d(m, viewport).is_some() {
+                        return (camera, viewport, Some(m), source);
+                    }
+                }
+            }
+        }
+        Some(ShotOverride::Flat(mapping)) if c.flat().is_some() => {
+            let (basis, height, zoom) = mapping.camera();
+            let mut directed = *c;
+            if let nara_render_data::CameraProjection::Orthographic {
+                height: h, zoom: z, ..
+            } = &mut directed.projection
+            {
+                *h = height * zoom;
+                *z = zoom;
+            }
+            let m = Mat4::from_cols(
+                basis.x_axis.truncate().extend(0.).extend(0.),
+                basis.y_axis.truncate().extend(0.).extend(0.),
+                nara_core::Vec4::Z,
+                basis.z_axis.truncate().extend(0.).extend(1.),
+            );
+            return (directed, viewport, Some(m), "extracted");
+        }
+        _ => {}
+    }
+    (*c, viewport, fallback, source)
+}
+fn viewport(w: &World, c: &Camera) -> ViewportRect {
+    let primary = w
+        .get_resource::<nara_window::PrimaryWindowId>()
+        .map(|p| p.0);
+    let window = c
+        .target
+        .window_id(primary)
+        .and_then(|id| {
+            entities(w)
+                .filter_map(|e| w.get::<nara_window::Window>(e))
+                .find(|window| window.id == id)
+        })
         .map(|window| {
             (
                 window.resolution.physical_width,
                 window.resolution.physical_height,
             )
-        })
+        });
+    #[cfg(feature = "asset")]
+    let window = window.or_else(|| {
+        let nara_render_data::RenderTarget::Image(handle) = c.target else {
+            return None;
+        };
+        let image = w
+            .get_resource::<nara_asset::Assets<nara_render_data::RenderImage2d>>()?
+            .get(handle)?;
+        Some((image.width, image.height))
+    });
+    let (width, height) = window
         .or_else(|| {
             w.get_resource::<crate::DevLaunchConfig>()
                 .map(|a| (a.physical_width, a.physical_height))
@@ -204,8 +296,8 @@ fn why(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveRe
         .into_iter()
         .next()
         .ok_or("no active camera")?;
-    let m = pose(w, camera).ok_or("camera pose unavailable")?;
-    let v = viewport(w, c);
+    let (c, v, m, source) = resolve_camera(w, camera, c);
+    let m = m.ok_or("camera pose unavailable")?;
     let view = m.inverse();
     let mut items = vec![];
     for id in q
@@ -251,7 +343,7 @@ fn why(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveRe
                     let d = -view.transform_point3(corner).z;
                     near = near.min(d);
                     far = far.max(d);
-                    if let Some((xy, _)) = project(c, m, v, corner) {
+                    if let Some((xy, _)) = project(&c, m, v, corner) {
                         min = min.min(xy.into());
                         max = max.max(xy.into());
                     }
@@ -284,6 +376,7 @@ fn why(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveRe
         q,
         s,
         q.filter.why_targets.len(),
-        json!({"camera":name(w,camera),"items":items}),
+        items.len(),
+        json!({"camera":name(w,camera),"pose_source":source,"items":items}),
     ))
 }

@@ -100,6 +100,8 @@ pub struct DevRuntimeHost {
     sync: Option<(u64, u64)>,
     sync_wake_sent: bool,
     replay_order: (u64, u32),
+    pending_events: VecDeque<DevChannelFrame>,
+    runtime_dropped_events: u64,
     rpc_replies: VecDeque<DevChannelFrame>,
     replies: VecDeque<(u64, DevControlEvent)>,
 }
@@ -137,6 +139,8 @@ impl DevRuntimeHost {
             sync: None,
             sync_wake_sent: false,
             replay_order: (0, 0),
+            pending_events: VecDeque::new(),
+            runtime_dropped_events: 0,
             rpc_replies: VecDeque::new(),
             replies: VecDeque::new(),
         }
@@ -182,6 +186,7 @@ impl DevRuntimeHost {
             self.pending = None;
             self.replies.clear();
             self.rpc_replies.clear();
+            self.discard_pending_events();
             self.run = None;
             self.sync = None;
             let _ = runtime.request_control(RuntimeControl::Stop);
@@ -424,12 +429,16 @@ impl DevRuntimeHost {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let drained = self.send_replies()? && self.send_rpc()?;
+            if drained {
+                self.send_events()?;
+            }
             let Some(channel) = &self.channel else {
                 return Ok(());
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             channel.flush(remaining)?;
-            if drained {
+            if drained && (self.pending_events.is_empty() || Instant::now() >= deadline) {
+                self.discard_pending_events();
                 return Ok(());
             }
         }

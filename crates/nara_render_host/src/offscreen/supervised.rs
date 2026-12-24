@@ -8,14 +8,31 @@ use super::*;
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 #[derive(Clone, Default)]
 struct OffscreenOutput {
+    max_submitted_frame: Arc<AtomicU64>,
+    renderer_generation: Arc<AtomicU64>,
     device_lost: Arc<AtomicBool>,
     fallback: Arc<AtomicBool>,
 }
 impl nara_dev_runtime::DevRuntimeOutputDriver for OffscreenOutput {
+    fn camera_view<'a>(
+        &self,
+        world: &'a World,
+        camera: nara_ecs::Entity,
+    ) -> Option<nara_dev_runtime::providers::DevCameraView<'a>> {
+        let view = world
+            .get_resource::<ExtractedViews>()?
+            .as_slice()
+            .iter()
+            .find(|view| view.camera_entity == camera)?;
+        Some(nara_dev_runtime::providers::DevCameraView {
+            id: &view.id,
+            viewport: view.viewport,
+        })
+    }
     fn presented_frame(&self, world: &World) -> Option<u64> {
         world
             .get_resource::<OffscreenWindowPresentation>()
@@ -25,10 +42,14 @@ impl nara_dev_runtime::DevRuntimeOutputDriver for OffscreenOutput {
         let frame = self.presented_frame(world);
         nara_dev_runtime::DevOutputStatus {
             presented_frame: frame,
-            submitted_frame: frame,
-            renderer_generation: world
-                .get_resource::<OffscreenWindowPresentation>()
-                .map(|p| p.window.presentation_sequence),
+            submitted_frame: match self.max_submitted_frame.load(Ordering::Acquire) {
+                0 => frame,
+                submitted => Some(submitted),
+            },
+            renderer_generation: match self.renderer_generation.load(Ordering::Acquire) {
+                0 => None,
+                generation => Some(generation),
+            },
             renderer_fallback: self.fallback.load(Ordering::Acquire)
                 || world
                     .get_resource::<nara_render_core::gpu::RenderShaderErrors>()
@@ -83,6 +104,7 @@ impl SupervisedOffscreenRunner {
             app,
             OffscreenRunnerConfig::default().with_collect_timings(false),
         )?;
+        output.renderer_generation.store(1, Ordering::Release);
         Ok(Self {
             runner,
             output,
@@ -200,6 +222,9 @@ impl SupervisedOffscreenRunner {
         }
         match self.runner.submit() {
             Ok((frame, output)) => {
+                self.output
+                    .max_submitted_frame
+                    .fetch_max(self.runner.frame_index(), Ordering::Release);
                 self.pending = Some(PendingFrame {
                     frame,
                     output,

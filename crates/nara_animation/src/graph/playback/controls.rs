@@ -56,6 +56,10 @@ impl AnimationGraphPlayer {
         self.error = None;
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
     pub fn pause(&mut self) {
         self.playing = false;
     }

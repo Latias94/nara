@@ -94,10 +94,18 @@ impl ActiveRun {
         let p = w.get_resource::<DevRuntimeProviders>();
         match c {
             StepUntilCondition::FixedTick { target } => Ok(stamp.fixed_tick >= *target),
-            StepUntilCondition::ActionQueueIdle => Ok(self
-                .actions
-                .iter()
-                .all(|a| a.tick_offset < self.result.ticks_executed)),
+            StepUntilCondition::ActionQueueIdle => {
+                #[cfg(feature = "scene")]
+                if w.get_resource::<nara_reflect::RuntimeActionQueue>()
+                    .is_some_and(|q| !q.is_empty())
+                {
+                    return Ok(false);
+                }
+                Ok(self
+                    .actions
+                    .iter()
+                    .all(|a| a.tick_offset < self.result.ticks_executed))
+            }
             StepUntilCondition::ReloadIdle => {
                 Ok(p.and_then(|p| p.sync_idle.as_ref()).is_none_or(|f| f(w)))
             }
@@ -185,24 +193,9 @@ impl DevRuntimeHost {
                 other => return self.respond(seq, error("step_failed", format!("{other:?}"))),
             }
         }
-        #[cfg(feature = "scene")]
-        let queue_busy = if matches!(run.condition, Some(StepUntilCondition::ActionQueueIdle))
-            && run.result.ticks_executed < run.limit
-        {
-            // The queue exposes a FIFO drain, but no read-only length. Calls scheduled by a
-            // handler are intentionally left for the next boundary.
-            match scoped(rt, nara_reflect::drain_runtime_action_queue) {
-                Ok(results) => !results.is_empty(),
-                Err(e) => return self.respond(seq, *e),
-            }
-        } else {
-            false
-        };
-        #[cfg(not(feature = "scene"))]
-        let queue_busy = false;
         if let Some(c) = &run.condition {
             match run.condition_met(rt.world(), stamp, c) {
-                Ok(met) => run.result.condition_met = Some(met && !queue_busy),
+                Ok(met) => run.result.condition_met = Some(met),
                 Err(e) => return self.respond(seq, error("condition_failed", e)),
             }
         }
