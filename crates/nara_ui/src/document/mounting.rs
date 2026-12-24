@@ -328,6 +328,7 @@ impl UiDocument {
                 consumed_extraction: None,
                 prepared_revision: 0,
                 layout_revision: 0,
+                prepared_inputs: (0, 0),
                 resources: Arc::clone(&resources),
                 registered_fonts: Vec::new(),
                 language: None,

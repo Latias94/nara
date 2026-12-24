@@ -800,6 +800,8 @@ fn presented_hooks_preserve_world_cursor_and_publish_only_current_depth_views() 
         (always_id, always, overlay_view),
     ] {
         world_overlay.recorded.push(RecordedSurface {
+            #[cfg(feature = "ui-inspect")]
+            layout_revision: ui.document(id).unwrap().layout_revision(),
             id,
             target: RenderTarget::Window(window.id),
             stamp: frame(1).presentation_stamp(),
@@ -892,6 +894,8 @@ fn adapted_image_publication_uses_the_physical_target_and_exact_source_generatio
     let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
     for view in [first_view, last_view] {
         overlay.recorded.push(RecordedSurface {
+            #[cfg(feature = "ui-inspect")]
+            layout_revision: ui.document(id).unwrap().layout_revision(),
             id,
             target,
             stamp: recorded.presentation_stamp(),

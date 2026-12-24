@@ -92,6 +92,7 @@ struct UiDocumentInner {
     consumed_extraction: Option<nara_render_core::RenderPresentationStamp>,
     prepared_revision: u64,
     layout_revision: u64,
+    prepared_inputs: (u64, u64),
     resources: Arc<UiResources>,
     registered_fonts: Vec<(crate::FontFaceId, Blob<u8>)>,
     language: Option<UiLanguageProfile>,
