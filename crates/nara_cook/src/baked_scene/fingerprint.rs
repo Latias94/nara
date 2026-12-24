@@ -4,6 +4,7 @@ use std::{
     path::Path,
 };
 
+use nara_asset::cook::hash;
 use nara_asset::{AssetRecord, AssetSourcePath, ProjectAssetDatabase, source::SourceDirectory};
 use nara_core::{AssetId, DocumentId};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema, SchemaHash};
@@ -101,13 +102,13 @@ impl BakeDependencies {
     pub fn record_prefab(
         &mut self,
         asset: IndexedAsset<'_>,
-        digest: blake3::Hash,
+        digest: hash::Hash,
     ) -> Result<(), String> {
         self.record(BakeDependency {
             path: asset.record().path().clone(),
             asset_id: asset.id(),
             digest: Some(digest.to_hex().to_string()),
-            sidecar_digest: blake3::hash(asset.meta().as_ron().as_bytes())
+            sidecar_digest: hash::hash_bytes(asset.meta().as_ron().as_bytes())
                 .to_hex()
                 .to_string(),
             input: BakeInput::Prefab,
@@ -179,7 +180,7 @@ pub struct BakedSceneFreshness {
 impl BakedSceneFreshness {
     #[cfg(feature = "delivery")]
     pub fn new(
-        (authored, digest): (IndexedAsset<'_>, blake3::Hash),
+        (authored, digest): (IndexedAsset<'_>, hash::Hash),
         document: &SceneDocument,
         catalog: &ComponentSchemaCatalog,
         inputs: BakeDependencies,
@@ -212,7 +213,7 @@ impl BakedSceneFreshness {
             authored_document_id: document.id,
             authored_scene_path: authored.record().path().clone(),
             authored_scene_digest: digest.to_hex().to_string(),
-            authored_scene_sidecar_digest: blake3::hash(authored.meta().as_ron().as_bytes())
+            authored_scene_sidecar_digest: hash::hash_bytes(authored.meta().as_ron().as_bytes())
                 .to_hex()
                 .to_string(),
             dependencies: inputs.files.into_values().collect(),
@@ -220,7 +221,7 @@ impl BakedSceneFreshness {
             component_schemas,
             bake_options: recipe,
             bake_options_digest: String::new(),
-            baked_output_digest: blake3::hash(output).to_hex().to_string(),
+            baked_output_digest: hash::hash_bytes(output).to_hex().to_string(),
             pinned,
         };
         manifest.bake_options_digest = manifest.recipe_digest()?;
@@ -255,7 +256,7 @@ impl BakedSceneFreshness {
     }
 
     fn recipe_digest(&self) -> io::Result<String> {
-        let mut hash = blake3::Hasher::new_derive_key(DOMAIN);
+        let mut hash = hash::Hasher::new_derive_key(DOMAIN);
         serde_json::to_writer(
             &mut hash,
             &(
@@ -300,12 +301,12 @@ impl BakedSceneFreshness {
             &self.authored_scene_sidecar_digest,
             &self.baked_output_digest,
         ] {
-            blake3::Hash::from_hex(digest).map_err(|_| invalid("invalid baked scene digest"))?;
+            hash::Hash::from_hex(digest).map_err(|_| invalid("invalid baked scene digest"))?;
         }
         for dependency in &self.dependencies {
-            if blake3::Hash::from_hex(&dependency.sidecar_digest).is_err()
+            if hash::Hash::from_hex(&dependency.sidecar_digest).is_err()
                 || match &dependency.digest {
-                    Some(digest) => blake3::Hash::from_hex(digest).is_err(),
+                    Some(digest) => hash::Hash::from_hex(digest).is_err(),
                     None => dependency.input != BakeInput::Companion,
                 }
             {
@@ -513,7 +514,9 @@ impl SceneFiles<'_> {
                 "dependency or its sidecar is missing or invalid",
             ));
         };
-        if meta.id() != id || blake3::hash(meta.as_ron().as_bytes()).to_hex().as_str() != expected {
+        if meta.id() != id
+            || hash::hash_bytes(meta.as_ron().as_bytes()).to_hex().as_str() != expected
+        {
             return Some(FreshnessChange::new(
                 path.meta_path(),
                 "import settings or identity changed",
@@ -551,7 +554,7 @@ mod tests {
     fn dropping_a_recorded_content_digest_invalidates_the_manifest() {
         let authored_scene_id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
         let baked = crate::source::baked_scene_id(authored_scene_id).unwrap();
-        let digest = blake3::hash(b"fixture").to_hex().to_string();
+        let digest = hash::hash_bytes(b"fixture").to_hex().to_string();
         for input in [
             BakeInput::Prefab,
             BakeInput::Imported {

@@ -591,7 +591,10 @@ fn tangent_generation_falls_back_per_primitive_and_keeps_authored_tangents() {
     );
     use GeometryRepairKind::{DerivativeTangentBasis, GeneratedTangents};
     assert_eq!(
-        warnings,
+        warnings
+            .into_iter()
+            .filter(|w| matches!(w, ModelImportWarning::GeometryRepair { .. }))
+            .collect::<Vec<_>>(),
         [
             (0, GeneratedTangents),
             (1, DerivativeTangentBasis),
@@ -945,4 +948,125 @@ fn glb_checklist_attributes_images_extensions_and_explicit_downgrades() {
             .to_string()
             .contains("target delivery")
     );
+}
+
+#[test]
+fn repaired_lod0_budget_and_mesh_hygiene_use_source_primitives() {
+    let json=br#"{
+      "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[1]}],
+      "nodes":[{"mesh":0,"translation":[0,3,0]},{"children":[0],"translation":[2,0,0]}],
+      "buffers":[{"byteLength":60}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
+      "images":[{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoaPj/HwAGggL/s75RMwAAAABJRU5ErkJggg=="}],
+      "textures":[{"source":0}],"materials":[{"name":"Blank","pbrMetallicRoughness":{}},{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":1}}}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0},{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":1}]}]
+    }"#;
+    let bytes = glb(
+        json,
+        [0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    );
+    let path = AssetSourcePath::new("assets/mesh.glb").unwrap();
+    let import = |limit| {
+        let meta = AssetMeta::from_ron(meta().as_ron().replace(
+            "settings: ()",
+            &format!("settings: (max_lod0_triangles:Some({limit}))"),
+        ))
+        .unwrap();
+        import_with_report(
+            &bytes,
+            &ImportContext::new(&meta, "test").with_source_path(&path),
+        )
+    };
+    let report = import(2).unwrap();
+    assert_eq!(report.lod0_triangles, 2);
+    let b = report.rest_bounds.unwrap();
+    assert_eq!(b.min(), Vec3::new(-3., 3., 0.));
+    assert_eq!(b.max(), Vec3::new(-2., 4., 0.));
+    let ImportError::Adapter(error) = import(1).unwrap_err() else {
+        panic!()
+    };
+    assert!(matches!(
+        error.downcast_ref::<crate::ModelImportError>(),
+        Some(crate::ModelImportError::Lod0TriangleBudgetExceeded {
+            actual: 2,
+            limit: 1
+        })
+    ));
+    use ModelImportWarning::*;
+    assert!(report.warnings.contains(&MissingBaseColorTexture {
+        material_ordinal: 0,
+        material_name: "Blank".into()
+    }));
+    assert!(report.warnings.contains(&MissingTexcoordAttribute {
+        mesh_ordinal: 0,
+        primitive: 1,
+        expected_set: 1
+    }));
+    assert!(report.warnings.contains(&DegenerateUvTriangles {
+        mesh_ordinal: 0,
+        primitive: 0,
+        degenerate_count: 1,
+        total_triangles: 1
+    }));
+    let hash = |report: &ModelImportReport| {
+        report
+            .warnings
+            .iter()
+            .find_map(|w| match w {
+                DuplicateGeometry {
+                    primary_mesh_ordinal: 0,
+                    primary_primitive: 0,
+                    duplicate_mesh_ordinal: 0,
+                    duplicate_primitive: 1,
+                    geometry_hash,
+                } => Some(geometry_hash.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(hash(&report).len(), 64);
+    assert_eq!(hash(&report), hash(&import(2).unwrap()));
+}
+
+#[test]
+fn mixamo_joint_animation_tracks_world_bounds_and_root_motion() {
+    let bytes = skinned_glb();
+    let (json, bin) = crate::gltf_diagnostics::gltf_parts(&bytes).unwrap();
+    let mut bin = bin.unwrap().to_vec();
+    bin.extend(
+        [0., 1., 2., 0., 2., 0., 0., 20., 0., 0., 4., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    let json=std::str::from_utf8(json).unwrap().replace("Root","mixamorig:Hips").replace("Tip","mixamorig:Spine")
+        .replace("248","296")
+        .replace(r#""byteLength":128}"#,r#""byteLength":128},{"buffer":0,"byteOffset":248,"byteLength":12},{"buffer":0,"byteOffset":260,"byteLength":36}"#)
+        .replace(r#""type":"MAT4"}"#,r#""type":"MAT4"},{"bufferView":5,"componentType":5126,"count":3,"type":"SCALAR","min":[0],"max":[2]},{"bufferView":6,"componentType":5126,"count":3,"type":"VEC3"}"#)
+        .replace(r#""skins":"#,r#""animations":[{"samplers":[{"input":5,"output":6}],"channels":[{"sampler":0,"target":{"node":2,"path":"translation"}}]}],"skins":"#);
+    let report = import_report("assets/rig.glb", &glb(json.as_bytes(), bin));
+    assert_eq!(report.lod0_triangles, 1);
+    let rig = report.rig.unwrap();
+    assert_eq!(rig.detected_convention, crate::RigNamingConvention::Mixamo);
+    assert_eq!(
+        (rig.skeleton_count, rig.joint_count, rig.unbound_skin_nodes),
+        (1, 2, 1)
+    );
+    assert_eq!(rig.matched_humanoid_bones, ["hips", "spine"]);
+    assert_eq!(rig.missing_core_humanoid_bones.len(), 14);
+    assert!(
+        report
+            .warnings
+            .contains(&ModelImportWarning::RigIncompleteHumanoid {
+                missing_bones: rig.missing_core_humanoid_bones
+            })
+    );
+    let clip = &report.animations[0];
+    assert_eq!(clip.duration_secs, 2.);
+    assert_eq!(clip.root_motion_displacement, Some([0., 2., 0.]));
+    assert_eq!(report.rest_bounds.unwrap().max().y, 1.);
+    assert_eq!(clip.sampled_bounds.unwrap().max().y, 19.);
+    assert!(clip.bounds_drift_ratio.unwrap() > 2.);
 }

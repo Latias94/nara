@@ -5,6 +5,7 @@ use std::{
     path::Path,
 };
 
+use nara_asset::cook::hash;
 use nara_asset::{
     AssetScanOptions, AssetSourcePath, ProjectAssetDatabase,
     cook::{ContentFingerprint, DependencyFingerprint, DependencyManifest},
@@ -84,7 +85,7 @@ impl FileDigest {
         if file.metadata()?.len() != self.len {
             return Ok(false);
         }
-        let mut hash = blake3::Hasher::new();
+        let mut hash = hash::Hasher::new();
         let len = io::copy(&mut file.take(self.len.saturating_add(1)), &mut hash)?;
         Ok(len == self.len && hash.finalize().to_hex().as_str() == self.hash)
     }
@@ -102,10 +103,10 @@ impl CookInputs {
             path,
             DependencyFingerprint {
                 id,
-                meta: blake3::hash(sidecar.as_bytes()),
+                meta: hash::hash_bytes(sidecar.as_bytes()),
                 content: Some(ContentFingerprint {
                     len: bytes.len() as u64,
-                    hash: blake3::hash(bytes),
+                    hash: hash::hash_bytes(bytes),
                 }),
             },
         );
@@ -282,7 +283,7 @@ impl ObservedFile {
             return Err(invalid(format!("missing or ambiguous Cook input '{path}'")));
         };
         if meta.id() != self.id
-            || blake3::hash(meta.as_ron().as_bytes()).to_hex().as_str() != self.sidecar_hash
+            || hash::hash_bytes(meta.as_ron().as_bytes()).to_hex().as_str() != self.sidecar_hash
         {
             return Err(invalid(format!(
                 "import settings or identity changed for '{path}'"
@@ -415,7 +416,7 @@ impl CookReceipt {
         self,
         state: &SourceDirectory,
         archive_len: u64,
-        archive_hash: blake3::Hash,
+        archive_hash: hash::Hash,
     ) -> io::Result<StagedSourceFile<'_>> {
         let receipt = ArchiveReceipt {
             version: RECEIPT_VERSION,

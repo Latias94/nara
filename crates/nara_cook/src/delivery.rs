@@ -24,6 +24,7 @@ pub use freshness::import_bake_model;
 pub use inspection::{PackInspectionError, inspect_manifest_metadata, inspect_pack_metadata};
 pub use segments::with_cook_snapshot;
 
+use nara_asset::cook::hash;
 use std::{
     collections::BTreeSet,
     fs,
@@ -1124,9 +1125,9 @@ fn export_with_policy(
     Ok(report)
 }
 
-fn lockfile_hash(path: &Path) -> Result<blake3::Hash, DeliveryError> {
+fn lockfile_hash(path: &Path) -> Result<hash::Hash, DeliveryError> {
     match fs::File::open(path) {
-        Ok(file) => Ok(blake3::Hasher::new().update_reader(file)?.finalize()),
+        Ok(file) => Ok(hash::Hasher::new().update_reader(file)?.finalize()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Err(DeliveryError::MissingLockfile(path.to_owned()))
         }
@@ -1251,7 +1252,7 @@ fn load_schemas(
 }
 
 fn schema_cache_path(target: ExportTarget, package: &str, game: &str, features: &[&str]) -> String {
-    let mut digest = blake3::Hasher::new();
+    let mut digest = hash::Hasher::new();
     digest.update(b"nara.delivery.schema.release.v1\0");
     let host = assets::host_platform();
     let platform = target.platform();

@@ -1,5 +1,6 @@
 use std::io;
 
+use nara_asset::cook::hash;
 use nara_asset::{
     AssetMeta, AssetProductRef, AssetRecord, BAKED_SCENE_IMPORTER, ImportContext, ImportError,
     ImportedBundle, ImportedProduct, PREFAB_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER,
@@ -248,7 +249,7 @@ impl Cooker {
         })?;
         if let Some(expected) = self.document_hashes.get(&source.id) {
             let expected = expected.as_ref().map_err(|error| source.error(error))?;
-            if blake3::hash(&bytes) != *expected {
+            if hash::hash_bytes(&bytes) != *expected {
                 return Err(source.error("scene or prefab changed during verification"));
             }
         }

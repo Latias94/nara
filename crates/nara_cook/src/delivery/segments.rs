@@ -6,6 +6,7 @@ use std::{
 
 #[cfg(feature = "web-export")]
 use super::check_export_stop;
+use nara_asset::cook::hash::Hash as ContentHash;
 #[cfg(feature = "web-export")]
 use nara_asset::cooked::SegmentBudgetConfig;
 use nara_asset::{
@@ -591,7 +592,7 @@ pub(super) fn read_snapshot<T>(
 fn commit(
     state: &SourceDirectory,
     staged: [Option<StagedSourceFile<'_>>; ROLLBACK_FILES.len()],
-    archive_hash: blake3::Hash,
+    archive_hash: ContentHash,
 ) -> io::Result<()> {
     let precomputed = [Some(archive_hash), None, None, None, None];
     JournaledDirCommit::new(state, COOK_JOURNAL)

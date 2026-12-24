@@ -29,6 +29,7 @@ mod preview_dependencies;
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 mod sprite_delivery;
+mod sprite_tools;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod tier2_material_delivery;
 

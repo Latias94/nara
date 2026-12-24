@@ -53,7 +53,13 @@ pub struct BaoziImportSettings {
     pub compatibility: ImportCompatibilityPolicy,
     /// Deterministic, opt-in cook-time mesh processing.
     pub geometry: GeometryOptimizationSettings,
+    /// Reject decoded models whose repaired LOD0 exceeds this triangle count.
+    #[serde(default)]
+    pub max_lod0_triangles: Option<u32>,
 }
+
+/// Public name used by model tooling for the importer settings document.
+pub type ModelImportSettings = BaoziImportSettings;
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(crate = "serde", default, deny_unknown_fields)]

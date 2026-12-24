@@ -291,8 +291,8 @@ impl ProjectMount {
             let cache_outputs = importer.caches_outputs();
             let bytes = nara_core::vfs::read_bounded(&mut file, importer.source_limit())
                 .map_err(|source| ProjectImportError::Read { id, source })?;
-            let content = blake3::hash(&bytes);
-            let sidecar = blake3::hash(meta.as_ron().as_bytes());
+            let content = crate::hash_bytes(&bytes);
+            let sidecar = crate::hash_bytes(meta.as_ron().as_bytes());
             let context = ImportContext::new(&meta, &imports.target)
                 .with_source(&source)
                 .with_project_source(&source, self.scope.clone());

@@ -8,6 +8,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticSeverity},
     process::{ProjectTrust, ToolWaitError, exchange_tool_frame, private_tempdir_in},
 };
+use nara_asset::cook::hash;
 use nara_asset::{
     AssetImporter, AssetProductRef, ImportContext, ImportError, ImportedBundle, ImportedProduct,
     ImporterRegistry, NpakEntryKind,
@@ -196,7 +197,7 @@ impl ExternalImporterBridge {
         run: ToolRun,
     ) -> Result<Self, ExternalToolError> {
         spec.validate()?;
-        let mut hash = blake3::Hasher::new();
+        let mut hash = hash::Hasher::new();
         hash.update(b"nara.external-importer\0")
             .update(&PROTOCOL.to_le_bytes());
         hash.update(&serde_json::to_vec(&spec)?);

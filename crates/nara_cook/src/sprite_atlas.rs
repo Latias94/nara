@@ -296,7 +296,7 @@ pub fn pack_grouped_sprite_atlas(
     let items = inputs
         .iter()
         .map(|a| (a, None, groups.get(&a.name).copied()));
-    Ok(pack_channels(items, config, None)?.albedo)
+    Ok(pack_channels(items, config, None, None)?.albedo)
 }
 
 /// Packs synchronized albedo, normal, ORM and emissive pages with joint deduplication.
@@ -308,6 +308,26 @@ pub fn pack_pbr_sprite_atlas(
         inputs.iter().map(|a| (&a.albedo, Some(a), a.page_group)),
         config.packing,
         Some(config),
+        None,
+    )
+}
+
+/// File tools retain source pixels and distinct sprite placements on every channel.
+#[cfg(feature = "delivery")]
+pub(crate) fn pack_source_pages(
+    inputs: &[PbrSpriteAtlasInput],
+    config: SpriteAtlasPackConfig,
+    allow_rotation: bool,
+) -> Result<PackedPbrSpriteAtlas, SpriteAtlasError> {
+    pack_channels(
+        inputs.iter().map(|a| (&a.albedo, Some(a), a.page_group)),
+        config,
+        Some(PbrSpriteAtlasConfig {
+            packing: config,
+            alpha_bleed: false,
+            ..Default::default()
+        }),
+        Some(allow_rotation),
     )
 }
 
@@ -328,6 +348,7 @@ fn pack_channels<'a>(
     >,
     config: SpriteAtlasPackConfig,
     pbr: Option<PbrSpriteAtlasConfig>,
+    source_rotation: Option<bool>,
 ) -> Result<PackedPbrSpriteAtlas, SpriteAtlasError> {
     if inputs.len() > MAX_SPRITES {
         return Err(SpriteAtlasError::TooManySprites);
@@ -368,7 +389,11 @@ fn pack_channels<'a>(
             extrude: config.extrude,
             align: 1,
         },
-        rotation: pack::RotationPolicy::Disallowed,
+        rotation: if source_rotation == Some(true) {
+            pack::RotationPolicy::Allowed
+        } else {
+            pack::RotationPolicy::Disallowed
+        },
         trim: if config.trim_alpha {
             pack::TrimMode::Alpha {
                 threshold: config.alpha_threshold,
@@ -379,19 +404,23 @@ fn pack_channels<'a>(
         },
         max_pages: Some(config.max_pages as u32),
         max_buffer_bytes: MAX_OUTPUT_BYTES as usize,
-        deduplicate: pbr.is_some(),
+        deduplicate: pbr.is_some() && source_rotation.is_none(),
         ..Default::default()
     };
     if let Some(settings) = pbr {
         options.channels.extend([
-            pack::ChannelSpec::normal(pack::NormalRotation::Disallow),
+            pack::ChannelSpec::normal(if source_rotation == Some(true) {
+                pack::NormalRotation::Preserve
+            } else {
+                pack::NormalRotation::Disallow
+            }),
             pack::ChannelSpec::orm(),
             pack::ChannelSpec::emissive(),
         ]);
         options.sampling = pack::SamplingOptions {
             alpha_bleed: settings.alpha_bleed,
             bleed_threshold: settings.bleed_threshold,
-            mask_secondary_channels: true,
+            mask_secondary_channels: source_rotation.is_none(),
             block_align: if settings.block_align_4 { 4 } else { 1 },
             ..Default::default()
         };

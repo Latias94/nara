@@ -317,7 +317,7 @@ pub(super) fn encode(
             }
         }
     }
-    validate_uv_sets(scene, &replaced)?;
+    validate_uv_sets(scene, &replaced, warnings)?;
     warnings.extend(
         settings
             .material_overrides
@@ -605,7 +605,11 @@ fn sampler_descriptor(sampler: Option<&Sampler>) -> Result<SamplerDescriptor, &'
     })
 }
 
-fn validate_uv_sets(scene: &Scene, replaced: &HashSet<MaterialId>) -> Result<(), ImportError> {
+fn validate_uv_sets(
+    scene: &Scene,
+    replaced: &HashSet<MaterialId>,
+    warnings: &mut Vec<ModelImportWarning>,
+) -> Result<(), ImportError> {
     for (mesh_index, mesh) in scene.meshes_iter() {
         for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
             if !primitive.material_variants.is_empty() {
@@ -619,18 +623,24 @@ fn validate_uv_sets(scene: &Scene, replaced: &HashSet<MaterialId>) -> Result<(),
             if replaced.contains(&material) {
                 continue;
             }
+            let mut missing = std::collections::BTreeSet::new();
             for binding in &scene[material].bindings {
                 let set = binding.uv_set;
                 if primitive
                     .texcoord(set)
                     .is_none_or(|channel| channel.values.is_empty())
                 {
-                    return Err(ImportError::adapter(ConversionError(format!(
-                        "mesh {} primitive {primitive_index} lacks UV set {set} for its {:?} texture",
-                        mesh_index.index(),
-                        binding.role,
-                    ))));
+                    missing.insert(set);
                 }
+            }
+            for expected_set in missing {
+                warnings.push(ModelImportWarning::MissingTexcoordAttribute {
+                    mesh_ordinal: mesh
+                        .source_index
+                        .map_or(mesh_index.index(), |index| index as usize),
+                    primitive: primitive_index,
+                    expected_set,
+                });
             }
         }
     }
