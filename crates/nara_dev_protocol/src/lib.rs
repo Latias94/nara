@@ -10,6 +10,7 @@ pub mod gizmo;
 #[cfg(any(unix, windows))]
 pub mod local_ipc;
 pub mod probe;
+pub mod session_rpc;
 pub mod ui_inspect;
 #[cfg(any(unix, windows))]
 pub mod visual_verification;

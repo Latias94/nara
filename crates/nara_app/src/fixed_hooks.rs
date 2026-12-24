@@ -231,6 +231,7 @@ pub(crate) struct FixedCheckpointDescriptor {
 }
 
 pub(super) struct FixedComponentSnapshot {
+    pub(super) component_name: &'static str,
     pub(super) restore: FixedComponentRestore,
     owners: Vec<Entity>,
     collect_extra: fn(&World, &[Entity]) -> Vec<Entity>,
@@ -239,6 +240,13 @@ pub(super) struct FixedComponentSnapshot {
 impl FixedComponentSnapshot {
     pub(super) fn extra_owners(&self, world: &World) -> Vec<Entity> {
         (self.collect_extra)(world, &self.owners)
+    }
+
+    pub(super) fn first_despawned_owner(&self, world: &World) -> Option<Entity> {
+        self.owners
+            .iter()
+            .copied()
+            .find(|&entity| !world.entities().contains_spawned(entity))
     }
 }
 
@@ -261,6 +269,7 @@ fn capture<T: FixedCheckpoint>(world: &World) -> FixedComponentSnapshot {
     let mut saved: Vec<_> = owners::<T>(world).map(|(entity, _)| entity).collect();
     saved.sort_unstable();
     FixedComponentSnapshot {
+        component_name: type_name::<T>(),
         restore: T::capture_components(world, &saved),
         owners: saved,
         collect_extra: |world, saved| {

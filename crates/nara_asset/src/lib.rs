@@ -78,6 +78,8 @@ mod plugin;
 #[cfg(feature = "runtime")]
 mod runtime;
 pub mod source;
+#[cfg(feature = "runtime")]
+pub mod sync;
 #[cfg(any(unix, windows))]
 pub use source::fetcher::DiskAssetFetcher;
 pub use source::fetcher::{AssetFetchError, AssetFetcher, MemoryAssetFetcher};

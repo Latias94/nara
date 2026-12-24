@@ -5,7 +5,21 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Native development session controls and headless runner for Nara."
+description = "Native development session controls, subsystem observation/patch/sync providers, and headless runner for Nara."
+
+[features]
+default = []
+asset = ["dep:nara_asset"]
+scene = ["asset", "dep:nara_reflect", "dep:nara_scene"]
+render-data = ["dep:nara_render_data"]
+sprite-anim = ["dep:nara_sprite_anim"]
+animation = ["dep:nara_animation"]
+audio = ["dep:nara_audio"]
+ui-inspect = ["dep:nara_ui"]
+physics-2d = ["dep:nara_physics2d"]
+physics-3d = ["dep:nara_physics3d"]
+picking-2d = ["dep:nara_picking", "nara_picking/2d"]
+picking-3d = ["dep:nara_picking", "nara_picking/3d"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 nara_app.workspace = true
@@ -14,4 +28,18 @@ nara_input.workspace = true
 nara_dev_protocol.workspace = true
 nara_ecs.workspace = true
 nara_window = { workspace = true, features = ["runtime"] }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+
+nara_asset = { workspace = true, default-features = false, features = ["runtime"], optional = true }
+nara_reflect = { workspace = true, default-features = false, optional = true }
+nara_scene = { workspace = true, default-features = false, features = ["serde"], optional = true }
+nara_render_data = { workspace = true, default-features = false, optional = true }
+nara_sprite_anim = { workspace = true, default-features = false, features = ["runtime"], optional = true }
+nara_animation = { workspace = true, default-features = false, features = ["runtime"], optional = true }
+nara_audio = { workspace = true, default-features = false, optional = true }
+nara_ui = { workspace = true, default-features = false, features = ["ui-inspect"], optional = true }
+nara_physics2d = { workspace = true, default-features = false, optional = true }
+nara_physics3d = { workspace = true, default-features = false, optional = true }
+nara_picking = { workspace = true, default-features = false, optional = true }

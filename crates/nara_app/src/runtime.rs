@@ -359,6 +359,35 @@ impl RuntimeInstance {
         &self.app.world
     }
 
+    pub fn rollback_compatibility_report(&self) -> crate::RollbackCompatibilityReport {
+        self.app.rollback_compatibility_report()
+    }
+
+    pub fn rollback_admission(&self) -> crate::RollbackAdmission {
+        self.app.rollback_admission()
+    }
+
+    pub fn fixed_checkpoint_count(&self) -> usize {
+        self.app.fixed_checkpoint_count()
+    }
+
+    pub const fn is_checkpoint_tainted(&self) -> bool {
+        self.app.is_checkpoint_tainted()
+    }
+
+    pub fn capture_fixed_timeline(
+        &self,
+    ) -> Result<crate::FixedTimelineSnapshot, crate::FixedCheckpointError> {
+        self.app.capture_fixed_timeline()
+    }
+
+    pub fn restore_fixed_timeline(
+        &mut self,
+        snapshot: &crate::FixedTimelineSnapshot,
+    ) -> Result<(), crate::FixedCheckpointError> {
+        self.app.restore_fixed_timeline(snapshot)
+    }
+
     pub fn fault(&self) -> Option<&RuntimeFault> {
         self.app.reporter.fault_ref()
     }

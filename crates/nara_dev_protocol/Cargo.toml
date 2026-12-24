@@ -9,18 +9,18 @@ description = "Wire DTOs and local user-private IPC transports for Nara developm
 
 [features]
 default = []
-editor-ipc-transport = ["dep:serde_json", "dep:thiserror", "dep:windows-sys"]
+editor-ipc-transport = ["dep:thiserror", "dep:windows-sys"]
 
 [dependencies]
 blake3.workspace = true
 nara_core = { workspace = true, features = ["serde", "native-fs"] }
 serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(any(unix, windows))'.dependencies]
 getrandom.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

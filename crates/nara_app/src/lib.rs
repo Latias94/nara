@@ -69,7 +69,7 @@ pub use clocks::{
 pub use execution::{ExecutionProfile, ExecutionProfileError, IntoAppObserver};
 pub use fixed_checkpoint::{
     FixedCheckpointError, FixedCheckpointRequirement, FixedEventLog, FixedSimulation,
-    FixedStateSnapshot, FixedTimelineSnapshot,
+    FixedStateSnapshot, FixedTimelineSnapshot, RollbackAdmission,
 };
 pub use plugin::{
     AddPluginsError, PlannedPluginEntry, Plugin, PluginCategory, PluginCommitError,
@@ -469,6 +469,7 @@ pub struct App {
     fixed_message_types: HashSet<TypeId>,
     fixed_checkpoints:
         std::collections::BTreeMap<&'static str, fixed_hooks::FixedCheckpointDescriptor>,
+    checkpoint_tainted: bool,
     fixed_commits: Vec<fn(&mut World)>,
     rollback_messages: Vec<fixed_checkpoint::RollbackMessage>,
     clear_fixed_messages: Vec<fn(&mut World)>,
@@ -609,6 +610,7 @@ impl App {
             message_types: HashSet::new(),
             fixed_message_types: HashSet::new(),
             fixed_checkpoints: Default::default(),
+            checkpoint_tainted: false,
             fixed_commits: Vec::new(),
             rollback_messages: Vec::new(),
             clear_fixed_messages: Vec::new(),

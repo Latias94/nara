@@ -11,7 +11,7 @@ use std::{
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -30,7 +30,8 @@ pub use launch::{
 pub use wire::{
     DevChannelFrame, DevControlCommand, DevControlEvent, DevControlRequest, DevFrameEncoding,
     DevFrameKind, DevTelemetrySample, MAX_DEV_FRAME_BYTES, MAX_DEV_PAYLOAD_BYTES,
-    MAX_STEP_FIXED_TICKS, TOPIC_BRIDGE, TOPIC_CONTROL, TOPIC_TELEMETRY,
+    MAX_STEP_FIXED_TICKS, TOPIC_BRIDGE, TOPIC_CONTROL, TOPIC_EVENTS, TOPIC_SESSION_RPC,
+    TOPIC_TELEMETRY,
 };
 
 pub const DEV_CHANNEL_ADDR_ENV: &str = "NARA_DEV_CHANNEL_ADDR";
@@ -131,6 +132,13 @@ impl DevChannelHost {
         self.peer().map(|peer| peer.is_some())
     }
 
+    /// Number of incoming non-control/non-RPC frames dropped due to lane backpressure.
+    pub fn dropped_non_control_frames(&self) -> u64 {
+        self.peer
+            .as_ref()
+            .map_or(0, DevChannelClient::dropped_non_control_frames)
+    }
+
     fn peer(&mut self) -> io::Result<Option<&DevChannelClient>> {
         if self.peer.is_none() {
             match self.accepted.try_recv() {
@@ -161,6 +169,7 @@ pub struct DevChannelClient {
     sender: DevChannelSender,
     link: Arc<Link>,
     incoming: Lanes<Receiver<DevChannelFrame>>,
+    dropped_non_control: Arc<AtomicU64>,
     read_error: Arc<Mutex<Option<io::Error>>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
@@ -206,7 +215,21 @@ impl DevChannelClient {
 
     /// Polls only the control lane when the application cannot take more data frames.
     pub fn try_recv_control(&self) -> io::Result<Option<DevChannelFrame>> {
-        let receive = || self.incoming.get(Lane::Control).try_recv().ok();
+        self.try_recv_lane(Lane::Control)
+    }
+
+    /// Polls only the reliable RPC lane (`nara.session` and `nara.bridge`).
+    pub fn try_recv_rpc(&self) -> io::Result<Option<DevChannelFrame>> {
+        self.try_recv_lane(Lane::Rpc)
+    }
+
+    /// Number of incoming non-control/non-RPC frames dropped due to lane backpressure.
+    pub fn dropped_non_control_frames(&self) -> u64 {
+        self.dropped_non_control.load(Ordering::Relaxed)
+    }
+
+    fn try_recv_lane(&self, lane: Lane) -> io::Result<Option<DevChannelFrame>> {
+        let receive = || self.incoming.get(lane).try_recv().ok();
         if let Some(frame) = receive() {
             return Ok(Some(frame));
         }
@@ -285,6 +308,7 @@ impl DevChannelClient {
         let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);
         let (recv_queue, incoming) = lanes::channels();
         let read_error = Arc::new(Mutex::new(None));
+        let dropped_non_control = Arc::new(AtomicU64::new(0));
         let writer_link = Arc::clone(&link);
         let writer = thread::Builder::new()
             .name("nara-dev-write".into())
@@ -303,13 +327,14 @@ impl DevChannelClient {
             },
             link: Arc::clone(&link),
             incoming,
+            dropped_non_control: Arc::clone(&dropped_non_control),
             read_error: Arc::clone(&read_error),
             reader: None,
             writer: Some(writer),
         };
         client.reader = Some(thread::Builder::new().name("nara-dev-read".into()).spawn(
             move || {
-                let error = read_incoming(&mut input, &recv_queue, &link)
+                let error = read_incoming(&mut input, &recv_queue, &link, &dropped_non_control)
                     .err()
                     .unwrap_or_else(|| io::ErrorKind::BrokenPipe.into());
                 *read_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
@@ -459,6 +484,7 @@ fn read_incoming(
     stream: &mut TcpStream,
     incoming: &Lanes<SyncSender<DevChannelFrame>>,
     link: &Link,
+    dropped_non_control: &AtomicU64,
 ) -> io::Result<()> {
     let mut previous = 0;
     while let Some(mut frame) = DevChannelFrame::read_cancelable(stream, &link.closed)? {
@@ -475,7 +501,10 @@ fn read_incoming(
             match incoming.get(lane).try_send(frame) {
                 Ok(()) => break,
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
-                Err(TrySendError::Full(_)) if lane != Lane::Control => break,
+                Err(TrySendError::Full(_)) if !lane.is_reliable() => {
+                    dropped_non_control.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
                 Err(TrySendError::Full(returned)) => {
                     if link.closed.load(Ordering::Relaxed) {
                         return Ok(());

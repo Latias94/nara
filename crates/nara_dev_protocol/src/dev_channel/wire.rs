@@ -8,6 +8,8 @@ pub const MAX_DEV_FRAME_BYTES: usize = MAX_DEV_PAYLOAD_BYTES + FRAME_FIELDS_BYTE
 pub const TOPIC_CONTROL: &str = "nara.control";
 pub const TOPIC_TELEMETRY: &str = "nara.telemetry";
 pub const TOPIC_BRIDGE: &str = "nara.bridge";
+pub const TOPIC_SESSION_RPC: &str = "nara.session";
+pub const TOPIC_EVENTS: &str = "nara.events";
 
 const MAX_TOPIC_BYTES: usize = 128;
 const FRAME_FIELDS_BYTES: usize = 12;

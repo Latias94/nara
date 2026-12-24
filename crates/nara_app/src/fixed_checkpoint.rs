@@ -12,7 +12,8 @@ use thiserror::Error;
 use crate::{
     App, AppExitRequests, AppFrameOutcome, AppRunError, FixedClockSnapshot, FixedMessageCleanup,
     FixedMessageCommit, FixedRestore, FixedRestorePhase, FixedTime, FixedTimeError, NextState,
-    PluginError, RealTime, RuntimeFault, State, States, fixed_hooks::FixedComponentSnapshot, time,
+    PluginError, PluginId, RealTime, RuntimeFault, State, States,
+    fixed_hooks::FixedComponentSnapshot, time,
 };
 use nara_ecs::IntoScheduleConfigs;
 
@@ -31,6 +32,23 @@ pub enum FixedCheckpointError {
         entity: Entity,
         component: &'static str,
     },
+    #[error("fixed checkpoint entity {entity:?} ({component}) was despawned after capture")]
+    DespawnedEntity {
+        entity: Entity,
+        component: &'static str,
+    },
+    #[error("same-world rollback is disabled because an earlier restore failed mid-flight")]
+    TaintedWorld,
+}
+
+/// Evaluates whether the current app configuration admits honest same-world rollback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackAdmission {
+    pub admitted: bool,
+    pub registered_checkpoints: usize,
+    pub world_tainted: bool,
+    pub incompatible_plugins: Vec<(PluginId, &'static str)>,
+    pub unknown_plugins: Vec<PluginId>,
 }
 
 /// Attach to a simulation resource with `#[require(...)]` when a rollback driver must provide
@@ -240,10 +258,41 @@ impl App {
         Ok(self)
     }
 
+    pub fn fixed_checkpoint_count(&self) -> usize {
+        self.fixed_checkpoints.len()
+    }
+
+    pub const fn is_checkpoint_tainted(&self) -> bool {
+        self.checkpoint_tainted
+    }
+
+    /// Evaluates whether the app's plugin contracts and checkpoint registrations admit
+    /// honest same-world simulation rollback.
+    pub fn rollback_admission(&self) -> RollbackAdmission {
+        let report = self.rollback_compatibility_report();
+        let incompatible_plugins: Vec<_> = report.incompatible_plugins().collect();
+        let unknown_plugins: Vec<_> = report.unknown_plugins().collect();
+        let registered_checkpoints = self.fixed_checkpoints.len();
+        let admitted = !self.checkpoint_tainted
+            && incompatible_plugins.is_empty()
+            && unknown_plugins.is_empty()
+            && registered_checkpoints > 0;
+        RollbackAdmission {
+            admitted,
+            registered_checkpoints,
+            world_tainted: self.checkpoint_tainted,
+            incompatible_plugins,
+            unknown_plugins,
+        }
+    }
+
     /// Captures this world's fixed clock, fixed states, rollback message logs and
     /// registered FixedCheckpoint groups. For a network checkpoint including inputs,
     /// RNG, spatial state and game registrations use nara_net's RollbackWorldRunner.
     pub fn capture_fixed_timeline(&self) -> Result<FixedTimelineSnapshot, FixedCheckpointError> {
+        if self.checkpoint_tainted {
+            return Err(FixedCheckpointError::TaintedWorld);
+        }
         self.check_rollback_message_buffers()?;
         Ok(FixedTimelineSnapshot {
             world: self.world.id(),
@@ -270,16 +319,28 @@ impl App {
     /// [`FixedEventLog`] by tick. The system-local cursors of ordinary `MessageReader`s keep
     /// their forward-only semantics, including when a message is produced again on replay.
     /// State resources equal to the checkpoint keep their Bevy change ticks. Missing
-    /// registered rollback message buffers are reported before any changes are made.
+    /// registered rollback message buffers and post-checkpoint despawned owners are rejected
+    /// before any changes are made; a mid-restore failure taints the world against future restores.
     pub fn restore_fixed_timeline(
         &mut self,
         snapshot: &FixedTimelineSnapshot,
     ) -> Result<(), FixedCheckpointError> {
+        if self.checkpoint_tainted {
+            return Err(FixedCheckpointError::TaintedWorld);
+        }
         if snapshot.world != self.world.id() {
             return Err(FixedCheckpointError::WrongWorld);
         }
         self.check_rollback_message_buffers()?;
         self.capture_fixed_clock()?;
+        for part in &snapshot.components {
+            if let Some(entity) = part.first_despawned_owner(&self.world) {
+                return Err(FixedCheckpointError::DespawnedEntity {
+                    entity,
+                    component: part.component_name,
+                });
+            }
+        }
         // Identify live fixed ownership before writing clock or player state.
         let extras: Vec<_> = snapshot
             .components
@@ -300,7 +361,10 @@ impl App {
             FixedRestorePhase::Finalize,
         ] {
             for (part, extra) in snapshot.components.iter().zip(&extras) {
-                (part.restore)(&mut self.world, phase, extra)?;
+                if let Err(error) = (part.restore)(&mut self.world, phase, extra) {
+                    self.checkpoint_tainted = true;
+                    return Err(error);
+                }
             }
         }
         Ok(())

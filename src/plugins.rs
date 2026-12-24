@@ -305,18 +305,24 @@ impl PluginGroup for DefaultPlugins {
             feature = "dev-agent",
             any(target_os = "linux", target_os = "macos", windows)
         ))]
-        let (plugins, _mock_audio) = nara_render_host::dev_launch::configure(
-            plugins,
-            &mut self.window,
-            &mut self.render_offscreen,
-            |world| {
-                #[cfg(feature = "scene-cooked")]
-                if !nara_scene::SceneManager::content_ready(world) {
-                    return false;
-                }
-                nara_asset::runtime_assets_ready(world)
-            },
-        );
+        let (plugins, _mock_audio) = {
+            let (plugins, mock) = nara_render_host::dev_launch::configure(
+                plugins,
+                &mut self.window,
+                &mut self.render_offscreen,
+                |world| {
+                    #[cfg(feature = "scene-cooked")]
+                    if !nara_scene::SceneManager::content_ready(world) {
+                        return false;
+                    }
+                    nara_asset::runtime_assets_ready(world)
+                },
+            );
+            (
+                plugins.add_default::<nara_dev_runtime::DevRuntimeBindingsPlugin>(),
+                mock,
+            )
+        };
         let _has_window = false;
         cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
             #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]

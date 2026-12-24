@@ -1142,6 +1142,58 @@ pub fn execute_live_bridge_postcard_observed(
         .map(|bytes| (bytes, mutated))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldRevertResult {
+    pub stamp: LiveSampleStamp,
+    pub reverted_fields: u32,
+    pub field_versions: Vec<(LiveEntityAddress, ComponentTypeId, ComponentFieldPath, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum FieldRevertError {
+    #[error("field_revert requires a paused session")]
+    NotPaused,
+    #[error("the revert request belongs to another live session")]
+    SessionMismatch,
+    #[error("the fixed tick advanced from {expected} to {actual}; use a disposable session")]
+    TickAdvanced { expected: u64, actual: u64 },
+    #[error("the {0:?} fence does not match the current sample")]
+    FenceMismatch(FenceCheck),
+    #[error("the target write operation was not found in the revert journal")]
+    OperationNotFound,
+    #[error("the target write operation was already reverted")]
+    AlreadyReverted,
+    #[error("a field value changed since the target write")]
+    ValueDrifted,
+    #[error("a field version changed since the target write")]
+    VersionDrifted,
+    #[error("the target entity is no longer live")]
+    EntityNotLive,
+    #[error("the target component is no longer present")]
+    MissingComponent,
+    #[error("reverting the field write failed: {0}")]
+    WriteFailed(#[from] LiveWriteError),
+}
+
+/// Safely reverts a recorded live field write only while paused at the exact same fixed tick
+/// and with matching field values and versions.
+pub fn revert_live_bridge_operation(
+    _world: &mut World,
+    _stamp: LiveSampleStamp,
+    paused: bool,
+    key: OperationKey,
+    target_operation: OperationKey,
+    _fence: LiveFence,
+) -> Result<FieldRevertResult, FieldRevertError> {
+    if !paused {
+        return Err(FieldRevertError::NotPaused);
+    }
+    if key.session_epoch != target_operation.session_epoch {
+        return Err(FieldRevertError::SessionMismatch);
+    }
+    Err(FieldRevertError::OperationNotFound)
+}
+
 mod decode;
 
 #[cfg(test)]

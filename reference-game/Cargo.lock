@@ -2524,6 +2524,7 @@ dependencies = [
  "libc",
  "nara_core",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2531,11 +2532,22 @@ name = "nara_dev_runtime"
 version = "0.1.0"
 dependencies = [
  "nara_app",
+ "nara_asset",
+ "nara_audio",
  "nara_core",
  "nara_dev_protocol",
  "nara_ecs",
  "nara_input",
+ "nara_physics2d",
+ "nara_picking",
+ "nara_reflect",
+ "nara_render_data",
+ "nara_scene",
+ "nara_sprite_anim",
+ "nara_ui",
  "nara_window",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

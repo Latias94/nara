@@ -5,8 +5,9 @@ use std::{
 };
 
 use nara_app::{
-    RuntimeControl, RuntimeControlRequestResult, RuntimeControlStatus, RuntimeControlTicket,
-    RuntimeFrameStatus, RuntimeInstance,
+    FixedCheckpointError, FixedTimelineSnapshot, RollbackAdmission, RuntimeControl,
+    RuntimeControlRequestResult, RuntimeControlStatus, RuntimeControlTicket, RuntimeDriverScope,
+    RuntimeFrameStatus, RuntimeInstance, RuntimeScopeError, RuntimeScopeOutcome,
 };
 use nara_dev_protocol::dev_channel::{
     DevChannelClient, DevControlCommand, DevControlEvent, DevControlRequest, DevFrameKind,
@@ -18,19 +19,47 @@ use crate::{DevLaunchMode, DevRuntimeProviders, SessionReadiness};
 /// The runtime boundary needed by both app-owned and window-owned event loops.
 pub trait DevRuntimeDriver {
     fn world(&self) -> &World;
+    fn with_driver_scope<R>(
+        &mut self,
+        operation: impl FnOnce(&mut RuntimeDriverScope<'_>) -> R,
+    ) -> Result<RuntimeScopeOutcome<R>, RuntimeScopeError>;
     fn request_control(&mut self, control: RuntimeControl) -> RuntimeControlRequestResult;
     fn control_status(&self, ticket: RuntimeControlTicket) -> Option<RuntimeControlStatus>;
+    fn rollback_admission(&self) -> RollbackAdmission;
+    fn capture_fixed_timeline(&self) -> Result<FixedTimelineSnapshot, FixedCheckpointError>;
+    fn restore_fixed_timeline(
+        &mut self,
+        snapshot: &FixedTimelineSnapshot,
+    ) -> Result<(), FixedCheckpointError>;
 }
 
 impl DevRuntimeDriver for RuntimeInstance {
     fn world(&self) -> &World {
         self.world()
     }
+    fn with_driver_scope<R>(
+        &mut self,
+        operation: impl FnOnce(&mut RuntimeDriverScope<'_>) -> R,
+    ) -> Result<RuntimeScopeOutcome<R>, RuntimeScopeError> {
+        self.with_driver_scope(operation)
+    }
     fn request_control(&mut self, control: RuntimeControl) -> RuntimeControlRequestResult {
         self.request_control(control)
     }
     fn control_status(&self, ticket: RuntimeControlTicket) -> Option<RuntimeControlStatus> {
         self.control_status(ticket)
+    }
+    fn rollback_admission(&self) -> RollbackAdmission {
+        self.rollback_admission()
+    }
+    fn capture_fixed_timeline(&self) -> Result<FixedTimelineSnapshot, FixedCheckpointError> {
+        self.capture_fixed_timeline()
+    }
+    fn restore_fixed_timeline(
+        &mut self,
+        snapshot: &FixedTimelineSnapshot,
+    ) -> Result<(), FixedCheckpointError> {
+        self.restore_fixed_timeline(snapshot)
     }
 }
 

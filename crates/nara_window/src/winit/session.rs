@@ -65,6 +65,27 @@ impl WinitSession {
             .runtime
     }
 
+    pub fn rollback_admission(&self) -> nara_app::RollbackAdmission {
+        self.runtime().rollback_admission()
+    }
+
+    pub fn capture_fixed_timeline(
+        &self,
+    ) -> Result<nara_app::FixedTimelineSnapshot, nara_app::FixedCheckpointError> {
+        self.runtime().capture_fixed_timeline()
+    }
+
+    pub fn restore_fixed_timeline(
+        &mut self,
+        snapshot: &nara_app::FixedTimelineSnapshot,
+    ) -> Result<(), nara_app::FixedCheckpointError> {
+        self.app
+            .as_mut()
+            .expect("live session owns its Runtime")
+            .runtime
+            .restore_fixed_timeline(snapshot)
+    }
+
     #[cfg(all(feature = "supervised-play", any(unix, windows)))]
     pub(super) fn bridge_phase(&self) -> supervised::LiveSamplePhase {
         self.app
