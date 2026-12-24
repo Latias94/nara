@@ -122,11 +122,8 @@ pub fn import_with_report(
     let rig = rig::inspect(&scene, &mut warnings);
     appearance::prepare_vertex_color_materials(&mut scene, format);
     let mut products = Vec::new();
-    let appearance::EncodedAppearance {
-        materials,
-        material_slots,
-        texture_slots,
-    } = appearance::encode(&scene, format, ctx, &settings, &mut products, &mut warnings)?;
+    let appearance =
+        appearance::encode(&scene, format, ctx, &settings, &mut products, &mut warnings)?;
     let geometry::EncodedGeometry {
         lods,
         nodes,
@@ -136,12 +133,12 @@ pub fn import_with_report(
         &scene,
         format,
         ctx,
-        &materials,
+        &appearance,
         &settings,
         &mut products,
         &mut warnings,
     )?;
-    let bounds = bounds::ModelBounds::new(&scene, &nodes, &mesh_bounds)?;
+    let bounds = bounds::ModelBounds::new(&scene, &nodes, &instance_nodes, &mesh_bounds)?;
     let rest_bounds = bounds.rest;
     let animations =
         animation::encode(&scene, ctx, &nodes, &instance_nodes, &bounds, &mut products)?;
@@ -163,8 +160,8 @@ pub fn import_with_report(
         preflight,
         warnings,
         animations,
-        material_slots,
-        texture_slots,
+        material_slots: appearance.material_slots,
+        texture_slots: appearance.texture_slots,
         rig,
         lod0_triangles,
         rest_bounds,

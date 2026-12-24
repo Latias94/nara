@@ -27,7 +27,7 @@ pub struct ModelImportAnimation {
     pub name: Option<String>,
     pub clip: AssetProductRef,
     pub duration_secs: f32,
-    /// Union of rest and sampled TRS key poses, using conservative per-joint boxes.
+    /// Union of the rest pose and sampled TRS and morph key poses.
     pub sampled_bounds: Option<Aabb3d>,
     /// Sampled box diagonal divided by the nonzero rest box diagonal.
     pub bounds_drift_ratio: Option<f32>,
@@ -86,6 +86,7 @@ pub enum ModelImportWarning {
         missing_bones: Vec<String>,
     },
     MissingBaseColorTexture {
+        slot: String,
         material_ordinal: usize,
         material_name: String,
     },

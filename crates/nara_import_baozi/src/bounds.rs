@@ -1,17 +1,26 @@
-//! CPU diagnostics use the same per-primitive rest boxes as ModelBounds3d.
+//! Pose diagnostics in the converted model basis.
 use crate::ModelImportAnimation;
-use baozi::Scene;
+use baozi::{
+    Scene,
+    scene::{LogicalMesh, MorphDelta},
+};
 use nara_animation::{KeyframeValue, PropertyAnimationClip};
 use nara_asset::{AssetProductRef, ImportError, model::ModelNode};
 use nara_core::{Aabb3d, Affine3A, Mat4, Quat, Vec3};
-use nara_reflect::ComponentFieldPath;
+use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment as Segment};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub(super) struct ModelBounds {
+struct DeformedMesh<'a> {
+    index: usize,
+    mesh: &'a LogicalMesh,
+    joints: Vec<(usize, Affine3A)>,
+}
+
+pub(super) struct ModelBounds<'a> {
     pub rest: Option<Aabb3d>,
     order: Vec<usize>,
-    // For animated skinning use the union of joint-transformed rest boxes.
-    placements: Vec<(usize, Affine3A, Aabb3d)>,
+    rigid: Vec<(usize, Aabb3d)>,
+    deformed: Vec<DeformedMesh<'a>>,
     roots: HashSet<usize>,
     authored: HashMap<usize, (Vec3, Quat, Vec3)>,
 }
@@ -38,10 +47,69 @@ fn transformed(bounds: Aabb3d, world: Affine3A) -> Result<Aabb3d, ImportError> {
     Aabb3d::from_points(points).ok_or_else(|| ImportError::adapter("non-finite model bounds"))
 }
 
-impl ModelBounds {
+impl DeformedMesh<'_> {
+    fn bounds(&self, world: &[Affine3A], weights: &[f32]) -> Result<Aabb3d, ImportError> {
+        let palette: Vec<_> = self
+            .joints
+            .iter()
+            .map(|&(joint, bind)| world[joint] * bind)
+            .collect();
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for primitive in &self.mesh.primitives {
+            if weights.len() != primitive.morph_deltas.len() {
+                return Err(ImportError::adapter("morph weight count mismatch"));
+            }
+            for i in 0..primitive.positions.len() {
+                let mut p = Vec3::from_array(primitive.positions.get_f64(i).map(|x| x as f32));
+                for (target, &weight) in primitive.morph_deltas.iter().zip(weights) {
+                    let delta = match &target.positions {
+                        None => continue,
+                        Some(MorphDelta::Dense(values)) => values[i],
+                        Some(MorphDelta::Sparse { indices, values }) => {
+                            let Ok(j) = indices.binary_search(&(i as u32)) else {
+                                continue;
+                            };
+                            values[j]
+                        }
+                        _ => return Err(ImportError::adapter("unsupported morph delta encoding")),
+                    };
+                    p += Vec3::from_array(delta) * weight;
+                }
+                // Joint matrices already include the mesh-to-model transform.
+                let point = if palette.is_empty() {
+                    world[self.index].transform_point3(p)
+                } else {
+                    let (slots, values) = primitive
+                        .influences
+                        .as_ref()
+                        .and_then(|v| v.row(i))
+                        .ok_or_else(|| ImportError::adapter("missing vertex influences"))?;
+                    let skin = crate::geometry::weights(slots, values)?;
+                    let mut sum = Vec3::ZERO;
+                    for (slot, w) in skin.joints.into_iter().zip(skin.weights) {
+                        if w > 0.0 {
+                            sum += palette[usize::from(slot)].transform_point3(p) * w;
+                        }
+                    }
+                    sum
+                };
+                if !point.is_finite() {
+                    return Err(ImportError::adapter("non-finite posed vertex"));
+                }
+                min = min.min(point);
+                max = max.max(point);
+            }
+        }
+        Aabb3d::new(min, max).ok_or_else(|| ImportError::adapter("invalid posed bounds"))
+    }
+}
+
+impl<'a> ModelBounds<'a> {
     pub fn new(
-        scene: &Scene,
+        scene: &'a Scene,
         nodes: &[ModelNode],
+        instance_nodes: &[usize],
         meshes: &HashMap<AssetProductRef, Aabb3d>,
     ) -> Result<Self, ImportError> {
         // Parents can follow children in glTF. Traverse the validated forest iteratively.
@@ -64,23 +132,53 @@ impl ModelBounds {
         let mut world: Vec<_> = nodes.iter().map(|n| n.local_transform).collect();
         world_transforms(nodes, &order, &mut world);
         let mut rest: Option<Aabb3d> = None;
-        let mut placements = Vec::new();
-        for (index, node) in nodes.iter().enumerate() {
-            for p in &node.primitives {
-                let bounds = meshes[&p.mesh];
-                let b = transformed(bounds, world[index])?;
-                rest = Some(rest.map_or(b, |old| old.union(b)));
-                if node.skin.is_none() {
-                    placements.push((index, Affine3A::IDENTITY, bounds));
+        let mut rigid = Vec::new();
+        let mut deformed = Vec::new();
+        for (&index, instance) in instance_nodes.iter().zip(&scene.mesh_instances) {
+            let mesh = &scene[instance.mesh];
+            let node = &nodes[index];
+            if instance.skin.is_none() && mesh.morph_targets.is_empty() {
+                for p in &node.primitives {
+                    let bounds = meshes
+                        .get(&p.mesh)
+                        .copied()
+                        .ok_or_else(|| ImportError::adapter("missing primitive bounds"))?;
+                    let b = transformed(bounds, world[index])?;
+                    rest = Some(rest.map_or(b, |old| old.union(b)));
+                    rigid.push((index, bounds));
+                }
+                continue;
+            }
+            let mut joints = Vec::new();
+            if let Some(id) = instance.skin {
+                let skin = &scene[id];
+                for (joint, bind) in skin.joints.iter().zip(&skin.inverse_bind_matrices) {
+                    joints.push((
+                        joint.index(),
+                        Affine3A::from_mat4(Mat4::from_cols_array_2d(&bind.columns)),
+                    ));
                 }
             }
+            let placement = DeformedMesh {
+                index,
+                mesh,
+                joints,
+            };
+            let weights = node
+                .morph_weights
+                .as_deref()
+                .unwrap_or(&mesh.default_morph_weights);
+            let b = placement.bounds(&world, weights)?;
+            rest = Some(rest.map_or(b, |old| old.union(b)));
+            deformed.push(placement);
         }
         let mut authored = HashMap::new();
         if scene.animations.is_empty() {
             return Ok(Self {
                 rest,
                 order,
-                placements,
+                rigid,
+                deformed,
                 roots,
                 authored,
             });
@@ -117,52 +215,11 @@ impl ModelBounds {
                 roots.insert(i);
             }
         }
-        for instance in &scene.mesh_instances {
-            let Some(skin) = instance.skin else { continue };
-            let skin = &scene[skin];
-            let mesh = &scene[instance.mesh];
-            // Bound only vertices influenced by each joint. Their convex blends stay inside the union box.
-            let mut boxes = vec![None::<Aabb3d>; skin.joints.len()];
-            for p in &mesh.primitives {
-                let Some(influences) = &p.influences else {
-                    continue;
-                };
-                for v in 0..p.positions.len() {
-                    let point = Vec3::from_array(p.positions.get_f64(v).map(|x| x as f32));
-                    let Some((indices, weights)) = influences.row(v) else {
-                        continue;
-                    };
-                    for (&slot, &weight) in indices.iter().zip(weights) {
-                        if weight <= 0.0 {
-                            continue;
-                        }
-                        let b = &mut boxes[slot as usize];
-                        *b = Aabb3d::new(
-                            b.map_or(point, |b| b.min().min(point)),
-                            b.map_or(point, |b| b.max().max(point)),
-                        );
-                    }
-                }
-            }
-            for ((id, bind), bounds) in skin
-                .joints
-                .iter()
-                .zip(&skin.inverse_bind_matrices)
-                .zip(boxes)
-            {
-                if let Some(bounds) = bounds {
-                    placements.push((
-                        id.index(),
-                        Affine3A::from_mat4(Mat4::from_cols_array_2d(&bind.columns)),
-                        bounds,
-                    ));
-                }
-            }
-        }
         Ok(Self {
             rest,
             order,
-            placements,
+            rigid,
+            deformed,
             roots,
             authored,
         })
@@ -183,14 +240,38 @@ impl ModelBounds {
         let mut times = BTreeSet::new();
         let mut tracks = Vec::new();
         let mut motion = None;
+        let mut weights: HashMap<_, _> = self
+            .deformed
+            .iter()
+            .map(|p| {
+                (
+                    p.index,
+                    nodes[p.index]
+                        .morph_weights
+                        .as_deref()
+                        .unwrap_or(&p.mesh.default_morph_weights)
+                        .to_vec(),
+                )
+            })
+            .collect();
         for track in animation.tracks() {
-            if track.path != translation && track.path != rotation && track.path != scale {
+            let weight_slot = match track.path.segments() {
+                [Segment::Field(field), Segment::Index(slot)] if field == "weights" => {
+                    Some(*slot as usize)
+                }
+                _ => None,
+            };
+            if weight_slot.is_none()
+                && track.path != translation
+                && track.path != rotation
+                && track.path != scale
+            {
                 continue;
             }
             let Some(&index) = track.target_child.as_ref().and_then(|id| lookup.get(id)) else {
                 continue;
             };
-            tracks.push((index, track));
+            tracks.push((index, track, weight_slot));
             times.extend(track.keyframes().iter().map(|k| k.time));
             if self.roots.contains(&index)
                 && track.path == translation
@@ -205,7 +286,10 @@ impl ModelBounds {
         }
         let mut sampled_bounds = self.rest;
         let mut local = HashMap::new();
-        for &(index, _) in &tracks {
+        for &(index, _, slot) in &tracks {
+            if slot.is_some() {
+                continue;
+            }
             local.entry(index).or_insert_with(|| {
                 self.authored
                     .get(&index)
@@ -216,7 +300,17 @@ impl ModelBounds {
         let mut world = vec![Affine3A::IDENTITY; nodes.len()];
         for t in times {
             // Every animated component gets replaced at every sample.
-            for &(i, track) in &tracks {
+            for &(i, track, slot) in &tracks {
+                if let Some(slot) = slot {
+                    let weight = weights
+                        .get_mut(&i)
+                        .and_then(|v| v.get_mut(slot))
+                        .ok_or_else(|| ImportError::adapter("invalid morph animation target"))?;
+                    if let KeyframeValue::F32(v) = track.sample(t).as_ref() {
+                        *weight = *v;
+                    }
+                    continue;
+                }
                 let Some((s, r, p)) = local.get_mut(&i) else {
                     continue;
                 };
@@ -233,8 +327,12 @@ impl ModelBounds {
                 });
             }
             world_transforms(nodes, &self.order, &mut world);
-            for &(index, bind, bounds) in &self.placements {
-                let b = transformed(bounds, world[index] * bind)?;
+            for &(index, bounds) in &self.rigid {
+                let b = transformed(bounds, world[index])?;
+                sampled_bounds = Some(sampled_bounds.map_or(b, |old| old.union(b)));
+            }
+            for placement in &self.deformed {
+                let b = placement.bounds(&world, &weights[&placement.index])?;
                 sampled_bounds = Some(sampled_bounds.map_or(b, |old| old.union(b)));
             }
         }

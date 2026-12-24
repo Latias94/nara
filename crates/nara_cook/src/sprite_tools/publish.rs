@@ -1,0 +1,307 @@
+//! Each sprite operation publishes into one directory. The locked plan records
+//! the journal's dynamic slot order even if the next request packs different pages.
+use nara_core::fs::{
+    SafeDir, StagedFile,
+    journal::{JournalSpec, JournaledDirCommit, optional_not_found},
+};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+const PLAN: &str = ".nara-sprite-plan";
+const STAGE: &str = ".nara-sprite-stage-";
+const PENDING: &str = ".nara-sprite-pending";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Plan {
+    sprite_targets: Vec<String>,
+}
+
+impl Plan {
+    fn entries(&self) -> Vec<(String, String)> {
+        self.sprite_targets
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), format!(".nara-sprite-{i}.bak")))
+            .collect()
+    }
+
+    fn record<'a>(&self, dir: &'a SafeDir) -> io::Result<StagedFile<'a>> {
+        let mut file = dir.stage_file(false)?;
+        file.try_lock()?;
+        serde_json::to_writer(file.file(), self)?;
+        file.file().sync_all()?;
+        file.publish(PLAN, false)?;
+        Ok(file)
+    }
+}
+
+fn spec<'a>(entries: &'a [(&'a str, &'a str)]) -> JournalSpec<'a> {
+    JournalSpec {
+        magic: b"NSP1",
+        pending_name: PENDING,
+        entries,
+        public_backups: true,
+        record_next_digests: true,
+    }
+}
+
+fn recover(dir: &mut SafeDir) -> io::Result<()> {
+    if optional_not_found(dir.file_entry(PLAN))?.is_none() {
+        return Ok(());
+    }
+    let listing = dir.read_dir()?;
+    let Some(mut file) = optional_not_found(dir.open_publish_file(PLAN))? else {
+        return Ok(());
+    };
+    file.try_lock()?;
+    let plan: Plan = serde_json::from_reader(io::BufReader::new(file.file()))?;
+    let entries = plan.entries();
+    let slots: Vec<_> = entries
+        .iter()
+        .map(|(name, backup)| (name.as_str(), backup.as_str()))
+        .collect();
+    JournaledDirCommit::new(dir, spec(&slots)).recover()?;
+    // The plan lock spans all staging. A killed writer cannot drop its remaining
+    // StagedFiles, so reclaim only sprite temporaries with SafeDir's random suffix.
+    for entry in listing {
+        if let Some(name) = entry.name.to_str()
+            && name
+                .strip_prefix(STAGE)
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            && let Some(temp) = optional_not_found(dir.open_publish_file(name))?
+        {
+            temp.remove()?;
+        }
+    }
+    file.remove()?;
+    dir.sync_entries()
+}
+
+pub(super) fn recover_before_scan(root: &Path, dry_run: bool) -> io::Result<()> {
+    let mut dir = SafeDir::open_root(root)?;
+    if dry_run {
+        if optional_not_found(dir.file_entry(PLAN))?.is_some() {
+            return Err(io::Error::other(
+                "atlas publication requires recovery before preview",
+            ));
+        }
+        Ok(())
+    } else {
+        recover(&mut dir)
+    }
+}
+
+pub(super) fn publish(files: &[(PathBuf, Vec<u8>)], overwrite: bool) -> io::Result<()> {
+    publish_with(files, overwrite, |_| Ok(()))
+}
+
+fn publish_with(
+    files: &[(PathBuf, Vec<u8>)],
+    overwrite: bool,
+    mut before_publish: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (path, bytes) in files {
+        let root = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        groups
+            .entry(root)
+            .or_default()
+            .push((name, bytes.as_slice()));
+    }
+    for (root, group) in groups {
+        fs::create_dir_all(root)?;
+        let mut dir = SafeDir::open_root(root)?;
+        recover(&mut dir)?;
+        let plan = Plan {
+            sprite_targets: group.iter().map(|&(name, _)| name.to_owned()).collect(),
+        };
+        let entries = plan.entries();
+        let slots: Vec<_> = entries
+            .iter()
+            .map(|(name, backup)| (name.as_str(), backup.as_str()))
+            .collect();
+        let journal = JournaledDirCommit::new(&dir, spec(&slots));
+        if journal.has_pending()? {
+            return Err(io::Error::other("missing sprite recovery plan"));
+        }
+        for &(name, backup) in &slots {
+            if (optional_not_found(dir.file_entry(name))?.is_some() && !overwrite)
+                || optional_not_found(dir.file_entry(backup))?.is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    root.join(name).display().to_string(),
+                ));
+            }
+        }
+        let marker = plan.record(&dir)?;
+        let result = (|| {
+            dir.sync_entries()?;
+            let mut staged = Vec::with_capacity(group.len());
+            let mut next = Vec::with_capacity(group.len());
+            for (_, bytes) in group {
+                let mut file = dir.stage_file_with_prefix(STAGE, true)?;
+                file.file().write_all(bytes)?;
+                file.file().sync_all()?;
+                staged.push(file);
+                next.push(Some(blake3::hash(bytes)));
+            }
+            let pending = journal.begin_with(
+                Some(&next),
+                |_, exists| {
+                    if exists && !overwrite {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    Ok(())
+                },
+                |_, _, e| e,
+            )?;
+            // Withdraw the old manifest before replacing any referenced page.
+            // Planned recovery restores pages first and the manifest last.
+            if slots.len() > 1 && pending.previous().last().is_some_and(Option::is_some) {
+                dir.open_publish_file(slots[slots.len() - 1].0)?.remove()?;
+                dir.sync_entries()?;
+            }
+            for (i, (mut file, &(name, _))) in staged.into_iter().zip(&slots).enumerate() {
+                if i > 0 && i + 1 == slots.len() {
+                    dir.sync_entries()?;
+                }
+                if let Err(error) = before_publish(i).and_then(|()| file.publish(name, overwrite)) {
+                    if overwrite {
+                        pending.rollback_planned()?;
+                    } else {
+                        // Leave a concurrent creator's conflicting file intact.
+                        pending.rollback_prefix_with(i, |_, _, e| e)?;
+                    }
+                    pending.finish()?;
+                    return Err(error);
+                }
+            }
+            // The final rename is the commit point. If syncing it fails, hide
+            // the manifest again before restoring the previously durable set.
+            if let Err(error) = dir.sync_entries() {
+                if slots.len() > 1 {
+                    dir.open_publish_file(slots[slots.len() - 1].0)?.remove()?;
+                }
+                pending.rollback_planned()?;
+                pending.finish()?;
+                return Err(error);
+            }
+            // All targets are durable. Recovery recognizes their recorded digests
+            // and retries cleanup if finish was interrupted.
+            pending.finish().or_else(|_| journal.recover())
+        })();
+        if result.is_err() {
+            // Covers failures in begin, directory sync and backup cleanup too.
+            journal.recover()?;
+        }
+        marker.remove()?;
+        dir.sync_entries()?;
+        result?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn snapshot(path: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+        fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn conflict_on_last_target_leaves_earlier_slots_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        fs::write(path.join("a.json"), b"existing").unwrap();
+        let before = snapshot(path);
+        let files = [
+            (path.join("a_page0.png"), vec![1]),
+            (path.join("a.json"), vec![2]),
+        ];
+        let error = publish_with(&files, false, |_| panic!("unexpected publish")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(snapshot(path), before);
+    }
+
+    #[test]
+    fn failed_page_or_manifest_restores_entire_directory() {
+        for overwrite in [false, true] {
+            for fail in [1, 2, 3] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path();
+                let files = ["a_page0.png", "a_page1.png", "a_page2.png", "a.json"]
+                    .map(|name| (path.join(name), name.as_bytes().to_vec()));
+                fs::write(path.join("keep"), b"unrelated").unwrap();
+                if overwrite {
+                    for i in [0, 1, 3] {
+                        fs::write(&files[i].0, [i as u8, 42]).unwrap();
+                    }
+                }
+                let before = snapshot(path);
+                let error = publish_with(&files, overwrite, |i| {
+                    assert!(!files[3].0.exists());
+                    if i == fail {
+                        return Err(io::Error::other("injected publication failure"));
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+                assert_eq!(error.to_string(), "injected publication failure");
+                assert_eq!(snapshot(path), before);
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_transaction_recovers_original_slots_before_a_different_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        fs::write(path.join("a_page0.png"), b"old").unwrap();
+        fs::write(path.join("a.json"), b"old manifest").unwrap();
+        let before = snapshot(path);
+        {
+            let dir = SafeDir::open_root(path).unwrap();
+            let plan = Plan {
+                sprite_targets: vec!["a_page0.png".into(), "a_page1.png".into(), "a.json".into()],
+            };
+            let _marker = plan.record(&dir).unwrap();
+            let entries = plan.entries();
+            let slots: Vec<_> = entries
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            let _pending = JournaledDirCommit::new(&dir, spec(&slots))
+                .begin(Some(&[Some(blake3::hash(b"new")); 3]))
+                .unwrap();
+            fs::write(
+                path.join(format!("{STAGE}{}", "a".repeat(32))),
+                b"unpublished",
+            )
+            .unwrap();
+            fs::remove_file(path.join("a.json")).unwrap();
+            fs::write(path.join("a_page0.png"), b"new").unwrap();
+            fs::write(path.join("a_page1.png"), b"new").unwrap();
+        }
+        assert!(publish(&[(path.join("a.json"), vec![])], false).is_err());
+        assert_eq!(snapshot(path), before);
+    }
+}

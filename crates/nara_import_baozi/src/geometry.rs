@@ -32,6 +32,7 @@ use crate::optimize::{
 mod attachment;
 mod hygiene;
 mod mesh;
+pub(super) use mesh::weights;
 mod skin;
 #[cfg(test)]
 mod tests;
@@ -129,7 +130,7 @@ pub(super) fn encode(
     scene: &Scene,
     format: &str,
     ctx: &ImportContext<'_>,
-    materials: &HashMap<(MeshId, usize), AssetProductRef>,
+    appearance: &crate::appearance::EncodedAppearance,
     settings: &BaoziImportSettings,
     products: &mut Vec<ImportedProduct>,
     warnings: &mut Vec<ModelImportWarning>,
@@ -295,7 +296,7 @@ pub(super) fn encode(
                             Ok,
                         )?;
                     let material = if primitive.material.is_some() {
-                        Some(*materials.get(&(instance.mesh, index)).ok_or_else(|| {
+                        Some(*appearance.materials.get(&(instance.mesh, index)).ok_or_else(|| {
                             invalid(format!(
                                 "mesh {mesh_index}, primitive {index} has no encoded material"
                             ))
@@ -312,7 +313,9 @@ pub(super) fn encode(
                             mesh_index,
                             index,
                             &asset,
-                            primitive.material.map(|id| &scene[id]),
+                            primitive.material.and_then(|id| {
+                                Some((&scene[id], appearance.slot_by_material.get(&id)?.as_str()))
+                            }),
                             warnings,
                         );
                     }

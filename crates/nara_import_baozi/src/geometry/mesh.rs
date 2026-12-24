@@ -308,7 +308,7 @@ fn unit(direction: [f32; 3], field: &str) -> Result<Vec3, ImportError> {
         .ok_or_else(|| invalid(format!("{field} must have a nonzero finite direction")))
 }
 
-fn weights(joints: &[u32], authored: &[f32]) -> Result<VertexSkin, ImportError> {
+pub(crate) fn weights(joints: &[u32], authored: &[f32]) -> Result<VertexSkin, ImportError> {
     let mut output = VertexSkin {
         joints: [0; 4],
         weights: [0.0; 4],

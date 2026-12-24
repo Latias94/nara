@@ -17,7 +17,9 @@ pub struct ModelRigDiagnostics {
     /// Distinct joint nodes across all palettes.
     pub joint_count: usize,
     pub detected_convention: RigNamingConvention,
+    /// Slots identified on at least one skin.
     pub matched_humanoid_bones: Vec<String>,
+    /// Slots missing from at least one independent humanoid candidate.
     pub missing_core_humanoid_bones: Vec<String>,
     /// Mesh placements with influence streams but no bound skeleton.
     pub unbound_skin_nodes: usize,
@@ -43,10 +45,12 @@ const SLOTS: [&str; 16] = [
 ];
 
 fn slot(name: &str) -> Option<usize> {
+    let name = name.rsplit(':').next()?.to_ascii_lowercase();
+    let name = ["mixamorig", "def_", "def-", "j_bip_c_", "unity_"]
+        .into_iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(&name);
     let key = name
-        .rsplit(':')
-        .next()?
-        .trim_start_matches("mixamorig")
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect::<String>();
@@ -59,7 +63,7 @@ fn slot(name: &str) -> Option<usize> {
     .iter()
     .enumerate()
     {
-        if aliases.iter().any(|s| key.ends_with(s)) {
+        if aliases.contains(&key.as_str()) {
             return Some(index);
         }
     }
@@ -73,17 +77,38 @@ fn slot(name: &str) -> Option<usize> {
             (12, &["foot", "ankle"]),
         ] {
             if aliases.iter().any(|alias| {
-                key.strip_suffix(alias).is_some_and(|prefix| {
-                    prefix.ends_with(side) || prefix == short || prefix.ends_with(vrm)
-                }) || key
-                    .strip_suffix(short)
-                    .is_some_and(|part| part.strip_prefix("def").unwrap_or(part) == *alias)
+                key.strip_suffix(alias)
+                    .is_some_and(|prefix| prefix == side || prefix == short || prefix == vrm)
+                    || key.strip_suffix(short).is_some_and(|part| part == *alias)
             }) {
                 return Some(index + offset);
             }
         }
     }
     None
+}
+
+fn summarize_skins<'a>(
+    skins: impl Iterator<Item = impl Iterator<Item = &'a str>>,
+) -> ([bool; 16], [bool; 16]) {
+    let mut matched = [false; 16];
+    let mut missing = [false; 16];
+    for names in skins {
+        let mut found = [false; 16];
+        for index in names.filter_map(slot) {
+            found[index] = true;
+        }
+        if found.contains(&true) {
+            for i in 0..16 {
+                matched[i] |= found[i];
+                missing[i] |= !found[i];
+            }
+        }
+    }
+    if !matched.contains(&true) {
+        missing.fill(true);
+    }
+    (matched, missing)
 }
 
 pub(super) fn inspect(
@@ -112,16 +137,17 @@ pub(super) fn inspect(
         .iter()
         .flat_map(|skin| skin.joints.iter().copied())
         .collect();
-    let mut matched = [false; 16];
+    let (matched, missing) = summarize_skins(scene.skins.iter().map(|skin| {
+        skin.joints
+            .iter()
+            .filter_map(|joint| scene[*joint].name.as_deref())
+    }));
     let mut convention = 0;
     for joint in &joints {
         let Some(raw) = &scene[*joint].name else {
             continue;
         };
         let name = raw.to_ascii_lowercase();
-        if let Some(index) = slot(&name) {
-            matched[index] = true;
-        }
         convention = convention.max(if name.contains("mixamorig") {
             4
         } else if name.contains("j_bip_")
@@ -143,10 +169,11 @@ pub(super) fn inspect(
     }
     let mut matched_humanoid_bones = Vec::new();
     let mut missing_core_humanoid_bones = Vec::new();
-    for (slot, found) in SLOTS.into_iter().zip(matched) {
-        if found {
+    for (i, slot) in SLOTS.into_iter().enumerate() {
+        if matched[i] {
             matched_humanoid_bones.push(slot.to_owned());
-        } else {
+        }
+        if missing[i] {
             missing_core_humanoid_bones.push(slot.to_owned());
         }
     }
@@ -180,4 +207,25 @@ fn common_bone_aliases_are_side_specific() {
         assert_eq!(slot(name), Some(expected), "{name}");
     }
     assert_eq!(slot("mixamorig:lefthandindex1"), None);
+}
+
+#[test]
+fn unrelated_suffixes_do_not_match_head() {
+    for name in ["Forehead", "Arrowhead", "mixamorig:Forehead"] {
+        assert_eq!(slot(name), None);
+    }
+    for name in ["J_Bip_C_Head", "DEF_head", "mixamorig:Head"] {
+        assert_eq!(slot(name), Some(3));
+    }
+}
+
+#[test]
+fn complementary_skins_remain_incomplete() {
+    let (matched, missing) = summarize_skins(SLOTS.chunks(8).map(|names| names.iter().copied()));
+    assert_eq!(matched, [true; 16]);
+    assert_eq!(missing, [true; 16]);
+    assert_eq!(
+        summarize_skins(std::iter::once(SLOTS.into_iter())).1,
+        [false; 16]
+    );
 }

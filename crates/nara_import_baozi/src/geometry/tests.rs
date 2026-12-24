@@ -66,7 +66,10 @@ fn encode_scene(scene: &Scene, format: &str) -> (ModelAsset, Vec<ImportedProduct
         scene,
         format,
         &ctx,
-        &materials,
+        &crate::appearance::EncodedAppearance {
+            materials,
+            ..Default::default()
+        },
         &BaoziImportSettings::default(),
         &mut products,
         &mut Vec::new(),
@@ -744,7 +747,7 @@ fn gltf_skin_rejects_a_fifth_positive_influence_without_emitting_products() {
         &scene,
         "gltf",
         &ctx,
-        &HashMap::new(),
+        &Default::default(),
         &BaoziImportSettings::default(),
         &mut products,
         &mut Vec::new(),
@@ -997,6 +1000,7 @@ fn repaired_lod0_budget_and_mesh_hygiene_use_source_primitives() {
     ));
     use ModelImportWarning::*;
     assert!(report.warnings.contains(&MissingBaseColorTexture {
+        slot: "material:name:Blank".into(),
         material_ordinal: 0,
         material_name: "Blank".into()
     }));
@@ -1069,4 +1073,69 @@ fn mixamo_joint_animation_tracks_world_bounds_and_root_motion() {
     assert_eq!(report.rest_bounds.unwrap().max().y, 1.);
     assert_eq!(clip.sampled_bounds.unwrap().max().y, 19.);
     assert!(clip.bounds_drift_ratio.unwrap() > 2.);
+}
+
+#[test]
+fn rest_and_animated_bounds_apply_morphs_before_skinning() {
+    let mut bin = Vec::new();
+    bin.extend(
+        [0_f32, 0., 0., 1., 0., 0., 0., 1., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    bin.extend([0_u8; 12]);
+    bin.extend(
+        [1_f32, 0., 0., 0.]
+            .repeat(3)
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    bin.extend(
+        [0_f32, 4., 0.]
+            .repeat(3)
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    let json = r#"{
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1,2]}],
+        "nodes":[{"mesh":0,"skin":0,"weights":[0.75],"translation":[2,0,0]},
+                 {"translation":[5,0,0]}, {"mesh":0}],
+        "skins":[{"joints":[1]}], "buffers":[{"byteLength":132}],
+        "bufferViews":[{"buffer":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":12,"byteStride":4},
+            {"buffer":0,"byteOffset":48,"byteLength":48},
+            {"buffer":0,"byteOffset":96,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"},
+            {"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"},
+            {"bufferView":3,"componentType":5126,"count":3,"type":"VEC3","min":[0,4,0],"max":[0,4,0]}],
+        "meshes":[{"weights":[0.25],"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"targets":[{"POSITION":3}]}]}]
+    }"#;
+    let rest = import_report("assets/posed.glb", &glb(json.as_bytes(), bin.clone()));
+    let expected = nara_core::Aabb3d::new(Vec3::new(-6., 1., 0.), Vec3::new(0., 4., 0.)).unwrap();
+    assert_eq!(rest.rest_bounds, Some(expected));
+    assert!(rest.animations.is_empty());
+    // Two joint keys and an independent middle morph peak.
+    bin.extend(
+        [0., 1., 2., 0.75, 1., 0.75, 0., 2., 5., 0., 0., 7., 0., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    let animated = json.replace("132", "188")
+        .replace(r#""byteOffset":96,"byteLength":36}"#, r#""byteOffset":96,"byteLength":36},
+            {"buffer":0,"byteOffset":132,"byteLength":12}, {"buffer":0,"byteOffset":144,"byteLength":12},
+            {"buffer":0,"byteOffset":156,"byteLength":8}, {"buffer":0,"byteOffset":164,"byteLength":24}"#)
+        .replace(r#""max":[0,4,0]}"#,r#""max":[0,4,0]},
+            {"bufferView":4,"componentType":5126,"count":3,"type":"SCALAR","min":[0],"max":[2]},
+            {"bufferView":5,"componentType":5126,"count":3,"type":"SCALAR"},
+            {"bufferView":6,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[2]},
+            {"bufferView":7,"componentType":5126,"count":2,"type":"VEC3"}"#)
+        .replace(r#""meshes":"#,r#""animations":[{"samplers":[{"input":4,"output":5},{"input":6,"output":7}],
+            "channels":[{"sampler":0,"target":{"node":0,"path":"weights"}},
+            {"sampler":1,"target":{"node":1,"path":"translation"}}]}],"meshes":"#);
+    let report = import_report("assets/animated.glb", &glb(animated.as_bytes(), bin));
+    assert_eq!(report.rest_bounds, Some(expected));
+    let b = report.animations[0].sampled_bounds.unwrap();
+    assert_eq!(b.min(), Vec3::new(-8., 1., 0.));
+    assert_eq!(b.max(), Vec3::new(0., 5., 0.));
 }
