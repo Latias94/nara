@@ -4,19 +4,45 @@ import package::post::camera_inputs::{camera, clamp_pixel, depth_at, jittered_ra
 const GOLDEN_ANGLE: f32 = 2.39996323;
 const BOKEH_TAPS: u32 = 32u;
 
+fn focal_depth(uv: vec2f) -> f32 {
+    let focus = camera.parameters.x;
+    let angle = camera.tilt.x;
+    if angle == 0.0 {
+        return focus;
+    }
+    let ndc = vec2f(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
+    // Both reverse-Z samples are finite even for an infinite far clip plane.
+    let p0 = camera.inverse_projection * vec4f(ndc, 1.0, 1.0);
+    let p1 = camera.inverse_projection * vec4f(ndc, 0.5, 1.0);
+    let origin = p0.xyz / p0.w;
+    let dir = normalize(p1.xyz / p1.w - origin);
+    // A positive X rotation brings the upper edge of the plane closer.
+    let normal = vec3f(0.0, -sin(angle), cos(angle));
+    let denom = dot(dir, normal);
+    if abs(denom) > 1e-5 {
+        let t = dot(vec3f(0.0, 0.0, -focus) - origin, normal) / denom;
+        let hit_z = -(origin.z + t * dir.z);
+        if t > 0.0 && hit_z > 1e-3 {
+            return min(hit_z, 1e8);
+        }
+    }
+    return 1e8;
+}
+
 fn coc(pixel: vec2i) -> f32 {
     let z = linear_depth(depth_at(jittered_raster_pixel(pixel, camera.extra.xy)));
-    let y = (f32(pixel.y) + 0.5 - camera.viewport.y) / camera.viewport.w;
-    let dy = y - camera.tilt.y;
-    let focus = max(1e-5, camera.parameters.x * (1.0 + 2.0 * camera.tilt.x * dy));
+    let uv = (vec2f(pixel) + 0.5 - camera.viewport.xy) / camera.viewport.zw;
     let limit = camera.parameters.z;
-    var radius = camera.parameters.y * (1.0 - focus / z);
-    if camera.tilt.z > 0.0 {
-        // Preserve depth separation. A flat focal plane uses top/far and bottom/near.
+    var radius = camera.parameters.y * (1.0 - focal_depth(uv) / z);
+    let weight = camera.parameters.w;
+    if weight > 0.0 {
+        let dy = uv.y - camera.tilt.y;
         let outside = abs(dy) - camera.tilt.z;
-        let band = limit * smoothstep(0.0, max(camera.tilt.w, 1.0 / camera.viewport.w), outside);
-        let side = select(sign(radius), -sign(dy), abs(radius) < 0.001);
-        radius = side * max(abs(radius), band);
+        let band = limit * weight * smoothstep(0.0, max(camera.tilt.w, 1.0 / camera.viewport.w), outside);
+        // A focused surface follows the screen band. By half a pixel the depth
+        // layer takes precedence, so a far backdrop cannot cancel near blur.
+        let side = mix(-sign(dy), sign(radius), smoothstep(0.0, 0.5, abs(radius)));
+        radius += side * max(0.0, band - abs(radius));
     }
     return clamp(radius * select(camera.extra.w, camera.extra.z, radius < 0.0), -limit, limit);
 }

@@ -1,4 +1,6 @@
 import package::core::math::unit;
+import package::pbr::bindings::{SHARP_BILINEAR, USE_VERTEX_COLORS};
+import package::pbr::fragment::{TextureCoordinates, sample_material, sharp_bilinear_uv};
 
 struct Draw { clip: mat4x4f, skin: vec4u }
 struct Vertex { @builtin(position) clip: vec4f, @location(0) coverage: f32 }
@@ -27,12 +29,13 @@ fn transform_vertex(draw: Draw, position: vec3f, ids: vec4u, weights: vec4f) -> 
     return vec4f(vertex.coverage, 0.0, 0.0, 1.0);
 }
 
-struct Cutout { u: vec4f, v: vec4f, factors: vec4f, model: mat4x4f }
+struct Cutout { u: vec4f, v: vec4f, alpha_cutoff: vec2f, uv1: u32, flags: u32, model: mat4x4f }
 struct MaskVertex {
     @builtin(position) clip: vec4f,
     @location(0) coverage: f32,
     @location(1) uv: vec2f,
     @location(2) alpha_cutoff: vec2f,
+    @location(3) @interpolate(flat) flags: u32,
 }
 @group(1) @binding(0) var<storage, read> cutouts: array<Cutout>;
 @group(1) @binding(1) var base_image: texture_2d<f32>;
@@ -45,14 +48,24 @@ struct MaskVertex {
     let draw = draws[index];
     let vertex = transform_vertex(draw, position, ids, weights);
     let mask = cutouts[draw.skin.w - 1u];
-    let raw_uv = vec3f(select(uv0, uv1, mask.factors.z > 0.0), 1.0);
+    let raw_uv = vec3f(select(uv0, uv1, mask.uv1 != 0u), 1.0);
     let uv = vec2f(dot(mask.u.xyz, raw_uv), dot(mask.v.xyz, raw_uv));
-    let alpha = mask.factors.x * select(1.0, color.a, mask.factors.w > 0.0);
-    return MaskVertex(vertex.clip, vertex.coverage, uv, vec2f(alpha, mask.factors.y));
+    let alpha = mask.alpha_cutoff.x * select(1.0, color.a, (mask.flags & USE_VERTEX_COLORS) != 0u);
+    return MaskVertex(vertex.clip, vertex.coverage, uv, vec2f(alpha, mask.alpha_cutoff.y), mask.flags);
+}
+
+fn sample_alpha(uv: vec2f, dx: vec2f, dy: vec2f, flags: u32) -> f32 {
+    var coord = TextureCoordinates(uv, dx, dy, 0.0, 1.0);
+    if (flags & SHARP_BILINEAR) != 0u {
+        coord.uv = sharp_bilinear_uv(coord, vec2f(textureDimensions(base_image, 0)));
+    }
+    return sample_material(base_image, base_sampler, coord).a;
 }
 
 @fragment fn fs_mask(vertex: MaskVertex) -> @location(0) vec4f {
-    let alpha = vertex.alpha_cutoff.x * textureSample(base_image, base_sampler, vertex.uv).a;
+    let dx = dpdx(vertex.uv);
+    let dy = dpdy(vertex.uv);
+    let alpha = vertex.alpha_cutoff.x * sample_alpha(vertex.uv, dx, dy, vertex.flags);
     if alpha < vertex.alpha_cutoff.y {
         discard;
     }
@@ -67,6 +80,7 @@ struct ProjectedVertex {
     @location(3) alpha_cutoff: vec2f,
     @location(4) @interpolate(flat) u: vec4f,
     @location(5) @interpolate(flat) v: vec4f,
+    @location(6) @interpolate(flat) flags: u32,
 }
 
 // Match the stock skin's normalized blend and bind-pose fallback.
@@ -100,10 +114,10 @@ fn mask_pose(draw: Draw, ids: vec4u, weights: vec4f) -> mat4x4f {
     let cofactors = mat3x3f(cross(model[1].xyz, model[2].xyz),
                             cross(model[2].xyz, model[0].xyz),
                             cross(model[0].xyz, model[1].xyz));
-    let alpha = mask.factors.x * select(1.0, color.a, mask.factors.w > 0.0);
+    let alpha = mask.alpha_cutoff.x * select(1.0, color.a, (mask.flags & USE_VERTEX_COLORS) != 0u);
     return ProjectedVertex(draw.clip * local, f32(draw.skin.z), (mask.model * local).xyz,
-                           unit(cofactors * normal, vec3f(0.0)), vec2f(alpha, mask.factors.y),
-                           mask.u, mask.v);
+                           unit(cofactors * normal, vec3f(0.0)), vec2f(alpha, mask.alpha_cutoff.y),
+                           mask.u, mask.v, mask.flags);
 }
 
 fn project(vertex: ProjectedVertex, p: vec3f, axis: u32, offset: f32) -> vec2f {
@@ -124,7 +138,7 @@ fn project(vertex: ProjectedVertex, p: vec3f, axis: u32, offset: f32) -> vec2f {
         let uv = project(vertex, vertex.world, axis, 1.0);
         let gx = project(vertex, dx, axis, 0.0);
         let gy = project(vertex, dy, axis, 0.0);
-        alpha += weights[axis] * textureSampleGrad(base_image, base_sampler, uv, gx, gy).a;
+        alpha += weights[axis] * sample_alpha(uv, gx, gy, vertex.flags);
     }
     if alpha * vertex.alpha_cutoff.x < vertex.alpha_cutoff.y {
         discard;

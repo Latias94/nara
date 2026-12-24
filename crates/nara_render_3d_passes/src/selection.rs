@@ -116,7 +116,9 @@ struct Draw {
 struct CutoutParameters {
     u: [f32; 4],
     v: [f32; 4],
-    factors: [f32; 4],
+    alpha_cutoff: [f32; 2],
+    uv1: u32,
+    flags: u32,
     model: [[f32; 4]; 4],
 }
 
@@ -160,12 +162,11 @@ impl Cutout {
             parameters: CutoutParameters {
                 u: [cos * uv.scale.x, sin * uv.scale.y, uv.offset.x, scale],
                 v: [-sin * uv.scale.x, cos * uv.scale.y, uv.offset.y, sharpness],
-                factors: [
-                    desc.base_color.a,
-                    cutoff,
-                    f32::from(uv1),
-                    f32::from(desc.use_vertex_colors),
-                ],
+                alpha_cutoff: [desc.base_color.a, cutoff],
+                uv1: u32::from(uv1),
+                // Match USE_VERTEX_COLORS and SHARP_BILINEAR in pbr::bindings.
+                flags: (u32::from(desc.use_vertex_colors) << 2)
+                    | (u32::from(desc.sharp_bilinear) << 7),
                 model: model.to_cols_array_2d(),
             },
         })
@@ -524,7 +525,7 @@ impl SelectionMask3dPass {
                     .get::<nara_render_data::MaterialParameterOverrides>(entity)
                     .and_then(|o| o.base_color())
                 {
-                    mask.parameters.factors[0] = color.a.clamp(0.0, 1.0);
+                    mask.parameters.alpha_cutoff[0] = color.a.clamp(0.0, 1.0);
                 }
                 snapshot.cutouts.push(mask);
                 snapshot.cutouts.len() as u32

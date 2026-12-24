@@ -174,3 +174,47 @@ fn rapier_ray_and_swept_sphere_collect_every_pillar_on_the_segment() {
         assert_eq!(hits[&entity], settings.fade_opacity);
     }
 }
+
+#[cfg(feature = "physics-3d")]
+#[test]
+fn rapier_probe_preserves_near_vertical_endpoints_and_stationary_sphere() {
+    use nara_physics3d::{Collider3d, Physics3dPlugin};
+    for (end, hit, miss) in [
+        (
+            Vec3::new(0.5, 1000.0, 0.0),
+            Vec3::new(0.499, 998.0, 0.0),
+            Vec3::new(0.25, 998.0, 0.0),
+        ),
+        (Vec3::ZERO, Vec3::X * 0.08, Vec3::X * 0.15),
+    ] {
+        let mut app = app();
+        app.add_plugin(Physics3dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let [expected, _] = [hit, miss].map(|p| {
+            world
+                .spawn((
+                    Transform::from_translation(p),
+                    Collider3d::Sphere { radius: 0.01 },
+                ))
+                .id()
+        });
+        let target = world.spawn(Transform::from_translation(end)).id();
+        let camera = world
+            .spawn((
+                Camera::pbr_3d(),
+                Transform::default(),
+                CameraOcclusionFade3d::default()
+                    .with_probe_radius(0.1)
+                    .with_fade_speed(0.0),
+                CameraOcclusionTarget3d {
+                    target,
+                    target_offset: Vec3::ZERO,
+                },
+            ))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let hits = table(&app).camera_fades(camera).unwrap();
+        assert_eq!(hits.len(), 1, "{end:?}");
+        assert!(hits.contains_key(&expected), "{end:?}");
+    }
+}

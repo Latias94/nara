@@ -97,7 +97,11 @@ impl From<&crate::FoliageSettings3d> for BladeControls {
         Self {
             interactor_count: 0,
             pixel_card_mode: u32::from(settings.pixel_card_mode),
-            lighting_bands: settings.lighting_bands,
+            // Zero opts out. Quantization needs at least a dark and a lit level.
+            lighting_bands: match settings.lighting_bands {
+                0 => 0,
+                bands => bands.max(2),
+            },
             sway_quantize_steps: finite(settings.sway_quantize_steps, 0.0).max(0.0),
         }
     }
@@ -108,6 +112,17 @@ const _: () = {
     assert!(std::mem::offset_of!(FoliageUniform, controls).is_multiple_of(16));
     assert!(size_of::<FoliageUniform>().is_multiple_of(16));
 };
+
+#[test]
+fn only_zero_lighting_bands_disables_quantization() {
+    for (lighting_bands, expected) in [(0, 0), (1, 2), (2, 2), (5, 5)] {
+        let settings = crate::FoliageSettings3d {
+            lighting_bands,
+            ..Default::default()
+        };
+        assert_eq!(BladeControls::from(&settings).lighting_bands, expected);
+    }
+}
 
 #[test]
 fn foliage_controls_match_draw_and_cull_uniforms() {

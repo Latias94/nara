@@ -133,11 +133,13 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     let mut transparent = material.0.inline_asset().unwrap().descriptor().clone();
     transparent.alpha_mode = AlphaMode::Blend(nara_asset::BlendMode::Premultiplied);
     transparent.base_color.a = 0.2;
-    world.spawn((
-        Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.4)).unwrap()),
-        StandardMaterial::from_asset(Arc::new(Material3dAsset::new(transparent).unwrap())),
-        Transform::from_translation(Vec3::new(1.5, 0.5, 0.0)),
-    ));
+    let glass = world
+        .spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.4)).unwrap()),
+            StandardMaterial::from_asset(Arc::new(Material3dAsset::new(transparent).unwrap())),
+            Transform::from_translation(Vec3::new(1.5, 0.5, 0.0)),
+        ))
+        .id();
     let light = world
         .spawn((
             PointLight {
@@ -250,11 +252,23 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     assert_eq!(cold.report.work.issued_texture_write_calls, 1);
     wait_for_submission(&gpu, cold.report.submission.clone());
     *recorded.borrow_mut() = Recorded::default();
+    // A fade unique to one view must not split its atlas for a non-caster.
+    let mut fades = nara_render_data::ViewOcclusionFades3d::default();
+    fades.set_view_fade(owners[0], glass, 0.5);
+    fades.set_view_policy(
+        owners[0],
+        nara_render_data::OcclusionFadeViewPolicy {
+            affect_shadows: true,
+            ..Default::default()
+        },
+    );
+    world.insert_resource(fades);
     let warm = renderer.render_frame(&world, &frame, &[]).unwrap();
     assert!(recorded.borrow().bakes.is_empty());
     assert_eq!(recorded.borrow().atlas_owners, owners);
     assert_eq!(warm.report.work.issued_texture_write_calls, 0);
     drop(warm);
+    world.remove_resource::<nara_render_data::ViewOcclusionFades3d>();
 
     world.get_mut::<PointLight>(light).unwrap().shadows_enabled = false;
     let mut unshadowed = Renderer::new(gpu.clone());

@@ -79,7 +79,7 @@ impl InstanceTable {
                 let (slots, rest) = hosts.split_at(self.host_len(draw));
                 hosts = rest;
                 let opacity = fades.resolve_opacity(source, owner, draw.entity);
-                let shadow = policy.affect_shadows && caster_geometry(draw);
+                let shadow = policy.affect_shadows && self.casts_shadow(draw);
                 if opacity >= 1.0 || (!shadow && !self.shows(target, view, draw)) {
                     continue;
                 }

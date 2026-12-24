@@ -2039,6 +2039,8 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
 mod stylized;
 #[path = "temporal/taa_history.rs"]
 mod taa_history;
+#[path = "temporal/tilt_shift.rs"]
+mod tilt_shift;
 
 #[test]
 #[ignore = "requires native Vulkan WGPU"]

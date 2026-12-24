@@ -193,15 +193,27 @@ fn probe(
     end: Vec3,
     radius: f32,
 ) -> Vec<Entity> {
-    use nara_core::Quat;
+    use nara_core::{Mat3, Quat};
     use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsQueryFilter3d};
     let offset = end - start;
     let length = offset.length();
-    if !length.is_finite() || length <= f32::EPSILON {
+    if !length.is_finite() {
+        return Vec::new();
+    }
+    let filter = PhysicsQueryFilter3d::default();
+    if radius > 0.0 && length <= 1e-4 {
+        return world
+            .overlap_shape(
+                &Collider3d::Sphere { radius },
+                PhysicsPose3d::new(start, Quat::IDENTITY),
+                filter,
+            )
+            .unwrap_or_default();
+    }
+    if length <= f32::EPSILON {
         return Vec::new();
     }
     let direction = offset / length;
-    let filter = PhysicsQueryFilter3d::default();
     if radius > 0.0 {
         // The swept volume of a sphere is exactly a capsule. Overlap returns all hits,
         // including colliders already intersecting the camera end of the sweep.
@@ -209,10 +221,10 @@ fn probe(
             half_height: length * 0.5,
             radius,
         };
-        let pose = PhysicsPose3d::new(
-            start + offset * 0.5,
-            Quat::from_rotation_arc(Vec3::Y, direction),
-        );
+        // Preserve small transverse components even when dot(Y, direction) rounds to one.
+        let x = direction.any_orthonormal_vector();
+        let basis = Mat3::from_cols(x, direction, x.cross(direction));
+        let pose = PhysicsPose3d::new(start + offset * 0.5, Quat::from_mat3(&basis));
         world
             .overlap_shape(&shape, pose, filter)
             .unwrap_or_default()

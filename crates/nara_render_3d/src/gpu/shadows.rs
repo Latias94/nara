@@ -2,7 +2,7 @@ use nara_core::{
     Aabb3d, Affine3A, LinearRgb, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4,
 };
 use nara_pbr_shader::PsoAlphaMode;
-pub(super) use nara_render_3d_extract::gpu::instances::{caster_geometry, coverage_alpha};
+pub(super) use nara_render_3d_extract::gpu::instances::coverage_alpha;
 use nara_render_core::{
     Extent2d, ViewMapping3d,
     gpu::{GpuAllocation, PooledTextureDescriptor, RenderPassContext, ViewHistory},
@@ -301,8 +301,7 @@ fn append_caster_bounds(
 }
 
 pub(super) fn casts_shadow(scene: &Scene, draw: &Draw) -> bool {
-    let alpha = scene.instances.materials.get(draw.material).alpha;
-    caster_geometry(draw) && alpha.blend().is_none()
+    scene.instances.casts_shadow(draw)
 }
 
 pub(super) fn resolution(config: ShadowConfig3d, device: &wgpu::Device) -> u32 {

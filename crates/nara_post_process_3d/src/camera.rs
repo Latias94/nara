@@ -477,23 +477,31 @@ fn coc_radius_scale(
 
 fn tilt_parameters(
     settings: DepthOfFieldSettings,
-    hook: Option<nara_render_data::TiltShiftHook>,
-) -> ([f32; 4], [f32; 2]) {
+    hook: Option<(nara_render_data::TiltShiftHook, f32)>,
+) -> ([f32; 4], [f32; 2], f32) {
     let finite = |x: f32, fallback| if x.is_finite() { x } else { fallback };
-    let mut center = finite(settings.focus_band_center_y, 0.5).clamp(0.0, 1.0);
-    let mut height = bounded(settings.focus_band_height, 0.0, 1.0);
-    let mut feather = 0.35;
-    if height == 0.0
-        && let Some(hook) = hook.filter(|h| h.is_valid())
-    {
-        center = hook.center_y;
-        height = (2.0 * hook.half_width).clamp(0.0, 1.0);
-        feather = hook.feather;
-    }
+    let height = bounded(settings.focus_band_height, 0.0, 1.0);
+    let (center, half_width, feather, weight) = if height > 0.0 {
+        (
+            finite(settings.focus_band_center_y, 0.5).clamp(0.0, 1.0),
+            height * 0.5,
+            0.35,
+            1.0,
+        )
+    } else if let Some((hook, weight)) = hook.filter(|(h, _)| h.is_valid()) {
+        (
+            hook.center_y,
+            hook.half_width.clamp(0.0, 1.0),
+            hook.feather,
+            bounded(weight, 0.0, 1.0),
+        )
+    } else {
+        (0.5, 0.0, 0.35, 0.0)
+    };
     let angle = finite(settings.tilt_angle_radians, 0.0).clamp(-1.2, 1.2);
     let scales =
         [settings.near_blur_scale, settings.far_blur_scale].map(|x| finite(x, 1.0).clamp(0.0, 4.0));
-    ([angle.tan(), center, height * 0.5, feather], scales)
+    ([angle, center, half_width, feather], scales, weight)
 }
 
 impl DepthOfFieldPass {
@@ -527,10 +535,10 @@ impl DepthOfFieldPass {
         let hook = context
             .frame
             .view_override::<nara_render_data::ResolvedAtmosphere>(id)
-            .and_then(|a| a.tilt_shift);
-        let (tilt, [near, far]) = tilt_parameters(settings, hook);
+            .and_then(|a| Some((a.tilt_shift?, a.tilt_shift_weight)));
+        let (tilt, [near, far], weight) = tilt_parameters(settings, hook);
         let mut uniform =
-            CameraUniform::new(view, [focus, scale, radius, 0.0], [dx, dy, near, far]);
+            CameraUniform::new(view, [focus, scale, radius, weight], [dx, dy, near, far]);
         uniform.tilt = tilt;
         let scene = color.target.view;
         let depth = depth.target.view;
