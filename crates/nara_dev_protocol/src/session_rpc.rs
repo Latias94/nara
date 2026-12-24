@@ -629,6 +629,8 @@ pub enum PatchOutcomeStatus {
     Rejected,
     Recorded,
     NotFoundOrExpired,
+    Expired,
+    AlreadyReverted,
     StaleRevision,
     DigestMismatch,
     SessionMismatch,
@@ -636,6 +638,8 @@ pub enum PatchOutcomeStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldVersionEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_instance: Option<u64>,
     pub entity: String,
     pub component: String,
     pub path: String,

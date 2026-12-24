@@ -70,14 +70,127 @@ pub(super) fn probe_asset(
     Ok(report)
 }
 
+use nara_cook::sprite_tools::SpriteToolError;
+use nara_core::fs::{CanonicalPath, is_link_at};
+use std::path::{Component, PathBuf};
+
+fn sprite_failure(error: &SpriteToolError) -> FailureKind {
+    match error {
+        SpriteToolError::InvalidRequest(_) => FailureKind::Usage,
+        SpriteToolError::Io(e) if e.kind() != io::ErrorKind::AlreadyExists => FailureKind::Tool,
+        _ => FailureKind::Domain,
+    }
+}
+
+fn invalid_sprite_path() -> SpriteToolError {
+    SpriteToolError::InvalidRequest(
+        "expected UTF-8 paths inside the project without links or traversal".into(),
+    )
+}
+
+fn sprite_paths(
+    project: &Path,
+    source: &Path,
+    output: Option<&Path>,
+    slice: bool,
+) -> Result<(PathBuf, Option<PathBuf>), SpriteToolError> {
+    if [project, source]
+        .into_iter()
+        .chain(output)
+        .any(|p| p.to_str().is_none())
+    {
+        return Err(invalid_sprite_path());
+    }
+    let root = CanonicalPath::resolve_existing(project).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => invalid_sprite_path(),
+        _ => e.into(),
+    })?;
+    if !root.metadata()?.is_dir() || root.to_str().is_none() {
+        return Err(invalid_sprite_path());
+    }
+    let external = root.for_external_tool();
+    let resolve = |path: &Path| -> Result<PathBuf, SpriteToolError> {
+        let relative = if path.is_absolute() {
+            path.strip_prefix(root.as_path())
+                .or_else(|_| path.strip_prefix(external.as_ref()))
+                .map_err(|_| invalid_sprite_path())?
+        } else {
+            path
+        };
+        let mut resolved = root.to_path_buf();
+        for part in relative.components() {
+            let name = match part {
+                Component::CurDir => continue,
+                Component::Normal(name) => name,
+                _ => return Err(invalid_sprite_path()),
+            };
+            #[cfg(windows)]
+            if name.to_string_lossy().contains(':') || name.to_string_lossy().ends_with([' ', '.'])
+            {
+                return Err(invalid_sprite_path());
+            }
+            resolved.push(name);
+            match is_link_at(&resolved) {
+                Ok(true) => return Err(invalid_sprite_path()),
+                Ok(false) => {
+                    let existing = CanonicalPath::resolve_existing(&resolved)?;
+                    if !root.contains(&existing)
+                        || existing.same_as(&root)
+                        || existing.to_str().is_none()
+                    {
+                        return Err(invalid_sprite_path());
+                    }
+                    resolved = existing.into_path_buf();
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if resolved == root.as_path() {
+            return Err(invalid_sprite_path());
+        }
+        Ok(resolved)
+    };
+    let source = resolve(source)?;
+    let output = match output {
+        Some(path) => Some(resolve(path)?),
+        None if slice => {
+            let stem = source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(invalid_sprite_path)?;
+            Some(resolve(
+                &source.with_file_name(format!("{stem}.flipbook.ron")),
+            )?)
+        }
+        None => None,
+    };
+    if !slice {
+        // The packer recursively enumerates the source. Check junctions before descent.
+        let mut dirs = vec![source.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if is_link_at(&path)? {
+                    return Err(invalid_sprite_path());
+                }
+                if entry.file_type()?.is_dir() {
+                    dirs.push(path);
+                }
+            }
+        }
+    }
+    Ok((source, output))
+}
+
 pub(super) fn run_sprite_action(
     project: &Path,
     action: &str,
     options: args::SpriteOptions,
 ) -> Outcome {
     use nara_cook::sprite_tools::{
-        SpriteAtlasRequest, SpriteSliceMode, SpriteSliceRequest, SpriteToolError, sprite_atlas,
-        sprite_slice,
+        SpriteAtlasRequest, SpriteSliceMode, SpriteSliceRequest, sprite_atlas, sprite_slice,
     };
     if options.paths.len() != 1 {
         return Ok(Report::error(
@@ -86,11 +199,19 @@ pub(super) fn run_sprite_action(
             format!("expected a single source path for {action}"),
         ));
     }
-    let resolve = |path: &Path| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            project.join(path)
+    let (source, output) = match sprite_paths(
+        project,
+        &options.paths[0],
+        options.output.as_deref(),
+        action == "sprite-slice",
+    ) {
+        Ok(paths) => paths,
+        Err(e) => {
+            return Ok(Report::error(
+                sprite_failure(&e),
+                "nara.asset.sprite_path",
+                e.to_string(),
+            ));
         }
     };
     if action == "sprite-slice" {
@@ -130,17 +251,7 @@ pub(super) fn run_sprite_action(
                 ));
             }
         };
-        let source = resolve(&options.paths[0]);
-        let output = match options.output.as_deref() {
-            Some(path) => resolve(path),
-            None => {
-                let stem = source
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("sprite");
-                source.with_file_name(format!("{stem}.flipbook.ron"))
-            }
-        };
+        let output = output.ok_or("missing slice output")?;
         let request = SpriteSliceRequest {
             source,
             output,
@@ -159,11 +270,7 @@ pub(super) fn run_sprite_action(
                 "report": report,
             }))),
             Err(error) => {
-                let kind = if matches!(error, SpriteToolError::InvalidRequest(_)) {
-                    FailureKind::Usage
-                } else {
-                    FailureKind::Domain
-                };
+                let kind = sprite_failure(&error);
                 Ok(Report::error(
                     kind,
                     "nara.asset.sprite_slice",
@@ -173,10 +280,9 @@ pub(super) fn run_sprite_action(
         };
     }
 
-    let source_dir = resolve(&options.paths[0]);
-    let (output_dir, stem) = match options.output.as_deref() {
-        Some(path) => {
-            let resolved = resolve(path);
+    let source_dir = source;
+    let (output_dir, stem) = match output {
+        Some(resolved) => {
             let is_file_hint = resolved
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -256,11 +362,7 @@ pub(super) fn run_sprite_action(
         ])
         .failed(FailureKind::Domain)),
         Err(error) => {
-            let kind = if matches!(error, SpriteToolError::InvalidRequest(_)) {
-                FailureKind::Usage
-            } else {
-                FailureKind::Domain
-            };
+            let kind = sprite_failure(&error);
             Ok(Report::error(
                 kind,
                 "nara.asset.sprite_atlas",

@@ -49,8 +49,9 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara inspect export-profile [project] [--preset <name>] [--target host|web]"),
 ("asset", "nara asset probe <path> [--max-ram-mb N]
   nara asset plan <path> [--target-height <meters>] [--max-ram-mb N]
-  nara asset sprite-slice <source> [--cols N] [--rows N] [--cell-width N] [--cell-height N] [--alpha-islands] [--dry-run] [--output <path>]
-  nara asset sprite-atlas <source>... [--padding N] [--extrude N] [--max-size N] [--allow-rotation] [--dry-run] [--output <path>]
+  nara asset sprite-slice <source> (--cols N --rows N | --cell-width N --cell-height N | --alpha-islands) [--dry-run] [--overwrite] [--output <path>]
+    Choose exactly one of the three mutually exclusive slicing modes.
+  nara asset sprite-atlas <source_dir> [--padding N] [--extrude N] [--max-size N] [--allow-rotation] [--dry-run] [--overwrite] [--output <path>]
   nara asset <apply|mv|cp> <source> [destination] [--dry-run]
   nara asset shader-scaffold <2d|3d|post|ui>"),
 ("mcp", "nara mcp serve [project] [--trusted] [--editor-ipc]"),

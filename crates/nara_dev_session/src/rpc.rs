@@ -363,7 +363,37 @@ fn parse(method: &str, mut args: Value) -> Result<Command, DevSessionError> {
             }
             serde_json::from_value(args).map(Command::Run)
         }
-        "patch" => serde_json::from_value(args).map(Command::Patch),
+        "patch" => {
+            if fields.get("op").is_some_and(|op| op == "multi_mesh_write") {
+                let epoch = fields
+                    .get("key")
+                    .and_then(|key| key.get("session_epoch"))
+                    .cloned();
+                if let Some(target) = fields.get_mut("target").and_then(Value::as_object_mut) {
+                    if target
+                        .remove("component")
+                        .is_some_and(|id| id != "nara.MultiMesh3d")
+                    {
+                        return Err(DevSessionError::InvalidSpec(
+                            "expected nara.MultiMesh3d".into(),
+                        ));
+                    }
+                    if let Some(epoch) = epoch {
+                        target.entry("session_epoch").or_insert(epoch);
+                    }
+                    if let Some(revision) = target.remove("expected_revision")
+                        && target
+                            .insert("instance_revision".into(), revision)
+                            .is_some()
+                    {
+                        return Err(DevSessionError::InvalidSpec(
+                            "duplicate instance revision".into(),
+                        ));
+                    }
+                }
+            }
+            serde_json::from_value(args).map(Command::Patch)
+        }
         "sync" => serde_json::from_value(args).map(Command::Sync),
         "checkpoint" => serde_json::from_value(args).map(Command::Checkpoint),
         _ => {
@@ -485,6 +515,8 @@ pub fn classify_response(response: &SessionRpcResponse) -> CommandOutcome {
                 Applied | Reverted | Recorded => None,
                 Rejected => Some("nara.patch.rejected"),
                 NotFoundOrExpired => Some("nara.patch.not_found_or_expired"),
+                Expired => Some("nara.patch.expired"),
+                AlreadyReverted => Some("nara.patch.already_reverted"),
                 StaleRevision => Some("nara.patch.stale_revision"),
                 DigestMismatch => Some("nara.patch.digest_mismatch"),
                 SessionMismatch => Some("nara.patch.session_mismatch"),

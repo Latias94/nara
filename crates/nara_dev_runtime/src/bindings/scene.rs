@@ -184,12 +184,20 @@ fn observe(
         if q.view == ObserveView::Entities {
             #[cfg(feature = "render-data")]
             if let Some(multi) = w.get::<nara_render_data::MultiMesh3d>(e) {
+                let live = w
+                    .get_resource::<SceneManager>()
+                    .and_then(|manager| manager.address_of(w, e));
+                item["identity_verified"] = json!(live.is_some());
                 item["multi_mesh"] = json!({
                     "instance_count": multi.instances.as_slice().len(),
                     "instance_revision": multi.instances.revision(),
-                    "scene_instance": scene,
-                    "entity_uuid": uuid,
                 });
+                if let Some(address) = live {
+                    item["multi_mesh"]["scene_instance"] = json!(address.instance.raw());
+                    item["multi_mesh"]["entity_uuid"] = json!(address.entity.to_string());
+                } else {
+                    item["entity"] = json!(format!("{e:?}"));
+                }
             }
             if let Some(t) = w.get::<Transform>(e) {
                 item["transform"] = json!(t.matrix().to_cols_array())

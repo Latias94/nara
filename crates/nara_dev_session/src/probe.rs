@@ -214,6 +214,9 @@ pub fn run_isolated_probe(
     stop: impl FnMut() -> bool,
 ) -> ProbeReport {
     let mut partial = empty_report(&request.path, "unknown");
+    let Ok(root) = project_root(request) else {
+        return invalid_root(partial);
+    };
     let target_path = resolve_target_path(request);
     if let Ok(meta) = fs::metadata(&target_path) {
         partial.file_bytes = meta.len();
@@ -238,16 +241,12 @@ pub fn run_isolated_probe(
         max_stdout_bytes: request.limits.max_report_bytes,
         max_stderr_bytes: MAX_STDERR_BYTES,
     };
-    let work_dir = request
-        .project_root
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
+    let work_dir = root
         .or_else(|| {
             target_path
                 .parent()
-                .map(Path::to_path_buf)
                 .filter(|p| p.is_dir())
+                .map(Path::to_path_buf)
         })
         .unwrap_or_else(env::temp_dir);
     let run = match exchange_isolated(
@@ -455,6 +454,31 @@ fn write_report_bounded(report: &ProbeReport, max_bytes: usize) -> io::Result<()
     stdout.flush()
 }
 
+fn project_root(request: &ProbeRequest) -> io::Result<Option<PathBuf>> {
+    request
+        .project_root
+        .as_deref()
+        .map(|root| {
+            let path = Path::new(root).canonicalize()?;
+            if !path.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(path)
+        })
+        .transpose()
+}
+
+fn invalid_root(mut report: ProbeReport) -> ProbeReport {
+    report.status = ProbeStatus::InvalidInput;
+    report.diagnostics.push(diag(
+        "nara.probe.invalid_project_root",
+        "error",
+        "Project root must resolve to an existing directory",
+        Some(&report.path),
+    ));
+    report
+}
+
 /// Layered header-first untrusted asset probe (safe to call in-process for tests or inside worker).
 pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
     let target = resolve_target_path(request);
@@ -476,10 +500,13 @@ pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
     }
 
     // Refuse symlink escapes outside project_root when project_root is provided.
-    if let Some(root) = request.project_root.as_deref()
-        && let (Ok(canon_root), Ok(canon_target)) =
-            (Path::new(root).canonicalize(), target.canonicalize())
-        && !canon_target.starts_with(&canon_root)
+    let Ok(root) = project_root(request) else {
+        return invalid_root(report);
+    };
+    if let Some(root) = &root
+        && !target
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(root))
     {
         report.status = ProbeStatus::InvalidInput;
         report.diagnostics.push(diag(
@@ -545,7 +572,7 @@ pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
         return probe_audio(&target, report);
     }
     if lower.ends_with(".glb") || lower.ends_with(".gltf") {
-        return probe_gltf_or_glb(&target, request, report);
+        return probe_gltf_or_glb(&target, request, root, report);
     }
     if lower.ends_with(".obj") || lower.ends_with(".ply") || lower.ends_with(".stl") {
         return probe_mesh_container(&target, &lower, &request.limits, report);
@@ -1040,9 +1067,26 @@ fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<usize, usize> {
     Ok(max_seen)
 }
 
-fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeReport) -> ProbeReport {
+fn invalid_glb(mut report: ProbeReport, reason: impl Into<String>) -> ProbeReport {
+    report.status = ProbeStatus::InvalidInput;
+    report.diagnostics.push(diag(
+        "nara.probe.invalid_glb",
+        "error",
+        reason,
+        Some(&report.path),
+    ));
+    report
+}
+
+fn probe_gltf_or_glb(
+    path: &Path,
+    request: &ProbeRequest,
+    root: Option<PathBuf>,
+    mut report: ProbeReport,
+) -> ProbeReport {
     let limits = &request.limits;
     let is_glb = request.path.to_ascii_lowercase().ends_with(".glb");
+    let mut container = None;
     let json_bytes = if is_glb {
         let mut file = match File::open(path) {
             Ok(f) => f,
@@ -1091,6 +1135,16 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
             ));
             return report;
         }
+        let total = u64::from(u32::from_le_bytes(header[8..12].try_into().unwrap()));
+        if total != report.file_bytes
+            || !total.is_multiple_of(4)
+            || !chunk_len.is_multiple_of(4)
+            || (chunk_len as u64)
+                .checked_add(20)
+                .is_none_or(|end| end > total)
+        {
+            return invalid_glb(report, "Inconsistent GLB header or JSON chunk length");
+        }
         if chunk_len > limits.max_gltf_json_bytes {
             return fail_limit(
                 report,
@@ -1114,6 +1168,7 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
             ));
             return report;
         }
+        container = Some(file);
         buf
     } else {
         if report.file_bytes as usize > limits.max_gltf_json_bytes {
@@ -1171,6 +1226,13 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
         }
     };
 
+    let bin = match container {
+        Some(file) => match gltf::glb_bin(file, &doc) {
+            Ok(bin) => bin,
+            Err(e) => return invalid_glb(report, e.to_string()),
+        },
+        None => None,
+    };
     let gltf_version = doc
         .get("asset")
         .and_then(|a| a.get("version"))
@@ -1238,11 +1300,7 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
 
     // Check companion closure (external buffers & images) strictly inside root.
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let root_canon = request
-        .project_root
-        .as_deref()
-        .and_then(|r| Path::new(r).canonicalize().ok())
-        .or_else(|| base_dir.canonicalize().ok());
+    let root_canon = root.or_else(|| path.canonicalize().ok()?.parent().map(Path::to_path_buf));
     let mut seen_companions = BTreeSet::new();
     let mut decoded_buffer_bytes = 0u64;
     if let Some(buffers) = buffers {
@@ -1515,14 +1573,10 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
         }
     }
 
-    let buffers = gltf::Buffers::read(
-        path,
-        &doc,
-        is_glb.then_some(json_bytes.len()),
-        root_canon.as_deref(),
-        limits,
-    );
+    let buffers = gltf::Buffers::read(path, &doc, bin, root_canon.as_deref(), limits);
     gltf::inspect(&doc, &parent_of, &buffers, &mut facts);
+    // Bound work across channels, including repeated references to the same accessor.
+    let mut motion_budget = 65_536;
     // Inspect animation clips, root motion, and animation.rs hard-fail preflight checks.
     if let Some(animations) = animations {
         for (clip_idx, anim) in animations.iter().enumerate() {
@@ -1645,10 +1699,13 @@ fn probe_gltf_or_glb(path: &Path, request: &ProbeRequest, mut report: ProbeRepor
                             } else {
                                 targeted.insert(n);
                                 if target_path == "translation" && root_joint_nodes.contains(&n) {
-                                    has_root_motion |= sampler_idx
-                                        .and_then(|i| samplers?.get(i))
-                                        .and_then(|sampler| buffers.moves(sampler))
-                                        .unwrap_or(true);
+                                    has_root_motion = has_root_motion
+                                        || sampler_idx
+                                            .and_then(|i| samplers?.get(i))
+                                            .and_then(|sampler| {
+                                                buffers.moves(sampler, &mut motion_budget)
+                                            })
+                                            .unwrap_or(true);
                                 }
                             }
                         }
@@ -2035,6 +2092,110 @@ mod tests {
             "expected preflight catches for zero keyframes / negative min / out-of-range node: {:?}",
             model.animation_preflight_issues
         );
+    }
+
+    #[test]
+    fn empty_scene_excludes_unreferenced_meshes_and_explicit_root_must_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.gltf");
+        let mut doc = json!({"asset":{"version":"2.0"},
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "accessors":[{"type":"VEC3","componentType":5126,"count":3,"min":[0,0,0],"max":[1,1,1]}]});
+        let mut request = ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: path.to_str().unwrap().into(),
+            project_root: None,
+            limits: Default::default(),
+        };
+        fs::write(&path, doc.to_string()).unwrap();
+        assert!(
+            probe_asset_in_process(&request)
+                .model
+                .unwrap()
+                .rest_bounds
+                .is_some()
+        );
+        doc["scenes"] = json!([{"nodes":[]}]);
+        fs::write(&path, doc.to_string()).unwrap();
+        assert!(
+            probe_asset_in_process(&request)
+                .model
+                .unwrap()
+                .rest_bounds
+                .is_none()
+        );
+        doc["nodes"] = json!([{}]);
+        doc["scenes"] = json!([{"nodes":[0]}]);
+        fs::write(&path, doc.to_string()).unwrap();
+        assert!(
+            probe_asset_in_process(&request)
+                .model
+                .unwrap()
+                .rest_bounds
+                .is_none()
+        );
+        for root in [dir.path().join("missing"), path] {
+            request.project_root = Some(root.to_str().unwrap().into());
+            let report = probe_asset_in_process(&request);
+            assert_eq!(report.status, ProbeStatus::InvalidInput);
+            assert_eq!(
+                report.diagnostics[0].code,
+                "nara.probe.invalid_project_root"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_glb_headers_chunks_and_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.glb");
+        let request = ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: path.to_str().unwrap().into(),
+            project_root: None,
+            limits: Default::default(),
+        };
+        let mut doc = json!({"asset":{"version":"2.0"},"buffers":[{"byteLength":1}]})
+            .to_string()
+            .into_bytes();
+        doc.resize(doc.len().next_multiple_of(4), b' ');
+        let chunk = 20 + doc.len();
+        let total = (chunk + 12) as u32;
+        let mut valid = b"glTF".to_vec();
+        valid.extend(2u32.to_le_bytes());
+        valid.extend(total.to_le_bytes());
+        valid.extend((doc.len() as u32).to_le_bytes());
+        valid.extend(b"JSON");
+        valid.extend(&doc);
+        valid.extend(4u32.to_le_bytes());
+        valid.extend(b"BIN\0\x01\0\0\0");
+        fs::write(&path, &valid).unwrap();
+        assert_eq!(probe_asset_in_process(&request).status, ProbeStatus::Ok);
+        let reject = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            let report = probe_asset_in_process(&request);
+            assert_eq!(report.status, ProbeStatus::InvalidInput);
+            assert_eq!(report.diagnostics[0].code, "nara.probe.invalid_glb");
+        };
+        for (at, n) in [
+            (8, total + 4),
+            (8, total - 4),
+            (12, doc.len() as u32 - 1),
+            (12, u32::MAX - 3),
+            (chunk, 8),
+            (chunk, 3),
+            (chunk, 0),
+            (chunk + 8, 257),
+        ] {
+            let mut bytes = valid.clone();
+            bytes[at..at + 4].copy_from_slice(&n.to_le_bytes());
+            reject(&bytes);
+        }
+        for end in [chunk, chunk + 4, chunk + 8] {
+            let mut bytes = valid[..end].to_vec();
+            bytes[8..12].copy_from_slice(&(end as u32).to_le_bytes());
+            reject(&bytes);
+        }
     }
 
     #[test]

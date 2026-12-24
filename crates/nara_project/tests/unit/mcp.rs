@@ -338,6 +338,30 @@ fn tool_list_is_exact_and_below_eight_kib() {
             assert!(schema.get(field).is_some(), "{name} {field}");
         }
     }
+    let patch = props("nara_patch");
+    assert_eq!(patch["target"]["type"], "object");
+    for field in [
+        "scene_instance",
+        "entity_uuid",
+        "component",
+        "instance_index",
+        "expected_revision",
+        "instance_revision",
+        "session_epoch",
+    ] {
+        let kind = if matches!(field, "entity_uuid" | "component") {
+            "string"
+        } else {
+            "integer"
+        };
+        assert_eq!(patch["target"]["properties"][field]["type"], kind);
+    }
+    for (field, len) in [("transform", 16), ("color", 4), ("custom", 4)] {
+        assert_eq!(
+            patch[field],
+            json!({"type":"array", "items":{"type":"number"}, "minItems":len,"maxItems":len})
+        );
+    }
     let capture =
         &tools.iter().find(|t| t["name"] == "nara_capture").unwrap()["inputSchema"]["properties"];
     assert_eq!(capture["fret_file"]["type"], "string");

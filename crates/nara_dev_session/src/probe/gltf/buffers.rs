@@ -1,6 +1,72 @@
 use super::*;
 use std::io::{Seek, SeekFrom};
 
+/// Validate every trailing chunk before inspecting any buffer. The returned file
+/// remains positioned at the verified BIN payload, excluding alignment padding.
+pub(crate) fn glb_bin(mut file: File, doc: &Value) -> io::Result<Option<File>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid GLB chunk layout or BIN length",
+        )
+    };
+    let total = file.metadata()?.len();
+    let mut offset = file.stream_position()?;
+    let buffers = list(doc, "buffers");
+    let mut declared = None;
+    for (i, buffer) in buffers.iter().enumerate() {
+        if buffer.get("uri").is_none() {
+            if i != 0 {
+                return Err(invalid());
+            }
+            declared = Some(buffer["byteLength"].as_u64().ok_or_else(invalid)?);
+        }
+    }
+    let mut bin = None;
+    let mut second = true;
+    while offset < total {
+        let start = offset
+            .checked_add(8)
+            .filter(|&n| n <= total)
+            .ok_or_else(invalid)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header)?;
+        let length = u64::from(u32::from_le_bytes(header[..4].try_into().unwrap()));
+        offset = start
+            .checked_add(length)
+            .filter(|&end| end <= total && end.is_multiple_of(4))
+            .ok_or_else(invalid)?;
+        match &header[4..] {
+            b"BIN\0" if second => {
+                let len = declared.ok_or_else(invalid)?;
+                let pad = length
+                    .checked_sub(len)
+                    .filter(|&n| n <= 3)
+                    .ok_or_else(invalid)?;
+                file.seek(SeekFrom::Start(offset - pad))?;
+                let mut padding = [0; 3];
+                file.read_exact(&mut padding[..pad as usize])?;
+                if padding != [0; 3] {
+                    return Err(invalid());
+                }
+                bin = Some(start);
+            }
+            b"BIN\0" | b"JSON" => return Err(invalid()),
+            _ => (), // glTF readers must ignore unknown chunks.
+        }
+        second = false;
+    }
+    if let Some(start) = bin {
+        file.seek(SeekFrom::Start(start))?;
+        Ok(Some(file))
+    } else if declared.is_some() {
+        Err(invalid())
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) struct Buffers<'a> {
     doc: &'a Value,
     data: Vec<Option<Vec<u8>>>,
@@ -83,7 +149,7 @@ impl<'a> Buffers<'a> {
     pub(crate) fn read(
         path: &Path,
         doc: &'a Value,
-        json_len: Option<usize>,
+        mut bin: Option<File>,
         root: Option<&Path>,
         limits: &ProbeLimits,
     ) -> Self {
@@ -112,18 +178,7 @@ impl<'a> Buffers<'a> {
                         }
                         File::open(p).ok()?
                     }
-                    None if i == 0 => {
-                        let mut f = File::open(path).ok()?;
-                        f.seek(SeekFrom::Start(20 + json_len? as u64)).ok()?;
-                        let mut h = [0; 8];
-                        f.read_exact(&mut h).ok()?;
-                        if &h[4..] != b"BIN\0"
-                            || (u32::from_le_bytes(h[..4].try_into().ok()?) as usize) < len
-                        {
-                            return None;
-                        }
-                        f
-                    }
+                    None if i == 0 => bin.take()?,
                     _ => return None,
                 };
                 if file
@@ -194,7 +249,7 @@ impl<'a> Buffers<'a> {
         let t = f32::from_le_bytes(a.read(a.count - 1)?);
         (a.kind == 5126 && t.is_finite() && t >= 0.).then_some(t)
     }
-    pub(crate) fn moves(&self, sampler: &Value) -> Option<bool> {
+    pub(crate) fn moves(&self, sampler: &Value, remaining: &mut usize) -> Option<bool> {
         let a = self.access(
             list(self.doc, "accessors").get(index(&sampler["output"])?)?,
             "VEC3",
@@ -207,20 +262,27 @@ impl<'a> Buffers<'a> {
         } else {
             1
         };
-        let count = a.count.checked_div(stride)?.checked_sub(1)?;
-        let sample = |i| {
-            let bytes = a.read::<12>(i * stride + stride / 2)?;
+        if !a.count.is_multiple_of(stride) {
+            return None;
+        }
+        let mut first = None;
+        for i in 0..a.count {
+            *remaining = remaining.checked_sub(1)?;
+            let bytes = a.read::<12>(i)?;
             let point = bytes
                 .as_chunks::<4>()
                 .0
                 .first_chunk::<3>()?
                 .map(f32::from_le_bytes);
-            point.iter().all(|v| v.is_finite()).then_some(point)
-        };
-        let first = sample(0)?;
-        let steps = count.min(32);
-        for i in 1..=steps {
-            if sample(i * count / steps)? != first {
+            if !point.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            if stride == 1 || i % 3 == 1 {
+                if point != *first.get_or_insert(point) {
+                    return Some(true);
+                }
+            } else if i != 0 && i + 1 != a.count && point != [0.; 3] {
+                // Only tangents facing a segment contribute to the Hermite curve.
                 return Some(true);
             }
         }
@@ -290,4 +352,33 @@ impl<'a> Buffers<'a> {
             (uv.is_none() || coords.is_some()).then_some(bad),
         ))
     }
+}
+
+#[test]
+fn motion_scans_all_keys_and_cubic_segment_tangents_within_budget() {
+    let check = |count: usize, moved: Option<usize>, interpolation: &str, mut budget| {
+        let doc = json!({"bufferViews":[{"buffer":0,"byteLength":count*12}],
+            "accessors":[{"bufferView":0,"type":"VEC3","componentType":5126,"count":count}]});
+        let mut bytes = vec![0; count * 12];
+        if let Some(i) = moved {
+            bytes[i * 12..i * 12 + 4].copy_from_slice(&1f32.to_le_bytes());
+        }
+        let buffers = Buffers {
+            doc: &doc,
+            data: vec![Some(bytes)],
+            scratch_limit: 0,
+        };
+        buffers.moves(
+            &json!({"output":0,"interpolation":interpolation}),
+            &mut budget,
+        )
+    };
+    assert_eq!(check(65, Some(1), "LINEAR", 65), Some(true));
+    assert_eq!(check(65, Some(1), "LINEAR", 2), Some(true));
+    assert_eq!(check(65, None, "LINEAR", 64), None);
+    assert_eq!(check(65, None, "LINEAR", 65), Some(false));
+    for i in [2, 3] {
+        assert_eq!(check(6, Some(i), "CUBICSPLINE", 6), Some(true));
+    }
+    assert_eq!(check(6, None, "CUBICSPLINE", 6), Some(false));
 }
