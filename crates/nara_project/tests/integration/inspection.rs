@@ -56,6 +56,23 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 #[test]
+fn metadata_inspection_skips_unavailable_external_importers() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    project(root);
+    let path = root.join("nara.toml");
+    fs::write(&path,
+        "[project]\nname = 'Fixture'\nversion = '1.0.0'\n[plugins.external_importers]\ntools = [{tool_id = 'vendor.tool', executable = 'missing-helper', extensions = ['foo'], version = '1'}]\n"
+    ).unwrap();
+    let before = snapshot(root);
+    let inspection = inspect_project(root).unwrap();
+    assert!(inspection.ok, "{:?}", inspection.diagnostics);
+    assert!(inspection.external_importers_skipped);
+    assert_eq!(inspection.plugin_ids, ["external_importers"]);
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
 fn project_inspection_lists_plugin_ids_in_order() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

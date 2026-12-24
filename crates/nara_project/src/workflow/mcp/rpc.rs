@@ -4,14 +4,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    super::diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity},
+    BackgroundOpManager,
     tools::{Tool, ToolOutput},
 };
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
 const MAX_RESPONSE_BYTES: usize = 262_144;
-const MAX_DUPLICATED_BYTES: usize = 64 * 1024;
 
 /// Reads one message while retaining at most one bounded request and recovering at the next LF.
 pub(super) fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
@@ -117,59 +116,70 @@ pub(super) fn send_error(output: &mut impl Write, id: &Value, error: RpcError) -
     .send(output)
 }
 
+pub(super) const fn response_cap(focused: bool) -> usize {
+    if focused { 16 * 1024 } else { 4 * 1024 }
+}
+
 pub(super) fn send_tool(
     output: &mut impl Write,
     id: &Value,
     tool: Tool,
     result: &ToolOutput,
+    ops: &BackgroundOpManager,
+    cap: usize,
 ) -> io::Result<()> {
-    let payload = Encoded::json(&result.value)?;
-    if payload.total_bytes <= MAX_DUPLICATED_BYTES {
-        let reply = encode_tool(id, result.ok, &result.value, payload.text()?)?;
-        if reply.fits() {
-            return reply.send(output);
-        }
-    }
-    let text = result.summary(tool);
-    let reply = encode_tool(id, result.ok, &result.value, Some(&text))?;
-    if reply.fits() {
-        let preview = result.truncated(payload.total_bytes, tool.narrowing_hint());
-        let content = serde_json::to_string(&preview)?;
-        let with_preview = encode_tool(id, result.ok, &result.value, Some(&content))?;
-        if with_preview.fits() {
-            return with_preview.send(output);
-        }
+    let payload = serde_json::to_string(&result.value)?;
+    let reply = encode_tool(id, result.ok, &payload)?;
+    if reply.total_bytes < cap {
         return reply.send(output);
     }
-    let total_bytes = reply.total_bytes;
-    let hint = tool.narrowing_hint();
-    let summary = result.truncated(total_bytes, hint);
-    let reply = encode_tool(id, result.ok, &summary, None)?;
-    if reply.fits() {
-        return reply.send(output);
-    }
-    let minimal = json!({
-        "schema_version": DIAGNOSTICS_SCHEMA_VERSION,
-        "ok": result.ok, "truncated": true, "total_bytes": total_bytes, "hint": hint,
-        "diagnostics": [Diagnostic::new(
-            "nara.mcp.response_truncated",
-            if result.ok { DiagnosticSeverity::Info }
-            else { DiagnosticSeverity::Error },
-            "mcp", "The full report exceeded the MCP response limit.",
-        )],
+    let revision = "1";
+    let report_id = ops.store_report(&result.value, revision);
+    let mut summary = json!({
+        "ok": result.ok, "truncated": true, "total_bytes": payload.len(),
+        "report_id": report_id, "revision": revision, "next_cursor": 0,
+        "summary": result.summary(tool), "diagnostics": result.preview(),
+        "hint": "Use nara_read with report_id and cursor to paginate.",
     });
-    encode_tool(id, result.ok, &minimal, None)?.send(output)
+    if report_id.is_none() {
+        summary["hint"] = json!("Report exceeds the session report storage limit.");
+    }
+    let reduced = encode_tool(id, result.ok, &serde_json::to_string(&summary)?)?;
+    if reduced.total_bytes < cap {
+        return reduced.send(output);
+    }
+    summary["diagnostics"] = json!([]);
+    summary["summary"] = json!(tool.name());
+    encode_tool(id, result.ok, &serde_json::to_string(&summary)?)?.send(output)
 }
 
-fn encode_tool(id: &Value, ok: bool, value: &Value, text: Option<&str>) -> io::Result<Encoded> {
-    let contents;
-    let text = match text {
-        Some(text) => text,
-        None => {
-            contents = serde_json::to_string(value)?;
-            &contents
-        }
-    };
+pub(super) fn fits_tool(id: &Value, result: &ToolOutput, cap: usize) -> bool {
+    serde_json::to_string(&result.value)
+        .and_then(|text| serde_json::to_vec(&tool_reply(id, result.ok, &text)))
+        .is_ok_and(|wire| wire.len() < cap)
+}
+
+pub(super) fn fit_report_page(id: &Value, result: &mut ToolOutput, cap: usize) {
+    while !fits_tool(id, result, cap) {
+        let Some(chunk) = result.value["chunk"]
+            .as_str()
+            .filter(|chunk| !chunk.is_empty())
+        else {
+            break;
+        };
+        let prefix = &chunk[..chunk.floor_char_boundary(chunk.len() / 2)];
+        let next_cursor = result.value["cursor"].as_u64().unwrap_or(0) + prefix.len() as u64;
+        result.value["chunk"] = json!(prefix);
+        result.value["next_cursor"] = json!(next_cursor);
+        result.value["has_more"] = json!(true);
+    }
+}
+
+fn encode_tool(id: &Value, ok: bool, text: &str) -> io::Result<Encoded> {
+    Encoded::json(&tool_reply(id, ok, text))
+}
+
+fn tool_reply<'a>(id: &'a Value, ok: bool, text: &'a str) -> Reply<'a, impl Serialize + 'a> {
     #[derive(Serialize)]
     struct Content<'a> {
         r#type: &'static str,
@@ -180,11 +190,10 @@ fn encode_tool(id: &Value, ok: bool, value: &Value, text: Option<&str>) -> io::R
     #[serde(rename_all = "camelCase")]
     struct ResultBody<'a> {
         content: [Content<'a>; 1],
-        structured_content: &'a Value,
         is_error: bool,
     }
 
-    Encoded::json(&Reply {
+    Reply {
         jsonrpc: "2.0",
         id,
         result: ResultBody {
@@ -192,13 +201,11 @@ fn encode_tool(id: &Value, ok: bool, value: &Value, text: Option<&str>) -> io::R
                 r#type: "text",
                 text,
             }],
-            structured_content: value,
             is_error: !ok,
         },
-    })
+    }
 }
 
-/// Counts the untruncated JSON bytes while retaining only what fits in one response line.
 #[derive(Default)]
 struct Encoded {
     bytes: Vec<u8>,
@@ -214,12 +221,6 @@ impl Encoded {
 
     fn fits(&self) -> bool {
         self.total_bytes < MAX_RESPONSE_BYTES
-    }
-
-    fn text(&self) -> io::Result<Option<&str>> {
-        std::str::from_utf8(&self.bytes)
-            .map(Some)
-            .map_err(io::Error::other)
     }
 
     fn send(self, output: &mut impl Write) -> io::Result<()> {
