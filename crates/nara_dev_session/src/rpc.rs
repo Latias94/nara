@@ -21,29 +21,49 @@ pub(super) struct Inbox {
     events: VecDeque<DevEventEnvelope>,
     local_drops: u64,
     channel_drops: u64,
-    reply: Option<DevChannelFrame>,
+    reply: Option<io::Result<SessionRpcResponse>>,
 }
 
 impl Inbox {
     // The exclusive session borrow permits just one in-flight RPC. Late replies to
     // expired calls must never satisfy another call (including a control request).
-    pub(super) fn accept(&mut self, frame: DevChannelFrame, waiting: Option<u64>) -> bool {
+    pub(super) fn accept(
+        &mut self,
+        frame: DevChannelFrame,
+        waiting: Option<u64>,
+        last_runtime_dropped: &mut u64,
+    ) -> bool {
         match frame.topic.as_str() {
-            TOPIC_SESSION_RPC
-                if frame.kind == DevFrameKind::Ack && waiting == Some(frame.sequence) =>
-            {
-                self.reply = Some(frame);
-                return true;
+            TOPIC_SESSION_RPC if frame.kind == DevFrameKind::Ack => {
+                let reply = wire::decode_response(&frame);
+                // Late acknowledgements can still advance the cumulative loss counter.
+                let drops = match &reply {
+                    Ok(SessionRpcResponse::Observe(r)) => r.stamp.runtime_dropped_events,
+                    Ok(SessionRpcResponse::Run(r)) => r.stamp.runtime_dropped_events,
+                    Ok(SessionRpcResponse::Checkpoint(r)) => r.stamp.runtime_dropped_events,
+                    Ok(SessionRpcResponse::Patch(r)) => r.stamp.runtime_dropped_events,
+                    _ => 0,
+                };
+                if drops > *last_runtime_dropped {
+                    self.local_drops = self
+                        .local_drops
+                        .saturating_add(drops - *last_runtime_dropped);
+                    *last_runtime_dropped = drops;
+                }
+                if waiting == Some(frame.sequence) {
+                    self.reply = Some(reply);
+                    return true;
+                }
             }
             TOPIC_EVENTS => match wire::decode_event(&frame) {
                 Ok(event) => {
                     if self.events.len() == EVENT_CAPACITY {
                         self.events.pop_front();
-                        self.local_drops += 1;
+                        self.local_drops = self.local_drops.saturating_add(1);
                     }
                     self.events.push_back(event);
                 }
-                Err(_) => self.local_drops += 1,
+                Err(_) => self.local_drops = self.local_drops.saturating_add(1),
             },
             _ => {}
         }
@@ -61,6 +81,7 @@ impl DevSession {
         &mut self,
         request: SessionRpcRequest,
         timeout: Duration,
+        cancel: impl Fn() -> bool,
     ) -> Result<SessionRpcResponse, DevSessionError> {
         if self.process.is_none() {
             return Err(DevSessionError::Closed);
@@ -68,19 +89,22 @@ impl DevSession {
         let start = Instant::now();
         let frame = wire::encode_request(&request)
             .map_err(|e| DevSessionError::InvalidSpec(e.to_string()))?;
-        let seq = loop {
-            match self.channel.send_frame(frame.clone()) {
-                Ok(seq) => break seq,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.wait_control(start, timeout)?
-                }
-                Err(e) => return Err(e.into()),
-            }
-        };
+        let mut seq = None;
         loop {
-            self.receive(None, Some(seq))?;
+            if cancel() {
+                let _ = self.stop();
+                return Err(DevSessionError::Cancelled);
+            }
+            if seq.is_none() {
+                match self.channel.send_frame(frame.clone()) {
+                    Ok(id) => seq = Some(id),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            self.receive(None, seq)?;
             if let Some(reply) = self.inbox.reply.take() {
-                return match wire::decode_response(&reply)? {
+                return match reply? {
                     SessionRpcResponse::Error { code, message } => {
                         Err(DevSessionError::Rejected(format!("{code}: {message}")))
                     }
@@ -92,20 +116,61 @@ impl DevSession {
     }
 
     pub fn observe(&mut self, request: ObserveRequest) -> Result<ObserveResponse, DevSessionError> {
-        match self.rpc(SessionRpcRequest::Observe(request), CONTROL_TIMEOUT)? {
+        self.observe_cancellable(request, || false)
+    }
+
+    /// Cancellation retires the session, including any outstanding runtime work.
+    pub fn observe_cancellable(
+        &mut self,
+        request: ObserveRequest,
+        cancel: impl Fn() -> bool,
+    ) -> Result<ObserveResponse, DevSessionError> {
+        match self.rpc(SessionRpcRequest::Observe(request), CONTROL_TIMEOUT, cancel)? {
             SessionRpcResponse::Observe(response) => Ok(response),
             _ => Err(wrong_reply()),
         }
     }
 
     pub fn run_op(&mut self, op: RunOp) -> Result<RunResponse, DevSessionError> {
+        self.run_op_cancellable(op, || false)
+    }
+
+    pub fn run_op_cancellable(
+        &mut self,
+        op: RunOp,
+        cancel: impl Fn() -> bool,
+    ) -> Result<RunResponse, DevSessionError> {
+        self.run_with_timeout(op, RUN_TIMEOUT, cancel)
+    }
+
+    pub fn run_op_with_timeout(
+        &mut self,
+        op: RunOp,
+        timeout: Duration,
+    ) -> Result<RunResponse, DevSessionError> {
+        self.run_with_timeout(op, timeout, || false)
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        op: RunOp,
+        timeout: Duration,
+        cancel: impl Fn() -> bool,
+    ) -> Result<RunResponse, DevSessionError> {
         let lease_id = self.lease()?;
         match self.rpc(
             SessionRpcRequest::Run(RunRequest { lease_id, op }),
-            RUN_TIMEOUT,
-        )? {
-            SessionRpcResponse::Run(response) => Ok(response),
-            _ => Err(wrong_reply()),
+            timeout,
+            cancel,
+        ) {
+            Ok(SessionRpcResponse::Run(response)) => Ok(response),
+            Ok(_) => Err(wrong_reply()),
+            Err(error @ DevSessionError::ControlTimedOut) => {
+                // A batch may still be advancing ticks, even if its receipt never arrived.
+                let _ = self.stop();
+                Err(error)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -114,6 +179,7 @@ impl DevSession {
         match self.rpc(
             SessionRpcRequest::Patch(PatchRequest { lease_id, op }),
             CONTROL_TIMEOUT,
+            || false,
         )? {
             SessionRpcResponse::Patch(response) => Ok(response),
             _ => Err(wrong_reply()),
@@ -125,6 +191,16 @@ impl DevSession {
         target_stage: ReloadSyncStage,
         paths: Vec<String>,
         timeout: Duration,
+    ) -> Result<ReloadSyncReceipt, DevSessionError> {
+        self.sync_cancellable(target_stage, paths, timeout, || false)
+    }
+
+    pub fn sync_cancellable(
+        &mut self,
+        target_stage: ReloadSyncStage,
+        paths: Vec<String>,
+        timeout: Duration,
+        cancel: impl Fn() -> bool,
     ) -> Result<ReloadSyncReceipt, DevSessionError> {
         let lease_id = self.lease()?;
         let timeout_ms = Some(timeout.as_millis().try_into().map_err(|_| {
@@ -140,6 +216,7 @@ impl DevSession {
         match self.rpc(
             SessionRpcRequest::Sync(req),
             timeout.saturating_add(CONTROL_TIMEOUT),
+            cancel,
         )? {
             SessionRpcResponse::Sync(response) => Ok(response),
             _ => Err(wrong_reply()),
@@ -155,6 +232,7 @@ impl DevSession {
         match self.rpc(
             SessionRpcRequest::Checkpoint(CheckpointRequest { lease_id, op }),
             CONTROL_TIMEOUT,
+            || false,
         )? {
             SessionRpcResponse::Checkpoint(response) => Ok(response),
             _ => Err(wrong_reply()),
@@ -338,17 +416,133 @@ impl DevSession {
     }
 
     /// Dispatch a supervisor command. Only the session owner supplies the lease.
-    pub fn command(&mut self, method: &str, args: Value) -> Result<Value, DevSessionError> {
-        Ok(match parse(method, args)? {
-            Command::Observe(req) => json!(self.observe(*req)?),
-            Command::Run(op) => json!(self.run_op(op)?),
-            Command::Patch(op) => json!(self.patch(op)?),
-            Command::Sync(req) => json!(self.sync(
+    pub fn command(
+        &mut self,
+        method: &str,
+        args: Value,
+    ) -> Result<CommandOutcome, DevSessionError> {
+        self.command_cancellable(method, args, || false)
+    }
+
+    pub fn command_cancellable(
+        &mut self,
+        method: &str,
+        args: Value,
+        cancel: impl Fn() -> bool,
+    ) -> Result<CommandOutcome, DevSessionError> {
+        let response = match parse(method, args)? {
+            Command::Observe(req) => {
+                SessionRpcResponse::Observe(self.observe_cancellable(*req, cancel)?)
+            }
+            Command::Run(op) => SessionRpcResponse::Run(self.run_op_cancellable(op, cancel)?),
+            Command::Patch(op) => SessionRpcResponse::Patch(self.patch(op)?),
+            Command::Sync(req) => SessionRpcResponse::Sync(self.sync_cancellable(
                 req.stage,
                 req.paths,
-                Duration::from_millis(req.timeout_ms.unwrap_or(5000))
+                Duration::from_millis(req.timeout_ms.unwrap_or(5000)),
+                cancel,
             )?),
-            Command::Checkpoint(op) => json!(self.checkpoint(op)?),
-        })
+            Command::Checkpoint(op) => SessionRpcResponse::Checkpoint(self.checkpoint(op)?),
+        };
+        Ok(classify_response(&response))
+    }
+}
+
+/// Business status is independent of successful transport and never replaces the receipt.
+#[derive(Debug)]
+pub struct CommandOutcome {
+    pub ok: bool,
+    pub error_code: Option<&'static str>,
+    pub message: Option<String>,
+    pub value: Value,
+}
+
+pub fn classify_response(response: &SessionRpcResponse) -> CommandOutcome {
+    use SessionRpcResponse::*;
+    let (value, failure) = match response {
+        Observe(r) => (json!(r), None),
+        Run(r) => {
+            let failure = if r.condition_met == Some(false) {
+                Some((
+                    "nara.run.condition_unmet",
+                    format!("Condition unmet after {} ticks", r.ticks_executed),
+                ))
+            } else {
+                r.action_receipts.iter().find(|a| !a.ok).map(|a| {
+                    (
+                        "nara.run.action_failed",
+                        a.error
+                            .clone()
+                            .unwrap_or_else(|| format!("Action {} failed", a.action_id)),
+                    )
+                })
+            };
+            (json!(r), failure)
+        }
+        Patch(r) => {
+            use PatchOutcomeStatus::*;
+            let code = match r.status {
+                Applied | Reverted | Recorded => None,
+                Rejected => Some("nara.patch.rejected"),
+                NotFoundOrExpired => Some("nara.patch.not_found_or_expired"),
+                DigestMismatch => Some("nara.patch.digest_mismatch"),
+                SessionMismatch => Some("nara.patch.session_mismatch"),
+            };
+            (
+                json!(r),
+                code.map(|c| {
+                    (
+                        c,
+                        r.error
+                            .clone()
+                            .unwrap_or_else(|| format!("Patch {:?}", r.status)),
+                    )
+                }),
+            )
+        }
+        Checkpoint(r) => {
+            use CheckpointOutcomeStatus::*;
+            let failure = match r.status {
+                Capabilities | Captured | Restored | Dropped => None,
+                Rejected => Some((
+                    "nara.checkpoint.rejected",
+                    r.reason
+                        .clone()
+                        .unwrap_or_else(|| "Checkpoint rejected".into()),
+                )),
+            };
+            (json!(r), failure)
+        }
+        Sync(r) => {
+            let code = match r.status {
+                ReloadSyncStatus::Ok => None,
+                ReloadSyncStatus::Partial => Some("nara.sync.partial"),
+                ReloadSyncStatus::Rejected => Some("nara.sync.rejected"),
+                ReloadSyncStatus::TimedOut => Some("nara.sync.timed_out"),
+            };
+            (
+                json!(r),
+                code.map(|c| {
+                    (
+                        c,
+                        format!(
+                            "Sync {:?} for {:?} ({:?})",
+                            r.status, r.target_stage, r.reason
+                        ),
+                    )
+                }),
+            )
+        }
+        Error { code, message } => (
+            json!(response),
+            Some(("nara.session.rejected", format!("{code}: {message}"))),
+        ),
+    };
+    let (error_code, message) = failure.unzip();
+    CommandOutcome {
+        ok: error_code.is_none(),
+        error_code,
+        message,
+        value,
     }
 }

@@ -184,6 +184,7 @@ impl Tool {
                 spool,
                 self,
                 &args,
+                || control.stop(),
             )
             .0;
         }

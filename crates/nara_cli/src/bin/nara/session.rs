@@ -194,16 +194,25 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(disconnected(action)),
         Err(e) => return Err(e.into()),
     };
+    let dir = project.join(".nara");
+    // Acquire in the same order as startup. The owner cannot change until the reply is consumed.
+    let guard = client_lock(&dir)?;
+    guard.try_lock().map_err(io::Error::from)?;
     match lock.try_lock_shared() {
         Ok(()) => return Ok(disconnected(action)),
         Err(fs::TryLockError::WouldBlock) => {}
         Err(e) => return Err(e.into()),
     }
-    let dir = project.join(".nara");
+    let state: Value = serde_json::from_slice(&open_and_read_bounded(
+        &dir.join("session-state.json"),
+        CONTROL_LIMIT,
+    )?)?;
     if action == "status" {
-        let data = open_and_read_bounded(&dir.join("session-state.json"), CONTROL_LIMIT)?;
-        return Ok(Report::new(serde_json::from_slice(&data)?));
+        return Ok(Report::new(state));
     }
+    let epoch = state["session_epoch"]
+        .as_str()
+        .ok_or("missing session epoch")?;
     if !matches!(
         action,
         "pause" | "resume" | "step" | "stop" | "observe" | "run" | "patch" | "sync" | "checkpoint"
@@ -214,21 +223,11 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
             format!("This supervisor does not expose {action}."),
         ));
     }
-    // Only the foreground owner talks to NDC1. Serialize requests across CLI processes.
-    let guard = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("session-client.lock"))?;
-    guard.try_lock().map_err(io::Error::from)?;
     let id = std::process::id();
     let path = dir.join("session-request.json");
     let response = dir.join("session-reply.json");
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos()
-        .to_string();
-    let request = json!({"pid":id,"nonce":nonce,"action":action,"ticks":options.ticks.unwrap_or(1),"arguments":options.arguments});
+    let nonce = nara_core::identity::try_uuid_v7()?.to_string();
+    let request = json!({"session_epoch":epoch,"pid":id,"nonce":nonce,"action":action,"ticks":options.ticks.unwrap_or(1),"arguments":options.arguments});
     let bytes = serde_json::to_vec(&request)?;
     if bytes.len() > CONTROL_LIMIT {
         return Err("session request too large".into());
@@ -245,15 +244,20 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         if let Ok(bytes) = open_and_read_bounded(&response, REPLY_LIMIT)
             && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
             && data["nonce"] == nonce
+            && data["session_epoch"] == epoch
         {
+            let mut report =
+                Report::new(data.get("result").cloned().unwrap_or_else(|| data.clone()));
             if let Some(message) = data["error"].as_str() {
-                return Ok(Report::error(
-                    FailureKind::Domain,
-                    "nara.session.rejected",
-                    message,
-                ));
+                let code = data["error_code"]
+                    .as_str()
+                    .unwrap_or("nara.session.rejected");
+                report.failure = Some(FailureKind::Domain);
+                report
+                    .diagnostics
+                    .push(Diagnostic::error(code, "session", message));
             }
-            return Ok(Report::new(data.get("result").cloned().unwrap_or(data)));
+            return Ok(report);
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -263,9 +267,97 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         "No reply from supervisor",
     ))
 }
+fn client_lock(dir: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("session-client.lock"))
+}
+
+fn dispatch_request(
+    session: &mut DevSession,
+    data: &Value,
+    status: &mut &'static str,
+) -> Result<Option<Value>, DevSessionError> {
+    let action = data["action"].as_str().unwrap_or_default();
+    match action {
+        "pause" => {
+            session.pause()?;
+            *status = "paused";
+        }
+        "resume" => {
+            session.resume()?;
+            *status = "running";
+        }
+        "step" => {
+            let ticks = serde_json::from_value(data["ticks"].clone())
+                .map_err(|e| DevSessionError::InvalidSpec(e.to_string()))?;
+            session.step_fixed(ticks)?;
+        }
+        "stop" => {
+            session.stop()?;
+            *status = "stopped";
+        }
+        "observe" | "run" | "patch" | "sync" | "checkpoint" => {
+            let outcome = session.command(action, data["arguments"].clone())?;
+            return Ok(Some(
+                json!({"result":outcome.value,"ok":outcome.ok,"error_code":outcome.error_code,"error":outcome.message}),
+            ));
+        }
+        _ => {
+            return Err(DevSessionError::InvalidSpec(
+                "invalid session action".into(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+// Consume bad files even when bounded reading or decoding fails. Only a parsed nonce
+// can identify a client to reply to. A stale epoch must never execute a command.
+fn handle_request(
+    path: &Path,
+    epoch: &str,
+    session: &mut DevSession,
+    status: &mut &'static str,
+    publish: impl Fn(&str, &DevSession) -> io::Result<Value>,
+) -> io::Result<Option<Value>> {
+    let bytes = open_and_read_bounded(path, CONTROL_LIMIT);
+    fs::remove_file(path)?;
+    let Ok(data) = bytes.and_then(|b| serde_json::from_slice::<Value>(&b).map_err(Into::into))
+    else {
+        return Ok(None);
+    };
+    let Some(nonce) = data["nonce"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    else {
+        return Ok(None);
+    };
+    let mut reply = if data["session_epoch"] != epoch {
+        json!({"error":"stale session epoch"})
+    } else {
+        match dispatch_request(session, &data, status) {
+            Ok(Some(payload)) => payload,
+            Ok(None) => publish(status, session)?,
+            Err(e) => json!({"error":e.to_string()}),
+        }
+    };
+    reply["nonce"] = nonce.into();
+    reply["session_epoch"] = epoch.into();
+    nara_core::vfs::write_atomic(
+        &path.with_file_name("session-reply.json"),
+        &serde_json::to_vec(&reply)?,
+    )?;
+    Ok(Some(reply))
+}
+
 fn supervise(project: &Path, spec: DevSessionSpec, stop: impl Fn() -> bool) -> Outcome {
     let dir = project.join(".nara");
     fs::create_dir_all(&dir)?;
+    let guard = client_lock(&dir)?;
+    guard.lock()?;
     let owner = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -275,11 +367,20 @@ fn supervise(project: &Path, spec: DevSessionSpec, stop: impl Fn() -> bool) -> O
     let spool = EventSpool::with_file(project.join(SPOOL), events::DEFAULT_EVENT_SPOOL_CAPACITY)?;
     let request = dir.join("session-request.json");
     let state = dir.join("session-state.json");
-    if request.is_file() {
-        fs::remove_file(&request)?;
+    for path in [&request, &dir.join("session-reply.json")] {
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
     }
+    let epoch = nara_core::identity::try_uuid_v7()?.to_string();
+    let data = json!({"session_epoch":epoch,"session":std::process::id(),"status":"starting","attached":true});
+    nara_core::vfs::write_atomic(&state, &serde_json::to_vec(&data)?)?;
+    drop(guard);
     let publish = |status: &str, session: &DevSession| -> io::Result<Value> {
-        let data = json!({"session":std::process::id(),"status":status,"attached":status!="stopped","readiness":session.last_readiness()});
+        let mut data = data.clone();
+        data["status"] = status.into();
+        data["attached"] = (status != "stopped").into();
+        data["readiness"] = json!(session.last_readiness());
         nara_core::vfs::write_atomic(&state, &serde_json::to_vec(&data)?)?;
         spool.push(
             EventChannel::Lifecycle,
@@ -306,45 +407,10 @@ fn supervise(project: &Path, spec: DevSessionSpec, stop: impl Fn() -> bool) -> O
             return Err(error.into());
         }
         if request.is_file() {
-            let data: Value =
-                serde_json::from_slice(&open_and_read_bounded(&request, CONTROL_LIMIT)?)?;
-            fs::remove_file(&request)?;
-            let action = data["action"].as_str().unwrap_or_default();
-            let mut payload = None;
-            let result = match action {
-                "pause" => session.pause().map(|()| "paused"),
-                "resume" => session.resume().map(|()| "running"),
-                "step" => session
-                    .step_fixed(serde_json::from_value(data["ticks"].clone())?)
-                    .map(|()| status),
-                "stop" => session.stop().map(|_| "stopped"),
-                "observe" | "run" | "patch" | "sync" | "checkpoint" => session
-                    .command(action, data["arguments"].clone())
-                    .map(|value| {
-                        payload = Some(value);
-                        status
-                    }),
-                _ => continue,
-            };
-            if let Ok(next) = result {
-                status = next;
-            }
+            let reply = handle_request(&request, &epoch, &mut session, &mut status, publish)?;
             let _ = session.drain_events(&spool);
-            let mut reply = if let Some(value) = payload {
-                json!({"result":value})
-            } else {
-                publish(status, &session)?
-            };
-            reply["nonce"] = data["nonce"].clone();
-            if let Err(e) = result {
-                reply["error"] = e.to_string().into();
-            }
-            nara_core::vfs::write_atomic(
-                &dir.join("session-reply.json"),
-                &serde_json::to_vec(&reply)?,
-            )?;
             if status == "stopped" {
-                return Ok(Report::new(reply));
+                return Ok(Report::new(reply.unwrap_or_default()));
             }
         }
         if last_poll.elapsed() > Duration::from_secs(1) {
@@ -373,6 +439,12 @@ mod tests {
     fn session_guest() {
         if env::var_os("NARA_CLI_TEST_GUEST").is_none() {
             return;
+        }
+        // Hold the readiness handshake until a new client has submitted its first request.
+        let wait = Instant::now();
+        while !Path::new(".nara/session-request.json").exists() {
+            assert!(wait.elapsed() < Duration::from_secs(8));
+            thread::sleep(Duration::from_millis(5));
         }
         let mode = DevLaunchConfig::from_env().unwrap().unwrap().mode;
         assert_eq!(mode, DevLaunchMode::Headless);
@@ -409,13 +481,17 @@ mod tests {
                     }
                     SessionRpcRequest::Sync(q) => {
                         assert_eq!(q.lease_id, 42);
-                        assert_eq!(q.paths, ["a", "b"]);
+                        assert!(q.paths.is_empty() || q.paths == ["a", "b"]);
                         assert_eq!(q.timeout_ms, Some(150));
                         SessionRpcResponse::Sync(ReloadSyncReceipt {
                             request_id: 3,
                             target_stage: q.target_stage,
                             reached_stage: Some(q.target_stage),
-                            status: ReloadSyncStatus::Ok,
+                            status: if q.paths.is_empty() {
+                                ReloadSyncStatus::TimedOut
+                            } else {
+                                ReloadSyncStatus::Ok
+                            },
                             reason: None,
                             input_generation: 1,
                             products: vec![],
@@ -426,16 +502,28 @@ mod tests {
                     }
                     SessionRpcRequest::Checkpoint(q) => {
                         assert_eq!(q.lease_id, Some(42));
-                        assert_eq!(q.op, CheckpointOp::Rollback { checkpoint_id: 33 });
+                        let rejected = q.op == CheckpointOp::Rollback { checkpoint_id: 34 };
                         SessionRpcResponse::Checkpoint(CheckpointResponse {
                             stamp,
-                            status: CheckpointOutcomeStatus::Restored,
+                            status: if rejected {
+                                CheckpointOutcomeStatus::Rejected
+                            } else {
+                                CheckpointOutcomeStatus::Restored
+                            },
                             checkpoint_id: Some(33),
                             admission: Default::default(),
                             reason: None,
                             recommend_disposable_session: false,
                         })
                     }
+                    SessionRpcRequest::Patch(_) => SessionRpcResponse::Patch(PatchResponse {
+                        stamp,
+                        status: PatchOutcomeStatus::Rejected,
+                        committed_prefix: 2,
+                        failed_index: Some(2),
+                        error: Some("rejected".into()),
+                        field_versions: vec![],
+                    }),
                     _ => panic!("unexpected RPC"),
                 };
                 peer.sender()
@@ -477,6 +565,18 @@ mod tests {
     fn foreground_session_forwards_controls_with_one_lease() {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path();
+        let dir = project.join(".nara");
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("session-state.json");
+        let request = dir.join("session-request.json");
+        let response = dir.join("session-reply.json");
+        for path in [&state, &request, &response] {
+            fs::write(
+                path,
+                json!({"session_epoch":"old","nonce":"old","action":"stop"}).to_string(),
+            )
+            .unwrap();
+        }
         let spec = DevSessionSpec {
             executable: env::current_exe().unwrap(),
             working_dir: project.to_owned(),
@@ -495,11 +595,111 @@ mod tests {
                     .map(|r| r.data)
                     .map_err(|e| e.to_string())
             });
-            while !project.join(".nara/session-state.json").is_file()
-                && !owner.is_finished()
-                && start.elapsed() < Duration::from_secs(12)
-            {
+            let epoch = loop {
+                assert!(!owner.is_finished() && start.elapsed() < Duration::from_secs(12));
+                let data: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+                if data["session_epoch"] != "old" && data["status"] == "starting" {
+                    break data["session_epoch"].clone();
+                }
                 thread::sleep(Duration::from_millis(10));
+            };
+            assert!(epoch.is_string());
+            // Seeing the state file may precede release of the startup lock.
+            let startup = client_lock(&dir).unwrap();
+            startup.lock().unwrap();
+            assert!(!request.exists() && !response.exists());
+            drop(startup);
+            let send = |action: &str| {
+                control(
+                    project,
+                    args::SessionOptions {
+                        action: action.into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let starting = send("status");
+            assert_eq!(starting.data["session_epoch"], epoch);
+            assert_eq!(starting.data["status"], "starting");
+            let first = send("resume");
+            assert_eq!(first.data["session_epoch"], epoch);
+            assert_eq!(first.data["status"], "running");
+            for bytes in [b"{".to_vec(), vec![b'x'; CONTROL_LIMIT + 1]] {
+                nara_core::vfs::write_atomic(&request, &bytes).unwrap();
+                while request.exists() {
+                    assert!(!owner.is_finished() && start.elapsed() < Duration::from_secs(15));
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            for data in [
+                json!({"session_epoch":"old","nonce":"stale","action":"stop"}),
+                json!({"nonce":"invalid","action":"step","ticks":"three","session_epoch":epoch}),
+            ] {
+                nara_core::vfs::write_atomic(&request, &serde_json::to_vec(&data).unwrap())
+                    .unwrap();
+                loop {
+                    assert!(!owner.is_finished() && start.elapsed() < Duration::from_secs(16));
+                    if let Ok(bytes) = fs::read(&response) {
+                        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+                        if reply["nonce"] == data["nonce"] {
+                            assert!(reply["error"].is_string());
+                            assert_eq!(reply["session_epoch"], epoch);
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            for (action, arguments, code, key, expected) in [
+                (
+                    "patch",
+                    json!({"op":"lookup_op","key":{"session_epoch":1,"caller_id":2,"op_id":3}}),
+                    "nara.patch.rejected",
+                    "committed_prefix",
+                    2,
+                ),
+                (
+                    "checkpoint",
+                    json!({"op":"rollback","checkpoint_id":34}),
+                    "nara.checkpoint.rejected",
+                    "checkpoint_id",
+                    33,
+                ),
+                (
+                    "sync",
+                    json!({"stage":"presented","timeout_ms":150}),
+                    "nara.sync.timed_out",
+                    "request_id",
+                    3,
+                ),
+            ] {
+                let report = control(
+                    project,
+                    args::SessionOptions {
+                        action: action.into(),
+                        arguments,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let mut bytes = vec![];
+                let exit = report
+                    .emit(
+                        &Global {
+                            format: args::Format::Json,
+                            ..Default::default()
+                        },
+                        project,
+                        &mut bytes,
+                        &mut vec![],
+                    )
+                    .unwrap();
+                let output: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(exit, ExitCode::from(1));
+                assert_eq!(output["ok"], false);
+                assert_eq!(output[key], expected);
+                assert_eq!(output["diagnostics"][0]["code"], code);
             }
             for (action, arguments, key, expected) in [
                 (

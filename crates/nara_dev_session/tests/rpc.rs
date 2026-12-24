@@ -54,6 +54,7 @@ fn rpc_guest() {
         }
         let stamp = SessionSampleStamp {
             fixed_tick: 11,
+            runtime_dropped_events: 7,
             ..Default::default()
         };
         let request = wire::decode_request(&frame).unwrap();
@@ -86,6 +87,9 @@ fn rpc_guest() {
             }
             SessionRpcRequest::Run(q) => {
                 assert_eq!(q.lease_id, 42);
+                if matches!(q.op, RunOp::HostFrame { .. }) {
+                    continue;
+                }
                 assert!(matches!(q.op, RunOp::StepFixed { ticks: 4, .. }));
                 SessionRpcResponse::Run(RunResponse {
                     stamp,
@@ -171,15 +175,7 @@ fn typed_rpc_and_interleaved_events_preserve_lease_sequence_and_drop_totals() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("events.jsonl");
     let spool = EventSpool::with_file(&path, 256).unwrap();
-    let mut session = DevSession::spawn(DevSessionSpec {
-        executable: env::current_exe().unwrap(),
-        args: vec!["--exact".into(), "rpc_guest".into()],
-        working_dir: tmp.path().into(),
-        launch: DevLaunchConfig::new(DevLaunchMode::Headless),
-        startup_timeout: Duration::from_secs(10),
-        extra_env: vec![("NARA_RPC_PEER".into(), "1".into())],
-    })
-    .unwrap();
+    let mut session = spawn_guest(&tmp);
     let run = RunOp::StepFixed {
         ticks: 4,
         inputs: vec![],
@@ -205,6 +201,7 @@ fn typed_rpc_and_interleaved_events_preserve_lease_sequence_and_drop_totals() {
         .unwrap();
     assert_eq!(observed.view, ObserveView::Entities);
     assert_eq!(session.drain_events(&spool).unwrap(), 1);
+    assert_eq!(spool.dropped_count(), 7);
     assert_eq!(spool.query(0, 1, None, None).events[0].fixed_tick, Some(11));
     session.acquire_mutation_lease("peer-test").unwrap();
     assert_eq!(session.run_op(run).unwrap().ticks_executed, 4);
@@ -241,7 +238,7 @@ fn typed_rpc_and_interleaved_events_preserve_lease_sequence_and_drop_totals() {
     let drained = session.drain_events(&spool).unwrap();
     assert_eq!(session.drain_events(&spool).unwrap(), 0);
     assert!(spool.dropped_count() > 0);
-    assert_eq!(drained as u64 + spool.dropped_count(), 128);
+    assert_eq!(drained as u64 + spool.dropped_count(), 128 + 7);
     assert_eq!(
         EventSpool::read_only_file(path, 256)
             .unwrap()
@@ -268,5 +265,122 @@ fn supervisor_arguments_validate_batches_and_preserve_operation_identity() {
         json!({"op":"step_fixed","ticks":1,"lease_id":42}),
     ] {
         assert!(DevSession::validate_command("run", args).is_err());
+    }
+}
+
+fn spawn_guest(tmp: &tempfile::TempDir) -> DevSession {
+    DevSession::spawn(DevSessionSpec {
+        executable: env::current_exe().unwrap(),
+        args: vec!["--exact".into(), "rpc_guest".into()],
+        working_dir: tmp.path().into(),
+        launch: DevLaunchConfig::new(DevLaunchMode::Headless),
+        startup_timeout: Duration::from_secs(10),
+        extra_env: vec![("NARA_RPC_PEER".into(), "1".into())],
+    })
+    .unwrap()
+}
+
+#[test]
+fn timed_out_run_retires_the_process_before_returning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = spawn_guest(&tmp);
+    session.acquire_mutation_lease("timeout").unwrap();
+    assert!(matches!(
+        session.run_op_with_timeout(
+            RunOp::HostFrame { inputs: vec![] },
+            Duration::from_millis(100)
+        ),
+        Err(DevSessionError::ControlTimedOut)
+    ));
+    assert!(matches!(
+        session.stop().unwrap(),
+        nara_dev_session::DevSessionStop::AlreadyStopped
+    ));
+}
+
+#[test]
+fn rpc_overflow_replies_without_starving_control() {
+    use nara_dev_protocol::dev_channel::DevChannelHost;
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = Vec::new();
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    let client = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut send = |frame: nara_dev_protocol::dev_channel::DevChannelFrame| loop {
+        assert!(std::time::Instant::now() < deadline);
+        match host.send_frame(frame.clone()) {
+            Ok(id) => break id,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1))
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let rpc = wire::encode_request(&SessionRpcRequest::Checkpoint(CheckpointRequest {
+        op: CheckpointOp::Capabilities,
+        lease_id: None,
+    }))
+    .unwrap();
+    let mut overflow = 0;
+    for _ in 0..17 {
+        overflow = send(rpc.clone());
+    }
+    for command in [Cmd::Pause, Cmd::Stop] {
+        let seq = send(
+            DevControlRequest {
+                command,
+                lease_id: Some(1),
+            }
+            .into_frame(),
+        );
+        loop {
+            assert!(std::time::Instant::now() < deadline);
+            if let Some(frame) = client.try_recv_control().unwrap() {
+                assert_eq!(frame.sequence, seq);
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    loop {
+        assert!(std::time::Instant::now() < deadline);
+        if let Some(frame) = host.try_recv().unwrap() {
+            assert_eq!(frame.sequence, overflow);
+            assert!(
+                matches!(wire::decode_response(&frame).unwrap(),SessionRpcResponse::Error{code,..} if code=="rpc_queue_full")
+            );
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn failed_actions_and_unmet_conditions_retain_the_receipt() {
+    use nara_dev_session::rpc::classify_response;
+    for (condition, code) in [
+        (Some(false), "nara.run.condition_unmet"),
+        (None, "nara.run.action_failed"),
+    ] {
+        let receipt = RunResponse {
+            stamp: Default::default(),
+            ticks_executed: 8,
+            condition_met: condition,
+            input_receipts: vec![],
+            action_receipts: vec![ActionReceipt {
+                index: 0,
+                tick: 1,
+                action_id: "jump".into(),
+                ok: false,
+                value: None,
+                error: Some("blocked".into()),
+            }],
+            replay_records: vec![],
+        };
+        let expected = json!(receipt);
+        let outcome = classify_response(&SessionRpcResponse::Run(receipt));
+        assert!(!outcome.ok);
+        assert_eq!(outcome.error_code, Some(code));
+        assert_eq!(outcome.value, expected);
     }
 }

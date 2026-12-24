@@ -32,10 +32,12 @@ struct SpoolState {
     next_seq: u64,
     dropped_count: u64,
     external_drops: u64,
+    history: VecDeque<EventRecord>,
     ring: VecDeque<EventRecord>,
     file_path: Option<PathBuf>,
     read_only: bool,
     file_bytes: u64,
+    header: Vec<u8>,
 }
 
 /// Thread-safe, bounded event spool supporting live cursor reads and post-crash disk recovery.
@@ -62,35 +64,31 @@ impl EventSpool {
     pub fn in_memory(capacity: usize) -> Self {
         Self {
             supervisor: Default::default(),
-            inner: Arc::new(Mutex::new(SpoolState {
-                capacity: capacity.max(1),
-                next_seq: 1,
-                dropped_count: 0,
-                external_drops: 0,
-                ring: VecDeque::with_capacity(capacity.clamp(1, 256)),
-                file_path: None,
-                read_only: false,
-                file_bytes: 0,
-            })),
+            inner: Arc::new(Mutex::new(SpoolState::new(capacity))),
         }
+    }
+
+    /// Recover history into an independent in-memory spool without writing to the source.
+    pub fn snapshot(path: &Path, capacity: usize) -> io::Result<Self> {
+        let spool = Self::in_memory(capacity);
+        let _lock = reader_lock(path)?;
+        let mut state = spool.inner.lock().unwrap_or_else(|e| e.into_inner());
+        reload_from_disk(&mut state, path)?;
+        // Retain the immutable crash snapshot independently of the bounded live ring.
+        state.history = std::mem::take(&mut state.ring);
+        drop(state);
+        Ok(spool)
     }
 
     /// Opens an existing spool file strictly read-only without creating directories,
     /// lock files, or modifying torn crash tails.
     pub fn read_only_file(path: impl Into<PathBuf>, capacity: usize) -> io::Result<Self> {
         let path = path.into();
-        let cap = capacity.max(1);
-        let mut state = SpoolState {
-            capacity: cap,
-            next_seq: 1,
-            dropped_count: 0,
-            external_drops: 0,
-            ring: VecDeque::with_capacity(cap.min(256)),
-            file_path: Some(path.clone()),
-            read_only: true,
-            file_bytes: 0,
-        };
+        let mut state = SpoolState::new(capacity);
+        state.file_path = Some(path.clone());
+        state.read_only = true;
         if path.is_file() {
+            let _lock = reader_lock(&path)?;
             reload_from_disk(&mut state, &path)?;
         }
         Ok(Self {
@@ -108,17 +106,8 @@ impl EventSpool {
         {
             fs::create_dir_all(parent)?;
         }
-        let cap = capacity.max(1);
-        let mut state = SpoolState {
-            capacity: cap,
-            next_seq: 1,
-            dropped_count: 0,
-            external_drops: 0,
-            ring: VecDeque::with_capacity(cap.min(256)),
-            file_path: Some(path.clone()),
-            read_only: false,
-            file_bytes: 0,
-        };
+        let mut state = SpoolState::new(capacity);
+        state.file_path = Some(path.clone());
         let lock = open_lock_file(&path)?;
         lock.lock()?;
         if path.is_file() {
@@ -144,18 +133,7 @@ impl EventSpool {
         data_json: Option<String>,
     ) -> EventRecord {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let writable_path = (!state.read_only)
-            .then(|| state.file_path.clone())
-            .flatten();
-        let _file_lock = writable_path.as_deref().and_then(|path| {
-            let file = open_lock_file(path).ok()?;
-            file.lock().ok()?;
-            if path.metadata().is_ok_and(|m| m.len() != state.file_bytes) {
-                let _ = finish_torn_tail(path);
-                let _ = reload_from_disk(&mut state, path);
-            }
-            Some(file)
-        });
+        let writer = lock_writer(&mut state).ok().flatten();
 
         let seq = state.next_seq;
         state.next_seq = state.next_seq.saturating_add(1);
@@ -180,15 +158,16 @@ impl EventSpool {
         }
         state.ring.push_back(record.clone());
 
-        if let Some(path) = writable_path
+        if let Some((path, _lock)) = writer
             && !encoded.is_empty()
         {
             let line_len = encoded.len() as u64 + 1;
             if state.file_bytes.saturating_add(line_len) > MAX_SPOOL_FILE_BYTES {
-                let trimmed = trim_ring_to_byte_budget(&mut state.ring, MAX_SPOOL_FILE_BYTES - 64);
+                let trimmed =
+                    trim_ring_to_byte_budget(&mut state.ring, MAX_SPOOL_FILE_BYTES - HEADER_BYTES);
                 state.dropped_count = state.dropped_count.saturating_add(trimmed);
                 if rewrite_ring_file_atomic(&path, &state.ring, state.external_drops).is_ok() {
-                    state.file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    state.refresh_header(&path);
                 }
             } else if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path)
                 && file.write_all(&encoded).is_ok()
@@ -208,22 +187,15 @@ impl EventSpool {
         }
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Keep the cumulative counter with the JSONL stream across independent CLI readers.
-        if !state.read_only
-            && let Some(path) = state.file_path.clone()
-            && let Ok(lock) = open_lock_file(&path)
-            && lock.lock().is_ok()
-        {
-            if path.metadata().is_ok_and(|m| m.len() != state.file_bytes) {
-                let _ = finish_torn_tail(&path);
-                let _ = reload_from_disk(&mut state, &path);
-            }
+        if let Ok(Some((path, _lock))) = lock_writer(&mut state) {
             let total = state.external_drops.saturating_add(count);
             let line = format!("{}\n", serde_json::json!({"external_drops": total}));
             if state.file_bytes.saturating_add(line.len() as u64) > MAX_SPOOL_FILE_BYTES {
-                let removed = trim_ring_to_byte_budget(&mut state.ring, MAX_SPOOL_FILE_BYTES - 64);
+                let removed =
+                    trim_ring_to_byte_budget(&mut state.ring, MAX_SPOOL_FILE_BYTES - HEADER_BYTES);
                 state.dropped_count = state.dropped_count.saturating_add(removed);
                 if rewrite_ring_file_atomic(&path, &state.ring, total).is_ok() {
-                    state.file_bytes = path.metadata().map_or(0, |m| m.len());
+                    state.refresh_header(&path);
                 }
             } else if let Ok(mut file) = OpenOptions::new().append(true).create(true).open(&path)
                 && file.write_all(line.as_bytes()).is_ok()
@@ -244,25 +216,12 @@ impl EventSpool {
         min_level: Option<EventLevel>,
     ) -> EventSpoolPage {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(path) = state.file_path.clone()
-            && let Ok(meta) = fs::metadata(&path)
-            && meta.is_file()
-            && meta.len() != state.file_bytes
-        {
-            if !state.read_only {
-                if let Ok(lock) = open_lock_file(&path)
-                    && lock.lock_shared().is_ok()
-                {
-                    let _ = reload_from_disk(&mut state, &path);
-                }
-            } else {
-                let _ = reload_from_disk(&mut state, &path);
-            }
-        }
+        refresh_reader(&mut state);
         let cap = limit.clamp(1, 256);
         let mut matched = state
-            .ring
+            .history
             .iter()
+            .chain(&state.ring)
             .filter(|entry| entry.seq > since_cursor)
             .filter(|entry| channels.is_none_or(|allowed| allowed.contains(&entry.channel)))
             .filter(|entry| min_level.is_none_or(|level| entry.level <= level));
@@ -281,10 +240,9 @@ impl EventSpool {
     }
 
     pub fn dropped_count(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .dropped_count
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        refresh_reader(&mut state);
+        state.dropped_count
     }
 
     pub fn file_path(&self) -> Option<PathBuf> {
@@ -341,6 +299,73 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
         .open(lock_file_path(path))
 }
 
+// Appends change length. Every atomic rotation also writes a new high-water mark
+// and upstream loss count in the first line, even when its byte length is unchanged.
+const HEADER_BYTES: u64 = 96;
+fn header(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(HEADER_BYTES)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+impl SpoolState {
+    fn new(capacity: usize) -> Self {
+        SpoolState {
+            capacity: capacity.max(1),
+            next_seq: 1,
+            dropped_count: 0,
+            external_drops: 0,
+            history: VecDeque::new(),
+            ring: VecDeque::with_capacity(capacity.clamp(1, 256)),
+            file_path: None,
+            read_only: false,
+            file_bytes: 0,
+            header: Vec::new(),
+        }
+    }
+    fn changed(&self, path: &Path) -> io::Result<bool> {
+        Ok(path.metadata()?.len() != self.file_bytes || header(path)? != self.header)
+    }
+    fn refresh_header(&mut self, path: &Path) {
+        self.file_bytes = path.metadata().map_or(0, |m| m.len());
+        self.header = header(path).unwrap_or_default();
+    }
+}
+
+fn lock_writer(state: &mut SpoolState) -> io::Result<Option<(PathBuf, File)>> {
+    let Some(path) = state.file_path.clone().filter(|_| !state.read_only) else {
+        return Ok(None);
+    };
+    let lock = open_lock_file(&path)?;
+    lock.lock()?;
+    if path.try_exists()? && state.changed(&path)? {
+        finish_torn_tail(&path)?;
+        reload_from_disk(state, &path)?;
+    }
+    Ok(Some((path, lock)))
+}
+
+fn reader_lock(path: &Path) -> io::Result<Option<File>> {
+    match File::open(lock_file_path(path)) {
+        Ok(file) => {
+            file.lock_shared()?;
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn refresh_reader(state: &mut SpoolState) {
+    if let Some(path) = state.file_path.clone()
+        && let Ok(_lock) = reader_lock(&path)
+        && state.changed(&path).unwrap_or(false)
+    {
+        let _ = reload_from_disk(state, &path);
+    }
+}
+
 fn finish_torn_tail(path: &Path) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).append(true).open(path)?;
     if file.metadata()?.len() > 0 {
@@ -358,7 +383,7 @@ fn finish_torn_tail(path: &Path) -> io::Result<()> {
 fn reload_from_disk(state: &mut SpoolState, path: &Path) -> io::Result<()> {
     let (mut loaded, drops) = read_spool_with_drops(path)?;
     state.external_drops = state.external_drops.max(drops);
-    let disk_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+
     loaded.sort_by_key(|entry| entry.seq);
     loaded.dedup_by_key(|entry| entry.seq);
     let mut ring = VecDeque::with_capacity(state.capacity.min(256));
@@ -376,7 +401,7 @@ fn reload_from_disk(state: &mut SpoolState, path: &Path) -> io::Result<()> {
     }
     state.ring = ring;
     state.next_seq = next_seq;
-    state.file_bytes = disk_bytes;
+    state.refresh_header(path);
     state.dropped_count = rotated_drops
         .saturating_add(overflow_drops)
         .saturating_add(state.external_drops);
@@ -477,9 +502,12 @@ fn rewrite_ring_file_atomic(
     ));
     {
         let mut file = File::create(&tmp_path)?;
-        if drops > 0 {
-            writeln!(file, "{}", serde_json::json!({"external_drops":drops}))?;
-        }
+        let last_seq = ring.back().map_or(0, |e| e.seq);
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"external_drops":drops,"last_seq":last_seq})
+        )?;
         for entry in ring {
             if let Ok(line) = serde_json::to_vec(entry) {
                 file.write_all(&line)?;
@@ -508,4 +536,46 @@ fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn equal_length_rotations_refresh_writers_readers_and_drop_totals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("events.jsonl");
+        let push = |s: &EventSpool| {
+            s.push(
+                EventChannel::Runtime,
+                EventLevel::Info,
+                &EventStamp::default(),
+                None,
+                "same",
+                None,
+            )
+        };
+        let mut entry = push(&EventSpool::in_memory(1));
+        let mut rotate = |seq, drops| {
+            let lock = open_lock_file(&path).unwrap();
+            lock.lock().unwrap();
+            entry.seq = seq;
+            rewrite_ring_file_atomic(&path, &VecDeque::from([entry.clone()]), drops).unwrap();
+            path.metadata().unwrap().len()
+        };
+        let size = rotate(3, 1);
+        let a = EventSpool::with_file(&path, 1).unwrap();
+        let b = EventSpool::read_only_file(&path, 1).unwrap();
+        let c = EventSpool::with_file(&path, 1).unwrap();
+        assert_eq!(rotate(4, 2), size);
+        assert_eq!(b.query(3, 1, None, None).next_cursor, 4);
+        assert_eq!(b.dropped_count(), 5);
+        assert_eq!(rotate(5, 3), size);
+        assert_eq!(push(&a).seq, 6);
+        assert_eq!(a.dropped_count(), 8);
+        assert_eq!(rotate(7, 4), size);
+        c.record_external_drops(2);
+        assert_eq!(b.dropped_count(), 12);
+        assert_eq!(push(&a).seq, 8);
+    }
 }
